@@ -23,6 +23,45 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 pub const IPC_LIMIT: usize = 1024 * 1024;
 pub mod offline;
+
+/// Public failure stages, never error chains containing profile or custody data.
+#[derive(Debug)]
+pub enum ClientFailureStage {
+    Profile,
+    Identity,
+    Transport,
+    LoginBegin,
+    ChallengeDecode,
+    ChallengeBinding,
+    ProofSigning,
+    LoginComplete,
+    CompletionBinding,
+    Stdio,
+}
+impl std::fmt::Display for ClientFailureStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Profile => "profile",
+            Self::Identity => "identity",
+            Self::Transport => "transport",
+            Self::LoginBegin => "login_begin",
+            Self::ChallengeDecode => "challenge_decode",
+            Self::ChallengeBinding => "challenge_binding",
+            Self::ProofSigning => "proof_signing",
+            Self::LoginComplete => "login_complete",
+            Self::CompletionBinding => "completion_binding",
+            Self::Stdio => "stdio",
+        })
+    }
+}
+impl std::error::Error for ClientFailureStage {}
+
+pub fn public_failure_stage(error: &anyhow::Error) -> String {
+    error
+        .downcast_ref::<ClientFailureStage>()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "unknown".into())
+}
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfigV1 {
@@ -183,9 +222,17 @@ fn wall_ms() -> Result<u64> {
 }
 impl ClientOwnerV1 {
     pub async fn connect(config: &ClientConfigV1) -> Result<Self> {
-        config.validate()?;
-        let key = config.identity()?;
-        Self::connect_with_identity(config, key).await
+        config.validate().context(ClientFailureStage::Profile)?;
+        let key = config.identity().context(ClientFailureStage::Identity)?;
+        Self::connect_with_identity(config, key)
+            .await
+            .map_err(|error| {
+                if error.downcast_ref::<ClientFailureStage>().is_some() {
+                    error
+                } else {
+                    error.context(ClientFailureStage::Transport)
+                }
+            })
     }
     pub(crate) async fn connect_with_identity(
         config: &ClientConfigV1,
@@ -256,40 +303,43 @@ impl ClientOwnerV1 {
                 "login_begin",
                 json!({"identity":uca.identity,"public_key":key.public_key()}),
             )
-            .await?,
-        )?;
+            .await
+            .context(ClientFailureStage::LoginBegin)?,
+        )
+        .context(ClientFailureStage::ChallengeDecode)?;
         let now = wall_ms()?;
-        ensure!(
-            challenge.selector.chain_id == config.chain_id
-                && challenge.selector.genesis == uca.genesis
-                && challenge.selector.identity == uca.identity
-                && challenge.selector.application == application_id()
-                && challenge.selector.service
-                    == crate::asas_route::auth::key_ref(&config.server_key)?
-                && challenge.selector.device == crate::asas_route::auth::key_ref(key.public_key())?
-                && Some(challenge.session) == self.link.session_id(0)
-                && now < challenge.expires_at_ms
-                && challenge.expires_at_ms <= now.saturating_add(30_000),
-            "A login challenge differs from pinned B scope"
-        );
-        let bytes = challenge.signing_bytes().map_err(anyhow::Error::msg)?;
+        let binding_matches = challenge.selector.chain_id == config.chain_id
+            && challenge.selector.genesis == uca.genesis
+            && challenge.selector.identity == uca.identity
+            && challenge.selector.application == application_id()
+            && challenge.selector.service == crate::asas_route::auth::key_ref(&config.server_key)?
+            && challenge.selector.device == crate::asas_route::auth::key_ref(key.public_key())?
+            && Some(challenge.session) == self.link.session_id(0)
+            && now < challenge.expires_at_ms
+            && challenge.expires_at_ms <= now.saturating_add(30_000);
+        ensure!(binding_matches, ClientFailureStage::ChallengeBinding);
+        let bytes = challenge
+            .signing_bytes()
+            .map_err(anyhow::Error::msg)
+            .context(ClientFailureStage::ProofSigning)?;
         let proof = LoginProofV1 {
             challenge: challenge.clone(),
             public_key: key.public_key().to_vec(),
-            signature: key.sign(&bytes, CONTEXT)?,
+            signature: key
+                .sign(&bytes, CONTEXT)
+                .context(ClientFailureStage::ProofSigning)?,
         };
         let response = self
             .request("login_complete", serde_json::to_value(proof)?)
-            .await?;
-        ensure!(
-            response["version"] == 1
-                && response["status"] == "authenticated"
-                && response["identity"] == serde_json::to_value(&uca.identity)?
-                && response["revision"].as_str() == Some(challenge.revision.to_string().as_str())
-                && response["service"] == serde_json::to_value(challenge.selector.service)?
-                && response["device"] == serde_json::to_value(challenge.selector.device)?,
-            "A login completion binding mismatch"
-        );
+            .await
+            .context(ClientFailureStage::LoginComplete)?;
+        let completion_matches = response["version"] == 1
+            && response["status"] == "authenticated"
+            && response["identity"] == serde_json::to_value(&uca.identity)?
+            && response["revision"].as_str() == Some(challenge.revision.to_string().as_str())
+            && response["service"] == serde_json::to_value(challenge.selector.service)?
+            && response["device"] == serde_json::to_value(challenge.selector.device)?;
+        ensure!(completion_matches, ClientFailureStage::CompletionBinding);
         self.login = Some(response);
         Ok(())
     }
@@ -392,6 +442,19 @@ impl ClientOwnerV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_failure_stage_never_discloses_error_payload() {
+        let private = "private custody path, token and remote error payload";
+        assert_eq!(public_failure_stage(&anyhow::anyhow!(private)), "unknown");
+        let nested = anyhow::anyhow!(private).context(ClientFailureStage::ChallengeDecode);
+        assert_eq!(public_failure_stage(&nested), "challenge_decode");
+        assert_eq!(
+            public_failure_stage(&nested.context("another private detail")),
+            "challenge_decode"
+        );
+        let binding = anyhow::Error::new(ClientFailureStage::ChallengeBinding);
+        assert_eq!(public_failure_stage(&binding), "challenge_binding");
+    }
     #[test]
     fn b_frames_never_accept_a_host_command_or_spoofed_principal() {
         assert!(serde_json::from_value::<Request>(

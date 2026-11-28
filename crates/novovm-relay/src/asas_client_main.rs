@@ -1,6 +1,8 @@
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use novovm_relay::asas_client::offline::{sign_to_file, SigningKind};
-use novovm_relay::asas_client::{ClientConfigV1, ClientOwnerV1};
+use novovm_relay::asas_client::{
+    public_failure_stage, ClientConfigV1, ClientFailureStage, ClientOwnerV1,
+};
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == "--client-contract" {
@@ -23,7 +25,8 @@ fn run() -> Result<()> {
     let digest = args[3]
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("profile digest required"))?;
-    let config = ClientConfigV1::load(std::path::Path::new(&args[1]), digest)?;
+    let config = ClientConfigV1::load(std::path::Path::new(&args[1]), digest)
+        .context(ClientFailureStage::Profile)?;
     #[cfg(target_os = "linux")]
     if let Some(directory) = &config.credentials_directory {
         // Main is still single-threaded: bind the original custody before AOEM/Tokio starts.
@@ -63,13 +66,20 @@ fn run() -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(async { ClientOwnerV1::connect(&config).await?.serve_stdio().await })
+        .block_on(async {
+            ClientOwnerV1::connect(&config)
+                .await?
+                .serve_stdio()
+                .await
+                .context(ClientFailureStage::Stdio)
+        })
 }
 fn main() {
     let result = run();
-    if result.is_err() {
+    if let Err(error) = result {
         eprintln!(
-            "ASAS B client failed; inspect selected profile and original task; no automatic replay"
+            "ASAS B client failed; stage={}; inspect selected profile and original task; no automatic replay",
+            public_failure_stage(&error)
         );
         std::process::exit(1);
     }
