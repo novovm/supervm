@@ -1,0 +1,30 @@
+{
+  "source_at_test": "8008b8b91b7d8df4bf8bf8a554adc91fca0271fa",
+  "scope": "One Windows host, authenticated NovoRUDP application object transfer over UDP loopback, followed by InstalledUcaAuthority offline verification of fresh four-validator isolated chain 781.",
+  "build": "cargo test --offline --locked --jobs 1 --no-run -p novovm-node --features iroh-transport --lib",
+  "test": "verified_uca_object_crosses_authenticated_udp_from_distinct_suppliers --ignored --nocapture --test-threads=1",
+  "test_executable_sha256": "a5936dae9b644c6e53d0b1425293073f03329d9b148a4c110114d3ab5600a55c",
+  "aoem_library_sha256": "0a644650d2838c00b5fedea91457b3c5480071ebddacf99a7c6279ba2114f93f",
+  "cases": {
+    "registration-2": {
+      "profile_sha256": "36b340754b30e38385f83818a12fc116bb097941ba9b9b31631a12cf63b72263",
+      "review_sha256": "a6625c28fb6154b99403675ee24792abc283e41c1d38554ec3b46ee938b87e45",
+      "proof_sha256": "e7115eb8e0dbdc69622d0c3712d6a2a0c69a7b2ccb08c6e41f04825e7f11d3d1",
+      "proof_bytes": 64805,
+      "expected_state_root": "0xaeee40d48ebfa77958c4c19b7b2aeee126a6405565688f94548d7e37165a845d",
+      "empty_verifier_state_after": true,
+      "original_stdout_sha256": "9d1818fca18aacc47b9e4904ebcebe775dce4687bb4803fed7e7ef4a6cbf6c00",
+      "original_stdout": "\nrunning 1 test\ntest native_pipeline::service::network::discovery::join::chain_sync::uca_authority::transfer_tests::verified_uca_object_crosses_authenticated_udp_from_distinct_suppliers ... UDP supplier_pubkey_sha256=c4c9dba4971b3743680fc1ad7fcec544040324cd35858726ae52b7bc83473ac8 proof_object_id=0xc1c3e3f72cf6b3c8f215d277591970b3b21519ac1a258f93e2c88d6eae1b99be frames=85 accepted_fragments=85 sender=delivered receiver=complete\nUDP supplier_pubkey_sha256=f4f168c4fb7169388aee35fa5cfe8ff7ed8fb36748e6ad484cfa18f5437742fa proof_object_id=0xc449b734456b9b9003c6583e0fe6215e922eb222e9498ff608b71414bd4d652f frames=85 accepted_fragments=85 sender=delivered receiver=complete\nUDP supplier_pubkey_sha256=f4f168c4fb7169388aee35fa5cfe8ff7ed8fb36748e6ad484cfa18f5437742fa proof_object_id=0xc1c3e3f72cf6b3c8f215d277591970b3b21519ac1a258f93e2c88d6eae1b99be frames=85 accepted_fragments=85 sender=delivered receiver=complete\noffline_UCA height=2 state_root=0xaeee40d48ebfa77958c4c19b7b2aeee126a6405565688f94548d7e37165a845d proof_bytes=64805 proof_sha256=e7115eb8e0dbdc69622d0c3712d6a2a0c69a7b2ccb08c6e41f04825e7f11d3d1 distinct_suppliers=2 altered_receipt=rejected same_statement=verified\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1902 filtered out; finished in 23.72s\n\n"
+    },
+    "replacement-4": {
+      "profile_sha256": "09339a8afbd07797aa98f3a735542600c6546a186435b8a113498c01951609bf",
+      "review_sha256": "5863fd481d378d6bc7b53ae58390efa4b24c801b8b8014d12be2c5c6fcc88171",
+      "proof_sha256": "b139f83d7909a8625c0dbc89869898a087bd6bb8d98205b8bc6e0bb6a9c981a4",
+      "proof_bytes": 62035,
+      "expected_state_root": "0xd90bac0c68166982757781d12f1d93523729fda831d3ef3ae8a5c542b6fb8f99",
+      "empty_verifier_state_after": true,
+      "original_stdout_sha256": "739b1b2241053a22a51923f906a73cc3f022ca420811c5ca581143968072e8c7",
+      "original_stdout": "\nrunning 1 test\ntest native_pipeline::service::network::discovery::join::chain_sync::uca_authority::transfer_tests::verified_uca_object_crosses_authenticated_udp_from_distinct_suppliers ... UDP supplier_pubkey_sha256=16b30fc984dfa020933feeedd2eab453bfa84155103d9c28dff70cf4d35802b3 proof_object_id=0xcb2d3e86b7cabb0050ac1e44fcc9de053c8984a0e88cab9fb94478de4ea41843 frames=81 accepted_fragments=81 sender=delivered receiver=complete\nUDP supplier_pubkey_sha256=2bf42a61dcc457a90296a0895f57ddbdcd3f8159a5036382cb9e0e05962883c2 proof_object_id=0x0f525a7cec09457c8a9aa5e197105e6740bb25347b872f2386808db0331e8796 frames=81 accepted_fragments=81 sender=delivered receiver=complete\nUDP supplier_pubkey_sha256=2bf42a61dcc457a90296a0895f57ddbdcd3f8159a5036382cb9e0e05962883c2 proof_object_id=0xcb2d3e86b7cabb0050ac1e44fcc9de053c8984a0e88cab9fb94478de4ea41843 frames=81 accepted_fragments=81 sender=delivered receiver=complete\noffline_UCA height=4 state_root=0xd90bac0c68166982757781d12f1d93523729fda831d3ef3ae8a5c542b6fb8f99 proof_bytes=62035 proof_sha256=b139f83d7909a8625c0dbc89869898a087bd6bb8d98205b8bc6e0bb6a9c981a4 distinct_suppliers=2 altered_receipt=rejected same_statement=verified\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1902 filtered out; finished in 23.78s\n\n"
+    }
+  }
+}

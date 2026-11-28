@@ -401,3 +401,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "uca_authority_transfer_tests.rs"]
+mod transfer_tests;
