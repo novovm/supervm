@@ -1,5 +1,6 @@
 //! Original July node startup, reusing the reviewed genesis/store/RPC contracts.
 //! Native NovoRUDP owns transport; no Relay controller or alternate chain head.
+pub mod activation_replay;
 pub mod client;
 pub mod config;
 #[cfg(feature = "iroh-transport")]
@@ -536,17 +537,6 @@ pub fn review_existing_activation(
 ) -> Result<serde_json::Value> {
     use super::consensus::crypto::AoemConsensusCrypto;
 
-    struct PublicOnlyValidator(Vec<u8>);
-    impl ConsensusSigner for PublicOnlyValidator {
-        fn public_key(&self) -> &[u8] {
-            &self.0
-        }
-
-        fn sign_mldsa65(&self, _message: &[u8]) -> Result<Vec<u8>> {
-            anyhow::bail!("offline activation review has no signing capability")
-        }
-    }
-
     config.normalize_native_paths();
     config.validate()?;
     let original = config.database.canonicalize()?;
@@ -632,6 +622,18 @@ pub fn review_existing_activation(
     })();
     let drained = pipeline.shutdown();
     check.and_then(|report| drained.map(|()| report))
+}
+
+struct PublicOnlyValidator(Vec<u8>);
+
+impl ConsensusSigner for PublicOnlyValidator {
+    fn public_key(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn sign_mldsa65(&self, _message: &[u8]) -> Result<Vec<u8>> {
+        anyhow::bail!("detached activation has no signing capability")
+    }
 }
 
 fn business_context_at(

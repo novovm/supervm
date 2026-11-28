@@ -42592,9 +42592,7 @@ fn run_native_execution_tick_node_mode_v1(
     let mut udp_drive = NativeExecutionPipelineUdpDriveV1::from_env(chain_id)?;
     if let Some(control) = &service_control {
         anyhow::ensure!(
-            udp_drive
-                .as_ref()
-                .is_some_and(|drive| drive.product.is_some()),
+            udp_drive.as_ref().is_some_and(|drive| drive.product.is_some()),
             "SCM service requires the original authenticated native owner"
         );
         let drive = udp_drive.as_ref().unwrap();
@@ -42614,7 +42612,9 @@ fn run_native_execution_tick_node_mode_v1(
     #[cfg(windows)]
     if let Some(stop) = foreground_stop.as_ref() {
         anyhow::ensure!(
-            udp_drive.as_ref().is_some_and(|drive| drive.product.is_some()),
+            udp_drive
+                .as_ref()
+                .is_some_and(|drive| drive.product.is_some()),
             "foreground stop requires the original authenticated native owner"
         );
         println!(
@@ -43190,6 +43190,33 @@ fn run_native_scm_tick(
 
 fn main() -> Result<()> {
     let service_args: Vec<_> = std::env::args_os().skip(1).collect();
+    if service_args
+        .first()
+        .is_some_and(|arg| arg == "--replay-activation-existing")
+    {
+        let [_, config, database_copy, validator_id, header, body_format, body] =
+            service_args.as_slice()
+        else {
+            bail!("usage: --replay-activation-existing CONFIG DATABASE_COPY VALIDATOR_ID HEADER (--canonical-body|--single-original-row) BODY");
+        };
+        let single_original_row = match body_format.to_str() {
+            Some("--canonical-body") => false,
+            Some("--single-original-row") => true,
+            _ => bail!("archived body format must be --canonical-body or --single-original-row"),
+        };
+        let report = novovm_node::native_pipeline::service::activation_replay::run(
+            std::path::Path::new(config),
+            std::path::Path::new(database_copy),
+            validator_id
+                .to_str()
+                .context("validator ID must be hexadecimal")?,
+            std::path::Path::new(header),
+            std::path::Path::new(body),
+            single_original_row,
+        )?;
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
     let foreground_stop_enabled = service_args.len() == 1 && service_args[0] == "--foreground-stop";
     if service_args
         .first()

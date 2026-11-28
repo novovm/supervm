@@ -2,6 +2,7 @@
 use super::{BatchContext, BlockStatement, ConsensusContext, Hash, ParentPoint, ValidatorSet};
 use crate::native_pipeline::consensus::{wire, ArchiveBlock};
 use anyhow::{ensure, Context, Result};
+use novovm_consensus::round_bft::VerifiedDecision;
 use serde::{Deserialize, Serialize};
 
 const MAGIC: &[u8; 8] = b"NVFHDR01";
@@ -201,6 +202,15 @@ pub(crate) fn verify(
     context: ConsensusContext,
     parent: &ParentPoint,
 ) -> Result<VerifiedHeader> {
+    Ok(verify_with_decision(bytes, set, context, parent)?.0)
+}
+
+pub(crate) fn verify_with_decision(
+    bytes: &[u8],
+    set: &ValidatorSet,
+    context: ConsensusContext,
+    parent: &ParentPoint,
+) -> Result<(VerifiedHeader, VerifiedDecision)> {
     ensure!(bytes.len() <= MAX_BYTES, "finalized header byte limit");
     ensure!(
         parent.height.checked_add(1) == Some(context.height),
@@ -244,6 +254,6 @@ pub(crate) fn verify(
         hash: [0; 32],
     }
     .checked(set, parent)?;
-    let (point, _) = statement.verified_point(set, proposal, precommits)?;
-    Ok(VerifiedHeader { point, statement })
+    let (point, decision) = statement.verified_point(set, proposal, precommits)?;
+    Ok((VerifiedHeader { point, statement }, decision))
 }

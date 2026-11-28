@@ -19,7 +19,10 @@ use super::wire::{
 use super::{DurableMessage, TimeoutStep, ValidatorJournal};
 use crate::native_pipeline::pipeline::{CandidatePipeline, DurableCandidate};
 use anyhow::{ensure, Context, Result};
-use novovm_consensus::round_bft::journal::{backend::JournalBackend, PendingTransitionKind};
+use novovm_consensus::round_bft::{
+    journal::{backend::JournalBackend, PendingTransitionKind},
+    VerifiedDecision,
+};
 use novovm_protocol::native_query::{
     ProposalJournalAction, ProposalJournalTransition, ProposalPrevoteQc, ProposalProgress,
     ProposalStep,
@@ -878,6 +881,55 @@ impl RoundProgress {
             self.frozen = true;
         }
         result
+    }
+
+    pub(crate) fn admit_archived_decision(
+        &mut self,
+        decision: VerifiedDecision,
+        body_id: Hash,
+    ) -> Result<()> {
+        let (proposal, certificate) = decision.into_evidence();
+        let message = Message::Decision {
+            proposal: proposal.proposal().clone(),
+            certificate: certificate.quorum().clone(),
+            body_id,
+        };
+        self.receive_verified(
+            proposal.proposal().proposer_id,
+            &message,
+            VerifiedEvidence::Decision {
+                proposal,
+                certificate,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Stage only an already certified decision. The detached replay must
+    /// never enter the ordinary vote/timer driver.
+    pub(crate) fn stage_archived_decision(&mut self, source: Hash, value: Hash) -> Result<()> {
+        ensure!(
+            !self.is_frozen() && !self.recovering,
+            "progress is not ready"
+        );
+        let offer = self
+            .offers
+            .get(&(source, true))
+            .context("missing archived decision")?;
+        let certificate = offer
+            .decision
+            .as_ref()
+            .context("missing archived certificate")?;
+        ensure!(
+            offer.proposal.proposal().value == value,
+            "archived decision value changed"
+        );
+        let (body_id, candidate) = self
+            .candidate(value)
+            .context("execution did not reproduce the archived block")?;
+        ensure!(offer.body_id == body_id, "archived body identity changed");
+        self.journal
+            .observe_decision(&offer.proposal, &candidate, certificate)
     }
 
     /// Process already qualified proposals/QCs before the unchanged local

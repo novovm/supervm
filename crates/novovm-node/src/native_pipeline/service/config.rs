@@ -171,6 +171,12 @@ impl ResidentConfig {
         Ok(self.rpc_addr)
     }
     pub fn load(path: &Path) -> Result<Self> {
+        let config = Self::read_config(path)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub(super) fn read_config(path: &Path) -> Result<Self> {
         let path = path
             .canonicalize()
             .context("resolve resident configuration")?;
@@ -200,7 +206,6 @@ impl ResidentConfig {
             initialization.hydrate_pages_with_genesis(base, &mut config.genesis)?;
         }
         config.normalize_native_paths();
-        config.validate()?;
         Ok(config)
     }
 
