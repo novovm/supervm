@@ -60,6 +60,10 @@ novovm-native-client <installed-profile> verify-uca-origin <profile-sha256> <aut
 
 `mapping-review` 指定当前验真高度、最大证据年龄和根身份，可选 `origin` 固定预期的首次授权高度与序号。首次发现时省略它。单独号码映射的对象为 `NVUCAM02`，注册或设备授权组合证明为 `NVUCAN02`。L3 可以传递两种对象。签署挑战的私钥留在客户端；应用把验真的设备授权绑定到本次随机挑战及具体会话。离线验证可以确认所持证据对应的状态；检查点或证明超过应用时限时，需要更新终局证据才能重新授权。
 
+登录可复用同一份仍满足策略的授权证明，应用每次登录都要求新的设备持钥挑战。持续使用同一个 `InstalledUcaAuthority` 可复用一次已通过的 Halo2 校验。缓存绑定原证明摘要、精确声明、终局块和状态根，每次仍检查终局头、本地已知的更新高度、证据时间和数字号映射。凭据变动后重新做密码学校验。客户端冷启动需要独立验证一次。
+
+V8 客户端可用 `prepare_uca_registrations` 在原认证 UDP 通道承载多条各自签名的请求，每条仍按请求哈希跟踪终局。节点使用同一已确认父块对一批不同身份预检。预检失败时逐条检查，以保留有效请求和每条请求的确切结果。
+
 ### 四节点隔离记录
 
 4 台客户端提交 17 个不同身份，均在 H6–H14 终局，实际出现 8 个双注册区块。首个区块内的两位分别取得 `10160`、`10161`。一个请求收到可重试的队列饱和状态，一个客户端在 256 ms 等待后以原签名重试，终局后重提仍返回同一块。停止轮询原提议者后，3 号的第 0 轮切换到 2 号的第 1 轮。该场景故意包含断联、超时和逐个查询，17 笔的客户端观察速率为 1.128 笔/秒。
@@ -82,6 +86,23 @@ cargo test --locked -p novovm-node --features iroh-transport --lib actual_uca_or
 cargo test --locked -p novovm-node --features iroh-transport --lib actual_numbered_uca_registration_login_and_recovery -- --ignored --nocapture --test-threads=1
 cargo build --locked -p novovm-node --features iroh-transport --bin novovm-native-client
 ```
+
+### 10,000 笔每秒目标压测
+
+本机四个独立验证者、四个原生 UDP 客户端和全新隔离库。每场预先独立签署 10,000 份不同的 ML-DSA-65 注册请求，按 1 秒投放计划排入发送队列，并观察 24 秒。终局计数取四个节点都已发布的高度，并逐块核对归档原文散列。
+
+| 路径 | 第一秒 UDP 完成 | 第一秒终局 | 24 秒内终局 | 首笔终局 |
+| --- | ---: | ---: | ---: | ---: |
+| 单笔对象、逐条预检 | 96 | 2 | 136 | 0.967 秒 |
+| 每对象 16 笔、有界并组预检 | 256 | 0 | 356 | 8.581 秒 |
+
+两条路径均未通过 10,000 TPS 验收。批量路径增加了观测窗内的终局量，首笔终局时间也增加。两项改动一并对照。畸形签名和同组有效签名的隔离检查通过，切换提议者、原签名重试和旧身份换机回归通过。
+
+同一份实际换机授权凭据的 Windows CPU 冷验真为 13.548 秒，持续复用安装客户端会话时为 0.423–0.662 毫秒。这是凭据校验计时，应用设备挑战单独发生。
+
+AOEM 的 Vesta 专项原生 CUDA 使用 SPPARK Pippenger。用 H2 终局注册的同一输入比较，旧电路执行器冷启动生成并自验为 31.453 秒，复用上下文为 19.774 秒。RTX 4060 Laptop GPU 的新切换线和有界密钥缓存冷启动为 32.476 秒，两次热态为 18.567 和 18.487 秒。新方案的冷启动样本仍需继续优化。这个执行器计时不包含节点终局、状态见证导出和传输。独立 CPU 验证器也通过了新 CUDA 路径导出的凭据及篡改拒绝。
+
+复测入口为 `cargo test --locked -p novovm-node --features iroh-transport --lib actual_uca_registration_target_rate -- --ignored --nocapture --test-threads=1`。隔离环境取值沿用上文。以 `NOVOVM_UCA_LOAD_CHUNK_ROWS` 选择每个原生输入对象中的签名数。正式代码默认保留单笔客户端函数。[结构化实测记录](../artifacts/audit/native-uca-performance-20261129/observed.json) · [原始输出](../artifacts/audit/native-uca-performance-20261129/isolated-results.zip)
 
 ## 历史 V7 普通号与正式登录时间
 

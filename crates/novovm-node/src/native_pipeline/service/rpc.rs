@@ -1556,6 +1556,11 @@ impl RpcLifecycle {
         Ok(None)
     }
 
+    #[cfg(test)]
+    pub(in crate::native_pipeline::service) fn registration_load_counts(&self) -> [usize; 2] {
+        self.registrations.load_counts
+    }
+
     pub fn status(&self) -> Value {
         serde_json::to_value(self.status_snapshot()).expect("status snapshots contain JSON fields")
     }

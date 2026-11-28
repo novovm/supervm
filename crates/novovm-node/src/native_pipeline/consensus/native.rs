@@ -48,11 +48,14 @@ fn application_input(message: &transport::Message) -> bool {
         transport::Message::Transactions {
             raw_transactions, ..
         } => {
-            if let [raw] = raw_transactions.as_slice() {
-                if raw.starts_with(b"NUIR") {
-                    return novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(raw)
-                        .is_ok();
-                }
+            if raw_transactions
+                .first()
+                .is_some_and(|raw| raw.starts_with(b"NUIR"))
+            {
+                return raw_transactions.iter().all(|raw| {
+                    novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(raw)
+                        .is_ok()
+                });
             }
             !raw_transactions.is_empty()
                 && raw_transactions.iter().all(|raw| {

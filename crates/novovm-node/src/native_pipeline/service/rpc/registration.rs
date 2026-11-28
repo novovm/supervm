@@ -18,11 +18,21 @@ const FANOUT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) struct RegistrationQueue {
     entries: VecDeque<RegistrationIntake>,
     queued_bytes: usize,
+    #[cfg(test)]
+    pub(super) load_counts: [usize; 2],
     // Retain at least a full recent block, including a larger valid peer proposal.
     observed_batch_size: usize,
     outcomes: BTreeMap<Hash, RegistrationStatusV1>,
     recent: VecDeque<Hash>,
     gathering: Option<(Position, Instant)>,
+    group: Option<RegistrationVerificationGroup>,
+}
+
+/// One bounded request to the existing candidate owner, against one parent.
+struct RegistrationVerificationGroup {
+    parent: ParentPoint,
+    hashes: std::collections::BTreeSet<Hash>,
+    ticket: PipelineTicket,
 }
 
 struct RegistrationIntake {
@@ -30,6 +40,7 @@ struct RegistrationIntake {
     identity: UcaIdentityIdV1,
     raw: Vec<u8>,
     valid_until_height: u64,
+    group_eligible: bool,
     broadcast: bool,
     fanout: Option<(Arc<Message>, Vec<bool>)>,
     last_fanout: Option<Instant>,
@@ -170,14 +181,26 @@ impl RpcLifecycle {
             && raw.len() + queue.queued_bytes
                 > super::super::uca_body_byte_limit(super::super::NATIVE_ASSET_MAX_ROWS);
         if queue.entries.len() >= capacity || full_bytes {
+            #[cfg(test)]
+            {
+                queue.load_counts[1] += 1;
+            }
             queue.record(hash, RegistrationStatusV1::RetryQueueFull);
             anyhow::bail!("registration queue full; retry the same signed request");
+        }
+        #[cfg(test)]
+        {
+            queue.load_counts[0] += 1;
         }
         queue.push(RegistrationIntake {
             hash,
             identity: signed.intent.identity,
             raw: raw.to_vec(),
             valid_until_height: signed.intent.valid_until_height,
+            group_eligible: matches!(
+                command,
+                novovm_protocol::uca_registration::RegistrationCommand::Register
+            ),
             broadcast,
             fanout: None,
             last_fanout: None,
@@ -190,6 +213,7 @@ impl RpcLifecycle {
 
     pub(super) fn poll_registration(&mut self, now: Instant) -> Result<bool> {
         if self.registrations.entries.is_empty() {
+            self.registrations.group = None;
             return Ok(false);
         }
         let vote = self.node.controller.context();
@@ -204,13 +228,17 @@ impl RpcLifecycle {
             source: None,
         };
         let may_offer = self.offered != Some(position) && self.node.controller.is_local_leader()?;
-        // The original pipeline offers exactly one background permit.
-        let mut may_verify = !self
-            .registrations
-            .entries
-            .iter()
-            .any(|entry| entry.ticket.is_some());
         let batch = uca_registration::supports_origin_registration(&context);
+        if batch {
+            self.poll_registration_group(context, vote, parent)?;
+        }
+        // One background permit is shared by V8 groups and single-row fallback.
+        let mut may_verify = self.registrations.group.is_none()
+            && !self
+                .registrations
+                .entries
+                .iter()
+                .any(|entry| entry.ticket.is_some());
         for _ in 0..self.registrations.entries.len() {
             let mut work = self.registrations.pop();
             if vote.height >= work.valid_until_height {
@@ -312,6 +340,93 @@ impl RpcLifecycle {
         self.offered = Some(position);
         self.registrations.gathering = None;
         Ok(true)
+    }
+
+    fn poll_registration_group(
+        &mut self,
+        context: crate::native_pipeline::execution::plan::BatchContext,
+        vote: VoteContext,
+        parent: ParentPoint,
+    ) -> Result<()> {
+        if let Some(group) = self.registrations.group.as_mut() {
+            let success = match group.ticket.try_take() {
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) => true,
+                Err(_) => false,
+            };
+            let group = self
+                .registrations
+                .group
+                .take()
+                .expect("completed registration group");
+            if group.parent == parent {
+                for entry in &mut self.registrations.entries {
+                    if group.hashes.contains(&entry.hash) {
+                        if success {
+                            entry.parent = Some(parent);
+                            entry.verified = true;
+                            self.gossip_verified += 1;
+                        } else {
+                            // A bad or already-used identity cannot poison its
+                            // neighbors. Give every member its single-row result.
+                            entry.group_eligible = false;
+                        }
+                    }
+                }
+            }
+        }
+        if self.registrations.entries.iter().any(|entry| {
+            let verified_at_parent = entry.verified && entry.parent == Some(parent);
+            entry.ticket.is_some()
+                || (!(entry.group_eligible || verified_at_parent)
+                    && entry.valid_until_height > vote.height)
+        }) || !self
+            .node
+            .pipeline
+            .business_schedule
+            .as_ref()
+            .is_some_and(|schedule| schedule.matches(&context, vote, parent))
+        {
+            return Ok(());
+        }
+        const MAX_ROWS: usize = 16;
+        let limit = self.batch_size.min(MAX_ROWS).min(
+            self.node.pipeline.capture_budget().keys
+                / uca_registration::ORIGIN_REGISTRATION_ROW_KEYS,
+        );
+        let mut distinct = std::collections::BTreeSet::new();
+        let candidates: Vec<_> = self
+            .registrations
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.group_eligible
+                    && entry.valid_until_height > vote.height
+                    && !(entry.verified && entry.parent == Some(parent))
+                    && distinct.insert(entry.identity.as_str())
+            })
+            .take(limit)
+            .collect();
+        if candidates.len() < 2 {
+            return Ok(());
+        }
+        let hashes = candidates.iter().map(|entry| entry.hash).collect();
+        let raw_transactions = candidates.iter().map(|entry| entry.raw.clone()).collect();
+        let body = Message::Body {
+            context,
+            raw_transactions,
+        };
+        let request = self.node.controller.registration_candidate_request(&body)?;
+        if let Ok(Submission::Accepted(ticket)) =
+            self.node.pipeline.try_submit_background_owned(request)
+        {
+            self.registrations.group = Some(RegistrationVerificationGroup {
+                parent,
+                hashes,
+                ticket,
+            });
+        }
+        Ok(())
     }
 
     /// Return true when verification finished, including an unsuccessful result.

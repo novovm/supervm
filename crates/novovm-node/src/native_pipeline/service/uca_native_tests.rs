@@ -466,6 +466,19 @@ fn actual_uca_origin_batch_registration_and_login() -> Result<()> {
 }
 
 #[test]
+#[ignore = "real four-node UDP load; 10,000 independently signed UCA registrations"]
+fn actual_uca_registration_target_rate() -> Result<()> {
+    run_native_uca_service_fixture_with_versioned(
+        false,
+        None,
+        None,
+        false,
+        false,
+        FixtureFlow::Pressure,
+    )
+}
+
+#[test]
 #[ignore = "qualified AOEM; real four-service proportional-fee publication/replay and original RocksDB cold recovery"]
 fn actual_native_proportional_fee_respend_and_cold_recovery() -> Result<()> {
     use crate::native_pipeline::business::direct_nov_fee::{
@@ -551,6 +564,7 @@ enum FixtureFlow {
     ActivationV2,
     Numbered,
     Origin,
+    Pressure,
 }
 
 fn run_native_uca_service_fixture_with_versioned(
@@ -766,7 +780,11 @@ fn run_native_uca_service_fixture_with_versioned(
                 workers: 2,
                 execution_backend: Default::default(),
                 signature_backend: config::test_signature_backend()?,
-                batch_size: 2,
+                batch_size: if flow == FixtureFlow::Pressure {
+                    128
+                } else {
+                    2
+                },
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -937,7 +955,10 @@ fn run_native_uca_service_fixture_with_versioned(
     let transfer = signer.sign(intent(0, 1, 100, 1)?, &keys[2].0, &keys[2].1)?;
     if matches!(
         flow,
-        FixtureFlow::ActivationV2 | FixtureFlow::Numbered | FixtureFlow::Origin
+        FixtureFlow::ActivationV2
+            | FixtureFlow::Numbered
+            | FixtureFlow::Origin
+            | FixtureFlow::Pressure
     ) {
         assert_eq!(configs[0].uca_initialization.as_ref().unwrap().version, 2);
         assert!(!nodes[0].supports_application());

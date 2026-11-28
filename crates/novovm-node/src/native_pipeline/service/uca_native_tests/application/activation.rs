@@ -15,6 +15,7 @@ mod concurrent;
 mod external_registration;
 mod numbered;
 mod origin;
+mod pressure;
 
 fn application_command_status(
     nodes: &mut [rpc::RpcLifecycle],
@@ -319,7 +320,13 @@ pub(super) fn run(
         };
         let verifier = FinalityVerifier::new(&domain, client_identity.clone());
         if let Some(history) = &birth_claim {
-            authority_proof::export_origin_history(&configs[0], &verifier, parent, nodes[0].node.validators.hash(), history)?;
+            authority_proof::export_origin_history(
+                &configs[0],
+                &verifier,
+                parent,
+                nodes[0].node.validators.hash(),
+                history,
+            )?;
         }
         let intents = [&proof.intent, &competing.intent];
         let selected = usize::from(contests[0] != winner);
@@ -413,6 +420,20 @@ pub(super) fn run(
         assert!(!grant.revoked);
         assert_eq!(grant.not_before_height, grant_height);
         assert_eq!(grant.expires_at_height, grant_height + 20);
+    }
+    if flow == FixtureFlow::Pressure {
+        let load = approved_configs(runtime, &configs, &mut nodes, &mut clients, 8)?;
+        drop(clients);
+        for service in nodes {
+            service.node.shutdown()?;
+        }
+        let (mut nodes, mut clients) = reopen(&load, &client_identity)?;
+        pressure::run(runtime, &mut nodes, &mut clients)?;
+        drop(clients);
+        for service in nodes {
+            service.node.shutdown()?;
+        }
+        return Ok(());
     }
     let mut number = None;
     if numbered {

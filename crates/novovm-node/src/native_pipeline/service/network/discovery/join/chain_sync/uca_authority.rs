@@ -54,6 +54,7 @@ fn read_review<T: serde::de::DeserializeOwned>(path: &Path, sha256: &str) -> Res
 struct AcceptedHead {
     parent: ParentPoint,
     point: ParentPoint,
+    timestamp_ms: u64,
 }
 
 /// Context for one independently pinned installation. Keep it across application
@@ -68,6 +69,7 @@ pub struct InstalledUcaAuthority {
     protocol: [u8; 32],
     session: UcaProofSession,
     last_accepted: Option<AcceptedHead>,
+    verified_proof: Option<([u8; 32], UcaAuthorityStatementV1)>,
 }
 
 impl InstalledUcaAuthority {
@@ -91,6 +93,7 @@ impl InstalledUcaAuthority {
             protocol: domain.protocol,
             session: UcaProofSession::new(&facade)?,
             last_accepted: None,
+            verified_proof: None,
         })
     }
 
@@ -195,15 +198,52 @@ impl InstalledUcaAuthority {
                 "UCA proof conflicts with the locally known finalized head"
             );
         }
+        let accepted = AcceptedHead {
+            parent,
+            point,
+            timestamp_ms: certified.execution_context().timestamp_unix_ms,
+        };
+        self.check_freshness(accepted, max_age_ms)?;
+        Ok(accepted)
+    }
+
+    fn check_freshness(&self, accepted: AcceptedHead, max_age_ms: NonZeroU64) -> Result<()> {
         let now = wall_ms()?;
         checkpoint_validity(self.minimum, now)?;
-        let timestamp = certified.execution_context().timestamp_unix_ms;
         ensure!(
-            now.checked_sub(timestamp)
+            now.checked_sub(accepted.timestamp_ms)
                 .is_some_and(|age| age <= max_age_ms.get()),
             "UCA finalized header is outside the local freshness window"
         );
-        Ok(AcceptedHead { parent, point })
+        Ok(())
+    }
+
+    fn confirm_fresh_head(
+        &self,
+        accepted: AcceptedHead,
+        max_age_ms: NonZeroU64,
+        header: &[u8],
+    ) -> Result<()> {
+        let history = cached_header_paths(&self.cache)?;
+        ensure!(
+            history
+                .last_key_value()
+                .is_none_or(|(&known, _)| known <= accepted.point.height),
+            "UCA proof height precedes the locally known finalized head"
+        );
+        if let Some(path) = history.get(&accepted.point.height) {
+            let cached = read_cache_file(path, finalized_header::MAX_BYTES)?;
+            if cached != header {
+                ensure!(
+                    self.verifier
+                        .verify_header(&cached, &accepted.parent)?
+                        .point()
+                        == accepted.point,
+                    "UCA proof conflicts with the locally known finalized head"
+                );
+            }
+        }
+        self.check_freshness(accepted, max_age_ms)
     }
 
     fn local_header(&self, height: NonZeroU64) -> Result<Vec<u8>> {
@@ -226,7 +266,7 @@ impl InstalledUcaAuthority {
         number: Option<N>,
     ) -> Result<Vec<u8>> {
         let header = self.local_header(review.height)?;
-        let (statement, _) = self.statement(review, &header)?;
+        let (statement, accepted) = self.statement(review, &header)?;
         let nodes = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
         let mapping = number
             .map(|n| uca_number_proof::capture(&statement, n, &nodes))
@@ -240,7 +280,7 @@ impl InstalledUcaAuthority {
         bytes.extend_from_slice(&u32::try_from(header.len())?.to_be_bytes());
         bytes.extend_from_slice(&header);
         bytes.extend_from_slice(&receipt);
-        let (_, accepted) = self.statement(review, &header)?;
+        self.confirm_fresh_head(accepted, review.max_age_ms, &header)?;
         self.last_accepted = Some(accepted);
         match mapping {
             Some(mapping) => uca_number_proof::encode::<N>(&bytes, &mapping),
@@ -264,14 +304,22 @@ impl InstalledUcaAuthority {
     ) -> Result<UcaAuthorityStatementV1> {
         let proof = selected_parts(number, bytes)?;
         let (header, receipt) = decode_proof(proof.authority)?;
-        let (statement, _) = self.statement(review, header)?;
+        let (statement, accepted) = self.statement(review, header)?;
         if let Some((expected, mapping)) = proof.number_mapping {
             uca_number_proof::check_mapping(&statement, expected, mapping)?;
         }
-        self.session
-            .verify(&statement.normalized_review()?, receipt)?;
-        let (_, point) = self.statement(review, header)?;
-        self.last_accepted = Some(point);
+        let digest: [u8; 32] = Sha256::digest(receipt).into();
+        let cached = self
+            .verified_proof
+            .as_ref()
+            .is_some_and(|(known, claim)| *known == digest && claim == &statement);
+        if !cached {
+            self.session
+                .verify(&statement.normalized_review()?, receipt)?;
+        }
+        self.confirm_fresh_head(accepted, review.max_age_ms, header)?;
+        self.last_accepted = Some(accepted);
+        self.verified_proof = Some((digest, statement.clone()));
         Ok(statement)
     }
 }

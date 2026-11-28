@@ -400,7 +400,8 @@ impl InstalledUcaAuthority {
         mapping.extend_from_slice(number.bytes().as_ref());
         mapping.extend_from_slice(&inclusion);
         let bytes = frame(N::MAPPING, &header, &mapping)?;
-        self.last_accepted = Some(review.head(self, &header)?);
+        self.confirm_fresh_head(certified, review.max_age_ms, &header)?;
+        self.last_accepted = Some(certified);
         Ok(bytes)
     }
 
@@ -433,9 +434,9 @@ impl InstalledUcaAuthority {
         review
             .binding(number)
             .verify(certified.point.state_root, mapping)?;
-        let accepted = review.head(self, header)?;
-        self.last_accepted = Some(accepted);
-        Ok(review.verified(accepted.point, number))
+        self.confirm_fresh_head(certified, review.max_age_ms, header)?;
+        self.last_accepted = Some(certified);
+        Ok(review.verified(certified.point, number))
     }
 }
 

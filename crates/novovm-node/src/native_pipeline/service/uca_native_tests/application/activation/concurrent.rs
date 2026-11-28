@@ -3,13 +3,13 @@ use novovm_protocol::native_query::RegistrationStatusV1 as Registration;
 
 const CAPACITY: usize = 16;
 
-struct Opening {
-    raw: Vec<u8>,
+pub(super) struct Opening {
+    pub(super) raw: Vec<u8>,
     selector: Query,
 }
 
 impl Opening {
-    fn new(
+    pub(super) fn new(
         runtime: &AoemExecFacade,
         node: &rpc::RpcLifecycle,
         key: &novovm_exec::pq_signature::MldsaKeyPair,

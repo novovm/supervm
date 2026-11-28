@@ -308,3 +308,72 @@ fn verified_uca_number_crosses_authenticated_udp() -> Result<()> {
     println!("offline_number_udp height={height} number={expected} wrong_number={wrong} rejected={rejected:#} root={} bytes={} sha256={:x} magic={}", hex(&state_root), proof.len(), Sha256::digest(&proof), std::str::from_utf8(&proof[..8])?);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a real exported NVUCAN02 device grant and separate verifier home"]
+fn uca_login_proof_reuse_profile() -> Result<()> {
+    use super::uca_number_proof::MAX_UCA_NUMBER_PROOF_BYTES;
+    use std::{env, fs, num::NonZeroU64};
+    let root = PathBuf::from(
+        env::var_os("NOVOVM_UCA_NATIVE_SDK_FIXTURE").context("public client fixture")?,
+    );
+    let profile = root.join("profile.json");
+    let pin = env::var("NOVOVM_UCA_NATIVE_SDK_PROFILE_SHA256")?;
+    let review_path =
+        PathBuf::from(env::var_os("NOVOVM_UCA_NUMBER_REVIEW").context("device grant review")?);
+    let review: UcaAuthorityReviewV1 = read_review(
+        &review_path,
+        &env::var("NOVOVM_UCA_NATIVE_SDK_REVIEW_SHA256")?,
+    )?;
+    let decimal = env::var("NOVOVM_UCA_EXPECTED_NUMBER")?;
+    let expected = decimal.parse()?;
+    ensure!(
+        matches!(review.claim, UcaAuthorityClaimV1::DeviceGrant { .. }),
+        "actual device grant required"
+    );
+    let proof_path =
+        PathBuf::from(env::var_os("NOVOVM_UCA_NUMBER_PROOF").context("portable device grant")?);
+    let proof = read_cache_file(&proof_path, MAX_UCA_NUMBER_PROOF_BYTES)?;
+    ensure!(
+        fs::metadata(&profile)?.is_file(),
+        "missing installed profile"
+    );
+    let open = std::time::Instant::now();
+    let mut sdk = InstalledUcaAuthority::open(&profile, &pin)?;
+    let open_ms = open.elapsed().as_secs_f64() * 1000.0;
+    let start = std::time::Instant::now();
+    let cold = sdk.verify_origin(&review, expected, &proof)?;
+    let cold_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let mut warm_ms = Vec::new();
+    for _ in 0..8 {
+        let start = std::time::Instant::now();
+        let reused = sdk.verify_origin(&review, expected, &proof)?;
+        assert_eq!(reused.number, cold.number);
+        assert_eq!(reused.authority, cold.authority);
+        warm_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut changed = proof.clone();
+    let authority_size = u32::from_be_bytes(proof[8..12].try_into()?) as usize;
+    // Mutate within the authority proof so the test exercises exact proof-byte
+    // binding, even with the same claim, number, header and mapping.
+    let authority_end = 12 + authority_size;
+    changed[authority_end - 1] ^= 1;
+    ensure!(
+        sdk.verify_origin(&review, expected, &changed).is_err(),
+        "accepted changed proof"
+    );
+    let mut wrong = expected;
+    wrong.index ^= 1;
+    ensure!(
+        sdk.verify_origin(&review, wrong, &proof).is_err(),
+        "accepted changed number"
+    );
+    let mut stale = review.clone();
+    stale.max_age_ms = NonZeroU64::MIN;
+    ensure!(
+        sdk.verify_origin(&stale, expected, &proof).is_err(),
+        "reuse bypassed freshness"
+    );
+    println!("uca_login_verification number={decimal} sdk_open_ms={open_ms:.3} cold_verify_ms={cold_ms:.3} warm_verify_ms={warm_ms:?} changed_proof_wrong_number_stale_rejected=true");
+    Ok(())
+}

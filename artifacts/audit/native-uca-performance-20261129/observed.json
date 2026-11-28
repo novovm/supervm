@@ -1,0 +1,292 @@
+{
+  "scope": "Single local Windows host; four validators on localhost, newly initialized isolated RocksDB stores; no deployment or live store access.",
+  "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "target_offered_rate_tps": 10000,
+  "fixed_observation_window_seconds": 24,
+  "pressure": [
+    {
+      "offered": 10000,
+      "offered_ms": 1000,
+      "send_enqueued_first_second": 104,
+      "delivered_first_second": 96,
+      "finalized_first_second": 2,
+      "send_enqueued": 877,
+      "delivered": 877,
+      "expired": 0,
+      "still_in_flight": 0,
+      "finalized": 136,
+      "elapsed_s": 26.784,
+      "finalized_per_elapsed_s": 5.078,
+      "first_finalized_ms": 967,
+      "last_finalized_ms": 23653,
+      "rows_per_udp_object": 1,
+      "queue_counts": [
+        [
+          241,
+          124
+        ],
+        [
+          242,
+          128
+        ],
+        [
+          245,
+          128
+        ],
+        [
+          242,
+          130
+        ]
+      ]
+    },
+    {
+      "offered": 10000,
+      "offered_ms": 1000,
+      "send_enqueued_first_second": 384,
+      "delivered_first_second": 256,
+      "finalized_first_second": 0,
+      "send_enqueued": 1968,
+      "delivered": 1968,
+      "expired": 0,
+      "still_in_flight": 0,
+      "finalized": 356,
+      "elapsed_s": 24.479,
+      "finalized_per_elapsed_s": 14.543,
+      "first_finalized_ms": 8581,
+      "last_finalized_ms": 23772,
+      "rows_per_udp_object": 16,
+      "queue_counts": [
+        [
+          201,
+          558
+        ],
+        [
+          203,
+          574
+        ],
+        [
+          200,
+          575
+        ],
+        [
+          297,
+          549
+        ]
+      ]
+    }
+  ],
+  "pressure_change": "Multi-row native UDP input plus bounded same-parent background verification groups. The batch test primes the isolated application lane with a bad signature and an honest neighbor.",
+  "login": {
+    "number": "10120",
+    "open_ms": 170.808,
+    "cold_verifier_ms": 13548.438,
+    "warm_verifier_ms": [
+      0.6623,
+      0.4562,
+      0.6155,
+      0.4881,
+      0.4231,
+      0.4235,
+      0.4312,
+      0.42860000000000004
+    ],
+    "accepts_only_current_policy": true,
+    "device_challenge_timed": false
+  },
+  "aoem": {
+    "standalone_prover_scope": "Same certified H2 registration input across all variants; AOEM native authority relation, includes self verification but excludes SUPERVM finality and distribution.",
+    "proof": {
+      "before": [
+        {
+          "height": 2,
+          "iteration": 0,
+          "key_state": "cold",
+          "operation": "bench",
+          "prove_and_selfverify_ms": 31453,
+          "receipt_bytes": 59480,
+          "sha256": "7d57d76718c86059d903555009c9406fbf773535b703f726261667421c58ea6c",
+          "stages": {
+            "params_ms": 3086,
+            "keygen_vk_ms": 3350,
+            "keygen_pk_ms": 5877,
+            "plonk_create_ms": 18599,
+            "plonk_verify_ms": 341
+          }
+        },
+        {
+          "height": 2,
+          "iteration": 1,
+          "key_state": "warm",
+          "operation": "bench",
+          "prove_and_selfverify_ms": 19774,
+          "receipt_bytes": 59480,
+          "sha256": "3e76386ea25a52a1c617c47c7d6f4446f53f221872066d5d688edae76833ee43",
+          "stages": {
+            "plonk_create_ms": 18645,
+            "plonk_verify_ms": 347,
+            "keygen_pk_ms": 709
+          }
+        }
+      ],
+      "cache": [
+        {
+          "height": 2,
+          "iteration": 0,
+          "key_state": "cold",
+          "operation": "bench",
+          "prove_and_selfverify_ms": 34386,
+          "receipt_bytes": 59480,
+          "sha256": "6d6913a2afcb9c2c116af2d2540643711815df0bb76d03f95a74903f57a81cf9",
+          "stages": {
+            "params_ms": 3044,
+            "cuda_msm_calls": 126,
+            "cuda_msm_terms": 28311642,
+            "cuda_msm_ms": 6745,
+            "cpu_msm_calls": 624,
+            "cpu_msm_ms": 4558,
+            "keygen_vk_ms": 3528,
+            "keygen_pk_ms": 6263,
+            "plonk_create_ms": 21044,
+            "plonk_verify_ms": 346
+          }
+        },
+        {
+          "height": 2,
+          "iteration": 1,
+          "key_state": "warm",
+          "operation": "bench",
+          "prove_and_selfverify_ms": 20002,
+          "receipt_bytes": 59480,
+          "sha256": "00b528746d7a0b137fd031b2e05b68db9f48fc5e6c0b51bfdd8f0fbbc0ff2861",
+          "stages": {
+            "cuda_msm_calls": 90,
+            "cuda_msm_terms": 18874422,
+            "cuda_msm_ms": 4833,
+            "cpu_msm_calls": 408,
+            "cpu_msm_ms": 2321,
+            "plonk_create_ms": 18797,
+            "plonk_verify_ms": 376,
+            "keygen_pk_ms": 749
+          }
+        }
+      ],
+      "faster": [
+        {
+          "height": 2,
+          "iteration": 0,
+          "key_state": "cold",
+          "operation": "bench",
+          "prove_and_selfverify_ms": 29829,
+          "receipt_bytes": 59480,
+          "sha256": "ee355d2005a9f57794f1772589f5918db578787af47451c7f1d99b1231d4dc9f",
+          "stages": {
+            "params_ms": 3033,
+            "cuda_msm_calls": 750,
+            "cuda_msm_terms": 33424074,
+            "cuda_msm_ms": 8055,
+            "cpu_msm_calls": 0,
+            "cpu_msm_ms": 0,
+            "keygen_vk_ms": 1731,
+            "keygen_pk_ms": 6103,
+            "plonk_create_ms": 18410,
+            "plonk_verify_ms": 368
+          }
+        },
+        {
+          "height": 2,
+          "iteration": 1,
+          "key_state": "warm",
+          "operation": "bench",
+          "prove_and_selfverify_ms": 20683,
+          "receipt_bytes": 59480,
+          "sha256": "c4e224e131a720b2a8e21d2f60eaf68532d702e108bf82896078441a2f36eeba",
+          "stages": {
+            "cuda_msm_calls": 498,
+            "cuda_msm_terms": 22217166,
+            "cuda_msm_ms": 7657,
+            "cpu_msm_calls": 0,
+            "cpu_msm_ms": 0,
+            "plonk_create_ms": 18683,
+            "plonk_verify_ms": 1255,
+            "keygen_pk_ms": 668
+          }
+        }
+      ],
+      "final": [
+        {
+          "height": 2,
+          "iteration": 0,
+          "key_state": "cold",
+          "operation": "bench",
+          "prove_and_selfverify_ms": 32476,
+          "receipt_bytes": 59480,
+          "sha256": "726e0901d429762914d2eb7dbb85841a58a593147baf0115d07924fd8024701a",
+          "stages": {
+            "params_ms": 3026,
+            "cuda_msm_calls": 750,
+            "cuda_msm_terms": 33424074,
+            "cuda_msm_ms": 9778,
+            "cpu_msm_calls": 0,
+            "cpu_msm_ms": 0,
+            "keygen_vk_ms": 1740,
+            "keygen_pk_ms": 6860,
+            "plonk_create_ms": 20324,
+            "plonk_verify_ms": 346
+          }
+        },
+        {
+          "height": 2,
+          "iteration": 1,
+          "key_state": "warm",
+          "operation": "bench",
+          "prove_and_selfverify_ms": 18567,
+          "receipt_bytes": 59480,
+          "sha256": "a71f6adad3f7be22aa615287a32cf92ac23b8e1089132f0d221f9d44119edc96",
+          "stages": {
+            "cuda_msm_calls": 498,
+            "cuda_msm_terms": 22217166,
+            "cuda_msm_ms": 7004,
+            "cpu_msm_calls": 0,
+            "cpu_msm_ms": 0,
+            "plonk_create_ms": 18169,
+            "plonk_verify_ms": 350
+          }
+        },
+        {
+          "height": 2,
+          "iteration": 2,
+          "key_state": "warm",
+          "operation": "bench",
+          "prove_and_selfverify_ms": 18487,
+          "receipt_bytes": 59480,
+          "sha256": "9604857eb25dc29adcfcbfd10871275bbe7d1bd7caef7a7fcbe63afc3166fe1b",
+          "stages": {
+            "cuda_msm_calls": 498,
+            "cuda_msm_terms": 22217166,
+            "cuda_msm_ms": 6752,
+            "cpu_msm_calls": 0,
+            "cpu_msm_ms": 0,
+            "plonk_create_ms": 18062,
+            "plonk_verify_ms": 370
+          }
+        }
+      ]
+    },
+    "source_before": "4ee624adc3ad98ffcd55f563be4bf0c2ff734428",
+    "source_final": "70926c720656ea702bc81b859df32c4e36c817ca",
+    "final_native_example_sha256": "68a52ac5157b17963fd13f5cbc2152b122c7a410c68a2ad3c0f0c0ba2c098c14",
+    "pressure_and_login_aoem_ffi_sha256": "a3ecc5a7c4f5cf0af138afce6babd6f3cbdb7997a908e59f2b58f6bf55d3d3e8"
+  },
+  "log_sha256": {
+    "target-rate-frozen-1.log": "47cb865ae384b4b065a579ba7511b954f6b1a68930098cdce97b2ace26e86c6d",
+    "target-rate-grouped-ntfs.log": "084cdad79531c2c62d105e981c4b21243851b8095f5df90f491a05edf7b51f6a",
+    "v8-regression-grouped.log": "9b97b70db8026e34c2adc0bb43ae76523d9a8016581bd937b143b9969e8d1f66",
+    "login-actual-device.log": "cfcc93264419ad6dda0133fe20a14f3ae6d51c958a56c9e24fa04663b20d41d3",
+    "aoem-vesta-matched-comparison.log": "381f7f0c51f72ef003895e14469cf3ca664480ebc857268dc75242ff8a56c662",
+    "aoem-proof-before.log": "223fd342f5fdcfd06fee228ef418662a30e4882a74a78185cbaaf43105b525a7",
+    "aoem-proof-cache.log": "ff4d73179a49c8408706d52a7a79a244329fa5b9bb2b2ba545a10502bc7582f7",
+    "aoem-proof-faster.log": "d97b5a98da3eaa7493ef9e1de6a764c01ece7c3747f9bc4c5cad23d8b46d7a2b",
+    "aoem-proof-final.log": "079da86daa9fe660b5d3e86602c4471b28aaa4044b0487852a5e4c3a96a09336",
+    "aoem-offline-cpu-verify.log": "e5149453257c8137cf370e041a15a8a2441d48b5c4eb364133472cf081f0b62b"
+  }
+}
