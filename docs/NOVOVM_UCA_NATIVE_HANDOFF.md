@@ -70,6 +70,8 @@ V6 下 H2 首次注册的身份在 H4 经持钥补得 `10120`，H3 已授设备�
 
 同批 CUDA 实测使用 RTX 4060 Laptop GPU 和 AOEM `4ee624ad`。单独运行 Windows CLI，H5 换机设备的组合凭据生成耗时 42.187 秒，H14 注册的组合凭据生成耗时 48.219 秒。两件凭据在客户端冷启动独立验证分别用时 18.766 秒、17.531 秒，公开号码映射单独冷启动核验约 2.4 至 2.5 秒。上述时间包含所选命令的完整进程开销。压缩包中的原始日志保留各 Halo2 阶段与 CUDA MSM、FFT 计数。
 
+最终客户端在两个独立空缓存重验 H5 号码映射和 H14 注册组合证明，耗时 2.437 秒、15.907 秒。另一条隔离链的 H2 注册材料经同一客户端核验后可导出 ASAS 持有者待签文件。变更原号、原意图、块内位置或签名时窗均被拒绝。[最终客户端结果与历史补号样本](../artifacts/audit/native-uca-origin-v8-20261129/final-client.zip)
+
 ### 复核命令
 
 使用独立的 `NOVOVM_UCA_TEST_EVIDENCE_ROOT`、`LOCALAPPDATA` 和 `NOVOVM_UCA_PROOF_TEST_OUTPUT`，连接本机回环的四个临时 UDP 端口。`NOVOVM_AOEM_TEST_LIBRARY`、`NOVOVM_AOEM_DLL`、`NOVOVM_UCA_NATIVE_TEST_LIBRARY` 指向同一份已核定 DLL，`NOVOVM_UCA_NATIVE_TEST_LIBRARY_SHA256` 取其独立核对的 SHA-256。两轮 V8 的[服务端原始输出](../artifacts/audit/native-uca-origin-v8-20261129/service-results.zip)分别保留了可携带证明所用的链和最终源码复跑的链。
