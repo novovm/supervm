@@ -9,6 +9,8 @@ use novovm_protocol::{
     uca_registration::{SignedUcaRegistrationV1, UcaRegistrationIntentV1, REGISTRATION_CONTEXT_V1},
 };
 #[cfg(feature = "iroh-transport")]
+mod asas_v8;
+#[cfg(feature = "iroh-transport")]
 mod authority_proof;
 mod concurrent;
 #[cfg(feature = "iroh-transport")]
@@ -455,6 +457,29 @@ pub(super) fn run(
             &mut clients,
             ingress,
         )?);
+    }
+    #[cfg(feature = "iroh-transport")]
+    if let (Some(numbered::Number::Origin(origin)), Some(lab)) =
+        (number, std::env::var_os("NOVOVM_ASAS_V8_ISOLATED_LAB"))
+    {
+        asas_v8::exercise(asas_v8::Lab {
+            directory: std::path::PathBuf::from(lab),
+            runtime,
+            key: &key,
+            issuer: proof.intent.primary_key_ref,
+            base: &selector,
+            origin,
+            config: &configs[0],
+            verifier: &authority_verifier,
+            nodes: &mut nodes,
+            clients: &mut clients,
+            ingress,
+        })?;
+        drop(clients);
+        for service in nodes {
+            service.node.shutdown()?;
+        }
+        return Ok(());
     }
     #[cfg(feature = "iroh-transport")]
     let grant_parent = nodes[0].node.controller.parent();

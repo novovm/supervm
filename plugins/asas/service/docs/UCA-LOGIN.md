@@ -1,5 +1,13 @@
 # ASAS UCA Login
 
+## V8 数字号
+
+ACODE 的 B 端配置可在 `uca` 下添加十进制字符串 `uca_number`，同时固定原根 `identity` 和 `genesis`。原生客户端以 `ucaOriginLogin=1` 声明支持，规范格式由 `UcaOriginV1` 验证。只有完成持钥挑战后，ACODE 才显示回执中的数字号，并核对该号码与连接配置一致。
+
+数字号宿主的 `--asas-authority` 配置包含 `native`（原来的固定查询配置）与 `v8`。`v8` 指定绝对路径 `profile`、其 `profile_sha256`、绝对路径 `proof_directory` 和正整数 `max_age_ms`。操作者使用原生 `prove-uca-origin` 为该服务和设备生成 `NVUCAN02`，将其放到私有目录中的 `<uca_number>.proof`，公开号使用原生规范编码。原生查询仍需确认经认证的当前链头与同一终局证明的高度、区块和根一致。每次鉴权都会核对有效授权及证据新鲜度。当前根变化时应生成并交付同根的新证明。缺证明、错号、过期和撤销均拒绝；已启用数字号的宿主也拒绝省略号码的请求。
+
+隔离 C/F 验收可在原有 `actual_uca_origin_batch_registration_and_login` 测试中设置 `NOVOVM_ASAS_V8_ISOLATED_LAB` 为 C 的私有绝对目录，只适用于链域 `781`。目录中 `peers.json` 的 `service`、`device` 是 C/F 已独立生成的 1952 字节公钥数组。测试发布真实授权和终局、导出 `.ready.json` 与官方证明 CLI 输入，并轮询原节点等候 `revoke.go`、`rearm.go`、`expire.go`、`done.go`。操作员只在相应阶段检查 C/F 结果后推进。出入参不含 F 私钥。
+
 2026-11-25. A runs NOVOVM/ASAS and official engines; ACODE is required only on B.
 Installing AOEM-CODE on A alone does not install or start the ASAS provider.
 
