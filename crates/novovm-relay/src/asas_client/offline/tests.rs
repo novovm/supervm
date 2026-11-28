@@ -138,6 +138,7 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
         server_address: "127.0.0.1:9".parse()?,
         bind_address: "127.0.0.1:0".parse()?,
         uca: Some(super::super::ClientUcaV1 {
+            uca_number: None,
             identity: UcaIdentityIdV1::new(&name).map_err(anyhow::Error::msg)?,
             genesis: [9; 32],
         }),

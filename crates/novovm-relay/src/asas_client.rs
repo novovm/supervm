@@ -44,6 +44,8 @@ pub struct ClientConfigV1 {
 pub struct ClientUcaV1 {
     pub identity: novovm_protocol::native_query::UcaIdentityIdV1,
     pub genesis: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uca_number: Option<String>,
 }
 impl ClientConfigV1 {
     fn identity(&self) -> Result<novovm_network::product_overlay::TransportIdentity> {
@@ -116,6 +118,9 @@ impl ClientConfigV1 {
             self.uca.as_ref().is_none_or(|uca| uca.genesis != [0; 32]),
             "pinned UCA genesis required"
         );
+        if let Some(number) = self.uca.as_ref().and_then(|uca| uca.uca_number.as_ref()) {
+            number.parse::<novovm_protocol::uca_number::UcaOriginV1>()?;
+        }
         ensure!(
             self.library_sha256.len() == 64
                 && self
@@ -251,13 +256,12 @@ impl ClientOwnerV1 {
         use novovm_protocol::asas_login::{
             application_id, LoginChallengeV1, LoginProofV1, CONTEXT,
         };
-        let challenge: LoginChallengeV1 = serde_json::from_value(
-            self.request(
-                "login_begin",
-                json!({"identity":uca.identity,"public_key":key.public_key()}),
-            )
-            .await?,
-        )?;
+        let mut begin = json!({"identity":uca.identity,"public_key":key.public_key()});
+        if let Some(number) = &uca.uca_number {
+            begin["uca_number"] = json!(number);
+        }
+        let challenge: LoginChallengeV1 =
+            serde_json::from_value(self.request("login_begin", begin).await?)?;
         let now = wall_ms()?;
         ensure!(
             challenge.selector.chain_id == config.chain_id
@@ -285,6 +289,7 @@ impl ClientOwnerV1 {
             response["version"] == 1
                 && response["status"] == "authenticated"
                 && response["identity"] == serde_json::to_value(&uca.identity)?
+                && response["uca_number"].as_str() == uca.uca_number.as_deref()
                 && response["revision"].as_str() == Some(challenge.revision.to_string().as_str())
                 && response["service"] == serde_json::to_value(challenge.selector.service)?
                 && response["device"] == serde_json::to_value(challenge.selector.device)?,

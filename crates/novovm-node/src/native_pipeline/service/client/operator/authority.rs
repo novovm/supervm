@@ -12,6 +12,61 @@ use std::io::{BufRead, Write};
 struct ReadRequest {
     id: u64,
     selector: ApplicationGrantSelectorV1,
+    uca_number: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NumberPolicy {
+    profile: PathBuf,
+    profile_sha256: String,
+    proof_directory: PathBuf,
+    max_age_ms: std::num::NonZeroU64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NumberedConfig {
+    native: ClientConfig,
+    v8: NumberPolicy,
+}
+
+#[cfg(feature = "iroh-transport")]
+use crate::native_pipeline::service::network::{InstalledUcaAuthority, UcaAuthorityReviewV1};
+
+#[cfg(feature = "iroh-transport")]
+impl NumberPolicy {
+    fn verify(
+        &self,
+        verifier: &mut Option<InstalledUcaAuthority>,
+        selector: ApplicationGrantSelectorV1,
+        view: &ApplicationGrantViewV1,
+        number: &str,
+    ) -> Result<crate::native_pipeline::proof::uca_authority::UcaAuthorityStatementV1> {
+        use crate::native_pipeline::proof::uca_authority::UcaAuthorityClaimV1;
+        use novovm_protocol::uca_number::UcaOriginV1;
+        let origin = number.parse::<UcaOriginV1>()?;
+        let proof = read_bounded(
+            &self.proof_directory.join(format!("{origin}.proof")),
+            1024 * 1024,
+        )?;
+        let authority = match verifier.as_mut() {
+            Some(open) => open,
+            None => verifier.insert(InstalledUcaAuthority::open(
+                &self.profile,
+                &self.profile_sha256,
+            )?),
+        };
+        let review = UcaAuthorityReviewV1 {
+            height: view.height.try_into()?,
+            max_age_ms: self.max_age_ms,
+            claim: UcaAuthorityClaimV1::DeviceGrant {
+                selector,
+                revision: view.revision,
+            },
+        };
+        Ok(authority.verify_origin(&review, origin, &proof)?.authority)
+    }
 }
 
 pub(super) fn query(
@@ -109,7 +164,23 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         format!("{:x}", Sha256::digest(&bytes)) == expected_sha256,
         "authority profile digest mismatch"
     );
-    let config: ClientConfig = serde_json::from_slice(&bytes)?;
+    let (config, number_policy) = match serde_json::from_slice::<ClientConfig>(&bytes) {
+        Ok(config) => (config, None),
+        Err(_) => {
+            let NumberedConfig { native, v8 } = serde_json::from_slice(&bytes)?;
+            ensure!(
+                cfg!(feature = "iroh-transport"),
+                "numbered UCA requires native proof verification"
+            );
+            ensure!(
+                v8.profile.is_absolute() && v8.proof_directory.is_absolute(),
+                "explicit V8 authority paths required"
+            );
+            (native, Some(v8))
+        }
+    };
+    #[cfg(feature = "iroh-transport")]
+    let mut verifier = None;
     let (identity, domain) = config.identity(path.parent().context("authority directory")?)?;
     // The pipe may sit idle before ASAS sees its first login. Start the
     // bounded native handshake only once there is a verified read to serve.
@@ -146,15 +217,39 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                     && request.selector.genesis == config.genesis,
                 "authority domain mismatch"
             );
+            ensure!(
+                number_policy.is_some() == request.uca_number.is_some(),
+                "V8 account proof is required by the configured authority"
+            );
             let native = match client.as_mut() {
                 Some(native) => native,
                 None => client.insert(config.connect(identity.clone(), domain.clone())?),
             };
             let view = observe(
                 native,
-                request.selector,
+                request.selector.clone(),
                 Instant::now() + Duration::from_millis(config.timeout_ms.min(8000)),
             )?;
+            #[cfg(feature = "iroh-transport")]
+            if let (Some(policy), Some(number)) = (&number_policy, &request.uca_number) {
+                ensure!(
+                    view.permits_device_at_observed_height(&request.selector, view.revision),
+                    "current V8 device grant unavailable"
+                );
+                let proof = policy.verify(&mut verifier, request.selector, &view, number)?;
+                let head = status(
+                    native,
+                    Instant::now() + Duration::from_millis(config.timeout_ms.min(8000)),
+                )?;
+                ensure!(
+                    proof.height == view.height
+                        && proof.state_root == view.state_root
+                        && head.height == proof.height
+                        && head.block_hash == proof.block_hash
+                        && head.state_root == proof.state_root,
+                    "V8 proof does not match the current published authority head"
+                );
+            }
             ensure!(
                 observed.is_none_or(|(height, root)| view.height > height
                     || view.height == height && view.state_root == root),

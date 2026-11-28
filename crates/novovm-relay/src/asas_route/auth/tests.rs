@@ -15,6 +15,7 @@ use std::{net::UdpSocket, sync::Mutex};
 
 struct FixtureReader {
     selector: ApplicationGrantSelectorV1,
+    number: Option<&'static str>,
     view: Arc<Mutex<ApplicationGrantViewV1>>,
     replacement: Option<(ApplicationGrantSelectorV1, ApplicationGrantViewV1)>,
 }
@@ -25,10 +26,12 @@ impl PublishedGrants for FixtureReader {
     fn read<'a>(
         &'a mut self,
         selector: &'a ApplicationGrantSelectorV1,
+        number: Option<&'a str>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ApplicationGrantViewV1>> + Send + 'a>,
     > {
         Box::pin(async move {
+            ensure!(number == self.number, "fixture number mismatch");
             if let Some((replacement_selector, replacement_view)) = &self.replacement {
                 if selector == replacement_selector {
                     let observed = *self.view.lock().unwrap();
@@ -132,13 +135,14 @@ async fn begin(
     gate: &mut LoginGate,
     peer: &AuthenticatedApplicationPeerV1,
     b: &TransportIdentity,
+    number: Option<&str>,
 ) -> Result<LoginProofV1> {
+    let mut input = json!({"identity":"uca:owner", "public_key":b.public_key()});
+    if let Some(number) = number {
+        input["uca_number"] = json!(number);
+    }
     let response = gate
-        .request(
-            peer,
-            "login_begin",
-            &json!({"identity":"uca:owner", "public_key":b.public_key()}),
-        )
+        .request(peer, "login_begin", &input)
         .await?
         .context("challenge missing")?;
     let challenge: LoginChallengeV1 = serde_json::from_value(response)?;
@@ -156,6 +160,7 @@ async fn exercise(
     a: TransportIdentity,
     b: TransportIdentity,
     replacement_device: TransportIdentity,
+    number: Option<&'static str>,
 ) -> Result<()> {
     let (_new_client, new_peer, _new_server) = peer(&a, &replacement_device).await?;
     let (_client, peer, _server) = peer(&a, &b).await?;
@@ -186,6 +191,7 @@ async fn exercise(
     let mut gate = LoginGate {
         authority: Box::new(FixtureReader {
             selector,
+            number,
             view: view.clone(),
             replacement: Some((replacement_selector, replacement_view)),
         }),
@@ -194,18 +200,21 @@ async fn exercise(
         sessions: BTreeMap::new(),
     };
     assert!(gate.request(&peer, "submit", &Value::Null).await.is_err());
-    let proof = begin(&mut gate, &peer, &b).await?;
+    assert!(begin(&mut gate, &peer, &b, Some("101221")).await.is_err());
+    assert!(begin(&mut gate, &peer, &b, Some("1010220")).await.is_err());
+    let proof = begin(&mut gate, &peer, &b, number).await?;
     let old = serde_json::to_value(&proof)?;
     assert!(gate.request(&peer, "login_complete", &old).await?.is_some());
+    assert_eq!(gate.status(&peer)["uca_number"].as_str(), number);
     assert!(gate.request(&peer, "events", &Value::Null).await?.is_none());
     assert!(gate.request(&peer, "login_complete", &old).await.is_err());
     view.lock().unwrap().revision += 1;
     assert!(gate.request(&peer, "events", &Value::Null).await.is_err());
     assert!(gate.sessions.is_empty());
-    let replacement = begin(&mut gate, &peer, &b).await?;
+    let replacement = begin(&mut gate, &peer, &b, number).await?;
     gate.request(&peer, "login_complete", &serde_json::to_value(replacement)?)
         .await?;
-    assert!(begin(&mut gate, &new_peer, &replacement_device)
+    assert!(begin(&mut gate, &new_peer, &replacement_device, number)
         .await
         .is_err());
     {
@@ -217,8 +226,8 @@ async fn exercise(
     }
     assert!(gate.request(&peer, "events", &Value::Null).await.is_err());
     assert!(gate.sessions.is_empty());
-    assert!(begin(&mut gate, &peer, &b).await.is_err());
-    let proof_on_new_device = begin(&mut gate, &new_peer, &replacement_device).await?;
+    assert!(begin(&mut gate, &peer, &b, number).await.is_err());
+    let proof_on_new_device = begin(&mut gate, &new_peer, &replacement_device, number).await?;
     assert!(gate
         .request(
             &new_peer,
@@ -233,7 +242,7 @@ async fn exercise(
         state.revision += 1;
     }
     assert!(gate.request(&peer, "login_complete", &old).await.is_err());
-    let fresh = begin(&mut gate, &peer, &b).await?;
+    let fresh = begin(&mut gate, &peer, &b, number).await?;
     assert_ne!(fresh.challenge.nonce, proof.challenge.nonce);
     assert!(gate.request(&peer, "login_complete", &old).await.is_err());
     assert!(gate
@@ -241,7 +250,7 @@ async fn exercise(
         .await
         .is_err());
     for field in 0..7 {
-        let mut changed = begin(&mut gate, &peer, &b).await?;
+        let mut changed = begin(&mut gate, &peer, &b, number).await?;
         match field {
             0 => changed.challenge.selector.service[0] ^= 1,
             1 => changed.challenge.selector.device[0] ^= 1,
@@ -256,7 +265,7 @@ async fn exercise(
             .await
             .is_err());
     }
-    let proof = begin(&mut gate, &peer, &b).await?;
+    let proof = begin(&mut gate, &peer, &b, number).await?;
     for pending in gate.pending.values_mut() {
         pending.until = Instant::now() - Duration::from_millis(1);
     }
@@ -264,11 +273,17 @@ async fn exercise(
         .request(&peer, "login_complete", &serde_json::to_value(proof)?)
         .await
         .is_err());
-    let proof = begin(&mut gate, &peer, &b).await?;
+    let proof = begin(&mut gate, &peer, &b, number).await?;
     gate.request(&peer, "login_complete", &serde_json::to_value(proof)?)
         .await?;
     view.lock().unwrap().identity_status = IdentityStatusV1::Suspended;
     assert!(gate.request(&peer, "result", &Value::Null).await.is_err());
+    {
+        let mut state = view.lock().unwrap();
+        state.identity_status = IdentityStatusV1::Active;
+        state.height = state.expires_at_height;
+    }
+    assert!(begin(&mut gate, &peer, &b, number).await.is_err());
     Ok(())
 }
 
@@ -278,6 +293,7 @@ async fn native_session_login_consumes_challenges_and_rechecks_revocation() -> R
         crate::transport_identity::component_fixture::component_identity([71; 32]),
         crate::transport_identity::component_fixture::component_identity([72; 32]),
         crate::transport_identity::component_fixture::component_identity([73; 32]),
+        None,
     )
     .await
 }
@@ -306,6 +322,7 @@ async fn actual_mldsa_device_login_and_revocation_gate() -> Result<()> {
         identities.remove(0),
         identities.remove(0),
         identities.remove(0),
+        Some("101220"),
     )
     .await
 }

@@ -57,6 +57,7 @@ trait PublishedGrants: Send {
     fn read<'a>(
         &'a mut self,
         selector: &'a ApplicationGrantSelectorV1,
+        number: Option<&'a str>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ApplicationGrantViewV1>> + Send + 'a>,
     >;
@@ -68,10 +69,11 @@ impl PublishedGrants for Authority {
     fn read<'a>(
         &'a mut self,
         selector: &'a ApplicationGrantSelectorV1,
+        number: Option<&'a str>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ApplicationGrantViewV1>> + Send + 'a>,
     > {
-        Box::pin(self.observe(selector))
+        Box::pin(self.observe(selector, number))
     }
 }
 impl Authority {
@@ -117,7 +119,7 @@ impl Authority {
             genesis: [0; 32],
             failed: false,
         };
-        let hello = owner.read().await?;
+        let hello = owner.read(Duration::from_secs(10)).await?;
         ensure!(
             hello["version"] == 1 && hello["role"] == "asas-published-authority",
             "native authority contract"
@@ -130,8 +132,8 @@ impl Authority {
         );
         Ok(owner)
     }
-    async fn read(&mut self) -> Result<Value> {
-        timeout(Duration::from_secs(10), async {
+    async fn read(&mut self, deadline: Duration) -> Result<Value> {
+        timeout(deadline, async {
             let mut bytes = Vec::new();
             (&mut self.output)
                 .take(8193)
@@ -149,6 +151,7 @@ impl Authority {
     async fn observe(
         &mut self,
         selector: &ApplicationGrantSelectorV1,
+        number: Option<&str>,
     ) -> Result<ApplicationGrantViewV1> {
         ensure!(!self.failed, "authority pipe requires restart");
         let result = async {
@@ -156,11 +159,17 @@ impl Authority {
                 .next
                 .checked_add(1)
                 .context("authority sequence exhausted")?;
-            let bytes = serde_json::to_vec(&json!({"id":self.next,"selector":selector}))?;
+            let mut request = json!({"id":self.next,"selector":selector});
+            if let Some(number) = number {
+                request["uca_number"] = json!(number);
+            }
+            let bytes = serde_json::to_vec(&request)?;
             self.input.write_all(&bytes).await?;
             self.input.write_all(b"\n").await?;
             self.input.flush().await?;
-            let reply = self.read().await?;
+            let reply = self
+                .read(Duration::from_secs(if number.is_some() { 30 } else { 10 }))
+                .await?;
             ensure!(
                 reply["id"].as_u64() == Some(self.next),
                 "authority response identity mismatch"
@@ -182,11 +191,13 @@ impl Authority {
 type Binding = (String, [u8; 16]);
 struct Pending {
     challenge: LoginChallengeV1,
+    number: Option<String>,
     peer: AuthenticatedApplicationPeerV1,
     until: Instant,
 }
 struct Session {
     challenge: LoginChallengeV1,
+    number: Option<String>,
     peer: AuthenticatedApplicationPeerV1,
     until: Instant,
 }
@@ -197,15 +208,20 @@ pub(super) struct LoginGate {
     sessions: BTreeMap<Binding, Session>,
 }
 impl LoginGate {
+    fn authenticated(challenge: &LoginChallengeV1, number: Option<&str>) -> Value {
+        let mut response = json!({"version":1,"status":"authenticated","identity":challenge.selector.identity,
+            "revision":challenge.revision.to_string(),"service":challenge.selector.service,"device":challenge.selector.device});
+        if let Some(number) = number {
+            response["uca_number"] = json!(number);
+        }
+        response
+    }
     pub(super) fn status(&self, peer: &AuthenticatedApplicationPeerV1) -> Value {
         match self
             .sessions
             .get(&(peer.id().to_owned(), peer.session_id()))
         {
-            Some(session) => {
-                json!({"version":1,"status":"authenticated", "identity":session.challenge.selector.identity,
-                "revision":session.challenge.revision.to_string(),"service":session.challenge.selector.service,"device":session.challenge.selector.device})
-            }
+            Some(session) => Self::authenticated(&session.challenge, session.number.as_deref()),
             None => json!({"version":1,"status":"login_required"}),
         }
     }
@@ -238,8 +254,12 @@ impl LoginGate {
             struct Begin {
                 identity: UcaIdentityIdV1,
                 public_key: Vec<u8>,
+                uca_number: Option<String>,
             }
             let begin: Begin = serde_json::from_value(input.clone())?;
+            if let Some(number) = &begin.uca_number {
+                number.parse::<novovm_protocol::uca_number::UcaOriginV1>()?;
+            }
             ensure!(
                 peer_id_from_mldsa65_public_key_v1(&begin.public_key) == peer.id(),
                 "device differs from authenticated peer"
@@ -259,7 +279,10 @@ impl LoginGate {
                 service: key_ref(self.identity.public_key())?,
                 device: key_ref(&begin.public_key)?,
             };
-            let view = self.authority.read(&selector).await?;
+            let view = self
+                .authority
+                .read(&selector, begin.uca_number.as_deref())
+                .await?;
             ensure!(
                 view.permits_device_at_observed_height(&selector, view.revision),
                 "current UCA application permission required"
@@ -278,8 +301,9 @@ impl LoginGate {
                 binding,
                 Pending {
                     challenge: challenge.clone(),
+                    number: begin.uca_number,
                     peer: peer.clone(),
-                    until: now + Duration::from_secs(30),
+                    until: Instant::now() + Duration::from_secs(30),
                 },
             );
             return Ok(Some(serde_json::to_value(challenge)?));
@@ -310,7 +334,10 @@ impl LoginGate {
                 CONTEXT,
                 &proof.signature,
             )?;
-            let view = self.authority.read(&proof.challenge.selector).await?;
+            let view = self
+                .authority
+                .read(&proof.challenge.selector, pending.number.as_deref())
+                .await?;
             ensure!(
                 view.permits_device_at_observed_height(
                     &proof.challenge.selector,
@@ -318,12 +345,12 @@ impl LoginGate {
                 ) && peer.is_current(),
                 "login grant changed"
             );
-            let response = json!({"version":1,"status":"authenticated","identity":proof.challenge.selector.identity,
-                "revision":view.revision.to_string(),"service":proof.challenge.selector.service,"device":proof.challenge.selector.device});
+            let response = Self::authenticated(&proof.challenge, pending.number.as_deref());
             self.sessions.insert(
                 binding,
                 Session {
                     challenge: proof.challenge,
+                    number: pending.number,
                     peer: peer.clone(),
                     until: now + Duration::from_secs(900),
                 },
@@ -332,7 +359,10 @@ impl LoginGate {
         }
         let session = self.sessions.get(&binding).context("UCA login required")?;
         let challenge = session.challenge.clone();
-        let observed = self.authority.read(&challenge.selector).await;
+        let observed = self
+            .authority
+            .read(&challenge.selector, session.number.as_deref())
+            .await;
         let checked = observed.and_then(|view| {
             ensure!(
                 view.permits_device_at_observed_height(&challenge.selector, challenge.revision)
