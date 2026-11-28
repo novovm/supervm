@@ -1,0 +1,18 @@
+[uca-halo2] stage=params k=18 elapsed_ms=3456
+[uca-halo2] stage=keygen_vk k=18 elapsed_ms=11529
+[uca-halo2] stage=keygen_pk k=18 elapsed_ms=6501
+[uca-halo2] backend=cuda device=NVIDIA GeForce RTX 4060 Laptop GPU advice_fft_count=68 field_elements=44564480
+[uca-halo2] stage=params k=13 elapsed_ms=195
+[uca-halo2] stage=keygen_vk k=13 elapsed_ms=772
+[uca-halo2] stage=keygen_pk k=13 elapsed_ms=168
+[uca-halo2] backend=cuda device=NVIDIA GeForce RTX 4060 Laptop GPU advice_fft_count=68 field_elements=1392640
+[uca-halo2] stage=keygen_vk k=13 elapsed_ms=595
+[uca-halo2] stage=keygen_pk k=13 elapsed_ms=178
+[uca-halo2] backend=cuda device=NVIDIA GeForce RTX 4060 Laptop GPU advice_fft_count=68 field_elements=1392640
+[uca-halo2] stage=keygen_vk k=13 elapsed_ms=557
+[uca-halo2] stage=keygen_pk k=13 elapsed_ms=160
+[uca-halo2] backend=cuda device=NVIDIA GeForce RTX 4060 Laptop GPU advice_fft_count=68 field_elements=1392640
+[uca-halo2] stage=params k=14 elapsed_ms=247
+[uca-halo2] stage=keygen_vk k=14 elapsed_ms=915
+[uca-halo2] stage=keygen_pk k=14 elapsed_ms=337
+[uca-halo2] backend=cuda device=NVIDIA GeForce RTX 4060 Laptop GPU advice_fft_count=272 field_elements=11141120

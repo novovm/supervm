@@ -25,6 +25,9 @@ use anyhow::{ensure, Context, Result};
 mod receipt;
 pub mod uca_authority;
 #[cfg(feature = "iroh-transport")]
+#[path = "proof/uca_authority/native.rs"]
+mod uca_native;
+#[cfg(feature = "iroh-transport")]
 pub(crate) mod uca_replay;
 mod wire;
 #[cfg(test)]

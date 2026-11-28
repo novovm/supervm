@@ -1,0 +1,8 @@
+{
+  "verification": "independent_uca_finalized_state_authority",
+  "proof_scheme": "aoem_native_uca_halo2_ipa_v1",
+  "height": 2,
+  "block_hash": "0x918e06dffa7a5f93716258c31d0443092398e0ee380547eb82612f2fd8a07340",
+  "state_root": "0xaeee40d48ebfa77958c4c19b7b2aeee126a6405565688f94548d7e37165a845d",
+  "proof_sha256": "e7115eb8e0dbdc69622d0c3712d6a2a0c69a7b2ccb08c6e41f04825e7f11d3d1"
+}

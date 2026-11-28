@@ -6,15 +6,13 @@ use super::{
 };
 use crate::native_pipeline::{
     consensus::statement::finalized_header,
-    proof::uca_authority::{
-        UcaAuthorityClaimV1, UcaAuthorityStatementV1, JOURNAL_BYTES, MAX_GUEST_INPUT_BYTES,
-    },
+    proof::uca_authority::{UcaAuthorityClaimV1, UcaAuthorityStatementV1},
     service::rpc::hex,
 };
 use anyhow::{ensure, Context, Result};
-use novovm_exec::resident::{ReceiptLimits, ReceiptSession};
+use novovm_exec::uca_authority::{UcaProofSession, MAX_RECEIPT_BYTES, RECEIPT_MAGIC};
 use novovm_network::novorudp::fragments::{CompletedMessage, FragmentProfile, OutgoingMessage};
-use novovm_relay::transport_identity::load_transport_verifier;
+use novovm_relay::transport_identity::load_qualified_facade_and_verifier;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -25,17 +23,10 @@ use std::{
 
 use super::read_snapshot::{read_cache_file, SnapshotNodes};
 
-const PROOF_MAGIC: &[u8; 8] = b"NVUCAP01";
-const RECEIPT_BYTES: usize = 16 * 1024 * 1024;
+const PROOF_MAGIC: &[u8; 8] = b"NVUCAP02";
 pub const MAX_UCA_AUTHORITY_PROOF_BYTES: usize =
-    PROOF_MAGIC.len() + 4 + finalized_header::MAX_BYTES + RECEIPT_BYTES;
+    PROOF_MAGIC.len() + 4 + finalized_header::MAX_BYTES + MAX_RECEIPT_BYTES;
 const REVIEW_BYTES: usize = 8 * 1024;
-const RECEIPT_LIMITS: ReceiptLimits = ReceiptLimits {
-    elf_bytes: 64 * 1024 * 1024,
-    input_bytes: MAX_GUEST_INPUT_BYTES + 4,
-    receipt_bytes: RECEIPT_BYTES,
-    journal_bytes: JOURNAL_BYTES,
-};
 
 /// Values selected by the relying application under its own release/session policy.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -43,7 +34,6 @@ const RECEIPT_LIMITS: ReceiptLimits = ReceiptLimits {
 pub struct UcaAuthorityReviewV1 {
     pub height: NonZeroU64,
     pub max_age_ms: NonZeroU64,
-    pub image_id: [u32; 8],
     pub claim: UcaAuthorityClaimV1,
 }
 
@@ -56,88 +46,119 @@ fn read_review(path: &Path, sha256: &str) -> Result<UcaAuthorityReviewV1> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-struct CertifiedAuthority {
-    cache: PathBuf,
-    local_header: Option<PathBuf>,
-    verifier: FinalityVerifier,
+#[derive(Clone, Copy)]
+struct AcceptedHead {
     parent: ParentPoint,
-    minimum: Option<super::MinimumFinalizedCheckpoint>,
-    library: PathBuf,
-    protocol: [u8; 32],
-    review: UcaAuthorityReviewV1,
+    point: ParentPoint,
 }
 
-impl CertifiedAuthority {
-    fn open(
-        profile_path: &Path,
-        profile_sha256: &str,
-        review: UcaAuthorityReviewV1,
-    ) -> Result<Self> {
-        ensure!(
-            review.image_id != [0; 8],
-            "UCA proof image must be pinned by the relying client"
-        );
+/// Context for one independently pinned installation. Keep it across application
+/// requests to reuse Halo2 verification keys. Every request rechecks the header,
+/// local high-water mark, wall clock and exact relying-party claim.
+pub struct InstalledUcaAuthority {
+    cache: PathBuf,
+    verifier: FinalityVerifier,
+    anchor: ParentPoint,
+    minimum: Option<super::MinimumFinalizedCheckpoint>,
+    domain: (u64, [u8; 32]),
+    protocol: [u8; 32],
+    session: UcaProofSession,
+    last_accepted: Option<AcceptedHead>,
+}
+
+impl InstalledUcaAuthority {
+    pub fn open(profile_path: &Path, profile_sha256: &str) -> Result<Self> {
         let profile = read_installed_profile(profile_path, Some(profile_sha256))?;
         let (domain, anchor) = profile.verification_domain()?;
         validate_parent(&anchor)?;
-        ensure!(
-            review.claim.domain() == (domain.chain_id, domain.genesis),
-            "UCA proof claim differs from the installed chain"
-        );
-        let height = review.height.get();
         let minimum = minimum_checkpoint(&profile);
-        ensure!(
-            height > anchor.height && minimum.is_none_or(|pin| height >= pin.height),
-            "UCA proof height is below the installed finality policy"
-        );
         checkpoint_validity(minimum, wall_ms()?)?;
         let library = profile_base(profile_path)?
             .join(&profile.library)
             .canonicalize()?;
-        let verifier = FinalityVerifier::new(
-            &domain,
-            load_transport_verifier(&library, &profile.library_sha256)?,
+        let (facade, signatures) =
+            load_qualified_facade_and_verifier(&library, &profile.library_sha256)?;
+        Ok(Self {
+            cache: checkpoint_root(&profile, anchor)?,
+            verifier: FinalityVerifier::new(&domain, signatures),
+            anchor,
+            minimum,
+            domain: (domain.chain_id, domain.genesis),
+            protocol: domain.protocol,
+            session: UcaProofSession::new(&facade)?,
+            last_accepted: None,
+        })
+    }
+
+    fn statement(
+        &self,
+        review: &UcaAuthorityReviewV1,
+        header: &[u8],
+    ) -> Result<(UcaAuthorityStatementV1, AcceptedHead)> {
+        ensure!(
+            review.claim.domain() == self.domain,
+            "UCA proof claim differs from the installed chain"
         );
-        let cache = checkpoint_root(&profile, anchor)?;
-        let history = cached_header_paths(&cache)?;
+        let height = review.height.get();
+        ensure!(
+            height > self.anchor.height
+                && self.minimum.is_none_or(|pin| height >= pin.height)
+                && self
+                    .last_accepted
+                    .is_none_or(|known| height >= known.point.height),
+            "UCA proof height is below the installed finality policy"
+        );
+        let history = cached_header_paths(&self.cache)?;
         ensure!(
             history
                 .last_key_value()
                 .is_none_or(|(&known, _)| known <= height),
             "UCA proof height precedes the locally known finalized head"
         );
-        let mut parent = anchor;
+        let mut parent = self.anchor;
         for (&number, path) in history.range(..height) {
-            parent = verify_cached_header(&verifier, parent, number, path, minimum)?;
+            parent = verify_cached_header(&self.verifier, parent, number, path, self.minimum)?;
+            ensure!(
+                self.last_accepted
+                    .is_none_or(|last| last.point.height != number || last.point == parent),
+                "UCA cached chain conflicts with a previously accepted finalized head"
+            );
+        }
+        if let Some(last) = self.last_accepted {
+            let prior = if last.point.height == height {
+                last.parent
+            } else {
+                last.point
+            };
+            if prior.height > parent.height {
+                parent = prior;
+            } else if prior.height == parent.height {
+                ensure!(
+                    prior == parent,
+                    "UCA parent conflicts with accepted history"
+                );
+            }
         }
         ensure!(
             parent.height.checked_add(1) == Some(height),
             "UCA proof requires the independently certified preceding header"
         );
-        Ok(Self {
-            cache,
-            local_header: history.get(&height).cloned(),
-            verifier,
-            parent,
-            minimum,
-            library,
-            protocol: domain.protocol,
-            review,
-        })
-    }
-
-    fn statement(&self, header: &[u8]) -> Result<UcaAuthorityStatementV1> {
-        let certified = self.verifier.verify_header(header, &self.parent)?;
+        let certified = self.verifier.verify_header(header, &parent)?;
         let point = certified.point();
         if let Some(pin) = self.minimum {
             pin.check(point)?;
         }
-        if let Some(path) = &self.local_header {
+        ensure!(
+            self.last_accepted
+                .is_none_or(|last| last.point.height != point.height || last.point == point),
+            "UCA proof conflicts with a previously accepted finalized head"
+        );
+        if let Some(path) = history.get(&height) {
             ensure!(
                 self.verifier
                     .verify_header(
                         &read_cache_file(path, finalized_header::MAX_BYTES)?,
-                        &self.parent
+                        &parent
                     )?
                     .point()
                     == point,
@@ -149,16 +170,58 @@ impl CertifiedAuthority {
         let timestamp = certified.execution_context().timestamp_unix_ms;
         ensure!(
             now.checked_sub(timestamp)
-                .is_some_and(|age| age <= self.review.max_age_ms.get()),
+                .is_some_and(|age| age <= review.max_age_ms.get()),
             "UCA finalized header is outside the local freshness window"
         );
-        Ok(UcaAuthorityStatementV1 {
-            protocol: self.protocol,
-            height: point.height,
-            block_hash: point.block_hash,
-            state_root: point.state_root,
-            claim: self.review.claim.clone(),
-        })
+        Ok((
+            UcaAuthorityStatementV1 {
+                protocol: self.protocol,
+                height: point.height,
+                block_hash: point.block_hash,
+                state_root: point.state_root,
+                claim: review.claim.clone(),
+            },
+            AcceptedHead { parent, point },
+        ))
+    }
+
+    /// Generate against the installed finalized-state cache and keep the local proving keys
+    /// available for subsequent requests of this circuit shape.
+    pub fn prove(&mut self, review: &UcaAuthorityReviewV1) -> Result<Vec<u8>> {
+        let history = cached_header_paths(&self.cache)?;
+        let path = history
+            .get(&review.height.get())
+            .context("UCA proof producer has no certified local head")?;
+        let header = read_cache_file(path, finalized_header::MAX_BYTES)?;
+        let (statement, _) = self.statement(review, &header)?;
+        let input = statement.capture_native_input(&SnapshotNodes::proof_source(
+            self.cache.join("state-nodes"),
+        )?)?;
+        let receipt = self
+            .session
+            .prove(&statement.normalized_review()?, &input)?;
+        let mut bytes = Vec::with_capacity(12 + header.len() + receipt.len());
+        bytes.extend_from_slice(PROOF_MAGIC);
+        bytes.extend_from_slice(&u32::try_from(header.len())?.to_be_bytes());
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(&receipt);
+        let (_, accepted) = self.statement(review, &header)?;
+        self.last_accepted = Some(accepted);
+        Ok(bytes)
+    }
+
+    pub fn verify(
+        &mut self,
+        review: &UcaAuthorityReviewV1,
+        bytes: &[u8],
+    ) -> Result<UcaAuthorityStatementV1> {
+        let (header, receipt) = decode_proof(bytes)?;
+        let (statement, _) = self.statement(review, header)?;
+        self.session
+            .verify(&statement.normalized_review()?, receipt)?;
+        let (_, point) = self.statement(review, header)?;
+        self.last_accepted = Some(point);
+        Ok(statement)
     }
 }
 
@@ -174,7 +237,10 @@ fn decode_proof(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
         "invalid UCA proof header length"
     );
     let (header, receipt) = bytes[12..].split_at(len);
-    ensure!(receipt.len() <= RECEIPT_BYTES, "UCA receipt byte limit");
+    ensure!(
+        receipt.len() <= MAX_RECEIPT_BYTES && receipt.starts_with(RECEIPT_MAGIC),
+        "invalid native UCA receipt"
+    );
     Ok((header, receipt))
 }
 
@@ -226,6 +292,7 @@ fn collect_proof_chunks(message: CompletedMessage) -> Result<Vec<u8>> {
 fn verified_report(statement: &UcaAuthorityStatementV1, bytes: &[u8]) -> serde_json::Value {
     serde_json::json!({
         "verification": "independent_uca_finalized_state_authority",
+        "proof_scheme": "aoem_native_uca_halo2_ipa_v1",
         "height": statement.height,
         "block_hash": hex(&statement.block_hash),
         "state_root": hex(&statement.state_root),
@@ -239,31 +306,11 @@ pub fn prove_installed_uca_authority(
     profile_sha256: &str,
     review: &Path,
     review_sha256: &str,
-    guest: &Path,
     output: &Path,
 ) -> Result<serde_json::Value> {
-    let authority =
-        CertifiedAuthority::open(profile, profile_sha256, read_review(review, review_sha256)?)?;
-    let header = read_cache_file(
-        authority
-            .local_header
-            .as_ref()
-            .context("UCA proof producer has no certified local head")?,
-        finalized_header::MAX_BYTES,
-    )?;
-    let statement = authority.statement(&header)?;
-    let input = statement.capture_guest_input(&SnapshotNodes::proof_source(
-        authority.cache.join("state-nodes"),
-    )?)?;
-    let elf = read_cache_file(guest, RECEIPT_LIMITS.elf_bytes)?;
-    let mut session = ReceiptSession::open(&authority.library, RECEIPT_LIMITS)?;
-    let receipt = session.prove(&elf, &input, &authority.review.image_id)?;
-    session.verify(&receipt, &authority.review.image_id, &statement.journal()?)?;
-    let mut bytes = Vec::with_capacity(12 + header.len() + receipt.len());
-    bytes.extend_from_slice(PROOF_MAGIC);
-    bytes.extend_from_slice(&u32::try_from(header.len())?.to_be_bytes());
-    bytes.extend_from_slice(&header);
-    bytes.extend_from_slice(&receipt);
+    let review = read_review(review, review_sha256)?;
+    let mut authority = InstalledUcaAuthority::open(profile, profile_sha256)?;
+    let bytes = authority.prove(&review)?;
     let directory = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -271,13 +318,8 @@ pub fn prove_installed_uca_authority(
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
-    authority.statement(&header)?;
-    ensure!(
-        cached_header_paths(&authority.cache)?
-            .last_key_value()
-            .is_none_or(|(&height, _)| height <= statement.height),
-        "UCA proof height became stale during generation"
-    );
+    let (header, _) = decode_proof(&bytes)?;
+    let (statement, _) = authority.statement(&review, header)?;
     file.persist_noclobber(output)?;
     Ok(verified_report(&statement, &bytes))
 }
@@ -290,22 +332,7 @@ pub fn verify_uca_authority_object(
     review: UcaAuthorityReviewV1,
     bytes: &[u8],
 ) -> Result<UcaAuthorityStatementV1> {
-    let (header, receipt) = decode_proof(bytes)?;
-    let authority = CertifiedAuthority::open(profile, profile_sha256, review)?;
-    let statement = authority.statement(header)?;
-    ReceiptSession::open(&authority.library, RECEIPT_LIMITS)?.verify(
-        receipt,
-        &authority.review.image_id,
-        &statement.journal()?,
-    )?;
-    authority.statement(header)?;
-    ensure!(
-        cached_header_paths(&authority.cache)?
-            .last_key_value()
-            .is_none_or(|(&height, _)| height <= statement.height),
-        "UCA proof height became stale during verification"
-    );
-    Ok(statement)
+    InstalledUcaAuthority::open(profile, profile_sha256)?.verify(&review, bytes)
 }
 
 pub fn verify_installed_uca_authority(
@@ -335,7 +362,7 @@ mod tests {
         let mut bytes = PROOF_MAGIC.to_vec();
         bytes.extend_from_slice(&(header.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&header);
-        let mut receipt = b"AORCP002".to_vec();
+        let mut receipt = RECEIPT_MAGIC.to_vec();
         receipt.resize(48 * 1024, 13);
         bytes.extend_from_slice(&receipt);
         let domain = [19; 32];

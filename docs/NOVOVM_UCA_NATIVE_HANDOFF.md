@@ -45,7 +45,7 @@ NOVOCHAT 首装登录和注册、ASAS 端的授权接入、ACODE 用户端接入
 
 ## 终局证明与发布条件
 
-原链终局证明路径继续适用。AOEM 的产品集成遵循 [统一代数语义](https://github.com/AOEM-Core/AOEM/blob/89414f921edf002a6fa672e44e60cbf83487a51e/docs/ffi/AOEM-UNIFIED-ALGEBRAIC-SEMANTIC-SURFACE-2026-06-13.md)。正式 UCA 原生证明关系与独立验证尚未交付。AOEM Windows 候选源版本 89414f92 已包含 [停用旧私有成员证明的修复](https://github.com/AOEM-Core/AOEM/commit/1377cd1e7c1d43a4bf81cb16a169319772cf3e84)。UCA 必须使用与原生 SHA-256 Patricia 状态承诺及授权规则一致的可独立验证证明关系。以下是接入必须满足的条件。
+原链终局证明路径继续适用。AOEM 的产品集成遵循 [统一代数语义](https://github.com/AOEM-Core/AOEM/blob/89414f921edf002a6fa672e44e60cbf83487a51e/docs/ffi/AOEM-UNIFIED-ALGEBRAIC-SEMANTIC-SURFACE-2026-06-13.md)。AOEM 通过统一语义 `compute.zk.uca_authority_v1` 生成和验证 UCA 专用 Halo2 IPA 证明。客户端对接方式和隔离验证范围见下文。AOEM Windows 候选源版本 89414f92 已包含 [停用旧私有成员证明的修复](https://github.com/AOEM-Core/AOEM/commit/1377cd1e7c1d43a4bf81cb16a169319772cf3e84)。UCA 必须使用与原生 SHA-256 Patricia 状态承诺及授权规则一致的可独立验证证明关系。以下是接入必须满足的条件。
 
 1. L2 在原 UCA 执行和状态承诺上生成证明。注册证明至少绑定被验证的链域、终局状态根和所需的身份声明。设备授权证明还必须约束授权用途、设备持钥引用、代次、有效窗口、撤销和身份有效状态。应用选择器的公开字段由所需的披露策略决定。需要隐藏的身份或授权数据留作见证，生产端不得通过返回原始身份记录或其他状态叶替代隐私证明。
 2. L1 最终性验证复用原链信任锚、有效验证者集合、区块头和最终性证书。客户端核验得到的状态根必须与应用证明绑定的根完全一致。证书须沿已有链规则验证。取证节点、转发节点和挑战发起方均可更换。
@@ -56,23 +56,34 @@ NOVOCHAT 首装登录和注册、ASAS 端的授权接入、ACODE 用户端接入
 
 ## UCA 便携证明隔离记录
 
-本节的 `prove-uca-authority` 和 `verify-uca-authority` 当前绑定 RISC Zero 回执。它们用于验证终局、应用语句与传输边界。NOVOCHAT、ASAS、ACODE 的正式注册和登录暂不采用此回执。AOEM 既有 Halo2 自动优先级只作用于旧兼容入口。当前 Halo2 电路覆盖摘要累加，GPU 主要参与预处理。统一语义的 `compute.zk.resident_proof_v1` 当前配置只支持公开信封诊断。正式方案优先在统一语义内评估并开发原生专用电路，保留原链终局锚，要求输出可携带证明及独立验证结果。
+客户端使用 `NVUCAP02` 封装原链终局头和 AOEM 的 `AUCAZK01` 证明。生成端从原有状态节点缓存取得证明见证。验证端使用自己的安装配置、SHA-256 固定的 AOEM 库及独立持有的父锚核验终局签名，再从认证过的头和本地应用请求构造电路公开输入。双方使用相同的原生 SHA-256 Patricia 状态根。
 
-`novovm-native-client` 从原 NOVONET 同步所得的客户端头和状态节点缓存生成 UCA 证明。证明对象采用 `NVUCAP01` 格式，内容为一个原链终局头和一个 AOEM `AORCP002` 回执。RISC0 guest 复用主线身份和授权读取、Patricia SHA-256 路径核验及原授权规则，回执公开输出只绑定语句摘要。身份记录和状态见证留在证明端。
-
-证明请求由依赖方构造并保管，含 `height`、`max_age_ms`、经审核构建的八个 `image_id` 字和 `claim`。注册语句 `Registration` 接收自己的原始 `UcaRegistrationIntentV1`。它证明该签名意图的摘要对应当前有效的原生注册身份，注册签名文件 SHA-256 仍用于提交回执索引。设备授权语句 `DeviceGrant` 接收完整 `selector` 和正数 `revision`，证明该授权在选定终局根上有效。设备签名、公钥引用及会话挑战由各应用另行验证。
+依赖方生成的 `review.json` 含正数 `height`、正数 `max_age_ms` 和 `claim`。注册时使用 `Registration` 和自己原先签署的 `UcaRegistrationIntentV1`。设备授权使用 `DeviceGrant`，其中 `selector` 绑定链域、身份、应用、服务和设备，`revision` 是预期授权代次。应用应独立取得安装配置和审核请求的 SHA-256。下列命令的最后一项分别是要新建的输出文件和收到的证明文件。
 
 ```text
-novovm-native-client <installed-profile.json> prove-uca-authority <profile-sha256> <review.json> <review-sha256> <trusted-guest.bin> <proof.nvucap>
+novovm-native-client <installed-profile.json> prove-uca-authority <profile-sha256> <review.json> <review-sha256> <proof.nvucap>
 novovm-native-client <installed-profile.json> verify-uca-authority <profile-sha256> <review.json> <review-sha256> <proof.nvucap>
 ```
 
-- 生成端先用现有 `sync-state` 建立本机缓存。验证端只需要已核验的前序头，跨高度的既有头缺口由 `sync-chain` 补齐。可从不同服务取得这些内容，供给端的查询响应不建立 UCA 授权。
-- 应用使用 `prepare_uca_authority_transfer` 把证明对象交给已有的 NOVONET 应用 lane，通过原 `NativeObjectLink` 发送。重组完成后调用 `verify_transferred_uca_authority` 独立验证。已有其它应用载体也可以交付原样字节，通过 `verify_uca_authority_object` 验真。传输上限同时受该 lane 和 `MAX_UCA_AUTHORITY_PROOF_BYTES` 约束。路由、接收顺序和发送者身份不进入证明信任根。NOVOCHAT、ASAS、ACODE 的载体接线和多端收件仍须分别验收。
-- 验证端按自身固定的链域、验证者和父锚验证终局头，再用自身预期语句和 image ID 核验 AOEM 回执。它拒绝过期或未来的块时间、超出本地新鲜度窗口的头、低于本地已知终局高度的证明，以及错根、错域、篡改的回执。验证无需联网、状态见证、私钥或 guest 可执行文件。离线期间发生的撤销须通过新的可信终局头发现。
-- 隔离环境通过审核的 guest 构建与实际 AOEM 证明后才可签收。RISC0 Composite 回执的隐私边界沿用现有 [RISC0 安全模型与 NOV 证明说明](../runtime/proofs/nov-transfer/README.md#精确范围)。各目标平台的实际后端、程序 ID、回执大小、时延和撤销策略须在启用正式登录前验证。当前 Windows FULLMAX 的便携 RISC0 后端和手机离线验真仍待资格验证。
+- 生成端使用已有的 `sync-state` 与已认证本地头。验证端仅需独立认证的紧邻父头或从本地信任锚到该父头的头历史。已有缺口可在联网时通过 `sync-chain` 补齐。离线验真可在另一进程完成。
+- 应用进程可调用 `InstalledUcaAuthority::open(profile, sha256)` 并复用其 `verify(&review, &bytes)`。同一上下文复用公开参数和校验密钥，每次仍重新检查证明、用途、终局头和有效时间，并记录本进程已通过的最高终局点。跨重启的高度下界由客户端持久保存的已认证头或安装配置中的最低终局检查点提供。
+- `prepare_uca_authority_transfer` 和 `verify_transferred_uca_authority` 通过既有 NOVONET 应用通道传递、重组和验证对象。文件或其他应用载体可以把同一对象交给 `verify_uca_authority_object`。原始状态页、旁支叶值和签名私钥由原所有者保管。公开对象会暴露相关分支承诺、页数和部分字段的编码长度。
+- 返回的 `proof_scheme` 为 `aoem_native_uca_halo2_ipa_v1`。验证方检查认证区块的高度、时间、新鲜度、已知头回滚，以及本地声明和证明的一致性。旧设备授权在换机后的根上失效。客户端离线期间获知后续撤销的时间取决于它何时取得更新的终局头。
+- NOVOCHAT 首次注册先走上述原生提交与重试，再验注册证明。已有身份登录时核验该设备当前授权，并要求设备对绑定本应用、服务、会话的一次性挑战签名；服务端验证签名、用途、设备钥引用和防重放后才建立会话。ASAS 与 ACODE 沿各自的用途和挑战协议接入。
+- `NVUCAP01` 是历史 RISC Zero 诊断格式。当前客户端只接受 `NVUCAP02`。固定的 AOEM 库需同时支持原链 ML-DSA-65 和原生 UCA 统一语义。Windows 机器的隔离时延只描述该设备的一次操作；注册终局吞吐、手机端验证和应用登录需分别实测。
 
-2026-11-29 Windows 隔离结果。原四验证者用真实 ML-DSA-65 终局头认证高度 2 的注册根和高度 4 的换机根。原生证明关系接受获胜注册意图和新设备授权，拒绝冲突意图、撤销设备、错误根、截断和篡改的见证。定向用例通过，运行 31.95 秒。Windows Client 构建及命令入口检查通过。同期 AOEM FULLMAX DLL 的便携验证入口返回后端不可用（-5），本轮这两条终局关系的验真结果不包含实际 AOEM 回执。
+## Windows 原生 Halo2 隔离结果
+
+2026-11-29 在 Windows 单机四验证者隔离链 781 上完成原生 UCA 证明联测。使用 AOEM `cb4d2e23` 的专用电路和同一客户端 DLL 核验原链格式的 ML-DSA 终局签名。注册和换机后的授权分别在高度 2、4 生成，随后由两个没有状态页的独立客户端进程验真。改变声明、改变证明、翻转终局签名和超过本地新鲜度窗口均被拒绝。两份证明、验证者公钥、父锚、声明、SHA-256 和逐项验证输出见[隔离验收记录](../artifacts/audit/native-uca-halo2-20261129/qualification.json)。
+
+| 验收项 | 注册（高度 2） | 换机后新设备授权（高度 4） |
+| --- | ---: | ---: |
+| 完整对象（含终局头） | 64,805 B | 62,035 B |
+| 自动选 CUDA 的生成命令 | 66.873 s | 64.374 s |
+| 新客户端进程离线验证 | 18.878 s | 19.919 s |
+| 复用上下文后的 SDK 验证 | 603 ms | 492 ms |
+
+复测使用 `cargo build --locked -p novovm-node --features iroh-transport --bin novovm-native-client`，然后运行 `cargo test --locked -p novovm-node --lib --features iroh-transport actual_native_v2_existing_chain_uca_activation -- --ignored --nocapture --test-threads=1`。把 `NOVOVM_AOEM_TEST_LIBRARY` 和 `NOVOVM_AOEM_DLL` 指向经验证的节点运行库，`NOVOVM_UCA_NATIVE_TEST_LIBRARY` 和 `NOVOVM_UCA_NATIVE_TEST_LIBRARY_SHA256` 指向本地认可的证明库及其摘要，`NOVOVM_UCA_NATIVE_TEST_CLIENT` 指向本次编译的客户端。`NOVOVM_UCA_PROOF_TEST_OUTPUT` 和 `NOVOVM_UCA_TEST_EVIDENCE_ROOT` 应分别指向本轮新建的隔离输出和存储目录。支持 `AOEM_HALO2_PUBLIC_PARAMS_DIR` 提供经 AOEM 固定摘要核对的公开参数。归档 profile 有明确到期时间；重新验证当前授权应生成新终局证据。
 
 ## 原链激活前置
 

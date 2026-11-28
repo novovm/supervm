@@ -30,7 +30,7 @@ pub use join::{
     serve_installed_read_snapshot, sync_installed_chain, sync_installed_state,
     verify_installed_receipt_proof, verify_installed_uca_authority, verify_installed_uca_execution,
     verify_transferred_uca_authority, verify_uca_authority_object, ReceiptLocation,
-    UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
+    InstalledUcaAuthority, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 struct Seed<'a> {
     path: PathBuf,

@@ -1,0 +1,1 @@
+Error: aoem_execute_ops_wire_v1 failed: rc=-2, err=UCA receipt verification rejected

@@ -1,0 +1,4 @@
+Error: invalid round-bft vote signature
+
+Caused by:
+    invalid AOEM ML-DSA signature

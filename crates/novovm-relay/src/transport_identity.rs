@@ -257,6 +257,15 @@ pub fn load_transport_verifier(library: &Path, sha256: &str) -> Result<Qualified
     QualifiedTransportVerifier::from_runtime(&load_runtime(library, sha256)?)
 }
 
+/// Use one qualified library for both finalized-header signatures and UCA proofs.
+pub fn load_qualified_facade_and_verifier(
+    library: &Path,
+    sha256: &str,
+) -> Result<(AoemExecFacade, QualifiedTransportVerifier)> {
+    let (facade, runtime) = load_qualified_runtime(library, sha256)?;
+    Ok((facade, QualifiedTransportVerifier::from_runtime(&runtime)?))
+}
+
 /// A short-lived peer for authenticating a live probe without a stored key.
 pub fn ephemeral_transport_identity(
     library: &Path,

@@ -7,6 +7,7 @@ use crate::native_pipeline::{
     state::tree::{state_node_children, NodeHash, StateNodeReader},
 };
 use std::collections::BTreeMap;
+mod installed;
 
 struct StateNodes(BTreeMap<NodeHash, Vec<u8>>);
 impl StateNodeReader for StateNodes {
@@ -19,11 +20,12 @@ pub(super) fn check_certified(
     nodes: &mut [rpc::RpcLifecycle],
     client: &mut client::NativeApplicationClient,
     verifier: &FinalityVerifier,
+    config: &ResidentConfig,
     parent: ParentPoint,
-    claim: UcaAuthorityClaimV1,
-    rejected: UcaAuthorityClaimV1,
+    claims: (UcaAuthorityClaimV1, UcaAuthorityClaimV1),
     label: &str,
 ) -> Result<()> {
+    let (claim, rejected) = claims;
     let expected = nodes[0].node.controller.parent();
     let protocol = nodes[0].node.controller.context().protocol_commitment;
     let deadline = Instant::now() + TIMEOUT;
@@ -92,6 +94,19 @@ pub(super) fn check_certified(
     let mut tampered = framed.clone();
     *tampered.last_mut().unwrap() ^= 1;
     assert!(verify_guest_input(&tampered[4..]).is_err());
+    if let Some(library) = std::env::var_os("NOVOVM_UCA_NATIVE_TEST_LIBRARY") {
+        installed::Evidence {
+            statement: &statement,
+            state: &state,
+            header: &header,
+            parent,
+            config,
+            set_hash: nodes[0].node.validators.hash(),
+            rejected: &rejected,
+            label,
+        }
+        .check_client(std::path::Path::new(&library))?;
+    }
     statement.claim = rejected;
     assert!(statement.capture_guest_input(&state).is_err());
     assert_ne!(statement.journal()?, expected_journal);

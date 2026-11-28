@@ -1,0 +1,3 @@
+[uca-halo2] stage=params k=18 elapsed_ms=3542
+[uca-halo2] stage=keygen_vk k=18 elapsed_ms=12168
+Error: aoem_execute_ops_wire_v1 failed: rc=-2, err=UCA receipt verification rejected

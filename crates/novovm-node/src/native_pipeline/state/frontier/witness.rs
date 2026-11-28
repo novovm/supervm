@@ -29,6 +29,19 @@ fn wire_limit(budget: CaptureBudget) -> Result<usize> {
 }
 
 impl OwnedStateInput {
+    /// The same authenticated nodes as the encoded private witness, with the native
+    /// tree codec already applied. A proof producer chooses which fields can leave it.
+    pub(crate) fn witness_nodes(
+        &self,
+    ) -> impl Iterator<Item = Result<(&NodeHash, &[u8], super::super::tree::Node)>> {
+        self.nodes.iter().map(|(hash, bytes)| {
+            Ok((
+                hash,
+                bytes.as_slice(),
+                super::super::tree::decode_state_node(hash, bytes)?,
+            ))
+        })
+    }
     /// Encode only the captured PARENT nodes, never candidate update nodes.
     /// `budget.bytes` continues to count unique node bytes. Key/hash/length
     /// framing has a separately checked bound derived from keys/nodes limits.
@@ -53,8 +66,8 @@ impl OwnedStateInput {
                 .context("frontier witness encoded length overflow")?;
         }
         let mut node_bytes = 0usize;
-        for (hash, bytes) in &self.nodes {
-            validate_state_node_bytes(hash, bytes)?;
+        for node in self.witness_nodes() {
+            let (_, bytes, _) = node?;
             node_bytes = node_bytes
                 .checked_add(bytes.len())
                 .context("frontier witness node byte count overflow")?;

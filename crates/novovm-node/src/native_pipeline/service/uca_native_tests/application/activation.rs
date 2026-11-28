@@ -219,9 +219,12 @@ pub(super) fn run(
             &mut nodes,
             &mut clients[ingress],
             &verifier,
+            &configs[0],
             parent,
-            UcaAuthorityClaimV1::Registration(intents[selected].clone()),
-            UcaAuthorityClaimV1::Registration(intents[1 - selected].clone()),
+            (
+                UcaAuthorityClaimV1::Registration(intents[selected].clone()),
+                UcaAuthorityClaimV1::Registration(intents[1 - selected].clone()),
+            ),
             &format!("registration-{}", boundary.height),
         )?;
         verifier
@@ -353,15 +356,18 @@ pub(super) fn run(
             &mut nodes,
             &mut clients[ingress],
             &authority_verifier,
+            &configs[0],
             grant_parent,
-            UcaAuthorityClaimV1::DeviceGrant {
-                selector: successor.clone(),
-                revision: 1,
-            },
-            UcaAuthorityClaimV1::DeviceGrant {
-                selector: selector.clone(),
-                revision: 1,
-            },
+            (
+                UcaAuthorityClaimV1::DeviceGrant {
+                    selector: successor.clone(),
+                    revision: 1,
+                },
+                UcaAuthorityClaimV1::DeviceGrant {
+                    selector: selector.clone(),
+                    revision: 1,
+                },
+            ),
             &format!("replacement-{}", revoke_height),
         )?;
     }

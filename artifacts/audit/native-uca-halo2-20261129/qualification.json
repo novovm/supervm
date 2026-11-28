@@ -1,0 +1,33 @@
+{
+  "scope": "isolated four-validator original NOVOVM execution, consensus and public client proof verification",
+  "chain_id": 781,
+  "aoem_source": "cb4d2e2331a82aeb13d54e6e19125d6c8f559bed",
+  "public_client_aoem_sha256": "0a644650d2838c00b5fedea91457b3c5480071ebddacf99a7c6279ba2114f93f",
+  "validator_aoem_sha256": "69dfb445a23fa63919a775939a892384133cd22b3d22bd788312c8b6f5763e97",
+  "tested_client_exe_sha256": "8394cab544b047ffcf439dd75ce510a5794371272a10439fd750d68e3b83ee9f",
+  "source_at_chain_capture": "8127cc22 with UCA working changes",
+  "samples": [
+    {
+      "sample": "registration-2",
+      "height": 2,
+      "state_root": "0xaeee40d48ebfa77958c4c19b7b2aeee126a6405565688f94548d7e37165a845d",
+      "block_hash": "0x918e06dffa7a5f93716258c31d0443092398e0ee380547eb82612f2fd8a07340",
+      "object_bytes": 64805,
+      "object_sha256": "e7115eb8e0dbdc69622d0c3712d6a2a0c69a7b2ccb08c6e41f04825e7f11d3d1",
+      "review_sha256": "a6625c28fb6154b99403675ee24792abc283e41c1d38554ec3b46ee938b87e45",
+      "profile_sha256": "36b340754b30e38385f83818a12fc116bb097941ba9b9b31631a12cf63b72263",
+      "valid_until_unix_ms": 1795895001428
+    },
+    {
+      "sample": "replacement-4",
+      "height": 4,
+      "state_root": "0xd90bac0c68166982757781d12f1d93523729fda831d3ef3ae8a5c542b6fb8f99",
+      "block_hash": "0xd9681f30ab0c3e081d0b6ce896695dccad1c6c196b11bc779b9f0f1297f0b0b2",
+      "object_bytes": 62035,
+      "object_sha256": "b139f83d7909a8625c0dbc89869898a087bd6bb8d98205b8bc6e0bb6a9c981a4",
+      "review_sha256": "5863fd481d378d6bc7b53ae58390efa4b24c801b8b8014d12be2c5c6fcc88171",
+      "profile_sha256": "09339a8afbd07797aa98f3a735542600c6546a186435b8a113498c01951609bf",
+      "valid_until_unix_ms": 1795895010357
+    }
+  ]
+}

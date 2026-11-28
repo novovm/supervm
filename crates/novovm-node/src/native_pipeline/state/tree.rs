@@ -96,7 +96,7 @@ impl StagedStateUpdate {
 }
 
 #[derive(Clone)]
-enum Node {
+pub(crate) enum Node {
     Leaf {
         key: NodeHash,
         value: Vec<u8>,
@@ -218,7 +218,7 @@ pub(crate) fn verify_state_node_ancestry(
     Ok(())
 }
 
-fn decode_state_node(hash: &NodeHash, bytes: &[u8]) -> Result<Node> {
+pub(super) fn decode_state_node(hash: &NodeHash, bytes: &[u8]) -> Result<Node> {
     if bytes.len() > 35 + MAX_VALUE_BYTES || digest_node(bytes) != *hash {
         bail!("state node content hash or byte bound mismatch");
     }

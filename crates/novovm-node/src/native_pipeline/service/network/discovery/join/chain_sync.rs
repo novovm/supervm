@@ -22,7 +22,7 @@ pub use follow::{follow_and_serve_installed_state, follow_installed_state};
 use state::{StateCache, StateProgress};
 pub use uca_authority::{
     prepare_uca_authority_transfer, prove_installed_uca_authority, verify_installed_uca_authority,
-    verify_transferred_uca_authority, verify_uca_authority_object, UcaAuthorityReviewV1,
+    verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority, UcaAuthorityReviewV1,
     MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 

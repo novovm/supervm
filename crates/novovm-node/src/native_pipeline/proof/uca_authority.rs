@@ -148,15 +148,7 @@ impl UcaAuthorityStatementV1 {
     /// The witness stays with the prover. The portable object holds the receipt only.
     pub fn capture_guest_input(&self, source: &dyn StateNodeReader) -> Result<Vec<u8>> {
         let statement = self.encode()?;
-        let access = Access::new(&self.claim)?;
-        let input = OwnedStateInput::capture(
-            source,
-            self.state_root,
-            &access.declarations(),
-            CAPTURE_BUDGET,
-        )?;
-        // Refuse impossible requests before invoking the expensive prover.
-        access.verify(self, &input)?;
+        let (input, _) = self.checked_authority_frontier(source)?;
         let witness = input.encode_witness(CAPTURE_BUDGET)?;
         let body_len = 2 + statement.len() + witness.len();
         ensure!(
@@ -169,6 +161,18 @@ impl UcaAuthorityStatementV1 {
         framed.extend_from_slice(&statement);
         framed.extend_from_slice(&witness);
         Ok(framed)
+    }
+
+    pub(super) fn checked_authority_frontier(
+        &self,
+        source: &dyn StateNodeReader,
+    ) -> Result<(OwnedStateInput, Vec<DeclaredAccess>)> {
+        let access = Access::new(&self.claim)?;
+        let declarations = access.declarations();
+        let input =
+            OwnedStateInput::capture(source, self.state_root, &declarations, CAPTURE_BUDGET)?;
+        access.verify(self, &input)?;
+        Ok((input, declarations))
     }
 }
 

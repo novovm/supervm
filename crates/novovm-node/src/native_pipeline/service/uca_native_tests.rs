@@ -581,7 +581,13 @@ fn run_native_uca_service_fixture_with_versioned(
             validator_epoch: 1,
             protocol_commitment: config::protocol_commitment(),
             genesis_config_commitment: [0; 32],
-            timestamp_unix_ms: 172_800_500,
+            // The opt-in offline client checks the wall-clock freshness of a
+            // newly initialized isolated chain. Keep the historical fixture clock otherwise.
+            timestamp_unix_ms: if std::env::var_os("NOVOVM_UCA_NATIVE_TEST_LIBRARY").is_some() {
+                u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?
+            } else {
+                172_800_500
+            },
             validators: (0..4)
                 .map(|i| GenesisValidator {
                     public_key: node_keys[i].signer.public_key().to_vec(),
