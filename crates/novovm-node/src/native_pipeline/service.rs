@@ -614,6 +614,9 @@ pub fn review_existing_activation(
                 "offline candidate recovery timed out"
             );
             progress.poll_recovery(&pipeline, &config.genesis.policy, limits)?;
+            if progress.finish_recovery_if_ready()? {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
         let candidate = business_context_at(template, Some(schedule.as_ref()), position.height);

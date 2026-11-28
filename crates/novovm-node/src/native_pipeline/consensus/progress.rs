@@ -921,11 +921,8 @@ impl RoundProgress {
         if self.outbox.is_some() {
             return Ok(());
         }
-        if self.recovering {
-            if !self.recovery_roots.is_empty() || self.recovery_work.is_some() {
-                return Ok(());
-            }
-            self.finish_recovery()?;
+        if !self.finish_recovery_if_ready()? {
+            return Ok(());
         }
         if let Some(message) = self.replay.pop_front() {
             self.emit(message)?;
@@ -1223,6 +1220,18 @@ impl RoundProgress {
         );
         Ok(())
     }
+    /// Finalize local replay bookkeeping without polling the journal or emitting messages.
+    pub(crate) fn finish_recovery_if_ready(&mut self) -> Result<bool> {
+        if !self.recovering {
+            return Ok(true);
+        }
+        if !self.recovery_roots.is_empty() || self.recovery_work.is_some() {
+            return Ok(false);
+        }
+        self.finish_recovery()?;
+        Ok(true)
+    }
+
     fn finish_recovery(&mut self) -> Result<()> {
         for item in std::mem::take(&mut self.recovery_offers) {
             let body_id = self
