@@ -5,6 +5,7 @@ import { z } from 'zod';
 import path from 'node:path';
 import { saveJson } from './storage';
 import { QuotaStore, type PlanSnapshot } from './quota';
+import { ClaudeAccountOnHold } from './claude';
 import { TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, type AgentEvent, type TaskState } from './protocol';
 
 export type Peer = { id: string; tokenSha256: string; projects: string[]; nodeId?: string };
@@ -152,7 +153,9 @@ export class Broker extends EventEmitter {
       const unresolved = session.recovery || [...this.pending.values()].some(value => value.taskId === task.id);
       const status = unresolved ? 'needs_recovery' : controller.signal.aborted ? 'cancelled' : 'failed';
       if (unresolved) session.recovery = true;
-      try { await this.append(task, { type: status, text: 'Engine stopped; inspect private diagnostics or recover the original task' }, status); }
+      const text = status === 'failed' && error instanceof ClaudeAccountOnHold ? 'Claude Code account is on hold'
+        : 'Engine stopped; inspect private diagnostics or recover the original task';
+      try { await this.append(task, { type: status, text }, status); }
       catch { task.status = 'needs_recovery'; session.recovery = true; await this.save('tasks', task.id, task).catch(() => undefined); }
     } finally {
       if (task.engine === 'claude') await this.meter.finish(task.id).catch(() => { session.recovery = true; this.storageFailed = true; });
