@@ -5,11 +5,13 @@ use clap::{Args as ClapArgs, Subcommand};
 use novovm_exec::{AoemExecFacade, AoemExecOpenOptions};
 use novovm_node::native_pipeline::{
     consensus::{
-        business_activation::{review_activation, MAX_ACTIVATION_HEADER_BYTES},
+        business_activation::{
+            review_activation, BusinessActivationConfig, MAX_ACTIVATION_HEADER_BYTES,
+        },
         statement::ParentPoint,
         wire::activation::ActivationApproval,
     },
-    service::config::ResidentConfig,
+    service::{config::ResidentConfig, review_existing_activation},
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -61,6 +63,17 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Recover a detached existing database and journal without keys or networking.
+    ReviewExisting {
+        #[arg(long)]
+        subject_sha256: String,
+        #[arg(long)]
+        certificate: PathBuf,
+        #[arg(long)]
+        database_copy: PathBuf,
+        #[arg(long)]
+        validator_id: String,
+    },
 }
 
 pub fn run(args: Args) -> Result<(), CtlError> {
@@ -81,7 +94,7 @@ fn execute(args: Args) -> Result<Value, CtlError> {
     }
     let preceding: ParentPoint = serde_json::from_slice(&preceding).map_err(invalid)?;
     let anchor = bounded(&args.finalized_anchor, MAX_ACTIVATION_HEADER_BYTES)?;
-    let config = ResidentConfig::load(&args.node_config).map_err(invalid)?;
+    let mut config = ResidentConfig::load(&args.node_config).map_err(invalid)?;
     let library_sha256 = parse_digest(&args.library_sha256)?;
     check_library(&config.library, library_sha256)?;
     let runtime =
@@ -128,6 +141,26 @@ fn execute(args: Args) -> Result<Value, CtlError> {
             check_library(&config.library, library_sha256)?;
             write_new(&output, &bundle)?;
             json!({"action":"assemble", "subject_sha256":subject_sha256, "approval_count":bundle.approvals.len()})
+        }
+        Command::ReviewExisting {
+            subject_sha256: expected,
+            certificate,
+            database_copy,
+            validator_id,
+        } => {
+            check_subject(&expected, digest)?;
+            let bundle: BusinessActivationConfig =
+                serde_json::from_slice(&bounded(&certificate, 1024 * 1024)?).map_err(invalid)?;
+            if bundle.activation != *subject {
+                return Err(invalid(
+                    "certificate does not match the reviewed activation subject",
+                ));
+            }
+            config.business_activation = Some(bundle);
+            let recovered =
+                review_existing_activation(config, &database_copy, parse_digest(&validator_id)?)
+                    .map_err(invalid)?;
+            json!({"action":"review-existing", "subject_sha256":subject_sha256, "recovered":recovered})
         }
     };
     Ok(report)

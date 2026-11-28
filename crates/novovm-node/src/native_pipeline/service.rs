@@ -173,67 +173,10 @@ impl ResidentNode {
             identities,
         } = prepared;
         let pipeline_config = pipeline_config(&config);
-        let application = config.uca_initialization.as_ref().is_some_and(
-            config::uca_genesis::UcaInitializationConfigV2::application_authority_enabled,
-        );
-        let template = BatchContext {
-            chain_id: config.genesis.chain_id,
-            genesis_config_commitment: config.genesis.genesis_config_commitment,
-            protocol_commitment: config.genesis.protocol_commitment,
-            business_program: if application {
-                application_program_id_v1()
-            } else if config.uca_initialization.is_some() {
-                uca_program_id()
-            } else {
-                program_id()
-            },
-            semantic_version: if application {
-                APPLICATION_SEMANTIC_VERSION_V1
-            } else {
-                SEMANTIC_VERSION
-            },
-            effect_contract: if application {
-                application_effect_contract_v1(&config.genesis.policy)?
-            } else if config.uca_initialization.is_some() {
-                uca_effect_contract(&config.genesis.policy)?
-            } else {
-                effect_contract(&config.genesis.policy)?
-            },
-            parent_block_hash: [0; 32],
-            parent_height: 0,
-            parent_state_root: initial.root(),
-            parent_receipt_root: empty_root(),
-            parent_state_version: 0,
-            receipt_codec: if application {
-                application_receipt_codec_v1()
-            } else if config.uca_initialization.is_some() {
-                uca_receipt_codec()
-            } else {
-                receipt_codec()
-            },
-            height: 1,
-            slot: 0,
-            timestamp_unix_ms: config.genesis.timestamp_unix_ms,
-        };
+        let template = native_business_template(&config, initial.root())?;
         #[cfg(feature = "iroh-transport")]
         let native_udp_address = transport.local_addr()?;
-        let schedule = config
-            .business_activation
-            .as_ref()
-            .map(|activation| {
-                ensure!(
-                    mode == StartMode::Existing && config.uca_initialization.is_some(),
-                    "business activation requires the existing UCA chain database"
-                );
-                super::consensus::business_activation::BusinessSchedule::verify(
-                    activation,
-                    &template,
-                    &config.genesis.policy,
-                    &validators,
-                )
-            })
-            .transpose()?
-            .map(Arc::new);
+        let schedule = native_business_schedule(&config, mode, &template, &validators)?;
         let mut pipeline = CandidatePipeline::start_with_initial_state(
             pipeline_config,
             match mode {
@@ -585,23 +528,195 @@ fn native_genesis_anchor(
     (context, parent)
 }
 
-fn start_native(
+/// Exercise existing recovery on a detached database without constructing
+/// a transport or loading either of the resident purpose keys.
+pub fn review_existing_activation(
+    mut config: ResidentConfig,
+    database_copy: &std::path::Path,
+    validator_id: [u8; 32],
+) -> Result<serde_json::Value> {
+    use super::consensus::crypto::AoemConsensusCrypto;
+
+    struct PublicOnlyValidator(Vec<u8>);
+    impl ConsensusSigner for PublicOnlyValidator {
+        fn public_key(&self) -> &[u8] {
+            &self.0
+        }
+
+        fn sign_mldsa65(&self, _message: &[u8]) -> Result<Vec<u8>> {
+            anyhow::bail!("offline activation review has no signing capability")
+        }
+    }
+
+    config.normalize_native_paths();
+    config.validate()?;
+    let original = config.database.canonicalize()?;
+    let detached = database_copy.canonicalize()?;
+    ensure!(
+        !detached.starts_with(&original) && !original.starts_with(&detached),
+        "activation review requires a detached database copy"
+    );
+    config.database = detached;
+    config.normalize_native_paths();
+    let activation = config
+        .business_activation
+        .as_ref()
+        .context("missing verified activation certificate")?
+        .activation;
+    let initialization = config
+        .uca_initialization
+        .as_ref()
+        .context("original UCA initialization required")?;
+    let runtime = novovm_exec::AoemExecFacade::open(
+        &config.library,
+        novovm_exec::AoemExecOpenOptions::default(),
+    )?;
+    let meta = config.genesis.validated_allocations()?.0;
+    let validators = Arc::new(
+        (*meta)
+            .clone()
+            .with_verifier(Arc::new(AoemConsensusCrypto::new(&runtime)?)),
+    );
+    let member = validators
+        .member(&validator_id)
+        .context("offline validator is not in the original validator set")?;
+    let signer = PublicOnlyValidator(member.public_key().to_vec());
+    let initial = initialization
+        .verify(&config.genesis, &runtime)?
+        .into_state();
+    let mut template = native_business_template(&config, initial.root())?;
+    let schedule = native_business_schedule(&config, StartMode::Existing, &template, &validators)?
+        .context("missing activation schedule")?;
+    let mut pipeline = CandidatePipeline::start_with_initial_state(
+        pipeline_config(&config),
+        OpenMode::Existing,
+        initial,
+    )?;
+    pipeline.business_schedule = Some(schedule.clone());
+    let check = (|| {
+        let mut progress = open_native_progress(&config, &pipeline, &template, validators, signer)?;
+        let head = progress
+            .head()
+            .context("detached database has no published head")?;
+        let position = progress.context();
+        ensure!(
+            position == activation.context
+                && head.state_root == activation.parent_state_root
+                && head.receipt_batch_commitment == activation.parent_receipt_root
+                && head.state_version == activation.parent_state_version,
+            "recovered signer and head do not match the certified activation boundary"
+        );
+        let recovery_candidates = progress.recovery_candidates().count();
+        let limits = native_decode_limits(config.batch_size, true);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while progress.is_recovering() {
+            ensure!(
+                Instant::now() < deadline,
+                "offline candidate recovery timed out"
+            );
+            progress.poll_recovery(&pipeline, &config.genesis.policy, limits)?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        schedule.apply(&mut template, position.height);
+        ensure!(
+            schedule.matches(&template, position, head),
+            "recovered position did not select the certified business rules"
+        );
+        Ok(serde_json::json!({
+            "head": head, "voting_height": position.height, "round": progress.round(),
+            "step": format!("{:?}", progress.step()), "recovery_candidates": recovery_candidates,
+            "semantic_version": template.semantic_version, "validator": validator_id,
+        }))
+    })();
+    let drained = pipeline.shutdown();
+    check.and_then(|report| drained.map(|()| report))
+}
+
+fn native_business_template(
+    config: &ResidentConfig,
+    initial_root: [u8; 32],
+) -> Result<BatchContext> {
+    let application = config
+        .uca_initialization
+        .as_ref()
+        .is_some_and(config::uca_genesis::UcaInitializationConfigV2::application_authority_enabled);
+    Ok(BatchContext {
+        chain_id: config.genesis.chain_id,
+        genesis_config_commitment: config.genesis.genesis_config_commitment,
+        protocol_commitment: config.genesis.protocol_commitment,
+        business_program: if application {
+            application_program_id_v1()
+        } else if config.uca_initialization.is_some() {
+            uca_program_id()
+        } else {
+            program_id()
+        },
+        semantic_version: if application {
+            APPLICATION_SEMANTIC_VERSION_V1
+        } else {
+            SEMANTIC_VERSION
+        },
+        effect_contract: if application {
+            application_effect_contract_v1(&config.genesis.policy)?
+        } else if config.uca_initialization.is_some() {
+            uca_effect_contract(&config.genesis.policy)?
+        } else {
+            effect_contract(&config.genesis.policy)?
+        },
+        parent_block_hash: [0; 32],
+        parent_height: 0,
+        parent_state_root: initial_root,
+        parent_receipt_root: empty_root(),
+        parent_state_version: 0,
+        receipt_codec: if application {
+            application_receipt_codec_v1()
+        } else if config.uca_initialization.is_some() {
+            uca_receipt_codec()
+        } else {
+            receipt_codec()
+        },
+        height: 1,
+        slot: 0,
+        timestamp_unix_ms: config.genesis.timestamp_unix_ms,
+    })
+}
+
+fn native_business_schedule(
+    config: &ResidentConfig,
+    mode: StartMode,
+    template: &BatchContext,
+    validators: &ValidatorSet,
+) -> Result<Option<Arc<super::consensus::business_activation::BusinessSchedule>>> {
+    config
+        .business_activation
+        .as_ref()
+        .map(|activation| {
+            ensure!(
+                mode == StartMode::Existing && config.uca_initialization.is_some(),
+                "business activation requires the existing UCA chain database"
+            );
+            super::consensus::business_activation::BusinessSchedule::verify(
+                activation,
+                template,
+                &config.genesis.policy,
+                validators,
+            )
+        })
+        .transpose()
+        .map(|schedule| schedule.map(Arc::new))
+}
+
+fn open_native_progress(
     config: &ResidentConfig,
     pipeline: &CandidatePipeline,
-    template: BatchContext,
+    template: &BatchContext,
     validators: Arc<ValidatorSet>,
-    identities: NodeIdentities,
-    transport: UdpTransport,
-) -> Result<NativeLifecycle> {
+    signer: impl ConsensusSigner + 'static,
+) -> Result<RoundProgress> {
     let (context, parent) =
         native_genesis_anchor(&template, config.genesis.validator_epoch, &validators);
-    let mut opening = ValidatorJournal::open(
-        pipeline,
-        context,
-        parent,
-        validators.clone(),
-        identities.validator,
-    )?;
+    let mut opening =
+        ValidatorJournal::open(pipeline, context, parent, validators.clone(), signer)?;
     let deadline = Instant::now() + Duration::from_secs(60);
     let journal = loop {
         if let Some(journal) = opening.poll(pipeline)? {
@@ -614,8 +729,7 @@ fn start_native(
         std::thread::sleep(Duration::from_millis(1));
     };
 
-    let codec = native_decode_limits(config.batch_size, config.uca_initialization.is_some());
-    let progress = RoundProgress::new(
+    RoundProgress::new(
         journal,
         pipeline,
         validators.clone(),
@@ -634,7 +748,25 @@ fn start_native(
             precommit: Duration::from_secs(5),
             round_increment: Duration::from_secs(1),
         },
+    )
+}
+
+fn start_native(
+    config: &ResidentConfig,
+    pipeline: &CandidatePipeline,
+    template: BatchContext,
+    validators: Arc<ValidatorSet>,
+    identities: NodeIdentities,
+    transport: UdpTransport,
+) -> Result<NativeLifecycle> {
+    let progress = open_native_progress(
+        config,
+        pipeline,
+        &template,
+        validators.clone(),
+        identities.validator,
     )?;
+    let codec = native_decode_limits(config.batch_size, config.uca_initialization.is_some());
     let bodies = CandidateBodies::new(
         pipeline,
         template,
