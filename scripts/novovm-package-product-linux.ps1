@@ -364,9 +364,9 @@ try {
   )
   # One original package, using the real crate/feature contracts. These are
   # service adapters, not another network, account or execution implementation.
-  # The Windows SCM planner validates the node's original resident config.
-  # It must accept the same optional NOVONET fallback as the packaged node.
-  $ctlFeatures = if ($windowsPackage) { @('iroh-transport') } else { @() }
+  # The planner and activation reviewer validate the original resident config.
+  # Both platforms must accept the packaged node's NOVONET fallback.
+  $ctlFeatures = @('iroh-transport')
   $buildContracts = @($nodeBins | ForEach-Object {
     # The resident node and native Client share the product discovery carrier.
     $nodeFeatures = if ($_ -in @('novovm-node', 'novovm-native-client')) { @('iroh-transport') } else { @() }
