@@ -17,8 +17,12 @@ const FANOUT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub(super) struct RegistrationQueue {
     entries: VecDeque<RegistrationIntake>,
+    queued_bytes: usize,
+    // Retain at least a full recent block, including a larger valid peer proposal.
+    observed_batch_size: usize,
     outcomes: BTreeMap<Hash, RegistrationStatusV1>,
     recent: VecDeque<Hash>,
+    gathering: Option<(Position, Instant)>,
 }
 
 struct RegistrationIntake {
@@ -53,31 +57,53 @@ impl RegistrationQueue {
         if self.outcomes.insert(hash, status).is_none() {
             self.recent.push_back(hash);
         }
-        if self.recent.len() > MAX_RECENT_OUTCOMES {
+        if self.recent.len() > MAX_RECENT_OUTCOMES.max(self.observed_batch_size) {
             if let Some(oldest) = self.recent.pop_front() {
                 self.outcomes.remove(&oldest);
             }
         }
     }
 
-    pub(super) fn publish(&mut self, raw: &[u8], point: ParentPoint) -> Result<()> {
-        let (signed, _) = SignedUcaRegistrationV1::decode_command(raw)?;
-        let hash = Sha256::digest(raw).into();
+    fn push(&mut self, entry: RegistrationIntake) {
+        self.queued_bytes += entry.raw.len();
+        self.entries.push_back(entry);
+    }
+
+    fn pop(&mut self) -> RegistrationIntake {
+        let entry = self.entries.pop_front().expect("registration entry");
+        self.queued_bytes -= entry.raw.len();
+        entry
+    }
+
+    pub(super) fn publish(&mut self, raws: &[Vec<u8>], point: ParentPoint) -> Result<()> {
+        let mut winners = BTreeMap::new();
+        let mut ordered = Vec::with_capacity(raws.len());
+        for raw in raws {
+            let (signed, _) = SignedUcaRegistrationV1::decode_command(raw)?;
+            let hash: Hash = Sha256::digest(raw).into();
+            winners.insert(signed.intent.identity.as_str().to_owned(), hash);
+            ordered.push(hash);
+        }
+        self.observed_batch_size = self.observed_batch_size.max(ordered.len());
         for _ in 0..self.entries.len() {
-            let entry = self.entries.pop_front().expect("registration entry");
-            if entry.identity != signed.intent.identity {
-                self.entries.push_back(entry);
-            } else if entry.hash != hash {
-                self.record(entry.hash, RegistrationStatusV1::IdentityAlreadyRegistered);
+            let entry = self.pop();
+            match winners.get(entry.identity.as_str()) {
+                None => self.push(entry),
+                Some(winner) if winner != &entry.hash => {
+                    self.record(entry.hash, RegistrationStatusV1::IdentityAlreadyRegistered)
+                }
+                _ => (),
             }
         }
-        self.record(
-            hash,
-            RegistrationStatusV1::Finalized {
-                height: point.height,
-                block_hash: point.block_hash,
-            },
-        );
+        for hash in ordered {
+            self.record(
+                hash,
+                RegistrationStatusV1::Finalized {
+                    height: point.height,
+                    block_hash: point.block_hash,
+                },
+            );
+        }
         Ok(())
     }
 }
@@ -90,18 +116,12 @@ impl RpcLifecycle {
         now: Instant,
     ) -> Result<()> {
         let vote = self.node.controller.context();
+        let context = self.node.business_context(vote.height);
         ensure!(
-            uca_registration::is_profile(&self.node.business_context(vote.height)),
+            uca_registration::is_profile(&context),
             "native registration rules are not active"
         );
         let (signed, command) = SignedUcaRegistrationV1::decode_command(raw)?;
-        ensure!(
-            command == novovm_protocol::uca_registration::RegistrationCommand::Register
-                || uca_registration::supports_numbered_registration(
-                    &self.node.business_context(vote.height)
-                ),
-            "number claims are not active"
-        );
         ensure!(
             signed.intent.chain_id == vote.chain_id
                 && signed.intent.genesis == vote.genesis_config_commitment,
@@ -116,6 +136,16 @@ impl RpcLifecycle {
         ) {
             return Ok(());
         }
+        ensure!(
+            match command {
+                novovm_protocol::uca_registration::RegistrationCommand::Register => true,
+                novovm_protocol::uca_registration::RegistrationCommand::ClaimNumber =>
+                    uca_registration::supports_numbered_registration(&context),
+                novovm_protocol::uca_registration::RegistrationCommand::ClaimOrigin =>
+                    uca_registration::supports_origin_registration(&context),
+            },
+            "number claims are not active"
+        );
         if !(signed.intent.valid_from_height..signed.intent.valid_until_height)
             .contains(&vote.height)
         {
@@ -130,11 +160,20 @@ impl RpcLifecycle {
                 });
             return Ok(());
         }
-        if queue.entries.len() == MAX_IN_FLIGHT {
+        let origin_enabled = uca_registration::supports_origin_registration(&context);
+        let capacity = if origin_enabled {
+            self.batch_size.max(MAX_IN_FLIGHT)
+        } else {
+            MAX_IN_FLIGHT
+        };
+        let full_bytes = origin_enabled
+            && raw.len() + queue.queued_bytes
+                > super::super::uca_body_byte_limit(super::super::NATIVE_ASSET_MAX_ROWS);
+        if queue.entries.len() >= capacity || full_bytes {
             queue.record(hash, RegistrationStatusV1::RetryQueueFull);
             anyhow::bail!("registration queue full; retry the same signed request");
         }
-        queue.entries.push_back(RegistrationIntake {
+        queue.push(RegistrationIntake {
             hash,
             identity: signed.intent.identity,
             raw: raw.to_vec(),
@@ -164,21 +203,16 @@ impl RpcLifecycle {
             round: self.node.controller.round(),
             source: None,
         };
-        let mut may_offer =
-            self.offered != Some(position) && self.node.controller.is_local_leader()?;
+        let may_offer = self.offered != Some(position) && self.node.controller.is_local_leader()?;
         // The original pipeline offers exactly one background permit.
         let mut may_verify = !self
             .registrations
             .entries
             .iter()
             .any(|entry| entry.ticket.is_some());
-        let mut offered = false;
+        let batch = uca_registration::supports_origin_registration(&context);
         for _ in 0..self.registrations.entries.len() {
-            let mut work = self
-                .registrations
-                .entries
-                .pop_front()
-                .expect("registration entry");
+            let mut work = self.registrations.pop();
             if vote.height >= work.valid_until_height {
                 self.registrations
                     .record(work.hash, RegistrationStatusV1::OutsideValidityWindow);
@@ -191,7 +225,7 @@ impl RpcLifecycle {
                 parent,
                 &mut may_verify,
             )? {
-                self.registrations.entries.push_back(work);
+                self.registrations.push(work);
                 continue;
             }
             if !work.verified {
@@ -200,29 +234,84 @@ impl RpcLifecycle {
             if work.broadcast {
                 self.poll_registration_fanout(&mut work, now)?;
             }
-            if let Some(context) = if may_offer {
-                self.proposal_context(position)?
-            } else {
-                None
-            } {
-                let message = Arc::new(Message::Body {
-                    context,
-                    raw_transactions: vec![work.raw.clone()],
-                });
-                if self.node.controller.offer(&message)? {
-                    self.offer = Some(LocalOffer {
-                        position,
-                        message,
-                        hashes: vec![work.hash],
-                    });
-                    self.offered = Some(position);
-                    may_offer = false;
-                    offered = true;
-                }
-            }
-            self.registrations.entries.push_back(work);
+            self.registrations.push(work);
         }
-        Ok(offered)
+        if !may_offer {
+            return Ok(false);
+        }
+        let limit = if batch {
+            self.batch_size.min(
+                self.node.pipeline.capture_budget().keys
+                    / uca_registration::ORIGIN_REGISTRATION_ROW_KEYS,
+            )
+        } else {
+            1
+        };
+        if limit == 0 {
+            return Ok(false);
+        }
+        let mut identities = std::collections::BTreeSet::new();
+        let mut selected = Vec::new();
+        let mut hashes = Vec::new();
+        let mut bytes = 0;
+        let body_limit = super::super::uca_body_byte_limit(super::super::NATIVE_ASSET_MAX_ROWS);
+        for row in &self.registrations.entries {
+            if !row.verified
+                || row.parent != Some(parent)
+                || identities.contains(row.identity.as_str())
+            {
+                continue;
+            }
+            if bytes + row.raw.len() > body_limit || selected.len() == limit {
+                break;
+            }
+            bytes += row.raw.len();
+            identities.insert(row.identity.as_str());
+            selected.push(&row.raw);
+            hashes.push(row.hash);
+        }
+        if selected.is_empty() {
+            return Ok(false);
+        }
+        // Under backlog, give the existing verification worker a short chance to
+        // finish the next distinct identity. A lone ready request never waits.
+        if batch
+            && selected.len() < limit
+            && self
+                .registrations
+                .entries
+                .iter()
+                .any(|row| !row.verified && !identities.contains(row.identity.as_str()))
+        {
+            let gathering = &mut self.registrations.gathering;
+            if gathering.is_none_or(|(seen, _)| seen != position) {
+                *gathering = Some((position, now));
+            }
+            if gathering.is_some_and(|(_, since)| {
+                now.saturating_duration_since(since) < Duration::from_millis(50)
+            }) {
+                return Ok(false);
+            }
+        }
+        let raw_transactions = selected.into_iter().cloned().collect();
+        let Some(context) = self.proposal_context(position)? else {
+            return Ok(false);
+        };
+        let message = Arc::new(Message::Body {
+            context,
+            raw_transactions,
+        });
+        if !self.node.controller.offer(&message)? {
+            return Ok(false);
+        }
+        self.offer = Some(LocalOffer {
+            position,
+            message,
+            hashes,
+        });
+        self.offered = Some(position);
+        self.registrations.gathering = None;
+        Ok(true)
     }
 
     /// Return true when verification finished, including an unsuccessful result.

@@ -186,6 +186,7 @@ impl ResidentNode {
             initial,
         )?;
         pipeline.business_schedule = schedule;
+        pipeline.origin_trust = registration_origin_trust(&config, &template, &validators);
         #[cfg(feature = "iroh-transport")]
         let transport_identity = identities.transport.clone();
         let result = start_native(
@@ -502,6 +503,38 @@ fn pipeline_config(config: &ResidentConfig) -> PipelineConfig {
     }
 }
 
+// Call only after the initialization owner has verified the original material.
+fn registration_origin_trust(
+    config: &ResidentConfig,
+    template: &BatchContext,
+    validators: &Arc<ValidatorSet>,
+) -> Option<Arc<super::business::uca_registration_origin::RegistrationOriginTrust>> {
+    use sha2::{Digest, Sha256};
+    let material = config.uca_initialization.as_ref()?;
+    let (domain, genesis_parent) =
+        native_genesis_anchor(template, config.genesis.validator_epoch, validators);
+    let mut genesis_identities = material
+        .identities
+        .iter()
+        .map(|entry| {
+            (
+                entry.uca_id.clone(),
+                Sha256::digest(&entry.identity_public_key).into(),
+            )
+        })
+        .collect::<Vec<_>>();
+    genesis_identities.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Some(Arc::new(
+        super::business::uca_registration_origin::RegistrationOriginTrust {
+            domain,
+            genesis_parent,
+            validators: validators.clone(),
+            policy: config.genesis.policy.clone(),
+            genesis_identities,
+        },
+    ))
+}
+
 fn native_genesis_anchor(
     template: &BatchContext,
     validator_epoch: u64,
@@ -582,6 +615,7 @@ pub fn review_existing_activation(
         initial,
     )?;
     pipeline.business_schedule = Some(schedule.clone());
+    pipeline.origin_trust = registration_origin_trust(&config, &template, &validators);
     let check = (|| {
         let mut progress = open_native_progress(&config, &pipeline, &template, validators, signer)?;
         let head = progress

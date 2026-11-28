@@ -27,6 +27,10 @@ pub(crate) struct VerifiedHeader {
 }
 
 impl VerifiedHeader {
+    pub(crate) fn transaction_count(&self) -> u64 {
+        self.statement.transaction_count
+    }
+
     pub(crate) fn point(&self) -> ParentPoint {
         self.point
     }

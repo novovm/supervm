@@ -15,8 +15,9 @@ pub(crate) fn bind_rules(hash: &mut Sha256) {
 }
 
 pub(crate) fn enabled(body: &BatchContext) -> bool {
-    body.semantic_version == uca_registration::NUMBERED_REGISTRATION_SEMANTIC_VERSION
-        && uca_registration::supports_numbered_registration(body)
+    (body.semantic_version == uca_registration::NUMBERED_REGISTRATION_SEMANTIC_VERSION
+        && uca_registration::supports_numbered_registration(body))
+        || uca_registration::supports_origin_registration(body)
 }
 
 fn local_utc_ms() -> Option<u64> {

@@ -749,7 +749,7 @@ fn valid_uca_id(value: &str) -> bool {
 
 /// NOT signature verification. Called only after all original ML-DSA approvals
 /// pass; the separate proof type prevents treating this digest as SignatureV1.
-fn verified_initialization_commitment(manifest: &[u8], identity_key: &[u8]) -> NodeHash {
+pub(crate) fn verified_initialization_commitment(manifest: &[u8], identity_key: &[u8]) -> NodeHash {
     let mut h = Sha256::new();
     h.update(b"NOVOVM/identity-and-asset/verified-initialization-commitment/v3\0");
     h.update((manifest.len() as u64).to_be_bytes());

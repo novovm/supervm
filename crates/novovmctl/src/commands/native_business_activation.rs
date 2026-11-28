@@ -39,7 +39,7 @@ pub struct Args {
     /// Original binary finalized header for the last block before the upgrade.
     #[arg(long)]
     finalized_anchor: PathBuf,
-    /// V6 enables device replacement. V7 also enables numeric UCA registration and certified block time.
+    /// V6 enables device replacement, V7 sequential numbers and certified time, V8 first-authorization position numbers.
     #[arg(long, default_value_t = 6)]
     target_semantic_version: u32,
     #[command(subcommand)]

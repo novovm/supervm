@@ -114,11 +114,19 @@ fn connect(
             protocol: config.genesis.protocol_commitment,
             validators,
         },
-        DecodeLimits {
-            transactions: 2,
-            transaction_bytes: MAX_SIGNED_SPEND_BYTES,
-            body_bytes: 2 * MAX_SIGNED_SPEND_BYTES,
-            message_bytes: 512 * 1024,
+        if config
+            .business_activation
+            .as_ref()
+            .is_some_and(|bundle| bundle.activation.next.semantic_version == 8)
+        {
+            native_decode_limits(config.batch_size, true)
+        } else {
+            DecodeLimits {
+                transactions: 2,
+                transaction_bytes: MAX_SIGNED_SPEND_BYTES,
+                body_bytes: 2 * MAX_SIGNED_SPEND_BYTES,
+                message_bytes: 512 * 1024,
+            }
         },
         LaneLimits {
             receive: ReassemblyLimits {
@@ -445,6 +453,19 @@ fn actual_numbered_uca_registration_login_and_recovery() -> Result<()> {
 }
 
 #[test]
+#[ignore = "four isolated validators, origin numbering, historical authorization and offline login"]
+fn actual_uca_origin_batch_registration_and_login() -> Result<()> {
+    run_native_uca_service_fixture_with_versioned(
+        false,
+        None,
+        None,
+        false,
+        false,
+        FixtureFlow::Origin,
+    )
+}
+
+#[test]
 #[ignore = "qualified AOEM; real four-service proportional-fee publication/replay and original RocksDB cold recovery"]
 fn actual_native_proportional_fee_respend_and_cold_recovery() -> Result<()> {
     use crate::native_pipeline::business::direct_nov_fee::{
@@ -529,6 +550,7 @@ enum FixtureFlow {
     ApplicationV3,
     ActivationV2,
     Numbered,
+    Origin,
 }
 
 fn run_native_uca_service_fixture_with_versioned(
@@ -597,7 +619,7 @@ fn run_native_uca_service_fixture_with_versioned(
             genesis_config_commitment: [0; 32],
             // The opt-in offline client checks the wall-clock freshness of a
             // newly initialized isolated chain. Keep the historical fixture clock otherwise.
-            timestamp_unix_ms: if flow == FixtureFlow::Numbered {
+            timestamp_unix_ms: if matches!(flow, FixtureFlow::Numbered | FixtureFlow::Origin) {
                 // A real restart with a checkpoint already older than the app's one-hour login policy.
                 wall_ms()?
                     .checked_sub(7_200_000)
@@ -913,7 +935,10 @@ fn run_native_uca_service_fixture_with_versioned(
         };
     let signer = runtime.asset_spend_signer_v3()?;
     let transfer = signer.sign(intent(0, 1, 100, 1)?, &keys[2].0, &keys[2].1)?;
-    if matches!(flow, FixtureFlow::ActivationV2 | FixtureFlow::Numbered) {
+    if matches!(
+        flow,
+        FixtureFlow::ActivationV2 | FixtureFlow::Numbered | FixtureFlow::Origin
+    ) {
         assert_eq!(configs[0].uca_initialization.as_ref().unwrap().version, 2);
         assert!(!nodes[0].supports_application());
         send(&mut nodes, &mut clients[ingress], &transfer, 0, 1)?;
@@ -925,7 +950,8 @@ fn run_native_uca_service_fixture_with_versioned(
             nodes,
             clients,
             client_identity,
-            flow == FixtureFlow::Numbered,
+            flow,
+            (&keys[4].0, &keys[4].1),
         );
     }
     let make_batch = |spends: &[SignedAssetSpendV3]| -> Result<Arc<AssetSpendBatchV3>> {

@@ -86,6 +86,7 @@ pub fn run(
         initial,
     )?;
     pipeline.business_schedule = Some(schedule.clone());
+    pipeline.origin_trust = registration_origin_trust(&config, &template, &validators);
     let replay = (|| {
         let mut progress = open_native_progress(
             &config,

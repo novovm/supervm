@@ -128,6 +128,9 @@ impl std::fmt::Debug for CandidateInput {
 }
 
 pub(crate) struct PrepareRequest {
+    pub origin_trust: Option<
+        Arc<crate::native_pipeline::business::uca_registration_origin::RegistrationOriginTrust>,
+    >,
     pub raw_transactions: CandidateInput,
     pub context: BatchContext,
     pub policy: DirectNovFeePolicy,
@@ -512,8 +515,6 @@ fn prepare(
 ) -> Result<NovTransferPlan> {
     domain_matches(config.domain, &request.context)?;
     if let CandidateInput::Registration(BatchSource::Raw(raw)) = request.raw_transactions {
-        let [proof] = <[Vec<u8>; 1]>::try_from(raw)
-            .map_err(|_| anyhow::anyhow!("registration candidate requires one proof"))?;
         if registration_facade.is_none() {
             let library = novovm_exec::resident::AoemLibrarySelection::new(
                 &config.library,
@@ -523,16 +524,16 @@ fn prepare(
             )?;
             *registration_facade = Some(library.open_wire_facade()?);
         }
-        return crate::native_pipeline::business::uca_registration::RegistrationPlan::prepare(
-            proof,
+        return crate::native_pipeline::business::uca_registration::RegistrationPlan::prepare_batch(
+            raw,
             request.context,
             &request.policy,
             config.plan,
             registration_facade
                 .as_ref()
                 .context("registration verifier unavailable")?,
-        )
-        .map(NovTransferPlan::Registration);
+            request.origin_trust.as_deref(),
+        );
     }
     let body = authenticate(
         session,
@@ -918,27 +919,42 @@ fn admit_application_rows(
     })
 }
 
+fn registration_result(
+    executed: crate::native_pipeline::business::uca_registration::ExecutedRegistration,
+    config: &ComputeConfig,
+    rows: usize,
+) -> Result<ComputedCandidate> {
+    Ok(ComputedCandidate {
+        packet: PreparedCandidate::from_registration_executed(executed, config.packet)?,
+        observation: ExecutionObservation {
+            apfl_view_transactions: 0,
+            components: rows,
+            credit_only_accounts: 0,
+            recomputed_transactions: rows,
+            gpu_rows: 0,
+            gpu_waves: 0,
+            peak_callbacks: 0,
+        },
+        seed: None,
+    })
+}
+
 fn execute(
     session: &mut ComputeSession,
     config: &ComputeConfig,
     input: NovCapturedInput,
 ) -> Result<ComputedCandidate> {
     domain_matches(config.domain, input.plan().context())?;
-    if let NovCapturedInput::Registration(input) = input {
-        return Ok(ComputedCandidate {
-            packet: PreparedCandidate::from_registration_executed(input.execute()?, config.packet)?,
-            observation: ExecutionObservation {
-                apfl_view_transactions: 0,
-                components: 1,
-                credit_only_accounts: 0,
-                recomputed_transactions: 1,
-                gpu_rows: 0,
-                gpu_waves: 0,
-                peak_callbacks: 0,
-            },
-            seed: None,
-        });
-    }
+    let rows = input.plan().transaction_count();
+    let input = match input {
+        NovCapturedInput::Registration(row) => {
+            return registration_result(row.execute()?, config, rows)
+        }
+        NovCapturedInput::OriginRegistration(batch) => {
+            return registration_result(batch.execute()?, config, rows)
+        }
+        other => other,
+    };
     if let NovCapturedInput::Application(input) = input {
         let rows = input.plan().transaction_count();
         let executed = input.execute(session, config.timeout)?;

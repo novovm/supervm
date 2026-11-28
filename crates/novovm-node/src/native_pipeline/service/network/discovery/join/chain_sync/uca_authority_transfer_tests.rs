@@ -197,13 +197,12 @@ fn verified_uca_number_crosses_authenticated_udp() -> Result<()> {
         env::var_os("NOVOVM_UCA_NUMBER_REVIEW").context("independent number review path")?,
     );
     let review_pin = env::var("NOVOVM_UCA_NATIVE_SDK_REVIEW_SHA256")?;
-    let expected: u64 = env::var("NOVOVM_UCA_EXPECTED_NUMBER")?.parse()?;
-    let wrong = expected.checked_add(1).context("invalid expected number")?;
+    let decimal = env::var("NOVOVM_UCA_EXPECTED_NUMBER")?;
     let proof_path = PathBuf::from(
         env::var_os("NOVOVM_UCA_NUMBER_PROOF").context("four-validator number proof")?,
     );
     let proof = read_cache_file(&proof_path, MAX_UCA_NUMBER_PROOF_BYTES)?;
-    let mapping = proof.starts_with(b"NVUCAM01");
+    let mapping = proof.starts_with(b"NVUCAM01") || proof.starts_with(b"NVUCAM02");
     let limit = if mapping {
         MAX_UCA_NUMBER_MAPPING_BYTES
     } else {
@@ -231,6 +230,50 @@ fn verified_uca_number_crosses_authenticated_udp() -> Result<()> {
     let first = deliver(&one)?;
     let second = deliver(&two)?;
     let mut sdk = InstalledUcaAuthority::open(&profile_path, &pin)?;
+    // The application's expected decimal number selects the namespace independently of the object.
+    if let Ok(expected) = decimal.parse::<novovm_protocol::uca_number::UcaOriginV1>() {
+        let mut wrong = expected;
+        wrong.index ^= 1;
+        let (height, root, rejected) = if mapping {
+            let mut review: uca_number_proof::UcaOriginMappingReviewV1 =
+                read_review(&review_path, &review_pin)?;
+            ensure!(
+                review.origin.is_none_or(|origin| origin == expected),
+                "unexpected independently pinned origin"
+            );
+            let result = sdk.verify_transferred_origin_mapping(&review, first)?;
+            assert_eq!(result.number, expected);
+            assert_eq!(result.height, review.height.get());
+            assert_eq!(result.identity, review.identity);
+            review.origin = Some(wrong);
+            let rejected = sdk
+                .verify_transferred_origin_mapping(&review, second)
+                .unwrap_err();
+            (result.height, result.state_root, rejected)
+        } else {
+            let review: UcaAuthorityReviewV1 = read_review(&review_path, &review_pin)?;
+            let result = sdk.verify_transferred_origin(&review, expected, first)?;
+            assert_eq!(result.number, expected);
+            assert_eq!(result.authority.height, review.height.get());
+            assert_eq!(result.authority.claim, review.claim);
+            let rejected = sdk
+                .verify_transferred_origin(&review, wrong, second)
+                .unwrap_err();
+            (
+                result.authority.height,
+                result.authority.state_root,
+                rejected,
+            )
+        };
+        println!("offline_origin_udp height={height} number={expected} origin_height={} origin_index={} wrong_number={wrong} rejected={rejected:#} root={} bytes={} sha256={:x} magic={}", expected.height, expected.index, hex(&root), proof.len(), Sha256::digest(&proof), std::str::from_utf8(&proof[..8])?);
+        return Ok(());
+    }
+    let expected: u64 = decimal.parse()?;
+    ensure!(
+        expected.to_string() == decimal,
+        "noncanonical expected legacy number"
+    );
+    let wrong = expected.checked_add(1).context("invalid expected number")?;
     let (height, state_root, rejected) = if mapping {
         let mut review: UcaNumberMappingReviewV1 = read_review(&review_path, &review_pin)?;
         ensure!(

@@ -1,3 +1,4 @@
+mod origin_lookup;
 use super::*;
 use crate::native_pipeline::consensus::statement::{finalized_header, ReceiptFinalityProof};
 use novovm_protocol::native_query::{ArchiveChunk, ArchiveSelector, ARCHIVE_CHUNK_BYTES};
@@ -10,6 +11,7 @@ use sha2::{Digest, Sha256};
 pub(in super::super) struct ArchiveQueries {
     reading: Option<(u64, ProofKind, ArchiveRead)>,
     completed: Option<Completed>,
+    auto: origin_lookup::Locators,
 }
 
 struct Completed {
@@ -17,6 +19,7 @@ struct Completed {
     kind: ProofKind,
     expires: Instant,
     proof: Option<EncodedProof>,
+    material: Option<novovm_protocol::native_query::UcaOriginMaterialV1>,
 }
 
 struct EncodedProof {
@@ -28,6 +31,7 @@ struct EncodedProof {
 pub(super) enum ProofKind {
     AssetReceipt,
     FinalizedHeader,
+    OriginMaterial,
 }
 
 impl ArchiveQueries {
@@ -40,6 +44,7 @@ impl ArchiveQueries {
             self.completed = None;
         }
         let Some((height, kind, read)) = &mut self.reading else {
+            self.auto.poll(node, now);
             return;
         };
         let block = match read.poll(&node.pipeline) {
@@ -47,12 +52,20 @@ impl ArchiveQueries {
             Ok(Some(block)) => block,
             Err(_) => None,
         };
+        let material = if *kind == ProofKind::OriginMaterial {
+            block
+                .as_ref()
+                .and_then(|block| original_registration_material(block).ok())
+        } else {
+            None
+        };
         let proof = block.and_then(|block| {
             let bytes = match kind {
                 ProofKind::AssetReceipt => {
                     ReceiptFinalityProof::from_archive(&block).and_then(|proof| proof.encode())
                 }
                 ProofKind::FinalizedHeader => finalized_header::encode(&block),
+                ProofKind::OriginMaterial => return None,
             }
             .ok()?;
             Some(EncodedProof {
@@ -65,6 +78,7 @@ impl ArchiveQueries {
             kind: *kind,
             expires: now + Duration::from_secs(30),
             proof,
+            material,
         });
         self.reading = None;
     }
@@ -100,29 +114,150 @@ impl ArchiveQueries {
             return match kind {
                 ProofKind::AssetReceipt => Answer::ReceiptProof(chunk),
                 ProofKind::FinalizedHeader => Answer::FinalizedHeader(chunk),
+                ProofKind::OriginMaterial => return unavailable,
             };
         }
         if request.offset != 0 {
             return unavailable;
         }
-        let busy = Answer::Error(QueryError::Busy);
+        self.start(node, request.height, kind)
+    }
+
+    pub(super) fn origin(
+        &mut self,
+        node: &ResidentNode,
+        identity: &novovm_protocol::native_query::UcaIdentityIdV1,
+        height: u64,
+    ) -> Answer {
+        use novovm_protocol::{
+            native_query::UcaOriginMaterialV1 as Material, uca_number::UcaOriginV1,
+        };
+        if height == 0 {
+            let Some(trust) = &node.pipeline.origin_trust else {
+                return Answer::Error(QueryError::Unavailable);
+            };
+            let value = trust
+                .genesis_identities
+                .binary_search_by(|(name, _)| name.as_str().cmp(identity.as_str()))
+                .ok()
+                .and_then(|rank| {
+                    Some(Material::Genesis {
+                        origin: UcaOriginV1 {
+                            height: 0,
+                            index: rank.try_into().ok()?,
+                        },
+                        primary_key_digest: trust.genesis_identities[rank].1,
+                    })
+                })
+                .unwrap_or(Material::Missing);
+            return Answer::UcaOriginMaterial(value);
+        }
+        if let Some(done) = self
+            .completed
+            .as_ref()
+            .filter(|done| done.kind == ProofKind::OriginMaterial && done.height == height)
+        {
+            return match &done.material {
+                None => Answer::Error(QueryError::Unavailable),
+                Some(value @ Material::Registration { intent, .. })
+                    if &intent.identity == identity =>
+                {
+                    Answer::UcaOriginMaterial(value.clone())
+                }
+                Some(_) => Answer::UcaOriginMaterial(Material::Missing),
+            };
+        }
+        match self.start(node, height, ProofKind::OriginMaterial) {
+            Answer::Error(QueryError::Busy) => Answer::UcaOriginMaterial(Material::Pending),
+            other => other,
+        }
+    }
+
+    pub(super) fn origin_auto(
+        &mut self,
+        node: &ResidentNode,
+        identity: &novovm_protocol::native_query::UcaIdentityIdV1,
+        now: Instant,
+    ) -> Answer {
+        use novovm_protocol::native_query::UcaOriginMaterialV1 as Material;
+        match self.origin(node, identity, 0) {
+            Answer::UcaOriginMaterial(Material::Missing) => (),
+            answer => return answer,
+        }
         if self.reading.is_some() {
+            return Answer::UcaOriginMaterial(Material::Pending);
+        }
+        self.auto.answer(node, identity, now)
+    }
+
+    fn start(&mut self, node: &ResidentNode, height: u64, kind: ProofKind) -> Answer {
+        let unavailable = Answer::Error(QueryError::Unavailable);
+        let busy = Answer::Error(QueryError::Busy);
+        if self.reading.is_some() || self.auto.running() {
             return busy;
         }
         let core = &node.controller;
-        let Some(head) = core.head().filter(|head| request.height <= head.height) else {
+        let Some(head) = core.head().filter(|head| height <= head.height) else {
             return unavailable;
         };
-        let Ok(read) = ArchiveRead::new(
-            request.height,
-            head,
-            core.context(),
-            node.validators.clone(),
-        ) else {
+        let Ok(read) = ArchiveRead::new(height, head, core.context(), node.validators.clone())
+        else {
             return unavailable;
         };
         self.completed = None;
-        self.reading = Some((request.height, kind, read));
+        self.reading = Some((height, kind, read));
         busy
     }
+}
+
+// Only the original Register command may identify an account birth. No signature
+// or unrelated row is exposed. The client independently verifies the receipt/QC.
+fn original_registration_material(
+    block: &crate::native_pipeline::consensus::ArchiveBlock,
+) -> Result<novovm_protocol::native_query::UcaOriginMaterialV1> {
+    use crate::native_pipeline::business::uca_registration as business;
+    use novovm_protocol::{
+        native_query::UcaOriginMaterialV1 as Material, uca_number::UcaOriginV1,
+        uca_registration::SignedUcaRegistrationV1,
+    };
+    let stored = block.stored();
+    let [row] = stored.raw_transactions() else {
+        return Ok(Material::Missing);
+    };
+    if !row.starts_with(b"NUIR\x01\x41") {
+        return Ok(Material::Missing);
+    }
+    let signed = SignedUcaRegistrationV1::decode(row)?;
+    let context = stored.context();
+    if !business::is_profile(context) {
+        return Ok(Material::Missing);
+    }
+    let [receipt] = stored.receipt_bytes() else {
+        return Ok(Material::Missing);
+    };
+    let digest = Sha256::digest(signed.intent.signing_bytes()?).into();
+    let original_number = match context.semantic_version {
+        business::REGISTRATION_SEMANTIC_VERSION | business::DEVICE_REPLACEMENT_SEMANTIC_VERSION
+            if *receipt == business::receipt(digest) =>
+        {
+            None
+        }
+        business::NUMBERED_REGISTRATION_SEMANTIC_VERSION if receipt.len() == 45 => {
+            let number = u64::from_be_bytes(receipt[37..].try_into()?);
+            ensure!(
+                *receipt == business::numbered_receipt(digest, number),
+                "original registration receipt differs"
+            );
+            Some(number)
+        }
+        _ => return Ok(Material::Missing),
+    };
+    Ok(Material::Registration {
+        origin: UcaOriginV1 {
+            height: context.height,
+            index: 0,
+        },
+        intent: signed.intent,
+        original_number,
+    })
 }

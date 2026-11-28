@@ -78,6 +78,7 @@ pub(crate) fn context(root: NodeHash) -> BatchContext {
 
 fn unverified_request(marker: u8) -> PrepareRequest {
     PrepareRequest {
+        origin_trust: None,
         raw_transactions: vec![vec![marker; 64]].into(),
         context: context(empty_root()),
         policy: policy(),
@@ -314,6 +315,7 @@ fn real_integer_lane_does_not_block_authentication_and_drains_accepted_work() ->
     let memory = Memory(update.nodes().clone());
     let raw = signed(1, 100);
     let request = || PrepareRequest {
+        origin_trust: None,
         raw_transactions: vec![raw.clone()].into(),
         context: context(update.root()),
         policy: policy(),
@@ -452,6 +454,7 @@ fn real_resident_owner_authenticates_and_executes_repeated_owned_captures() -> R
     let memory = Memory(update.nodes().clone());
     let raw_transactions = vec![signed(1, 100), signed(2, 200)];
     let make_request = || PrepareRequest {
+        origin_trust: None,
         raw_transactions: raw_transactions.clone().into(),
         context: context(update.root()),
         policy: policy(),

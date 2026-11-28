@@ -1169,10 +1169,8 @@ impl RpcLifecycle {
             .as_ref()
             .filter(|block| block.stored().is_registration())
         {
-            let [raw] = block.stored().raw_transactions() else {
-                anyhow::bail!("published registration must have one proof");
-            };
-            self.registrations.publish(raw, point)?;
+            self.registrations
+                .publish(block.stored().raw_transactions(), point)?;
             self.indexed_height = point.height;
             self.archive_projection_blocks = self.archive_projection_blocks.saturating_add(1);
             self.archive = None;

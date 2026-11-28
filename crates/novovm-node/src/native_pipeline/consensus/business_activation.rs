@@ -157,6 +157,7 @@ pub fn review_activation_for(
         uca_registration::NUMBERED_REGISTRATION_SEMANTIC_VERSION => {
             numbered_rules(&genesis.policy)?
         }
+        uca_registration::ORIGIN_REGISTRATION_SEMANTIC_VERSION => origin_rules(&genesis.policy)?,
         _ => anyhow::bail!("unsupported target business version"),
     };
     ensure!(
@@ -245,6 +246,15 @@ fn numbered_rules(policy: &DirectNovFeePolicy) -> Result<BusinessRules> {
     })
 }
 
+fn origin_rules(policy: &DirectNovFeePolicy) -> Result<BusinessRules> {
+    Ok(BusinessRules {
+        program: uca_registration::origin_program_id(),
+        semantic_version: uca_registration::ORIGIN_REGISTRATION_SEMANTIC_VERSION,
+        effects: uca_registration::origin_effect_contract(policy)?,
+        receipts: uca_registration::origin_receipt_codec(),
+    })
+}
+
 pub(crate) struct BusinessSchedule {
     pub(super) genesis_timestamp_ms: u64,
     genesis_rules: BusinessRules,
@@ -309,6 +319,7 @@ impl BusinessSchedule {
             registration_rules(policy)?,
             replacement_rules(policy)?,
             numbered_rules(policy)?,
+            origin_rules(policy)?,
         ];
         let mut history = Vec::new();
         let mut cursor = Some(config);

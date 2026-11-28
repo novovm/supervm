@@ -11,14 +11,20 @@ fn put(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub(super) enum Payload<'a> {
+    Authority {
+        state: &'a StateNodes,
+        rejected: &'a UcaAuthorityClaimV1,
+    },
+    Origin(novovm_protocol::native_query::UcaOriginMaterialV1),
+}
 pub(super) struct Evidence<'a> {
     pub statement: &'a UcaAuthorityStatementV1,
-    pub state: &'a StateNodes,
+    pub payload: Payload<'a>,
     pub header: &'a [u8],
     pub parent: ParentPoint,
     pub config: &'a ResidentConfig,
     pub set_hash: NodeHash,
-    pub rejected: &'a UcaAuthorityClaimV1,
     pub label: &'a str,
 }
 
@@ -85,24 +91,11 @@ impl Evidence<'_> {
                 }
             }
         }))?;
-        let review = |claim: &UcaAuthorityClaimV1| {
-            serde_json::to_vec(&serde_json::json!({
-                "height":s.height,"max_age_ms":MAX_AGE_MS,"claim":claim
-            }))
-        };
-        let expected = review(&s.claim)?;
-        let rejected = review(self.rejected)?;
         let hex = crate::native_pipeline::service::rpc::hex;
         let pin = |bytes: &[u8]| format!("{:x}", sha2::Sha256::digest(bytes));
         let profile_path = dir.join("profile.json");
-        let review_path = dir.join("review.json");
-        let rejected_path = dir.join("rejected.json");
         put(&profile_path, &profile)?;
-        put(&review_path, &expected)?;
-        put(&rejected_path, &rejected)?;
         let prover_home = dir.join("prover-state");
-        let verifier_home = dir.join("verifier-state");
-        fs::create_dir(&verifier_home)?;
         let cache = prover_home
             .join("NOVOVM/native-discovery")
             .join(format!(
@@ -116,10 +109,32 @@ impl Evidence<'_> {
                 self.parent.height,
                 pin(&serde_json::to_vec(&self.parent)?)
             ));
-        let state = cache.join("state-nodes");
-        fs::create_dir_all(&state)?;
+        fs::create_dir_all(&cache)?;
         put(&cache.join(format!("{:020}.proof", s.height)), self.header)?;
-        for (hash, value) in &self.state.0 {
+        let (nodes, rejected) = match &self.payload {
+            Payload::Origin(material) => {
+                put(&dir.join("material.json"), &serde_json::to_vec(material)?)?;
+                println!("historical UCA registration metadata and certified parent/header exported from H{}", s.height);
+                return Ok(());
+            }
+            Payload::Authority { state, rejected } => (state, rejected),
+        };
+        let review = |claim: &UcaAuthorityClaimV1| {
+            serde_json::to_vec(&serde_json::json!({
+                "height":s.height,"max_age_ms":MAX_AGE_MS,"claim":claim
+            }))
+        };
+        let expected = review(&s.claim)?;
+        let rejected = review(rejected)?;
+        let review_path = dir.join("review.json");
+        let rejected_path = dir.join("rejected.json");
+        put(&review_path, &expected)?;
+        put(&rejected_path, &rejected)?;
+        let verifier_home = dir.join("verifier-state");
+        fs::create_dir(&verifier_home)?;
+        let state = cache.join("state-nodes");
+        fs::create_dir(&state)?;
+        for (hash, value) in &nodes.0 {
             put(&state.join(format!("{}.node", hex(hash))), value)?;
         }
         let proof_path = dir.join("authority.proof");

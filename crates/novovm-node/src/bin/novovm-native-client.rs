@@ -5,7 +5,11 @@ use std::{env, path::Path};
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    const USAGE: &str = "usage: novovm-native-client <client-config.json> status | query <request.nvquery> | submit <signed-batch.nuapfl> | submit-registration <signed.nuir> | registration-status <signed.nuir> | submit-application <signed.nuap> | application-status <signed.nuap> | consensus-proposal <height> <round> <tx-hash> [--legacy] | activation-anchor <height> <output> | verified-receipt <trusted-parent.json> <tx-hash>\n       novovm-native-client <installed-discovery-profile.json> discover [profile-sha256] | discover-verified-receipt <tx-hash> [profile-sha256 [--existing-identity]] [--height N | --lookup-height] [--export-proof FILE] | verify-receipt-proof <profile-sha256> <tx-hash> <height> <proof> | check-installed-profile <profile-sha256> | sync-chain | sync-state | follow-state [profile-sha256] | follow-state <profile-sha256> --public-read-max-state-nodes <limit> [absolute-stop-file] | activation-parent <height> <profile-sha256> <output> | verify-uca-execution <profile-sha256> <archive.bin> | prove-uca-authority <profile-sha256> <review.json> <review-sha256> <output> | verify-uca-authority <profile-sha256> <review.json> <review-sha256> <proof> | prove-uca-number or verify-uca-number <profile-sha256> <review.json> <review-sha256> <expected-decimal-number> <proof-file> | prove-uca-number-mapping or verify-uca-number-mapping <profile-sha256> <mapping-review.json> <review-sha256> <proof-file> | serve-read-snapshot or serve-public-read-snapshot <profile-sha256> <height> <max-state-nodes> <serve-seconds> [verify-seconds=300] | run-public-read-snapshot <profile-sha256> <height> <max-state-nodes> [absolute-stop-file]\n       novovm-native-client <bootstrap-config.json> run-discovery-bootstrap <config-sha256>";
+    const USAGE: &str = "usage: novovm-native-client <client-config.json> status | origin-material <identity> <height|auto> | query <request.nvquery> | submit <signed-batch.nuapfl> | submit-registration <signed.nuir> | registration-status <signed.nuir> | submit-application <signed.nuap> | application-status <signed.nuap> | consensus-proposal <height> <round> <tx-hash> [--legacy] | activation-anchor <height> <output> | verified-receipt <trusted-parent.json> <tx-hash>\n       novovm-native-client <installed-discovery-profile.json> discover [profile-sha256] | discover-verified-receipt <tx-hash> [profile-sha256 [--existing-identity]] [--height N | --lookup-height] [--export-proof FILE] | verify-receipt-proof <profile-sha256> <tx-hash> <height> <proof> | check-installed-profile <profile-sha256> | sync-chain | sync-state | follow-state [profile-sha256] | follow-state <profile-sha256> --public-read-max-state-nodes <limit> [absolute-stop-file] | activation-parent <height> <profile-sha256> <output> | verify-uca-execution <profile-sha256> <archive.bin> | prove-uca-authority <profile-sha256> <review.json> <review-sha256> <output> | verify-uca-authority <profile-sha256> <review.json> <review-sha256> <proof> | prove-uca-number or verify-uca-number <profile-sha256> <review.json> <review-sha256> <expected-decimal-number> <proof-file> | prove-uca-number-mapping or verify-uca-number-mapping <profile-sha256> <mapping-review.json> <review-sha256> <proof-file> | export-uca-origin-claim <profile-sha256> <owner-input.json> <input-sha256> <material.json> <output.json> [--genesis-manifest <version> <manifest.json>] | prove-uca-origin or verify-uca-origin <profile-sha256> <review.json> <review-sha256> <position-number> <proof-file> | prove-uca-origin-mapping or verify-uca-origin-mapping <profile-sha256> <mapping-review.json> <review-sha256> <proof-file> | serve-read-snapshot or serve-public-read-snapshot <profile-sha256> <height> <max-state-nodes> <serve-seconds> [verify-seconds=300] | run-public-read-snapshot <profile-sha256> <height> <max-state-nodes> [absolute-stop-file]\n       novovm-native-client <bootstrap-config.json> run-discovery-bootstrap <config-sha256>";
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println!("{USAGE}");
+        return Ok(());
+    }
     ensure!(args.len() >= 2, "{USAGE}");
     let action = args[1].to_str().context("non-UTF8 action")?;
     if action == "--asas-authority" {
@@ -119,6 +123,43 @@ fn main() -> Result<()> {
         }
         #[cfg(not(feature = "iroh-transport"))]
         anyhow::bail!("installed discovery requires the NOVONET carrier feature");
+    } else if action == "origin-material" {
+        ensure!(args.len() == 4, "{USAGE}");
+        let identity = args[2].to_str().context("UCA identity")?;
+        let height = args[3].to_str().context("origin height or auto")?;
+        if height == "auto" {
+            operator::origin_material_auto(config, identity)?
+        } else {
+            operator::origin_material(config, identity, height.parse()?)?
+        }
+    } else if action == "export-uca-origin-claim" {
+        ensure!(matches!(args.len(), 7 | 10), "{USAGE}");
+        #[cfg(feature = "iroh-transport")]
+        {
+            let manifest = if args.len() == 10 {
+                ensure!(args[7] == "--genesis-manifest", "{USAGE}");
+                Some((
+                    args[8]
+                        .to_str()
+                        .context("genesis initialization version")?
+                        .parse()?,
+                    Path::new(&args[9]),
+                ))
+            } else {
+                None
+            };
+            novovm_node::native_pipeline::service::network::uca_number_proof::owner_review::export(
+                config,
+                args[2].to_str().context("profile SHA-256")?,
+                Path::new(&args[3]),
+                args[4].to_str().context("owner input SHA-256")?,
+                Path::new(&args[5]),
+                Path::new(&args[6]),
+                manifest,
+            )?
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("origin claim review requires installed chain verification");
     } else if matches!(action, "sync-chain" | "sync-state") {
         ensure!(args.len() == 2, "{USAGE}");
         sync_chain(config, action == "sync-state")?
@@ -130,8 +171,15 @@ fn main() -> Result<()> {
             | "verify-uca-number"
             | "prove-uca-number-mapping"
             | "verify-uca-number-mapping"
+            | "prove-uca-origin"
+            | "verify-uca-origin"
+            | "prove-uca-origin-mapping"
+            | "verify-uca-origin-mapping"
     ) {
-        let numbered = matches!(action, "prove-uca-number" | "verify-uca-number");
+        let numbered = matches!(
+            action,
+            "prove-uca-number" | "verify-uca-number" | "prove-uca-origin" | "verify-uca-origin"
+        );
         ensure!(args.len() == if numbered { 7 } else { 6 }, "{USAGE}");
         #[cfg(feature = "iroh-transport")]
         {
@@ -143,22 +191,24 @@ fn main() -> Result<()> {
             let review_pin = args[4].to_str().context("UCA review SHA-256")?;
             let input = Path::new(&args[if numbered { 6 } else { 5 }]);
             use novovm_node::native_pipeline::service::network::uca_number_proof;
-            if action == "prove-uca-number-mapping" {
-                uca_number_proof::prove_mapping_installed(
-                    config,
-                    profile_pin,
-                    review,
-                    review_pin,
-                    input,
-                )?
-            } else if action == "verify-uca-number-mapping" {
-                uca_number_proof::verify_mapping_installed(
-                    config,
-                    profile_pin,
-                    review,
-                    review_pin,
-                    input,
-                )?
+            if action.ends_with("-mapping") {
+                let operation = match action {
+                    "prove-uca-origin-mapping" => uca_number_proof::prove_origin_mapping_installed,
+                    "verify-uca-origin-mapping" => {
+                        uca_number_proof::verify_origin_mapping_installed
+                    }
+                    "prove-uca-number-mapping" => uca_number_proof::prove_mapping_installed,
+                    _ => uca_number_proof::verify_mapping_installed,
+                };
+                operation(config, profile_pin, review, review_pin, input)?
+            } else if matches!(action, "prove-uca-origin" | "verify-uca-origin") {
+                let origin = args[5].to_str().context("UCA position number")?.parse()?;
+                let operation = if action == "prove-uca-origin" {
+                    uca_number_proof::prove_origin_installed
+                } else {
+                    uca_number_proof::verify_origin_installed
+                };
+                operation(config, profile_pin, review, review_pin, origin, input)?
             } else if numbered {
                 let decimal = args[5].to_str().context("UCA decimal number")?;
                 let number: u64 = decimal.parse().context("UCA decimal number")?;

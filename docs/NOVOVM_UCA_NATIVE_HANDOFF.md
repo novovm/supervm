@@ -26,7 +26,62 @@ SDK 使用 `NativeApplicationClient::prepare_uca_registration`，状态读取使
 
 被询问节点通过认证会话返回它观察到的发布详情。终局证明由客户端独立核验。近期结果投影有界，冷启动从原归档重建已发布记录。应用可用 `Query::UcaIdentity { chain_id, genesis, identity }` 读取当前身份，获得发布高度、状态根、身份状态和根钥引用。队列在途及退避提示只属于服务该请求的节点。共识候选沿原生 V5/V6 业务规则，每个区块最多执行一笔开户。开户请求不获得资产花费权限。
 
-## 普通数字 UCA 号与正式登录时间
+## V8 首次授权位置号
+
+NOVOCHAT、ASAS 和 ACODE 使用同一个 UCA 根身份。客户端本地创建或恢复根钥，向原生注册入口提交根钥签名的 `NUIR1`。终局执行将根身份、注册意图摘要和号码映射一起写入状态。客户端在首次确认后保存数字号和原身份标识，应用授权与更换设备沿用这次注册的位置。
+
+| 项目 | 规则 |
+| --- | --- |
+| 首次授权高度 | 注册交易首次执行并终局的原链高度。创世清单内的身份取高度 0。 |
+| 块内序号 | 从 0 开始，在终局区块的有序原始交易中计数。创世身份采用经认证清单中规范化身份名的字节排序。 |
+| 十进制编码 | `1`、两位序号宽度、十进制高度、十进制序号依次连接。若结果恰为 12 位，在首位 `1` 后插入 `00`，保留原有全部 12 位号段。高度 22 的第 0、1、10 号位置分别是 `101220`、`101221`、`1022210`。 |
+| 客户端数据类型 | JSON 的 `uca_number` 使用十进制字符串。支持完整 u64 高度、u32 序号，前端应原样保存和展示。 |
+| 老身份 | 有原号的身份保留原号。旧身份尚无号时，由持钥人签署 `NUIR3`，验证首次注册证书及注册回执，或验证原始创世清单中的身份和名次，在当前高度补录映射。 |
+| 独立验真 | 在本地钉住的原链终局锚验证两个方向的映射。注册和设备登录分别使用所需的 Halo2 授权声明，声明和两个映射必须落在同一终局状态根。应用登录另验会话挑战、设备持钥和证据新鲜度。 |
+
+旧设备只保留根身份标识和原钥时，可以用 `novovm-native-client client-config.json origin-material <identity> auto` 找回开户材料。知道原高度时可将 `auto` 替换为十进制高度。查询先查原始创世名单，再用旧身份创建时间定位原始注册。有需要时在已确认区块的状态树上二分查找该身份第一次出现的位置。客户端用已固定的安装配置和原始回执或创世清单复核结果，再由持钥人签署补号请求。查询只需身份标识。
+
+查询入口 `UcaOrigin` 接受根身份或首次位置，返回节点观察到的登记；身份决策使用可携带的证明。首登的确认反馈以 `UcaRegistration` 的请求哈希跟踪。队列饱和返回 `RetryQueueFull`，调用方保留并重试原签名请求；终局后在其他入口重提仍可核对同一身份和号码。
+
+原链改用 V8 前须以原验证者和原链终局父块审阅并批准目标语义版本 8，以及相应业务程序、效果契约和收据编码，保留既有历史和所有授权。测试网域的信任锚与证据仅供复现实测。
+
+### 客户端注册和登录
+
+首次创建身份时保存本机签名请求，按原入口提交并查终局。若用户已有 UCA，认证时使用原身份、为本应用签署的设备授权和当前设备的持钥挑战。在两种路径中，应用都自行选定原链配置、身份、应用及设备，并在本地检查终局证书、状态根、时间和本次挑战。
+
+```text
+novovm-native-client <client-config> submit-registration <signed.nuir>
+novovm-native-client <client-config> registration-status <signed.nuir>
+novovm-native-client <installed-profile> prove-uca-origin-mapping <profile-sha256> <mapping-review> <review-sha256> <mapping.proof>
+novovm-native-client <installed-profile> verify-uca-origin-mapping <profile-sha256> <mapping-review> <review-sha256> <mapping.proof>
+novovm-native-client <installed-profile> prove-uca-origin <profile-sha256> <authority-review> <review-sha256> <decimal-number> <authority-and-number.proof>
+novovm-native-client <installed-profile> verify-uca-origin <profile-sha256> <authority-review> <review-sha256> <decimal-number> <authority-and-number.proof>
+```
+
+`mapping-review` 指定当前验真高度、最大证据年龄和根身份，可选 `origin` 固定预期的首次授权高度与序号。首次发现时省略它。单独号码映射的对象为 `NVUCAM02`，注册或设备授权组合证明为 `NVUCAN02`。L3 可以传递两种对象。签署挑战的私钥留在客户端；应用把验真的设备授权绑定到本次随机挑战及具体会话。离线验证可以确认所持证据对应的状态；检查点或证明超过应用时限时，需要更新终局证据才能重新授权。
+
+### 四节点隔离记录
+
+4 台客户端提交 17 个不同身份，均在 H6–H14 终局，实际出现 8 个双注册区块。首个区块内的两位分别取得 `10160`、`10161`。一个请求收到可重试的队列饱和状态，一个客户端在 256 ms 等待后以原签名重试，终局后重提仍返回同一块。停止轮询原提议者后，3 号的第 0 轮切换到 2 号的第 1 轮。该场景故意包含断联、超时和逐个查询，17 笔的客户端观察速率为 1.128 笔/秒。
+
+V6 下 H2 首次注册的身份在 H4 经持钥补得 `10120`，H3 已授设备权限逐字段保留，H5 原子换机及冷恢复后仍持同号。创世成员随后经签名清单和持钥认证在 H15 补得 `10100`。创世时间比测试时钟早两小时，H5、H14 的经认证区块时间分别比客户端观察时刻早 624、3598 ms。请求摘要、终局块哈希、交易下标和观察毫秒数见[逐笔记录](../artifacts/audit/native-uca-origin-v8-20261129/observed.json)。
+
+本次 [Windows 客户端离线复核包](../artifacts/audit/native-uca-origin-v8-20261129/verify-only.zip) 包含 H5 换机授权和 H14 注册的两类证明、公开配置与原始结果。包 SHA-256 为 `d9c5479e52291ed7d57d540bf30a0dae4fed61be87d619aa5911cc726c086ce3`。H14 证明绑定的注册实际发生在 H13 的位置 1，号为 `101131`。四份证明均经两名认证发送方传输并在空存储验证端复核。NOVOCHAT 的 Rust 消费端在 Windows 隔离环境实测，E 端应用界面与实际设备持钥挑战由 E 联调另行验收。样本的登录检查点到北京时间 2026-11-29 07:24 到期，届时可重新在隔离链生成新鲜证明。
+
+同批 CUDA 实测使用 RTX 4060 Laptop GPU 和 AOEM `4ee624ad`。单独运行 Windows CLI，H5 换机设备的组合凭据生成耗时 42.187 秒，H14 注册的组合凭据生成耗时 48.219 秒。两件凭据在客户端冷启动独立验证分别用时 18.766 秒、17.531 秒，公开号码映射单独冷启动核验约 2.4 至 2.5 秒。上述时间包含所选命令的完整进程开销。压缩包中的原始日志保留各 Halo2 阶段与 CUDA MSM、FFT 计数。
+
+### 复核命令
+
+使用独立的 `NOVOVM_UCA_TEST_EVIDENCE_ROOT`、`LOCALAPPDATA` 和 `NOVOVM_UCA_PROOF_TEST_OUTPUT`，连接本机回环的四个临时 UDP 端口。`NOVOVM_AOEM_TEST_LIBRARY`、`NOVOVM_AOEM_DLL`、`NOVOVM_UCA_NATIVE_TEST_LIBRARY` 指向同一份已核定 DLL，`NOVOVM_UCA_NATIVE_TEST_LIBRARY_SHA256` 取其独立核对的 SHA-256。两轮 V8 的[服务端原始输出](../artifacts/audit/native-uca-origin-v8-20261129/service-results.zip)分别保留了可携带证明所用的链和最终源码复跑的链。
+
+```text
+cargo test --locked -p novovm-protocol --lib
+cargo test --locked -p novovm-node --features iroh-transport --lib actual_uca_origin_batch_registration_and_login -- --ignored --nocapture --test-threads=1
+cargo test --locked -p novovm-node --features iroh-transport --lib actual_numbered_uca_registration_login_and_recovery -- --ignored --nocapture --test-threads=1
+cargo build --locked -p novovm-node --features iroh-transport --bin novovm-native-client
+```
+
+## 历史 V7 普通号与正式登录时间
 
 V7 沿用原设计中供普通用户免费注册的 12 位号段 `100000000000` 至 `199999999999`。应用面向用户展示数字号。原始身份 ID、ML-DSA-65 主钥引用和每个设备的授权代次分别用于密码学核验。[历史号段分配表](../docs_CN/UNIFIEDACCOUNT/SVM2026-REFERENCE-2026-03-07-v2/docs-CROSS-CHAIN-ARCHITECTURE.md#号段分配规则)
 

@@ -9,11 +9,16 @@ use crate::native_pipeline::{
 use anyhow::{ensure, Context, Result};
 use novovm_protocol::native_query::{
     Answer, IdentityStateV1, UcaIdentityIdV1, UcaNumberSelectorV1, UcaNumberStateV1,
+    UcaOriginSelectorV1, UcaOriginStateV1,
 };
 
 pub(super) enum AuthorityAccessV1 {
     Identity(IdentityAccessV1),
     Application(Box<ApplicationGrantAccessV1>),
+    Origin {
+        selector: UcaOriginSelectorV1,
+        read: DeclaredAccess,
+    },
     Number {
         selector: UcaNumberSelectorV1,
         read: DeclaredAccess,
@@ -24,7 +29,7 @@ impl AuthorityAccessV1 {
         let declarations = match self {
             Self::Identity(access) => access.declarations(),
             Self::Application(access) => access.declarations(),
-            Self::Number { read, .. } => std::slice::from_ref(read),
+            Self::Number { read, .. } | Self::Origin { read, .. } => std::slice::from_ref(read),
         };
         // A query never obtains the transition compiler's write declarations.
         declarations
@@ -95,6 +100,35 @@ impl AuthorityReadV1 {
                             },
                         };
                         Answer::UcaIdentity(state)
+                    }
+                    AuthorityAccessV1::Origin { selector, read } => {
+                        let state_root = self.root;
+                        let height = self.height;
+                        let state = match input.read(&read.key)? {
+                            None => UcaOriginStateV1::Missing { state_root, height },
+                            Some(value) => {
+                                let (identity, origin) = match selector {
+                                    UcaOriginSelectorV1::Identity(id) => (
+                                        id.clone(),
+                                        novovm_protocol::uca_number::UcaOriginV1::from_bytes(
+                                            &value,
+                                        )?,
+                                    ),
+                                    UcaOriginSelectorV1::Origin(origin) => (
+                                        UcaIdentityIdV1::new(std::str::from_utf8(&value)?)
+                                            .map_err(anyhow::Error::msg)?,
+                                        *origin,
+                                    ),
+                                };
+                                UcaOriginStateV1::Present {
+                                    state_root,
+                                    height,
+                                    identity,
+                                    origin,
+                                }
+                            }
+                        };
+                        Answer::UcaOrigin(state)
                     }
                     AuthorityAccessV1::Number { selector, read } => {
                         let state_root = self.root;

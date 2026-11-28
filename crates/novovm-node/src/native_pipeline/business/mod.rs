@@ -11,5 +11,6 @@ pub mod uca_application;
 pub(crate) mod uca_identity;
 pub mod uca_number;
 pub mod uca_registration;
+pub(crate) mod uca_registration_origin;
 pub mod uca_spend_state;
 mod uca_state_domain;

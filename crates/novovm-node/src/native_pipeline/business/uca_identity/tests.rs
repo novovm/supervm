@@ -102,6 +102,7 @@ fn native_registration_creates_one_original_identity_without_overwriting() -> Re
         intent,
         public_key: key.public_key.to_vec(),
         signature,
+        origin_claim: None,
     };
     let proof = owner.verify_uca_registration_v1(signed.clone(), 7, [2; 32], 2)?;
     let existing = identity_record_changes(7, &[2; 32], &account())?;

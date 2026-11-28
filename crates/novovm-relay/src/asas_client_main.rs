@@ -14,6 +14,7 @@ fn run() -> Result<()> {
             || args.len() == 12
                 && (args[4] == "--sign-registration"
                     || args[4] == "--sign-number-claim"
+                    || args[4] == "--sign-origin-claim"
                     || args[4] == "--sign-application")
                 && args[6] == "--request-sha256"
                 && args[8] == "--identity-key"
@@ -45,6 +46,8 @@ fn run() -> Result<()> {
     if args.len() == 12 {
         let kind = if args[4] == "--sign-registration" {
             SigningKind::Registration
+        } else if args[4] == "--sign-origin-claim" {
+            SigningKind::OriginClaim
         } else if args[4] == "--sign-number-claim" {
             SigningKind::NumberClaim
         } else {

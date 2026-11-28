@@ -163,25 +163,13 @@ pub(super) fn numbered_changes(
         "number capture outside authorization domain"
     );
     let mut changes = match proof.command() {
-        RegistrationCommand::Register => {
-            let access =
-                IdentityAccessV1::new(intent.chain_id, &intent.genesis, intent.identity.as_str())?;
-            if input.read(&access.declarations()[0].key)?.is_some()
-                && access
-                    .read(
-                        input.state_input(),
-                        context.parent_state_root,
-                        context.parent_height,
-                    )?
-                    .is_some()
-            {
-                return Err(IdentityAlreadyRegistered.into());
-            }
-            register_identity(proof, input.state_input(), context)?
-        }
+        RegistrationCommand::Register => register_identity(proof, input.state_input(), context)?,
         RegistrationCommand::ClaimNumber => {
             verify_claim_binding(proof, input)?;
             Vec::new()
+        }
+        RegistrationCommand::ClaimOrigin => {
+            anyhow::bail!("origin claim under historical number rules")
         }
     };
     let forward = identity_number_key(intent.chain_id, &intent.genesis, intent.identity.as_str())?;

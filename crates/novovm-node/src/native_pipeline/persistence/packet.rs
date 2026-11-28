@@ -123,8 +123,7 @@ impl PreparedCandidate {
         batch: crate::native_pipeline::business::uca_registration::ExecutedRegistration,
         budget: PacketBudget,
     ) -> Result<Self> {
-        let (effects, receipt) = batch.parts();
-        let receipts = [receipt];
+        let (effects, receipts) = batch.parts();
         let root = effects.update().root();
         let receipt_commitment = receipt_hash(effects.context().receipt_codec, &receipts);
         prepare_with_spend(

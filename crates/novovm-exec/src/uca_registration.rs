@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{ensure, Result};
 use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
 use novovm_protocol::uca_registration::{
-    RegistrationCommand, SignedUcaRegistrationV1, UcaRegistrationIntentV1,
+    RegistrationCommand, SignedUcaRegistrationV1, UcaOriginClaimV1, UcaRegistrationIntentV1,
 };
 use novovm_protocol::uca_spend::MLDSA65_PUBLIC_KEY_BYTES;
 use sha2::{Digest, Sha256};
@@ -35,6 +35,10 @@ impl VerifiedUcaRegistrationV1 {
 
     pub fn height(&self) -> u64 {
         self.height
+    }
+
+    pub fn origin_claim(&self) -> Option<&UcaOriginClaimV1> {
+        self.signed.origin_claim.as_ref()
     }
 
     pub fn proof_id(&self) -> [u8; 32] {
@@ -73,14 +77,52 @@ impl AoemExecFacade {
         genesis: [u8; 32],
         height: u64,
     ) -> Result<SignedUcaRegistrationV1> {
-        let mut signed = SignedUcaRegistrationV1 {
+        let signed = SignedUcaRegistrationV1 {
             intent,
             public_key: public_key.to_vec(),
             signature: Vec::new(),
+            origin_claim: None,
         };
+        self.sign_registration(command, signed, secret, chain_id, genesis, height)
+    }
+
+    pub fn sign_uca_origin_claim(
+        &self,
+        intent: UcaRegistrationIntentV1,
+        claim: UcaOriginClaimV1,
+        public_key: &[u8],
+        secret: &[u8],
+        height: u64,
+    ) -> Result<SignedUcaRegistrationV1> {
+        let (chain_id, genesis) = (intent.chain_id, intent.genesis);
+        let signed = SignedUcaRegistrationV1 {
+            intent,
+            public_key: public_key.to_vec(),
+            signature: Vec::new(),
+            origin_claim: Some(claim),
+        };
+        self.sign_registration(
+            RegistrationCommand::ClaimOrigin,
+            signed,
+            secret,
+            chain_id,
+            genesis,
+            height,
+        )
+    }
+
+    fn sign_registration(
+        &self,
+        command: RegistrationCommand,
+        mut signed: SignedUcaRegistrationV1,
+        secret: &[u8],
+        chain_id: u64,
+        genesis: [u8; 32],
+        height: u64,
+    ) -> Result<SignedUcaRegistrationV1> {
         let message = registration_command_transcript(command, &signed, chain_id, genesis, height)?;
         signed.signature = MldsaSigner::new(&self.dynlib, AoemMldsaParameterSet::MlDsa65)?.sign(
-            public_key,
+            &signed.public_key,
             secret,
             &message,
             command.signature_context(),
@@ -156,6 +198,10 @@ pub fn registration_command_transcript(
 ) -> Result<Vec<u8>> {
     let intent = &signed.intent;
     ensure!(
+        (command == RegistrationCommand::ClaimOrigin) == signed.origin_claim.is_some(),
+        "origin evidence does not match registration command"
+    );
+    ensure!(
         intent.chain_id == chain_id
             && intent.genesis == genesis
             && (intent.valid_from_height..intent.valid_until_height).contains(&height),
@@ -171,6 +217,9 @@ pub fn registration_command_transcript(
         "registration primary key reference does not match the signing key"
     );
     // A claim's name and full original key are authenticated against the captured parent state.
+    if let Some(claim) = &signed.origin_claim {
+        return Ok(claim.signing_bytes(intent)?);
+    }
     if command == RegistrationCommand::ClaimNumber {
         return Ok(intent.signing_bytes_for(command)?);
     }

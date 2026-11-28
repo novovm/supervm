@@ -25,6 +25,7 @@ use super::read_snapshot::{read_cache_file, SnapshotNodes};
 
 #[path = "uca_number_proof.rs"]
 pub mod uca_number_proof;
+use uca_number_proof::PublicNumber;
 
 const PROOF_MAGIC: &[u8; 8] = b"NVUCAP02";
 pub const MAX_UCA_AUTHORITY_PROOF_BYTES: usize =
@@ -216,13 +217,13 @@ impl InstalledUcaAuthority {
     /// Generate against the installed finalized-state cache and keep the local proving keys
     /// available for subsequent requests of this circuit shape.
     pub fn prove(&mut self, review: &UcaAuthorityReviewV1) -> Result<Vec<u8>> {
-        self.prove_selected(review, None)
+        self.prove_selected(review, None::<u64>)
     }
 
-    fn prove_selected(
+    fn prove_selected<N: PublicNumber>(
         &mut self,
         review: &UcaAuthorityReviewV1,
-        number: Option<u64>,
+        number: Option<N>,
     ) -> Result<Vec<u8>> {
         let header = self.local_header(review.height)?;
         let (statement, _) = self.statement(review, &header)?;
@@ -242,7 +243,7 @@ impl InstalledUcaAuthority {
         let (_, accepted) = self.statement(review, &header)?;
         self.last_accepted = Some(accepted);
         match mapping {
-            Some(mapping) => uca_number_proof::encode(&bytes, &mapping),
+            Some(mapping) => uca_number_proof::encode::<N>(&bytes, &mapping),
             None => Ok(bytes),
         }
     }
@@ -252,19 +253,19 @@ impl InstalledUcaAuthority {
         review: &UcaAuthorityReviewV1,
         bytes: &[u8],
     ) -> Result<UcaAuthorityStatementV1> {
-        self.verify_selected(review, None, bytes)
+        self.verify_selected(review, None::<u64>, bytes)
     }
 
-    fn verify_selected(
+    fn verify_selected<N: PublicNumber>(
         &mut self,
         review: &UcaAuthorityReviewV1,
-        number: Option<u64>,
+        number: Option<N>,
         bytes: &[u8],
     ) -> Result<UcaAuthorityStatementV1> {
-        let (authority, mapping) = selected_parts(number, bytes)?;
-        let (header, receipt) = decode_proof(authority)?;
+        let proof = selected_parts(number, bytes)?;
+        let (header, receipt) = decode_proof(proof.authority)?;
         let (statement, _) = self.statement(review, header)?;
-        if let Some((expected, mapping)) = mapping {
+        if let Some((expected, mapping)) = proof.number_mapping {
             uca_number_proof::check_mapping(&statement, expected, mapping)?;
         }
         self.session
@@ -275,12 +276,26 @@ impl InstalledUcaAuthority {
     }
 }
 
-fn selected_parts(number: Option<u64>, bytes: &[u8]) -> Result<(&[u8], Option<(u64, &[u8])>)> {
+struct SelectedProof<'a, N> {
+    authority: &'a [u8],
+    number_mapping: Option<(N, &'a [u8])>,
+}
+
+fn selected_parts<N: PublicNumber>(
+    number: Option<N>,
+    bytes: &[u8],
+) -> Result<SelectedProof<'_, N>> {
     if let Some(expected) = number {
-        let (authority, mapping) = uca_number_proof::split(bytes)?;
-        Ok((authority, Some((expected, mapping))))
+        let (authority, mapping) = uca_number_proof::split::<N>(bytes)?;
+        Ok(SelectedProof {
+            authority,
+            number_mapping: Some((expected, mapping)),
+        })
     } else {
-        Ok((bytes, None))
+        Ok(SelectedProof {
+            authority: bytes,
+            number_mapping: None,
+        })
     }
 }
 
@@ -352,10 +367,10 @@ fn collect_bounded_chunks(message: CompletedMessage, limit: usize) -> Result<Vec
     Ok(bytes)
 }
 
-fn report(
+fn report<N: PublicNumber>(
     statement: &UcaAuthorityStatementV1,
     bytes: &[u8],
-    number: Option<u64>,
+    number: Option<N>,
 ) -> serde_json::Value {
     let mut report = serde_json::json!({
         "verification": "independent_uca_finalized_state_authority",
@@ -368,7 +383,7 @@ fn report(
     if let Some(number) = number {
         report["verification"] = "independent_uca_finalized_number_authority".into();
         report["proof_scheme"] = "aoem_native_uca_halo2_ipa_v1_and_dual_patricia_v1".into();
-        report["uca_number"] = number.into();
+        number.add_to_report(&mut report);
     }
     report
 }
@@ -381,23 +396,30 @@ pub fn prove_installed_uca_authority(
     review_sha256: &str,
     output: &Path,
 ) -> Result<serde_json::Value> {
-    prove_file(profile, profile_sha256, review, review_sha256, None, output)
+    prove_file(
+        profile,
+        profile_sha256,
+        review,
+        review_sha256,
+        None::<u64>,
+        output,
+    )
 }
 
-fn prove_file(
+fn prove_file<N: PublicNumber>(
     profile: &Path,
     profile_sha256: &str,
     review: &Path,
     review_sha256: &str,
-    number: Option<u64>,
+    number: Option<N>,
     output: &Path,
 ) -> Result<serde_json::Value> {
     let review = read_review(review, review_sha256)?;
     let mut authority = InstalledUcaAuthority::open(profile, profile_sha256)?;
     let bytes = authority.prove_selected(&review, number)?;
     let file = staged_proof_file(output, &bytes)?;
-    let (authority_bytes, _) = selected_parts(number, &bytes)?;
-    let (header, _) = decode_proof(authority_bytes)?;
+    let selected = selected_parts(number, &bytes)?;
+    let (header, _) = decode_proof(selected.authority)?;
     let (statement, _) = authority.statement(&review, header)?;
     file.persist_noclobber(output)?;
     Ok(report(&statement, &bytes, number))
@@ -435,7 +457,7 @@ pub fn verify_installed_uca_authority(
     let review = read_review(review, review_sha256)?;
     let bytes = read_cache_file(proof, MAX_UCA_AUTHORITY_PROOF_BYTES)?;
     let statement = verify_uca_authority_object(profile, profile_sha256, review, &bytes)?;
-    Ok(report(&statement, &bytes, None))
+    Ok(report(&statement, &bytes, None::<u64>))
 }
 
 #[cfg(test)]

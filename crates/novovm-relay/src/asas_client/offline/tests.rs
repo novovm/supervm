@@ -157,6 +157,8 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
     let mut number_claim = registration.clone();
     number_claim["intent"]["identity"] = json!(legacy_name);
     number_claim["operation"] = "claim-uca-number".into();
+    let origin_claim = json!({"version":1,"execution_height":10,"operation":"claim-uca-origin",
+        "intent":{"registration":number_claim["intent"],"claim":{"origin":{"height":0,"index":1},"registration":null}}});
     let before = [digest(&identity_key)?, digest(&transport_key)?];
     for (kind, value, output_name) in [
         (
@@ -166,10 +168,11 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
         ),
         (SigningKind::Application, &application, "application.nuap"),
         (SigningKind::NumberClaim, &number_claim, "claim.nuir"),
+        (SigningKind::OriginClaim, &origin_claim, "origin.nuir"),
     ] {
         let (input, hash) = request(&root, value)?;
         let output = root.join(output_name);
-        let selected = if matches!(kind, SigningKind::NumberClaim) {
+        let selected = if matches!(kind, SigningKind::NumberClaim | SigningKind::OriginClaim) {
             &legacy_config
         } else {
             &config
@@ -194,6 +197,16 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
                 assert_eq!(command, RegistrationCommand::ClaimNumber);
                 owner.verify_registration_command(command, signed, 7, [9; 32], 10)?;
             }
+            SigningKind::OriginClaim => {
+                let (signed, command) = SignedUcaRegistrationV1::decode_command(&bytes)?;
+                assert_eq!(command, RegistrationCommand::ClaimOrigin);
+                owner.verify_registration_command(command, signed.clone(), 7, [9; 32], 10)?;
+                let mut altered = signed;
+                altered.origin_claim.as_mut().unwrap().origin.index += 1;
+                assert!(owner
+                    .verify_registration_command(command, altered, 7, [9; 32], 10)
+                    .is_err());
+            }
             SigningKind::Application => {
                 owner
                     .application_grant_verifier_v1()?
@@ -212,6 +225,8 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
     };
     reject(SigningKind::Registration, &number_claim)?;
     reject(SigningKind::NumberClaim, &registration)?;
+    reject(SigningKind::OriginClaim, &number_claim)?;
+    reject(SigningKind::NumberClaim, &origin_claim)?;
     for field in 0..6 {
         let mut bad = registration.clone();
         match field {
@@ -323,8 +338,9 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
         ("--sign-registration", &registration, "cli.nuir"),
         ("--sign-application", &application, "cli.nuap"),
         ("--sign-number-claim", &number_claim, "cli-claim.nuir"),
+        ("--sign-origin-claim", &origin_claim, "cli-origin.nuir"),
     ] {
-        let selected = if flag == "--sign-number-claim" {
+        let selected = if matches!(flag, "--sign-number-claim" | "--sign-origin-claim") {
             &child_legacy
         } else {
             &child_config
@@ -361,6 +377,13 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
                 [9; 32],
                 10,
             )?;
+        } else if flag == "--sign-origin-claim" {
+            let (signed, command) = SignedUcaRegistrationV1::decode_command(&bytes)?;
+            assert_eq!(command, RegistrationCommand::ClaimOrigin);
+            assert_eq!(signed.intent.identity, legacy_name);
+            owner.verify_registration_command(command, signed, 7, [9; 32], 10)?;
+            println!("offline original-position claim verified, wire={}, bytes={}, sha256={}, submitted={}",
+                receipt["wire"],receipt["bytes"],receipt["sha256"],receipt["submitted"]);
         } else if flag == "--sign-number-claim" {
             let (signed, command) = SignedUcaRegistrationV1::decode_command(&bytes)?;
             assert_eq!(signed.intent.identity, legacy_name);

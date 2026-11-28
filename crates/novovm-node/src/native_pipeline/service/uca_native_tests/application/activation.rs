@@ -14,6 +14,7 @@ mod concurrent;
 #[cfg(feature = "iroh-transport")]
 mod external_registration;
 mod numbered;
+mod origin;
 
 fn application_command_status(
     nodes: &mut [rpc::RpcLifecycle],
@@ -63,6 +64,25 @@ fn archived_parent(
     }
 }
 
+fn header_at(
+    nodes: &mut [rpc::RpcLifecycle],
+    client: &mut client::NativeApplicationClient,
+    height: u64,
+) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut download = Download::header(height);
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "activation fixture anchor download deadline"
+        );
+        let response = query(nodes, client, download.selector()?)?;
+        if let Some(bytes) = download.accept(response)? {
+            return Ok(bytes);
+        }
+    }
+}
+
 fn approved_configs(
     runtime: &AoemExecFacade,
     configs: &[ResidentConfig],
@@ -73,18 +93,7 @@ fn approved_configs(
     let parent = nodes[0].node.controller.parent();
     let boundary = nodes[0].node.controller.context();
     let preceding = archived_parent(nodes)?;
-    let deadline = Instant::now() + TIMEOUT;
-    let mut download = Download::header(parent.height);
-    let header = loop {
-        ensure!(
-            Instant::now() < deadline,
-            "activation fixture anchor download deadline"
-        );
-        let response = query(nodes, &mut clients[0], download.selector()?)?;
-        if let Some(bytes) = download.accept(response)? {
-            break bytes;
-        }
-    };
+    let header = header_at(nodes, &mut clients[0], parent.height)?;
     let reviewed = review_activation_for(&configs[0], runtime, &preceding, &header, version)?;
     assert_eq!(reviewed.subject().context, boundary);
     assert_eq!(reviewed.subject().parent_state_root, parent.state_root);
@@ -128,8 +137,10 @@ pub(super) fn run(
     mut clients: Vec<client::NativeApplicationClient>,
     client_identity: novovm_network::product_overlay::TransportIdentity,
     prior: &[PublishedHead],
-    numbered: bool,
+    flow: FixtureFlow,
+    genesis_owner: (&[u8], &[u8]),
 ) -> Result<()> {
+    let numbered = matches!(flow, FixtureFlow::Numbered | FixtureFlow::Origin);
     use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
 
     let parent = nodes[0].node.controller.parent();
@@ -181,6 +192,7 @@ pub(super) fn run(
         intent,
         public_key: key.public_key.to_vec(),
         signature,
+        origin_claim: None,
     };
     let mut competing = proof.intent.clone();
     competing.valid_until_height += 1;
@@ -231,6 +243,67 @@ pub(super) fn run(
     assert!(contests.contains(&Answer::UcaRegistration(
         RegistrationStatusV1::IdentityAlreadyRegistered
     )));
+    let birth_claim = if flow == FixtureFlow::Origin {
+        use novovm_protocol::native_query::UcaOriginMaterialV1 as Material;
+        use novovm_protocol::uca_registration::{NativeRegistrationOriginV1, UcaOriginClaimV1};
+        let intents = [&proof.intent, &competing.intent];
+        let selected = usize::from(contests[0] != winner);
+        let Material::Registration {
+            origin: birth,
+            intent: original,
+            original_number,
+        } = origin::material(
+            &mut nodes,
+            &mut clients[ingress],
+            &identity,
+            boundary.height,
+        )?
+        else {
+            anyhow::bail!("archived winning registration missing")
+        };
+        assert_eq!(&original, intents[selected]);
+        assert_eq!(
+            birth,
+            novovm_protocol::uca_number::UcaOriginV1 {
+                height: boundary.height,
+                index: 0
+            }
+        );
+        assert_eq!(original_number, None);
+        let founder = UcaIdentityIdV1::new(IDS[0]).map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            origin::material(&mut nodes, &mut clients[ingress], &founder, boundary.height)?,
+            Material::Missing
+        );
+        assert_eq!(
+            origin::material(&mut nodes, &mut clients[ingress], &identity, 0)?,
+            Material::Missing
+        );
+        assert_eq!(
+            origin::material(&mut nodes, &mut clients[ingress], &founder, 0)?,
+            Material::Genesis {
+                origin: novovm_protocol::uca_number::UcaOriginV1 {
+                    height: 0,
+                    index: 0
+                },
+                primary_key_digest: Sha256::digest(genesis_owner.0).into()
+            }
+        );
+        println!("V8 original evidence over authenticated application query H{}: registered winner only, genesis founder rank 0 and original key commitment matched", boundary.height);
+        Some(UcaOriginClaimV1 {
+            origin: birth,
+            registration: Some(NativeRegistrationOriginV1 {
+                intent: original,
+                parent: crate::native_pipeline::business::uca_registration_origin::origin_parent(
+                    parent,
+                ),
+                original_number,
+                finalized_header: header_at(&mut nodes, &mut clients[ingress], boundary.height)?,
+            }),
+        })
+    } else {
+        None
+    };
     println!("UCA same identity: {registration_queries:?} => {contests:?}");
     #[cfg(feature = "iroh-transport")]
     let authority_verifier = {
@@ -245,6 +318,9 @@ pub(super) fn run(
             validators: nodes[0].node.validators.clone(),
         };
         let verifier = FinalityVerifier::new(&domain, client_identity.clone());
+        if let Some(history) = &birth_claim {
+            authority_proof::export_origin_history(&configs[0], &verifier, parent, nodes[0].node.validators.hash(), history)?;
+        }
         let intents = [&proof.intent, &competing.intent];
         let selected = usize::from(contests[0] != winner);
         if !numbered {
@@ -314,6 +390,17 @@ pub(super) fn run(
     send_application(&mut nodes, &mut clients[ingress], &application)?;
     let published = heads(&mut nodes, &mut clients, grant_height, 0)?;
     assert_ne!(published[0].state_root, registered[0].state_root);
+    if flow == FixtureFlow::Origin {
+        assert_eq!(
+            origin::material(
+                &mut nodes,
+                &mut clients[ingress],
+                &selector.identity,
+                grant_height
+            )?,
+            novovm_protocol::native_query::UcaOriginMaterialV1::Missing
+        );
+    }
     drop(clients);
     for node in nodes {
         node.node.shutdown()?;
@@ -329,7 +416,8 @@ pub(super) fn run(
     }
     let mut number = None;
     if numbered {
-        configs = approved_configs(runtime, &configs, &mut nodes, &mut clients, 7)?;
+        let version = if flow == FixtureFlow::Origin { 8 } else { 7 };
+        configs = approved_configs(runtime, &configs, &mut nodes, &mut clients, version)?;
         drop(clients);
         for service in nodes {
             service.node.shutdown()?;
@@ -339,6 +427,7 @@ pub(super) fn run(
         number = Some(numbered::backfill(
             runtime,
             &key,
+            birth_claim,
             &proof.intent,
             &selector,
             &mut nodes,
@@ -439,7 +528,7 @@ pub(super) fn run(
         assert_eq!(grant.state_root, revoked[0].state_root);
     }
     if let Some(n) = number {
-        numbered::check_all(&mut nodes, &mut clients, &selector.identity, n, &revoked[0])?;
+        n.check_all(&mut nodes, &mut clients, &selector.identity, &revoked[0])?;
         println!("UCA device replacement retained number {n} at height {revoke_height}");
     }
     missing_grant(&mut nodes, &mut clients, &alternative, &revoked[0])?;
@@ -487,7 +576,7 @@ pub(super) fn run(
     }
     assert_eq!(heads(&mut nodes, &mut clients, revoke_height, 0)?, revoked);
     let (request, expected, final_height, registration) =
-        concurrent::run(runtime, &configs, &mut nodes, &mut clients, numbered)?;
+        concurrent::run(runtime, &configs, &mut nodes, &mut clients, flow)?;
     #[cfg(feature = "iroh-transport")]
     if numbered {
         let parent = archived_parent(&mut nodes)?;
@@ -517,11 +606,10 @@ pub(super) fn run(
         before_reopen
     );
     if let Some(n) = number {
-        numbered::check_all(
+        n.check_all(
             &mut nodes,
             &mut clients,
             &selector.identity,
-            n,
             &before_reopen[0],
         )?;
     }
@@ -544,6 +632,9 @@ pub(super) fn run(
         assert_eq!(grant.revision, 2);
         assert!(grant.revoked);
         assert_eq!(grant.state_root, before_reopen[0].state_root);
+    }
+    if flow == FixtureFlow::Origin {
+        origin::claim_genesis(runtime, &mut nodes, &mut clients, genesis_owner)?;
     }
     #[cfg(feature = "iroh-transport")]
     if let Some(exchange) = std::env::var_os("NOVOVM_UCA_EXTERNAL_REGISTRATION_DIR") {

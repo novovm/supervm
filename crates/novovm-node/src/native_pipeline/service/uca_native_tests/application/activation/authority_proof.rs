@@ -16,6 +16,55 @@ impl StateNodeReader for StateNodes {
     }
 }
 
+pub(super) fn export_origin_history(
+    config: &ResidentConfig,
+    verifier: &FinalityVerifier,
+    parent: ParentPoint,
+    set_hash: NodeHash,
+    claim: &novovm_protocol::uca_registration::UcaOriginClaimV1,
+) -> Result<()> {
+    let Some(library) = std::env::var_os("NOVOVM_UCA_NATIVE_TEST_LIBRARY") else {
+        return Ok(());
+    };
+    let old = claim
+        .registration
+        .as_ref()
+        .context("original registered subject")?;
+    let header = verifier.verify_header(&old.finalized_header, &parent)?;
+    crate::native_pipeline::business::uca_registration_origin::verify_origin_receipt(
+        &old.intent,
+        old.original_number,
+        &header,
+    )?;
+    let point = header.point();
+    ensure!(
+        point.height == claim.origin.height,
+        "historical fixture source height"
+    );
+    let statement = UcaAuthorityStatementV1 {
+        protocol: header.execution_context().protocol_commitment,
+        height: point.height,
+        block_hash: point.block_hash,
+        state_root: point.state_root,
+        claim: UcaAuthorityClaimV1::Registration(old.intent.clone()),
+    };
+    let material = novovm_protocol::native_query::UcaOriginMaterialV1::Registration {
+        origin: claim.origin,
+        intent: old.intent.clone(),
+        original_number: old.original_number,
+    };
+    installed::Evidence {
+        statement: &statement,
+        payload: installed::Payload::Origin(material),
+        header: &old.finalized_header,
+        parent,
+        config,
+        set_hash,
+        label: &format!("historical-registration-{}", point.height),
+    }
+    .check_client(std::path::Path::new(&library))
+}
+
 pub(super) fn check_certified(
     nodes: &mut [rpc::RpcLifecycle],
     client: &mut client::NativeApplicationClient,
@@ -43,7 +92,7 @@ pub(super) fn check_certified(
     let certified = verifier.verify_header(&header, &parent)?;
     let point = certified.point();
     assert_eq!(point, expected);
-    if certified.execution_context().semantic_version == 7 {
+    if matches!(certified.execution_context().semantic_version, 7 | 8) {
         let now = wall_ms()?;
         let certified_ms = certified.execution_context().timestamp_unix_ms;
         let genesis_ms = config.genesis.timestamp_unix_ms;
@@ -107,12 +156,14 @@ pub(super) fn check_certified(
     if let Some(library) = std::env::var_os("NOVOVM_UCA_NATIVE_TEST_LIBRARY") {
         installed::Evidence {
             statement: &statement,
-            state: &state,
+            payload: installed::Payload::Authority {
+                state: &state,
+                rejected: &rejected,
+            },
             header: &header,
             parent,
             config,
             set_hash: nodes[0].node.validators.hash(),
-            rejected: &rejected,
             label,
         }
         .check_client(std::path::Path::new(&library))?;

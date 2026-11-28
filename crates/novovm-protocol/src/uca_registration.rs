@@ -5,6 +5,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+mod origin;
+pub use origin::{
+    NativeRegistrationOriginV1, UcaOriginClaimV1, UcaOriginParentV1, MAX_ORIGIN_CLAIM_BYTES,
+};
 
 pub const ORDINARY_UCA_NUMBER_MIN: u64 = 100_000_000_000;
 pub const ORDINARY_UCA_NUMBER_MAX: u64 = 199_999_999_999;
@@ -12,22 +16,29 @@ pub const ORDINARY_UCA_NUMBER_MAX: u64 = 199_999_999_999;
 pub const REGISTRATION_CONTEXT_V1: &[u8] = b"NOVOVM/UCA/identity-registration/v1";
 const MAGIC: &[u8; 6] = b"NUIR\x01\x41";
 const CLAIM_MAGIC: &[u8; 6] = b"NUIR\x02\x41";
+const ORIGIN_MAGIC: &[u8; 6] = b"NUIR\x03\x41";
+pub fn is_origin_claim(bytes: &[u8]) -> bool {
+    bytes.starts_with(ORIGIN_MAGIC)
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegistrationCommand {
     Register,
     ClaimNumber,
+    ClaimOrigin,
 }
 impl RegistrationCommand {
     fn magic(self) -> &'static [u8; 6] {
         match self {
             Self::Register => MAGIC,
             Self::ClaimNumber => CLAIM_MAGIC,
+            Self::ClaimOrigin => ORIGIN_MAGIC,
         }
     }
     pub fn signature_context(self) -> &'static [u8] {
         match self {
             Self::Register => REGISTRATION_CONTEXT_V1,
             Self::ClaimNumber => b"NOVOVM/UCA/identity-number-claim/v1",
+            Self::ClaimOrigin => b"NOVOVM/UCA/identity-origin-claim/v1",
         }
     }
 }
@@ -73,6 +84,9 @@ impl UcaRegistrationIntentV1 {
         self.signing_bytes_for(RegistrationCommand::Register)
     }
     pub fn signing_bytes_for(&self, command: RegistrationCommand) -> Result<Vec<u8>> {
+        if command == RegistrationCommand::ClaimOrigin {
+            return Err(RegistrationEncodingError);
+        }
         let mut bytes = command.magic().to_vec();
         bytes.extend_from_slice(&self.encoded()?);
         Ok(bytes)
@@ -84,6 +98,7 @@ pub struct SignedUcaRegistrationV1 {
     pub intent: UcaRegistrationIntentV1,
     pub public_key: Vec<u8>,
     pub signature: Vec<u8>,
+    pub origin_claim: Option<UcaOriginClaimV1>,
 }
 
 impl SignedUcaRegistrationV1 {
@@ -102,6 +117,16 @@ impl SignedUcaRegistrationV1 {
         bytes.extend_from_slice(&intent);
         bytes.extend_from_slice(&self.public_key);
         bytes.extend_from_slice(&self.signature);
+        match (command, &self.origin_claim) {
+            (RegistrationCommand::ClaimOrigin, Some(claim)) => {
+                bytes.extend_from_slice(&claim.encode()?)
+            }
+            (RegistrationCommand::Register | RegistrationCommand::ClaimNumber, None) => (),
+            _ => return Err(RegistrationEncodingError),
+        }
+        if bytes.len() > MAX_ORIGIN_CLAIM_BYTES {
+            return Err(RegistrationEncodingError);
+        }
         Ok(bytes)
     }
 
@@ -115,6 +140,8 @@ impl SignedUcaRegistrationV1 {
     pub fn decode_command(bytes: &[u8]) -> Result<(Self, RegistrationCommand)> {
         let command = if bytes.starts_with(MAGIC) {
             RegistrationCommand::Register
+        } else if is_origin_claim(bytes) {
+            RegistrationCommand::ClaimOrigin
         } else if bytes.starts_with(CLAIM_MAGIC) {
             RegistrationCommand::ClaimNumber
         } else {
@@ -127,7 +154,8 @@ impl SignedUcaRegistrationV1 {
         let public_end = 8 + count + MLDSA65_PUBLIC_KEY_BYTES;
         if count == 0
             || count > MAX_INTENT_BYTES
-            || bytes.len() != public_end + MLDSA65_SIGNATURE_BYTES
+            || bytes.len() < public_end + MLDSA65_SIGNATURE_BYTES
+            || bytes.len() > MAX_ORIGIN_CLAIM_BYTES
         {
             return Err(RegistrationEncodingError);
         }
@@ -137,11 +165,21 @@ impl SignedUcaRegistrationV1 {
         if !tail.is_empty() || intent.encoded()? != bytes[8..8 + count] {
             return Err(RegistrationEncodingError);
         }
+        let signature_end = public_end + MLDSA65_SIGNATURE_BYTES;
+        let origin_claim = if command == RegistrationCommand::ClaimOrigin {
+            Some(UcaOriginClaimV1::decode(&bytes[signature_end..])?)
+        } else {
+            if bytes.len() != signature_end {
+                return Err(RegistrationEncodingError);
+            }
+            None
+        };
         Ok((
             Self {
                 intent,
                 public_key: bytes[8 + count..public_end].to_vec(),
-                signature: bytes[public_end..].to_vec(),
+                signature: bytes[public_end..signature_end].to_vec(),
+                origin_claim,
             },
             command,
         ))

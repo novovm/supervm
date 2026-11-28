@@ -548,10 +548,13 @@ impl UcaQueries {
         use super::identity::{AuthorityAccessV1, AuthorityReadV1};
         use novovm_protocol::native_query::{ApplicationGrantStateV1, IdentityStateV1};
         let application = matches!(query, Query::UcaApplicationGrant { .. });
-        let number = matches!(query, Query::UcaNumber { .. });
+        let number = matches!(query, Query::UcaNumber { .. } | Query::UcaOrigin { .. });
         let pending = match &query {
             Query::UcaApplicationGrant { .. } => {
                 Answer::UcaApplicationGrant(ApplicationGrantStateV1::Pending)
+            }
+            Query::UcaOrigin { .. } => {
+                Answer::UcaOrigin(novovm_protocol::native_query::UcaOriginStateV1::Pending)
             }
             Query::UcaNumber { .. } => {
                 Answer::UcaNumber(novovm_protocol::native_query::UcaNumberStateV1::Pending)
@@ -577,6 +580,33 @@ impl UcaQueries {
             return Answer::Error(QueryError::Busy);
         }
         let access = match &query {
+            Query::UcaOrigin {
+                chain_id,
+                genesis,
+                selector,
+            } => {
+                use crate::native_pipeline::{
+                    business::uca_number::{identity_origin_key, origin_identity_key},
+                    state::frontier::DeclaredAccess,
+                };
+                use novovm_protocol::native_query::UcaOriginSelectorV1;
+                match selector {
+                    UcaOriginSelectorV1::Identity(id) => {
+                        identity_origin_key(*chain_id, genesis, id.as_str())
+                    }
+                    UcaOriginSelectorV1::Origin(position) => {
+                        origin_identity_key(*chain_id, genesis, *position)
+                    }
+                }
+                .map(|key| AuthorityAccessV1::Origin {
+                    selector: selector.clone(),
+                    read: DeclaredAccess {
+                        key,
+                        may_put: false,
+                        may_delete: false,
+                    },
+                })
+            }
             Query::UcaNumber {
                 chain_id,
                 genesis,
