@@ -13,6 +13,7 @@ use crate::native_pipeline::{
 };
 use anyhow::{ensure, Context, Result};
 use novovm_exec::resident::{ReceiptLimits, ReceiptSession};
+use novovm_network::novorudp::fragments::{CompletedMessage, FragmentProfile, OutgoingMessage};
 use novovm_relay::transport_identity::load_transport_verifier;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -177,6 +178,51 @@ fn decode_proof(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
     Ok((header, receipt))
 }
 
+/// Prepare the opaque object on an existing NOVONET application lane.
+pub fn prepare_uca_authority_transfer(
+    bytes: Vec<u8>,
+    lane_domain: [u8; 32],
+    lane_max_bytes: usize,
+    fragment_profile: FragmentProfile,
+) -> Result<OutgoingMessage> {
+    decode_proof(&bytes)?;
+    OutgoingMessage::with_profile(
+        lane_domain,
+        bytes,
+        lane_max_bytes.min(MAX_UCA_AUTHORITY_PROOF_BYTES),
+        fragment_profile,
+    )
+}
+
+/// Consume a completed object from that lane and establish authority offline.
+/// Transport completion and the sender identity do not grant UCA authority.
+pub fn verify_transferred_uca_authority(
+    profile: &Path,
+    profile_sha256: &str,
+    review: UcaAuthorityReviewV1,
+    message: CompletedMessage,
+) -> Result<UcaAuthorityStatementV1> {
+    verify_uca_authority_object(
+        profile,
+        profile_sha256,
+        review,
+        &collect_proof_chunks(message)?,
+    )
+}
+
+fn collect_proof_chunks(message: CompletedMessage) -> Result<Vec<u8>> {
+    let size = message.chunks.iter().try_fold(0usize, |size, chunk| {
+        size.checked_add(chunk.len())
+            .filter(|size| *size <= MAX_UCA_AUTHORITY_PROOF_BYTES)
+            .context("transferred UCA proof byte limit")
+    })?;
+    let mut bytes = Vec::with_capacity(size);
+    for chunk in message.chunks {
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 fn verified_report(statement: &UcaAuthorityStatementV1, bytes: &[u8]) -> serde_json::Value {
     serde_json::json!({
         "verification": "independent_uca_finalized_state_authority",
@@ -273,4 +319,58 @@ pub fn verify_installed_uca_authority(
     let bytes = read_cache_file(proof, MAX_UCA_AUTHORITY_PROOF_BYTES)?;
     let statement = verify_uca_authority_object(profile, profile_sha256, review, &bytes)?;
     Ok(verified_report(&statement, &bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use novovm_network::novorudp::fragments::{Reassembler, ReassemblyLimits};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn uca_authority_distribution_preserves_opaque_bytes_across_carrier_fragments() -> Result<()> {
+        // The carrier test uses framing bytes only. Finality and receipt verification
+        // remain independently exercised against real isolated chain evidence.
+        let header = [7; 128];
+        let mut bytes = PROOF_MAGIC.to_vec();
+        bytes.extend_from_slice(&(header.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&header);
+        let mut receipt = b"AORCP002".to_vec();
+        receipt.resize(48 * 1024, 13);
+        bytes.extend_from_slice(&receipt);
+        let domain = [19; 32];
+        let limit = 64 * 1024;
+        let profile = FragmentProfile::NativeUdpV2;
+        let outgoing = prepare_uca_authority_transfer(bytes.clone(), domain, limit, profile)?;
+        assert!(prepare_uca_authority_transfer(bytes.clone(), domain, 1024, profile).is_err());
+        let peer = "uca-proof-test-peer";
+        let mut assembler = Reassembler::with_profile(
+            domain,
+            vec![peer.into()],
+            ReassemblyLimits {
+                max_message_bytes: limit,
+                messages: 1,
+                bytes: limit,
+                peer_messages: 1,
+                peer_bytes: limit,
+                ttl: Duration::from_secs(5),
+            },
+            profile,
+        )?;
+        let now = Instant::now();
+        for index in (0..outgoing.frame_count()).rev() {
+            assembler.push(peer, &outgoing.frame(index)?, now)?;
+        }
+        let mut message = None;
+        for _ in 0..outgoing.frame_count() {
+            if let Some(complete) = assembler.poll_complete(now, 8)? {
+                message = Some(complete);
+                break;
+            }
+        }
+        let message = message.context("opaque proof was not reassembled")?;
+        assert_eq!(message.id, outgoing.id());
+        assert_eq!(collect_proof_chunks(message)?, bytes);
+        Ok(())
+    }
 }

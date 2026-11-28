@@ -66,7 +66,7 @@ novovm-native-client <installed-profile.json> verify-uca-authority <profile-sha2
 ```
 
 - 生成端先用现有 `sync-state` 建立本机缓存。验证端只需要已核验的前序头，跨高度的既有头缺口由 `sync-chain` 补齐。可从不同服务取得这些内容，供给端的查询响应不建立 UCA 授权。
-- 应用可以把原样证明对象交给现有应用载体。收到后调用 `verify_uca_authority_object`，并按 `MAX_UCA_AUTHORITY_PROOF_BYTES` 限制对象大小。路由、接收顺序和发送者身份不进入证明信任根。NOVOCHAT、ASAS、ACODE 的载体接线和多端收件仍须分别验收。
+- 应用使用 `prepare_uca_authority_transfer` 把证明对象交给已有的 NOVONET 应用 lane，通过原 `NativeObjectLink` 发送。重组完成后调用 `verify_transferred_uca_authority` 独立验证。已有其它应用载体也可以交付原样字节，通过 `verify_uca_authority_object` 验真。传输上限同时受该 lane 和 `MAX_UCA_AUTHORITY_PROOF_BYTES` 约束。路由、接收顺序和发送者身份不进入证明信任根。NOVOCHAT、ASAS、ACODE 的载体接线和多端收件仍须分别验收。
 - 验证端按自身固定的链域、验证者和父锚验证终局头，再用自身预期语句和 image ID 核验 AOEM 回执。它拒绝过期或未来的块时间、超出本地新鲜度窗口的头、低于本地已知终局高度的证明，以及错根、错域、篡改的回执。验证无需联网、状态见证、私钥或 guest 可执行文件。离线期间发生的撤销须通过新的可信终局头发现。
 - 隔离环境通过审核的 guest 构建与实际 AOEM 证明后才可签收。RISC0 Composite 回执的隐私边界沿用现有 [RISC0 安全模型与 NOV 证明说明](../runtime/proofs/nov-transfer/README.md#精确范围)。各目标平台的实际后端、程序 ID、回执大小、时延和撤销策略须在启用正式登录前验证。当前 Windows FULLMAX 的便携 RISC0 后端和手机离线验真仍待资格验证。
 
