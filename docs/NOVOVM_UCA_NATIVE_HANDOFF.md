@@ -85,6 +85,12 @@ novovm-native-client <installed-profile.json> verify-uca-authority <profile-sha2
 
 复测使用 `cargo build --locked -p novovm-node --features iroh-transport --bin novovm-native-client`，然后运行 `cargo test --locked -p novovm-node --lib --features iroh-transport actual_native_v2_existing_chain_uca_activation -- --ignored --nocapture --test-threads=1`。把 `NOVOVM_AOEM_TEST_LIBRARY` 和 `NOVOVM_AOEM_DLL` 指向经验证的节点运行库，`NOVOVM_UCA_NATIVE_TEST_LIBRARY` 和 `NOVOVM_UCA_NATIVE_TEST_LIBRARY_SHA256` 指向本地认可的证明库及其摘要，`NOVOVM_UCA_NATIVE_TEST_CLIENT` 指向本次编译的客户端。`NOVOVM_UCA_PROOF_TEST_OUTPUT` 和 `NOVOVM_UCA_TEST_EVIDENCE_ROOT` 应分别指向本轮新建的隔离输出和存储目录。支持 `AOEM_HALO2_PUBLIC_PARAMS_DIR` 提供经 AOEM 固定摘要核对的公开参数。归档 profile 有明确到期时间；重新验证当前授权应生成新终局证据。
 
+### 用真实应用签署隔离注册
+
+运行上述四验证者用例时，可将 `NOVOVM_UCA_EXTERNAL_REGISTRATION_DIR` 设为一个尚未创建的绝对目录。用例走完并发开户、换机和冷恢复后，在此目录写出 `domain.json`，含本轮实际链域、已认证的父锚、验证者集合哈希和待受理高度窗口。应用在自己的设备上核对这些字段，用本地受保护的身份钥签署 NUIR。交接方核对完整请求的 SHA-256，并在同一目录原子重命名为 `registration.nuir`。签名等待窗口为 15 分钟。
+
+四个验证者通过原生应用通道处理该请求。`published.json` 给出原始请求摘要、确认高度、块哈希和状态根，并记录从开始提交到观察到准入及四个验证者发布的耗时。使用 `NOVOVM_UCA_NATIVE_TEST_LIBRARY` 和 `NOVOVM_UCA_PROOF_TEST_OUTPUT` 时，`consumer-registration-installed` 包含本地生成及独立验证客户端所需的输入。指定 `NOVOVM_UCA_NATIVE_TEST_CLIENT` 后，用例还会实际调用客户端生成证明、离线验真并拒绝变更后的注册声明。跨设备交接只传所需的公开证明、可信锚与预期声明。签名私钥及生成证明用的私密状态页留在原设备。
+
 ## 原链激活前置
 
 在原创世与原验证者集合上取得共同已发布父锚，独立验证完整头证明、父区块、决策承诺、状态根、回执承诺和状态版本。使用对应候选对同一激活高度和业务指纹生成评审载荷，按原验证者集合签名权重取得所需原签名审批。为每个验证者准备同源节点与匹配 AOEM，确认原库恢复、签票继续及相同激活配置，再按获准窗口切换。同一激活高度前，旧配置继续执行此前业务规则。

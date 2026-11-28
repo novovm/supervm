@@ -11,6 +11,8 @@ use novovm_protocol::{
 #[cfg(feature = "iroh-transport")]
 mod authority_proof;
 mod concurrent;
+#[cfg(feature = "iroh-transport")]
+mod external_registration;
 
 fn application_command_status(
     nodes: &mut [rpc::RpcLifecycle],
@@ -456,6 +458,17 @@ pub(super) fn run(
         assert_eq!(grant.revision, 2);
         assert!(grant.revoked);
         assert_eq!(grant.state_root, before_reopen[0].state_root);
+    }
+    #[cfg(feature = "iroh-transport")]
+    if let Some(exchange) = std::env::var_os("NOVOVM_UCA_EXTERNAL_REGISTRATION_DIR") {
+        external_registration::run(
+            std::path::Path::new(&exchange),
+            &mut nodes,
+            &mut clients,
+            &configs,
+            ingress,
+            client_identity.clone(),
+        )?;
     }
     drop(clients);
     for node in nodes {
