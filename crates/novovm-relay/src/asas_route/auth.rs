@@ -98,6 +98,8 @@ impl Authority {
             "PATH",
             "HOME",
             "USERPROFILE",
+            "LOCALAPPDATA",
+            "XDG_STATE_HOME",
             "SystemRoot",
             "TEMP",
             "TMP",
