@@ -122,12 +122,11 @@ pub fn initialize_persistent_state(mut config: ResidentConfig) -> Result<Offline
 
 impl ResidentNode {
     pub(crate) fn business_context(&self, height: u64) -> BatchContext {
-        let mut context = self.template;
-        context.height = height;
-        if let Some(schedule) = &self.pipeline.business_schedule {
-            schedule.apply(&mut context, height);
-        }
-        context
+        business_context_at(
+            self.template,
+            self.pipeline.business_schedule.as_deref(),
+            height,
+        )
     }
 
     /// Historical convenience startup. Bind the original UDP owner exactly
@@ -584,7 +583,7 @@ pub fn review_existing_activation(
     let initial = initialization
         .verify(&config.genesis, &runtime)?
         .into_state();
-    let mut template = native_business_template(&config, initial.root())?;
+    let template = native_business_template(&config, initial.root())?;
     let schedule = native_business_schedule(&config, StartMode::Existing, &template, &validators)?
         .context("missing activation schedule")?;
     let mut pipeline = CandidatePipeline::start_with_initial_state(
@@ -617,19 +616,31 @@ pub fn review_existing_activation(
             progress.poll_recovery(&pipeline, &config.genesis.policy, limits)?;
             std::thread::sleep(Duration::from_millis(1));
         }
-        schedule.apply(&mut template, position.height);
+        let candidate = business_context_at(template, Some(schedule.as_ref()), position.height);
         ensure!(
-            schedule.matches(&template, position, head),
+            schedule.matches(&candidate, position, head),
             "recovered position did not select the certified business rules"
         );
         Ok(serde_json::json!({
             "head": head, "voting_height": position.height, "round": progress.round(),
             "step": format!("{:?}", progress.step()), "recovery_candidates": recovery_candidates,
-            "semantic_version": template.semantic_version, "validator": validator_id,
+            "semantic_version": candidate.semantic_version, "validator": validator_id,
         }))
     })();
     let drained = pipeline.shutdown();
     check.and_then(|report| drained.map(|()| report))
+}
+
+fn business_context_at(
+    mut context: BatchContext,
+    schedule: Option<&super::consensus::business_activation::BusinessSchedule>,
+    height: u64,
+) -> BatchContext {
+    context.height = height;
+    if let Some(schedule) = schedule {
+        schedule.apply(&mut context, height);
+    }
+    context
 }
 
 fn native_business_template(
