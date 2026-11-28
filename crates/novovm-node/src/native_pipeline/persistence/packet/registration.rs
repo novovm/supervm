@@ -12,19 +12,36 @@ pub(super) fn validate_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Resul
         plan.transaction_count() == 1 && receipts.len() == 1,
         "registration archive must contain one command and receipt"
     );
-    let signed = SignedUcaRegistrationV1::decode(plan.canonical_transaction(0)?.as_ref())?;
+    let (signed, command) =
+        SignedUcaRegistrationV1::decode_command(plan.canonical_transaction(0)?.as_ref())?;
     let context = plan.context();
-    let message = novovm_exec::uca_registration::registration_transcript_v1(
+    let message = novovm_exec::uca_registration::registration_command_transcript(
+        command,
         &signed,
         context.chain_id,
         context.genesis_config_commitment,
         context.height,
     )?;
-    ensure!(
-        receipts[0] == business::receipt(Sha256::digest(message).into()),
-        "registration receipt does not match the command"
-    );
-    let mut expected = business::registration_declarations(&signed.intent)?;
+    let digest = Sha256::digest(message).into();
+    let mut expected = if business::supports_numbered_registration(context) {
+        ensure!(
+            receipts[0].len() == 45,
+            "noncanonical numbered registration receipt"
+        );
+        let number = u64::from_be_bytes(receipts[0][37..45].try_into()?);
+        ensure!(
+            receipts[0] == business::numbered_receipt(digest, number),
+            "numbered registration receipt does not match signed command"
+        );
+        business::numbered_declarations(&signed.intent, command, number)?
+    } else {
+        ensure!(
+            command == novovm_protocol::uca_registration::RegistrationCommand::Register
+                && receipts[0] == business::receipt(digest),
+            "registration receipt does not match the command"
+        );
+        business::registration_declarations(&signed.intent)?
+    };
     expected.sort_by(|a, b| a.key.cmp(&b.key));
     ensure!(
         expected.len() == plan.declared_access().len()

@@ -5,7 +5,7 @@ use std::{env, path::Path};
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    const USAGE: &str = "usage: novovm-native-client <client-config.json> status | query <request.nvquery> | submit <signed-batch.nuapfl> | submit-registration <signed.nuir> | registration-status <signed.nuir> | submit-application <signed.nuap> | application-status <signed.nuap> | consensus-proposal <height> <round> <tx-hash> [--legacy] | activation-anchor <height> <output> | verified-receipt <trusted-parent.json> <tx-hash>\n       novovm-native-client <installed-discovery-profile.json> discover [profile-sha256] | discover-verified-receipt <tx-hash> [profile-sha256 [--existing-identity]] [--height N | --lookup-height] [--export-proof FILE] | verify-receipt-proof <profile-sha256> <tx-hash> <height> <proof> | check-installed-profile <profile-sha256> | sync-chain | sync-state | follow-state [profile-sha256] | follow-state <profile-sha256> --public-read-max-state-nodes <limit> [absolute-stop-file] | activation-parent <height> <profile-sha256> <output> | verify-uca-execution <profile-sha256> <archive.bin> | prove-uca-authority <profile-sha256> <review.json> <review-sha256> <output> | verify-uca-authority <profile-sha256> <review.json> <review-sha256> <proof> | serve-read-snapshot or serve-public-read-snapshot <profile-sha256> <height> <max-state-nodes> <serve-seconds> [verify-seconds=300] | run-public-read-snapshot <profile-sha256> <height> <max-state-nodes> [absolute-stop-file]\n       novovm-native-client <bootstrap-config.json> run-discovery-bootstrap <config-sha256>";
+    const USAGE: &str = "usage: novovm-native-client <client-config.json> status | query <request.nvquery> | submit <signed-batch.nuapfl> | submit-registration <signed.nuir> | registration-status <signed.nuir> | submit-application <signed.nuap> | application-status <signed.nuap> | consensus-proposal <height> <round> <tx-hash> [--legacy] | activation-anchor <height> <output> | verified-receipt <trusted-parent.json> <tx-hash>\n       novovm-native-client <installed-discovery-profile.json> discover [profile-sha256] | discover-verified-receipt <tx-hash> [profile-sha256 [--existing-identity]] [--height N | --lookup-height] [--export-proof FILE] | verify-receipt-proof <profile-sha256> <tx-hash> <height> <proof> | check-installed-profile <profile-sha256> | sync-chain | sync-state | follow-state [profile-sha256] | follow-state <profile-sha256> --public-read-max-state-nodes <limit> [absolute-stop-file] | activation-parent <height> <profile-sha256> <output> | verify-uca-execution <profile-sha256> <archive.bin> | prove-uca-authority <profile-sha256> <review.json> <review-sha256> <output> | verify-uca-authority <profile-sha256> <review.json> <review-sha256> <proof> | prove-uca-number or verify-uca-number <profile-sha256> <review.json> <review-sha256> <expected-decimal-number> <proof-file> | prove-uca-number-mapping or verify-uca-number-mapping <profile-sha256> <mapping-review.json> <review-sha256> <proof-file> | serve-read-snapshot or serve-public-read-snapshot <profile-sha256> <height> <max-state-nodes> <serve-seconds> [verify-seconds=300] | run-public-read-snapshot <profile-sha256> <height> <max-state-nodes> [absolute-stop-file]\n       novovm-native-client <bootstrap-config.json> run-discovery-bootstrap <config-sha256>";
     ensure!(args.len() >= 2, "{USAGE}");
     let action = args[1].to_str().context("non-UTF8 action")?;
     if action == "--asas-authority" {
@@ -122,9 +122,17 @@ fn main() -> Result<()> {
     } else if matches!(action, "sync-chain" | "sync-state") {
         ensure!(args.len() == 2, "{USAGE}");
         sync_chain(config, action == "sync-state")?
-    } else if matches!(action, "prove-uca-authority" | "verify-uca-authority") {
-        let prove = action == "prove-uca-authority";
-        ensure!(args.len() == 6, "{USAGE}");
+    } else if matches!(
+        action,
+        "prove-uca-authority"
+            | "verify-uca-authority"
+            | "prove-uca-number"
+            | "verify-uca-number"
+            | "prove-uca-number-mapping"
+            | "verify-uca-number-mapping"
+    ) {
+        let numbered = matches!(action, "prove-uca-number" | "verify-uca-number");
+        ensure!(args.len() == if numbered { 7 } else { 6 }, "{USAGE}");
         #[cfg(feature = "iroh-transport")]
         {
             use novovm_node::native_pipeline::service::network::{
@@ -133,8 +141,48 @@ fn main() -> Result<()> {
             let profile_pin = args[2].to_str().context("profile SHA-256")?;
             let review = Path::new(&args[3]);
             let review_pin = args[4].to_str().context("UCA review SHA-256")?;
-            let input = Path::new(&args[5]);
-            if prove {
+            let input = Path::new(&args[if numbered { 6 } else { 5 }]);
+            use novovm_node::native_pipeline::service::network::uca_number_proof;
+            if action == "prove-uca-number-mapping" {
+                uca_number_proof::prove_mapping_installed(
+                    config,
+                    profile_pin,
+                    review,
+                    review_pin,
+                    input,
+                )?
+            } else if action == "verify-uca-number-mapping" {
+                uca_number_proof::verify_mapping_installed(
+                    config,
+                    profile_pin,
+                    review,
+                    review_pin,
+                    input,
+                )?
+            } else if numbered {
+                let decimal = args[5].to_str().context("UCA decimal number")?;
+                let number: u64 = decimal.parse().context("UCA decimal number")?;
+                ensure!(number.to_string() == decimal, "noncanonical UCA number");
+                if action == "prove-uca-number" {
+                    uca_number_proof::prove_installed(
+                        config,
+                        profile_pin,
+                        review,
+                        review_pin,
+                        number,
+                        input,
+                    )?
+                } else {
+                    uca_number_proof::verify_installed(
+                        config,
+                        profile_pin,
+                        review,
+                        review_pin,
+                        number,
+                        input,
+                    )?
+                }
+            } else if action == "prove-uca-authority" {
                 prove_installed_uca_authority(config, profile_pin, review, review_pin, input)?
             } else {
                 verify_installed_uca_authority(config, profile_pin, review, review_pin, input)?

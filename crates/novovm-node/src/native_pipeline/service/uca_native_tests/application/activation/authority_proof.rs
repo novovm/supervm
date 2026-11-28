@@ -43,6 +43,16 @@ pub(super) fn check_certified(
     let certified = verifier.verify_header(&header, &parent)?;
     let point = certified.point();
     assert_eq!(point, expected);
+    if certified.execution_context().semantic_version == 7 {
+        let now = wall_ms()?;
+        let certified_ms = certified.execution_context().timestamp_unix_ms;
+        let genesis_ms = config.genesis.timestamp_unix_ms;
+        assert!(now - genesis_ms > 3_600_000);
+        assert!(now
+            .checked_sub(certified_ms)
+            .is_some_and(|age| age < 60_000));
+        println!("UCA login consensus clock height={} genesis_ms={genesis_ms} certified_ms={certified_ms} client_ms={now} age_ms={} state_root={}", point.height, now-certified_ms, rpc::hex(&point.state_root));
+    }
     let mut pending = vec![point.state_root];
     let mut state = StateNodes(BTreeMap::new());
     while !pending.is_empty() {

@@ -64,7 +64,8 @@ pub(super) fn run(
     configs: &[ResidentConfig],
     nodes: &mut [rpc::RpcLifecycle],
     clients: &mut [client::NativeApplicationClient],
-) -> Result<(Query, Registration, u64)> {
+    numbered: bool,
+) -> Result<(Query, Registration, u64, UcaRegistrationIntentV1)> {
     let initial_leader = (0..nodes.len())
         .find(|&i| nodes[i].node.controller.is_local_leader().unwrap())
         .context("initial proposer missing")?;
@@ -160,6 +161,22 @@ pub(super) fn run(
     assert_eq!(admitted.len(), CAPACITY);
     let full = full.context("expected one retryable registration")?;
     let duplicate = &openings[admitted[0]];
+    if numbered {
+        // This device's business deadline expires while the other three validators are offline.
+        let waiting = Instant::now();
+        let deadline = waiting + Duration::from_millis(250);
+        loop {
+            let status = duplicate.status(solo, &mut clients[ingress])?;
+            assert!(matches!(
+                status,
+                Registration::Received | Registration::Verified
+            ));
+            if Instant::now() >= deadline {
+                println!("UCA client confirmation timeout after {} ms, request {:?}, last status {status:?}; retrying identical signed bytes", waiting.elapsed().as_millis(), duplicate.selector);
+                break;
+            }
+        }
+    }
     let repeat = devices[0].prepare_uca_registration(duplicate.raw.clone())?;
     send_input(solo, &mut devices[0], &repeat)?;
     assert!(matches!(
@@ -236,6 +253,65 @@ pub(super) fn run(
     let last_height = start_height + u64::try_from(openings.len())? - 1;
     let heads = heads(nodes, clients, last_height, 0)?;
     assert!(heads.windows(2).all(|pair| pair[0] == pair[1]));
+    if numbered {
+        use novovm_protocol::native_query::{UcaNumberSelectorV1, UcaNumberStateV1};
+        use novovm_protocol::uca_registration::ORDINARY_UCA_NUMBER_MIN;
+        let mut observed = std::collections::BTreeSet::new();
+        for (opening, (status, _)) in openings.iter().zip(&confirmed) {
+            let id = SignedUcaRegistrationV1::decode(&opening.raw)?
+                .intent
+                .identity;
+            let UcaNumberStateV1::Present {
+                number,
+                state_root,
+                height,
+                identity,
+            } = numbered::discover(
+                nodes,
+                &mut clients[ingress],
+                UcaNumberSelectorV1::Identity(id.clone()),
+            )?
+            else {
+                anyhow::bail!("finalized registration has no number");
+            };
+            assert_eq!(
+                (state_root, height, &identity),
+                (heads[0].state_root, last_height, &id)
+            );
+            assert!(
+                observed.insert(number),
+                "two distinct registrations received the same number"
+            );
+            assert_eq!(
+                numbered::discover(
+                    nodes,
+                    &mut clients[ingress],
+                    UcaNumberSelectorV1::Number(number)
+                )?,
+                UcaNumberStateV1::Present {
+                    number,
+                    state_root,
+                    height,
+                    identity
+                }
+            );
+            println!(
+                "UCA registration {:?} finalized {status:?}, number {number}",
+                opening.selector
+            );
+        }
+        assert!(observed
+            .into_iter()
+            .eq((ORDINARY_UCA_NUMBER_MIN + 1)..=(ORDINARY_UCA_NUMBER_MIN + openings.len() as u64)));
+        let other = (ingress + 1) % clients.len();
+        let retry = clients[other].prepare_uca_registration(duplicate.raw.clone())?;
+        send_input(nodes, &mut clients[other], &retry)?;
+        assert_eq!(
+            duplicate.status(nodes, &mut clients[other])?,
+            confirmed[admitted[0]].0
+        );
+        assert_eq!(super::heads(nodes, clients, last_height, 0)?, heads);
+    }
     assert_eq!(
         duplicate.status(nodes, &mut clients[ingress])?,
         confirmed[admitted[0]].0
@@ -282,5 +358,6 @@ pub(super) fn run(
         duplicate.selector.clone(),
         confirmed[admitted[0]].0,
         last_height,
+        SignedUcaRegistrationV1::decode(&duplicate.raw)?.intent,
     ))
 }

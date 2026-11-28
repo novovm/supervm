@@ -23,6 +23,9 @@ use std::{
 
 use super::read_snapshot::{read_cache_file, SnapshotNodes};
 
+#[path = "uca_number_proof.rs"]
+pub mod uca_number_proof;
+
 const PROOF_MAGIC: &[u8; 8] = b"NVUCAP02";
 pub const MAX_UCA_AUTHORITY_PROOF_BYTES: usize =
     PROOF_MAGIC.len() + 4 + finalized_header::MAX_BYTES + MAX_RECEIPT_BYTES;
@@ -37,7 +40,7 @@ pub struct UcaAuthorityReviewV1 {
     pub claim: UcaAuthorityClaimV1,
 }
 
-fn read_review(path: &Path, sha256: &str) -> Result<UcaAuthorityReviewV1> {
+fn read_review<T: serde::de::DeserializeOwned>(path: &Path, sha256: &str) -> Result<T> {
     let bytes = read_cache_file(path, REVIEW_BYTES)?;
     ensure!(
         format!("{:x}", Sha256::digest(&bytes)) == sha256,
@@ -95,11 +98,37 @@ impl InstalledUcaAuthority {
         review: &UcaAuthorityReviewV1,
         header: &[u8],
     ) -> Result<(UcaAuthorityStatementV1, AcceptedHead)> {
+        let accepted = self.certified_head(
+            review.claim.domain(),
+            review.height,
+            review.max_age_ms,
+            header,
+        )?;
+        let point = accepted.point;
+        Ok((
+            UcaAuthorityStatementV1 {
+                protocol: self.protocol,
+                height: point.height,
+                block_hash: point.block_hash,
+                state_root: point.state_root,
+                claim: review.claim.clone(),
+            },
+            accepted,
+        ))
+    }
+
+    fn certified_head(
+        &self,
+        domain: (u64, [u8; 32]),
+        height: NonZeroU64,
+        max_age_ms: NonZeroU64,
+        header: &[u8],
+    ) -> Result<AcceptedHead> {
         ensure!(
-            review.claim.domain() == self.domain,
+            domain == self.domain,
             "UCA proof claim differs from the installed chain"
         );
-        let height = review.height.get();
+        let height = height.get();
         ensure!(
             height > self.anchor.height
                 && self.minimum.is_none_or(|pin| height >= pin.height)
@@ -170,33 +199,38 @@ impl InstalledUcaAuthority {
         let timestamp = certified.execution_context().timestamp_unix_ms;
         ensure!(
             now.checked_sub(timestamp)
-                .is_some_and(|age| age <= review.max_age_ms.get()),
+                .is_some_and(|age| age <= max_age_ms.get()),
             "UCA finalized header is outside the local freshness window"
         );
-        Ok((
-            UcaAuthorityStatementV1 {
-                protocol: self.protocol,
-                height: point.height,
-                block_hash: point.block_hash,
-                state_root: point.state_root,
-                claim: review.claim.clone(),
-            },
-            AcceptedHead { parent, point },
-        ))
+        Ok(AcceptedHead { parent, point })
+    }
+
+    fn local_header(&self, height: NonZeroU64) -> Result<Vec<u8>> {
+        let history = cached_header_paths(&self.cache)?;
+        let path = history
+            .get(&height.get())
+            .context("UCA proof producer has no certified local head")?;
+        Ok(read_cache_file(path, finalized_header::MAX_BYTES)?)
     }
 
     /// Generate against the installed finalized-state cache and keep the local proving keys
     /// available for subsequent requests of this circuit shape.
     pub fn prove(&mut self, review: &UcaAuthorityReviewV1) -> Result<Vec<u8>> {
-        let history = cached_header_paths(&self.cache)?;
-        let path = history
-            .get(&review.height.get())
-            .context("UCA proof producer has no certified local head")?;
-        let header = read_cache_file(path, finalized_header::MAX_BYTES)?;
+        self.prove_selected(review, None)
+    }
+
+    fn prove_selected(
+        &mut self,
+        review: &UcaAuthorityReviewV1,
+        number: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        let header = self.local_header(review.height)?;
         let (statement, _) = self.statement(review, &header)?;
-        let input = statement.capture_native_input(&SnapshotNodes::proof_source(
-            self.cache.join("state-nodes"),
-        )?)?;
+        let nodes = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
+        let mapping = number
+            .map(|n| uca_number_proof::capture(&statement, n, &nodes))
+            .transpose()?;
+        let input = statement.capture_native_input(&nodes)?;
         let receipt = self
             .session
             .prove(&statement.normalized_review()?, &input)?;
@@ -207,7 +241,10 @@ impl InstalledUcaAuthority {
         bytes.extend_from_slice(&receipt);
         let (_, accepted) = self.statement(review, &header)?;
         self.last_accepted = Some(accepted);
-        Ok(bytes)
+        match mapping {
+            Some(mapping) => uca_number_proof::encode(&bytes, &mapping),
+            None => Ok(bytes),
+        }
     }
 
     pub fn verify(
@@ -215,13 +252,35 @@ impl InstalledUcaAuthority {
         review: &UcaAuthorityReviewV1,
         bytes: &[u8],
     ) -> Result<UcaAuthorityStatementV1> {
-        let (header, receipt) = decode_proof(bytes)?;
+        self.verify_selected(review, None, bytes)
+    }
+
+    fn verify_selected(
+        &mut self,
+        review: &UcaAuthorityReviewV1,
+        number: Option<u64>,
+        bytes: &[u8],
+    ) -> Result<UcaAuthorityStatementV1> {
+        let (authority, mapping) = selected_parts(number, bytes)?;
+        let (header, receipt) = decode_proof(authority)?;
         let (statement, _) = self.statement(review, header)?;
+        if let Some((expected, mapping)) = mapping {
+            uca_number_proof::check_mapping(&statement, expected, mapping)?;
+        }
         self.session
             .verify(&statement.normalized_review()?, receipt)?;
         let (_, point) = self.statement(review, header)?;
         self.last_accepted = Some(point);
         Ok(statement)
+    }
+}
+
+fn selected_parts(number: Option<u64>, bytes: &[u8]) -> Result<(&[u8], Option<(u64, &[u8])>)> {
+    if let Some(expected) = number {
+        let (authority, mapping) = uca_number_proof::split(bytes)?;
+        Ok((authority, Some((expected, mapping))))
+    } else {
+        Ok((bytes, None))
     }
 }
 
@@ -277,9 +336,13 @@ pub fn verify_transferred_uca_authority(
 }
 
 fn collect_proof_chunks(message: CompletedMessage) -> Result<Vec<u8>> {
+    collect_bounded_chunks(message, MAX_UCA_AUTHORITY_PROOF_BYTES)
+}
+
+fn collect_bounded_chunks(message: CompletedMessage, limit: usize) -> Result<Vec<u8>> {
     let size = message.chunks.iter().try_fold(0usize, |size, chunk| {
         size.checked_add(chunk.len())
-            .filter(|size| *size <= MAX_UCA_AUTHORITY_PROOF_BYTES)
+            .filter(|size| *size <= limit)
             .context("transferred UCA proof byte limit")
     })?;
     let mut bytes = Vec::with_capacity(size);
@@ -289,15 +352,25 @@ fn collect_proof_chunks(message: CompletedMessage) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn verified_report(statement: &UcaAuthorityStatementV1, bytes: &[u8]) -> serde_json::Value {
-    serde_json::json!({
+fn report(
+    statement: &UcaAuthorityStatementV1,
+    bytes: &[u8],
+    number: Option<u64>,
+) -> serde_json::Value {
+    let mut report = serde_json::json!({
         "verification": "independent_uca_finalized_state_authority",
         "proof_scheme": "aoem_native_uca_halo2_ipa_v1",
         "height": statement.height,
         "block_hash": hex(&statement.block_hash),
         "state_root": hex(&statement.state_root),
         "proof_sha256": format!("{:x}", Sha256::digest(bytes)),
-    })
+    });
+    if let Some(number) = number {
+        report["verification"] = "independent_uca_finalized_number_authority".into();
+        report["proof_scheme"] = "aoem_native_uca_halo2_ipa_v1_and_dual_patricia_v1".into();
+        report["uca_number"] = number.into();
+    }
+    report
 }
 
 /// Works with the existing independently synchronized header and state cache.
@@ -308,20 +381,37 @@ pub fn prove_installed_uca_authority(
     review_sha256: &str,
     output: &Path,
 ) -> Result<serde_json::Value> {
+    prove_file(profile, profile_sha256, review, review_sha256, None, output)
+}
+
+fn prove_file(
+    profile: &Path,
+    profile_sha256: &str,
+    review: &Path,
+    review_sha256: &str,
+    number: Option<u64>,
+    output: &Path,
+) -> Result<serde_json::Value> {
     let review = read_review(review, review_sha256)?;
     let mut authority = InstalledUcaAuthority::open(profile, profile_sha256)?;
-    let bytes = authority.prove(&review)?;
+    let bytes = authority.prove_selected(&review, number)?;
+    let file = staged_proof_file(output, &bytes)?;
+    let (authority_bytes, _) = selected_parts(number, &bytes)?;
+    let (header, _) = decode_proof(authority_bytes)?;
+    let (statement, _) = authority.statement(&review, header)?;
+    file.persist_noclobber(output)?;
+    Ok(report(&statement, &bytes, number))
+}
+
+fn staged_proof_file(output: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     let directory = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    let (header, _) = decode_proof(&bytes)?;
-    let (statement, _) = authority.statement(&review, header)?;
-    file.persist_noclobber(output)?;
-    Ok(verified_report(&statement, &bytes))
+    Ok(file)
 }
 
 /// Validate bytes received over an existing application carrier, or from a file.
@@ -345,7 +435,7 @@ pub fn verify_installed_uca_authority(
     let review = read_review(review, review_sha256)?;
     let bytes = read_cache_file(proof, MAX_UCA_AUTHORITY_PROOF_BYTES)?;
     let statement = verify_uca_authority_object(profile, profile_sha256, review, &bytes)?;
-    Ok(verified_report(&statement, &bytes))
+    Ok(report(&statement, &bytes, None))
 }
 
 #[cfg(test)]

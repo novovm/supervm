@@ -6,7 +6,7 @@ use novovm_exec::{AoemExecFacade, AoemExecOpenOptions};
 use novovm_node::native_pipeline::{
     consensus::{
         business_activation::{
-            review_activation, BusinessActivationConfig, MAX_ACTIVATION_HEADER_BYTES,
+            review_activation_for, BusinessActivationConfig, MAX_ACTIVATION_HEADER_BYTES,
         },
         statement::ParentPoint,
         wire::activation::ActivationApproval,
@@ -39,6 +39,9 @@ pub struct Args {
     /// Original binary finalized header for the last block before the upgrade.
     #[arg(long)]
     finalized_anchor: PathBuf,
+    /// V6 enables device replacement. V7 also enables numeric UCA registration and certified block time.
+    #[arg(long, default_value_t = 6)]
+    target_semantic_version: u32,
     #[command(subcommand)]
     command: Command,
 }
@@ -99,7 +102,14 @@ fn execute(args: Args) -> Result<Value, CtlError> {
     check_library(&config.library, library_sha256)?;
     let runtime =
         AoemExecFacade::open(&config.library, AoemExecOpenOptions::default()).map_err(invalid)?;
-    let reviewed = review_activation(&config, &runtime, &preceding, &anchor).map_err(invalid)?;
+    let reviewed = review_activation_for(
+        &config,
+        &runtime,
+        &preceding,
+        &anchor,
+        args.target_semantic_version,
+    )
+    .map_err(invalid)?;
     let subject = reviewed.subject();
     let transcript = subject.signing_bytes().map_err(invalid)?;
     let hash = Sha256::digest(transcript);

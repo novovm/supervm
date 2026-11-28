@@ -28,12 +28,18 @@ fn receive(
     bytes: Vec<u8>,
 ) -> Result<CompletedMessage> {
     let limit = MAX_UCA_AUTHORITY_PROOF_BYTES;
-    let body = Arc::new(prepare_uca_authority_transfer(
-        bytes,
-        domain,
-        limit,
-        FragmentProfile::NativeUdpV2,
-    )?);
+    let body = prepare_uca_authority_transfer(bytes, domain, limit, FragmentProfile::NativeUdpV2)?;
+    receive_prepared(supplier, recipient, domain, limit, body)
+}
+
+fn receive_prepared(
+    supplier: &TransportIdentity,
+    recipient: &TransportIdentity,
+    domain: [u8; 32],
+    limit: usize,
+    body: OutgoingMessage,
+) -> Result<CompletedMessage> {
+    let body = Arc::new(body);
     ensure!(
         body.frame_count() > 1,
         "expected a fragmented portable UCA proof"
@@ -172,5 +178,90 @@ fn verified_uca_object_crosses_authenticated_udp_from_distinct_suppliers() -> Re
     assert_eq!(sdk.verify(&review, &second)?, statement);
     println!("offline_UCA height={} state_root={} proof_bytes={} proof_sha256={:x} distinct_suppliers=2 altered_receipt=rejected same_statement=verified",
         statement.height, hex(&statement.state_root), proof.len(), Sha256::digest(&proof));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a fresh four-validator number proof with independently pinned installed profile, review and expected number"]
+fn verified_uca_number_crosses_authenticated_udp() -> Result<()> {
+    use uca_number_proof::{
+        prepare_transfer, UcaNumberMappingReviewV1, MAX_UCA_NUMBER_MAPPING_BYTES,
+        MAX_UCA_NUMBER_PROOF_BYTES,
+    };
+    let dir = PathBuf::from(
+        env::var_os("NOVOVM_UCA_NATIVE_SDK_FIXTURE").context("public client-only UCA export")?,
+    );
+    let profile_path = dir.join("profile.json");
+    let pin = env::var("NOVOVM_UCA_NATIVE_SDK_PROFILE_SHA256")?;
+    let review_path = PathBuf::from(
+        env::var_os("NOVOVM_UCA_NUMBER_REVIEW").context("independent number review path")?,
+    );
+    let review_pin = env::var("NOVOVM_UCA_NATIVE_SDK_REVIEW_SHA256")?;
+    let expected: u64 = env::var("NOVOVM_UCA_EXPECTED_NUMBER")?.parse()?;
+    let wrong = expected.checked_add(1).context("invalid expected number")?;
+    let proof_path = PathBuf::from(
+        env::var_os("NOVOVM_UCA_NUMBER_PROOF").context("four-validator number proof")?,
+    );
+    let proof = read_cache_file(&proof_path, MAX_UCA_NUMBER_PROOF_BYTES)?;
+    let mapping = proof.starts_with(b"NVUCAM01");
+    let limit = if mapping {
+        MAX_UCA_NUMBER_MAPPING_BYTES
+    } else {
+        MAX_UCA_NUMBER_PROOF_BYTES
+    };
+    let installed = read_installed_profile(&profile_path, Some(&pin))?;
+    let p = installed.pins();
+    let domain = fragment_domain(p.0, p.1, p.2);
+    let library = profile_base(&profile_path)?.join(&installed.library);
+    let identity =
+        || ephemeral_transport_identity(&library, &installed.library_sha256).map(|(id, _)| id);
+    let recipient = identity()?;
+    let one = identity()?;
+    let two = identity()?;
+    assert_ne!(one.public_key(), two.public_key());
+    let deliver = |supplier| {
+        receive_prepared(
+            supplier,
+            &recipient,
+            domain,
+            limit,
+            prepare_transfer(proof.clone(), domain, limit, FragmentProfile::NativeUdpV2)?,
+        )
+    };
+    let first = deliver(&one)?;
+    let second = deliver(&two)?;
+    let mut sdk = InstalledUcaAuthority::open(&profile_path, &pin)?;
+    let (height, state_root, rejected) = if mapping {
+        let mut review: UcaNumberMappingReviewV1 = read_review(&review_path, &review_pin)?;
+        ensure!(
+            review.number.is_none_or(|number| number == expected),
+            "fixture review number mismatch"
+        );
+        review.number = Some(expected);
+        let result = sdk.verify_transferred_number_mapping(&review, first)?;
+        assert_eq!(result.number, expected);
+        assert_eq!(result.height, review.height.get());
+        assert_eq!(result.identity, review.identity);
+        review.number = Some(wrong);
+        let rejected = sdk
+            .verify_transferred_number_mapping(&review, second)
+            .unwrap_err();
+        (result.height, result.state_root, rejected)
+    } else {
+        let review: UcaAuthorityReviewV1 = read_review(&review_path, &review_pin)?;
+        let result = sdk.verify_transferred_number(&review, expected, first)?;
+        assert_eq!(result.number, expected);
+        assert_eq!(result.authority.height, review.height.get());
+        assert_eq!(result.authority.claim, review.claim);
+        let rejected = sdk
+            .verify_transferred_number(&review, wrong, second)
+            .unwrap_err();
+        (
+            result.authority.height,
+            result.authority.state_root,
+            rejected,
+        )
+    };
+    println!("offline_number_udp height={height} number={expected} wrong_number={wrong} rejected={rejected:#} root={} bytes={} sha256={:x} magic={}", hex(&state_root), proof.len(), Sha256::digest(&proof), std::str::from_utf8(&proof[..8])?);
     Ok(())
 }

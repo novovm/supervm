@@ -51,7 +51,7 @@ impl IdentityAccessV1 {
         Ok(binding.proof_payload.as_slice().try_into()?)
     }
 
-    fn original_binding(
+    pub(super) fn original_binding(
         &self,
         input: &OwnedStateInput,
         native_registration: bool,

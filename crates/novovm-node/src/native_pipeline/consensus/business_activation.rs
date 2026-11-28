@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 pub struct BusinessActivationConfig {
     pub activation: BusinessActivation,
     pub approvals: Vec<ActivationApproval>,
+    /// Previously approved upgrades, newest first. A legacy single-boundary
+    /// file has no predecessor and still verifies against the genesis rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor: Option<Box<BusinessActivationConfig>>,
 }
 
 pub const MAX_ACTIVATION_HEADER_BYTES: usize = super::statement::finalized_header::MAX_BYTES;
@@ -28,6 +32,7 @@ pub struct ReviewedBusinessActivation {
     subject: BusinessActivation,
     validators: ValidatorSet,
     signing_key_file: std::path::PathBuf,
+    predecessor: Option<Box<BusinessActivationConfig>>,
 }
 
 impl ReviewedBusinessActivation {
@@ -66,6 +71,7 @@ impl ReviewedBusinessActivation {
         Ok(BusinessActivationConfig {
             activation: self.subject,
             approvals,
+            predecessor: self.predecessor.clone(),
         })
     }
 }
@@ -77,6 +83,22 @@ pub fn review_activation(
     runtime: &novovm_exec::AoemExecFacade,
     preceding: &ParentPoint,
     header: &[u8],
+) -> Result<ReviewedBusinessActivation> {
+    review_activation_for(
+        config,
+        runtime,
+        preceding,
+        header,
+        uca_registration::DEVICE_REPLACEMENT_SEMANTIC_VERSION,
+    )
+}
+
+pub fn review_activation_for(
+    config: &crate::native_pipeline::service::config::ResidentConfig,
+    runtime: &novovm_exec::AoemExecFacade,
+    preceding: &ParentPoint,
+    header: &[u8],
+    target_version: u32,
 ) -> Result<ReviewedBusinessActivation> {
     use super::{crypto::AoemConsensusCrypto, statement::finalized_header, wire::Validator};
     use crate::native_pipeline::business::{nov_transfer_batch as asset, uca_application as app};
@@ -112,7 +134,7 @@ pub fn review_activation(
     };
     let anchor = finalized_header::verify(header, &validators, context, preceding)?;
     let point = anchor.point();
-    let previous = if initialization.application_authority_enabled() {
+    let genesis_rules = if initialization.application_authority_enabled() {
         BusinessRules {
             program: app::application_program_id_v1(),
             semantic_version: app::APPLICATION_SEMANTIC_VERSION_V1,
@@ -127,9 +149,19 @@ pub fn review_activation(
             receipts: asset::uca_receipt_codec(),
         }
     };
+    let previous = rules(anchor.execution_context());
+    let next = match target_version {
+        uca_registration::DEVICE_REPLACEMENT_SEMANTIC_VERSION => {
+            replacement_rules(&genesis.policy)?
+        }
+        uca_registration::NUMBERED_REGISTRATION_SEMANTIC_VERSION => {
+            numbered_rules(&genesis.policy)?
+        }
+        _ => anyhow::bail!("unsupported target business version"),
+    };
     ensure!(
-        rules(anchor.execution_context()) == previous,
-        "certified anchor does not use the resident genesis business rules"
+        next.semantic_version > previous.semantic_version,
+        "activation must advance business rules"
     );
     let activation = BusinessActivation {
         context: Context {
@@ -145,13 +177,44 @@ pub fn review_activation(
         parent_receipt_root: point.receipt_batch_commitment,
         parent_state_version: point.state_version,
         previous,
-        next: replacement_rules(&genesis.policy)?,
+        next,
+    };
+    let predecessor = if let Some(history) = &config.business_activation {
+        let mut original_domain = *anchor.execution_context();
+        original_domain.timestamp_unix_ms = genesis.timestamp_unix_ms;
+        let schedule = BusinessSchedule::verify_history(
+            history,
+            &original_domain,
+            genesis_rules,
+            &genesis.policy,
+            &validators,
+        )?;
+        ensure!(
+            schedule.matches(anchor.execution_context(), context, *preceding),
+            "certified parent does not follow the installed activation history"
+        );
+        if history.activation == activation {
+            history.predecessor.clone()
+        } else {
+            ensure!(
+                point.height >= history.activation.context.height,
+                "configured future activation has a different subject"
+            );
+            Some(Box::new(history.clone()))
+        }
+    } else {
+        ensure!(
+            previous == genesis_rules,
+            "certified anchor requires its original activation history"
+        );
+        None
     };
     activation.signing_bytes()?;
     Ok(ReviewedBusinessActivation {
         subject: activation,
         validators,
         signing_key_file: config.signing_key_file.clone(),
+        predecessor,
     })
 }
 
@@ -173,8 +236,19 @@ fn replacement_rules(policy: &DirectNovFeePolicy) -> Result<BusinessRules> {
     })
 }
 
+fn numbered_rules(policy: &DirectNovFeePolicy) -> Result<BusinessRules> {
+    Ok(BusinessRules {
+        program: uca_registration::numbered_program_id(),
+        semantic_version: uca_registration::NUMBERED_REGISTRATION_SEMANTIC_VERSION,
+        effects: uca_registration::numbered_effect_contract(policy)?,
+        receipts: uca_registration::numbered_receipt_codec(),
+    })
+}
+
 pub(crate) struct BusinessSchedule {
-    verified: VerifiedBusinessActivation,
+    pub(super) genesis_timestamp_ms: u64,
+    genesis_rules: BusinessRules,
+    boundaries: Vec<VerifiedBusinessActivation>,
 }
 
 fn rules(context: &BatchContext) -> BusinessRules {
@@ -187,19 +261,27 @@ fn rules(context: &BatchContext) -> BusinessRules {
 }
 
 impl BusinessSchedule {
+    fn active_boundary(&self, height: u64) -> Option<&BusinessActivation> {
+        self.boundaries
+            .iter()
+            .rev()
+            .map(|b| b.subject())
+            .find(|b| b.context.height <= height)
+    }
+
     pub(crate) fn is_active_at(&self, height: u64) -> bool {
-        height >= self.verified.subject().context.height
+        self.active_boundary(height).is_some()
     }
 
     pub(crate) fn supports_device_replacement_at(&self, height: u64) -> bool {
-        self.is_active_at(height)
-            && self.verified.subject().next.semantic_version
-                == uca_registration::DEVICE_REPLACEMENT_SEMANTIC_VERSION
+        self.active_boundary(height).is_some_and(|b| {
+            b.next.semantic_version >= uca_registration::DEVICE_REPLACEMENT_SEMANTIC_VERSION
+        })
     }
 
     pub(crate) fn apply(&self, template: &mut BatchContext, height: u64) {
-        if self.is_active_at(height) {
-            let next = self.verified.subject().next;
+        if let Some(boundary) = self.active_boundary(height) {
+            let next = boundary.next;
             template.business_program = next.program;
             template.semantic_version = next.semantic_version;
             template.effect_contract = next.effects;
@@ -213,23 +295,59 @@ impl BusinessSchedule {
         policy: &DirectNovFeePolicy,
         validators: &ValidatorSet,
     ) -> Result<Self> {
-        let activation = config.activation;
-        ensure!(
-            activation.context.chain_id == genesis.chain_id
-                && activation.context.genesis_config_commitment
-                    == genesis.genesis_config_commitment
-                && activation.context.protocol_commitment == genesis.protocol_commitment
-                && activation.previous == rules(genesis)
-                && (activation.next == registration_rules(policy)?
-                    || activation.next == replacement_rules(policy)?),
-            "business activation does not match installed genesis and supported rules"
-        );
-        Ok(Self {
-            verified: VerifiedBusinessActivation::verify(
+        Self::verify_history(config, genesis, rules(genesis), policy, validators)
+    }
+
+    fn verify_history(
+        config: &BusinessActivationConfig,
+        domain: &BatchContext,
+        genesis_rules: BusinessRules,
+        policy: &DirectNovFeePolicy,
+        validators: &ValidatorSet,
+    ) -> Result<Self> {
+        let supported = [
+            registration_rules(policy)?,
+            replacement_rules(policy)?,
+            numbered_rules(policy)?,
+        ];
+        let mut history = Vec::new();
+        let mut cursor = Some(config);
+        while let Some(entry) = cursor {
+            ensure!(
+                history.len() < supported.len(),
+                "too many business activation boundaries"
+            );
+            history.push(entry);
+            cursor = entry.predecessor.as_deref();
+        }
+        let mut previous = genesis_rules;
+        let mut last_height = 0;
+        let mut boundaries = Vec::with_capacity(history.len());
+        for entry in history.into_iter().rev() {
+            let activation = entry.activation;
+            ensure!(
+                activation.context.chain_id == domain.chain_id
+                    && activation.context.genesis_config_commitment
+                        == domain.genesis_config_commitment
+                    && activation.context.protocol_commitment == domain.protocol_commitment
+                    && activation.context.height > last_height
+                    && activation.previous == previous
+                    && activation.next.semantic_version > previous.semantic_version
+                    && supported.contains(&activation.next),
+                "business activation does not extend the approved rules and height"
+            );
+            boundaries.push(VerifiedBusinessActivation::verify(
                 activation,
-                &config.approvals,
+                &entry.approvals,
                 validators,
-            )?,
+            )?);
+            last_height = activation.context.height;
+            previous = activation.next;
+        }
+        Ok(Self {
+            genesis_timestamp_ms: domain.timestamp_unix_ms,
+            genesis_rules,
+            boundaries,
         })
     }
 
@@ -239,9 +357,11 @@ impl BusinessSchedule {
         context: Context,
         parent: ParentPoint,
     ) -> bool {
-        let activation = self.verified.subject();
-        let boundary = activation.context.height;
         let height = context.height;
+        let Some(activation) = self.active_boundary(height) else {
+            return candidate.height == height && rules(candidate) == self.genesis_rules;
+        };
+        let boundary = activation.context.height;
         if height == boundary
             && (context != activation.context
                 || parent.height.checked_add(1) != Some(boundary)
@@ -253,12 +373,7 @@ impl BusinessSchedule {
         {
             return false;
         }
-        let expected = if height < boundary {
-            activation.previous
-        } else {
-            activation.next
-        };
-        candidate.height == height && rules(candidate) == expected
+        candidate.height == height && rules(candidate) == activation.next
     }
 }
 
@@ -341,6 +456,7 @@ mod tests {
         let mut config = BusinessActivationConfig {
             activation,
             approvals: vec![],
+            predecessor: None,
         };
         assert!(BusinessSchedule::verify(&config, &original, &policy, &set).is_err());
         config.approvals.push(ActivationApproval {
@@ -405,6 +521,27 @@ mod tests {
         assert!(replacement_schedule.supports_device_replacement_at(boundary.height));
         assert!(replacement_schedule.matches(&replacement, boundary, parent));
         assert!(!replacement_schedule.matches(&upgraded, boundary, parent));
+        let mut numbered = config.clone();
+        numbered.activation = BusinessActivation {
+            context: Context {
+                height: boundary.height + 3,
+                ..boundary
+            },
+            previous: next,
+            next: numbered_rules(&policy)?,
+            ..activation
+        };
+        numbered.approvals[0].signature =
+            key.sign(&numbered.activation.signing_bytes()?).to_bytes();
+        assert!(BusinessSchedule::verify(&numbered, &original, &policy, &set).is_err());
+        numbered.predecessor = Some(Box::new(config));
+        let installed = BusinessSchedule::verify(&numbered, &original, &policy, &set)?;
+        assert!(installed.matches(&replacement, boundary, parent));
+        let mut after = replacement;
+        installed.apply(&mut after, numbered.activation.context.height);
+        assert_eq!(rules(&after), numbered.activation.next);
+        numbered.predecessor.as_mut().unwrap().approvals.clear();
+        assert!(BusinessSchedule::verify(&numbered, &original, &policy, &set).is_err());
         Ok(())
     }
 }

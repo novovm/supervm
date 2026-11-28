@@ -308,6 +308,7 @@ fn answer_view(answer: Answer) -> Value {
         Answer::ConsensusProposalProgress { status, progress } => proposal_view(status, progress),
         Answer::UcaIdentity(state) => json!({"UcaIdentity":state}),
         Answer::UcaRegistration(status) => json!({"UcaRegistration":status}),
+        Answer::UcaNumber(state) => json!({"UcaNumber":state}),
         Answer::UcaApplicationCommand(status) => json!({"UcaApplicationCommand":status}),
         Answer::UcaApplicationGrant(state) => json!({"UcaApplicationGrant":state}),
         Answer::Error(error) => json!({"Error":error}),
@@ -377,12 +378,12 @@ fn operation(action: &str, input: Option<&Path>) -> Result<Operation> {
         )?)))),
         ("submit-registration", Some(path)) => {
             let raw = read_bounded(path, codec.transaction_bytes)?;
-            novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode(&raw)?;
+            novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(&raw)?;
             Ok(Operation::Submit(SignedInput::Registration(raw)))
         }
         ("registration-status", Some(path)) => {
             let raw = read_bounded(path, codec.transaction_bytes)?;
-            novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode(&raw)?;
+            novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(&raw)?;
             Ok(Operation::Query(Query::UcaRegistration {
                 request_hash: Sha256::digest(raw).into(),
             }))

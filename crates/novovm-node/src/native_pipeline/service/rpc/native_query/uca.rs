@@ -548,15 +548,22 @@ impl UcaQueries {
         use super::identity::{AuthorityAccessV1, AuthorityReadV1};
         use novovm_protocol::native_query::{ApplicationGrantStateV1, IdentityStateV1};
         let application = matches!(query, Query::UcaApplicationGrant { .. });
-        let pending = if application {
-            Answer::UcaApplicationGrant(ApplicationGrantStateV1::Pending)
-        } else {
-            Answer::UcaIdentity(IdentityStateV1::Pending)
+        let number = matches!(query, Query::UcaNumber { .. });
+        let pending = match &query {
+            Query::UcaApplicationGrant { .. } => {
+                Answer::UcaApplicationGrant(ApplicationGrantStateV1::Pending)
+            }
+            Query::UcaNumber { .. } => {
+                Answer::UcaNumber(novovm_protocol::native_query::UcaNumberStateV1::Pending)
+            }
+            _ => Answer::UcaIdentity(IdentityStateV1::Pending),
         };
         if let Some(index) = self.0.iter().position(|entry| entry.query == query) {
             // Application revocation observations must be recaptured if the
             // caller's actual published head advances, not served from old cache.
-            if application && (self.0[index].root != root || self.0[index].height != height) {
+            if (application || number)
+                && (self.0[index].root != root || self.0[index].height != height)
+            {
                 self.0.remove(index);
             } else {
                 return if self.0[index].answer.is_some() {
@@ -570,6 +577,31 @@ impl UcaQueries {
             return Answer::Error(QueryError::Busy);
         }
         let access = match &query {
+            Query::UcaNumber {
+                chain_id,
+                genesis,
+                selector,
+            } => {
+                use crate::native_pipeline::{
+                    business::uca_number::{identity_number_key, number_identity_key},
+                    state::frontier::DeclaredAccess,
+                };
+                use novovm_protocol::native_query::UcaNumberSelectorV1;
+                match selector {
+                    UcaNumberSelectorV1::Identity(id) => {
+                        identity_number_key(*chain_id, genesis, id.as_str())
+                    }
+                    UcaNumberSelectorV1::Number(n) => number_identity_key(*chain_id, genesis, *n),
+                }
+                .map(|key| AuthorityAccessV1::Number {
+                    selector: selector.clone(),
+                    read: DeclaredAccess {
+                        key,
+                        may_put: false,
+                        may_delete: false,
+                    },
+                })
+            }
             Query::UcaIdentity {
                 chain_id,
                 genesis,

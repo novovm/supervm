@@ -9,10 +9,10 @@ use super::{ResidentConfig, ResidentNode, StartMode};
 use crate::native_fresh_rpc::FreshRpcServer;
 use crate::native_pipeline::business::nov_transfer_batch::{balance_key, nonce_key};
 use crate::native_pipeline::business::quoted_transfer::Account;
-use crate::native_pipeline::consensus::statement::ParentPoint;
 use crate::native_pipeline::consensus::transport::Message;
 use crate::native_pipeline::consensus::wire::{Context as VoteContext, Hash};
 use crate::native_pipeline::consensus::ArchiveRead;
+use crate::native_pipeline::consensus::{proposal_time, statement::ParentPoint};
 use crate::native_pipeline::ingress::apfl::{ApflLimits, ApflTransferBatch};
 #[cfg(test)]
 use crate::native_pipeline::ingress::authentication::authenticate_transfer_v3;
@@ -479,6 +479,7 @@ pub struct RpcLifecycle {
     archive: Option<ArchiveRead>,
     offer: Option<LocalOffer>,
     offered: Option<Position>,
+    proposal_timestamp: Option<(Position, u64)>,
     gossip_order: VecDeque<Hash>,
     gossip_queued: BTreeSet<Hash>,
     gossip_offer: Option<GossipOffer>,
@@ -502,6 +503,67 @@ pub struct RpcLifecycle {
 }
 
 impl RpcLifecycle {
+    fn body_context(
+        &self,
+        height: u64,
+        parent: ParentPoint,
+    ) -> Result<Option<crate::native_pipeline::execution::plan::BatchContext>> {
+        let mut context = self.node.business_context(height);
+        context.slot = height;
+        context.timestamp_unix_ms = if proposal_time::enabled(&context) {
+            // The intake precheck needs a canonical parent context only. The leader
+            // supplies its actual frozen time when it offers a body.
+            let Some(parent_time) = self.node.controller.parent_timestamp_ms() else {
+                return Ok(None);
+            };
+            parent_time
+        } else {
+            context
+                .timestamp_unix_ms
+                .checked_add(height)
+                .context("resident proposed timestamp overflow")?
+        };
+        context.parent_height = parent.height;
+        context.parent_block_hash = parent.block_hash;
+        context.parent_state_root = parent.state_root;
+        context.parent_receipt_root = parent.receipt_batch_commitment;
+        context.parent_state_version = parent.state_version;
+        Ok(Some(context))
+    }
+
+    fn proposal_context(
+        &mut self,
+        position: Position,
+    ) -> Result<Option<crate::native_pipeline::execution::plan::BatchContext>> {
+        let Some(mut context) = self.body_context(position.height, position.parent)? else {
+            return Ok(None);
+        };
+        if proposal_time::enabled(&context) {
+            if position.source.is_some()
+                || position.height != self.node.controller.context().height
+                || position.parent != self.node.controller.parent()
+                || position.round != self.node.controller.round()
+                || !self.node.controller.is_local_leader()?
+            {
+                return Ok(None);
+            }
+            if let Some((_, time)) = self
+                .proposal_timestamp
+                .filter(|(owner, _)| *owner == position)
+            {
+                context.timestamp_unix_ms = time;
+            } else {
+                let Some(time) = proposal_time::proposer_timestamp(context.timestamp_unix_ms)
+                else {
+                    return Ok(None);
+                };
+                self.proposal_timestamp = Some((position, time));
+                context.timestamp_unix_ms = time;
+            }
+        }
+        Ok(Some(context))
+    }
+
     /// Scheduling evidence only; pending work does not grant a busy-loop lease.
     pub fn admission_progress(&self) -> bool {
         self.admission.made_progress
@@ -539,6 +601,7 @@ impl RpcLifecycle {
             archive: None,
             offer: None,
             offered: None,
+            proposal_timestamp: None,
             gossip_order: VecDeque::new(),
             gossip_queued: BTreeSet::new(),
             gossip_offer: None,
@@ -670,7 +733,9 @@ impl RpcLifecycle {
                 || position.height == current_height
                     && position.round != self.node.controller.round()
         });
-        let may_select_current = self.node.controller.is_local_leader()? || current_unselected;
+        let may_select_current = self.node.controller.is_local_leader()?
+            || (current_unselected
+                && !proposal_time::enabled(&self.node.business_context(current_height)));
         // The activation parent must be canonical. The speculative asset path
         // still uses the original pinned profile, so defer V5 to current-height selection.
         let upgraded_successor = self
@@ -895,17 +960,9 @@ impl RpcLifecycle {
                 self.poll_application_selection()?;
                 return Ok(());
             }
-            let mut context = self.node.business_context(position.height);
-            context.slot = position.height;
-            context.timestamp_unix_ms = context
-                .timestamp_unix_ms
-                .checked_add(position.height)
-                .context("resident proposed timestamp overflow")?;
-            context.parent_height = parent.height;
-            context.parent_block_hash = parent.block_hash;
-            context.parent_state_root = parent.state_root;
-            context.parent_receipt_root = parent.receipt_batch_commitment;
-            context.parent_state_version = parent.state_version;
+            let Some(context) = self.proposal_context(position)? else {
+                return Ok(());
+            };
             let body = if self.is_uca() {
                 Message::AssetBody {
                     context,

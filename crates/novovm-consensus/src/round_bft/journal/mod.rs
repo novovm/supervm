@@ -282,6 +282,11 @@ impl<B: JournalBackend> ValidatorJournal<B> {
     pub fn parent(&self) -> ParentPoint {
         self.identity.parent
     }
+    /// Original locally committed record, also reconstructed by checked cold recovery.
+    pub fn head_record(&self) -> Option<&B::Record> {
+        self.head_record.as_ref()
+    }
+
     /// Last locally acknowledged head, not cached signing permission.
     pub fn head(&self) -> Option<ParentPoint> {
         self.head_record.as_ref().map(JournalRecord::point)

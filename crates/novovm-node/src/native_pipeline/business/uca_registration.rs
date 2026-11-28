@@ -1,4 +1,5 @@
 //! Prepare the initial identity effect from the original captured state.
+mod allocation;
 use super::{
     record_pages, uca_identity::identity_prefix, uca_spend_state::identity_record_changes,
 };
@@ -12,16 +13,32 @@ use crate::native_pipeline::{
         tree::{NodeHash, StateChange},
     },
 };
+pub(crate) use allocation::numbered_declarations;
+pub(super) use allocation::RegistrationCapture;
 use anyhow::{ensure, Result};
 use novovm_adapter_api::unified_account::{
     UcaAccount, UcaKeyAlgo, UcaKeyProofType, UcaPrimaryKeyBinding, UcaStatus,
 };
 use novovm_exec::{uca_registration::VerifiedUcaRegistrationV1, AoemExecFacade};
-use novovm_protocol::uca_registration::{SignedUcaRegistrationV1, UcaRegistrationIntentV1};
+use novovm_protocol::uca_registration::{
+    RegistrationCommand, SignedUcaRegistrationV1, UcaRegistrationIntentV1,
+};
 use sha2::{Digest, Sha256};
+
+/// A permanent conflict established by authenticated parent state.
+#[derive(Debug)]
+pub(crate) struct IdentityAlreadyRegistered;
+impl std::fmt::Display for IdentityAlreadyRegistered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UCA identity already registered")
+    }
+}
+impl std::error::Error for IdentityAlreadyRegistered {}
 
 pub const REGISTRATION_SEMANTIC_VERSION: u32 = 5;
 pub const DEVICE_REPLACEMENT_SEMANTIC_VERSION: u32 = 6;
+
+pub const NUMBERED_REGISTRATION_SEMANTIC_VERSION: u32 = 7;
 
 pub fn program_id() -> NodeHash {
     Sha256::digest(b"novovm/uca/native-identity-and-application/v5").into()
@@ -59,10 +76,40 @@ pub fn replacement_effect_contract(
     Ok(hash.finalize().into())
 }
 
+pub fn numbered_program_id() -> NodeHash {
+    Sha256::digest(b"novovm/uca/native-numbered-registration/v7").into()
+}
+
+pub fn numbered_receipt_codec() -> NodeHash {
+    Sha256::digest(b"novovm/uca/native-numbered-registration/receipt/v7").into()
+}
+
+pub fn numbered_effect_contract(
+    policy: &super::direct_nov_fee::DirectNovFeePolicy,
+) -> Result<NodeHash> {
+    let mut hash = Sha256::new();
+    hash.update(b"novovm/uca/native-numbered-registration/effects/v7\0");
+    hash.update(replacement_effect_contract(policy)?);
+    hash.update(numbered_program_id());
+    hash.update(numbered_receipt_codec());
+    hash.update(b"NUIR1-auto-NUIR2-original-active-binding-claim;NUIE2;number-v1:next-u64be,identity-u8len-ascii=>u64be,number-u64be=>ascii;skip-occupied-legacy-decimal-and-uca-decimal;no-grant-mutation\0");
+    hash.update(super::uca_number::ORDINARY_UCA_NUMBER_MIN.to_be_bytes());
+    hash.update(super::uca_number::ORDINARY_UCA_NUMBER_MAX.to_be_bytes());
+    crate::native_pipeline::consensus::proposal_time::bind_rules(&mut hash);
+    Ok(hash.finalize().into())
+}
+
+pub(crate) fn supports_numbered_registration(context: &BatchContext) -> bool {
+    context.business_program == numbered_program_id()
+        && context.semantic_version == NUMBERED_REGISTRATION_SEMANTIC_VERSION
+        && context.receipt_codec == numbered_receipt_codec()
+}
+
 pub(crate) fn supports_device_replacement(context: &BatchContext) -> bool {
-    context.business_program == replacement_program_id()
-        && context.semantic_version == DEVICE_REPLACEMENT_SEMANTIC_VERSION
-        && context.receipt_codec == receipt_codec()
+    supports_numbered_registration(context)
+        || context.business_program == replacement_program_id()
+            && context.semantic_version == DEVICE_REPLACEMENT_SEMANTIC_VERSION
+            && context.receipt_codec == receipt_codec()
 }
 
 pub(crate) fn is_profile(context: &BatchContext) -> bool {
@@ -78,7 +125,9 @@ pub(crate) fn matches_profile(
 ) -> Result<bool> {
     Ok(is_profile(context)
         && context.effect_contract
-            == if supports_device_replacement(context) {
+            == if supports_numbered_registration(context) {
+                numbered_effect_contract(policy)?
+            } else if supports_device_replacement(context) {
                 replacement_effect_contract(policy)?
             } else {
                 effect_contract(policy)?
@@ -91,10 +140,18 @@ pub(crate) fn receipt(proof_id: NodeHash) -> Vec<u8> {
     encoded
 }
 
+pub(crate) fn numbered_receipt(proof_id: NodeHash, number: u64) -> Vec<u8> {
+    let mut encoded = b"NUIE\x02".to_vec();
+    encoded.extend_from_slice(&proof_id);
+    encoded.extend_from_slice(&number.to_be_bytes());
+    encoded
+}
+
 /// A signature-checked registration plan bound to the resolved business profile.
 pub struct RegistrationPlan {
     plan: BatchPlan,
     proof: VerifiedUcaRegistrationV1,
+    budget: PlanBudget,
 }
 
 impl RegistrationPlan {
@@ -113,42 +170,79 @@ impl RegistrationPlan {
             raw.len() <= budget.transaction_bytes && raw.len() <= budget.body_bytes,
             "registration body exceeds budget"
         );
-        let signed = SignedUcaRegistrationV1::decode(&raw)?;
-        let proof = owner.verify_uca_registration_v1(
+        let (signed, command) = SignedUcaRegistrationV1::decode_command(&raw)?;
+        let numbered = supports_numbered_registration(&context);
+        ensure!(
+            command == RegistrationCommand::Register || numbered,
+            "UCA number claims are not active"
+        );
+        let proof = owner.verify_registration_command(
+            command,
             signed,
             context.chain_id,
             context.genesis_config_commitment,
             context.height,
         )?;
-        let plan = BatchPlan::new(
-            context,
-            vec![raw],
-            registration_declarations(proof.intent())?,
+        let declarations = if numbered {
+            allocation::selection_declarations(proof.intent(), command)?
+        } else {
+            registration_declarations(proof.intent())?
+        };
+        let plan = BatchPlan::new(context, vec![raw], declarations, budget)?;
+        Ok(Self {
+            plan,
+            proof,
             budget,
-        )?;
-        Ok(Self { plan, proof })
+        })
     }
 
     pub fn plan(&self) -> &BatchPlan {
         &self.plan
     }
 
-    pub(crate) fn begin_capture(
-        self,
-        budget: CaptureBudget,
-    ) -> Result<(BoundBatchCapture, VerifiedUcaRegistrationV1)> {
-        Ok((self.plan.begin_capture(budget)?, self.proof))
+    pub(crate) fn begin_capture(self, budget: CaptureBudget) -> Result<RegistrationCapture> {
+        RegistrationCapture::new(self, budget)
     }
 }
 
-pub(super) fn execute_captured(
+/// Only the completed registration capture can construct this input. In V7 the
+/// number is the first available slot discovered against the authenticated parent.
+pub(crate) struct RegistrationInput {
+    input: OwnedBatchInput,
+    proof: VerifiedUcaRegistrationV1,
+    number: Option<u64>,
+}
+
+impl RegistrationInput {
+    pub(crate) fn plan(&self) -> &BatchPlan {
+        self.input.plan()
+    }
+    pub(crate) fn execute(self) -> Result<ExecutedRegistration> {
+        execute_captured(self.proof, self.input, self.number)
+    }
+}
+
+fn execute_captured(
     proof: VerifiedUcaRegistrationV1,
     input: OwnedBatchInput,
+    number: Option<u64>,
 ) -> Result<ExecutedRegistration> {
-    let changes = register_identity(&proof, input.state_input(), input.plan().context())?;
+    let (changes, receipt) = if let Some(number) = number {
+        let changes = allocation::numbered_changes(&proof, &input, number)?;
+        (changes, numbered_receipt(proof.proof_id(), number))
+    } else {
+        ensure!(
+            !supports_numbered_registration(input.plan().context()),
+            "numbered registration missing allocation"
+        );
+        (
+            register_identity(&proof, input.state_input(), input.plan().context())?,
+            receipt(proof.proof_id()),
+        )
+    };
     Ok(ExecutedRegistration {
         effects: input.stage(&changes)?,
-        receipt: receipt(proof.proof_id()),
+        receipt,
     })
 }
 
@@ -176,6 +270,10 @@ pub fn register_identity(
     input: &OwnedStateInput,
     context: &crate::native_pipeline::execution::plan::BatchContext,
 ) -> Result<Vec<StateChange>> {
+    ensure!(
+        proof.command() == RegistrationCommand::Register,
+        "a number claim cannot create an identity"
+    );
     let intent = proof.intent();
     ensure!(
         context.parent_state_root != [0; 32]

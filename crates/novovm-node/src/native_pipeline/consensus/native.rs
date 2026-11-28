@@ -50,7 +50,7 @@ fn application_input(message: &transport::Message) -> bool {
         } => {
             if let [raw] = raw_transactions.as_slice() {
                 if raw.starts_with(b"NUIR") {
-                    return novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode(raw)
+                    return novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(raw)
                         .is_ok();
                 }
             }

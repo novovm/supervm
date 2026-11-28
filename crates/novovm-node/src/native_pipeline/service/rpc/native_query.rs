@@ -251,6 +251,9 @@ impl RpcLifecycle {
                 }
                 Query::UcaIdentity {
                     chain_id, genesis, ..
+                }
+                | Query::UcaNumber {
+                    chain_id, genesis, ..
                 } => {
                     if *chain_id != self.node.template.chain_id
                         || *genesis != self.node.template.genesis_config_commitment

@@ -393,9 +393,12 @@ pub(super) fn activate_v2(
     mut nodes: Vec<rpc::RpcLifecycle>,
     mut clients: Vec<client::NativeApplicationClient>,
     identity: novovm_network::product_overlay::TransportIdentity,
+    numbered: bool,
 ) -> Result<()> {
     let original = heads(&mut nodes, &mut clients, 1, 0)?;
-    activation::run(runtime, configs, nodes, clients, identity, &original)
+    activation::run(
+        runtime, configs, nodes, clients, identity, &original, numbered,
+    )
 }
 
 pub(super) fn run(
@@ -635,6 +638,7 @@ pub(super) fn run(
         clients,
         client_identity,
         &resumed.heads,
+        false,
     )?;
     println!("V4 application: four real services/DBs, native UDP grants, asset spend, future-nonce non-starvation, scoped revocation, cold recovery, unchanged-head refusals and post-restart reauthorization; no deployment or TPS claim");
     Ok(())

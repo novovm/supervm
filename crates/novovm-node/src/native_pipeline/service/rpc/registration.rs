@@ -61,7 +61,7 @@ impl RegistrationQueue {
     }
 
     pub(super) fn publish(&mut self, raw: &[u8], point: ParentPoint) -> Result<()> {
-        let signed = SignedUcaRegistrationV1::decode(raw)?;
+        let (signed, _) = SignedUcaRegistrationV1::decode_command(raw)?;
         let hash = Sha256::digest(raw).into();
         for _ in 0..self.entries.len() {
             let entry = self.entries.pop_front().expect("registration entry");
@@ -94,7 +94,14 @@ impl RpcLifecycle {
             uca_registration::is_profile(&self.node.business_context(vote.height)),
             "native registration rules are not active"
         );
-        let signed = SignedUcaRegistrationV1::decode(raw)?;
+        let (signed, command) = SignedUcaRegistrationV1::decode_command(raw)?;
+        ensure!(
+            command == novovm_protocol::uca_registration::RegistrationCommand::Register
+                || uca_registration::supports_numbered_registration(
+                    &self.node.business_context(vote.height)
+                ),
+            "number claims are not active"
+        );
         ensure!(
             signed.intent.chain_id == vote.chain_id
                 && signed.intent.genesis == vote.genesis_config_commitment,
@@ -148,7 +155,9 @@ impl RpcLifecycle {
         }
         let vote = self.node.controller.context();
         let parent = self.node.controller.parent();
-        let context = self.registration_context(vote.height, parent)?;
+        let Some(context) = self.body_context(vote.height, parent)? else {
+            return Ok(false);
+        };
         let position = Position {
             height: vote.height,
             parent,
@@ -191,7 +200,11 @@ impl RpcLifecycle {
             if work.broadcast {
                 self.poll_registration_fanout(&mut work, now)?;
             }
-            if may_offer {
+            if let Some(context) = if may_offer {
+                self.proposal_context(position)?
+            } else {
+                None
+            } {
                 let message = Arc::new(Message::Body {
                     context,
                     raw_transactions: vec![work.raw.clone()],
@@ -228,10 +241,14 @@ impl RpcLifecycle {
             }
             work.ticket = None;
             if work.parent == Some(parent) {
-                if result.is_err() {
+                if let Err(error) = result {
                     self.gossip_rejected += 1;
-                    self.registrations
-                        .record(work.hash, RegistrationStatusV1::RetryVerification);
+                    let outcome = if error.is::<uca_registration::IdentityAlreadyRegistered>() {
+                        RegistrationStatusV1::IdentityAlreadyRegistered
+                    } else {
+                        RegistrationStatusV1::RetryVerification
+                    };
+                    self.registrations.record(work.hash, outcome);
                     return Ok(true);
                 }
                 work.verified = true;
@@ -310,24 +327,5 @@ impl RpcLifecycle {
             work.last_fanout = Some(now);
         }
         Ok(())
-    }
-
-    fn registration_context(
-        &self,
-        height: u64,
-        parent: ParentPoint,
-    ) -> Result<crate::native_pipeline::execution::plan::BatchContext> {
-        let mut context = self.node.business_context(height);
-        context.slot = height;
-        context.timestamp_unix_ms = context
-            .timestamp_unix_ms
-            .checked_add(height)
-            .context("resident proposed timestamp overflow")?;
-        context.parent_height = parent.height;
-        context.parent_block_hash = parent.block_hash;
-        context.parent_state_root = parent.state_root;
-        context.parent_receipt_root = parent.receipt_batch_commitment;
-        context.parent_state_version = parent.state_version;
-        Ok(context)
     }
 }

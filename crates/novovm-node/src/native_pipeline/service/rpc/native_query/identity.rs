@@ -7,17 +7,24 @@ use crate::native_pipeline::{
     state::frontier::{BulkCapture, CaptureStep, DeclaredAccess},
 };
 use anyhow::{ensure, Context, Result};
-use novovm_protocol::native_query::{Answer, IdentityStateV1};
+use novovm_protocol::native_query::{
+    Answer, IdentityStateV1, UcaIdentityIdV1, UcaNumberSelectorV1, UcaNumberStateV1,
+};
 
 pub(super) enum AuthorityAccessV1 {
     Identity(IdentityAccessV1),
     Application(Box<ApplicationGrantAccessV1>),
+    Number {
+        selector: UcaNumberSelectorV1,
+        read: DeclaredAccess,
+    },
 }
 impl AuthorityAccessV1 {
     fn declarations(&self) -> Vec<DeclaredAccess> {
         let declarations = match self {
             Self::Identity(access) => access.declarations(),
             Self::Application(access) => access.declarations(),
+            Self::Number { read, .. } => std::slice::from_ref(read),
         };
         // A query never obtains the transition compiler's write declarations.
         declarations
@@ -88,6 +95,33 @@ impl AuthorityReadV1 {
                             },
                         };
                         Answer::UcaIdentity(state)
+                    }
+                    AuthorityAccessV1::Number { selector, read } => {
+                        let state_root = self.root;
+                        let height = self.height;
+                        let state = match input.read(&read.key)? {
+                            None => UcaNumberStateV1::Missing { state_root, height },
+                            Some(value) => {
+                                let (identity, number) = match selector {
+                                    UcaNumberSelectorV1::Identity(id) => (
+                                        id.clone(),
+                                        u64::from_be_bytes(value.as_slice().try_into()?),
+                                    ),
+                                    UcaNumberSelectorV1::Number(n) => (
+                                        UcaIdentityIdV1::new(std::str::from_utf8(&value)?)
+                                            .map_err(anyhow::Error::msg)?,
+                                        *n,
+                                    ),
+                                };
+                                UcaNumberStateV1::Present {
+                                    state_root,
+                                    height,
+                                    identity,
+                                    number,
+                                }
+                            }
+                        };
+                        Answer::UcaNumber(state)
                     }
                     AuthorityAccessV1::Application(access) => Answer::UcaApplicationGrant(
                         access

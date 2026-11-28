@@ -235,7 +235,8 @@ impl NativeApplicationClient {
     }
 
     pub fn prepare_uca_registration(&mut self, raw: Vec<u8>) -> Result<PreparedApplicationInput> {
-        let signed = novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode(&raw)?;
+        let (signed, _) =
+            novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(&raw)?;
         ensure!(
             signed.intent.chain_id == self.domain.chain_id
                 && signed.intent.genesis == self.domain.genesis,

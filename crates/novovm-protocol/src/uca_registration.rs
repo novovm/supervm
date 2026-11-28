@@ -6,8 +6,31 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub const ORDINARY_UCA_NUMBER_MIN: u64 = 100_000_000_000;
+pub const ORDINARY_UCA_NUMBER_MAX: u64 = 199_999_999_999;
+
 pub const REGISTRATION_CONTEXT_V1: &[u8] = b"NOVOVM/UCA/identity-registration/v1";
 const MAGIC: &[u8; 6] = b"NUIR\x01\x41";
+const CLAIM_MAGIC: &[u8; 6] = b"NUIR\x02\x41";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationCommand {
+    Register,
+    ClaimNumber,
+}
+impl RegistrationCommand {
+    fn magic(self) -> &'static [u8; 6] {
+        match self {
+            Self::Register => MAGIC,
+            Self::ClaimNumber => CLAIM_MAGIC,
+        }
+    }
+    pub fn signature_context(self) -> &'static [u8] {
+        match self {
+            Self::Register => REGISTRATION_CONTEXT_V1,
+            Self::ClaimNumber => b"NOVOVM/UCA/identity-number-claim/v1",
+        }
+    }
+}
 const MAX_INTENT_BYTES: usize = 256;
 const MAX_WINDOW: u64 = 256;
 
@@ -47,7 +70,10 @@ impl UcaRegistrationIntentV1 {
     }
 
     pub fn signing_bytes(&self) -> Result<Vec<u8>> {
-        let mut bytes = MAGIC.to_vec();
+        self.signing_bytes_for(RegistrationCommand::Register)
+    }
+    pub fn signing_bytes_for(&self, command: RegistrationCommand) -> Result<Vec<u8>> {
+        let mut bytes = command.magic().to_vec();
         bytes.extend_from_slice(&self.encoded()?);
         Ok(bytes)
     }
@@ -62,13 +88,16 @@ pub struct SignedUcaRegistrationV1 {
 
 impl SignedUcaRegistrationV1 {
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_command(RegistrationCommand::Register)
+    }
+    pub fn encode_command(&self, command: RegistrationCommand) -> Result<Vec<u8>> {
         if self.public_key.len() != MLDSA65_PUBLIC_KEY_BYTES
             || self.signature.len() != MLDSA65_SIGNATURE_BYTES
         {
             return Err(RegistrationEncodingError);
         }
         let intent = self.intent.encoded()?;
-        let mut bytes = MAGIC.to_vec();
+        let mut bytes = command.magic().to_vec();
         bytes.extend_from_slice(&(intent.len() as u16).to_be_bytes());
         bytes.extend_from_slice(&intent);
         bytes.extend_from_slice(&self.public_key);
@@ -77,7 +106,21 @@ impl SignedUcaRegistrationV1 {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 8 || !bytes.starts_with(MAGIC) {
+        let (signed, command) = Self::decode_command(bytes)?;
+        if command != RegistrationCommand::Register {
+            return Err(RegistrationEncodingError);
+        }
+        Ok(signed)
+    }
+    pub fn decode_command(bytes: &[u8]) -> Result<(Self, RegistrationCommand)> {
+        let command = if bytes.starts_with(MAGIC) {
+            RegistrationCommand::Register
+        } else if bytes.starts_with(CLAIM_MAGIC) {
+            RegistrationCommand::ClaimNumber
+        } else {
+            return Err(RegistrationEncodingError);
+        };
+        if bytes.len() < 8 {
             return Err(RegistrationEncodingError);
         }
         let count = usize::from(u16::from_be_bytes([bytes[6], bytes[7]]));
@@ -94,10 +137,13 @@ impl SignedUcaRegistrationV1 {
         if !tail.is_empty() || intent.encoded()? != bytes[8..8 + count] {
             return Err(RegistrationEncodingError);
         }
-        Ok(Self {
-            intent,
-            public_key: bytes[8 + count..public_end].to_vec(),
-            signature: bytes[public_end..].to_vec(),
-        })
+        Ok((
+            Self {
+                intent,
+                public_key: bytes[8 + count..public_end].to_vec(),
+                signature: bytes[public_end..].to_vec(),
+            },
+            command,
+        ))
     }
 }

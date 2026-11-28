@@ -526,6 +526,11 @@ impl RpcLifecycle {
             parent,
             source: None,
         };
+        if proposal_time::enabled(&self.node.business_context(position.height))
+            && !self.node.controller.is_local_leader()?
+        {
+            return Ok(false);
+        }
         if self.offered == Some(position) {
             return Ok(true);
         }
@@ -600,17 +605,10 @@ impl RpcLifecycle {
         if selection.selected.is_empty() {
             return Ok(false);
         }
-        let mut context = self.node.business_context(position.height);
-        context.slot = position.height;
-        context.timestamp_unix_ms = context
-            .timestamp_unix_ms
-            .checked_add(position.height)
-            .context("application timestamp overflow")?;
-        context.parent_height = parent.height;
-        context.parent_block_hash = parent.block_hash;
-        context.parent_state_root = parent.state_root;
-        context.parent_receipt_root = parent.receipt_batch_commitment;
-        context.parent_state_version = parent.state_version;
+        let Some(context) = self.proposal_context(position)? else {
+            self.application_selection = Some(selection);
+            return Ok(true);
+        };
         let message = Arc::new(Message::Body {
             context,
             raw_transactions: self.selected_application_raw(&selection.selected)?,

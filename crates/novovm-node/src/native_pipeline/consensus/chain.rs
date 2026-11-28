@@ -573,7 +573,7 @@ impl ArchiveRead {
 }
 
 pub(crate) struct RecoveredChain {
-    pub(crate) record: Option<ChainRecord>,
+    pub(crate) record: Option<super::journal::CertifiedHeadRecord>,
     pub(crate) head_bytes: Option<Vec<u8>>,
 }
 
@@ -601,6 +601,7 @@ enum RecoveryStage {
 pub struct ChainRecovery {
     genesis: ConsensusContext,
     current_parent: ParentPoint,
+    previous_timestamp_ms: Option<u64>,
     set: Arc<ValidatorSet>,
     expected_head: Option<Head>,
     head_bytes: Option<Vec<u8>>,
@@ -634,6 +635,7 @@ impl ChainRecovery {
         Ok(Self {
             genesis: genesis_context,
             current_parent: genesis_parent,
+            previous_timestamp_ms: None,
             set,
             expected_head,
             head_bytes,
@@ -746,6 +748,17 @@ impl ChainRecovery {
                     ),
                     "archived block violates configured business activation"
                 );
+                let parent_time = self.previous_timestamp_ms.or_else(|| {
+                    pipeline
+                        .business_schedule
+                        .as_ref()
+                        .map(|schedule| schedule.genesis_timestamp_ms)
+                });
+                ensure!(
+                    super::proposal_time::follows_parent(stored.context(), parent_time),
+                    "archived V7 execution time does not extend its certified parent"
+                );
+                self.previous_timestamp_ms = Some(stored.context().timestamp_unix_ms);
                 let head = self.expected_head.as_ref().context("chain head missing")?;
                 ensure!(
                     record.point.height <= head.height,
@@ -790,7 +803,12 @@ impl ChainRecovery {
                     "decided successor exists beyond declared head; refuse partial rollback"
                 );
                 Ok(Some(RecoveredChain {
-                    record: Some(record),
+                    record: Some(super::journal::CertifiedHeadRecord {
+                        record,
+                        timestamp_ms: self
+                            .previous_timestamp_ms
+                            .context("missing verified head time")?,
+                    }),
                     head_bytes: self.head_bytes.clone(),
                 }))
             }

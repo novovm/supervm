@@ -552,6 +552,7 @@ fn matches_context(body: &BatchContext, pin: &BatchContext, progress: &RoundProg
         && body.parent_state_root == parent.state_root
         && body.parent_receipt_root == parent.receipt_batch_commitment
         && body.parent_state_version == parent.state_version
+        && super::proposal_time::follows_parent(body, progress.parent_timestamp_ms())
         && if let Some(schedule) = &progress.business_schedule {
             schedule.matches(body, context, parent)
         } else {
