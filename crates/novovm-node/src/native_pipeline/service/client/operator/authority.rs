@@ -111,7 +111,9 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
     );
     let config: ClientConfig = serde_json::from_slice(&bytes)?;
     let (identity, domain) = config.identity(path.parent().context("authority directory")?)?;
-    let mut client = config.connect(identity, domain)?;
+    // The pipe may sit idle before ASAS sees its first login. Start the
+    // bounded native handshake only once there is a verified read to serve.
+    let mut client = None;
     let mut output = std::io::stdout().lock();
     writeln!(
         output,
@@ -144,8 +146,12 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                     && request.selector.genesis == config.genesis,
                 "authority domain mismatch"
             );
+            let native = match client.as_mut() {
+                Some(native) => native,
+                None => client.insert(config.connect(identity.clone(), domain.clone())?),
+            };
             let view = observe(
-                &mut client,
+                native,
                 request.selector,
                 Instant::now() + Duration::from_millis(config.timeout_ms.min(8000)),
             )?;
@@ -159,7 +165,10 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         })();
         let reply = match result {
             Ok(view) => json!({"id":request.id,"result":view}),
-            Err(_) => json!({"id":request.id,"error":"published authority unavailable"}),
+            Err(_) => {
+                client = None;
+                json!({"id":request.id,"error":"published authority unavailable"})
+            }
         };
         writeln!(output, "{reply}")?;
         output.flush()?;
