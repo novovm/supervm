@@ -428,6 +428,19 @@ node/ctl严格Clippy通过。实际SCM安装/启动/停止/重启和服务账户
 shutdown前完成并保留回复预算、后台bind在shutdown后保持原permit，均明确运行1项
 并通过；不是SCM进程或链启动测试，不用这两项替代真实SCM/DPAPI验收。
 
+### Windows 计划任务前台有序停机
+
+计划任务的原生节点以 `NOVOVM_NODE_MODE=native_execution_tick`、既有配置及
+`NOVOVM_NATIVE_EXECUTION_START=existing` 启动时，可在节点命令行加 `--foreground-stop`。
+此入口要求取消固定运行时长和 tick 数量上限。保留进程的标准输出与退出码。
+
+节点可接收停机请求时会输出 `native_foreground_stop_ready`，包含 PID 和本次启动的 instance ID。
+在同一台主机用 SYSTEM 或已提权管理员执行
+`novovm-node --request-foreground-stop INSTANCE`，使用刚核对的 PID 所对应的 ID。
+请求命令退出 0 表示已通知节点。收到同一 PID 和 ID 的 `native_foreground_stop_drained`
+并核对节点及任务退出码均为 0 后，才可用 `existing` 接管原库。重新启动时从新的就绪行获取 ID。
+
+
 ### 0.5 高度4风险与本轮交付边界
 
 旧高度4间歇超时仍未归因，已确认发生于退出支持范围的 WSS/Relay 主链夹具。

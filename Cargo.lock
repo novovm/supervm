@@ -3149,7 +3149,10 @@ dependencies = [
 name = "novovm-udp-batch"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "libc",
+ "rand 0.8.5",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

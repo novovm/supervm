@@ -42427,9 +42427,13 @@ mod native_execution_pipeline_tests {
     }
 }
 
+#[cfg(windows)]
+use novovm_udp_batch::foreground_stop;
+
 fn run_native_execution_tick_node_mode_v1(
     verbose: bool,
     service_control: Option<novovm_node::native_service::Control>,
+    #[cfg(windows)] foreground_stop: Option<foreground_stop::StopEvent>,
 ) -> Result<()> {
     let configured_product = string_env_nonempty("NOVOVM_NATIVE_EXECUTION_CONFIG").is_some();
     if configured_product {
@@ -42607,12 +42611,40 @@ fn run_native_execution_tick_node_mode_v1(
     if configured_product {
         println!("native_tick_start: owner=original_udp execution=resident_aoem publication=round_bft_journal http=false legacy_pending_executor=false");
     }
+    #[cfg(windows)]
+    if let Some(stop) = foreground_stop.as_ref() {
+        anyhow::ensure!(
+            udp_drive.as_ref().is_some_and(|drive| drive.product.is_some()),
+            "foreground stop requires the original authenticated native owner"
+        );
+        println!(
+            "native_foreground_stop_ready: pid={} instance={}",
+            std::process::id(),
+            stop.instance()
+        );
+    }
     let product_started = Instant::now();
+    #[cfg(windows)]
+    let mut foreground_stop_received = false;
     loop {
         if service_control
             .as_ref()
             .is_some_and(|control| control.stop_requested())
         {
+            break;
+        }
+        #[cfg(windows)]
+        if foreground_stop
+            .as_ref()
+            .is_some_and(foreground_stop::StopEvent::requested)
+        {
+            foreground_stop_received = true;
+            let stop = foreground_stop.as_ref().unwrap();
+            println!(
+                "native_foreground_stop_received: pid={} instance={}",
+                std::process::id(),
+                stop.instance()
+            );
             break;
         }
         if max_ticks > 0 && ticks >= max_ticks {
@@ -42976,7 +43008,17 @@ fn run_native_execution_tick_node_mode_v1(
         let summary = progress_reporter
             .expect("configured product has a reporter")
             .finish(status, path);
-        return network_drain.and(drain).and(summary);
+        let result = network_drain.and(drain).and(summary);
+        #[cfg(windows)]
+        if foreground_stop_received && result.is_ok() {
+            let stop = foreground_stop.as_ref().unwrap();
+            println!(
+                "native_foreground_stop_drained: pid={} instance={}",
+                std::process::id(),
+                stop.instance()
+            );
+        }
+        return result;
     }
 
     let mut summary = aggregate.to_json();
@@ -43138,11 +43180,27 @@ fn run_native_scm_tick(
 ) -> Result<()> {
     request.prepare_existing_tick()?;
     validate_original_native_tick_selection_v1("native_execution_tick")?;
-    run_native_execution_tick_node_mode_v1(false, Some(control))
+    run_native_execution_tick_node_mode_v1(
+        false,
+        Some(control),
+        #[cfg(windows)]
+        None,
+    )
 }
 
 fn main() -> Result<()> {
     let service_args: Vec<_> = std::env::args_os().skip(1).collect();
+    let foreground_stop_enabled = service_args.len() == 1 && service_args[0] == "--foreground-stop";
+    if service_args
+        .first()
+        .is_some_and(|arg| arg == "--request-foreground-stop")
+    {
+        anyhow::ensure!(service_args.len() == 2, "usage: --request-foreground-stop INSTANCE");
+        #[cfg(windows)]
+        return foreground_stop::request(&service_args[1]);
+        #[cfg(not(windows))]
+        bail!("foreground stop is available only on Windows");
+    }
     if let Some(report) = novovm_node::native_service::contract_query(&service_args)? {
         println!("{}", serde_json::to_string(&report)?);
         return Ok(());
@@ -43151,6 +43209,18 @@ fn main() -> Result<()> {
         return novovm_node::native_service::dispatch(request, run_native_scm_tick);
     }
     let node_mode = std::env::var("NOVOVM_NODE_MODE").unwrap_or_else(|_| "full".to_string());
+    if foreground_stop_enabled {
+        anyhow::ensure!(
+            cfg!(windows)
+                && node_mode.eq_ignore_ascii_case("native_execution_tick")
+                && mainline_query_method_from_env().is_none()
+                && string_env_nonempty("NOVOVM_NATIVE_EXECUTION_CONFIG").is_some()
+                && string_env_nonempty("NOVOVM_NATIVE_EXECUTION_START").as_deref() == Some("existing")
+                && std::env::var_os("NOVOVM_NATIVE_EXECUTION_RUN_MS").is_none()
+                && std::env::var_os("NOVOVM_NATIVE_EXECUTION_TICK_MAX_TICKS").is_none(),
+            "--foreground-stop requires the Windows original native tick in existing mode without a run limit"
+        );
+    }
     validate_original_native_tick_selection_v1(&node_mode)?;
     if node_mode.eq_ignore_ascii_case("native_resident")
         || node_mode.eq_ignore_ascii_case("native-resident-udp-v1")
@@ -43164,7 +43234,11 @@ fn main() -> Result<()> {
         &node_mode,
         mainline_query_method_from_env().is_some(),
     )?;
-    let cli_overrides = parse_node_cli_overrides_v1()?;
+    let cli_overrides = if foreground_stop_enabled {
+        NodeCliOverridesV1::default()
+    } else {
+        parse_node_cli_overrides_v1()?
+    };
     let verbose = bool_env("NOVOVM_NODE_VERBOSE");
     if candidate_mode {
         return native_candidate_node_mode::run(&native_execution_tick_params_from_env_v1()?);
@@ -43291,7 +43365,18 @@ fn main() -> Result<()> {
         return std::thread::Builder::new()
             .name("novovm-native-tick".into())
             .stack_size(novovm_node::native_service::TICK_STACK_BYTES)
-            .spawn(move || run_native_execution_tick_node_mode_v1(verbose, None))?
+            .spawn(move || {
+                #[cfg(windows)]
+                let stop = foreground_stop_enabled
+                    .then(foreground_stop::StopEvent::create)
+                    .transpose()?;
+                run_native_execution_tick_node_mode_v1(
+                    verbose,
+                    None,
+                    #[cfg(windows)]
+                    stop,
+                )
+            })?
             .join()
             .map_err(|_| anyhow::anyhow!("original native tick panicked"))?;
     }

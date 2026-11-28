@@ -17,6 +17,9 @@ mod poll_timer;
 #[cfg(windows)]
 pub use poll_timer::NativePollTimer;
 
+#[cfg(windows)]
+pub mod foreground_stop;
+
 #[cfg(target_os = "linux")]
 use std::mem;
 #[cfg(target_os = "linux")]
