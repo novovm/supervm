@@ -14,7 +14,8 @@ use crate::native_pipeline::{
     },
 };
 use novovm_network::{
-    iroh_transport::IrohControlV1, product_directory::verify_relay_record_authenticity_v1,
+    iroh_transport::{HttpsNameserverV1, IrohControlV1},
+    product_directory::verify_relay_record_authenticity_v1,
 };
 use novovm_relay::transport_identity::{
     load_transport_identity, load_transport_verifier, provision_transport_identity,
@@ -51,6 +52,8 @@ struct Profile {
     nameserver: IpAddr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secondary_nameserver: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    https_nameservers: Vec<HttpsNameserverV1>,
     relays: Vec<String>,
     /// Independently operated entry points for the original signed locator service.
     seeds: [SeedPin; 2],
@@ -128,7 +131,8 @@ struct SeedPin {
 
 impl Profile {
     fn carrier_config(&self) -> Result<IrohConfigV1> {
-        let config = IrohConfigV1::new(&self.relays, self.nameserver)?;
+        let config = IrohConfigV1::new(&self.relays, self.nameserver)?
+            .with_https_nameservers(&self.https_nameservers)?;
         match self.secondary_nameserver {
             Some(address) => config.with_secondary_nameserver(address),
             None => Ok(config),

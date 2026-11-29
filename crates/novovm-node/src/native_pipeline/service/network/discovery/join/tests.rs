@@ -68,6 +68,7 @@ fn run_first_contact(route: LocatorRoute) -> Result<()> {
         library_sha256: digest,
         nameserver: loopback,
         secondary_nameserver: None,
+        https_nameservers: Vec::new(),
         relays: Vec::new(),
         seeds: [
             SeedPin {
@@ -402,6 +403,7 @@ fn release_preflight_verifies_signed_bootstrap_locators_offline() -> Result<()> 
         library_sha256: digest,
         nameserver: "127.0.0.1".parse()?,
         secondary_nameserver: None,
+        https_nameservers: Vec::new(),
         relays: Vec::new(),
         seeds: [
             SeedPin {

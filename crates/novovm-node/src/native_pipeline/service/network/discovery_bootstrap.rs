@@ -7,6 +7,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use novovm_network::{
     discovery_control::{encode_node_locator_v1, native_locator_id_v1, node_owner_id_v1},
+    iroh_transport::HttpsNameserverV1,
     opaque_rendezvous::RendezvousStoreV1,
     product_directory::{sign_relay_record_v1, validate_relay_record_v1, PeerSignedRelayRecordV1},
     product_overlay::TransportIdentity,
@@ -46,6 +47,8 @@ struct Config {
     library_sha256: String,
     state_directory: PathBuf,
     nameserver: IpAddr,
+    #[serde(default)]
+    https_nameservers: Vec<HttpsNameserverV1>,
     #[serde(default)]
     relays: Vec<String>,
     bind: SocketAddr,
@@ -116,6 +119,9 @@ pub fn run_discovery_bootstrap(path: &Path, sha256: &str) -> Result<()> {
         !prior || (key.try_exists()? && seed.try_exists()?),
         "bootstrap identity missing after publication"
     );
+    let carrier_config = IrohConfigV1::new(&config.relays, config.nameserver)?
+        .with_https_nameservers(&config.https_nameservers)?
+        .with_bind_address(config.bind)?;
     let identity = provision_transport_identity(
         &key,
         config.chain_id,
@@ -125,8 +131,7 @@ pub fn run_discovery_bootstrap(path: &Path, sha256: &str) -> Result<()> {
     if !seed.try_exists()? {
         carrier::create(&seed, config.chain_id, identity.public_key())?;
     }
-    let carrier = IrohConfigV1::new(&config.relays, config.nameserver)?
-        .with_bind_address(config.bind)?
+    let carrier = carrier_config
         .with_service_concurrency(ServiceConcurrencyV1::from_host())
         .with_connection_ceiling(CARRIER_CONNECTION_CEILING)?
         .with_owned_service_identity(carrier::read(

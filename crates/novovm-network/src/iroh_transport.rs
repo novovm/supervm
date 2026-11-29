@@ -11,7 +11,7 @@ use crate::transport_binding::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use iroh::{
-    dns::{DnsResolver, NameserverConfig},
+    dns::{DnsResolver, FallbackMode, NameserverConfig},
     endpoint::{
         presets, Connection, LocalTransportAddr, PathId, PortmapperConfig, QuicTransportConfig,
         RecvStream, SendStream,
@@ -511,11 +511,21 @@ impl IrohControlV1 {
     }
 }
 
+/// An installer-approved DoH resolver. The address avoids a DNS dependency
+/// before the TLS server name can be authenticated.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpsNameserverV1 {
+    pub address: IpAddr,
+    pub server_name: String,
+}
+
 /// Explicit operator configuration, not an untrusted peer's relay list.
 pub struct IrohConfigV1 {
     relays: Vec<RelayUrl>,
     nameserver: IpAddr,
     secondary_nameserver: Option<IpAddr>,
+    https_nameservers: Vec<HttpsNameserverV1>,
     bind_address: Option<SocketAddr>,
     relay_only: bool,
     service_identity: Option<iroh::SecretKey>,
@@ -568,6 +578,7 @@ impl IrohConfigV1 {
             relays: parsed,
             nameserver,
             secondary_nameserver: None,
+            https_nameservers: Vec::new(),
             bind_address: None,
             relay_only: false,
             service_identity: None,
@@ -590,6 +601,33 @@ impl IrohConfigV1 {
             "duplicate DNS server"
         );
         self.secondary_nameserver = Some(address);
+        Ok(self)
+    }
+
+    pub fn with_https_nameservers(mut self, nameservers: &[HttpsNameserverV1]) -> Result<Self> {
+        ensure!(nameservers.len() <= 2, "too many HTTPS DNS servers");
+        let mut approved: Vec<HttpsNameserverV1> = Vec::with_capacity(nameservers.len());
+        for entry in nameservers {
+            let address = entry.address.to_canonical();
+            ensure!(
+                !address.is_unspecified()
+                    && !address.is_multicast()
+                    && rustls::pki_types::DnsName::try_from(entry.server_name.as_str()).is_ok(),
+                "invalid HTTPS DNS server address or TLS name"
+            );
+            let config = HttpsNameserverV1 {
+                address,
+                server_name: entry.server_name.to_ascii_lowercase(),
+            };
+            ensure!(
+                !approved.iter().any(|entry| {
+                    entry.address == config.address || entry.server_name == config.server_name
+                }),
+                "duplicate HTTPS DNS address or TLS name"
+            );
+            approved.push(config);
+        }
+        self.https_nameservers = approved;
         Ok(self)
     }
 
@@ -771,6 +809,7 @@ pub struct IrohEndpointOwnerV1 {
     relays: Vec<RelayUrl>,
     nameserver: IpAddr,
     secondary_nameserver: Option<IpAddr>,
+    https_nameservers: Vec<HttpsNameserverV1>,
     bind_address: Option<SocketAddr>,
     relay_only: bool,
     service_identity: Option<EndpointId>,
@@ -845,6 +884,7 @@ impl IrohEndpointOwnerV1 {
             relays: config.relays,
             nameserver: config.nameserver,
             secondary_nameserver: config.secondary_nameserver,
+            https_nameservers: config.https_nameservers,
             bind_address: config.bind_address,
             relay_only: config.relay_only,
             connections: AdaptiveAdmissionV1::new(
@@ -884,6 +924,7 @@ impl IrohEndpointOwnerV1 {
     pub fn matches_config(&self, config: &IrohConfigV1) -> bool {
         self.nameserver == config.nameserver
             && self.secondary_nameserver == config.secondary_nameserver
+            && self.https_nameservers == config.https_nameservers
             && self.bind_address == config.bind_address
             && self.relay_only == config.relay_only
             && self.multiplex_stream_budget == config.multiplex_stream_budget
@@ -1278,11 +1319,20 @@ where
 fn pinned_dns_resolver(
     primary: NameserverConfig,
     secondary: Option<NameserverConfig>,
+    https: &[HttpsNameserverV1],
 ) -> DnsResolver {
-    DnsResolver::builder()
+    let builder = DnsResolver::builder()
         .add_nameserver_config(primary)
-        .add_nameserver_configs(secondary)
-        .disable_fallback()
+        .add_nameserver_configs(secondary);
+    if https.is_empty() {
+        return builder.disable_fallback().build();
+    }
+    builder
+        // A silent UDP drop can outlast an entire bootstrap attempt.
+        .with_fallback_mode(FallbackMode::Eager)
+        .fallback_nameserver_configs(https.iter().map(|entry| {
+            NameserverConfig::https(entry.address).with_tls_server_name(entry.server_name.clone())
+        }))
         .build()
 }
 
@@ -1301,6 +1351,7 @@ async fn bind_carrier_endpoint(
     let resolver = pinned_dns_resolver(
         NameserverConfig::udp(config.nameserver),
         config.secondary_nameserver.map(NameserverConfig::udp),
+        &config.https_nameservers,
     );
     let mut report = NetReportConfig::default();
     report.captive_portal_check = false;
@@ -2766,6 +2817,7 @@ mod tests {
         let resolver = pinned_dns_resolver(
             nameserver(primary.local_addr()?),
             Some(nameserver(secondary.local_addr()?)),
+            &[],
         );
         let answer = std::net::Ipv4Addr::new(192, 0, 2, 20);
         // A single A/IN question, followed by one 60-second A record.
@@ -3494,6 +3546,22 @@ mod tests {
             .with_secondary_nameserver("127.0.0.2".parse().unwrap())
             .unwrap();
         assert!(!owner.matches_config(&wrong));
+        let https = HttpsNameserverV1 {
+            address: "192.0.2.5".parse().unwrap(),
+            server_name: "dns.example".into(),
+        };
+        let different_dns_policy = local_config()
+            .with_https_nameservers(std::slice::from_ref(&https))
+            .unwrap();
+        assert!(!owner.matches_config(&different_dns_policy));
+        let invalid = HttpsNameserverV1 {
+            server_name: "https://dns.example/".into(),
+            ..https.clone()
+        };
+        assert!(local_config().with_https_nameservers(&[invalid]).is_err());
+        assert!(local_config()
+            .with_https_nameservers(&[https.clone(), https])
+            .is_err());
         assert!(local_config()
             .with_secondary_nameserver("::ffff:127.0.0.1".parse().unwrap())
             .is_err());
