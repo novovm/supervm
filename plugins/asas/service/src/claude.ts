@@ -16,7 +16,7 @@ export class ClaudeAccountOnHold extends Error {}
 export function claudeTaskControls(input: TaskInput): Pick<Options, 'effort' | 'permissionMode' | 'allowedTools' | 'canUseTool'> {
   const automatic = input.enginePermissionMode === 'auto';
   if (automatic && input.mode === 'plan') throw Error('Plan mode cannot enable Auto');
-  if (input.reasoningEffort === 'none' || input.reasoningEffort === 'minimal') throw Error('Unsupported Claude effort');
+  if (input.reasoningEffort === 'none' || input.reasoningEffort === 'minimal' || input.reasoningEffort === 'ultra') throw Error('Unsupported Claude effort');
   return {
     ...(input.reasoningEffort ? { effort: input.reasoningEffort } : {}),
     allowedTools: automatic ? [] : ['mcp__acode__*'], permissionMode: input.mode === 'plan' ? 'plan' : 'default',

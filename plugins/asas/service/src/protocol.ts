@@ -35,15 +35,23 @@ export const ToolCapability = z.object({ version: z.literal(1), tools: z.array(T
   .refine(names => new Set(names).size === names.length, 'Duplicate tool capability') }).strict();
 export type ToolCapability = z.infer<typeof ToolCapability>;
 export const TOOL_CAPABILITY: ToolCapability = { version: 1, tools: [...ToolName.options] };
-export const ReasoningEffort = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+export const ReasoningEffort = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 export const EnginePermissionMode = z.enum(['default', 'auto']);
 export const ModelControls = z.object({
-  efforts: z.array(ReasoningEffort).max(7), defaultEffort: ReasoningEffort.optional(),
+  efforts: z.array(ReasoningEffort).max(8), defaultEffort: ReasoningEffort.optional(),
   permissionModes: z.array(EnginePermissionMode).max(2),
 }).strict().refine(value => !value.defaultEffort || value.efforts.includes(value.defaultEffort), 'Invalid default effort');
 export type ModelControls = z.infer<typeof ModelControls>;
+export const ProviderRateLimits = z.object({ status: z.enum(['available', 'unknown', 'not_shared']),
+  observedAt: z.string().datetime(), ordinaryUsageAllowed: z.boolean().nullable(),
+  windows: z.array(z.object({ name: z.enum(['primary', 'secondary']), usedPercent: z.number().min(0).max(100),
+    windowMinutes: z.number().int().positive().nullable(), resetsAt: z.string().datetime().nullable() }).strict()).max(2),
+}).strict().refine(value => value.status === 'available' || !value.windows.length && value.ordinaryUsageAllowed === null,
+  'Unavailable quota cannot imply capacity');
 export const EngineControls = z.object({ version: z.literal(1),
   models: z.record(z.string().min(1).max(200), ModelControls).refine(value => Object.keys(value).length <= 100),
+  catalog: z.array(z.object({ id: z.string().min(1).max(200), label: z.string().min(1).max(200), description: z.string().max(2000) }).strict()).max(100).optional(),
+  rateLimits: ProviderRateLimits.optional(),
 }).strict();
 export type EngineControls = z.infer<typeof EngineControls>;
 export const TaskInput = z.object({

@@ -141,3 +141,26 @@ cross-device deployment and 24-hour qualification are NOT completed capabilities
 Sources: [Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview),
 [MCP](https://code.claude.com/docs/en/agent-sdk/mcp),
 [authentication and branding](https://code.claude.com/docs/en/legal-and-compliance).
+# Codex model and quota projection (2026-11-29)
+
+The authenticated capabilities response can carry `engines.codex.controls.catalog`
+and `rateLimits`. Discovery uses the pinned official App Server's `model/list`
+and, only with `codex.shareRateLimits: true`, `account/rateLimits/read`. It never
+starts a thread/turn, signs a chain proof, changes a login, or substitutes a model.
+Only the configured `codex.models` allowlist is projected; the pinned catalog and
+official runtime still determine discovery. A new model is not enabled merely by
+typing its name in ACODE. Update the provider's approved catalog/allowlist through
+its existing deployment process, not a B-side API/CLI fallback.
+
+Quota sharing is opt-in on the provider. The snapshot contains only bounded
+primary/secondary percentages, reset times, collection time and the backend's
+nullable ordinary-usage permission. It is a **provider account** view, not B's
+allocation or token consumption. No account ID, email, credits, plan, upsell or
+raw provider errors are sent. Missing/invalid data stays unknown; elapsed reset
+time does not itself prove restored capacity. Owner-enabled sharing makes these
+provider totals visible to authenticated clients: enable it only intentionally.
+
+Deploy the matching updated ACODE SDK before returning the new optional fields
+to old strict clients. Read-only metadata is cached for 60 seconds. No running
+service or current chain configuration is changed by building these sources.
+

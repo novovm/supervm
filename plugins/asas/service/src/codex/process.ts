@@ -9,14 +9,14 @@ import { AppServerClient, type ServerRequest } from './rpc';
 const absolute = z.string().min(1).max(4000).refine(value => path.isAbsolute(value) && !/[\r\n\0]/.test(value));
 export const CodexProfile = z.object({ executable: absolute, executableSha256: z.string().regex(/^[a-f0-9]{64}$/),
   home: absolute, catalog: absolute, models: z.array(z.string().min(1).max(200)).min(1).max(100),
-  effort: z.enum(['low', 'medium', 'high', 'xhigh']).default('medium') }).strict();
+  effort: z.enum(['low', 'medium', 'high', 'xhigh']).default('medium'), shareRateLimits: z.boolean().optional() }).strict();
 export type CodexProfile = z.infer<typeof CodexProfile>;
 
 export class CodexProcess {
   private stopping?: Promise<void>;
   private constructor(readonly child: ChildProcessWithoutNullStreams, readonly client: AppServerClient,
     private exited: Promise<void>) {}
-  static async start(value: CodexProfile, cwd: string, handler?: (request: ServerRequest) => Promise<unknown>) {
+  static async start(value: CodexProfile, cwd: string, handler?: (request: ServerRequest) => Promise<unknown>, timeoutMs = 30000) {
     const profile = CodexProfile.parse(value);
     const home = await lstat(profile.home);
     if (!home.isDirectory() || home.isSymbolicLink() || process.platform !== 'win32' && ((home.mode & 0o077) !== 0 || home.uid !== process.getuid?.())) throw Error('Codex home must be an owned private directory');
@@ -31,7 +31,7 @@ export class CodexProcess {
     for (const key of ['PATH', 'HOME', 'USERPROFILE', 'SystemRoot', 'TEMP', 'TMP', 'LANG']) if (process.env[key]) env[key] = process.env[key];
     const child = spawn(executable, ['app-server', '--listen', 'stdio://', ...config.flatMap(value => ['-c', value])],
       { cwd, env, stdio: 'pipe', detached: process.platform !== 'win32' });
-    const client = new AppServerClient(child.stdout, child.stdin, { maxFrameBytes: 2 * 1024 * 1024, handleRequest: handler });
+    const client = new AppServerClient(child.stdout, child.stdin, { maxFrameBytes: 2 * 1024 * 1024, handleRequest: handler, timeoutMs });
     const exited = new Promise<void>(resolve => child.once('close', () => { client.close(); resolve(); }));
     child.once('error', () => client.close(Error('Configured Codex failed to start')));
     child.stderr.resume();

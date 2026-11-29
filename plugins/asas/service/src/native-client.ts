@@ -85,6 +85,7 @@ export class NetworkClient extends NativeClient {
     for (const engine of Object.values(value.engines) as any[]) if (engine.controls !== undefined) {
       engine.controls = EngineControls.parse(engine.controls);
       if (Object.keys(engine.controls.models).some(model => !engine.models.includes(model))) throw Error('Controls outside authorized model list');
+      if (engine.controls.catalog?.some((model: { id: string }) => !engine.models.includes(model.id))) throw Error('Catalog outside authorized model list');
     }
     return value;
   }
