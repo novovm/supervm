@@ -148,7 +148,7 @@ fn observe(
             ApplicationGrantStateV1::Present(view)
                 if view.height == after.height && view.state_root == after.state_root =>
             {
-                return Ok(view)
+                return Ok(view);
             }
             _ => anyhow::bail!("application grant absent or stale"),
         }
@@ -260,7 +260,12 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         })();
         let reply = match result {
             Ok(view) => json!({"id":request.id,"result":view}),
-            Err(_) => {
+            Err(error) => {
+                if config.chain_id == 781
+                    && std::env::var_os("NOVOVM_ASAS_ISOLATED_TRACE").is_some()
+                {
+                    eprintln!("ASAS isolated published authority: {error:#}");
+                }
                 client = None;
                 json!({"id":request.id,"error":"published authority unavailable"})
             }

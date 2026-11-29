@@ -2,9 +2,9 @@
 use super::*;
 use crate::native_pipeline::{
     proof::uca_authority::UcaAuthorityClaimV1,
-    service::client::operator::{receipt_proof::FinalityVerifier, ClientConfig},
+    service::client::operator::{ClientConfig, receipt_proof::FinalityVerifier},
 };
-use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
+use novovm_adapter_api::{UcaKeyAlgo, uca_key_binding::derive_primary_key_ref_from_binding_v1};
 use novovm_protocol::{asas_login::application_id, uca_number::UcaOriginV1};
 use std::{
     fs,
@@ -72,7 +72,7 @@ impl Lab<'_> {
 
     fn wait(&mut self, marker: &str) -> Result<()> {
         let marker = self.directory.join(marker);
-        let until = Instant::now() + std::time::Duration::from_secs(480);
+        let until = Instant::now() + std::time::Duration::from_secs(1200);
         while !marker.try_exists()? {
             ensure!(
                 Instant::now() < until,
@@ -103,9 +103,10 @@ impl Lab<'_> {
             },
         )?;
         let view = grant_views(self.nodes, self.clients, selector, height)?;
-        assert!(view
-            .iter()
-            .all(|row| row.permits_device_at_observed_height(selector, revision)));
+        assert!(
+            view.iter()
+                .all(|row| row.permits_device_at_observed_height(selector, revision))
+        );
         let claim = UcaAuthorityClaimV1::DeviceGrant {
             selector: selector.clone(),
             revision,

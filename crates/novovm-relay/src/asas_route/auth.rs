@@ -1,9 +1,9 @@
 //! Session admission reads fresh published state through the original node SDK.
 use super::*;
 use novovm_asas_plugin::UcaAuthorityConfigV1;
-use novovm_network::product_overlay::{peer_id_from_mldsa65_public_key_v1, TransportIdentity};
+use novovm_network::product_overlay::{TransportIdentity, peer_id_from_mldsa65_public_key_v1};
 use novovm_protocol::{
-    asas_login::{application_id, LoginChallengeV1, LoginProofV1, CONTEXT},
+    asas_login::{CONTEXT, LoginChallengeV1, LoginProofV1, application_id},
     native_query::{ApplicationGrantViewV1, UcaIdentityIdV1},
     uca_application::ApplicationGrantSelectorV1,
 };
@@ -92,7 +92,13 @@ impl Authority {
             .env_clear()
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(
+                if std::env::var_os("NOVOVM_ASAS_ISOLATED_TRACE").is_some() {
+                    std::process::Stdio::inherit()
+                } else {
+                    std::process::Stdio::null()
+                },
+            )
             .kill_on_drop(true);
         for name in [
             "PATH",
@@ -100,6 +106,7 @@ impl Authority {
             "USERPROFILE",
             "LOCALAPPDATA",
             "XDG_STATE_HOME",
+            "NOVOVM_ASAS_ISOLATED_TRACE",
             "SystemRoot",
             "TEMP",
             "TMP",

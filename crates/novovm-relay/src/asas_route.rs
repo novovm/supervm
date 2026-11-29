@@ -1,10 +1,10 @@
 //! A's ASAS application consumes the existing NOVONET-authenticated principal.
 //! This module owns only bounded IPC dispatch, never a socket or node key.
-use anyhow::{ensure, Context, Result};
-use novovm_asas_plugin::{Worker, MAX_FRAME_BYTES};
+use anyhow::{Context, Result, ensure};
+use novovm_asas_plugin::{MAX_FRAME_BYTES, Worker};
 use novovm_network::native_application::{
-    ApplicationFutureV1, AuthenticatedApplicationPeerV1, NativeApplicationHandlerV1,
-    NativeApplicationRouteV1, MAX_JOBS,
+    ApplicationFutureV1, AuthenticatedApplicationPeerV1, MAX_JOBS, NativeApplicationHandlerV1,
+    NativeApplicationRouteV1,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -202,6 +202,14 @@ impl RouteDriverV1 {
                     })
             }
             .await;
+            if operation.starts_with("login_")
+                && std::env::var_os("NOVOVM_ASAS_ISOLATED_TRACE").is_some()
+            {
+                match &result {
+                    Ok(_) => eprintln!("ASAS isolated {operation}: accepted"),
+                    Err(error) => eprintln!("ASAS isolated {operation}: {error:#}"),
+                }
+            }
             let _ = work.reply.send(result);
         }
     }
