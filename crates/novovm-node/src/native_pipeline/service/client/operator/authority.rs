@@ -231,12 +231,15 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
             );
             // The resident can reclaim an idle query peer under admission pressure.
             // Redial before the first read so it does not wait on a retired session.
-            if client.as_ref().is_some_and(|native: &NativeApplicationClient| {
-                native
-                    .link
-                    .peer_last_authenticated(0)
-                    .is_none_or(|last| last.elapsed() >= NATIVE_QUERY_IDLE_TIMEOUT)
-            }) {
+            if client
+                .as_ref()
+                .is_some_and(|native: &NativeApplicationClient| {
+                    native
+                        .link
+                        .peer_last_authenticated(0)
+                        .is_none_or(|last| last.elapsed() >= NATIVE_QUERY_IDLE_TIMEOUT)
+                })
+            {
                 client = None;
             }
             let native = match client.as_mut() {
