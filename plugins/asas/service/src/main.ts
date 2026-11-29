@@ -33,7 +33,7 @@ async function main() {
       Promise.all(Object.values(engines).map(engine => engine.controls?.())),
       delay(8000, undefined, { ref: false }),
     ]);
-    await serveStdio(app, process.stdin, process.stdout); return;
+    await serveStdio(app, process.stdin, process.stdout, config.admissionDiagnostics); return;
   }
   const tls = config.tlsFiles ? { cert: await readFile(config.tlsFiles.cert, 'utf8'), key: await readFile(config.tlsFiles.key, 'utf8') } : undefined;
   const service = await startService({ ...config, tls }, engines);

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { appendFile, rename, stat } from 'node:fs/promises';
 import { MAX_BYTES, NodeId } from './protocol';
 import type { Application } from './application';
 import type { Readable, Writable } from 'node:stream';
@@ -6,8 +7,29 @@ import type { Readable, Writable } from 'node:stream';
 const Request = z.object({ id: z.number().int().nonnegative().safe(), operation: z.enum(['health', 'capabilities', 'submit', 'events', 'result', 'cancel']),
   peerId: z.string().max(200).optional(), nodeId: NodeId.optional(), input: z.unknown().optional() }).strict();
 
+const admissionReasons = new Map([
+  ['503 storage requires operator recovery', 'storage_recovery'],
+  ['403 authenticated worker identity required; body cannot select another B node', 'worker_binding'],
+  ['403 project, engine or model not authorized', 'scope'],
+  ['409 task identity reused with different input', 'task_binding'],
+  ['400 requested engine control is unavailable', 'engine_control'],
+  ['429 active task limit', 'task_limit'],
+  ['403 session binding mismatch', 'session_binding'],
+  ['409 session busy or needs operator recovery', 'session_busy'],
+]);
+
+async function recordAdmissionRejection(file: string, requestId: number, error: unknown): Promise<void> {
+  const line = JSON.stringify({ utc: new Date().toISOString(), requestId, reason: error instanceof z.ZodError ? 'invalid_schema'
+    : error instanceof Error ? admissionReasons.get(error.message) ?? 'other' : 'other' }) + '\n';
+  try {
+    const size = (await stat(file).catch(() => undefined))?.size ?? 0;
+    if (size >= 1024 * 1024) await rename(file, file + '.previous');
+    await appendFile(file, line, { mode: 0o600 });
+  } catch { /* Local diagnostics are never part of admission. */ }
+}
+
 // This is inherited local IPC, not a public authentication/transport protocol.
-export async function serveStdio(app: Application, input: Readable, output: Writable): Promise<void> {
+export async function serveStdio(app: Application, input: Readable, output: Writable, admissionDiagnostics?: string): Promise<void> {
   let buffer = Buffer.alloc(0), inflight = 0;
   const active = new Set<number>(), jobs = new Set<Promise<void>>();
   let writeFailure: Error | undefined;
@@ -32,7 +54,10 @@ export async function serveStdio(app: Application, input: Readable, output: Writ
           try { const result = request.operation === 'health' ? app.health()
             : await app.dispatch(request.peerId || '', request.operation, request.input, request.nodeId);
             await reply({ id: request.id, result });
-          } catch { await reply({ id: request.id, error: 'ASAS operation rejected; inspect local state; do not replay' }); }
+          } catch (error) {
+            if (admissionDiagnostics && request.operation === 'submit') void recordAdmissionRejection(admissionDiagnostics, request.id, error);
+            await reply({ id: request.id, error: 'ASAS operation rejected; inspect local state; do not replay' });
+          }
         })().catch(onOutputError).finally(() => { active.delete(request.id); inflight--; jobs.delete(job); });
         jobs.add(job);
       }

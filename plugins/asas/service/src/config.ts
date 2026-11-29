@@ -9,6 +9,7 @@ import { discoverCodexMetadata } from './codex/metadata';
 
 const models = z.array(z.string().min(1).max(200)).min(1).max(100);
 export const Configuration = z.object({ directory: z.string().refine(path.isAbsolute),
+  admissionDiagnostics: z.string().refine(path.isAbsolute).optional(),
   host: z.string().default('127.0.0.1'), port: z.number().int().min(0).max(65535).default(7843),
   models: models.default(['default']), executable: z.string().optional(),
   peers: z.array(z.object({ id: z.string().min(1).max(200), tokenSha256: z.string().regex(/^[a-f0-9]{64}$/),
