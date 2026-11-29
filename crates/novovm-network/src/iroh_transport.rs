@@ -1483,6 +1483,12 @@ impl IrohScopeV1 {
         Ok(self.filtered_address(self.endpoint.addr()))
     }
 
+    /// Local UDP sockets owned by this endpoint, including OS-assigned ports.
+    pub fn bound_udp_addresses(&self) -> Result<Vec<SocketAddr>> {
+        self.control.check()?;
+        Ok(self.endpoint.bound_sockets())
+    }
+
     /// Address suitable for public service publication, limited to currently
     /// connected home relays. A configured or selected relay may still be offline.
     pub fn connected_relay_address(&self) -> Result<IrohAddressV1> {

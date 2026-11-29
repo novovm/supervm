@@ -24,7 +24,7 @@ use std::{
     fs::{self, OpenOptions},
     future::{poll_fn, Future},
     io::{Read, Write},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
@@ -51,8 +51,34 @@ struct Config {
     https_nameservers: Vec<HttpsNameserverV1>,
     #[serde(default)]
     relays: Vec<String>,
-    bind: SocketAddr,
-    advertised_direct: SocketAddr,
+    bind: Option<SocketAddr>,
+    advertised_direct: Option<SocketAddr>,
+}
+
+fn bootstrap_bind(
+    bind: Option<SocketAddr>,
+    advertised: Option<SocketAddr>,
+    has_approved_relay: bool,
+) -> Result<SocketAddr> {
+    let bind = bind.unwrap_or_else(|| (Ipv4Addr::UNSPECIFIED, 0).into());
+    ensure!(bind.is_ipv4(), "bootstrap requires an IPv4 UDP bind");
+    if let Some(advertised) = advertised {
+        ensure!(
+            advertised.is_ipv4()
+                && bind.port() != 0
+                && advertised.port() == bind.port()
+                && !advertised.ip().is_unspecified()
+                && !advertised.ip().is_multicast()
+                && advertised.ip().is_loopback() == bind.ip().is_loopback(),
+            "fixed IPv4 bind and advertised UDP coordinates required for direct publication"
+        );
+    } else {
+        ensure!(
+            has_approved_relay,
+            "bootstrap without an advertised direct address requires an approved relay"
+        );
+    }
+    Ok(bind)
 }
 
 pub fn run_discovery_bootstrap(path: &Path, sha256: &str) -> Result<()> {
@@ -68,16 +94,7 @@ pub fn run_discovery_bootstrap(path: &Path, sha256: &str) -> Result<()> {
         "explicit native chain domain required"
     );
     let advertised = config.advertised_direct;
-    ensure!(
-        config.bind.is_ipv4()
-            && advertised.is_ipv4()
-            && config.bind.port() != 0
-            && advertised.port() == config.bind.port()
-            && !advertised.ip().is_unspecified()
-            && !advertised.ip().is_multicast()
-            && advertised.ip().is_loopback() == config.bind.ip().is_loopback(),
-        "fixed IPv4 bind and advertised UDP coordinates required"
-    );
+    let bind = bootstrap_bind(config.bind, advertised, !config.relays.is_empty())?;
     ensure!(
         config.library.is_absolute() && config.state_directory.is_absolute(),
         "bootstrap state and AOEM paths must be absolute"
@@ -121,7 +138,7 @@ pub fn run_discovery_bootstrap(path: &Path, sha256: &str) -> Result<()> {
     );
     let carrier_config = IrohConfigV1::new(&config.relays, config.nameserver)?
         .with_https_nameservers(&config.https_nameservers)?
-        .with_bind_address(config.bind)?;
+        .with_bind_address(bind)?;
     let identity = provision_transport_identity(
         &key,
         config.chain_id,
@@ -191,10 +208,16 @@ async fn run(
     scope: &IrohScopeV1,
     identity: TransportIdentity,
     pins: Pins,
-    advertised: SocketAddr,
+    advertised: Option<SocketAddr>,
     locator: PathBuf,
     previous: Option<(u64, [u8; 32])>,
 ) -> Result<()> {
+    let bound_udp_port = scope
+        .bound_udp_addresses()?
+        .into_iter()
+        .find(SocketAddr::is_ipv4)
+        .context("bootstrap IPv4 UDP socket is missing")?
+        .port();
     let mut sequence = previous.map_or(0, |(sequence, _)| sequence);
     type Session<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
     let mut sessions: Vec<Session<'_>> = Vec::new();
@@ -211,13 +234,18 @@ async fn run(
             next = now;
         }
         if now >= next {
-            let mut address = scope.address()?;
+            let mut address = scope.connected_relay_address()?;
             ensure!(
                 previous.is_none_or(|(_, key)| key == address.endpoint_key),
                 "persisted bootstrap Iroh endpoint identity changed"
             );
-            address.direct = vec![advertised];
-            address.relays = scope.connected_relay_address()?.relays;
+            address.direct.extend(advertised);
+            next = now + REFRESH;
+            // Before the first relay connection or during a relay outage,
+            // keep the process alive without refreshing an unreachable route.
+            if address.direct.is_empty() && address.relays.is_empty() {
+                continue;
+            }
             let instance = store
                 .lock()
                 .map_err(|_| anyhow::anyhow!("bootstrap store poisoned"))?
@@ -260,12 +288,12 @@ async fn run(
                         "event": "discovery_bootstrap_ready",
                         "chain_id": pins.0,
                         "announced_direct": advertised,
+                        "bound_udp_port": bound_udp_port,
                         "transport_identity_sha256": format!("{:x}", Sha256::digest(identity.public_key())),
                     })
                 )?;
                 ready = true;
             }
-            next = now + REFRESH;
         }
         tokio::select! {
             _ = tokio::time::sleep_until(next.min(rotate_at).into()) => {}
@@ -300,4 +328,34 @@ fn new_store(now: Instant) -> Result<Arc<Mutex<RendezvousStoreV1>>> {
         rand::random(),
         now + STORE_TTL,
     )?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_bootstrap_binding_requires_a_relay_and_accepts_port_zero() -> Result<()> {
+        assert_eq!(
+            bootstrap_bind(None, None, true)?,
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        );
+        let loopback: SocketAddr = "127.0.0.1:0".parse()?;
+        assert_eq!(bootstrap_bind(Some(loopback), None, true)?, loopback);
+        assert!(bootstrap_bind(None, None, false).is_err());
+        assert!(bootstrap_bind(None, Some("127.0.0.1:41050".parse()?), true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn direct_bootstrap_binding_keeps_configured_port_and_checks_publication() -> Result<()> {
+        let bind: SocketAddr = "0.0.0.0:41050".parse()?;
+        assert_eq!(
+            bootstrap_bind(Some(bind), Some("192.0.2.1:41050".parse()?), false)?,
+            bind
+        );
+        assert!(bootstrap_bind(Some(bind), Some("192.0.2.1:41051".parse()?), true).is_err());
+        assert!(bootstrap_bind(Some(bind), Some("127.0.0.1:41050".parse()?), true).is_err());
+        Ok(())
+    }
 }
