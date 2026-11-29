@@ -110,6 +110,7 @@ impl Authority {
             "XDG_STATE_HOME",
             "NOVOVM_ASAS_ISOLATED_TRACE",
             "NOVOVM_ASAS_TIMING_UNTIL",
+            "NOVOVM_ASAS_TIMING_DIRECTORY",
             "SystemRoot",
             "TEMP",
             "TMP",

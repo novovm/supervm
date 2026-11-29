@@ -25,6 +25,10 @@ pub fn domain() -> [u8; 32] {
     Sha256::digest(b"novonet.application.asas.v1\0").into()
 }
 fn timing(event: &str, operation: &str, result: &str) {
+    novovm_network::native_application::timing::record(
+        "router",
+        format_args!("{event} {operation} {result}"),
+    );
     let Ok(until) = std::env::var("NOVOVM_ASAS_TIMING_UNTIL") else {
         return;
     };
