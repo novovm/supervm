@@ -1,5 +1,6 @@
 //! Read-only private pipe over the original pinned-node native query client.
 use super::*;
+use crate::native_pipeline::consensus::native::NATIVE_QUERY_IDLE_TIMEOUT;
 use novovm_protocol::{
     native_query::{ApplicationGrantStateV1, ApplicationGrantViewV1, Status},
     uca_application::ApplicationGrantSelectorV1,
@@ -228,6 +229,16 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                 number_policy.is_some() == request.uca_number.is_some(),
                 "V8 account proof is required by the configured authority"
             );
+            // The resident can reclaim an idle query peer under admission pressure.
+            // Redial before the first read so it does not wait on a retired session.
+            if client.as_ref().is_some_and(|native: &NativeApplicationClient| {
+                native
+                    .link
+                    .peer_last_authenticated(0)
+                    .is_none_or(|last| last.elapsed() >= NATIVE_QUERY_IDLE_TIMEOUT)
+            }) {
+                client = None;
+            }
             let native = match client.as_mut() {
                 Some(native) => native,
                 None => client.insert(config.connect(identity.clone(), domain.clone())?),

@@ -37,6 +37,7 @@ mod bindings;
 mod query;
 pub use bindings::ValidatorTransportBindings;
 pub(crate) use query::lane as query_lane;
+pub(crate) use query::CLIENT_IDLE_TIMEOUT as NATIVE_QUERY_IDLE_TIMEOUT;
 use query::{QueryDelivery, QueryInbox};
 
 // Shape-only admission to the client lane. The resident signature/state owners

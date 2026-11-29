@@ -18,7 +18,7 @@ pub(super) struct QueryDelivery {
 
 const QUERY_SLOTS: usize = 8;
 const QUERY_TTL: Duration = Duration::from_secs(5);
-pub(super) const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Diagnostic correlation only; never used for admission or delivery decisions.
 #[derive(Clone, Copy)]
