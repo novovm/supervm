@@ -4,7 +4,7 @@ import { CodexProfile } from './codex/process';
 import { claudeEngine } from './claude';
 import { codexEngine } from './codex/engine';
 import type { Engines } from './broker';
-import { cachedControls, discoverClaudeControls } from './controls';
+import { cachedControls, discoverClaudeControls, readCodexControls } from './controls';
 import { discoverCodexMetadata } from './codex/metadata';
 
 const models = z.array(z.string().min(1).max(200)).min(1).max(100);
@@ -22,6 +22,7 @@ export function enginesFor(config: z.infer<typeof Configuration>): Engines {
   if (config.codex) {
     const profile = config.codex;
     engines.codex = { models: profile.models, run: codexEngine(config.directory, profile),
+      admissionControls: () => readCodexControls(profile.catalog, profile.models, profile.effort),
       controls: cachedControls(() => discoverCodexMetadata(config.directory, profile)) };
   }
   const claude = config.claude || (!config.codex ? { models: config.models, executable: config.executable } : undefined);

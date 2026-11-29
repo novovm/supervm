@@ -56,6 +56,36 @@ test('authenticated directory returns the allowlist while native engine controls
     assert.deepEqual(warm.engines.codex.controls, verified);
   } finally { finish(verified); await app.close(); await rm(root, { recursive: true, force: true }); }
 });
+test('Codex high stays available when app-server metadata refresh fails', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-codex-admission-'));
+  const catalog = path.join(root, 'catalog.json');
+  await writeFile(catalog, JSON.stringify({ models: [{ slug: 'fixture',
+    supported_reasoning_levels: [{ effort: 'high' }], default_reasoning_level: 'high' }] }));
+  const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: ['a'.repeat(64)] };
+  const request = { ...input(), engine: 'codex' as const, reasoningEffort: 'high' as const };
+  const controls = cachedControls(async () => { throw Error('app-server metadata temporarily unavailable'); });
+  await controls();
+  const admissionControls = () => readCodexControls(catalog, ['fixture']);
+  const withoutCatalogAdmission = await Application.open(root, [peer], { codex: { models: ['fixture'], controls, run: async () => {} } });
+  try {
+    await assert.rejects(withoutCatalogAdmission.broker.submit(peer, request), /requested engine control is unavailable/);
+  } finally { await withoutCatalogAdmission.close(); }
+  const app = await Application.open(root, [peer], { codex: { models: ['fixture'], controls, admissionControls, run: async () => {} } });
+  try {
+    const reply = await app.dispatch('B', 'capabilities', {}) as { engines: Record<string, { controls?: EngineControls }> };
+    assert.deepEqual(reply.engines.codex.controls?.models.fixture.efforts, ['high']);
+    await assert.rejects(app.broker.submit(peer, { ...request, reasoningEffort: 'ultra' }), /unavailable/);
+    await assert.rejects(app.broker.submit(peer, { ...request, enginePermissionMode: 'auto' }), /unavailable/);
+    const accepted = await app.broker.submit(peer, request);
+    assert.equal(accepted.reasoningEffort, 'high');
+    let cursor = 0;
+    for (;;) {
+      const batch = await app.broker.events(peer, accepted.id, cursor);
+      cursor += batch.events.length;
+      if (batch.status !== 'running') { assert.equal(batch.status, 'completed'); break; }
+    }
+  } finally { await app.close(); await rm(root, { recursive: true, force: true }); }
+});
 test('Claude Auto does not preapprove MCP or override a classifier denial; local tools and hooks stay disabled', async () => {
   const task = { ...input(), reasoningEffort: 'xhigh' as const, enginePermissionMode: 'auto' as const };
   const options = claudeTaskControls(task);

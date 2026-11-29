@@ -17,7 +17,9 @@ export type EngineContext = { input: TaskInput; session: Session; signal: AbortS
   text: (text: string) => Promise<void>; call: (name: string, args: unknown) => Promise<ToolResult>; checkpoint: (id: string) => Promise<void>;
   usage?: (counts: TokenCounts, final: boolean, cumulative?: TokenCounts) => Promise<void>; plan?: (snapshot: PlanSnapshot) => Promise<void> };
 export type Engine = (context: EngineContext) => Promise<void>;
-export type Engines = Partial<Record<EngineName, { models: string[]; run: Engine; controls?: ControlProvider }>>;
+export type Engines = Partial<Record<EngineName, {
+  models: string[]; run: Engine; controls?: ControlProvider; admissionControls?: () => Promise<EngineControls>;
+}>>;
 const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 export class Broker extends EventEmitter {
@@ -70,7 +72,8 @@ export class Broker extends EventEmitter {
       if (this.storageFailed) throw Error('503 storage requires operator recovery');
       const input = TaskInput.parse(value);
       if (input.workerNodeId !== peer.nodeId || (input.toolContract?.tools.some(name => name.startsWith('skills_')) && !peer.nodeId)) throw Error('403 authenticated worker identity required; body cannot select another B node');
-      if (!peer.projects.includes(input.projectId) || !this.engines[input.engine]?.models.includes(input.model)) throw Error('403 project, engine or model not authorized');
+      const engine = this.engines[input.engine];
+      if (!peer.projects.includes(input.projectId) || !engine?.models.includes(input.model)) throw Error('403 project, engine or model not authorized');
       const prior = this.tasks.get(input.id);
       if (prior) {
         this.get(peer, input.id);
@@ -79,7 +82,7 @@ export class Broker extends EventEmitter {
         return prior;
       }
       if (input.reasoningEffort || input.enginePermissionMode === 'auto') {
-        const controls = EngineControls.parse(await this.engines[input.engine]?.controls?.()).models[input.model];
+        const controls = EngineControls.parse(await (engine.admissionControls ?? engine.controls)?.()).models[input.model];
         if (input.reasoningEffort && !controls?.efforts.includes(input.reasoningEffort)
           || input.enginePermissionMode === 'auto' && (input.mode === 'plan' || !controls?.permissionModes.includes('auto')))
           throw Error('400 requested engine control is unavailable');

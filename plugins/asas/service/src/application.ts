@@ -40,7 +40,11 @@ export class Application {
       for (const [name, engine] of Object.entries(this.engines)) {
         if (!engine?.controls) continue;
         try {
-          const controls = engine.controls.snapshot ? engine.controls.snapshot() : await engine.controls();
+          const metadata = engine.controls.snapshot ? engine.controls.snapshot() : await engine.controls();
+          // The provider catalog used for actual turns owns the control list.
+          // Enrichment from app-server is optional and can refresh independently.
+          const admission = await engine.admissionControls?.();
+          const controls = admission ? { ...metadata, ...admission } : metadata;
           if (controls) Object.assign(health.engines[name]!, { controls: EngineControls.parse(controls) });
         }
         catch { /* Unknown controls must not prevent ordinary shared programming. */ }

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { appendFile, rename, stat } from 'node:fs/promises';
-import { MAX_BYTES, NodeId } from './protocol';
+import { id, MAX_BYTES, NodeId } from './protocol';
 import type { Application } from './application';
 import type { Readable, Writable } from 'node:stream';
 
@@ -18,8 +18,9 @@ const admissionReasons = new Map([
   ['409 session busy or needs operator recovery', 'session_busy'],
 ]);
 
-async function recordAdmissionRejection(file: string, requestId: number, error: unknown): Promise<void> {
-  const line = JSON.stringify({ utc: new Date().toISOString(), requestId, reason: error instanceof z.ZodError ? 'invalid_schema'
+async function recordAdmissionRejection(file: string, requestId: number, input: unknown, error: unknown): Promise<void> {
+  const task = id.safeParse(input && typeof input === 'object' && 'id' in input ? input.id : undefined);
+  const line = JSON.stringify({ utc: new Date().toISOString(), requestId, taskId: task.success ? task.data : undefined, reason: error instanceof z.ZodError ? 'invalid_schema'
     : error instanceof Error ? admissionReasons.get(error.message) ?? 'other' : 'other' }) + '\n';
   try {
     const size = (await stat(file).catch(() => undefined))?.size ?? 0;
@@ -55,7 +56,7 @@ export async function serveStdio(app: Application, input: Readable, output: Writ
             : await app.dispatch(request.peerId || '', request.operation, request.input, request.nodeId);
             await reply({ id: request.id, result });
           } catch (error) {
-            if (admissionDiagnostics && request.operation === 'submit') void recordAdmissionRejection(admissionDiagnostics, request.id, error);
+            if (admissionDiagnostics && request.operation === 'submit') void recordAdmissionRejection(admissionDiagnostics, request.id, request.input, error);
             await reply({ id: request.id, error: 'ASAS operation rejected; inspect local state; do not replay' });
           }
         })().catch(onOutputError).finally(() => { active.delete(request.id); inflight--; jobs.delete(job); });
