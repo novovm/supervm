@@ -620,19 +620,35 @@ impl Follower {
         Ok(Some(state))
     }
 
-    fn observe_locators(&mut self, report: DiscoveryReport) -> Result<()> {
+    fn observe_locators(&mut self, mut report: DiscoveryReport) -> Result<()> {
+        // Match the sampled path to the source that authenticated and returned
+        // its own signed locator. Keep socket coordinates out of default logs.
+        let paths = (std::env::var("NOVOVM_DISCOVERY_PATH_DIAGNOSTICS").as_deref() == Ok("1"))
+            .then(|| std::mem::take(&mut report.paths_at_authentication));
         for accepted in self
             .locators
             .observe(report, &self.profile, self.identity.public_key())?
         {
-            self.emit(serde_json::json!({
+            let mut event = serde_json::json!({
                 "event":"verified_locator_accepted",
                 "peer_transport_sha256":accepted.peer_transport_sha256,
                 "locator_sequence":accepted.sequence,
                 "locator_issued_at_ms":accepted.issued_at_ms,
                 "locator_expires_at_ms":accepted.expires_at_ms,
                 "locator_returned_by":accepted.returned_by,
-            }))?;
+            });
+            if let Some(path) = paths
+                .as_ref()
+                .filter(|_| {
+                    accepted
+                        .returned_by
+                        .contains(&accepted.peer_transport_sha256)
+                })
+                .and_then(|paths| paths.get(&accepted.peer_transport_sha256))
+            {
+                event["locator_authentication_path"] = serde_json::to_value(path)?;
+            }
+            self.emit(event)?;
         }
         Ok(())
     }
