@@ -73,3 +73,40 @@ test('resumed A Codex adapter retains current B context and plan mode instead of
     assert.equal(requests.some(frame => frame.method === 'thread/start'), false);
   } finally { client.close(); input.end(); output.end(); await rm(root, { recursive: true, force: true }); }
 });
+
+test('real Codex adapter wiring keeps an approved remote-call wait outside its 180-second execution budget', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-codex-human-wait-')), input = new PassThrough(), output = new PassThrough();
+  const client = new AppServerClient(input, output);
+  let handle!: (request: any) => Promise<unknown>, began!: () => void, called!: () => void, approve!: (value: any) => void, stopped = 0;
+  const started = new Promise<void>(resolve => { began = resolve; }), waiting = new Promise<void>(resolve => { called = resolve; });
+  const approved = new Promise<any>(resolve => { approve = resolve; });
+  output.on('data', bytes => {
+    const frame = JSON.parse(bytes.toString());
+    if (!Number.isSafeInteger(frame.id)) return;
+    const result = frame.method === 'account/read' ? { account: { type: 'fixture' } } : frame.method === 'thread/start'
+      ? { thread: { id: 'native-fixture', model: 'fixture', modelProvider: 'openai' } } : { turn: { id: 'native-turn' } };
+    input.write(JSON.stringify({ id: frame.id, result }) + '\n');
+    if (frame.method === 'turn/start') setImmediate(began);
+  });
+  t.mock.method(CodexProcess, 'start', async (_profile: any, _cwd: any, handler: any) => {
+    handle = handler;
+    return { client, stop: async () => { stopped++; client.close(); } } as CodexProcess;
+  });
+  const id = randomUUID(); let running: Promise<void> | undefined;
+  try {
+    await client.initialize();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    running = codexEngine(root, { executable: '/not-started', executableSha256: 'a'.repeat(64), home: '/not-loaded', catalog: '/not-loaded', models: ['fixture'], effort: 'medium' })({
+      input: { id, sessionId: id, projectId: 'b'.repeat(64), engine: 'codex', model: 'fixture', mode: 'develop', prompt: 'fixture only' },
+      session: { id, peerId: 'B', projectId: 'b'.repeat(64), engine: 'codex', model: 'fixture' }, signal: new AbortController().signal,
+      checkpoint: async () => {}, text: async () => {}, call: async () => { called(); return approved; },
+    });
+    await started;
+    const inbound = handle({ id: 99, method: 'item/tool/call', params: { threadId: 'native-fixture', turnId: 'native-turn', tool: 'acode_ide_execute', arguments: { request: { tool: 'ide_context' } } } });
+    await waiting; t.mock.timers.tick(200000); assert.equal(stopped, 0);
+    approve({ callId: randomUUID(), ok: true, output: 'fixture approval result' });
+    assert.deepEqual(await inbound, { success: true, contentItems: [{ type: 'inputText', text: 'fixture approval result' }] });
+    input.write(JSON.stringify({ method: 'turn/completed', params: { threadId: 'native-fixture', turn: { id: 'native-turn', status: 'completed' } } }) + '\n');
+    await running; assert.equal(stopped, 1);
+  } finally { client.close(); input.end(); output.end(); await running?.catch(() => {}); await rm(root, { recursive: true, force: true }); }
+});

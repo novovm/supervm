@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { ToolShapes, TOOL_CAPABILITY, toolNamesFor, toolDescription, workerInstructions, type ToolCapability } from '../protocol';
 import type { Engine } from '../broker';
 import { CodexProcess, type CodexProfile } from './process';
+import { ExecutionBudget } from './execution-budget';
 
 export const remoteOnlyConfig = (catalog: string) => ({ model_catalog_json: catalog, mcp_servers: {}, web_search: 'disabled',
   tools: { update_plan: { enabled: false }, experimental_request_user_input: { enabled: false } }, skills: { bundled: { enabled: false } },
@@ -23,7 +24,8 @@ export function codexEngine(directory: string, profile: CodexProfile): Engine {
     let resolveTurn!: () => void, rejectTurn!: (error: Error) => void, failed: Error | undefined;
     const completed = new Promise<void>((resolve, reject) => { resolveTurn = resolve; rejectTurn = reject; }); void completed.catch(() => undefined);
     const fail = (message: string) => { failed ??= Error(message); rejectTurn(failed); };
-    const signal = AbortSignal.any([context.signal, AbortSignal.timeout(180000)]);
+    const budget = new ExecutionBudget(180000);
+    const signal = AbortSignal.any([context.signal, budget.signal]);
     const cancel = () => { fail('Codex task cancelled or timed out; do not replay'); void core?.stop(); };
     signal.addEventListener('abort', cancel, { once: true });
     let notifications = Promise.resolve(), bytes = 0;
@@ -51,8 +53,13 @@ export function codexEngine(directory: string, profile: CodexProfile): Engine {
           || p.namespace || typeof p.tool !== 'string' || !tools.some(tool => tool.name === p.tool)) {
           fail('Unregistered Codex tool or request rejected'); throw Error('Only current ACODE dynamic tools are permitted');
         }
-        const result = await context.call(p.tool.slice(6), p.arguments);
-        return { success: result.ok, contentItems: [{ type: 'inputText', text: result.output }] };
+        const resume = budget.pause();
+        try {
+          signal.throwIfAborted();
+          const result = await context.call(p.tool.slice(6), p.arguments);
+          signal.throwIfAborted();
+          return { success: result.ok, contentItems: [{ type: 'inputText', text: result.output }] };
+        } finally { resume(); }
       });
       core.client.on('notification', notify); core.client.on('closed', () => fail('Codex connection closed; inspect original task'));
       signal.throwIfAborted();
@@ -75,6 +82,7 @@ export function codexEngine(directory: string, profile: CodexProfile): Engine {
       turnId = z.string().parse(started.turn?.id);
       await completed; await notifications; signal.throwIfAborted(); if (failed) throw failed;
     } finally {
+      budget.dispose();
       signal.removeEventListener('abort', cancel);
       if (failed && core && threadId && turnId) await core.client.request('turn/interrupt', { threadId, turnId }).catch(() => undefined);
       core?.client.off('notification', notify); await core?.stop();
