@@ -124,7 +124,11 @@ fn observe(
     selector: ApplicationGrantSelectorV1,
     deadline: Instant,
 ) -> Result<ApplicationGrantViewV1> {
-    for _ in 0..3 {
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "published authority capture deadline"
+        );
         let before = status(client, deadline)?;
         let Answer::UcaApplicationGrant(grant) = query(
             client,
@@ -136,6 +140,11 @@ fn observe(
         else {
             anyhow::bail!("application observation missing")
         };
+        if matches!(grant, ApplicationGrantStateV1::Pending) {
+            // The node queues its state capture and returns the result on a later query.
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
         let after = status(client, deadline)?;
         if before.height != after.height
             || before.block_hash != after.block_hash
@@ -144,7 +153,6 @@ fn observe(
             continue;
         }
         match grant {
-            ApplicationGrantStateV1::Pending => continue,
             ApplicationGrantStateV1::Present(view)
                 if view.height == after.height && view.state_root == after.state_root =>
             {
@@ -153,7 +161,6 @@ fn observe(
             _ => anyhow::bail!("application grant absent or stale"),
         }
     }
-    anyhow::bail!("published authority head changed during capture")
 }
 
 /// No query supplied by B can choose a node, profile, root, or authority result.
