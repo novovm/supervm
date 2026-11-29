@@ -377,3 +377,63 @@ fn uca_login_proof_reuse_profile() -> Result<()> {
     println!("uca_login_verification number={decimal} sdk_open_ms={open_ms:.3} cold_verify_ms={cold_ms:.3} warm_verify_ms={warm_ms:?} changed_proof_wrong_number_stale_rejected=true");
     Ok(())
 }
+
+/// Profile the exact archived H14 request through the installed product SDK.
+#[test]
+#[ignore = "requires the isolated H14 prover cache, review and pinned AOEM DLL"]
+fn uca_h14_installed_dll_proof_profile() -> Result<()> {
+    use std::fs;
+    let dir = PathBuf::from(
+        env::var_os("NOVOVM_UCA_H14_PROFILE_DIR").context("isolated benchmark profile")?,
+    );
+    let profile = dir.join("profile.json");
+    let profile_pin = env::var("NOVOVM_UCA_NATIVE_SDK_PROFILE_SHA256")?;
+    let review = read_review::<UcaAuthorityReviewV1>(
+        &dir.join("review.json"),
+        &env::var("NOVOVM_UCA_NATIVE_SDK_REVIEW_SHA256")?,
+    )?;
+    let number: novovm_protocol::uca_number::UcaOriginV1 = "101131".parse()?;
+    assert_eq!(review.height.get(), 14);
+    ensure!(
+        matches!(review.claim, UcaAuthorityClaimV1::Registration(_)),
+        "original H14 registration"
+    );
+    let started = Instant::now();
+    let mut producer = InstalledUcaAuthority::open(&profile, &profile_pin)?;
+    println!(
+        "uca_h14_open producer_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.
+    );
+    let mut outputs = Vec::new();
+    for sample in ["cold", "warm"] {
+        let started = Instant::now();
+        let proof = producer.prove_origin(&review, number)?;
+        println!(
+            "uca_h14_prove sample={sample} ms={:.3} bytes={} sha256={:x}",
+            started.elapsed().as_secs_f64() * 1000.,
+            proof.len(),
+            Sha256::digest(&proof)
+        );
+        fs::write(dir.join(format!("authority-{sample}.proof")), &proof)?;
+        outputs.push(proof);
+    }
+    assert_ne!(outputs[0], outputs[1]);
+    // The verifier opens an independent AOEM context. A second proof for the
+    // same statement exercises warm keys without the identical-receipt cache.
+    let mut verifier = InstalledUcaAuthority::open(&profile, &profile_pin)?;
+    for (sample, proof) in ["cold", "warm_new_proof", "warm_reused_proof"]
+        .into_iter()
+        .zip([&outputs[0], &outputs[1], &outputs[1]])
+    {
+        let started = Instant::now();
+        let checked = verifier.verify_origin(&review, number, proof)?;
+        println!(
+            "uca_h14_verify sample={sample} ms={:.3} root={} block={} number={}",
+            started.elapsed().as_secs_f64() * 1000.,
+            hex(&checked.authority.state_root),
+            hex(&checked.authority.block_hash),
+            checked.number
+        );
+    }
+    Ok(())
+}

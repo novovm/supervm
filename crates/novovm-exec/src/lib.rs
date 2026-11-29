@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 use sha3::Keccak256;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 mod ingress_codec;
@@ -360,6 +360,7 @@ impl AoemRuntimeConfig {
 pub struct AoemExecFacade {
     dynlib: Arc<AoemDyn>,
     options: AoemExecOpenOptions,
+    registration_verifier: OnceLock<Option<pq_signature::OwnedMldsaVerifier>>,
 }
 
 pub struct AoemExecSession {
@@ -2088,7 +2089,11 @@ impl AoemExecFacade {
     /// Loads AOEM FFI DLL and validates startup contract (ABI + manifest + capabilities).
     pub fn open(dll_path: impl AsRef<Path>, options: AoemExecOpenOptions) -> Result<Self> {
         let dynlib = Arc::new(unsafe { AoemDyn::load(dll_path.as_ref()) }?);
-        Ok(Self { dynlib, options })
+        Ok(Self {
+            dynlib,
+            options,
+            registration_verifier: OnceLock::new(),
+        })
     }
 
     pub fn abi(&self) -> u32 {

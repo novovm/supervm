@@ -64,19 +64,25 @@ impl OriginPlan {
         let mut rows = Vec::with_capacity(raws.len());
         let mut access = Vec::with_capacity(raws.len() * ORIGIN_REGISTRATION_ROW_KEYS);
         let mut unique = UniqueOrigins::default();
-        for (index, raw) in raws.iter().enumerate() {
-            let (signed, command) = SignedUcaRegistrationV1::decode_command(raw)?;
-            ensure!(
-                command != RegistrationCommand::ClaimNumber,
-                "sequential number claims are not active under V8"
-            );
-            let proof = owner.verify_registration_command(
-                command,
-                signed,
-                context.chain_id,
-                context.genesis_config_commitment,
-                context.height,
-            )?;
+        let commands = raws
+            .iter()
+            .map(|raw| {
+                let (signed, command) = SignedUcaRegistrationV1::decode_command(raw)?;
+                ensure!(
+                    command != RegistrationCommand::ClaimNumber,
+                    "sequential number claims are not active under V8"
+                );
+                Ok((signed, command))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let authorized = owner.verify_registration_batch(
+            commands,
+            context.chain_id,
+            context.genesis_config_commitment,
+            context.height,
+        )?;
+        for (index, proof) in authorized.into_iter().enumerate() {
+            let command = proof.command();
             let claim = match command {
                 RegistrationCommand::Register => None,
                 RegistrationCommand::ClaimOrigin => {

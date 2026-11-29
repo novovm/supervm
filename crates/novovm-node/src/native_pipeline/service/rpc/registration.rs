@@ -11,8 +11,35 @@ use novovm_protocol::{
 use sha2::{Digest, Sha256};
 
 pub(super) const MAX_IN_FLIGHT: usize = 16;
+const MAX_REGISTRATION_GROUP_ROWS: usize = 16;
 const MAX_RECENT_OUTCOMES: usize = 256;
 const FANOUT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct RegistrationLoadTrace {
+    start: Option<Instant>,
+    first: [Option<(u64, u64, u64)>; 4],
+}
+
+#[cfg(test)]
+impl RegistrationLoadTrace {
+    pub(super) fn start(&mut self, start: Instant) {
+        self.start = Some(start);
+        self.first = [None; 4];
+    }
+
+    fn mark(&mut self, phase: usize, height: u64, round: u64) {
+        if let Some(start) = self.start {
+            self.first[phase]
+                .get_or_insert_with(|| (start.elapsed().as_micros() as u64, height, round));
+        }
+    }
+
+    pub(super) fn milestones(&self) -> [Option<(u64, u64, u64)>; 4] {
+        self.first
+    }
+}
 
 #[derive(Default)]
 pub(super) struct RegistrationQueue {
@@ -20,6 +47,8 @@ pub(super) struct RegistrationQueue {
     queued_bytes: usize,
     #[cfg(test)]
     pub(super) load_counts: [usize; 2],
+    #[cfg(test)]
+    pub(super) load_trace: RegistrationLoadTrace,
     // Retain at least a full recent block, including a larger valid peer proposal.
     observed_batch_size: usize,
     outcomes: BTreeMap<Hash, RegistrationStatusV1>,
@@ -42,7 +71,7 @@ struct RegistrationIntake {
     valid_until_height: u64,
     group_eligible: bool,
     broadcast: bool,
-    fanout: Option<(Arc<Message>, Vec<bool>)>,
+    fanout_remaining: Option<Vec<bool>>,
     last_fanout: Option<Instant>,
     parent: Option<ParentPoint>,
     ticket: Option<PipelineTicket>,
@@ -191,6 +220,9 @@ impl RpcLifecycle {
         #[cfg(test)]
         {
             queue.load_counts[0] += 1;
+            queue
+                .load_trace
+                .mark(0, vote.height, self.node.controller.round());
         }
         queue.push(RegistrationIntake {
             hash,
@@ -202,7 +234,7 @@ impl RpcLifecycle {
                 novovm_protocol::uca_registration::RegistrationCommand::Register
             ),
             broadcast,
-            fanout: None,
+            fanout_remaining: None,
             last_fanout: None,
             parent: None,
             ticket: None,
@@ -259,11 +291,9 @@ impl RpcLifecycle {
             if !work.verified {
                 continue;
             }
-            if work.broadcast {
-                self.poll_registration_fanout(&mut work, now)?;
-            }
             self.registrations.push(work);
         }
+        self.poll_registration_fanout(batch, now)?;
         if !may_offer {
             return Ok(false);
         }
@@ -338,6 +368,10 @@ impl RpcLifecycle {
             hashes,
         });
         self.offered = Some(position);
+        #[cfg(test)]
+        self.registrations
+            .load_trace
+            .mark(3, position.height, position.round);
         self.registrations.gathering = None;
         Ok(true)
     }
@@ -366,6 +400,12 @@ impl RpcLifecycle {
                             entry.parent = Some(parent);
                             entry.verified = true;
                             self.gossip_verified += 1;
+                            #[cfg(test)]
+                            self.registrations.load_trace.mark(
+                                2,
+                                vote.height,
+                                self.node.controller.round(),
+                            );
                         } else {
                             // A bad or already-used identity cannot poison its
                             // neighbors. Give every member its single-row result.
@@ -389,8 +429,7 @@ impl RpcLifecycle {
         {
             return Ok(());
         }
-        const MAX_ROWS: usize = 16;
-        let limit = self.batch_size.min(MAX_ROWS).min(
+        let limit = self.batch_size.min(MAX_REGISTRATION_GROUP_ROWS).min(
             self.node.pipeline.capture_budget().keys
                 / uca_registration::ORIGIN_REGISTRATION_ROW_KEYS,
         );
@@ -420,6 +459,10 @@ impl RpcLifecycle {
         if let Ok(Submission::Accepted(ticket)) =
             self.node.pipeline.try_submit_background_owned(request)
         {
+            #[cfg(test)]
+            self.registrations
+                .load_trace
+                .mark(1, vote.height, self.node.controller.round());
             self.registrations.group = Some(RegistrationVerificationGroup {
                 parent,
                 hashes,
@@ -457,6 +500,10 @@ impl RpcLifecycle {
                 }
                 work.verified = true;
                 self.gossip_verified += 1;
+                #[cfg(test)]
+                self.registrations
+                    .load_trace
+                    .mark(2, vote.height, self.node.controller.round());
             }
         }
         if work.parent != Some(parent) {
@@ -483,7 +530,13 @@ impl RpcLifecycle {
         };
         let request = self.node.controller.registration_candidate_request(&body)?;
         match self.node.pipeline.try_submit_background_owned(request) {
-            Ok(Submission::Accepted(ticket)) => work.ticket = Some(ticket),
+            Ok(Submission::Accepted(ticket)) => {
+                work.ticket = Some(ticket);
+                #[cfg(test)]
+                self.registrations
+                    .load_trace
+                    .mark(1, vote.height, self.node.controller.round());
+            }
             Ok(Submission::Backpressured(_)) => (),
             Err(_) => {
                 self.gossip_rejected += 1;
@@ -495,40 +548,75 @@ impl RpcLifecycle {
         Ok(false)
     }
 
-    fn poll_registration_fanout(
-        &mut self,
-        work: &mut RegistrationIntake,
-        now: Instant,
-    ) -> Result<()> {
-        if work.fanout.is_none() {
-            let peers = self
-                .node
-                .controller
-                .transactions_available_recipients()
-                .len();
-            work.fanout = Some((
-                self.node
-                    .controller
-                    .transactions_message(vec![work.raw.clone()])?,
-                vec![true; peers],
-            ));
+    fn poll_registration_fanout(&mut self, batch: bool, now: Instant) -> Result<()> {
+        if !self
+            .registrations
+            .entries
+            .iter()
+            .any(|entry| entry.broadcast && entry.verified)
+        {
+            return Ok(());
         }
-        let (message, requested) = work.fanout.as_mut().expect("prepared registration gossip");
-        if requested.iter().any(|peer| *peer) {
-            if let Some(accepted) = self
-                .node
-                .controller
-                .try_submit_transactions_to(message, requested)?
-            {
-                for (wanted, accepted) in requested.iter_mut().zip(accepted) {
-                    *wanted &= !accepted;
+        let available = self.node.controller.transactions_available_recipients();
+        let limit = if batch {
+            self.batch_size.min(MAX_REGISTRATION_GROUP_ROWS)
+        } else {
+            1
+        };
+        let mut groups = BTreeMap::<Vec<bool>, Vec<usize>>::new();
+        for (index, entry) in self.registrations.entries.iter_mut().enumerate() {
+            if !entry.broadcast || !entry.verified {
+                continue;
+            }
+            let remaining = entry
+                .fanout_remaining
+                .get_or_insert_with(|| vec![true; available.len()]);
+            if remaining.is_empty() {
+                entry.broadcast = false;
+                entry.fanout_remaining = None;
+                entry.last_fanout = Some(now);
+                continue;
+            }
+            let requested: Vec<_> = remaining
+                .iter()
+                .zip(&available)
+                .map(|(wanted, ready)| *wanted && *ready)
+                .collect();
+            if requested.iter().any(|peer| *peer) {
+                let rows = groups.entry(requested).or_default();
+                if rows.len() < limit {
+                    rows.push(index);
                 }
             }
         }
-        if !requested.iter().any(|peer| *peer) {
-            work.broadcast = false;
-            work.fanout = None;
-            work.last_fanout = Some(now);
+        for (requested, indices) in groups {
+            let raw = indices
+                .iter()
+                .map(|&index| self.registrations.entries[index].raw.clone())
+                .collect();
+            let message = self.node.controller.transactions_message(raw)?;
+            let Some(accepted) = self
+                .node
+                .controller
+                .try_submit_transactions_to(&message, &requested)?
+            else {
+                continue;
+            };
+            for index in indices {
+                let entry = &mut self.registrations.entries[index];
+                let remaining = entry
+                    .fanout_remaining
+                    .as_mut()
+                    .expect("registration fanout recipients");
+                for (wanted, accepted) in remaining.iter_mut().zip(&accepted) {
+                    *wanted &= !accepted;
+                }
+                if !remaining.iter().any(|peer| *peer) {
+                    entry.broadcast = false;
+                    entry.fanout_remaining = None;
+                    entry.last_fanout = Some(now);
+                }
+            }
         }
         Ok(())
     }

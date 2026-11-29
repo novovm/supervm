@@ -24,14 +24,11 @@ pub(super) fn run(
         .parse::<usize>()?;
     ensure!((1..=32).contains(&chunk), "load chunk limit");
     let keygen = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
-    if chunk > 1 {
+    let paused_after_primer = std::env::var_os("NOVOVM_UCA_LOAD_PAUSE_AFTER_PRIMER").is_some();
+    if paused_after_primer && chunk > 1 {
         reject_bad_batch_members(runtime, nodes, clients)?;
     }
-    let intake_before = nodes
-        .iter()
-        .map(rpc::RpcLifecycle::registration_load_counts)
-        .collect::<Vec<_>>();
-    let birth = nodes[0].node.controller.context().height;
+    let valid_from = nodes[0].node.controller.context().height;
     let before = Instant::now();
     let mut hashes = HashSet::with_capacity(TARGET_PER_SEC);
     let mut pending = (0..clients.len())
@@ -49,8 +46,8 @@ pub(super) fn run(
                     runtime,
                     &nodes[device],
                     &keygen.generate_keypair()?,
-                    birth,
-                    birth + 256,
+                    valid_from,
+                    valid_from + 256,
                 )?;
                 let hash: [u8; 32] = Sha256::digest(&opening.raw).into();
                 assert!(hashes.insert(hash));
@@ -59,6 +56,9 @@ pub(super) fn run(
             .collect::<Result<Vec<_>>>()?;
         let input = clients[device].prepare_uca_registrations(raws)?;
         pending[device].push_back(Payload { first, rows, input });
+        if !paused_after_primer && first % 64 == 0 {
+            tick(nodes)?;
+        }
     }
     println!("uca_load_inputs signed={} preparation_ms={} target_per_second={} rows_per_udp_object={chunk}", hashes.len(),before.elapsed().as_millis(),TARGET_PER_SEC);
 
@@ -69,8 +69,27 @@ pub(super) fn run(
             "load client unavailable"
         );
     }
+    // Drive both transport shapes into the same fresh height after preparing
+    // inputs. Key generation during an open round can expire its proposal timer.
+    if !paused_after_primer {
+        reject_bad_batch_members(runtime, nodes, clients)?;
+    }
+    let intake_before = nodes
+        .iter()
+        .map(rpc::RpcLifecycle::registration_load_counts)
+        .collect::<Vec<_>>();
+    let birth = nodes[0].node.controller.context().height;
 
     let started = Instant::now();
+    let started_wall_ms = wall_ms()?;
+    let start_rounds = nodes
+        .iter()
+        .map(|n| n.node.controller.round())
+        .collect::<Vec<_>>();
+    for node in nodes.iter_mut() {
+        node.start_registration_load_trace(started);
+    }
+    let mut first_delivered = None;
     let mut sent = 0;
     let mut sent_in_window = 0;
     let mut delivered = 0;
@@ -96,6 +115,7 @@ pub(super) fn run(
                 if let Some(rows) = in_flight[i].remove(&completion.body.id()) {
                     if completion.state == ObjectSendState::Delivered {
                         delivered += rows;
+                        first_delivered.get_or_insert(elapsed.as_micros());
                         if elapsed < OFFER_TIME {
                             delivered_in_window += rows;
                         }
@@ -125,6 +145,19 @@ pub(super) fn run(
             }
         }
         std::thread::sleep(Duration::from_millis(1));
+    }
+    let trace = nodes
+        .iter()
+        .map(rpc::RpcLifecycle::registration_load_milestones)
+        .collect::<Vec<_>>();
+    println!("uca_load_first_trace start_height={birth} start_wall_ms={started_wall_ms} paused_after_primer={paused_after_primer} entry_rounds={start_rounds:?} first_transport_us={first_delivered:?} milestones_accept_precheck_submit_precheck_ready_proposal_us_height_round={trace:?}");
+    if let Some(target) = std::env::var_os("NOVOVM_UCA_LOAD_CRITICAL_OUTPUT") {
+        let report = serde_json::to_vec(&crate::native_pipeline::profile::report_snapshot())?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)?;
+        std::io::Write::write_all(&mut file, &report)?;
     }
     let final_head = nodes
         .iter()

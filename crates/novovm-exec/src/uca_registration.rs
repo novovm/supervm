@@ -1,6 +1,6 @@
 //! Registration proof admission through the existing qualified ML-DSA owner.
 use crate::{
-    pq_signature::{AoemMldsaParameterSet, MldsaSigner},
+    pq_signature::{AoemMldsaParameterSet, MldsaSigner, MldsaVerifyInput, OwnedMldsaVerifier},
     AoemExecFacade,
 };
 use anyhow::{ensure, Result};
@@ -170,6 +170,71 @@ impl AoemExecFacade {
             signed,
             height,
         })
+    }
+
+    /// Verify all registration transcripts with the qualified ML-DSA vector
+    /// owner and keep the exact original order for deterministic placement.
+    pub fn verify_registration_batch(
+        &self,
+        commands: Vec<(SignedUcaRegistrationV1, RegistrationCommand)>,
+        chain_id: u64,
+        genesis: [u8; 32],
+        height: u64,
+    ) -> Result<Vec<VerifiedUcaRegistrationV1>> {
+        ensure!(!commands.is_empty(), "empty UCA registration verification");
+        let verifier = if commands.len() == 1 {
+            None
+        } else {
+            self.registration_verifier
+                .get_or_init(|| {
+                    OwnedMldsaVerifier::new(self.dynlib.clone(), AoemMldsaParameterSet::MlDsa65)
+                        .ok()
+                })
+                .as_ref()
+        };
+        let messages = commands
+            .iter()
+            .map(|(signed, command)| {
+                registration_command_transcript(*command, signed, chain_id, genesis, height)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let inputs = commands
+            .iter()
+            .zip(&messages)
+            .map(|((signed, command), message)| MldsaVerifyInput {
+                public_key: &signed.public_key,
+                message,
+                context: command.signature_context(),
+                signature: &signed.signature,
+            })
+            .collect::<Vec<_>>();
+        if let Some(Ok(outcomes)) = verifier.map(|verifier| verifier.verify_batch(&inputs)) {
+            for outcome in outcomes {
+                outcome?;
+            }
+        } else {
+            // A backend or transport failure carries no verification result.
+            // Keep consensus available through the same qualified scalar verifier.
+            let scalar = self.mldsa_verifier_v1(AoemMldsaParameterSet::MlDsa65)?;
+            for input in inputs {
+                scalar.verify(
+                    input.public_key,
+                    input.message,
+                    input.context,
+                    input.signature,
+                )?;
+            }
+        }
+        Ok(commands
+            .into_iter()
+            .zip(messages)
+            .map(|((signed, command), message)| VerifiedUcaRegistrationV1 {
+                command,
+                proof_id: Sha256::digest(message).into(),
+                signed,
+                height,
+            })
+            .collect())
     }
 }
 
