@@ -8,6 +8,16 @@ use novovm_protocol::{
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, Write};
 
+fn timing(until: Option<u64>, id: u64, stage: &str) {
+    if let Some(until) = until {
+        if let Ok(now) = wall_ms() {
+            if now < until {
+                eprintln!("ASAS timing {now} authority {id} {stage}");
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadRequest {
@@ -166,6 +176,9 @@ fn observe(
 
 /// No query supplied by B can choose a node, profile, root, or authority result.
 pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
+    let timing_until = std::env::var("NOVOVM_ASAS_TIMING_UNTIL")
+        .ok()
+        .and_then(|value| value.parse().ok());
     let path = path.canonicalize()?;
     let bytes = read_bounded(&path, MAX_CLIENT_CONFIG_BYTES)?;
     ensure!(
@@ -219,6 +232,8 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
             "authority sequence"
         );
         previous = Some(request.id);
+        let trace = |stage| timing(timing_until, request.id, stage);
+        trace("start");
         let result = (|| {
             ensure!(
                 request.selector.chain_id == config.chain_id
@@ -241,16 +256,24 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                 })
             {
                 client = None;
+                trace("retire_idle_query_session");
             }
             let native = match client.as_mut() {
-                Some(native) => native,
-                None => client.insert(config.connect(identity.clone(), domain.clone())?),
+                Some(native) => {
+                    trace("reuse_query_session");
+                    native
+                }
+                None => {
+                    trace("start_query_handshake");
+                    client.insert(config.connect(identity.clone(), domain.clone())?)
+                }
             };
             let view = observe(
                 native,
                 request.selector.clone(),
                 Instant::now() + Duration::from_millis(config.timeout_ms.min(8000)),
             )?;
+            trace("observed_current_grant");
             #[cfg(feature = "iroh-transport")]
             if let (Some(policy), Some(number)) = (&number_policy, &request.uca_number) {
                 ensure!(
@@ -280,8 +303,12 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
             Ok::<_, anyhow::Error>(view)
         })();
         let reply = match result {
-            Ok(view) => json!({"id":request.id,"result":view}),
+            Ok(view) => {
+                trace("success");
+                json!({"id":request.id,"result":view})
+            }
             Err(error) => {
+                trace("rejected");
                 if config.chain_id == 781
                     && std::env::var_os("NOVOVM_ASAS_ISOLATED_TRACE").is_some()
                 {

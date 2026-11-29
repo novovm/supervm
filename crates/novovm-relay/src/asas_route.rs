@@ -24,6 +24,19 @@ pub const STREAM: u64 = u64::from_be_bytes(*b"NVASAS01");
 pub fn domain() -> [u8; 32] {
     Sha256::digest(b"novonet.application.asas.v1\0").into()
 }
+fn timing(event: &str, operation: &str, result: &str) {
+    let Ok(until) = std::env::var("NOVOVM_ASAS_TIMING_UNTIL") else {
+        return;
+    };
+    if let (Ok(until), Ok(now)) = (
+        until.parse::<u64>(),
+        novovm_network::product_rendezvous_daemon::now_ms(),
+    ) {
+        if now < until {
+            eprintln!("ASAS timing {now} router {event} {operation} {result}");
+        }
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -158,6 +171,13 @@ impl RouteDriverV1 {
                 continue;
             }
             let operation = work.request.operation;
+            let login_operation = matches!(
+                operation.as_str(),
+                "login_begin" | "login_complete" | "capabilities"
+            );
+            if login_operation {
+                timing("start", &operation, "-");
+            }
             let result = async {
                 if let Some(gate) = &mut self.login {
                     if let Some(response) = gate
@@ -202,6 +222,17 @@ impl RouteDriverV1 {
                     })
             }
             .await;
+            if login_operation {
+                timing(
+                    "finish",
+                    &operation,
+                    if result.is_ok() {
+                        "accepted"
+                    } else {
+                        "rejected"
+                    },
+                );
+            }
             if operation.starts_with("login_")
                 && std::env::var_os("NOVOVM_ASAS_ISOLATED_TRACE").is_some()
             {
