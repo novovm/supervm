@@ -39,7 +39,10 @@ export class Application {
       const health = this.health();
       for (const [name, engine] of Object.entries(this.engines)) {
         if (!engine?.controls) continue;
-        try { Object.assign(health.engines[name]!, { controls: EngineControls.parse(await engine.controls()) }); }
+        try {
+          const controls = engine.controls.snapshot ? engine.controls.snapshot() : await engine.controls();
+          if (controls) Object.assign(health.engines[name]!, { controls: EngineControls.parse(controls) });
+        }
         catch { /* Unknown controls must not prevent ordinary shared programming. */ }
       }
       return { ...health, peerId: peer.id, projects: peer.projects, ownUsage: ownUsage(), ...(peer.nodeId ? { workerNodeId: peer.nodeId } : {}) };

@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { cachedControls, readClaudeControls, readCodexControls, isolatedClaudeOptions } from '../controls';
 import { claudeTaskControls, claudeEngine } from '../claude';
 import { Application } from '../application';
@@ -29,9 +30,31 @@ test('native model controls preserve allowlists and require successful Auto acti
 });
 test('controls coalesce concurrent native initialization and reject malformed metadata', async () => {
   let calls = 0; const get = cachedControls(async () => { calls++; return { version: 1, models: {} }; });
+  assert.equal(get.snapshot!(), undefined);
+  assert.equal(get.snapshot!(), undefined);
+  assert.equal(calls, 0);
   await Promise.all([get(), get(), get()]); await get(); assert.equal(calls, 1);
+  assert.deepEqual(get.snapshot!(), { version: 1, models: {} });
   assert.throws(() => EngineControls.parse({ version: 1, models: { fixture: { efforts: ['low'], defaultEffort: 'high', permissionModes: ['default'] } } }));
   assert.equal(TaskInput.safeParse({ ...input(), enginePermissionMode: 'bypassPermissions' }).success, false);
+});
+test('authenticated directory returns the allowlist while native engine controls are pending', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-control-directory-'));
+  const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: ['a'.repeat(64)] };
+  const verified: EngineControls = { version: 1, models: { fixture: { efforts: ['high'], permissionModes: ['default'] } } };
+  let finish!: (value: EngineControls) => void;
+  const held = new Promise<EngineControls>(resolve => { finish = resolve; });
+  const controls = cachedControls(() => held);
+  const app = await Application.open(root, [peer], { codex: { models: ['fixture'], controls, run: async () => {} } });
+  try {
+    const cold = app.dispatch('B', 'capabilities', {}) as Promise<{ engines: Record<string, { models: string[]; controls?: EngineControls }> }>;
+    const ready = await Promise.race([cold, delay(500, undefined, { ref: false })]);
+    assert.deepEqual(ready?.engines.codex, { models: ['fixture'], inferenceVerified: false });
+    finish(verified);
+    await controls();
+    const warm = await app.dispatch('B', 'capabilities', {}) as { engines: Record<string, { controls?: EngineControls }> };
+    assert.deepEqual(warm.engines.codex.controls, verified);
+  } finally { finish(verified); await app.close(); await rm(root, { recursive: true, force: true }); }
 });
 test('Claude Auto does not preapprove MCP or override a classifier denial; local tools and hooks stay disabled', async () => {
   const task = { ...input(), reasoningEffort: 'xhigh' as const, enginePermissionMode: 'auto' as const };

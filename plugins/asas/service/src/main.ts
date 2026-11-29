@@ -1,5 +1,6 @@
 import { readFile, realpath } from 'node:fs/promises';
 import { randomBytes, createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { startService } from './server';
 import { Configuration, enginesFor } from './config';
@@ -26,6 +27,12 @@ async function main() {
   if (!path.isAbsolute(config.directory)) throw Error('ASAS data directory must be absolute');
   if (stdio) {
     const app = await Application.open(config.directory, config.peers, engines);
+    // Prime the metadata used by existing clients that reopen a saved effort.
+    // Once ready, directory requests only serve snapshots and start refreshes.
+    await Promise.race([
+      Promise.all(Object.values(engines).map(engine => engine.controls?.())),
+      delay(8000, undefined, { ref: false }),
+    ]);
     await serveStdio(app, process.stdin, process.stdout); return;
   }
   const tls = config.tlsFiles ? { cert: await readFile(config.tlsFiles.cert, 'utf8'), key: await readFile(config.tlsFiles.key, 'utf8') } : undefined;

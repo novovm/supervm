@@ -6,6 +6,7 @@ import path from 'node:path';
 import { saveJson } from './storage';
 import { QuotaStore, type PlanSnapshot } from './quota';
 import { ClaudeAccountOnHold } from './claude';
+import type { ControlProvider } from './controls';
 import { TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, type AgentEvent, type TaskState } from './protocol';
 
 export type Peer = { id: string; tokenSha256: string; projects: string[]; nodeId?: string };
@@ -16,7 +17,7 @@ export type EngineContext = { input: TaskInput; session: Session; signal: AbortS
   text: (text: string) => Promise<void>; call: (name: string, args: unknown) => Promise<ToolResult>; checkpoint: (id: string) => Promise<void>;
   usage?: (counts: TokenCounts, final: boolean, cumulative?: TokenCounts) => Promise<void>; plan?: (snapshot: PlanSnapshot) => Promise<void> };
 export type Engine = (context: EngineContext) => Promise<void>;
-export type Engines = Partial<Record<EngineName, { models: string[]; run: Engine; controls?: () => Promise<EngineControls> }>>;
+export type Engines = Partial<Record<EngineName, { models: string[]; run: Engine; controls?: ControlProvider }>>;
 const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 export class Broker extends EventEmitter {
