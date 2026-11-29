@@ -56,6 +56,45 @@ function Assert-PlainPackagePath([string]$Path, [switch]$Tree, [switch]$AllowFil
   }
 }
 
+function Get-VerifiedAoemInventorySha256([string]$PlatformRoot, [string]$CorePath) {
+  $PlatformRoot = [IO.Path]::GetFullPath($PlatformRoot)
+  Assert-PlainPackagePath $PlatformRoot -Tree
+  $tableName = 'CHECKSUMS.sha256'
+  $bytes = [IO.File]::ReadAllBytes((Join-Path $PlatformRoot $tableName))
+  $expected = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+  foreach ($line in ([Text.Encoding]::UTF8.GetString($bytes) -split '\r?\n')) {
+    if (!$line) { continue }
+    if ($line -notmatch '^([a-f0-9]{64})  ([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)$') {
+      throw 'Invalid AOEM platform checksum row.'
+    }
+    $hash = $Matches[1]
+    $member = $Matches[2]
+    $parts = $member.Split('/')
+    if ($member -ieq $tableName -or $parts -contains '.' -or
+        $parts -contains '..' -or !$expected.TryAdd($member, $hash)) {
+      throw "Invalid or duplicate AOEM platform checksum member: $member"
+    }
+  }
+  if (!$expected.ContainsKey($CorePath) -or !$expected.ContainsKey('manifest.json')) {
+    throw 'AOEM platform checksum inventory must cover the core and platform manifest.'
+  }
+  $files = @(Get-ChildItem -LiteralPath $PlatformRoot -File -Recurse -Force |
+    Where-Object { $_.FullName -cne (Join-Path $PlatformRoot $tableName) })
+  if ($files.Count -ne $expected.Count) {
+    throw 'AOEM platform files differ from the checksum inventory.'
+  }
+  foreach ($file in $files) {
+    $member = [IO.Path]::GetRelativePath($PlatformRoot, $file.FullName).Replace('\', '/')
+    if (!$expected.ContainsKey($member)) {
+      throw "AOEM platform file is absent from the checksum inventory: $member"
+    }
+    if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $expected[$member]) {
+      throw "AOEM platform checksum mismatch: $member. Restore the original SDK files, including Git LFS objects, before packaging."
+    }
+  }
+  return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+}
+
 function Resolve-PackageDestination([string]$Repository, [string]$Directory) {
   if ([string]::IsNullOrWhiteSpace($Directory)) { throw "PackageDir cannot be empty." }
   $outputRoot = [IO.Path]::GetFullPath((Join-Path $Repository "artifacts/product-overlay"))
@@ -245,6 +284,10 @@ function Publish-ProfileFromVerifiedBase(
       throw "Invalid base package artifact entry: $name"
     }
     if ($name -like 'config/discovery/*') { throw 'The verified base must have no issued discovery profile.' }
+    if (($name -like 'aoem/manifest/*' -or $name -like 'aoem/config/*') -and
+        $name -cnotin @('aoem/manifest/aoem-manifest.json', 'aoem/config/aoem-runtime-profile.json')) {
+      throw "Base package contains an unapproved shared AOEM file: $name"
+    }
     $entries.Add($name, $entry)
   }
   if (!$entries.ContainsKey($client) -or !$entries.ContainsKey($core) -or
@@ -267,6 +310,8 @@ function Publish-ProfileFromVerifiedBase(
       throw "Base package artifact differs from its manifest: $($entry.path)"
     }
   }
+  $corePath = $core.Substring(("aoem/$platform/").Length)
+  $null = Get-VerifiedAoemInventorySha256 (Join-Path $stage "aoem/$platform") $corePath
 
   Set-ClientJoinInputs $stage $inputs (Join-Path $stage $client) $ProfilePin
   foreach ($inputFile in $inputs) {
@@ -345,6 +390,18 @@ try {
     $resolvedRoot
   }
 
+  $aoemPlatform = Join-Path $aoemRoot $platform
+  $aoemCore = Join-Path $aoemPlatform "core/bin/$coreName"
+  $aoemManifest = Join-Path $aoemRoot 'manifest/aoem-manifest.json'
+  $aoemProfile = Join-Path $aoemRoot 'config/aoem-runtime-profile.json'
+  foreach ($required in @($aoemManifest, $aoemProfile)) {
+    Assert-PlainPackagePath $required
+    if (!(Test-Path -LiteralPath $required -PathType Leaf)) {
+      throw "Required bundled AOEM FULLMAX runtime path is missing: $required"
+    }
+  }
+  $aoemInventorySha256 = Get-VerifiedAoemInventorySha256 $aoemPlatform "core/bin/$coreName"
+
   $installedTargets = @(rustup target list --installed)
   if ($LASTEXITCODE -ne 0) {
     throw "Unable to determine installed Rust targets. A Linux package was not generated."
@@ -414,15 +471,6 @@ try {
     $contract | Add-Member -NotePropertyName sha256 -NotePropertyValue $executableHashes[$bin].ToLowerInvariant() -Force
   }
 
-  $aoemPlatform = Join-Path $aoemRoot $platform
-  $aoemCore = Join-Path $aoemPlatform "core/bin/$coreName"
-  $aoemManifest = Join-Path $aoemRoot "manifest\aoem-manifest.json"
-  $aoemProfile = Join-Path $aoemRoot "config\aoem-runtime-profile.json"
-  foreach ($required in @($aoemPlatform, $aoemCore, $aoemManifest, $aoemProfile)) {
-    if (!(Test-Path -LiteralPath $required)) {
-      throw "Required bundled AOEM FULLMAX runtime path is missing: $required"
-    }
-  }
   $platformManifest = Get-Content -Raw -LiteralPath (Join-Path $aoemPlatform "manifest.json") | ConvertFrom-Json
   if ($platformManifest.profile -ne "fullmax" -or $platformManifest.platform -ne $platform) {
     throw "Bundled AOEM runtime is not the selected $platform FULLMAX package."
@@ -573,8 +621,13 @@ try {
     }
   }
   Copy-Item -LiteralPath $aoemPlatform -Destination (Join-Path $packagePath "aoem") -Recurse
-  Copy-Item -LiteralPath (Join-Path $aoemRoot "manifest") -Destination (Join-Path $packagePath "aoem") -Recurse
-  Copy-Item -LiteralPath (Join-Path $aoemRoot "config") -Destination (Join-Path $packagePath "aoem") -Recurse
+  $stagedAoem = Join-Path $packagePath 'aoem'
+  if ((Get-VerifiedAoemInventorySha256 (Join-Path $stagedAoem $platform) "core/bin/$coreName") -cne $aoemInventorySha256) {
+    throw 'AOEM platform inventory changed while packaging.'
+  }
+  New-Item -ItemType Directory -Path (Join-Path $stagedAoem 'manifest'), (Join-Path $stagedAoem 'config') | Out-Null
+  Copy-Item -LiteralPath $aoemManifest -Destination (Join-Path $stagedAoem 'manifest')
+  Copy-Item -LiteralPath $aoemProfile -Destination (Join-Path $stagedAoem 'config')
   foreach ($metadata in $metadataFiles) {
     Copy-Item -LiteralPath (Join-Path $aoemRoot $metadata) -Destination (Join-Path $packagePath "aoem\$metadata")
   }
