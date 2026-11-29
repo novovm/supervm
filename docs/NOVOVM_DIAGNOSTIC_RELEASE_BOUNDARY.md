@@ -22,9 +22,13 @@ BASE 尚未启动；b8ab48bf 只证明隔离 LocalService 完整转储机制通�
 - 根 .gitignore 已忽略 target、嵌套 target 和 artifacts；但已被跟踪或 force-add 的
   文件仍在仓库中，ignore 不能替代发布隔离。
 - 根 Cargo workspace 未列入本轮 target 下的诊断副本。
-- scripts/novovm-package-product-linux.ps1 同时支持 Windows 目标；它按明确的
-  executable、AOEM 和 platformResources 集合复制，不整仓复制。AOEM 目录的递归
-  复制仍要求发布时检查其实际内容，不能由脚本结构推定包内永远没有诊断材料。
+- 统一 Windows/Linux 打包入口按声明复制程序和平台资源。AOEM 平台目录的实际文件
+  必须与 SDK 的 `CHECKSUMS.sha256` 逐件匹配，暂存后再次核验。共享目录只复制
+  `manifest/aoem-manifest.json` 和 `config/aoem-runtime-profile.json`。用已核验基础包
+  签发客户端配置时，也检查这两项及嵌套 AOEM 清单。
+- 从 Git 仓库内置 SDK 构建前，应取回目标平台所需的 Git LFS 对象。只含指针的文件
+  与清单内容不匹配，打包会在调用 Cargo 前拒绝。父目录中的发布清单和 AOEM 的嵌套
+  清单各自覆盖实际发布文件，最终选定制品仍须逐件审计。
 - 以上为源码检查，未重新构建发布包，未宣称全部打包入口均已审计。
 
 ## 正式开源/制品发布前门槛

@@ -54,8 +54,12 @@ $artifactBytes = if ($windowsPackage) {
 }
 [IO.File]::WriteAllBytes($core, $artifactBytes)
 $coreSha = (Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash.ToLowerInvariant()
-[IO.File]::WriteAllText((Join-Path $fixture "aoem/$platform/manifest.json"), (@{profile='fullmax';platform=$platform} | ConvertTo-Json))
-[IO.File]::WriteAllText((Join-Path $fixture "aoem/$platform/CHECKSUMS.sha256"), "$coreSha  core/bin/$coreName")
+$aoemPlatformRoot = Join-Path $fixture "aoem/$platform"
+$aoemPlatformManifest = Join-Path $aoemPlatformRoot 'manifest.json'
+[IO.File]::WriteAllText($aoemPlatformManifest, (@{profile='fullmax';platform=$platform} | ConvertTo-Json))
+$aoemPlatformManifestSha = (Get-FileHash -LiteralPath $aoemPlatformManifest).Hash.ToLowerInvariant()
+[IO.File]::WriteAllLines((Join-Path $aoemPlatformRoot 'CHECKSUMS.sha256'),
+  [string[]]@("$coreSha  core/bin/$coreName", "$aoemPlatformManifestSha  manifest.json"))
 [IO.File]::WriteAllText((Join-Path $fixture 'aoem/aoem-sdk-manifest.json'),
   (@{platforms=@{$platformId=@{library_sha256=$coreSha}}} | ConvertTo-Json -Depth 4))
 foreach ($name in @('aoem/manifest/aoem-manifest.json', 'aoem/config/aoem-runtime-profile.json')) {
@@ -188,8 +192,30 @@ Set-Item -LiteralPath ('Function:\global:' + $runtimeFixtureCommand) -Value {
   }
   $report | ConvertTo-Json -Depth 4 -Compress
 }
+$unlisted = Join-Path $aoemPlatformRoot 'private-fixture.dmp'
+[IO.File]::WriteAllText($unlisted, 'unlisted synthetic diagnostic fixture')
+try {
+  & $packager -Target $Target
+  throw 'Packaging accepted a file outside the AOEM platform inventory'
+} catch { if ($_.Exception.Message -notlike '*files differ from the checksum inventory*') { throw } }
+finally { Move-Item -LiteralPath $unlisted -Destination $fixture }
+$alteredCore = $artifactBytes.Clone()
+$alteredCore[-1] = $alteredCore[-1] -bxor 1
+try {
+  [IO.File]::WriteAllBytes($core, $alteredCore)
+  & $packager -Target $Target
+  throw 'Packaging accepted a listed AOEM file with changed bytes'
+} catch { if ($_.Exception.Message -notlike '*AOEM platform checksum mismatch*') { throw } }
+finally { [IO.File]::WriteAllBytes($core, $artifactBytes) }
+if ($fixtureState.buildCalls -ne 0) { throw 'Invalid AOEM inventory must stop packaging before Cargo' }
+$unlistedShared = 'aoem/config/private-fixture.key'
+[IO.File]::WriteAllText((Join-Path $fixture $unlistedShared), 'unlisted synthetic configuration fixture')
 & $packager -Target $Target
 $output = Join-Path $fixture "artifacts/product-overlay/$platform-x86_64"
+if (Test-Path -LiteralPath (Join-Path $output $unlistedShared)) {
+  throw 'Packaging included a file outside the approved shared AOEM configuration'
+}
+Write-Output "PASS: $Target rejects unlisted platform files and edited AOEM bytes and copies only approved shared configuration"
 $manifest = Get-Content -LiteralPath (Join-Path $output 'release-manifest.json') -Raw | ConvertFrom-Json
 if ($manifest.git_commit -ne $fixtureState.commit -or $fixtureState.buildCalls -ne 10 -or
     $manifest.aoem_runtime.sha256 -ne $coreSha -or $manifest.native_release_http_listener -ne $false) {
