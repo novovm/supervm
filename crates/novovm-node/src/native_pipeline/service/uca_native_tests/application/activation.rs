@@ -1,7 +1,7 @@
 //! Existing-store activation via the original four validator and application paths.
 use super::*;
 use crate::native_pipeline::{
-    consensus::{business_activation::review_activation, ArchiveRead},
+    consensus::{business_activation::review_activation_for, ArchiveRead},
     service::client::operator::receipt_proof::Download,
 };
 use novovm_protocol::{
@@ -9,10 +9,15 @@ use novovm_protocol::{
     uca_registration::{SignedUcaRegistrationV1, UcaRegistrationIntentV1, REGISTRATION_CONTEXT_V1},
 };
 #[cfg(feature = "iroh-transport")]
+mod asas_v8;
+#[cfg(feature = "iroh-transport")]
 mod authority_proof;
 mod concurrent;
 #[cfg(feature = "iroh-transport")]
 mod external_registration;
+mod numbered;
+mod origin;
+mod pressure;
 
 fn application_command_status(
     nodes: &mut [rpc::RpcLifecycle],
@@ -36,6 +41,98 @@ fn application_command_status(
     }
 }
 
+fn archived_parent(
+    nodes: &mut [rpc::RpcLifecycle],
+) -> Result<crate::native_pipeline::consensus::statement::ParentPoint> {
+    let parent = nodes[0].node.controller.parent();
+    let boundary = nodes[0].node.controller.context();
+    let mut archive = ArchiveRead::new(
+        parent.height,
+        parent,
+        boundary,
+        nodes[0].node.validators.clone(),
+    )?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "activation fixture archive deadline"
+        );
+        if let Some(block) = archive.poll(&nodes[0].node.pipeline)? {
+            return Ok(block
+                .context("fixture finalized anchor not found")?
+                .parent());
+        }
+        tick(nodes)?;
+    }
+}
+
+fn header_at(
+    nodes: &mut [rpc::RpcLifecycle],
+    client: &mut client::NativeApplicationClient,
+    height: u64,
+) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut download = Download::header(height);
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "activation fixture anchor download deadline"
+        );
+        let response = query(nodes, client, download.selector()?)?;
+        if let Some(bytes) = download.accept(response)? {
+            return Ok(bytes);
+        }
+    }
+}
+
+fn approved_configs(
+    runtime: &AoemExecFacade,
+    configs: &[ResidentConfig],
+    nodes: &mut [rpc::RpcLifecycle],
+    clients: &mut [client::NativeApplicationClient],
+    version: u32,
+) -> Result<Vec<ResidentConfig>> {
+    let parent = nodes[0].node.controller.parent();
+    let boundary = nodes[0].node.controller.context();
+    let preceding = archived_parent(nodes)?;
+    let header = header_at(nodes, &mut clients[0], parent.height)?;
+    let reviewed = review_activation_for(&configs[0], runtime, &preceding, &header, version)?;
+    assert_eq!(reviewed.subject().context, boundary);
+    assert_eq!(reviewed.subject().parent_state_root, parent.state_root);
+    assert_eq!(reviewed.subject().next.semantic_version, version);
+    assert!(reviewed.assemble(vec![]).is_err());
+    let mut corrupted = header.clone();
+    *corrupted.last_mut().context("test archive empty")? ^= 1;
+    assert!(review_activation_for(&configs[0], runtime, &preceding, &corrupted, version).is_err());
+    let approvals = configs
+        .iter()
+        .map(|config| {
+            review_activation_for(config, runtime, &preceding, &header, version)?.approve(runtime)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let bundle = reviewed.assemble(approvals)?;
+    let mut configs = configs.to_vec();
+    for config in &mut configs {
+        config.business_activation = Some(bundle.clone());
+        config.native_client_limit = 8;
+    }
+    Ok(configs)
+}
+
+fn reopen(
+    configs: &[ResidentConfig],
+    client_identity: &novovm_network::product_overlay::TransportIdentity,
+) -> Result<(Vec<rpc::RpcLifecycle>, Vec<client::NativeApplicationClient>)> {
+    let nodes = start(configs, StartMode::Existing)?;
+    let validators = nodes[0].node.validators.clone();
+    let clients = configs
+        .iter()
+        .map(|config| connect(config, validators.clone(), client_identity.clone()))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((nodes, clients))
+}
+
 pub(super) fn run(
     runtime: &AoemExecFacade,
     configs: &[ResidentConfig],
@@ -43,7 +140,10 @@ pub(super) fn run(
     mut clients: Vec<client::NativeApplicationClient>,
     client_identity: novovm_network::product_overlay::TransportIdentity,
     prior: &[PublishedHead],
+    flow: FixtureFlow,
+    genesis_owner: (&[u8], &[u8]),
 ) -> Result<()> {
+    let numbered = matches!(flow, FixtureFlow::Numbered | FixtureFlow::Origin);
     use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
 
     let parent = nodes[0].node.controller.parent();
@@ -55,68 +155,12 @@ pub(super) fn run(
             }),
         "activation fixture must start on the already published checkpoint"
     );
-    let mut archive = ArchiveRead::new(
-        parent.height,
-        parent,
-        boundary,
-        nodes[0].node.validators.clone(),
-    )?;
-    let deadline = Instant::now() + TIMEOUT;
-    let preceding = loop {
-        ensure!(
-            Instant::now() < deadline,
-            "activation fixture archive deadline"
-        );
-        if let Some(block) = archive.poll(&nodes[0].node.pipeline)? {
-            break block
-                .context("fixture finalized anchor not found")?
-                .parent();
-        }
-        tick(&mut nodes)?;
-    };
-    let mut download = Download::header(parent.height);
-    let header = loop {
-        ensure!(
-            Instant::now() < deadline,
-            "activation fixture anchor download deadline"
-        );
-        let response = query(&mut nodes, &mut clients[0], download.selector()?)?;
-        if let Some(bytes) = download.accept(response)? {
-            break bytes;
-        }
-    };
-    let reviewed = review_activation(&configs[0], runtime, &preceding, &header)?;
-    assert_eq!(reviewed.subject().context, boundary);
-    assert_eq!(reviewed.subject().parent_state_root, parent.state_root);
-    assert_eq!(reviewed.subject().next.semantic_version, 6);
-    assert!(reviewed.assemble(vec![]).is_err());
-    let mut corrupted = header.clone();
-    *corrupted.last_mut().context("test archive empty")? ^= 1;
-    assert!(review_activation(&configs[0], runtime, &preceding, &corrupted).is_err());
-    let approvals = configs
-        .iter()
-        .map(|config| review_activation(config, runtime, &preceding, &header)?.approve(runtime))
-        .collect::<Result<Vec<_>>>()?;
-    let bundle = reviewed.assemble(approvals)?;
-    let mut configs = configs.to_vec();
-    for config in &mut configs {
-        config.business_activation = Some(bundle.clone());
-        config.native_client_limit = 8;
-    }
+    let mut configs = approved_configs(runtime, configs, &mut nodes, &mut clients, 6)?;
     drop(clients);
     for node in nodes {
         node.node.shutdown()?;
     }
-    let reopen = || -> Result<_> {
-        let nodes = start(&configs, StartMode::Existing)?;
-        let validators = nodes[0].node.validators.clone();
-        let clients = configs
-            .iter()
-            .map(|config| connect(config, validators.clone(), client_identity.clone()))
-            .collect::<Result<Vec<_>>>()?;
-        Ok((nodes, clients))
-    };
-    let (mut nodes, mut clients) = reopen()?;
+    let (mut nodes, mut clients) = reopen(&configs, &client_identity)?;
     assert_eq!(heads(&mut nodes, &mut clients, parent.height, 0)?, prior);
     let ingress = (0..4)
         .find(|index| !nodes[*index].node.controller.is_local_leader().unwrap())
@@ -151,6 +195,7 @@ pub(super) fn run(
         intent,
         public_key: key.public_key.to_vec(),
         signature,
+        origin_claim: None,
     };
     let mut competing = proof.intent.clone();
     competing.valid_until_height += 1;
@@ -201,6 +246,67 @@ pub(super) fn run(
     assert!(contests.contains(&Answer::UcaRegistration(
         RegistrationStatusV1::IdentityAlreadyRegistered
     )));
+    let birth_claim = if flow == FixtureFlow::Origin {
+        use novovm_protocol::native_query::UcaOriginMaterialV1 as Material;
+        use novovm_protocol::uca_registration::{NativeRegistrationOriginV1, UcaOriginClaimV1};
+        let intents = [&proof.intent, &competing.intent];
+        let selected = usize::from(contests[0] != winner);
+        let Material::Registration {
+            origin: birth,
+            intent: original,
+            original_number,
+        } = origin::material(
+            &mut nodes,
+            &mut clients[ingress],
+            &identity,
+            boundary.height,
+        )?
+        else {
+            anyhow::bail!("archived winning registration missing")
+        };
+        assert_eq!(&original, intents[selected]);
+        assert_eq!(
+            birth,
+            novovm_protocol::uca_number::UcaOriginV1 {
+                height: boundary.height,
+                index: 0
+            }
+        );
+        assert_eq!(original_number, None);
+        let founder = UcaIdentityIdV1::new(IDS[0]).map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            origin::material(&mut nodes, &mut clients[ingress], &founder, boundary.height)?,
+            Material::Missing
+        );
+        assert_eq!(
+            origin::material(&mut nodes, &mut clients[ingress], &identity, 0)?,
+            Material::Missing
+        );
+        assert_eq!(
+            origin::material(&mut nodes, &mut clients[ingress], &founder, 0)?,
+            Material::Genesis {
+                origin: novovm_protocol::uca_number::UcaOriginV1 {
+                    height: 0,
+                    index: 0
+                },
+                primary_key_digest: Sha256::digest(genesis_owner.0).into()
+            }
+        );
+        println!("V8 original evidence over authenticated application query H{}: registered winner only, genesis founder rank 0 and original key commitment matched", boundary.height);
+        Some(UcaOriginClaimV1 {
+            origin: birth,
+            registration: Some(NativeRegistrationOriginV1 {
+                intent: original,
+                parent: crate::native_pipeline::business::uca_registration_origin::origin_parent(
+                    parent,
+                ),
+                original_number,
+                finalized_header: header_at(&mut nodes, &mut clients[ingress], boundary.height)?,
+            }),
+        })
+    } else {
+        None
+    };
     println!("UCA same identity: {registration_queries:?} => {contests:?}");
     #[cfg(feature = "iroh-transport")]
     let authority_verifier = {
@@ -215,20 +321,31 @@ pub(super) fn run(
             validators: nodes[0].node.validators.clone(),
         };
         let verifier = FinalityVerifier::new(&domain, client_identity.clone());
+        if let Some(history) = &birth_claim {
+            authority_proof::export_origin_history(
+                &configs[0],
+                &verifier,
+                parent,
+                nodes[0].node.validators.hash(),
+                history,
+            )?;
+        }
         let intents = [&proof.intent, &competing.intent];
         let selected = usize::from(contests[0] != winner);
-        authority_proof::check_certified(
-            &mut nodes,
-            &mut clients[ingress],
-            &verifier,
-            &configs[0],
-            parent,
-            (
-                UcaAuthorityClaimV1::Registration(intents[selected].clone()),
-                UcaAuthorityClaimV1::Registration(intents[1 - selected].clone()),
-            ),
-            &format!("registration-{}", boundary.height),
-        )?;
+        if !numbered {
+            authority_proof::check_certified(
+                &mut nodes,
+                &mut clients[ingress],
+                &verifier,
+                &configs[0],
+                parent,
+                (
+                    UcaAuthorityClaimV1::Registration(intents[selected].clone()),
+                    UcaAuthorityClaimV1::Registration(intents[1 - selected].clone()),
+                ),
+                &format!("registration-{}", boundary.height),
+            )?;
+        }
         verifier
     };
     let selector = Query::UcaIdentity {
@@ -282,11 +399,22 @@ pub(super) fn run(
     send_application(&mut nodes, &mut clients[ingress], &application)?;
     let published = heads(&mut nodes, &mut clients, grant_height, 0)?;
     assert_ne!(published[0].state_root, registered[0].state_root);
+    if flow == FixtureFlow::Origin {
+        assert_eq!(
+            origin::material(
+                &mut nodes,
+                &mut clients[ingress],
+                &selector.identity,
+                grant_height
+            )?,
+            novovm_protocol::native_query::UcaOriginMaterialV1::Missing
+        );
+    }
     drop(clients);
     for node in nodes {
         node.node.shutdown()?;
     }
-    let (mut nodes, mut clients) = reopen()?;
+    let (mut nodes, mut clients) = reopen(&configs, &client_identity)?;
     assert_eq!(heads(&mut nodes, &mut clients, grant_height, 0)?, published);
     for grant in grant_views(&mut nodes, &mut clients, &selector, grant_height)? {
         assert_eq!(grant.issuer_key_ref, proof.intent.primary_key_ref);
@@ -295,9 +423,68 @@ pub(super) fn run(
         assert_eq!(grant.not_before_height, grant_height);
         assert_eq!(grant.expires_at_height, grant_height + 20);
     }
+    if flow == FixtureFlow::Pressure {
+        let load = approved_configs(runtime, &configs, &mut nodes, &mut clients, 8)?;
+        drop(clients);
+        for service in nodes {
+            service.node.shutdown()?;
+        }
+        let (mut nodes, mut clients) = reopen(&load, &client_identity)?;
+        pressure::run(runtime, &mut nodes, &mut clients)?;
+        drop(clients);
+        for service in nodes {
+            service.node.shutdown()?;
+        }
+        return Ok(());
+    }
+    let mut number = None;
+    if numbered {
+        let version = if flow == FixtureFlow::Origin { 8 } else { 7 };
+        configs = approved_configs(runtime, &configs, &mut nodes, &mut clients, version)?;
+        drop(clients);
+        for service in nodes {
+            service.node.shutdown()?;
+        }
+        (nodes, clients) = reopen(&configs, &client_identity)?;
+        assert_eq!(heads(&mut nodes, &mut clients, grant_height, 0)?, published);
+        number = Some(numbered::backfill(
+            runtime,
+            &key,
+            birth_claim,
+            &proof.intent,
+            &selector,
+            &mut nodes,
+            &mut clients,
+            ingress,
+        )?);
+    }
+    #[cfg(feature = "iroh-transport")]
+    if let (Some(numbered::Number::Origin(origin)), Some(lab)) =
+        (number, std::env::var_os("NOVOVM_ASAS_V8_ISOLATED_LAB"))
+    {
+        asas_v8::exercise(asas_v8::Lab {
+            directory: std::path::PathBuf::from(lab),
+            runtime,
+            key: &key,
+            issuer: proof.intent.primary_key_ref,
+            base: &selector,
+            origin,
+            config: &configs[0],
+            verifier: &authority_verifier,
+            nodes: &mut nodes,
+            clients: &mut clients,
+            ingress,
+        })?;
+        drop(clients);
+        for service in nodes {
+            service.node.shutdown()?;
+        }
+        return Ok(());
+    }
     #[cfg(feature = "iroh-transport")]
     let grant_parent = nodes[0].node.controller.parent();
-    let revoke_height = grant_height + 1;
+    let revoke_height = nodes[0].node.controller.context().height;
+    let published = heads(&mut nodes, &mut clients, revoke_height - 1, 0)?;
     let replacement_intent = ApplicationGrantIntentV1 {
         expected_revision: 1,
         valid_from_height: revoke_height,
@@ -329,9 +516,12 @@ pub(super) fn run(
         application_command_status(&mut nodes, &mut clients[ingress], &stale)?,
         ApplicationCommandStatusV1::Rejected
     );
-    assert_eq!(heads(&mut nodes, &mut clients, grant_height, 0)?, published);
+    assert_eq!(
+        heads(&mut nodes, &mut clients, revoke_height - 1, 0)?,
+        published
+    );
     missing_grant(&mut nodes, &mut clients, &successor, &published[0])?;
-    for grant in grant_views(&mut nodes, &mut clients, &selector, grant_height)? {
+    for grant in grant_views(&mut nodes, &mut clients, &selector, revoke_height - 1)? {
         assert_eq!(grant.revision, 1);
         assert!(!grant.revoked);
     }
@@ -383,6 +573,10 @@ pub(super) fn run(
         assert!(!grant.revoked);
         assert_eq!(grant.state_root, revoked[0].state_root);
     }
+    if let Some(n) = number {
+        n.check_all(&mut nodes, &mut clients, &selector.identity, &revoked[0])?;
+        println!("UCA device replacement retained number {n} at height {revoke_height}");
+    }
     missing_grant(&mut nodes, &mut clients, &alternative, &revoked[0])?;
     let replacement_status =
         application_command_status(&mut nodes, &mut clients[ingress], &replacement)?;
@@ -427,18 +621,44 @@ pub(super) fn run(
         }
     }
     assert_eq!(heads(&mut nodes, &mut clients, revoke_height, 0)?, revoked);
-    let (request, expected, final_height) =
-        concurrent::run(runtime, &configs, &mut nodes, &mut clients)?;
+    let (request, expected, final_height, registration) =
+        concurrent::run(runtime, &configs, &mut nodes, &mut clients, flow)?;
+    #[cfg(feature = "iroh-transport")]
+    if numbered {
+        let parent = archived_parent(&mut nodes)?;
+        let mut wrong = registration.clone();
+        wrong.valid_until_height += 1;
+        use crate::native_pipeline::proof::uca_authority::UcaAuthorityClaimV1::Registration;
+        authority_proof::check_certified(
+            &mut nodes,
+            &mut clients[ingress],
+            &authority_verifier,
+            &configs[0],
+            parent,
+            (Registration(registration), Registration(wrong)),
+            &format!("numbered-registration-{final_height}"),
+        )?;
+    }
+    #[cfg(not(feature = "iroh-transport"))]
+    let _ = registration;
     let before_reopen = heads(&mut nodes, &mut clients, final_height, 0)?;
     drop(clients);
     for node in nodes {
         node.node.shutdown()?;
     }
-    let (mut nodes, mut clients) = reopen()?;
+    let (mut nodes, mut clients) = reopen(&configs, &client_identity)?;
     assert_eq!(
         heads(&mut nodes, &mut clients, final_height, 0)?,
         before_reopen
     );
+    if let Some(n) = number {
+        n.check_all(
+            &mut nodes,
+            &mut clients,
+            &selector.identity,
+            &before_reopen[0],
+        )?;
+    }
     for client in &mut clients {
         assert_eq!(
             query(&mut nodes, client, request.clone())?,
@@ -458,6 +678,9 @@ pub(super) fn run(
         assert_eq!(grant.revision, 2);
         assert!(grant.revoked);
         assert_eq!(grant.state_root, before_reopen[0].state_root);
+    }
+    if flow == FixtureFlow::Origin {
+        origin::claim_genesis(runtime, &mut nodes, &mut clients, genesis_owner)?;
     }
     #[cfg(feature = "iroh-transport")]
     if let Some(exchange) = std::env::var_os("NOVOVM_UCA_EXTERNAL_REGISTRATION_DIR") {

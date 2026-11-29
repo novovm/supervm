@@ -308,6 +308,17 @@ fn answer_view(answer: Answer) -> Value {
         Answer::ConsensusProposalProgress { status, progress } => proposal_view(status, progress),
         Answer::UcaIdentity(state) => json!({"UcaIdentity":state}),
         Answer::UcaRegistration(status) => json!({"UcaRegistration":status}),
+        Answer::UcaNumber(state) => json!({"UcaNumber":state}),
+        Answer::UcaOrigin(native_query::UcaOriginStateV1::Present {
+            state_root,
+            height,
+            identity,
+            origin,
+        }) => {
+            json!({"UcaOrigin":{"Present":{"state_root":state_root,"height":height,"identity":identity,"origin":origin,"uca_number":origin.to_string()}}})
+        }
+        Answer::UcaOriginMaterial(material) => json!({"UcaOriginMaterial":material}),
+        Answer::UcaOrigin(state) => json!({"UcaOrigin": state}),
         Answer::UcaApplicationCommand(status) => json!({"UcaApplicationCommand":status}),
         Answer::UcaApplicationGrant(state) => json!({"UcaApplicationGrant":state}),
         Answer::Error(error) => json!({"Error":error}),
@@ -376,13 +387,15 @@ fn operation(action: &str, input: Option<&Path>) -> Result<Operation> {
             },
         )?)))),
         ("submit-registration", Some(path)) => {
-            let raw = read_bounded(path, codec.transaction_bytes)?;
-            novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode(&raw)?;
+            let raw = read_bounded(path, codec.body_bytes.min(novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES))?;
+            ensure!(raw.len() <= codec.transaction_bytes || novovm_protocol::uca_registration::is_origin_claim(&raw), "registration exceeds original row limit");
+            novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(&raw)?;
             Ok(Operation::Submit(SignedInput::Registration(raw)))
         }
         ("registration-status", Some(path)) => {
-            let raw = read_bounded(path, codec.transaction_bytes)?;
-            novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode(&raw)?;
+            let raw = read_bounded(path, codec.body_bytes.min(novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES))?;
+            ensure!(raw.len() <= codec.transaction_bytes || novovm_protocol::uca_registration::is_origin_claim(&raw), "registration exceeds original row limit");
+            novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(&raw)?;
             Ok(Operation::Query(Query::UcaRegistration {
                 request_hash: Sha256::digest(raw).into(),
             }))
@@ -407,6 +420,51 @@ fn operation(action: &str, input: Option<&Path>) -> Result<Operation> {
 /// input. A timeout leaves business outcome UNKNOWN: keep the signed original.
 pub fn run(config_path: &Path, action: &str, input: Option<&Path>) -> Result<Value> {
     run_operation(config_path, operation(action, input)?)
+}
+
+/// Read a single historical position candidate from the authenticated node.
+pub fn origin_material(config_path: &Path, identity: &str, height: u64) -> Result<Value> {
+    let identity = native_query::UcaIdentityIdV1::new(identity).map_err(anyhow::Error::msg)?;
+    run_configured(config_path, |config| {
+        Operation::Query(Query::UcaOriginMaterial {
+            chain_id: config.chain_id,
+            genesis: config.genesis,
+            identity,
+            height,
+        })
+    })
+}
+
+fn await_origin_material(
+    client: &mut NativeApplicationClient,
+    selector: Query,
+    deadline: Instant,
+) -> Result<Answer> {
+    for attempt in 0u64..128 {
+        let answer = authority::query(client, selector.clone(), deadline)?;
+        if !matches!(
+            answer,
+            Answer::UcaOriginMaterial(native_query::UcaOriginMaterialV1::Pending)
+        ) {
+            return Ok(answer);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "origin discovery deadline exceeded");
+        std::thread::sleep(Duration::from_millis(10 * (1 + attempt).min(25)).min(remaining));
+    }
+    anyhow::bail!("origin discovery reply budget exhausted")
+}
+
+/// Fetch original registration material from a bounded finalized history search.
+pub fn origin_material_auto(config_path: &Path, identity: &str) -> Result<Value> {
+    let identity = native_query::UcaIdentityIdV1::new(identity).map_err(anyhow::Error::msg)?;
+    run_configured(config_path, |config| {
+        Operation::Query(Query::UcaOriginMaterialAuto {
+            chain_id: config.chain_id,
+            genesis: config.genesis,
+            identity,
+        })
+    })
 }
 
 pub fn consensus_proposal(
@@ -458,8 +516,16 @@ fn proposal_query(
 }
 
 fn run_operation(config_path: &Path, operation: Operation) -> Result<Value> {
+    run_configured(config_path, |_| operation)
+}
+
+fn run_configured(
+    config_path: &Path,
+    select: impl FnOnce(&ClientConfig) -> Operation,
+) -> Result<Value> {
     let config_path = config_path.canonicalize()?;
     let config = read_client_config(&config_path)?;
+    let operation = select(&config);
     let (identity, domain) = config.identity(config_path.parent().context("config directory")?)?;
     let mut client = config.connect(identity, domain)?;
     let started = Instant::now();
@@ -467,7 +533,14 @@ fn run_operation(config_path: &Path, operation: Operation) -> Result<Value> {
     let result = match operation {
         Operation::Query(selector) => {
             let coordinates = selector.proposal_selector();
-            let answer = authority::query(&mut client, selector, deadline)?;
+            let answer = if matches!(
+                selector,
+                Query::UcaOriginMaterialAuto { .. } | Query::UcaOriginMaterial { .. }
+            ) {
+                await_origin_material(&mut client, selector, deadline)?
+            } else {
+                authority::query(&mut client, selector, deadline)?
+            };
             let mut view = json!({"kind":"node_observation", "answer":answer_view(answer),
                 "independently_verified_finality":false});
             if let Some((height, round, hash)) = coordinates {

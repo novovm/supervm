@@ -4,7 +4,8 @@ use crate::purpose_keys::{self, PurposeV1};
 use anyhow::{ensure, Context, Result};
 use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
 use novovm_protocol::{
-    uca_application::ApplicationGrantIntentV1, uca_registration::UcaRegistrationIntentV1,
+    uca_application::ApplicationGrantIntentV1,
+    uca_registration::{RegistrationCommand, UcaOriginClaimV1, UcaRegistrationIntentV1},
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,6 +14,8 @@ use std::path::Path;
 #[derive(Clone, Copy)]
 pub enum SigningKind {
     Registration,
+    NumberClaim,
+    OriginClaim,
     Application,
 }
 
@@ -21,7 +24,40 @@ pub enum SigningKind {
 struct Review<I> {
     version: u8,
     execution_height: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation: Option<String>,
     intent: I,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewedOrigin {
+    registration: UcaRegistrationIntentV1,
+    claim: UcaOriginClaimV1,
+}
+
+/// Canonical review shared by installed offline recovery and the protected signer.
+pub fn origin_review_bytes(
+    execution_height: u64,
+    registration: UcaRegistrationIntentV1,
+    claim: UcaOriginClaimV1,
+) -> Result<Vec<u8>> {
+    ensure!(
+        claim.origin.height < execution_height
+            && (registration.valid_from_height..registration.valid_until_height)
+                .contains(&execution_height),
+        "original position or signing height outside reviewed bounds"
+    );
+    claim.signing_bytes(&registration)?;
+    Ok(serde_json::to_vec(&Review {
+        version: 1,
+        execution_height,
+        operation: Some("claim-uca-origin".into()),
+        intent: ReviewedOrigin {
+            registration,
+            claim,
+        },
+    })?)
 }
 
 #[derive(Serialize)]
@@ -44,7 +80,7 @@ fn explicit_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn reviewed_bytes(path: &Path, expected: &str) -> Result<Vec<u8>> {
+fn reviewed_bytes(path: &Path, expected: &str, limit: usize) -> Result<Vec<u8>> {
     explicit_path(path)?;
     ensure!(
         expected.len() == 64
@@ -54,9 +90,9 @@ fn reviewed_bytes(path: &Path, expected: &str) -> Result<Vec<u8>> {
         "explicit lowercase request digest required"
     );
     #[cfg(target_os = "linux")]
-    let bytes = crate::linux_owner_files::read_bounded(path, 8192)?;
+    let bytes = crate::linux_owner_files::read_bounded(path, limit)?;
     #[cfg(windows)]
-    let bytes = crate::windows_owner_files::read_bounded(path, 8192)?;
+    let bytes = crate::windows_owner_files::read_bounded(path, limit)?;
     #[cfg(not(any(target_os = "linux", windows)))]
     let bytes: Vec<u8> = anyhow::bail!("protected signing unavailable on this platform");
     ensure!(
@@ -66,7 +102,7 @@ fn reviewed_bytes(path: &Path, expected: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn review<I: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<Review<I>> {
+fn review<I: DeserializeOwned + Serialize>(bytes: &[u8], kind: SigningKind) -> Result<Review<I>> {
     let value: serde_json::Value = serde_json::from_slice(bytes)?;
     let review: Review<I> = serde_json::from_slice(bytes)?;
     ensure!(
@@ -76,6 +112,15 @@ fn review<I: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<Review<I>> {
     ensure!(
         review.version == 1 && review.execution_height > 0,
         "explicit reviewed execution height required"
+    );
+    let required_operation = match kind {
+        SigningKind::NumberClaim => Some("claim-uca-number"),
+        SigningKind::OriginClaim => Some("claim-uca-origin"),
+        _ => None,
+    };
+    ensure!(
+        review.operation.as_deref() == required_operation,
+        "reviewed operation differs from requested signing action"
     );
     Ok(review)
 }
@@ -116,7 +161,13 @@ pub fn sign_to_file(
     config.check_custody_environment()?;
     explicit_path(identity_key)?;
     output_available(output)?;
-    let bytes = reviewed_bytes(request, request_sha256)?;
+    // The explicitly selected/hashed origin review contains the public QC in JSON.
+    let limit = if matches!(kind, SigningKind::OriginClaim) {
+        5 * novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES
+    } else {
+        8192
+    };
+    let bytes = reviewed_bytes(request, request_sha256, limit)?;
     let selection = config
         .uca
         .as_ref()
@@ -142,8 +193,8 @@ pub fn sign_to_file(
             .try_into()
             .map_err(|_| anyhow::anyhow!("identity reference width"))?;
     let (wire, encoded) = match kind {
-        SigningKind::Registration => {
-            let reviewed: Review<UcaRegistrationIntentV1> = review(&bytes)?;
+        SigningKind::Registration | SigningKind::NumberClaim => {
+            let reviewed: Review<UcaRegistrationIntentV1> = review(&bytes, kind)?;
             let intent = reviewed.intent;
             ensure!(
                 intent.chain_id == config.chain_id
@@ -157,7 +208,12 @@ pub fn sign_to_file(
                     .contains(&reviewed.execution_height),
                 "registration execution height outside reviewed window"
             );
-            let signed = owner.sign_uca_registration_v1(
+            let (wire, command) = match kind {
+                SigningKind::NumberClaim => ("NUIR2", RegistrationCommand::ClaimNumber),
+                _ => ("NUIR", RegistrationCommand::Register),
+            };
+            let signed = owner.sign_registration_command(
+                command,
                 intent,
                 &key.public_key,
                 &key.expanded_secret_key,
@@ -165,10 +221,46 @@ pub fn sign_to_file(
                 selection.genesis,
                 reviewed.execution_height,
             )?;
-            ("NUIR", signed.encode()?)
+            (wire, signed.encode_command(command)?)
+        }
+        SigningKind::OriginClaim => {
+            let reviewed: Review<ReviewedOrigin> = review(&bytes, kind)?;
+            let intent = reviewed.intent.registration;
+            let claim = reviewed.intent.claim;
+            ensure!(
+                intent.chain_id == config.chain_id
+                    && intent.genesis == selection.genesis
+                    && intent.identity == selection.identity
+                    && intent.primary_key_ref == reference,
+                "origin intent differs from pinned UCA or root"
+            );
+            ensure!(
+                claim.origin.height < reviewed.execution_height,
+                "origin must precede claim"
+            );
+            if let Some(old) = &claim.registration {
+                ensure!(
+                    old.intent.chain_id == intent.chain_id
+                        && old.intent.genesis == intent.genesis
+                        && old.intent.identity == intent.identity
+                        && old.intent.primary_key_ref == intent.primary_key_ref,
+                    "reviewed historical evidence belongs to another UCA"
+                );
+            }
+            let signed = owner.sign_uca_origin_claim(
+                intent,
+                claim,
+                &key.public_key,
+                &key.expanded_secret_key,
+                reviewed.execution_height,
+            )?;
+            (
+                "NUIR3",
+                signed.encode_command(RegistrationCommand::ClaimOrigin)?,
+            )
         }
         SigningKind::Application => {
-            let reviewed: Review<ApplicationGrantIntentV1> = review(&bytes)?;
+            let reviewed: Review<ApplicationGrantIntentV1> = review(&bytes, kind)?;
             let intent = reviewed.intent;
             ensure!(
                 intent.selector == config.uca_selector()?

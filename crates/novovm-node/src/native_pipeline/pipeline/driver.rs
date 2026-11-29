@@ -258,7 +258,7 @@ fn advance(
         }),
         Stage::Preparing(mut ticket) => {
             if let Some(plan) = ticket.try_take()? {
-                *id = Some(plan.commitment());
+                *id = plan.known_commitment();
                 Ok(pending(
                     Stage::Capture(Box::new(plan.begin_capture(config.capture)?)),
                     true,
@@ -277,7 +277,14 @@ fn advance(
                 CaptureStep::More => Ok(pending(Stage::Capture(capture), true)),
                 CaptureStep::Complete => {
                     capture_observation.seed_nodes = capture.seed_hits();
-                    Ok(pending(Stage::Execute(Box::new(capture.finish()?)), true))
+                    let input = capture.finish()?;
+                    let captured_id = input.plan().commitment();
+                    ensure!(
+                        id.is_none_or(|known| known == captured_id),
+                        "capture belongs to another prepared plan"
+                    );
+                    *id = Some(captured_id);
+                    Ok(pending(Stage::Execute(Box::new(input)), true))
                 }
                 CaptureStep::NeedRead => {
                     let hashes = capture
@@ -512,12 +519,12 @@ pub(super) fn run(
                     completed = true;
                 }
                 Err(error) => {
-                    let error = PipelineFailure {
+                    let failure = PipelineFailure {
                         stage: label,
                         candidate_id,
                         message: format!("{error:#}"),
                     };
-                    reply.fail(error.into());
+                    reply.fail(error.context(failure));
                     progressed = true;
                     completed = true;
                 }

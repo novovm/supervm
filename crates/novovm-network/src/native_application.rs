@@ -20,6 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod timing;
+
 pub const MAX_WIRE_BYTES: usize = 1_100_000;
 pub const MAX_JOBS: usize = 4;
 pub const DEADLINE: Duration = Duration::from_secs(35);

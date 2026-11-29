@@ -28,12 +28,18 @@ fn receive(
     bytes: Vec<u8>,
 ) -> Result<CompletedMessage> {
     let limit = MAX_UCA_AUTHORITY_PROOF_BYTES;
-    let body = Arc::new(prepare_uca_authority_transfer(
-        bytes,
-        domain,
-        limit,
-        FragmentProfile::NativeUdpV2,
-    )?);
+    let body = prepare_uca_authority_transfer(bytes, domain, limit, FragmentProfile::NativeUdpV2)?;
+    receive_prepared(supplier, recipient, domain, limit, body)
+}
+
+fn receive_prepared(
+    supplier: &TransportIdentity,
+    recipient: &TransportIdentity,
+    domain: [u8; 32],
+    limit: usize,
+    body: OutgoingMessage,
+) -> Result<CompletedMessage> {
+    let body = Arc::new(body);
     ensure!(
         body.frame_count() > 1,
         "expected a fragmented portable UCA proof"
@@ -172,5 +178,262 @@ fn verified_uca_object_crosses_authenticated_udp_from_distinct_suppliers() -> Re
     assert_eq!(sdk.verify(&review, &second)?, statement);
     println!("offline_UCA height={} state_root={} proof_bytes={} proof_sha256={:x} distinct_suppliers=2 altered_receipt=rejected same_statement=verified",
         statement.height, hex(&statement.state_root), proof.len(), Sha256::digest(&proof));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a fresh four-validator number proof with independently pinned installed profile, review and expected number"]
+fn verified_uca_number_crosses_authenticated_udp() -> Result<()> {
+    use uca_number_proof::{
+        prepare_transfer, UcaNumberMappingReviewV1, MAX_UCA_NUMBER_MAPPING_BYTES,
+        MAX_UCA_NUMBER_PROOF_BYTES,
+    };
+    let dir = PathBuf::from(
+        env::var_os("NOVOVM_UCA_NATIVE_SDK_FIXTURE").context("public client-only UCA export")?,
+    );
+    let profile_path = dir.join("profile.json");
+    let pin = env::var("NOVOVM_UCA_NATIVE_SDK_PROFILE_SHA256")?;
+    let review_path = PathBuf::from(
+        env::var_os("NOVOVM_UCA_NUMBER_REVIEW").context("independent number review path")?,
+    );
+    let review_pin = env::var("NOVOVM_UCA_NATIVE_SDK_REVIEW_SHA256")?;
+    let decimal = env::var("NOVOVM_UCA_EXPECTED_NUMBER")?;
+    let proof_path = PathBuf::from(
+        env::var_os("NOVOVM_UCA_NUMBER_PROOF").context("four-validator number proof")?,
+    );
+    let proof = read_cache_file(&proof_path, MAX_UCA_NUMBER_PROOF_BYTES)?;
+    let mapping = proof.starts_with(b"NVUCAM01") || proof.starts_with(b"NVUCAM02");
+    let limit = if mapping {
+        MAX_UCA_NUMBER_MAPPING_BYTES
+    } else {
+        MAX_UCA_NUMBER_PROOF_BYTES
+    };
+    let installed = read_installed_profile(&profile_path, Some(&pin))?;
+    let p = installed.pins();
+    let domain = fragment_domain(p.0, p.1, p.2);
+    let library = profile_base(&profile_path)?.join(&installed.library);
+    let identity =
+        || ephemeral_transport_identity(&library, &installed.library_sha256).map(|(id, _)| id);
+    let recipient = identity()?;
+    let one = identity()?;
+    let two = identity()?;
+    assert_ne!(one.public_key(), two.public_key());
+    let deliver = |supplier| {
+        receive_prepared(
+            supplier,
+            &recipient,
+            domain,
+            limit,
+            prepare_transfer(proof.clone(), domain, limit, FragmentProfile::NativeUdpV2)?,
+        )
+    };
+    let first = deliver(&one)?;
+    let second = deliver(&two)?;
+    let mut sdk = InstalledUcaAuthority::open(&profile_path, &pin)?;
+    // The application's expected decimal number selects the namespace independently of the object.
+    if let Ok(expected) = decimal.parse::<novovm_protocol::uca_number::UcaOriginV1>() {
+        let mut wrong = expected;
+        wrong.index ^= 1;
+        let (height, root, rejected) = if mapping {
+            let mut review: uca_number_proof::UcaOriginMappingReviewV1 =
+                read_review(&review_path, &review_pin)?;
+            ensure!(
+                review.origin.is_none_or(|origin| origin == expected),
+                "unexpected independently pinned origin"
+            );
+            let result = sdk.verify_transferred_origin_mapping(&review, first)?;
+            assert_eq!(result.number, expected);
+            assert_eq!(result.height, review.height.get());
+            assert_eq!(result.identity, review.identity);
+            review.origin = Some(wrong);
+            let rejected = sdk
+                .verify_transferred_origin_mapping(&review, second)
+                .unwrap_err();
+            (result.height, result.state_root, rejected)
+        } else {
+            let review: UcaAuthorityReviewV1 = read_review(&review_path, &review_pin)?;
+            let result = sdk.verify_transferred_origin(&review, expected, first)?;
+            assert_eq!(result.number, expected);
+            assert_eq!(result.authority.height, review.height.get());
+            assert_eq!(result.authority.claim, review.claim);
+            let rejected = sdk
+                .verify_transferred_origin(&review, wrong, second)
+                .unwrap_err();
+            (
+                result.authority.height,
+                result.authority.state_root,
+                rejected,
+            )
+        };
+        println!("offline_origin_udp height={height} number={expected} origin_height={} origin_index={} wrong_number={wrong} rejected={rejected:#} root={} bytes={} sha256={:x} magic={}", expected.height, expected.index, hex(&root), proof.len(), Sha256::digest(&proof), std::str::from_utf8(&proof[..8])?);
+        return Ok(());
+    }
+    let expected: u64 = decimal.parse()?;
+    ensure!(
+        expected.to_string() == decimal,
+        "noncanonical expected legacy number"
+    );
+    let wrong = expected.checked_add(1).context("invalid expected number")?;
+    let (height, state_root, rejected) = if mapping {
+        let mut review: UcaNumberMappingReviewV1 = read_review(&review_path, &review_pin)?;
+        ensure!(
+            review.number.is_none_or(|number| number == expected),
+            "fixture review number mismatch"
+        );
+        review.number = Some(expected);
+        let result = sdk.verify_transferred_number_mapping(&review, first)?;
+        assert_eq!(result.number, expected);
+        assert_eq!(result.height, review.height.get());
+        assert_eq!(result.identity, review.identity);
+        review.number = Some(wrong);
+        let rejected = sdk
+            .verify_transferred_number_mapping(&review, second)
+            .unwrap_err();
+        (result.height, result.state_root, rejected)
+    } else {
+        let review: UcaAuthorityReviewV1 = read_review(&review_path, &review_pin)?;
+        let result = sdk.verify_transferred_number(&review, expected, first)?;
+        assert_eq!(result.number, expected);
+        assert_eq!(result.authority.height, review.height.get());
+        assert_eq!(result.authority.claim, review.claim);
+        let rejected = sdk
+            .verify_transferred_number(&review, wrong, second)
+            .unwrap_err();
+        (
+            result.authority.height,
+            result.authority.state_root,
+            rejected,
+        )
+    };
+    println!("offline_number_udp height={height} number={expected} wrong_number={wrong} rejected={rejected:#} root={} bytes={} sha256={:x} magic={}", hex(&state_root), proof.len(), Sha256::digest(&proof), std::str::from_utf8(&proof[..8])?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a real exported NVUCAN02 device grant and separate verifier home"]
+fn uca_login_proof_reuse_profile() -> Result<()> {
+    use super::uca_number_proof::MAX_UCA_NUMBER_PROOF_BYTES;
+    use std::{env, fs, num::NonZeroU64};
+    let root = PathBuf::from(
+        env::var_os("NOVOVM_UCA_NATIVE_SDK_FIXTURE").context("public client fixture")?,
+    );
+    let profile = root.join("profile.json");
+    let pin = env::var("NOVOVM_UCA_NATIVE_SDK_PROFILE_SHA256")?;
+    let review_path =
+        PathBuf::from(env::var_os("NOVOVM_UCA_NUMBER_REVIEW").context("device grant review")?);
+    let review: UcaAuthorityReviewV1 = read_review(
+        &review_path,
+        &env::var("NOVOVM_UCA_NATIVE_SDK_REVIEW_SHA256")?,
+    )?;
+    let decimal = env::var("NOVOVM_UCA_EXPECTED_NUMBER")?;
+    let expected = decimal.parse()?;
+    ensure!(
+        matches!(review.claim, UcaAuthorityClaimV1::DeviceGrant { .. }),
+        "actual device grant required"
+    );
+    let proof_path =
+        PathBuf::from(env::var_os("NOVOVM_UCA_NUMBER_PROOF").context("portable device grant")?);
+    let proof = read_cache_file(&proof_path, MAX_UCA_NUMBER_PROOF_BYTES)?;
+    ensure!(
+        fs::metadata(&profile)?.is_file(),
+        "missing installed profile"
+    );
+    let open = std::time::Instant::now();
+    let mut sdk = InstalledUcaAuthority::open(&profile, &pin)?;
+    let open_ms = open.elapsed().as_secs_f64() * 1000.0;
+    let start = std::time::Instant::now();
+    let cold = sdk.verify_origin(&review, expected, &proof)?;
+    let cold_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let mut warm_ms = Vec::new();
+    for _ in 0..8 {
+        let start = std::time::Instant::now();
+        let reused = sdk.verify_origin(&review, expected, &proof)?;
+        assert_eq!(reused.number, cold.number);
+        assert_eq!(reused.authority, cold.authority);
+        warm_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut changed = proof.clone();
+    let authority_size = u32::from_be_bytes(proof[8..12].try_into()?) as usize;
+    // Mutate within the authority proof so the test exercises exact proof-byte
+    // binding, even with the same claim, number, header and mapping.
+    let authority_end = 12 + authority_size;
+    changed[authority_end - 1] ^= 1;
+    ensure!(
+        sdk.verify_origin(&review, expected, &changed).is_err(),
+        "accepted changed proof"
+    );
+    let mut wrong = expected;
+    wrong.index ^= 1;
+    ensure!(
+        sdk.verify_origin(&review, wrong, &proof).is_err(),
+        "accepted changed number"
+    );
+    let mut stale = review.clone();
+    stale.max_age_ms = NonZeroU64::MIN;
+    ensure!(
+        sdk.verify_origin(&stale, expected, &proof).is_err(),
+        "reuse bypassed freshness"
+    );
+    println!("uca_login_verification number={decimal} sdk_open_ms={open_ms:.3} cold_verify_ms={cold_ms:.3} warm_verify_ms={warm_ms:?} changed_proof_wrong_number_stale_rejected=true");
+    Ok(())
+}
+
+/// Profile the exact archived H14 request through the installed product SDK.
+#[test]
+#[ignore = "requires the isolated H14 prover cache, review and pinned AOEM DLL"]
+fn uca_h14_installed_dll_proof_profile() -> Result<()> {
+    use std::fs;
+    let dir = PathBuf::from(
+        env::var_os("NOVOVM_UCA_H14_PROFILE_DIR").context("isolated benchmark profile")?,
+    );
+    let profile = dir.join("profile.json");
+    let profile_pin = env::var("NOVOVM_UCA_NATIVE_SDK_PROFILE_SHA256")?;
+    let review = read_review::<UcaAuthorityReviewV1>(
+        &dir.join("review.json"),
+        &env::var("NOVOVM_UCA_NATIVE_SDK_REVIEW_SHA256")?,
+    )?;
+    let number: novovm_protocol::uca_number::UcaOriginV1 = "101131".parse()?;
+    assert_eq!(review.height.get(), 14);
+    ensure!(
+        matches!(review.claim, UcaAuthorityClaimV1::Registration(_)),
+        "original H14 registration"
+    );
+    let started = Instant::now();
+    let mut producer = InstalledUcaAuthority::open(&profile, &profile_pin)?;
+    println!(
+        "uca_h14_open producer_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.
+    );
+    let mut outputs = Vec::new();
+    for sample in ["cold", "warm"] {
+        let started = Instant::now();
+        let proof = producer.prove_origin(&review, number)?;
+        println!(
+            "uca_h14_prove sample={sample} ms={:.3} bytes={} sha256={:x}",
+            started.elapsed().as_secs_f64() * 1000.,
+            proof.len(),
+            Sha256::digest(&proof)
+        );
+        fs::write(dir.join(format!("authority-{sample}.proof")), &proof)?;
+        outputs.push(proof);
+    }
+    assert_ne!(outputs[0], outputs[1]);
+    // The verifier opens an independent AOEM context. A second proof for the
+    // same statement exercises warm keys without the identical-receipt cache.
+    let mut verifier = InstalledUcaAuthority::open(&profile, &profile_pin)?;
+    for (sample, proof) in ["cold", "warm_new_proof", "warm_reused_proof"]
+        .into_iter()
+        .zip([&outputs[0], &outputs[1], &outputs[1]])
+    {
+        let started = Instant::now();
+        let checked = verifier.verify_origin(&review, number, proof)?;
+        println!(
+            "uca_h14_verify sample={sample} ms={:.3} root={} block={} number={}",
+            started.elapsed().as_secs_f64() * 1000.,
+            hex(&checked.authority.state_root),
+            hex(&checked.authority.block_hash),
+            checked.number
+        );
+    }
     Ok(())
 }

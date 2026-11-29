@@ -11,6 +11,8 @@ import type { Options, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-
 export const claudeToolDefinitions = (input: Pick<TaskInput, 'toolContract'>) => toolNamesFor(input).map(name =>
   ({ name, description: toolDescription(name), schema: ToolShapes[name] }));
 
+export class ClaudeAccountOnHold extends Error {}
+
 export function claudeTaskControls(input: TaskInput): Pick<Options, 'effort' | 'permissionMode' | 'allowedTools' | 'canUseTool'> {
   const automatic = input.enginePermissionMode === 'auto';
   if (automatic && input.mode === 'plan') throw Error('Plan mode cannot enable Auto');
@@ -92,6 +94,8 @@ export function claudeEngine(directory: string, executable?: string,
         }
         if (message.type === 'stream_event' && message.event.type === 'content_block_delta' && message.event.delta.type === 'text_delta') await context.text(message.event.delta.text);
         if (message.type === 'result') {
+          if (message.subtype === 'success' && message.is_error &&
+              /\baccount_on_hold\b|^Your account is on hold\b/i.test(message.result)) throw new ClaudeAccountOnHold();
           if (message.subtype !== 'success' || message.is_error) throw Error(`Claude task failed: ${message.subtype}`);
           succeeded = true;
         }

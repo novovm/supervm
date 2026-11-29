@@ -19,7 +19,10 @@ use super::wire::{
 use super::{DurableMessage, TimeoutStep, ValidatorJournal};
 use crate::native_pipeline::pipeline::{CandidatePipeline, DurableCandidate};
 use anyhow::{ensure, Context, Result};
-use novovm_consensus::round_bft::journal::{backend::JournalBackend, PendingTransitionKind};
+use novovm_consensus::round_bft::{
+    journal::{backend::JournalBackend, PendingTransitionKind},
+    VerifiedDecision,
+};
 use novovm_protocol::native_query::{
     ProposalJournalAction, ProposalJournalTransition, ProposalPrevoteQc, ProposalProgress,
     ProposalStep,
@@ -299,6 +302,20 @@ impl RoundProgress {
             .bind_to(&self.owner)
             .ok()
     }
+    pub(super) fn parent_timestamp_ms(&self) -> Option<u64> {
+        let parent = self.parent();
+        if parent.height == 0 {
+            return self
+                .business_schedule
+                .as_ref()
+                .map(|schedule| schedule.genesis_timestamp_ms);
+        }
+        self.journal
+            .head_record()
+            .filter(|head| head.record.point() == parent)
+            .map(|head| head.timestamp_ms)
+    }
+
     pub fn round(&self) -> u64 {
         self.journal.round()
     }
@@ -585,6 +602,13 @@ impl RoundProgress {
                 self.parent(),
             ),
             "candidate business rules are outside the approved activation boundary"
+        );
+        ensure!(
+            super::proposal_time::follows_parent(
+                statement.execution_context(),
+                self.parent_timestamp_ms()
+            ),
+            "candidate time does not extend its certified parent"
         );
         let value = statement.hash();
         ensure!(
@@ -878,6 +902,55 @@ impl RoundProgress {
             self.frozen = true;
         }
         result
+    }
+
+    pub(crate) fn admit_archived_decision(
+        &mut self,
+        decision: VerifiedDecision,
+        body_id: Hash,
+    ) -> Result<()> {
+        let (proposal, certificate) = decision.into_evidence();
+        let message = Message::Decision {
+            proposal: proposal.proposal().clone(),
+            certificate: certificate.quorum().clone(),
+            body_id,
+        };
+        self.receive_verified(
+            proposal.proposal().proposer_id,
+            &message,
+            VerifiedEvidence::Decision {
+                proposal,
+                certificate,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Stage only an already certified decision. The detached replay must
+    /// never enter the ordinary vote/timer driver.
+    pub(crate) fn stage_archived_decision(&mut self, source: Hash, value: Hash) -> Result<()> {
+        ensure!(
+            !self.is_frozen() && !self.recovering,
+            "progress is not ready"
+        );
+        let offer = self
+            .offers
+            .get(&(source, true))
+            .context("missing archived decision")?;
+        let certificate = offer
+            .decision
+            .as_ref()
+            .context("missing archived certificate")?;
+        ensure!(
+            offer.proposal.proposal().value == value,
+            "archived decision value changed"
+        );
+        let (body_id, candidate) = self
+            .candidate(value)
+            .context("execution did not reproduce the archived block")?;
+        ensure!(offer.body_id == body_id, "archived body identity changed");
+        self.journal
+            .observe_decision(&offer.proposal, &candidate, certificate)
     }
 
     /// Process already qualified proposals/QCs before the unchanged local
@@ -1357,22 +1430,46 @@ impl RoundProgress {
                     .candidate(offer.proposal.proposal().value)
                     .expect("checked candidate")
                     .1;
-                self.journal
-                    .accept_proposal(&offer.proposal, &candidate, offer.valid.as_ref())?;
+                // The original authenticated body owns its time. A verified prior-round
+                // prevote certificate retains a locked value across long outages.
+                if super::proposal_time::timely_for_vote(
+                    candidate.packet().context(),
+                    &self.context(),
+                    self.round(),
+                    offer.proposal.proposal().value,
+                    offer.valid.as_ref(),
+                ) {
+                    self.journal.accept_proposal(
+                        &offer.proposal,
+                        &candidate,
+                        offer.valid.as_ref(),
+                    )?;
+                }
 
                 return Ok(());
             }
             if self.is_local_leader()? && self.proposed_round != Some(self.round()) {
                 let valid = self.journal.verified_valid_certificate();
                 let candidate = match &valid {
-                    Some(qc) => qc.value().and_then(|value| self.candidate(value)),
-                    None => self.candidates.values().find_map(|body| {
-                        (body.local_round == Some(self.round()))
-                            .then(|| (body.body_id, body.candidate.clone()))
-                    }),
+                    Some(qc) => qc
+                        .value()
+                        .and_then(|value| self.candidates.get_key_value(&value)),
+                    None => self
+                        .candidates
+                        .iter()
+                        .find(|(_, body)| body.local_round == Some(self.round())),
                 };
-                if let Some((_, candidate)) = candidate {
-                    self.journal.propose(&candidate, valid.as_deref())?;
+                if let Some((&value, body)) = candidate {
+                    let candidate = body.candidate.clone();
+                    if super::proposal_time::timely_for_vote(
+                        candidate.packet().context(),
+                        &self.context(),
+                        self.round(),
+                        value,
+                        valid.as_deref(),
+                    ) {
+                        self.journal.propose(&candidate, valid.as_deref())?;
+                    }
 
                     return Ok(());
                 }

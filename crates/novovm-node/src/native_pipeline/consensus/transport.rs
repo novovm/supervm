@@ -411,10 +411,14 @@ pub fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<Message> {
             );
             // Preflight the entire body BEFORE allocating a transaction vector
             // or any raw transaction. A forged count cannot reserve huge memory.
+            let allow_origin =
+                crate::native_pipeline::business::uca_registration::supports_origin_registration(
+                    &context,
+                );
             let mut scan = reader.clone();
             let mut total = 0usize;
             for _ in 0..count {
-                let raw = scan.blob(limits.transaction_bytes)?;
+                let raw = scan.raw_row(limits, allow_origin)?;
                 ensure!(!raw.is_empty(), "empty raw transaction");
                 total = total
                     .checked_add(raw.len())
@@ -424,7 +428,7 @@ pub fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<Message> {
             ensure!(scan.remaining() == 0, "host body has trailing bytes");
             let mut raw_transactions = Vec::with_capacity(count);
             for _ in 0..count {
-                raw_transactions.push(reader.blob(limits.transaction_bytes)?.to_vec());
+                raw_transactions.push(reader.raw_row(limits, allow_origin)?.to_vec());
             }
             Message::Body {
                 context,
@@ -527,6 +531,14 @@ fn append_blob(out: &mut Vec<u8>, bytes: &[u8], limits: DecodeLimits) -> Result<
     Ok(())
 }
 
+fn raw_row_fits(row: &[u8], limits: DecodeLimits, allow_origin_claim: bool) -> bool {
+    !row.is_empty()
+        && (row.len() <= limits.transaction_bytes
+            || allow_origin_claim
+                && novovm_protocol::uca_registration::is_origin_claim(row)
+                && row.len() <= novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES)
+}
+
 fn append_body(
     out: &mut Vec<u8>,
     context: &BatchContext,
@@ -537,9 +549,11 @@ fn append_body(
         !raw.is_empty() && raw.len() <= limits.transactions,
         "transaction count exceeds budget or empty"
     );
+    let allow_origin =
+        crate::native_pipeline::business::uca_registration::supports_origin_registration(context);
     let total = raw.iter().try_fold(0usize, |sum, tx| {
         ensure!(
-            !tx.is_empty() && tx.len() <= limits.transaction_bytes,
+            raw_row_fits(tx, limits, allow_origin),
             "raw transaction exceeds size budget or empty"
         );
         sum.checked_add(tx.len()).context("raw body size overflow")
@@ -631,6 +645,14 @@ impl<'a> Reader<'a> {
     }
     fn hash(&mut self) -> Result<Hash> {
         Ok(self.take(32)?.try_into()?)
+    }
+    fn raw_row(&mut self, limits: DecodeLimits, allow_origin: bool) -> Result<&'a [u8]> {
+        let row = self.blob(limits.body_bytes)?;
+        ensure!(
+            raw_row_fits(row, limits, allow_origin),
+            "raw transaction exceeds typed row bound"
+        );
+        Ok(row)
     }
     fn blob(&mut self, max: usize) -> Result<&'a [u8]> {
         let length = self.u32()? as usize;

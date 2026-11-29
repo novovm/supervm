@@ -1024,24 +1024,38 @@ impl RpcLifecycle {
         let Some((message, mut index)) = self.incoming.take() else {
             return Ok(None);
         };
-        if index == 0 {
-            if let Message::Transactions {
-                raw_transactions, ..
-            } = message.as_ref()
+        if let Message::Transactions {
+            raw_transactions, ..
+        } = message.as_ref()
+        {
+            let height = self.node.controller.context().height;
+            let batched =
+                crate::native_pipeline::business::uca_registration::supports_origin_registration(
+                    &self.node.business_context(height),
+                );
+            if raw_transactions
+                .get(index)
+                .is_some_and(|raw| raw.starts_with(b"NUIR"))
+                && (raw_transactions.len() == 1
+                    || batched && raw_transactions.iter().all(|raw| raw.starts_with(b"NUIR")))
             {
-                if let [raw] = raw_transactions.as_slice() {
-                    if raw.starts_with(b"NUIR") {
-                        self.admission.incoming_origin = None;
-                        self.admission.made_progress = true;
-                        if self
-                            .receive_registration(raw, self.incoming_from_client, Instant::now())
-                            .is_err()
-                        {
-                            self.gossip_rejected += 1;
-                        }
-                        return Ok(None);
+                let end = (index + self.batch_size).min(raw_transactions.len());
+                let now = Instant::now();
+                for raw in &raw_transactions[index..end] {
+                    if self
+                        .receive_registration(raw, self.incoming_from_client, now)
+                        .is_err()
+                    {
+                        self.gossip_rejected += 1;
                     }
                 }
+                self.admission.made_progress = true;
+                if end < raw_transactions.len() {
+                    self.incoming = Some((message, end));
+                } else {
+                    self.admission.incoming_origin = None;
+                }
+                return Ok(None);
             }
         }
         let count = match message.as_ref() {

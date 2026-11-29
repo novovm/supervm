@@ -235,15 +235,28 @@ impl NativeApplicationClient {
     }
 
     pub fn prepare_uca_registration(&mut self, raw: Vec<u8>) -> Result<PreparedApplicationInput> {
-        let signed = novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode(&raw)?;
-        ensure!(
-            signed.intent.chain_id == self.domain.chain_id
-                && signed.intent.genesis == self.domain.genesis,
-            "registration input does not match the client's pinned chain"
-        );
+        self.prepare_uca_registrations(vec![raw])
+    }
+
+    /// Send signed requests over the existing native transport. Use multiple
+    /// rows only with an ingress running the V8 registration rules.
+    pub fn prepare_uca_registrations(
+        &mut self,
+        raw_transactions: Vec<Vec<u8>>,
+    ) -> Result<PreparedApplicationInput> {
+        ensure!(!raw_transactions.is_empty(), "empty registration input");
+        for raw in &raw_transactions {
+            let (signed, _) =
+                novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(raw)?;
+            ensure!(
+                signed.intent.chain_id == self.domain.chain_id
+                    && signed.intent.genesis == self.domain.genesis,
+                "registration input does not match the client's pinned chain"
+            );
+        }
         self.prepare_input(|scope| Message::Transactions {
             scope,
-            raw_transactions: vec![raw],
+            raw_transactions,
         })
     }
 

@@ -39,28 +39,34 @@ impl JournalStatement for BlockStatement {
     }
 }
 
-impl JournalRecord for ChainRecord {
+/// Runtime metadata from the same authenticated execution statement as the record.
+pub struct CertifiedHeadRecord {
+    pub(super) record: ChainRecord,
+    pub(super) timestamp_ms: u64,
+}
+
+impl JournalRecord for CertifiedHeadRecord {
     fn parent(&self) -> ParentPoint {
-        ChainRecord::parent(self)
+        self.record.parent()
     }
     fn context(&self) -> ConsensusContext {
-        ChainRecord::context(self)
+        self.record.context()
     }
     fn point(&self) -> ParentPoint {
-        ChainRecord::point(self)
+        self.record.point()
     }
     fn encode(&self) -> Result<Vec<u8>> {
-        ChainRecord::encode(self)
+        self.record.encode()
     }
     fn head_bytes(&self) -> Result<Vec<u8>> {
-        ChainRecord::head_bytes(self)
+        self.record.head_bytes()
     }
 }
 
 impl JournalBackend for CandidatePipeline {
     type Candidate = DurableCandidate;
     type Statement = BlockStatement;
-    type Record = ChainRecord;
+    type Record = CertifiedHeadRecord;
     type Recovery = ChainRecovery;
     type ReadTicket = IoTicket<MetadataSnapshot>;
     type WriteTicket = IoTicket<MetaOutcome>;
@@ -104,14 +110,18 @@ impl JournalBackend for CandidatePipeline {
         revision: u64,
         outbox: &[u8],
     ) -> Result<Self::Record> {
-        ChainRecord::new(
+        let record = ChainRecord::new(
             statement,
             candidate.packet(),
             parent,
             validator,
             revision,
             outbox,
-        )
+        )?;
+        Ok(CertifiedHeadRecord {
+            record,
+            timestamp_ms: statement.execution_context().timestamp_unix_ms,
+        })
     }
 
     fn begin_recovery(

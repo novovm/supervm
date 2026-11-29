@@ -144,8 +144,9 @@ impl BatchRequest {
         policy: DirectNovFeePolicy,
     ) -> Result<Self> {
         ensure!(
-            raw_transactions.len() == 1,
-            "registration candidate requires one proof"
+            raw_transactions.len() == 1 || (!raw_transactions.is_empty()
+                && crate::native_pipeline::business::uca_registration::supports_origin_registration(&context)),
+            "registration count does not match active business rules"
         );
         Self::from_input(
             compute::CandidateInput::Registration(BatchSource::Raw(raw_transactions)),
@@ -246,6 +247,7 @@ impl BatchRequest {
         let transaction_count = raw_transactions.source().len();
         Ok(Self {
             request: Box::new(compute::PrepareRequest {
+                origin_trust: None,
                 raw_transactions,
                 context,
                 policy,
@@ -265,17 +267,23 @@ impl BatchRequest {
                 && c.protocol_commitment == domain.protocol_commitment,
             "pipeline request/store domain mismatch"
         );
+        let row_limit = config
+            .authentication
+            .transaction_bytes
+            .min(config.plan.transaction_bytes);
+        let origin_rows_fit = self.max_transaction_bytes > row_limit
+            && super::business::uca_registration::supports_origin_registration(c)
+            && matches!(&self.request.raw_transactions, compute::CandidateInput::Registration(BatchSource::Raw(rows))
+                if rows.iter().all(|row| row.len() <= row_limit ||
+                    novovm_protocol::uca_registration::is_origin_claim(row) &&
+                    row.len() <= novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES));
         ensure!(
             self.transaction_count
                 <= config
                     .authentication
                     .transactions
                     .min(config.plan.transactions)
-                && self.max_transaction_bytes
-                    <= config
-                        .authentication
-                        .transaction_bytes
-                        .min(config.plan.transaction_bytes)
+                && (self.max_transaction_bytes <= row_limit || origin_rows_fit)
                 && self.body_bytes <= config.authentication.body_bytes.min(config.plan.body_bytes),
             "pipeline request exceeds input budget"
         );
@@ -582,6 +590,9 @@ pub(crate) struct SignatureWork {
 }
 
 pub struct CandidatePipeline {
+    pub(crate) origin_trust: Option<
+        Arc<crate::native_pipeline::business::uca_registration_origin::RegistrationOriginTrust>,
+    >,
     config: PipelineConfig,
     pub(crate) business_schedule:
         Option<Arc<super::consensus::business_activation::BusinessSchedule>>,
@@ -683,6 +694,7 @@ impl CandidatePipeline {
         Ok(Self {
             config,
             business_schedule: None,
+            origin_trust: None,
             sender: Some(sender),
             worker: Some(worker),
             io: Some(io),
@@ -729,7 +741,7 @@ impl CandidatePipeline {
 
     fn try_submit_with_priority(
         &self,
-        request: BatchRequest,
+        mut request: BatchRequest,
         background: bool,
     ) -> std::result::Result<Submission, RejectedSubmission> {
         if let Err(error) = request
@@ -739,6 +751,7 @@ impl CandidatePipeline {
         {
             return Err(RejectedSubmission { request, error });
         }
+        request.request.origin_trust = self.origin_trust.clone();
         let bytes = match request.reservation(&self.config) {
             Ok(bytes) => bytes,
             Err(error) => return Err(RejectedSubmission { request, error }),

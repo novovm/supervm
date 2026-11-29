@@ -29,9 +29,8 @@ use anyhow::{ensure, Result};
 /// this wrapper, and its fields cannot be changed after verification.
 #[derive(Clone, Debug)]
 pub struct VerifiedDecision {
-    proposal: wire::Proposal,
-    certificate: wire::Quorum,
-    signed_weight: u64,
+    proposal: wire::VerifiedProposal,
+    certificate: wire::VerifiedQuorum,
 }
 
 impl VerifiedDecision {
@@ -61,30 +60,33 @@ impl VerifiedDecision {
             "decision verification produced unexpected vote or value"
         );
         Ok(Self {
-            proposal: proposal.into_proposal(),
-            signed_weight: certificate.signed_weight(),
-            certificate: certificate.into_quorum(),
+            proposal,
+            certificate,
         })
     }
 
     pub fn proposal(&self) -> &wire::Proposal {
-        &self.proposal
+        self.proposal.proposal()
     }
 
     pub fn certificate(&self) -> &wire::Quorum {
-        &self.certificate
+        self.certificate.quorum()
     }
 
     pub fn signed_weight(&self) -> u64 {
-        self.signed_weight
+        self.certificate.signed_weight()
     }
 
     pub fn context(&self) -> &wire::Context {
-        &self.proposal.context
+        &self.proposal().context
     }
 
     pub fn value(&self) -> wire::Hash {
-        self.proposal.value
+        self.proposal().value
+    }
+
+    pub fn into_evidence(self) -> (wire::VerifiedProposal, wire::VerifiedQuorum) {
+        (self.proposal, self.certificate)
     }
 }
 

@@ -393,9 +393,20 @@ pub(super) fn activate_v2(
     mut nodes: Vec<rpc::RpcLifecycle>,
     mut clients: Vec<client::NativeApplicationClient>,
     identity: novovm_network::product_overlay::TransportIdentity,
+    flow: FixtureFlow,
+    genesis_owner: (&[u8], &[u8]),
 ) -> Result<()> {
     let original = heads(&mut nodes, &mut clients, 1, 0)?;
-    activation::run(runtime, configs, nodes, clients, identity, &original)
+    activation::run(
+        runtime,
+        configs,
+        nodes,
+        clients,
+        identity,
+        &original,
+        flow,
+        genesis_owner,
+    )
 }
 
 pub(super) fn run(
@@ -635,6 +646,8 @@ pub(super) fn run(
         clients,
         client_identity,
         &resumed.heads,
+        FixtureFlow::ApplicationV3,
+        (&keys[4].0, &keys[4].1),
     )?;
     println!("V4 application: four real services/DBs, native UDP grants, asset spend, future-nonce non-starvation, scoped revocation, cold recovery, unchanged-head refusals and post-restart reauthorization; no deployment or TPS claim");
     Ok(())

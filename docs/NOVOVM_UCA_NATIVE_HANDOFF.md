@@ -26,6 +26,111 @@ SDK 使用 `NativeApplicationClient::prepare_uca_registration`，状态读取使
 
 被询问节点通过认证会话返回它观察到的发布详情。终局证明由客户端独立核验。近期结果投影有界，冷启动从原归档重建已发布记录。应用可用 `Query::UcaIdentity { chain_id, genesis, identity }` 读取当前身份，获得发布高度、状态根、身份状态和根钥引用。队列在途及退避提示只属于服务该请求的节点。共识候选沿原生 V5/V6 业务规则，每个区块最多执行一笔开户。开户请求不获得资产花费权限。
 
+## V8 首次授权位置号
+
+NOVOCHAT、ASAS 和 ACODE 使用同一个 UCA 根身份。客户端本地创建或恢复根钥，向原生注册入口提交根钥签名的 `NUIR1`。终局执行将根身份、注册意图摘要和号码映射一起写入状态。客户端在首次确认后保存数字号和原身份标识，应用授权与更换设备沿用这次注册的位置。
+
+| 项目 | 规则 |
+| --- | --- |
+| 首次授权高度 | 注册交易首次执行并终局的原链高度。创世清单内的身份取高度 0。 |
+| 块内序号 | 从 0 开始，在终局区块的有序原始交易中计数。创世身份采用经认证清单中规范化身份名的字节排序。 |
+| 十进制编码 | `1`、两位序号宽度、十进制高度、十进制序号依次连接。若结果恰为 12 位，在首位 `1` 后插入 `00`，保留原有全部 12 位号段。高度 22 的第 0、1、10 号位置分别是 `101220`、`101221`、`1022210`。 |
+| 客户端数据类型 | JSON 的 `uca_number` 使用十进制字符串。支持完整 u64 高度、u32 序号，前端应原样保存和展示。 |
+| 老身份 | 有原号的身份保留原号。旧身份尚无号时，由持钥人签署 `NUIR3`，验证首次注册证书及注册回执，或验证原始创世清单中的身份和名次，在当前高度补录映射。 |
+| 独立验真 | 在本地钉住的原链终局锚验证两个方向的映射。注册和设备登录分别使用所需的 Halo2 授权声明，声明和两个映射必须落在同一终局状态根。应用登录另验会话挑战、设备持钥和证据新鲜度。 |
+
+旧设备只保留根身份标识和原钥时，可以用 `novovm-native-client client-config.json origin-material <identity> auto` 找回开户材料。知道原高度时可将 `auto` 替换为十进制高度。查询先查原始创世名单，再用旧身份创建时间定位原始注册。有需要时在已确认区块的状态树上二分查找该身份第一次出现的位置。客户端用已固定的安装配置和原始回执或创世清单复核结果，再由持钥人签署补号请求。查询只需身份标识。
+
+查询入口 `UcaOrigin` 接受根身份或首次位置，返回节点观察到的登记；身份决策使用可携带的证明。首登的确认反馈以 `UcaRegistration` 的请求哈希跟踪。队列饱和返回 `RetryQueueFull`，调用方保留并重试原签名请求；终局后在其他入口重提仍可核对同一身份和号码。
+
+原链改用 V8 前须以原验证者和原链终局父块审阅并批准目标语义版本 8，以及相应业务程序、效果契约和收据编码，保留既有历史和所有授权。测试网域的信任锚与证据仅供复现实测。
+
+### 客户端注册和登录
+
+首次创建身份时保存本机签名请求，按原入口提交并查终局。若用户已有 UCA，认证时使用原身份、为本应用签署的设备授权和当前设备的持钥挑战。在两种路径中，应用都自行选定原链配置、身份、应用及设备，并在本地检查终局证书、状态根、时间和本次挑战。
+
+```text
+novovm-native-client <client-config> submit-registration <signed.nuir>
+novovm-native-client <client-config> registration-status <signed.nuir>
+novovm-native-client <installed-profile> prove-uca-origin-mapping <profile-sha256> <mapping-review> <review-sha256> <mapping.proof>
+novovm-native-client <installed-profile> verify-uca-origin-mapping <profile-sha256> <mapping-review> <review-sha256> <mapping.proof>
+novovm-native-client <installed-profile> prove-uca-origin <profile-sha256> <authority-review> <review-sha256> <decimal-number> <authority-and-number.proof>
+novovm-native-client <installed-profile> verify-uca-origin <profile-sha256> <authority-review> <review-sha256> <decimal-number> <authority-and-number.proof>
+```
+
+`mapping-review` 指定当前验真高度、最大证据年龄和根身份，可选 `origin` 固定预期的首次授权高度与序号。首次发现时省略它。单独号码映射的对象为 `NVUCAM02`，注册或设备授权组合证明为 `NVUCAN02`。L3 可以传递两种对象。签署挑战的私钥留在客户端；应用把验真的设备授权绑定到本次随机挑战及具体会话。离线验证可以确认所持证据对应的状态；检查点或证明超过应用时限时，需要更新终局证据才能重新授权。
+
+登录可复用同一份仍满足策略的授权证明，应用每次登录都要求新的设备持钥挑战。持续使用同一个 `InstalledUcaAuthority` 可复用一次已通过的 Halo2 校验。缓存绑定原证明摘要、精确声明、终局块和状态根，每次仍检查终局头、本地已知的更新高度、证据时间和数字号映射。凭据变动后重新做密码学校验。客户端冷启动需要独立验证一次。
+
+V8 客户端可用 `prepare_uca_registrations` 在原认证 UDP 通道承载多条各自签名的请求，每条仍按请求哈希跟踪终局。节点使用同一已确认父块对一批不同身份预检。预检失败时逐条检查，以保留有效请求和每条请求的确切结果。
+
+### 四节点隔离记录
+
+4 台客户端提交 17 个不同身份，均在 H6–H14 终局，实际出现 8 个双注册区块。首个区块内的两位分别取得 `10160`、`10161`。一个请求收到可重试的队列饱和状态，一个客户端在 256 ms 等待后以原签名重试，终局后重提仍返回同一块。停止轮询原提议者后，3 号的第 0 轮切换到 2 号的第 1 轮。该场景故意包含断联、超时和逐个查询，17 笔的客户端观察速率为 1.128 笔/秒。
+
+V6 下 H2 首次注册的身份在 H4 经持钥补得 `10120`，H3 已授设备权限逐字段保留，H5 原子换机及冷恢复后仍持同号。创世成员随后经签名清单和持钥认证在 H15 补得 `10100`。创世时间比测试时钟早两小时，H5、H14 的经认证区块时间分别比客户端观察时刻早 624、3598 ms。请求摘要、终局块哈希、交易下标和观察毫秒数见[逐笔记录](../artifacts/audit/native-uca-origin-v8-20261129/observed.json)。
+
+本次 [Windows 客户端离线复核包](../artifacts/audit/native-uca-origin-v8-20261129/verify-only.zip) 包含 H5 换机授权和 H14 注册的两类证明、公开配置与原始结果。包 SHA-256 为 `d9c5479e52291ed7d57d540bf30a0dae4fed61be87d619aa5911cc726c086ce3`。H14 证明绑定的注册实际发生在 H13 的位置 1，号为 `101131`。四份证明均经两名认证发送方传输并在空存储验证端复核。NOVOCHAT 的 Rust 消费端在 Windows 隔离环境实测，E 端应用界面与实际设备持钥挑战由 E 联调另行验收。样本的登录检查点到北京时间 2026-11-29 07:24 到期，届时可重新在隔离链生成新鲜证明。
+
+同批 CUDA 实测使用 RTX 4060 Laptop GPU 和 AOEM `4ee624ad`。单独运行 Windows CLI，H5 换机设备的组合凭据生成耗时 42.187 秒，H14 注册的组合凭据生成耗时 48.219 秒。两件凭据在客户端冷启动独立验证分别用时 18.766 秒、17.531 秒，公开号码映射单独冷启动核验约 2.4 至 2.5 秒。上述时间包含所选命令的完整进程开销。压缩包中的原始日志保留各 Halo2 阶段与 CUDA MSM、FFT 计数。
+
+最终客户端在两个独立空缓存重验 H5 号码映射和 H14 注册组合证明，耗时 2.437 秒、15.907 秒。另一条隔离链的 H2 注册材料经同一客户端核验后可导出 ASAS 持有者待签文件。变更原号、原意图、块内位置或签名时窗均被拒绝。[最终客户端结果与历史补号样本](../artifacts/audit/native-uca-origin-v8-20261129/final-client.zip)
+
+### 复核命令
+
+使用独立的 `NOVOVM_UCA_TEST_EVIDENCE_ROOT`、`LOCALAPPDATA` 和 `NOVOVM_UCA_PROOF_TEST_OUTPUT`，连接本机回环的四个临时 UDP 端口。`NOVOVM_AOEM_TEST_LIBRARY`、`NOVOVM_AOEM_DLL`、`NOVOVM_UCA_NATIVE_TEST_LIBRARY` 指向同一份已核定 DLL，`NOVOVM_UCA_NATIVE_TEST_LIBRARY_SHA256` 取其独立核对的 SHA-256。两轮 V8 的[服务端原始输出](../artifacts/audit/native-uca-origin-v8-20261129/service-results.zip)分别保留了可携带证明所用的链和最终源码复跑的链。
+
+```text
+cargo test --locked -p novovm-protocol --lib
+cargo test --locked -p novovm-node --features iroh-transport --lib actual_uca_origin_batch_registration_and_login -- --ignored --nocapture --test-threads=1
+cargo test --locked -p novovm-node --features iroh-transport --lib actual_numbered_uca_registration_login_and_recovery -- --ignored --nocapture --test-threads=1
+cargo build --locked -p novovm-node --features iroh-transport --bin novovm-native-client
+```
+
+### 10,000 笔每秒目标压测
+
+本机四个独立验证者、四个原生 UDP 客户端和全新隔离库。每场预先独立签署 10,000 份不同的 ML-DSA-65 注册请求，按 1 秒投放计划排入发送队列，并观察 24 秒。终局计数取四个节点都已发布的高度，并逐块核对归档原文散列。
+
+| 路径 | 第一秒 UDP 完成 | 第一秒终局 | 24 秒内终局 | 首笔终局 |
+| --- | ---: | ---: | ---: | ---: |
+| 单笔对象、逐条预检 | 96 | 2 | 136 | 0.967 秒 |
+| 每对象 16 笔、有界并组预检 | 256 | 0 | 356 | 8.581 秒 |
+
+两条路径均未通过 10,000 TPS 验收。批量路径增加了观测窗内的终局量，首笔终局时间也增加。两项改动一并对照。畸形签名和同组有效签名的隔离检查通过，切换提议者、原签名重试和旧身份换机回归通过。
+
+同一份实际换机授权凭据的 Windows CPU 冷验真为 13.548 秒，持续复用安装客户端会话时为 0.423–0.662 毫秒。这是凭据校验计时，应用设备挑战单独发生。
+
+AOEM 的 Vesta 专项原生 CUDA 使用 SPPARK Pippenger。用 H2 终局注册的同一输入比较，旧电路执行器冷启动生成并自验为 31.453 秒，复用上下文为 19.774 秒。RTX 4060 Laptop GPU 的新切换线和有界密钥缓存冷启动为 32.476 秒，两次热态为 18.567 和 18.487 秒。新方案的冷启动样本仍需继续优化。这个执行器计时不包含节点终局、状态见证导出和传输。独立 CPU 验证器也通过了新 CUDA 路径导出的凭据及篡改拒绝。
+
+复测入口为 `cargo test --locked -p novovm-node --features iroh-transport --lib actual_uca_registration_target_rate -- --ignored --nocapture --test-threads=1`。隔离环境取值沿用上文。以 `NOVOVM_UCA_LOAD_CHUNK_ROWS` 选择每个原生输入对象中的签名数。正式代码默认保留单笔客户端函数。[结构化实测记录](../artifacts/audit/native-uca-performance-20261129/observed.json) · [原始输出](../artifacts/audit/native-uca-performance-20261129/isolated-results.zip)
+
+## 历史 V7 普通号与正式登录时间
+
+V7 沿用原设计中供普通用户免费注册的 12 位号段 `100000000000` 至 `199999999999`。应用面向用户展示数字号。原始身份 ID、ML-DSA-65 主钥引用和每个设备的授权代次分别用于密码学核验。[历史号段分配表](../docs_CN/UNIFIEDACCOUNT/SVM2026-REFERENCE-2026-03-07-v2/docs-CROSS-CHAIN-ARCHITECTURE.md#号段分配规则)
+
+- 新注册继续提交持钥人签署的原始 `NUIR1`。V7 在同一状态变更中登记身份和两条永久映射，并在 `NUIE2` 执行回执中写入数字号。同一原链的验证者从同一父状态选择下一个可用号，已绑定和历史数字身份占用的号会被跳过。
+- 已有 UCA 使用原身份当前有效主钥签署 `NUIR2` 补号请求。受保护的签名入口为 `--sign-number-claim`，请求要带 `"operation":"claim-uca-number"`，提交和状态查询沿用上方注册命令。补号只写号码索引与分配器。旧身份、历史设备授权和主钥绑定继续从原记录核验。
+- 注册终局后可以用 `Query::UcaNumber` 获取数字号或按号查身份。查询是发现入口。客户端用自己期望的链、创世、身份、受信检查点与可接受的证明年龄，调用 `verify_number_mapping` 核对同一终局状态根上的两个方向，取返回的数字号。一个节点报告的数字不会单独触发注册成功。
+- 导出和离线核验使用 `prove-uca-number-mapping` 与 `verify-uca-number-mapping`，参数顺序为安装配置、子命令、配置 SHA-256、review 文件、review SHA-256、证明文件。review 提供 `chain_id`、`genesis`、`height`、`max_age_ms`、`identity`。首次发现可省略 `number`，已有期望号码时可固定它。转交两种号码证明可调用 `uca_number_proof::prepare_transfer`。
+- 注册凭据或设备登录授权可使用 `prove-uca-number` 与 `verify-uca-number`，在证明文件参数之前传期望数字号。双方按相同终局根验证原生 Halo2 身份或授权证明及两条公开号码路径。登录时应用还要校验本次设备签名挑战；号码映射本身仅用于确认身份号码。
+- 客户端超时后重发完整的原签名。近期请求投影有界，遇到 `NotRecent` 可用永久映射证明确认结果。换机通过原 UCA 的设备授权更新，后继设备对同一身份和号码重新核验授权代次。
+- V7 出块时由提议者选择 UTC 毫秒，验证者核对该时间严格晚于认证父块，再检查首次为该值投票时的本地时钟窗口（过去 60 秒、未来 5 秒）。带有效前轮 prevote 法定证明的同值可按原共识规则续投。已终局历史按签证时间回放。客户端继续检查受信检查点和头的年龄；只有过期头时需要取得更新的终局证明。静默链上的真实新授权、续约或换机可推进终局高度。
+
+原链启用 V7 需要以当前已认证父头准备 `--target-semantic-version 7` 的业务激活证书，保存前次业务激活证书及其法定签名，让原验证者审阅同一父根和规则承诺。原历史采用当时的规则。
+
+### V7 在原生四验证者上的隔离结果
+
+在 Windows 的 4 个独立 RocksDB 与真实 UDP 会话上执行 `cargo test --locked -p novovm-node --features iroh-transport --lib actual_numbered_uca_registration_login_and_recovery -- --ignored --nocapture --test-threads=1`。链号 781，沿隔离链自己的 V6 历史升级。原身份在高度 2 注册，高度 3 授权，高度 4 补得 `100000000000`。程序逐项比对原身份记录和授权字段，高度 5 换机及高度 22 冷启动后均保有同一号码。
+
+4 个独立入口客户端向单入口并发提交 17 个新身份，初次饱和 1 笔；重试后 17 笔在高度 6 至 22 全部确认，对应互不重复的 `100000000001` 至 `100000000017`。一端实际等待确认超时 262 毫秒后重发原签名，终局后又从不同客户端重送，获得原块回执。提议者由节点 0 的第 0 轮切至节点 1 的第 1 轮。包括主动制造积压和换轮在内，整组观测速率 0.837 笔/秒。高度 5 和 22 的认证区块时间在观测时分别距本机 UTC 809 和 4750 毫秒，创世时间已早逾两小时。
+
+另一次全新四库运行导出了两份公开映射证明和两份绑定原生 Halo2 的证明，均用空验证目录通过，并拒绝错号、错身份、篡改和过期。两名经过认证的 UDP 供应端分别传给独立接收端，四份对象验真成功且错误号码全部拒绝。
+
+| 证明 | 高度 | 数字号 | 组合证明字节 | SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| 换机后当前设备授权 | 5 | 100000000000 | 79,897 | `9cdc52a8cff43dbcdb06ebc9b37b529bb3ae8ff92bf9364d8786cd18414508ce` |
+| 新注册身份 | 22 | 100000000002 | 114,361 | `b575e38410f3a69a0477f2301b1c6ca8e6cdb2733285f26041d928d7945aa199` |
+
 ## 客户端接入契约
 
 NOVOCHAT 首装登录和注册、ASAS 端的授权接入、ACODE 用户端接入都要使用同一个 UCA 身份。UCA 是身份。NOVOCHAT 的联系人、通信钥和消息加密，ASAS 的服务授权，以及 ACODE 的项目和工具审批各有独立用途。客户端可以据以下接口实现状态机和界面。正式接入的验收还要求后文的终局证明和真机闭环。

@@ -1,0 +1,303 @@
+{
+  "scope": "isolated Windows run; four validators, four new stores, four native UDP clients; locally generated ML-DSA-65 identities",
+  "node_test": "actual_uca_origin_batch_registration_and_login",
+  "aoem_commit": "4ee624adc3ad98ffcd55f563be4bf0c2ff734428",
+  "aoem_ffi_sha256": "a3ecc5a7c4f5cf0af138afce6babd6f3cbdb7997a908e59f2b58f6bf55d3d3e8",
+  "submitted": 17,
+  "confirmed": 17,
+  "initial_retry_queue_full": 1,
+  "timeout_ms": 256,
+  "proposer_before": {
+    "index": 3,
+    "round": 0
+  },
+  "proposer_after": {
+    "index": 2,
+    "round": 1
+  },
+  "block_range": [
+    6,
+    14
+  ],
+  "client_observed_p50_ms": 10030,
+  "client_observed_p95_ms": 11997,
+  "scenario_observed_per_second": 1.128,
+  "rows": [
+    {
+      "request_hash": "0xa6031f35a085905e5b6d9e3a3f914be6f3eb030a1395588cf7ff3ad446753fc3",
+      "height": 6,
+      "index": 0,
+      "uca_number": "10160",
+      "finalized_block": "0x216cfa22c15f7cc0c29bfc6f17d6d7400c3561049465370757e79b14438c1602",
+      "observed_ms": 9018
+    },
+    {
+      "request_hash": "0x05c5480d8b8a78f4eeb6ccef751130cc633c549ff896b23e1cbf6dfbc99f9f2f",
+      "height": 6,
+      "index": 1,
+      "uca_number": "10161",
+      "finalized_block": "0x216cfa22c15f7cc0c29bfc6f17d6d7400c3561049465370757e79b14438c1602",
+      "observed_ms": 8123
+    },
+    {
+      "request_hash": "0x55b904120b96e8d60c19c37db50809ba9926184463c49c34e9797738686124ee",
+      "height": 7,
+      "index": 0,
+      "uca_number": "10170",
+      "finalized_block": "0xf4c877efe4b5cf76e8dd6eec276c203232aea88180763b40603d801a18be9700",
+      "observed_ms": 9132
+    },
+    {
+      "request_hash": "0xd029f5e3e6dad7b548fc5cbbbfe130fc98549abb4aee97f8a24c0da97dd49172",
+      "height": 7,
+      "index": 1,
+      "uca_number": "10171",
+      "finalized_block": "0xf4c877efe4b5cf76e8dd6eec276c203232aea88180763b40603d801a18be9700",
+      "observed_ms": 9036
+    },
+    {
+      "request_hash": "0xf5b1209b34aa20a11d170f5538c8d47e62d5ef26aa8855df1b02be12b548440a",
+      "height": 8,
+      "index": 0,
+      "uca_number": "10180",
+      "finalized_block": "0xd296d01d2238bab706b0cd26d35344a7cf105333895eaaf0ce42a0ca4bd8ff9a",
+      "observed_ms": 9053
+    },
+    {
+      "request_hash": "0xd2462755ec4ae4b6ef3040bc43adc6f75589ce03b834e1ac5583e1dd43792d83",
+      "height": 8,
+      "index": 1,
+      "uca_number": "10181",
+      "finalized_block": "0xd296d01d2238bab706b0cd26d35344a7cf105333895eaaf0ce42a0ca4bd8ff9a",
+      "observed_ms": 9068
+    },
+    {
+      "request_hash": "0x3106284a1bc0963e2108974019360aecc0d5c87225dc1cbdc1714140fde4d7ec",
+      "height": 9,
+      "index": 0,
+      "uca_number": "10190",
+      "finalized_block": "0x9f1c4c6b9abb5fca0b267ad58aaeb9bffc21628c5acc99ab730aa4ddf0a9882d",
+      "observed_ms": 9615
+    },
+    {
+      "request_hash": "0xf375879f59a06e5da05d6b2546158846f15edbfcc76b4b849a31af06127afec7",
+      "height": 9,
+      "index": 1,
+      "uca_number": "10191",
+      "finalized_block": "0x9f1c4c6b9abb5fca0b267ad58aaeb9bffc21628c5acc99ab730aa4ddf0a9882d",
+      "observed_ms": 9722
+    },
+    {
+      "request_hash": "0x16cd1ba0bc2bd49f1315b3035358acb898231fd0a1032aebca6ae2266e68ee1d",
+      "height": 10,
+      "index": 0,
+      "uca_number": "101100",
+      "finalized_block": "0xda79ce871c5afee78197d92cf42eb819e7cc58922be0dacadc5500569479fd45",
+      "observed_ms": 10115
+    },
+    {
+      "request_hash": "0xfa77d42843ad8c9dab3751d5085be515210ad0eaca8810e3af9fedd47bb75057",
+      "height": 10,
+      "index": 1,
+      "uca_number": "101101",
+      "finalized_block": "0xda79ce871c5afee78197d92cf42eb819e7cc58922be0dacadc5500569479fd45",
+      "observed_ms": 10030
+    },
+    {
+      "request_hash": "0xabe55642d597852800ebfd8704614abcf5c5e9794cf9e6b4595f7abc4ddd6ce2",
+      "height": 11,
+      "index": 0,
+      "uca_number": "101110",
+      "finalized_block": "0xdaa3848fd8afc2db2223cafa4938aabf2982da599bf0993a93cbda10036a1fd7",
+      "observed_ms": 10658
+    },
+    {
+      "request_hash": "0x4854fb62e7e0d6465bee1c3b9aceee5b40a5e9d3551c7995081dd988bf2f1509",
+      "height": 11,
+      "index": 1,
+      "uca_number": "101111",
+      "finalized_block": "0xdaa3848fd8afc2db2223cafa4938aabf2982da599bf0993a93cbda10036a1fd7",
+      "observed_ms": 10608
+    },
+    {
+      "request_hash": "0xdeae89ee68d8566b171e409bec15cf654fdd82a6fba6bb7a35143d1e5021c067",
+      "height": 12,
+      "index": 0,
+      "uca_number": "101120",
+      "finalized_block": "0x18842cac4887f378f1e2d4469209fd96a28c0b04fe5713ea595f13f9e0a7284a",
+      "observed_ms": 11150
+    },
+    {
+      "request_hash": "0x397d06443940721997bd85d5de25c8f637719902ce303ac819aef6a07f29549a",
+      "height": 12,
+      "index": 1,
+      "uca_number": "101121",
+      "finalized_block": "0x18842cac4887f378f1e2d4469209fd96a28c0b04fe5713ea595f13f9e0a7284a",
+      "observed_ms": 11280
+    },
+    {
+      "request_hash": "0x900f1044936011f8b32e3b698ea6b6de4e9e64d74f78509817f85550430a5a1c",
+      "height": 13,
+      "index": 0,
+      "uca_number": "101130",
+      "finalized_block": "0x817a03f43fddf96a9426214a85143081003488443772302418596cf418b1369f",
+      "observed_ms": 11615
+    },
+    {
+      "request_hash": "0xc07a35e6098152b6e531625df1f10401ffa806e5eaf927b0575f5854efb81651",
+      "height": 13,
+      "index": 1,
+      "uca_number": "101131",
+      "finalized_block": "0x817a03f43fddf96a9426214a85143081003488443772302418596cf418b1369f",
+      "observed_ms": 11588
+    },
+    {
+      "request_hash": "0x853c2ba2ce845c693dfb8288e62e4ec121709b1008485121a9ebda10c4230bf3",
+      "height": 14,
+      "index": 0,
+      "uca_number": "101140",
+      "finalized_block": "0x794177537d95c6519b1c7177cca2fc20284af2f265e9e1660e81f233863eb57e",
+      "observed_ms": 11997
+    }
+  ],
+  "certified_clocks": [
+    {
+      "height": 5,
+      "genesis_unix_ms": 1795897452741,
+      "certified_unix_ms": 1795904665202,
+      "client_unix_ms": 1795904665826,
+      "age_ms": 624,
+      "state_root": "0x9e681726c769c12d1f97445e6f85851b5b84670a4ea2303d3cca048cb3e7ada8"
+    },
+    {
+      "height": 14,
+      "genesis_unix_ms": 1795897452741,
+      "certified_unix_ms": 1795904679351,
+      "client_unix_ms": 1795904682949,
+      "age_ms": 3598,
+      "state_root": "0xffe791867376ed661b77d1d25c0f16b4ea1798f531986d8e4fe9fba31c699294"
+    }
+  ],
+  "old_identity": {
+    "first_registration_height": 2,
+    "original_transaction_index": 0,
+    "number_issued_height": 4,
+    "number": "10120",
+    "number_after_device_replacement_height_5": "10120",
+    "retry": "same signed bytes returned original finalized result",
+    "old_grant_and_identity_compared": true
+  },
+  "genesis_identity": {
+    "origin": {
+      "height": 0,
+      "index": 0
+    },
+    "number": "10100",
+    "height_claim_finalized": 15,
+    "out_of_range_rank": "RetryVerification",
+    "freshly_signed_second_claim": "IdentityAlreadyRegistered"
+  },
+  "frozen_source_repeat": {
+    "test_harness_sha256": "901cc21de621667632ff3c313f8654539df9ae347b138789a016ec33a5b14228",
+    "scope": "separate fresh databases and chain, protocol build with origin-material auto",
+    "node_test_log_sha256": "08700a83cb5239cad4b0c7fdeef42e6961902e0ad8122bd41c92599532149794",
+    "v7_test_log_sha256": "0363c8c9d1618f6feccb33a900cbc6abf1a33c353a79909bad8e545df67df611",
+    "v8_result": "four ingress devices, submitted=17, finalized=17, initial_full=1, duplicate_replays=1, proposer=0/round 0->2/round 1, heights=6..=14, observed_p50_ms=10532, observed_p95_ms=12533, observed_per_s=1.069",
+    "rejected_historical_evidence": [
+      "changed original registration intent, re-signed",
+      "changed historical parent, re-signed",
+      "changed historical quorum certificate, re-signed",
+      "genesis rank outside manifest",
+      "genesis claim signed by a third party"
+    ],
+    "legacy_v7": [
+      "valid H4 NUIR2 claim never identifies a birth",
+      "valid H22 NUIR1 registration matched original NUIE2 and its own finalized header; altered number rejected"
+    ],
+    "protocol_unit_tests": 102,
+    "node_clippy": "10 pre-existing diagnostics under --no-deps -- -D warnings; same paths and messages as baseline",
+    "final_installed_client": {
+      "client_sha256": "5b4ff3b98684c3f8122f4fd4d4c85d4b9127b92889e735c402f34fa0d6c4ca56",
+      "checks": [
+        {
+          "case": "replacement-5",
+          "ms": 2437,
+          "action": "verify-uca-origin-mapping",
+          "report": {
+            "verification": "independent_uca_finalized_number_mapping",
+            "proof_scheme": "novovm_dual_patricia_inclusion_v1",
+            "chain_id": 781,
+            "genesis": "0xe53dcd152b800d5cfba4099b325980301094dd72d0e1b706ef9e5eae2330085e",
+            "identity": "uca:01ef56e35286f8932d9787918bc59040d2dcefb577f2d9c35f1ca082aac98c76",
+            "height": 5,
+            "block_hash": "0x93fcd905b2ccf13119001aa3d4aae63599026bc753f954e9f78cd45ea7c81b90",
+            "state_root": "0x9e681726c769c12d1f97445e6f85851b5b84670a4ea2303d3cca048cb3e7ada8",
+            "proof_sha256": "80549035e8467c2d0cd2cd5cd600e58f85990ec9ab2f231fa1d3e6bcc216d7f3",
+            "number_scheme": "novovm_uca_finalized_origin_v1",
+            "uca_number": "10120",
+            "origin": {
+              "height": 2,
+              "index": 0
+            }
+          }
+        },
+        {
+          "case": "numbered-registration-14",
+          "ms": 15907,
+          "action": "verify-uca-origin",
+          "report": {
+            "verification": "independent_uca_finalized_number_authority",
+            "proof_scheme": "aoem_native_uca_halo2_ipa_v1_and_dual_patricia_v1",
+            "height": 14,
+            "block_hash": "0x794177537d95c6519b1c7177cca2fc20284af2f265e9e1660e81f233863eb57e",
+            "state_root": "0xffe791867376ed661b77d1d25c0f16b4ea1798f531986d8e4fe9fba31c699294",
+            "proof_sha256": "067ceaf33ce25b7222752a82617a675d52eb62763e406e9d86602bd4a45151b4",
+            "number_scheme": "novovm_uca_finalized_origin_v1",
+            "uca_number": "101131",
+            "origin": {
+              "height": 13,
+              "index": 1
+            }
+          }
+        }
+      ]
+    },
+    "original_receipt_owner_review": {
+      "client_sha256": "5b4ff3b98684c3f8122f4fd4d4c85d4b9127b92889e735c402f34fa0d6c4ca56",
+      "profile_sha256": "a22daf86334a97805a22be218e7ea3d12e8e77105e894fce47e50f8bb7bf7a0d",
+      "source": "actual four-validator authenticated original H2 metadata, independently rechecked against the original parent and signed receipt",
+      "checks": [
+        {
+          "case": "authenticated-h2",
+          "exit": 0,
+          "ms": 2391,
+          "result": "d20f1271ae8dd43a30ca0d0cc9209ced1002ace622e3116772afae74398921c8"
+        },
+        {
+          "case": "wrong-original-number",
+          "exit": 1,
+          "ms": 2390,
+          "result": "Error: invalid receipt version for original registration"
+        },
+        {
+          "case": "wrong-original-intent",
+          "exit": 1,
+          "ms": 2391,
+          "result": "Error: certified receipt does not contain the original registration intent"
+        },
+        {
+          "case": "wrong-index",
+          "exit": 1,
+          "ms": 2359,
+          "result": "Error: original registration height or index is outside the installed history"
+        },
+        {
+          "case": "outside-window",
+          "exit": 1,
+          "ms": 32,
+          "result": "Error: owner review differs from the installed chain, origin or execution window"
+        }
+      ]
+    }
+  }
+}

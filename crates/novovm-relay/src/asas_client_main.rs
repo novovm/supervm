@@ -6,7 +6,7 @@ use novovm_relay::asas_client::{
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == "--client-contract" {
-        println!("{{\"version\":1,\"role\":\"asas-b-client\",\"transport\":\"novorudp\",\"startsAgent\":false,\"ucaLogin\":1,\"credentialDirectory\":1,\"ucaRootMatch\":1,\"offlineUcaSigning\":1}}");
+        println!("{{\"version\":1,\"role\":\"asas-b-client\",\"transport\":\"novorudp\",\"startsAgent\":false,\"ucaLogin\":1,\"ucaOriginLogin\":1,\"credentialDirectory\":1,\"ucaRootMatch\":1,\"offlineUcaSigning\":1}}");
         return Ok(());
     }
     ensure!(
@@ -14,7 +14,10 @@ fn run() -> Result<()> {
             || args.len() == 5 && args[4] == "--uca-scope"
             || args.len() == 6 && args[4] == "--uca-root-match"
             || args.len() == 12
-                && (args[4] == "--sign-registration" || args[4] == "--sign-application")
+                && (args[4] == "--sign-registration"
+                    || args[4] == "--sign-number-claim"
+                    || args[4] == "--sign-origin-claim"
+                    || args[4] == "--sign-application")
                 && args[6] == "--request-sha256"
                 && args[8] == "--identity-key"
                 && args[10] == "--output")
@@ -46,6 +49,10 @@ fn run() -> Result<()> {
     if args.len() == 12 {
         let kind = if args[4] == "--sign-registration" {
             SigningKind::Registration
+        } else if args[4] == "--sign-origin-claim" {
+            SigningKind::OriginClaim
+        } else if args[4] == "--sign-number-claim" {
+            SigningKind::NumberClaim
         } else {
             SigningKind::Application
         };

@@ -192,6 +192,46 @@ fn native_v5_retains_the_original_asset_wire_and_policy() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn numbered_registration_preserves_asset_and_application_dispatch() -> Result<()> {
+    let f = fixture()?;
+    let context = BatchContext {
+        business_program: uca_registration::numbered_program_id(),
+        semantic_version: uca_registration::NUMBERED_REGISTRATION_SEMANTIC_VERSION,
+        receipt_codec: uca_registration::numbered_receipt_codec(),
+        effect_contract: uca_registration::numbered_effect_contract(&f.policy)?,
+        ..f.context
+    };
+    for body in [
+        Message::AssetBody {
+            context,
+            batch: f.batch.clone(),
+        },
+        Message::Body {
+            context,
+            raw_transactions: vec![b"NUAP-shape-only".to_vec()],
+        },
+    ] {
+        let encoded = super::super::encode(&body, f.limits)?;
+        let decoded = super::super::decode(&encoded, f.limits)?;
+        assert_eq!(body, decoded);
+        candidate_request(&decoded, &f.policy)?;
+    }
+    let wrong_codec = BatchContext {
+        receipt_codec: uca_registration::receipt_codec(),
+        ..context
+    };
+    assert!(candidate_request(
+        &Message::AssetBody {
+            context: wrong_codec,
+            batch: f.batch
+        },
+        &f.policy
+    )
+    .is_err());
+    Ok(())
+}
+
 pub(in super::super) fn recovery_specimen() -> Result<(Message, DecodeLimits)> {
     let f = fixture()?;
     Ok((

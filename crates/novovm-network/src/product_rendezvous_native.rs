@@ -2,7 +2,9 @@
 //! runtime, new store or parallel service protocol. Watch work is polled beside
 //! packet progress, so it cannot hold the transport receive loop hostage.
 use crate::endpoint_observation::ObservationSourcesV2;
-use crate::native_application::{NativeApplicationDispatcherV1, NativeApplicationRouteV1};
+use crate::native_application::{
+    NativeApplicationDispatcherV1, NativeApplicationRouteV1, timing::HandshakeIo,
+};
 use crate::product_overlay::TransportIdentity;
 use crate::service_concurrency::{
     AdaptiveAdmissionV1, ServiceConcurrencyV1, ServiceRequestBodyPermitV1,
@@ -25,7 +27,7 @@ use crate::{
     },
     network_time::ClockAnchorV1,
     novorudp::{
-        carrier::NativeCarrierIoFailure,
+        carrier::{NativeCarrierIoFailure, NativeDatagramIo},
         carrier_io::NativeCarrierPump,
         endpoint::{observer_refresh::Observation, NativeEndpoint, NativeHandshakeBudget},
         fragments::ReassemblyLimits,
@@ -568,8 +570,16 @@ impl NativeMailboxListenerV7 {
         // The clone ONLY observes readiness through peek. NativeEndpoint remains
         // the sole receiver/sender and owns all datagram/session verification.
         let readiness = tokio::net::UdpSocket::from_std(socket.try_clone()?)?;
-        let mut endpoint = NativeEndpoint::listen_clients(
-            socket,
+        let io: Arc<dyn NativeDatagramIo> = match application
+            .as_ref()
+            .filter(|route| route.stream == u64::from_be_bytes(*b"NVASAS01"))
+            .and_then(|_| HandshakeIo::peer())
+        {
+            Some(peer) => Arc::new(HandshakeIo::new(socket, peer)),
+            None => Arc::new(socket),
+        };
+        let mut endpoint = NativeEndpoint::listen_clients_with_io(
+            io,
             key,
             usize::from(route.max_connections),
             std::iter::once(STREAM)

@@ -152,6 +152,9 @@ impl NativeLifecycle {
     pub fn parent(&self) -> ParentPoint {
         self.progress.parent()
     }
+    pub(crate) fn parent_timestamp_ms(&self) -> Option<u64> {
+        self.progress.parent_timestamp_ms()
+    }
     pub fn head(&self) -> Option<ParentPoint> {
         self.progress.head()
     }

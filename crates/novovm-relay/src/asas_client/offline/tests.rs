@@ -13,15 +13,27 @@ fn reviewed_json_rejects_unknown_fields_and_implicit_height() {
     let mut value = json!({"version":1,"execution_height":10,"intent":{
         "chain_id":7,"genesis":vec![1;32],"identity":"uca:test","primary_key_ref":vec![2;32],
         "valid_from_height":10,"valid_until_height":12}});
-    assert!(review::<UcaRegistrationIntentV1>(&serde_json::to_vec(&value).unwrap()).is_ok());
+    assert!(review::<UcaRegistrationIntentV1>(
+        &serde_json::to_vec(&value).unwrap(),
+        SigningKind::Registration
+    )
+    .is_ok());
     value["intent"]["unexpected"] = true.into();
-    assert!(review::<UcaRegistrationIntentV1>(&serde_json::to_vec(&value).unwrap()).is_err());
+    assert!(review::<UcaRegistrationIntentV1>(
+        &serde_json::to_vec(&value).unwrap(),
+        SigningKind::Registration
+    )
+    .is_err());
     value["intent"]
         .as_object_mut()
         .unwrap()
         .remove("unexpected");
     value["execution_height"] = 0.into();
-    assert!(review::<UcaRegistrationIntentV1>(&serde_json::to_vec(&value).unwrap()).is_err());
+    assert!(review::<UcaRegistrationIntentV1>(
+        &serde_json::to_vec(&value).unwrap(),
+        SigningKind::Registration
+    )
+    .is_err());
 }
 
 #[test]
@@ -46,15 +58,17 @@ fn request(root: &Path, value: &Value) -> Result<(PathBuf, String)> {
     Ok((path, hash))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 #[ignore = "explicit qualified AOEM and fresh CLI required; creates/signs test keys only, no network or chain"]
 fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::PermissionsExt;
     ensure!(
         std::env::var_os("CREDENTIALS_DIRECTORY").is_none(),
         "do not use a real custody credential in this test"
     );
+    #[cfg(target_os = "linux")]
     let credentials = crate::linux_custody::prepare_test_credential()?;
     let library = PathBuf::from(
         std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY").context("qualified test library required")?,
@@ -80,6 +94,7 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
         rand::random::<u64>()
     ));
     fs::create_dir(&root)?;
+    #[cfg(target_os = "linux")]
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
     let _cleanup = Fixture(root.clone());
     let identity_key = root.join("identity.sealed");
@@ -123,6 +138,7 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
         server_address: "127.0.0.1:9".parse()?,
         bind_address: "127.0.0.1:0".parse()?,
         uca: Some(super::super::ClientUcaV1 {
+            uca_number: None,
             identity: UcaIdentityIdV1::new(&name).map_err(anyhow::Error::msg)?,
             genesis: [9; 32],
         }),
@@ -136,6 +152,14 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
         selector:selector.clone(),issuer_key_ref:reference,expected_revision:0,
         valid_from_height:10,valid_until_height:12,
         action:ApplicationGrantActionV1::Authorize {not_before_height:10,expires_at_height:100}}});
+    let mut legacy_config = config.clone();
+    let legacy_name = UcaIdentityIdV1::new("uca:legacy-genesis-identity").unwrap();
+    legacy_config.uca.as_mut().unwrap().identity = legacy_name.clone();
+    let mut number_claim = registration.clone();
+    number_claim["intent"]["identity"] = json!(legacy_name);
+    number_claim["operation"] = "claim-uca-number".into();
+    let origin_claim = json!({"version":1,"execution_height":10,"operation":"claim-uca-origin",
+        "intent":{"registration":number_claim["intent"],"claim":{"origin":{"height":0,"index":1},"registration":null}}});
     let before = [digest(&identity_key)?, digest(&transport_key)?];
     for (kind, value, output_name) in [
         (
@@ -144,12 +168,20 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
             "registration.nuir",
         ),
         (SigningKind::Application, &application, "application.nuap"),
+        (SigningKind::NumberClaim, &number_claim, "claim.nuir"),
+        (SigningKind::OriginClaim, &origin_claim, "origin.nuir"),
     ] {
         let (input, hash) = request(&root, value)?;
         let output = root.join(output_name);
-        let receipt = sign_to_file(&config, kind, &input, &hash, &identity_key, &output)?;
+        let selected = if matches!(kind, SigningKind::NumberClaim | SigningKind::OriginClaim) {
+            &legacy_config
+        } else {
+            &config
+        };
+        let receipt = sign_to_file(selected, kind, &input, &hash, &identity_key, &output)?;
         assert!(!receipt.submitted);
         assert_eq!(receipt.sha256, digest(&output)?);
+        #[cfg(target_os = "linux")]
         assert_eq!(fs::metadata(&output)?.permissions().mode() & 0o077, 0);
         let bytes = fs::read(&output)?;
         match kind {
@@ -161,13 +193,28 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
                     10,
                 )?;
             }
+            SigningKind::NumberClaim => {
+                let (signed, command) = SignedUcaRegistrationV1::decode_command(&bytes)?;
+                assert_eq!(command, RegistrationCommand::ClaimNumber);
+                owner.verify_registration_command(command, signed, 7, [9; 32], 10)?;
+            }
+            SigningKind::OriginClaim => {
+                let (signed, command) = SignedUcaRegistrationV1::decode_command(&bytes)?;
+                assert_eq!(command, RegistrationCommand::ClaimOrigin);
+                owner.verify_registration_command(command, signed.clone(), 7, [9; 32], 10)?;
+                let mut altered = signed;
+                altered.origin_claim.as_mut().unwrap().origin.index += 1;
+                assert!(owner
+                    .verify_registration_command(command, altered, 7, [9; 32], 10)
+                    .is_err());
+            }
             SigningKind::Application => {
                 owner
                     .application_grant_verifier_v1()?
                     .verify(SignedApplicationGrantV1::decode(&bytes)?)?;
             }
         }
-        assert!(sign_to_file(&config, kind, &input, &hash, &identity_key, &output).is_err());
+        assert!(sign_to_file(selected, kind, &input, &hash, &identity_key, &output).is_err());
         assert_eq!(fs::read(&output)?, bytes);
     }
     let reject = |kind, value: &Value| -> Result<()> {
@@ -177,6 +224,10 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
         assert!(!output.exists());
         Ok(())
     };
+    reject(SigningKind::Registration, &number_claim)?;
+    reject(SigningKind::NumberClaim, &registration)?;
+    reject(SigningKind::OriginClaim, &number_claim)?;
+    reject(SigningKind::NumberClaim, &origin_claim)?;
     for field in 0..6 {
         let mut bad = registration.clone();
         match field {
@@ -266,18 +317,39 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
         .verify(SignedApplicationGrantV1::decode(&fs::read(output)?)?)?;
 
     // Exercise the real argument parser and pinned per-process custody, not real F keys.
-    let mut child_config = config.clone();
-    child_config.credentials_directory = Some(credentials);
+    #[cfg(target_os = "linux")]
+    let child_config = ClientConfigV1 {
+        credentials_directory: Some(credentials),
+        ..config.clone()
+    };
+    #[cfg(windows)]
+    let child_config = config.clone();
+    let child = || {
+        let mut command = Command::new(&executable);
+        #[cfg(target_os = "linux")]
+        command.env_clear();
+        #[cfg(windows)]
+        command.env_remove("CREDENTIALS_DIRECTORY");
+        command
+    };
     let profile = root.join("test-profile.json");
-    fs::write(&profile, serde_json::to_vec(&child_config)?)?;
+    let mut child_legacy = child_config.clone();
+    child_legacy.uca.as_mut().unwrap().identity = legacy_name.clone();
     for (flag, value, name) in [
         ("--sign-registration", &registration, "cli.nuir"),
         ("--sign-application", &application, "cli.nuap"),
+        ("--sign-number-claim", &number_claim, "cli-claim.nuir"),
+        ("--sign-origin-claim", &origin_claim, "cli-origin.nuir"),
     ] {
+        let selected = if matches!(flag, "--sign-number-claim" | "--sign-origin-claim") {
+            &child_legacy
+        } else {
+            &child_config
+        };
+        fs::write(&profile, serde_json::to_vec(selected)?)?;
         let (input, hash) = request(&root, value)?;
         let output = root.join(name);
-        let result = Command::new(&executable)
-            .env_clear()
+        let result = child()
             .args([
                 "--profile".as_ref(),
                 profile.as_os_str(),
@@ -306,13 +378,28 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
                 [9; 32],
                 10,
             )?;
+        } else if flag == "--sign-origin-claim" {
+            let (signed, command) = SignedUcaRegistrationV1::decode_command(&bytes)?;
+            assert_eq!(command, RegistrationCommand::ClaimOrigin);
+            assert_eq!(signed.intent.identity, legacy_name);
+            owner.verify_registration_command(command, signed, 7, [9; 32], 10)?;
+            println!("offline original-position claim verified, wire={}, bytes={}, sha256={}, submitted={}",
+                receipt["wire"],receipt["bytes"],receipt["sha256"],receipt["submitted"]);
+        } else if flag == "--sign-number-claim" {
+            let (signed, command) = SignedUcaRegistrationV1::decode_command(&bytes)?;
+            assert_eq!(signed.intent.identity, legacy_name);
+            assert_eq!(command, RegistrationCommand::ClaimNumber);
+            owner.verify_registration_command(command, signed, 7, [9; 32], 10)?;
+            println!(
+                "offline number claim verified, wire={}, bytes={}, sha256={}, submitted={}",
+                receipt["wire"], receipt["bytes"], receipt["sha256"], receipt["submitted"]
+            );
         } else {
             owner
                 .application_grant_verifier_v1()?
                 .verify(SignedApplicationGrantV1::decode(&bytes)?)?;
         }
-        let refused = Command::new(&executable)
-            .env_clear()
+        let refused = child()
             .args([
                 "--profile".as_ref(),
                 profile.as_os_str(),

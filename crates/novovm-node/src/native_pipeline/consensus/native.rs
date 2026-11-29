@@ -37,6 +37,7 @@ mod bindings;
 mod query;
 pub use bindings::ValidatorTransportBindings;
 pub(crate) use query::lane as query_lane;
+pub(crate) use query::CLIENT_IDLE_TIMEOUT as NATIVE_QUERY_IDLE_TIMEOUT;
 use query::{QueryDelivery, QueryInbox};
 
 // Shape-only admission to the client lane. The resident signature/state owners
@@ -48,11 +49,14 @@ fn application_input(message: &transport::Message) -> bool {
         transport::Message::Transactions {
             raw_transactions, ..
         } => {
-            if let [raw] = raw_transactions.as_slice() {
-                if raw.starts_with(b"NUIR") {
-                    return novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode(raw)
-                        .is_ok();
-                }
+            if raw_transactions
+                .first()
+                .is_some_and(|raw| raw.starts_with(b"NUIR"))
+            {
+                return raw_transactions.iter().all(|raw| {
+                    novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(raw)
+                        .is_ok()
+                });
             }
             !raw_transactions.is_empty()
                 && raw_transactions.iter().all(|raw| {

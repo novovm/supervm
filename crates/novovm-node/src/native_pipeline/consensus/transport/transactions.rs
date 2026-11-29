@@ -49,7 +49,7 @@ pub(super) fn append(
     let mut bytes = 0usize;
     for tx in raw {
         ensure!(
-            !tx.is_empty() && tx.len() <= limits.transaction_bytes,
+            super::raw_row_fits(tx, limits, true),
             "input gossip transaction exceeds bound"
         );
         bytes = bytes
@@ -119,7 +119,7 @@ pub(super) fn decode(reader: &mut Reader<'_>, limits: DecodeLimits) -> Result<Me
     let mut scan = reader.clone();
     let mut bytes = 0usize;
     for _ in 0..count {
-        let tx = scan.blob(limits.transaction_bytes)?;
+        let tx = scan.raw_row(limits, true)?;
         ensure!(!tx.is_empty(), "empty input gossip transaction");
         bytes = bytes
             .checked_add(tx.len())
@@ -132,7 +132,7 @@ pub(super) fn decode(reader: &mut Reader<'_>, limits: DecodeLimits) -> Result<Me
     ensure!(scan.remaining() == 0, "input gossip trailing bytes");
     let mut raw_transactions = Vec::with_capacity(count);
     for _ in 0..count {
-        raw_transactions.push(reader.blob(limits.transaction_bytes)?.to_vec());
+        raw_transactions.push(reader.raw_row(limits, true)?.to_vec());
     }
     Ok(Message::Transactions {
         scope,

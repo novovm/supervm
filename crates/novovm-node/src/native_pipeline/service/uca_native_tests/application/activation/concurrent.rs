@@ -3,13 +3,13 @@ use novovm_protocol::native_query::RegistrationStatusV1 as Registration;
 
 const CAPACITY: usize = 16;
 
-struct Opening {
-    raw: Vec<u8>,
+pub(super) struct Opening {
+    pub(super) raw: Vec<u8>,
     selector: Query,
 }
 
 impl Opening {
-    fn new(
+    pub(super) fn new(
         runtime: &AoemExecFacade,
         node: &rpc::RpcLifecycle,
         key: &novovm_exec::pq_signature::MldsaKeyPair,
@@ -64,7 +64,8 @@ pub(super) fn run(
     configs: &[ResidentConfig],
     nodes: &mut [rpc::RpcLifecycle],
     clients: &mut [client::NativeApplicationClient],
-) -> Result<(Query, Registration, u64)> {
+    flow: FixtureFlow,
+) -> Result<(Query, Registration, u64, UcaRegistrationIntentV1)> {
     let initial_leader = (0..nodes.len())
         .find(|&i| nodes[i].node.controller.is_local_leader().unwrap())
         .context("initial proposer missing")?;
@@ -160,6 +161,22 @@ pub(super) fn run(
     assert_eq!(admitted.len(), CAPACITY);
     let full = full.context("expected one retryable registration")?;
     let duplicate = &openings[admitted[0]];
+    if matches!(flow, FixtureFlow::Numbered | FixtureFlow::Origin) {
+        // This device's business deadline expires while the other three validators are offline.
+        let waiting = Instant::now();
+        let deadline = waiting + Duration::from_millis(250);
+        loop {
+            let status = duplicate.status(solo, &mut clients[ingress])?;
+            assert!(matches!(
+                status,
+                Registration::Received | Registration::Verified
+            ));
+            if Instant::now() >= deadline {
+                println!("UCA client confirmation timeout after {} ms, request {:?}, last status {status:?}; retrying identical signed bytes", waiting.elapsed().as_millis(), duplicate.selector);
+                break;
+            }
+        }
+    }
     let repeat = devices[0].prepare_uca_registration(duplicate.raw.clone())?;
     send_input(solo, &mut devices[0], &repeat)?;
     assert!(matches!(
@@ -233,9 +250,158 @@ pub(super) fn run(
         .map(|(_, elapsed)| elapsed.as_millis())
         .collect::<Vec<_>>();
     latencies.sort_unstable();
-    let last_height = start_height + u64::try_from(openings.len())? - 1;
+    let last_height = confirmed
+        .iter()
+        .filter_map(|(status, _)| match status {
+            Registration::Finalized { height, .. } => Some(*height),
+            _ => None,
+        })
+        .max()
+        .context("no confirmed registrations")?;
     let heads = heads(nodes, clients, last_height, 0)?;
     assert!(heads.windows(2).all(|pair| pair[0] == pair[1]));
+    let mut proof_index = admitted[0];
+    if flow == FixtureFlow::Numbered {
+        use novovm_protocol::native_query::{UcaNumberSelectorV1, UcaNumberStateV1};
+        use novovm_protocol::uca_registration::ORDINARY_UCA_NUMBER_MIN;
+        let mut observed = std::collections::BTreeSet::new();
+        let mut final_registration = None;
+        for (opening, (status, _)) in openings.iter().zip(&confirmed) {
+            let id = SignedUcaRegistrationV1::decode(&opening.raw)?
+                .intent
+                .identity;
+            let UcaNumberStateV1::Present {
+                number,
+                state_root,
+                height,
+                identity,
+            } = numbered::discover(
+                nodes,
+                &mut clients[ingress],
+                UcaNumberSelectorV1::Identity(id.clone()),
+            )?
+            else {
+                anyhow::bail!("finalized registration has no number");
+            };
+            assert_eq!(
+                (state_root, height, &identity),
+                (heads[0].state_root, last_height, &id)
+            );
+            if matches!(status,Registration::Finalized{height,..} if *height==last_height) {
+                final_registration = Some((
+                    SignedUcaRegistrationV1::decode(&opening.raw)?.intent,
+                    number,
+                ));
+            }
+            assert!(
+                observed.insert(number),
+                "two distinct registrations received the same number"
+            );
+            assert_eq!(
+                numbered::discover(
+                    nodes,
+                    &mut clients[ingress],
+                    UcaNumberSelectorV1::Number(number)
+                )?,
+                UcaNumberStateV1::Present {
+                    number,
+                    state_root,
+                    height,
+                    identity
+                }
+            );
+            println!(
+                "UCA registration {:?} finalized {status:?}, number {number}",
+                opening.selector
+            );
+        }
+        let (intent, number) =
+            final_registration.context("original V7 final registration missing")?;
+        let material =
+            origin::material(nodes, &mut clients[ingress], &intent.identity, last_height)?;
+        assert_eq!(
+            material,
+            novovm_protocol::native_query::UcaOriginMaterialV1::Registration {
+                origin: novovm_protocol::uca_number::UcaOriginV1 {
+                    height: last_height,
+                    index: 0
+                },
+                intent: intent.clone(),
+                original_number: Some(number)
+            }
+        );
+        let parent = archived_parent(nodes)?;
+        let domain = crate::native_pipeline::consensus::wire::Context {
+            height: last_height,
+            parent_block_hash: parent.block_hash,
+            parent_decision_hash: parent.decision_hash,
+            ..nodes[0].node.controller.context()
+        };
+        let bytes = header_at(nodes, &mut clients[ingress], last_height)?;
+        let header = crate::native_pipeline::consensus::statement::finalized_header::verify(
+            &bytes,
+            &nodes[0].node.validators,
+            domain,
+            &parent,
+        )?;
+        use crate::native_pipeline::business::uca_registration_origin::verify_origin_receipt;
+        verify_origin_receipt(&intent, Some(number), &header)?;
+        assert!(verify_origin_receipt(&intent, Some(number + 1), &header).is_err());
+        println!("V7 original registration at H{last_height} validated with original number {number}, changed number rejected");
+        assert!(observed
+            .into_iter()
+            .eq((ORDINARY_UCA_NUMBER_MIN + 1)..=(ORDINARY_UCA_NUMBER_MIN + openings.len() as u64)));
+    }
+    if flow == FixtureFlow::Origin {
+        use novovm_protocol::uca_number::UcaOriginV1;
+        let positions = origin::archived_positions(nodes, start_height, last_height)?;
+        assert_eq!(positions.len(), openings.len());
+        let mut seen = std::collections::BTreeSet::new();
+        let mut nonzero = None;
+        for (i, (opening, (status, _))) in openings.iter().zip(&confirmed).enumerate() {
+            let hash: [u8; 32] = Sha256::digest(&opening.raw).into();
+            let position = *positions
+                .get(&hash)
+                .context("signed registration absent from archive")?;
+            let Registration::Finalized { height, .. } = status else {
+                anyhow::bail!("not finalized");
+            };
+            assert_eq!(position.height, *height);
+            let number = position.to_string();
+            assert!(seen.insert(number.clone()));
+            assert_eq!(number.parse::<UcaOriginV1>()?, position);
+            let id = SignedUcaRegistrationV1::decode(&opening.raw)?
+                .intent
+                .identity;
+            origin::check_all(
+                nodes,
+                &mut clients[ingress..=ingress],
+                &id,
+                position,
+                &heads[0],
+            )?;
+            if position.index > 0 {
+                nonzero = Some(i);
+            }
+            println!(
+                "UCA origin registration {} at height {} index {} number {number}",
+                rpc::hex(&hash),
+                position.height,
+                position.index
+            );
+        }
+        proof_index = nonzero.context("no real block included two registrations")?;
+    }
+    if matches!(flow, FixtureFlow::Numbered | FixtureFlow::Origin) {
+        let other = (ingress + 1) % clients.len();
+        let retry = clients[other].prepare_uca_registration(duplicate.raw.clone())?;
+        send_input(nodes, &mut clients[other], &retry)?;
+        assert_eq!(
+            duplicate.status(nodes, &mut clients[other])?,
+            confirmed[admitted[0]].0
+        );
+        assert_eq!(super::heads(nodes, clients, last_height, 0)?, heads);
+    }
     assert_eq!(
         duplicate.status(nodes, &mut clients[ingress])?,
         confirmed[admitted[0]].0
@@ -279,8 +445,9 @@ pub(super) fn run(
         last_height + 1
     );
     Ok((
-        duplicate.selector.clone(),
-        confirmed[admitted[0]].0,
+        openings[proof_index].selector.clone(),
+        confirmed[proof_index].0,
         last_height,
+        SignedUcaRegistrationV1::decode(&openings[proof_index].raw)?.intent,
     ))
 }

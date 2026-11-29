@@ -9,7 +9,7 @@ use super::{
     uca_registration as registration,
 };
 use crate::native_pipeline::{
-    execution::plan::{BatchContext, BatchPlan, BoundBatchCapture, OwnedBatchInput, PlanBudget},
+    execution::plan::{BatchContext, BatchPlan, BoundBatchCapture, PlanBudget},
     ingress::batch::SignatureCheckedBatch,
     state::{
         frontier::{CaptureBudget, CaptureStep, StateReadSeed},
@@ -17,7 +17,6 @@ use crate::native_pipeline::{
     },
 };
 use anyhow::Result;
-use novovm_exec::uca_registration::VerifiedUcaRegistrationV1;
 use std::sync::Arc;
 
 pub(crate) enum Body {
@@ -60,6 +59,7 @@ pub(crate) enum Plan {
     Asset(asset::NovTransferPlan),
     Application(app::ApplicationGrantPlanV1),
     Registration(registration::RegistrationPlan),
+    OriginRegistration(registration::origin_batch::OriginPlan),
 }
 impl Plan {
     pub fn plan(&self) -> &BatchPlan {
@@ -67,8 +67,20 @@ impl Plan {
             Self::Asset(value) => value.plan(),
             Self::Application(value) => value.plan(),
             Self::Registration(value) => value.plan(),
+            Self::OriginRegistration(value) => value.plan(),
         }
     }
+    pub fn known_commitment(&self) -> Option<NodeHash> {
+        let plan = self.plan();
+        if matches!(self, Self::Registration(_))
+            && registration::supports_numbered_registration(plan.context())
+        {
+            None
+        } else {
+            Some(plan.commitment())
+        }
+    }
+    #[cfg(test)]
     pub fn commitment(&self) -> NodeHash {
         self.plan().commitment()
     }
@@ -76,9 +88,10 @@ impl Plan {
         match self {
             Self::Asset(value) => value.begin_capture(budget).map(Capture::Asset),
             Self::Application(value) => value.begin_capture(budget).map(Capture::Application),
-            Self::Registration(value) => {
-                let (capture, proof) = value.begin_capture(budget)?;
-                Ok(Capture::Registration(capture, proof))
+            Self::Registration(value) => value.begin_capture(budget).map(Capture::Registration),
+            Self::OriginRegistration(value) => {
+                let (capture, rows) = value.begin_capture(budget)?;
+                Ok(Capture::OriginRegistration(capture, rows))
             }
         }
     }
@@ -87,21 +100,24 @@ impl Plan {
 pub(crate) enum Capture {
     Asset(asset::NovTransferCapture),
     Application(app::ApplicationGrantCaptureV1),
-    Registration(BoundBatchCapture, VerifiedUcaRegistrationV1),
+    Registration(registration::RegistrationCapture),
+    OriginRegistration(BoundBatchCapture, registration::origin_batch::OriginRows),
 }
 impl Capture {
     pub fn context(&self) -> &BatchContext {
         match self {
             Self::Asset(value) => value.context(),
             Self::Application(value) => value.context(),
-            Self::Registration(capture, _) => capture.context(),
+            Self::Registration(capture) => capture.context(),
+            Self::OriginRegistration(capture, _) => capture.context(),
         }
     }
     pub fn seed_hits(&self) -> usize {
         match self {
             Self::Asset(value) => value.seed_hits(),
             Self::Application(value) => value.seed_hits(),
-            Self::Registration(capture, _) => capture.seed_hits(),
+            Self::Registration(capture) => capture.seed_hits(),
+            Self::OriginRegistration(capture, _) => capture.seed_hits(),
         }
     }
     pub fn advance_with_seed(
@@ -112,31 +128,34 @@ impl Capture {
         match self {
             Self::Asset(value) => value.advance_with_seed(steps, seed),
             Self::Application(value) => value.advance_with_seed(steps, seed),
-            Self::Registration(capture, _) => capture.advance_with_seed(steps, seed),
+            Self::Registration(capture) => capture.advance_with_seed(steps, seed),
+            Self::OriginRegistration(capture, _) => capture.advance_with_seed(steps, seed),
         }
     }
     pub fn next_request(&mut self) -> Result<Option<Vec<NodeHash>>> {
         match self {
             Self::Asset(value) => value.next_request(),
             Self::Application(value) => value.next_request(),
-            Self::Registration(capture, _) => capture.next_request(),
+            Self::Registration(capture) => capture.next_request(),
+            Self::OriginRegistration(capture, _) => capture.next_request(),
         }
     }
     pub fn accept(&mut self, values: Vec<Option<Vec<u8>>>) -> Result<()> {
         match self {
             Self::Asset(value) => value.accept(values),
             Self::Application(value) => value.accept(values),
-            Self::Registration(capture, _) => capture.accept(values),
+            Self::Registration(capture) => capture.accept(values),
+            Self::OriginRegistration(capture, _) => capture.accept(values),
         }
     }
     pub fn finish(self) -> Result<Captured> {
         match self {
             Self::Asset(value) => value.finish().map(Captured::Asset),
             Self::Application(value) => value.finish().map(Captured::Application),
-            Self::Registration(capture, proof) => Ok(Captured::Registration(RegistrationInput {
-                input: capture.finish()?,
-                proof,
-            })),
+            Self::Registration(capture) => capture.finish().map(Captured::Registration),
+            Self::OriginRegistration(capture, rows) => {
+                Ok(Captured::OriginRegistration(rows.finish(capture.finish()?)))
+            }
         }
     }
     #[cfg(test)]
@@ -145,28 +164,19 @@ impl Capture {
     }
 }
 
-pub(crate) struct RegistrationInput {
-    input: OwnedBatchInput,
-    proof: VerifiedUcaRegistrationV1,
-}
-
-impl RegistrationInput {
-    pub fn execute(self) -> Result<registration::ExecutedRegistration> {
-        registration::execute_captured(self.proof, self.input)
-    }
-}
-
 pub(crate) enum Captured {
     Asset(asset::NovCapturedInput),
     Application(app::ApplicationGrantInputV1),
-    Registration(RegistrationInput),
+    Registration(registration::RegistrationInput),
+    OriginRegistration(registration::origin_batch::OriginInput),
 }
 impl Captured {
     pub fn plan(&self) -> &BatchPlan {
         match self {
             Self::Asset(value) => value.plan(),
             Self::Application(value) => value.plan(),
-            Self::Registration(value) => value.input.plan(),
+            Self::Registration(value) => value.plan(),
+            Self::OriginRegistration(value) => value.plan(),
         }
     }
     pub fn is_asset(&self) -> bool {
@@ -175,7 +185,7 @@ impl Captured {
     pub fn finalize_capture(self) -> Result<asset::NovTransferInput> {
         match self {
             Self::Asset(value) => value.finalize_capture(),
-            Self::Application(_) | Self::Registration(_) => {
+            Self::Application(_) | Self::Registration(_) | Self::OriginRegistration(_) => {
                 anyhow::bail!("candidate is not an asset execution input")
             }
         }

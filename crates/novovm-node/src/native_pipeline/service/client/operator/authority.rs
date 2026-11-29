@@ -1,5 +1,6 @@
 //! Read-only private pipe over the original pinned-node native query client.
 use super::*;
+use crate::native_pipeline::consensus::native::NATIVE_QUERY_IDLE_TIMEOUT;
 use novovm_protocol::{
     native_query::{ApplicationGrantStateV1, ApplicationGrantViewV1, Status},
     uca_application::ApplicationGrantSelectorV1,
@@ -7,11 +8,77 @@ use novovm_protocol::{
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, Write};
 
+fn timing(until: Option<u64>, id: u64, stage: &str) {
+    novovm_network::native_application::timing::record("authority", format_args!("{id} {stage}"));
+    if let Some(until) = until {
+        if let Ok(now) = wall_ms() {
+            if now < until {
+                eprintln!("ASAS timing {now} authority {id} {stage}");
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadRequest {
     id: u64,
     selector: ApplicationGrantSelectorV1,
+    uca_number: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NumberPolicy {
+    profile: PathBuf,
+    profile_sha256: String,
+    proof_directory: PathBuf,
+    max_age_ms: std::num::NonZeroU64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NumberedConfig {
+    native: ClientConfig,
+    v8: NumberPolicy,
+}
+
+#[cfg(feature = "iroh-transport")]
+use crate::native_pipeline::service::network::{InstalledUcaAuthority, UcaAuthorityReviewV1};
+
+#[cfg(feature = "iroh-transport")]
+impl NumberPolicy {
+    fn verify(
+        &self,
+        verifier: &mut Option<InstalledUcaAuthority>,
+        selector: ApplicationGrantSelectorV1,
+        view: &ApplicationGrantViewV1,
+        number: &str,
+    ) -> Result<crate::native_pipeline::proof::uca_authority::UcaAuthorityStatementV1> {
+        use crate::native_pipeline::proof::uca_authority::UcaAuthorityClaimV1;
+        use novovm_protocol::uca_number::UcaOriginV1;
+        let origin = number.parse::<UcaOriginV1>()?;
+        let proof = read_bounded(
+            &self.proof_directory.join(format!("{origin}.proof")),
+            1024 * 1024,
+        )?;
+        let authority = match verifier.as_mut() {
+            Some(open) => open,
+            None => verifier.insert(InstalledUcaAuthority::open(
+                &self.profile,
+                &self.profile_sha256,
+            )?),
+        };
+        let review = UcaAuthorityReviewV1 {
+            height: view.height.try_into()?,
+            max_age_ms: self.max_age_ms,
+            claim: UcaAuthorityClaimV1::DeviceGrant {
+                selector,
+                revision: view.revision,
+            },
+        };
+        Ok(authority.verify_origin(&review, origin, &proof)?.authority)
+    }
 }
 
 pub(super) fn query(
@@ -69,7 +136,11 @@ fn observe(
     selector: ApplicationGrantSelectorV1,
     deadline: Instant,
 ) -> Result<ApplicationGrantViewV1> {
-    for _ in 0..3 {
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "published authority capture deadline"
+        );
         let before = status(client, deadline)?;
         let Answer::UcaApplicationGrant(grant) = query(
             client,
@@ -81,6 +152,11 @@ fn observe(
         else {
             anyhow::bail!("application observation missing")
         };
+        if matches!(grant, ApplicationGrantStateV1::Pending) {
+            // The node queues its state capture and returns the result on a later query.
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
         let after = status(client, deadline)?;
         if before.height != after.height
             || before.block_hash != after.block_hash
@@ -89,27 +165,44 @@ fn observe(
             continue;
         }
         match grant {
-            ApplicationGrantStateV1::Pending => continue,
             ApplicationGrantStateV1::Present(view)
                 if view.height == after.height && view.state_root == after.state_root =>
             {
-                return Ok(view)
+                return Ok(view);
             }
             _ => anyhow::bail!("application grant absent or stale"),
         }
     }
-    anyhow::bail!("published authority head changed during capture")
 }
 
 /// No query supplied by B can choose a node, profile, root, or authority result.
 pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
+    let timing_until = std::env::var("NOVOVM_ASAS_TIMING_UNTIL")
+        .ok()
+        .and_then(|value| value.parse().ok());
     let path = path.canonicalize()?;
     let bytes = read_bounded(&path, MAX_CLIENT_CONFIG_BYTES)?;
     ensure!(
         format!("{:x}", Sha256::digest(&bytes)) == expected_sha256,
         "authority profile digest mismatch"
     );
-    let config: ClientConfig = serde_json::from_slice(&bytes)?;
+    let (config, number_policy) = match serde_json::from_slice::<ClientConfig>(&bytes) {
+        Ok(config) => (config, None),
+        Err(_) => {
+            let NumberedConfig { native, v8 } = serde_json::from_slice(&bytes)?;
+            ensure!(
+                cfg!(feature = "iroh-transport"),
+                "numbered UCA requires native proof verification"
+            );
+            ensure!(
+                v8.profile.is_absolute() && v8.proof_directory.is_absolute(),
+                "explicit V8 authority paths required"
+            );
+            (native, Some(v8))
+        }
+    };
+    #[cfg(feature = "iroh-transport")]
+    let mut verifier = None;
     let (identity, domain) = config.identity(path.parent().context("authority directory")?)?;
     // The pipe may sit idle before ASAS sees its first login. Start the
     // bounded native handshake only once there is a verified read to serve.
@@ -140,21 +233,68 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
             "authority sequence"
         );
         previous = Some(request.id);
+        let trace = |stage| timing(timing_until, request.id, stage);
+        trace("start");
         let result = (|| {
             ensure!(
                 request.selector.chain_id == config.chain_id
                     && request.selector.genesis == config.genesis,
                 "authority domain mismatch"
             );
+            ensure!(
+                number_policy.is_some() == request.uca_number.is_some(),
+                "V8 account proof is required by the configured authority"
+            );
+            // The resident can reclaim an idle query peer under admission pressure.
+            // Redial before the first read so it does not wait on a retired session.
+            if client
+                .as_ref()
+                .is_some_and(|native: &NativeApplicationClient| {
+                    native
+                        .link
+                        .peer_last_authenticated(0)
+                        .is_none_or(|last| last.elapsed() >= NATIVE_QUERY_IDLE_TIMEOUT)
+                })
+            {
+                client = None;
+                trace("retire_idle_query_session");
+            }
             let native = match client.as_mut() {
-                Some(native) => native,
-                None => client.insert(config.connect(identity.clone(), domain.clone())?),
+                Some(native) => {
+                    trace("reuse_query_session");
+                    native
+                }
+                None => {
+                    trace("start_query_handshake");
+                    client.insert(config.connect(identity.clone(), domain.clone())?)
+                }
             };
             let view = observe(
                 native,
-                request.selector,
+                request.selector.clone(),
                 Instant::now() + Duration::from_millis(config.timeout_ms.min(8000)),
             )?;
+            trace("observed_current_grant");
+            #[cfg(feature = "iroh-transport")]
+            if let (Some(policy), Some(number)) = (&number_policy, &request.uca_number) {
+                ensure!(
+                    view.permits_device_at_observed_height(&request.selector, view.revision),
+                    "current V8 device grant unavailable"
+                );
+                let proof = policy.verify(&mut verifier, request.selector, &view, number)?;
+                let head = status(
+                    native,
+                    Instant::now() + Duration::from_millis(config.timeout_ms.min(8000)),
+                )?;
+                ensure!(
+                    proof.height == view.height
+                        && proof.state_root == view.state_root
+                        && head.height == proof.height
+                        && head.block_hash == proof.block_hash
+                        && head.state_root == proof.state_root,
+                    "V8 proof does not match the current published authority head"
+                );
+            }
             ensure!(
                 observed.is_none_or(|(height, root)| view.height > height
                     || view.height == height && view.state_root == root),
@@ -164,8 +304,17 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
             Ok::<_, anyhow::Error>(view)
         })();
         let reply = match result {
-            Ok(view) => json!({"id":request.id,"result":view}),
-            Err(_) => {
+            Ok(view) => {
+                trace("success");
+                json!({"id":request.id,"result":view})
+            }
+            Err(error) => {
+                trace("rejected");
+                if config.chain_id == 781
+                    && std::env::var_os("NOVOVM_ASAS_ISOLATED_TRACE").is_some()
+                {
+                    eprintln!("ASAS isolated published authority: {error:#}");
+                }
                 client = None;
                 json!({"id":request.id,"error":"published authority unavailable"})
             }

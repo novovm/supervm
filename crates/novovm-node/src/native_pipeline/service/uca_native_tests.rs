@@ -114,11 +114,19 @@ fn connect(
             protocol: config.genesis.protocol_commitment,
             validators,
         },
-        DecodeLimits {
-            transactions: 2,
-            transaction_bytes: MAX_SIGNED_SPEND_BYTES,
-            body_bytes: 2 * MAX_SIGNED_SPEND_BYTES,
-            message_bytes: 512 * 1024,
+        if config
+            .business_activation
+            .as_ref()
+            .is_some_and(|bundle| bundle.activation.next.semantic_version == 8)
+        {
+            native_decode_limits(config.batch_size, true)
+        } else {
+            DecodeLimits {
+                transactions: 2,
+                transaction_bytes: MAX_SIGNED_SPEND_BYTES,
+                body_bytes: 2 * MAX_SIGNED_SPEND_BYTES,
+                message_bytes: 512 * 1024,
+            }
         },
         LaneLimits {
             receive: ReassemblyLimits {
@@ -432,6 +440,45 @@ fn actual_native_v2_existing_chain_uca_activation() -> Result<()> {
 }
 
 #[test]
+#[ignore = "real AOEM, four isolated stores, V6 to V7 activation, live consensus clock and offline UCA number proofs"]
+fn actual_numbered_uca_registration_login_and_recovery() -> Result<()> {
+    run_native_uca_service_fixture_with_versioned(
+        false,
+        None,
+        None,
+        false,
+        false,
+        FixtureFlow::Numbered,
+    )
+}
+
+#[test]
+#[ignore = "four isolated validators, origin numbering, historical authorization and offline login"]
+fn actual_uca_origin_batch_registration_and_login() -> Result<()> {
+    run_native_uca_service_fixture_with_versioned(
+        false,
+        None,
+        None,
+        false,
+        false,
+        FixtureFlow::Origin,
+    )
+}
+
+#[test]
+#[ignore = "real four-node UDP load; 10,000 independently signed UCA registrations"]
+fn actual_uca_registration_target_rate() -> Result<()> {
+    run_native_uca_service_fixture_with_versioned(
+        false,
+        None,
+        None,
+        false,
+        false,
+        FixtureFlow::Pressure,
+    )
+}
+
+#[test]
 #[ignore = "qualified AOEM; real four-service proportional-fee publication/replay and original RocksDB cold recovery"]
 fn actual_native_proportional_fee_respend_and_cold_recovery() -> Result<()> {
     use crate::native_pipeline::business::direct_nov_fee::{
@@ -515,6 +562,9 @@ enum FixtureFlow {
     AssetsV2,
     ApplicationV3,
     ActivationV2,
+    Numbered,
+    Origin,
+    Pressure,
 }
 
 fn run_native_uca_service_fixture_with_versioned(
@@ -583,7 +633,12 @@ fn run_native_uca_service_fixture_with_versioned(
             genesis_config_commitment: [0; 32],
             // The opt-in offline client checks the wall-clock freshness of a
             // newly initialized isolated chain. Keep the historical fixture clock otherwise.
-            timestamp_unix_ms: if std::env::var_os("NOVOVM_UCA_NATIVE_TEST_LIBRARY").is_some() {
+            timestamp_unix_ms: if matches!(flow, FixtureFlow::Numbered | FixtureFlow::Origin) {
+                // A real restart with a checkpoint already older than the app's one-hour login policy.
+                wall_ms()?
+                    .checked_sub(7_200_000)
+                    .context("clock predates fixture")?
+            } else if std::env::var_os("NOVOVM_UCA_NATIVE_TEST_LIBRARY").is_some() {
                 u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?
             } else {
                 172_800_500
@@ -725,7 +780,11 @@ fn run_native_uca_service_fixture_with_versioned(
                 workers: 2,
                 execution_backend: Default::default(),
                 signature_backend: config::test_signature_backend()?,
-                batch_size: 2,
+                batch_size: if flow == FixtureFlow::Pressure {
+                    128
+                } else {
+                    2
+                },
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -894,13 +953,27 @@ fn run_native_uca_service_fixture_with_versioned(
         };
     let signer = runtime.asset_spend_signer_v3()?;
     let transfer = signer.sign(intent(0, 1, 100, 1)?, &keys[2].0, &keys[2].1)?;
-    if flow == FixtureFlow::ActivationV2 {
+    if matches!(
+        flow,
+        FixtureFlow::ActivationV2
+            | FixtureFlow::Numbered
+            | FixtureFlow::Origin
+            | FixtureFlow::Pressure
+    ) {
         assert_eq!(configs[0].uca_initialization.as_ref().unwrap().version, 2);
         assert!(!nodes[0].supports_application());
         send(&mut nodes, &mut clients[ingress], &transfer, 0, 1)?;
         let finalized = receipt(&mut nodes, &mut clients[ingress], &transfer)?;
         fee(finalized, 1, 1)?;
-        return application::activate_v2(&runtime, &configs, nodes, clients, client_identity);
+        return application::activate_v2(
+            &runtime,
+            &configs,
+            nodes,
+            clients,
+            client_identity,
+            flow,
+            (&keys[4].0, &keys[4].1),
+        );
     }
     let make_batch = |spends: &[SignedAssetSpendV3]| -> Result<Arc<AssetSpendBatchV3>> {
         let raws = spends

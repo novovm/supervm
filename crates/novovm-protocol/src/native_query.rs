@@ -23,6 +23,8 @@ const MAGIC_ARCHIVE_V10: &[u8; 8] = b"NVQARC10";
 const MAGIC_STATE_V11: &[u8; 8] = b"NVQSTA11";
 const MAGIC_REGISTRATION_V12: &[u8; 8] = b"NVQREG12";
 const MAGIC_APPLICATION_COMMAND_V13: &[u8; 8] = b"NVQCMD13";
+const MAGIC_UCA_NUMBER_V14: &[u8; 8] = b"NVQNUM14";
+const MAGIC_UCA_ORIGIN_V15: &[u8; 8] = b"NVQPOS15";
 const MAX_PROPOSAL_REPLY_BYTES: usize = 4096;
 // Room for the canonical ML-DSA-65 round-BFT proposal, including its prefix.
 const MAX_SIGNED_PROPOSAL_BYTES: usize = 3840;
@@ -220,6 +222,77 @@ pub enum Query {
     UcaApplicationCommand {
         command_id: Hash,
     },
+    UcaNumber {
+        chain_id: u64,
+        genesis: Hash,
+        selector: UcaNumberSelectorV1,
+    },
+    UcaOrigin {
+        chain_id: u64,
+        genesis: Hash,
+        selector: UcaOriginSelectorV1,
+    },
+    /// Original authorization evidence locator. Its contents require original-chain verification.
+    UcaOriginMaterial {
+        chain_id: u64,
+        genesis: Hash,
+        identity: UcaIdentityIdV1,
+        height: u64,
+    },
+    /// Locate a historical original registration for a holder without its height.
+    UcaOriginMaterialAuto {
+        chain_id: u64,
+        genesis: Hash,
+        identity: UcaIdentityIdV1,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UcaOriginSelectorV1 {
+    Identity(UcaIdentityIdV1),
+    Origin(crate::uca_number::UcaOriginV1),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UcaOriginStateV1 {
+    Pending,
+    Missing {
+        state_root: Hash,
+        height: u64,
+    },
+    Present {
+        state_root: Hash,
+        height: u64,
+        identity: UcaIdentityIdV1,
+        origin: crate::uca_number::UcaOriginV1,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UcaNumberSelectorV1 {
+    Identity(UcaIdentityIdV1),
+    Number(u64),
+}
+
+/// Discovery at a published root. The client authenticates both bindings in the offline proof.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UcaNumberStateV1 {
+    Pending,
+    Missing {
+        state_root: Hash,
+        height: u64,
+    },
+    Present {
+        state_root: Hash,
+        height: u64,
+        identity: UcaIdentityIdV1,
+        number: u64,
+    },
+}
+
+fn ordinary_number(number: u64) -> bool {
+    use crate::uca_registration::{ORDINARY_UCA_NUMBER_MAX, ORDINARY_UCA_NUMBER_MIN};
+    (ORDINARY_UCA_NUMBER_MIN..=ORDINARY_UCA_NUMBER_MAX).contains(&number)
 }
 
 impl Query {
@@ -613,6 +686,23 @@ pub enum Answer {
     StateNode(StateNodePayload),
     UcaRegistration(RegistrationStatusV1),
     UcaApplicationCommand(ApplicationCommandStatusV1),
+    UcaNumber(UcaNumberStateV1),
+    UcaOrigin(UcaOriginStateV1),
+    UcaOriginMaterial(UcaOriginMaterialV1),
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UcaOriginMaterialV1 {
+    Pending,
+    Missing,
+    Genesis {
+        origin: crate::uca_number::UcaOriginV1,
+        primary_key_digest: Hash,
+    },
+    Registration {
+        origin: crate::uca_number::UcaOriginV1,
+        intent: crate::uca_registration::UcaRegistrationIntentV1,
+        original_number: Option<u64>,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Response {
@@ -665,6 +755,17 @@ fn is_registration(frame: &Frame) -> bool {
 fn is_application_command(frame: &Frame) -> bool {
     matches!(request(frame).query, Query::UcaApplicationCommand { .. })
 }
+fn is_number(frame: &Frame) -> bool {
+    matches!(request(frame).query, Query::UcaNumber { .. })
+}
+fn is_origin(frame: &Frame) -> bool {
+    matches!(
+        request(frame).query,
+        Query::UcaOrigin { .. }
+            | Query::UcaOriginMaterial { .. }
+            | Query::UcaOriginMaterialAuto { .. }
+    )
+}
 fn is_proposal(query: &Query) -> bool {
     query.proposal_selector().is_some()
 }
@@ -691,6 +792,28 @@ fn valid_request(request: &Request) -> bool {
         if *chain_id == 0 || *genesis == [0; 32] {
             return false;
         }
+    }
+    if let Query::UcaNumber {
+        chain_id,
+        genesis,
+        selector,
+    } = &request.query
+    {
+        return *chain_id != 0
+            && *genesis != [0; 32]
+            && !matches!(selector, UcaNumberSelectorV1::Number(n) if !ordinary_number(*n));
+    }
+    if let Query::UcaOrigin {
+        chain_id, genesis, ..
+    }
+    | Query::UcaOriginMaterial {
+        chain_id, genesis, ..
+    }
+    | Query::UcaOriginMaterialAuto {
+        chain_id, genesis, ..
+    } = &request.query
+    {
+        return *chain_id != 0 && *genesis != [0; 32];
     }
     if let Query::UcaApplicationGrant { selector } = &request.query {
         if selector.validate().is_err() {
@@ -733,6 +856,79 @@ fn answer_matches(request: &Request, answer: &Answer) -> bool {
         | (Query::NovBalance { .. }, Answer::NovBalance(_))
         | (Query::AssetSpendState { .. }, Answer::AssetSpendState(_))
         | (Query::UcaIdentity { .. }, Answer::UcaIdentity(_)) => true,
+        (Query::UcaNumber { selector, .. }, Answer::UcaNumber(state)) => match state {
+            UcaNumberStateV1::Pending => true,
+            UcaNumberStateV1::Missing { state_root, .. } => *state_root != [0; 32],
+            UcaNumberStateV1::Present {
+                identity,
+                number,
+                state_root,
+                height,
+            } => {
+                *state_root != [0; 32]
+                    && *height > 0
+                    && ordinary_number(*number)
+                    && match selector {
+                        UcaNumberSelectorV1::Identity(expected) => expected == identity,
+                        UcaNumberSelectorV1::Number(expected) => expected == number,
+                    }
+            }
+        },
+        (
+            Query::UcaOriginMaterial {
+                chain_id,
+                genesis,
+                identity,
+                ..
+            }
+            | Query::UcaOriginMaterialAuto {
+                chain_id,
+                genesis,
+                identity,
+            },
+            Answer::UcaOriginMaterial(material),
+        ) => {
+            let expected = match &request.query {
+                Query::UcaOriginMaterial { height, .. } => Some(*height),
+                _ => None,
+            };
+            match material {
+                UcaOriginMaterialV1::Pending | UcaOriginMaterialV1::Missing => true,
+                UcaOriginMaterialV1::Genesis {
+                    origin,
+                    primary_key_digest,
+                } => {
+                    expected.is_none_or(|height| height == 0)
+                        && origin.height == 0
+                        && *primary_key_digest != [0; 32]
+                }
+                UcaOriginMaterialV1::Registration { origin, intent, .. } => {
+                    origin.height != 0
+                        && expected.is_none_or(|height| height == origin.height)
+                        && origin.index == 0
+                        && intent.chain_id == *chain_id
+                        && intent.genesis == *genesis
+                        && &intent.identity == identity
+                }
+            }
+        }
+        (Query::UcaOrigin { selector, .. }, Answer::UcaOrigin(state)) => match state {
+            UcaOriginStateV1::Pending => true,
+            UcaOriginStateV1::Missing { state_root, .. } => *state_root != [0; 32],
+            UcaOriginStateV1::Present {
+                state_root,
+                height,
+                identity,
+                origin,
+            } => {
+                *state_root != [0; 32]
+                    && origin.height <= *height
+                    && match selector {
+                        UcaOriginSelectorV1::Identity(expected) => expected == identity,
+                        UcaOriginSelectorV1::Origin(expected) => expected == origin,
+                    }
+            }
+        },
         (Query::UcaRegistration { .. }, Answer::UcaRegistration(status)) => match status {
             RegistrationStatusV1::Finalized { height, block_hash } => {
                 *height > 0 && *block_hash != [0; 32]
@@ -825,6 +1021,10 @@ pub fn encode(frame: Frame) -> Result<Vec<u8>, &'static str> {
     };
     let mut bytes = if response {
         MAGIC_RESPONSE_V6
+    } else if is_origin(&frame) {
+        MAGIC_UCA_ORIGIN_V15
+    } else if is_number(&frame) {
+        MAGIC_UCA_NUMBER_V14
     } else if is_application_command(&frame) {
         MAGIC_APPLICATION_COMMAND_V13
     } else if is_registration(&frame) {
@@ -872,6 +1072,8 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, &'static str> {
     let state = bytes.starts_with(MAGIC_STATE_V11);
     let registration = bytes.starts_with(MAGIC_REGISTRATION_V12);
     let application_command = bytes.starts_with(MAGIC_APPLICATION_COMMAND_V13);
+    let number = bytes.starts_with(MAGIC_UCA_NUMBER_V14);
+    let origin = bytes.starts_with(MAGIC_UCA_ORIGIN_V15);
     let batch = if bytes.starts_with(MAGIC_V1) {
         false
     } else if bytes.starts_with(MAGIC_V2) {
@@ -883,6 +1085,8 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, &'static str> {
         || archive
         || state
         || registration
+        || number
+        || origin
         || application_command
     {
         false
@@ -909,6 +1113,8 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, &'static str> {
         || is_identity(&frame) != identity
         || is_application(&frame) != application
         || is_registration(&frame) != registration
+        || is_origin(&frame) != origin
+        || is_number(&frame) != number
         || is_application_command(&frame) != application_command
         || is_proposal(&request(&frame).query) != proposal
         || is_archive(&request(&frame).query) != archive
@@ -964,6 +1170,95 @@ mod tests {
                 identity: UcaIdentityIdV1::new("uca:Alice_01.test-id").unwrap(),
             },
         }
+    }
+
+    #[test]
+    fn origin_lookup_binds_direction_identity_and_observation_height() {
+        use crate::uca_number::UcaOriginV1;
+        let identity = UcaIdentityIdV1::new("uca:alice").unwrap();
+        let origin = UcaOriginV1 {
+            height: 22,
+            index: 1,
+        };
+        let request = |selector| Request {
+            query: Query::UcaOrigin {
+                chain_id: 1,
+                genesis: [2; 32],
+                selector,
+            },
+            ..identity_request()
+        };
+        let forward = request(UcaOriginSelectorV1::Identity(identity.clone()));
+        let reverse = request(UcaOriginSelectorV1::Origin(origin));
+        let answer = |height| {
+            Answer::UcaOrigin(UcaOriginStateV1::Present {
+                state_root: [8; 32],
+                height,
+                identity: identity.clone(),
+                origin,
+            })
+        };
+        for (selected, other) in [(&forward, &reverse), (&reverse, &forward)] {
+            let response = Response {
+                request: selected.clone(),
+                answer: answer(23),
+            };
+            let bytes = encode(Frame::Response(response.clone())).unwrap();
+            assert_eq!(decode_response(&bytes, selected).unwrap(), Some(response));
+            assert_eq!(decode_response(&bytes, other).unwrap(), None);
+            assert!(!answer_matches(selected, &answer(21)));
+        }
+        assert!(!answer_matches(
+            &request(UcaOriginSelectorV1::Origin(UcaOriginV1 {
+                index: 0,
+                ..origin
+            })),
+            &answer(23)
+        ));
+    }
+
+    #[test]
+    fn number_lookup_binds_identity_number_request_and_range() {
+        let id = UcaIdentityIdV1::new("uca:alice").unwrap();
+        let number = crate::uca_registration::ORDINARY_UCA_NUMBER_MIN;
+        let request = |selector| Request {
+            query: Query::UcaNumber {
+                chain_id: 1,
+                genesis: [2; 32],
+                selector,
+            },
+            ..identity_request()
+        };
+        let forward = request(UcaNumberSelectorV1::Identity(id.clone()));
+        let reverse = request(UcaNumberSelectorV1::Number(number));
+        let answer = Answer::UcaNumber(UcaNumberStateV1::Present {
+            state_root: [8; 32],
+            height: 7,
+            identity: id.clone(),
+            number,
+        });
+        for (selected, other) in [(&forward, &reverse), (&reverse, &forward)] {
+            let frame = Frame::Request(selected.clone());
+            let mut wire = encode(frame.clone()).unwrap();
+            assert_eq!(decode(&wire).unwrap(), frame);
+            wire[..8].copy_from_slice(MAGIC_IDENTITY_V7);
+            assert!(decode(&wire).is_err());
+            let response = Response {
+                request: selected.clone(),
+                answer: answer.clone(),
+            };
+            let bytes = encode(Frame::Response(response.clone())).unwrap();
+            assert_eq!(decode_response(&bytes, selected).unwrap(), Some(response));
+            assert_eq!(decode_response(&bytes, other).unwrap(), None);
+        }
+        assert!(encode(Frame::Request(request(UcaNumberSelectorV1::Number(
+            number - 1
+        ))))
+        .is_err());
+        assert!(!answer_matches(
+            &request(UcaNumberSelectorV1::Number(number + 1)),
+            &answer
+        ));
     }
 
     #[test]
@@ -1160,6 +1455,61 @@ mod tests {
             let prefix = postcard::to_allocvec(&count).unwrap();
             assert!(postcard::from_bytes::<UcaIdentityIdV1>(&prefix).is_err());
         }
+    }
+
+    #[test]
+    fn auto_origin_material_response_binds_identity_and_domain() {
+        let id = UcaIdentityIdV1::new("original-owner").unwrap();
+        let mut request = identity_request();
+        request.query = Query::UcaOriginMaterialAuto {
+            chain_id: 7,
+            genesis: [3; 32],
+            identity: id.clone(),
+        };
+        let intent = crate::uca_registration::UcaRegistrationIntentV1 {
+            chain_id: 7,
+            genesis: [3; 32],
+            identity: id,
+            primary_key_ref: [1; 32],
+            valid_from_height: 1,
+            valid_until_height: 10,
+        };
+        let material = |intent, height| {
+            Answer::UcaOriginMaterial(UcaOriginMaterialV1::Registration {
+                origin: crate::uca_number::UcaOriginV1 { height, index: 0 },
+                intent,
+                original_number: None,
+            })
+        };
+        let response = |answer| {
+            Frame::Response(Response {
+                request: request.clone(),
+                answer,
+            })
+        };
+        let answer = material(intent.clone(), 3);
+        let wire = encode(response(answer.clone())).unwrap();
+        assert_eq!(
+            decode_response(&wire, &request).unwrap().unwrap().answer,
+            answer
+        );
+        for wrong in [
+            crate::uca_registration::UcaRegistrationIntentV1 {
+                chain_id: 8,
+                ..intent.clone()
+            },
+            crate::uca_registration::UcaRegistrationIntentV1 {
+                genesis: [4; 32],
+                ..intent.clone()
+            },
+            crate::uca_registration::UcaRegistrationIntentV1 {
+                identity: UcaIdentityIdV1::new("other").unwrap(),
+                ..intent.clone()
+            },
+        ] {
+            assert!(encode(response(material(wrong, 3))).is_err());
+        }
+        assert!(encode(response(material(intent, 0))).is_err());
     }
 
     #[test]

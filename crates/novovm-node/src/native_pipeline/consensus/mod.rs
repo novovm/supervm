@@ -15,6 +15,7 @@ pub(crate) mod message_evidence;
 pub mod native;
 pub mod native_lifecycle;
 pub mod progress;
+pub(crate) mod proposal_time;
 pub mod statement;
 pub mod transport;
 pub use chain::{ArchiveBlock, ArchiveRead};

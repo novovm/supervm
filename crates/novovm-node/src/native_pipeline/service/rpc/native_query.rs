@@ -147,6 +147,8 @@ impl RpcLifecycle {
             Query::Status
             | Query::ReceiptProof(_)
             | Query::FinalizedHeader(_)
+            | Query::UcaOriginMaterial { .. }
+            | Query::UcaOriginMaterialAuto { .. }
             | Query::StateNode(_) => self.answer_native_query(query, now),
             Query::Receipt { .. } => {
                 // Expose the location of a durable receipt, never the admission or mempool state.
@@ -230,6 +232,33 @@ impl RpcLifecycle {
                         .map_err(anyhow::Error::msg)?,
                     indexed_height: self.indexed_height,
                 },
+                Query::UcaOriginMaterialAuto {
+                    chain_id,
+                    genesis,
+                    identity,
+                } => {
+                    let domain = self.node.controller.context();
+                    if *chain_id != domain.chain_id || *genesis != domain.genesis_config_commitment
+                    {
+                        Answer::Error(QueryError::Unavailable)
+                    } else {
+                        self.archive_queries.origin_auto(&self.node, identity, now)
+                    }
+                }
+                Query::UcaOriginMaterial {
+                    chain_id,
+                    genesis,
+                    identity,
+                    height,
+                } => {
+                    let domain = self.node.controller.context();
+                    if *chain_id != domain.chain_id || *genesis != domain.genesis_config_commitment
+                    {
+                        Answer::Error(QueryError::Unavailable)
+                    } else {
+                        self.archive_queries.origin(&self.node, identity, *height)
+                    }
+                }
                 Query::ReceiptProof(selector) => {
                     self.archive_queries
                         .answer(&self.node, *selector, ProofKind::AssetReceipt)
@@ -250,6 +279,12 @@ impl RpcLifecycle {
                     }
                 }
                 Query::UcaIdentity {
+                    chain_id, genesis, ..
+                }
+                | Query::UcaNumber {
+                    chain_id, genesis, ..
+                }
+                | Query::UcaOrigin {
                     chain_id, genesis, ..
                 } => {
                     if *chain_id != self.node.template.chain_id
