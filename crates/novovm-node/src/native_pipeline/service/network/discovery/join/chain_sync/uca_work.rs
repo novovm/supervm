@@ -36,6 +36,8 @@ use super::uca_number_proof::MAX_UCA_NUMBER_PROOF_BYTES;
 use super::{hex, wall_ms};
 #[path = "uca_dispatch.rs"]
 mod dispatch;
+#[path = "uca_routes.rs"]
+mod routes;
 pub use dispatch::{dispatch_uca_proofs, probe_uca_proof_workers};
 
 const CONTROL_BYTES: usize = 1024 * 1024;
@@ -108,7 +110,10 @@ fn with_sdk<T>(
 #[serde(deny_unknown_fields)]
 struct WorkerConfig {
     state: PathBuf,
-    bind: SocketAddr,
+    #[serde(default)]
+    bind: Option<SocketAddr>,
+    #[serde(default)]
+    publish_to_discovery: bool,
     stop: PathBuf,
     lease_seconds: std::num::NonZeroU64,
     dispatchers: Vec<Vec<u8>>,
@@ -252,18 +257,20 @@ pub fn run_uca_proof_worker(
     config_sha256: &str,
 ) -> Result<()> {
     let config: WorkerConfig = pinned(config_path, config_sha256)?;
-    let ip = config.bind.ip();
+    let ip = config
+        .bind
+        .map(|address| address.ip())
+        .filter(|ip| !ip.is_unspecified());
     ensure!(
         config.state.is_absolute()
             && config.stop.is_absolute()
-            && !ip.is_unspecified()
-            && !ip.is_multicast()
+            && ip.is_none_or(|ip| !ip.is_multicast())
             && !config.dispatchers.is_empty()
             && config
                 .dispatchers
                 .iter()
                 .all(|key| key.len() == MLDSA65_PUBLIC_KEY_BYTES),
-        "explicit worker directory, bind, stop marker and authorized dispatchers required"
+        "explicit worker directory, stop marker and authorized dispatchers required"
     );
     ensure!(
         super::super::read_snapshot::plain_directory(&config.state),
@@ -271,9 +278,15 @@ pub fn run_uca_proof_worker(
     );
     let directory = config.state.canonicalize()?;
     let locator_path = directory.join("worker.json");
+    let directory_locator = directory.join("worker-discovery.json");
     let _owner = local_locator::lock(&locator_path)?;
     let profile = read_installed_profile(profile_path, Some(profile_sha256))?;
     profile.verification_domain()?;
+    let discovery_base = profile_base(profile_path)?.to_path_buf();
+    ensure!(
+        !config.publish_to_discovery || !profile.relays.is_empty(),
+        "automatic worker rendezvous requires a release-approved relay"
+    );
     let pins = profile.pins();
     let identity = client_identity(
         &installed_state_base()?,
@@ -289,10 +302,12 @@ pub fn run_uca_proof_worker(
         "worker and dispatcher use separate identities"
     );
     let resources = ServiceConcurrencyV1::from_host();
-    let carrier = profile
+    let mut carrier = profile
         .carrier_config()?
-        .with_bind_address(config.bind)?
         .with_service_concurrency(resources.clone());
+    if let Some(bind) = config.bind {
+        carrier = carrier.with_bind_address(bind)?;
+    }
     let worker = Arc::new(Worker {
         directory,
         profile: profile_path.canonicalize()?,
@@ -322,24 +337,40 @@ pub fn run_uca_proof_worker(
             };
             let result = owner.with_continuous_service_v4(|| Ok(()), |scope| {
                 super::super::boxed_read(|| async move {
-                    let mut address = scope.address()?;
-                    address.direct.retain(|candidate| candidate.ip() == ip);
-                    ensure!(!address.direct.is_empty() || !address.relays.is_empty(), "worker has no approved locator route");
                     let instance = rand::random();
                     let publish = async {
-                        let mut tick = tokio::time::interval(lease / 2);
-                        let mut previous = 0u64;
+                        let mut current = scope.service_address()?;
+                        let mut published = None;
+                        let mut renew_at = Instant::now();
+                        let mut previous = previous_worker_sequence(&locator_path, &identity, pins)?;
                         loop {
-                            tick.tick().await;
-                            let now = wall_ms()?;
-                            let sequence = now.max(previous.saturating_add(1));
-                            let endpoint = IrohServiceEndpointV1 {instance, address: address.clone()};
-                            let signed = sign_relay_record_v1(
-                                &identity, native_locator_id_v1(pins), vec![endpoint.endpoint()?],
-                                now, now.checked_add(lease_ms).context("UCA worker lease overflow")?, sequence,
-                            )?;
-                            staged_proof_file(&locator_path, &serde_json::to_vec(&signed)?)?.persist(&locator_path)?;
-                            previous = sequence;
+                            let mut address = current.clone();
+                            if let Some(ip) = ip {
+                                address.direct.retain(|candidate| candidate.ip() == ip);
+                            }
+                            if address.direct.is_empty() && address.relays.is_empty() {
+                                // An old signed lease can expire while the owner remains alive.
+                                published = None;
+                                current = scope.service_address_changed(&current).await?;
+                                continue;
+                            }
+                            if published.as_ref() != Some(&address) || Instant::now() >= renew_at {
+                                let now = wall_ms()?;
+                                let sequence = now.max(previous.checked_add(1).context("UCA worker locator sequence overflow")?);
+                                let endpoint = IrohServiceEndpointV1 {instance, address: address.clone()};
+                                let signed = sign_relay_record_v1(
+                                    &identity, native_locator_id_v1(pins), vec![endpoint.endpoint()?],
+                                    now, now.checked_add(lease_ms).context("UCA worker lease overflow")?, sequence,
+                                )?;
+                                staged_proof_file(&locator_path, &serde_json::to_vec(&signed)?)?.persist(&locator_path)?;
+                                previous = sequence;
+                                renew_at = Instant::now().checked_add(lease / 2).context("UCA worker renewal deadline overflow")?;
+                                published = Some(address);
+                            }
+                            current = tokio::select! {
+                                address = scope.service_address_changed(&current) => address?,
+                                _ = tokio::time::sleep_until(renew_at.into()) => scope.service_address()?,
+                            };
                         }
                     };
                     let stop = async {
@@ -348,8 +379,18 @@ pub fn run_uca_proof_worker(
                         }
                         Ok(())
                     };
+                    let directory = async {
+                        if config.publish_to_discovery {
+                            routes::publish_worker_routes(
+                                scope, &identity, &profile, &discovery_base, &directory_locator, instance, lease_ms,
+                            ).await
+                        } else {
+                            std::future::pending().await
+                        }
+                    };
                     let result = tokio::select! {
                         result = publish => result,
+                        result = directory => result,
                         result = stop => result,
                         result = serve(scope, identity.clone(), pins, ingress, None) => result,
                     };
@@ -361,4 +402,25 @@ pub fn run_uca_proof_worker(
             result.and(closed)
         })
     )
+}
+
+fn previous_worker_sequence(
+    path: &Path,
+    identity: &novovm_network::product_overlay::TransportIdentity,
+    pins: (u64, [u8; 32], [u8; 32]),
+) -> Result<u64> {
+    use novovm_network::product_directory::{validate_relay_record_v1, PeerSignedRelayRecordV1};
+    let bytes = match read_cache_file(path, CONTROL_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let record: PeerSignedRelayRecordV1 = serde_json::from_slice(&bytes)?;
+    ensure!(
+        record.relay_public_key == identity.public_key()
+            && record.record_id == native_locator_id_v1(pins),
+        "previous worker locator differs from installed identity or chain"
+    );
+    validate_relay_record_v1(&record, record.issued_at_ms, identity)?;
+    Ok(record.sequence)
 }

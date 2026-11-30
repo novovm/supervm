@@ -3,6 +3,7 @@ use super::*;
 use crate::native_pipeline::consensus::native::MessageDomain;
 use crate::native_pipeline::service::client::operator::receipt_proof::Download;
 use crate::native_pipeline::service::network::{
+    discovery::join::Profile,
     query_carrier::{connect_route_observed, QuerySession},
     CarrierStreamV1,
 };
@@ -35,8 +36,11 @@ struct DispatchConfig {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorkerPin {
-    locator: PathBuf,
+    #[serde(default)]
+    locator: Option<PathBuf>,
     transport_sha256: String,
+    #[serde(default)]
+    discovery_transport_key: Option<Vec<u8>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -80,6 +84,8 @@ struct Coordinator {
     batch: RefCell<Batch>,
     profile: PathBuf,
     profile_pin: String,
+    discovery_profile: Rc<Profile>,
+    discovery_base: PathBuf,
     domain: MessageDomain,
     identity: TransportIdentity,
     deadline: Instant,
@@ -108,7 +114,7 @@ pub fn dispatch_uca_proofs(
     );
     let state = config.state.canonicalize()?;
     let _writer = local_locator::lock(&state.join("dispatch.json"))?;
-    let profile = read_installed_profile(profile_path, Some(profile_sha256))?;
+    let profile = Rc::new(read_installed_profile(profile_path, Some(profile_sha256))?);
     let (domain, _) = profile.verification_domain()?;
     let identity = client_identity(
         &installed_state_base()?,
@@ -169,6 +175,8 @@ pub fn dispatch_uca_proofs(
         batch: RefCell::new(batch),
         profile: profile_path.canonicalize()?,
         profile_pin: profile_sha256.to_owned(),
+        discovery_profile: profile.clone(),
+        discovery_base: profile_base(profile_path)?.to_path_buf(),
         domain,
         identity,
         deadline: started
@@ -241,14 +249,22 @@ fn validate_worker_pins(workers: &[WorkerPin]) -> Result<BTreeSet<String>> {
     let mut pins = BTreeSet::new();
     for worker in workers {
         ensure!(
-            worker.locator.is_absolute()
+            worker
+                .locator
+                .as_ref()
+                .is_none_or(|path| path.is_absolute())
+                && (worker.locator.is_some() || worker.discovery_transport_key.is_some())
+                && worker.discovery_transport_key.as_ref().is_none_or(|key| {
+                    key.len() == MLDSA65_PUBLIC_KEY_BYTES
+                        && format!("{:x}", Sha256::digest(key)) == worker.transport_sha256
+                })
                 && worker.transport_sha256.len() == 64
                 && worker
                     .transport_sha256
                     .bytes()
                     .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
                 && pins.insert(worker.transport_sha256.clone()),
-            "UCA worker locator and unique transport SHA-256 required"
+            "authorized UCA worker locator or discovery key and unique transport SHA-256 required"
         );
     }
     Ok(pins)
@@ -258,9 +274,8 @@ fn verified_worker(
     pin: &WorkerPin,
     domain: &MessageDomain,
     identity: &TransportIdentity,
+    record: PeerSignedRelayRecordV1,
 ) -> Result<(IrohAddressV1, Vec<u8>)> {
-    let record: PeerSignedRelayRecordV1 =
-        serde_json::from_slice(&read_cache_file(&pin.locator, 64 * 1024)?)?;
     let pins = (domain.chain_id, domain.genesis, domain.protocol);
     ensure!(
         record.record_id == native_locator_id_v1(pins)
@@ -272,21 +287,120 @@ fn verified_worker(
     Ok((address, record.relay_public_key))
 }
 
-#[derive(Default)]
-struct HandshakeTrace(Mutex<Vec<(&'static str, u64)>>);
+struct WorkerRouteContext<'scope, 'inputs> {
+    scope: &'scope IrohScopeV1,
+    profile: &'inputs Profile,
+    base: &'inputs Path,
+    domain: &'inputs MessageDomain,
+    identity: &'inputs TransportIdentity,
+}
+
+impl<'scope> WorkerRouteContext<'scope, '_> {
+    async fn connect(
+        &self,
+        pin: &WorkerPin,
+        deadline: Instant,
+        trace: &HandshakeTrace,
+    ) -> Result<(CarrierStreamV1<'scope>, BoundSecureChannelV1)> {
+        let discovery_error = if let Some(key) = pin.discovery_transport_key.as_deref() {
+            trace.record("directory_lookup_started");
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let lookup = routes::lookup_worker_route(
+                self.scope,
+                self.profile,
+                self.base,
+                self.identity,
+                key,
+                remaining / 2,
+            )
+            .await;
+            let result = async {
+                let (address, peer) = verified_worker(pin, self.domain, self.identity, lookup?)?;
+                trace.record("directory_locator_verified");
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let budget = if pin.locator.is_some() {
+                    remaining / 2
+                } else {
+                    remaining
+                };
+                observed_worker_connect(
+                    self.scope,
+                    &address,
+                    &peer,
+                    self.identity.clone(),
+                    self.domain,
+                    budget,
+                    trace,
+                )
+                .await
+            }
+            .await;
+            match result {
+                Ok(connected) => return Ok(connected),
+                Err(error) if pin.locator.is_none() => {
+                    return Err(error)
+                        .context("connecting UCA worker through authenticated discovery");
+                }
+                Err(error) => Some(error),
+            }
+        } else {
+            None
+        };
+        let connected = async {
+            let path = pin
+                .locator
+                .as_ref()
+                .context("UCA worker has no installed locator file")?;
+            let record = serde_json::from_slice(&read_cache_file(path, 64 * 1024)?)?;
+            let (address, peer) = verified_worker(pin, self.domain, self.identity, record)?;
+            trace.record("file_locator_verified");
+            observed_worker_connect(
+                self.scope,
+                &address,
+                &peer,
+                self.identity.clone(),
+                self.domain,
+                deadline.saturating_duration_since(Instant::now()),
+                trace,
+            )
+            .await
+        }
+        .await;
+        connected.map_err(|error| match discovery_error {
+            Some(discovery) => error.context(format!(
+                "authenticated directory route failed: {discovery:#}"
+            )),
+            None => error,
+        })
+    }
+}
+
+struct HandshakeTrace {
+    started: Instant,
+    events: Mutex<Vec<(&'static str, u64)>>,
+}
+
+impl Default for HandshakeTrace {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            events: Mutex::default(),
+        }
+    }
+}
 
 impl HandshakeTrace {
-    fn record(&self, step: &'static str, start: Instant) {
-        if let Ok(mut events) = self.0.lock() {
+    fn record(&self, step: &'static str) {
+        if let Ok(mut events) = self.events.lock() {
             events.push((
                 step,
-                u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             ));
         }
     }
 
     fn snapshot(&self) -> Vec<(&'static str, u64)> {
-        self.0
+        self.events
             .lock()
             .map(|events| events.clone())
             .unwrap_or_default()
@@ -302,11 +416,10 @@ async fn observed_worker_connect<'a>(
     budget: Duration,
     trace: &HandshakeTrace,
 ) -> Result<(CarrierStreamV1<'a>, BoundSecureChannelV1)> {
-    let start = Instant::now();
     tokio::time::timeout(
         budget,
         connect_route_observed(scope, address, peer, identity, domain, |step| {
-            trace.record(step, start);
+            trace.record(step);
         }),
     )
     .await
@@ -329,7 +442,7 @@ pub fn probe_uca_proof_workers(
         config.attempt_seconds <= config.deadline_seconds,
         "invalid UCA probe deadline"
     );
-    let profile = read_installed_profile(profile_path, Some(profile_sha256))?;
+    let profile = Rc::new(read_installed_profile(profile_path, Some(profile_sha256))?);
     let (domain, _) = profile.verification_domain()?;
     let identity = client_identity(
         &installed_state_base()?,
@@ -338,6 +451,7 @@ pub fn probe_uca_proof_workers(
         false,
     )?;
     let mut carrier = profile.carrier_config()?;
+    let base = Rc::new(profile_base(profile_path)?.to_path_buf());
     if let Some(bind) = config.bind {
         carrier = carrier.with_bind_address(bind)?;
     }
@@ -358,8 +472,12 @@ pub fn probe_uca_proof_workers(
                     let owner = owner.clone();
                     let domain = domain.clone();
                     let identity = identity.clone();
+                    let profile = profile.clone();
+                    let base = base.clone();
                     pending.spawn_local(super::super::super::boxed_read(|| {
-                        probe_one_worker(owner, pin, domain, identity, deadline, each)
+                        probe_one_worker(
+                            owner, pin, domain, identity, profile, base, deadline, each,
+                        )
                     }));
                 }
                 let mut reports = Vec::new();
@@ -383,30 +501,31 @@ async fn probe_one_worker(
     pin: WorkerPin,
     domain: MessageDomain,
     identity: TransportIdentity,
+    profile: Rc<Profile>,
+    base: Rc<PathBuf>,
     deadline: Instant,
     each: Duration,
 ) -> serde_json::Value {
     let trace = Arc::new(HandshakeTrace::default());
     let seen = trace.clone();
     let result: Result<UcaProofStatus> = super::super::super::boxed_read(|| async {
-        let (address, peer) = verified_worker(&pin, &domain, &identity)?;
+        let worker = pin.clone();
         owner
             .with_continuous_service_v4(
                 || Ok(()),
                 move |scope| {
                     super::super::super::boxed_read(|| async move {
                         let now = Instant::now();
-                let attempt = now + each.min(deadline.saturating_duration_since(now));
-                        let (mut stream, channel) = observed_worker_connect(
+                        let attempt = now + each.min(deadline.saturating_duration_since(now));
+                        let context = WorkerRouteContext {
                             scope,
-                            &address,
-                            &peer,
-                            identity,
-                            &domain,
-                            attempt.saturating_duration_since(Instant::now()),
-                            &seen,
-                        )
-                        .await?;
+                            profile: &profile,
+                            base: &base,
+                            domain: &domain,
+                            identity: &identity,
+                        };
+                        let (mut stream, channel) =
+                            context.connect(&worker, attempt, &seen).await?;
                         let mut session = QuerySession::attach(&mut stream, channel, domain)?;
                         let result = ask(
                             &mut session,
@@ -456,7 +575,7 @@ async fn drive_worker(owner: Rc<IrohEndpointOwnerV1>, coord: Rc<Coordinator>, pi
     let key = &pin.transport_sha256;
     while Instant::now() < coord.deadline && coord.batch.borrow().completed.len() < coord.total {
         let outcome = super::super::super::boxed_read(|| async {
-            let (address, peer) = verified_worker(&pin, &coord.domain, &coord.identity)?;
+            let worker = pin.clone();
             let coord = coord.clone();
             let key = key.clone();
             owner
@@ -464,19 +583,21 @@ async fn drive_worker(owner: Rc<IrohEndpointOwnerV1>, coord: Rc<Coordinator>, pi
                     || Ok(()),
                     move |scope| {
                         super::super::super::boxed_read(|| async move {
-                            let budget = coord
-                                .attempt
-                                .min(coord.deadline.saturating_duration_since(Instant::now()));
-                            let (mut stream, channel) = observed_worker_connect(
+                            let now = Instant::now();
+                            let attempt = now
+                                + coord
+                                    .attempt
+                                    .min(coord.deadline.saturating_duration_since(now));
+                            let context = WorkerRouteContext {
                                 scope,
-                                &address,
-                                &peer,
-                                coord.identity.clone(),
-                                &coord.domain,
-                                budget,
-                                &HandshakeTrace::default(),
-                            )
-                            .await?;
+                                profile: &coord.discovery_profile,
+                                base: &coord.discovery_base,
+                                domain: &coord.domain,
+                                identity: &coord.identity,
+                            };
+                            let (mut stream, channel) = context
+                                .connect(&worker, attempt, &HandshakeTrace::default())
+                                .await?;
                             let mut session =
                                 QuerySession::attach(&mut stream, channel, coord.domain.clone())?;
                             let mut running = BTreeMap::new();
