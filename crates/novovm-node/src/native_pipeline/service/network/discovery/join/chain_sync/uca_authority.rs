@@ -1,7 +1,7 @@
 //! Produce and independently verify a portable UCA authority receipt.
 use super::{
-    cached_header_paths, checkpoint_root, checkpoint_validity, minimum_checkpoint, profile_base,
-    read_installed_profile, validate_parent, verify_cached_header, wall_ms, FinalityVerifier,
+    cached_header_paths, checkpoint_root, minimum_checkpoint, profile_base, read_installed_profile,
+    state_tip_readiness, validate_parent, verify_cached_header, wall_ms, FinalityVerifier,
     ParentPoint,
 };
 use crate::native_pipeline::{
@@ -106,7 +106,6 @@ impl InstalledUcaAuthority {
         let (domain, anchor) = profile.verification_domain()?;
         validate_parent(&anchor)?;
         let minimum = minimum_checkpoint(&profile);
-        checkpoint_validity(minimum, wall_ms()?)?;
         let library = profile_base(profile_path)?
             .join(&profile.library)
             .canonicalize()?;
@@ -255,10 +254,14 @@ impl InstalledUcaAuthority {
         Ok(accepted)
     }
 
+    // Historical evidence is authenticated through the installed pin in certified_head.
     fn check_freshness(&self, accepted: AcceptedHead, policy: EvidencePolicy) -> Result<()> {
+        let EvidencePolicy::Current(max_age_ms) = policy else {
+            return Ok(());
+        };
         let now = wall_ms()?;
-        checkpoint_validity(self.minimum, now)?;
-        if let EvidencePolicy::Current(Some(max_age_ms)) = policy {
+        state_tip_readiness(self.minimum, accepted.point.height, now)?;
+        if let Some(max_age_ms) = max_age_ms {
             ensure!(
                 now.checked_sub(accepted.timestamp_ms)
                     .is_some_and(|age| age <= max_age_ms.get()),

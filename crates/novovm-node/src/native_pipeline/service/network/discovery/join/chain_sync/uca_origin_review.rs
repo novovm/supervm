@@ -76,7 +76,6 @@ pub fn export(
     let (domain, anchor) = profile.verification_domain()?;
     validate_parent(&anchor)?;
     let minimum = minimum_checkpoint(&profile);
-    checkpoint_validity(minimum, wall_ms()?)?;
     input.registration.signing_bytes()?;
     ensure!(
         (input.registration.chain_id, input.registration.genesis)
@@ -188,7 +187,6 @@ pub fn export(
         claim,
     )?;
     let file = staged_proof_file(output, &bytes)?;
-    checkpoint_validity(minimum, wall_ms()?)?;
     file.persist_noclobber(output)?;
     Ok(
         serde_json::json!({"operation":"claim-uca-origin","signed":false,"submitted":false,"origin_evidence":evidence,
