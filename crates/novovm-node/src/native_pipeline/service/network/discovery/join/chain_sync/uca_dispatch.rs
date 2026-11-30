@@ -2,11 +2,15 @@
 use super::*;
 use crate::native_pipeline::consensus::native::MessageDomain;
 use crate::native_pipeline::service::client::operator::receipt_proof::Download;
-use crate::native_pipeline::service::network::query_carrier::{connect_route, QuerySession};
+use crate::native_pipeline::service::network::{
+    query_carrier::{connect_route_observed, QuerySession},
+    CarrierStreamV1,
+};
 use novovm_network::{
-    iroh_transport::IrohEndpointOwnerV1,
+    iroh_transport::{IrohAddressV1, IrohEndpointOwnerV1, IrohScopeV1},
     product_directory::{validate_relay_record_v1, PeerSignedRelayRecordV1},
     product_overlay::TransportIdentity,
+    transport_binding::BoundSecureChannelV1,
 };
 use std::{
     cell::RefCell,
@@ -24,6 +28,7 @@ struct DispatchConfig {
     deadline_seconds: NonZeroU64,
     attempt_seconds: NonZeroU64,
     workers: Vec<WorkerPin>,
+    #[serde(default)]
     jobs: Vec<ProofSpec>,
 }
 
@@ -96,19 +101,7 @@ pub fn dispatch_uca_proofs(
             && config.attempt_seconds <= config.deadline_seconds,
         "explicit UCA dispatcher state, workers, jobs and deadlines required"
     );
-    let mut pins = BTreeSet::new();
-    for worker in &config.workers {
-        ensure!(
-            worker.locator.is_absolute()
-                && worker.transport_sha256.len() == 64
-                && worker
-                    .transport_sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-                && pins.insert(worker.transport_sha256.clone()),
-            "UCA worker locator and unique transport SHA-256 required"
-        );
-    }
+    let pins = validate_worker_pins(&config.workers)?;
     ensure!(
         super::super::super::read_snapshot::plain_directory(&config.state),
         "dispatcher state directory must be plain"
@@ -240,6 +233,206 @@ pub fn dispatch_uca_proofs(
     }))
 }
 
+fn validate_worker_pins(workers: &[WorkerPin]) -> Result<BTreeSet<String>> {
+    ensure!(
+        !workers.is_empty(),
+        "at least one authorized UCA worker is required"
+    );
+    let mut pins = BTreeSet::new();
+    for worker in workers {
+        ensure!(
+            worker.locator.is_absolute()
+                && worker.transport_sha256.len() == 64
+                && worker
+                    .transport_sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                && pins.insert(worker.transport_sha256.clone()),
+            "UCA worker locator and unique transport SHA-256 required"
+        );
+    }
+    Ok(pins)
+}
+
+fn verified_worker(
+    pin: &WorkerPin,
+    domain: &MessageDomain,
+    identity: &TransportIdentity,
+) -> Result<(IrohAddressV1, Vec<u8>)> {
+    let record: PeerSignedRelayRecordV1 =
+        serde_json::from_slice(&read_cache_file(&pin.locator, 64 * 1024)?)?;
+    let pins = (domain.chain_id, domain.genesis, domain.protocol);
+    ensure!(
+        record.record_id == native_locator_id_v1(pins)
+            && format!("{:x}", Sha256::digest(&record.relay_public_key)) == pin.transport_sha256,
+        "UCA worker locator does not match the installed worker pin"
+    );
+    validate_relay_record_v1(&record, wall_ms()?, identity)?;
+    let address = IrohServiceEndpointV1::from_record(&record)?.address;
+    Ok((address, record.relay_public_key))
+}
+
+#[derive(Default)]
+struct HandshakeTrace(Mutex<Vec<(&'static str, u64)>>);
+
+impl HandshakeTrace {
+    fn record(&self, step: &'static str, start: Instant) {
+        if let Ok(mut events) = self.0.lock() {
+            events.push((
+                step,
+                u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ));
+        }
+    }
+
+    fn snapshot(&self) -> Vec<(&'static str, u64)> {
+        self.0
+            .lock()
+            .map(|events| events.clone())
+            .unwrap_or_default()
+    }
+}
+
+async fn observed_worker_connect<'a>(
+    scope: &'a IrohScopeV1,
+    address: &IrohAddressV1,
+    peer: &[u8],
+    identity: TransportIdentity,
+    domain: &MessageDomain,
+    budget: Duration,
+    trace: &HandshakeTrace,
+) -> Result<(CarrierStreamV1<'a>, BoundSecureChannelV1)> {
+    let start = Instant::now();
+    tokio::time::timeout(
+        budget,
+        connect_route_observed(scope, address, peer, identity, domain, |step| {
+            trace.record(step, start);
+        }),
+    )
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|result| result)
+    .with_context(|| format!("UCA worker handshake stages (ms) {:?}", trace.snapshot()))
+}
+
+/// Queries the authorized worker's capacity over the same carrier as dispatch.
+/// Does not open a proof cache, submit work or create transport credentials.
+pub fn probe_uca_proof_workers(
+    profile_path: &Path,
+    profile_sha256: &str,
+    config_path: &Path,
+    config_sha256: &str,
+) -> Result<serde_json::Value> {
+    let config: DispatchConfig = pinned(config_path, config_sha256)?;
+    validate_worker_pins(&config.workers)?;
+    ensure!(
+        config.attempt_seconds <= config.deadline_seconds,
+        "invalid UCA probe deadline"
+    );
+    let profile = read_installed_profile(profile_path, Some(profile_sha256))?;
+    let (domain, _) = profile.verification_domain()?;
+    let identity = client_identity(
+        &installed_state_base()?,
+        profile_base(profile_path)?,
+        &profile,
+        false,
+    )?;
+    let mut carrier = profile.carrier_config()?;
+    if let Some(bind) = config.bind {
+        carrier = carrier.with_bind_address(bind)?;
+    }
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(config.deadline_seconds.get()))
+        .context("invalid UCA probe deadline")?;
+    let each = Duration::from_secs(config.attempt_seconds.get());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(super::super::super::boxed_read(|| async move {
+        let owner = Rc::new(bind_carrier(carrier).await?);
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(super::super::super::boxed_read(|| async {
+                let mut pending = tokio::task::JoinSet::new();
+                for pin in config.workers {
+                    let owner = owner.clone();
+                    let domain = domain.clone();
+                    let identity = identity.clone();
+                    pending.spawn_local(super::super::super::boxed_read(|| {
+                        probe_one_worker(owner, pin, domain, identity, deadline, each)
+                    }));
+                }
+                let mut reports = Vec::new();
+                while let Some(report) = pending.join_next().await {
+                    reports.push(report?);
+                }
+                reports.sort_by(|a, b| {
+                    a["worker_transport_sha256"]
+                        .as_str()
+                        .cmp(&b["worker_transport_sha256"].as_str())
+                });
+                owner.close().await?;
+                Ok(serde_json::json!({"workers": reports}))
+            }))
+            .await
+    }))
+}
+
+async fn probe_one_worker(
+    owner: Rc<IrohEndpointOwnerV1>,
+    pin: WorkerPin,
+    domain: MessageDomain,
+    identity: TransportIdentity,
+    deadline: Instant,
+    each: Duration,
+) -> serde_json::Value {
+    let trace = Arc::new(HandshakeTrace::default());
+    let seen = trace.clone();
+    let result: Result<UcaProofStatus> = super::super::super::boxed_read(|| async {
+        let (address, peer) = verified_worker(&pin, &domain, &identity)?;
+        owner
+            .with_continuous_service_v4(
+                || Ok(()),
+                move |scope| {
+                    super::super::super::boxed_read(|| async move {
+                        let now = Instant::now();
+                let attempt = now + each.min(deadline.saturating_duration_since(now));
+                        let (mut stream, channel) = observed_worker_connect(
+                            scope,
+                            &address,
+                            &peer,
+                            identity,
+                            &domain,
+                            attempt.saturating_duration_since(Instant::now()),
+                            &seen,
+                        )
+                        .await?;
+                        let mut session = QuerySession::attach(&mut stream, channel, domain)?;
+                        let result = ask(
+                            &mut session,
+                            UcaProofRequest::Capacity,
+                            attempt.saturating_duration_since(Instant::now()),
+                        )
+                        .await
+                        .context("querying UCA worker capacity")?;
+                        match result {
+                            Some(status @ UcaProofStatus::Capacity { .. }) => Ok(status),
+                            _ => anyhow::bail!("worker did not return available capacity"),
+                        }
+                    })
+                },
+            )
+            .await
+    })
+    .await;
+    serde_json::json!({
+        "worker_transport_sha256": pin.transport_sha256,
+        "handshake_stages_ms": trace.snapshot(),
+        "capacity": result.as_ref().ok(),
+        "error": result.err().map(|error| format!("{error:#}")),
+    })
+}
+
 fn reserve_workflow(state: &Path, request: &[u8; 32], id: &[u8; 32]) -> Result<()> {
     let path = state.join(format!("{}.request", hex(request)));
     match read_cache_file(&path, 32) {
@@ -263,21 +456,7 @@ async fn drive_worker(owner: Rc<IrohEndpointOwnerV1>, coord: Rc<Coordinator>, pi
     let key = &pin.transport_sha256;
     while Instant::now() < coord.deadline && coord.batch.borrow().completed.len() < coord.total {
         let outcome = super::super::super::boxed_read(|| async {
-            let record: PeerSignedRelayRecordV1 =
-                serde_json::from_slice(&read_cache_file(&pin.locator, 64 * 1024)?)?;
-            let now = wall_ms()?;
-            let pins = (
-                coord.domain.chain_id,
-                coord.domain.genesis,
-                coord.domain.protocol,
-            );
-            ensure!(
-                record.record_id == native_locator_id_v1(pins)
-                    && format!("{:x}", Sha256::digest(&record.relay_public_key)) == *key,
-                "UCA worker locator does not match the installed worker pin"
-            );
-            validate_relay_record_v1(&record, now, &coord.identity)?;
-            let address = IrohServiceEndpointV1::from_record(&record)?.address;
+            let (address, peer) = verified_worker(&pin, &coord.domain, &coord.identity)?;
             let coord = coord.clone();
             let key = key.clone();
             owner
@@ -288,17 +467,16 @@ async fn drive_worker(owner: Rc<IrohEndpointOwnerV1>, coord: Rc<Coordinator>, pi
                             let budget = coord
                                 .attempt
                                 .min(coord.deadline.saturating_duration_since(Instant::now()));
-                            let (mut stream, channel) = tokio::time::timeout(
+                            let (mut stream, channel) = observed_worker_connect(
+                                scope,
+                                &address,
+                                &peer,
+                                coord.identity.clone(),
+                                &coord.domain,
                                 budget,
-                                connect_route(
-                                    scope,
-                                    &address,
-                                    &record.relay_public_key,
-                                    coord.identity.clone(),
-                                    &coord.domain,
-                                ),
+                                &HandshakeTrace::default(),
                             )
-                            .await??;
+                            .await?;
                             let mut session =
                                 QuerySession::attach(&mut stream, channel, coord.domain.clone())?;
                             let mut running = BTreeMap::new();

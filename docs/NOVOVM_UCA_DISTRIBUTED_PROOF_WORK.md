@@ -17,6 +17,7 @@
 ```text
 novovm-native-client <profile> uca-proof-peer-identity <profile-sha256>
 novovm-native-client <profile> run-uca-proof-worker <profile-sha256> <worker.json> <worker-sha256>
+novovm-native-client <profile> probe-uca-proof-workers <profile-sha256> <dispatch.json> <dispatch-sha256>
 novovm-native-client <profile> dispatch-uca-proofs <profile-sha256> <dispatch.json> <dispatch-sha256>
 ```
 
@@ -40,3 +41,8 @@ P50/P95/P99。
 请求中重复运行真实 AOEM 出证并独立验真。输出的 `.proof` 文件可由一个无工作节点
 连线的客户端再运行 `verify-uca-origin` 验证。H14 的归档证书和状态根保持原值，
 本地必须持有有效且独立审核的检查点配置。
+
+在出证前，可用同一份分派配置运行 `probe-uca-proof-workers`。`jobs` 可省略；
+探针使用已有的协调端传输身份和同一认证载体，仅询问工作节点容量。回执给出
+QUIC 候选、QUIC 建连、流就绪、对端身份认证和链域选择的阶段时间。
+其中 `local_relay_connected` 仅观测本地中继连接，对端可达性以认证后的容量答复为准。

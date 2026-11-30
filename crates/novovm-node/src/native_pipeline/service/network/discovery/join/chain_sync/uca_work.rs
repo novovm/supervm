@@ -36,7 +36,7 @@ use super::uca_number_proof::MAX_UCA_NUMBER_PROOF_BYTES;
 use super::{hex, wall_ms};
 #[path = "uca_dispatch.rs"]
 mod dispatch;
-pub use dispatch::dispatch_uca_proofs;
+pub use dispatch::{dispatch_uca_proofs, probe_uca_proof_workers};
 
 const CONTROL_BYTES: usize = 1024 * 1024;
 

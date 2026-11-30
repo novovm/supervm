@@ -303,9 +303,41 @@ pub(super) async fn connect_route<'a>(
     identity: TransportIdentity,
     domain: &MessageDomain,
 ) -> Result<(CarrierStreamV1<'a>, BoundSecureChannelV1)> {
+    connect_route_observed(scope, route, peer, identity, domain, |_| {}).await
+}
+
+pub(super) async fn connect_route_observed<'a>(
+    scope: &'a IrohScopeV1,
+    route: &IrohAddressV1,
+    peer: &[u8],
+    identity: TransportIdentity,
+    domain: &MessageDomain,
+    observe: impl Fn(&'static str) + Send + Sync,
+) -> Result<(CarrierStreamV1<'a>, BoundSecureChannelV1)> {
+    use novovm_network::iroh_transport::IrohConnectProgressV1;
     let pins = (domain.chain_id, domain.genesis, domain.protocol);
-    let mut stream: CarrierStreamV1<'_> = scope.connect(route).await?.into();
-    stream.write_frame(ENTRY).await?;
+    let mut stream: CarrierStreamV1<'_> = scope
+        .connect_observed(route, |progress| {
+            observe(match progress {
+                IrohConnectProgressV1::Started => "carrier_started",
+                IrohConnectProgressV1::DialStarted => "quic_dial_started",
+                IrohConnectProgressV1::AddressReady => "quic_candidate_resolved",
+                IrohConnectProgressV1::QuicReady => "quic_ready",
+                IrohConnectProgressV1::StreamReady => "carrier_stream_ready",
+                IrohConnectProgressV1::Retained => "carrier_stream_retained",
+                IrohConnectProgressV1::RelayConnected => "local_relay_connected",
+                IrohConnectProgressV1::RelayBackoff => "local_relay_backoff",
+                IrohConnectProgressV1::RelayUnavailable => "local_relay_unavailable",
+            });
+        })
+        .await
+        .context("connecting native query carrier")?
+        .into();
+    stream
+        .write_frame(ENTRY)
+        .await
+        .context("writing native query entry")?;
+    observe("query_entry_written");
     let mut channel = authenticate_structured_bound_session_observed(
         &mut stream,
         &identity,
@@ -314,8 +346,13 @@ pub(super) async fn connect_route<'a>(
         &mut HandshakeReplayCacheV1::new(8),
         &mut |_, _| Ok(()),
     )
-    .await?;
-    select_chain_service(&mut stream, &mut channel, SELECTOR, pins, true).await?;
+    .await
+    .context("authenticating native query peer")?;
+    observe("peer_authenticated");
+    select_chain_service(&mut stream, &mut channel, SELECTOR, pins, true)
+        .await
+        .context("selecting native query chain domain")?;
+    observe("chain_selected");
     Ok((stream, channel))
 }
 
