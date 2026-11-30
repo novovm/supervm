@@ -26,7 +26,8 @@ ML-DSA-65 transport 公钥字节数组。工作目录由运营者限制访问。
 自己的安装数据根和 transport custody，通过启动配置选择本地 AOEM 库。已有节点
 或应用身份的目录不应用于隔离测量。
 
-dispatcher 配置的 `state` 是自己的私有绝对目录。`workers` 每项指定经批准的
+dispatcher 配置的 `state` 是自己的私有绝对目录。多网卡环境可用可选的
+`bind` 固定本次出站的本机地址。`workers` 每项指定经批准的
 `locator` 文件和固定 `transport_sha256`。通过已授权通道交接签名 locator，
 协调端连接前复核签名、有效期、传输指纹和链域。`deadline_seconds` 是本批总时限，
 `attempt_seconds` 是单次尝试时限。`jobs` 每项包含 `request_id`、

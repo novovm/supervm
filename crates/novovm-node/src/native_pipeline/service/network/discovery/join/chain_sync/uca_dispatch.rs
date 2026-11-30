@@ -19,6 +19,8 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct DispatchConfig {
     state: PathBuf,
+    #[serde(default)]
+    bind: Option<SocketAddr>,
     deadline_seconds: NonZeroU64,
     attempt_seconds: NonZeroU64,
     workers: Vec<WorkerPin>,
@@ -65,6 +67,7 @@ struct Batch {
     ready: VecDeque<Queued>,
     completed: BTreeMap<[u8; 32], serde_json::Value>,
     failures: BTreeMap<String, u64>,
+    last_errors: BTreeMap<String, String>,
 }
 
 struct Coordinator {
@@ -182,9 +185,12 @@ pub fn dispatch_uca_proofs(
         total,
     });
     if input_count != 0 {
-        let carrier = profile
+        let mut carrier = profile
             .carrier_config()?
             .with_service_concurrency(ServiceConcurrencyV1::from_host());
+        if let Some(bind) = config.bind {
+            carrier = carrier.with_bind_address(bind)?;
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -228,6 +234,7 @@ pub fn dispatch_uca_proofs(
         "new_proofs_per_sec": tails.len() as f64 / elapsed.as_secs_f64().max(f64::MIN_POSITIVE),
         "p50_ms": percentile(0.5), "p95_ms": percentile(0.95), "p99_ms": percentile(0.99),
         "worker_failures": batch.failures,
+        "worker_last_errors": batch.last_errors,
         "receipts": batch.completed.iter().map(|(id, result)| (hex(id), result)).collect::<BTreeMap<_, _>>(),
         "unresolved_jobs": batch.ready.iter().map(|job| hex(&job.wire.id)).collect::<Vec<_>>(),
     }))
@@ -312,9 +319,10 @@ async fn drive_worker(owner: Rc<IrohEndpointOwnerV1>, coord: Rc<Coordinator>, pi
                 .await
         })
         .await;
-        if outcome.is_err() {
+        if let Err(error) = outcome {
             let mut batch = coord.batch.borrow_mut();
             *batch.failures.entry(key.clone()).or_default() += 1;
+            batch.last_errors.insert(key.clone(), format!("{error:#}"));
             drop(batch);
             tokio::time::sleep(Duration::from_millis(100).min(coord.attempt)).await;
         }
@@ -347,6 +355,7 @@ async fn serve_work(
         for (id, status) in statuses {
             match status {
                 UcaProofStatus::Complete(digest) => {
+                    let transfer_started = Instant::now();
                     let bytes = tokio::time::timeout(
                         budget(),
                         session.fetch(Download::uca_origin_proof(
@@ -355,15 +364,20 @@ async fn serve_work(
                         )),
                     )
                     .await??;
+                    let transfer_ms = transfer_started.elapsed().as_secs_f64() * 1000.0;
                     let (job, _) = running.get(&id).context("UCA lease missing")?;
                     let spec = job.spec.clone();
                     let profile = coord.profile.clone();
                     let pin = coord.profile_pin.clone();
+                    let verify_started = Instant::now();
                     let (mut report, bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
                         let report = with_sdk(&profile, &pin, |sdk| spec.verify(sdk, &bytes))?;
                         Ok((report, bytes))
                     })
                     .await??;
+                    report["download_ms"] = transfer_ms.into();
+                    report["offline_verify_ms"] =
+                        (verify_started.elapsed().as_secs_f64() * 1000.0).into();
                     let path = result_path(&coord.state, &id);
                     staged_proof_file(&path, &bytes)?.persist_noclobber(&path)?;
                     report["end_to_end_ms"] =
