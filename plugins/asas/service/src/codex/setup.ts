@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { saveJson } from '../storage';
 import { CodexProcess, type CodexProfile } from './process';
+import { remoteModel } from './catalog';
 
 class LoginLinkPermissionError extends Error {}
 
@@ -36,9 +37,7 @@ export async function configureCodex(options: { directory: string; executable: s
   const metadata = JSON.parse(cache.toString('utf8')).models?.find((model: { slug: string }) => model.slug === options.model);
   if (!metadata) throw Error('Selected model not in this Codex account catalog; no model substituted');
   const catalog = path.join(home, 'asas-catalog.json');
-  await saveJson(catalog, { models: [{ ...metadata, shell_type: 'disabled', apply_patch_tool_type: null,
-    experimental_supported_tools: [], supports_search_tool: false, tool_mode: 'direct',
-    include_skills_usage_instructions: false, include_plugin_usage_instructions: false, include_apps_usage_instructions: false }] });
+  await saveJson(catalog, { models: [remoteModel(metadata)] });
   const executable = await realpath(options.executable);
   const profile: CodexProfile = { executable, executableSha256: createHash('sha256').update(await readFile(executable)).digest('hex'),
     home, catalog, models: [options.model], effort: 'medium' };

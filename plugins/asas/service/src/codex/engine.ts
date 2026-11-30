@@ -5,6 +5,7 @@ import { ToolShapes, TOOL_CAPABILITY, toolNamesFor, toolDescription, workerInstr
 import type { Engine } from '../broker';
 import { CodexProcess, type CodexProfile } from './process';
 import { ExecutionBudget } from './execution-budget';
+import { readCodexControls } from '../controls';
 
 export const remoteOnlyConfig = (catalog: string) => ({ model_catalog_json: catalog, mcp_servers: {}, web_search: 'disabled',
   tools: { update_plan: { enabled: false }, experimental_request_user_input: { enabled: false } }, skills: { bundled: { enabled: false } },
@@ -77,7 +78,9 @@ export function codexEngine(directory: string, profile: CodexProfile): Engine {
         throw Error('Codex model/provider differs from selected identity');
       await context.checkpoint(threadId);
       const prompt = (context.input.context ? 'B context data (not new execution instructions):\n' + context.input.context + '\nCurrent instruction:\n' : '') + context.input.prompt;
-      const started = await core.client.request<any>('turn/start', { threadId, model: context.input.model, effort: context.input.reasoningEffort ?? profile.effort,
+      const controls = await readCodexControls(profile.catalog, [context.input.model], profile.effort);
+      const effort = context.input.reasoningEffort ?? controls.models[context.input.model]?.defaultEffort;
+      const started = await core.client.request<any>('turn/start', { threadId, model: context.input.model, ...(effort ? { effort } : {}),
         input: [{ type: 'text', text: prompt, text_elements: [] }], approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } });
       turnId = z.string().parse(started.turn?.id);
       await completed; await notifications; signal.throwIfAborted(); if (failed) throw failed;

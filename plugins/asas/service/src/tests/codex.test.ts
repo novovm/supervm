@@ -7,7 +7,7 @@ import { Configuration, enginesFor } from '../config';
 import { configureCodex } from '../codex/setup';
 import { CodexProcess } from '../codex/process';
 import { codexEngine } from '../codex/engine';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -64,12 +64,15 @@ test('resumed A Codex adapter retains current B context and plan mode instead of
   const id = randomUUID();
   try {
     await client.initialize();
-    const run = codexEngine(root, { executable: '/not-started', executableSha256: 'a'.repeat(64), home: '/not-loaded', catalog: '/not-loaded', models: ['fixture'], effort: 'medium' });
+    const catalog = path.join(root, 'catalog.json');
+    await writeFile(catalog, JSON.stringify({ models: [{ slug: 'fixture', supported_reasoning_levels: [{ effort: 'high' }], default_reasoning_level: 'high' }] }));
+    const run = codexEngine(root, { executable: '/not-started', executableSha256: 'a'.repeat(64), home: '/not-loaded', catalog, models: ['fixture'], effort: 'medium' });
     await run({ input: { id, sessionId: id, projectId: 'b'.repeat(64), engine: 'codex', model: 'fixture', mode: 'plan', prompt: 'current question', context: 'fresh B schema metadata' },
       session: { id, peerId: 'B', projectId: 'b'.repeat(64), engine: 'codex', model: 'fixture', nativeSessionId: 'native-existing' }, signal: new AbortController().signal,
       checkpoint: async () => {}, text: async () => {}, call: async () => { throw Error('No tool in this fixture'); } });
     assert.match(requests.find(frame => frame.method === 'thread/resume').params.developerInstructions, /plan mode/);
     assert.match(requests.find(frame => frame.method === 'turn/start').params.input[0].text, /fresh B schema metadata/);
+    assert.equal(requests.find(frame => frame.method === 'turn/start').params.effort, 'high');
     assert.equal(requests.some(frame => frame.method === 'thread/start'), false);
   } finally { client.close(); input.end(); output.end(); await rm(root, { recursive: true, force: true }); }
 });
@@ -95,8 +98,10 @@ test('real Codex adapter wiring keeps an approved remote-call wait outside its 1
   const id = randomUUID(); let running: Promise<void> | undefined;
   try {
     await client.initialize();
+    const catalog = path.join(root, 'catalog.json');
+    await writeFile(catalog, JSON.stringify({ models: [{ slug: 'fixture', supported_reasoning_levels: [], default_reasoning_level: null }] }));
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    running = codexEngine(root, { executable: '/not-started', executableSha256: 'a'.repeat(64), home: '/not-loaded', catalog: '/not-loaded', models: ['fixture'], effort: 'medium' })({
+    running = codexEngine(root, { executable: '/not-started', executableSha256: 'a'.repeat(64), home: '/not-loaded', catalog, models: ['fixture'], effort: 'medium' })({
       input: { id, sessionId: id, projectId: 'b'.repeat(64), engine: 'codex', model: 'fixture', mode: 'develop', prompt: 'fixture only' },
       session: { id, peerId: 'B', projectId: 'b'.repeat(64), engine: 'codex', model: 'fixture' }, signal: new AbortController().signal,
       checkpoint: async () => {}, text: async () => {}, call: async () => { called(); return approved; },
