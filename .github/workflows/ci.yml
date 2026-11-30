@@ -253,8 +253,9 @@ jobs:
           echo "AOEM Linux runtime materialized: $runtime"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: '1.100.1'
           components: rustfmt, clippy
 
       - name: Cache cargo
@@ -695,8 +696,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/ci-native-runtime-candidate.ps1 -Platform linux-x86_64 -GitHubEnvironment
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: '1.100.1'
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Build the original native node, client and recovery tests
@@ -778,7 +780,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -875,7 +879,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.94.0 --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
       - name: Verify restored product and preserved component boundaries
         shell: pwsh
         run: |
@@ -927,7 +931,7 @@ jobs:
           "NOVOVM_AOEM_BATCH_UNAVAILABLE_TEST_LIBRARY=$formal" | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
           ./scripts/ci-native-runtime-candidate.ps1 -Platform '${{ matrix.platform }}' -GitHubEnvironment
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.94.0 --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
       - uses: Swatinem/rust-cache@v2
       # GCC 15 no longer supplies fixed-width integer types through incidental
       # libstdc++ includes. Keep the pinned bundled RocksDB and test it on Linux.
@@ -1037,7 +1041,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.94.0 --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
       - name: Fetch only the platform AOEM binary
         env:
           AOEM_TEST_BINARY: ${{ matrix.aoem_library }}

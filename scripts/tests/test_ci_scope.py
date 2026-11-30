@@ -260,7 +260,7 @@ class ScopeTests(unittest.TestCase):
                 self.assertIn("group: " + group + "${{ matrix.os }}-${{ github.ref }}-", block)
                 self.assertIn("&& github.run_id || 'auto'", block)
                 self.assertIn("cancel-in-progress: true\n", block)
-                self.assertIn("rustup toolchain install 1.94.0", block)
+                self.assertIn("rustup toolchain install 1.100.1", block)
         required = re.search(r"^    needs: \[([^\]]+)\]$", jobs["result"], re.M).group(1).split(", ")
         self.assertIn("runtime_modules", required)
         self.assertIn("runtime_modules_release", required)

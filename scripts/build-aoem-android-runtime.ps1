@@ -57,9 +57,9 @@ foreach ($name in $environment.Keys) {
     [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
 }
 try {
-    & rustc +1.94.0 -Vv | Tee-Object -FilePath (Join-Path $OutputRoot 'rustc.txt')
+    & rustc +1.100.1 -Vv | Tee-Object -FilePath (Join-Path $OutputRoot 'rustc.txt')
     if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust compiler unavailable' }
-    & cargo +1.94.0 build --manifest-path (Join-Path $source 'Cargo.toml') --locked --release -p aoem-ffi --no-default-features --features mldsa --target aarch64-linux-android 2>&1 |
+    & cargo +1.100.1 build --manifest-path (Join-Path $source 'Cargo.toml') --locked --release -p aoem-ffi --no-default-features --features mldsa --target aarch64-linux-android 2>&1 |
         Tee-Object -FilePath (Join-Path $OutputRoot 'build.log')
     $buildExit = $LASTEXITCODE
     $buildExit | Set-Content -LiteralPath (Join-Path $OutputRoot 'build-exit.txt')
@@ -95,7 +95,7 @@ foreach ($symbol in @('aoem_execute_ops_wire_v1', 'aoem_compute_result_take_v1',
     target = 'aarch64-linux-android'
     android_api = 24
     ndk = '28.2.13676358'
-    rust = '1.94.0'
+    rust = '1.100.1'
     default_features = $false
     features = @('mldsa')
     core_sha256 = (Get-FileHash -LiteralPath $library -Algorithm SHA256).Hash.ToLowerInvariant()
