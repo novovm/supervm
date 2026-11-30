@@ -190,6 +190,7 @@ impl Admission {
 fn mailbox_link(endpoint: NativeEndpoint, reliable_carrier: bool) -> Result<NativeObjectLink> {
     mailbox_link_with_resources(endpoint, reliable_carrier, None, None)
 }
+#[cfg(test)]
 pub(crate) fn mailbox_link_with_resources(
     endpoint: NativeEndpoint,
     reliable_carrier: bool,
@@ -287,6 +288,7 @@ pub(super) enum NativeCarrierHandshake {
 /// UDP listener's signed wire budget is not a global cross-carrier rate limit.
 // One common owner/pump for both explicit handshake versions.
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(feature = "tls-transport", feature = "mailbox-seal"))]
 pub(super) async fn serve_carrier(
     stream: &mut CarrierStreamV1<'_>,
     key: &TransportIdentity,
@@ -770,6 +772,7 @@ impl NativeMailboxListenerV7 {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 async fn serve_link(
     link: NativeObjectLink,
     readiness: Readiness<'_>,

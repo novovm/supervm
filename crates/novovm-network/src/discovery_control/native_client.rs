@@ -293,7 +293,9 @@ mod tests {
             seeds: vec![NativeLocatorSeedV1 {
                 transport_key: vec![1; MLDSA65_PUBLIC_KEY_BYTES],
                 contact: IrohAddressV1 {
-                    endpoint_key: [3; 32],
+                    endpoint_key: ed25519_dalek::SigningKey::from_bytes(&[3; 32])
+                        .verifying_key()
+                        .to_bytes(),
                     direct: Vec::new(),
                     relays: vec!["https://relay.example.com/".into()],
                 },

@@ -13,8 +13,8 @@ use crate::{
     product_directory::PeerSignedRelayRecordV1,
     product_rendezvous_daemon::now_ms,
     product_service_lease::{
-        serve_self_owned_node_selected_v8, IrohServiceEndpointV1, NativeCarrierMailboxEndpointV7,
-        NativeCarrierMailboxEndpointV8, NativeMailboxEndpointV7, NodeServiceV1, ServiceLeaseHostV1,
+        IrohServiceEndpointV1, NativeCarrierMailboxEndpointV7, NativeCarrierMailboxEndpointV8,
+        NativeMailboxEndpointV7, NodeServiceV1, ServiceLeaseHostV1,
     },
 };
 use anyhow::{ensure, Result};
@@ -97,6 +97,7 @@ pub async fn serve_private_apfl_v8(
     )>,
     authority: impl Fn() -> Result<()> + Copy + Sync,
 ) -> Result<()> {
+    use crate::product_service_lease::serve_self_owned_node_selected_v8;
     ensure!(
         !clients.is_empty(),
         "private APFL requires the owner's existing rendezvous policy"

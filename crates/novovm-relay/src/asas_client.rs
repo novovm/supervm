@@ -595,7 +595,7 @@ mod tests {
             "discovery":{"chain_id":7,"genesis":vec![1;32],"protocol":vec![2;32],
                 "nameserver":"127.0.0.1","relays":["https://relay.example.com/"],
                 "seeds":[{"transport_key":vec![2; MLDSA65_PUBLIC_KEY_BYTES],
-                    "contact":{"endpoint_key":vec![3;32],"direct":[],"relays":["https://relay.example.com/"]}}]}
+                    "contact":{"endpoint_key":ed25519_dalek::SigningKey::from_bytes(&[3;32]).verifying_key().to_bytes(),"direct":[],"relays":["https://relay.example.com/"]}}]}
         }))?;
         config.validate()?;
         assert!(config.server_address.is_none());

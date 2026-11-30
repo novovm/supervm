@@ -6,6 +6,7 @@ fn open_component(config: Config, provision: bool, legacy: Option<LegacyConfig>)
         provision,
         legacy,
         crate::transport_identity::component_identity([71; 32]),
+        None,
     )
 }
 use std::{

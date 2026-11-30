@@ -55,9 +55,10 @@ old profile as historical evidence; do not silently edit its fixed digest.
 
 ## Build and live acceptance handoff
 
-Linux executable builds/packages remain A's responsibility. This source change
-has not yet passed native compilation or cross-network acceptance. A should
-use its existing Cargo cache for the focused checks and original release build:
+For this ASAS migration the human removed the physical A build dependency.
+F builds and verifies its ARM64 client locally; C builds and deploys its own
+matching service. Keep their existing source trees and caches, not another
+branch or worktree. Focused compilation/check commands are:
 
 ```sh
 cargo check -p novovm-network --features iroh-transport
@@ -66,6 +67,7 @@ cargo check -p novovm-node --features iroh-transport --lib
 cargo test -p novovm-network --features iroh-transport closing_one_borrowed_carrier
 cargo test -p novovm-network --features iroh-transport discovery_requires_approved_bootstrap
 cargo test -p novovm-relay --features iroh-transport automatic_profile_keeps_service
+cargo test -p novovm-network --features iroh-transport shared_application_survives_two_authenticated_carrier_connections
 ```
 
 Use existing component-test AOEM material only, never C/F root keys. Continue
@@ -75,6 +77,14 @@ Return exact source commit, contracts and executable digests. C must supply its
 approved discovery public fields and report actual locator publication and
 ASAS route readiness on its cellular connection. No new UCA registration or
 grant is implied by this network migration.
+
+F completed Linux ARM64 `novovm-relay --all-targets` checking and nine focused
+component tests: discovery trust, borrowed route lifetime, two real loopback
+QUIC carrier requests, four native client tests, native-session UCA challenge
+consumption/revocation and actual AOEM ML-DSA signing with generated test keys.
+These do not qualify C's Windows build, live discovery publication, original
+chain login or official Codex execution. An old Linux owner test call also
+needed its missing existing `first_native_listener` argument, now `None`.
 
 F then verifies the package and imports the reviewed automatic profile in daily
 ACODE. Only actual UCA login, authenticated catalog and health constitute

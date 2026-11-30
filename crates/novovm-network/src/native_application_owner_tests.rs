@@ -13,6 +13,200 @@ use crate::{
 use std::sync::atomic::AtomicUsize;
 const APP: u64 = u64::from_be_bytes(*b"NVASAS01");
 const APP_DOMAIN: [u8; 32] = [86; 32];
+
+#[tokio::test(flavor = "current_thread")]
+async fn shared_application_survives_two_authenticated_carrier_connections() -> Result<()> {
+    use crate::{
+        bound_session::peer_time::authenticate_mailbox_native_v8,
+        iroh_transport::{IrohConfigV1, IrohEndpointOwnerV1},
+        product_directory::sign_relay_record_v1,
+        product_rendezvous_owned::run_self_owned_node_with_native_v7,
+        product_service_lease::{
+            IrohServiceEndpointV1, SelfOwnedTrustV1, ServiceLeaseBookV1, ServiceLeaseFileV1,
+        },
+    };
+    use zeroize::Zeroizing;
+    struct Echo(Arc<AtomicUsize>);
+    impl NativeApplicationHandlerV1 for Echo {
+        fn request(
+            &self,
+            peer: AuthenticatedApplicationPeerV1,
+            bytes: Vec<u8>,
+        ) -> ApplicationFutureV1 {
+            let calls = self.0.clone();
+            Box::pin(async move {
+                ensure!(peer.is_current(), "retired carrier test peer");
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(bytes)
+            })
+        }
+    }
+    let directory = tempfile::tempdir()?;
+    let key = crate::test_identity::key(87);
+    let client = crate::test_identity::key(88);
+    let stop = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let resources = ServiceConcurrencyV1::from_host();
+    let route = NativeApplicationRouteV1 {
+        stream: APP,
+        domain: APP_DOMAIN,
+        handler: Arc::new(Echo(calls.clone())),
+    };
+    let listener = NativeMailboxListenerV7::bind_adaptive_with_application(
+        "127.0.0.1:0".parse()?,
+        "127.0.0.1:0".parse()?,
+        key.clone(),
+        stop.clone(),
+        (Some(4), Some(64 * 1024 * 1024)),
+        resources.clone(),
+        route,
+    )?;
+    let mailbox = Arc::new(MailboxServiceV1::new(
+        MailboxStore::open_contributor(
+            directory.path().join("mailbox.db"),
+            Default::default(),
+            true,
+        )?,
+        key.clone(),
+    ));
+    let journal = directory.path().join("service.journal");
+    let activated_key = key.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let send = std::sync::Mutex::new(Some(send));
+    let local =
+        || IrohConfigV1::new(&[], "127.0.0.1".parse()?)?.with_bind_address("127.0.0.1:0".parse()?);
+    let server = run_self_owned_node_with_native_v7(
+        local()?
+            .with_owned_service_identity(Zeroizing::new([91; 32]))?
+            .with_service_concurrency(resources),
+        key.clone(),
+        [client.public_key().to_vec()].into(),
+        stop.clone(),
+        mailbox,
+        listener,
+        move |endpoint, until| {
+            let now = now_ms()?;
+            let record = sign_relay_record_v1(
+                &activated_key,
+                "ASAS-carrier-component-test",
+                vec![endpoint.endpoint()?],
+                now,
+                until,
+                1,
+            )?;
+            let mut book = ServiceLeaseBookV1::new_self_owned(
+                SelfOwnedTrustV1 {
+                    version: 2,
+                    node_pins: [activated_key.public_key().to_vec()].into(),
+                },
+                vec![record],
+                now,
+                crate::test_identity::key(90),
+            )?;
+            let bytes = book.checkpoint()?;
+            book.attach_persistence(
+                ServiceLeaseFileV1::create(&journal, Zeroizing::new([92; 32]), &bytes)?,
+                &bytes,
+            )?;
+            let host = Arc::new(ServiceLeaseHostV1::new(activated_key, book)?);
+            host.rotate_self_owned(endpoint, now, until)?;
+            host.rotate_native_carrier_mailbox_bulk_v1(true, now, until)?;
+            Ok(host)
+        },
+        move |record| {
+            if let Some(send) = send.lock().unwrap().take() {
+                let _ = send.send(record.clone());
+            }
+            Ok(())
+        },
+    );
+    let testing = async {
+        let record = receive.await?;
+        let address = IrohServiceEndpointV1::from_record(&record)?.address;
+        let owner = IrohEndpointOwnerV1::bind(local()?, || Ok(())).await?;
+        let result = owner
+            .with_continuous_service_v4(
+                || Ok(()),
+                move |scope| {
+                    Box::pin(async move {
+                        for payload in [
+                            b"first ASAS carrier".as_slice(),
+                            b"second ASAS carrier".as_slice(),
+                        ] {
+                            let mut stream = scope.connect(&address).await?.into();
+                            let (channel, _) = authenticate_mailbox_native_v8(
+                                &mut stream,
+                                &client,
+                                key.public_key().to_vec(),
+                                Instant::now() + Duration::from_secs(10),
+                                &mut HandshakeReplayCacheV1::new(8),
+                                &mut |_, _| Ok(()),
+                            )
+                            .await?;
+                            let (endpoint, mut pump) = NativeCarrierPump::attach_continuous_v7(
+                                &mut stream,
+                                channel,
+                                vec![APP],
+                            )?;
+                            let mut link = NativeObjectLink::new(
+                                endpoint,
+                                vec![crate::native_application::lane(
+                                    APP,
+                                    APP_DOMAIN,
+                                    crate::native_application::MAX_WIRE_BYTES * 2,
+                                )?],
+                                NativeSendPolicy::reliable_carrier_v1(REQUEST_DEADLINE),
+                            )?;
+                            let mut application =
+                                NativeApplicationClientV1::attach(&mut link, 0, APP, APP_DOMAIN)?;
+                            application.begin(payload, Instant::now())?;
+                            tokio::time::timeout(Duration::from_secs(10), async {
+                                loop {
+                                    let now = Instant::now();
+                                    let _ = link.poll(now_ms()?, now, 64)?;
+                                    if let Some(reply) = application.poll(&mut link, now)? {
+                                        ensure!(
+                                            reply == payload,
+                                            "carrier application reply differs"
+                                        );
+                                        break Ok::<(), anyhow::Error>(());
+                                    }
+                                    tokio::select! {
+                                        progressed = pump.progress() => { progressed?; },
+                                        _ = tokio::time::sleep(Duration::from_millis(1)) => {},
+                                    }
+                                }
+                            })
+                            .await??;
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    })
+                },
+            )
+            .await;
+        let closed = owner.close().await;
+        result?;
+        closed
+    };
+    let testing = async {
+        let result = testing.await;
+        stop.store(true, Ordering::Release);
+        result
+    };
+    let (served, tested) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(server, testing)
+    })
+    .await?;
+    tested?;
+    if let Err(error) = served {
+        ensure!(
+            error.to_string() == "service stopped by owner",
+            "unexpected owner failure: {error:#}"
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
 struct SlowApplication(Arc<AtomicUsize>, Arc<tokio::sync::Notify>);
 impl NativeApplicationHandlerV1 for SlowApplication {
     fn request(&self, peer: AuthenticatedApplicationPeerV1, input: Vec<u8>) -> ApplicationFutureV1 {
