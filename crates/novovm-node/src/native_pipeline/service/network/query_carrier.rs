@@ -1,4 +1,5 @@
 //! Read-only native query stream over the original Finished-bound NOVONET carrier.
+use super::discovery::{AdmissionEvidence, NetworkUcaAdmission, PresentedGrant};
 use super::*;
 use crate::native_pipeline::{
     consensus::{
@@ -23,8 +24,12 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 use crate::native_pipeline::service::client::operator::receipt_proof::ProofTarget;
 
+#[path = "query_admission_exchange.rs"]
+mod query_admission_exchange;
+
 pub(super) const ENTRY: &[u8; 8] = b"NVNETQR1";
 const SELECTOR: &[u8; 8] = b"NVQUERY1";
+pub(super) const UCA_PROTECTED_SELECTOR: &[u8; 8] = b"NVUCAAD1";
 const IDLE: Duration = Duration::from_secs(30);
 
 /// One response (or unchanged archive offset) can wait this long. A verified
@@ -43,13 +48,19 @@ pub(super) struct Ingress {
     pub(super) requests: mpsc::SyncSender<Read>,
     pub(super) slot: Option<Arc<QuerySlot>>,
     pub(super) peers: Option<Arc<[Vec<u8>]>>,
+    pub(super) uca_admission: Option<Arc<NetworkUcaAdmission>>,
 }
 
 /// Each authenticated identity may resume its read stream even when its
 /// previous QUIC path has not closed yet. The owner sets the admission limit.
 pub(super) struct QuerySlot {
     occupants: Mutex<BTreeMap<Vec<u8>, Occupant>>,
-    capacity: usize,
+    limit: QuerySlotLimit,
+}
+
+enum QuerySlotLimit {
+    Fixed(usize),
+    Adaptive(Arc<novovm_network::service_concurrency::ServiceConcurrencyV1>),
 }
 
 struct Occupant {
@@ -74,7 +85,16 @@ impl QuerySlot {
     pub(super) fn with_capacity(capacity: usize) -> Self {
         Self {
             occupants: Mutex::new(BTreeMap::new()),
-            capacity,
+            limit: QuerySlotLimit::Fixed(capacity),
+        }
+    }
+
+    pub(super) fn with_controller(
+        controller: Arc<novovm_network::service_concurrency::ServiceConcurrencyV1>,
+    ) -> Self {
+        Self {
+            occupants: Mutex::new(BTreeMap::new()),
+            limit: QuerySlotLimit::Adaptive(controller),
         }
     }
 
@@ -83,8 +103,12 @@ impl QuerySlot {
             .occupants
             .lock()
             .map_err(|_| anyhow::anyhow!("carrier query slot poisoned"))?;
+        let capacity = match &self.limit {
+            QuerySlotLimit::Fixed(capacity) => *capacity,
+            QuerySlotLimit::Adaptive(controller) => controller.snapshot().inbound_connections(),
+        };
         ensure!(
-            active.len() < self.capacity || active.contains_key(&peer),
+            active.len() < capacity || active.contains_key(&peer),
             "carrier query slots at capacity"
         );
         let (lease, revoked) = oneshot::channel();
@@ -181,11 +205,57 @@ pub(super) async fn accept(
         .await
     })
     .await??;
+    let presentation_required = ingress
+        .uca_admission
+        .as_ref()
+        .is_some_and(|policy| policy.expects_presentation());
+    let selector = if presentation_required {
+        UCA_PROTECTED_SELECTOR
+    } else {
+        SELECTOR
+    };
     tokio::time::timeout(
         Duration::from_secs(5),
-        select_chain_service(&mut stream, &mut channel, SELECTOR, pins, false),
+        select_chain_service(&mut stream, &mut channel, selector, pins, false),
     )
     .await??;
+    let uca_deadline = if let Some(policy) = ingress.uca_admission {
+        let grant = if presentation_required {
+            Some(
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    query_admission_exchange::receive_grant(&mut stream, &mut channel),
+                )
+                .await??,
+            )
+        } else {
+            None
+        };
+        let (authorized, expiry, evidence) = tokio::task::spawn_blocking(move || {
+            let now = wall_ms()?;
+            let (expiry, evidence) = if let Some(grant) = grant {
+                let (expiry, proof) =
+                    policy.authorize_presentation(&channel, &identity, now, grant)?;
+                (expiry, Some(proof))
+            } else {
+                (policy.authorize(&channel, &identity, now)?, None)
+            };
+            Ok::<_, anyhow::Error>((channel, expiry, evidence))
+        })
+        .await??;
+        channel = authorized;
+        let expiry = tokio::time::Instant::from_std(expiry);
+        if let Some(evidence) = evidence {
+            tokio::time::timeout_at(
+                expiry,
+                query_admission_exchange::send_evidence(&mut stream, &mut channel, evidence),
+            )
+            .await??;
+        }
+        Some(expiry)
+    } else {
+        None
+    };
     let (endpoint, mut pump) =
         NativeCarrierPump::attach_continuous_v7(&mut stream, channel, vec![wire::STREAM])?;
     let domain = fragment_domain(pins.0, pins.1, pins.2);
@@ -196,6 +266,13 @@ pub(super) async fn accept(
     tokio::select! {
         biased;
         _ = &mut admission.revoked => Ok(()),
+        _ = async {
+            if let Some(expiry) = uca_deadline {
+                tokio::time::sleep_until(expiry).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => Ok(()),
         result = serve(&mut link, &mut pump, domain, &ingress.requests) => result,
     }
 }
@@ -285,9 +362,53 @@ pub(super) async fn connect_route<'a>(
     identity: TransportIdentity,
     domain: &MessageDomain,
 ) -> Result<(CarrierStreamV1<'a>, BoundSecureChannelV1)> {
+    connect_route_observed(scope, route, peer, identity, domain, |_| {}).await
+}
+
+pub(super) async fn connect_route_observed<'a>(
+    scope: &'a IrohScopeV1,
+    route: &IrohAddressV1,
+    peer: &[u8],
+    identity: TransportIdentity,
+    domain: &MessageDomain,
+    observe: impl Fn(&'static str) + Send + Sync,
+) -> Result<(CarrierStreamV1<'a>, BoundSecureChannelV1)> {
+    connect_selected_route(scope, route, peer, identity, domain, SELECTOR, observe).await
+}
+
+pub(super) async fn connect_selected_route<'a>(
+    scope: &'a IrohScopeV1,
+    route: &IrohAddressV1,
+    peer: &[u8],
+    identity: TransportIdentity,
+    domain: &MessageDomain,
+    selector: &[u8; 8],
+    observe: impl Fn(&'static str) + Send + Sync,
+) -> Result<(CarrierStreamV1<'a>, BoundSecureChannelV1)> {
+    use novovm_network::iroh_transport::IrohConnectProgressV1;
     let pins = (domain.chain_id, domain.genesis, domain.protocol);
-    let mut stream: CarrierStreamV1<'_> = scope.connect(route).await?.into();
-    stream.write_frame(ENTRY).await?;
+    let mut stream: CarrierStreamV1<'_> = scope
+        .connect_observed(route, |progress| {
+            observe(match progress {
+                IrohConnectProgressV1::Started => "carrier_started",
+                IrohConnectProgressV1::DialStarted => "quic_dial_started",
+                IrohConnectProgressV1::AddressReady => "quic_candidate_resolved",
+                IrohConnectProgressV1::QuicReady => "quic_ready",
+                IrohConnectProgressV1::StreamReady => "carrier_stream_ready",
+                IrohConnectProgressV1::Retained => "carrier_stream_retained",
+                IrohConnectProgressV1::RelayConnected => "local_relay_connected",
+                IrohConnectProgressV1::RelayBackoff => "local_relay_backoff",
+                IrohConnectProgressV1::RelayUnavailable => "local_relay_unavailable",
+            });
+        })
+        .await
+        .context("connecting native query carrier")?
+        .into();
+    stream
+        .write_frame(ENTRY)
+        .await
+        .context("writing native query entry")?;
+    observe("query_entry_written");
     let mut channel = authenticate_structured_bound_session_observed(
         &mut stream,
         &identity,
@@ -296,9 +417,22 @@ pub(super) async fn connect_route<'a>(
         &mut HandshakeReplayCacheV1::new(8),
         &mut |_, _| Ok(()),
     )
-    .await?;
-    select_chain_service(&mut stream, &mut channel, SELECTOR, pins, true).await?;
+    .await
+    .context("authenticating native query peer")?;
+    observe("peer_authenticated");
+    select_chain_service(&mut stream, &mut channel, selector, pins, true)
+        .await
+        .context("selecting native query chain domain")?;
+    observe("chain_selected");
     Ok((stream, channel))
+}
+
+pub(super) async fn present_uca_network_grant(
+    stream: &mut CarrierStreamV1<'_>,
+    channel: &mut BoundSecureChannelV1,
+    grant: &PresentedGrant,
+) -> Result<AdmissionEvidence> {
+    query_admission_exchange::present(stream, channel, grant).await
 }
 
 pub(super) struct QuerySession<'a> {

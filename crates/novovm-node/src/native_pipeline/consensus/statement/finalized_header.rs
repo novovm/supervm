@@ -39,6 +39,34 @@ impl VerifiedHeader {
         self.statement.execution_context()
     }
 
+    #[cfg(any(test, feature = "iroh-transport"))]
+    pub(crate) fn bind_execution_plan(
+        &self,
+        plan: &crate::native_pipeline::execution::plan::BatchPlan,
+    ) -> Result<crate::native_pipeline::proof::ExecutionJournalV1> {
+        let statement = &self.statement;
+        ensure!(
+            plan.context() == statement.execution_context()
+                && plan.commitment() == statement.candidate_id
+                && u64::try_from(plan.transaction_count())? == statement.transaction_count,
+            "execution plan differs from the certified candidate"
+        );
+        Ok(self.execution_journal())
+    }
+
+    #[cfg(any(test, feature = "iroh-transport"))]
+    fn execution_journal(&self) -> crate::native_pipeline::proof::ExecutionJournalV1 {
+        let statement = &self.statement;
+        crate::native_pipeline::proof::ExecutionJournalV1::from_certified_statement(
+            statement.candidate_id,
+            statement.state_root,
+            statement.receipt_batch_commitment,
+            statement.execution_statement,
+            statement.transaction_count,
+            statement.state_version,
+        )
+    }
+
     #[cfg(feature = "iroh-transport")]
     pub(crate) fn check_replayed_candidate(
         &self,
@@ -61,9 +89,8 @@ impl VerifiedHeader {
         &self,
         pinned_effect_contract: Hash,
     ) -> Result<crate::native_pipeline::proof::ExecutionJournalV1> {
-        use crate::native_pipeline::{
-            business::nov_transfer_batch::{program_id, receipt_codec, SEMANTIC_VERSION},
-            proof::ExecutionJournalV1,
+        use crate::native_pipeline::business::nov_transfer_batch::{
+            program_id, receipt_codec, SEMANTIC_VERSION,
         };
         let statement = &self.statement;
         let context = statement.execution_context();
@@ -74,14 +101,7 @@ impl VerifiedHeader {
                 && context.effect_contract == pinned_effect_contract,
             "certified block does not match the pinned direct NOV proof relation"
         );
-        Ok(ExecutionJournalV1::from_direct_statement_commitments(
-            statement.candidate_id,
-            statement.state_root,
-            statement.receipt_batch_commitment,
-            statement.execution_statement,
-            statement.transaction_count,
-            statement.state_version,
-        ))
+        Ok(self.execution_journal())
     }
 }
 
@@ -118,6 +138,7 @@ fn encode_evidence(
 mod tests {
     use super::*;
     use crate::native_pipeline::{
+        execution::plan::{BatchPlan, PlanBudget},
         persistence::{PacketBudget, PreparedCandidate},
         proof::{self, execute_to_journal},
     };
@@ -127,8 +148,20 @@ mod tests {
     fn certified_direct_nov_header_derives_the_exact_original_guest_journal() -> Result<()> {
         let fixture = proof::tests::fixture();
         let expected = execute_to_journal(&fixture.input)?;
+        let executed_plan = fixture.executed.effects().plan();
+        let execution = *executed_plan.context();
+        let mut rows = executed_plan.canonical_transactions_for_test();
+        let access = executed_plan.declared_access().to_vec();
+        let budget = PlanBudget {
+            transactions: rows.len(),
+            transaction_bytes: executed_plan.max_transaction_bytes(),
+            body_bytes: executed_plan.canonical_body_bytes(),
+            access_keys: access.len(),
+        };
+        let exact_plan = BatchPlan::new(execution, rows.clone(), access.clone(), budget)?;
+        rows.reverse();
+        let reordered_plan = BatchPlan::new(execution, rows, access, budget)?;
         let packet = PreparedCandidate::from_executed(fixture.executed, PacketBudget::default())?;
-        let execution = *packet.context();
         let key = FixtureSigningKey::from_bytes(&[46; 32]);
         let set = ValidatorSet::new_for_test(
             execution.chain_id,
@@ -186,6 +219,11 @@ mod tests {
                 .encode(),
             expected.encode()
         );
+        assert_eq!(
+            verified.bind_execution_plan(&exact_plan)?.encode(),
+            expected.encode()
+        );
+        assert!(verified.bind_execution_plan(&reordered_plan).is_err());
         assert_eq!(verified.timestamp_unix_ms(), execution.timestamp_unix_ms);
         assert!(verified.direct_nov_expected_journal([0x13; 32]).is_err());
         assert!(verify(

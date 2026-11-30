@@ -98,7 +98,7 @@ fn advancing_route_requires_the_state_root_on_the_authenticated_path() -> Result
             let mut stream: CarrierStreamV1<'_> = scope.accept_inbound().await?.into();
             ensure!(stream.read_frame().await? == query_carrier::ENTRY, "unexpected test stream");
             query_carrier::accept(stream, provider, pins, Ingress {
-                requests, slot: Some(Arc::new(QuerySlot::default())), peers: None,
+                requests, slot: Some(Arc::new(QuerySlot::default())), peers: None, uca_admission: None,
             }).await
         }));
         let attempt = client.with_continuous_service_v4(|| Ok(()), |scope| Box::pin(async move {

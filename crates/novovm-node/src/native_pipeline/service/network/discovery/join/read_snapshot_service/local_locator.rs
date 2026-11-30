@@ -73,7 +73,7 @@ impl Drop for LocalLocator {
     }
 }
 
-pub(super) fn lock(path: &Path) -> Result<File> {
+pub(in super::super) fn lock(path: &Path) -> Result<File> {
     let lock_path = path.with_extension("lock");
     check_regular(&lock_path)?;
     let mut options = OpenOptions::new();

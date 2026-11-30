@@ -718,7 +718,7 @@ impl IrohConfigV1 {
 
 /// Public addressing is sensitive metadata; exchange only inside an authorized
 /// control channel. This object alone is NOT a signed identity/discovery ticket.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IrohAddressV1 {
     pub endpoint_key: [u8; 32],
@@ -1492,16 +1492,48 @@ impl IrohScopeV1 {
     /// Address suitable for public service publication, limited to currently
     /// connected home relays. A configured or selected relay may still be offline.
     pub fn connected_relay_address(&self) -> Result<IrohAddressV1> {
-        use iroh::Watcher;
-        let mut address = self.address()?;
-        let statuses = self.endpoint.home_relay_status().get();
+        let mut address = self.service_address()?;
         address.direct.clear();
+        Ok(address)
+    }
+
+    /// Live direct candidates and connected home relays for a signed locator.
+    pub fn service_address(&self) -> Result<IrohAddressV1> {
+        self.control.check()?;
+        Ok(self.confirmed_service_address(self.endpoint.addr()))
+    }
+
+    fn confirmed_service_address(&self, endpoint: EndpointAddr) -> IrohAddressV1 {
+        use iroh::Watcher;
+        let mut address = self.filtered_address(endpoint);
+        let statuses = self.endpoint.home_relay_status().get();
         address.relays.retain(|url| {
             statuses
                 .iter()
                 .any(|status| status.is_connected() && status.url().as_str() == url)
         });
-        Ok(address)
+        address
+    }
+
+    /// Register both watches before comparing the current address with the
+    /// caller's snapshot so changes during registration are not lost.
+    pub async fn service_address_changed(&self, previous: &IrohAddressV1) -> Result<IrohAddressV1> {
+        use iroh::Watcher;
+        let mut addresses = self.endpoint.watch_addr();
+        let mut relays = self.endpoint.home_relay_status();
+        loop {
+            self.control.check()?;
+            let current = self.confirmed_service_address(addresses.get());
+            if &current != previous {
+                return Ok(current);
+            }
+            tokio::select! {
+                error = self.control.revoked() => return Err(error),
+                _ = self.endpoint.closed() => anyhow::bail!("carrier endpoint closed"),
+                status = addresses.updated() => { status.context("carrier address observation ended")?; }
+                status = relays.updated() => { status.context("carrier relay observation ended")?; }
+            }
+        }
     }
 
     fn filtered_address(&self, address: EndpointAddr) -> IrohAddressV1 {
@@ -2656,6 +2688,49 @@ mod tests {
             .await?;
         owner.close().await?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn resource_owned_endpoint_admits_above_eight_and_shrinks_under_pressure() -> Result<()> {
+        use crate::service_concurrency::{ResourcePressureV1, ResourceSnapshotV1};
+        let _serial = SERIAL.acquire().await?;
+        let normal = ResourceSnapshotV1 {
+            cpu_parallelism: 8,
+            available_memory_bytes: 1024 * 1024 * 1024,
+            pressure: ResourcePressureV1::Normal,
+        };
+        let controller = ServiceConcurrencyV1::new(normal);
+        let config = IrohConfigV1::new(&[], "127.0.0.1".parse()?)?
+            .with_service_concurrency(controller.clone());
+        let owner = IrohEndpointOwnerV1::bind(config, || Ok(())).await?;
+        owner
+            .with_continuous_service_v4(
+                || Ok(()),
+                move |scope| {
+                    Box::pin(async move {
+                        assert!(scope.connection_capacity() > 8);
+                        let mut held = (0..9)
+                            .map(|_| scope.connections.clone().try_acquire_owned())
+                            .collect::<Result<Vec<_>, _>>()?;
+                        controller.update_resources(ResourceSnapshotV1 {
+                            cpu_parallelism: 1,
+                            pressure: ResourcePressureV1::Severe,
+                            ..normal
+                        });
+                        assert_eq!(
+                            scope.connection_capacity(),
+                            controller.snapshot().connection_limit
+                        );
+                        assert!(scope.connection_capacity() < held.len());
+                        assert!(scope.connections.clone().try_acquire_owned().is_err());
+                        held.clear();
+                        assert!(scope.connections.clone().try_acquire_owned().is_ok());
+                        Ok(())
+                    })
+                },
+            )
+            .await?;
+        owner.close().await
     }
 
     #[test]

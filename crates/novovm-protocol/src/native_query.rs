@@ -25,6 +25,7 @@ const MAGIC_REGISTRATION_V12: &[u8; 8] = b"NVQREG12";
 const MAGIC_APPLICATION_COMMAND_V13: &[u8; 8] = b"NVQCMD13";
 const MAGIC_UCA_NUMBER_V14: &[u8; 8] = b"NVQNUM14";
 const MAGIC_UCA_ORIGIN_V15: &[u8; 8] = b"NVQPOS15";
+const MAGIC_UCA_WORK_V16: &[u8; 8] = b"NVQZKW16";
 const MAX_PROPOSAL_REPLY_BYTES: usize = 4096;
 // Room for the canonical ML-DSA-65 round-BFT proposal, including its prefix.
 const MAX_SIGNED_PROPOSAL_BYTES: usize = 3840;
@@ -35,10 +36,12 @@ pub const MAX_ARCHIVE_PROOF_BYTES: usize = 32 * 1024 * 1024;
 
 mod archive;
 mod state_sync;
-pub use archive::{ArchiveChunk, ArchiveSelector};
+mod uca_work;
+pub use archive::{ArchiveChunk, ArchiveSelector, ObjectSelector};
 pub use state_sync::{
     StateNodePayload, StateNodeSelector, MAX_STATE_NODE_BYTES, STATE_BRANCH_BYTES,
 };
+pub use uca_work::{UcaProofJob, UcaProofRequest, UcaProofStatus};
 
 #[cfg(test)]
 #[path = "native_query/application_tests.rs"]
@@ -245,6 +248,10 @@ pub enum Query {
         genesis: Hash,
         identity: UcaIdentityIdV1,
     },
+    /// Byte range of an explicitly published numbered UCA proof.
+    UcaOriginProof(ObjectSelector),
+    /// Only the authenticated, explicitly authorized proof-worker role accepts work.
+    UcaProofWork(UcaProofRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,6 +696,8 @@ pub enum Answer {
     UcaNumber(UcaNumberStateV1),
     UcaOrigin(UcaOriginStateV1),
     UcaOriginMaterial(UcaOriginMaterialV1),
+    UcaOriginProof(ArchiveChunk),
+    UcaProofWork(UcaProofStatus),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UcaOriginMaterialV1 {
@@ -770,11 +779,15 @@ fn is_proposal(query: &Query) -> bool {
     query.proposal_selector().is_some()
 }
 fn is_archive(query: &Query) -> bool {
-    matches!(query, Query::ReceiptProof(_) | Query::FinalizedHeader(_))
+    matches!(
+        query,
+        Query::ReceiptProof(_) | Query::FinalizedHeader(_) | Query::UcaOriginProof(_)
+    )
 }
 fn reply_limit(query: &Query) -> usize {
     match query {
-        Query::Receipts { .. } | Query::ReceiptProof(_) | Query::FinalizedHeader(_) => MAX_BYTES,
+        Query::Receipts { .. } | Query::UcaProofWork(_) => MAX_BYTES,
+        query if is_archive(query) => MAX_BYTES,
         Query::ConsensusProposal { .. } | Query::ConsensusProposalProgress { .. } => {
             MAX_PROPOSAL_REPLY_BYTES
         }
@@ -827,6 +840,12 @@ fn valid_request(request: &Request) -> bool {
     }
     if let Query::ReceiptProof(selector) | Query::FinalizedHeader(selector) = &request.query {
         return selector.is_valid();
+    }
+    if let Query::UcaOriginProof(selector) = &request.query {
+        return selector.is_valid();
+    }
+    if let Query::UcaProofWork(work) = &request.query {
+        return work.is_valid();
     }
     if let Query::StateNode(selector) = &request.query {
         return selector.is_valid();
@@ -982,6 +1001,10 @@ fn answer_matches(request: &Request, answer: &Answer) -> bool {
         | (Query::FinalizedHeader(selector), Answer::FinalizedHeader(chunk)) => {
             chunk.matches(selector)
         }
+        (Query::UcaOriginProof(selector), Answer::UcaOriginProof(chunk)) => {
+            chunk.matches_object(selector)
+        }
+        (Query::UcaProofWork(request), Answer::UcaProofWork(status)) => status.matches(request),
         (Query::StateNode(_), Answer::StateNode(node)) => node.is_valid(),
         _ => false,
     }
@@ -1014,13 +1037,15 @@ pub fn encode(frame: Frame) -> Result<Vec<u8>, &'static str> {
     let state = matches!(request(&frame).query, Query::StateNode(_));
     let limit = if response {
         reply_limit(&request(&frame).query)
-    } else if batch || state {
+    } else if batch || state || matches!(request(&frame).query, Query::UcaProofWork(_)) {
         MAX_BYTES
     } else {
         MAX_V1_BYTES
     };
     let mut bytes = if response {
         MAGIC_RESPONSE_V6
+    } else if matches!(request(&frame).query, Query::UcaProofWork(_)) {
+        MAGIC_UCA_WORK_V16
     } else if is_origin(&frame) {
         MAGIC_UCA_ORIGIN_V15
     } else if is_number(&frame) {
@@ -1074,6 +1099,7 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, &'static str> {
     let application_command = bytes.starts_with(MAGIC_APPLICATION_COMMAND_V13);
     let number = bytes.starts_with(MAGIC_UCA_NUMBER_V14);
     let origin = bytes.starts_with(MAGIC_UCA_ORIGIN_V15);
+    let work = bytes.starts_with(MAGIC_UCA_WORK_V16);
     let batch = if bytes.starts_with(MAGIC_V1) {
         false
     } else if bytes.starts_with(MAGIC_V2) {
@@ -1087,6 +1113,7 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, &'static str> {
         || registration
         || number
         || origin
+        || work
         || application_command
     {
         false
@@ -1094,7 +1121,7 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, &'static str> {
         return Err("native query header/size");
     };
     if bytes.len()
-        > if batch || state {
+        > if batch || state || work {
             MAX_BYTES
         } else {
             MAX_V1_BYTES
@@ -1114,6 +1141,7 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, &'static str> {
         || is_application(&frame) != application
         || is_registration(&frame) != registration
         || is_origin(&frame) != origin
+        || matches!(request(&frame).query, Query::UcaProofWork(_)) != work
         || is_number(&frame) != number
         || is_application_command(&frame) != application_command
         || is_proposal(&request(&frame).query) != proposal

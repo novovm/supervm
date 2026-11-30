@@ -11,6 +11,9 @@ use novovm_exec::resident::{ComputeSession, ComputeTask};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(all(test, feature = "iroh-transport"))]
+#[path = "execution/distributed.rs"]
+pub(in crate::native_pipeline::business::nov_transfer_batch) mod distributed;
 #[cfg(test)]
 #[path = "execution/fee_delta_tests.rs"]
 mod fee_delta_tests;

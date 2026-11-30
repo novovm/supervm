@@ -1,15 +1,12 @@
 //! Explicit read-only serving using the installed Client identity.
-mod local_locator;
+pub(super) mod local_locator;
 mod publication;
 use super::chain_sync::read_snapshot::ReadSnapshot;
 use super::{
     bind_carrier, client_identity, fingerprint, installed_state_base, profile_base,
     read_installed_profile, state_path, wall_ms, Profile,
 };
-use crate::native_pipeline::service::network::{
-    query_carrier::{self, Ingress, QuerySlot, Read},
-    CARRIER_CONNECTION_CEILING,
-};
+use crate::native_pipeline::service::network::query_carrier::{self, Ingress, QuerySlot, Read};
 use anyhow::{ensure, Context, Result};
 use local_locator::LocalLocator;
 use novovm_network::{
@@ -21,6 +18,7 @@ use novovm_network::{
     product_service_lease::IrohServiceEndpointV1,
     service_concurrency::ServiceConcurrencyV1,
 };
+use novovm_protocol::native_query::{Answer, Query, QueryError, MAX_BYTES};
 use std::{
     future::{poll_fn, Future},
     io::{self, Write},
@@ -210,14 +208,14 @@ impl SnapshotRun<'_> {
         } else {
             None
         };
+        let resources = ServiceConcurrencyV1::from_host();
         let carrier = if public {
             profile.carrier_config()?.with_relay_only()?
         } else {
             IrohConfigV1::new(&[], Ipv4Addr::LOCALHOST.into())?
                 .with_bind_address((Ipv4Addr::LOCALHOST, 0).into())?
         }
-        .with_service_concurrency(ServiceConcurrencyV1::from_host())
-        .with_connection_ceiling(CARRIER_CONNECTION_CEILING)?;
+        .with_service_concurrency(resources.clone());
         let owner = bind_carrier(carrier).await?;
         if public && duration.is_none() {
             println!(
@@ -228,25 +226,8 @@ impl SnapshotRun<'_> {
                 })
             );
         }
-        let (requests, reads) = mpsc::sync_channel::<Read>(1);
         let snapshot = Arc::new(Mutex::new(snapshot));
-        let reader = snapshot.clone();
-        let worker = tokio::task::spawn_blocking(move || {
-            while let Ok(read) = reads.recv() {
-                let Ok(mut snapshot) = reader.lock() else {
-                    break;
-                };
-                let _ = read.answer.send(snapshot.answer(&read.request.query));
-            }
-        });
-        // Snapshot reads share the existing bounded worker queue. A live
-        // stream does not reserve the worker between requests.
-        let admissions = QuerySlot::with_capacity(CARRIER_CONNECTION_CEILING);
-        let ingress = Ingress {
-            requests,
-            slot: Some(Arc::new(admissions)),
-            peers: None,
-        };
+        let (ingress, worker) = start_reader(snapshot.clone(), resources)?;
         let serving_height = AtomicU64::new(height);
         let refresh_stopped = Arc::new(AtomicBool::new(false));
         let served = if let Some(publication) = publication {
@@ -476,7 +457,7 @@ async fn refresh_resident_snapshot(
     }
 }
 
-fn stop_requested(path: &Path) -> Result<bool> {
+pub(super) fn stop_requested(path: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             ensure!(
@@ -578,7 +559,56 @@ fn local_locator(
     })
 }
 
-async fn serve(
+pub(super) fn start_reader(
+    reader: Arc<Mutex<ReadSnapshot>>,
+    resources: Arc<ServiceConcurrencyV1>,
+) -> Result<(Ingress, tokio::task::JoinHandle<()>)> {
+    let published = reader
+        .lock()
+        .map_err(|_| anyhow::anyhow!("snapshot read owner unavailable"))?
+        .published_proofs();
+    let (requests, reads) = mpsc::sync_channel::<Read>(resources.snapshot().work_limit);
+    let slots = Arc::new(QuerySlot::with_controller(resources.clone()));
+    let worker = tokio::task::spawn_blocking(move || {
+        while let Ok(read) = reads.recv() {
+            if read.answer.is_closed() {
+                continue;
+            }
+            resources.refresh_host();
+            if let Query::UcaOriginProof(selector) = read.request.query {
+                // Published objects require only immutable disk slices. Use the
+                // shared CPU/memory feedback without locking the state reader.
+                let Some(mut permit) = resources.try_acquire_work(MAX_BYTES) else {
+                    let _ = read.answer.send(Answer::Error(QueryError::Busy));
+                    continue;
+                };
+                let published = published.clone();
+                tokio::task::spawn_blocking(move || {
+                    if !read.answer.is_closed() {
+                        let answer = published(selector);
+                        permit.completed();
+                        let _ = read.answer.send(answer);
+                    }
+                });
+                continue;
+            }
+            let Ok(mut snapshot) = reader.lock() else {
+                break;
+            };
+            let _ = read.answer.send(snapshot.answer(&read.request.query));
+        }
+    });
+    // A live stream does not reserve the worker between requests.
+    let ingress = Ingress {
+        requests,
+        slot: Some(slots),
+        peers: None,
+        uca_admission: None,
+    };
+    Ok((ingress, worker))
+}
+
+pub(super) async fn serve(
     scope: &IrohScopeV1,
     identity: TransportIdentity,
     pins: (u64, [u8; 32], [u8; 32]),

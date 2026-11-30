@@ -2,12 +2,12 @@
 use super::discovery::{serve, Pins};
 use super::{
     publication_endpoint, wall_ms, CarrierStreamV1, IrohConfigV1, IrohEndpointOwnerV1, IrohScopeV1,
-    ServiceConcurrencyV1, CARRIER_CONNECTION_CEILING, DISCOVERY_ENTRY,
+    ServiceConcurrencyV1, DISCOVERY_ENTRY,
 };
 use anyhow::{ensure, Context, Result};
 use novovm_network::{
     discovery_control::{encode_node_locator_v1, native_locator_id_v1, node_owner_id_v1},
-    iroh_transport::HttpsNameserverV1,
+    iroh_transport::{HttpsNameserverV1, IrohAddressV1},
     opaque_rendezvous::RendezvousStoreV1,
     product_directory::{sign_relay_record_v1, validate_relay_record_v1, PeerSignedRelayRecordV1},
     product_overlay::TransportIdentity,
@@ -81,6 +81,20 @@ fn bootstrap_bind(
     Ok(bind)
 }
 
+fn publication_address(observed: &IrohAddressV1, advertised: Option<SocketAddr>) -> IrohAddressV1 {
+    let mut address = observed.clone();
+    address.direct.clear();
+    address.direct.extend(advertised.filter(|entry| {
+        let IpAddr::V4(ip) = entry.ip() else {
+            return false;
+        };
+        // Private interface coordinates move with the host. A provisioned
+        // public NAT mapping can legitimately be absent from local candidates.
+        !(ip.is_private() || ip.is_link_local()) || observed.direct.contains(entry)
+    }));
+    address
+}
+
 pub fn run_discovery_bootstrap(path: &Path, sha256: &str) -> Result<()> {
     let mut bytes = Vec::new();
     fs::File::open(path)?.take(16_385).read_to_end(&mut bytes)?;
@@ -150,7 +164,6 @@ pub fn run_discovery_bootstrap(path: &Path, sha256: &str) -> Result<()> {
     }
     let carrier = carrier_config
         .with_service_concurrency(ServiceConcurrencyV1::from_host())
-        .with_connection_ceiling(CARRIER_CONNECTION_CEILING)?
         .with_owned_service_identity(carrier::read(
             &seed,
             config.chain_id,
@@ -226,6 +239,8 @@ async fn run(
     let mut rotate_at = now + STORE_ROTATE;
     let mut next = now;
     let mut ready = false;
+    let mut observed = scope.service_address()?;
+    let mut address = publication_address(&observed, advertised);
     loop {
         let now = Instant::now();
         if now >= rotate_at {
@@ -234,12 +249,12 @@ async fn run(
             next = now;
         }
         if now >= next {
-            let mut address = scope.connected_relay_address()?;
+            observed = scope.service_address()?;
+            address = publication_address(&observed, advertised);
             ensure!(
                 previous.is_none_or(|(_, key)| key == address.endpoint_key),
                 "persisted bootstrap Iroh endpoint identity changed"
             );
-            address.direct.extend(advertised);
             next = now + REFRESH;
             // Before the first relay connection or during a relay outage,
             // keep the process alive without refreshing an unreachable route.
@@ -250,9 +265,15 @@ async fn run(
                 .lock()
                 .map_err(|_| anyhow::anyhow!("bootstrap store poisoned"))?
                 .instance();
-            let endpoint =
-                publication_endpoint(IrohServiceEndpointV1 { instance, address }, None, None)?
-                    .context("bootstrap endpoint unavailable")?;
+            let endpoint = publication_endpoint(
+                IrohServiceEndpointV1 {
+                    instance,
+                    address: address.clone(),
+                },
+                None,
+                None,
+            )?
+            .context("bootstrap endpoint unavailable")?;
             let wall = wall_ms()?;
             sequence = wall.max(
                 sequence
@@ -287,7 +308,7 @@ async fn run(
                     serde_json::json!({
                         "event": "discovery_bootstrap_ready",
                         "chain_id": pins.0,
-                        "announced_direct": advertised,
+                        "announced_direct": address.direct.first(),
                         "bound_udp_port": bound_udp_port,
                         "transport_identity_sha256": format!("{:x}", Sha256::digest(identity.public_key())),
                     })
@@ -297,6 +318,14 @@ async fn run(
         }
         tokio::select! {
             _ = tokio::time::sleep_until(next.min(rotate_at).into()) => {}
+            changed = scope.service_address_changed(&observed) => {
+                observed = changed?;
+                let updated = publication_address(&observed, advertised);
+                if updated != address {
+                    address = updated;
+                    next = Instant::now();
+                }
+            }
             _ = poll_fn(|cx| {
                 let before = sessions.len();
                 sessions.retain_mut(|session| session.as_mut().poll(cx).is_pending());
@@ -356,6 +385,31 @@ mod tests {
         );
         assert!(bootstrap_bind(Some(bind), Some("192.0.2.1:41051".parse()?), true).is_err());
         assert!(bootstrap_bind(Some(bind), Some("127.0.0.1:41050".parse()?), true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn private_bootstrap_route_expires_after_interface_change() -> Result<()> {
+        let old = "10.17.0.2:41050".parse()?;
+        let new = "172.31.20.3:41050".parse()?;
+        let mut observed = IrohAddressV1 {
+            endpoint_key: [1; 32],
+            direct: vec![old],
+            relays: vec!["https://relay.example/".into()],
+        };
+        let first = publication_address(&observed, Some(old));
+        assert_eq!(first.direct, vec![old]);
+        observed.direct = vec![new];
+        let after = publication_address(&observed, Some(old));
+        assert!(after.direct.is_empty());
+        assert_eq!(after.relays, first.relays);
+        assert_eq!(after.endpoint_key, first.endpoint_key);
+        assert!(publication_address(&observed, None).direct.is_empty());
+        let mapped = "192.0.2.1:41050".parse()?;
+        assert_eq!(
+            publication_address(&observed, Some(mapped)).direct,
+            vec![mapped]
+        );
         Ok(())
     }
 }

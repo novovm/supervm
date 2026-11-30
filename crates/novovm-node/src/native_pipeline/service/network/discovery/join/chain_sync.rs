@@ -18,6 +18,7 @@ pub(super) use receipt::ReceiptSearch;
 pub(crate) mod read_snapshot;
 mod state;
 mod uca_authority;
+pub(crate) mod uca_network_admission;
 pub use follow::{follow_and_serve_installed_state, follow_installed_state};
 use state::{StateCache, StateProgress};
 pub use uca_authority::{
@@ -29,11 +30,15 @@ pub use uca_authority::{
 const MAX_HEADERS_PER_PASS: u64 = 128;
 
 pub fn sync_installed_chain(path: &Path) -> Result<serde_json::Value> {
-    sync_installed(path, false)
+    sync_installed(path, None, false)
 }
 
 pub fn sync_installed_state(path: &Path) -> Result<serde_json::Value> {
-    sync_installed(path, true)
+    sync_installed(path, None, true)
+}
+
+fn sync_installed_chain_pinned(path: &Path, profile_sha256: &str) -> Result<serde_json::Value> {
+    sync_installed(path, Some(profile_sha256), false)
 }
 
 pub fn verify_installed_uca_execution(
@@ -83,7 +88,7 @@ pub fn verify_installed_uca_execution(
         );
     }
     verify_through_minimum(&verifier, &history, point, minimum, "UCA replay")?;
-    bundle.verify(&header, &library, &profile.library_sha256)?;
+    let execution_journal = bundle.verify(&header, &library, &profile.library_sha256)?;
     checkpoint_validity(minimum, wall_ms()?)?;
     use crate::native_pipeline::service::rpc::hex;
     Ok(serde_json::json!({
@@ -91,6 +96,7 @@ pub fn verify_installed_uca_execution(
         "height":point.height, "parent_height":parent.height,
         "block_hash":hex(&point.block_hash), "state_root":hex(&point.state_root),
         "receipt_batch_commitment":hex(&point.receipt_batch_commitment), "state_version":point.state_version,
+        "execution_journal_sha256": format!("{:x}", Sha256::digest(execution_journal.encode())),
     }))
 }
 
@@ -173,8 +179,12 @@ pub fn export_activation_parent(
     }))
 }
 
-fn sync_installed(path: &Path, with_state: bool) -> Result<serde_json::Value> {
-    let profile = read_installed_profile(path, None)?;
+fn sync_installed(
+    path: &Path,
+    profile_sha256: Option<&str>,
+    with_state: bool,
+) -> Result<serde_json::Value> {
+    let profile = read_installed_profile(path, profile_sha256)?;
     let (domain, anchor) = profile.verification_domain()?;
     validate_parent(&anchor)?;
     if with_state {

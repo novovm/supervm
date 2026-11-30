@@ -369,7 +369,7 @@ fn uca_login_proof_reuse_profile() -> Result<()> {
         "accepted changed number"
     );
     let mut stale = review.clone();
-    stale.max_age_ms = NonZeroU64::MIN;
+    stale.max_age_ms = Some(NonZeroU64::MIN);
     ensure!(
         sdk.verify_origin(&stale, expected, &proof).is_err(),
         "reuse bypassed freshness"

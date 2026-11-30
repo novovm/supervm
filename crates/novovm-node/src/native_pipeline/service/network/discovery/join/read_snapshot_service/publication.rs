@@ -7,7 +7,7 @@ use super::super::{
     SeedCandidates,
 };
 use crate::native_pipeline::service::network::{publication_endpoint, NetworkFailures};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use novovm_network::{
     discovery_control::{encode_public_read_locator_v1, public_read_locator_id_v1},
     iroh_transport::{approved_read_relay, IrohScopeV1},
@@ -85,7 +85,9 @@ impl<'a> Publication<'a> {
             .each_ref()
             .map(|seed| seed.transport_key.clone());
         let mut learned: [Option<PeerSignedRelayRecordV1>; 2] = [None, None];
+        let mut last_sequence = 0u64;
         loop {
+            let mut observed = scope.service_address()?;
             let turn = Instant::now();
             let now = wall_ms()?;
             let remaining =
@@ -99,11 +101,10 @@ impl<'a> Publication<'a> {
                 break;
             }
             // Publication never includes private direct routes or disconnected relays.
+            let mut address = observed.clone();
+            address.direct.clear();
             let endpoint = publication_endpoint(
-                IrohServiceEndpointV1 {
-                    instance,
-                    address: scope.connected_relay_address()?,
-                },
+                IrohServiceEndpointV1 { instance, address },
                 Some(&self.profile.relays),
                 None,
             )?;
@@ -129,14 +130,22 @@ impl<'a> Publication<'a> {
             if let (Some(endpoint), Ok(sources)) = (endpoint, sources) {
                 let sources =
                     sources.map(|candidate| eligible_routes(candidate.ok(), &self.profile.relays));
+                // Carrier events can trigger multiple publications within one
+                // clock tick. Keep signed order independent of that granularity.
+                let sequence = now.max(
+                    last_sequence
+                        .checked_add(1)
+                        .context("public read locator sequence exhausted")?,
+                );
                 let record = super::sign_relay_record_v1(
                     identity,
                     public_read_locator_id_v1(pins),
                     vec![endpoint],
                     now,
                     expires,
-                    now,
+                    sequence,
                 )?;
+                last_sequence = sequence;
                 let lease = PublicReadPublication {
                     bytes: encode_public_read_locator_v1(&record, pins)?,
                     sequence: record.sequence,
@@ -204,7 +213,19 @@ impl<'a> Publication<'a> {
                         .min(wait.as_millis() as u64),
                 );
             let stop = deadline.map_or(retry, |end| end.min(retry));
-            tokio::time::sleep_until(stop.into()).await;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(stop.into()) => break,
+                    update = scope.service_address_changed(&observed) => {
+                        let updated = update?;
+                        let relay_changed = updated.relays != observed.relays;
+                        observed = updated;
+                        if relay_changed {
+                            break;
+                        }
+                    }
+                }
+            }
         }
         ensure!(
             self.resident || acknowledgements,

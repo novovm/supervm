@@ -109,7 +109,7 @@ fn run_crossed_routes(business_routes: bool) -> Result<()> {
         for driver in &peers.drivers {
             assert_eq!(
                 driver.observation()["carrier_resources"]["effective_connection_limit"],
-                8
+                driver.resources.snapshot().connection_limit
             );
         }
     }
