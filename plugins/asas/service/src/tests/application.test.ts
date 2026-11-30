@@ -70,3 +70,57 @@ test('concurrent duplicate tool receipts are durable and resolve the engine only
   while (app.broker.get(peer, input.id).status === 'running') await app.broker.events(peer, input.id, app.broker.get(peer, input.id).events.length);
   assert.equal(resumed, 1);
 });
+
+test('one ASAS route keeps native sessions separate by authenticated device, conversation and model', { timeout: 10000 }, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-session-isolation-'));
+  const observations = new Map<string, { resumed?: string; native: string; model: string }>();
+  const run: Engine = async context => {
+    const resumed = context.session.nativeSessionId;
+    const native = resumed ?? randomUUID();
+    observations.set(context.input.id, { resumed, native, model: context.input.model });
+    await context.checkpoint(native);
+    await context.text(context.input.prompt);
+  };
+  const engines: Engines = { codex: { models: ['codex-one', 'codex-two'], run }, claude: { models: ['claude-one'], run } };
+  const [f, h, i] = ['c', 'd', 'e'].map(key => 'novovm-mldsa65:' + key.repeat(64));
+  const request = (node: string, engine: TaskInput['engine'], model: string): TaskInput => ({
+    ...task(engine), workerNodeId: node, model, prompt: randomUUID(),
+  });
+  const sessions = [
+    request(f, 'codex', 'codex-one'), request(f, 'codex', 'codex-two'),
+    request(h, 'codex', 'codex-one'), request(i, 'claude', 'claude-one'),
+  ];
+  let app = await Application.open(root, [peer], engines);
+  t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
+  const submit = (input: TaskInput) => app.dispatch(peer.id, 'submit', input, input.workerNodeId);
+  const verify = async (input: TaskInput) => {
+    let after = 0, status = 'running';
+    const text: string[] = [];
+    while (status === 'running') {
+      const page = await app.broker.events({ ...peer, nodeId: input.workerNodeId }, input.id, after);
+      text.push(...page.events.filter(event => event.type === 'text').map(event => event.text!));
+      status = page.status; after += page.events.length;
+    }
+    assert.equal(status, 'completed');
+    assert.deepEqual(text, [input.prompt]);
+  };
+  await Promise.all(sessions.map(submit));
+  await Promise.all(sessions.map(verify));
+  assert.equal(new Set(sessions.map(input => observations.get(input.id)?.native)).size, sessions.length);
+  const [first, second] = sessions;
+  assert.equal(observations.get(first.id)?.resumed, undefined);
+  await assert.rejects(submit({ ...request(h, first.engine, first.model), sessionId: first.sessionId }), /403 session binding mismatch/);
+  await assert.rejects(submit({ ...request(f, second.engine, second.model), sessionId: first.sessionId }), /403 session binding mismatch/);
+  for (const operation of ['events', 'result', 'cancel']) {
+    await assert.rejects(app.dispatch(peer.id, operation, { taskId: first.id }, h), /404 task not found/);
+  }
+  await app.close();
+  app = await Application.open(root, [peer], engines);
+  const followups = sessions.map(input => ({ ...input, id: randomUUID(), prompt: randomUUID() }));
+  await Promise.all(followups.map(submit));
+  await Promise.all(followups.map(verify));
+  for (const [index, input] of followups.entries()) {
+    const original = observations.get(sessions[index].id)!;
+    assert.deepEqual(observations.get(input.id), { ...original, resumed: original.native });
+  }
+});
