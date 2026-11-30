@@ -15,7 +15,8 @@ use serde::de::DeserializeOwned;
 
 pub use super::published::{fetch_origin_proof_installed, publish_origin_proof_installed};
 pub use super::work::{
-    dispatch_uca_proofs, probe_uca_proof_workers, run_uca_proof_worker, uca_proof_peer_identity,
+    dispatch_uca_proofs, probe_uca_proof_workers, run_uca_proof_worker,
+    uca_network_device_selector, uca_proof_peer_identity,
 };
 
 #[path = "uca_number_encoding.rs"]

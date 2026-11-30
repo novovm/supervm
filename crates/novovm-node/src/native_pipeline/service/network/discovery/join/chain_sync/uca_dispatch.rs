@@ -1,12 +1,12 @@
 //! Request leases for authorized native UCA proof workers.
-use super::super::super::{sync_installed_chain_pinned, uca_network_admission::PresentedGrant};
+use super::super::super::sync_installed_chain_pinned;
 use super::*;
 use crate::native_pipeline::consensus::native::MessageDomain;
 use crate::native_pipeline::service::client::operator::receipt_proof::Download;
 use crate::native_pipeline::service::network::{
     discovery::join::Profile,
     query_carrier::{
-        connect_route_observed, connect_selected_route, present_uca_network_grant, QuerySession,
+        connect_route_observed, connect_selected_route, prove_novonet_device_pair, QuerySession,
         UCA_PROTECTED_SELECTOR,
     },
     CarrierStreamV1,
@@ -17,6 +17,7 @@ use novovm_network::{
     product_overlay::TransportIdentity,
     transport_binding::BoundSecureChannelV1,
 };
+use novovm_protocol::native_query::UcaIdentityIdV1;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
@@ -33,75 +34,68 @@ struct DispatchConfig {
     deadline_seconds: NonZeroU64,
     attempt_seconds: NonZeroU64,
     workers: Vec<WorkerPin>,
-    network_credential: Option<NetworkCredentialInput>,
+    network_identity: Option<UcaIdentityIdV1>,
     #[serde(default)]
     jobs: Vec<ProofSpec>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NetworkCredentialInput {
-    grant: PathBuf,
-    max_finalized_age_ms: NonZeroU64,
-}
-
 struct DeviceCredential {
-    grant: PathBuf,
+    identity: UcaIdentityIdV1,
     profile: PathBuf,
     profile_pin: String,
-    max_finalized_age_ms: NonZeroU64,
 }
 
 impl DeviceCredential {
     fn open(
-        config: Option<NetworkCredentialInput>,
+        identity: Option<UcaIdentityIdV1>,
         profile: &Path,
         profile_pin: &str,
-        identity: &TransportIdentity,
-        domain: &MessageDomain,
     ) -> Result<Option<Rc<Self>>> {
-        let Some(config) = config else {
-            return Ok(None);
-        };
-        ensure!(
-            config.grant.is_absolute(),
-            "UCA network credential path must be absolute"
-        );
-        PresentedGrant::load(&config.grant)?.check_device(
-            identity.public_key(),
-            domain.chain_id,
-            domain.genesis,
-        )?;
-        Ok(Some(Rc::new(Self {
-            grant: config.grant,
-            profile: profile.canonicalize()?,
-            profile_pin: profile_pin.to_owned(),
-            max_finalized_age_ms: config.max_finalized_age_ms,
-        })))
+        identity
+            .map(|identity| {
+                Ok(Rc::new(Self {
+                    identity,
+                    profile: profile.canonicalize()?,
+                    profile_pin: profile_pin.to_owned(),
+                }))
+            })
+            .transpose()
     }
 
     async fn present(
         &self,
         stream: &mut CarrierStreamV1<'_>,
         channel: &mut BoundSecureChannelV1,
-        identity: &TransportIdentity,
         domain: &MessageDomain,
     ) -> Result<()> {
-        let grant = PresentedGrant::load(&self.grant)?;
-        grant.check_device(identity.public_key(), domain.chain_id, domain.genesis)?;
-        let evidence = present_uca_network_grant(stream, channel, &grant)
+        let (own, peer) = prove_novonet_device_pair(stream, channel, &self.identity)
             .await
-            .context("obtaining the current finalized UCA network grant")?;
+            .context("verifying both devices on the original NOVONET chain")?;
         let profile = self.profile.clone();
         let profile_pin = self.profile_pin.clone();
-        let age = self.max_finalized_age_ms;
+        let own_review = own.review(
+            domain.chain_id,
+            domain.genesis,
+            channel.local_identity_public_key(),
+        );
+        let peer_review = peer.review(
+            domain.chain_id,
+            domain.genesis,
+            channel.remote_identity_public_key(),
+        );
         tokio::task::spawn_blocking(move || {
             let mut authority = InstalledUcaAuthority::open(&profile, &profile_pin)?;
-            if !authority.knows_preceding_height(evidence.height)? {
+            if !authority.knows_finalized_height(own.height)? {
                 sync_installed_chain_pinned(&profile, &profile_pin)
-                    .context("synchronizing independently certified headers for UCA admission")?;
+                    .context("synchronizing the original chain for NOVONET device proofs")?;
             }
-            authority.verify(&grant.review(evidence.height, age), &evidence.proof)?;
+            let own_statement = authority.verify(&own_review, &own.proof)?;
+            let peer_statement = authority.verify(&peer_review, &peer.proof)?;
+            ensure!(
+                own_statement.block_hash == peer_statement.block_hash
+                    && own_statement.state_root == peer_statement.state_root,
+                "NOVONET device proofs disagree on the finalized state"
+            );
             Ok::<(), anyhow::Error>(())
         })
         .await?
@@ -198,13 +192,8 @@ pub fn dispatch_uca_proofs(
         &profile,
         true,
     )?;
-    let device_credential = DeviceCredential::open(
-        config.network_credential,
-        profile_path,
-        profile_sha256,
-        &identity,
-        &domain,
-    )?;
+    let device_credential =
+        DeviceCredential::open(config.network_identity, profile_path, profile_sha256)?;
     let mut batch = Batch::default();
     let started = Instant::now();
     let mut seen = BTreeMap::new();
@@ -517,9 +506,9 @@ async fn observed_worker_connect<'a>(
                 observe,
             )
             .await?;
-            trace.record("uca_credential_presentation_started");
+            trace.record("uca_self_authorization_started");
             credential
-                .present(&mut stream, &mut channel, &identity, domain)
+                .present(&mut stream, &mut channel, domain)
                 .await?;
             trace.record("uca_device_grant_verified");
             Ok((stream, channel))
@@ -555,13 +544,8 @@ pub fn probe_uca_proof_workers(
         &profile,
         false,
     )?;
-    let device_credential = DeviceCredential::open(
-        config.network_credential,
-        profile_path,
-        profile_sha256,
-        &identity,
-        &domain,
-    )?;
+    let device_credential =
+        DeviceCredential::open(config.network_identity, profile_path, profile_sha256)?;
     let mut carrier = profile.carrier_config()?;
     let base = Rc::new(profile_base(profile_path)?.to_path_buf());
     if let Some(bind) = config.bind {

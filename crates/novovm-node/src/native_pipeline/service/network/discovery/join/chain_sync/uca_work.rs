@@ -253,6 +253,33 @@ pub fn uca_proof_peer_identity(
     }))
 }
 
+/// Construct the public NOVONET selector for the locally held device key.
+pub fn uca_network_device_selector(
+    profile_path: &Path,
+    profile_sha256: &str,
+    owner: &str,
+) -> Result<serde_json::Value> {
+    use novovm_protocol::native_query::UcaIdentityIdV1;
+    let profile = read_installed_profile(profile_path, Some(profile_sha256))?;
+    let (domain, _) = profile.verification_domain()?;
+    let device = client_identity(
+        &installed_state_base()?,
+        profile_base(profile_path)?,
+        &profile,
+        false,
+    )?;
+    let selector = super::super::uca_network_admission::self_device_selector(
+        domain.chain_id,
+        domain.genesis,
+        UcaIdentityIdV1::new(owner).map_err(anyhow::Error::msg)?,
+        device.public_key(),
+    );
+    Ok(serde_json::json!({
+        "selector": &selector,
+        "grant_id": hex(&selector.grant_id()?),
+    }))
+}
+
 pub fn run_uca_proof_worker(
     profile_path: &Path,
     profile_sha256: &str,
@@ -313,6 +340,10 @@ pub fn run_uca_proof_worker(
                 .map(Arc::new)
         })
         .transpose()?;
+    ensure!(
+        !config.publish_to_discovery || uca_admission.is_some(),
+        "a discovered NOVONET worker needs its own UCA device authorization"
+    );
     let mut carrier = profile
         .carrier_config()?
         .with_service_concurrency(resources.clone());
@@ -341,6 +372,7 @@ pub fn run_uca_proof_worker(
                     }
                 }
             });
+            let observer = uca_admission.clone();
             let ingress = Ingress {
                 requests,
                 slot: Some(Arc::new(QuerySlot::with_controller(resources))),
@@ -400,7 +432,15 @@ pub fn run_uca_proof_worker(
                             std::future::pending().await
                         }
                     };
+                    let observe = async {
+                        if let Some(policy) = observer {
+                            policy.observe().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    };
                     let result = tokio::select! {
+                        result = observe => result,
                         result = publish => result,
                         result = directory => result,
                         result = stop => result,

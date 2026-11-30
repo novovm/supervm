@@ -1,5 +1,5 @@
 //! Read-only native query stream over the original Finished-bound NOVONET carrier.
-use super::discovery::{AdmissionEvidence, NetworkUcaAdmission, PresentedGrant};
+use super::discovery::{AdmissionEvidence, NetworkUcaAdmission};
 use super::*;
 use crate::native_pipeline::{
     consensus::{
@@ -29,7 +29,7 @@ mod query_admission_exchange;
 
 pub(super) const ENTRY: &[u8; 8] = b"NVNETQR1";
 const SELECTOR: &[u8; 8] = b"NVQUERY1";
-pub(super) const UCA_PROTECTED_SELECTOR: &[u8; 8] = b"NVUCAAD1";
+pub(super) const UCA_PROTECTED_SELECTOR: &[u8; 8] = b"NVUCAAD2";
 const IDLE: Duration = Duration::from_secs(30);
 
 /// One response (or unchanged archive offset) can wait this long. A verified
@@ -205,11 +205,7 @@ pub(super) async fn accept(
         .await
     })
     .await??;
-    let presentation_required = ingress
-        .uca_admission
-        .as_ref()
-        .is_some_and(|policy| policy.expects_presentation());
-    let selector = if presentation_required {
+    let selector = if ingress.uca_admission.is_some() {
         UCA_PROTECTED_SELECTOR
     } else {
         SELECTOR
@@ -219,40 +215,34 @@ pub(super) async fn accept(
         select_chain_service(&mut stream, &mut channel, selector, pins, false),
     )
     .await??;
-    let uca_deadline = if let Some(policy) = ingress.uca_admission {
-        let grant = if presentation_required {
-            Some(
-                tokio::time::timeout(
-                    Duration::from_secs(5),
-                    query_admission_exchange::receive_grant(&mut stream, &mut channel),
-                )
-                .await??,
-            )
-        } else {
-            None
-        };
-        let (authorized, expiry, evidence) = tokio::task::spawn_blocking(move || {
-            let now = wall_ms()?;
-            let (expiry, evidence) = if let Some(grant) = grant {
-                let (expiry, proof) =
-                    policy.authorize_presentation(&channel, &identity, now, grant)?;
-                (expiry, Some(proof))
-            } else {
-                (policy.authorize(&channel, &identity, now)?, None)
-            };
-            Ok::<_, anyhow::Error>((channel, expiry, evidence))
-        })
+    let uca_session = if let Some(policy) = ingress.uca_admission {
+        let remote = tokio::time::timeout(
+            Duration::from_secs(5),
+            query_admission_exchange::receive_identity(&mut stream, &mut channel),
+        )
         .await??;
+        let policy_for_proof = policy.clone();
+        let (authorized, evidence) = tokio::task::spawn_blocking(move || {
+            let evidence = policy_for_proof.prove_devices(&channel, pins, remote);
+            (channel, evidence)
+        })
+        .await?;
         channel = authorized;
-        let expiry = tokio::time::Instant::from_std(expiry);
-        if let Some(evidence) = evidence {
-            tokio::time::timeout_at(
-                expiry,
-                query_admission_exchange::send_evidence(&mut stream, &mut channel, evidence),
-            )
-            .await??;
-        }
-        Some(expiry)
+        let (remote, local) = match evidence {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                let _ = query_admission_exchange::send_denied(&mut stream, &mut channel).await;
+                let _ = stream.finish().await;
+                return Err(error);
+            }
+        };
+        let height = local.height.get();
+        tokio::time::timeout(
+            IDLE,
+            query_admission_exchange::send_evidence(&mut stream, &mut channel, remote, local),
+        )
+        .await??;
+        Some((policy, height))
     } else {
         None
     };
@@ -267,8 +257,8 @@ pub(super) async fn accept(
         biased;
         _ = &mut admission.revoked => Ok(()),
         _ = async {
-            if let Some(expiry) = uca_deadline {
-                tokio::time::sleep_until(expiry).await;
+            if let Some((policy, height)) = uca_session {
+                policy.wait_for_successor(height).await;
             } else {
                 std::future::pending::<()>().await;
             }
@@ -427,12 +417,12 @@ pub(super) async fn connect_selected_route<'a>(
     Ok((stream, channel))
 }
 
-pub(super) async fn present_uca_network_grant(
+pub(super) async fn prove_novonet_device_pair(
     stream: &mut CarrierStreamV1<'_>,
     channel: &mut BoundSecureChannelV1,
-    grant: &PresentedGrant,
-) -> Result<AdmissionEvidence> {
-    query_admission_exchange::present(stream, channel, grant).await
+    identity: &wire::UcaIdentityIdV1,
+) -> Result<(AdmissionEvidence, AdmissionEvidence)> {
+    query_admission_exchange::exchange(stream, channel, identity).await
 }
 
 pub(super) struct QuerySession<'a> {

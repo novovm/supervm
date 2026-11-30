@@ -1,15 +1,17 @@
 //! A private role-credential exchange inside the Finished-bound query carrier.
 use super::{decode_iroh_envelope_v1, encode_iroh_envelope_v1, CarrierStreamV1, Frame, Kind};
 use crate::native_pipeline::service::network::discovery::{
-    AdmissionEvidence, PresentedGrant, MAX_UCA_AUTHORITY_PROOF_BYTES,
+    AdmissionEvidence, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 use anyhow::{ensure, Context, Result};
 use novovm_network::transport_binding::BoundSecureChannelV1;
+use novovm_protocol::native_query::UcaIdentityIdV1;
 use std::num::NonZeroU64;
 
 const STREAM: u64 = u64::from_be_bytes(*b"NVUCAAZ1");
 const PRESENTATION: u64 = 1;
-const PROOF: u64 = 2;
+const REMOTE_PROOF: u64 = 2;
+const LOCAL_PROOF: u64 = 3;
 // Leave room for the canonical envelope and frame under the existing carrier cap.
 const CHUNK: usize = 12 * 1024;
 
@@ -58,19 +60,18 @@ async fn read(
     Ok(frame.payload)
 }
 
-pub(super) async fn receive_grant(
+pub(super) async fn receive_identity(
     stream: &mut CarrierStreamV1<'_>,
     channel: &mut BoundSecureChannelV1,
-) -> Result<PresentedGrant> {
+) -> Result<UcaIdentityIdV1> {
     let encoded = read(stream, channel, PRESENTATION, 0).await?;
-    let (grant, remaining) = postcard::take_from_bytes(&encoded)?;
-    ensure!(remaining.is_empty(), "trailing UCA credential data");
-    Ok(grant)
+    UcaIdentityIdV1::new(std::str::from_utf8(&encoded)?).map_err(anyhow::Error::msg)
 }
 
-pub(super) async fn send_evidence(
+async fn write_evidence(
     stream: &mut CarrierStreamV1<'_>,
     channel: &mut BoundSecureChannelV1,
+    object: u64,
     evidence: AdmissionEvidence,
 ) -> Result<()> {
     ensure!(
@@ -78,13 +79,15 @@ pub(super) async fn send_evidence(
         "UCA admission proof size"
     );
     let mut head = evidence.height.get().to_be_bytes().to_vec();
+    head.extend(evidence.revision.get().to_be_bytes());
     head.extend(u32::try_from(evidence.proof.len())?.to_be_bytes());
-    write(stream, channel, PROOF, 0, head).await?;
+    head.extend(evidence.identity.as_str().as_bytes());
+    write(stream, channel, object, 0, head).await?;
     for (index, chunk) in evidence.proof.chunks(CHUNK).enumerate() {
         write(
             stream,
             channel,
-            PROOF,
+            object,
             u64::try_from(index)? + 1,
             chunk.to_vec(),
         )
@@ -93,27 +96,23 @@ pub(super) async fn send_evidence(
     Ok(())
 }
 
-pub(super) async fn present(
+async fn read_evidence(
     stream: &mut CarrierStreamV1<'_>,
     channel: &mut BoundSecureChannelV1,
-    grant: &PresentedGrant,
+    object: u64,
 ) -> Result<AdmissionEvidence> {
-    write(
-        stream,
-        channel,
-        PRESENTATION,
-        0,
-        postcard::to_allocvec(grant)?,
-    )
-    .await?;
-    let head = read(stream, channel, PROOF, 0).await?;
-    let head: [u8; 12] = head
-        .try_into()
-        .ok()
-        .context("invalid UCA admission proof header")?;
+    let head = read(stream, channel, object, 0).await?;
+    if head == [0] {
+        anyhow::bail!("a current self-authorized NOVONET device grant could not be proven");
+    }
+    ensure!(head.len() > 20, "invalid UCA admission proof header");
     let height = NonZeroU64::new(u64::from_be_bytes(head[..8].try_into()?))
         .context("zero UCA admission height")?;
-    let length = usize::try_from(u32::from_be_bytes(head[8..].try_into()?))?;
+    let revision = NonZeroU64::new(u64::from_be_bytes(head[8..16].try_into()?))
+        .context("zero NOVONET authorization revision")?;
+    let length = usize::try_from(u32::from_be_bytes(head[16..20].try_into()?))?;
+    let identity =
+        UcaIdentityIdV1::new(std::str::from_utf8(&head[20..])?).map_err(anyhow::Error::msg)?;
     ensure!(
         (1..=MAX_UCA_AUTHORITY_PROOF_BYTES).contains(&length),
         "UCA admission proof size"
@@ -121,7 +120,7 @@ pub(super) async fn present(
     let mut proof = Vec::with_capacity(length);
     let mut sequence = 1;
     while proof.len() < length {
-        let chunk = read(stream, channel, PROOF, sequence).await?;
+        let chunk = read(stream, channel, object, sequence).await?;
         ensure!(
             chunk.len() == (length - proof.len()).min(CHUNK),
             "UCA admission proof chunk does not match its declared size"
@@ -129,5 +128,49 @@ pub(super) async fn present(
         proof.extend(chunk);
         sequence += 1;
     }
-    Ok(AdmissionEvidence { height, proof })
+    Ok(AdmissionEvidence {
+        identity,
+        height,
+        revision,
+        proof,
+    })
+}
+
+pub(super) async fn send_denied(
+    stream: &mut CarrierStreamV1<'_>,
+    channel: &mut BoundSecureChannelV1,
+) -> Result<()> {
+    write(stream, channel, REMOTE_PROOF, 0, vec![0]).await
+}
+
+pub(super) async fn send_evidence(
+    stream: &mut CarrierStreamV1<'_>,
+    channel: &mut BoundSecureChannelV1,
+    remote: AdmissionEvidence,
+    local: AdmissionEvidence,
+) -> Result<()> {
+    write_evidence(stream, channel, REMOTE_PROOF, remote).await?;
+    write_evidence(stream, channel, LOCAL_PROOF, local).await
+}
+
+pub(super) async fn exchange(
+    stream: &mut CarrierStreamV1<'_>,
+    channel: &mut BoundSecureChannelV1,
+    identity: &UcaIdentityIdV1,
+) -> Result<(AdmissionEvidence, AdmissionEvidence)> {
+    write(
+        stream,
+        channel,
+        PRESENTATION,
+        0,
+        identity.as_str().as_bytes().to_vec(),
+    )
+    .await?;
+    let own = read_evidence(stream, channel, REMOTE_PROOF).await?;
+    let peer = read_evidence(stream, channel, LOCAL_PROOF).await?;
+    ensure!(
+        &own.identity == identity && own.height == peer.height,
+        "NOVONET proof pair differs from the requested identity or finalized height"
+    );
+    Ok((own, peer))
 }

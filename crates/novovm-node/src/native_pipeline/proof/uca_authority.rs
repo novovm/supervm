@@ -121,6 +121,21 @@ impl Access {
     }
 }
 
+/// Read the owner's current authorized device revision from a certified state root.
+pub(crate) fn current_device_revision(
+    source: &dyn StateNodeReader,
+    root: NodeHash,
+    height: u64,
+    selector: ApplicationGrantSelectorV1,
+) -> Result<u64> {
+    let access = ApplicationGrantAccessV1::new(selector)?;
+    let input = OwnedStateInput::capture(source, root, access.declarations(), CAPTURE_BUDGET)?;
+    let observation = access.read_under_rules(&input, root, height, true)?;
+    let revision = observation.revision();
+    observation.check_at_root(root, height, revision)?;
+    Ok(revision)
+}
+
 impl UcaAuthorityStatementV1 {
     fn encode(&self) -> Result<Vec<u8>> {
         ensure!(

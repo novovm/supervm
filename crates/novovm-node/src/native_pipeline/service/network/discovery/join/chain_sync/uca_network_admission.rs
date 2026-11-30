@@ -1,113 +1,90 @@
-//! Verify an installed UCA credential for a protected NOVONET role.
-use super::{
-    read_snapshot::{plain_directory, read_cache_file},
-    InstalledUcaAuthority, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
-};
+//! A NOVONET member proves the authorization signed by its own UCA.
+use super::{InstalledUcaAuthority, UcaAuthorityReviewV1};
 use crate::native_pipeline::proof::uca_authority::UcaAuthorityClaimV1;
 use anyhow::{ensure, Context, Result};
 use novovm_network::{
-    product_identity::{
-        authorize_bound_network_peer_v1, NetworkDeviceAuthorizationStatusV1,
-        NetworkDeviceCapabilityV1, NetworkDeviceKeyAuthorizationV1, ProductIdentityErrorV1,
-    },
-    product_overlay::TransportIdentity,
-    service_concurrency::ServiceConcurrencyV1,
-    transport_binding::BoundSecureChannelV1,
+    service_concurrency::ServiceConcurrencyV1, transport_binding::BoundSecureChannelV1,
 };
-use novovm_protocol::uca_application::ApplicationGrantSelectorV1;
-use serde::{Deserialize, Serialize};
+use novovm_protocol::{native_query::UcaIdentityIdV1, uca_application::ApplicationGrantSelectorV1};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     num::NonZeroU64,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::Arc,
+    time::Duration,
 };
+use tokio::sync::watch;
 
-const CREDENTIAL_BYTES: usize = 64 * 1024;
-
-fn novonet_application_id() -> [u8; 32] {
-    Sha256::digest(b"NOVOVM/NOVONET/application/v1\0").into()
-}
+const APPLICATION: &[u8] = b"NOVOVM/NOVONET/application/v1\0";
+const SELF_DEVICE_SCOPE: &[u8] = b"NOVOVM/NOVONET/self-authorized-device/v1\0";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NetworkAdmissionPolicy {
-    credentials: Option<PathBuf>,
-    role_issuer_sha256: String,
-    max_finalized_age_ms: NonZeroU64,
+    identity: UcaIdentityIdV1,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NetworkCredential {
-    selector: ApplicationGrantSelectorV1,
-    revision: NonZeroU64,
-    height: NonZeroU64,
-    authorization: NetworkDeviceKeyAuthorizationV1,
+pub(crate) struct AdmissionEvidence {
+    pub(crate) identity: UcaIdentityIdV1,
+    pub(crate) height: NonZeroU64,
+    pub(crate) revision: NonZeroU64,
+    pub(crate) proof: Vec<u8>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PresentedGrant {
-    selector: ApplicationGrantSelectorV1,
-    revision: NonZeroU64,
-    authorization: NetworkDeviceKeyAuthorizationV1,
-}
-
-impl PresentedGrant {
-    pub(crate) fn load(path: &Path) -> Result<Self> {
-        Ok(serde_json::from_slice(&read_cache_file(
-            path,
-            CREDENTIAL_BYTES,
-        )?)?)
-    }
-
-    pub(crate) fn check_device(
-        &self,
-        public_key: &[u8],
-        chain_id: u64,
-        genesis: [u8; 32],
-    ) -> Result<()> {
-        self.selector.validate()?;
-        ensure!(
-            self.selector.application == novonet_application_id()
-                && self.selector.chain_id == chain_id
-                && self.selector.genesis == genesis,
-            "UCA network credential differs from the installed NOVONET scope or chain"
-        );
-        ensure!(
-            self.authorization.device_public_key == public_key
-                && self.selector.device.as_slice() == Sha256::digest(public_key).as_slice(),
-            "UCA network credential is for a different local device key"
-        );
-        Ok(())
-    }
-
+impl AdmissionEvidence {
     pub(crate) fn review(
         &self,
-        height: NonZeroU64,
-        max_age_ms: NonZeroU64,
+        chain: u64,
+        genesis: [u8; 32],
+        device_public_key: &[u8],
     ) -> UcaAuthorityReviewV1 {
         UcaAuthorityReviewV1 {
-            height,
-            max_age_ms: Some(max_age_ms),
+            height: self.height,
+            max_age_ms: None,
             claim: UcaAuthorityClaimV1::DeviceGrant {
-                selector: self.selector.clone(),
+                selector: self_device_selector(
+                    chain,
+                    genesis,
+                    self.identity.clone(),
+                    device_public_key,
+                ),
                 revision: self.revision.get(),
             },
         }
     }
 }
 
-pub(crate) struct AdmissionEvidence {
-    pub(crate) height: NonZeroU64,
-    pub(crate) proof: Vec<u8>,
+pub(crate) fn self_device_selector(
+    chain_id: u64,
+    genesis: [u8; 32],
+    identity: UcaIdentityIdV1,
+    device_public_key: &[u8],
+) -> ApplicationGrantSelectorV1 {
+    ApplicationGrantSelectorV1 {
+        chain_id,
+        genesis,
+        identity,
+        application: Sha256::digest(APPLICATION).into(),
+        service: Sha256::digest(SELF_DEVICE_SCOPE).into(),
+        device: Sha256::digest(device_public_key).into(),
+    }
 }
 
-enum EvidenceSource {
-    Installed { path: PathBuf, height: NonZeroU64 },
-    FinalizedSnapshot,
+fn evidence(
+    authority: &mut InstalledUcaAuthority,
+    selector: ApplicationGrantSelectorV1,
+) -> Result<AdmissionEvidence> {
+    let (review, proof) = authority.prove_current_device(selector)?;
+    let UcaAuthorityClaimV1::DeviceGrant { selector, revision } = review.claim else {
+        anyhow::bail!("NOVONET authority produced a different claim");
+    };
+    Ok(AdmissionEvidence {
+        identity: selector.identity,
+        height: review.height,
+        revision: NonZeroU64::new(revision).context("zero NOVONET authorization revision")?,
+        proof,
+    })
 }
 
 pub(crate) struct NetworkUcaAdmission {
@@ -115,6 +92,8 @@ pub(crate) struct NetworkUcaAdmission {
     profile_sha256: String,
     policy: NetworkAdmissionPolicy,
     resources: Arc<ServiceConcurrencyV1>,
+    checkpoint: PathBuf,
+    observed_height: watch::Sender<u64>,
 }
 
 impl NetworkUcaAdmission {
@@ -124,249 +103,106 @@ impl NetworkUcaAdmission {
         policy: NetworkAdmissionPolicy,
         resources: Arc<ServiceConcurrencyV1>,
     ) -> Result<Self> {
-        ensure!(
-            policy.credentials.as_ref().is_none_or(|path| path.is_absolute() && plain_directory(path))
-                && policy.role_issuer_sha256.len() == 64
-                && policy
-                    .role_issuer_sha256
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-            "UCA network admission requires an approved role issuer and an absolute, private path for any installed credentials"
-        );
+        let installed = super::read_installed_profile(profile, Some(profile_sha256))?;
+        let (_, anchor) = installed.verification_domain()?;
+        let checkpoint = super::checkpoint_root(&installed, anchor)?;
         Ok(Self {
             profile: profile.canonicalize()?,
             profile_sha256: profile_sha256.to_owned(),
             policy,
             resources,
+            checkpoint,
+            observed_height: watch::channel(0).0,
         })
     }
 
-    pub(crate) fn expects_presentation(&self) -> bool {
-        self.policy.credentials.is_none()
-    }
-
-    pub(crate) fn authorize(
-        &self,
-        channel: &BoundSecureChannelV1,
-        identity: &TransportIdentity,
-        now_ms: u64,
-    ) -> Result<Instant> {
-        let directory = self
-            .policy
-            .credentials
-            .as_ref()
-            .context("UCA network credential must be presented on the authenticated channel")?;
-        let name = format!("{:x}", Sha256::digest(channel.remote_identity_public_key()));
-        let credential_path = directory.join(format!("{name}.json"));
-        let credential: NetworkCredential = serde_json::from_slice(
-            &read_cache_file(&credential_path, CREDENTIAL_BYTES)
-                .context("no installed UCA network credential for the authenticated peer")?,
-        )?;
-        let source = EvidenceSource::Installed {
-            path: directory.join(format!("{name}.proof")),
-            height: credential.height,
-        };
-        let grant = PresentedGrant {
-            selector: credential.selector,
-            revision: credential.revision,
-            authorization: credential.authorization,
-        };
-        self.admit(channel, identity, now_ms, grant, source)
-            .map(|(expiry, _)| expiry)
-    }
-
-    pub(crate) fn authorize_presentation(
-        &self,
-        channel: &BoundSecureChannelV1,
-        identity: &TransportIdentity,
-        now_ms: u64,
-        credential: PresentedGrant,
-    ) -> Result<(Instant, AdmissionEvidence)> {
+    fn current_height(&self) -> Result<u64> {
+        let height = super::cached_header_paths(&self.checkpoint)?
+            .last_key_value()
+            .map_or(0, |(&height, _)| height);
+        self.observed_height.send_if_modified(|known| {
+            if height > *known {
+                *known = height;
+                true
+            } else {
+                false
+            }
+        });
         ensure!(
-            self.expects_presentation(),
-            "UCA credential presentation is not enabled"
+            height == *self.observed_height.borrow(),
+            "NOVONET verified cache regressed"
         );
-        let (expiry, evidence) = self.admit(
-            channel,
-            identity,
-            now_ms,
-            credential,
-            EvidenceSource::FinalizedSnapshot,
-        )?;
-        Ok((
-            expiry,
-            evidence.context("UCA admission proof was not produced")?,
-        ))
+        Ok(height)
     }
 
-    fn admit(
-        &self,
-        channel: &BoundSecureChannelV1,
-        identity: &TransportIdentity,
-        now_ms: u64,
-        credential: PresentedGrant,
-        source: EvidenceSource,
-    ) -> Result<(Instant, Option<AdmissionEvidence>)> {
-        let device = Sha256::digest(channel.remote_identity_public_key());
-        let authorization = &credential.authorization;
-        let issuer = Sha256::digest(&authorization.authority_public_key);
-        check_scope(
-            &credential.selector,
-            issuer.into(),
-            device.into(),
-            &self.policy.role_issuer_sha256,
-        )?;
-        let grant = credential.selector.grant_id()?;
-        let mut subject = Sha256::new();
-        subject.update(b"NOVOVM/NOVONET/network-grant-commitment/v1\0");
-        subject.update(grant);
-        let subject: [u8; 32] = subject.finalize().into();
-        let grant_id = crate::native_pipeline::service::rpc::hex(&grant);
-        let status = CertifiedGrant {
-            profile: &self.profile,
-            profile_sha256: &self.profile_sha256,
-            source,
-            max_age_ms: self.policy.max_finalized_age_ms,
-            credential: &credential,
-            subject,
-            grant: grant_id[2..].to_owned(),
-            verified: Mutex::new(None),
-        };
-        let mut verification = self
-            .resources
-            .try_acquire_work(MAX_UCA_AUTHORITY_PROOF_BYTES + CREDENTIAL_BYTES)
-            .context("UCA network authorization capacity unavailable; retry the connection")?;
-        let peer = authorize_bound_network_peer_v1(
-            channel,
-            authorization,
-            NetworkDeviceCapabilityV1::UcaProofDispatcher,
-            now_ms,
-            &status,
-            identity,
-        )?;
-        verification.completed();
-        let (proof_until, evidence) = status
-            .verified
-            .into_inner()
-            .ok()
-            .flatten()
-            .context("UCA network credential has no verified lease")?;
-        let valid_until = proof_until.min(peer.authorization_expires_at_ms());
-        let now = super::wall_ms()?;
-        ensure!(
-            valid_until > now,
-            "UCA network credential expired during admission"
-        );
-        let expiry = Instant::now()
-            .checked_add(Duration::from_millis(valid_until - now))
-            .context("UCA network session deadline overflow")?;
-        Ok((expiry, evidence))
-    }
-}
-
-fn check_scope(
-    selector: &ApplicationGrantSelectorV1,
-    issuer: [u8; 32],
-    device: [u8; 32],
-    approved_issuer: &str,
-) -> Result<()> {
-    ensure!(
-        selector.application == novonet_application_id(),
-        "UCA credential does not authorize the NOVONET application"
-    );
-    ensure!(
-        selector.service == issuer
-            && crate::native_pipeline::service::rpc::hex(&issuer).trim_start_matches("0x")
-                == approved_issuer,
-        "UCA credential issuer differs from the approved issuer"
-    );
-    ensure!(
-        selector.device == device,
-        "UCA credential does not bind the authenticated session device"
-    );
-    Ok(())
-}
-
-struct CertifiedGrant<'a> {
-    profile: &'a Path,
-    profile_sha256: &'a str,
-    source: EvidenceSource,
-    max_age_ms: NonZeroU64,
-    credential: &'a PresentedGrant,
-    subject: [u8; 32],
-    grant: String,
-    verified: Mutex<Option<(u64, Option<AdmissionEvidence>)>>,
-}
-
-impl NetworkDeviceAuthorizationStatusV1 for CertifiedGrant<'_> {
-    fn is_authorization_active(
-        &self,
-        subject: &[u8; 32],
-        authorization_id: &str,
-        delegation_epoch: u64,
-        _now_ms: u64,
-    ) -> Result<bool, ProductIdentityErrorV1> {
-        if subject != &self.subject
-            || authorization_id != self.grant
-            || delegation_epoch != self.credential.revision.get()
-        {
-            return Ok(false);
+    pub(crate) async fn observe(&self) -> Result<()> {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            self.current_height()?;
         }
-        let verify = || -> Result<(u64, Option<AdmissionEvidence>)> {
-            let mut authority = InstalledUcaAuthority::open(self.profile, self.profile_sha256)?;
-            let evidence = match &self.source {
-                EvidenceSource::Installed { path, height } => {
-                    let review = self.credential.review(*height, self.max_age_ms);
-                    authority.verify(
-                        &review,
-                        &read_cache_file(path, MAX_UCA_AUTHORITY_PROOF_BYTES)?,
-                    )?;
-                    None
-                }
-                EvidenceSource::FinalizedSnapshot => {
-                    let height = authority.latest_cached_height()?;
-                    let review = self.credential.review(height, self.max_age_ms);
-                    let proof = authority.prove(&review)?;
-                    Some(AdmissionEvidence { height, proof })
-                }
-            };
-            let expiry = authority
-                .last_certified_timestamp_ms()
-                .and_then(|timestamp| timestamp.checked_add(self.max_age_ms.get()))
-                .context("UCA network proof freshness deadline overflow")?;
-            Ok((expiry, evidence))
-        };
-        let checked =
-            verify().map_err(|_| ProductIdentityErrorV1::AuthorizationStatusUnavailable)?;
-        *self
-            .verified
-            .lock()
-            .map_err(|_| ProductIdentityErrorV1::AuthorizationStatusUnavailable)? = Some(checked);
-        Ok(true)
+    }
+
+    pub(crate) async fn wait_for_successor(&self, height: u64) {
+        let mut observed = self.observed_height.subscribe();
+        let _ = observed.wait_for(|current| *current != height).await;
+    }
+
+    pub(crate) fn prove_devices(
+        &self,
+        channel: &BoundSecureChannelV1,
+        (chain, genesis, _): (u64, [u8; 32], [u8; 32]),
+        remote_identity: UcaIdentityIdV1,
+    ) -> Result<(AdmissionEvidence, AdmissionEvidence)> {
+        let mut work = self
+            .resources
+            .try_acquire_work(super::MAX_UCA_AUTHORITY_PROOF_BYTES * 2)
+            .context("NOVONET UCA admission is busy; retry the connection")?;
+        let mut authority = InstalledUcaAuthority::open(&self.profile, &self.profile_sha256)?;
+        let remote = evidence(
+            &mut authority,
+            self_device_selector(
+                chain,
+                genesis,
+                remote_identity,
+                channel.remote_identity_public_key(),
+            ),
+        )
+        .context("remote device has no current self-authorized NOVONET grant")?;
+        let local = evidence(
+            &mut authority,
+            self_device_selector(
+                chain,
+                genesis,
+                self.policy.identity.clone(),
+                channel.local_identity_public_key(),
+            ),
+        )
+        .context("local device has no current self-authorized NOVONET grant")?;
+        ensure!(
+            remote.height == local.height && local.height.get() == self.current_height()?,
+            "NOVONET state advanced during admission; retry the connection"
+        );
+        work.completed();
+        Ok((remote, local))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use novovm_protocol::{asas_login, native_query::UcaIdentityIdV1};
+    use novovm_protocol::asas_login;
 
     #[test]
-    fn uca_network_scope_rejects_an_application_grant_for_asas() -> Result<()> {
-        let mut grant = ApplicationGrantSelectorV1 {
-            chain_id: 1,
-            genesis: [5; 32],
-            identity: UcaIdentityIdV1::new("fixture").map_err(anyhow::Error::msg)?,
-            application: asas_login::application_id(),
-            service: [7; 32],
-            device: [9; 32],
-        };
-        let approved_issuer = "07".repeat(32);
-        assert!(check_scope(&grant, grant.service, grant.device, &approved_issuer).is_err());
-        grant.application = novonet_application_id();
-        check_scope(&grant, grant.service, grant.device, &approved_issuer)?;
-        assert!(check_scope(&grant, grant.service, [8; 32], &approved_issuer).is_err());
-        assert!(check_scope(&grant, grant.service, grant.device, &"08".repeat(32)).is_err());
+    fn novonet_self_authorization_has_no_issuer_and_is_scoped_to_the_device() -> Result<()> {
+        let identity = UcaIdentityIdV1::new("fixture").map_err(anyhow::Error::msg)?;
+        let first = self_device_selector(9, [5; 32], identity.clone(), &[7; 32]);
+        let second = self_device_selector(9, [5; 32], identity, &[8; 32]);
+        assert_ne!(first.device, second.device);
+        assert_ne!(first.grant_id()?, second.grant_id()?);
+        assert_eq!(first.service, second.service);
+        assert_ne!(first.application, asas_login::application_id());
         Ok(())
     }
 }

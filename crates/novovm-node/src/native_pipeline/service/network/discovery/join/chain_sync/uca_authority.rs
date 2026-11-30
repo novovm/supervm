@@ -356,11 +356,36 @@ impl InstalledUcaAuthority {
         self.verify_selected(review, None::<u64>, bytes)
     }
 
-    pub(crate) fn knows_preceding_height(&self, height: NonZeroU64) -> Result<bool> {
-        if height.get() <= self.anchor.height.saturating_add(1) {
-            return Ok(true);
-        }
-        Ok(cached_header_paths(&self.cache)?.contains_key(&(height.get() - 1)))
+    pub(crate) fn knows_finalized_height(&self, height: NonZeroU64) -> Result<bool> {
+        Ok(cached_header_paths(&self.cache)?.contains_key(&height.get()))
+    }
+
+    pub(crate) fn prove_current_device(
+        &mut self,
+        selector: novovm_protocol::uca_application::ApplicationGrantSelectorV1,
+    ) -> Result<(UcaAuthorityReviewV1, Vec<u8>)> {
+        let height = self.latest_cached_height()?;
+        let header = self.local_header(height)?;
+        let certified = self.certified_head(
+            (selector.chain_id, selector.genesis),
+            height,
+            EvidencePolicy::Current(None),
+            &header,
+        )?;
+        let source = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
+        let revision = crate::native_pipeline::proof::uca_authority::current_device_revision(
+            &source,
+            certified.point.state_root,
+            height.get(),
+            selector.clone(),
+        )?;
+        let review = UcaAuthorityReviewV1 {
+            height,
+            max_age_ms: None,
+            claim: UcaAuthorityClaimV1::DeviceGrant { selector, revision },
+        };
+        let proof = self.prove(&review)?;
+        Ok((review, proof))
     }
 
     pub(crate) fn latest_cached_height(&self) -> Result<NonZeroU64> {
@@ -368,10 +393,6 @@ impl InstalledUcaAuthority {
             .last_key_value()
             .and_then(|(&height, _)| NonZeroU64::new(height))
             .context("UCA requires a synchronized finalized header")
-    }
-
-    pub(crate) fn last_certified_timestamp_ms(&self) -> Option<u64> {
-        self.last_accepted.map(|accepted| accepted.timestamp_ms)
     }
 
     fn verify_selected<N: PublicNumber>(

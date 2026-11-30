@@ -50,7 +50,6 @@ pub enum NetworkDeviceCapabilityV1 {
     BootstrapPublisher,
     DirectoryProvider,
     MeteringReporter,
-    UcaProofDispatcher,
 }
 
 /// A privacy-preserving authorization from a UCA-derived network authority to a device key.
@@ -190,49 +189,10 @@ pub fn authorize_authenticated_peer_v1(
     status: &dyn NetworkDeviceAuthorizationStatusV1,
     verifier: &dyn crate::product_overlay::TransportVerifier,
 ) -> Result<AuthorizedNetworkPeerV1, ProductIdentityErrorV1> {
-    authorize_peer_identity(
-        peer.peer_id(),
-        peer.identity_public_key(),
-        authorization,
-        required_capability,
-        now_ms,
-        status,
-        verifier,
-    )
-}
-
-/// Admit the exact identity proved by a carrier-bound Finished exchange.
-#[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
-pub fn authorize_bound_network_peer_v1(
-    channel: &crate::transport_binding::BoundSecureChannelV1,
-    authorization: &NetworkDeviceKeyAuthorizationV1,
-    required_capability: NetworkDeviceCapabilityV1,
-    now_ms: u64,
-    status: &dyn NetworkDeviceAuthorizationStatusV1,
-    verifier: &dyn crate::product_overlay::TransportVerifier,
-) -> Result<AuthorizedNetworkPeerV1, ProductIdentityErrorV1> {
-    authorize_peer_identity(
-        channel.remote_peer_id(),
-        channel.remote_identity_public_key(),
-        authorization,
-        required_capability,
-        now_ms,
-        status,
-        verifier,
-    )
-}
-
-fn authorize_peer_identity(
-    peer_id: &str,
-    public_key: &[u8],
-    authorization: &NetworkDeviceKeyAuthorizationV1,
-    required_capability: NetworkDeviceCapabilityV1,
-    now_ms: u64,
-    status: &dyn NetworkDeviceAuthorizationStatusV1,
-    verifier: &dyn crate::product_overlay::TransportVerifier,
-) -> Result<AuthorizedNetworkPeerV1, ProductIdentityErrorV1> {
     validate_network_device_authorization_v1(authorization, now_ms, Some(status), verifier)?;
-    if peer_id != authorization.device_peer_id || public_key != authorization.device_public_key {
+    if peer.peer_id() != authorization.device_peer_id
+        || peer.identity_public_key() != authorization.device_public_key
+    {
         return Err(ProductIdentityErrorV1::DeviceIdentityMismatch);
     }
     if !authorization.capabilities.contains(&required_capability) {
@@ -241,7 +201,7 @@ fn authorize_peer_identity(
         )));
     }
     Ok(AuthorizedNetworkPeerV1 {
-        peer_id: peer_id.to_owned(),
+        peer_id: peer.peer_id().to_string(),
         capabilities: authorization.capabilities.clone(),
         authorization_id: authorization.authorization_id.clone(),
         authorization_expires_at_ms: authorization.expires_at_ms,
