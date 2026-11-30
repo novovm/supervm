@@ -437,3 +437,127 @@ fn uca_h14_installed_dll_proof_profile() -> Result<()> {
     }
     Ok(())
 }
+
+/// Load test on the archived H14 statement through independent installed sessions.
+#[test]
+#[ignore = "requires the isolated H14 prover cache, review and pinned AOEM DLL"]
+fn uca_h14_installed_dll_concurrent_profile() -> Result<()> {
+    use std::{
+        collections::HashSet,
+        sync::{Barrier, OnceLock},
+        thread,
+    };
+
+    let workers: usize = env::var("NOVOVM_UCA_H14_WORKERS")?.parse()?;
+    let requests: usize = env::var("NOVOVM_UCA_H14_REQUESTS_PER_WORKER")?.parse()?;
+    ensure!(
+        workers > 0 && requests >= 2,
+        "H14 load needs a worker and cold/warm requests"
+    );
+    let total = workers
+        .checked_mul(requests)
+        .context("H14 request count overflow")?;
+    let dir = PathBuf::from(env::var("NOVOVM_UCA_H14_PROFILE_DIR")?);
+    let profile = dir.join("profile.json");
+    let profile_pin = env::var("NOVOVM_UCA_NATIVE_SDK_PROFILE_SHA256")?;
+    let review = read_review::<UcaAuthorityReviewV1>(
+        &dir.join("review.json"),
+        &env::var("NOVOVM_UCA_NATIVE_SDK_REVIEW_SHA256")?,
+    )?;
+    let number: novovm_protocol::uca_number::UcaOriginV1 = "101131".parse()?;
+    ensure!(
+        review.height.get() == 14 && matches!(review.claim, UcaAuthorityClaimV1::Registration(_)),
+        "expected the archived H14 registration"
+    );
+
+    let wave = Barrier::new(workers);
+    let start = OnceLock::<bool>::new();
+    let epoch = Instant::now();
+    let output = thread::scope(|scope| -> Result<_> {
+        let mut output = Vec::new();
+        output.try_reserve_exact(total)?;
+        let mut sessions = Vec::new();
+        sessions.try_reserve_exact(workers)?;
+        for worker in 0..workers {
+            let (profile, pin, review, wave, start) =
+                (&profile, &profile_pin, &review, &wave, &start);
+            let mut results = Vec::new();
+            let launch = results
+                .try_reserve_exact(requests)
+                .map_err(anyhow::Error::from)
+                .and_then(|()| {
+                    thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            if !*start.wait() {
+                                return results;
+                            }
+                            let mut producer = InstalledUcaAuthority::open(profile, pin);
+                            for request in 0..requests {
+                                if request <= 1 {
+                                    // Start cold and the first warm request together.
+                                    // Later warm requests run continuously per session.
+                                    wave.wait();
+                                }
+                                let start = epoch.elapsed();
+                                let proof = match producer.as_mut() {
+                                    Ok(owner) => owner.prove_origin(review, number),
+                                    Err(error) => Err(anyhow::anyhow!("{error:#}")),
+                                };
+                                results.push((worker, request, start, epoch.elapsed(), proof));
+                            }
+                            results
+                        })
+                        .map_err(anyhow::Error::from)
+                });
+            match launch {
+                Ok(handle) => sessions.push(handle),
+                Err(error) => {
+                    start.set(false).expect("no workers were released");
+                    return Err(error)
+                        .with_context(|| format!("start H14 worker {worker} of {workers}"));
+                }
+            }
+        }
+        start.set(true).expect("H14 workers released only once");
+        for handle in sessions {
+            output.extend(
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("H14 prover worker panicked"))?,
+            );
+        }
+        Ok(output)
+    })?;
+
+    let mut hashes = HashSet::new();
+    hashes.try_reserve(output.len())?;
+    let mut verifier = InstalledUcaAuthority::open(&profile, &profile_pin)?;
+    let mut failures = 0;
+    for (worker, request, start, end, proof) in output {
+        let start_ms = start.as_secs_f64() * 1000.;
+        let end_ms = end.as_secs_f64() * 1000.;
+        let ms = (end - start).as_secs_f64() * 1000.;
+        let result = proof.and_then(|proof| {
+            let digest = format!("{:x}", Sha256::digest(&proof));
+            ensure!(hashes.insert(digest.clone()), "proof bytes were reused");
+            let verify_start = Instant::now();
+            let checked = verifier.verify_origin(&review, number, &proof)?;
+            let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.;
+            println!(
+                "uca_h14_concurrent worker={worker} request={request} start_ms={start_ms:.3} end_ms={end_ms:.3} ms={ms:.3} verify_ms={verify_ms:.3} root={} block={} number={} sha256={digest}",
+                hex(&checked.authority.state_root),
+                hex(&checked.authority.block_hash),
+                checked.number,
+            );
+            Ok(())
+        });
+        if let Err(error) = result {
+            failures += 1;
+            eprintln!(
+                "uca_h14_concurrent_failed worker={worker} request={request} start_ms={start_ms:.3} end_ms={end_ms:.3} ms={ms:.3} {error:#}"
+            );
+        }
+    }
+    ensure!(failures == 0, "{failures} H14 requests failed");
+    Ok(())
+}
