@@ -642,6 +642,7 @@ impl<'a> ClientOwnerV1<'a> {
     pub async fn serve_stdio(mut self) -> Result<()> {
         self.serve_io(BufReader::new(tokio::io::stdin()), tokio::io::stdout())
             .await
+            .context(ClientFailureStage::Stdio)
     }
     async fn serve_io<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
         &mut self,

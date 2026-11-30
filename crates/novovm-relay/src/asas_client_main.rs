@@ -73,11 +73,7 @@ fn run() -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(async {
-            serve_client(&config)
-                .await
-                .context(ClientFailureStage::Stdio)
-        })
+        .block_on(serve_client(&config))
 }
 fn main() {
     let result = run();
