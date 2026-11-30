@@ -30,11 +30,15 @@ pub use uca_authority::{
 const MAX_HEADERS_PER_PASS: u64 = 128;
 
 pub fn sync_installed_chain(path: &Path) -> Result<serde_json::Value> {
-    sync_installed(path, false)
+    sync_installed(path, None, false)
 }
 
 pub fn sync_installed_state(path: &Path) -> Result<serde_json::Value> {
-    sync_installed(path, true)
+    sync_installed(path, None, true)
+}
+
+fn sync_installed_chain_pinned(path: &Path, profile_sha256: &str) -> Result<serde_json::Value> {
+    sync_installed(path, Some(profile_sha256), false)
 }
 
 pub fn verify_installed_uca_execution(
@@ -175,8 +179,12 @@ pub fn export_activation_parent(
     }))
 }
 
-fn sync_installed(path: &Path, with_state: bool) -> Result<serde_json::Value> {
-    let profile = read_installed_profile(path, None)?;
+fn sync_installed(
+    path: &Path,
+    profile_sha256: Option<&str>,
+    with_state: bool,
+) -> Result<serde_json::Value> {
+    let profile = read_installed_profile(path, profile_sha256)?;
     let (domain, anchor) = profile.verification_domain()?;
     validate_parent(&anchor)?;
     if with_state {

@@ -26,10 +26,10 @@ use super::read_snapshot::{read_cache_file, SnapshotNodes};
 #[path = "uca_number_proof.rs"]
 pub mod uca_number_proof;
 use uca_number_proof::PublicNumber;
-#[path = "uca_work.rs"]
-mod work;
 #[path = "uca_published.rs"]
 pub(in super::super) mod published;
+#[path = "uca_work.rs"]
+mod work;
 
 const PROOF_MAGIC: &[u8; 8] = b"NVUCAP02";
 pub const MAX_UCA_AUTHORITY_PROOF_BYTES: usize =
@@ -41,8 +41,32 @@ const REVIEW_BYTES: usize = 8 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct UcaAuthorityReviewV1 {
     pub height: NonZeroU64,
-    pub max_age_ms: NonZeroU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_ms: Option<NonZeroU64>,
     pub claim: UcaAuthorityClaimV1,
+}
+
+#[derive(Clone, Copy)]
+enum EvidencePolicy {
+    Historical,
+    Current(Option<NonZeroU64>),
+}
+
+impl EvidencePolicy {
+    fn current(self) -> bool {
+        matches!(self, Self::Current(_))
+    }
+}
+
+impl UcaAuthorityReviewV1 {
+    fn evidence_policy(&self) -> EvidencePolicy {
+        match self.max_age_ms {
+            None if matches!(&self.claim, UcaAuthorityClaimV1::Registration(_)) => {
+                EvidencePolicy::Historical
+            }
+            age => EvidencePolicy::Current(age),
+        }
+    }
 }
 
 fn read_review<T: serde::de::DeserializeOwned>(path: &Path, sha256: &str) -> Result<T> {
@@ -109,7 +133,7 @@ impl InstalledUcaAuthority {
         let accepted = self.certified_head(
             review.claim.domain(),
             review.height,
-            review.max_age_ms,
+            review.evidence_policy(),
             header,
         )?;
         let point = accepted.point;
@@ -129,7 +153,7 @@ impl InstalledUcaAuthority {
         &self,
         domain: (u64, [u8; 32]),
         height: NonZeroU64,
-        max_age_ms: NonZeroU64,
+        policy: EvidencePolicy,
         header: &[u8],
     ) -> Result<AcceptedHead> {
         ensure!(
@@ -139,17 +163,25 @@ impl InstalledUcaAuthority {
         let height = height.get();
         ensure!(
             height > self.anchor.height
-                && self.minimum.is_none_or(|pin| height >= pin.height)
-                && self
-                    .last_accepted
-                    .is_none_or(|known| height >= known.point.height),
+                && (!policy.current()
+                    || (self.minimum.is_none_or(|pin| height >= pin.height)
+                        && self
+                            .last_accepted
+                            .is_none_or(|known| height >= known.point.height))),
             "UCA proof height is below the installed finality policy"
         );
         let history = cached_header_paths(&self.cache)?;
+        if matches!(policy, EvidencePolicy::Current(None)) {
+            ensure!(
+                history.last_key_value().is_some_and(|(&known, _)| known == height),
+                "current UCA device proof must match the latest independently synchronized finalized head"
+            );
+        }
         ensure!(
-            history
-                .last_key_value()
-                .is_none_or(|(&known, _)| known <= height),
+            !policy.current()
+                || history
+                    .last_key_value()
+                    .is_none_or(|(&known, _)| known <= height),
             "UCA proof height precedes the locally known finalized head"
         );
         let mut parent = self.anchor;
@@ -161,7 +193,10 @@ impl InstalledUcaAuthority {
                 "UCA cached chain conflicts with a previously accepted finalized head"
             );
         }
-        if let Some(last) = self.last_accepted {
+        if let Some(last) = self
+            .last_accepted
+            .filter(|last| last.point.height <= height)
+        {
             let prior = if last.point.height == height {
                 last.parent
             } else {
@@ -207,32 +242,50 @@ impl InstalledUcaAuthority {
             point,
             timestamp_ms: certified.execution_context().timestamp_unix_ms,
         };
-        self.check_freshness(accepted, max_age_ms)?;
+        if !policy.current() {
+            super::verify_through_minimum(
+                &self.verifier,
+                &history,
+                point,
+                self.minimum,
+                "UCA registration proof",
+            )?;
+        }
+        self.check_freshness(accepted, policy)?;
         Ok(accepted)
     }
 
-    fn check_freshness(&self, accepted: AcceptedHead, max_age_ms: NonZeroU64) -> Result<()> {
+    fn check_freshness(&self, accepted: AcceptedHead, policy: EvidencePolicy) -> Result<()> {
         let now = wall_ms()?;
         checkpoint_validity(self.minimum, now)?;
-        ensure!(
-            now.checked_sub(accepted.timestamp_ms)
-                .is_some_and(|age| age <= max_age_ms.get()),
-            "UCA finalized header is outside the local freshness window"
-        );
+        if let EvidencePolicy::Current(Some(max_age_ms)) = policy {
+            ensure!(
+                now.checked_sub(accepted.timestamp_ms)
+                    .is_some_and(|age| age <= max_age_ms.get()),
+                "UCA finalized header is outside the local freshness window"
+            );
+        }
         Ok(())
     }
 
     fn confirm_fresh_head(
         &self,
         accepted: AcceptedHead,
-        max_age_ms: NonZeroU64,
+        policy: EvidencePolicy,
         header: &[u8],
     ) -> Result<()> {
         let history = cached_header_paths(&self.cache)?;
+        if matches!(policy, EvidencePolicy::Current(None)) {
+            ensure!(
+                history.last_key_value().is_some_and(|(&known, _)| known == accepted.point.height),
+                "current UCA device proof must match the latest independently synchronized finalized head"
+            );
+        }
         ensure!(
-            history
-                .last_key_value()
-                .is_none_or(|(&known, _)| known <= accepted.point.height),
+            !policy.current()
+                || history
+                    .last_key_value()
+                    .is_none_or(|(&known, _)| known <= accepted.point.height),
             "UCA proof height precedes the locally known finalized head"
         );
         if let Some(path) = history.get(&accepted.point.height) {
@@ -247,7 +300,7 @@ impl InstalledUcaAuthority {
                 );
             }
         }
-        self.check_freshness(accepted, max_age_ms)
+        self.check_freshness(accepted, policy)
     }
 
     fn local_header(&self, height: NonZeroU64) -> Result<Vec<u8>> {
@@ -284,8 +337,11 @@ impl InstalledUcaAuthority {
         bytes.extend_from_slice(&u32::try_from(header.len())?.to_be_bytes());
         bytes.extend_from_slice(&header);
         bytes.extend_from_slice(&receipt);
-        self.confirm_fresh_head(accepted, review.max_age_ms, &header)?;
-        self.last_accepted = Some(accepted);
+        let policy = review.evidence_policy();
+        self.confirm_fresh_head(accepted, policy, &header)?;
+        if policy.current() {
+            self.last_accepted = Some(accepted);
+        }
         match mapping {
             Some(mapping) => uca_number_proof::encode::<N>(&bytes, &mapping),
             None => Ok(bytes),
@@ -300,7 +356,21 @@ impl InstalledUcaAuthority {
         self.verify_selected(review, None::<u64>, bytes)
     }
 
-    pub(crate) fn last_verified_timestamp_ms(&self) -> Option<u64> {
+    pub(crate) fn knows_preceding_height(&self, height: NonZeroU64) -> Result<bool> {
+        if height.get() <= self.anchor.height.saturating_add(1) {
+            return Ok(true);
+        }
+        Ok(cached_header_paths(&self.cache)?.contains_key(&(height.get() - 1)))
+    }
+
+    pub(crate) fn latest_cached_height(&self) -> Result<NonZeroU64> {
+        cached_header_paths(&self.cache)?
+            .last_key_value()
+            .and_then(|(&height, _)| NonZeroU64::new(height))
+            .context("UCA requires a synchronized finalized header")
+    }
+
+    pub(crate) fn last_certified_timestamp_ms(&self) -> Option<u64> {
         self.last_accepted.map(|accepted| accepted.timestamp_ms)
     }
 
@@ -325,8 +395,11 @@ impl InstalledUcaAuthority {
             self.session
                 .verify(&statement.normalized_review()?, receipt)?;
         }
-        self.confirm_fresh_head(accepted, review.max_age_ms, header)?;
-        self.last_accepted = Some(accepted);
+        let policy = review.evidence_policy();
+        self.confirm_fresh_head(accepted, policy, header)?;
+        if policy.current() {
+            self.last_accepted = Some(accepted);
+        }
         self.verified_proof = Some((digest, statement.clone()));
         Ok(statement)
     }

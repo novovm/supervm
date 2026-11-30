@@ -15,7 +15,7 @@ use novovm_network::{
     transport_binding::BoundSecureChannelV1,
 };
 use novovm_protocol::uca_application::ApplicationGrantSelectorV1;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     num::NonZeroU64,
@@ -33,7 +33,7 @@ fn novonet_application_id() -> [u8; 32] {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NetworkAdmissionPolicy {
-    credentials: PathBuf,
+    credentials: Option<PathBuf>,
     role_issuer_sha256: String,
     max_finalized_age_ms: NonZeroU64,
 }
@@ -45,6 +45,69 @@ struct NetworkCredential {
     revision: NonZeroU64,
     height: NonZeroU64,
     authorization: NetworkDeviceKeyAuthorizationV1,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PresentedGrant {
+    selector: ApplicationGrantSelectorV1,
+    revision: NonZeroU64,
+    authorization: NetworkDeviceKeyAuthorizationV1,
+}
+
+impl PresentedGrant {
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        Ok(serde_json::from_slice(&read_cache_file(
+            path,
+            CREDENTIAL_BYTES,
+        )?)?)
+    }
+
+    pub(crate) fn check_device(
+        &self,
+        public_key: &[u8],
+        chain_id: u64,
+        genesis: [u8; 32],
+    ) -> Result<()> {
+        self.selector.validate()?;
+        ensure!(
+            self.selector.application == novonet_application_id()
+                && self.selector.chain_id == chain_id
+                && self.selector.genesis == genesis,
+            "UCA network credential differs from the installed NOVONET scope or chain"
+        );
+        ensure!(
+            self.authorization.device_public_key == public_key
+                && self.selector.device.as_slice() == Sha256::digest(public_key).as_slice(),
+            "UCA network credential is for a different local device key"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn review(
+        &self,
+        height: NonZeroU64,
+        max_age_ms: NonZeroU64,
+    ) -> UcaAuthorityReviewV1 {
+        UcaAuthorityReviewV1 {
+            height,
+            max_age_ms: Some(max_age_ms),
+            claim: UcaAuthorityClaimV1::DeviceGrant {
+                selector: self.selector.clone(),
+                revision: self.revision.get(),
+            },
+        }
+    }
+}
+
+pub(crate) struct AdmissionEvidence {
+    pub(crate) height: NonZeroU64,
+    pub(crate) proof: Vec<u8>,
+}
+
+enum EvidenceSource {
+    Installed { path: PathBuf, height: NonZeroU64 },
+    FinalizedSnapshot,
 }
 
 pub(crate) struct NetworkUcaAdmission {
@@ -62,14 +125,13 @@ impl NetworkUcaAdmission {
         resources: Arc<ServiceConcurrencyV1>,
     ) -> Result<Self> {
         ensure!(
-            policy.credentials.is_absolute()
-                && plain_directory(&policy.credentials)
+            policy.credentials.as_ref().is_none_or(|path| path.is_absolute() && plain_directory(path))
                 && policy.role_issuer_sha256.len() == 64
                 && policy
                     .role_issuer_sha256
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-            "UCA network admission requires an approved role issuer and private credentials directory"
+            "UCA network admission requires an approved role issuer and an absolute, private path for any installed credentials"
         );
         Ok(Self {
             profile: profile.canonicalize()?,
@@ -79,19 +141,73 @@ impl NetworkUcaAdmission {
         })
     }
 
+    pub(crate) fn expects_presentation(&self) -> bool {
+        self.policy.credentials.is_none()
+    }
+
     pub(crate) fn authorize(
         &self,
         channel: &BoundSecureChannelV1,
         identity: &TransportIdentity,
         now_ms: u64,
     ) -> Result<Instant> {
-        let device = Sha256::digest(channel.remote_identity_public_key());
-        let name = format!("{device:x}");
-        let credential_path = self.policy.credentials.join(format!("{name}.json"));
+        let directory = self
+            .policy
+            .credentials
+            .as_ref()
+            .context("UCA network credential must be presented on the authenticated channel")?;
+        let name = format!("{:x}", Sha256::digest(channel.remote_identity_public_key()));
+        let credential_path = directory.join(format!("{name}.json"));
         let credential: NetworkCredential = serde_json::from_slice(
             &read_cache_file(&credential_path, CREDENTIAL_BYTES)
                 .context("no installed UCA network credential for the authenticated peer")?,
         )?;
+        let source = EvidenceSource::Installed {
+            path: directory.join(format!("{name}.proof")),
+            height: credential.height,
+        };
+        let grant = PresentedGrant {
+            selector: credential.selector,
+            revision: credential.revision,
+            authorization: credential.authorization,
+        };
+        self.admit(channel, identity, now_ms, grant, source)
+            .map(|(expiry, _)| expiry)
+    }
+
+    pub(crate) fn authorize_presentation(
+        &self,
+        channel: &BoundSecureChannelV1,
+        identity: &TransportIdentity,
+        now_ms: u64,
+        credential: PresentedGrant,
+    ) -> Result<(Instant, AdmissionEvidence)> {
+        ensure!(
+            self.expects_presentation(),
+            "UCA credential presentation is not enabled"
+        );
+        let (expiry, evidence) = self.admit(
+            channel,
+            identity,
+            now_ms,
+            credential,
+            EvidenceSource::FinalizedSnapshot,
+        )?;
+        Ok((
+            expiry,
+            evidence.context("UCA admission proof was not produced")?,
+        ))
+    }
+
+    fn admit(
+        &self,
+        channel: &BoundSecureChannelV1,
+        identity: &TransportIdentity,
+        now_ms: u64,
+        credential: PresentedGrant,
+        source: EvidenceSource,
+    ) -> Result<(Instant, Option<AdmissionEvidence>)> {
+        let device = Sha256::digest(channel.remote_identity_public_key());
         let authorization = &credential.authorization;
         let issuer = Sha256::digest(&authorization.authority_public_key);
         check_scope(
@@ -109,19 +225,12 @@ impl NetworkUcaAdmission {
         let status = CertifiedGrant {
             profile: &self.profile,
             profile_sha256: &self.profile_sha256,
-            proof: self.policy.credentials.join(format!("{name}.proof")),
-            review: UcaAuthorityReviewV1 {
-                height: credential.height,
-                max_age_ms: self.policy.max_finalized_age_ms,
-                claim: UcaAuthorityClaimV1::DeviceGrant {
-                    selector: credential.selector,
-                    revision: credential.revision.get(),
-                },
-            },
+            source,
+            max_age_ms: self.policy.max_finalized_age_ms,
+            credential: &credential,
             subject,
             grant: grant_id[2..].to_owned(),
-            revision: credential.revision.get(),
-            verified_until: Mutex::new(None),
+            verified: Mutex::new(None),
         };
         let mut verification = self
             .resources
@@ -136,8 +245,8 @@ impl NetworkUcaAdmission {
             identity,
         )?;
         verification.completed();
-        let proof_until = status
-            .verified_until
+        let (proof_until, evidence) = status
+            .verified
             .into_inner()
             .ok()
             .flatten()
@@ -148,9 +257,10 @@ impl NetworkUcaAdmission {
             valid_until > now,
             "UCA network credential expired during admission"
         );
-        Instant::now()
+        let expiry = Instant::now()
             .checked_add(Duration::from_millis(valid_until - now))
-            .context("UCA network session deadline overflow")
+            .context("UCA network session deadline overflow")?;
+        Ok((expiry, evidence))
     }
 }
 
@@ -180,12 +290,12 @@ fn check_scope(
 struct CertifiedGrant<'a> {
     profile: &'a Path,
     profile_sha256: &'a str,
-    proof: PathBuf,
-    review: UcaAuthorityReviewV1,
+    source: EvidenceSource,
+    max_age_ms: NonZeroU64,
+    credential: &'a PresentedGrant,
     subject: [u8; 32],
     grant: String,
-    revision: u64,
-    verified_until: Mutex<Option<u64>>,
+    verified: Mutex<Option<(u64, Option<AdmissionEvidence>)>>,
 }
 
 impl NetworkDeviceAuthorizationStatusV1 for CertifiedGrant<'_> {
@@ -198,25 +308,40 @@ impl NetworkDeviceAuthorizationStatusV1 for CertifiedGrant<'_> {
     ) -> Result<bool, ProductIdentityErrorV1> {
         if subject != &self.subject
             || authorization_id != self.grant
-            || delegation_epoch != self.revision
+            || delegation_epoch != self.credential.revision.get()
         {
             return Ok(false);
         }
-        let verify = || -> Result<u64> {
-            let proof = read_cache_file(&self.proof, MAX_UCA_AUTHORITY_PROOF_BYTES)?;
+        let verify = || -> Result<(u64, Option<AdmissionEvidence>)> {
             let mut authority = InstalledUcaAuthority::open(self.profile, self.profile_sha256)?;
-            authority.verify(&self.review, &proof)?;
-            authority
-                .last_verified_timestamp_ms()
-                .and_then(|timestamp| timestamp.checked_add(self.review.max_age_ms.get()))
-                .context("UCA network proof freshness deadline overflow")
+            let evidence = match &self.source {
+                EvidenceSource::Installed { path, height } => {
+                    let review = self.credential.review(*height, self.max_age_ms);
+                    authority.verify(
+                        &review,
+                        &read_cache_file(path, MAX_UCA_AUTHORITY_PROOF_BYTES)?,
+                    )?;
+                    None
+                }
+                EvidenceSource::FinalizedSnapshot => {
+                    let height = authority.latest_cached_height()?;
+                    let review = self.credential.review(height, self.max_age_ms);
+                    let proof = authority.prove(&review)?;
+                    Some(AdmissionEvidence { height, proof })
+                }
+            };
+            let expiry = authority
+                .last_certified_timestamp_ms()
+                .and_then(|timestamp| timestamp.checked_add(self.max_age_ms.get()))
+                .context("UCA network proof freshness deadline overflow")?;
+            Ok((expiry, evidence))
         };
-        let expiry =
+        let checked =
             verify().map_err(|_| ProductIdentityErrorV1::AuthorizationStatusUnavailable)?;
         *self
-            .verified_until
+            .verified
             .lock()
-            .map_err(|_| ProductIdentityErrorV1::AuthorizationStatusUnavailable)? = Some(expiry);
+            .map_err(|_| ProductIdentityErrorV1::AuthorizationStatusUnavailable)? = Some(checked);
         Ok(true)
     }
 }

@@ -298,7 +298,8 @@ pub const MAX_UCA_NUMBER_MAPPING_BYTES: usize =
 #[serde(deny_unknown_fields)]
 pub struct NumberMappingReview<N> {
     pub height: NonZeroU64,
-    pub max_age_ms: NonZeroU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_ms: Option<NonZeroU64>,
     pub chain_id: u64,
     pub genesis: [u8; 32],
     pub identity: novovm_protocol::native_query::UcaIdentityIdV1,
@@ -324,7 +325,8 @@ pub type UcaNumberMappingReviewV1 = NumberMappingReview<u64>;
 #[serde(deny_unknown_fields)]
 pub struct UcaOriginMappingReviewV1 {
     pub height: NonZeroU64,
-    pub max_age_ms: NonZeroU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_ms: Option<NonZeroU64>,
     pub chain_id: u64,
     pub genesis: [u8; 32],
     pub identity: novovm_protocol::native_query::UcaIdentityIdV1,
@@ -346,6 +348,13 @@ pub type VerifiedUcaNumberMappingV1 = VerifiedNumberMapping<u64>;
 pub type VerifiedUcaOriginMappingV1 = VerifiedNumberMapping<UcaOriginV1>;
 
 impl<N: Copy> NumberMappingReview<N> {
+    fn evidence_policy(&self) -> super::EvidencePolicy {
+        self.max_age_ms
+            .map_or(super::EvidencePolicy::Historical, |age| {
+                super::EvidencePolicy::Current(Some(age))
+            })
+    }
+
     fn binding(&self, number: N) -> Binding<'_, N> {
         Binding {
             chain: self.chain_id,
@@ -358,7 +367,7 @@ impl<N: Copy> NumberMappingReview<N> {
         sdk.certified_head(
             (self.chain_id, self.genesis),
             self.height,
-            self.max_age_ms,
+            self.evidence_policy(),
             header,
         )
     }
@@ -405,8 +414,11 @@ impl InstalledUcaAuthority {
         mapping.extend_from_slice(number.bytes().as_ref());
         mapping.extend_from_slice(&inclusion);
         let bytes = frame(N::MAPPING, &header, &mapping)?;
-        self.confirm_fresh_head(certified, review.max_age_ms, &header)?;
-        self.last_accepted = Some(certified);
+        let policy = review.evidence_policy();
+        self.confirm_fresh_head(certified, policy, &header)?;
+        if policy.current() {
+            self.last_accepted = Some(certified);
+        }
         Ok(bytes)
     }
 
@@ -439,8 +451,11 @@ impl InstalledUcaAuthority {
         review
             .binding(number)
             .verify(certified.point.state_root, mapping)?;
-        self.confirm_fresh_head(certified, review.max_age_ms, header)?;
-        self.last_accepted = Some(certified);
+        let policy = review.evidence_policy();
+        self.confirm_fresh_head(certified, policy, header)?;
+        if policy.current() {
+            self.last_accepted = Some(certified);
+        }
         Ok(review.verified(certified.point, number))
     }
 }

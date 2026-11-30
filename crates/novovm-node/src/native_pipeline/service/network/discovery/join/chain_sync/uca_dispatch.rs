@@ -1,10 +1,14 @@
 //! Request leases for authorized native UCA proof workers.
+use super::super::super::{sync_installed_chain_pinned, uca_network_admission::PresentedGrant};
 use super::*;
 use crate::native_pipeline::consensus::native::MessageDomain;
 use crate::native_pipeline::service::client::operator::receipt_proof::Download;
 use crate::native_pipeline::service::network::{
     discovery::join::Profile,
-    query_carrier::{connect_route_observed, QuerySession},
+    query_carrier::{
+        connect_route_observed, connect_selected_route, present_uca_network_grant, QuerySession,
+        UCA_PROTECTED_SELECTOR,
+    },
     CarrierStreamV1,
 };
 use novovm_network::{
@@ -29,8 +33,79 @@ struct DispatchConfig {
     deadline_seconds: NonZeroU64,
     attempt_seconds: NonZeroU64,
     workers: Vec<WorkerPin>,
+    network_credential: Option<NetworkCredentialInput>,
     #[serde(default)]
     jobs: Vec<ProofSpec>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkCredentialInput {
+    grant: PathBuf,
+    max_finalized_age_ms: NonZeroU64,
+}
+
+struct DeviceCredential {
+    grant: PathBuf,
+    profile: PathBuf,
+    profile_pin: String,
+    max_finalized_age_ms: NonZeroU64,
+}
+
+impl DeviceCredential {
+    fn open(
+        config: Option<NetworkCredentialInput>,
+        profile: &Path,
+        profile_pin: &str,
+        identity: &TransportIdentity,
+        domain: &MessageDomain,
+    ) -> Result<Option<Rc<Self>>> {
+        let Some(config) = config else {
+            return Ok(None);
+        };
+        ensure!(
+            config.grant.is_absolute(),
+            "UCA network credential path must be absolute"
+        );
+        PresentedGrant::load(&config.grant)?.check_device(
+            identity.public_key(),
+            domain.chain_id,
+            domain.genesis,
+        )?;
+        Ok(Some(Rc::new(Self {
+            grant: config.grant,
+            profile: profile.canonicalize()?,
+            profile_pin: profile_pin.to_owned(),
+            max_finalized_age_ms: config.max_finalized_age_ms,
+        })))
+    }
+
+    async fn present(
+        &self,
+        stream: &mut CarrierStreamV1<'_>,
+        channel: &mut BoundSecureChannelV1,
+        identity: &TransportIdentity,
+        domain: &MessageDomain,
+    ) -> Result<()> {
+        let grant = PresentedGrant::load(&self.grant)?;
+        grant.check_device(identity.public_key(), domain.chain_id, domain.genesis)?;
+        let evidence = present_uca_network_grant(stream, channel, &grant)
+            .await
+            .context("obtaining the current finalized UCA network grant")?;
+        let profile = self.profile.clone();
+        let profile_pin = self.profile_pin.clone();
+        let age = self.max_finalized_age_ms;
+        tokio::task::spawn_blocking(move || {
+            let mut authority = InstalledUcaAuthority::open(&profile, &profile_pin)?;
+            if !authority.knows_preceding_height(evidence.height)? {
+                sync_installed_chain_pinned(&profile, &profile_pin)
+                    .context("synchronizing independently certified headers for UCA admission")?;
+            }
+            authority.verify(&grant.review(evidence.height, age), &evidence.proof)?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -86,6 +161,7 @@ struct Coordinator {
     profile_pin: String,
     discovery_profile: Rc<Profile>,
     discovery_base: PathBuf,
+    device_credential: Option<Rc<DeviceCredential>>,
     domain: MessageDomain,
     identity: TransportIdentity,
     deadline: Instant,
@@ -121,6 +197,13 @@ pub fn dispatch_uca_proofs(
         profile_base(profile_path)?,
         &profile,
         true,
+    )?;
+    let device_credential = DeviceCredential::open(
+        config.network_credential,
+        profile_path,
+        profile_sha256,
+        &identity,
+        &domain,
     )?;
     let mut batch = Batch::default();
     let started = Instant::now();
@@ -177,6 +260,7 @@ pub fn dispatch_uca_proofs(
         profile_pin: profile_sha256.to_owned(),
         discovery_profile: profile.clone(),
         discovery_base: profile_base(profile_path)?.to_path_buf(),
+        device_credential,
         domain,
         identity,
         deadline: started
@@ -293,6 +377,7 @@ struct WorkerRouteContext<'scope, 'inputs> {
     base: &'inputs Path,
     domain: &'inputs MessageDomain,
     identity: &'inputs TransportIdentity,
+    device_credential: Option<&'inputs DeviceCredential>,
 }
 
 impl<'scope> WorkerRouteContext<'scope, '_> {
@@ -329,6 +414,7 @@ impl<'scope> WorkerRouteContext<'scope, '_> {
                     &peer,
                     self.identity.clone(),
                     self.domain,
+                    self.device_credential,
                     budget,
                     trace,
                 )
@@ -360,6 +446,7 @@ impl<'scope> WorkerRouteContext<'scope, '_> {
                 &peer,
                 self.identity.clone(),
                 self.domain,
+                self.device_credential,
                 deadline.saturating_duration_since(Instant::now()),
                 trace,
             )
@@ -413,15 +500,33 @@ async fn observed_worker_connect<'a>(
     peer: &[u8],
     identity: TransportIdentity,
     domain: &MessageDomain,
+    device_credential: Option<&DeviceCredential>,
     budget: Duration,
     trace: &HandshakeTrace,
 ) -> Result<(CarrierStreamV1<'a>, BoundSecureChannelV1)> {
-    tokio::time::timeout(
-        budget,
-        connect_route_observed(scope, address, peer, identity, domain, |step| {
-            trace.record(step);
-        }),
-    )
+    tokio::time::timeout(budget, async {
+        let observe = |step| trace.record(step);
+        if let Some(credential) = device_credential {
+            let (mut stream, mut channel) = connect_selected_route(
+                scope,
+                address,
+                peer,
+                identity.clone(),
+                domain,
+                UCA_PROTECTED_SELECTOR,
+                observe,
+            )
+            .await?;
+            trace.record("uca_credential_presentation_started");
+            credential
+                .present(&mut stream, &mut channel, &identity, domain)
+                .await?;
+            trace.record("uca_device_grant_verified");
+            Ok((stream, channel))
+        } else {
+            connect_route_observed(scope, address, peer, identity, domain, observe).await
+        }
+    })
     .await
     .map_err(anyhow::Error::from)
     .and_then(|result| result)
@@ -450,6 +555,13 @@ pub fn probe_uca_proof_workers(
         &profile,
         false,
     )?;
+    let device_credential = DeviceCredential::open(
+        config.network_credential,
+        profile_path,
+        profile_sha256,
+        &identity,
+        &domain,
+    )?;
     let mut carrier = profile.carrier_config()?;
     let base = Rc::new(profile_base(profile_path)?.to_path_buf());
     if let Some(bind) = config.bind {
@@ -474,9 +586,18 @@ pub fn probe_uca_proof_workers(
                     let identity = identity.clone();
                     let profile = profile.clone();
                     let base = base.clone();
+                    let device_credential = device_credential.clone();
                     pending.spawn_local(super::super::super::boxed_read(|| {
                         probe_one_worker(
-                            owner, pin, domain, identity, profile, base, deadline, each,
+                            owner,
+                            pin,
+                            domain,
+                            identity,
+                            profile,
+                            base,
+                            device_credential,
+                            deadline,
+                            each,
                         )
                     }));
                 }
@@ -503,6 +624,7 @@ async fn probe_one_worker(
     identity: TransportIdentity,
     profile: Rc<Profile>,
     base: Rc<PathBuf>,
+    device_credential: Option<Rc<DeviceCredential>>,
     deadline: Instant,
     each: Duration,
 ) -> serde_json::Value {
@@ -523,6 +645,7 @@ async fn probe_one_worker(
                             base: &base,
                             domain: &domain,
                             identity: &identity,
+                            device_credential: device_credential.as_deref(),
                         };
                         let (mut stream, channel) =
                             context.connect(&worker, attempt, &seen).await?;
@@ -594,6 +717,7 @@ async fn drive_worker(owner: Rc<IrohEndpointOwnerV1>, coord: Rc<Coordinator>, pi
                                 base: &coord.discovery_base,
                                 domain: &coord.domain,
                                 identity: &coord.identity,
+                                device_credential: coord.device_credential.as_deref(),
                             };
                             let (mut stream, channel) = context
                                 .connect(&worker, attempt, &HandshakeTrace::default())

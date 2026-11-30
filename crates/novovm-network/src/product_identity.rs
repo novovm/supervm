@@ -202,6 +202,7 @@ pub fn authorize_authenticated_peer_v1(
 }
 
 /// Admit the exact identity proved by a carrier-bound Finished exchange.
+#[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
 pub fn authorize_bound_network_peer_v1(
     channel: &crate::transport_binding::BoundSecureChannelV1,
     authorization: &NetworkDeviceKeyAuthorizationV1,

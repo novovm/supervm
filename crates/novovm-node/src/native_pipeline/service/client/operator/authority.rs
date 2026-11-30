@@ -71,7 +71,7 @@ impl NumberPolicy {
         };
         let review = UcaAuthorityReviewV1 {
             height: view.height.try_into()?,
-            max_age_ms: self.max_age_ms,
+            max_age_ms: Some(self.max_age_ms),
             claim: UcaAuthorityClaimV1::DeviceGrant {
                 selector,
                 revision: view.revision,
