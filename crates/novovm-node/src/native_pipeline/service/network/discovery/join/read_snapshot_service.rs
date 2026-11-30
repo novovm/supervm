@@ -1,5 +1,5 @@
 //! Explicit read-only serving using the installed Client identity.
-mod local_locator;
+pub(super) mod local_locator;
 mod publication;
 use super::chain_sync::read_snapshot::ReadSnapshot;
 use super::{
@@ -457,7 +457,7 @@ async fn refresh_resident_snapshot(
     }
 }
 
-fn stop_requested(path: &Path) -> Result<bool> {
+pub(super) fn stop_requested(path: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             ensure!(

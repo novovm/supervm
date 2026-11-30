@@ -75,8 +75,6 @@ const OBJECT_ENTRY: &[u8; 8] = b"NVNETOB1";
 const DISCOVERY_ENTRY: &[u8; 8] = b"NVNETDS1";
 const RELAY_BYTES_PER_MINUTE: u64 =
     novovm_network::discovery_control::NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE;
-// Approved native-node candidate ceiling; the SDK compatibility default stays4.
-const CARRIER_CONNECTION_CEILING: usize = 8;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -556,8 +554,7 @@ impl Driver {
             .ok();
         record! { default: "native_novorudp", fallback: "iroh", installed_bound_peer_routes: bound,
             carrier_resources: record! {
-                connection_ceiling: CARRIER_CONNECTION_CEILING,
-                effective_connection_limit: resources.connection_limit.min(CARRIER_CONNECTION_CEILING),
+                effective_connection_limit: resources.connection_limit,
                 admission_rejections: resources.connection_admission_rejections,
             },
             probe_control: self.probe_control.as_ref().map(|control| control.report_snapshot()),
@@ -641,10 +638,7 @@ async fn run(
     query_address: Option<SocketAddr>,
 ) -> Result<()> {
     let check_stop = stop.clone();
-    let mut carrier = config
-        .carrier()?
-        .with_service_concurrency(resources.clone())
-        .with_connection_ceiling(CARRIER_CONNECTION_CEILING)?;
+    let mut carrier = config.carrier()?.with_service_concurrency(resources.clone());
     // Same opt-in as the original delivery observer; no telemetry on normal IO.
     failures
         .carrier

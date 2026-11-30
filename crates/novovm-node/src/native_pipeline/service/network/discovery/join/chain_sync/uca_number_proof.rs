@@ -14,6 +14,7 @@ use novovm_protocol::uca_number::UcaOriginV1;
 use serde::de::DeserializeOwned;
 
 pub use super::published::{fetch_origin_proof_installed, publish_origin_proof_installed};
+pub use super::work::{dispatch_uca_proofs, run_uca_proof_worker, uca_proof_peer_identity};
 
 #[path = "uca_number_encoding.rs"]
 mod encoding;

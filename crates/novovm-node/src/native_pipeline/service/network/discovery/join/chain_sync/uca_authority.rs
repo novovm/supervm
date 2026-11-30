@@ -26,6 +26,8 @@ use super::read_snapshot::{read_cache_file, SnapshotNodes};
 #[path = "uca_number_proof.rs"]
 pub mod uca_number_proof;
 use uca_number_proof::PublicNumber;
+#[path = "uca_work.rs"]
+mod work;
 #[path = "uca_published.rs"]
 pub(in super::super) mod published;
 

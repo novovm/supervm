@@ -2,7 +2,7 @@
 use super::discovery::{serve, Pins};
 use super::{
     publication_endpoint, wall_ms, CarrierStreamV1, IrohConfigV1, IrohEndpointOwnerV1, IrohScopeV1,
-    ServiceConcurrencyV1, CARRIER_CONNECTION_CEILING, DISCOVERY_ENTRY,
+    ServiceConcurrencyV1, DISCOVERY_ENTRY,
 };
 use anyhow::{ensure, Context, Result};
 use novovm_network::{
@@ -150,7 +150,6 @@ pub fn run_discovery_bootstrap(path: &Path, sha256: &str) -> Result<()> {
     }
     let carrier = carrier_config
         .with_service_concurrency(ServiceConcurrencyV1::from_host())
-        .with_connection_ceiling(CARRIER_CONNECTION_CEILING)?
         .with_owned_service_identity(carrier::read(
             &seed,
             config.chain_id,

@@ -2658,6 +2658,49 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn resource_owned_endpoint_admits_above_eight_and_shrinks_under_pressure() -> Result<()> {
+        use crate::service_concurrency::{ResourcePressureV1, ResourceSnapshotV1};
+        let _serial = SERIAL.acquire().await?;
+        let normal = ResourceSnapshotV1 {
+            cpu_parallelism: 8,
+            available_memory_bytes: 1024 * 1024 * 1024,
+            pressure: ResourcePressureV1::Normal,
+        };
+        let controller = ServiceConcurrencyV1::new(normal);
+        let config = IrohConfigV1::new(&[], "127.0.0.1".parse()?)?
+            .with_service_concurrency(controller.clone());
+        let owner = IrohEndpointOwnerV1::bind(config, || Ok(())).await?;
+        owner
+            .with_continuous_service_v4(
+                || Ok(()),
+                move |scope| {
+                    Box::pin(async move {
+                        assert!(scope.connection_capacity() > 8);
+                        let mut held = (0..9)
+                            .map(|_| scope.connections.clone().try_acquire_owned())
+                            .collect::<Result<Vec<_>, _>>()?;
+                        controller.update_resources(ResourceSnapshotV1 {
+                            cpu_parallelism: 1,
+                            pressure: ResourcePressureV1::Severe,
+                            ..normal
+                        });
+                        assert_eq!(
+                            scope.connection_capacity(),
+                            controller.snapshot().connection_limit
+                        );
+                        assert!(scope.connection_capacity() < held.len());
+                        assert!(scope.connections.clone().try_acquire_owned().is_err());
+                        held.clear();
+                        assert!(scope.connections.clone().try_acquire_owned().is_ok());
+                        Ok(())
+                    })
+                },
+            )
+            .await?;
+        owner.close().await
+    }
+
     #[test]
     fn stream_diagnostics_preserve_typed_cause_without_granting_retry() {
         use iroh::endpoint::{

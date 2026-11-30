@@ -59,7 +59,7 @@ pub(in super::super) fn read_chunk(cache: &Path, selector: ObjectSelector) -> Op
     })
 }
 
-fn store(cache: &Path, digest: &[u8; 32], bytes: &[u8]) -> Result<()> {
+pub(super) fn store(cache: &Path, digest: &[u8; 32], bytes: &[u8]) -> Result<()> {
     ensure!(
         plain_directory(cache),
         "certified UCA cache must be a plain directory"
