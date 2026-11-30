@@ -86,6 +86,7 @@ impl<'a> Publication<'a> {
             .map(|seed| seed.transport_key.clone());
         let mut learned: [Option<PeerSignedRelayRecordV1>; 2] = [None, None];
         loop {
+            let mut observed = scope.service_address()?;
             let turn = Instant::now();
             let now = wall_ms()?;
             let remaining =
@@ -99,11 +100,10 @@ impl<'a> Publication<'a> {
                 break;
             }
             // Publication never includes private direct routes or disconnected relays.
+            let mut address = observed.clone();
+            address.direct.clear();
             let endpoint = publication_endpoint(
-                IrohServiceEndpointV1 {
-                    instance,
-                    address: scope.connected_relay_address()?,
-                },
+                IrohServiceEndpointV1 { instance, address },
                 Some(&self.profile.relays),
                 None,
             )?;
@@ -204,7 +204,19 @@ impl<'a> Publication<'a> {
                         .min(wait.as_millis() as u64),
                 );
             let stop = deadline.map_or(retry, |end| end.min(retry));
-            tokio::time::sleep_until(stop.into()).await;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(stop.into()) => break,
+                    update = scope.service_address_changed(&observed) => {
+                        let updated = update?;
+                        let relay_changed = updated.relays != observed.relays;
+                        observed = updated;
+                        if relay_changed {
+                            break;
+                        }
+                    }
+                }
+            }
         }
         ensure!(
             self.resident || acknowledgements,
