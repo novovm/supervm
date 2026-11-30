@@ -22,7 +22,7 @@ use novovm_relay::transport_identity::{
 };
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, io::Write};
-mod chain_sync;
+pub(crate) mod chain_sync;
 mod read_snapshot_service;
 pub use chain_sync::{
     export_activation_parent, follow_and_serve_installed_state, follow_installed_state,

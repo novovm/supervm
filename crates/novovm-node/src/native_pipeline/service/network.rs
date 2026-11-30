@@ -396,6 +396,7 @@ impl Driver {
                 requests,
                 slot: queries_enabled.then(|| Arc::new(query_carrier::QuerySlot::default())),
                 peers: query_peers,
+                uca_admission: None,
             },
             stop.clone(),
             failures.clone(),

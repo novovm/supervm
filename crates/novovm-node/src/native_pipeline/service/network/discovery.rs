@@ -18,6 +18,7 @@ const TAG: &[u8; 8] = b"NVDISC01";
 #[cfg(test)]
 mod dial_tests;
 mod join;
+pub(super) use join::chain_sync::uca_network_admission::NetworkUcaAdmission;
 #[cfg(test)]
 pub(in crate::native_pipeline::service) use join::test_slow_cached_receipt;
 pub use join::{

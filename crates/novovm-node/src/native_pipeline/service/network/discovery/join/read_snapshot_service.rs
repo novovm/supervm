@@ -603,6 +603,7 @@ pub(super) fn start_reader(
         requests,
         slot: Some(slots),
         peers: None,
+        uca_admission: None,
     };
     Ok((ingress, worker))
 }

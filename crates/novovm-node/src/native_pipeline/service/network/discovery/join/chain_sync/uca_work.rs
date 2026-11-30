@@ -32,6 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::super::uca_network_admission::{NetworkAdmissionPolicy, NetworkUcaAdmission};
 use super::uca_number_proof::MAX_UCA_NUMBER_PROOF_BYTES;
 use super::{hex, wall_ms};
 #[path = "uca_dispatch.rs"]
@@ -116,7 +117,9 @@ struct WorkerConfig {
     publish_to_discovery: bool,
     stop: PathBuf,
     lease_seconds: std::num::NonZeroU64,
+    #[serde(default)]
     dispatchers: Vec<Vec<u8>>,
+    uca_admission: Option<NetworkAdmissionPolicy>,
 }
 
 #[derive(Default)]
@@ -257,6 +260,7 @@ pub fn run_uca_proof_worker(
     config_sha256: &str,
 ) -> Result<()> {
     let config: WorkerConfig = pinned(config_path, config_sha256)?;
+    let pinned_dispatchers = !config.dispatchers.is_empty();
     let ip = config
         .bind
         .map(|address| address.ip())
@@ -265,12 +269,12 @@ pub fn run_uca_proof_worker(
         config.state.is_absolute()
             && config.stop.is_absolute()
             && ip.is_none_or(|ip| !ip.is_multicast())
-            && !config.dispatchers.is_empty()
+            && (config.uca_admission.is_some() ^ pinned_dispatchers)
             && config
                 .dispatchers
                 .iter()
                 .all(|key| key.len() == MLDSA65_PUBLIC_KEY_BYTES),
-        "explicit worker directory, stop marker and authorized dispatchers required"
+        "worker directory, stop marker and exactly one dispatcher admission policy required"
     );
     ensure!(
         super::super::read_snapshot::plain_directory(&config.state),
@@ -302,6 +306,13 @@ pub fn run_uca_proof_worker(
         "worker and dispatcher use separate identities"
     );
     let resources = ServiceConcurrencyV1::from_host();
+    let uca_admission = config
+        .uca_admission
+        .map(|policy| {
+            NetworkUcaAdmission::open(profile_path, profile_sha256, policy, resources.clone())
+                .map(Arc::new)
+        })
+        .transpose()?;
     let mut carrier = profile
         .carrier_config()?
         .with_service_concurrency(resources.clone());
@@ -333,7 +344,8 @@ pub fn run_uca_proof_worker(
             let ingress = Ingress {
                 requests,
                 slot: Some(Arc::new(QuerySlot::with_controller(resources))),
-                peers: Some(config.dispatchers.into()),
+                peers: pinned_dispatchers.then(|| config.dispatchers.into()),
+                uca_admission,
             };
             let result = owner.with_continuous_service_v4(|| Ok(()), |scope| {
                 super::super::boxed_read(|| async move {

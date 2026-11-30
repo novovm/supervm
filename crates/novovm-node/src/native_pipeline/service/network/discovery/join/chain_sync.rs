@@ -18,6 +18,7 @@ pub(super) use receipt::ReceiptSearch;
 pub(crate) mod read_snapshot;
 mod state;
 mod uca_authority;
+pub(crate) mod uca_network_admission;
 pub use follow::{follow_and_serve_installed_state, follow_installed_state};
 use state::{StateCache, StateProgress};
 pub use uca_authority::{

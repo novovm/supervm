@@ -300,6 +300,10 @@ impl InstalledUcaAuthority {
         self.verify_selected(review, None::<u64>, bytes)
     }
 
+    pub(crate) fn last_verified_timestamp_ms(&self) -> Option<u64> {
+        self.last_accepted.map(|accepted| accepted.timestamp_ms)
+    }
+
     fn verify_selected<N: PublicNumber>(
         &mut self,
         review: &UcaAuthorityReviewV1,

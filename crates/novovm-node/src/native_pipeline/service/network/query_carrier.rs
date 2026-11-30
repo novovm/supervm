@@ -1,4 +1,5 @@
 //! Read-only native query stream over the original Finished-bound NOVONET carrier.
+use super::discovery::NetworkUcaAdmission;
 use super::*;
 use crate::native_pipeline::{
     consensus::{
@@ -43,6 +44,7 @@ pub(super) struct Ingress {
     pub(super) requests: mpsc::SyncSender<Read>,
     pub(super) slot: Option<Arc<QuerySlot>>,
     pub(super) peers: Option<Arc<[Vec<u8>]>>,
+    pub(super) uca_admission: Option<Arc<NetworkUcaAdmission>>,
 }
 
 /// Each authenticated identity may resume its read stream even when its
@@ -204,6 +206,17 @@ pub(super) async fn accept(
         select_chain_service(&mut stream, &mut channel, SELECTOR, pins, false),
     )
     .await??;
+    let uca_deadline = if let Some(policy) = ingress.uca_admission {
+        let (authorized, expiry) = tokio::task::spawn_blocking(move || {
+            let expiry = policy.authorize(&channel, &identity, wall_ms()?)?;
+            Ok::<_, anyhow::Error>((channel, expiry))
+        })
+        .await??;
+        channel = authorized;
+        Some(tokio::time::Instant::from_std(expiry))
+    } else {
+        None
+    };
     let (endpoint, mut pump) =
         NativeCarrierPump::attach_continuous_v7(&mut stream, channel, vec![wire::STREAM])?;
     let domain = fragment_domain(pins.0, pins.1, pins.2);
@@ -214,6 +227,13 @@ pub(super) async fn accept(
     tokio::select! {
         biased;
         _ = &mut admission.revoked => Ok(()),
+        _ = async {
+            if let Some(expiry) = uca_deadline {
+                tokio::time::sleep_until(expiry).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => Ok(()),
         result = serve(&mut link, &mut pump, domain, &ingress.requests) => result,
     }
 }
