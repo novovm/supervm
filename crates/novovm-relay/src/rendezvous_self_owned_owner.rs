@@ -1184,6 +1184,21 @@ impl Owner {
         } else {
             None
         };
+        let discovery_path = config.root.join("asas-discovery.json");
+        let native = if discovery_path.try_exists()? {
+            let discovery = serde_json::from_slice(&read_bounded(&discovery_path, 64 * 1024)?)?;
+            Some(
+                native
+                    .context("ASAS discovery requires its existing native application listener")?
+                    .with_application_discovery(discovery)?,
+            )
+        } else {
+            native
+        };
+        ensure!(
+            !discovery_path.try_exists()? || dual_selected,
+            "ASAS discovery requires the existing native+carrier owner selection"
+        );
         // Heap-hold the selected lifetime future so the Windows 1 MiB main
         // stack retains room for the original cryptographic initialization.
         // This neither spawns a task nor allocates per connection or packet.

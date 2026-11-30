@@ -645,12 +645,25 @@ impl Node {
             .checked_add(90_000)
             .ok_or_else(|| anyhow::anyhow!("service clock exhausted"))?;
         let host = activate(&endpoint, expires_ms)?;
+        let application = native
+            .as_ref()
+            .and_then(NativeMailboxListenerV7::application_route);
+        let discovery = native.as_ref().and_then(NativeMailboxListenerV7::discovery);
+        let publishing = async {
+            if let Some(config) = &discovery {
+                return config.maintain(scope, &key, &stop).await;
+            }
+            std::future::pending::<Result<()>>().await
+        };
+        tokio::pin!(publishing);
         let native_adaptive = native.as_ref().is_some_and(|n| n.concurrency().is_some());
         let native_wire_ceiling = native
             .as_ref()
             .and_then(NativeMailboxListenerV7::wire_ceiling);
         let native_bound = native.as_ref().map(|listener| listener.route().address);
-        let native_observation = native.as_ref().and_then(NativeMailboxListenerV7::observation);
+        let native_observation = native
+            .as_ref()
+            .and_then(NativeMailboxListenerV7::observation);
         let mut native_route = native.as_ref().map(NativeMailboxListenerV7::current_route);
         if let Some(route) = &mut native_route {
             route.max_connections = route.max_connections.min(max_connections as u16);
@@ -780,6 +793,7 @@ impl Node {
         loop {
             tokio::select! {
                 biased;
+                result = &mut publishing => { result?; break; }
                 _ = maintenance.tick() => {
                     if stop.load(Ordering::Acquire) { break; }
                     if let Some(c) = &concurrency { c.refresh_host(); }
@@ -934,6 +948,7 @@ impl Node {
                         let transport = endpoint.address.endpoint_key;
                         let native_stop = stop.clone();
                         let concurrency = concurrency.clone();
+                        let application = application.clone();
                         #[cfg(feature = "private-apfl-listener")]
                         let private = private.as_ref();
                         #[cfg(feature = "private-apfl-listener")]
@@ -1046,11 +1061,11 @@ impl Node {
                                     let handshake = if kind == NodeServiceV1::MailboxNativeV8 {
                                         native::NativeCarrierHandshake::SessionClockV8 { received: clock, deadline: admitted_at + Duration::from_secs(30) }
                                     } else { native::NativeCarrierHandshake::UtcV7 };
-                                    return native::serve_carrier(
+                                    return native::serve_carrier_with_application(
                                         &mut stream, key, mailbox_policy, mailbox, native_stop, permit, concurrency,
                                         || if kind == NodeServiceV1::MailboxNativeV8 {
                                             host.check_continuous_native_carrier_v8(transport, now_ms()?)
-                                        } else { host.check_continuous_native_carrier_v7(transport, now_ms()?) }, handshake, None,
+                                        } else { host.check_continuous_native_carrier_v7(transport, now_ms()?) }, handshake, None, application,
                                     ).await;
                                 }
                                 if kind == NodeServiceV1::MailboxPrefetch {

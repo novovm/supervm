@@ -1,12 +1,12 @@
 use anyhow::{ensure, Context, Result};
 use novovm_relay::asas_client::offline::{sign_to_file, SigningKind};
 use novovm_relay::asas_client::{
-    public_failure_stage, ClientConfigV1, ClientFailureStage, ClientOwnerV1,
+    public_failure_stage, serve_client, ClientConfigV1, ClientFailureStage,
 };
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == "--client-contract" {
-        println!("{{\"version\":1,\"role\":\"asas-b-client\",\"transport\":\"novorudp\",\"startsAgent\":false,\"ucaLogin\":1,\"ucaOriginLogin\":1,\"credentialDirectory\":1,\"ucaRootMatch\":1,\"offlineUcaSigning\":1}}");
+        println!("{{\"version\":1,\"role\":\"asas-b-client\",\"transport\":\"novorudp\",\"startsAgent\":false,\"ucaLogin\":1,\"ucaOriginLogin\":1,\"credentialDirectory\":1,\"ucaRootMatch\":1,\"offlineUcaSigning\":1,\"automaticDiscovery\":1}}");
         return Ok(());
     }
     ensure!(
@@ -74,9 +74,7 @@ fn run() -> Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
-            ClientOwnerV1::connect(&config)
-                .await?
-                .serve_stdio()
+            serve_client(&config)
                 .await
                 .context(ClientFailureStage::Stdio)
         })

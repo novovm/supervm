@@ -162,21 +162,33 @@ struct Job {
 }
 pub struct NativeApplicationDispatcherV1 {
     route: NativeApplicationRouteV1,
+    closes_route: bool,
     bindings: BTreeMap<usize, Binding>,
     jobs: Vec<Job>,
 }
 impl Drop for NativeApplicationDispatcherV1 {
     fn drop(&mut self) {
-        self.route.handler.closed();
+        if self.closes_route {
+            self.route.handler.closed();
+        }
     }
 }
 impl NativeApplicationDispatcherV1 {
     pub fn new(route: NativeApplicationRouteV1) -> Self {
         Self {
             route,
+            closes_route: true,
             bindings: BTreeMap::new(),
             jobs: Vec::new(),
         }
+    }
+    pub(crate) fn borrowed(route: NativeApplicationRouteV1) -> Self {
+        let mut dispatcher = Self::new(route);
+        dispatcher.closes_route = false;
+        dispatcher
+    }
+    pub(crate) fn route(&self) -> NativeApplicationRouteV1 {
+        self.route.clone()
     }
     pub fn protected_peers(&self) -> impl Iterator<Item = usize> + '_ {
         self.jobs.iter().map(|job| job.peer)

@@ -135,7 +135,8 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
         library,
         library_sha256,
         server_key: runtime.generate_keypair()?.public_key,
-        server_address: "127.0.0.1:9".parse()?,
+        discovery: None,
+        server_address: Some("127.0.0.1:9".parse()?),
         bind_address: "127.0.0.1:0".parse()?,
         uca: Some(super::super::ClientUcaV1 {
             uca_number: None,

@@ -65,7 +65,11 @@ impl Drop for Server {
 async fn peer(
     a: &TransportIdentity,
     b: &TransportIdentity,
-) -> Result<(ClientOwnerV1, AuthenticatedApplicationPeerV1, Server)> {
+) -> Result<(
+    ClientOwnerV1<'static>,
+    AuthenticatedApplicationPeerV1,
+    Server,
+)> {
     let socket = UdpSocket::bind("127.0.0.1:0")?;
     let address = socket.local_addr()?;
     let endpoint = NativeEndpoint::listen_clients(
@@ -118,7 +122,8 @@ async fn peer(
         library: "/fixture/not-loaded".into(),
         library_sha256: "a".repeat(64),
         server_key: a.public_key().to_vec(),
-        server_address: address,
+        discovery: None,
+        server_address: Some(address),
         bind_address: "127.0.0.1:0".parse()?,
         uca: None,
     };

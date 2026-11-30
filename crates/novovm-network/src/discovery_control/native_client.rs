@@ -1,0 +1,317 @@
+//! Shared client for the original NOVONET node-locator directory.
+use super::*;
+use crate::{
+    bound_session::authenticate_structured_bound_session_observed,
+    duplex::HandshakeReplayCacheV1,
+    iroh_transport::{
+        approved_read_relay, HttpsNameserverV1, IrohAddressV1, IrohConfigV1, IrohScopeV1,
+    },
+    product_directory::{sign_relay_record_v1, PeerSignedRelayRecordV1},
+    product_overlay::MLDSA65_PUBLIC_KEY_BYTES,
+    product_rendezvous_daemon::now_ms,
+    product_service_lease::IrohServiceEndpointV1,
+};
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+
+pub const NATIVE_DISCOVERY_ENTRY: &[u8; 8] = b"NVNETDS1";
+const TAG: &[u8; 8] = b"NVDISC01";
+
+#[derive(Debug, thiserror::Error)]
+#[error("native discovery domain selection differs")]
+pub struct NativeLocatorSelectionMismatch;
+
+/// The existing encrypted domain/instance exchange, shared with node discovery.
+pub async fn select_native_locator_domain_v1(
+    stream: &mut CarrierStreamV1<'_>,
+    channel: &mut BoundSecureChannelV1,
+    pins: (u64, [u8; 32], [u8; 32]),
+    instance: Option<[u8; 32]>,
+) -> Result<[u8; 32]> {
+    let mut prefix = TAG.to_vec();
+    prefix.extend_from_slice(&pins.0.to_be_bytes());
+    prefix.extend_from_slice(&pins.1);
+    prefix.extend_from_slice(&pins.2);
+    let session = channel.session_id();
+    let frame = |payload| {
+        NovoRudpTransportFrameV0::new(
+            NovoRudpTransportFrameKindV0::Data,
+            session,
+            0,
+            u64::from_be_bytes(*TAG),
+            0,
+            0,
+            payload,
+        )
+    };
+    if let Some(instance) = instance {
+        let mut payload = prefix.clone();
+        payload.extend_from_slice(&instance);
+        stream
+            .write_frame(&encode_iroh_envelope_v1(
+                &channel.seal_novorudp_frame(&frame(payload))?,
+            )?)
+            .await?;
+    }
+    let wire = stream.read_frame().await?;
+    let decoded = channel
+        .open_novorudp_frame(
+            &decode_iroh_envelope_v1(&wire).context(NativeLocatorSelectionMismatch)?,
+        )
+        .context(NativeLocatorSelectionMismatch)?;
+    ensure!(
+        decoded == frame(decoded.payload.clone())
+            && decoded.payload.len() == prefix.len() + 32
+            && decoded.payload.starts_with(&prefix),
+        NativeLocatorSelectionMismatch
+    );
+    let remote: [u8; 32] = decoded.payload[prefix.len()..].try_into()?;
+    ensure!(
+        remote != [0; 32] && instance.is_none_or(|expected| expected == remote),
+        NativeLocatorSelectionMismatch
+    );
+    if instance.is_none() {
+        stream
+            .write_frame(&encode_iroh_envelope_v1(
+                &channel.seal_novorudp_frame(&decoded)?,
+            )?)
+            .await?;
+    }
+    Ok(remote)
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeLocatorSeedV1 {
+    pub transport_key: Vec<u8>,
+    pub contact: IrohAddressV1,
+}
+
+/// Explicit release-approved bootstrap trust, not a replacement service pin.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeLocatorDiscoveryV1 {
+    pub chain_id: u64,
+    pub genesis: [u8; 32],
+    pub protocol: [u8; 32],
+    pub nameserver: IpAddr,
+    pub secondary_nameserver: Option<IpAddr>,
+    #[serde(default)]
+    pub https_nameservers: Vec<HttpsNameserverV1>,
+    pub relays: Vec<String>,
+    pub seeds: Vec<NativeLocatorSeedV1>,
+}
+
+impl NativeLocatorDiscoveryV1 {
+    pub fn pins(&self) -> (u64, [u8; 32], [u8; 32]) {
+        (self.chain_id, self.genesis, self.protocol)
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.chain_id != 0
+                && self.genesis != [0; 32]
+                && self.protocol != [0; 32]
+                && (1..=8).contains(&self.seeds.len())
+                && !self.relays.is_empty(),
+            "explicit native discovery domain and bootstrap trust required"
+        );
+        for seed in &self.seeds {
+            ensure!(
+                seed.transport_key.len() == MLDSA65_PUBLIC_KEY_BYTES
+                    && seed.transport_key.iter().any(|b| *b != 0),
+                "native discovery seed key required"
+            );
+            IrohServiceEndpointV1::validate_address(&seed.contact)?;
+            ensure!(
+                seed.contact
+                    .relays
+                    .iter()
+                    .all(|r| approved_read_relay(&self.relays, r)),
+                "bootstrap relay is not release-approved"
+            );
+        }
+        self.carrier_config()?;
+        Ok(())
+    }
+    pub fn carrier_config(&self) -> Result<IrohConfigV1> {
+        let config = IrohConfigV1::new(&self.relays, self.nameserver)?
+            .with_https_nameservers(&self.https_nameservers)?;
+        match self.secondary_nameserver {
+            Some(address) => config.with_secondary_nameserver(address),
+            None => Ok(config),
+        }
+    }
+    async fn exchange(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        seed: &NativeLocatorSeedV1,
+        target: Option<&[u8]>,
+        publication: Option<&PeerSignedRelayRecordV1>,
+    ) -> Result<Option<PeerSignedRelayRecordV1>> {
+        let mut stream: CarrierStreamV1<'_> = scope.connect(&seed.contact).await?.into();
+        stream.write_frame(NATIVE_DISCOVERY_ENTRY).await?;
+        let mut channel = authenticate_structured_bound_session_observed(
+            &mut stream,
+            identity,
+            seed.transport_key.clone(),
+            true,
+            &mut HandshakeReplayCacheV1::new(8),
+            &mut |_, _| Ok(()),
+        )
+        .await?;
+        let instance =
+            select_native_locator_domain_v1(&mut stream, &mut channel, self.pins(), None).await?;
+        let mut client =
+            DiscoveryClient::from_authenticated_node_locators_v1(&mut stream, channel, instance)?;
+        if let Some(record) = publication {
+            client
+                .put_node_locator_v1(
+                    record.sequence,
+                    30_000,
+                    encode_node_locator_v1(record, self.pins())?,
+                )
+                .await?;
+        }
+        let found = if let Some(key) = target {
+            client
+                .get_node_locator_v1(key)
+                .await?
+                .map(|record| {
+                    decode_node_locator_v1(
+                        &record.ciphertext,
+                        key,
+                        self.pins(),
+                        now_ms()?,
+                        identity,
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        client.close().await?;
+        Ok(found)
+    }
+    /// Re-run for each new connection; cached IPs never replace the target key.
+    pub async fn lookup(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        target: &[u8],
+    ) -> Result<PeerSignedRelayRecordV1> {
+        self.validate()?;
+        ensure!(
+            target.len() == MLDSA65_PUBLIC_KEY_BYTES,
+            "pinned discovery target required"
+        );
+        for seed in &self.seeds {
+            if let Ok(Ok(Some(record))) = tokio::time::timeout(
+                Duration::from_secs(8),
+                self.exchange(scope, identity, seed, Some(target), None),
+            )
+            .await
+            {
+                let address = IrohServiceEndpointV1::from_record(&record)?.address;
+                ensure!(
+                    address.direct.is_empty()
+                        && !address.relays.is_empty()
+                        && address
+                            .relays
+                            .iter()
+                            .all(|r| approved_read_relay(&self.relays, r)),
+                    "discovered service must use release-approved routes"
+                );
+                return Ok(record);
+            }
+        }
+        anyhow::bail!("pinned service has no current authenticated discovery locator")
+    }
+    /// Borrow the existing endpoint. No socket, credentials or task owner is added.
+    pub async fn maintain(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        self.validate()?;
+        let instance = rand::random();
+        let mut sequence = 0u64;
+        while !stop.load(std::sync::atomic::Ordering::Acquire) {
+            let current = scope.service_address()?;
+            let mut address = current.clone();
+            address.direct.clear();
+            address
+                .relays
+                .retain(|r| approved_read_relay(&self.relays, r));
+            if !address.relays.is_empty() {
+                let now = now_ms()?;
+                sequence = now.max(
+                    sequence
+                        .checked_add(1)
+                        .context("discovery sequence overflow")?,
+                );
+                let record = sign_relay_record_v1(
+                    identity,
+                    native_locator_id_v1(self.pins()),
+                    vec![IrohServiceEndpointV1 { instance, address }.endpoint()?],
+                    now,
+                    now.checked_add(30_000)
+                        .context("discovery lease overflow")?,
+                    sequence,
+                )?;
+                for seed in &self.seeds {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        self.exchange(scope, identity, seed, None, Some(&record)),
+                    )
+                    .await;
+                }
+            }
+            tokio::select! {
+                changed = scope.service_address_changed(&current) => { changed?; },
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn discovery_requires_approved_bootstrap_and_does_not_infer_target_trust() -> Result<()> {
+        let config = NativeLocatorDiscoveryV1 {
+            chain_id: 7,
+            genesis: [1; 32],
+            protocol: [2; 32],
+            nameserver: "127.0.0.1".parse()?,
+            secondary_nameserver: None,
+            https_nameservers: Vec::new(),
+            relays: vec!["https://relay.example.com/".into()],
+            seeds: vec![NativeLocatorSeedV1 {
+                transport_key: vec![1; MLDSA65_PUBLIC_KEY_BYTES],
+                contact: IrohAddressV1 {
+                    endpoint_key: [3; 32],
+                    direct: Vec::new(),
+                    relays: vec!["https://relay.example.com/".into()],
+                },
+            }],
+        };
+        config.validate()?;
+        let mut bad = config.clone();
+        bad.seeds.clear();
+        assert!(bad.validate().is_err());
+        let mut bad = config.clone();
+        bad.genesis = [0; 32];
+        assert!(bad.validate().is_err());
+        let mut bad = config.clone();
+        bad.seeds[0].transport_key.clear();
+        assert!(bad.validate().is_err());
+        let mut bad = config;
+        bad.seeds[0].contact.relays = vec!["https://unapproved.example.com/".into()];
+        assert!(bad.validate().is_err());
+        Ok(())
+    }
+}
