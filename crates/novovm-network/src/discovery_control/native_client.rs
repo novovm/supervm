@@ -179,8 +179,29 @@ impl NativeLocatorDiscoveryV1 {
         target: Option<&[u8]>,
         publication: Option<&PeerSignedRelayRecordV1>,
     ) -> Result<Option<PeerSignedRelayRecordV1>> {
-        let mut stream: CarrierStreamV1<'_> = scope.connect(&seed.contact).await?.into();
+        let phase = |stage| {
+            if let Some(record) = publication {
+                crate::native_application::timing::record(
+                    "locator",
+                    format_args!("publish sequence={} phase={stage}", record.sequence),
+                );
+            }
+        };
+        phase("dial");
+        let mut stream: CarrierStreamV1<'_> = scope
+            .connect_observed(&seed.contact, |progress| {
+                if let Some(record) = publication {
+                    crate::native_application::timing::record(
+                        "locator",
+                        format_args!("publish sequence={} dial={progress:?}", record.sequence),
+                    );
+                }
+            })
+            .await?
+            .into();
+        phase("connected");
         stream.write_frame(NATIVE_DISCOVERY_ENTRY).await?;
+        phase("authenticating");
         let mut channel = authenticate_structured_bound_session_observed(
             &mut stream,
             identity,
@@ -190,11 +211,13 @@ impl NativeLocatorDiscoveryV1 {
             &mut |_, _| Ok(()),
         )
         .await?;
+        phase("domain");
         let instance =
             select_native_locator_domain_v1(&mut stream, &mut channel, self.pins(), None).await?;
         let mut client =
             DiscoveryClient::from_authenticated_node_locators_v1(&mut stream, channel, instance)?;
         if let Some(record) = publication {
+            phase("put");
             client
                 .put_node_locator_v1(
                     record.sequence,
@@ -287,7 +310,7 @@ impl NativeLocatorDiscoveryV1 {
                 )?;
                 for (index, seed) in self.seeds.iter().enumerate() {
                     let outcome = match tokio::time::timeout(
-                        Duration::from_secs(3),
+                        Duration::from_secs(8),
                         self.exchange(scope, identity, seed, None, Some(&record)),
                     )
                     .await

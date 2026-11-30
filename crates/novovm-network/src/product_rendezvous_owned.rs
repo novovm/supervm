@@ -5,10 +5,7 @@ use crate::service_concurrency::{AdaptiveAdmissionV1, AdmissionKind};
 use crate::{
     bound_session::ServicePeerPolicyV1,
     carrier_stream::CarrierStreamV1,
-    iroh_transport::{
-        with_iroh_owned_listener_v1, IrohConfigV1, IrohEndpointOwnerV1, IrohScopeV1,
-        IROH_MAX_CONNECTIONS_V1,
-    },
+    iroh_transport::{IrohConfigV1, IrohEndpointOwnerV1, IrohScopeV1, IROH_MAX_CONNECTIONS_V1},
     opaque_rendezvous::RendezvousStoreV1,
     product_directory::PeerSignedRelayRecordV1,
     product_rendezvous_daemon::now_ms,
@@ -214,16 +211,7 @@ pub async fn run_self_owned_node_v1(
             IROH_MAX_CONNECTIONS_V1
         },
     )?;
-    let revoked = node.stop.clone();
-    with_iroh_owned_listener_v1(
-        carrier,
-        move || {
-            ensure!(!revoked.load(Ordering::Acquire), "service stopped by owner");
-            Ok(())
-        },
-        move |scope| Box::pin(node.serve(scope, activate, publish)),
-    )
-    .await
+    node.run_owned(carrier, activate, publish).await
 }
 
 /// Optional TLS listener on the SAME node owner, signed locator, persistent
@@ -242,16 +230,7 @@ pub async fn run_self_owned_node_with_tls_v1(
 ) -> Result<()> {
     let mut node = Node::new(key, clients, stop, Some(mailbox), tls.admission_ceiling())?;
     node.tls = Some(tls);
-    let revoked = node.stop.clone();
-    with_iroh_owned_listener_v1(
-        carrier,
-        move || {
-            ensure!(!revoked.load(Ordering::Acquire), "service stopped by owner");
-            Ok(())
-        },
-        move |scope| Box::pin(node.serve(scope, activate, publish)),
-    )
-    .await
+    node.run_owned(carrier, activate, publish).await
 }
 
 /// The identical node dispatcher on an endpoint already held by the platform.
@@ -369,16 +348,7 @@ pub async fn run_self_owned_node_with_native_v7(
     publish: impl Fn(&PeerSignedRelayRecordV1) -> Result<()> + 'static,
 ) -> Result<()> {
     let node = native_node(key, clients, stop, mailbox, native)?;
-    let revoked = node.stop.clone();
-    with_iroh_owned_listener_v1(
-        carrier,
-        move || {
-            ensure!(!revoked.load(Ordering::Acquire), "service stopped by owner");
-            Ok(())
-        },
-        move |scope| Box::pin(node.serve(scope, activate, publish)),
-    )
-    .await
+    node.run_owned(carrier, activate, publish).await
 }
 
 /// Platform composition of the existing listeners, sharing one Node, signing
@@ -408,16 +378,7 @@ pub async fn run_self_owned_node_with_native_tls_v8(
         node.max_connections = node.max_connections.min(tls.admission_ceiling());
         node.tls = Some(tls);
     }
-    let revoked = node.stop.clone();
-    with_iroh_owned_listener_v1(
-        carrier,
-        move || {
-            ensure!(!revoked.load(Ordering::Acquire), "service stopped by owner");
-            Ok(())
-        },
-        move |scope| Box::pin(node.serve(scope, activate, publish)),
-    )
-    .await
+    node.run_owned(carrier, activate, publish).await
 }
 
 fn native_node(
@@ -550,6 +511,24 @@ struct Node {
 }
 
 impl Node {
+    async fn run_owned(
+        self,
+        carrier: IrohConfigV1,
+        activate: impl FnOnce(&IrohServiceEndpointV1, u64) -> Result<Arc<ServiceLeaseHostV1>> + 'static,
+        publish: impl Fn(&PeerSignedRelayRecordV1) -> Result<()> + 'static,
+    ) -> Result<()> {
+        let revoked = self.stop.clone();
+        let endpoint = IrohEndpointOwnerV1::bind(carrier, move || {
+            ensure!(!revoked.load(Ordering::Acquire), "service stopped by owner");
+            Ok(())
+        })
+        .await?;
+        let result = self.on_endpoint(&endpoint, activate, publish).await;
+        let closed = endpoint.close().await;
+        result?;
+        closed
+    }
+
     async fn on_endpoint(
         self,
         endpoint: &IrohEndpointOwnerV1,
@@ -557,15 +536,48 @@ impl Node {
         publish: impl Fn(&PeerSignedRelayRecordV1) -> Result<()> + 'static,
     ) -> Result<()> {
         let revoked = self.stop.clone();
-        endpoint
-            .with_owned_listener_v1(
-                move || {
-                    ensure!(!revoked.load(Ordering::Acquire), "service stopped by owner");
-                    Ok(())
-                },
-                move |scope| Box::pin(self.serve(scope, activate, publish)),
-            )
-            .await
+        let discovery = self
+            .native
+            .as_ref()
+            .and_then(NativeMailboxListenerV7::discovery);
+        let publisher_key = self.key.clone();
+        let publisher_stop = self.stop.clone();
+        let (route, mut published_route) = tokio::sync::watch::channel(None);
+        let listening = endpoint.with_owned_listener_v1(
+            move || {
+                ensure!(!revoked.load(Ordering::Acquire), "service stopped by owner");
+                Ok(())
+            },
+            move |scope| Box::pin(self.serve(scope, activate, publish, route)),
+        );
+        let publishing = async {
+            let Some(discovery) = discovery else {
+                return std::future::pending::<Result<()>>().await;
+            };
+            // Publish only after the listener records its first serving state.
+            if published_route.changed().await.is_err() {
+                return Ok(());
+            }
+            // The listener is inbound-only. The same owner grants this
+            // publication its own outbound scope with shared connection limits.
+            endpoint
+                .with_continuous_service_v4(
+                    || Ok(()),
+                    move |scope| {
+                        Box::pin(async move {
+                            discovery
+                                .maintain(scope, &publisher_key, &publisher_stop, published_route)
+                                .await
+                        })
+                    },
+                )
+                .await
+        };
+        tokio::select! {
+            biased;
+            result = listening => result,
+            result = publishing => result,
+        }
     }
 
     fn new(
@@ -605,6 +617,7 @@ impl Node {
         scope: &IrohScopeV1,
         activate: impl FnOnce(&IrohServiceEndpointV1, u64) -> Result<Arc<ServiceLeaseHostV1>>,
         publish: impl Fn(&PeerSignedRelayRecordV1) -> Result<()>,
+        native_discovery: tokio::sync::watch::Sender<Option<(NativeMailboxEndpointV7, u64)>>,
     ) -> Result<()> {
         let Self {
             key,
@@ -653,7 +666,7 @@ impl Node {
         let _application_owner = application
             .clone()
             .map(crate::native_application::NativeApplicationDispatcherV1::new);
-        let discovery = native.as_ref().and_then(NativeMailboxListenerV7::discovery);
+
         let native_adaptive = native.as_ref().is_some_and(|n| n.concurrency().is_some());
         let native_wire_ceiling = native
             .as_ref()
@@ -762,17 +775,7 @@ impl Node {
         let initial_native = native_route
             .as_ref()
             .filter(|route| Some(route.address) == native_socket_bound);
-        let (native_discovery, native_discovery_rx) =
-            tokio::sync::watch::channel(public_native(initial_native, first.expires_at_ms));
-        let publishing = async {
-            if let Some(config) = &discovery {
-                return config
-                    .maintain(scope, &key, &stop, native_discovery_rx)
-                    .await;
-            }
-            std::future::pending::<Result<()>>().await
-        };
-        tokio::pin!(publishing);
+        native_discovery.send_replace(public_native(initial_native, first.expires_at_ms));
         let native_serving = async {
             if let Some(native) = native {
                 let service = mailbox
@@ -817,7 +820,7 @@ impl Node {
         loop {
             tokio::select! {
                 biased;
-                result = &mut publishing => { result?; break; }
+
                 _ = maintenance.tick() => {
                     if stop.load(Ordering::Acquire) { break; }
                     if let Some(c) = &concurrency { c.refresh_host(); }
