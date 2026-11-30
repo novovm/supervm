@@ -123,6 +123,7 @@ async fn peer(
         library_sha256: "a".repeat(64),
         server_key: a.public_key().to_vec(),
         discovery: None,
+        carrier_fallback: false,
         server_address: Some(address),
         bind_address: "127.0.0.1:0".parse()?,
         uca: None,

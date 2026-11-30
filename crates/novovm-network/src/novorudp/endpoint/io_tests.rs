@@ -299,6 +299,35 @@ fn supplied_udp_io_keeps_exact_source_replay_and_receive_error_semantics() -> Re
 }
 
 #[test]
+fn handshake_failure_classification_never_turns_authority_or_partial_io_into_route_fallback() {
+    let mut report = NativePoll::default();
+    report.handshake_send_failed(&std::io::Error::from(ErrorKind::NetworkUnreachable).into());
+    report.handshake_send_failed(&std::io::Error::from(ErrorKind::ConnectionRefused).into());
+    assert_eq!(
+        (
+            report.handshake_send_failures,
+            report.handshake_transport_unavailable
+        ),
+        (2, 2)
+    );
+    for kind in [
+        ErrorKind::PermissionDenied,
+        ErrorKind::WriteZero,
+        ErrorKind::InvalidData,
+    ] {
+        report.handshake_send_failed(&std::io::Error::from(kind).into());
+    }
+    report.handshake_send_failed(&anyhow::anyhow!("authentication rejected"));
+    assert_eq!(
+        (
+            report.handshake_send_failures,
+            report.handshake_transport_unavailable
+        ),
+        (6, 2)
+    );
+}
+
+#[test]
 fn supplied_send_sink_partial_and_error_never_claim_success_or_advance_handshake() -> Result<()> {
     let (mut client, _server, a, _b) = endpoints()?;
     let now = Instant::now();
@@ -307,6 +336,10 @@ fn supplied_send_sink_partial_and_error_never_claim_success_or_advance_handshake
     assert_eq!(
         (report.handshakes_sent, report.handshake_send_failures),
         (0, 1)
+    );
+    assert_eq!(
+        report.handshake_transport_unavailable, 0,
+        "a partial write is not network unavailability"
     );
     assert!(client.wire_usage_v1(now).unwrap().sent_bytes > 0); // Conservatively charge reported partial bytes.
     a.send_fault.store(0, Ordering::Relaxed);

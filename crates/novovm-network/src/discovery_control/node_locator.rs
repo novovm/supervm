@@ -11,8 +11,8 @@ use crate::{
         MLDSA65_SIGNATURE_BYTES, MLDSA65_SUITE,
     },
     product_service_lease::{
-        split_chain_query_uri, IrohServiceEndpointV1, MAX_SERVICE_LEASE_MS,
-        NATIVE_CHAIN_LOCATOR_PREFIX,
+        split_chain_query_uri, IrohServiceEndpointV1, NativeCarrierMailboxEndpointV8,
+        NativeMailboxEndpointV7, MAX_SERVICE_LEASE_MS, NATIVE_CHAIN_LOCATOR_PREFIX,
     },
 };
 use anyhow::{ensure, Result};
@@ -23,6 +23,7 @@ use std::net::SocketAddr;
 const MAGIC_V1: &[u8; 8] = b"NVLOCR01";
 const MAGIC_V2: &[u8; 8] = b"NVLOCR02";
 const MAGIC_V3: &[u8; 8] = b"NVLOCR03";
+const MAGIC_V4: &[u8; 8] = b"NVLOCR04";
 const PUBLIC_READ_V1: &[u8; 8] = b"NVREAD01";
 const V1_RELAY_BYTES_PER_MINUTE: u64 = 64 * 1024;
 /// Approved native-node allowance. The compact profile must preserve this
@@ -127,6 +128,16 @@ fn encode_locator(
             && record.record_id == purpose.record_id(pins),
         "native locator profile or fixed domain differs"
     );
+    if matches!(purpose, LocatorPurpose::Node)
+        && record.endpoints.iter().any(|endpoint| {
+            endpoint.transport == RelayTransportV1::Udp
+                || endpoint.uri.ends_with("/novonet-mailbox/v8")
+        })
+    {
+        validate_application_routes(record)?;
+        let body = serde_json::to_vec(&record.endpoints)?;
+        return compact_wire(record, MAGIC_V4, &body, purpose.max_body());
+    }
     let [signed_endpoint] = record.endpoints.as_slice() else {
         anyhow::bail!("native locator requires exactly one endpoint");
     };
@@ -165,9 +176,18 @@ fn encode_locator(
         record.endpoints == [endpoint.clone()],
         "native locator projection would change signed fields"
     );
-    let size = HEADER + endpoint.uri.len() + MLDSA65_SIGNATURE_BYTES;
+    compact_wire(record, magic, endpoint.uri.as_bytes(), purpose.max_body())
+}
+
+fn compact_wire(
+    record: &PeerSignedRelayRecordV1,
+    magic: &[u8; 8],
+    body: &[u8],
+    budget: usize,
+) -> Result<Vec<u8>> {
+    let size = HEADER + body.len() + MLDSA65_SIGNATURE_BYTES;
     ensure!(
-        size <= purpose.max_body(),
+        size <= budget,
         "native locator exceeds original discovery budget"
     );
     let mut wire = Vec::with_capacity(size);
@@ -175,10 +195,40 @@ fn encode_locator(
     for value in [record.issued_at_ms, record.expires_at_ms, record.sequence] {
         wire.extend_from_slice(&value.to_be_bytes());
     }
-    wire.extend_from_slice(&u16::try_from(endpoint.uri.len())?.to_be_bytes());
-    wire.extend_from_slice(endpoint.uri.as_bytes());
+    wire.extend_from_slice(&u16::try_from(body.len())?.to_be_bytes());
+    wire.extend_from_slice(body);
     wire.extend_from_slice(&record.signature);
     Ok(wire)
+}
+
+/// Preserve every original signed endpoint field; never reinterpret a chain-query port as an application port.
+fn validate_application_routes(record: &PeerSignedRelayRecordV1) -> Result<()> {
+    ensure!(
+        (1..=2).contains(&record.endpoints.len()),
+        "application locator route budget"
+    );
+    let native = NativeMailboxEndpointV7::from_record(record)?;
+    let carrier = NativeCarrierMailboxEndpointV8::from_record(record)?;
+    let mut expected = Vec::new();
+    if let Some(carrier) = carrier {
+        expected.push(carrier.endpoint()?);
+    }
+    if let Some(native) = native {
+        expected.push(native.endpoint()?);
+    }
+    ensure!(
+        !expected.is_empty() && expected == record.endpoints,
+        "canonical application locator routes required"
+    );
+    ensure!(
+        record.sequence != 0
+            && record
+                .expires_at_ms
+                .checked_sub(record.issued_at_ms)
+                .is_some_and(|lease| (1..=MAX_SERVICE_LEASE_MS).contains(&lease)),
+        "bounded application locator lease required"
+    );
+    Ok(())
 }
 
 pub fn decode_node_locator_v1(
@@ -233,7 +283,9 @@ fn decode_locator(
     );
     // The original signature authenticates the reconstructed allowance too.
     // A changed profile marker cannot promote or downgrade a signed record.
+    let application = matches!(purpose, LocatorPurpose::Node) && &wire[..8] == MAGIC_V4;
     let max_bytes_per_minute = match (purpose, &wire[..8]) {
+        (LocatorPurpose::Node, magic) if magic == MAGIC_V4 => 0,
         (LocatorPurpose::Node, magic) if magic == MAGIC_V1 => V1_RELAY_BYTES_PER_MINUTE,
         (LocatorPurpose::Node, magic) if magic == MAGIC_V2 || magic == MAGIC_V3 => {
             NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE
@@ -254,13 +306,17 @@ fn decode_locator(
         record_id: purpose.record_id(pins),
         relay_peer_id: peer_id_from_mldsa65_public_key_v1(expected_key),
         relay_public_key: expected_key.to_vec(),
-        endpoints: vec![RelayEndpointV1 {
-            transport: RelayTransportV1::IrohRendezvousV1,
-            uri: std::str::from_utf8(&wire[HEADER..HEADER + length])?.to_owned(),
-            priority: 0,
-            max_sessions: 4,
-            max_bytes_per_minute,
-        }],
+        endpoints: if application {
+            serde_json::from_slice(&wire[HEADER..HEADER + length])?
+        } else {
+            vec![RelayEndpointV1 {
+                transport: RelayTransportV1::IrohRendezvousV1,
+                uri: std::str::from_utf8(&wire[HEADER..HEADER + length])?.to_owned(),
+                priority: 0,
+                max_sessions: 4,
+                max_bytes_per_minute,
+            }]
+        },
         issued_at_ms: u64::from_be_bytes(wire[8..16].try_into()?),
         expires_at_ms: u64::from_be_bytes(wire[16..24].try_into()?),
         sequence: u64::from_be_bytes(wire[24..32].try_into()?),
@@ -282,6 +338,69 @@ mod tests {
         iroh_transport::IrohAddressV1, product_directory::sign_relay_record_v1,
         product_overlay::TransportIdentity,
     };
+
+    #[test]
+    fn application_locator_binds_native_and_explicit_backup_without_reusing_query_port(
+    ) -> Result<()> {
+        let key = TransportIdentity::from_bytes(&[105; 32]);
+        let pins = (7, [8; 32], [9; 32]);
+        let carrier = NativeCarrierMailboxEndpointV8 {
+            iroh: IrohServiceEndpointV1 {
+                instance: [10; 32],
+                address: IrohAddressV1 {
+                    endpoint_key: ed25519_dalek::SigningKey::from_bytes(&[11; 32])
+                        .verifying_key()
+                        .to_bytes(),
+                    direct: Vec::new(),
+                    relays: vec!["https://relay.example.org/".into()],
+                },
+            },
+        };
+        let native = NativeMailboxEndpointV7 {
+            address: "8.8.8.8:60316".parse()?,
+            max_connections: 17,
+            max_bytes_per_minute: 67108864,
+        };
+        for endpoints in [
+            vec![native.endpoint()?],
+            vec![carrier.endpoint()?, native.endpoint()?],
+            vec![carrier.endpoint()?],
+        ] {
+            let record =
+                sign_relay_record_v1(&key, native_locator_id_v1(pins), endpoints, 1000, 2000, 7)?;
+            let wire = encode_node_locator_v1(&record, pins)?;
+            assert_eq!(&wire[..8], MAGIC_V4);
+            assert!(wire.len() <= super::super::MAX_BODY);
+            let decoded = decode_node_locator_v1(&wire, key.public_key(), pins, 1000, &key)?;
+            assert_eq!(decoded, record);
+            assert_eq!(
+                NativeMailboxEndpointV7::from_record(&decoded)?,
+                NativeMailboxEndpointV7::from_record(&record)?
+            );
+            assert!(native_chain_query_address(&decoded).ok().flatten().is_none());
+            assert!(decode_node_locator_v1(
+                &wire,
+                key.public_key(),
+                (8, pins.1, pins.2),
+                1000,
+                &key
+            )
+            .is_err());
+            assert!(decode_node_locator_v1(&wire, key.public_key(), pins, 2000, &key).is_err());
+            assert!(
+                decode_public_read_locator_v1(&wire, key.public_key(), pins, 1000, &key).is_err()
+            );
+            let mut changed = wire.clone();
+            changed[HEADER + 5] ^= 1;
+            assert!(decode_node_locator_v1(&changed, key.public_key(), pins, 1000, &key).is_err());
+            let mut downgraded = wire;
+            downgraded[..8].copy_from_slice(MAGIC_V3);
+            assert!(
+                decode_node_locator_v1(&downgraded, key.public_key(), pins, 1000, &key).is_err()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn public_read_offer_binds_purpose_identity_chain_and_bounded_lease() -> Result<()> {

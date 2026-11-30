@@ -193,6 +193,7 @@ pub struct NativeLinkPoll {
     /// Exact object whose initial send finished during this poll, if requested.
     pub observed_initial_send: Option<[u8; 32]>,
     pub handshake_send_failures: usize,
+    pub handshake_transport_unavailable: usize,
     pub receive_errors: usize,
     pub send_failures: usize,
     /// At most the supplied poll quantum. Ownership transfers to the caller;
@@ -731,6 +732,7 @@ impl NativeObjectLink {
             rejected_datagrams,
             rejection_reasons,
             handshake_send_failures,
+            handshake_transport_unavailable,
             receive_errors,
             session_changes,
             ..
@@ -752,6 +754,7 @@ impl NativeObjectLink {
             rejected: rejected_datagrams,
             rejection_reasons,
             handshake_send_failures,
+            handshake_transport_unavailable,
             receive_errors,
             session_changes,
             ..Default::default()

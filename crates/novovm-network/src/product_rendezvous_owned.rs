@@ -612,7 +612,7 @@ impl Node {
             stop,
             mailbox,
             max_connections,
-            native,
+            mut native,
             #[cfg(feature = "private-apfl-listener")]
             private,
             #[cfg(feature = "tls-transport")]
@@ -647,21 +647,19 @@ impl Node {
             .ok_or_else(|| anyhow::anyhow!("service clock exhausted"))?;
         let host = activate(&endpoint, expires_ms)?;
         let application = native
-            .as_ref()
+            .as_mut()
             .and_then(NativeMailboxListenerV7::application_route);
+        // Node lifetime owns the route; an individual failed UDP/carrier path does not.
+        let _application_owner = application
+            .clone()
+            .map(crate::native_application::NativeApplicationDispatcherV1::new);
         let discovery = native.as_ref().and_then(NativeMailboxListenerV7::discovery);
-        let publishing = async {
-            if let Some(config) = &discovery {
-                return config.maintain(scope, &key, &stop).await;
-            }
-            std::future::pending::<Result<()>>().await
-        };
-        tokio::pin!(publishing);
         let native_adaptive = native.as_ref().is_some_and(|n| n.concurrency().is_some());
         let native_wire_ceiling = native
             .as_ref()
             .and_then(NativeMailboxListenerV7::wire_ceiling);
         let native_bound = native.as_ref().map(|listener| listener.route().address);
+        let native_socket_bound = native.as_ref().map(NativeMailboxListenerV7::bound_address);
         let native_observation = native
             .as_ref()
             .and_then(NativeMailboxListenerV7::observation);
@@ -750,6 +748,31 @@ impl Node {
         #[cfg(not(feature = "tls-transport"))]
         let extra_serving = std::future::pending::<Result<()>>();
         tokio::pin!(extra_serving);
+        let public_native = |route: Option<&NativeMailboxEndpointV7>, until| {
+            route
+                .filter(|route| {
+                    route.endpoint().is_ok()
+                        && crate::endpoint_observation::is_public_observed_endpoint_v2(
+                            route.address,
+                        )
+                })
+                .cloned()
+                .map(|route| (route, until))
+        };
+        let initial_native = native_route
+            .as_ref()
+            .filter(|route| Some(route.address) == native_socket_bound);
+        let (native_discovery, native_discovery_rx) =
+            tokio::sync::watch::channel(public_native(initial_native, first.expires_at_ms));
+        let publishing = async {
+            if let Some(config) = &discovery {
+                return config
+                    .maintain(scope, &key, &stop, native_discovery_rx)
+                    .await;
+            }
+            std::future::pending::<Result<()>>().await
+        };
+        tokio::pin!(publishing);
         let native_serving = async {
             if let Some(native) = native {
                 let service = mailbox
@@ -802,6 +825,15 @@ impl Node {
                     let wall_ms = now_ms()?;
                     let observed = native_observation.as_ref().and_then(|observation| {
                         observation.current(wall_ms.saturating_add(1_000), now + Duration::from_secs(1))
+                    });
+                    let discovered = native_route.as_ref().map(|route| {
+                        let mut route = route.clone();
+                        if let Some(local) = native_socket_bound { route.address = observed.map_or(local, |mapping| mapping.address); }
+                        let until = observed.map_or(signed_expires_ms, |mapping| signed_expires_ms.min(mapping.expires_ms));
+                        (route, until)
+                    }).and_then(|(route, until)| public_native(Some(&route), until));
+                    native_discovery.send_if_modified(|value| {
+                        if *value == discovered { false } else { *value = discovered; true }
                     });
                     if let (Some(route), Some(local)) = (&mut native_route, native_bound) {
                         let observed = observed.filter(|mapping| mapping.address != local);
@@ -911,6 +943,7 @@ impl Node {
                             // on its next network generation; no retry owner here.
                             native_running = false;
                             native_route = None;
+                            native_discovery.send_replace(None);
                             let current = generation.lock().map_err(|_| anyhow::anyhow!("generation unavailable"))?;
                             let record = host.rotate_native_mailbox_v7(None, now_ms()?, current.expires_ms)?;
                             if let Some(service) = &mailbox {

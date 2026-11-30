@@ -107,6 +107,7 @@ async fn udp_runtime_failure_withdraws_locator_and_preserves_live_carrier() -> R
         readiness,
         connection_ceiling: route.max_connections,
         wire_ceiling: Some(route.max_bytes_per_minute),
+        bound_address: route.address,
         route,
         stop: stop.clone(),
         concurrency: None,

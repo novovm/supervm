@@ -417,6 +417,7 @@ pub struct NativeMailboxListenerV7 {
     link: NativeObjectLink,
     readiness: tokio::net::UdpSocket,
     route: NativeMailboxEndpointV7,
+    bound_address: SocketAddr,
     observation: Option<Observation>,
     stop: Arc<AtomicBool>,
     concurrency: Option<Arc<ServiceConcurrencyV1>>,
@@ -596,6 +597,7 @@ impl NativeMailboxListenerV7 {
         ensure!(max_connections > 0, "native connection bounds");
         let socket = UdpSocket::bind(listen)?;
         socket.set_nonblocking(true)?;
+        let bound_address = socket.local_addr()?;
         if advertised.port() == 0 {
             advertised.set_port(socket.local_addr()?.port());
         }
@@ -657,6 +659,7 @@ impl NativeMailboxListenerV7 {
             link,
             readiness,
             route,
+            bound_address,
             observation: None,
             stop,
             concurrency,
@@ -684,10 +687,10 @@ impl NativeMailboxListenerV7 {
         self.discovery = Some(config);
         Ok(self)
     }
-    pub(super) fn application_route(&self) -> Option<NativeApplicationRouteV1> {
+    pub(super) fn application_route(&mut self) -> Option<NativeApplicationRouteV1> {
         self.application
-            .as_ref()
-            .map(NativeApplicationDispatcherV1::route)
+            .as_mut()
+            .map(NativeApplicationDispatcherV1::share_route)
     }
     pub(super) fn discovery(&self) -> Option<crate::discovery_control::NativeLocatorDiscoveryV1> {
         self.discovery.clone()
@@ -703,6 +706,9 @@ impl NativeMailboxListenerV7 {
 
     pub fn route(&self) -> &NativeMailboxEndpointV7 {
         &self.route
+    }
+    pub(super) fn bound_address(&self) -> SocketAddr {
+        self.bound_address
     }
 
     pub(super) fn current_route(&self) -> NativeMailboxEndpointV7 {

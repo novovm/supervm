@@ -147,8 +147,29 @@ pub struct NativePoll {
     pub rejection_reasons: NativeRejectCountsV1,
     pub receive_errors: usize,
     pub handshake_send_failures: usize,
+    /// Typed local network failures, never authentication or partial-write errors.
+    pub handshake_transport_unavailable: usize,
     pub handshakes_sent: usize,
     pub session_changes: Vec<NativeSessionChange>,
+}
+
+impl NativePoll {
+    fn handshake_send_failed(&mut self, error: &anyhow::Error) {
+        self.handshake_send_failures += 1;
+        if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::NetworkDown
+                    | std::io::ErrorKind::AddrNotAvailable
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::ConnectionRefused
+            )
+        }) {
+            self.handshake_transport_unavailable += 1;
+        }
+    }
 }
 
 // Categories describe the existing rejection boundary, not authenticated peer
@@ -874,9 +895,16 @@ impl NativeEndpoint {
     }
 
     pub(crate) fn enable_endpoint_observer_v2(&mut self) -> Result<()> {
-        ensure!(!self.traffic_started, "observer requires the listener before IO");
-        let open = self.open.as_mut().context("observer requires native client admission")?;
-        open.streams.insert(crate::endpoint_observation::ENDPOINT_OBSERVATION_STREAM);
+        ensure!(
+            !self.traffic_started,
+            "observer requires the listener before IO"
+        );
+        let open = self
+            .open
+            .as_mut()
+            .context("observer requires native client admission")?;
+        open.streams
+            .insert(crate::endpoint_observation::ENDPOINT_OBSERVATION_STREAM);
         self.endpoint_observer = true;
         Ok(())
     }
@@ -892,7 +920,9 @@ impl NativeEndpoint {
     }
     /// Live handles can be sparse after dynamic client retirement.
     pub fn peer_indices(&self) -> impl Iterator<Item = usize> + '_ {
-        self.peers.iter().filter_map(|(&index, peer)| (!peer.observation_only).then_some(index))
+        self.peers
+            .iter()
+            .filter_map(|(&index, peer)| (!peer.observation_only).then_some(index))
     }
     pub(crate) fn update_client_capacity(&mut self, capacity: usize) -> Result<bool> {
         ensure!(capacity > 0, "zero native client capacity");
@@ -923,7 +953,10 @@ impl NativeEndpoint {
     pub(crate) fn retire_client(&mut self, index: usize) -> Result<NativePeerRetirement> {
         let peer = self.peers.get(&index).context("unknown native peer")?;
         ensure!(
-            self.open.is_some() && !peer.observation_only && peer.configured_key.is_none() && peer.streams.is_some(),
+            self.open.is_some()
+                && !peer.observation_only
+                && peer.configured_key.is_none()
+                && peer.streams.is_some(),
             "only dynamic clients may retire"
         );
         let retired = NativePeerRetirement {
@@ -1307,7 +1340,7 @@ impl NativeEndpoint {
                 ) {
                     Ok(true) => result.handshakes_sent += 1,
                     Ok(false) => {}
-                    Err(_) => result.handshake_send_failures += 1,
+                    Err(error) => result.handshake_send_failed(&error),
                 }
                 if pending.session.is_none() {
                     pending.session = pending.handshake.take_session();
@@ -1331,7 +1364,7 @@ impl NativeEndpoint {
             ) {
                 Ok(true) => result.handshakes_sent += 1,
                 Ok(false) => {}
-                Err(_) => result.handshake_send_failures += 1,
+                Err(error) => result.handshake_send_failed(&error),
             }
             if peer.session.is_none() {
                 peer.session = handshake.take_session();
@@ -1368,11 +1401,14 @@ impl NativeEndpoint {
         if self.endpoint_observer {
             let mut remaining = 4;
             result.frames.retain(|frame| {
-                if frame.frame.stream_id != crate::endpoint_observation::ENDPOINT_OBSERVATION_STREAM {
+                if frame.frame.stream_id != crate::endpoint_observation::ENDPOINT_OBSERVATION_STREAM
+                {
                     return true;
                 }
                 if remaining > 0 {
-                    if let Some((_, reply)) = crate::endpoint_observation::observation_reply_v2(self, frame) {
+                    if let Some((_, reply)) =
+                        crate::endpoint_observation::observation_reply_v2(self, frame)
+                    {
                         remaining -= 1;
                         // The observation describes this authenticated client's
                         // own source only and uses the original wire budget.
@@ -1435,7 +1471,7 @@ impl NativeEndpoint {
                 match sent {
                     Ok(true) => result.handshakes_sent += 1,
                     Ok(false) => {}
-                    Err(_) => result.handshake_send_failures += 1,
+                    Err(error) => result.handshake_send_failed(&error),
                 }
             }
             ContinuationReceived::Challenge => {
@@ -1641,8 +1677,8 @@ impl NativeEndpoint {
 
 #[cfg(test)]
 mod multiplex_tests;
-mod reconnect;
 pub(crate) mod observer_refresh;
+mod reconnect;
 #[cfg(test)]
 mod tests;
 

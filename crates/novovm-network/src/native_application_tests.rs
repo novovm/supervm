@@ -29,11 +29,14 @@ fn closing_one_borrowed_carrier_does_not_close_the_shared_application_route() {
         domain: DOMAIN,
         handler: Arc::new(Closing(closes.clone())),
     };
-    let owner = NativeApplicationDispatcherV1::new(route.clone());
+    let mut owner = NativeApplicationDispatcherV1::new(route.clone());
+    let node_owner = NativeApplicationDispatcherV1::new(owner.share_route());
     drop(NativeApplicationDispatcherV1::borrowed(route.clone()));
     drop(NativeApplicationDispatcherV1::borrowed(route));
     assert_eq!(closes.load(Ordering::SeqCst), 0);
     drop(owner);
+    assert_eq!(closes.load(Ordering::SeqCst), 0);
+    drop(node_owner);
     assert_eq!(closes.load(Ordering::SeqCst), 1);
 }
 struct Echo {

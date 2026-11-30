@@ -9,7 +9,9 @@ use crate::{
     product_directory::{sign_relay_record_v1, PeerSignedRelayRecordV1},
     product_overlay::MLDSA65_PUBLIC_KEY_BYTES,
     product_rendezvous_daemon::now_ms,
-    product_service_lease::IrohServiceEndpointV1,
+    product_service_lease::{
+        IrohServiceEndpointV1, NativeCarrierMailboxEndpointV8, NativeMailboxEndpointV7,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -141,6 +143,34 @@ impl NativeLocatorDiscoveryV1 {
             None => Ok(config),
         }
     }
+    fn publication_routes(
+        &self,
+        mut carrier: IrohServiceEndpointV1,
+        native: Option<(NativeMailboxEndpointV7, u64)>,
+        now: u64,
+    ) -> Result<(Vec<crate::product_directory::RelayEndpointV1>, u64)> {
+        carrier.address.direct.clear();
+        carrier
+            .address
+            .relays
+            .retain(|relay| approved_read_relay(&self.relays, relay));
+        let mut routes = Vec::new();
+        if !carrier.address.relays.is_empty() {
+            routes.push(NativeCarrierMailboxEndpointV8 { iroh: carrier }.endpoint()?);
+        }
+        let mut expires = now
+            .checked_add(30_000)
+            .context("discovery lease overflow")?;
+        if let Some((route, until)) = native {
+            if until > now
+                && crate::endpoint_observation::is_public_observed_endpoint_v2(route.address)
+            {
+                routes.push(route.endpoint()?);
+                expires = expires.min(until);
+            }
+        }
+        Ok((routes, expires))
+    }
     async fn exchange(
         &self,
         scope: &IrohScopeV1,
@@ -212,16 +242,7 @@ impl NativeLocatorDiscoveryV1 {
             )
             .await
             {
-                let address = IrohServiceEndpointV1::from_record(&record)?.address;
-                ensure!(
-                    address.direct.is_empty()
-                        && !address.relays.is_empty()
-                        && address
-                            .relays
-                            .iter()
-                            .all(|r| approved_read_relay(&self.relays, r)),
-                    "discovered service must use release-approved routes"
-                );
+                self.validate_service_routes(&record)?;
                 return Ok(record);
             }
         }
@@ -233,19 +254,24 @@ impl NativeLocatorDiscoveryV1 {
         scope: &IrohScopeV1,
         identity: &TransportIdentity,
         stop: &std::sync::atomic::AtomicBool,
+        mut native: tokio::sync::watch::Receiver<Option<(NativeMailboxEndpointV7, u64)>>,
     ) -> Result<()> {
         self.validate()?;
         let instance = rand::random();
         let mut sequence = 0u64;
         while !stop.load(std::sync::atomic::Ordering::Acquire) {
             let current = scope.service_address()?;
-            let mut address = current.clone();
-            address.direct.clear();
-            address
-                .relays
-                .retain(|r| approved_read_relay(&self.relays, r));
-            if !address.relays.is_empty() {
-                let now = now_ms()?;
+            let now = now_ms()?;
+            let native_lease = native.borrow_and_update().clone();
+            let (routes, expires) = self.publication_routes(
+                IrohServiceEndpointV1 {
+                    instance,
+                    address: current.clone(),
+                },
+                native_lease,
+                now,
+            )?;
+            if !routes.is_empty() {
                 sequence = now.max(
                     sequence
                         .checked_add(1)
@@ -254,10 +280,9 @@ impl NativeLocatorDiscoveryV1 {
                 let record = sign_relay_record_v1(
                     identity,
                     native_locator_id_v1(self.pins()),
-                    vec![IrohServiceEndpointV1 { instance, address }.endpoint()?],
+                    routes,
                     now,
-                    now.checked_add(30_000)
-                        .context("discovery lease overflow")?,
+                    expires,
                     sequence,
                 )?;
                 for seed in &self.seeds {
@@ -270,9 +295,37 @@ impl NativeLocatorDiscoveryV1 {
             }
             tokio::select! {
                 changed = scope.service_address_changed(&current) => { changed?; },
+                changed = native.changed() => { changed?; },
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {},
             }
         }
+        Ok(())
+    }
+    pub fn validate_service_routes(&self, record: &PeerSignedRelayRecordV1) -> Result<()> {
+        let native = NativeMailboxEndpointV7::from_record(record)?;
+        if let Some(route) = &native {
+            ensure!(
+                crate::endpoint_observation::is_public_observed_endpoint_v2(route.address),
+                "discovery must not expose a private or guessed native address"
+            );
+        }
+        let carrier = NativeCarrierMailboxEndpointV8::from_record(record)?;
+        if let Some(route) = &carrier {
+            let address = &route.iroh.address;
+            ensure!(
+                address.direct.is_empty()
+                    && !address.relays.is_empty()
+                    && address
+                        .relays
+                        .iter()
+                        .all(|r| approved_read_relay(&self.relays, r)),
+                "discovered service must use release-approved routes"
+            );
+        }
+        ensure!(
+            native.is_some() || carrier.is_some(),
+            "service locator has no native path or explicit carrier capability"
+        );
         Ok(())
     }
 }
@@ -302,6 +355,48 @@ mod tests {
             }],
         };
         config.validate()?;
+        let carrier = IrohServiceEndpointV1 {
+            instance: [3; 32],
+            address: config.seeds[0].contact.clone(),
+        };
+        let public = NativeMailboxEndpointV7 {
+            address: "8.8.8.8:60316".parse()?,
+            max_connections: 4,
+            max_bytes_per_minute: 67108864,
+        };
+        let (routes, until) =
+            config.publication_routes(carrier.clone(), Some((public.clone(), 1500)), 1000)?;
+        assert_eq!(routes.len(), 2);
+        assert_eq!(
+            until, 1500,
+            "a directory lease must not extend the native observation"
+        );
+        let (routes, until) =
+            config.publication_routes(carrier.clone(), Some((public.clone(), 999)), 1000)?;
+        assert_eq!(routes.len(), 1);
+        assert_eq!(until, 31000);
+        let mut private = public.clone();
+        private.address = "192.168.71.73:60316".parse()?;
+        let (routes, _) =
+            config.publication_routes(carrier.clone(), Some((private, 1500)), 1000)?;
+        assert_eq!(
+            routes.len(),
+            1,
+            "never publish LAN addresses into the public directory"
+        );
+        let mut native_only = carrier.clone();
+        native_only.address.relays.clear();
+        assert!(config
+            .publication_routes(native_only.clone(), None, 1000)?
+            .0
+            .is_empty());
+        assert_eq!(
+            config
+                .publication_routes(native_only, Some((public, 1500)), 1000)?
+                .0
+                .len(),
+            1
+        );
         let mut bad = config.clone();
         bad.seeds.clear();
         assert!(bad.validate().is_err());

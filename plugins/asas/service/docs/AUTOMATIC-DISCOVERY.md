@@ -11,6 +11,39 @@ omitted in this mode. Direct profiles without `discovery` retain their original
 UDP path. An automatic profile never retries the obsolete address or selects
 another service/model when discovery fails.
 
+## Native first, not carrier-only
+
+Automatic discovery now reads a signed native UDP application endpoint first.
+It performs the original NovoRUDP handshake on that endpoint and runs the same
+ASAS UCA challenge over that session. The obsolete configured IP is not used as
+a discovery hint. Both direct and discovered reachable paths use raw native UDP.
+
+`carrier_fallback` is a separate optional ASAS profile setting, default `false`.
+Only explicit local authorization plus the service's signed V8 carrier capability
+permits backup after no native route was published, a bounded pre-authentication
+timeout, or typed local network unavailability. Partial writes, permissions,
+malformed/rejected handshake packets, pin/crypto/protocol and UCA errors are
+terminal. After a native session authenticates, a failed login or operation
+cannot cause carrier replay. Healthy sessions are retained; new connections
+discover again and prefer native. This is not mid-task migration or a claim of
+automatic native failback during an unfinished operation.
+
+The locator is `NVLOCR04` when declaring native application routes or explicit
+V8 backup. It preserves the existing signed UDP URI, connection/byte budgets
+and carrier capability; no chain-query port is relabelled as ASAS. Existing
+01/02/03 query locator codecs remain exact. C and the existing directory readers
+accepting these declarations must use a build supporting 04. Old directories
+fail closed, not convert an unsupported declaration into carrier-only routing.
+This directory encoding version is not a chain business-version activation.
+
+The same native listener owner supplies its currently configured public bound
+address or its live, qualified same-socket endpoint observation. Publication
+tracks address/observation changes and never extends an observation's expiry.
+Private LAN, CGNAT, link-local and guessed mappings are not published into the
+public directory. No native candidate is promised behind every cellular NAT.
+The existing directory control plane can still use its authenticated QUIC
+carrier; that does not move ASAS native application traffic onto QUIC.
+
 ## Shared ownership
 
 - The directory RPC, `NVNETDS1` selection, Finished authentication and
@@ -19,10 +52,10 @@ another service/model when discovery fails.
 - Each new connection queries approved bootstrap services for the pinned ASAS
   service public key. Locator signature, chain/genesis/protocol and lease must
   match. Only configured relay routes are accepted. A locator is not a login.
-- The client uses the existing Iroh endpoint owner, V8 structured
-  authentication and `NativeCarrierPump`/`NativeObjectLink`. The selected
-  service proves the original ML-DSA-65 identity on that actual carrier.
-  ASAS then runs the unchanged UCA challenge, revision and per-request checks.
+- The client prefers the original UDP `NativeEndpoint`/`NativeObjectLink`.
+  Authorized backup uses the existing Iroh owner, V8 authentication and
+  `NativeCarrierPump`. Both prove the original ML-DSA-65 service identity and
+  run unchanged UCA challenge, revision and per-request checks.
 - C's existing self-owned L3 owner borrows the same ASAS application route for
   its native carrier. A borrowed carrier closing cannot close the shared route.
   Direct UDP remains available. There is no WSS, HTTP relay, new Agent loop,
@@ -48,7 +81,7 @@ to endpoint changes and uses bounded directory leases; LAN IPs are not published
 This is configured capability, not evidence that a bootstrap accepted a lease.
 
 On F, import a new reviewed ASAS profile through ACODE after its official native
-client reports `automaticDiscovery:1`. ACODE rejects old executables for an
+client reports `automaticDiscovery:1` and `nativeDiscovery:1`. ACODE rejects old executables for an
 automatic profile and checks that discovery and UCA chain/genesis agree. The
 connection still displays the original `novonet://` service identity. Keep the
 old profile as historical evidence; do not silently edit its fixed digest.

@@ -187,7 +187,8 @@ impl NativeApplicationDispatcherV1 {
         dispatcher.closes_route = false;
         dispatcher
     }
-    pub(crate) fn route(&self) -> NativeApplicationRouteV1 {
+    pub(crate) fn share_route(&mut self) -> NativeApplicationRouteV1 {
+        self.closes_route = false;
         self.route.clone()
     }
     pub fn protected_peers(&self) -> impl Iterator<Item = usize> + '_ {

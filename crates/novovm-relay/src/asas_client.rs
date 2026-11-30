@@ -37,6 +37,7 @@ pub enum ClientFailureStage {
     Identity,
     Transport,
     Discovery,
+    NativeUnavailable,
     LoginBegin,
     ChallengeDecode,
     ChallengeBinding,
@@ -52,6 +53,7 @@ impl std::fmt::Display for ClientFailureStage {
             Self::Identity => "identity",
             Self::Transport => "transport",
             Self::Discovery => "discovery",
+            Self::NativeUnavailable => "native_unavailable",
             Self::LoginBegin => "login_begin",
             Self::ChallengeDecode => "challenge_decode",
             Self::ChallengeBinding => "challenge_binding",
@@ -83,6 +85,8 @@ pub struct ClientConfigV1 {
     pub server_key: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery: Option<NativeLocatorDiscoveryV1>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub carrier_fallback: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_address: Option<SocketAddr>,
     pub bind_address: SocketAddr,
@@ -264,14 +268,61 @@ pub struct ClientOwnerV1<'a> {
     readiness: Readiness<'a>,
     login: Option<Value>,
 }
+#[derive(Debug)]
+struct NativePathUnavailable;
+impl std::fmt::Display for NativePathUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native UDP path unavailable before authentication")
+    }
+}
+impl std::error::Error for NativePathUnavailable {}
+fn native_io_error(error: anyhow::Error) -> anyhow::Error {
+    let unavailable = error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::NetworkDown
+                | std::io::ErrorKind::AddrNotAvailable
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::ConnectionRefused
+        )
+    });
+    if unavailable {
+        error.context(NativePathUnavailable)
+    } else {
+        error
+    }
+}
 fn wall_ms() -> Result<u64> {
     novovm_network::product_rendezvous_daemon::now_ms()
+}
+fn carrier_fallback_route(
+    config: &ClientConfigV1,
+    record: &novovm_network::product_directory::PeerSignedRelayRecordV1,
+) -> Result<novovm_network::iroh_transport::IrohAddressV1> {
+    ensure!(
+        config.carrier_fallback,
+        ClientFailureStage::NativeUnavailable
+    );
+    ensure!(
+        wall_ms()? < record.expires_at_ms,
+        "ASAS locator expired before fallback; reconnect for fresh discovery"
+    );
+    Ok(
+        novovm_network::product_service_lease::NativeCarrierMailboxEndpointV8::from_record(record)?
+            .context("service did not declare a carrier fallback")?
+            .iroh
+            .address,
+    )
 }
 /// Original executable entry: discovery owns the carrier for the entire IPC lifetime.
 pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     config.validate().context(ClientFailureStage::Profile)?;
     let Some(discovery) = &config.discovery else {
-        return ClientOwnerV1::connect(config).await?.serve_stdio().await;
+        let client = ClientOwnerV1::connect(config).await?;
+        eprintln!("ASAS B transport selected: native-udp");
+        return client.serve_stdio().await;
     };
     let identity = config.identity().context(ClientFailureStage::Identity)?;
     let endpoint = IrohEndpointOwnerV1::bind(discovery.carrier_config()?, || Ok(()))
@@ -288,15 +339,19 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         .lookup(scope, &identity, &config.server_key)
                         .await
                         .context(ClientFailureStage::Discovery)?;
-                    let address =
-                        novovm_network::product_service_lease::IrohServiceEndpointV1::from_record(
-                            &record,
-                        )?
-                        .address;
                     ensure!(
                         wall_ms()? < record.expires_at_ms,
                         "ASAS locator expired before connection"
                     );
+                    let native = novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)?;
+                    if let Some(mut client) = ClientOwnerV1::try_discovered_native(&config, &identity, native).await? {
+                        ensure!(wall_ms()? < record.expires_at_ms, "ASAS locator expired before native login");
+                        eprintln!("ASAS B transport selected: native-udp");
+                        if let Some(uca) = &config.uca { client.login(&config, uca, &identity).await?; }
+                        // Once authenticated, a failed login/request is terminal; never replay on the carrier.
+                        return client.serve_stdio().await;
+                    }
+                    let address = carrier_fallback_route(&config, &record)?;
                     let mut stream: CarrierStreamV1<'_> = scope
                         .connect(&address)
                         .await
@@ -304,6 +359,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         .into();
                     let mut client =
                         ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
+                    eprintln!("ASAS B transport selected: authorized-carrier-fallback");
                     if let Some(uca) = &config.uca {
                         client.login(&config, uca, &identity).await?;
                     }
@@ -339,7 +395,58 @@ impl ClientOwnerV1<'static> {
             config.discovery.is_none(),
             "automatic discovery must use the native client owner entry"
         );
-        let socket = UdpSocket::bind(config.bind_address)?;
+        let mut owner = Self::connect_native_transport(
+            config,
+            key.clone(),
+            config
+                .server_address
+                .context("explicit A endpoint required")?,
+            Duration::from_secs(10),
+        )
+        .await?;
+        if let Some(uca) = &config.uca {
+            owner.login(config, uca, &key).await?;
+        }
+        Ok(owner)
+    }
+    async fn try_discovered_native(
+        config: &ClientConfigV1,
+        identity: &novovm_network::product_overlay::TransportIdentity,
+        route: Option<novovm_network::product_service_lease::NativeMailboxEndpointV7>,
+    ) -> Result<Option<Self>> {
+        let Some(route) = route else { return Ok(None) };
+        match Self::connect_native_transport(
+            config,
+            identity.clone(),
+            route.address,
+            Duration::from_secs(10),
+        )
+        .await
+        {
+            Ok(client) => Ok(Some(client)),
+            Err(error) if error.is::<NativePathUnavailable>() => Ok(None),
+            Err(error) => Err(error.context(ClientFailureStage::Transport)),
+        }
+    }
+    async fn connect_native_transport(
+        config: &ClientConfigV1,
+        key: novovm_network::product_overlay::TransportIdentity,
+        address: SocketAddr,
+        budget: Duration,
+    ) -> Result<Self> {
+        let mut bind = config.bind_address;
+        if bind.ip().is_unspecified() && bind.is_ipv4() != address.is_ipv4() {
+            bind = if address.is_ipv4() {
+                SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), bind.port())
+            } else {
+                SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), bind.port())
+            };
+        }
+        ensure!(
+            bind.is_ipv4() == address.is_ipv4(),
+            "native discovery bind family differs"
+        );
+        let socket = UdpSocket::bind(bind).map_err(|error| native_io_error(error.into()))?;
         socket.set_nonblocking(true)?;
         let readiness = tokio::net::UdpSocket::from_std(socket.try_clone()?)?;
         let endpoint = NativeEndpoint::connect_clients(
@@ -347,13 +454,13 @@ impl ClientOwnerV1<'static> {
             key.clone(),
             vec![NativePeer {
                 key: config.server_key.clone(),
-                address: config
-                    .server_address
-                    .context("explicit A endpoint required")?,
+                address,
             }],
             NativeHandshakeBudget {
-                lifetime: Duration::from_secs(10),
-                retry: Duration::from_millis(200),
+                lifetime: budget,
+                retry: (budget / 5)
+                    .min(Duration::from_millis(200))
+                    .max(Duration::from_millis(1)),
             },
             wall_ms()?,
             Instant::now(),
@@ -367,29 +474,35 @@ impl ClientOwnerV1<'static> {
                 ttl: DEADLINE,
             },
         )?;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(budget, async {
             while link.session_id(0).is_none() {
-                let _ = link.poll(wall_ms()?, Instant::now(), 64)?;
+                let report = link
+                    .poll(wall_ms()?, Instant::now(), 64)
+                    .map_err(native_io_error)?;
+                ensure!(report.rejected == 0, "native handshake rejected; no carrier downgrade");
+                if report.handshake_send_failures > 0 {
+                    if report.handshake_transport_unavailable == report.handshake_send_failures {
+                        return Err(anyhow::Error::new(NativePathUnavailable));
+                    }
+                    anyhow::bail!("native send failed without a network-unavailable classification; no carrier downgrade");
+                }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
             Ok::<_, anyhow::Error>(())
         })
         .await
-        .context("A node handshake deadline")??;
+        .map_err(|error| anyhow::Error::new(error).context(NativePathUnavailable))??;
         ensure!(
             link.peer_id(0)? == config.server_id(),
             "A node pin mismatch"
         );
         let application = NativeApplicationClientV1::attach(&mut link, 0, STREAM, domain())?;
-        let mut owner = Self {
+        let owner = Self {
             link,
             application,
             readiness: Readiness::Udp(readiness),
             login: None,
         };
-        if let Some(uca) = &config.uca {
-            owner.login(config, uca, &key).await?;
-        }
         Ok(owner)
     }
 }
@@ -599,6 +712,10 @@ mod tests {
         }))?;
         config.validate()?;
         assert!(config.server_address.is_none());
+        assert!(
+            !config.carrier_fallback,
+            "QUIC data fallback must be explicitly authorized"
+        );
         let original = config.server_id();
         config.discovery.as_mut().unwrap().chain_id = 8;
         assert!(config.validate().is_err());
@@ -630,6 +747,106 @@ mod tests {
         .is_err());
         assert!(serde_json::from_value::<ClientConfigV1>(json!({"entry":"A-server.js"})).is_err());
     }
+    #[test]
+    fn backup_requires_local_permission_current_locator_and_explicit_remote_capability(
+    ) -> Result<()> {
+        use novovm_network::product_service_lease::{
+            IrohServiceEndpointV1, NativeCarrierMailboxEndpointV8, NativeMailboxEndpointV7,
+        };
+        let key = crate::transport_identity::component_fixture::component_identity([99; 32]);
+        let mut config: ClientConfigV1 = serde_json::from_value(json!({
+            "version":1,"identity_path":std::env::temp_dir().join("not-loaded"),"chain_id":1,
+            "library":std::env::temp_dir().join("not-loaded.so"),"library_sha256":"a".repeat(64),
+            "server_key":key.public_key(),"server_address":"127.0.0.1:9","bind_address":"127.0.0.1:0"
+        }))?;
+        config.validate()?;
+        let carrier = NativeCarrierMailboxEndpointV8 {
+            iroh: IrohServiceEndpointV1 {
+                instance: [1; 32],
+                address: novovm_network::iroh_transport::IrohAddressV1 {
+                    endpoint_key: ed25519_dalek::SigningKey::from_bytes(&[2; 32])
+                        .verifying_key()
+                        .to_bytes(),
+                    direct: Vec::new(),
+                    relays: vec!["https://relay.example.org/".into()],
+                },
+            },
+        };
+        let now = wall_ms()?;
+        let record = novovm_network::product_directory::sign_relay_record_v1(
+            &key,
+            "component-route",
+            vec![carrier.endpoint()?],
+            now,
+            now + 10000,
+            1,
+        )?;
+        assert!(carrier_fallback_route(&config, &record).is_err());
+        config.carrier_fallback = true;
+        assert_eq!(
+            carrier_fallback_route(&config, &record)?,
+            carrier.iroh.address
+        );
+        let mut expired = record;
+        expired.expires_at_ms = now.saturating_sub(1);
+        assert!(carrier_fallback_route(&config, &expired).is_err());
+        let native = NativeMailboxEndpointV7 {
+            address: "127.0.0.1:9".parse()?,
+            max_connections: 4,
+            max_bytes_per_minute: 67108864,
+        };
+        let native_only = novovm_network::product_directory::sign_relay_record_v1(
+            &key,
+            "component-route",
+            vec![native.endpoint()?],
+            now,
+            now + 10000,
+            1,
+        )?;
+        assert!(carrier_fallback_route(&config, &native_only).is_err());
+        Ok(())
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_native_pre_auth_transport_unavailability_allows_fallback() -> Result<()> {
+        let key = crate::transport_identity::component_fixture::component_identity([98; 32]);
+        let silent = UdpSocket::bind("127.0.0.1:0")?;
+        let config: ClientConfigV1 = serde_json::from_value(json!({
+            "version":1,"identity_path":std::env::temp_dir().join("not-loaded"),"chain_id":1,
+            "library":std::env::temp_dir().join("not-loaded.so"),"library_sha256":"a".repeat(64),
+            "server_key":crate::transport_identity::component_fixture::component_identity([99;32]).public_key(),"server_address":silent.local_addr()?,"bind_address":"127.0.0.1:0",
+            "carrier_fallback":true
+        }))?;
+        let result = ClientOwnerV1::connect_native_transport(
+            &config,
+            key,
+            silent.local_addr()?,
+            Duration::from_millis(60),
+        )
+        .await;
+        let error = match result {
+            Ok(_) => anyhow::bail!("silent UDP socket authenticated unexpectedly"),
+            Err(error) => error,
+        };
+        assert!(error.is::<NativePathUnavailable>(), "{error:#}");
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::NotFound,
+        ] {
+            assert!(
+                !native_io_error(std::io::Error::from(kind).into()).is::<NativePathUnavailable>()
+            );
+        }
+        for stage in [
+            ClientFailureStage::LoginBegin,
+            ClientFailureStage::ChallengeBinding,
+            ClientFailureStage::ProofSigning,
+            ClientFailureStage::LoginComplete,
+        ] {
+            assert!(!anyhow::Error::new(stage).is::<NativePathUnavailable>());
+        }
+        Ok(())
+    }
     #[tokio::test(flavor = "current_thread")]
     async fn b_sdk_uses_native_client_handshake_and_principal_free_stdio() -> Result<()> {
         use crate::transport_identity::component_fixture::component_identity;
@@ -659,7 +876,6 @@ mod tests {
             }
         }
         let a = component_identity([95; 32]);
-        let b = component_identity([96; 32]);
         let socket = UdpSocket::bind("127.0.0.1:0")?;
         let address = socket.local_addr()?;
         let endpoint = NativeEndpoint::listen_clients(
@@ -695,6 +911,7 @@ mod tests {
             library_sha256: "a".repeat(64),
             server_key: a.public_key().to_vec(),
             discovery: None,
+            carrier_fallback: true,
             server_address: Some(address),
             bind_address: "127.0.0.1:0".parse()?,
             uca: None,
@@ -710,34 +927,57 @@ mod tests {
             Ok::<(), anyhow::Error>(())
         };
         let client = async {
-            let mut owner = ClientOwnerV1::connect_with_identity(&config, b.clone()).await?;
-            let (io, mut harness) = tokio::io::duplex(65536);
-            let (reader, writer) = tokio::io::split(io);
-            let serving = owner.serve_io(BufReader::new(reader), writer);
-            let exchange = async {
-                harness
-                    .write_all(b"{\"id\":0,\"operation\":\"capabilities\"}\n")
-                    .await?;
-                let mut line = String::new();
-                let mut reader = BufReader::new(&mut harness);
-                reader.read_line(&mut line).await?;
-                let value: Value = serde_json::from_str(&line)?;
-                assert_eq!(value["result"]["serverNodeId"], config.server_id());
-                assert_eq!(
-                    value["result"]["peerId"],
-                    peer_id_from_mldsa65_public_key_v1(b.public_key())
-                );
-                drop(reader);
-                harness
-                    .write_all(
-                        b"{\"id\":1,\"operation\":\"capabilities\",\"peerId\":\"spoofed\"}\n",
+            for (seed, discovered) in [(96, false), (97, true)] {
+                let b = component_identity([seed; 32]);
+                let mut owner = if discovered {
+                    ClientOwnerV1::try_discovered_native(
+                        &config,
+                        &b,
+                        Some(
+                            novovm_network::product_service_lease::NativeMailboxEndpointV7 {
+                                address,
+                                max_connections: 2,
+                                max_bytes_per_minute: 67108864,
+                            },
+                        ),
                     )
-                    .await?;
-                Ok::<_, anyhow::Error>(())
-            };
-            let (result, exchange) = tokio::join!(serving, exchange);
-            exchange?;
-            ensure!(result.is_err(), "spoofed principal must close B IPC");
+                    .await?
+                    .context("native route was not selected")?
+                } else {
+                    ClientOwnerV1::connect_with_identity(&config, b.clone()).await?
+                };
+                assert!(
+                    matches!(&owner.readiness, Readiness::Udp(_)),
+                    "reachable native route must win even when backup is authorized"
+                );
+                let (io, mut harness) = tokio::io::duplex(65536);
+                let (reader, writer) = tokio::io::split(io);
+                let serving = owner.serve_io(BufReader::new(reader), writer);
+                let exchange = async {
+                    harness
+                        .write_all(b"{\"id\":0,\"operation\":\"capabilities\"}\n")
+                        .await?;
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(&mut harness);
+                    reader.read_line(&mut line).await?;
+                    let value: Value = serde_json::from_str(&line)?;
+                    assert_eq!(value["result"]["serverNodeId"], config.server_id());
+                    assert_eq!(
+                        value["result"]["peerId"],
+                        peer_id_from_mldsa65_public_key_v1(b.public_key())
+                    );
+                    drop(reader);
+                    harness
+                        .write_all(
+                            b"{\"id\":1,\"operation\":\"capabilities\",\"peerId\":\"spoofed\"}\n",
+                        )
+                        .await?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                let (result, exchange) = tokio::join!(serving, exchange);
+                exchange?;
+                ensure!(result.is_err(), "spoofed principal must close B IPC");
+            }
             Ok::<_, anyhow::Error>(())
         };
         tokio::time::timeout(Duration::from_secs(10), async {
