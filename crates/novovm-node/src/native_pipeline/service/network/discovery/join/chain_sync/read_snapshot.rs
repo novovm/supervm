@@ -1,7 +1,7 @@
 //! Serve a certified, immutable client cache without a resident validator.
 use super::{
-    checkpoint_root_in, checkpoint_validity, minimum_checkpoint, profile_base,
-    read_installed_profile, uca_authority::published, validate_parent, wall_ms, FinalityVerifier,
+    checkpoint_root_in, minimum_checkpoint, profile_base, read_installed_profile,
+    state_tip_readiness, uca_authority::published, validate_parent, wall_ms, FinalityVerifier,
     MinimumFinalizedCheckpoint, ParentPoint,
 };
 use crate::native_pipeline::{
@@ -106,11 +106,7 @@ impl ReadSnapshot {
             "snapshot digest index exceeds 256 MiB; use a nearer trusted anchor"
         );
         let minimum = minimum_checkpoint(&profile);
-        checkpoint_validity(minimum, wall_ms()?)?;
-        ensure!(
-            minimum.is_none_or(|pin| height >= pin.height),
-            "snapshot height precedes the required checkpoint"
-        );
+        state_tip_readiness(minimum, height, wall_ms()?)?;
         let library = profile_base(profile_path)?.join(&profile.library);
         let verifier = Arc::new(FinalityVerifier::new(
             &domain,
@@ -175,7 +171,7 @@ impl ReadSnapshot {
             &mut |_, _| Ok(()),
         )
         .context("verifying complete cached snapshot state")?;
-        checkpoint_validity(minimum, wall_ms()?)?;
+        state_tip_readiness(minimum, tip.height, wall_ms()?)?;
         ensure!(
             Instant::now() < verify_deadline,
             "snapshot verification deadline elapsed"
@@ -211,7 +207,7 @@ impl ReadSnapshot {
             prepared.parent == self.tip,
             "snapshot refresh parent changed"
         );
-        checkpoint_validity(self.minimum, wall_ms()?)?;
+        state_tip_readiness(self.minimum, prepared.tip.height, wall_ms()?)?;
         self.proof_index.seek(SeekFrom::Start(
             (self.tip.height - self.first_height + 1) * 32,
         ))?;
@@ -226,12 +222,8 @@ impl ReadSnapshot {
         &self,
     ) -> impl Fn(ObjectSelector) -> Answer + Clone + Send + use<> {
         let headers = self.headers.clone();
-        let minimum = self.minimum;
         move |selector| {
-            wall_ms()
-                .ok()
-                .filter(|now| checkpoint_validity(minimum, *now).is_ok())
-                .and_then(|_| published::read_chunk(&headers, selector))
+            published::read_chunk(&headers, selector)
                 .map(Answer::UcaOriginProof)
                 .unwrap_or(Answer::Error(QueryError::Unavailable))
         }
@@ -240,7 +232,9 @@ impl ReadSnapshot {
     pub fn answer(&mut self, query: &Query) -> Answer {
         let unavailable = Answer::Error(QueryError::Unavailable);
         if wall_ms()
-            .and_then(|now| checkpoint_validity(self.minimum, now).map_err(Into::into))
+            .and_then(|now| {
+                state_tip_readiness(self.minimum, self.tip.height, now).map_err(Into::into)
+            })
             .is_err()
         {
             return unavailable;
@@ -388,7 +382,7 @@ impl SnapshotRefresh {
         };
         visit_state_leaves(&nodes, tip.state_root, max_nodes.get(), &mut |_, _| Ok(()))
             .context("verifying complete successor snapshot state")?;
-        checkpoint_validity(self.minimum, wall_ms()?)?;
+        state_tip_readiness(self.minimum, tip.height, wall_ms()?)?;
         ensure!(
             Instant::now() < deadline,
             "snapshot refresh deadline elapsed"

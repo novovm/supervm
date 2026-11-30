@@ -2,6 +2,82 @@ use super::*;
 use crate::native_pipeline::state::tree::state_node_children;
 
 #[test]
+#[ignore = "requires the original mainnet H4 certified headers and complete state cache"]
+fn original_snapshot_recovers_after_installed_checkpoint_expires() -> Result<()> {
+    let fixture = PathBuf::from(
+        std::env::var_os("NOVOVM_ORIGINAL_H4_SNAPSHOT").context("original H4 evidence path")?,
+    );
+    let original = fixture.join("profile.json");
+    let mut profile: serde_json::Value = serde_json::from_slice(&fs::read(&original)?)?;
+    let data = fixture.join("prover-cache").canonicalize()?;
+    let (_, anchor) = read_installed_profile(&original, None)?.verification_domain()?;
+    let scratch = tempfile::tempdir()?;
+    let path = scratch.path().join("profile.json");
+    let budget = NonZeroUsize::new(121).unwrap();
+    let deadline = || Instant::now() + std::time::Duration::from_secs(60);
+    let expected = ReadSnapshot::open(
+        &data,
+        &original,
+        &format!("{:x}", Sha256::digest(fs::read(&original)?)),
+        4,
+        budget,
+        deadline(),
+    )?;
+    let mut parent = anchor;
+    for height in (anchor.height + 1)..=3 {
+        let bytes = fs::read(header_path(&expected.headers, height))?;
+        parent = expected.verifier.verify_header(&bytes, &parent)?.point();
+    }
+    let library = original
+        .parent()
+        .context("original profile directory")?
+        .join(
+            profile["library"]
+                .as_str()
+                .context("original library path")?,
+        )
+        .canonicalize()?;
+    profile["library"] = serde_json::to_value(library)?;
+    profile["verification"]["minimum_finalized_checkpoint"] = serde_json::json!({
+        "height": parent.height,
+        "block_hash": parent.block_hash,
+        "valid_until_unix_ms": 1,
+    });
+    let open = |height, profile: &serde_json::Value| {
+        let bytes = serde_json::to_vec(profile)?;
+        fs::write(&path, &bytes)?;
+        ReadSnapshot::open(
+            &data,
+            &path,
+            &format!("{:x}", Sha256::digest(bytes)),
+            height,
+            budget,
+            deadline(),
+        )
+    };
+    assert!(open(3, &profile)
+        .err()
+        .context("expired checkpoint alone was treated as ready")?
+        .to_string()
+        .contains("expired"));
+    let mut recovered = open(4, &profile)?;
+    assert_eq!(
+        recovered.answer(&Query::Status),
+        Answer::Status(expected.status())
+    );
+    let mut wrong = parent.block_hash;
+    wrong[0] ^= 1;
+    profile["verification"]["minimum_finalized_checkpoint"]["block_hash"] =
+        serde_json::json!(wrong);
+    assert!(open(4, &profile)
+        .err()
+        .context("successor accepted with a different checkpoint hash")?
+        .to_string()
+        .contains("conflicts with the installed minimum checkpoint"));
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the independently verified original H1 and H2 headers and state caches"]
 fn resident_snapshot_advances_only_after_the_complete_certified_successor() -> Result<()> {
     let fixture = PathBuf::from(

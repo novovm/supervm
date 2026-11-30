@@ -3,8 +3,8 @@ use super::super::super::{
     query, BootstrapDialUnavailable, DialCandidate, Exchange, Pins, PublicReadPublication,
 };
 use super::super::{
-    fingerprint, prepare_seed_candidates, read_seeds, seed_candidate, wall_ms, Profile,
-    SeedCandidates,
+    fingerprint, prepare_seed_candidates, read_seeds, seed_candidate, wall_ms,
+    MinimumFinalizedCheckpoint, Profile, SeedCandidates,
 };
 use crate::native_pipeline::service::network::{publication_endpoint, NetworkFailures};
 use anyhow::{ensure, Context, Result};
@@ -36,7 +36,7 @@ pub(super) struct Publication<'a> {
     base: &'a Path,
     profile: &'a Profile,
     resident: bool,
-    checkpoint_expires: Option<u64>,
+    checkpoint: Option<MinimumFinalizedCheckpoint>,
 }
 
 impl<'a> Publication<'a> {
@@ -60,11 +60,10 @@ impl<'a> Publication<'a> {
             base,
             profile,
             resident,
-            checkpoint_expires: profile
+            checkpoint: profile
                 .verification
                 .as_ref()
-                .and_then(|verification| verification.minimum_finalized_checkpoint)
-                .map(|pin| pin.valid_until_unix_ms),
+                .and_then(|verification| verification.minimum_finalized_checkpoint),
         })
     }
 
@@ -87,19 +86,33 @@ impl<'a> Publication<'a> {
         let mut learned: [Option<PeerSignedRelayRecordV1>; 2] = [None, None];
         let mut last_sequence = 0u64;
         loop {
-            let mut observed = scope.service_address()?;
             let turn = Instant::now();
+            if deadline.is_some_and(|end| turn >= end) {
+                break;
+            }
             let now = wall_ms()?;
+            let checkpoint_expires = self
+                .checkpoint
+                .filter(|pin| height() <= pin.height)
+                .map_or(u64::MAX, |pin| pin.valid_until_unix_ms);
+            if checkpoint_expires <= now {
+                // Keep the owner alive while a finalized successor is verified.
+                let retry = turn + RETRY;
+                let wake = deadline.map_or(retry, |end| end.min(retry));
+                tokio::time::sleep_until(wake.into()).await;
+                continue;
+            }
             let remaining =
                 deadline.map_or(SIGNED_LEASE, |end| end.saturating_duration_since(turn));
             let ttl = u64::try_from(remaining.min(SIGNED_LEASE).as_millis())?;
             let expires = now
                 .checked_add(ttl)
                 .unwrap_or(u64::MAX)
-                .min(self.checkpoint_expires.unwrap_or(u64::MAX));
+                .min(checkpoint_expires);
             if expires <= now {
                 break;
             }
+            let mut observed = scope.service_address()?;
             // Publication never includes private direct routes or disconnected relays.
             let mut address = observed.clone();
             address.direct.clear();
@@ -208,8 +221,8 @@ impl<'a> Publication<'a> {
             let wait = if accepted == 0 { RETRY } else { RENEW };
             let retry = turn
                 + Duration::from_millis(
-                    self.checkpoint_expires
-                        .map_or(u64::MAX, |pin| pin.saturating_sub(now))
+                    checkpoint_expires
+                        .saturating_sub(now)
                         .min(wait.as_millis() as u64),
                 );
             let stop = deadline.map_or(retry, |end| end.min(retry));

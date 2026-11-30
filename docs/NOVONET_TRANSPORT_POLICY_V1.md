@@ -41,8 +41,9 @@ Privacy-only 的发送、收件和回执只走合格隐私路径。缺少合格�
   仍可达的认证信箱载体可以刷新同公钥的记录。所有旧路径均失效时，首选信箱新地址须由独立入口提供。
 - 安装配置可在 `verification.minimum_finalized_checkpoint` 中固定高度、32 字节区块哈希及
   `valid_until_unix_ms`。原生 Client 会逐块认证到该检查点，重开缓存时也复核其区块哈希。
-  `sync-state` 与 `follow-state` 在达到有效的发行检查点后才报告状态就绪。有效期使用发行配置的
-  UTC 截止时间，区块中的确定性执行时间只参与原共识与执行承诺。
+  `sync-state` 与 `follow-state` 到达有效检查点后报告状态就绪。超过其 UTC 时间后，安装检查、
+  发现和签名头同步可以继续，发行配置固定的高度和哈希继续验签。客户端沿该检查点独立验到更高的
+  终局区块并验真完整状态后自动恢复就绪，公开读取方用后继状态继续发布。定位仍按签名租约续期。
 - 每个安装配置的 `seeds` 项可携带 `locator` 文件、`contact` 或两者，继续固定
   `transport_key`。`contact` 提供配置固定的 Iroh `endpoint_key`、`direct` 和
   `relays`。本地记录缺失、过期或未通过验签时，Client 经已配置的联系地址认证对端，

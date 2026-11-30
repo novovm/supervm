@@ -157,7 +157,6 @@ enum RouteChange {
 
 impl Follower {
     async fn run(mut self) -> Result<()> {
-        self.chain.checkpoint_validity(wall_ms()?)?;
         self.emit(
             serde_json::json!({"event":"starting", "reopened_height":self.chain.tip.height}),
         )?;
@@ -176,7 +175,6 @@ impl Follower {
                     native_round.record_failure(failed_peer, address);
                 }
             }
-            self.chain.checkpoint_validity(wall_ms()?)?;
             if owner.is_none() {
                 let carrier = self.profile.carrier_config()?;
                 owner = bind_carrier(carrier).await.ok();
@@ -223,7 +221,6 @@ impl Follower {
                     IrohControlV1::new(Instant::now() + Duration::from_secs(2), || Ok(()))?;
                 let _ = active.network_change(refresh).await;
             }
-            self.chain.checkpoint_validity(wall_ms()?)?;
             if !self.retrying {
                 self.emit(serde_json::json!({"event":"retrying", "verified_height":self.chain.tip.height}))?;
                 self.retrying = true;
@@ -332,7 +329,6 @@ impl Follower {
         advertised: &novovm_protocol::native_query::Status,
     ) -> Result<()> {
         let tip = self.chain.tip;
-        self.chain.checkpoint_validity(wall_ms()?)?;
         if advertised.height == tip.height {
             // The local cache cannot establish that this authenticated route
             // serves any state. Request the committed root over that route.
@@ -340,7 +336,6 @@ impl Follower {
         } else {
             self.probe_successor(session, advertised).await?;
         }
-        self.chain.checkpoint_validity(wall_ms()?)?;
         Ok(())
     }
 
@@ -458,7 +453,6 @@ impl Follower {
                         tip.state_root != crate::native_pipeline::state::tree::empty_root();
                     if has_root {
                         state::verify_remote_root(session, tip.height, tip.state_root).await?;
-                        self.chain.checkpoint_validity(wall_ms()?)?;
                     }
                     route_checked = true;
                     if selected == path.as_ref().and_then(IrohPathObserverV1::sample) {
@@ -466,6 +460,7 @@ impl Follower {
                     }
                     observed_path = None;
                 }
+                self.chain.state_readiness(wall_ms()?)?;
                 if self.reported.as_ref() != Some(&(tip, route.clone())) {
                     self.emit(serde_json::json!({
                         "event":"verified_state", "height":tip.height,
@@ -583,7 +578,6 @@ impl Follower {
         };
         // A failed availability probe leaves both the current route and the
         // persisted header checkpoint unchanged.
-        self.chain.checkpoint_validity(wall_ms()?)?;
         if self.chain.append(&proof).is_err() {
             return Ok(None);
         }
@@ -612,7 +606,7 @@ impl Follower {
             return Ok(Some(state));
         }
         let state = self.cache.sync(session, tip).await?;
-        self.chain.checkpoint_validity(wall_ms()?)?;
+        self.chain.state_readiness(wall_ms()?)?;
         self.snapshot = Some((tip, state));
         if let Some(height) = &self.publication_height {
             height.send_replace(Some(tip.height));

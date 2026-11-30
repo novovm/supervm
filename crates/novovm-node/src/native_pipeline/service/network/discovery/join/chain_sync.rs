@@ -187,16 +187,10 @@ fn sync_installed(
     let profile = read_installed_profile(path, profile_sha256)?;
     let (domain, anchor) = profile.verification_domain()?;
     validate_parent(&anchor)?;
-    if with_state {
-        check_profile_checkpoint_deadline(&profile)?;
-    }
     let base = profile_base(path)?;
     let identity = local_identity(&installed_state_base()?, base, &profile)?;
     let seeds = read_seeds(base, &profile);
     let mut chain = open_checkpoint(&profile, &identity, &domain, anchor)?;
-    if with_state {
-        chain.checkpoint_validity(wall_ms()?)?;
-    }
     let mut cache = with_state
         .then(|| StateCache::open(chain.root.join("state-nodes")))
         .transpose()?;
@@ -497,21 +491,7 @@ impl VerifiedHeaders {
     }
 
     fn state_readiness(&self, now: u64) -> std::result::Result<(), PendingFinality> {
-        self.checkpoint_validity(now)?;
-        if let Some(minimum) = self
-            .minimum
-            .filter(|minimum| self.tip.height < minimum.height)
-        {
-            return Err(PendingFinality::Checkpoint {
-                required_height: minimum.height,
-                verified_height: self.tip.height,
-            });
-        }
-        Ok(())
-    }
-
-    fn checkpoint_validity(&self, now: u64) -> std::result::Result<(), PendingFinality> {
-        checkpoint_validity(self.minimum, now)
+        state_tip_readiness(self.minimum, self.tip.height, now)
     }
 }
 
@@ -519,8 +499,23 @@ fn minimum_checkpoint(profile: &Profile) -> Option<MinimumFinalizedCheckpoint> {
     profile.verification.as_ref()?.minimum_finalized_checkpoint
 }
 
-pub(super) fn check_profile_checkpoint_deadline(profile: &Profile) -> Result<()> {
-    checkpoint_validity(minimum_checkpoint(profile), wall_ms()?)?;
+/// The pinned hash is always enforced by header verification. Once the pin's
+/// readiness window lapses, only an independently verified successor is ready.
+fn state_tip_readiness(
+    minimum: Option<MinimumFinalizedCheckpoint>,
+    verified_height: u64,
+    now: u64,
+) -> std::result::Result<(), PendingFinality> {
+    let Some(pin) = minimum else { return Ok(()) };
+    if verified_height < pin.height {
+        return Err(PendingFinality::Checkpoint {
+            required_height: pin.height,
+            verified_height,
+        });
+    }
+    if verified_height == pin.height {
+        checkpoint_validity(minimum, now)?;
+    }
     Ok(())
 }
 
@@ -604,4 +599,34 @@ fn store_checkpoint(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     fs::File::open(path.parent().context("checkpoint directory missing")?)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn expired_checkpoint_requires_a_verified_successor_for_state_readiness() {
+        let minimum = Some(MinimumFinalizedCheckpoint {
+            height: 2,
+            block_hash: [1; 32],
+            valid_until_unix_ms: 100,
+        });
+        assert_eq!(state_tip_readiness(minimum, 2, 99), Ok(()));
+        assert_eq!(
+            state_tip_readiness(minimum, 2, 100),
+            Err(PendingFinality::ExpiredCheckpoint {
+                valid_until_unix_ms: 100
+            })
+        );
+        assert_eq!(
+            state_tip_readiness(minimum, 1, 100),
+            Err(PendingFinality::Checkpoint {
+                required_height: 2,
+                verified_height: 1
+            })
+        );
+        assert_eq!(state_tip_readiness(minimum, 3, 100), Ok(()));
+        assert_eq!(state_tip_readiness(minimum, 3, u64::MAX), Ok(()));
+    }
 }
