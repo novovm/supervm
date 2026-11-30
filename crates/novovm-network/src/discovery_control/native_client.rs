@@ -285,12 +285,21 @@ impl NativeLocatorDiscoveryV1 {
                     expires,
                     sequence,
                 )?;
-                for seed in &self.seeds {
-                    let _ = tokio::time::timeout(
+                for (index, seed) in self.seeds.iter().enumerate() {
+                    let outcome = match tokio::time::timeout(
                         Duration::from_secs(3),
                         self.exchange(scope, identity, seed, None, Some(&record)),
                     )
-                    .await;
+                    .await
+                    {
+                        Ok(Ok(_)) => "acknowledged",
+                        Ok(Err(_)) => "failed",
+                        Err(_) => "timed_out",
+                    };
+                    crate::native_application::timing::record(
+                        "locator",
+                        format_args!("publish seed={} sequence={sequence} {outcome}", index + 1),
+                    );
                 }
             }
             tokio::select! {
