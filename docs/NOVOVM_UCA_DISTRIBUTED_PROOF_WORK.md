@@ -31,11 +31,11 @@ dispatcher 配置的 `state` 是自己的私有绝对目录。多网卡环境可
 `locator` 文件和固定 `transport_sha256`。通过已授权通道交接签名 locator，
 协调端连接前复核签名、有效期、传输指纹和链域。`deadline_seconds` 是本批总时限，
 `attempt_seconds` 是单次尝试时限。`jobs` 每项包含 `request_id`、
-`review`、`number`、`block_hash` 和 `state_root`。后三种摘要和 ID
-使用 32 字节 JSON 数组；`number` 使用首次授权的 `height` 与 `index` 对象。
+`review`、`number`、`block_hash` 和 `state_root`。`request_id`、`block_hash` 和 `state_root` 使用 32 字节 JSON 数组；`number` 使用首次授权的 `height` 与 `index` 对象。
 hash 固定整份工作配置。使用同一工作目录重试可恢复已有状态。
 
-调度报告包括已完成数量、各请求工作节点和尝试次数、端到端完成吞吐及 P50/P95/P99。
+调度报告包括各请求的工作节点、尝试次数、下载与离线验真耗时，以及整批完成吞吐和
+P50/P95/P99。
 对照测量应让每轮实际出证，单独统计命中已存在证明的重试。同一 H14 样本可在独立
 请求中重复运行真实 AOEM 出证并独立验真。输出的 `.proof` 文件可由一个无工作节点
 连线的客户端再运行 `verify-uca-origin` 验证。H14 的归档证书和状态根保持原值，
