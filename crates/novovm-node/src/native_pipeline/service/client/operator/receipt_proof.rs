@@ -6,7 +6,7 @@ use crate::native_pipeline::consensus::{
 use novovm_consensus::round_bft::crypto::{ConsensusVerifier, MLDSA65_CONTEXT};
 use novovm_network::product_overlay::TransportVerifier;
 use novovm_protocol::native_query::{
-    ArchiveChunk, ArchiveSelector, QueryError, MAX_ARCHIVE_PROOF_BYTES,
+    ArchiveChunk, ArchiveSelector, ObjectSelector, QueryError, MAX_ARCHIVE_PROOF_BYTES,
 };
 use sha2::{Digest, Sha256};
 
@@ -227,42 +227,58 @@ impl FinalityVerifier {
     }
 }
 
+enum DownloadTarget {
+    Receipt(u64),
+    Header(u64),
+    UcaOriginProof(usize),
+}
+
 pub(crate) struct Download {
-    height: u64,
+    target: DownloadTarget,
     expected_total: Option<usize>,
     digest: [u8; 32],
     bytes: Vec<u8>,
-    header: bool,
 }
 
 impl Download {
     pub(crate) fn new(height: u64) -> Self {
-        Self {
-            height,
-            expected_total: None,
-            digest: [0; 32],
-            bytes: Vec::new(),
-            header: false,
-        }
+        Self::with_target(DownloadTarget::Receipt(height), [0; 32])
     }
 
     pub(crate) fn header(height: u64) -> Self {
+        Self::with_target(DownloadTarget::Header(height), [0; 32])
+    }
+
+    pub(crate) fn uca_origin_proof(digest: [u8; 32], max_bytes: usize) -> Self {
+        Self::with_target(DownloadTarget::UcaOriginProof(max_bytes), digest)
+    }
+
+    fn with_target(target: DownloadTarget, digest: [u8; 32]) -> Self {
         Self {
-            header: true,
-            ..Self::new(height)
+            target,
+            expected_total: None,
+            digest,
+            bytes: Vec::new(),
         }
     }
 
     pub(crate) fn selector(&self) -> Result<Query> {
-        let selector = ArchiveSelector {
-            height: self.height,
-            offset: u32::try_from(self.bytes.len())?,
-            digest: self.digest,
-        };
-        Ok(if self.header {
-            Query::FinalizedHeader(selector)
-        } else {
-            Query::ReceiptProof(selector)
+        let offset = u32::try_from(self.bytes.len())?;
+        let digest = self.digest;
+        Ok(match self.target {
+            DownloadTarget::Receipt(height) => Query::ReceiptProof(ArchiveSelector {
+                height,
+                offset,
+                digest,
+            }),
+            DownloadTarget::Header(height) => Query::FinalizedHeader(ArchiveSelector {
+                height,
+                offset,
+                digest,
+            }),
+            DownloadTarget::UcaOriginProof(_) => {
+                Query::UcaOriginProof(ObjectSelector { offset, digest })
+            }
         })
     }
 
@@ -271,28 +287,39 @@ impl Download {
             total_bytes,
             digest,
             data,
-        } = match answer {
-            Answer::ReceiptProof(chunk) if !self.header => chunk,
-            Answer::FinalizedHeader(chunk) if self.header => chunk,
-            Answer::Error(QueryError::Busy) if self.bytes.is_empty() => return Ok(None),
+        } = match (&self.target, answer) {
+            (DownloadTarget::Receipt(_), Answer::ReceiptProof(chunk))
+            | (DownloadTarget::Header(_), Answer::FinalizedHeader(chunk))
+            | (DownloadTarget::UcaOriginProof(_), Answer::UcaOriginProof(chunk)) => chunk,
+            (target, Answer::Error(QueryError::Busy))
+                if self.bytes.is_empty() || matches!(target, DownloadTarget::UcaOriginProof(_)) =>
+            {
+                return Ok(None);
+            }
             _ => anyhow::bail!("requested archive proof unavailable"),
         };
         let total = total_bytes as usize;
-        let limit = if self.header {
-            finalized_header::MAX_BYTES
-        } else {
-            MAX_ARCHIVE_PROOF_BYTES
+        let limit = match self.target {
+            DownloadTarget::Receipt(_) => MAX_ARCHIVE_PROOF_BYTES,
+            DownloadTarget::Header(_) => finalized_header::MAX_BYTES,
+            DownloadTarget::UcaOriginProof(limit) => limit.min(MAX_ARCHIVE_PROOF_BYTES),
         };
+        if matches!(self.target, DownloadTarget::UcaOriginProof(_)) {
+            ensure!(
+                digest == self.digest,
+                "UCA proof differs from the requested content digest"
+            );
+        }
         ensure!(
             total <= limit
                 && !data.is_empty()
                 && data.len() <= total.saturating_sub(self.bytes.len()),
-            "receipt proof byte limit"
+            "archive proof byte limit"
         );
         if let Some(expected) = self.expected_total {
             ensure!(
                 expected == total && digest == self.digest,
-                "receipt proof changed during download"
+                "archive proof changed during download"
             );
         } else {
             self.expected_total = Some(total);
@@ -303,7 +330,7 @@ impl Download {
             let observed_digest: [u8; 32] = Sha256::digest(&self.bytes).into();
             ensure!(
                 observed_digest == self.digest,
-                "receipt proof digest differs from response"
+                "archive proof digest differs from response"
             );
             return Ok(Some(std::mem::take(&mut self.bytes)));
         }

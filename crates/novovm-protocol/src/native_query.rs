@@ -35,7 +35,7 @@ pub const MAX_ARCHIVE_PROOF_BYTES: usize = 32 * 1024 * 1024;
 
 mod archive;
 mod state_sync;
-pub use archive::{ArchiveChunk, ArchiveSelector};
+pub use archive::{ArchiveChunk, ArchiveSelector, ObjectSelector};
 pub use state_sync::{
     StateNodePayload, StateNodeSelector, MAX_STATE_NODE_BYTES, STATE_BRANCH_BYTES,
 };
@@ -245,6 +245,8 @@ pub enum Query {
         genesis: Hash,
         identity: UcaIdentityIdV1,
     },
+    /// Byte range of an explicitly published numbered UCA proof.
+    UcaOriginProof(ObjectSelector),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,6 +691,7 @@ pub enum Answer {
     UcaNumber(UcaNumberStateV1),
     UcaOrigin(UcaOriginStateV1),
     UcaOriginMaterial(UcaOriginMaterialV1),
+    UcaOriginProof(ArchiveChunk),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UcaOriginMaterialV1 {
@@ -770,11 +773,15 @@ fn is_proposal(query: &Query) -> bool {
     query.proposal_selector().is_some()
 }
 fn is_archive(query: &Query) -> bool {
-    matches!(query, Query::ReceiptProof(_) | Query::FinalizedHeader(_))
+    matches!(
+        query,
+        Query::ReceiptProof(_) | Query::FinalizedHeader(_) | Query::UcaOriginProof(_)
+    )
 }
 fn reply_limit(query: &Query) -> usize {
     match query {
-        Query::Receipts { .. } | Query::ReceiptProof(_) | Query::FinalizedHeader(_) => MAX_BYTES,
+        Query::Receipts { .. } => MAX_BYTES,
+        query if is_archive(query) => MAX_BYTES,
         Query::ConsensusProposal { .. } | Query::ConsensusProposalProgress { .. } => {
             MAX_PROPOSAL_REPLY_BYTES
         }
@@ -826,6 +833,9 @@ fn valid_request(request: &Request) -> bool {
         }
     }
     if let Query::ReceiptProof(selector) | Query::FinalizedHeader(selector) = &request.query {
+        return selector.is_valid();
+    }
+    if let Query::UcaOriginProof(selector) = &request.query {
         return selector.is_valid();
     }
     if let Query::StateNode(selector) = &request.query {
@@ -981,6 +991,9 @@ fn answer_matches(request: &Request, answer: &Answer) -> bool {
         (Query::ReceiptProof(selector), Answer::ReceiptProof(chunk))
         | (Query::FinalizedHeader(selector), Answer::FinalizedHeader(chunk)) => {
             chunk.matches(selector)
+        }
+        (Query::UcaOriginProof(selector), Answer::UcaOriginProof(chunk)) => {
+            chunk.matches_object(selector)
         }
         (Query::StateNode(_), Answer::StateNode(node)) => node.is_valid(),
         _ => false,

@@ -49,7 +49,12 @@ pub(super) struct Ingress {
 /// previous QUIC path has not closed yet. The owner sets the admission limit.
 pub(super) struct QuerySlot {
     occupants: Mutex<BTreeMap<Vec<u8>, Occupant>>,
-    capacity: usize,
+    limit: QuerySlotLimit,
+}
+
+enum QuerySlotLimit {
+    Fixed(usize),
+    Adaptive(Arc<novovm_network::service_concurrency::ServiceConcurrencyV1>),
 }
 
 struct Occupant {
@@ -74,7 +79,16 @@ impl QuerySlot {
     pub(super) fn with_capacity(capacity: usize) -> Self {
         Self {
             occupants: Mutex::new(BTreeMap::new()),
-            capacity,
+            limit: QuerySlotLimit::Fixed(capacity),
+        }
+    }
+
+    pub(super) fn with_controller(
+        controller: Arc<novovm_network::service_concurrency::ServiceConcurrencyV1>,
+    ) -> Self {
+        Self {
+            occupants: Mutex::new(BTreeMap::new()),
+            limit: QuerySlotLimit::Adaptive(controller),
         }
     }
 
@@ -83,8 +97,12 @@ impl QuerySlot {
             .occupants
             .lock()
             .map_err(|_| anyhow::anyhow!("carrier query slot poisoned"))?;
+        let capacity = match &self.limit {
+            QuerySlotLimit::Fixed(capacity) => *capacity,
+            QuerySlotLimit::Adaptive(controller) => controller.snapshot().inbound_connections(),
+        };
         ensure!(
-            active.len() < self.capacity || active.contains_key(&peer),
+            active.len() < capacity || active.contains_key(&peer),
             "carrier query slots at capacity"
         );
         let (lease, revoked) = oneshot::channel();

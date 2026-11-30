@@ -1,8 +1,8 @@
 //! Serve a certified, immutable client cache without a resident validator.
 use super::{
     checkpoint_root_in, checkpoint_validity, minimum_checkpoint, profile_base,
-    read_installed_profile, validate_parent, wall_ms, FinalityVerifier, MinimumFinalizedCheckpoint,
-    ParentPoint,
+    read_installed_profile, uca_authority::published, validate_parent, wall_ms, FinalityVerifier,
+    MinimumFinalizedCheckpoint, ParentPoint,
 };
 use crate::native_pipeline::{
     consensus::statement::finalized_header,
@@ -14,8 +14,8 @@ use crate::native_pipeline::{
 };
 use anyhow::{ensure, Context, Result};
 use novovm_protocol::native_query::{
-    Answer, ArchiveChunk, ArchiveSelector, Query, QueryError, StateNodePayload, StateNodeSelector,
-    Status, ARCHIVE_CHUNK_BYTES, MAX_STATE_NODE_BYTES,
+    Answer, ArchiveChunk, ArchiveSelector, ObjectSelector, Query, QueryError, StateNodePayload,
+    StateNodeSelector, Status, ARCHIVE_CHUNK_BYTES, MAX_STATE_NODE_BYTES,
 };
 use novovm_relay::transport_identity::load_transport_verifier;
 use sha2::{Digest, Sha256};
@@ -222,6 +222,21 @@ impl ReadSnapshot {
         Ok(self.tip.height)
     }
 
+    pub(in super::super) fn published_proofs(
+        &self,
+    ) -> impl Fn(ObjectSelector) -> Answer + Clone + Send + use<> {
+        let headers = self.headers.clone();
+        let minimum = self.minimum;
+        move |selector| {
+            wall_ms()
+                .ok()
+                .filter(|now| checkpoint_validity(minimum, *now).is_ok())
+                .and_then(|_| published::read_chunk(&headers, selector))
+                .map(Answer::UcaOriginProof)
+                .unwrap_or(Answer::Error(QueryError::Unavailable))
+        }
+    }
+
     pub fn answer(&mut self, query: &Query) -> Answer {
         let unavailable = Answer::Error(QueryError::Unavailable);
         if wall_ms()
@@ -234,6 +249,9 @@ impl ReadSnapshot {
             Query::Status => Answer::Status(self.status()),
             Query::FinalizedHeader(selector) => self.header(*selector).unwrap_or(unavailable),
             Query::StateNode(selector) => self.state_node(selector).unwrap_or(unavailable),
+            Query::UcaOriginProof(selector) => published::read_chunk(&self.headers, *selector)
+                .map(Answer::UcaOriginProof)
+                .unwrap_or(unavailable),
             _ => unavailable,
         }
     }
@@ -430,7 +448,7 @@ fn header_path(directory: &Path, height: u64) -> PathBuf {
     directory.join(format!("{height:020}.proof"))
 }
 
-fn plain_directory(path: &Path) -> bool {
+pub(super) fn plain_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir() && !is_link(&metadata))
 }
 
@@ -445,7 +463,7 @@ fn is_link(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
-pub(super) fn read_cache_file(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+pub(super) fn open_cache_file(path: &Path, max: usize) -> io::Result<(fs::File, u64)> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid snapshot cache file");
     // Reject links and special files before opening, and check the opened handle again.
     let metadata = fs::symlink_metadata(path)?;
@@ -465,10 +483,18 @@ pub(super) fn read_cache_file(path: &Path, max: usize) -> io::Result<Vec<u8>> {
     if !metadata.is_file() || is_link(&metadata) || metadata.len() > max as u64 {
         return Err(invalid());
     }
+    Ok((file, metadata.len()))
+}
+
+pub(super) fn read_cache_file(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+    let (file, _) = open_cache_file(path, max)?;
     let mut bytes = Vec::new();
     file.take((max + 1) as u64).read_to_end(&mut bytes)?;
     if bytes.is_empty() || bytes.len() > max {
-        return Err(invalid());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid snapshot cache file",
+        ));
     }
     Ok(bytes)
 }

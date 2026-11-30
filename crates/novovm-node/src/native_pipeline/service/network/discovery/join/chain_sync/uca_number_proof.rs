@@ -13,6 +13,8 @@ use crate::native_pipeline::{
 use novovm_protocol::uca_number::UcaOriginV1;
 use serde::de::DeserializeOwned;
 
+pub use super::published::{fetch_origin_proof_installed, publish_origin_proof_installed};
+
 #[path = "uca_number_encoding.rs"]
 mod encoding;
 #[path = "uca_origin_review.rs"]

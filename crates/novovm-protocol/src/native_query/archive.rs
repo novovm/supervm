@@ -19,6 +19,22 @@ impl ArchiveSelector {
     }
 }
 
+/// An already-published object, pinned by content even on the first request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectSelector {
+    pub digest: Hash,
+    pub offset: u32,
+}
+
+impl ObjectSelector {
+    pub fn is_valid(&self) -> bool {
+        let offset = self.offset as usize;
+        self.digest != [0; 32]
+            && offset < MAX_ARCHIVE_PROOF_BYTES
+            && offset.is_multiple_of(ARCHIVE_CHUNK_BYTES)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveChunk {
     pub digest: Hash,
@@ -33,7 +49,16 @@ impl ArchiveChunk {
         let offset = request.offset as usize;
         self.digest != [0; 32]
             && (offset == 0 || request.digest == self.digest)
-            && total <= MAX_ARCHIVE_PROOF_BYTES
+            && self.has_slice(total, offset)
+    }
+
+    pub(super) fn matches_object(&self, request: &ObjectSelector) -> bool {
+        self.digest == request.digest
+            && self.has_slice(self.total_bytes as usize, request.offset as usize)
+    }
+
+    fn has_slice(&self, total: usize, offset: usize) -> bool {
+        total <= MAX_ARCHIVE_PROOF_BYTES
             && total > offset
             && self.data.len() == (total - offset).min(ARCHIVE_CHUNK_BYTES)
     }
@@ -85,6 +110,55 @@ mod tests {
     use crate::native_query::{
         decode, decode_response, encode, Answer, Frame, Query, Request, Response,
     };
+
+    #[test]
+    fn published_uca_archive_pins_digest_from_first_chunk() {
+        let selector = ObjectSelector {
+            digest: [41; 32],
+            offset: 0,
+        };
+        let request = Request {
+            session: [12; 32],
+            sequence: 1,
+            query: Query::UcaOriginProof(selector),
+        };
+        let frame = Frame::Request(request.clone());
+        assert_eq!(decode(&encode(frame.clone()).unwrap()).unwrap(), frame);
+        let reply = |digest| {
+            Frame::Response(Response {
+                request: request.clone(),
+                answer: Answer::UcaOriginProof(ArchiveChunk {
+                    digest,
+                    total_bytes: 9,
+                    data: vec![7; 9],
+                }),
+            })
+        };
+        let correct = encode(reply(selector.digest)).unwrap();
+        assert!(decode_response(&correct, &request).unwrap().is_some());
+        assert!(encode(reply([42; 32])).is_err());
+
+        for invalid in [
+            ObjectSelector {
+                digest: [0; 32],
+                ..selector
+            },
+            ObjectSelector {
+                offset: 1,
+                ..selector
+            },
+            ObjectSelector {
+                offset: MAX_ARCHIVE_PROOF_BYTES as u32,
+                ..selector
+            },
+        ] {
+            assert!(encode(Frame::Request(Request {
+                query: Query::UcaOriginProof(invalid),
+                ..request.clone()
+            }))
+            .is_err());
+        }
+    }
 
     #[test]
     fn archive_chunks_bind_height_offset_and_digest_without_expanding_the_query_budget() {

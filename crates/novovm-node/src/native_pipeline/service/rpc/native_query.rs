@@ -171,6 +171,7 @@ impl RpcLifecycle {
             Answer::Error(QueryError::Unavailable)
         } else {
             match query {
+                Query::UcaOriginProof(_) => Answer::Error(QueryError::Unavailable),
                 Query::Status => unreachable!(),
                 Query::UcaRegistration { request_hash } => {
                     Answer::UcaRegistration(self.registrations.status(request_hash))
