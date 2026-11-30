@@ -1084,8 +1084,28 @@ impl Owner {
         let native_settings = self.policy.native_listener.clone();
         let native_selected = native_settings.is_some();
         let dual_selected = native_selected && self.native_carrier_mailbox_v8();
-        let relay_services_enabled =
-            (!native_selected || dual_selected) && !effective_relays(&self.policy).is_empty();
+        let discovery_path = config.root.join("asas-discovery.json");
+        let discovery = if discovery_path.try_exists()? {
+            ensure!(
+                dual_selected && !direct_only,
+                "ASAS discovery requires the existing native+carrier owner selection"
+            );
+            let discovery: novovm_network::discovery_control::NativeLocatorDiscoveryV1 =
+                serde_json::from_slice(&read_bounded(&discovery_path, 64 * 1024)?)?;
+            ensure!(
+                discovery.chain_id == config.chain_id,
+                "ASAS discovery chain does not match the enrolled owner"
+            );
+            discovery.validate()?;
+            Some(discovery)
+        } else {
+            None
+        };
+        let relay_services_enabled = (!native_selected || dual_selected)
+            && discovery.as_ref().map_or_else(
+                || !effective_relays(&self.policy).is_empty(),
+                |approved| !approved.relays.is_empty(),
+            );
         let key = self.key.clone();
         let publish_root = config.root.clone();
         let mailbox_path = config.root.join("mailbox.sqlite");
@@ -1184,21 +1204,15 @@ impl Owner {
         } else {
             None
         };
-        let discovery_path = config.root.join("asas-discovery.json");
-        let native = if discovery_path.try_exists()? {
-            let discovery = serde_json::from_slice(&read_bounded(&discovery_path, 64 * 1024)?)?;
+        let native = if let Some(approved) = &discovery {
             Some(
                 native
                     .context("ASAS discovery requires its existing native application listener")?
-                    .with_application_discovery(discovery)?,
+                    .with_application_discovery(approved.clone())?,
             )
         } else {
             native
         };
-        ensure!(
-            !discovery_path.try_exists()? || dual_selected,
-            "ASAS discovery requires the existing native+carrier owner selection"
-        );
         // Heap-hold the selected lifetime future so the Windows 1 MiB main
         // stack retains room for the original cryptographic initialization.
         // This neither spawns a task nor allocates per connection or packet.
@@ -1230,12 +1244,21 @@ impl Owner {
             return stage_result(result, FailureStage::TransportRun);
         }
         let carrier = (|| -> Result<_> {
-            let mut carrier = IrohConfigV1::new(effective_relays(&self.policy), config.nameserver)?
+            // Opt-in ASAS discovery follows the active interface instead of the
+            // address that was bound when this persistent owner was enrolled.
+            let carrier = if let Some(approved) = &discovery {
+                approved.carrier_config()?
+            } else {
+                let mut carrier =
+                    IrohConfigV1::new(effective_relays(&self.policy), config.nameserver)?;
+                if let Some(bind) = config.bind_address {
+                    carrier = carrier.with_bind_address(bind)?;
+                }
+                carrier
+            };
+            let mut carrier = carrier
                 .with_owned_service_identity(self.transport.clone())?
                 .with_service_concurrency(concurrency.clone());
-            if let Some(bind) = config.bind_address {
-                carrier = carrier.with_bind_address(bind)?;
-            }
             if relay_only {
                 carrier = carrier.with_relay_only()?;
             }
