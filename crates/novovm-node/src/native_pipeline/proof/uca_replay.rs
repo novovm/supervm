@@ -137,6 +137,16 @@ pub(crate) fn prepare_plan(
     NovTransferBody::prepare_asset_spend(checked, policy, plan_budget())?.bind(context)
 }
 
+#[cfg(test)]
+pub(crate) fn read_worker_plan(
+    bytes: &[u8],
+    verifier: &AssetSpendVerifierV3,
+) -> Result<crate::native_pipeline::business::nov_transfer_batch::NovTransferInput> {
+    let input = wire::decode_uca_replay(bytes)?;
+    prepare_plan(verifier, input.context, &input.raw, input.policy)?
+        .capture_witness(input.witness, capture_budget())
+}
+
 fn verify_library_digest(path: &Path, expected: &str) -> Result<()> {
     let mut source = File::open(path)?;
     let mut digest = Sha256::new();

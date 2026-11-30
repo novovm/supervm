@@ -596,7 +596,7 @@ fn run_actual_mldsa_effects(compare_integer: bool) -> Result<()> {
             }
         }
         run_asset_management_cases(&path, &facade, compare_integer)?;
-        run_asset_component_cases(&path, &facade, compare_integer)?;
+        run_asset_component_cases(&path, &facade, compare_integer, None)?;
         creation_tests::run_asset_creation_cases(&path, &facade, compare_integer)?;
         Ok(())
     })();
@@ -605,10 +605,25 @@ fn run_actual_mldsa_effects(compare_integer: bool) -> Result<()> {
     result
 }
 
+#[cfg(feature = "iroh-transport")]
+#[test]
+#[ignore = "explicit AOEM library and restricted two-host execution exchange"]
+fn qualify_uca_components_between_hosts() -> Result<()> {
+    let exchange = std::path::PathBuf::from(
+        std::env::var_os("NOVOVM_DISTRIBUTED_EXCHANGE").context("exchange directory")?,
+    );
+    let path = std::path::PathBuf::from(
+        std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY").context("AOEM library")?,
+    );
+    let facade = AoemExecFacade::open(&path, AoemExecOpenOptions::default())?;
+    run_asset_component_cases(&path, &facade, false, Some(&exchange))
+}
+
 fn run_asset_component_cases(
     path: &std::path::Path,
     facade: &AoemExecFacade,
     compare_integer: bool,
+    exchange: Option<&std::path::Path>,
 ) -> Result<()> {
     use crate::native_pipeline::business::direct_nov_fee::{FeeAccounting, FeeFailureCode};
     let signer = facade.asset_spend_signer_v3()?;
@@ -618,7 +633,7 @@ fn run_asset_component_cases(
         .collect::<Result<Vec<_>>>()?;
     let result = (|| -> Result<()> {
         let policy = super::body_tests::policy();
-        let mut session = ComputeSession::open(path, 4)?;
+        let mut session = ComputeSession::open(path, if exchange.is_some() { 0 } else { 4 })?;
         let mut integer = if compare_integer {
             Some(ResidentTransferResources::new(path, 4, 2)?)
         } else {
@@ -711,6 +726,10 @@ fn run_asset_component_cases(
             };
             let cpu = capture()?.execute(&mut session, Duration::from_secs(30))?;
             assert_eq!(cpu.observation().components, if dependent { 1 } else { 2 });
+            #[cfg(feature = "iroh-transport")]
+            if let Some(dir) = exchange {
+                return super::execution::distributed::qualify(dir, capture()?, &cpu, &mut session);
+            }
             assert_eq!(cpu.observation().credit_only_accounts, 1);
             assert_eq!(
                 cpu.observation().recomputed_transactions,
