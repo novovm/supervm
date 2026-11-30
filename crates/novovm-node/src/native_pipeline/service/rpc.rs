@@ -570,6 +570,9 @@ impl RpcLifecycle {
     }
     pub fn new(node: ResidentNode, batch_size: usize) -> Result<Self> {
         ensure!((1..=1024).contains(&batch_size), "invalid RPC batch limit");
+        let (registration_workers, registration_bytes) = node
+            .pipeline
+            .ingress_work_budget(super::uca_body_byte_limit(batch_size));
         let mut nonces = NonceCache::new(NONCE_CACHE_ENTRIES);
         if node.template.business_program
             == crate::native_pipeline::business::nov_transfer_batch::uca_program_id()
@@ -621,7 +624,10 @@ impl RpcLifecycle {
             state_node_queries: native_query::StateNodeQueries::default(),
             application_selection: None,
             prefer_application: true,
-            registrations: registration::RegistrationQueue::default(),
+            registrations: registration::RegistrationQueue::new(
+                registration_workers,
+                registration_bytes,
+            ),
         })
     }
 
@@ -1574,6 +1580,16 @@ impl RpcLifecycle {
         &self,
     ) -> [Option<(u64, u64, u64)>; 4] {
         self.registrations.load_trace.milestones()
+    }
+
+    #[cfg(test)]
+    pub(in crate::native_pipeline::service) fn registration_intake_bytes(&self) -> usize {
+        self.registrations.capacity_bytes()
+    }
+
+    #[cfg(test)]
+    pub(in crate::native_pipeline::service) fn registration_load_max_group_rows(&self) -> usize {
+        self.registrations.load_trace.max_group_rows
     }
 
     pub fn status(&self) -> Value {

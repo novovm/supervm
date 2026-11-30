@@ -868,6 +868,18 @@ impl CandidatePipeline {
         self.config.capture
     }
 
+    pub(crate) fn ingress_work_budget(&self, proposal_bytes: usize) -> (usize, usize) {
+        let available_workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let workers = available_workers.min(self.config.workers as usize);
+        // Size queued input for the work this node can feed, within its
+        // existing retained-content budget. This does not reserve execution.
+        let bytes = proposal_bytes
+            .saturating_mul(workers)
+            .saturating_mul(self.config.max_batches)
+            .min(self.config.max_retained_bytes);
+        (workers, bytes)
+    }
+
     /// Read-only frontier capture uses the same immutable-tree I/O owner and
     /// bounded query lane, without reserving candidate publication permits.
     pub(crate) fn try_read_state_nodes(

@@ -10,8 +10,6 @@ use novovm_protocol::{
 };
 use sha2::{Digest, Sha256};
 
-pub(super) const MAX_IN_FLIGHT: usize = 16;
-const MAX_REGISTRATION_GROUP_ROWS: usize = 16;
 const MAX_RECENT_OUTCOMES: usize = 256;
 const FANOUT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -20,6 +18,7 @@ const FANOUT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) struct RegistrationLoadTrace {
     start: Option<Instant>,
     first: [Option<(u64, u64, u64)>; 4],
+    pub(super) max_group_rows: usize,
 }
 
 #[cfg(test)]
@@ -27,6 +26,7 @@ impl RegistrationLoadTrace {
     pub(super) fn start(&mut self, start: Instant) {
         self.start = Some(start);
         self.first = [None; 4];
+        self.max_group_rows = 0;
     }
 
     fn mark(&mut self, phase: usize, height: u64, round: u64) {
@@ -45,6 +45,7 @@ impl RegistrationLoadTrace {
 pub(super) struct RegistrationQueue {
     entries: VecDeque<RegistrationIntake>,
     queued_bytes: usize,
+    byte_budget: usize,
     #[cfg(test)]
     pub(super) load_counts: [usize; 2],
     #[cfg(test)]
@@ -53,8 +54,33 @@ pub(super) struct RegistrationQueue {
     observed_batch_size: usize,
     outcomes: BTreeMap<Hash, RegistrationStatusV1>,
     recent: VecDeque<Hash>,
-    gathering: Option<(Position, Instant)>,
     group: Option<RegistrationVerificationGroup>,
+    smaller_group: Option<(ParentPoint, usize)>,
+    feedback: RegistrationBatchFeedback,
+}
+
+#[derive(Default)]
+struct RegistrationBatchFeedback {
+    target_rows: usize,
+    last_full_batch: Option<(usize, Duration)>,
+}
+
+impl RegistrationBatchFeedback {
+    fn complete(&mut self, rows: usize, elapsed: Duration, row_budget: usize) {
+        if let Some((previous_rows, previous_elapsed)) = self.last_full_batch {
+            if rows > previous_rows
+                && elapsed.as_nanos().saturating_mul(previous_rows as u128)
+                    >= previous_elapsed.as_nanos().saturating_mul(rows as u128)
+            {
+                // Under backlog, keep the smaller dispatch when widening did
+                // not improve throughput. Continue probing after real work.
+                self.target_rows = previous_rows;
+                return;
+            }
+        }
+        self.last_full_batch = Some((rows, elapsed));
+        self.target_rows = rows.saturating_mul(2).min(row_budget);
+    }
 }
 
 /// One bounded request to the existing candidate owner, against one parent.
@@ -62,6 +88,7 @@ struct RegistrationVerificationGroup {
     parent: ParentPoint,
     hashes: std::collections::BTreeSet<Hash>,
     ticket: PipelineTicket,
+    measure_from: Option<Instant>,
 }
 
 struct RegistrationIntake {
@@ -79,6 +106,22 @@ struct RegistrationIntake {
 }
 
 impl RegistrationQueue {
+    pub(super) fn new(workers: usize, byte_budget: usize) -> Self {
+        Self {
+            byte_budget,
+            feedback: RegistrationBatchFeedback {
+                target_rows: workers.max(2),
+                last_full_batch: None,
+            },
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity_bytes(&self) -> usize {
+        self.byte_budget
+    }
+
     pub(super) fn status(&self, hash: &Hash) -> RegistrationStatusV1 {
         if let Some(entry) = self.entries.iter().find(|entry| &entry.hash == hash) {
             return if entry.verified {
@@ -200,16 +243,11 @@ impl RpcLifecycle {
                 });
             return Ok(());
         }
-        let origin_enabled = uca_registration::supports_origin_registration(&context);
-        let capacity = if origin_enabled {
-            self.batch_size.max(MAX_IN_FLIGHT)
-        } else {
-            MAX_IN_FLIGHT
-        };
-        let full_bytes = origin_enabled
-            && raw.len() + queue.queued_bytes
-                > super::super::uca_body_byte_limit(super::super::NATIVE_ASSET_MAX_ROWS);
-        if queue.entries.len() >= capacity || full_bytes {
+        // A valid origin claim may exceed a small node's rolling byte budget.
+        // It can use the empty queue by itself and follows the original wire bounds.
+        if !queue.entries.is_empty()
+            && raw.len() > queue.byte_budget.saturating_sub(queue.queued_bytes)
+        {
             #[cfg(test)]
             {
                 queue.load_counts[1] += 1;
@@ -243,9 +281,17 @@ impl RpcLifecycle {
         Ok(())
     }
 
+    fn registration_batch_rows(&self) -> usize {
+        self.batch_size.min(
+            self.node.pipeline.capture_budget().keys
+                / uca_registration::ORIGIN_REGISTRATION_ROW_KEYS,
+        )
+    }
+
     pub(super) fn poll_registration(&mut self, now: Instant) -> Result<bool> {
         if self.registrations.entries.is_empty() {
             self.registrations.group = None;
+            self.registrations.smaller_group = None;
             return Ok(false);
         }
         let vote = self.node.controller.context();
@@ -262,7 +308,7 @@ impl RpcLifecycle {
         let may_offer = self.offered != Some(position) && self.node.controller.is_local_leader()?;
         let batch = uca_registration::supports_origin_registration(&context);
         if batch {
-            self.poll_registration_group(context, vote, parent)?;
+            self.poll_registration_group(context, vote, parent, now)?;
         }
         // One background permit is shared by V8 groups and single-row fallback.
         let mut may_verify = self.registrations.group.is_none()
@@ -298,10 +344,7 @@ impl RpcLifecycle {
             return Ok(false);
         }
         let limit = if batch {
-            self.batch_size.min(
-                self.node.pipeline.capture_budget().keys
-                    / uca_registration::ORIGIN_REGISTRATION_ROW_KEYS,
-            )
+            self.registration_batch_rows()
         } else {
             1
         };
@@ -331,26 +374,6 @@ impl RpcLifecycle {
         if selected.is_empty() {
             return Ok(false);
         }
-        // Under backlog, give the existing verification worker a short chance to
-        // finish the next distinct identity. A lone ready request never waits.
-        if batch
-            && selected.len() < limit
-            && self
-                .registrations
-                .entries
-                .iter()
-                .any(|row| !row.verified && !identities.contains(row.identity.as_str()))
-        {
-            let gathering = &mut self.registrations.gathering;
-            if gathering.is_none_or(|(seen, _)| seen != position) {
-                *gathering = Some((position, now));
-            }
-            if gathering.is_some_and(|(_, since)| {
-                now.saturating_duration_since(since) < Duration::from_millis(50)
-            }) {
-                return Ok(false);
-            }
-        }
         let raw_transactions = selected.into_iter().cloned().collect();
         let Some(context) = self.proposal_context(position)? else {
             return Ok(false);
@@ -372,7 +395,6 @@ impl RpcLifecycle {
         self.registrations
             .load_trace
             .mark(3, position.height, position.round);
-        self.registrations.gathering = None;
         Ok(true)
     }
 
@@ -381,7 +403,9 @@ impl RpcLifecycle {
         context: crate::native_pipeline::execution::plan::BatchContext,
         vote: VoteContext,
         parent: ParentPoint,
+        now: Instant,
     ) -> Result<()> {
+        let row_budget = self.registration_batch_rows();
         if let Some(group) = self.registrations.group.as_mut() {
             let success = match group.ticket.try_take() {
                 Ok(None) => return Ok(()),
@@ -394,8 +418,24 @@ impl RpcLifecycle {
                 .take()
                 .expect("completed registration group");
             if group.parent == parent {
-                for entry in &mut self.registrations.entries {
-                    if group.hashes.contains(&entry.hash) {
+                if !success && group.hashes.len() > 2 {
+                    // Isolate failures without taking a full block's worth of
+                    // compatible requests through individual verification.
+                    self.registrations.smaller_group =
+                        Some((parent, group.hashes.len().div_ceil(2)));
+                } else {
+                    self.registrations.smaller_group = None;
+                    if let Some(started) = group.measure_from.filter(|_| success) {
+                        self.registrations.feedback.complete(
+                            group.hashes.len(),
+                            now.saturating_duration_since(started),
+                            row_budget,
+                        );
+                    }
+                    for entry in &mut self.registrations.entries {
+                        if !group.hashes.contains(&entry.hash) {
+                            continue;
+                        }
                         if success {
                             entry.parent = Some(parent);
                             entry.verified = true;
@@ -407,8 +447,6 @@ impl RpcLifecycle {
                                 self.node.controller.round(),
                             );
                         } else {
-                            // A bad or already-used identity cannot poison its
-                            // neighbors. Give every member its single-row result.
                             entry.group_eligible = false;
                         }
                     }
@@ -429,10 +467,13 @@ impl RpcLifecycle {
         {
             return Ok(());
         }
-        let limit = self.batch_size.min(MAX_REGISTRATION_GROUP_ROWS).min(
-            self.node.pipeline.capture_budget().keys
-                / uca_registration::ORIGIN_REGISTRATION_ROW_KEYS,
-        );
+        let target = row_budget.min(self.registrations.feedback.target_rows);
+        let retry_rows = self
+            .registrations
+            .smaller_group
+            .filter(|(group_parent, _)| *group_parent == parent)
+            .map(|(_, rows)| rows);
+        let limit = retry_rows.map_or(target, |rows| rows.min(target));
         let mut distinct = std::collections::BTreeSet::new();
         let candidates: Vec<_> = self
             .registrations
@@ -449,6 +490,7 @@ impl RpcLifecycle {
         if candidates.len() < 2 {
             return Ok(());
         }
+        let group_rows = candidates.len();
         let hashes = candidates.iter().map(|entry| entry.hash).collect();
         let raw_transactions = candidates.iter().map(|entry| entry.raw.clone()).collect();
         let body = Message::Body {
@@ -460,13 +502,16 @@ impl RpcLifecycle {
             self.node.pipeline.try_submit_background_owned(request)
         {
             #[cfg(test)]
-            self.registrations
-                .load_trace
-                .mark(1, vote.height, self.node.controller.round());
+            {
+                let trace = &mut self.registrations.load_trace;
+                trace.max_group_rows = trace.max_group_rows.max(group_rows);
+                trace.mark(1, vote.height, self.node.controller.round());
+            }
             self.registrations.group = Some(RegistrationVerificationGroup {
                 parent,
                 hashes,
                 ticket,
+                measure_from: (retry_rows.is_none() && group_rows == target).then_some(now),
             });
         }
         Ok(())
@@ -559,11 +604,12 @@ impl RpcLifecycle {
         }
         let available = self.node.controller.transactions_available_recipients();
         let limit = if batch {
-            self.batch_size.min(MAX_REGISTRATION_GROUP_ROWS)
+            self.registration_batch_rows()
         } else {
             1
         };
-        let mut groups = BTreeMap::<Vec<bool>, Vec<usize>>::new();
+        let body_limit = super::super::native_decode_limits(self.batch_size, true).body_bytes;
+        let mut groups = BTreeMap::<Vec<bool>, (Vec<usize>, usize)>::new();
         for (index, entry) in self.registrations.entries.iter_mut().enumerate() {
             if !entry.broadcast || !entry.verified {
                 continue;
@@ -583,13 +629,17 @@ impl RpcLifecycle {
                 .map(|(wanted, ready)| *wanted && *ready)
                 .collect();
             if requested.iter().any(|peer| *peer) {
-                let rows = groups.entry(requested).or_default();
-                if rows.len() < limit {
+                let (rows, bytes) = groups.entry(requested).or_default();
+                if rows.len() < limit && entry.raw.len() <= body_limit.saturating_sub(*bytes) {
                     rows.push(index);
+                    *bytes += entry.raw.len();
                 }
             }
         }
-        for (requested, indices) in groups {
+        for (requested, (indices, _)) in groups {
+            if indices.is_empty() {
+                continue;
+            }
             let raw = indices
                 .iter()
                 .map(|&index| self.registrations.entries[index].raw.clone())

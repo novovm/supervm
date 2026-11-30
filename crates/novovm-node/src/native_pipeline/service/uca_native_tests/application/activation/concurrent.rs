@@ -1,8 +1,6 @@
 use super::*;
 use novovm_protocol::native_query::RegistrationStatusV1 as Registration;
 
-const CAPACITY: usize = 16;
-
 pub(super) struct Opening {
     pub(super) raw: Vec<u8>,
     selector: Query,
@@ -91,17 +89,29 @@ pub(super) fn run(
             connect(config, validators.clone(), identity)
         })
         .collect::<Result<Vec<_>>>()?;
-    let openings = (0..=CAPACITY)
-        .map(|_| {
-            Opening::new(
-                runtime,
-                &nodes[ingress],
-                &keygen.generate_keypair()?,
-                start_height,
-                start_height + 64,
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let opening = || {
+        Opening::new(
+            runtime,
+            &nodes[ingress],
+            &keygen.generate_keypair()?,
+            start_height,
+            start_height + 64,
+        )
+    };
+    let first = opening()?;
+    let budget = nodes[ingress].registration_intake_bytes();
+    let capacity = budget / first.raw.len();
+    let row_bytes = first.raw.len();
+    ensure!(
+        capacity > 1,
+        "registration capacity cannot verify multiple devices"
+    );
+    let mut openings = vec![first];
+    for _ in 0..capacity {
+        let next = opening()?;
+        assert_eq!(next.raw.len(), row_bytes);
+        openings.push(next);
+    }
     let mut prepared = openings
         .iter()
         .enumerate()
@@ -158,7 +168,7 @@ pub(super) fn run(
             break;
         }
     }
-    assert_eq!(admitted.len(), CAPACITY);
+    assert_eq!(admitted.len(), capacity);
     let full = full.context("expected one retryable registration")?;
     let duplicate = &openings[admitted[0]];
     if matches!(flow, FixtureFlow::Numbered | FixtureFlow::Origin) {

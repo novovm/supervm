@@ -175,6 +175,10 @@ pub(super) fn run(
             [current[0] - old[0], current[1] - old[1]]
         })
         .collect::<Vec<_>>();
+    let max_group_rows: Vec<_> = nodes
+        .iter()
+        .map(rpc::RpcLifecycle::registration_load_max_group_rows)
+        .collect();
     let first = published.first().map(|(_, elapsed)| elapsed.as_millis());
     let last = published.last().map(|(_, elapsed)| elapsed.as_millis());
     let first_window_end = published
@@ -190,6 +194,7 @@ pub(super) fn run(
     println!("uca_load_result offered={} offered_ms={} send_enqueued_first_second={sent_in_window} delivered_first_second={delivered_in_window} finalized_first_second={first_window_finalized} send_enqueued={sent} delivered={delivered} expired={expired} still_in_flight={} finalized={} first_finalized_ms={first:?} last_finalized_ms={last:?} elapsed_s={:.3} finalized_per_elapsed_s={:.3} height_range={birth}..{final_head} intake_and_queue_full_by_node={counts:?}",
         TARGET_PER_SEC, OFFER_TIME.as_millis(), in_flight.iter().map(|m|m.values().sum::<usize>()).sum::<usize>(), positions.len(),
         started.elapsed().as_secs_f64(), positions.len() as f64 / started.elapsed().as_secs_f64());
+    println!("uca_load_max_verification_group_rows_by_node={max_group_rows:?}");
     ensure!(
         !positions.is_empty(),
         "no finalized registrations under offered load"
