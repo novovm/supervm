@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::io::{BufRead, Write};
 
 fn timing(until: Option<u64>, id: u64, stage: &str) {
+    #[cfg(feature = "iroh-transport")]
     novovm_network::native_application::timing::record("authority", format_args!("{id} {stage}"));
     if let Some(until) = until {
         if let Ok(now) = wall_ms() {
