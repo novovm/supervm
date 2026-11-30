@@ -183,4 +183,48 @@ mod tests {
         assert!(within_window(now - MAX_PAST_MS, now));
         assert!(!within_window(now - MAX_PAST_MS - 1, now));
     }
+
+    #[test]
+    fn v8_successor_uses_current_utc_after_an_old_v6_parent() {
+        // Original V6 stored genesis time plus height, in milliseconds.
+        // A long-lived V6 parent must remain replayable when V8 starts.
+        let genesis_ms = 1_793_947_890_028;
+        let parent_ms = genesis_ms + 4;
+        let now = parent_ms + 24 * 86_400_000;
+        let legacy = BatchContext {
+            business_program: uca_registration::replacement_program_id(),
+            semantic_version: uca_registration::DEVICE_REPLACEMENT_SEMANTIC_VERSION,
+            receipt_codec: uca_registration::receipt_codec(),
+            height: 4,
+            slot: 4,
+            timestamp_unix_ms: parent_ms,
+            ..body()
+        };
+        assert!(!enabled(&legacy));
+        assert!(timely_for_new_vote(&legacy, || panic!(
+            "legacy replay used wall time"
+        )));
+
+        let successor = BatchContext {
+            business_program: uca_registration::origin_program_id(),
+            semantic_version: uca_registration::ORIGIN_REGISTRATION_SEMANTIC_VERSION,
+            receipt_codec: uca_registration::origin_receipt_codec(),
+            parent_height: 4,
+            height: 5,
+            slot: 5,
+            timestamp_unix_ms: choose(parent_ms, now).unwrap(),
+            ..legacy
+        };
+        assert!(enabled(&successor));
+        assert_eq!(successor.timestamp_unix_ms, now);
+        assert!(follows_parent(&successor, Some(parent_ms)));
+        assert!(timely_for_new_vote(&successor, || Some(now)));
+        assert!(!timely_for_new_vote(
+            &BatchContext {
+                timestamp_unix_ms: genesis_ms + 5,
+                ..successor
+            },
+            || Some(now),
+        ));
+    }
 }
