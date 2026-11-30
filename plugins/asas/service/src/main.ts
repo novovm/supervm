@@ -7,8 +7,13 @@ import { Configuration, enginesFor } from './config';
 import { Application } from './application';
 import { serveStdio } from './stdio';
 import { quotaAdminRequest } from './quota-admin';
+import { refreshCodexCatalog } from './codex/catalog';
 
 async function main() {
+  if (process.argv[2] === 'refresh-codex-models') {
+    if (process.argv.length !== 5) throw Error('Usage: refresh-codex-models CONFIG NATIVE_MODELS_CACHE');
+    console.log(JSON.stringify(await refreshCodexCatalog(process.argv[3], process.argv[4]), null, 2)); return;
+  }
   if (process.argv[2] === 'pair') {
     const directory = await realpath(process.argv[3] || process.cwd()), token = randomBytes(32).toString('base64url');
     console.log(JSON.stringify({ peer: { id: process.argv[4] || 'B', tokenSha256: createHash('sha256').update(token).digest('hex'), projects: [createHash('sha256').update(directory).digest('hex')] }, clientToken: token }, null, 2)); return;

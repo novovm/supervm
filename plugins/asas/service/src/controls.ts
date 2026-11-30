@@ -76,7 +76,7 @@ export async function readCodexControls(catalog: string, models: string[], confi
     const row = rows.find(row => row.slug === model); if (!row) continue;
     const efforts = [...new Set((Array.isArray(row.supported_reasoning_levels) ? row.supported_reasoning_levels : [])
       .map((level: any) => ReasoningEffort.safeParse(level.effort)).filter((parsed: any) => parsed.success).map((parsed: any) => parsed.data))] as ModelControls['efforts'];
-    const fallback = configuredEffort ?? row.default_reasoning_level;
+    const fallback = configuredEffort && efforts.includes(configuredEffort) ? configuredEffort : row.default_reasoning_level;
     result.models[model] = { efforts, permissionModes: ['default'],
       ...(efforts.includes(fallback) ? { defaultEffort: fallback } : {}) };
   }

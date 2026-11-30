@@ -11,6 +11,31 @@ use std::{
 };
 const STREAM: u64 = 829;
 const DOMAIN: [u8; 32] = [73; 32];
+
+#[test]
+fn closing_one_borrowed_carrier_does_not_close_the_shared_application_route() {
+    struct Closing(Arc<AtomicUsize>);
+    impl NativeApplicationHandlerV1 for Closing {
+        fn request(&self, _: AuthenticatedApplicationPeerV1, _: Vec<u8>) -> ApplicationFutureV1 {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn closed(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let closes = Arc::new(AtomicUsize::new(0));
+    let route = NativeApplicationRouteV1 {
+        stream: STREAM,
+        domain: DOMAIN,
+        handler: Arc::new(Closing(closes.clone())),
+    };
+    let owner = NativeApplicationDispatcherV1::new(route.clone());
+    drop(NativeApplicationDispatcherV1::borrowed(route.clone()));
+    drop(NativeApplicationDispatcherV1::borrowed(route));
+    assert_eq!(closes.load(Ordering::SeqCst), 0);
+    drop(owner);
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+}
 struct Echo {
     allowed: String,
     calls: Arc<AtomicUsize>,

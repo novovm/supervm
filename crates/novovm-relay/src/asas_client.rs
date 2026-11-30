@@ -3,8 +3,14 @@
 use crate::asas_route::{domain, STREAM};
 use anyhow::{ensure, Context, Result};
 use novovm_network::{
+    bound_session::peer_time::authenticate_mailbox_native_v8,
+    carrier_stream::CarrierStreamV1,
+    discovery_control::NativeLocatorDiscoveryV1,
+    duplex::HandshakeReplayCacheV1,
+    iroh_transport::IrohEndpointOwnerV1,
     native_application::{lane, NativeApplicationClientV1, DEADLINE, MAX_WIRE_BYTES},
     novorudp::{
+        carrier_io::NativeCarrierPump,
         endpoint::{NativeEndpoint, NativeHandshakeBudget, NativePeer},
         object_link::{NativeObjectLink, NativeSendPolicy},
         NovoRudpPacingProfile, NovoRudpWindowConfig,
@@ -30,6 +36,7 @@ pub enum ClientFailureStage {
     Profile,
     Identity,
     Transport,
+    Discovery,
     LoginBegin,
     ChallengeDecode,
     ChallengeBinding,
@@ -44,6 +51,7 @@ impl std::fmt::Display for ClientFailureStage {
             Self::Profile => "profile",
             Self::Identity => "identity",
             Self::Transport => "transport",
+            Self::Discovery => "discovery",
             Self::LoginBegin => "login_begin",
             Self::ChallengeDecode => "challenge_decode",
             Self::ChallengeBinding => "challenge_binding",
@@ -73,7 +81,10 @@ pub struct ClientConfigV1 {
     pub library: PathBuf,
     pub library_sha256: String,
     pub server_key: Vec<u8>,
-    pub server_address: SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<NativeLocatorDiscoveryV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_address: Option<SocketAddr>,
     pub bind_address: SocketAddr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uca: Option<ClientUcaV1>,
@@ -160,6 +171,17 @@ impl ClientConfigV1 {
         if let Some(number) = self.uca.as_ref().and_then(|uca| uca.uca_number.as_ref()) {
             number.parse::<novovm_protocol::uca_number::UcaOriginV1>()?;
         }
+        if let Some(discovery) = &self.discovery {
+            discovery.validate()?;
+            ensure!(
+                discovery.chain_id == self.chain_id
+                    && self
+                        .uca
+                        .as_ref()
+                        .is_some_and(|uca| uca.genesis == discovery.genesis),
+                "ASAS discovery and UCA chain domains differ"
+            );
+        }
         ensure!(
             self.library_sha256.len() == 64
                 && self
@@ -173,16 +195,21 @@ impl ClientConfigV1 {
                 && self.server_key.iter().any(|&b| b != 0),
             "pinned A node key required"
         );
-        ensure!(
-            self.server_address.port() != 0
-                && !self.server_address.ip().is_unspecified()
-                && !self.server_address.ip().is_multicast(),
-            "explicit A endpoint required"
-        );
-        ensure!(
-            self.server_address.is_ipv4() == self.bind_address.is_ipv4(),
-            "address family mismatch"
-        );
+        if self.discovery.is_none() {
+            let address = self
+                .server_address
+                .context("A endpoint or automatic discovery required")?;
+            ensure!(
+                address.port() != 0
+                    && !address.ip().is_unspecified()
+                    && !address.ip().is_multicast(),
+                "explicit A endpoint required"
+            );
+            ensure!(
+                address.is_ipv4() == self.bind_address.is_ipv4(),
+                "address family mismatch"
+            );
+        }
         Ok(())
     }
     pub fn load(file: &Path, expected: &str) -> Result<Self> {
@@ -216,16 +243,81 @@ struct Request {
     #[serde(default)]
     input: Value,
 }
-pub struct ClientOwnerV1 {
+enum Readiness<'a> {
+    Udp(tokio::net::UdpSocket),
+    Carrier(NativeCarrierPump<'a>),
+}
+impl Readiness<'_> {
+    async fn progress(&mut self, peek: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Udp(socket) => {
+                socket.peek_from(peek).await?;
+            }
+            Self::Carrier(pump) => pump.progress().await?,
+        }
+        Ok(())
+    }
+}
+pub struct ClientOwnerV1<'a> {
     link: NativeObjectLink,
     application: NativeApplicationClientV1,
-    readiness: tokio::net::UdpSocket,
+    readiness: Readiness<'a>,
     login: Option<Value>,
 }
 fn wall_ms() -> Result<u64> {
     novovm_network::product_rendezvous_daemon::now_ms()
 }
-impl ClientOwnerV1 {
+/// Original executable entry: discovery owns the carrier for the entire IPC lifetime.
+pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
+    config.validate().context(ClientFailureStage::Profile)?;
+    let Some(discovery) = &config.discovery else {
+        return ClientOwnerV1::connect(config).await?.serve_stdio().await;
+    };
+    let identity = config.identity().context(ClientFailureStage::Identity)?;
+    let endpoint = IrohEndpointOwnerV1::bind(discovery.carrier_config()?, || Ok(()))
+        .await
+        .context(ClientFailureStage::Discovery)?;
+    let discovery = discovery.clone();
+    let config = config.clone();
+    let result = endpoint
+        .with_continuous_service_v4(
+            || Ok(()),
+            move |scope| {
+                Box::pin(async move {
+                    let record = discovery
+                        .lookup(scope, &identity, &config.server_key)
+                        .await
+                        .context(ClientFailureStage::Discovery)?;
+                    let address =
+                        novovm_network::product_service_lease::IrohServiceEndpointV1::from_record(
+                            &record,
+                        )?
+                        .address;
+                    ensure!(
+                        wall_ms()? < record.expires_at_ms,
+                        "ASAS locator expired before connection"
+                    );
+                    let mut stream: CarrierStreamV1<'_> = scope
+                        .connect(&address)
+                        .await
+                        .context(ClientFailureStage::Transport)?
+                        .into();
+                    let mut client =
+                        ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
+                    if let Some(uca) = &config.uca {
+                        client.login(&config, uca, &identity).await?;
+                    }
+                    client.serve_stdio().await
+                })
+            },
+        )
+        .await;
+    let closed = endpoint.close().await;
+    result?;
+    closed
+}
+
+impl ClientOwnerV1<'static> {
     pub async fn connect(config: &ClientConfigV1) -> Result<Self> {
         config.validate().context(ClientFailureStage::Profile)?;
         let key = config.identity().context(ClientFailureStage::Identity)?;
@@ -243,6 +335,10 @@ impl ClientOwnerV1 {
         config: &ClientConfigV1,
         key: novovm_network::product_overlay::TransportIdentity,
     ) -> Result<Self> {
+        ensure!(
+            config.discovery.is_none(),
+            "automatic discovery must use the native client owner entry"
+        );
         let socket = UdpSocket::bind(config.bind_address)?;
         socket.set_nonblocking(true)?;
         let readiness = tokio::net::UdpSocket::from_std(socket.try_clone()?)?;
@@ -251,7 +347,9 @@ impl ClientOwnerV1 {
             key.clone(),
             vec![NativePeer {
                 key: config.server_key.clone(),
-                address: config.server_address,
+                address: config
+                    .server_address
+                    .context("explicit A endpoint required")?,
             }],
             NativeHandshakeBudget {
                 lifetime: Duration::from_secs(10),
@@ -286,13 +384,49 @@ impl ClientOwnerV1 {
         let mut owner = Self {
             link,
             application,
-            readiness,
+            readiness: Readiness::Udp(readiness),
             login: None,
         };
         if let Some(uca) = &config.uca {
             owner.login(config, uca, &key).await?;
         }
         Ok(owner)
+    }
+}
+impl<'a> ClientOwnerV1<'a> {
+    async fn connect_carrier(
+        config: &ClientConfigV1,
+        identity: &novovm_network::product_overlay::TransportIdentity,
+        stream: &'a mut CarrierStreamV1<'_>,
+    ) -> Result<Self> {
+        let (channel, _) = authenticate_mailbox_native_v8(
+            stream,
+            identity,
+            config.server_key.clone(),
+            Instant::now() + DEADLINE,
+            &mut HandshakeReplayCacheV1::new(8),
+            &mut |_, _| Ok(()),
+        )
+        .await
+        .context(ClientFailureStage::Transport)?;
+        let (endpoint, pump) =
+            NativeCarrierPump::attach_continuous_v7(stream, channel, vec![STREAM])?;
+        let mut link = NativeObjectLink::new(
+            endpoint,
+            vec![lane(STREAM, domain(), MAX_WIRE_BYTES * 2)?],
+            NativeSendPolicy::reliable_carrier_v1(DEADLINE),
+        )?;
+        ensure!(
+            link.peer_id(0)? == config.server_id(),
+            "discovered A node pin differs"
+        );
+        let application = NativeApplicationClientV1::attach(&mut link, 0, STREAM, domain())?;
+        Ok(Self {
+            link,
+            application,
+            readiness: Readiness::Carrier(pump),
+            login: None,
+        })
     }
     async fn login(
         &mut self,
@@ -387,7 +521,7 @@ impl ClientOwnerV1 {
                 return Ok(value);
             }
             tokio::select! {
-                result = self.readiness.peek_from(&mut peek) => { result?; },
+                result = self.readiness.progress(&mut peek) => { result?; },
                 _ = tokio::time::sleep(Duration::from_millis(10)) => {},
             }
         }
@@ -402,11 +536,13 @@ impl ClientOwnerV1 {
         mut output: W,
     ) -> Result<()> {
         let mut frame = Vec::new();
+        let mut peek = vec![0; 65536];
         let mut previous = None;
         loop {
             let mut bounded = (&mut input).take((IPC_LIMIT + 1 - frame.len()) as u64);
             let read = tokio::select! {
                 read = bounded.read_until(b'\n', &mut frame) => Some(read?),
+                result = self.readiness.progress(&mut peek) => { result?; None },
                 _ = tokio::time::sleep(Duration::from_millis(25)) => None,
             };
             let _ = self.link.poll(wall_ms()?, Instant::now(), 64)?;
@@ -449,6 +585,30 @@ impl ClientOwnerV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_profile_keeps_service_and_uca_pins_without_a_fixed_ip() -> Result<()> {
+        let mut config: ClientConfigV1 = serde_json::from_value(json!({
+            "version":1, "identity_path":std::env::temp_dir().join("not-loaded-key"), "chain_id":7,
+            "library":std::env::temp_dir().join("not-loaded-library"), "library_sha256":"a".repeat(64),
+            "server_key":vec![1; MLDSA65_PUBLIC_KEY_BYTES], "bind_address":"0.0.0.0:0",
+            "uca":{"identity":format!("uca:{}", "1".repeat(64)), "genesis":vec![1;32]},
+            "discovery":{"chain_id":7,"genesis":vec![1;32],"protocol":vec![2;32],
+                "nameserver":"127.0.0.1","relays":["https://relay.example.com/"],
+                "seeds":[{"transport_key":vec![2; MLDSA65_PUBLIC_KEY_BYTES],
+                    "contact":{"endpoint_key":vec![3;32],"direct":[],"relays":["https://relay.example.com/"]}}]}
+        }))?;
+        config.validate()?;
+        assert!(config.server_address.is_none());
+        let original = config.server_id();
+        config.discovery.as_mut().unwrap().chain_id = 8;
+        assert!(config.validate().is_err());
+        assert_eq!(config.server_id(), original);
+        config.discovery = None;
+        assert!(config.validate().is_err());
+        config.server_address = Some("127.0.0.1:12345".parse()?);
+        config.validate()?;
+        Ok(())
+    }
     #[test]
     fn public_failure_stage_never_discloses_error_payload() {
         let private = "private custody path, token and remote error payload";
@@ -534,7 +694,8 @@ mod tests {
             library: "/fixture/not-loaded.so".into(),
             library_sha256: "a".repeat(64),
             server_key: a.public_key().to_vec(),
-            server_address: address,
+            discovery: None,
+            server_address: Some(address),
             bind_address: "127.0.0.1:0".parse()?,
             uca: None,
         };

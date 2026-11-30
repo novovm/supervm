@@ -3,7 +3,7 @@
 //! packet progress, so it cannot hold the transport receive loop hostage.
 use crate::endpoint_observation::ObservationSourcesV2;
 use crate::native_application::{
-    NativeApplicationDispatcherV1, NativeApplicationRouteV1, timing::HandshakeIo,
+    timing::HandshakeIo, NativeApplicationDispatcherV1, NativeApplicationRouteV1,
 };
 use crate::product_overlay::TransportIdentity;
 use crate::service_concurrency::{
@@ -299,6 +299,36 @@ pub(super) async fn serve_carrier(
     handshake: NativeCarrierHandshake,
     admission: Option<&super::admission::PrivateMailboxAdmission>,
 ) -> Result<()> {
+    serve_carrier_with_application(
+        stream,
+        key,
+        policy,
+        service,
+        stop,
+        permit,
+        concurrency,
+        authority,
+        handshake,
+        admission,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn serve_carrier_with_application(
+    stream: &mut CarrierStreamV1<'_>,
+    key: &TransportIdentity,
+    policy: ServicePeerPolicyV1<'_>,
+    service: &MailboxServiceV1,
+    stop: Arc<AtomicBool>,
+    permit: Arc<OwnedSemaphorePermit>,
+    concurrency: Option<Arc<ServiceConcurrencyV1>>,
+    authority: impl Fn() -> Result<()> + Copy + Sync,
+    handshake: NativeCarrierHandshake,
+    admission: Option<&super::admission::PrivateMailboxAdmission>,
+    application: Option<NativeApplicationRouteV1>,
+) -> Result<()> {
     ensure!(
         key.public_key().to_vec() == service.identity_public_key(),
         "native carrier and mailbox signer differ"
@@ -350,7 +380,10 @@ pub(super) async fn serve_carrier(
     check()?;
     // The Finished channel is bound to this exact carrier; do not establish a
     // second UDP handshake or substitute another peer's authentication result.
-    let (endpoint, pump) = NativeCarrierPump::attach_continuous_v7(stream, channel, vec![STREAM])?;
+    let streams = std::iter::once(STREAM)
+        .chain(application.iter().map(|route| route.stream))
+        .collect();
+    let (endpoint, pump) = NativeCarrierPump::attach_continuous_v7(stream, channel, streams)?;
     let transport = concurrency
         .as_ref()
         .map(|c| {
@@ -358,14 +391,21 @@ pub(super) async fn serve_carrier(
                 .context(NativeMailboxResourcesUnavailableV1)
         })
         .transpose()?;
-    serve_link(
-        mailbox_link_with_resources(endpoint, true, concurrency.as_ref(), transport.as_ref())?,
+    serve_link_with_application(
+        mailbox_link_with_application(
+            endpoint,
+            true,
+            concurrency.as_ref(),
+            transport.as_ref(),
+            application.as_ref(),
+        )?,
         Readiness::Carrier(pump),
         service,
         &stop,
         Admission::Carrier(permit),
         concurrency,
         check,
+        application.map(NativeApplicationDispatcherV1::borrowed),
         grant.as_ref(),
     )
     .await
@@ -382,6 +422,7 @@ pub struct NativeMailboxListenerV7 {
     wire_ceiling: Option<u64>,
     transport: Option<ServiceTransportPermitV1>,
     application: Option<NativeApplicationDispatcherV1>,
+    discovery: Option<crate::discovery_control::NativeLocatorDiscoveryV1>,
 }
 impl NativeMailboxListenerV7 {
     /// The caller advertises its actually reachable address. Binding does not
@@ -456,9 +497,8 @@ impl NativeMailboxListenerV7 {
         concurrency: Arc<ServiceConcurrencyV1>,
         peers: ObservationSourcesV2,
     ) -> Result<Self> {
-        let mut listener = Self::bind_adaptive(
-            listen, listen, key, stop, max_bytes_per_minute, concurrency,
-        )?;
+        let mut listener =
+            Self::bind_adaptive(listen, listen, key, stop, max_bytes_per_minute, concurrency)?;
         listener.observation = Some(listener.link.observe_listener_mapping(peers)?);
         Ok(listener)
     }
@@ -622,11 +662,33 @@ impl NativeMailboxListenerV7 {
             wire_ceiling: Some(max_bytes_per_minute),
             transport,
             application: application.map(NativeApplicationDispatcherV1::new),
+            discovery: None,
         })
     }
 
     pub(super) fn concurrency(&self) -> Option<Arc<ServiceConcurrencyV1>> {
         self.concurrency.clone()
+    }
+
+    pub fn with_application_discovery(
+        mut self,
+        config: crate::discovery_control::NativeLocatorDiscoveryV1,
+    ) -> Result<Self> {
+        ensure!(
+            self.application.is_some(),
+            "discovery requires the owner's application route"
+        );
+        config.validate()?;
+        self.discovery = Some(config);
+        Ok(self)
+    }
+    pub(super) fn application_route(&self) -> Option<NativeApplicationRouteV1> {
+        self.application
+            .as_ref()
+            .map(NativeApplicationDispatcherV1::route)
+    }
+    pub(super) fn discovery(&self) -> Option<crate::discovery_control::NativeLocatorDiscoveryV1> {
+        self.discovery.clone()
     }
 
     pub(super) fn uses_stop(&self, stop: &Arc<AtomicBool>) -> bool {

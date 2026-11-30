@@ -14,7 +14,6 @@ use novovm_network::{
 
 pub(super) type Pins = (u64, [u8; 32], [u8; 32]);
 type Lookup<'a> = Pin<Box<dyn Future<Output = Result<LookupResult>> + 'a>>;
-const TAG: &[u8; 8] = b"NVDISC01";
 #[cfg(test)]
 mod dial_tests;
 mod join;
@@ -801,54 +800,18 @@ async fn select(
     pins: Pins,
     instance: Option<[u8; 32]>,
 ) -> Result<[u8; 32]> {
-    let mut prefix = TAG.to_vec();
-    prefix.extend_from_slice(&pins.0.to_be_bytes());
-    prefix.extend_from_slice(&pins.1);
-    prefix.extend_from_slice(&pins.2);
-    let session = channel.session_id();
-    let frame = |payload| {
-        Frame::new(
-            Kind::Data,
-            session,
-            0,
-            u64::from_be_bytes(*TAG),
-            0,
-            0,
-            payload,
-        )
+    use novovm_network::discovery_control::{
+        select_native_locator_domain_v1, NativeLocatorSelectionMismatch,
     };
-    if let Some(instance) = instance {
-        let mut payload = prefix.clone();
-        payload.extend_from_slice(&instance);
-        stream
-            .write_frame(&encode_iroh_envelope_v1(
-                &channel.seal_novorudp_frame(&frame(payload))?,
-            )?)
-            .await?;
-    }
-    let wire = stream.read_frame().await?;
-    let decoded = channel
-        .open_novorudp_frame(&decode_iroh_envelope_v1(&wire).context(ServiceSelectionMismatch)?)
-        .context(ServiceSelectionMismatch)?;
-    ensure!(
-        decoded == frame(decoded.payload.clone())
-            && decoded.payload.len() == prefix.len() + 32
-            && decoded.payload.starts_with(&prefix),
-        ServiceSelectionMismatch
-    );
-    let remote: [u8; 32] = decoded.payload[prefix.len()..].try_into()?;
-    ensure!(
-        remote != [0; 32] && instance.is_none_or(|expected| expected == remote),
-        ServiceSelectionMismatch
-    );
-    if instance.is_none() {
-        stream
-            .write_frame(&encode_iroh_envelope_v1(
-                &channel.seal_novorudp_frame(&decoded)?,
-            )?)
-            .await?;
-    }
-    Ok(remote)
+    select_native_locator_domain_v1(stream, channel, pins, instance)
+        .await
+        .map_err(|error| {
+            if error.is::<NativeLocatorSelectionMismatch>() {
+                error.context(ServiceSelectionMismatch)
+            } else {
+                error
+            }
+        })
 }
 
 #[cfg(test)]

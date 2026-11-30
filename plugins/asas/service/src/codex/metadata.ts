@@ -26,6 +26,7 @@ export async function readCodexMetadata(rpc: Rpc, models: string[], effort: stri
         description: typeof row.description === 'string' ? row.description.slice(0, 2000) : '' });
     }
     if (!response.nextCursor) break;
+    if (page === 4) throw Error('Official model catalog pagination exceeds limit; not truncated');
     if (typeof response.nextCursor !== 'string' || response.nextCursor === cursor) throw Error('Invalid model cursor');
     cursor = response.nextCursor;
   }

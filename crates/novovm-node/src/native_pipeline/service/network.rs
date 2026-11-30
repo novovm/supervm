@@ -72,7 +72,7 @@ use tokio::sync::oneshot;
 const MAX_CONFIG: usize = 1024 * 1024;
 const SELECTOR: &[u8; 8] = b"NVCHAIN1";
 const OBJECT_ENTRY: &[u8; 8] = b"NVNETOB1";
-const DISCOVERY_ENTRY: &[u8; 8] = b"NVNETDS1";
+const DISCOVERY_ENTRY: &[u8; 8] = novovm_network::discovery_control::NATIVE_DISCOVERY_ENTRY;
 const RELAY_BYTES_PER_MINUTE: u64 =
     novovm_network::discovery_control::NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE;
 
@@ -639,7 +639,9 @@ async fn run(
     query_address: Option<SocketAddr>,
 ) -> Result<()> {
     let check_stop = stop.clone();
-    let mut carrier = config.carrier()?.with_service_concurrency(resources.clone());
+    let mut carrier = config
+        .carrier()?
+        .with_service_concurrency(resources.clone());
     // Same opt-in as the original delivery observer; no telemetry on normal IO.
     failures
         .carrier
