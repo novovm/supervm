@@ -82,8 +82,8 @@ pub struct ExecutionJournalV1 {
 }
 
 impl ExecutionJournalV1 {
-    #[cfg(test)]
-    pub(crate) fn from_direct_statement_commitments(
+    #[cfg(any(test, feature = "iroh-transport"))]
+    pub(in crate::native_pipeline) fn from_certified_statement(
         plan: NodeHash,
         post_state: NodeHash,
         receipts: NodeHash,

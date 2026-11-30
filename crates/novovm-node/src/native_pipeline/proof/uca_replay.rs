@@ -2,8 +2,8 @@
 //! A replay artifact carries the certified header and exact signed inputs/parent
 //! frontier. The consumer independently verifies consensus and executes the input.
 use super::{
-    capture_budget, plan_budget, wire, BatchContext, DirectNovFeePolicy, NovTransferPlan,
-    MAX_INPUT_BYTES, MAX_TRANSACTIONS,
+    capture_budget, plan_budget, wire, BatchContext, DirectNovFeePolicy, ExecutionJournalV1,
+    NovTransferPlan, MAX_INPUT_BYTES, MAX_TRANSACTIONS,
 };
 use crate::native_pipeline::{
     business::nov_transfer_batch::NovTransferBody,
@@ -75,21 +75,15 @@ impl<'a> ReplayBundle<'a> {
         header: &VerifiedHeader,
         library: &Path,
         library_sha256: &str,
-    ) -> Result<()> {
+    ) -> Result<ExecutionJournalV1> {
         ensure!(
             &self.input.context == header.execution_context(),
             "UCA replay input does not match the certified execution context"
         );
         let library = library.canonicalize()?;
         verify_library_digest(&library, library_sha256)?;
-        let selection = AoemLibrarySelection::new(
-            &library,
-            novovm_exec::AoemExecOpenOptions {
-                ingress_workers: Some(1),
-            },
-        )?;
+        let selection = AoemLibrarySelection::new(&library, Default::default())?;
         let verifier = selection.open_wire_facade()?.asset_spend_verifier_v3()?;
-        let mut compute = selection.open_compute()?;
         verify_library_digest(&library, library_sha256)?;
         let plan = prepare_plan(
             &verifier,
@@ -97,11 +91,16 @@ impl<'a> ReplayBundle<'a> {
             &self.input.raw,
             self.input.policy,
         )?;
-        let result = plan
-            .capture_witness(self.input.witness, capture_budget())?
-            .execute(&mut compute, Duration::from_secs(30))?;
+        // Authenticate the entire ordered plan before allowing peer-supplied
+        // witness bytes to consume the state-tree and execution owners.
+        let expected = header.bind_execution_plan(plan.plan())?;
+        let input = plan.capture_witness(self.input.witness, capture_budget())?;
+        let mut compute = selection.open_compute()?;
+        verify_library_digest(&library, library_sha256)?;
+        let result = input.execute(&mut compute, Duration::from_secs(30))?;
         let packet = PreparedCandidate::from_executed(result, PacketBudget::default())?;
-        header.check_replayed_candidate(&packet)
+        header.check_replayed_candidate(&packet)?;
+        Ok(expected)
     }
 }
 

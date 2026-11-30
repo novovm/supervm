@@ -83,7 +83,7 @@ pub fn verify_installed_uca_execution(
         );
     }
     verify_through_minimum(&verifier, &history, point, minimum, "UCA replay")?;
-    bundle.verify(&header, &library, &profile.library_sha256)?;
+    let execution_journal = bundle.verify(&header, &library, &profile.library_sha256)?;
     checkpoint_validity(minimum, wall_ms()?)?;
     use crate::native_pipeline::service::rpc::hex;
     Ok(serde_json::json!({
@@ -91,6 +91,7 @@ pub fn verify_installed_uca_execution(
         "height":point.height, "parent_height":parent.height,
         "block_hash":hex(&point.block_hash), "state_root":hex(&point.state_root),
         "receipt_batch_commitment":hex(&point.receipt_batch_commitment), "state_version":point.state_version,
+        "execution_journal_sha256": format!("{:x}", Sha256::digest(execution_journal.encode())),
     }))
 }
 
