@@ -1,0 +1,4 @@
+module NOVOVMUcaNative {
+    header "novovm_uca.h"
+    export *
+}

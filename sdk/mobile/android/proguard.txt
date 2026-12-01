@@ -1,0 +1,2 @@
+# Exact JNI class and method names are part of ABI 1.
+-keep class org.novovm.uca.UcaSdk { *; }
