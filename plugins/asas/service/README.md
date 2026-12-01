@@ -26,6 +26,8 @@ wraps Claude. B does not need Claude Code or A's model credentials.
 [Development and acceptance](docs/DEVELOPMENT.md) · [Operations](docs/OPERATIONS.md).
 [Platform AOEM Tool Contract and accepted ADRs](docs/AOEM-TOOL-CONTRACT.md) define
 the shared execution standard and prioritize real official Codex/Claude sharing.
+[Claude Code and ACODE interface matrix](docs/CLAUDE-ACODE-MATRIX.md) lists the
+protocol, negotiated project tools, approvals, and desktop mappings.
 These are development contracts, not a claim of completed cross-device delivery.
 Native host and synchronization instructions: [ASAS plugin](../README.md).
 Codex and Claude have separate engine identities and native sessions. The real
