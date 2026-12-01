@@ -1047,6 +1047,11 @@ fn run_mainline_privacy_capability_status_v1(params: &Value) -> Result<Value> {
         "capability_scope": "unverified_aoem_declarations_not_product_availability_or_proof_verification",
         "capability_source": capability_source,
         "privacy_query_proof_systems": [],
+        "native_nov_asset_privacy": {
+            "required_settlement": "confidential",
+            "current_settlement": "transparent_accounts",
+            "public_release_privacy_requirement_met": false,
+        },
         "declared_aoem_proof_systems": declared_proof_systems,
         "ringct": {
             "role": "confidential_amounts_and_membership",
@@ -11350,6 +11355,14 @@ mod tests {
         assert_eq!(out["proof_generation_performed"], false);
         assert_eq!(out["proof_verification_performed"], false);
         assert_eq!(out["capability_claims_verified"], false);
+        assert_eq!(
+            out["native_nov_asset_privacy"],
+            json!({
+                "required_settlement": "confidential",
+                "current_settlement": "transparent_accounts",
+                "public_release_privacy_requirement_met": false,
+            })
+        );
         assert_eq!(
             out["capability_scope"],
             "unverified_aoem_declarations_not_product_availability_or_proof_verification"
