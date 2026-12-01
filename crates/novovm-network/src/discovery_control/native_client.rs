@@ -14,7 +14,7 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 pub const NATIVE_DISCOVERY_ENTRY: &[u8; 8] = b"NVNETDS1";
 const TAG: &[u8; 8] = b"NVDISC01";
@@ -253,6 +253,37 @@ impl NativeLocatorDiscoveryV1 {
         identity: &TransportIdentity,
         target: &[u8],
     ) -> Result<PeerSignedRelayRecordV1> {
+        self.lookup_matching(scope, identity, target, |record| {
+            self.validate_service_routes(record).map(|()| true)
+        })
+        .await
+    }
+
+    /// Resolve a signed node-query route for an already trusted validator key.
+    pub async fn lookup_chain_query(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        target: &[u8],
+    ) -> Result<SocketAddr> {
+        let record = self
+            .lookup_matching(scope, identity, target, |record| {
+                Ok(
+                    super::native_chain_query_address(record)
+                        .is_ok_and(|address| address.is_some()),
+                )
+            })
+            .await?;
+        super::native_chain_query_address(&record)?.context("signed native query address missing")
+    }
+
+    async fn lookup_matching(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        target: &[u8],
+        accepts: impl Fn(&PeerSignedRelayRecordV1) -> Result<bool>,
+    ) -> Result<PeerSignedRelayRecordV1> {
         self.validate()?;
         ensure!(
             target.len() == MLDSA65_PUBLIC_KEY_BYTES,
@@ -265,8 +296,9 @@ impl NativeLocatorDiscoveryV1 {
             )
             .await
             {
-                self.validate_service_routes(&record)?;
-                return Ok(record);
+                if accepts(&record)? {
+                    return Ok(record);
+                }
             }
         }
         anyhow::bail!("pinned service has no current authenticated discovery locator")

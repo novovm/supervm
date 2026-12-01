@@ -54,7 +54,8 @@ pub struct ClientConfig {
     pub protocol: [u8; 32],
     pub validator_epoch: u64,
     pub validators: Vec<GenesisValidator>,
-    pub node: NativePeerConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<NativePeerConfig>,
     pub bind_addr: SocketAddr,
     /// Existing protected nonvalidator transport-purpose key. Raw keys are rejected.
     /// Never supply a validator signer, UCA management or ML-DSA spend key.
@@ -95,18 +96,20 @@ impl ClientConfig {
             self.genesis != [0; 32] && self.protocol != [0; 32],
             "missing pinned chain domain"
         );
-        ensure!(
-            self.node.address.port() != 0
-                && !self.node.address.ip().is_unspecified()
-                && !self.node.address.ip().is_multicast(),
-            "invalid pinned node endpoint"
-        );
-        ensure!(
-            self.validators
-                .iter()
-                .any(|v| v.public_key == self.node.public_key),
-            "target node absent from pinned validator set"
-        );
+        if let Some(node) = &self.node {
+            ensure!(
+                node.address.port() != 0
+                    && !node.address.ip().is_unspecified()
+                    && !node.address.ip().is_multicast(),
+                "invalid pinned node endpoint"
+            );
+            ensure!(
+                self.validators
+                    .iter()
+                    .any(|v| v.public_key == node.public_key),
+                "target node absent from pinned validator set"
+            );
+        }
         ensure!(
             self.validators
                 .iter()
@@ -202,17 +205,21 @@ impl ClientConfig {
         limits: LaneLimits,
         policy: NativeSendPolicy,
     ) -> Result<NativeApplicationClient> {
+        let node = self
+            .node
+            .as_ref()
+            .context("pinned node endpoint required")?;
         let validator = self
             .validators
             .iter()
-            .find(|validator| validator.public_key == self.node.public_key)
+            .find(|validator| validator.public_key == node.public_key)
             .context("target node lacks approved transport binding")?;
         NativeApplicationClient::connect(
             UdpSocket::bind(self.bind_addr)?,
             key,
             NativePeer {
                 key: validator.transport_public_key.clone(),
-                address: self.node.address,
+                address: node.address,
             },
             domain,
             native_decode_limits(MAX_ROWS, true),
@@ -647,10 +654,10 @@ mod tests {
             genesis: [1; 32],
             protocol: [2; 32],
             validator_epoch: 1,
-            node: NativePeerConfig {
+            node: Some(NativePeerConfig {
                 public_key: validators[0].public_key.clone(),
                 address: "127.0.0.1:9000".parse().unwrap(),
-            },
+            }),
             validators,
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             transport_key_file: "client.key".into(),
@@ -787,10 +794,10 @@ mod tests {
                 transport_public_key: transport.clone(),
                 weight: 1,
             }],
-            node: NativePeerConfig {
+            node: Some(NativePeerConfig {
                 public_key: public_key.clone(),
                 address: "127.0.0.1:9000".parse().unwrap(),
-            },
+            }),
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             transport_key_file: "client.key".into(),
             library: "qualified-aoem-not-loaded.dll".into(),
@@ -802,9 +809,9 @@ mod tests {
         config.timeout_ms = 30_001;
         assert!(config.domain(&client).is_err());
         config.timeout_ms = 5000;
-        config.node.public_key = client.clone();
+        config.node.as_mut().unwrap().public_key = client.clone();
         assert!(config.domain(&client).is_err());
-        config.node.public_key = public_key;
+        config.node.as_mut().unwrap().public_key = public_key;
         config.genesis = [0; 32];
         assert!(config.domain(&client).is_err());
     }

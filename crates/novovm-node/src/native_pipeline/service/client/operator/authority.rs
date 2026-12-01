@@ -39,9 +39,62 @@ struct NumberPolicy {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NumberedConfig {
+struct AuthorityConfig {
     native: ClientConfig,
-    v8: NumberPolicy,
+    #[serde(default)]
+    v8: Option<NumberPolicy>,
+    #[cfg(feature = "iroh-transport")]
+    #[serde(default)]
+    discovery: Option<novovm_network::discovery_control::NativeLocatorDiscoveryV1>,
+}
+
+#[cfg(feature = "iroh-transport")]
+fn resolve_query_peer(
+    runtime: &tokio::runtime::Runtime,
+    discovery: &novovm_network::discovery_control::NativeLocatorDiscoveryV1,
+    config: &ClientConfig,
+    identity: &TransportIdentity,
+) -> Result<NativePeerConfig> {
+    use novovm_network::iroh_transport::{IrohControlV1, IrohEndpointOwnerV1};
+    let validators = config.validators.clone();
+    let lookup = discovery.clone();
+    let identity = identity.clone();
+    let budget = Duration::from_millis(config.timeout_ms.min(8000));
+    runtime.block_on(async {
+        tokio::time::timeout(budget, async {
+            let owner = IrohEndpointOwnerV1::bind(discovery.carrier_config()?, || Ok(())).await?;
+            let result = owner
+                .with_operation(
+                    IrohControlV1::new(Instant::now() + budget, || Ok(()))?,
+                    |scope| {
+                        Box::pin(async move {
+                            for validator in validators {
+                                if let Ok(address) = lookup
+                                    .lookup_chain_query(
+                                        scope,
+                                        &identity,
+                                        &validator.transport_public_key,
+                                    )
+                                    .await
+                                {
+                                    return Ok(NativePeerConfig {
+                                        public_key: validator.public_key,
+                                        address,
+                                    });
+                                }
+                            }
+                            anyhow::bail!("no signed original validator query route")
+                        })
+                    },
+                )
+                .await;
+            let closed = owner.close().await;
+            let peer = result?;
+            closed?;
+            Ok::<_, anyhow::Error>(peer)
+        })
+        .await?
+    })
 }
 
 #[cfg(feature = "iroh-transport")]
@@ -187,21 +240,55 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         format!("{:x}", Sha256::digest(&bytes)) == expected_sha256,
         "authority profile digest mismatch"
     );
-    let (config, number_policy) = match serde_json::from_slice::<ClientConfig>(&bytes) {
-        Ok(config) => (config, None),
-        Err(_) => {
-            let NumberedConfig { native, v8 } = serde_json::from_slice(&bytes)?;
-            ensure!(
-                cfg!(feature = "iroh-transport"),
-                "numbered UCA requires native proof verification"
-            );
-            ensure!(
-                v8.profile.is_absolute() && v8.proof_directory.is_absolute(),
-                "explicit V8 authority paths required"
-            );
-            (native, Some(v8))
-        }
+    let AuthorityConfig {
+        native: config,
+        v8: number_policy,
+        #[cfg(feature = "iroh-transport")]
+        discovery,
+    } = match serde_json::from_slice::<ClientConfig>(&bytes) {
+        Ok(native) => AuthorityConfig {
+            native,
+            v8: None,
+            #[cfg(feature = "iroh-transport")]
+            discovery: None,
+        },
+        Err(_) => serde_json::from_slice(&bytes)?,
     };
+    #[cfg(feature = "iroh-transport")]
+    let runtime = discovery
+        .as_ref()
+        .map(|discovery| {
+            ensure!(
+                config.node.is_none()
+                    && discovery.pins() == (config.chain_id, config.genesis, config.protocol),
+                "authority discovery requires matching chain pins and no fixed query endpoint"
+            );
+            discovery.validate()?;
+            Ok::<_, anyhow::Error>(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?,
+            )
+        })
+        .transpose()?;
+    #[cfg(feature = "iroh-transport")]
+    let needs_fixed_node = discovery.is_none();
+    #[cfg(not(feature = "iroh-transport"))]
+    let needs_fixed_node = true;
+    ensure!(
+        !needs_fixed_node || config.node.is_some(),
+        "fixed authority requires a pinned query endpoint"
+    );
+    if let Some(v8) = &number_policy {
+        ensure!(
+            cfg!(feature = "iroh-transport"),
+            "numbered UCA requires native proof verification"
+        );
+        ensure!(
+            v8.profile.is_absolute() && v8.proof_directory.is_absolute(),
+            "explicit V8 authority paths required"
+        );
+    }
     #[cfg(feature = "iroh-transport")]
     let mut verifier = None;
     let (identity, domain) = config.identity(path.parent().context("authority directory")?)?;
@@ -267,7 +354,19 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                 }
                 None => {
                     trace("start_query_handshake");
-                    client.insert(config.connect(identity.clone(), domain.clone())?)
+                    let open = || {
+                        #[cfg(feature = "iroh-transport")]
+                        if let (Some(runtime), Some(discovery)) = (&runtime, &discovery) {
+                            trace("start_signed_query_discovery");
+                            let mut selected = config.clone();
+                            selected.node =
+                                Some(resolve_query_peer(runtime, discovery, &config, &identity)?);
+                            trace("signed_query_peer_resolved");
+                            return selected.connect(identity.clone(), domain.clone());
+                        }
+                        config.connect(identity.clone(), domain.clone())
+                    };
+                    client.insert(open()?)
                 }
             };
             let view = observe(

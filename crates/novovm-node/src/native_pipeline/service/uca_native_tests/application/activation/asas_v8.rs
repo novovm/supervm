@@ -2,9 +2,9 @@
 use super::*;
 use crate::native_pipeline::{
     proof::uca_authority::UcaAuthorityClaimV1,
-    service::client::operator::{ClientConfig, receipt_proof::FinalityVerifier},
+    service::client::operator::{receipt_proof::FinalityVerifier, ClientConfig},
 };
-use novovm_adapter_api::{UcaKeyAlgo, uca_key_binding::derive_primary_key_ref_from_binding_v1};
+use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
 use novovm_protocol::{asas_login::application_id, uca_number::UcaOriginV1};
 use std::{
     fs,
@@ -103,10 +103,9 @@ impl Lab<'_> {
             },
         )?;
         let view = grant_views(self.nodes, self.clients, selector, height)?;
-        assert!(
-            view.iter()
-                .all(|row| row.permits_device_at_observed_height(selector, revision))
-        );
+        assert!(view
+            .iter()
+            .all(|row| row.permits_device_at_observed_height(selector, revision)));
         let claim = UcaAuthorityClaimV1::DeviceGrant {
             selector: selector.clone(),
             revision,
@@ -173,10 +172,10 @@ pub(super) fn exercise(mut lab: Lab<'_>) -> Result<()> {
         protocol: genesis.protocol_commitment,
         validator_epoch: genesis.validator_epoch,
         validators: genesis.validators.clone(),
-        node: NativePeerConfig {
+        node: Some(NativePeerConfig {
             public_key: genesis.validators[0].public_key.clone(),
             address: lab.config.udp_addr,
-        },
+        }),
         bind_addr: "127.0.0.1:0".parse()?,
         transport_key_file: observer_key,
         library: lab.config.library.clone(),

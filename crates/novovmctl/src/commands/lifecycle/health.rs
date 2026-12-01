@@ -892,10 +892,10 @@ mod tests {
                 genesis: [1; 32],
                 protocol: [2; 32],
                 validator_epoch: 1,
-                node: NativePeerConfig {
+                node: Some(NativePeerConfig {
                     public_key: validators[0].public_key.clone(),
                     address: "127.0.0.1:41050".parse().unwrap(),
-                },
+                }),
                 validators,
                 bind_addr: "127.0.0.1:0".parse().unwrap(),
                 transport_key_file: "not-read.key".into(),
@@ -908,8 +908,11 @@ mod tests {
             assert!(bytes.len() < MAX_CLIENT_CONFIG_BYTES);
             std::fs::write(&path, &bytes).unwrap();
             let observed = probes.client_identity(&path).unwrap();
-            assert_eq!(observed.node.public_key, config.node.public_key);
-            assert_eq!(observed.node.address, config.node.address);
+            assert_eq!(
+                observed.node.public_key,
+                config.node.as_ref().unwrap().public_key
+            );
+            assert_eq!(observed.node.address, config.node.as_ref().unwrap().address);
             assert_eq!(observed.chain_id, config.chain_id);
             assert!(!root.join("not-read.key").exists());
         }
