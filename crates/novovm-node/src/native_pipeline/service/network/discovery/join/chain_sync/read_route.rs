@@ -13,7 +13,7 @@ pub(super) fn boxed_read<F: std::future::Future>(
     Box::pin(create())
 }
 
-pub(super) struct ReadRoute {
+pub(crate) struct ReadRoute {
     address: IrohAddressV1,
     relay_only: Option<IrohConfigV1>,
     expires_at_ms: u64,
@@ -54,10 +54,32 @@ impl ReadRoute {
         })
     }
 
-    pub(super) async fn run<T>(
+    pub(crate) fn native_address(
+        &self,
+        record: &PeerSignedRelayRecordV1,
+    ) -> Result<Option<SocketAddr>> {
+        if self.relay_only.is_none() {
+            novovm_network::discovery_control::native_chain_query_address(record)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) async fn run<T>(
         self,
         fixed_scope: &IrohScopeV1,
         budget: Option<Duration>,
+        operation: impl AsyncFnOnce(&IrohScopeV1, IrohAddressV1) -> Result<T>,
+    ) -> Result<T> {
+        self.run_with_owner(fixed_scope, budget, None, operation)
+            .await
+    }
+
+    pub(crate) async fn run_with_owner<T>(
+        self,
+        fixed_scope: &IrohScopeV1,
+        budget: Option<Duration>,
+        relay_owner: Option<&tokio::sync::OnceCell<IrohEndpointOwnerV1>>,
         operation: impl AsyncFnOnce(&IrohScopeV1, IrohAddressV1) -> Result<T>,
     ) -> Result<T> {
         let remaining = self.expires_at_ms.saturating_sub(wall_ms()?);
@@ -73,6 +95,19 @@ impl ReadRoute {
         // hole-punch upgrade. The restricted owner has no IP transport at all.
         let lease = Duration::from_millis(remaining);
         let deadline = Instant::now() + budget.unwrap_or(lease).min(lease);
+        if let Some(relay_owner) = relay_owner {
+            let owner = tokio::time::timeout_at(
+                deadline.into(),
+                relay_owner.get_or_try_init(|| bind_carrier(config)),
+            )
+            .await??;
+            return owner
+                .with_relay_only_service_v1(async |scope| {
+                    let query = boxed_read(|| operation(scope, self.address));
+                    tokio::time::timeout_at(deadline.into(), query).await?
+                })
+                .await;
+        }
         let owner =
             tokio::time::timeout_at(deadline.into(), boxed_read(|| bind_carrier(config))).await??;
         let result = boxed_read(|| {

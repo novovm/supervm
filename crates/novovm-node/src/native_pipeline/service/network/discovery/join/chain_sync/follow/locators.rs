@@ -128,6 +128,23 @@ impl Locators {
             .filter_map(|key| self.fixed.get(key))
     }
 
+    pub(super) fn signed_query_candidates<'a>(
+        &'a self,
+        profile: &'a Profile,
+        client_key: &[u8],
+        now: u64,
+    ) -> Vec<&'a PeerSignedRelayRecordV1> {
+        let lookups = InstalledLookups::new(profile);
+        self.fixed(profile)
+            .chain(
+                self.public
+                    .values()
+                    .filter(|record| lookups.accepts_public_reader(record, client_key)),
+            )
+            .filter(|record| record.expires_at_ms > now)
+            .collect()
+    }
+
     pub(super) fn candidates<'a>(
         &'a self,
         profile: &'a Profile,

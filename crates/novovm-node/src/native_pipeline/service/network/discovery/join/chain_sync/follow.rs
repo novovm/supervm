@@ -21,6 +21,19 @@ use native_round::NativeRound;
 const POLL: Duration = Duration::from_secs(2);
 const RECOVER_NATIVE: Duration = Duration::from_secs(6);
 const IROH_SUCCESSOR_BUDGET: Duration = Duration::from_secs(10);
+pub(super) fn signed_followed_query_locators(
+    cache: &Path,
+    profile: &Profile,
+    identity: &TransportIdentity,
+) -> Result<Vec<(PeerSignedRelayRecordV1, ReadRoute)>> {
+    let locators = Locators::open(cache.join("peer-locators.json"), profile, identity)?;
+    locators
+        .signed_query_candidates(profile, identity.public_key(), wall_ms()?)
+        .into_iter()
+        .map(|record| Ok((record.clone(), ReadRoute::new(record, profile)?)))
+        .collect()
+}
+
 const FOLLOW_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 pub fn follow_installed_state(path: &Path, profile_sha256: Option<&str>) -> Result<()> {

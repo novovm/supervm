@@ -310,6 +310,10 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         InstalledUcaAuthority::open_with_state_dir(&state.profile, &state.profile_sha256, &state.state_dir)
             .map(|authority| std::rc::Rc::new(std::cell::RefCell::new(authority)))
     }).transpose()?;
+    #[cfg(feature = "iroh-transport")]
+    let followed_relay = std::rc::Rc::new(
+        tokio::sync::OnceCell::<novovm_network::iroh_transport::IrohEndpointOwnerV1>::new(),
+    );
     let (identity, domain) = config.identity(path.parent().context("authority directory")?)?;
     // The pipe may sit idle before ASAS sees its first login. Start the
     // bounded native handshake only once there is a verified read to serve.
@@ -328,6 +332,10 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         let mut bytes = Vec::new();
         let n = (&mut input).take(4097).read_until(b'\n', &mut bytes)?;
         if n == 0 {
+            #[cfg(feature = "iroh-transport")]
+            if let Some((runtime, relay)) = runtime.as_ref().zip(followed_relay.get()) {
+                runtime.block_on(relay.close())?;
+            }
             return Ok(());
         }
         ensure!(
@@ -364,6 +372,7 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                         &identity,
                         &domain,
                         local.clone(),
+                        followed_relay.clone(),
                         request.selector.clone(),
                     )?)
                 }
@@ -435,6 +444,7 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                             &identity,
                             &domain,
                             local.clone(),
+                            followed_relay.clone(),
                             selector,
                         )?
                         .1

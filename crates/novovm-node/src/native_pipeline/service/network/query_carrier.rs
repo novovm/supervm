@@ -431,7 +431,7 @@ pub(crate) struct QuerySession<'a> {
 }
 
 impl QuerySession<'static> {
-    pub(super) fn connect_native(
+    pub(crate) fn connect_native(
         identity: TransportIdentity,
         node: novovm_network::novorudp::endpoint::NativePeer,
         domain: MessageDomain,

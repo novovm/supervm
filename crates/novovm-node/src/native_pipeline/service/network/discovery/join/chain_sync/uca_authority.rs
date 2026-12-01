@@ -90,6 +90,7 @@ struct AcceptedHead {
 /// requests to reuse Halo2 verification keys. Every request rechecks the header,
 /// local high-water mark, wall clock and exact relying-party claim.
 pub struct InstalledUcaAuthority {
+    profile: super::Profile,
     cache: PathBuf,
     verifier: FinalityVerifier,
     anchor: ParentPoint,
@@ -124,6 +125,7 @@ impl InstalledUcaAuthority {
         let (facade, signatures) =
             load_qualified_facade_and_verifier(&library, &profile.library_sha256)?;
         Ok(Self {
+            profile,
             cache,
             verifier: FinalityVerifier::new(&domain, signatures),
             anchor,
@@ -405,8 +407,12 @@ impl InstalledUcaAuthority {
         let height = self.latest_cached_height()?;
         let header = self.local_header(height)?;
         let policy = EvidencePolicy::Current(None);
-        let certified =
-            self.certified_head((selector.chain_id, selector.genesis), height, policy, &header)?;
+        let certified = self.certified_head(
+            (selector.chain_id, selector.genesis),
+            height,
+            policy,
+            &header,
+        )?;
         let source = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
         let grant = crate::native_pipeline::proof::uca_authority::current_device_grant(
             &source,
@@ -417,6 +423,22 @@ impl InstalledUcaAuthority {
         self.confirm_fresh_head(certified, policy, &header)?;
         self.last_accepted = Some(certified);
         Ok(grant)
+    }
+
+    pub(crate) fn followed_query_locators(
+        &self,
+        identity: &novovm_network::product_overlay::TransportIdentity,
+    ) -> Result<
+        Vec<(
+            novovm_network::product_directory::PeerSignedRelayRecordV1,
+            super::ReadRoute,
+        )>,
+    > {
+        super::follow::signed_followed_query_locators(&self.cache, &self.profile, identity)
+    }
+
+    pub(crate) fn authenticated_grant_block_hash(&self) -> Option<[u8; 32]> {
+        self.last_accepted.map(|head| head.point.block_hash)
     }
 
     pub(crate) fn latest_cached_height(&self) -> Result<NonZeroU64> {
