@@ -50,6 +50,8 @@ pub use discovery_bootstrap::run_discovery_bootstrap;
 mod observation;
 mod probe;
 mod query_carrier;
+#[cfg(feature = "iroh-transport")]
+pub(crate) use query_carrier::{connect_route, QuerySession};
 #[cfg(test)]
 pub(super) use query_carrier::test_same_identity_reconnect;
 mod relay;

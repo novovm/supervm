@@ -345,7 +345,7 @@ pub(super) async fn connect<'a>(
     connect_route(scope, &route, &locator.relay_public_key, identity, domain).await
 }
 
-pub(super) async fn connect_route<'a>(
+pub(crate) async fn connect_route<'a>(
     scope: &'a IrohScopeV1,
     route: &IrohAddressV1,
     peer: &[u8],
@@ -425,7 +425,7 @@ pub(super) async fn prove_novonet_device_pair(
     query_admission_exchange::exchange(stream, channel, identity).await
 }
 
-pub(super) struct QuerySession<'a> {
+pub(crate) struct QuerySession<'a> {
     client: NativeApplicationClient,
     pump: Option<NativeCarrierPump<'a>>,
 }
@@ -448,7 +448,7 @@ impl QuerySession<'static> {
 }
 
 impl<'a> QuerySession<'a> {
-    pub(super) fn attach(
+    pub(crate) fn attach(
         stream: &'a mut CarrierStreamV1<'_>,
         channel: novovm_network::transport_binding::BoundSecureChannelV1,
         domain: MessageDomain,
@@ -462,7 +462,7 @@ impl<'a> QuerySession<'a> {
         })
     }
 
-    pub(super) async fn query(&mut self, selector: wire::Query) -> Result<Answer> {
+    pub(crate) async fn query(&mut self, selector: wire::Query) -> Result<Answer> {
         self.query_until(selector, query_deadline()).await
     }
 

@@ -277,6 +277,18 @@ impl NativeLocatorDiscoveryV1 {
         super::native_chain_query_address(&record)?.context("signed native query address missing")
     }
 
+    /// A pinned validator uses the chain-query carrier, not the ASAS mailbox.
+    pub async fn lookup_original_chain_carrier(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        target: &[u8],
+    ) -> Result<PeerSignedRelayRecordV1> {
+        self.lookup_matching(scope, identity, target, |record| {
+            Ok(crate::product_service_lease::IrohServiceEndpointV1::from_record(record).is_ok())
+        })
+        .await
+    }
     async fn lookup_matching(
         &self,
         scope: &IrohScopeV1,
