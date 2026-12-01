@@ -22,12 +22,26 @@ for target in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
             --target "$target" --lib --crate-type staticlib
 done
 
+# Some Rust archives carry newer LLVM bitcode than Xcode's lipo can read.
+# The target machine-code objects already contain everything used by iOS.
+for target in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
+    archive="$CARGO_TARGET_DIR/$target/release/libnovovm_uca_sdk.a"
+    if xcrun --find bitcode_strip >/dev/null 2>&1; then
+        xcrun bitcode_strip "$archive" -r -o "$out/libnovovm_uca_sdk-$target.a"
+    elif command -v llvm-objcopy >/dev/null 2>&1; then
+        llvm-objcopy --remove-section=__LLVM,__bitcode --remove-section=__LLVM,__cmdline \
+            "$archive" "$out/libnovovm_uca_sdk-$target.a"
+    else
+        cp "$archive" "$out/libnovovm_uca_sdk-$target.a"
+    fi
+done
+
 xcrun lipo -create \
-    "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/release/libnovovm_uca_sdk.a" \
-    "$CARGO_TARGET_DIR/x86_64-apple-ios/release/libnovovm_uca_sdk.a" \
+    "$out/libnovovm_uca_sdk-aarch64-apple-ios-sim.a" \
+    "$out/libnovovm_uca_sdk-x86_64-apple-ios.a" \
     -output "$out/libnovovm_uca_sdk-simulator.a"
 xcodebuild -create-xcframework \
-    -library "$CARGO_TARGET_DIR/aarch64-apple-ios/release/libnovovm_uca_sdk.a" -headers "$sdk/include" \
+    -library "$out/libnovovm_uca_sdk-aarch64-apple-ios.a" -headers "$sdk/include" \
     -library "$out/libnovovm_uca_sdk-simulator.a" -headers "$sdk/include" \
     -output "$product"
 cp "$sdk/apple/NOVOVMUca.swift" "$out/NOVOVMUca.swift"
