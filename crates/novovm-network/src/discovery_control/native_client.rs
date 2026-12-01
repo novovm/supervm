@@ -243,7 +243,11 @@ impl NativeLocatorDiscoveryV1 {
         } else {
             None
         };
-        client.close().await?;
+        if found.is_some() {
+            finish_verified_locator_lookup(client.close()).await?;
+        } else {
+            client.close().await?;
+        }
         Ok(found)
     }
     /// Re-run for each new connection; cached IPs never replace the target key.
@@ -406,9 +410,36 @@ impl NativeLocatorDiscoveryV1 {
     }
 }
 
+// The signed record is complete before the directory's closing handshake.
+async fn finish_verified_locator_lookup(
+    close: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    match tokio::time::timeout(Duration::from_millis(100), close).await {
+        Ok(Err(error)) if !is_service_transport_failure(&error) => Err(error),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn verified_locator_lookup_survives_slow_or_interrupted_close() -> Result<()> {
+        finish_verified_locator_lookup(std::future::pending()).await?;
+        finish_verified_locator_lookup(async {
+            Err(DiscoveryServiceTransportFailure(anyhow::anyhow!("transport closed")).into())
+        })
+        .await?;
+
+        let error = finish_verified_locator_lookup(async {
+            Err(anyhow::anyhow!("invalid discovery close"))
+        })
+        .await
+        .expect_err("unexpected authenticated reply must still fail");
+        assert_eq!(error.to_string(), "invalid discovery close");
+        Ok(())
+    }
     #[test]
     fn discovery_requires_approved_bootstrap_and_does_not_infer_target_trust() -> Result<()> {
         let config = NativeLocatorDiscoveryV1 {
