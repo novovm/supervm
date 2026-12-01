@@ -3,16 +3,17 @@
 //! supplies the fees authorized by its active business policy.
 
 use crate::native_pipeline::execution::plan::{
-    BatchContext, BatchPlan, OwnedBatchInput, PlanBudget,
+    BatchContext, BatchPlan, OwnedBatchInput, PlanBudget, UnpublishedBatchEffects,
 };
 use crate::native_pipeline::state::{
     frontier::{CaptureBudget, DeclaredAccess},
-    tree::{NodeHash, StateNodeReader},
+    tree::{read_state_value, NodeHash, StateChange, StateNodeReader},
 };
 use anyhow::{ensure, Context, Result};
 use novovm_exec::resident::classic_privacy::{
-    PublicTransaction, RingMember, TrustedRing, VerificationContext, VerifiedTransaction,
-    MAX_BATCH_TRANSACTIONS, MAX_INPUTS, MAX_TRANSACTION_BYTES, RING_SIZE,
+    PublicOutput, PublicTransaction, RingMember, TrustedRing, VerificationContext,
+    VerifiedTransaction, MAX_BATCH_TRANSACTIONS, MAX_INPUTS, MAX_OUTPUTS, MAX_TRANSACTION_BYTES,
+    RING_SIZE,
 };
 use novovm_exec::AoemExecFacade;
 use sha2::{Digest, Sha256};
@@ -21,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const SPEND_DOMAIN: &[u8] = b"novovm/native-nov/confidential-spend/v1\0";
 const OUTPUT_KEY: &[u8] = b"novovm/native-nov/confidential-output/v1\0";
 const SPENT_KEY: &[u8] = b"novovm/native-nov/confidential-spent/v1\0";
+const NEXT_OUTPUT_KEY: &[u8] = b"novovm/native-nov/confidential-next-output/v1\0";
 
 /// Hints for locating parent inputs. AOEM checks the indices against the signed
 /// transaction, and the host checks the images against AOEM's verified results.
@@ -32,6 +34,8 @@ pub struct SpendInputHint {
 pub struct SpendCandidate {
     pub signed_transaction: Vec<u8>,
     pub inputs: Vec<SpendInputHint>,
+    /// Bounds state capture. The proof must confirm this exact count.
+    pub output_count: usize,
 }
 
 /// Chain-stable transaction domain. Bind genesis, not an individual block, so
@@ -52,11 +56,28 @@ fn spent_key(domain: &NodeHash, image: &NodeHash) -> Vec<u8> {
     [SPENT_KEY, domain.as_slice(), image.as_slice()].concat()
 }
 
+fn next_output_key(domain: &NodeHash) -> Vec<u8> {
+    [NEXT_OUTPUT_KEY, domain.as_slice()].concat()
+}
+
+fn read_next_output(bytes: Option<&[u8]>) -> Result<u64> {
+    let bytes = bytes.context("confidential NOV output index is not initialized")?;
+    Ok(u64::from_be_bytes(
+        bytes
+            .try_into()
+            .context("invalid confidential NOV output index")?,
+    ))
+}
+
 /// A plan can only read state needed to verify its exact ordered transactions.
 pub struct SpendPlan {
-    batch: BatchPlan,
+    context: BatchContext,
+    budget: PlanBudget,
     domain: NodeHash,
-    inputs: Vec<Vec<SpendInputHint>>,
+    candidates: Vec<SpendCandidate>,
+    reads: BTreeSet<Vec<u8>>,
+    images: BTreeSet<NodeHash>,
+    output_count: usize,
 }
 
 impl SpendPlan {
@@ -73,11 +94,26 @@ impl SpendPlan {
         let domain = spend_domain(context.chain_id, context.genesis_config_commitment);
         let mut read_keys = BTreeSet::new();
         let mut images = BTreeSet::new();
+        let mut body_bytes = 0usize;
+        let mut output_count = 0usize;
         for candidate in &candidates {
             ensure!(
                 (1..=MAX_TRANSACTION_BYTES).contains(&candidate.signed_transaction.len())
+                    && candidate.signed_transaction.len() <= budget.transaction_bytes
                     && (1..=MAX_INPUTS).contains(&candidate.inputs.len()),
                 "confidential NOV transaction size or input count is outside the verification bounds"
+            );
+            ensure!(
+                (2..=MAX_OUTPUTS).contains(&candidate.output_count),
+                "invalid confidential NOV output count"
+            );
+            output_count += candidate.output_count;
+            body_bytes = body_bytes
+                .checked_add(candidate.signed_transaction.len())
+                .context("confidential NOV body size overflow")?;
+            ensure!(
+                body_bytes <= budget.body_bytes,
+                "confidential NOV body budget exceeded"
             );
             for input in &candidate.inputs {
                 ensure!(
@@ -91,7 +127,6 @@ impl SpendPlan {
                     images.insert(input.key_image),
                     "duplicate confidential NOV key image"
                 );
-                read_keys.insert(spent_key(&domain, &input.key_image));
                 read_keys.extend(
                     input
                         .output_indices
@@ -99,28 +134,19 @@ impl SpendPlan {
                         .map(|&index| output_key(&domain, index)),
                 );
                 ensure!(
-                    read_keys.len() <= budget.access_keys,
+                    read_keys.len() + images.len() + output_count + 1 <= budget.access_keys,
                     "confidential NOV read budget exceeded"
                 );
             }
         }
-        let declarations = read_keys
-            .into_iter()
-            .map(|key| DeclaredAccess {
-                key,
-                may_put: false,
-                may_delete: false,
-            })
-            .collect();
-        let (transactions, inputs) = candidates
-            .into_iter()
-            .map(|row| (row.signed_transaction, row.inputs))
-            .unzip();
-        let batch = BatchPlan::new(context, transactions, declarations, budget)?;
         Ok(Self {
-            batch,
+            context,
+            budget,
             domain,
-            inputs,
+            candidates,
+            reads: read_keys,
+            images,
+            output_count,
         })
     }
 
@@ -129,10 +155,61 @@ impl SpendPlan {
         source: &dyn StateNodeReader,
         budget: CaptureBudget,
     ) -> Result<CapturedSpends> {
+        let cursor_key = next_output_key(&self.domain);
+        let cursor = read_state_value(source, self.context.parent_state_root, &cursor_key)?;
+        let first_output = read_next_output(cursor.as_deref())?;
+        let end_output = first_output
+            .checked_add(self.output_count as u64)
+            .context("confidential NOV output index exhausted")?;
+        ensure!(
+            self.candidates
+                .iter()
+                .flat_map(|candidate| &candidate.inputs)
+                .all(|hint| hint.output_indices[RING_SIZE - 1] < first_output),
+            "confidential NOV ring index is outside the parent output range"
+        );
+        let writes = self
+            .images
+            .iter()
+            .map(|image| spent_key(&self.domain, image))
+            .chain((first_output..end_output).map(|index| output_key(&self.domain, index)))
+            .chain(std::iter::once(cursor_key));
+        let declarations = self
+            .reads
+            .into_iter()
+            .map(|key| DeclaredAccess {
+                key,
+                may_put: false,
+                may_delete: false,
+            })
+            .chain(writes.map(|key| DeclaredAccess {
+                key,
+                may_put: true,
+                may_delete: false,
+            }))
+            .collect();
+        let mut transactions = Vec::with_capacity(self.candidates.len());
+        let mut hints = Vec::with_capacity(self.candidates.len());
+        let mut output_counts = Vec::with_capacity(self.candidates.len());
+        for candidate in self.candidates {
+            transactions.push(candidate.signed_transaction);
+            hints.push(candidate.inputs);
+            output_counts.push(candidate.output_count);
+        }
+        let batch = BatchPlan::new(self.context, transactions, declarations, self.budget)?;
+        let input = batch.capture(source, budget)?;
+        ensure!(
+            read_next_output(input.read(&next_output_key(&self.domain))?.as_deref())?
+                == first_output,
+            "captured confidential NOV output index differs from parent"
+        );
         Ok(CapturedSpends {
-            input: self.batch.capture(source, budget)?,
+            input,
             domain: self.domain,
-            hints: self.inputs,
+            hints,
+            output_counts,
+            first_output,
+            end_output,
         })
     }
 }
@@ -141,6 +218,9 @@ pub struct CapturedSpends {
     input: OwnedBatchInput,
     domain: NodeHash,
     hints: Vec<Vec<SpendInputHint>>,
+    output_counts: Vec<usize>,
+    first_output: u64,
+    end_output: u64,
 }
 
 impl CapturedSpends {
@@ -154,6 +234,12 @@ impl CapturedSpends {
             .collect();
         let values = self.input.read_many(&keys)?;
         let rows: BTreeMap<_, _> = keys.into_iter().zip(values).collect();
+        for index in self.first_output..self.end_output {
+            ensure!(
+                matches!(rows.get(&output_key(&self.domain, index)), Some(None)),
+                "confidential NOV next output index would overwrite a parent output"
+            );
+        }
 
         self.hints.iter().map(|transaction| {
             transaction.iter().map(|input| {
@@ -202,35 +288,111 @@ impl CapturedSpends {
             })
             .collect();
         let verified = runtime.verify_classic_privacy(&requests)?;
-        for (proof, inputs) in verified.iter().zip(self.hints) {
+        for ((proof, inputs), output_count) in
+            verified.iter().zip(&self.hints).zip(&self.output_counts)
+        {
             ensure!(
                 proof
                     .key_images()
                     .iter()
                     .copied()
-                    .eq(inputs.into_iter().map(|input| input.key_image)),
+                    .eq(inputs.iter().map(|input| input.key_image)),
                 "confidential NOV key images differ from the checked parent reads"
+            );
+            ensure!(
+                proof.outputs().len() == *output_count,
+                "confidential NOV verified output count differs from captured plan"
             );
         }
         Ok(VerifiedSpends {
-            input: self.input,
+            captured: self,
             verified,
+            expected_fees: expected_fees.to_vec(),
         })
+    }
+
+    fn stage_verified_records<'a>(
+        self,
+        verified: impl Iterator<Item = (NodeHash, &'a [NodeHash], &'a [PublicOutput])>,
+    ) -> Result<UnpublishedBatchEffects> {
+        let mut next = self.first_output;
+        let mut changes = Vec::new();
+        for (transaction_hash, images, outputs) in verified {
+            for image in images {
+                changes.push(StateChange::Put {
+                    key: spent_key(&self.domain, image),
+                    value: transaction_hash.to_vec(),
+                });
+            }
+            for output in outputs {
+                let key = output_key(&self.domain, next);
+                let value = [output.public_key, output.commitment].concat();
+                changes.push(StateChange::Put { key, value });
+                next = next
+                    .checked_add(1)
+                    .context("confidential NOV output index exhausted")?;
+            }
+        }
+        ensure!(
+            next == self.end_output,
+            "confidential NOV output count changed during staging"
+        );
+        changes.push(StateChange::Put {
+            key: next_output_key(&self.domain),
+            value: next.to_be_bytes().to_vec(),
+        });
+        self.input.stage(&changes)
     }
 }
 
 pub struct VerifiedSpends {
-    input: OwnedBatchInput,
+    captured: CapturedSpends,
     verified: Vec<VerifiedTransaction>,
+    expected_fees: Vec<u64>,
 }
 
 impl VerifiedSpends {
     pub fn plan(&self) -> &BatchPlan {
-        self.input.plan()
+        self.captured.input.plan()
     }
 
     pub fn transactions(&self) -> &[VerifiedTransaction] {
         &self.verified
+    }
+
+    /// Stage spends, new commitments and the output cursor as one tree update.
+    /// The original-chain owner still must account for the bound fees and obtain finality.
+    pub fn stage(self) -> Result<StagedSpends> {
+        let effects = self.captured.stage_verified_records(
+            self.verified
+                .iter()
+                .map(|tx| (tx.transaction_hash(), tx.key_images(), tx.outputs())),
+        )?;
+        Ok(StagedSpends {
+            effects,
+            verified: self.verified,
+            expected_fees: self.expected_fees,
+        })
+    }
+}
+
+pub struct StagedSpends {
+    effects: UnpublishedBatchEffects,
+    verified: Vec<VerifiedTransaction>,
+    expected_fees: Vec<u64>,
+}
+
+impl StagedSpends {
+    pub fn effects(&self) -> &UnpublishedBatchEffects {
+        &self.effects
+    }
+
+    pub fn transactions(&self) -> &[VerifiedTransaction] {
+        &self.verified
+    }
+
+    pub fn expected_fees(&self) -> &[u64] {
+        &self.expected_fees
     }
 }
 
@@ -284,10 +446,15 @@ mod tests {
                 output_indices: std::array::from_fn(|index| index as u64 + 1),
                 key_image: [8; 32],
             }],
+            output_count: 2,
         }
     }
 
-    fn resolve_parent(missing: Option<u64>, spent: bool) -> Result<Vec<Vec<TrustedRing>>> {
+    fn capture_parent(
+        missing: Option<u64>,
+        spent: bool,
+        occupied: bool,
+    ) -> Result<(CapturedSpends, Memory)> {
         let mut context = context();
         let domain = spend_domain(context.chain_id, context.genesis_config_commitment);
         let spend = candidate();
@@ -302,6 +469,17 @@ mod tests {
                 value: [[index as u8; 32], [0xa1; 32]].concat(),
             })
             .collect();
+        let first_new = (RING_SIZE + 1) as u64;
+        writes.push(StateChange::Put {
+            key: next_output_key(&domain),
+            value: first_new.to_be_bytes().to_vec(),
+        });
+        if occupied {
+            writes.push(StateChange::Put {
+                key: output_key(&domain, first_new),
+                value: vec![1; 64],
+            });
+        }
         if spent {
             writes.push(StateChange::Put {
                 key: spent_key(&domain, &row.key_image),
@@ -320,8 +498,11 @@ mod tests {
                 bytes: 1024 * 1024,
             },
         )?;
-        drop(source);
-        capture.resolve_rings()
+        Ok((capture, source))
+    }
+
+    fn resolve_parent(missing: Option<u64>, spent: bool) -> Result<Vec<Vec<TrustedRing>>> {
+        capture_parent(missing, spent, false)?.0.resolve_rings()
     }
 
     #[test]
@@ -341,6 +522,62 @@ mod tests {
             if error.to_string().contains("absent from the authenticated parent")));
         assert!(matches!(resolve_parent(None, true), Err(error)
             if error.to_string().contains("key image is spent")));
+    }
+
+    #[test]
+    fn occupied_future_output_is_rejected() {
+        let (input, _) = capture_parent(None, false, true).unwrap();
+        assert!(matches!(input.resolve_rings(), Err(error)
+            if error.to_string().contains("would overwrite a parent output")));
+    }
+
+    #[test]
+    fn spend_markers_and_outputs_share_one_unpublished_root() {
+        let (captured, mut source) = capture_parent(None, false, false).unwrap();
+        captured.resolve_rings().unwrap();
+        let domain = captured.domain;
+        let first = captured.first_output;
+        let image = captured.hints[0][0].key_image;
+        let txhash = [0x3d; 32];
+        let outputs = std::array::from_fn::<_, 2, _>(|index| PublicOutput {
+            public_key: [0x1c + index as u8; 32],
+            commitment: [0x2c + index as u8; 32],
+            encrypted_amount: [0; 8],
+            view_tag: 0,
+        });
+        let effects = captured
+            .stage_verified_records(std::iter::once((
+                txhash,
+                [image].as_slice(),
+                outputs.as_slice(),
+            )))
+            .unwrap();
+        let update = effects.update();
+        source.0.extend(update.nodes().clone());
+        let parent = update.parent_root();
+        let post = update.root();
+        assert_ne!(parent, post);
+        let query = |root, key: &[u8]| read_state_value(&source, root, key).unwrap();
+        assert_eq!(query(parent, &spent_key(&domain, &image)), None);
+        assert_eq!(query(parent, &output_key(&domain, first)), None);
+        assert_eq!(
+            query(parent, &next_output_key(&domain)),
+            Some(first.to_be_bytes().to_vec())
+        );
+        assert_eq!(
+            query(post, &spent_key(&domain, &image)),
+            Some(txhash.to_vec())
+        );
+        for (offset, output) in outputs.iter().enumerate() {
+            assert_eq!(
+                query(post, &output_key(&domain, first + offset as u64)),
+                Some([output.public_key, output.commitment].concat())
+            );
+        }
+        assert_eq!(
+            query(post, &next_output_key(&domain)),
+            Some((first + 2).to_be_bytes().to_vec())
+        );
     }
 
     #[test]
