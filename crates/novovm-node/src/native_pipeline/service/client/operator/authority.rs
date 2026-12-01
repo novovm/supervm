@@ -39,7 +39,9 @@ struct NumberPolicy {
     profile: PathBuf,
     profile_sha256: String,
     proof_directory: PathBuf,
-    max_age_ms: std::num::NonZeroU64,
+    // Accept the old field so existing pinned profiles remain readable.
+    #[serde(default, rename = "max_age_ms")]
+    _legacy_max_age_ms: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Deserialize)]
@@ -133,7 +135,7 @@ impl NumberPolicy {
         };
         let review = UcaAuthorityReviewV1 {
             height: view.height.try_into()?,
-            max_age_ms: Some(self.max_age_ms),
+            max_age_ms: None,
             claim: UcaAuthorityClaimV1::DeviceGrant {
                 selector,
                 revision: view.revision,
