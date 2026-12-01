@@ -382,28 +382,41 @@ impl InstalledUcaAuthority {
         &mut self,
         selector: novovm_protocol::uca_application::ApplicationGrantSelectorV1,
     ) -> Result<(UcaAuthorityReviewV1, Vec<u8>)> {
-        let height = self.latest_cached_height()?;
-        let header = self.local_header(height)?;
-        let certified = self.certified_head(
-            (selector.chain_id, selector.genesis),
-            height,
-            EvidencePolicy::Current(None),
-            &header,
-        )?;
-        let source = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
-        let revision = crate::native_pipeline::proof::uca_authority::current_device_revision(
-            &source,
-            certified.point.state_root,
-            height.get(),
-            selector.clone(),
-        )?;
+        let grant = self.read_current_device_grant(selector.clone())?;
         let review = UcaAuthorityReviewV1 {
-            height,
+            height: grant.height.try_into()?,
             max_age_ms: None,
-            claim: UcaAuthorityClaimV1::DeviceGrant { selector, revision },
+            claim: UcaAuthorityClaimV1::DeviceGrant {
+                selector,
+                revision: grant.revision,
+            },
         };
         let proof = self.prove(&review)?;
         Ok((review, proof))
+    }
+
+    /// Read a device owner's grant at the highest independently certified local
+    /// header. A relying service must keep its original-chain sync current and
+    /// verify its own session-bound device challenge before accepting access.
+    pub fn read_current_device_grant(
+        &mut self,
+        selector: novovm_protocol::uca_application::ApplicationGrantSelectorV1,
+    ) -> Result<novovm_protocol::native_query::ApplicationGrantViewV1> {
+        let height = self.latest_cached_height()?;
+        let header = self.local_header(height)?;
+        let policy = EvidencePolicy::Current(None);
+        let certified =
+            self.certified_head((selector.chain_id, selector.genesis), height, policy, &header)?;
+        let source = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
+        let grant = crate::native_pipeline::proof::uca_authority::current_device_grant(
+            &source,
+            certified.point.state_root,
+            height.get(),
+            selector,
+        )?;
+        self.confirm_fresh_head(certified, policy, &header)?;
+        self.last_accepted = Some(certified);
+        Ok(grant)
     }
 
     pub(crate) fn latest_cached_height(&self) -> Result<NonZeroU64> {
