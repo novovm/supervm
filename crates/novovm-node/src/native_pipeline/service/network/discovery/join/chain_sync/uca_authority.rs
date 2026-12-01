@@ -83,6 +83,7 @@ struct AcceptedHead {
     parent: ParentPoint,
     point: ParentPoint,
     timestamp_ms: u64,
+    persistent_device_grants: bool,
 }
 
 /// Context for one independently pinned installation. Keep it across application
@@ -251,6 +252,9 @@ impl InstalledUcaAuthority {
             parent,
             point,
             timestamp_ms: certified.execution_context().timestamp_unix_ms,
+            persistent_device_grants: crate::native_pipeline::business::uca_registration::supports_persistent_device_grants(
+                certified.execution_context(),
+            ),
         };
         if !policy.current() {
             super::verify_through_minimum(
@@ -407,6 +411,17 @@ impl InstalledUcaAuthority {
             .last_key_value()
             .and_then(|(&height, _)| NonZeroU64::new(height))
             .context("UCA requires a synchronized finalized header")
+    }
+
+    /// Use the newest independently certified business rules before signing a
+    /// device grant with no expiry. An unverified peer version cannot enable it.
+    pub fn supports_persistent_device_grants_at_latest_finalized(&self) -> Result<bool> {
+        let height = self.latest_cached_height()?;
+        let header = self.local_header(height)?;
+        let policy = EvidencePolicy::Current(None);
+        let accepted = self.certified_head(self.domain, height, policy, &header)?;
+        self.confirm_fresh_head(accepted, policy, &header)?;
+        Ok(accepted.persistent_device_grants)
     }
 
     fn verify_selected<N: PublicNumber>(
@@ -653,6 +668,12 @@ mod tests {
         .is_err());
         let mut authority =
             InstalledUcaAuthority::open_with_state_dir(&profile, &profile_pin, &state)?;
+        if let Ok(expected) = std::env::var("NOVOVM_UCA_APP_EXPECT_PERSISTENT_GRANTS") {
+            assert_eq!(
+                authority.supports_persistent_device_grants_at_latest_finalized()?,
+                expected.parse::<bool>()?,
+            );
+        }
         let statement = authority.verify(&review, &proof)?;
         assert_eq!(statement.height, review.height.get());
         assert_eq!(statement.claim, review.claim);
