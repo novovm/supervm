@@ -311,6 +311,15 @@ impl BatchPlan {
             capture,
         })
     }
+
+    pub(crate) fn continue_capture(self, prefix: BulkCapture) -> Result<BoundBatchCapture> {
+        let capture =
+            prefix.extend_completed(self.context.parent_state_root, &self.declared_access)?;
+        Ok(BoundBatchCapture {
+            plan: self,
+            capture,
+        })
+    }
 }
 
 pub struct BoundBatchCapture {

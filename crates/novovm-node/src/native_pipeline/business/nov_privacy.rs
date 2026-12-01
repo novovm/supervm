@@ -4,13 +4,13 @@
 
 use crate::native_pipeline::execution::plan::{
     executed_statement_commitment, ordered_receipt_commitment, BatchContext, BatchPlan,
-    OwnedBatchInput, PlanBudget, UnpublishedBatchEffects,
+    BoundBatchCapture, OwnedBatchInput, PlanBudget, UnpublishedBatchEffects,
 };
 use crate::native_pipeline::state::{
-    frontier::{CaptureBudget, DeclaredAccess},
-    tree::{read_state_value, NodeHash, StateChange, StateNodeReader},
+    frontier::{BulkCapture, CaptureBudget, CaptureStep, DeclaredAccess, StateReadSeed},
+    tree::{NodeHash, StateChange, StateNodeReader},
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use novovm_exec::resident::classic_privacy::{
     PublicOutput, PublicTransaction, RingMember, TrustedRing, VerificationContext,
     VerifiedTransaction, MAX_BATCH_TRANSACTIONS, MAX_INPUTS, MAX_OUTPUTS, MAX_TRANSACTION_BYTES,
@@ -223,9 +223,43 @@ impl SpendPlan {
         source: &dyn StateNodeReader,
         budget: CaptureBudget,
     ) -> Result<CapturedSpends> {
-        let cursor_key = next_output_key(&self.domain);
-        let cursor = read_state_value(source, self.context.parent_state_root, &cursor_key)?;
-        let first_output = read_next_output(cursor.as_deref())?;
+        let mut capture = self.begin_capture(budget)?;
+        loop {
+            match capture.advance(usize::MAX)? {
+                CaptureStep::More => {}
+                CaptureStep::NeedRead => {
+                    let hashes = capture
+                        .next_request()?
+                        .context("missing spend capture request")?;
+                    let values = hashes
+                        .iter()
+                        .map(|hash| source.read_node(hash))
+                        .collect::<Result<_>>()?;
+                    capture.accept(values)?;
+                }
+                CaptureStep::Complete => return capture.finish(),
+            }
+        }
+    }
+
+    /// Start with the output cursor, then request the remaining paths from the
+    /// same parent using the same I/O and resource budget.
+    pub fn begin_capture(self, budget: CaptureBudget) -> Result<SpendCapture> {
+        let cursor = BulkCapture::new(
+            self.context.parent_state_root,
+            &[DeclaredAccess {
+                key: next_output_key(&self.domain),
+                may_put: true,
+                may_delete: false,
+            }],
+            budget,
+        )?;
+        Ok(SpendCapture {
+            phase: Some(SpendCapturePhase::Cursor(self, cursor)),
+        })
+    }
+
+    fn bind(self, first_output: u64) -> Result<(BatchPlan, SpendLayout)> {
         let end_output = first_output
             .checked_add(self.output_count as u64)
             .context("confidential NOV output index exhausted")?;
@@ -241,7 +275,7 @@ impl SpendPlan {
             .iter()
             .map(|image| spent_key(&self.domain, image))
             .chain((first_output..end_output).map(|index| output_key(&self.domain, index)))
-            .chain(std::iter::once(cursor_key));
+            .chain(std::iter::once(next_output_key(&self.domain)));
         let declarations = self
             .reads
             .into_iter()
@@ -265,19 +299,108 @@ impl SpendPlan {
             output_counts.push(candidate.output_count);
         }
         let batch = BatchPlan::new(self.context, transactions, declarations, self.budget)?;
-        let input = batch.capture(source, budget)?;
-        ensure!(
-            read_next_output(input.read(&next_output_key(&self.domain))?.as_deref())?
-                == first_output,
-            "captured confidential NOV output index differs from parent"
-        );
+        Ok((
+            batch,
+            SpendLayout {
+                domain: self.domain,
+                hints,
+                output_counts,
+                first_output,
+                end_output,
+            },
+        ))
+    }
+}
+
+struct SpendLayout {
+    domain: NodeHash,
+    hints: Vec<Vec<SpendInputHint>>,
+    output_counts: Vec<usize>,
+    first_output: u64,
+    end_output: u64,
+}
+
+enum SpendCapturePhase {
+    Cursor(SpendPlan, BulkCapture),
+    Inputs(BoundBatchCapture, SpendLayout),
+}
+
+pub struct SpendCapture {
+    phase: Option<SpendCapturePhase>,
+}
+
+impl SpendCapture {
+    pub fn advance(&mut self, max_edge_steps: usize) -> Result<CaptureStep> {
+        self.advance_with_seed(max_edge_steps, None)
+    }
+
+    pub(crate) fn advance_with_seed(
+        &mut self,
+        max_edge_steps: usize,
+        seed: Option<&StateReadSeed>,
+    ) -> Result<CaptureStep> {
+        let phase = self
+            .phase
+            .as_mut()
+            .context("spend capture already failed")?;
+        match phase {
+            SpendCapturePhase::Inputs(capture, _) => {
+                return capture.advance_with_seed(max_edge_steps, seed);
+            }
+            SpendCapturePhase::Cursor(_, prefix) => {
+                let step = prefix.advance_with_seed(max_edge_steps, seed)?;
+                if step != CaptureStep::Complete {
+                    return Ok(step);
+                }
+            }
+        }
+        // Consume the prefix before decoding the cursor. An invalid cursor or
+        // plan leaves no phase that can later produce an execution input.
+        let Some(SpendCapturePhase::Cursor(plan, prefix)) = self.phase.take() else {
+            bail!("spend cursor phase missing");
+        };
+        let cursor = prefix.read_completed(&next_output_key(&plan.domain))?;
+        let (plan, layout) = plan.bind(read_next_output(cursor.as_deref())?)?;
+        self.phase = Some(SpendCapturePhase::Inputs(
+            plan.continue_capture(prefix)?,
+            layout,
+        ));
+        Ok(CaptureStep::More)
+    }
+
+    pub fn next_request(&mut self) -> Result<Option<Vec<NodeHash>>> {
+        match self
+            .phase
+            .as_mut()
+            .context("spend capture already failed")?
+        {
+            SpendCapturePhase::Cursor(_, capture) => capture.next_request(),
+            SpendCapturePhase::Inputs(capture, _) => capture.next_request(),
+        }
+    }
+
+    pub fn accept(&mut self, values: Vec<Option<Vec<u8>>>) -> Result<()> {
+        match self
+            .phase
+            .as_mut()
+            .context("spend capture already failed")?
+        {
+            SpendCapturePhase::Cursor(_, capture) => capture.accept(values),
+            SpendCapturePhase::Inputs(capture, _) => capture.accept(values),
+        }
+    }
+
+    pub fn finish(self) -> Result<CapturedSpends> {
+        let Some(SpendCapturePhase::Inputs(capture, layout)) = self.phase else {
+            bail!("spend capture has not bound its output cursor");
+        };
         Ok(CapturedSpends {
-            input,
-            domain: self.domain,
-            hints,
-            output_counts,
-            first_output,
-            end_output,
+            input: capture.finish()?,
+            domain: layout.domain,
+            hints: layout.hints,
+            output_counts: layout.output_counts,
+            first_output: layout.first_output,
+            end_output: layout.end_output,
         })
     }
 }
@@ -508,7 +631,9 @@ impl StagedSpends {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_pipeline::state::tree::{empty_root, stage_state_update, StateChange};
+    use crate::native_pipeline::state::tree::{
+        empty_root, read_state_value, stage_state_update, StateChange,
+    };
 
     mod gpu_qualification;
 
@@ -625,6 +750,53 @@ mod tests {
             assert_eq!(member.public_key, [index as u8; 32]);
             assert_eq!(member.commitment, [0xa1; 32]);
         }
+    }
+
+    #[test]
+    fn output_cursor_and_ring_share_one_content_budget() -> Result<()> {
+        let (baseline, source) = capture_parent(None, false, false)?;
+        let context = *baseline.input.plan().context();
+        let budget = CaptureBudget {
+            keys: baseline.input.plan().declared_access().len(),
+            nodes: baseline.input.state_input().captured_nodes(),
+            bytes: baseline.input.state_input().captured_bytes(),
+        };
+        let plan = || SpendPlan::new(context, vec![candidate()], plan_budget());
+        let mut capture = plan()?.begin_capture(budget)?;
+        let mut seen = BTreeSet::new();
+        loop {
+            match capture.advance(3)? {
+                CaptureStep::More => {}
+                CaptureStep::NeedRead => {
+                    let hashes = capture.next_request()?.context("missing request")?;
+                    assert!(hashes.iter().all(|&hash| seen.insert(hash)));
+                    capture.accept(
+                        hashes
+                            .iter()
+                            .map(|hash| source.read_node(hash))
+                            .collect::<Result<_>>()?,
+                    )?;
+                }
+                CaptureStep::Complete => break,
+            }
+        }
+        let completed = capture.finish()?;
+        assert_eq!(seen.len(), budget.nodes);
+        assert_eq!(
+            completed.input.plan().commitment(),
+            baseline.input.plan().commitment()
+        );
+        assert_eq!(completed.first_output, baseline.first_output);
+        completed.resolve_rings()?;
+        let insufficient = CaptureBudget {
+            nodes: budget.nodes - 1,
+            ..budget
+        };
+        assert!(matches!(
+            plan()?.capture(&source, insufficient),
+            Err(error) if error.to_string().contains("input capture node budget exceeded")
+        ));
+        Ok(())
     }
 
     #[test]
