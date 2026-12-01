@@ -13,4 +13,6 @@ mod store;
 pub(crate) use packet::decode_asset_receipt_view;
 
 pub use packet::{PacketBudget, PreparedCandidate, StoredCandidate};
+#[cfg(feature = "iroh-transport")]
+pub(crate) use store::DetachedCandidateArchive;
 pub use store::{CandidateStore, OpenMode, PersistedCandidate, StorageDomain, StoreConfig};

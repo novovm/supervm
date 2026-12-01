@@ -84,7 +84,33 @@ pub fn run_installed_public_read_snapshot(
         profile_sha256,
         height,
         max_state_nodes,
-        SnapshotService::ResidentPublic { stop_file },
+        SnapshotService::ResidentPublic {
+            stop_file,
+            archive: None,
+        },
+        300,
+    )
+}
+
+/// Serve original block bodies from a detached archive using the same
+/// authenticated read service and installed finality anchors.
+pub fn run_installed_public_read_archive(
+    profile_path: &Path,
+    profile_sha256: &str,
+    height: u64,
+    max_state_nodes: NonZeroUsize,
+    archive: &Path,
+    stop_file: Option<&Path>,
+) -> Result<()> {
+    serve_snapshot(
+        profile_path,
+        profile_sha256,
+        height,
+        max_state_nodes,
+        SnapshotService::ResidentPublic {
+            stop_file,
+            archive: Some(archive),
+        },
         300,
     )
 }
@@ -92,7 +118,10 @@ pub fn run_installed_public_read_snapshot(
 enum SnapshotService<'a> {
     Loopback(u64),
     TimedPublic(u64),
-    ResidentPublic { stop_file: Option<&'a Path> },
+    ResidentPublic {
+        stop_file: Option<&'a Path>,
+        archive: Option<&'a Path>,
+    },
 }
 
 fn serve_snapshot(
@@ -103,10 +132,10 @@ fn serve_snapshot(
     service: SnapshotService<'_>,
     verify_seconds: u64,
 ) -> Result<()> {
-    let (seconds, public, stop_file) = match service {
-        SnapshotService::Loopback(seconds) => (Some(seconds), false, None),
-        SnapshotService::TimedPublic(seconds) => (Some(seconds), true, None),
-        SnapshotService::ResidentPublic { stop_file } => (None, true, stop_file),
+    let (seconds, public, stop_file, archive) = match service {
+        SnapshotService::Loopback(seconds) => (Some(seconds), false, None, None),
+        SnapshotService::TimedPublic(seconds) => (Some(seconds), true, None, None),
+        SnapshotService::ResidentPublic { stop_file, archive } => (None, true, stop_file, archive),
     };
     ensure!(
         seconds.is_none_or(|seconds| (1..=120).contains(&seconds)),
@@ -134,7 +163,7 @@ fn serve_snapshot(
         "public read serving requires verification pins and approved relays"
     );
     let identity = client_identity(&data, profile_base(profile_path)?, &profile, false)?;
-    let snapshot = ReadSnapshot::open(
+    let mut snapshot = ReadSnapshot::open(
         &data,
         profile_path,
         profile_sha256,
@@ -142,6 +171,9 @@ fn serve_snapshot(
         max_state_nodes,
         verify_deadline,
     )?;
+    if let Some(path) = archive {
+        snapshot.attach_archive(path, &profile)?;
+    }
     let run = SnapshotRun {
         data: &data,
         profile: &profile,

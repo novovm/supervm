@@ -34,6 +34,23 @@ fn main() -> Result<()> {
         #[cfg(not(all(any(windows, target_os = "linux"), feature = "iroh-transport")))]
         anyhow::bail!("discovery bootstrap requires protected Windows or Linux custody and the NOVONET carrier");
     }
+    if action == "run-public-read-archive" {
+        ensure!(
+            (6..=7).contains(&args.len()),
+            "usage: novovm-native-client <installed-discovery-profile.json> run-public-read-archive <profile-sha256> <height> <max-state-nodes> <detached-archive-db> [absolute-stop-file]"
+        );
+        #[cfg(feature = "iroh-transport")]
+        return novovm_node::native_pipeline::service::network::run_installed_public_read_archive(
+            config,
+            args[2].to_str().context("profile SHA-256")?,
+            args[3].to_str().context("snapshot height")?.parse()?,
+            args[4].to_str().context("snapshot node budget")?.parse()?,
+            Path::new(&args[5]),
+            args.get(6).map(Path::new),
+        );
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("block archive serving requires the NOVONET carrier feature");
+    }
     if action == "run-public-read-snapshot" {
         ensure!((5..=6).contains(&args.len()), "{USAGE}");
         #[cfg(feature = "iroh-transport")]

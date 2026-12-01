@@ -6,6 +6,7 @@ use super::{
 };
 use crate::native_pipeline::{
     consensus::statement::finalized_header,
+    persistence::{DetachedCandidateArchive, StorageDomain},
     service::rpc::hex,
     state::tree::{
         validate_state_node_bytes, verify_state_node_ancestry, visit_state_leaves, NodeHash,
@@ -15,7 +16,7 @@ use crate::native_pipeline::{
 use anyhow::{ensure, Context, Result};
 use novovm_protocol::native_query::{
     Answer, ArchiveChunk, ArchiveSelector, ObjectSelector, Query, QueryError, StateNodePayload,
-    StateNodeSelector, Status, ARCHIVE_CHUNK_BYTES, MAX_STATE_NODE_BYTES,
+    StateNodeSelector, Status, ARCHIVE_CHUNK_BYTES, MAX_ARCHIVE_PROOF_BYTES, MAX_STATE_NODE_BYTES,
 };
 use novovm_relay::transport_identity::load_transport_verifier;
 use sha2::{Digest, Sha256};
@@ -41,6 +42,8 @@ pub struct ReadSnapshot {
     proof_index: fs::File,
     first_height: u64,
     cached_header: Option<(u64, [u8; 32], Vec<u8>)>,
+    archive: Option<DetachedCandidateArchive>,
+    cached_body: Option<(u64, [u8; 32], Vec<u8>)>,
     tip: ParentPoint,
     previous_tip: Option<ParentPoint>,
     minimum: Option<MinimumFinalizedCheckpoint>,
@@ -184,11 +187,35 @@ impl ReadSnapshot {
             proof_index: proof_index.into_inner()?,
             first_height,
             cached_header: None,
+            archive: None,
+            cached_body: None,
             tip,
             previous_tip: None,
             minimum,
             verifier,
         })
+    }
+
+    pub(in super::super) fn attach_archive(
+        &mut self,
+        path: &Path,
+        profile: &super::Profile,
+    ) -> Result<()> {
+        self.archive = Some(DetachedCandidateArchive::open(
+            path,
+            StorageDomain {
+                chain_id: profile.chain_id,
+                genesis_config_commitment: profile.genesis,
+                protocol_commitment: profile.protocol,
+            },
+        )?);
+        self.body(ArchiveSelector {
+            height: self.tip.height,
+            offset: 0,
+            digest: [0; 32],
+        })
+        .context("detached archive cannot supply the verified snapshot tip")?;
+        Ok(())
     }
 
     pub(in super::super) fn refresh(&self) -> SnapshotRefresh {
@@ -242,6 +269,7 @@ impl ReadSnapshot {
         match query {
             Query::Status => Answer::Status(self.status()),
             Query::FinalizedHeader(selector) => self.header(*selector).unwrap_or(unavailable),
+            Query::FinalizedBody(selector) => self.body(*selector).unwrap_or(unavailable),
             Query::StateNode(selector) => self.state_node(selector).unwrap_or(unavailable),
             Query::UcaOriginProof(selector) => published::read_chunk(&self.headers, *selector)
                 .map(Answer::UcaOriginProof)
@@ -280,41 +308,67 @@ impl ReadSnapshot {
         {
             return None;
         }
+        self.load_verified_header(selector.height, (start != 0).then_some(selector.digest))?;
+        archive_chunk(self.cached_header.as_ref()?, selector).map(Answer::FinalizedHeader)
+    }
+
+    fn load_verified_header(&mut self, height: u64, continuation: Option<[u8; 32]>) -> Option<()> {
         if !self
             .cached_header
             .as_ref()
-            .is_some_and(|(height, _, _)| *height == selector.height)
+            .is_some_and(|(cached, _, _)| *cached == height)
         {
             // Check the small immutable index before reading a proof. A wrong
             // continuation digest cannot trigger a full file read or hashing.
-            let offset = (selector.height - self.first_height).checked_mul(32)?;
+            let offset = height.checked_sub(self.first_height)?.checked_mul(32)?;
             self.proof_index.seek(SeekFrom::Start(offset)).ok()?;
             let mut digest = [0; 32];
             self.proof_index.read_exact(&mut digest).ok()?;
-            if start != 0 && selector.digest != digest {
+            if continuation.is_some_and(|pin| pin != digest) {
                 return None;
             }
             self.cached_header = None;
             let bytes = read_cache_file(
-                &header_path(&self.headers, selector.height),
+                &header_path(&self.headers, height),
                 finalized_header::MAX_BYTES,
             )
             .ok()?;
-            if start >= bytes.len() || <[u8; 32]>::from(Sha256::digest(&bytes)) != digest {
+            if <[u8; 32]>::from(Sha256::digest(&bytes)) != digest {
                 return None;
             }
-            self.cached_header = Some((selector.height, digest, bytes));
+            self.cached_header = Some((height, digest, bytes));
         }
-        let (_, digest, bytes) = self.cached_header.as_ref()?;
-        if start >= bytes.len() || (start != 0 && selector.digest != *digest) {
+        Some(())
+    }
+
+    fn body(&mut self, selector: ArchiveSelector) -> Option<Answer> {
+        self.archive.as_ref()?;
+        if !(self.first_height..=self.tip.height).contains(&selector.height)
+            || (selector.offset as usize) >= MAX_ARCHIVE_PROOF_BYTES
+            || !(selector.offset as usize).is_multiple_of(ARCHIVE_CHUNK_BYTES)
+            || ((selector.offset == 0) != (selector.digest == [0; 32]))
+        {
             return None;
         }
-        let end = (start + ARCHIVE_CHUNK_BYTES).min(bytes.len());
-        Some(Answer::FinalizedHeader(ArchiveChunk {
-            digest: *digest,
-            total_bytes: bytes.len() as u32,
-            data: bytes[start..end].to_vec(),
-        }))
+        if !self
+            .cached_body
+            .as_ref()
+            .is_some_and(|(height, _, _)| *height == selector.height)
+        {
+            if selector.offset != 0 {
+                return None;
+            }
+            self.load_verified_header(selector.height, None)?;
+            let (_, digest, header) = self.cached_header.as_ref()?;
+            let archive = self.archive.as_ref()?;
+            let body =
+                finalized_header::archived_body(header, *digest, |id| archive.read(id)).ok()?;
+            if body.len() > MAX_ARCHIVE_PROOF_BYTES {
+                return None;
+            }
+            self.cached_body = Some((selector.height, Sha256::digest(&body).into(), body));
+        }
+        archive_chunk(self.cached_body.as_ref()?, selector).map(Answer::FinalizedBody)
     }
 
     fn state_node(&self, selector: &StateNodeSelector) -> Option<Answer> {
@@ -329,6 +383,22 @@ impl ReadSnapshot {
         validate_state_node_bytes(&selector.hash, &bytes).ok()?;
         Some(Answer::StateNode(StateNodePayload(bytes)))
     }
+}
+
+fn archive_chunk(
+    (_, digest, bytes): &(u64, [u8; 32], Vec<u8>),
+    selector: ArchiveSelector,
+) -> Option<ArchiveChunk> {
+    let start = selector.offset as usize;
+    if start >= bytes.len() || (start != 0 && selector.digest != *digest) {
+        return None;
+    }
+    let end = (start + ARCHIVE_CHUNK_BYTES).min(bytes.len());
+    Some(ArchiveChunk {
+        digest: *digest,
+        total_bytes: u32::try_from(bytes.len()).ok()?,
+        data: bytes[start..end].to_vec(),
+    })
 }
 
 impl SnapshotRefresh {

@@ -146,6 +146,41 @@ pub(crate) fn encode(block: &ArchiveBlock) -> Result<Vec<u8>> {
     encode_evidence(header, block.proposal(), block.certificate())
 }
 
+/// The digest comes from the local read snapshot's independently verified
+/// immutable header index. A body is servable only for that exact statement.
+#[cfg(feature = "iroh-transport")]
+pub(crate) fn archived_body(
+    bytes: &[u8],
+    certified_digest: Hash,
+    read: impl FnOnce(Hash) -> Result<Option<crate::native_pipeline::persistence::StoredCandidate>>,
+) -> Result<Vec<u8>> {
+    use crate::native_pipeline::{consensus::transport, service::native_decode_limits};
+    use sha2::{Digest, Sha256};
+    ensure!(
+        Hash::from(Sha256::digest(bytes)) == certified_digest,
+        "cached finalized header differs from its verified digest"
+    );
+    let (header, _): (Header, _) = postcard::take_from_bytes(
+        bytes
+            .strip_prefix(MAGIC)
+            .context("unrecognized certified header")?,
+    )?;
+    let stored = read(header.candidate_id)?.context("certified block body missing in archive")?;
+    ensure!(
+        &header.execution == stored.context()
+            && header.candidate_id == stored.candidate_id()
+            && header.state_root == stored.state_root()
+            && header.receipt_batch_commitment == stored.receipt_batch_commitment()
+            && header.execution_statement == stored.statement_commitment()
+            && header.document_digest == stored.document_digest()
+            && header.transaction_count == u64::try_from(stored.raw_transactions().len())?,
+        "archived body differs from the verified header"
+    );
+    let limits = native_decode_limits(1, true);
+    let body = transport::stored_body(&stored, limits)?;
+    transport::encode(&body, limits)
+}
+
 fn encode_evidence(
     header: Header,
     proposal: &wire::Proposal,

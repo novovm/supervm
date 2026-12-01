@@ -234,17 +234,63 @@ pub struct CandidateStore {
     pub(super) write_frozen: Cell<bool>,
 }
 
+/// Read an operator-selected, detached archive without opening AOEM's
+/// writable store or reconstructing a validator or consensus owner.
+#[cfg(feature = "iroh-transport")]
+pub(crate) struct DetachedCandidateArchive {
+    database: rocksdb::DB,
+    prefix: Vec<u8>,
+}
+
+fn candidate_prefix(format: &[u8]) -> Vec<u8> {
+    [
+        b"nv/candidate/v1/".as_slice(),
+        Sha256::digest(format).as_slice(),
+    ]
+    .concat()
+}
+
+#[cfg(feature = "iroh-transport")]
+impl DetachedCandidateArchive {
+    pub(crate) fn open(path: &Path, domain: StorageDomain) -> Result<Self> {
+        ensure!(
+            reject_redirects(path)?.is_dir(),
+            "archive is not a plain directory"
+        );
+        let format = domain.encoding()?;
+        let database = rocksdb::DB::open_for_read_only(&rocksdb::Options::default(), path, false)
+            .context("open detached finalized archive read-only")?;
+        ensure!(
+            database.get(FORMAT_KEY)?.as_ref() == Some(&format),
+            "archive store belongs to another domain"
+        );
+        Ok(Self {
+            database,
+            prefix: candidate_prefix(&format),
+        })
+    }
+
+    pub(crate) fn read(&self, id: NodeHash) -> Result<Option<StoredCandidate>> {
+        StoredCandidate::load(id, PacketBudget::default(), |keys| {
+            self.database
+                .multi_get(
+                    keys.iter()
+                        .map(|key| [self.prefix.as_slice(), key.as_slice()].concat()),
+                )
+                .into_iter()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
+    }
+}
+
 impl CandidateStore {
     /// Blocking startup, on the eventual I/O-owner thread. A failure never
     /// removes or clears the directory; an incomplete initialization is not
     /// silently accepted as an existing store.
     pub fn open(config: StoreConfig, mode: OpenMode) -> Result<Self> {
         let format = config.domain.encoding()?;
-        let prefix = [
-            b"nv/candidate/v1/".as_slice(),
-            Sha256::digest(&format).as_slice(),
-        ]
-        .concat();
+        let prefix = candidate_prefix(&format);
         ensure!(
             config.packet_budget.max_bytes > 0,
             "empty candidate storage budget"

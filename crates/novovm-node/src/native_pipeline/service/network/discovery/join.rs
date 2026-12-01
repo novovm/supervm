@@ -33,8 +33,8 @@ pub use chain_sync::{
     UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use read_snapshot_service::{
-    run_installed_public_read_snapshot, serve_installed_public_read_snapshot,
-    serve_installed_read_snapshot,
+    run_installed_public_read_archive, run_installed_public_read_snapshot,
+    serve_installed_public_read_snapshot, serve_installed_read_snapshot,
 };
 
 #[cfg(test)]
