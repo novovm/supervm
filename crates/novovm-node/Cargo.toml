@@ -7,7 +7,7 @@ autobins = false
 
 [features]
 default = []
-iroh-transport = ["novovm-network/iroh-transport", "novovm-relay/iroh-transport", "dep:tempfile", "tokio/signal"]
+iroh-transport = ["novovm-network/iroh-transport", "novovm-relay/iroh-transport", "dep:tempfile", "tokio/signal", "rocksdb/snappy"]
 # Explicit historical comparison only; never a native release listener.
 historical-http = []
 
