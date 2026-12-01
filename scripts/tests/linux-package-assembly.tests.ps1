@@ -56,7 +56,14 @@ $artifactBytes = if ($windowsPackage) {
 $coreSha = (Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash.ToLowerInvariant()
 $aoemPlatformRoot = Join-Path $fixture "aoem/$platform"
 $aoemPlatformManifest = Join-Path $aoemPlatformRoot 'manifest.json'
-[IO.File]::WriteAllText($aoemPlatformManifest, (@{profile='fullmax';platform=$platform} | ConvertTo-Json))
+$aoemSourceCommit = 'abcdef0123456789abcdef0123456789abcdef01'
+$aoemLockSha256 = 'd' * 64
+[IO.File]::WriteAllText($aoemPlatformManifest, (@{
+  profile='fullmax'; platform=$platform; source_commit=$aoemSourceCommit
+  source=@{commit=$aoemSourceCommit;dirty=$false}; cargo_lock_sha256=$aoemLockSha256
+} | ConvertTo-Json))
+$novovmLock = Join-Path $fixture 'Cargo.lock'
+[IO.File]::WriteAllText($novovmLock, 'version = 4')
 $aoemPlatformManifestSha = (Get-FileHash -LiteralPath $aoemPlatformManifest).Hash.ToLowerInvariant()
 [IO.File]::WriteAllLines((Join-Path $aoemPlatformRoot 'CHECKSUMS.sha256'),
   [string[]]@("$coreSha  core/bin/$coreName", "$aoemPlatformManifestSha  manifest.json"))
@@ -210,7 +217,42 @@ finally { [IO.File]::WriteAllBytes($core, $artifactBytes) }
 if ($fixtureState.buildCalls -ne 0) { throw 'Invalid AOEM inventory must stop packaging before Cargo' }
 $unlistedShared = 'aoem/config/private-fixture.key'
 [IO.File]::WriteAllText((Join-Path $fixture $unlistedShared), 'unlisted synthetic configuration fixture')
-& $packager -Target $Target
+$beforeReleaseBuild = $fixtureState.buildCalls
+foreach ($pins in @(
+    @{ReleaseCommit = ('f' * 40); ReleaseAoemCommit = $aoemSourceCommit},
+    @{ReleaseCommit = $fixtureState.commit; ReleaseAoemCommit = ('f' * 40)}
+)) {
+  $rejected = $false
+  try { & $packager -Target $Target @pins } catch {
+    if ($_.Exception.Message -notlike '*pinned release commit*') { throw }
+    $rejected = $true
+  }
+  if (!$rejected -or $fixtureState.buildCalls -ne $beforeReleaseBuild) {
+    throw 'A cross-source release must be rejected before Cargo runs.'
+  }
+}
+$inventoryPath = Join-Path $aoemPlatformRoot 'CHECKSUMS.sha256'
+$cleanManifest = [IO.File]::ReadAllBytes($aoemPlatformManifest)
+$cleanInventory = [IO.File]::ReadAllBytes($inventoryPath)
+$dirtySource = [Text.Encoding]::UTF8.GetString($cleanManifest) | ConvertFrom-Json -AsHashtable
+$dirtySource.source.dirty = $true
+$rejected = $false
+try {
+  [IO.File]::WriteAllText($aoemPlatformManifest, ($dirtySource | ConvertTo-Json))
+  $dirtyPin = (Get-FileHash $aoemPlatformManifest).Hash.ToLowerInvariant()
+  [IO.File]::WriteAllLines($inventoryPath, [string[]]@("$coreSha  core/bin/$coreName", "$dirtyPin  manifest.json"))
+  & $packager -Target $Target -ReleaseCommit $fixtureState.commit -ReleaseAoemCommit $aoemSourceCommit
+} catch {
+  if ($_.Exception.Message -notlike '*record a clean source and lockfile*') { throw }
+  $rejected = $true
+} finally {
+  [IO.File]::WriteAllBytes($aoemPlatformManifest, $cleanManifest)
+  [IO.File]::WriteAllBytes($inventoryPath, $cleanInventory)
+}
+if (!$rejected -or $fixtureState.buildCalls -ne $beforeReleaseBuild) {
+  throw 'A dirty AOEM release source must be rejected even if the inventory matches.'
+}
+& $packager -Target $Target -ReleaseCommit $fixtureState.commit -ReleaseAoemCommit $aoemSourceCommit
 $output = Join-Path $fixture "artifacts/product-overlay/$platform-x86_64"
 if (Test-Path -LiteralPath (Join-Path $output $unlistedShared)) {
   throw 'Packaging included a file outside the approved shared AOEM configuration'
@@ -220,6 +262,13 @@ $manifest = Get-Content -LiteralPath (Join-Path $output 'release-manifest.json')
 if ($manifest.git_commit -ne $fixtureState.commit -or $fixtureState.buildCalls -ne 10 -or
     $manifest.aoem_runtime.sha256 -ne $coreSha -or $manifest.native_release_http_listener -ne $false) {
   throw 'Package manifest, build count or native boundary differs from inputs'
+}
+if ($manifest.release_source.novovm_commit -cne $fixtureState.commit -or
+    $manifest.release_source.aoem_commit -cne $aoemSourceCommit -or
+    $manifest.release_source.novovm_cargo_lock_sha256 -ne (Get-FileHash $novovmLock).Hash -or
+    $manifest.release_source.aoem_cargo_lock_sha256 -cne $aoemLockSha256 -or
+    $manifest.release_source.aoem_platform_inventory_sha256 -ne (Get-FileHash (Join-Path $aoemPlatformRoot 'CHECKSUMS.sha256')).Hash) {
+  throw 'Strict release manifest must bind both source commits, lockfiles and the validated AOEM inventory.'
 }
 if ($fixtureState.qualificationCalls -ne 1 -or !$manifest.aoem_runtime.verification_qualified -or
     $manifest.aoem_runtime.verification_qualification_scope -ne 'ml-dsa-65-native-verification-owner' -or

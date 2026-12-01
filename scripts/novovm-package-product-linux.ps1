@@ -9,6 +9,8 @@ param(
   [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$LinuxClientProfileSha256,
   [string]$VerifiedBasePackageRoot,
   [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$VerifiedBaseManifestSha256,
+  [ValidatePattern('^[a-f0-9]{40}$')][string]$ReleaseCommit,
+  [ValidatePattern('^[a-f0-9]{40}$')][string]$ReleaseAoemCommit,
   [switch]$Force
 )
 
@@ -365,7 +367,11 @@ try {
   if ($dirty.Count -ne 0) {
     throw "Release packaging requires a clean Git worktree so binaries and git_commit describe the same source. Commit or remove local changes first."
   }
+  if ([bool]$ReleaseCommit -ne [bool]$ReleaseAoemCommit) {
+    throw 'Release builds require both the NOVOVM and AOEM source commits.'
+  }
   if ($VerifiedBasePackageRoot -or $VerifiedBaseManifestSha256) {
+    if ($ReleaseCommit) { throw 'Release source pins apply to the base build, before profile issuance.' }
     if (!$issuedProfile -or !$VerifiedBasePackageRoot -or
         !$VerifiedBaseManifestSha256 -or $AoemPackageRoot -or $AoemCoreSha256) {
       throw 'Verified-base issuance requires a target Client profile and a base package with its pinned manifest. AOEM comes from that base.'
@@ -377,6 +383,9 @@ try {
   $commit = (git rev-parse HEAD).Trim()
   if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($commit)) {
     throw "Unable to identify the package source commit."
+  }
+  if ($ReleaseCommit -and $commit -cne $ReleaseCommit) {
+    throw 'NOVOVM source differs from the pinned release commit.'
   }
   $aoemRoot = if ([string]::IsNullOrWhiteSpace($AoemPackageRoot)) {
     if ($AoemCoreSha256) { throw 'AoemCoreSha256 requires AoemPackageRoot.' }
@@ -401,6 +410,23 @@ try {
     }
   }
   $aoemInventorySha256 = Get-VerifiedAoemInventorySha256 $aoemPlatform "core/bin/$coreName"
+  $releaseSource = $null
+  if ($ReleaseCommit) {
+    $source = Get-Content -LiteralPath (Join-Path $aoemPlatform 'manifest.json') -Raw | ConvertFrom-Json -AsHashtable
+    if ($source.profile -cne 'fullmax' -or $source.platform -cne $platform -or
+        $source.source_commit -cne $ReleaseAoemCommit -or $source.source.commit -cne $ReleaseAoemCommit -or
+        $source.source.dirty -isnot [bool] -or $source.source.dirty -or
+        $source.cargo_lock_sha256 -cnotmatch '^[a-f0-9]{64}$') {
+      throw 'AOEM FULLMAX must match the pinned release commit and record a clean source and lockfile.'
+    }
+    $releaseSource = [ordered]@{
+      novovm_commit = $commit
+      novovm_cargo_lock_sha256 = (Get-FileHash -LiteralPath (Join-Path $repo 'Cargo.lock')).Hash.ToLowerInvariant()
+      aoem_commit = $source.source_commit
+      aoem_cargo_lock_sha256 = $source.cargo_lock_sha256
+      aoem_platform_inventory_sha256 = $aoemInventorySha256
+    }
+  }
 
   $installedTargets = @(rustup target list --installed)
   if ($LASTEXITCODE -ne 0) {
@@ -1229,6 +1255,7 @@ key, database, or read-query service. No listener is installed by default.
     scope = $packageScope
     target = $Target
     git_commit = $commit
+    release_source = $releaseSource
     generated_at_utc = [DateTime]::UtcNow.ToString("o")
     node_entry = "native_execution_tick/NOVOVM_NATIVE_EXECUTION_CONFIG"
     native_release_http_listener = $false
