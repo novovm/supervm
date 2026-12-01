@@ -1,0 +1,246 @@
+//! Typed binding for the canonical AOEM classical privacy verifier.
+
+use crate::{to_hex_lower, AoemDyn};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::ptr;
+
+pub const PROFILE: &str = "clsag_bpplus_edwards_u64_v1";
+pub const RING_SIZE: usize = 16;
+pub const MAX_BATCH_TRANSACTIONS: usize = 32;
+pub const MAX_INPUTS: usize = 32;
+pub const MAX_OUTPUTS: usize = 16;
+pub const MAX_TRANSACTION_BYTES: usize = 128 * 1024;
+const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) type AoemPrivacyExecuteV1 =
+    unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> i32;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RingMember {
+    pub output_index: u64,
+    pub public_key: [u8; 32],
+    pub commitment: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrustedRing {
+    pub members: [RingMember; RING_SIZE],
+}
+
+/// Resolve each ring from the authenticated parent state in transaction-input order.
+/// The chain owner supplies the expected domain and exact fee.
+#[derive(Debug, Clone, Serialize)]
+pub struct VerificationContext<'a> {
+    pub expected_domain: [u8; 32],
+    pub expected_exact_fee: u64,
+    pub rings: &'a [TrustedRing],
+}
+
+pub struct PublicTransaction<'a> {
+    pub bytes: &'a [u8],
+    pub context: VerificationContext<'a>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PublicOutput {
+    pub public_key: [u8; 32],
+    pub commitment: [u8; 32],
+    pub encrypted_amount: [u8; 8],
+    pub view_tag: u8,
+}
+
+/// Proof verification against the supplied context. The ledger owner still checks
+/// historical spends and commits the authenticated effects.
+pub struct VerifiedTransaction {
+    verification: Verification,
+}
+
+impl VerifiedTransaction {
+    pub fn transaction_hash(&self) -> [u8; 32] {
+        self.verification.transaction_hash
+    }
+
+    pub fn key_images(&self) -> &[[u8; 32]] {
+        &self.verification.key_images
+    }
+
+    pub fn outputs(&self) -> &[PublicOutput] {
+        &self.verification.outputs
+    }
+}
+
+#[derive(Serialize)]
+struct Request<'a> {
+    version: u32,
+    profile: &'static str,
+    transactions: Vec<WireTransaction<'a>>,
+}
+
+#[derive(Serialize)]
+struct WireTransaction<'a> {
+    transaction_hex: String,
+    context: &'a VerificationContext<'a>,
+}
+
+#[derive(Deserialize)]
+struct Response {
+    version: u32,
+    profile: String,
+    accepted: bool,
+    proof_verified: bool,
+    status: String,
+    error_reason: Option<String>,
+    state_materialized: bool,
+    ledger_committed: bool,
+    post_quantum: bool,
+    ring_ledger_authorization_verified: bool,
+    historical_double_spend_checked: bool,
+    tx_results: Vec<TransactionResult>,
+}
+
+#[derive(Deserialize)]
+struct TransactionResult {
+    accepted: bool,
+    proof_verified: bool,
+    verification: Option<Verification>,
+}
+
+#[derive(Deserialize)]
+struct Verification {
+    transaction_hash: [u8; 32],
+    domain: [u8; 32],
+    exact_fee: u64,
+    key_images: Vec<[u8; 32]>,
+    outputs: Vec<PublicOutput>,
+}
+
+impl AoemDyn {
+    /// Verify the public batch via JSON v2 of `aoem_privacy_execute_v1`.
+    /// Results are returned in input order when the whole batch is accepted.
+    pub fn verify_classic_privacy(
+        &self,
+        transactions: &[PublicTransaction<'_>],
+    ) -> Result<Vec<VerifiedTransaction>> {
+        let execute = self
+            .privacy_execute_v1
+            .context("aoem_privacy_execute_v1 is unavailable")?;
+        ensure!(self.free.is_some(), "aoem_free is unavailable");
+        ensure!(
+            (1..=MAX_BATCH_TRANSACTIONS).contains(&transactions.len()),
+            "classical privacy batch count is outside the ABI bounds"
+        );
+        let mut wire = Vec::with_capacity(transactions.len());
+        for tx in transactions {
+            ensure!(
+                (1..=MAX_TRANSACTION_BYTES).contains(&tx.bytes.len())
+                    && (1..=MAX_INPUTS).contains(&tx.context.rings.len()),
+                "classical privacy transaction size or input count is outside the ABI bounds"
+            );
+            wire.push(WireTransaction {
+                transaction_hex: to_hex_lower(tx.bytes),
+                context: &tx.context,
+            });
+        }
+        let payload = serde_json::to_vec(&Request {
+            version: 2,
+            profile: PROFILE,
+            transactions: wire,
+        })?;
+        ensure!(
+            payload.len() <= MAX_REQUEST_BYTES,
+            "classical privacy request exceeds the ABI byte limit"
+        );
+
+        let mut output = ptr::null_mut();
+        let mut len = 0;
+        let rc = unsafe { execute(payload.as_ptr(), payload.len(), &mut output, &mut len) };
+        let reply = self.copy_aoem_owned_bytes(output, len, "AOEM classical privacy response")?;
+        ensure!(rc == 0, "aoem_privacy_execute_v1 failed with status {rc}");
+        decode_verified_batch(&reply, transactions)
+    }
+}
+
+fn decode_verified_batch(
+    reply: &[u8],
+    transactions: &[PublicTransaction<'_>],
+) -> Result<Vec<VerifiedTransaction>> {
+    let result: Response =
+        serde_json::from_slice(reply).context("invalid AOEM privacy response")?;
+    ensure!(
+        result.version == 2 && result.profile == PROFILE,
+        "AOEM returned a different privacy verification profile"
+    );
+    ensure!(
+        !result.state_materialized
+            && !result.ledger_committed
+            && !result.post_quantum
+            && !result.ring_ledger_authorization_verified
+            && !result.historical_double_spend_checked,
+        "AOEM privacy response exceeds the proof-only contract"
+    );
+    if !result.accepted || !result.proof_verified || result.status != "Accepted" {
+        bail!(
+            "AOEM rejected the classical privacy batch: {}",
+            result
+                .error_reason
+                .as_deref()
+                .unwrap_or("verification failed")
+        );
+    }
+    ensure!(
+        result.tx_results.len() == transactions.len(),
+        "AOEM privacy result count differs from the request"
+    );
+    result
+        .tx_results
+        .into_iter()
+        .zip(transactions)
+        .map(|(item, tx)| {
+            ensure!(
+                item.accepted && item.proof_verified,
+                "AOEM returned an unverified item"
+            );
+            let verification = item.verification.context("AOEM proof summary is missing")?;
+            ensure!(
+                verification.domain == tx.context.expected_domain
+                    && verification.exact_fee == tx.context.expected_exact_fee
+                    && verification.key_images.len() == tx.context.rings.len()
+                    && (1..=MAX_OUTPUTS).contains(&verification.outputs.len()),
+                "AOEM proof summary differs from the requested chain context"
+            );
+            Ok(VerifiedTransaction { verification })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_or_ledger_success_flags_cannot_authorize_a_proof() {
+        let legacy = br#"{"version":1,"accepted":true,"state_materialized":true}"#;
+        assert!(decode_verified_batch(legacy, &[]).is_err());
+
+        let settled = json!({
+            "version": 2,
+            "profile": PROFILE,
+            "accepted": true,
+            "proof_verified": true,
+            "status": "Accepted",
+            "state_materialized": false,
+            "ledger_committed": true,
+            "post_quantum": false,
+            "ring_ledger_authorization_verified": false,
+            "historical_double_spend_checked": false,
+            "tx_results": []
+        });
+        let result = decode_verified_batch(&serde_json::to_vec(&settled).unwrap(), &[]);
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "AOEM privacy response exceeds the proof-only contract"
+        );
+    }
+}

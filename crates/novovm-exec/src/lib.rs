@@ -2058,6 +2058,15 @@ impl AoemCapabilityContract {
 }
 
 impl AoemExecFacade {
+    /// Verify the classical privacy batch using the selected AOEM runtime.
+    /// The state owner supplies authenticated context and handles settlement.
+    pub fn verify_classic_privacy(
+        &self,
+        transactions: &[resident::classic_privacy::PublicTransaction<'_>],
+    ) -> Result<Vec<resident::classic_privacy::VerifiedTransaction>> {
+        self.dynlib.verify_classic_privacy(transactions)
+    }
+
     /// Symbol presence only; backend availability is checked by the actual call.
     pub fn has_risc0_portable_exports_v1(&self) -> bool {
         self.dynlib.has_risc0_portable_exports_v1()

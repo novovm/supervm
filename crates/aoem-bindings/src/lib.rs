@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use zeroize::Zeroize;
 
+pub mod classic_privacy;
 mod portable_receipt;
 pub mod resident;
 
@@ -561,6 +562,7 @@ pub struct AoemDyn {
     ringct_verify_v1: Option<AoemRingctVerifyV1>,
     ringct_prove_batch_v1: Option<AoemRingctProveBatchV1>,
     ringct_verify_batch_v1: Option<AoemRingctVerifyBatchV1>,
+    privacy_execute_v1: Option<classic_privacy::AoemPrivacyExecuteV1>,
     kms_sign_v1: Option<AoemKmsSignV1>,
     hsm_sign_v1: Option<AoemHsmSignV1>,
     ed25519_verify_v1: Option<AoemEd25519VerifyV1>,
@@ -980,6 +982,10 @@ impl AoemDyn {
             .get::<AoemRingctVerifyBatchV1>(b"aoem_ringct_verify_batch_v1")
             .ok()
             .map(|f| *f);
+        let privacy_execute_v1 = lib
+            .get::<classic_privacy::AoemPrivacyExecuteV1>(b"aoem_privacy_execute_v1")
+            .ok()
+            .map(|f| *f);
         let kms_sign_v1: Option<AoemKmsSignV1> = lib
             .get::<AoemKmsSignV1>(b"aoem_kms_sign_v1")
             .ok()
@@ -1117,6 +1123,7 @@ impl AoemDyn {
             ringct_verify_v1,
             ringct_prove_batch_v1,
             ringct_verify_batch_v1,
+            privacy_execute_v1,
             kms_sign_v1,
             hsm_sign_v1,
             ed25519_verify_v1,
