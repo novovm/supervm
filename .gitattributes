@@ -59,3 +59,12 @@ artifacts/audit/validator-b-program-install-20261102/b-runtime-qualification.log
 /artifacts/audit/**/*.7z export-ignore
 /artifacts/audit/**/*.etl export-ignore
 /artifacts/audit/**/*.dmp export-ignore
+
+# Ship native runtimes through the verified platform packages.
+/aoem/bin export-ignore
+/aoem/**/*.dll export-ignore
+/aoem/**/*.exe export-ignore
+/aoem/**/*.so export-ignore
+/aoem/**/*.so.* export-ignore
+/aoem/**/*.dylib export-ignore
+/artifacts/runtime-candidates export-ignore

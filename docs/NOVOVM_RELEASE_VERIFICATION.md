@@ -1,5 +1,10 @@
 # Verify a NOVOVM release
 
+The Git source archive contains the source and build instructions. Obtain the
+native runtime through the signed package for your platform. To assemble a
+platform package, use a clean Git checkout and the verified AOEM FULLMAX
+build for the pinned release commit.
+
 Build the official Windows and Linux base packages with the same `-ReleaseCommit`
 and `-ReleaseAoemCommit`. Keep both `release-manifest.json` files byte-for-byte
 as produced by the packager. The publisher signs each manifest with its
