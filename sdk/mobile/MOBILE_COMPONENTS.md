@@ -80,7 +80,7 @@ signed/immutable application native library path and verify the pinned
 manifest SHA-256. Rust hosts use `AoemCrypto` with that path and digest.
 AOEM owns ML-DSA qualification, key generation, signing, verification, and
 the UCA proof relation. The UCA verifier establishes the original-chain
-domain, claim and certified root separately. Build the iOS native AOEM runtime
+domain, claim and certified root separately. Use the [iOS AOEM package script](packages/crypto/apple/build-xcframework.sh) to build the native AOEM runtime
 using a Mac with the official iPhoneOS and simulator SDKs. See the
 [original mobile AOEM build handoff](../../docs/NOVOVM_MOBILE_AOEM_RUNTIME_HANDOFF.md).
 
