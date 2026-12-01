@@ -1,0 +1,16 @@
+[package]
+name = "novovm-novonet"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+anyhow = "1"
+novovm-network = { path = "../../../../crates/novovm-network", features = ["iroh-transport", "mailbox-seal"] }
+
+[dev-dependencies]
+novovm-aoem-crypto = { path = "../crypto" }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }

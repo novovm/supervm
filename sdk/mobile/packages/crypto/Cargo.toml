@@ -1,0 +1,11 @@
+[package]
+name = "novovm-aoem-crypto"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+anyhow = "1"
+novovm-exec = { path = "../../../../crates/novovm-exec" }
+sha2 = "0.10"

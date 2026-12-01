@@ -1,0 +1,4 @@
+module NOVOVMColdWalletNative {
+    header "novovm_cold_wallet.h"
+    export *
+}

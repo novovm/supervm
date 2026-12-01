@@ -6,6 +6,8 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [workspace]
+members = ["packages/crypto", "packages/mobile-ffi", "packages/novonet", "packages/wallet", "packages/wallet-cold"]
+resolver = "2"
 
 [lib]
 crate-type = ["rlib", "staticlib", "cdylib"]

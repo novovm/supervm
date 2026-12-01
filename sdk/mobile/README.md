@@ -68,10 +68,6 @@ verified finality as distinct product statuses.
 
 ## SDK modules
 
-`novovm-uca` is the first public-facing module name. NOVONET, NOV Wallet and
-NOV Cold Wallet have separate package and acceptance boundaries. Keep contact
-and message behavior in the app, reuse the existing NOVONET owner for
-transport, and keep asset signing and UCA signing separately authorized.
-The cold wallet must validate transaction details and sign offline. AOEM
-Crypto owns ML-DSA and proof primitives and keeps its canonical sources in
-AOEM. Release records must pin SUPERVM/AOEM commits and actual artifact SHA-256.
+See [NOVOVM SDK mobile components](MOBILE_COMPONENTS.md) for the shared
+NOVONET, NOV Wallet, NOV Cold Wallet and AOEM Crypto module APIs and build
+entries.
