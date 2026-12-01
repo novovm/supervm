@@ -54,7 +54,9 @@ pub(super) fn certified_local_with_head(
     let identity = identity.clone();
     let domain = domain.clone();
     let validators = config.validators.clone();
-    let budget = Duration::from_millis(config.timeout_ms.min(8000));
+    // The worker gives unnumbered requests ten seconds. Keep time for the
+    // pipe reply and endpoint cleanup after the two authenticated status reads.
+    let budget = Duration::from_millis(config.timeout_ms.min(9000));
     runtime.block_on(async move {
         let owner = IrohEndpointOwnerV1::bind(discovery.carrier_config()?, || Ok(())).await?;
         let result = owner.with_continuous_service_v4(|| Ok(()), move |scope| Box::pin(async move {
