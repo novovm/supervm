@@ -2058,13 +2058,16 @@ impl AoemCapabilityContract {
 }
 
 impl AoemExecFacade {
-    /// Verify the classical privacy batch using the selected AOEM runtime.
+    /// Require full-GPU verification of the canonical classical privacy batch.
     /// The state owner supplies authenticated context and handles settlement.
     pub fn verify_classic_privacy(
         &self,
         transactions: &[resident::classic_privacy::PublicTransaction<'_>],
     ) -> Result<Vec<resident::classic_privacy::VerifiedTransaction>> {
-        self.dynlib.verify_classic_privacy(transactions)
+        self.dynlib.verify_classic_privacy_with_backend(
+            transactions,
+            resident::classic_privacy::VerificationBackend::FullGpu,
+        )
     }
 
     /// Symbol presence only; backend availability is checked by the actual call.

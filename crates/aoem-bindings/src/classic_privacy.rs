@@ -42,6 +42,21 @@ pub struct PublicTransaction<'a> {
     pub context: VerificationContext<'a>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerificationBackend {
+    CpuReference,
+    FullGpu,
+}
+
+impl VerificationBackend {
+    fn wire_name(self) -> &'static str {
+        match self {
+            Self::CpuReference => "Cpu",
+            Self::FullGpu => "FullGpu",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct PublicOutput {
     pub public_key: [u8; 32],
@@ -74,6 +89,7 @@ impl VerifiedTransaction {
 struct Request<'a> {
     version: u32,
     profile: &'static str,
+    backend: &'static str,
     transactions: Vec<WireTransaction<'a>>,
 }
 
@@ -91,6 +107,7 @@ struct Response {
     proof_verified: bool,
     status: String,
     error_reason: Option<String>,
+    backend_used: String,
     state_materialized: bool,
     ledger_committed: bool,
     post_quantum: bool,
@@ -116,11 +133,20 @@ struct Verification {
 }
 
 impl AoemDyn {
-    /// Verify the public batch via JSON v2 of `aoem_privacy_execute_v1`.
-    /// Results are returned in input order when the whole batch is accepted.
+    /// Verify the public batch with the CPU reference verifier.
     pub fn verify_classic_privacy(
         &self,
         transactions: &[PublicTransaction<'_>],
+    ) -> Result<Vec<VerifiedTransaction>> {
+        self.verify_classic_privacy_with_backend(transactions, VerificationBackend::CpuReference)
+    }
+
+    /// Verify via JSON v2 of `aoem_privacy_execute_v1` on the required backend.
+    /// Results are returned in input order when the whole batch is accepted.
+    pub fn verify_classic_privacy_with_backend(
+        &self,
+        transactions: &[PublicTransaction<'_>],
+        backend: VerificationBackend,
     ) -> Result<Vec<VerifiedTransaction>> {
         let execute = self
             .privacy_execute_v1
@@ -145,6 +171,7 @@ impl AoemDyn {
         let payload = serde_json::to_vec(&Request {
             version: 2,
             profile: PROFILE,
+            backend: backend.wire_name(),
             transactions: wire,
         })?;
         ensure!(
@@ -157,13 +184,14 @@ impl AoemDyn {
         let rc = unsafe { execute(payload.as_ptr(), payload.len(), &mut output, &mut len) };
         let reply = self.copy_aoem_owned_bytes(output, len, "AOEM classical privacy response")?;
         ensure!(rc == 0, "aoem_privacy_execute_v1 failed with status {rc}");
-        decode_verified_batch(&reply, transactions)
+        decode_verified_batch(&reply, transactions, backend)
     }
 }
 
 fn decode_verified_batch(
     reply: &[u8],
     transactions: &[PublicTransaction<'_>],
+    backend: VerificationBackend,
 ) -> Result<Vec<VerifiedTransaction>> {
     let result: Response =
         serde_json::from_slice(reply).context("invalid AOEM privacy response")?;
@@ -188,6 +216,12 @@ fn decode_verified_batch(
                 .unwrap_or("verification failed")
         );
     }
+    ensure!(
+        result.backend_used == backend.wire_name(),
+        "AOEM classical privacy proof used {} instead of required {}",
+        result.backend_used,
+        backend.wire_name()
+    );
     ensure!(
         result.tx_results.len() == transactions.len(),
         "AOEM privacy result count differs from the request"
@@ -222,7 +256,7 @@ mod tests {
     #[test]
     fn legacy_or_ledger_success_flags_cannot_authorize_a_proof() {
         let legacy = br#"{"version":1,"accepted":true,"state_materialized":true}"#;
-        assert!(decode_verified_batch(legacy, &[]).is_err());
+        assert!(decode_verified_batch(legacy, &[], VerificationBackend::FullGpu).is_err());
 
         let settled = json!({
             "version": 2,
@@ -230,6 +264,7 @@ mod tests {
             "accepted": true,
             "proof_verified": true,
             "status": "Accepted",
+            "backend_used": "FullGpu",
             "state_materialized": false,
             "ledger_committed": true,
             "post_quantum": false,
@@ -237,10 +272,38 @@ mod tests {
             "historical_double_spend_checked": false,
             "tx_results": []
         });
-        let result = decode_verified_batch(&serde_json::to_vec(&settled).unwrap(), &[]);
+        let result = decode_verified_batch(
+            &serde_json::to_vec(&settled).unwrap(),
+            &[],
+            VerificationBackend::FullGpu,
+        );
         assert_eq!(
             result.err().unwrap().to_string(),
             "AOEM privacy response exceeds the proof-only contract"
+        );
+    }
+
+    #[test]
+    fn cpu_reference_receipt_cannot_satisfy_full_gpu() {
+        let receipt = json!({
+            "version": 2,
+            "profile": PROFILE,
+            "accepted": true,
+            "proof_verified": true,
+            "status": "Accepted",
+            "backend_used": "Cpu",
+            "state_materialized": false,
+            "ledger_committed": false,
+            "post_quantum": false,
+            "ring_ledger_authorization_verified": false,
+            "historical_double_spend_checked": false,
+            "tx_results": []
+        });
+        let receipt = serde_json::to_vec(&receipt).unwrap();
+        let result = decode_verified_batch(&receipt, &[], VerificationBackend::FullGpu);
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "AOEM classical privacy proof used Cpu instead of required FullGpu"
         );
     }
 }
