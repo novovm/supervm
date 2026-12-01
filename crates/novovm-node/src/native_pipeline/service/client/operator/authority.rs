@@ -478,13 +478,8 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                 trace("success");
                 json!({"id":request.id,"result":view})
             }
-            Err(error) => {
+            Err(_) => {
                 trace("rejected");
-                if config.chain_id == 781
-                    && std::env::var_os("NOVOVM_ASAS_ISOLATED_TRACE").is_some()
-                {
-                    eprintln!("ASAS isolated published authority: {error:#}");
-                }
                 client = None;
                 json!({"id":request.id,"error":"published authority unavailable"})
             }

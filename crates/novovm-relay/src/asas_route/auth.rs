@@ -93,9 +93,7 @@ impl Authority {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(
-                if std::env::var_os("NOVOVM_ASAS_ISOLATED_TRACE").is_some()
-                    || std::env::var_os("NOVOVM_ASAS_TIMING_UNTIL").is_some()
-                {
+                if std::env::var_os("NOVOVM_ASAS_TIMING_UNTIL").is_some() {
                     std::process::Stdio::inherit()
                 } else {
                     std::process::Stdio::null()
@@ -108,7 +106,6 @@ impl Authority {
             "USERPROFILE",
             "LOCALAPPDATA",
             "XDG_STATE_HOME",
-            "NOVOVM_ASAS_ISOLATED_TRACE",
             "NOVOVM_ASAS_TIMING_UNTIL",
             "NOVOVM_ASAS_TIMING_DIRECTORY",
             "SystemRoot",

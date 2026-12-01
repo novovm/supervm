@@ -237,14 +237,6 @@ impl RouteDriverV1 {
                     },
                 );
             }
-            if operation.starts_with("login_")
-                && std::env::var_os("NOVOVM_ASAS_ISOLATED_TRACE").is_some()
-            {
-                match &result {
-                    Ok(_) => eprintln!("ASAS isolated {operation}: accepted"),
-                    Err(error) => eprintln!("ASAS isolated {operation}: {error:#}"),
-                }
-            }
             let _ = work.reply.send(result);
         }
     }
