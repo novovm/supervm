@@ -419,6 +419,10 @@ try {
         $source.cargo_lock_sha256 -cnotmatch '^[a-f0-9]{64}$') {
       throw 'AOEM FULLMAX must match the pinned release commit and record a clean source and lockfile.'
     }
+    if ($source.proof_scope -cne 'native-uca-v1' -or
+        $source.sample_signing_providers_included -isnot [bool] -or $source.sample_signing_providers_included) {
+      throw 'AOEM FULLMAX must declare the production native UCA proof and signing scope.'
+    }
     $releaseSource = [ordered]@{
       novovm_commit = $commit
       novovm_cargo_lock_sha256 = (Get-FileHash -LiteralPath (Join-Path $repo 'Cargo.lock')).Hash.ToLowerInvariant()

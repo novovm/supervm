@@ -98,6 +98,12 @@ def verify_package(args, platform):
     aoem_index = f"aoem/{platform}/{CHECKSUMS}"
     require(hashes[aoem_index] == source["aoem_platform_inventory_sha256"],
             f"Incorrect {platform} nested AOEM inventory digest")
+    aoem_manifest_path = f"aoem/{platform}/manifest.json"
+    require(aoem_manifest_path in hashes, f"Missing signed {platform} AOEM manifest")
+    aoem_manifest = json.loads((root / aoem_manifest_path).read_text(encoding="utf-8-sig"))
+    require(aoem_manifest["proof_scope"] == "native-uca-v1"
+            and aoem_manifest["sample_signing_providers_included"] is False,
+            f"Incorrect {platform} AOEM proof or signing scope")
     runtime = manifest["aoem_runtime"]
     require(hashes[runtime["path"]] == runtime["sha256"], f"Incorrect {platform} AOEM runtime digest")
     return locks, {

@@ -149,19 +149,18 @@ Detailed signoffs:
 
 ## Verifiable execution path
 
-NOVOVM separates execution, proof, and consensus:
-- **Execution** is handled by AOEM
-- **Correctness** is proven via `zkVM`
-- **Consensus** is limited to finality and arbitration
+AOEM performs deterministic execution. Validators commit the resulting block
+and state root through a signed Precommit quorum certificate.
 
-Proof generation is decoupled from execution:
-- Proofs can be **lazy**, **batched**, and **recursively aggregated**
-- `RISC0 zkVM` proves correctness, `Halo2` aggregates proofs
+UCA registration and device authorization use AOEM's native Halo2 proof
+relation through `compute.zk.uca_authority_v1`. A verifier anchors the proof
+to an independently authenticated finalized state. A UCA proof covers the
+specified claim and state root. Whole-block execution validity proofs have a
+separate qualification.
 
-Verification is **value‑aware**:
-- Standard execution (no immediate proof)
-- Auditable execution (on‑demand proofs)
-- High‑value execution (mandatory zk proofs)
+Production builds use the native UCA backend and its verified public
+parameters. The generic zkVM experiments and sample signing sidecars stay
+outside the release package.
 
 Current block-ledger boundary: [NOVOVM Verifiable Block Candidate Durable Ledger V1](docs/NOVOVM_VERIFIABLE_BLOCK_CANDIDATE_DURABLE_LEDGER_V1.md) defines the active Host-side durability contract. Its output is only a local unsealed execution candidate; in this milestone `chain_canonical=false`, `proof_sealed=false`, `safe=false`, and `finalized=false`. QC, proof sealing, consensus finality, block period, and production retention/capacity policy are not implemented by this contract; V1 only enforces a 1,024-transaction/2 MiB safety ceiling, and it adds no NOV-specific business logic to AOEM.
 

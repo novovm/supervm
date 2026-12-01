@@ -61,6 +61,7 @@ $aoemLockSha256 = 'd' * 64
 [IO.File]::WriteAllText($aoemPlatformManifest, (@{
   profile='fullmax'; platform=$platform; source_commit=$aoemSourceCommit
   source=@{commit=$aoemSourceCommit;dirty=$false}; cargo_lock_sha256=$aoemLockSha256
+  proof_scope='native-uca-v1'; sample_signing_providers_included=$false
 } | ConvertTo-Json))
 $novovmLock = Join-Path $fixture 'Cargo.lock'
 [IO.File]::WriteAllText($novovmLock, 'version = 4')
@@ -251,6 +252,24 @@ try {
 }
 if (!$rejected -or $fixtureState.buildCalls -ne $beforeReleaseBuild) {
   throw 'A dirty AOEM release source must be rejected even if the inventory matches.'
+}
+$oldScope = [Text.Encoding]::UTF8.GetString($cleanManifest) | ConvertFrom-Json -AsHashtable
+$oldScope.Remove('proof_scope')
+$rejected = $false
+try {
+  [IO.File]::WriteAllText($aoemPlatformManifest, ($oldScope | ConvertTo-Json))
+  $oldPin = (Get-FileHash $aoemPlatformManifest).Hash.ToLowerInvariant()
+  [IO.File]::WriteAllLines($inventoryPath, [string[]]@("$coreSha  core/bin/$coreName", "$oldPin  manifest.json"))
+  & $packager -Target $Target -ReleaseCommit $fixtureState.commit -ReleaseAoemCommit $aoemSourceCommit
+} catch {
+  if ($_.Exception.Message -notlike '*production native UCA proof and signing scope*') { throw }
+  $rejected = $true
+} finally {
+  [IO.File]::WriteAllBytes($aoemPlatformManifest, $cleanManifest)
+  [IO.File]::WriteAllBytes($inventoryPath, $cleanInventory)
+}
+if (!$rejected -or $fixtureState.buildCalls -ne $beforeReleaseBuild) {
+  throw 'The old AOEM scope must be rejected even if the inventory and source pins match.'
 }
 & $packager -Target $Target -ReleaseCommit $fixtureState.commit -ReleaseAoemCommit $aoemSourceCommit
 $output = Join-Path $fixture "artifacts/product-overlay/$platform-x86_64"
