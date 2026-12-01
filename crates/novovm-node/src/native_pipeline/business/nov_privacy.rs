@@ -3,7 +3,8 @@
 //! supplies the fees authorized by its active business policy.
 
 use crate::native_pipeline::execution::plan::{
-    BatchContext, BatchPlan, OwnedBatchInput, PlanBudget, UnpublishedBatchEffects,
+    executed_statement_commitment, ordered_receipt_commitment, BatchContext, BatchPlan,
+    OwnedBatchInput, PlanBudget, UnpublishedBatchEffects,
 };
 use crate::native_pipeline::state::{
     frontier::{CaptureBudget, DeclaredAccess},
@@ -23,6 +24,69 @@ const SPEND_DOMAIN: &[u8] = b"novovm/native-nov/confidential-spend/v1\0";
 const OUTPUT_KEY: &[u8] = b"novovm/native-nov/confidential-output/v1\0";
 const SPENT_KEY: &[u8] = b"novovm/native-nov/confidential-spent/v1\0";
 const NEXT_OUTPUT_KEY: &[u8] = b"novovm/native-nov/confidential-next-output/v1\0";
+const RECEIPT_CODEC: &[u8] = b"novovm/native-nov/confidential-spend-receipt/v1\0";
+const RECEIPT_BYTES: usize = 32 + 8 + 1;
+
+pub fn receipt_codec() -> NodeHash {
+    Sha256::digest(RECEIPT_CODEC).into()
+}
+
+/// A staged receipt binds the proof-verified transaction and its output range.
+/// Finality is established by the original-chain statement and certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpendReceipt {
+    transaction_hash: NodeHash,
+    first_output: u64,
+    output_count: u8,
+}
+
+impl SpendReceipt {
+    fn new(transaction_hash: NodeHash, first_output: u64, output_count: usize) -> Result<Self> {
+        ensure!(
+            (2..=MAX_OUTPUTS).contains(&output_count),
+            "invalid confidential NOV receipt output count"
+        );
+        let output_count = u8::try_from(output_count)?;
+        ensure!(
+            first_output.checked_add(u64::from(output_count)).is_some(),
+            "confidential NOV receipt output range overflows"
+        );
+        Ok(Self {
+            transaction_hash,
+            first_output,
+            output_count,
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let bytes: &[u8; RECEIPT_BYTES] = bytes
+            .try_into()
+            .context("invalid confidential NOV receipt length")?;
+        let (hash, range) = bytes
+            .split_first_chunk::<32>()
+            .context("missing confidential NOV receipt transaction")?;
+        let (first, count) = range
+            .split_first_chunk::<8>()
+            .context("missing confidential NOV receipt output range")?;
+        Self::new(*hash, u64::from_be_bytes(*first), usize::from(count[0]))
+    }
+
+    pub fn encode(&self) -> [u8; RECEIPT_BYTES] {
+        let mut bytes = [0; RECEIPT_BYTES];
+        bytes[..32].copy_from_slice(&self.transaction_hash);
+        bytes[32..40].copy_from_slice(&self.first_output.to_be_bytes());
+        bytes[40] = self.output_count;
+        bytes
+    }
+
+    pub fn transaction_hash(&self) -> NodeHash {
+        self.transaction_hash
+    }
+
+    pub fn output_indices(&self) -> std::ops::Range<u64> {
+        self.first_output..self.first_output + u64::from(self.output_count)
+    }
+}
 
 /// Hints for locating parent inputs. AOEM checks the indices against the signed
 /// transaction, and the host checks the images against AOEM's verified results.
@@ -86,6 +150,10 @@ impl SpendPlan {
         candidates: Vec<SpendCandidate>,
         budget: PlanBudget,
     ) -> Result<Self> {
+        ensure!(
+            context.receipt_codec == receipt_codec(),
+            "confidential NOV receipt codec differs from the batch context"
+        );
         ensure!(
             (1..=MAX_BATCH_TRANSACTIONS).contains(&candidates.len())
                 && candidates.len() <= budget.transactions,
@@ -314,35 +382,64 @@ impl CapturedSpends {
     fn stage_verified_records<'a>(
         self,
         verified: impl Iterator<Item = (NodeHash, &'a [NodeHash], &'a [PublicOutput])>,
-    ) -> Result<UnpublishedBatchEffects> {
+    ) -> Result<StagedLedgerEffects> {
         let mut next = self.first_output;
         let mut changes = Vec::new();
+        let mut receipts = Vec::with_capacity(self.output_counts.len());
         for (transaction_hash, images, outputs) in verified {
+            ensure!(
+                self.output_counts.get(receipts.len()) == Some(&outputs.len()),
+                "confidential NOV output count changed during staging"
+            );
+            let receipt = SpendReceipt::new(transaction_hash, next, outputs.len())?;
             for image in images {
                 changes.push(StateChange::Put {
                     key: spent_key(&self.domain, image),
                     value: transaction_hash.to_vec(),
                 });
             }
-            for output in outputs {
-                let key = output_key(&self.domain, next);
+            for (index, output) in receipt.output_indices().zip(outputs) {
+                let key = output_key(&self.domain, index);
                 let value = [output.public_key, output.commitment].concat();
                 changes.push(StateChange::Put { key, value });
-                next = next
-                    .checked_add(1)
-                    .context("confidential NOV output index exhausted")?;
             }
+            next = receipt.output_indices().end;
+            receipts.push(receipt);
         }
         ensure!(
-            next == self.end_output,
+            receipts.len() == self.output_counts.len() && next == self.end_output,
             "confidential NOV output count changed during staging"
         );
         changes.push(StateChange::Put {
             key: next_output_key(&self.domain),
             value: next.to_be_bytes().to_vec(),
         });
-        self.input.stage(&changes)
+        let effects = self.input.stage(&changes)?;
+        let encoded: Vec<_> = receipts
+            .iter()
+            .map(|receipt| receipt.encode().to_vec())
+            .collect();
+        let receipt_batch_commitment =
+            ordered_receipt_commitment(effects.context().receipt_codec, &encoded);
+        let statement_commitment = executed_statement_commitment(
+            effects.plan_commitment(),
+            effects.update().root(),
+            receipt_batch_commitment,
+        );
+        Ok(StagedLedgerEffects {
+            effects,
+            receipts,
+            receipt_batch_commitment,
+            statement_commitment,
+        })
     }
+}
+
+struct StagedLedgerEffects {
+    effects: UnpublishedBatchEffects,
+    receipts: Vec<SpendReceipt>,
+    receipt_batch_commitment: NodeHash,
+    statement_commitment: NodeHash,
 }
 
 pub struct VerifiedSpends {
@@ -363,13 +460,13 @@ impl VerifiedSpends {
     /// Stage spends, new commitments and the output cursor as one tree update.
     /// The original-chain owner still must account for the bound fees and obtain finality.
     pub fn stage(self) -> Result<StagedSpends> {
-        let effects = self.captured.stage_verified_records(
+        let staged = self.captured.stage_verified_records(
             self.verified
                 .iter()
                 .map(|tx| (tx.transaction_hash(), tx.key_images(), tx.outputs())),
         )?;
         Ok(StagedSpends {
-            effects,
+            staged,
             verified: self.verified,
             expected_fees: self.expected_fees,
         })
@@ -377,14 +474,26 @@ impl VerifiedSpends {
 }
 
 pub struct StagedSpends {
-    effects: UnpublishedBatchEffects,
+    staged: StagedLedgerEffects,
     verified: Vec<VerifiedTransaction>,
     expected_fees: Vec<u64>,
 }
 
 impl StagedSpends {
     pub fn effects(&self) -> &UnpublishedBatchEffects {
-        &self.effects
+        &self.staged.effects
+    }
+
+    pub fn receipts(&self) -> &[SpendReceipt] {
+        &self.staged.receipts
+    }
+
+    pub fn receipt_batch_commitment(&self) -> NodeHash {
+        self.staged.receipt_batch_commitment
+    }
+
+    pub fn staged_statement_commitment(&self) -> NodeHash {
+        self.staged.statement_commitment
     }
 
     pub fn transactions(&self) -> &[VerifiedTransaction] {
@@ -423,7 +532,7 @@ mod tests {
             parent_state_root: empty_root(),
             parent_receipt_root: [6; 32],
             parent_state_version: 1,
-            receipt_codec: [7; 32],
+            receipt_codec: receipt_codec(),
             height: 2,
             slot: 2,
             timestamp_unix_ms: 1,
@@ -545,14 +654,14 @@ mod tests {
             encrypted_amount: [0; 8],
             view_tag: 0,
         });
-        let effects = captured
+        let staged = captured
             .stage_verified_records(std::iter::once((
                 txhash,
                 [image].as_slice(),
                 outputs.as_slice(),
             )))
             .unwrap();
-        let update = effects.update();
+        let update = staged.effects.update();
         source.0.extend(update.nodes().clone());
         let parent = update.parent_root();
         let post = update.root();
@@ -578,6 +687,56 @@ mod tests {
             query(post, &next_output_key(&domain)),
             Some((first + 2).to_be_bytes().to_vec())
         );
+        assert_eq!(staged.receipts.len(), 1);
+        let receipt = staged.receipts[0];
+        assert_eq!(receipt.transaction_hash(), txhash);
+        assert_eq!(receipt.output_indices(), first..first + 2);
+        assert_eq!(SpendReceipt::decode(&receipt.encode()).unwrap(), receipt);
+        let receipt_root =
+            ordered_receipt_commitment(receipt_codec(), &[receipt.encode().to_vec()]);
+        assert_eq!(staged.receipt_batch_commitment, receipt_root);
+        let plan = staged.effects.plan_commitment();
+        assert_eq!(
+            staged.statement_commitment,
+            executed_statement_commitment(plan, post, receipt_root)
+        );
+        assert_ne!(
+            staged.statement_commitment,
+            executed_statement_commitment(plan, parent, receipt_root)
+        );
+    }
+
+    #[test]
+    fn receipt_order_and_output_range_are_committed() {
+        let first = SpendReceipt::new([1; 32], 19, 2).unwrap();
+        let second = SpendReceipt::new([2; 32], 21, 2).unwrap();
+        let commit = |first: SpendReceipt, second: SpendReceipt| {
+            ordered_receipt_commitment(
+                receipt_codec(),
+                &[first.encode().to_vec(), second.encode().to_vec()],
+            )
+        };
+        assert_ne!(commit(first, second), commit(second, first));
+        let altered = SpendReceipt::new(second.transaction_hash(), 22, 2).unwrap();
+        assert_ne!(commit(first, second), commit(first, altered));
+    }
+
+    #[test]
+    fn receipt_rejects_wrong_codec_and_invalid_ranges() {
+        let mut wrong = context();
+        wrong.receipt_codec = [0x82; 32];
+        assert!(
+            matches!(SpendPlan::new(wrong, vec![candidate()], plan_budget()),
+            Err(error) if error.to_string().contains("receipt codec differs"))
+        );
+        let receipt = SpendReceipt::new([1; 32], 19, 2).unwrap().encode();
+        assert!(SpendReceipt::decode(&receipt[..RECEIPT_BYTES - 1]).is_err());
+        let mut altered = receipt;
+        altered[40] = 1;
+        assert!(SpendReceipt::decode(&altered).is_err());
+        altered = receipt;
+        altered[32..40].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert!(SpendReceipt::decode(&altered).is_err());
     }
 
     #[test]
