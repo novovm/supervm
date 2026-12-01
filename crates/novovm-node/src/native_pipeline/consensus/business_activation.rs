@@ -158,6 +158,9 @@ pub fn review_activation_for(
             numbered_rules(&genesis.policy)?
         }
         uca_registration::ORIGIN_REGISTRATION_SEMANTIC_VERSION => origin_rules(&genesis.policy)?,
+        uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION => {
+            persistent_device_grant_rules(&genesis.policy)?
+        }
         _ => anyhow::bail!("unsupported target business version"),
     };
     ensure!(
@@ -255,6 +258,15 @@ fn origin_rules(policy: &DirectNovFeePolicy) -> Result<BusinessRules> {
     })
 }
 
+fn persistent_device_grant_rules(policy: &DirectNovFeePolicy) -> Result<BusinessRules> {
+    Ok(BusinessRules {
+        program: uca_registration::persistent_device_grant_program_id(),
+        semantic_version: uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION,
+        effects: uca_registration::persistent_device_grant_effect_contract(policy)?,
+        receipts: uca_registration::origin_receipt_codec(),
+    })
+}
+
 pub(crate) struct BusinessSchedule {
     pub(super) genesis_timestamp_ms: u64,
     genesis_rules: BusinessRules,
@@ -289,6 +301,13 @@ impl BusinessSchedule {
         })
     }
 
+    pub(crate) fn supports_persistent_device_grants_at(&self, height: u64) -> bool {
+        self.active_boundary(height).is_some_and(|boundary| {
+            boundary.next.semantic_version
+                == uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION
+        })
+    }
+
     pub(crate) fn apply(&self, template: &mut BatchContext, height: u64) {
         if let Some(boundary) = self.active_boundary(height) {
             let next = boundary.next;
@@ -320,6 +339,7 @@ impl BusinessSchedule {
             replacement_rules(policy)?,
             numbered_rules(policy)?,
             origin_rules(policy)?,
+            persistent_device_grant_rules(policy)?,
         ];
         let mut history = Vec::new();
         let mut cursor = Some(config);
@@ -532,6 +552,19 @@ mod tests {
         assert!(replacement_schedule.supports_device_replacement_at(boundary.height));
         assert!(replacement_schedule.matches(&replacement, boundary, parent));
         assert!(!replacement_schedule.matches(&upgraded, boundary, parent));
+        assert!(!replacement_schedule.supports_persistent_device_grants_at(boundary.height));
+        let mut persistent = config.clone();
+        let persistent_rules = persistent_device_grant_rules(&policy)?;
+        persistent.activation.next = persistent_rules;
+        assert!(BusinessSchedule::verify(&persistent, &original, &policy, &set).is_err());
+        persistent.approvals[0].signature =
+            key.sign(&persistent.activation.signing_bytes()?).to_bytes();
+        let persistent_schedule = BusinessSchedule::verify(&persistent, &original, &policy, &set)?;
+        assert!(!persistent_schedule.supports_persistent_device_grants_at(parent.height));
+        assert!(persistent_schedule.supports_persistent_device_grants_at(boundary.height));
+        let mut resolved = original;
+        persistent_schedule.apply(&mut resolved, boundary.height);
+        assert_eq!(rules(&resolved), persistent_rules);
         let mut numbered = config.clone();
         numbered.activation = BusinessActivation {
             context: Context {

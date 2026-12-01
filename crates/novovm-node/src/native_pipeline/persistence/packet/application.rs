@@ -5,7 +5,8 @@ use crate::native_pipeline::business::uca_application::{
     ApplicationGrantAccessV1, APPLICATION_SEMANTIC_VERSION_V1,
 };
 use novovm_protocol::uca_application::{
-    ApplicationGrantActionV1, ApplicationGrantReceiptV1, SignedApplicationGrantV1,
+    application_grant_allows_height, ApplicationGrantActionV1, ApplicationGrantReceiptV1,
+    SignedApplicationGrantV1, APPLICATION_GRANT_NO_EXPIRY,
 };
 
 // Shared V4 pins cover both branches; outputs/header select the receipt type.
@@ -66,6 +67,13 @@ pub(super) fn validate_receipts(
         );
         let receipt = ApplicationGrantReceiptV1::decode(encoded)?;
         ensure!(
+            crate::native_pipeline::business::uca_registration::supports_persistent_device_grants(
+                context
+            ) || (!intent.action.creates_grant_without_expiry()
+                && receipt.expires_at_height != APPLICATION_GRANT_NO_EXPIRY),
+            "persistent application device grant is outside its activated business contract"
+        );
+        ensure!(
             receipt.command_id == application_command_id(intent)?
                 && receipt.grant_id == grant_id
                 && receipt.issuer_key_ref == intent.issuer_key_ref
@@ -81,7 +89,7 @@ pub(super) fn validate_receipts(
                     !receipt.revoked
                         && receipt.not_before_height == not_before_height
                         && receipt.expires_at_height == expires_at_height
-                        && context.height < expires_at_height,
+                        && application_grant_allows_height(expires_at_height, context.height),
                     "application authorization receipt mismatch"
                 );
             }
@@ -96,7 +104,7 @@ pub(super) fn validate_receipts(
                     ) && receipt.revoked
                         && receipt.previous_revision > 0
                         && not_before_height <= context.height
-                        && context.height < expires_at_height,
+                        && application_grant_allows_height(expires_at_height, context.height),
                     "application replacement receipt mismatch"
                 );
             }

@@ -140,6 +140,14 @@ impl ApplicationGrantBodyV1 {
             "application device replacement is outside its activated business contract"
         );
         ensure!(
+            uca_registration::supports_persistent_device_grants(&context)
+                || self
+                    .checked
+                    .iter()
+                    .all(|checked| !checked.intent().action.creates_grant_without_expiry()),
+            "persistent application device grant is outside its activated business contract"
+        );
+        ensure!(
             self.checked.iter().all(|checked| {
                 checked.intent().selector.chain_id == context.chain_id
                     && checked.intent().selector.genesis == context.genesis_config_commitment

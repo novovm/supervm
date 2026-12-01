@@ -122,6 +122,13 @@ impl ApplicationRead {
                 }),
             "application device replacement is outside its activated business contract"
         );
+        ensure!(
+            !checked.intent().action.creates_grant_without_expiry()
+                || pipeline.business_schedule.as_ref().is_some_and(|schedule| {
+                    schedule.supports_persistent_device_grants_at(parent.height.saturating_add(1))
+                }),
+            "persistent application device grant is outside its activated business contract"
+        );
         let declarations: Vec<_> = std::iter::once(&access)
             .chain(replacement.iter())
             .flat_map(|access| access.declarations())

@@ -10,7 +10,9 @@ use anyhow::{ensure, Context, Result};
 use novovm_exec::uca_application::CheckedApplicationGrantV1;
 #[cfg(test)]
 use novovm_protocol::native_query::{ApplicationGrantStateV1, IdentityStatusV1};
-use novovm_protocol::uca_application::{ApplicationGrantActionV1, ApplicationGrantIntentV1};
+use novovm_protocol::uca_application::{
+    application_grant_allows_height, ApplicationGrantActionV1, ApplicationGrantIntentV1,
+};
 
 mod batch;
 pub(crate) use batch::application_command_id;
@@ -110,7 +112,7 @@ impl ApplicationGrantAccessV1 {
                 expires_at_height,
             } => {
                 ensure!(
-                    execution_height < expires_at_height,
+                    application_grant_allows_height(expires_at_height, execution_height),
                     "application grant already expired"
                 );
                 (not_before_height, expires_at_height, false)

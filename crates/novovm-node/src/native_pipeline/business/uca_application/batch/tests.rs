@@ -749,6 +749,107 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
 }
 
 #[test]
+#[cfg(feature = "iroh-transport")]
+#[ignore = "requires qualified AOEM execution runtime and a persistent-grant Halo2 library"]
+fn persistent_device_grants_require_activation_and_survive_atomic_replacement() -> Result<()> {
+    use crate::native_pipeline::proof::uca_authority::{
+        UcaAuthorityClaimV1, UcaAuthorityStatementV1,
+    };
+    use novovm_exec::uca_authority::UcaProofSession;
+    use novovm_protocol::uca_application::APPLICATION_GRANT_NO_EXPIRY;
+
+    let fixture = Fixture::new()?;
+    let mut intent = fixture.intent(2)?;
+    intent.action = ApplicationGrantActionV1::Authorize {
+        not_before_height: 1,
+        expires_at_height: APPLICATION_GRANT_NO_EXPIRY,
+    };
+    let first_device = ApplicationGrantAccessV1::new(intent.selector.clone())?;
+    let grant = fixture.sign(intent.clone())?;
+    let original = context(fixture.initial.root())?;
+    let v8 = BatchContext {
+        business_program: uca_registration::origin_program_id(),
+        semantic_version: uca_registration::ORIGIN_REGISTRATION_SEMANTIC_VERSION,
+        effect_contract: uca_registration::origin_effect_contract(&policy())?,
+        receipt_codec: uca_registration::origin_receipt_codec(),
+        ..original
+    };
+    assert!(fixture.plan(std::slice::from_ref(&grant), v8).is_err());
+    let v9 = BatchContext {
+        business_program: uca_registration::persistent_device_grant_program_id(),
+        semantic_version: uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION,
+        effect_contract: uca_registration::persistent_device_grant_effect_contract(&policy())?,
+        ..v8
+    };
+    let mut session = ComputeSession::open(&fixture.library, 4)?;
+    let granted = fixture
+        .plan(&[grant], v9)?
+        .capture(&fixture.memory, capture_budget())?
+        .execute(&mut session, TIMEOUT)?;
+    let update = granted.effects().update();
+    let root = update.root();
+    let mut memory = fixture.memory.clone();
+    memory.0.extend(update.nodes().clone());
+    observe(&memory, root, 1_000_000, &first_device)?.check_at_root(root, 1_000_000, 1)?;
+
+    intent.expected_revision = 1;
+    let replacement_intent = intent.into_device_replacement([88; 32], 0)?;
+    let [_, successor] = replacement_intent.replacement_effects().unwrap();
+    let successor_selector = successor.selector;
+    let successor = ApplicationGrantAccessV1::new(successor_selector.clone())?;
+    let replacement = fixture.sign(replacement_intent)?;
+    let next = BatchContext {
+        parent_block_hash: [7; 32],
+        parent_height: 1,
+        parent_state_root: root,
+        parent_state_version: 1,
+        height: 2,
+        slot: 2,
+        timestamp_unix_ms: 2,
+        ..v9
+    };
+    let replaced = fixture
+        .plan(&[replacement], next)?
+        .capture(&memory, capture_budget())?
+        .execute(&mut session, TIMEOUT)?;
+    let update = replaced.effects().update();
+    let root = update.root();
+    memory.0.extend(update.nodes().clone());
+    assert!(observe(&memory, root, 2, &first_device)?
+        .check_at_root(root, 2, 1)
+        .is_err());
+    observe(&memory, root, 1_000_000, &successor)?.check_at_root(root, 1_000_000, 1)?;
+
+    // This staged root is local component evidence. The installed client
+    // separately authenticates the chain header before using this relation.
+    let statement = UcaAuthorityStatementV1 {
+        protocol: next.protocol_commitment,
+        height: 1_000_000,
+        block_hash: [9; 32],
+        state_root: root,
+        claim: UcaAuthorityClaimV1::DeviceGrant {
+            selector: successor_selector,
+            revision: 1,
+        },
+    };
+    let library = PathBuf::from(
+        std::env::var_os("NOVOVM_AOEM_PERSISTENT_PROOF_LIBRARY")
+            .context("explicit updated AOEM proof library required")?,
+    )
+    .canonicalize()?;
+    let facade = AoemExecFacade::open(&library, AoemExecOpenOptions::default())?;
+    let review = statement.normalized_review()?;
+    let input = statement.capture_native_input(&memory)?;
+    let proof = UcaProofSession::new(&facade)?.prove(&review, &input)?;
+    let mut verifier = UcaProofSession::new(&facade)?;
+    verifier.verify(&review, &proof)?;
+    let mut tampered = proof;
+    *tampered.last_mut().context("missing proof bytes")? ^= 1;
+    assert!(verifier.verify(&review, &tampered).is_err());
+    Ok(())
+}
+
+#[test]
 #[ignore = "explicit qualified AOEM and real temporary ML-DSA keys; preparation/binding only, not publication/login"]
 fn real_application_body_rejects_duplicate_fact_signature_domain_pins_and_budgets() -> Result<()> {
     let fixture = Fixture::new()?;

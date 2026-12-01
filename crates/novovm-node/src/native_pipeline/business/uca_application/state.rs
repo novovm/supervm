@@ -96,7 +96,10 @@ impl ApplicationGrantAccessV1 {
                     && record.revision > 0
                     && (record.revision < u64::MAX || record.revoked)
                     && record.issuer_key_ref != [0; 32]
-                    && record.expires_at_height > record.not_before_height,
+                    && novovm_protocol::uca_application::application_grant_allows_height(
+                        record.expires_at_height,
+                        record.not_before_height,
+                    ),
                 "invalid application grant record"
             );
             Some(record)
@@ -183,7 +186,10 @@ impl ApplicationGrantObservationV1 {
                 && grant.issuer_key_ref == identity.primary_key_ref
                 && self.selector.device != identity.primary_key_ref
                 && grant.not_before_height <= height
-                && height < grant.expires_at_height,
+                && novovm_protocol::uca_application::application_grant_allows_height(
+                    grant.expires_at_height,
+                    height,
+                ),
             "application grant revoked, stale, expired or not yet valid"
         );
         Ok(())

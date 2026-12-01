@@ -42,6 +42,7 @@ pub const DEVICE_REPLACEMENT_SEMANTIC_VERSION: u32 = 6;
 
 pub const NUMBERED_REGISTRATION_SEMANTIC_VERSION: u32 = 7;
 pub const ORIGIN_REGISTRATION_SEMANTIC_VERSION: u32 = 8;
+pub const PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION: u32 = 9;
 
 pub fn program_id() -> NodeHash {
     Sha256::digest(b"novovm/uca/native-identity-and-application/v5").into()
@@ -123,10 +124,32 @@ pub fn origin_effect_contract(
     Ok(hash.finalize().into())
 }
 
-pub(crate) fn supports_origin_registration(context: &BatchContext) -> bool {
-    context.business_program == origin_program_id()
-        && context.semantic_version == ORIGIN_REGISTRATION_SEMANTIC_VERSION
+pub fn persistent_device_grant_program_id() -> NodeHash {
+    Sha256::digest(b"novovm/uca/native-persistent-device-grant/v9").into()
+}
+
+pub fn persistent_device_grant_effect_contract(
+    policy: &super::direct_nov_fee::DirectNovFeePolicy,
+) -> Result<NodeHash> {
+    let mut hash = Sha256::new();
+    hash.update(b"novovm/uca/native-persistent-device-grant/effects/v9\0");
+    hash.update(origin_effect_contract(policy)?);
+    hash.update(persistent_device_grant_program_id());
+    hash.update(b"NUAP1-Authorize-and-ReplaceDevice-zero-expiry-means-no-cutoff;existing-window-and-revision-rules\0");
+    Ok(hash.finalize().into())
+}
+
+pub(crate) fn supports_persistent_device_grants(context: &BatchContext) -> bool {
+    context.business_program == persistent_device_grant_program_id()
+        && context.semantic_version == PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION
         && context.receipt_codec == origin_receipt_codec()
+}
+
+pub(crate) fn supports_origin_registration(context: &BatchContext) -> bool {
+    supports_persistent_device_grants(context)
+        || context.business_program == origin_program_id()
+            && context.semantic_version == ORIGIN_REGISTRATION_SEMANTIC_VERSION
+            && context.receipt_codec == origin_receipt_codec()
 }
 pub(crate) fn supports_numbered_registration(context: &BatchContext) -> bool {
     context.business_program == numbered_program_id()
@@ -155,7 +178,9 @@ pub(crate) fn matches_profile(
 ) -> Result<bool> {
     Ok(is_profile(context)
         && context.effect_contract
-            == if supports_origin_registration(context) {
+            == if supports_persistent_device_grants(context) {
+                persistent_device_grant_effect_contract(policy)?
+            } else if supports_origin_registration(context) {
                 origin_effect_contract(policy)?
             } else if supports_numbered_registration(context) {
                 numbered_effect_contract(policy)?

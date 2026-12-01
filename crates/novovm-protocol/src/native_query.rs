@@ -408,7 +408,10 @@ impl ApplicationGrantViewV1 {
             && self.issuer_key_ref == self.identity_key_ref
             && self.issuer_key_ref != selector.device
             && self.not_before_height <= self.height
-            && self.height < self.expires_at_height
+            && crate::uca_application::application_grant_allows_height(
+                self.expires_at_height,
+                self.height,
+            )
     }
 }
 
@@ -990,7 +993,10 @@ fn answer_matches(request: &Request, answer: &Answer) -> bool {
                     && (view.revision < u64::MAX || view.revoked)
                     && view.issuer_key_ref != [0; 32]
                     && view.identity_key_ref != [0; 32]
-                    && view.expires_at_height > view.not_before_height
+                    && crate::uca_application::application_grant_allows_height(
+                        view.expires_at_height,
+                        view.not_before_height,
+                    )
             }
         },
         (Query::ConsensusProposal { height, round, .. }, Answer::ConsensusProposal(status)) => {

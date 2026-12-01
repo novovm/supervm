@@ -1,4 +1,4 @@
-use super::ApplicationEncodingError;
+use super::{application_grant_allows_height, ApplicationEncodingError};
 use serde::{Deserialize, Serialize};
 
 const MAGIC: &[u8; 6] = b"NUAR\x01\x41";
@@ -23,7 +23,7 @@ impl ApplicationGrantReceiptV1 {
             || self.grant_id == [0; 32]
             || self.issuer_key_ref == [0; 32]
             || self.previous_revision.checked_add(1) != Some(self.revision)
-            || self.expires_at_height <= self.not_before_height
+            || !application_grant_allows_height(self.expires_at_height, self.not_before_height)
             || (self.revision == u64::MAX && !self.revoked)
         {
             return Err(ApplicationEncodingError);
@@ -159,20 +159,15 @@ mod tests {
     #[test]
     fn height_window_boundaries_are_checked() {
         for revoked in [false, true] {
-            for (not_before_height, expires_at_height) in [
-                (0, 0),
-                (10, 10),
-                (10, 9),
-                (u64::MAX, u64::MAX),
-                (u64::MAX, 0),
-            ] {
+            for (not_before_height, expires_at_height) in [(10, 10), (10, 9), (u64::MAX, u64::MAX)]
+            {
                 let mut receipt = receipt();
                 receipt.revoked = revoked;
                 receipt.not_before_height = not_before_height;
                 receipt.expires_at_height = expires_at_height;
                 assert_invalid(&receipt);
             }
-            for (not_before_height, expires_at_height) in [(0, 1), (0, u64::MAX)] {
+            for (not_before_height, expires_at_height) in [(0, 1), (0, u64::MAX), (10, 0)] {
                 let mut receipt = receipt();
                 receipt.revoked = revoked;
                 receipt.not_before_height = not_before_height;

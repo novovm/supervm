@@ -13,10 +13,17 @@ pub use receipt::ApplicationGrantReceiptV1;
 
 pub const APPLICATION_CONTEXT_V1: &[u8] = b"NOVOVM/UCA/application-authority/v1";
 pub const MAX_COMMAND_WINDOW: u64 = 256;
+/// Wire value for a device grant with no user-selected cutoff. The node only
+/// admits this value under the activated persistent-device-grant rules.
+pub const APPLICATION_GRANT_NO_EXPIRY: u64 = 0;
 const MAGIC: &[u8; 6] = b"NUAP\x01\x41";
 const MAX_INTENT_BYTES: usize = 512;
 const MAX_SIGNED_BYTES: usize =
     6 + 2 + MAX_INTENT_BYTES + MLDSA65_PUBLIC_KEY_BYTES + MLDSA65_SIGNATURE_BYTES;
+
+pub fn application_grant_allows_height(expires_at_height: u64, height: u64) -> bool {
+    expires_at_height == APPLICATION_GRANT_NO_EXPIRY || height < expires_at_height
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplicationGrantSelectorV1 {
@@ -69,6 +76,21 @@ pub enum ApplicationGrantActionV1 {
         not_before_height: u64,
         expires_at_height: u64,
     },
+}
+
+impl ApplicationGrantActionV1 {
+    pub fn creates_grant_without_expiry(&self) -> bool {
+        matches!(
+            self,
+            Self::Authorize {
+                expires_at_height: APPLICATION_GRANT_NO_EXPIRY,
+                ..
+            } | Self::ReplaceDevice {
+                expires_at_height: APPLICATION_GRANT_NO_EXPIRY,
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,7 +168,7 @@ impl ApplicationGrantIntentV1 {
         {
             if self.expected_revision == u64::MAX - 1
                 || not_before_height < self.valid_from_height
-                || expires_at_height <= not_before_height
+                || !application_grant_allows_height(expires_at_height, not_before_height)
             {
                 return Err(ApplicationEncodingError);
             }
@@ -165,7 +187,7 @@ impl ApplicationGrantIntentV1 {
                 || new_device == self.issuer_key_ref
                 || new_device_expected_revision >= u64::MAX - 1
                 || not_before_height < self.valid_from_height
-                || expires_at_height <= not_before_height
+                || !application_grant_allows_height(expires_at_height, not_before_height)
             {
                 return Err(ApplicationEncodingError);
             }

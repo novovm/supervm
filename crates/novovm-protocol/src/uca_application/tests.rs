@@ -79,11 +79,26 @@ fn observed_grant_rejects_superseded_sessions_and_revoked_devices() {
     view.revoked = false;
     view.height = 20;
     assert!(!view.permits_device_at_observed_height(&selector, 8));
+    view.expires_at_height = APPLICATION_GRANT_NO_EXPIRY;
+    view.height = 1_000_000;
+    assert!(view.permits_device_at_observed_height(&selector, 8));
+    view.height = 9;
+    assert!(!view.permits_device_at_observed_height(&selector, 8));
+    view.height = 1_000_000;
+    view.revoked = true;
+    assert!(!view.permits_device_at_observed_height(&selector, 8));
 }
 
 #[test]
 fn canonical_application_authority_roundtrip_is_distinct_from_old_ed25519() {
-    for action in [intent().action, ApplicationGrantActionV1::Revoke] {
+    for action in [
+        intent().action,
+        ApplicationGrantActionV1::Authorize {
+            not_before_height: 10,
+            expires_at_height: APPLICATION_GRANT_NO_EXPIRY,
+        },
+        ApplicationGrantActionV1::Revoke,
+    ] {
         let mut signed = signed();
         signed.intent.action = action;
         let bytes = signed.encode().unwrap();

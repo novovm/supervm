@@ -11,6 +11,7 @@ use crate::native_pipeline::{
 use anyhow::{ensure, Context, Result};
 use novovm_adapter_api::unified_account::{UcaAccount, UcaKeyProofType};
 use novovm_protocol::native_query::ApplicationGrantStateV1;
+use novovm_protocol::uca_application::APPLICATION_GRANT_NO_EXPIRY;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -143,11 +144,16 @@ impl UcaAuthorityStatementV1 {
                 let ApplicationGrantStateV1::Present(view) = state else {
                     anyhow::bail!("UCA grant missing")
                 };
+                let expires = if view.expires_at_height == APPLICATION_GRANT_NO_EXPIRY {
+                    0
+                } else {
+                    width(view.expires_at_height)?
+                };
                 (
                     selector.identity.as_str(),
                     Some([view.not_before_height, view.expires_at_height]),
                     Some(
-                        json!({"revision":width(*revision)?,"not_before":width(view.not_before_height)?,"expires":width(view.expires_at_height)?}),
+                        json!({"revision":width(*revision)?,"not_before":width(view.not_before_height)?,"expires":expires}),
                     ),
                 )
             }
