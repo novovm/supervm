@@ -23,7 +23,9 @@ use novovm_relay::transport_identity::{
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, io::Write};
 pub(crate) mod chain_sync;
+mod locator_publisher;
 mod read_snapshot_service;
+pub use locator_publisher::run_installed_native_locator_publisher;
 pub use chain_sync::{
     export_activation_parent, follow_and_serve_installed_state, follow_installed_execution,
     follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
@@ -763,6 +765,21 @@ fn prepare_seed_candidates(
     identity: &TransportIdentity,
     seeds: SeedInputs,
 ) -> Result<[Result<SeedCandidates>; 2]> {
+    ensure!(
+        profile
+            .lookup_transport_keys
+            .iter()
+            .all(|key| key != identity.public_key()),
+        "ordinary device custody overlaps an installed service pin"
+    );
+    prepare_directory_sources(profile, identity, seeds)
+}
+
+fn prepare_directory_sources(
+    profile: &Profile,
+    identity: &TransportIdentity,
+    seeds: SeedInputs,
+) -> Result<[Result<SeedCandidates>; 2]> {
     let pins = profile.pins();
     let wall = wall_ms()?;
     let accept = |record: Result<PeerSignedRelayRecordV1>, seed: &SeedPin| {
@@ -821,14 +838,10 @@ fn prepare_seed_candidates(
     }
     ensure!(
         profile
-            .lookup_transport_keys
+            .seeds
             .iter()
-            .all(|key| key != identity.public_key())
-            && profile
-                .seeds
-                .iter()
-                .all(|seed| seed.transport_key != identity.public_key()),
-        "ordinary device custody overlaps an installed service pin"
+            .all(|seed| seed.transport_key != identity.public_key()),
+        "directory client custody overlaps a bootstrap service pin"
     );
     Ok([first, second])
 }

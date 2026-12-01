@@ -22,6 +22,21 @@ fn main() -> Result<()> {
         );
     }
     let config = Path::new(&args[0]);
+    if action == "run-native-locator-publisher" {
+        ensure!(
+            args.len() == 5,
+            "usage: novovm-native-client <installed-discovery-profile.json> run-native-locator-publisher <profile-sha256> <signed-node-locator.json> <transport-custody-file>"
+        );
+        #[cfg(feature = "iroh-transport")]
+        return novovm_node::native_pipeline::service::network::run_installed_native_locator_publisher(
+            config,
+            args[2].to_str().context("profile SHA-256")?,
+            Path::new(&args[3]),
+            Path::new(&args[4]),
+        );
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("native locator publication requires the NOVONET carrier feature");
+    }
     if action == "run-discovery-bootstrap" {
         ensure!(args.len() == 3, "bootstrap config and SHA-256 required");
         #[cfg(all(any(windows, target_os = "linux"), feature = "iroh-transport"))]
