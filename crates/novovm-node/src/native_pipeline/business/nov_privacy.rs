@@ -510,6 +510,8 @@ mod tests {
     use super::*;
     use crate::native_pipeline::state::tree::{empty_root, stage_state_update, StateChange};
 
+    mod gpu_qualification;
+
     #[derive(Default)]
     struct Memory(BTreeMap<NodeHash, Vec<u8>>);
 

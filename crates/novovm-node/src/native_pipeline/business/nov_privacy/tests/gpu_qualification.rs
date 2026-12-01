@@ -1,0 +1,174 @@
+use super::*;
+use serde::Deserialize;
+use std::path::PathBuf;
+
+#[derive(Deserialize)]
+struct SignedFixture {
+    domain: NodeHash,
+    transactions: Vec<SpendFixture>,
+}
+
+#[derive(Deserialize)]
+struct SpendFixture {
+    transaction: Vec<u8>,
+    ring: [Member; RING_SIZE],
+    exact_fee: u64,
+    key_image: NodeHash,
+    transaction_hash: NodeHash,
+    outputs: Vec<PublicOutput>,
+}
+
+#[derive(Deserialize)]
+struct Member {
+    output_index: u64,
+    public_key: [u8; 32],
+    commitment: [u8; 32],
+}
+
+#[test]
+#[ignore = "requires a pinned CUDA AOEM library and public signed NOV privacy fixture"]
+fn verifies_and_stages_signed_spends_through_the_native_aoem_abi() -> Result<()> {
+    let required_file = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .with_context(|| format!("missing {name} for CUDA qualification"))
+    };
+    let runtime = AoemExecFacade::open(
+        required_file("NOVOVM_PRIVACY_QUALIFICATION_AOEM")?,
+        Default::default(),
+    )?;
+    let fixture: SignedFixture = serde_json::from_slice(&std::fs::read(required_file(
+        "NOVOVM_PRIVACY_QUALIFICATION_FIXTURE",
+    )?)?)?;
+    let mut context = context();
+    let domain = spend_domain(context.chain_id, context.genesis_config_commitment);
+    assert_eq!(fixture.domain, domain);
+    assert_eq!(fixture.transactions.len(), 2);
+    let rows = &fixture.transactions;
+    let first = rows
+        .iter()
+        .flat_map(|row| row.ring.iter().map(|member| member.output_index))
+        .max()
+        .context("qualification ring is empty")?
+        .checked_add(1)
+        .context("qualification output cursor overflow")?;
+    let mut writes: Vec<_> = rows
+        .iter()
+        .flat_map(|row| &row.ring)
+        .map(|member| StateChange::Put {
+            key: output_key(&domain, member.output_index),
+            value: [member.public_key, member.commitment].concat(),
+        })
+        .collect();
+    writes.push(StateChange::Put {
+        key: next_output_key(&domain),
+        value: first.to_be_bytes().to_vec(),
+    });
+    let parent = stage_state_update(&Memory::default(), context.parent_state_root, &writes)?;
+    context.parent_state_root = parent.root();
+    let mut source = Memory(parent.nodes().clone());
+    let capture = |context, source: &Memory| {
+        let candidates = rows
+            .iter()
+            .map(|row| SpendCandidate {
+                signed_transaction: row.transaction.clone(),
+                inputs: vec![SpendInputHint {
+                    output_indices: std::array::from_fn(|index| row.ring[index].output_index),
+                    key_image: row.key_image,
+                }],
+                output_count: row.outputs.len(),
+            })
+            .collect();
+        SpendPlan::new(context, candidates, plan_budget())?.capture(
+            source,
+            CaptureBudget {
+                keys: 64,
+                nodes: 1024,
+                bytes: 1024 * 1024,
+            },
+        )
+    };
+    let fees: Vec<_> = rows.iter().map(|row| row.exact_fee).collect();
+    let mut wrong_fees = fees.clone();
+    wrong_fees[1] += 1;
+    assert!(capture(context.clone(), &source)?
+        .verify(&runtime, &wrong_fees)
+        .is_err());
+
+    let staged = capture(context.clone(), &source)?
+        .verify(&runtime, &fees)?
+        .stage()?;
+    assert_eq!(staged.expected_fees(), fees);
+    assert_eq!(staged.receipts().len(), rows.len());
+    let effects = staged.effects();
+    let update = effects.update();
+    let root = update.root();
+    assert_eq!(update.parent_root(), parent.root());
+    assert_ne!(root, parent.root());
+    assert_eq!(
+        read_state_value(&source, parent.root(), &next_output_key(&domain))?,
+        Some(first.to_be_bytes().to_vec())
+    );
+    source.0.extend(update.nodes().clone());
+
+    let mut next = first;
+    for ((row, receipt), verified) in rows
+        .iter()
+        .zip(staged.receipts())
+        .zip(staged.transactions())
+    {
+        let end = next + row.outputs.len() as u64;
+        assert_eq!(receipt.transaction_hash(), row.transaction_hash);
+        assert_eq!(receipt.output_indices(), next..end);
+        assert_eq!(verified.transaction_hash(), row.transaction_hash);
+        assert_eq!(verified.key_images(), [row.key_image]);
+        assert_eq!(
+            read_state_value(&source, root, &spent_key(&domain, &row.key_image))?,
+            Some(row.transaction_hash.to_vec())
+        );
+        assert!(
+            read_state_value(&source, parent.root(), &spent_key(&domain, &row.key_image))?
+                .is_none()
+        );
+        for (index, output) in receipt.output_indices().zip(&row.outputs) {
+            assert_eq!(
+                read_state_value(&source, root, &output_key(&domain, index))?,
+                Some([output.public_key, output.commitment].concat())
+            );
+        }
+        next = end;
+    }
+    assert_eq!(
+        read_state_value(&source, root, &next_output_key(&domain))?,
+        Some(next.to_be_bytes().to_vec())
+    );
+    let encoded: Vec<_> = staged
+        .receipts()
+        .iter()
+        .map(|receipt| receipt.encode().to_vec())
+        .collect();
+    assert_eq!(
+        staged.receipt_batch_commitment(),
+        ordered_receipt_commitment(receipt_codec(), &encoded)
+    );
+    assert_eq!(
+        staged.staged_statement_commitment(),
+        executed_statement_commitment(
+            effects.plan_commitment(),
+            root,
+            staged.receipt_batch_commitment()
+        )
+    );
+
+    context.parent_state_root = root;
+    let replay = capture(context, &source)?.verify(&runtime, &fees);
+    assert!(matches!(replay, Err(error) if error.to_string().contains("key image is spent")));
+    println!(
+        "verified={} outputs={} parent_root={parent:02x?} staged_root={root:02x?} receipt_root={receipts:02x?}",
+        rows.len(),
+        next - first,
+        parent = parent.root(),
+        receipts = staged.receipt_batch_commitment(),
+    );
+    Ok(())
+}
