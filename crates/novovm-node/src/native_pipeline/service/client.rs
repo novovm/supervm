@@ -18,8 +18,13 @@ use novovm_network::novorudp::{
     object_link::{NativeLaneConfig, NativeLinkPoll, NativeObjectLink, NativeSendPolicy},
 };
 use novovm_network::product_overlay::TransportIdentity;
-use novovm_protocol::native_query::{self as query, Frame, Query, Request, Response};
-use novovm_protocol::uca_spend_batch::AssetSpendBatchV3;
+use novovm_protocol::{
+    native_query::{self as query, Frame, Query, Request, Response},
+    uca_application::{ApplicationGrantActionV1, SignedApplicationGrantV1},
+    uca_registration::SignedUcaRegistrationV1,
+    uca_spend_batch::AssetSpendBatchV3,
+};
+use sha2::{Digest, Sha256};
 use std::{
     net::UdpSocket,
     sync::Arc,
@@ -32,6 +37,23 @@ pub struct PreparedQuery {
     owner: Arc<()>,
     request: Request,
     body: Arc<OutgoingMessage>,
+}
+
+/// The original signed command identifies the request after a delivery timeout.
+/// The reply is a node observation until separately verified against finality.
+pub fn uca_registration_status_query(signed_command: &[u8]) -> Result<Query> {
+    SignedUcaRegistrationV1::decode_command(signed_command)?;
+    Ok(Query::UcaRegistration {
+        request_hash: Sha256::digest(signed_command).into(),
+    })
+}
+
+/// Covers initial authorization, revocation and the single atomic replacement command.
+pub fn uca_application_status_query(signed_command: &[u8]) -> Result<Query> {
+    let signed = SignedApplicationGrantV1::decode(signed_command)?;
+    Ok(Query::UcaApplicationCommand {
+        command_id: signed.intent.command_id()?,
+    })
 }
 
 #[cfg(test)]
@@ -226,11 +248,35 @@ impl NativeApplicationClient {
             "empty application command input"
         );
         for raw in &raw_transactions {
-            novovm_protocol::uca_application::SignedApplicationGrantV1::decode(raw)?;
+            SignedApplicationGrantV1::decode(raw)?;
         }
         self.prepare_input(|scope| Message::Transactions {
             scope,
             raw_transactions,
+        })
+    }
+
+    /// Preserve both device changes as one signed command on the native input lane.
+    pub fn prepare_uca_device_replacement(
+        &mut self,
+        raw: Vec<u8>,
+    ) -> Result<PreparedApplicationInput> {
+        let signed = SignedApplicationGrantV1::decode(&raw)?;
+        let selector = &signed.intent.selector;
+        ensure!(
+            selector.chain_id == self.domain.chain_id && selector.genesis == self.domain.genesis,
+            "replacement input does not match the client's pinned chain"
+        );
+        ensure!(
+            matches!(
+                signed.intent.action,
+                ApplicationGrantActionV1::ReplaceDevice { .. }
+            ),
+            "expected one atomic UCA device replacement command"
+        );
+        self.prepare_input(|scope| Message::Transactions {
+            scope,
+            raw_transactions: vec![raw],
         })
     }
 
@@ -246,8 +292,7 @@ impl NativeApplicationClient {
     ) -> Result<PreparedApplicationInput> {
         ensure!(!raw_transactions.is_empty(), "empty registration input");
         for raw in &raw_transactions {
-            let (signed, _) =
-                novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(raw)?;
+            let (signed, _) = SignedUcaRegistrationV1::decode_command(raw)?;
             ensure!(
                 signed.intent.chain_id == self.domain.chain_id
                     && signed.intent.genesis == self.domain.genesis,

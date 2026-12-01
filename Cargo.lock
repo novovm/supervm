@@ -3029,7 +3029,6 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",
  "k256",
- "lettre",
  "libloading",
  "mio",
  "novovm-adapter-api",

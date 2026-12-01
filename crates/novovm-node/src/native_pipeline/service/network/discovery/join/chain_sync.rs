@@ -35,6 +35,25 @@ pub fn sync_installed_chain(path: &Path) -> Result<serde_json::Value> {
     sync_installed(path, None, false)
 }
 
+/// Synchronize headers into the same private directory used by the UCA verifier.
+/// Reuse the application's existing NOVONET endpoint and protected transport identity.
+pub async fn sync_installed_chain_with_identity(
+    path: &Path,
+    profile_sha256: &str,
+    state_dir: &Path,
+    owner: &IrohEndpointOwnerV1,
+    identity: TransportIdentity,
+) -> Result<serde_json::Value> {
+    sync_installed_in(
+        path,
+        Some(profile_sha256),
+        state_dir,
+        Some((owner, identity)),
+        false,
+    )
+    .await
+}
+
 pub fn sync_installed_state(path: &Path) -> Result<serde_json::Value> {
     sync_installed(path, None, true)
 }
@@ -186,107 +205,143 @@ fn sync_installed(
     profile_sha256: Option<&str>,
     with_state: bool,
 ) -> Result<serde_json::Value> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(sync_installed_in(
+            path,
+            profile_sha256,
+            &installed_state_base()?,
+            None,
+            with_state,
+        ))
+}
+
+async fn sync_installed_in(
+    path: &Path,
+    profile_sha256: Option<&str>,
+    state_dir: &Path,
+    app_owner: Option<(&IrohEndpointOwnerV1, TransportIdentity)>,
+    with_state: bool,
+) -> Result<serde_json::Value> {
     let profile = read_installed_profile(path, profile_sha256)?;
     let (domain, anchor) = profile.verification_domain()?;
     validate_parent(&anchor)?;
     let base = profile_base(path)?;
-    let identity = local_identity(&installed_state_base()?, base, &profile)?;
+    let root = checkpoint_root_in(state_dir, &profile, anchor)?;
+    let (identity, verifier, existing_owner) = if let Some((owner, identity)) = app_owner {
+        ensure!(
+            profile.verification.as_ref().is_some_and(|pins| {
+                pins.validators.iter().all(|validator| {
+                    validator.public_key != identity.public_key()
+                        && validator.transport_public_key != identity.public_key()
+                })
+            }),
+            "installed application must not use a validator signing or transport key"
+        );
+        let library = base.join(&profile.library).canonicalize()?;
+        let signatures = load_transport_verifier(&library, &profile.library_sha256)?;
+        (
+            identity,
+            FinalityVerifier::new(&domain, signatures),
+            Some(owner),
+        )
+    } else {
+        let identity = local_identity(state_dir, base, &profile)?;
+        let verifier = FinalityVerifier::new(&domain, identity.clone());
+        (identity, verifier, None)
+    };
     let seeds = read_seeds(base, &profile);
-    let mut chain = open_checkpoint(&profile, &identity, &domain, anchor)?;
+    let mut chain = open_checkpoint_at(root, &profile, anchor, verifier)?;
     let mut cache = with_state
         .then(|| StateCache::open(chain.root.join("state-nodes")))
         .transpose()?;
     let reopened_height = chain.tip.height;
-    let carrier = profile.carrier_config()?;
-    let progress = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            let owner = bind_carrier(carrier).await?;
-            let result = async {
-                let report = collect(&owner, identity.clone(), &profile, seeds).await?;
-                owner
-                    .with_continuous_service_v4(
-                        || Ok(()),
-                        |scope| {
-                            Box::pin(async move {
-                                let deadline = Instant::now() + Duration::from_secs(30);
-                                let cap = reopened_height.saturating_add(MAX_HEADERS_PER_PASS);
-                                let mut last = None;
-                                let mut best_advertised = None;
-                                let candidates = order_installed_candidates(
-                                    report.records.into_values(),
-                                    &profile,
-                                );
-                                for candidate in candidates {
-                                    if candidate.expires_at_ms <= wall_ms()?
-                                        || Instant::now() >= deadline
-                                    {
-                                        continue;
-                                    }
-                                    let budget = Duration::from_secs(12)
-                                        .min(deadline.saturating_duration_since(Instant::now()));
-                                    let route = match ReadRoute::new(&candidate, &profile) {
-                                        Ok(route) => route,
-                                        Err(error) => {
-                                            last = Some(error);
-                                            continue;
-                                        }
-                                    };
-                                    let attempt = route
-                                        .run(scope, Some(budget), async |scope, address| {
-                                            sync_peer(
-                                                scope,
-                                                &address,
-                                                &candidate,
-                                                identity.clone(),
-                                                domain.clone(),
-                                                &mut chain,
-                                                cap,
-                                                cache.as_mut(),
-                                            )
-                                            .await
-                                        })
-                                        .await;
-                                    match attempt {
-                                        Ok((peer, Some(state))) => {
-                                            return Ok((chain.tip, Some(peer), Some(state)));
-                                        }
-                                        Ok((peer, None)) => {
-                                            best_advertised = best_advertised.max(Some(peer));
-                                            if chain.tip.height == cap {
-                                                break;
-                                            }
-                                        }
-                                        Err(error) => last = Some(error),
+    let local_owner = match existing_owner {
+        Some(_) => None,
+        None => Some(bind_carrier(profile.carrier_config()?).await?),
+    };
+    let owner = existing_owner
+        .or(local_owner.as_ref())
+        .context("missing NOVONET endpoint owner")?;
+    let result = async {
+        let report = collect(owner, identity.clone(), &profile, seeds).await?;
+        owner
+            .with_continuous_service_v4(
+                || Ok(()),
+                |scope| {
+                    Box::pin(async move {
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        let cap = reopened_height.saturating_add(MAX_HEADERS_PER_PASS);
+                        let mut last = None;
+                        let mut best_advertised = None;
+                        let candidates =
+                            order_installed_candidates(report.records.into_values(), &profile);
+                        for candidate in candidates {
+                            if candidate.expires_at_ms <= wall_ms()? || Instant::now() >= deadline {
+                                continue;
+                            }
+                            let budget = Duration::from_secs(12)
+                                .min(deadline.saturating_duration_since(Instant::now()));
+                            let route = match ReadRoute::new(&candidate, &profile) {
+                                Ok(route) => route,
+                                Err(error) => {
+                                    last = Some(error);
+                                    continue;
+                                }
+                            };
+                            let attempt = route
+                                .run(scope, Some(budget), async |scope, address| {
+                                    sync_peer(
+                                        scope,
+                                        &address,
+                                        &candidate,
+                                        identity.clone(),
+                                        domain.clone(),
+                                        &mut chain,
+                                        cap,
+                                        cache.as_mut(),
+                                    )
+                                    .await
+                                })
+                                .await;
+                            match attempt {
+                                Ok((peer, Some(state))) => {
+                                    return Ok((chain.tip, Some(peer), Some(state)));
+                                }
+                                Ok((peer, None)) => {
+                                    best_advertised = best_advertised.max(Some(peer));
+                                    if chain.tip.height == cap {
+                                        break;
                                     }
                                 }
-                                if !with_state
-                                    && (best_advertised.is_some()
-                                        || chain.tip.height > reopened_height)
-                                {
-                                    return Ok((
-                                        chain.tip,
-                                        best_advertised
-                                            .filter(|height| *height >= chain.tip.height),
-                                        None,
-                                    ));
-                                }
-                                Err(last.unwrap_or_else(|| {
-                                    anyhow::anyhow!("no usable authenticated chain candidate")
-                                }))
-                            })
-                        },
-                    )
-                    .await
-            }
-            .await;
-            let closed = owner.close().await;
-            let progress = result?;
-            closed?;
-            Ok::<_, anyhow::Error>(progress)
-        })?;
-    let (tip, peer, state) = progress;
+                                Err(error) => last = Some(error),
+                            }
+                        }
+                        if !with_state
+                            && (best_advertised.is_some() || chain.tip.height > reopened_height)
+                        {
+                            return Ok((
+                                chain.tip,
+                                best_advertised.filter(|height| *height >= chain.tip.height),
+                                None,
+                            ));
+                        }
+                        Err(last.unwrap_or_else(|| {
+                            anyhow::anyhow!("no usable authenticated chain candidate")
+                        }))
+                    })
+                },
+            )
+            .await
+    }
+    .await;
+    let closed = match local_owner {
+        Some(owner) => owner.close().await,
+        None => Ok(()),
+    };
+    let (tip, peer, state) = result?;
+    closed?;
     let mut report = serde_json::json!({
         "reopened_height": reopened_height,
         "verified_height": tip.height,
@@ -310,10 +365,24 @@ fn open_checkpoint(
     domain: &MessageDomain,
     anchor: ParentPoint,
 ) -> Result<VerifiedHeaders> {
-    VerifiedHeaders::open(
+    open_checkpoint_at(
         checkpoint_root(profile, anchor)?,
+        profile,
         anchor,
         FinalityVerifier::new(domain, identity.clone()),
+    )
+}
+
+fn open_checkpoint_at(
+    root: PathBuf,
+    profile: &Profile,
+    anchor: ParentPoint,
+    verifier: FinalityVerifier,
+) -> Result<VerifiedHeaders> {
+    VerifiedHeaders::open(
+        root,
+        anchor,
+        verifier,
         profile
             .verification
             .as_ref()
@@ -326,6 +395,7 @@ fn checkpoint_root(profile: &Profile, anchor: ParentPoint) -> Result<PathBuf> {
 }
 
 fn checkpoint_root_in(data: &Path, profile: &Profile, anchor: ParentPoint) -> Result<PathBuf> {
+    ensure!(data.is_absolute(), "absolute user state directory required");
     Ok(state_path(data, profile).join(format!(
         "headers-{}-{}",
         anchor.height,

@@ -1,8 +1,8 @@
 //! Produce and independently verify a portable UCA authority receipt.
 use super::{
-    cached_header_paths, checkpoint_root, minimum_checkpoint, profile_base, read_installed_profile,
-    state_tip_readiness, validate_parent, verify_cached_header, wall_ms, FinalityVerifier,
-    ParentPoint,
+    cached_header_paths, checkpoint_root, checkpoint_root_in, installed_state_base,
+    minimum_checkpoint, profile_base, read_installed_profile, state_tip_readiness, validate_parent,
+    verify_cached_header, wall_ms, FinalityVerifier, ParentPoint,
 };
 use crate::native_pipeline::{
     consensus::statement::finalized_header,
@@ -102,9 +102,20 @@ pub struct InstalledUcaAuthority {
 
 impl InstalledUcaAuthority {
     pub fn open(profile_path: &Path, profile_sha256: &str) -> Result<Self> {
+        Self::open_with_state_dir(profile_path, profile_sha256, &installed_state_base()?)
+    }
+
+    /// Open the same proof verifier in an application-owned absolute state directory.
+    /// Supply the directory used for independent synchronization of this pinned profile.
+    pub fn open_with_state_dir(
+        profile_path: &Path,
+        profile_sha256: &str,
+        state_dir: &Path,
+    ) -> Result<Self> {
         let profile = read_installed_profile(profile_path, Some(profile_sha256))?;
         let (domain, anchor) = profile.verification_domain()?;
         validate_parent(&anchor)?;
+        let cache = checkpoint_root_in(state_dir, &profile, anchor)?;
         let minimum = minimum_checkpoint(&profile);
         let library = profile_base(profile_path)?
             .join(&profile.library)
@@ -112,7 +123,7 @@ impl InstalledUcaAuthority {
         let (facade, signatures) =
             load_qualified_facade_and_verifier(&library, &profile.library_sha256)?;
         Ok(Self {
-            cache: checkpoint_root(&profile, anchor)?,
+            cache,
             verifier: FinalityVerifier::new(&domain, signatures),
             anchor,
             minimum,
@@ -618,6 +629,43 @@ mod tests {
     use super::*;
     use novovm_network::novorudp::fragments::{Reassembler, ReassemblyLimits};
     use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "requires archived original-chain proof and already synchronized signed headers"]
+    fn installed_uca_application_state_verifies_archived_registration() -> Result<()> {
+        let profile = PathBuf::from(std::env::var("NOVOVM_UCA_APP_PROFILE")?);
+        let profile_pin = std::env::var("NOVOVM_UCA_APP_PROFILE_SHA256")?;
+        let state = PathBuf::from(std::env::var("NOVOVM_UCA_APP_STATE_DIR")?);
+        let review = read_review::<UcaAuthorityReviewV1>(
+            Path::new(&std::env::var("NOVOVM_UCA_APP_REVIEW")?),
+            &std::env::var("NOVOVM_UCA_APP_REVIEW_SHA256")?,
+        )?;
+        let mut proof = read_cache_file(
+            Path::new(&std::env::var("NOVOVM_UCA_APP_PROOF")?),
+            MAX_UCA_AUTHORITY_PROOF_BYTES,
+        )?;
+        ensure!(matches!(review.claim, UcaAuthorityClaimV1::Registration(_)));
+        assert!(InstalledUcaAuthority::open_with_state_dir(
+            &profile,
+            &profile_pin,
+            Path::new("relative")
+        )
+        .is_err());
+        let mut authority =
+            InstalledUcaAuthority::open_with_state_dir(&profile, &profile_pin, &state)?;
+        let statement = authority.verify(&review, &proof)?;
+        assert_eq!(statement.height, review.height.get());
+        assert_eq!(statement.claim, review.claim);
+        *proof.last_mut().context("missing proof bytes")? ^= 1;
+        assert!(authority.verify(&review, &proof).is_err());
+        eprintln!(
+            "height={} block={} root={}",
+            statement.height,
+            hex(&statement.block_hash),
+            hex(&statement.state_root)
+        );
+        Ok(())
+    }
 
     #[test]
     fn uca_authority_distribution_preserves_opaque_bytes_across_carrier_fragments() -> Result<()> {

@@ -1,7 +1,7 @@
 //! Bounded operator CLI adapter over NativeApplicationClient. Configuration and
 //! stdout JSON are local presentation only; network payloads retain native wire.
 //! No transaction signing, account initialization, database access or validator lifecycle.
-use super::NativeApplicationClient;
+use super::{uca_application_status_query, uca_registration_status_query, NativeApplicationClient};
 use crate::native_pipeline::{
     consensus::{
         native::{LaneLimits, MessageDomain, ValidatorTransportBindings},
@@ -25,7 +25,6 @@ use novovm_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::Read,
@@ -67,6 +66,18 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
+    /// Open an authenticated connection to the selected pinned validator using
+    /// the application's existing transport key owner and current resource policy.
+    pub fn connect_with_identity(
+        &self,
+        identity: TransportIdentity,
+        limits: LaneLimits,
+        policy: NativeSendPolicy,
+    ) -> Result<NativeApplicationClient> {
+        let domain = self.domain(identity.public_key())?;
+        self.connect_with_policy(identity, domain, limits, policy)
+    }
+
     fn domain(&self, public_key: &[u8]) -> Result<MessageDomain> {
         ensure!(
             public_key.len() == 1952,
@@ -142,21 +153,9 @@ impl ClientConfig {
         domain: MessageDomain,
     ) -> Result<NativeApplicationClient> {
         let codec = native_decode_limits(MAX_ROWS, true);
-        NativeApplicationClient::connect(
-            UdpSocket::bind(self.bind_addr)?,
+        self.connect_with_policy(
             key,
-            NativePeer {
-                key: self
-                    .validators
-                    .iter()
-                    .find(|v| v.public_key == self.node.public_key)
-                    .context("target node lacks approved transport binding")?
-                    .transport_public_key
-                    .clone(),
-                address: self.node.address,
-            },
             domain,
-            codec,
             LaneLimits {
                 receive: ReassemblyLimits {
                     max_message_bytes: codec.message_bytes,
@@ -193,6 +192,32 @@ impl ClientConfig {
                 },
                 ttl: Duration::from_secs(30),
             },
+        )
+    }
+
+    fn connect_with_policy(
+        &self,
+        key: TransportIdentity,
+        domain: MessageDomain,
+        limits: LaneLimits,
+        policy: NativeSendPolicy,
+    ) -> Result<NativeApplicationClient> {
+        let validator = self
+            .validators
+            .iter()
+            .find(|validator| validator.public_key == self.node.public_key)
+            .context("target node lacks approved transport binding")?;
+        NativeApplicationClient::connect(
+            UdpSocket::bind(self.bind_addr)?,
+            key,
+            NativePeer {
+                key: validator.transport_public_key.clone(),
+                address: self.node.address,
+            },
+            domain,
+            native_decode_limits(MAX_ROWS, true),
+            limits,
+            policy,
             wall_ms()?,
             Instant::now(),
         )
@@ -406,10 +431,7 @@ fn operation(action: &str, input: Option<&Path>) -> Result<Operation> {
         ("registration-status", Some(path)) => {
             let raw = read_bounded(path, codec.body_bytes.min(novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES))?;
             ensure!(raw.len() <= codec.transaction_bytes || novovm_protocol::uca_registration::is_origin_claim(&raw), "registration exceeds original row limit");
-            novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(&raw)?;
-            Ok(Operation::Query(Query::UcaRegistration {
-                request_hash: Sha256::digest(raw).into(),
-            }))
+            Ok(Operation::Query(uca_registration_status_query(&raw)?))
         }
         ("submit-application", Some(path)) => {
             let raw = read_bounded(path, codec.transaction_bytes)?;
@@ -418,8 +440,7 @@ fn operation(action: &str, input: Option<&Path>) -> Result<Operation> {
         }
         ("application-status", Some(path)) => {
             let raw = read_bounded(path, codec.transaction_bytes)?;
-            let signed = novovm_protocol::uca_application::SignedApplicationGrantV1::decode(&raw)?;
-            Ok(Operation::Query(Query::UcaApplicationCommand { command_id: signed.intent.command_id()? }))
+            Ok(Operation::Query(uca_application_status_query(&raw)?))
         }
         _ => anyhow::bail!(
             "expected status, query <request.nvquery>, submit <signed-batch.nuapfl>, submit-registration <signed.nuir>, registration-status <signed.nuir>, submit-application <signed.nuap>, or application-status <signed.nuap>"
