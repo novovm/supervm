@@ -91,9 +91,22 @@ test('Claude Auto does not preapprove MCP or override a classifier denial; local
   const options = claudeTaskControls(task);
   assert.equal(options.effort, 'xhigh'); assert.deepEqual(options.allowedTools, []);
   assert.equal((await options.canUseTool!('mcp__acode__command_run', {}, { signal: new AbortController().signal, toolUseID: 'fixture', requestId: 'fixture' }))?.behavior, 'deny');
-  assert.deepEqual(isolatedClaudeOptions('/private/isolated'), { cwd: '/private/isolated', tools: [], settingSources: [], settings: { disableAllHooks: true } });
+  assert.deepEqual(isolatedClaudeOptions('/private/isolated'), { cwd: '/private/isolated', tools: [], settingSources: [],
+    strictMcpConfig: true, settings: { disableAllHooks: true } });
   assert.equal(claudeTaskControls({ ...input(), mode: 'plan' }).permissionMode, 'plan');
   assert.throws(() => claudeTaskControls({ ...task, mode: 'plan' }));
+});
+test('Claude approves only negotiated project MCP tools available in the active mode', async () => {
+  const task: TaskInput = { ...input(), mode: 'plan', toolContract: { version: 1, tools: ['file_read', 'file_patch', 'command_run'] } };
+  const options = claudeTaskControls(task);
+  const call = { signal: new AbortController().signal, toolUseID: 'fixture', requestId: 'fixture' };
+  assert.deepEqual(options.allowedTools, ['mcp__acode__file_read']);
+  assert.equal((await options.canUseTool!('mcp__acode__file_read', {}, call))?.behavior, 'allow');
+  for (const name of ['mcp__acode__file_patch', 'mcp__acode__command_run', 'mcp__acode__text_search', 'mcp__host__file_read']) {
+    assert.equal((await options.canUseTool!(name, {}, call))?.behavior, 'deny');
+  }
+  assert.deepEqual(claudeTaskControls({ ...task, mode: 'develop' }).allowedTools,
+    ['mcp__acode__file_read', 'mcp__acode__file_patch', 'mcp__acode__command_run']);
 });
 test('Codex controls read only the pinned native catalog, not another model or provider preset', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-controls-')); const file = path.join(root, 'catalog.json');

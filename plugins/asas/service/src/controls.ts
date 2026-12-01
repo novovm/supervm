@@ -26,7 +26,7 @@ export function cachedControls(load: () => Promise<EngineControls>): ControlProv
 
 export const isolatedClaudeOptions = (cwd: string, executable?: string): Options => ({ cwd,
   ...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
-  tools: [], settingSources: [], settings: { disableAllHooks: true },
+  tools: [], settingSources: [], strictMcpConfig: true, settings: { disableAllHooks: true },
 });
 
 export async function readClaudeControls(stream: Pick<Query, 'supportedModels' | 'setModel' | 'setPermissionMode'>,

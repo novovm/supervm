@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { mkdir } from 'node:fs/promises';
-import { ToolShapes, toolNamesFor, toolDescription, workerInstructions } from './protocol';
+import { TOOL_POLICIES, ToolShapes, toolNamesFor, toolDescription, workerInstructions } from './protocol';
 import { isolatedClaudeOptions } from './controls';
 import type { Engine } from './broker';
 import type { TaskInput } from './protocol';
@@ -8,7 +8,12 @@ import { ClaudeUsage, readClaudePlan, readClaudeSnapshot } from './claude-usage'
 import { tokenTotal } from './quota';
 import type { Options, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk' with { 'resolution-mode': 'import' };
 
-export const claudeToolDefinitions = (input: Pick<TaskInput, 'toolContract'>) => toolNamesFor(input).map(name =>
+type ClaudeToolSelection = Pick<TaskInput, 'toolContract'> & Partial<Pick<TaskInput, 'mode'>>;
+
+const claudeToolNames = (input: ClaudeToolSelection) =>
+  toolNamesFor(input).filter(name => input.mode !== 'plan' || TOOL_POLICIES[name].planAllowed);
+
+export const claudeToolDefinitions = (input: ClaudeToolSelection) => claudeToolNames(input).map(name =>
   ({ name, description: toolDescription(name), schema: ToolShapes[name] }));
 
 export class ClaudeAccountOnHold extends Error {}
@@ -17,10 +22,11 @@ export function claudeTaskControls(input: TaskInput): Pick<Options, 'effort' | '
   const automatic = input.enginePermissionMode === 'auto';
   if (automatic && input.mode === 'plan') throw Error('Plan mode cannot enable Auto');
   if (input.reasoningEffort === 'none' || input.reasoningEffort === 'minimal' || input.reasoningEffort === 'ultra') throw Error('Unsupported Claude effort');
+  const remoteTools = claudeToolNames(input).map(name => `mcp__acode__${name}`);
   return {
     ...(input.reasoningEffort ? { effort: input.reasoningEffort } : {}),
-    allowedTools: automatic ? [] : ['mcp__acode__*'], permissionMode: input.mode === 'plan' ? 'plan' : 'default',
-    canUseTool: async name => !automatic && name.startsWith('mcp__acode__') ? { behavior: 'allow' as const }
+    allowedTools: automatic ? [] : remoteTools, permissionMode: input.mode === 'plan' ? 'plan' : 'default',
+    canUseTool: async name => !automatic && remoteTools.includes(name) ? { behavior: 'allow' as const }
       : { behavior: 'deny' as const, message: 'Only B-authorized tools approved by the selected engine policy may run' },
   };
 }
