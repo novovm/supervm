@@ -230,6 +230,7 @@ impl FinalityVerifier {
 enum DownloadTarget {
     Receipt(u64),
     Header(u64),
+    Body(u64, usize),
     UcaOriginProof(usize),
 }
 
@@ -247,6 +248,11 @@ impl Download {
 
     pub(crate) fn header(height: u64) -> Self {
         Self::with_target(DownloadTarget::Header(height), [0; 32])
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn body(height: u64, max_bytes: usize) -> Self {
+        Self::with_target(DownloadTarget::Body(height, max_bytes), [0; 32])
     }
 
     pub(crate) fn uca_origin_proof(digest: [u8; 32], max_bytes: usize) -> Self {
@@ -276,6 +282,11 @@ impl Download {
                 offset,
                 digest,
             }),
+            DownloadTarget::Body(height, _) => Query::FinalizedBody(ArchiveSelector {
+                height,
+                offset,
+                digest,
+            }),
             DownloadTarget::UcaOriginProof(_) => {
                 Query::UcaOriginProof(ObjectSelector { offset, digest })
             }
@@ -290,6 +301,7 @@ impl Download {
         } = match (&self.target, answer) {
             (DownloadTarget::Receipt(_), Answer::ReceiptProof(chunk))
             | (DownloadTarget::Header(_), Answer::FinalizedHeader(chunk))
+            | (DownloadTarget::Body(_, _), Answer::FinalizedBody(chunk))
             | (DownloadTarget::UcaOriginProof(_), Answer::UcaOriginProof(chunk)) => chunk,
             (target, Answer::Error(QueryError::Busy))
                 if self.bytes.is_empty() || matches!(target, DownloadTarget::UcaOriginProof(_)) =>
@@ -302,6 +314,7 @@ impl Download {
         let limit = match self.target {
             DownloadTarget::Receipt(_) => MAX_ARCHIVE_PROOF_BYTES,
             DownloadTarget::Header(_) => finalized_header::MAX_BYTES,
+            DownloadTarget::Body(_, limit) => limit.min(MAX_ARCHIVE_PROOF_BYTES),
             DownloadTarget::UcaOriginProof(limit) => limit.min(MAX_ARCHIVE_PROOF_BYTES),
         };
         if matches!(self.target, DownloadTarget::UcaOriginProof(_)) {

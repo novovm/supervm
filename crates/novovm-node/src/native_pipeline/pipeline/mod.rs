@@ -132,6 +132,7 @@ impl PipelineConfig {
 /// This is unverified input, not an authenticated transaction or nonce lease.
 pub struct BatchRequest {
     request: Box<compute::PrepareRequest>,
+    certified_replay: Option<Box<super::consensus::statement::finalized_header::VerifiedHeader>>,
     body_bytes: usize,
     max_transaction_bytes: usize,
     transaction_count: usize,
@@ -252,10 +253,25 @@ impl BatchRequest {
                 context,
                 policy,
             }),
+            certified_replay: None,
             body_bytes,
             max_transaction_bytes,
             transaction_count,
         })
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn require_certified_replay(
+        mut self,
+        header: super::consensus::statement::finalized_header::VerifiedHeader,
+    ) -> Result<Self> {
+        ensure!(
+            header.execution_context() == &self.request.context
+                && header.transaction_count() == u64::try_from(self.transaction_count)?,
+            "replay request differs from the certified context or row count"
+        );
+        self.certified_replay = Some(Box::new(header));
+        Ok(self)
     }
 
     fn reservation(&self, config: &PipelineConfig) -> Result<usize> {

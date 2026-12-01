@@ -211,6 +211,14 @@ impl PreparedCandidate {
     pub fn records(&self) -> &BTreeMap<Vec<u8>, Vec<u8>> {
         &self.records
     }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn state_node_records(&self) -> impl Iterator<Item = (&NodeHash, &[u8])> {
+        self.records.iter().filter_map(|(key, value)| {
+            let hash = key.strip_prefix(b"n")?.try_into().ok()?;
+            Some((hash, value.as_slice()))
+        })
+    }
     /// Storage-neutral keys plus values; a store must additionally account for
     /// any prefix bytes that it adds to each key.
     pub fn record_bytes(&self) -> usize {

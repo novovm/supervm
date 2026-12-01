@@ -252,6 +252,8 @@ pub enum Query {
     UcaOriginProof(ObjectSelector),
     /// Only the authenticated, explicitly authorized proof-worker role accepts work.
     UcaProofWork(UcaProofRequest),
+    /// Ordered signed body of a finalized original block, served by an archive owner.
+    FinalizedBody(ArchiveSelector),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -698,6 +700,7 @@ pub enum Answer {
     UcaOriginMaterial(UcaOriginMaterialV1),
     UcaOriginProof(ArchiveChunk),
     UcaProofWork(UcaProofStatus),
+    FinalizedBody(ArchiveChunk),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UcaOriginMaterialV1 {
@@ -781,7 +784,10 @@ fn is_proposal(query: &Query) -> bool {
 fn is_archive(query: &Query) -> bool {
     matches!(
         query,
-        Query::ReceiptProof(_) | Query::FinalizedHeader(_) | Query::UcaOriginProof(_)
+        Query::ReceiptProof(_)
+            | Query::FinalizedHeader(_)
+            | Query::UcaOriginProof(_)
+            | Query::FinalizedBody(_)
     )
 }
 fn reply_limit(query: &Query) -> usize {
@@ -838,7 +844,10 @@ fn valid_request(request: &Request) -> bool {
             return false;
         }
     }
-    if let Query::ReceiptProof(selector) | Query::FinalizedHeader(selector) = &request.query {
+    if let Query::ReceiptProof(selector)
+    | Query::FinalizedHeader(selector)
+    | Query::FinalizedBody(selector) = &request.query
+    {
         return selector.is_valid();
     }
     if let Query::UcaOriginProof(selector) = &request.query {
@@ -998,9 +1007,8 @@ fn answer_matches(request: &Request, answer: &Answer) -> bool {
             hashes.len() == states.len()
         }
         (Query::ReceiptProof(selector), Answer::ReceiptProof(chunk))
-        | (Query::FinalizedHeader(selector), Answer::FinalizedHeader(chunk)) => {
-            chunk.matches(selector)
-        }
+        | (Query::FinalizedHeader(selector), Answer::FinalizedHeader(chunk))
+        | (Query::FinalizedBody(selector), Answer::FinalizedBody(chunk)) => chunk.matches(selector),
         (Query::UcaOriginProof(selector), Answer::UcaOriginProof(chunk)) => {
             chunk.matches_object(selector)
         }

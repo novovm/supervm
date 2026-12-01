@@ -65,6 +65,9 @@ pub struct ResidentConfig {
     /// Enables disclosure of the complete ordered asset receipts in a block.
     #[serde(default)]
     pub public_asset_receipt_proofs: bool,
+    /// Publish ordered signed bodies from the durable original-chain archive.
+    #[serde(default)]
+    pub public_finalized_bodies: bool,
     /// Enables export of raw native tree data reachable from the published state root.
     #[serde(default)]
     pub public_state_sync: bool,
@@ -883,6 +886,7 @@ mod tests {
         let config = ResidentConfig {
             native_client_limit: 0,
             public_asset_receipt_proofs: false,
+            public_finalized_bodies: false,
             public_state_sync: false,
             learn_authenticated_peer_routes: false,
             novonet_config_file: None,

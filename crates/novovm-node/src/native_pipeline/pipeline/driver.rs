@@ -127,6 +127,8 @@ struct Job {
     _permit: Arc<Permit>,
     background: bool,
     capture: CaptureObservation,
+    certified_replay:
+        Option<Box<super::super::consensus::statement::finalized_header::VerifiedHeader>>,
 }
 
 enum Reply {
@@ -155,6 +157,7 @@ impl From<DriverMessage> for Job {
     fn from(message: DriverMessage) -> Self {
         match message {
             DriverMessage::Admission(command) => Self {
+                certified_replay: None,
                 capture: CaptureObservation::default(),
                 stage: Stage::Admission(command.request.inputs),
                 candidate_id: None,
@@ -163,6 +166,7 @@ impl From<DriverMessage> for Job {
                 background: true,
             },
             DriverMessage::Batch(command) => Self {
+                certified_replay: command.request.certified_replay,
                 capture: CaptureObservation::default(),
                 stage: Stage::Prepare(command.request.request),
                 candidate_id: None,
@@ -171,6 +175,7 @@ impl From<DriverMessage> for Job {
                 background: command.background,
             },
             DriverMessage::Authenticate(command) => Self {
+                certified_replay: None,
                 capture: CaptureObservation::default(),
                 stage: Stage::Authenticate(command.request.request),
                 candidate_id: None,
@@ -179,6 +184,7 @@ impl From<DriverMessage> for Job {
                 background: true,
             },
             DriverMessage::Bind(command) => Self {
+                certified_replay: None,
                 capture: CaptureObservation::default(),
                 stage: Stage::Bind(Box::new(BindRequest {
                     body: *command.request.body.body,
@@ -206,14 +212,18 @@ fn pending(stage: Stage, progressed: bool) -> Advancement {
 
 fn advance(
     stage: Stage,
-    progress: (&mut Option<NodeHash>, &mut CaptureObservation),
+    progress: (
+        &mut Option<NodeHash>,
+        &mut CaptureObservation,
+        Option<&super::super::consensus::statement::finalized_header::VerifiedHeader>,
+    ),
     config: &PipelineConfig,
     io: &IoService,
     compute: &ComputeOwner,
     identity: &Arc<()>,
     locality: (&SeedSlot, &Arc<Mutex<Usage>>),
 ) -> Result<Advancement> {
-    let (id, capture_observation) = progress;
+    let (id, capture_observation, certified_replay) = progress;
     let (cache, usage) = locality;
     use super::compute::Submission as ComputeSubmission;
     let _span = matches!(stage, Stage::Capture(_)).then(|| {
@@ -279,6 +289,12 @@ fn advance(
                     capture_observation.seed_nodes = capture.seed_hits();
                     let input = capture.finish()?;
                     let captured_id = input.plan().commitment();
+                    if let Some(header) = certified_replay {
+                        ensure!(
+                            header.candidate_id() == captured_id,
+                            "authenticated block body differs from the certified candidate"
+                        );
+                    }
                     ensure!(
                         id.is_none_or(|known| known == captured_id),
                         "capture belongs to another prepared plan"
@@ -326,6 +342,9 @@ fn advance(
                     *id == Some(computed.packet.candidate_id()),
                     "computed packet belongs to another pipeline plan"
                 );
+                if let Some(header) = certified_replay {
+                    header.check_replayed_candidate(&computed.packet)?;
+                }
                 Ok(pending(
                     Stage::Persist {
                         packet: Arc::new(computed.packet),
@@ -456,11 +475,12 @@ pub(super) fn run(
                 _permit,
                 background,
                 mut capture,
+                certified_replay,
             } = jobs.pop_front().expect("fixed round length");
             let label = stage.label();
             match advance(
                 stage,
-                (&mut candidate_id, &mut capture),
+                (&mut candidate_id, &mut capture, certified_replay.as_deref()),
                 config,
                 io,
                 compute,
@@ -492,6 +512,7 @@ pub(super) fn run(
                         _permit,
                         background,
                         capture,
+                        certified_replay,
                     });
                 }
                 Ok(Advancement::Complete(output)) => {

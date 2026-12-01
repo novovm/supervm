@@ -58,6 +58,7 @@ fn advancing_route_requires_the_state_root_on_the_authenticated_path() -> Result
         base: fixture,
         chain,
         cache: StateCache::open(scratch.path().join("nodes"))?,
+        execution: None,
         locators: Locators::open(scratch.path().join("locators.json"), &profile, &consumer)?,
         profile: Arc::new(profile),
         identity: consumer.clone(),

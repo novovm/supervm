@@ -7,8 +7,10 @@ use novovm_network::iroh_transport::IrohPathObserverV1;
 use novovm_network::novorudp::endpoint::NativePeer;
 use std::{collections::VecDeque, num::NonZeroUsize};
 use tokio::sync::watch;
+mod execution;
 mod locators;
 mod native_round;
+use execution::ExecutionFollower;
 #[cfg(test)]
 mod successor_tests;
 #[cfg(test)]
@@ -22,7 +24,7 @@ const IROH_SUCCESSOR_BUDGET: Duration = Duration::from_secs(10);
 const FOLLOW_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 pub fn follow_installed_state(path: &Path, profile_sha256: Option<&str>) -> Result<()> {
-    follow_on_stack(path, profile_sha256, None)
+    follow_on_stack(path, profile_sha256, None, None)
 }
 
 pub fn follow_and_serve_installed_state(
@@ -40,6 +42,27 @@ pub fn follow_and_serve_installed_state(
             max_state_nodes,
             stop_file,
         }),
+        None,
+    )
+}
+
+pub fn follow_installed_execution(
+    path: &Path,
+    profile_sha256: &str,
+    original_config: &Path,
+    max_state_nodes: NonZeroUsize,
+    stop_file: Option<&Path>,
+) -> Result<()> {
+    follow_on_stack(
+        path,
+        Some(profile_sha256),
+        Some(FollowedRead {
+            profile_path: path,
+            profile_pin: profile_sha256,
+            max_state_nodes,
+            stop_file,
+        }),
+        Some(original_config),
     )
 }
 
@@ -47,6 +70,7 @@ fn follow_on_stack(
     path: &Path,
     profile_sha256: Option<&str>,
     public: Option<FollowedRead<'_>>,
+    original_config: Option<&Path>,
 ) -> Result<()> {
     // Discovery refresh runs while the state-query carrier is still on the
     // call stack. Reserve the worker stack explicitly, including on Windows.
@@ -54,7 +78,9 @@ fn follow_on_stack(
         std::thread::Builder::new()
             .name("novovm-follow-state".into())
             .stack_size(FOLLOW_STACK_BYTES)
-            .spawn_scoped(scope, || follow_on_worker(path, profile_sha256, public))
+            .spawn_scoped(scope, || {
+                follow_on_worker(path, profile_sha256, public, original_config)
+            })
             .context("start native state follower")?
             .join()
             .map_err(|_| anyhow::anyhow!("native state follower panicked"))?
@@ -65,6 +91,7 @@ fn follow_on_worker(
     path: &Path,
     profile_sha256: Option<&str>,
     public: Option<FollowedRead<'_>>,
+    original_config: Option<&Path>,
 ) -> Result<()> {
     let (profile, domain, anchor) = installed_chain_profile(path, profile_sha256)?;
     if let Some(public) = &public {
@@ -77,8 +104,12 @@ fn follow_on_worker(
     let chain = open_checkpoint(&profile, &identity, &domain, anchor)?;
     let cache = StateCache::open(chain.root.join("state-nodes"))?;
     let locators = Locators::open(chain.root.join("peer-locators.json"), &profile, &identity)?;
-    let (height, published) =
-        watch::channel((chain.tip.height > anchor.height).then_some(chain.tip.height));
+    let execution = original_config
+        .map(|config| ExecutionFollower::open(config, path, &profile, &chain, &domain, anchor))
+        .transpose()?;
+    let (height, published) = watch::channel(
+        (execution.is_none() && chain.tip.height > anchor.height).then_some(chain.tip.height),
+    );
     let mut follower = Follower {
         base: profile_base(path)?.to_owned(),
         profile: Arc::new(profile),
@@ -86,6 +117,7 @@ fn follow_on_worker(
         domain,
         chain,
         cache,
+        execution,
         locators,
         native_cursor: 0,
         snapshot: None,
@@ -125,6 +157,7 @@ struct Follower {
     domain: MessageDomain,
     chain: VerifiedHeaders,
     cache: StateCache,
+    execution: Option<ExecutionFollower>,
     locators: Locators,
     native_cursor: usize,
     snapshot: Option<(ParentPoint, StateProgress)>,
@@ -601,6 +634,20 @@ impl Follower {
             return Err(reason.into());
         }
         self.waiting_finality = None;
+        if let Some(execution) = &mut self.execution {
+            while let Some((point, recovered)) = execution.next(&self.chain, session).await? {
+                use super::super::super::super::super::rpc::hex;
+                let event = serde_json::json!({
+                    "event": if recovered { "reopened_executed_block" } else { "independently_executed_block" },
+                    "height": point.height,
+                    "block_hash": hex(&point.block_hash),
+                    "state_root": hex(&point.state_root),
+                    "receipt_batch_commitment": hex(&point.receipt_batch_commitment),
+                });
+                let identity = &self.identity;
+                emit(identity, event)?;
+            }
+        }
         if let Some((verified, state)) = self.snapshot.filter(|(verified, _)| *verified == tip) {
             debug_assert_eq!(verified, tip);
             return Ok(Some(state));
@@ -647,12 +694,16 @@ impl Follower {
         Ok(())
     }
 
-    fn emit(&self, mut event: serde_json::Value) -> Result<()> {
-        event["transport_identity_sha256"] = fingerprint(self.identity.public_key()).into();
-        event["utc_unix_ms"] = wall_ms()?.into();
-        let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{event}")?;
-        stdout.flush()?;
-        Ok(())
+    fn emit(&self, event: serde_json::Value) -> Result<()> {
+        emit(&self.identity, event)
     }
+}
+
+fn emit(identity: &TransportIdentity, mut event: serde_json::Value) -> Result<()> {
+    event["transport_identity_sha256"] = fingerprint(identity.public_key()).into();
+    event["utc_unix_ms"] = wall_ms()?.into();
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{event}")?;
+    stdout.flush()?;
+    Ok(())
 }

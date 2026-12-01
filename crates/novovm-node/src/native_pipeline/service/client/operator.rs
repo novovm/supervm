@@ -332,6 +332,11 @@ fn answer_view(answer: Answer) -> Value {
             "total_bytes": chunk.total_bytes,
             "chunk_bytes": chunk.data.len(),
         }}),
+        Answer::FinalizedBody(chunk) => json!({"FinalizedBodyChunk": {
+            "digest": crate::native_pipeline::service::rpc::hex(&chunk.digest),
+            "total_bytes": chunk.total_bytes,
+            "chunk_bytes": chunk.data.len(),
+        }}),
         Answer::UcaProofWork(status) => json!({"UcaProofWork":status}),
         Answer::UcaOriginProof(chunk) => json!({"UcaOriginProofChunk": {
             "digest": crate::native_pipeline::service::rpc::hex(&chunk.digest),

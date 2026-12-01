@@ -34,6 +34,20 @@ impl StateCache {
         self.root.join(format!("{}.node", hex(hash)))
     }
 
+    /// Publish immutable nodes from the execution owner after its certified
+    /// candidate check. Reusing a local node still checks its content address.
+    pub(super) fn store_executed_node(&self, hash: &NodeHash, bytes: &[u8]) -> Result<()> {
+        if let Some(current) = self.read_node(hash)? {
+            ensure!(
+                current == bytes,
+                "replayed node differs from the installed cache"
+            );
+            return Ok(());
+        }
+        state_node_children(hash, bytes)?;
+        store_checkpoint(&self.path(hash), bytes)
+    }
+
     pub(super) async fn sync(
         &mut self,
         session: &mut QuerySession<'_>,

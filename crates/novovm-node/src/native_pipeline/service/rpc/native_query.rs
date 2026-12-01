@@ -147,6 +147,7 @@ impl RpcLifecycle {
             Query::Status
             | Query::ReceiptProof(_)
             | Query::FinalizedHeader(_)
+            | Query::FinalizedBody(_)
             | Query::UcaOriginMaterial { .. }
             | Query::UcaOriginMaterialAuto { .. }
             | Query::StateNode(_) => self.answer_native_query(query, now),
@@ -269,6 +270,10 @@ impl RpcLifecycle {
                 Query::FinalizedHeader(selector) => {
                     self.archive_queries
                         .answer(&self.node, *selector, ProofKind::FinalizedHeader)
+                }
+                Query::FinalizedBody(selector) => {
+                    self.archive_queries
+                        .answer(&self.node, *selector, ProofKind::FinalizedBody)
                 }
                 Query::StateNode(selector) => {
                     self.state_node_queries.answer(&self.node, selector, now)

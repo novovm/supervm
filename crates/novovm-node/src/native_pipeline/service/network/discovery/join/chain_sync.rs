@@ -19,7 +19,9 @@ pub(crate) mod read_snapshot;
 mod state;
 mod uca_authority;
 pub(crate) mod uca_network_admission;
-pub use follow::{follow_and_serve_installed_state, follow_installed_state};
+pub use follow::{
+    follow_and_serve_installed_state, follow_installed_execution, follow_installed_state,
+};
 use state::{StateCache, StateProgress};
 pub use uca_authority::{
     prepare_uca_authority_transfer, prove_installed_uca_authority, uca_number_proof,

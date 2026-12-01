@@ -43,7 +43,7 @@ pub(crate) fn proposer_timestamp(parent_ms: u64) -> Option<u64> {
     choose(parent_ms, local_utc_ms()?)
 }
 
-pub(super) fn follows_parent(body: &BatchContext, certified_parent_ms: Option<u64>) -> bool {
+pub(crate) fn follows_parent(body: &BatchContext, certified_parent_ms: Option<u64>) -> bool {
     !enabled(body)
         || (body.slot == body.height
             && certified_parent_ms.is_some_and(|time| body.timestamp_unix_ms > time))

@@ -112,6 +112,41 @@ mod tests {
     };
 
     #[test]
+    fn finalized_body_replies_bind_the_request_kind_and_digest() {
+        let selector = ArchiveSelector {
+            height: 4,
+            offset: ARCHIVE_CHUNK_BYTES as u32,
+            digest: [3; 32],
+        };
+        let request = Request {
+            session: [2; 32],
+            sequence: 1,
+            query: Query::FinalizedBody(selector),
+        };
+        let frame = Frame::Request(request.clone());
+        assert_eq!(decode(&encode(frame.clone()).unwrap()).unwrap(), frame);
+        let chunk = ArchiveChunk {
+            digest: selector.digest,
+            total_bytes: selector.offset + 1,
+            data: vec![7],
+        };
+        let response = |answer| {
+            Frame::Response(Response {
+                request: request.clone(),
+                answer,
+            })
+        };
+        let bytes = encode(response(Answer::FinalizedBody(chunk.clone()))).unwrap();
+        assert!(decode_response(&bytes, &request).unwrap().is_some());
+        assert!(encode(response(Answer::FinalizedHeader(chunk.clone()))).is_err());
+        assert!(encode(response(Answer::FinalizedBody(ArchiveChunk {
+            digest: [4; 32],
+            ..chunk
+        })))
+        .is_err());
+    }
+
+    #[test]
     fn published_uca_archive_pins_digest_from_first_chunk() {
         let selector = ObjectSelector {
             digest: [41; 32],

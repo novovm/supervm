@@ -81,6 +81,22 @@ fn main() -> Result<()> {
         #[cfg(not(feature = "iroh-transport"))]
         anyhow::bail!("read snapshot serving requires the NOVONET carrier feature");
     }
+    if action == "follow-execution" {
+        ensure!(
+            matches!(args.len(), 5 | 6),
+            "usage: novovm-native-client <installed-discovery-profile.json> follow-execution <profile-sha256> <original-node-config.json> <max-state-nodes> [absolute-stop-file]"
+        );
+        #[cfg(feature = "iroh-transport")]
+        return novovm_node::native_pipeline::service::network::follow_installed_execution(
+            config,
+            args[2].to_str().context("profile SHA-256")?,
+            Path::new(&args[3]),
+            args[4].to_str().context("snapshot node budget")?.parse()?,
+            args.get(5).map(Path::new),
+        );
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("finalized block execution requires the NOVONET carrier feature");
+    }
     if action == "follow-state" {
         if matches!(args.len(), 5 | 6) && args[3] == "--public-read-max-state-nodes" {
             #[cfg(feature = "iroh-transport")]

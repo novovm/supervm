@@ -1,7 +1,10 @@
 mod origin_lookup;
 use super::*;
 use crate::native_pipeline::consensus::statement::{finalized_header, ReceiptFinalityProof};
-use novovm_protocol::native_query::{ArchiveChunk, ArchiveSelector, ARCHIVE_CHUNK_BYTES};
+use crate::native_pipeline::consensus::transport;
+use novovm_protocol::native_query::{
+    ArchiveChunk, ArchiveSelector, ARCHIVE_CHUNK_BYTES, MAX_ARCHIVE_PROOF_BYTES,
+};
 use sha2::{Digest, Sha256};
 
 /// One short-lived response buffer and one read, shared by the existing query
@@ -31,6 +34,7 @@ struct EncodedProof {
 pub(super) enum ProofKind {
     AssetReceipt,
     FinalizedHeader,
+    FinalizedBody,
     OriginMaterial,
 }
 
@@ -65,9 +69,17 @@ impl ArchiveQueries {
                     ReceiptFinalityProof::from_archive(&block).and_then(|proof| proof.encode())
                 }
                 ProofKind::FinalizedHeader => finalized_header::encode(&block),
+                ProofKind::FinalizedBody => {
+                    let limits = super::super::super::native_decode_limits(1, true);
+                    transport::stored_body(block.stored(), limits)
+                        .and_then(|body| transport::encode(&body, limits))
+                }
                 ProofKind::OriginMaterial => return None,
             }
             .ok()?;
+            if bytes.len() > MAX_ARCHIVE_PROOF_BYTES {
+                return None;
+            }
             Some(EncodedProof {
                 digest: Sha256::digest(&bytes).into(),
                 bytes,
@@ -90,7 +102,9 @@ impl ArchiveQueries {
         kind: ProofKind,
     ) -> Answer {
         let unavailable = Answer::Error(QueryError::Unavailable);
-        if kind == ProofKind::AssetReceipt && !node.public_asset_receipt_proofs {
+        if (kind == ProofKind::AssetReceipt && !node.public_asset_receipt_proofs)
+            || (kind == ProofKind::FinalizedBody && !node.public_finalized_bodies)
+        {
             return unavailable;
         }
         if let Some(done) = self
@@ -114,6 +128,7 @@ impl ArchiveQueries {
             return match kind {
                 ProofKind::AssetReceipt => Answer::ReceiptProof(chunk),
                 ProofKind::FinalizedHeader => Answer::FinalizedHeader(chunk),
+                ProofKind::FinalizedBody => Answer::FinalizedBody(chunk),
                 ProofKind::OriginMaterial => return unavailable,
             };
         }

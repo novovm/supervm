@@ -67,14 +67,41 @@ impl VerifiedHeader {
         )
     }
 
-    #[cfg(feature = "iroh-transport")]
     pub(crate) fn check_replayed_candidate(
         &self,
         candidate: &crate::native_pipeline::persistence::PreparedCandidate,
     ) -> Result<()> {
         ensure!(
             self.statement.matches_packet(candidate),
-            "independent UCA execution differs from the certified candidate"
+            "independent execution differs from the certified candidate"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn candidate_id(&self) -> Hash {
+        self.statement.candidate_id
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn consensus_context(&self) -> ConsensusContext {
+        self.statement.consensus
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn check_recovered_candidate(
+        &self,
+        stored: &crate::native_pipeline::persistence::StoredCandidate,
+    ) -> Result<()> {
+        let statement = &self.statement;
+        ensure!(
+            self.execution_context() == stored.context()
+                && statement.candidate_id == stored.candidate_id()
+                && statement.state_root == stored.state_root()
+                && statement.receipt_batch_commitment == stored.receipt_batch_commitment()
+                && statement.execution_statement == stored.statement_commitment()
+                && statement.document_digest == stored.document_digest()
+                && self.transaction_count() == stored.raw_transactions().len() as u64,
+            "locally replayed candidate differs from the certified block"
         );
         Ok(())
     }
