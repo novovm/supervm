@@ -70,7 +70,8 @@ export function claudeEngine(directory: string, executable?: string,
     const { query, tool, createSdkMcpServer } = await import('@anthropic-ai/claude-agent-sdk');
     const cwd = path.join(directory, 'isolated', context.session.id);
     await mkdir(cwd, { recursive: true, mode: 0o700 });
-    const tools = claudeToolDefinitions(context.input).map(definition => tool(definition.name,
+    const definitions = claudeToolDefinitions(context.input);
+    const tools = definitions.map(definition => tool(definition.name,
       definition.description, definition.schema,
       async args => { const result = await context.call(definition.name, args); return { isError: !result.ok, content: [{ type: 'text' as const, text: result.output }] }; }));
     const abortController = new AbortController();
@@ -102,11 +103,21 @@ export function claudeEngine(directory: string, executable?: string,
     let planAvailable = false;
     try {
       await stream.initializationResult();
-      const servers = await stream.mcpServerStatus();
-      if (!servers.some(server => server.name === 'acode' && server.status === 'connected'))
+      const connected = (await stream.mcpServerStatus()).filter(server => server.status === 'connected');
+      const bridge = connected.find(server => server.name === 'acode');
+      if (!bridge)
         throw Error('Claude ACODE MCP bridge did not connect');
-      if (servers.some(server => server.name !== 'acode' && server.status === 'connected'))
+      if (connected.length !== 1)
         throw Error('Claude connected to an unexpected MCP server');
+      // Older CLI versions omit source or inventory. The tool hook and client
+      // approvals still enforce the negotiated permissions on every call.
+      if (bridge.source !== undefined && bridge.source !== 'sdk')
+        throw Error('Claude ACODE MCP bridge source differs from the SDK registration');
+      if (bridge.tools !== undefined) {
+        const actual = new Set(bridge.tools.map(tool => tool.name));
+        if (bridge.tools.length !== definitions.length || definitions.some(tool => !actual.has(tool.name)))
+          throw Error('Claude ACODE MCP bridge tools differ from the negotiated inventory');
+      }
       if (context.input.reasoningEffort) {
         const row = (await stream.supportedModels()).find(row => row.value === context.input.model || row.resolvedModel === context.input.model);
         if (!row?.supportsEffort || !row.supportedEffortLevels?.some(effort => effort === context.input.reasoningEffort))

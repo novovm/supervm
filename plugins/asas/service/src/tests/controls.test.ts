@@ -168,12 +168,15 @@ test('Claude configures actual native controls before releasing the prompt and r
     }
   } finally { await rm(root, { recursive: true, force: true }); }
 });
-test('Claude does not release a prompt if the negotiated MCP bridge is missing or an extra server connects', async () => {
+test('Claude holds the prompt unless the connected MCP bridge matches its SDK registration', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-mcp-'));
   try {
     for (const servers of [
       [{ name: 'acode', status: 'failed' }],
       [{ name: 'acode', status: 'connected' }, { name: 'host', status: 'connected' }],
+      [{ name: 'acode', status: 'connected' }, { name: 'acode', status: 'connected' }],
+      [{ name: 'acode', status: 'connected', source: 'project' }],
+      [{ name: 'acode', status: 'connected', source: 'sdk', tools: [{ name: 'workspace_list' }] }],
     ]) {
       const task = input();
       let released = false;
@@ -187,7 +190,7 @@ test('Claude does not release a prompt if the negotiated MCP bridge is missing o
       await assert.rejects(run({ input: task, session: { id: task.sessionId, peerId: 'B', projectId: task.projectId,
         engine: 'claude', model: task.model }, signal: new AbortController().signal,
         text: async () => {}, checkpoint: async () => {}, call: async () => { throw Error('Unexpected tool'); } }),
-      /MCP bridge did not connect|unexpected MCP server/);
+      /MCP bridge did not connect|unexpected MCP server|MCP bridge source differs|MCP bridge tools differ/);
       assert.equal(released, false);
     }
   } finally { await rm(root, { recursive: true, force: true }); }
