@@ -1,4 +1,7 @@
 use super::*;
+use crate::native_pipeline::persistence::packet::{
+    PacketBudget, RecoveredConfidentialArchive, StagedConfidentialArchive, StoredCandidate,
+};
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -40,6 +43,7 @@ fn verifies_and_stages_signed_spends_through_the_native_aoem_abi() -> Result<()>
     let fixture: SignedFixture = serde_json::from_slice(&std::fs::read(required_file(
         "NOVOVM_PRIVACY_QUALIFICATION_FIXTURE",
     )?)?)?;
+    let archive_path = required_file("NOVOVM_PRIVACY_QUALIFICATION_ARCHIVE")?;
     let mut context = context();
     let domain = spend_domain(context.chain_id, context.genesis_config_commitment);
     assert_eq!(fixture.domain, domain);
@@ -167,6 +171,60 @@ fn verifies_and_stages_signed_spends_through_the_native_aoem_abi() -> Result<()>
             staged.receipt_batch_commitment()
         )
     );
+
+    // Persist the native packet records in a new detached database. Reopen
+    // read-only before using any document or receipt for replay.
+    let budget = PacketBudget::default();
+    let archive = StagedConfidentialArchive::from_verified_stage(&staged, budget)?;
+    std::fs::create_dir(&archive_path).context("archive path must be new")?;
+    {
+        let db = rocksdb::DB::open_default(&archive_path)?;
+        let mut writes = rocksdb::WriteBatch::default();
+        for (key, value) in archive.records() {
+            writes.put(key, value);
+        }
+        let mut options = rocksdb::WriteOptions::default();
+        options.set_sync(true);
+        db.write_opt(writes, &options)?;
+    }
+    let db = rocksdb::DB::open_for_read_only(&rocksdb::Options::default(), &archive_path, false)?;
+    let read = |keys: &[Vec<u8>]| {
+        db.multi_get(keys)
+            .into_iter()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    };
+    let cold = RecoveredConfidentialArchive::load(archive.candidate_id(), budget, read)?
+        .context("detached confidential archive missing after reopen")?;
+    assert!(matches!(
+        StoredCandidate::load(archive.candidate_id(), budget, read),
+        Err(error) if error.to_string().contains("requested execution stage")
+    ));
+    let replayed = SpendPlan::from_signed_transactions(
+        &runtime,
+        *cold.context(),
+        cold.raw_transactions().to_vec(),
+        plan_budget(),
+    )?
+    .capture(
+        &source,
+        CaptureBudget {
+            keys: 64,
+            nodes: 1024,
+            bytes: 1024 * 1024,
+        },
+    )?
+    .verify(&runtime, &fees)?
+    .stage()?;
+    for (index, receipt) in replayed.receipts().iter().enumerate() {
+        assert_eq!(cold.receipt(index)?, *receipt);
+    }
+    assert!(
+        cold.matches(&StagedConfidentialArchive::from_verified_stage(
+            &replayed, budget
+        )?)
+    );
+    println!("detached archive reopened, replayed and rejected by executed candidate loader");
 
     context.parent_state_root = root;
     let replay = capture(context, &source)?.verify(&runtime, &fees);

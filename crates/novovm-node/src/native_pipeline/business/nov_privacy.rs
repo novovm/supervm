@@ -24,8 +24,17 @@ const SPEND_DOMAIN: &[u8] = b"novovm/native-nov/confidential-spend/v1\0";
 const OUTPUT_KEY: &[u8] = b"novovm/native-nov/confidential-output/v1\0";
 const SPENT_KEY: &[u8] = b"novovm/native-nov/confidential-spent/v1\0";
 const NEXT_OUTPUT_KEY: &[u8] = b"novovm/native-nov/confidential-next-output/v1\0";
+const SPEND_PROGRAM: &[u8] = b"novovm/native-nov/confidential-spend-program/v1\0";
 const RECEIPT_CODEC: &[u8] = b"novovm/native-nov/confidential-spend-receipt/v1\0";
 const RECEIPT_BYTES: usize = 32 + 8 + 1;
+
+pub fn program_id() -> NodeHash {
+    Sha256::digest(SPEND_PROGRAM).into()
+}
+
+pub(crate) fn is_spend_profile(context: &BatchContext) -> bool {
+    context.business_program == program_id() && context.receipt_codec == receipt_codec()
+}
 
 pub fn receipt_codec() -> NodeHash {
     Sha256::digest(RECEIPT_CODEC).into()
@@ -200,8 +209,8 @@ impl SpendPlan {
         budget: PlanBudget,
     ) -> Result<Self> {
         ensure!(
-            context.receipt_codec == receipt_codec(),
-            "confidential NOV receipt codec differs from the batch context"
+            is_spend_profile(&context),
+            "confidential NOV spend program or receipt codec differs from the batch context"
         );
         ensure!(
             (1..=MAX_BATCH_TRANSACTIONS).contains(&candidates.len())
@@ -700,7 +709,7 @@ mod tests {
             chain_id: 7,
             genesis_config_commitment: [1; 32],
             protocol_commitment: [2; 32],
-            business_program: [3; 32],
+            business_program: program_id(),
             semantic_version: 1,
             effect_contract: [4; 32],
             parent_block_hash: [5; 32],
