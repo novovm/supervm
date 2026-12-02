@@ -45,6 +45,7 @@ pub struct PublicTransaction<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerificationBackend {
+    Auto,
     CpuReference,
     FullGpu,
 }
@@ -52,6 +53,7 @@ pub enum VerificationBackend {
 impl VerificationBackend {
     fn wire_name(self) -> &'static str {
         match self {
+            Self::Auto => "Auto",
             Self::CpuReference => "Cpu",
             Self::FullGpu => "FullGpu",
         }
@@ -219,12 +221,12 @@ impl AoemDyn {
         Ok(result.locations)
     }
 
-    /// Verify the public batch with the CPU reference verifier.
+    /// Let AOEM prepare the available verifier before processing the public batch.
     pub fn verify_classic_privacy(
         &self,
         transactions: &[PublicTransaction<'_>],
     ) -> Result<Vec<VerifiedTransaction>> {
-        self.verify_classic_privacy_with_backend(transactions, VerificationBackend::CpuReference)
+        self.verify_classic_privacy_with_backend(transactions, VerificationBackend::Auto)
     }
 
     /// Verify via JSON v2 of `aoem_privacy_execute_v1` on the required backend.
@@ -308,7 +310,10 @@ fn decode_verified_batch(
         );
     }
     ensure!(
-        result.backend_used == backend.wire_name(),
+        match backend {
+            VerificationBackend::Auto => matches!(result.backend_used.as_str(), "FullGpu" | "Cpu"),
+            required => result.backend_used == required.wire_name(),
+        },
         "AOEM classical privacy proof used {} instead of required {}",
         result.backend_used,
         backend.wire_name()
@@ -390,6 +395,14 @@ mod tests {
             "historical_double_spend_checked": false,
             "tx_results": []
         });
+        for name in ["Cpu", "FullGpu", "Auto", "None", "unknown"] {
+            let mut observed = receipt.clone();
+            observed["backend_used"] = json!(name);
+            assert_eq!(
+                decode_verified_batch(&serde_json::to_vec(&observed).unwrap(), &[], VerificationBackend::Auto).is_ok(),
+                matches!(name, "Cpu" | "FullGpu"),
+            );
+        }
         let receipt = serde_json::to_vec(&receipt).unwrap();
         let result = decode_verified_batch(&receipt, &[], VerificationBackend::FullGpu);
         assert_eq!(

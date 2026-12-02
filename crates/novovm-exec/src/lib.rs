@@ -2067,16 +2067,13 @@ impl AoemExecFacade {
         self.dynlib.inspect_classic_spend_locations(transactions, expected_domain)
     }
 
-    /// Require full-GPU verification of the canonical classical privacy batch.
+    /// Verify the canonical privacy batch with AOEM's automatic hardware selection.
     /// The state owner supplies authenticated context and handles settlement.
     pub fn verify_classic_privacy(
         &self,
         transactions: &[resident::classic_privacy::PublicTransaction<'_>],
     ) -> Result<Vec<resident::classic_privacy::VerifiedTransaction>> {
-        self.dynlib.verify_classic_privacy_with_backend(
-            transactions,
-            resident::classic_privacy::VerificationBackend::FullGpu,
-        )
+        self.dynlib.verify_classic_privacy(transactions)
     }
 
     /// Symbol presence only; backend availability is checked by the actual call.
