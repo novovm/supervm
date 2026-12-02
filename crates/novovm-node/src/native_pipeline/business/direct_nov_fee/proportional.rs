@@ -29,6 +29,9 @@ pub struct ProportionalFeeV3 {
     pub split_remainder: SplitRemainderV2,
 }
 
+mod confidential;
+pub use confidential::ConfidentialFeeWitness;
+
 impl ProportionalFeeV3 {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -48,24 +51,29 @@ impl ProportionalFeeV3 {
 
     pub(super) fn fee(&self, amount: u128) -> u128 {
         let (whole, remainder) = ratio_parts(amount, self.rate_bps);
-        let rounded = whole + u128::from(self.rounding == FeeRoundingV2::Ceil && remainder != 0);
-        rounded
+        self.rounded(whole, remainder)
             .max(self.minimum_fee_units)
             .min(self.maximum_fee_units)
+    }
+
+    fn rounded(&self, whole: u128, remainder: u128) -> u128 {
+        whole + u128::from(self.rounding == FeeRoundingV2::Ceil && remainder != 0)
+    }
+
+    fn floored_share_bps(&self) -> u32 {
+        match self.split_remainder {
+            SplitRemainderV2::Service => self.network_share_bps,
+            SplitRemainderV2::Network => self.service_share_bps,
+        }
     }
 
     pub(super) fn split(&self, amount: u128) -> [u128; 3] {
         // These are disjoint budget views in the EXISTING balance: reserve is
         // network purposes, fee is service obligations, risk is unused in v3.
+        let floored = ratio_parts(amount, self.floored_share_bps()).0;
         match self.split_remainder {
-            SplitRemainderV2::Service => {
-                let network = ratio_parts(amount, self.network_share_bps).0;
-                [network, amount - network, 0]
-            }
-            SplitRemainderV2::Network => {
-                let service = ratio_parts(amount, self.service_share_bps).0;
-                [amount - service, service, 0]
-            }
+            SplitRemainderV2::Service => [floored, amount - floored, 0],
+            SplitRemainderV2::Network => [amount - floored, floored, 0],
         }
     }
 }
