@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod sealed_fee;
 pub use sealed_fee::{
     CapturedFeeSealedSpends, FeeSealedSpend, FeeSealedSpendPlan, ResolvedFeeSealedSpend,
-    ResolvedFeeSealedSpendWithOrigins,
+    ResolvedFeeSealedSpendWithOrigins, RingOriginStatementV1,
 };
 
 const SPEND_DOMAIN: &[u8] = b"novovm/native-nov/confidential-spend/v1\0";
