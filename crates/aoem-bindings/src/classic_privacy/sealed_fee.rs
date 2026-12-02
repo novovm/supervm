@@ -32,6 +32,16 @@ pub struct FeeSealedStatement {
     pub network_budget: [u8; 32],
 }
 
+/// Positions matched by commitment in the verified, signed output list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeeSealedOutputOrdinals {
+    pub transfer: usize,
+    pub service_budget: usize,
+    pub network_budget: usize,
+    /// The only other output when there are four. Ownership is still unproven.
+    pub unclassified_output: Option<usize>,
+}
+
 pub struct FeeSealedTransaction<'a> {
     pub signed_transaction: &'a [u8],
     pub statement: &'a FeeSealedStatement,
@@ -312,11 +322,57 @@ fn decode_verify_reply(
         }
         _ => bail!("AOEM sealed proof response has inconsistent route or device"),
     };
+    let mut verified =
+        result.into_verified_transactions(transactions.iter().map(|tx| tx.context()))?;
+    for (transaction, request) in verified.iter_mut().zip(transactions) {
+        transaction.fee_sealed_output_ordinals = Some(resolve_output_ordinals(
+            transaction.outputs(),
+            request.transaction.statement,
+        )?);
+    }
     Ok(VerifiedFeeSealedBatch {
-        transactions: result
-            .into_verified_transactions(transactions.iter().map(|tx| tx.context()))?,
+        transactions: verified,
         backend,
         device_name,
+    })
+}
+
+fn resolve_output_ordinals(
+    outputs: &[super::PublicOutput],
+    statement: &FeeSealedStatement,
+) -> Result<FeeSealedOutputOrdinals> {
+    let ordinal = |commitment| -> Result<usize> {
+        let mut matches = outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, output)| output.commitment == commitment);
+        let (position, _) = matches
+            .next()
+            .context("sealed fee commitment is missing from verified outputs")?;
+        ensure!(
+            matches.next().is_none(),
+            "sealed fee commitment matches more than one verified output"
+        );
+        Ok(position)
+    };
+    let transfer = ordinal(statement.transfer_amount)?;
+    let service_budget = ordinal(statement.service_budget)?;
+    let network_budget = ordinal(statement.network_budget)?;
+    let roles = [transfer, service_budget, network_budget];
+    ensure!(
+        transfer != service_budget
+            && transfer != network_budget
+            && service_budget != network_budget,
+        "sealed fee roles refer to the same verified output"
+    );
+    let unclassified_output = (outputs.len() == 4)
+        .then(|| (0..outputs.len()).find(|ordinal| !roles.contains(ordinal)))
+        .flatten();
+    Ok(FeeSealedOutputOrdinals {
+        transfer,
+        service_budget,
+        network_budget,
+        unclassified_output,
     })
 }
 
@@ -440,5 +496,98 @@ mod tests {
             .unwrap()
             .remove("fee_output_roles_authenticated");
         assert!(decode(&reply, VerificationBackend::FullGpu).is_err());
+    }
+
+    #[test]
+    fn sealed_verification_matches_fee_commitments_to_signed_output_ordinals() {
+        let statement = FeeSealedStatement {
+            spend_binding: [1; 32],
+            transfer_amount: [2; 32],
+            rounded_quote: [3; 32],
+            charged_fee: [4; 32],
+            authorized_cap: [5; 32],
+            service_budget: [6; 32],
+            network_budget: [7; 32],
+        };
+        let context = PublicFeeSealedTransaction {
+            transaction: FeeSealedTransaction {
+                signed_transaction: &[1],
+                statement: &statement,
+                fee_proof: &[2],
+            },
+            expected_domain: [9; 32],
+            rings: &[],
+        };
+        let output = |commitment: u8| {
+            json!({
+                "public_key": vec![8u8; 32],
+                "commitment": vec![commitment; 32],
+                "encrypted_amount": vec![4u8; 8],
+                "view_tag": 5
+            })
+        };
+        let mut reply = json!({
+            "version": 2,
+            "profile": PROFILE,
+            "accepted": true,
+            "proof_verified": true,
+            "status": "Accepted",
+            "backend_used": "Cpu",
+            "route_id": "classic_confidential_cpu_fee_sealed_verify_v1",
+            "state_materialized": false,
+            "ledger_committed": false,
+            "post_quantum": false,
+            "ring_ledger_authorization_verified": false,
+            "historical_double_spend_checked": false,
+            "fee_output_roles_authenticated": false,
+            "tx_results": [{
+                "accepted": true,
+                "proof_verified": true,
+                "verification": {
+                    "transaction_hash": vec![10u8; 32],
+                    "transaction_public_key": vec![11u8; 32],
+                    "domain": vec![9u8; 32],
+                    "exact_fee": 0,
+                    "key_images": [],
+                    "outputs": [output(12), output(7), output(2), output(6)]
+                }
+            }]
+        });
+        let decode = |reply: &serde_json::Value| {
+            decode_verify_reply(
+                &serde_json::to_vec(reply).unwrap(),
+                std::slice::from_ref(&context),
+                VerificationBackend::CpuReference,
+            )
+        };
+        let batch = decode(&reply).unwrap();
+        let tx = &batch.transactions[0];
+        assert_eq!(tx.transaction_public_key().unwrap(), [11; 32]);
+        assert_eq!(
+            tx.fee_sealed_output_ordinals().unwrap(),
+            FeeSealedOutputOrdinals {
+                transfer: 2,
+                service_budget: 3,
+                network_budget: 1,
+                unclassified_output: Some(0),
+            }
+        );
+        let append_output = |reply: &mut serde_json::Value, row| {
+            reply["tx_results"][0]["verification"]["outputs"]
+                .as_array_mut()
+                .unwrap()
+                .push(row);
+        };
+        append_output(&mut reply, output(13));
+        assert!(decode(&reply).unwrap().transactions[0]
+            .fee_sealed_output_ordinals()
+            .unwrap()
+            .unclassified_output
+            .is_none());
+        append_output(&mut reply, output(7));
+        assert!(decode(&reply).is_err());
+        reply["tx_results"][0]["verification"]["outputs"] =
+            json!([output(12), output(7), output(2), output(13)]);
+        assert!(decode(&reply).is_err());
     }
 }

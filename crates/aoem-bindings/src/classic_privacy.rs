@@ -3,8 +3,8 @@
 mod sealed_fee;
 mod wallet;
 pub use sealed_fee::{
-    ClassicFeeSealedVerifier, FeeSealedStatement, FeeSealedTransaction, PublicFeeSealedTransaction,
-    VerifiedFeeSealedBatch, MAX_FEE_PROOF_BYTES,
+    ClassicFeeSealedVerifier, FeeSealedOutputOrdinals, FeeSealedStatement, FeeSealedTransaction,
+    PublicFeeSealedTransaction, VerifiedFeeSealedBatch, MAX_FEE_PROOF_BYTES,
 };
 pub use wallet::{
     ClassicWalletSigner, LocalPayment, LocalSpend, SignedFeeSealedWalletTransfer,
@@ -120,6 +120,7 @@ struct InspectResponse {
 /// historical spends and commits the authenticated effects.
 pub struct VerifiedTransaction {
     verification: Verification,
+    fee_sealed_output_ordinals: Option<FeeSealedOutputOrdinals>,
 }
 
 impl VerifiedTransaction {
@@ -147,6 +148,12 @@ impl VerifiedTransaction {
 
     pub fn outputs(&self) -> &[PublicOutput] {
         &self.verification.outputs
+    }
+
+    /// Indices into the verified, signed output order. The recipient and
+    /// same-wallet change still require a separate ownership proof.
+    pub fn fee_sealed_output_ordinals(&self) -> Option<FeeSealedOutputOrdinals> {
+        self.fee_sealed_output_ordinals
     }
 }
 
@@ -393,7 +400,10 @@ impl Response {
                         && (1..=MAX_OUTPUTS).contains(&verification.outputs.len()),
                     "AOEM proof summary differs from the requested chain context"
                 );
-                Ok(VerifiedTransaction { verification })
+                Ok(VerifiedTransaction {
+                    verification,
+                    fee_sealed_output_ordinals: None,
+                })
             })
             .collect()
     }
