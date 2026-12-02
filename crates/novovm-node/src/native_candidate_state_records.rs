@@ -986,11 +986,10 @@ struct StagedReader<'a> {
 
 impl StateNodeReader for StagedReader<'_> {
     fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
-        if let Some(bytes) = self.update.nodes().get(hash) {
-            validate_state_node_bytes(hash, bytes)?;
-            return Ok(Some(bytes.clone()));
+        match self.update.nodes().get(hash) {
+            Some(bytes) => validate_state_node_bytes(hash, bytes).map(|()| Some(bytes.clone())),
+            None => self.base.read_node(hash),
         }
-        self.base.read_node(hash)
     }
 }
 
