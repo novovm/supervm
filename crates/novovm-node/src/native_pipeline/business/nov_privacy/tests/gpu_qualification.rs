@@ -219,11 +219,37 @@ fn verifies_and_stages_signed_spends_through_the_native_aoem_abi() -> Result<()>
     for (index, receipt) in replayed.receipts().iter().enumerate() {
         assert_eq!(cold.receipt(index)?, *receipt);
     }
-    assert!(
-        cold.matches(&StagedConfidentialArchive::from_verified_stage(
-            &replayed, budget
-        )?)
-    );
+    let checked = cold.checked_replay(&replayed, budget)?;
+    for ((row, receipt), initially_verified) in rows
+        .iter()
+        .zip(replayed.receipts())
+        .zip(staged.transactions())
+    {
+        let range = receipt.output_indices();
+        let transaction_public_key = initially_verified.transaction_public_key()?;
+        for index in [range.start, range.end - 1] {
+            let origin = checked.output_origin(index)?;
+            let ordinal = u8::try_from(index - range.start)?;
+            let output = &row.outputs[usize::from(ordinal)];
+            assert_eq!(origin.output_index, index);
+            assert_eq!(origin.transaction_hash, row.transaction_hash);
+            assert_eq!(origin.transaction_public_key, transaction_public_key);
+            assert_eq!(origin.output_ordinal, ordinal);
+            assert_eq!(origin.public_key, output.public_key);
+            assert_eq!(origin.commitment, output.commitment);
+            assert_eq!(origin.encrypted_amount, output.encrypted_amount);
+            assert_eq!(origin.view_tag, output.view_tag);
+            println!(
+                "verified output index={} ordinal={} tx={:02x?} R={:02x?}",
+                origin.output_index,
+                origin.output_ordinal,
+                origin.transaction_hash,
+                origin.transaction_public_key,
+            );
+        }
+    }
+    assert!(checked.output_origin(first - 1).is_err());
+    assert!(checked.output_origin(next).is_err());
     println!("detached archive reopened, replayed and rejected by executed candidate loader");
 
     context.parent_state_root = root;

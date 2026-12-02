@@ -40,7 +40,10 @@ mod application;
 mod confidential;
 mod registration;
 mod uca;
-pub use confidential::{RecoveredConfidentialArchive, StagedConfidentialArchive};
+pub use confidential::{
+    RecoveredConfidentialArchive, ReplayedConfidentialArchive, ReplayedConfidentialOutput,
+    StagedConfidentialArchive,
+};
 pub(crate) use uca::receipt_hash_with_spend;
 const MARKER_MAGIC: &[u8; 8] = b"NVCOMP01";
 const MARKER_BYTES: usize = 8 + 32 + 8 + 4 + 32;

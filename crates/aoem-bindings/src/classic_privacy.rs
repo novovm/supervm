@@ -127,6 +127,20 @@ impl VerifiedTransaction {
         self.verification.transaction_hash
     }
 
+    /// The canonical transaction public key shared by all ordered outputs.
+    /// Provenance callers require it. Older verifiers omit it from proof summaries.
+    pub fn transaction_public_key(&self) -> Result<[u8; 32]> {
+        let key = self
+            .verification
+            .transaction_public_key
+            .context("AOEM proof summary lacks the transaction public key")?;
+        ensure!(
+            key != [0; 32],
+            "AOEM proof summary has a zero transaction public key"
+        );
+        Ok(key)
+    }
+
     pub fn key_images(&self) -> &[[u8; 32]] {
         &self.verification.key_images
     }
@@ -180,6 +194,7 @@ struct TransactionResult {
 #[derive(Deserialize)]
 struct Verification {
     transaction_hash: [u8; 32],
+    transaction_public_key: Option<[u8; 32]>,
     domain: [u8; 32],
     exact_fee: u64,
     key_images: Vec<[u8; 32]>,
@@ -402,6 +417,82 @@ fn encode_semantic_op_header(wire: &mut Vec<u8>, opcode: u8, key: &[u8], value_l
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn transaction_public_key_is_required_only_for_provenance() {
+        let rings = [TrustedRing {
+            members: std::array::from_fn(|index| RingMember {
+                output_index: index as u64,
+                public_key: [1; 32],
+                commitment: [2; 32],
+            }),
+        }];
+        let context = VerificationContext {
+            expected_domain: [3; 32],
+            expected_exact_fee: 0,
+            rings: &rings,
+        };
+        let output = json!({
+            "public_key": vec![4; 32],
+            "commitment": vec![5; 32],
+            "encrypted_amount": vec![6; 8],
+            "view_tag": 7
+        });
+        // Both wire entry points use the same accepted proof summary decoder.
+        let ordinary = json!({
+            "version": 2,
+            "profile": PROFILE,
+            "accepted": true,
+            "proof_verified": true,
+            "status": "Accepted",
+            "backend_used": "FullGpu",
+            "state_materialized": false,
+            "ledger_committed": false,
+            "post_quantum": false,
+            "ring_ledger_authorization_verified": false,
+            "historical_double_spend_checked": false,
+            "tx_results": [{
+                "accepted": true,
+                "proof_verified": true,
+                "verification": {
+                    "transaction_hash": vec![8; 32],
+                    "domain": context.expected_domain,
+                    "exact_fee": 0,
+                    "key_images": [vec![9; 32]],
+                    "outputs": [output.clone(), output]
+                }
+            }]
+        });
+        let decode = |reply: &serde_json::Value| -> Result<VerifiedTransaction> {
+            let response: Response = serde_json::from_value(reply.clone())?;
+            response.validate_proof_only(VerificationBackend::FullGpu)?;
+            Ok(response
+                .into_verified_transactions(std::iter::once(context))?
+                .remove(0))
+        };
+        for fee_sealed in [false, true] {
+            let mut reply = ordinary.clone();
+            if fee_sealed {
+                reply["fee_output_roles_authenticated"] = json!(false);
+            }
+            assert!(decode(&reply).unwrap().transaction_public_key().is_err());
+
+            reply["tx_results"][0]["verification"]["transaction_public_key"] = json!(vec![0; 32]);
+            assert!(decode(&reply).unwrap().transaction_public_key().is_err());
+            reply["tx_results"][0]["verification"]["transaction_public_key"] = json!(vec![10; 31]);
+            assert!(decode(&reply).is_err());
+            reply["tx_results"][0]["verification"]["transaction_public_key"] = json!(vec![10; 32]);
+            let verified = decode(&reply).unwrap();
+            assert_eq!(verified.transaction_public_key().unwrap(), [10; 32]);
+            assert_eq!(verified.outputs().len(), 2);
+
+            reply["fee_output_roles_authenticated"] = json!(true);
+            assert!(decode(&reply).is_err());
+            reply["fee_output_roles_authenticated"] = json!(false);
+            reply["tx_results"][0]["proof_verified"] = json!(false);
+            assert!(decode(&reply).is_err());
+        }
+    }
 
     #[test]
     fn legacy_or_ledger_success_flags_cannot_authorize_a_proof() {

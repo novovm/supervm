@@ -60,6 +60,25 @@ impl RecoveredConfidentialArchive {
         replayed.0.matches(&self.0)
     }
 
+    /// Bind fresh proof verification and staging to the exact recovered packet.
+    /// The packet comparison covers the parent, ordered body, receipts and effects.
+    pub fn checked_replay<'a>(
+        &self,
+        replayed: &'a StagedSpends,
+        budget: PacketBudget,
+    ) -> Result<ReplayedConfidentialArchive<'a>> {
+        let packet = StagedConfidentialArchive::from_verified_stage(replayed, budget)?;
+        ensure!(
+            self.matches(&packet),
+            "verified confidential replay differs from the recovered archive"
+        );
+        ensure!(
+            replayed.receipts().len() == replayed.transactions().len(),
+            "verified confidential replay has inconsistent receipt and transaction counts"
+        );
+        Ok(ReplayedConfidentialArchive { replayed })
+    }
+
     pub fn context(&self) -> &BatchContext {
         self.0.context()
     }
@@ -75,6 +94,62 @@ impl RecoveredConfidentialArchive {
             .get(index)
             .context("confidential receipt index out of bounds")?;
         SpendReceipt::decode(receipt)
+    }
+}
+
+/// Output source evidence from a matched, nonvoting replay. Finality requires
+/// separate certification by the chain.
+pub struct ReplayedConfidentialArchive<'a> {
+    replayed: &'a StagedSpends,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReplayedConfidentialOutput {
+    pub output_index: u64,
+    pub transaction_hash: NodeHash,
+    pub transaction_public_key: [u8; 32],
+    pub output_ordinal: u8,
+    pub public_key: [u8; 32],
+    pub commitment: [u8; 32],
+    pub encrypted_amount: [u8; 8],
+    pub view_tag: u8,
+}
+
+impl ReplayedConfidentialArchive<'_> {
+    pub fn output_origin(&self, output_index: u64) -> Result<ReplayedConfidentialOutput> {
+        let (range, receipt, transaction) = self
+            .replayed
+            .receipts()
+            .iter()
+            .zip(self.replayed.transactions())
+            .find_map(|(receipt, transaction)| {
+                let range = receipt.output_indices();
+                range
+                    .contains(&output_index)
+                    .then_some((range, receipt, transaction))
+            })
+            .context("confidential output index is outside the replayed archive")?;
+        let transaction_hash = transaction.transaction_hash();
+        ensure!(
+            transaction_hash == receipt.transaction_hash()
+                && u64::try_from(transaction.outputs().len())? == range.end - range.start,
+            "confidential receipt differs from the verified transaction"
+        );
+        let output_ordinal = u8::try_from(output_index - range.start)?;
+        let output = transaction
+            .outputs()
+            .get(usize::from(output_ordinal))
+            .context("verified confidential output is absent")?;
+        Ok(ReplayedConfidentialOutput {
+            output_index,
+            transaction_hash,
+            transaction_public_key: transaction.transaction_public_key()?,
+            output_ordinal,
+            public_key: output.public_key,
+            commitment: output.commitment,
+            encrypted_amount: output.encrypted_amount,
+            view_tag: output.view_tag,
+        })
     }
 }
 
