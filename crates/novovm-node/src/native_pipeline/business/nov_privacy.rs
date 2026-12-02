@@ -145,6 +145,55 @@ pub struct SpendPlan {
 }
 
 impl SpendPlan {
+    /// Take the original wallet wire bytes and derive all parent-state lookups
+    /// through the same AOEM parser used for complete proof verification.
+    pub fn from_signed_transactions(
+        runtime: &AoemExecFacade,
+        context: BatchContext,
+        transactions: Vec<Vec<u8>>,
+        budget: PlanBudget,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=MAX_BATCH_TRANSACTIONS).contains(&transactions.len())
+                && transactions.len() <= budget.transactions,
+            "confidential NOV batch count is outside the verification bounds"
+        );
+        let mut body_bytes = 0usize;
+        for bytes in &transactions {
+            ensure!(
+                (1..=MAX_TRANSACTION_BYTES).contains(&bytes.len())
+                    && bytes.len() <= budget.transaction_bytes,
+                "confidential NOV transaction size is outside the verification bounds"
+            );
+            body_bytes = body_bytes
+                .checked_add(bytes.len())
+                .context("confidential NOV body size overflow")?;
+            ensure!(
+                body_bytes <= budget.body_bytes,
+                "confidential NOV body budget exceeded"
+            );
+        }
+        let domain = spend_domain(context.chain_id, context.genesis_config_commitment);
+        let locations = runtime.inspect_classic_spend_locations(&transactions, domain)?;
+        let candidates = transactions
+            .into_iter()
+            .zip(locations)
+            .map(|(signed_transaction, item)| SpendCandidate {
+                signed_transaction,
+                inputs: item
+                    .inputs
+                    .into_iter()
+                    .map(|input| SpendInputHint {
+                        output_indices: input.output_indices,
+                        key_image: input.key_image,
+                    })
+                    .collect(),
+                output_count: item.output_count,
+            })
+            .collect();
+        Self::new(context, candidates, budget)
+    }
+
     pub fn new(
         context: BatchContext,
         candidates: Vec<SpendCandidate>,

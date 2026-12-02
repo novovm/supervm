@@ -2058,6 +2058,15 @@ impl AoemCapabilityContract {
 }
 
 impl AoemExecFacade {
+    /// Extract bounded locations from the canonical wallet bytes for parent capture.
+    pub fn inspect_classic_spend_locations(
+        &self,
+        transactions: &[Vec<u8>],
+        expected_domain: [u8; 32],
+    ) -> Result<Vec<resident::classic_privacy::SpendLocations>> {
+        self.dynlib.inspect_classic_spend_locations(transactions, expected_domain)
+    }
+
     /// Require full-GPU verification of the canonical classical privacy batch.
     /// The state owner supplies authenticated context and handles settlement.
     pub fn verify_classic_privacy(

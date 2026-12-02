@@ -67,19 +67,27 @@ fn verifies_and_stages_signed_spends_through_the_native_aoem_abi() -> Result<()>
     let parent = stage_state_update(&Memory::default(), context.parent_state_root, &writes)?;
     context.parent_state_root = parent.root();
     let mut source = Memory(parent.nodes().clone());
+    let raw_plan = |context| {
+        let signed = rows.iter().map(|row| row.transaction.clone()).collect();
+        SpendPlan::from_signed_transactions(&runtime, context, signed, plan_budget())
+    };
+    let wrong_domain = BatchContext {
+        chain_id: context.chain_id + 1,
+        ..context
+    };
+    assert!(raw_plan(wrong_domain).is_err());
     let capture = |context, source: &Memory| {
-        let candidates = rows
-            .iter()
-            .map(|row| SpendCandidate {
-                signed_transaction: row.transaction.clone(),
-                inputs: vec![SpendInputHint {
-                    output_indices: std::array::from_fn(|index| row.ring[index].output_index),
-                    key_image: row.key_image,
-                }],
-                output_count: row.outputs.len(),
-            })
-            .collect();
-        SpendPlan::new(context, candidates, plan_budget())?.capture(
+        let plan = raw_plan(context)?;
+        for (candidate, row) in plan.candidates.iter().zip(rows) {
+            assert_eq!(candidate.inputs.len(), 1);
+            assert_eq!(candidate.inputs[0].key_image, row.key_image);
+            assert_eq!(
+                candidate.inputs[0].output_indices,
+                row.ring.each_ref().map(|member| member.output_index)
+            );
+            assert_eq!(candidate.output_count, row.outputs.len());
+        }
+        plan.capture(
             source,
             CaptureBudget {
                 keys: 64,

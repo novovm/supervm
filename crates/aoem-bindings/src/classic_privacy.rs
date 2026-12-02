@@ -12,6 +12,7 @@ pub const MAX_INPUTS: usize = 32;
 pub const MAX_OUTPUTS: usize = 16;
 pub const MAX_TRANSACTION_BYTES: usize = 128 * 1024;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const INSPECT_SPENDS: &str = "InspectSpendLocations";
 
 pub(crate) type AoemPrivacyExecuteV1 =
     unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> i32;
@@ -63,6 +64,40 @@ pub struct PublicOutput {
     pub commitment: [u8; 32],
     pub encrypted_amount: [u8; 8],
     pub view_tag: u8,
+}
+
+/// Unverified coordinates for reading the authenticated parent.
+#[derive(Debug, Deserialize)]
+pub struct SpendInputLocation {
+    pub output_indices: [u64; RING_SIZE],
+    pub key_image: [u8; 32],
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SpendLocations {
+    pub inputs: Vec<SpendInputLocation>,
+    pub output_count: usize,
+    /// The public fee encoded in the transaction, awaiting policy verification.
+    pub encoded_fee: u64,
+}
+
+#[derive(Serialize)]
+struct InspectRequest {
+    version: u32,
+    profile: &'static str,
+    operation: &'static str,
+    expected_domain: [u8; 32],
+    transaction_hex: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct InspectResponse {
+    version: u32,
+    profile: String,
+    operation: String,
+    proof_verified: bool,
+    locations: Vec<SpendLocations>,
+    error_reason: Option<String>,
 }
 
 /// Proof verification against the supplied context. The ledger owner still checks
@@ -133,6 +168,57 @@ struct Verification {
 }
 
 impl AoemDyn {
+    pub fn inspect_classic_spend_locations(
+        &self,
+        transactions: &[Vec<u8>],
+        expected_domain: [u8; 32],
+    ) -> Result<Vec<SpendLocations>> {
+        ensure!(
+            (1..=MAX_BATCH_TRANSACTIONS).contains(&transactions.len())
+                && transactions
+                    .iter()
+                    .all(|bytes| (1..=MAX_TRANSACTION_BYTES).contains(&bytes.len())),
+            "classical privacy inspection is outside the ABI bounds"
+        );
+        let payload = serde_json::to_vec(&InspectRequest {
+            version: 2,
+            profile: PROFILE,
+            operation: INSPECT_SPENDS,
+            expected_domain,
+            transaction_hex: transactions
+                .iter()
+                .map(|bytes| to_hex_lower(bytes))
+                .collect(),
+        })?;
+        let (rc, reply) = self.execute_classic_privacy_request(&payload)?;
+        let result: InspectResponse =
+            serde_json::from_slice(&reply).context("invalid AOEM spend-location response")?;
+        ensure!(
+            result.version == 2
+                && result.profile == PROFILE
+                && result.operation == INSPECT_SPENDS
+                && !result.proof_verified,
+            "AOEM response differs from the spend-location contract"
+        );
+        ensure!(
+            rc == 0 && result.error_reason.is_none(),
+            "AOEM spend-location inspection failed: {}",
+            result
+                .error_reason
+                .as_deref()
+                .unwrap_or("inspection unavailable")
+        );
+        ensure!(
+            result.locations.len() == transactions.len()
+                && result.locations.iter().all(|item| {
+                    (1..=MAX_INPUTS).contains(&item.inputs.len())
+                        && (2..=MAX_OUTPUTS).contains(&item.output_count)
+                }),
+            "AOEM spend-location response is outside the requested bounds"
+        );
+        Ok(result.locations)
+    }
+
     /// Verify the public batch with the CPU reference verifier.
     pub fn verify_classic_privacy(
         &self,
@@ -148,10 +234,6 @@ impl AoemDyn {
         transactions: &[PublicTransaction<'_>],
         backend: VerificationBackend,
     ) -> Result<Vec<VerifiedTransaction>> {
-        let execute = self
-            .privacy_execute_v1
-            .context("aoem_privacy_execute_v1 is unavailable")?;
-        ensure!(self.free.is_some(), "aoem_free is unavailable");
         ensure!(
             (1..=MAX_BATCH_TRANSACTIONS).contains(&transactions.len()),
             "classical privacy batch count is outside the ABI bounds"
@@ -174,6 +256,16 @@ impl AoemDyn {
             backend: backend.wire_name(),
             transactions: wire,
         })?;
+        let (rc, reply) = self.execute_classic_privacy_request(&payload)?;
+        ensure!(rc == 0, "aoem_privacy_execute_v1 failed with status {rc}");
+        decode_verified_batch(&reply, transactions, backend)
+    }
+
+    fn execute_classic_privacy_request(&self, payload: &[u8]) -> Result<(i32, Vec<u8>)> {
+        let execute = self
+            .privacy_execute_v1
+            .context("aoem_privacy_execute_v1 is unavailable")?;
+        ensure!(self.free.is_some(), "aoem_free is unavailable");
         ensure!(
             payload.len() <= MAX_REQUEST_BYTES,
             "classical privacy request exceeds the ABI byte limit"
@@ -183,8 +275,7 @@ impl AoemDyn {
         let mut len = 0;
         let rc = unsafe { execute(payload.as_ptr(), payload.len(), &mut output, &mut len) };
         let reply = self.copy_aoem_owned_bytes(output, len, "AOEM classical privacy response")?;
-        ensure!(rc == 0, "aoem_privacy_execute_v1 failed with status {rc}");
-        decode_verified_batch(&reply, transactions, backend)
+        Ok((rc, reply))
     }
 }
 
