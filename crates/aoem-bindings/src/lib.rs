@@ -3648,12 +3648,23 @@ impl AoemSharedHandle {
         sequence: u64,
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
+        self.dynlib
+            .take_compute_result(self.raw, request_id, sequence, max_bytes)
+    }
+}
+
+impl AoemDyn {
+    fn take_compute_result(
+        &self,
+        handle: *mut c_void,
+        request_id: &str,
+        sequence: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
         let call = self
-            .dynlib
             .compute_result_take_v1
             .context("AOEM compute result unsupported")?;
         let free = self
-            .dynlib
             .free
             .context("AOEM compute result/free contract missing")?;
         if request_id.is_empty()
@@ -3671,7 +3682,7 @@ impl AoemSharedHandle {
         let mut len = 0;
         let rc = unsafe {
             call(
-                self.raw,
+                handle,
                 request_id.as_ptr(),
                 request_id.len(),
                 sequence,
@@ -3688,9 +3699,11 @@ impl AoemSharedHandle {
             }
             bail!("AOEM compute result exceeds caller bound");
         }
-        self.dynlib
-            .copy_aoem_owned_bytes(output, len, "AOEM compute result")
+        self.copy_aoem_owned_bytes(output, len, "AOEM compute result")
     }
+}
+
+impl AoemSharedHandle {
 
     /// Consume a completed context-owned result; never a compute bypass.
     pub fn integer_result_take_v1(&self, resource: u64, sequence: u64) -> Result<Vec<u8>> {

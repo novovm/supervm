@@ -1,7 +1,7 @@
 //! Typed binding for the canonical AOEM classical privacy verifier.
 
 mod wallet;
-pub use wallet::{LocalPayment, LocalSpend, SignedWalletTransfer, WalletBackend};
+pub use wallet::{ClassicWalletSigner, LocalPayment, LocalSpend, SignedWalletTransfer, WalletBackend};
 
 use crate::{to_hex_lower, AoemDyn};
 use anyhow::{bail, ensure, Context, Result};
