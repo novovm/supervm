@@ -31,7 +31,10 @@ python scripts/novovm-verify-release.py --allowed-signers ALLOWED_SIGNERS --sign
 
 The verifier authenticates the original manifest bytes, checks the signed file
 set and every payload digest, and compares both Cargo lockfile hashes when
-verifying the pair. Pass the resulting `release_manifest_sha256` to the
+verifying the pair. For each platform it matches the nested AOEM inventory
+against those payloads, checks the FULLMAX source commit, clean-build
+declaration and lockfile hash, and verifies the runtime path and digest
+against the SDK manifest. Pass the resulting `release_manifest_sha256` to the
 existing installer for the corresponding platform. Verify from a local copy
 whose contents are under your control and keep it unchanged until installation.
 Release verification covers artifact identity and integrity. Runtime acceptance,

@@ -54,6 +54,44 @@ def package_files(root):
     return files
 
 
+def verify_aoem(root, platform, source, runtime, hashes):
+    prefix = f"aoem/{platform}/"
+    core = "core/bin/" + ("aoem_ffi.dll" if platform == "windows" else "libaoem_ffi.so")
+    platform_id = f"{platform}-x86_64"
+    index = prefix + CHECKSUMS
+    require(hashes[index] == source["aoem_platform_inventory_sha256"],
+            f"Incorrect {platform} nested AOEM inventory digest")
+    inventory = {}
+    for line in (root / index).read_text(encoding="utf-8").splitlines():
+        if not line:
+            continue
+        match = re.fullmatch(r"([0-9a-fA-F]{64})  ([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)", line)
+        require(match, f"Malformed {platform} AOEM checksum row")
+        sha, name = match.groups()
+        require(name not in inventory, f"Duplicate {platform} AOEM checksum row: {name}")
+        inventory[name] = sha.lower()
+    payload = {path.removeprefix(prefix): sha for path, sha in hashes.items()
+               if path.startswith(prefix) and path != index}
+    require(inventory == payload, f"{platform} AOEM inventory differs from signed package contents")
+
+    manifest = json.loads((root / prefix / "manifest.json").read_text(encoding="utf-8-sig"))
+    require(manifest["platform"] == platform and manifest["profile"] == "fullmax"
+            and manifest["source_commit"] == manifest["source"]["commit"] == source["aoem_commit"]
+            and manifest["source"]["dirty"] is False
+            and manifest["cargo_lock_sha256"] == source["aoem_cargo_lock_sha256"],
+            f"Inconsistent {platform} FULLMAX source or lockfile")
+    require(manifest["proof_scope"] == "native-uca-v1"
+            and manifest["sample_signing_providers_included"] is False,
+            f"Incorrect {platform} AOEM proof or signing scope")
+    sdk = json.loads((root / "aoem/aoem-sdk-manifest.json").read_text(encoding="utf-8-sig"))
+    library = sdk["platforms"][platform_id]
+    require(runtime["platform"] == platform_id and runtime["path"] == prefix + core
+            and manifest["core_dll"] == core and library["library"] == f"{platform}/{core}"
+            and isinstance(library["library_sha256"], str)
+            and library["library_sha256"].lower() == runtime["sha256"] == inventory[core],
+            f"Inconsistent {platform} AOEM runtime path or digest")
+
+
 def verify_package(args, platform):
     root = Path(os.path.abspath(getattr(args, platform)))
     files = package_files(root)
@@ -95,17 +133,8 @@ def verify_package(args, platform):
     require(files == expected, f"Unexpected {platform} package files: {sorted(files - expected)}")
     require((root / CHECKSUMS).read_bytes() == "".join(rows).encode(),
             f"Changed {platform} checksum index")
-    aoem_index = f"aoem/{platform}/{CHECKSUMS}"
-    require(hashes[aoem_index] == source["aoem_platform_inventory_sha256"],
-            f"Incorrect {platform} nested AOEM inventory digest")
-    aoem_manifest_path = f"aoem/{platform}/manifest.json"
-    require(aoem_manifest_path in hashes, f"Missing signed {platform} AOEM manifest")
-    aoem_manifest = json.loads((root / aoem_manifest_path).read_text(encoding="utf-8-sig"))
-    require(aoem_manifest["proof_scope"] == "native-uca-v1"
-            and aoem_manifest["sample_signing_providers_included"] is False,
-            f"Incorrect {platform} AOEM proof or signing scope")
     runtime = manifest["aoem_runtime"]
-    require(hashes[runtime["path"]] == runtime["sha256"], f"Incorrect {platform} AOEM runtime digest")
+    verify_aoem(root, platform, source, runtime, hashes)
     return locks, {
         "target": target,
         "release_manifest_sha256": hashlib.sha256(document).hexdigest(),
