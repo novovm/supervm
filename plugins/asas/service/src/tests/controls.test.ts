@@ -90,7 +90,7 @@ test('Claude Auto does not preapprove MCP or override a classifier denial; local
   const task = { ...input(), reasoningEffort: 'xhigh' as const, enginePermissionMode: 'auto' as const };
   const options = claudeTaskControls(task);
   assert.equal(options.effort, 'xhigh'); assert.deepEqual(options.allowedTools, []);
-  assert.equal((await options.canUseTool!('mcp__acode__command_run', {}, { signal: new AbortController().signal, toolUseID: 'fixture', requestId: 'fixture' }))?.behavior, 'deny');
+  assert.equal((await options.canUseTool!('mcp__project__command_run', {}, { signal: new AbortController().signal, toolUseID: 'fixture', requestId: 'fixture' }))?.behavior, 'deny');
   assert.deepEqual(isolatedClaudeOptions('/private/isolated'), { cwd: '/private/isolated', tools: [], settingSources: [],
     strictMcpConfig: true, settings: { disableAllHooks: true } });
   assert.equal(claudeTaskControls({ ...input(), mode: 'plan' }).permissionMode, 'plan');
@@ -100,13 +100,36 @@ test('Claude approves only negotiated project MCP tools available in the active 
   const task: TaskInput = { ...input(), mode: 'plan', toolContract: { version: 1, tools: ['file_read', 'file_patch', 'command_run'] } };
   const options = claudeTaskControls(task);
   const call = { signal: new AbortController().signal, toolUseID: 'fixture', requestId: 'fixture' };
-  assert.deepEqual(options.allowedTools, ['mcp__acode__file_read']);
-  assert.equal((await options.canUseTool!('mcp__acode__file_read', {}, call))?.behavior, 'allow');
-  for (const name of ['mcp__acode__file_patch', 'mcp__acode__command_run', 'mcp__acode__text_search', 'mcp__host__file_read']) {
+  assert.deepEqual(options.allowedTools, ['mcp__project__file_read']);
+  assert.equal((await options.canUseTool!('mcp__project__file_read', {}, call))?.behavior, 'allow');
+  for (const name of ['mcp__project__file_patch', 'mcp__project__command_run', 'mcp__project__text_search', 'mcp__host__file_read', 'mcp__acode__file_read']) {
     assert.equal((await options.canUseTool!(name, {}, call))?.behavior, 'deny');
   }
   assert.deepEqual(claudeTaskControls({ ...task, mode: 'develop' }).allowedTools,
-    ['mcp__acode__file_read', 'mcp__acode__file_patch', 'mcp__acode__command_run']);
+    ['mcp__project__file_read', 'mcp__project__file_patch', 'mcp__project__command_run']);
+  const hook = options.hooks!.PreToolUse![0]!;
+  assert.equal(hook.onFailure, 'block');
+  const check = (tool_name: string) => hook.hooks[0]!({
+    hook_event_name: 'PreToolUse', tool_name, tool_input: {}, tool_use_id: 'fixture',
+    session_id: task.sessionId, transcript_path: '', cwd: '',
+  }, 'fixture', { signal: call.signal });
+  assert.deepEqual(await check('mcp__project__file_read'), {});
+  assert.deepEqual(await check('mcp__project__command_run'), { hookSpecificOutput: {
+    hookEventName: 'PreToolUse', permissionDecision: 'deny',
+    permissionDecisionReason: 'Only negotiated project tools are available',
+  } });
+  const delegate = { description: 'Read project', prompt: 'Check the current project', subagent_type: 'project', run_in_background: false };
+  assert.equal((await options.canUseTool!('Agent', delegate, call))?.behavior, 'allow');
+  for (const extra of [{ run_in_background: true }, { model: 'opus' }, { mode: 'bypassPermissions' }, { subagent_type: 'general-purpose' }])
+    assert.equal((await options.canUseTool!('Agent', { ...delegate, ...extra }, call))?.behavior, 'deny');
+  assert.deepEqual(options.agents!['project']!.tools, ['mcp__project__file_read']);
+  const nested = (tool_name: string, agent_type: string) => hook.hooks[0]!({
+    hook_event_name: 'PreToolUse', tool_name, tool_input: delegate, tool_use_id: 'fixture',
+    session_id: task.sessionId, transcript_path: '', cwd: '', agent_id: 'child-1', agent_type,
+  }, 'fixture', { signal: call.signal });
+  assert.deepEqual(await nested('mcp__project__file_read', 'project'), {});
+  for (const [tool, agent] of [['Agent','project'], ['Bash','project'], ['mcp__project__file_read','another']])
+    assert.deepEqual(await nested(tool!, agent!), await check('mcp__project__command_run'));
 });
 test('Codex controls read only the pinned native catalog, not another model or provider preset', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-controls-')); const file = path.join(root, 'catalog.json');
@@ -124,13 +147,17 @@ test('Claude configures actual native controls before releasing the prompt and r
       const order: string[] = []; let closed = false;
       const task = { ...input(), reasoningEffort: 'high' as const, enginePermissionMode: 'auto' as const };
       const run = claudeEngine(root, undefined, ({ prompt, options }) => {
-        assert.equal(options.effort, 'high'); assert.deepEqual(options.tools, []);
+        assert.equal(options.effort, 'high'); assert.deepEqual(options.tools, ['Agent']);
+        assert.deepEqual(Object.keys(options.mcpServers ?? {}), ['project']);
+        assert.doesNotMatch(JSON.stringify([options.systemPrompt, options.agents]), /acode/i);
+        assert.match(JSON.stringify(options.systemPrompt), /mcp__project__/);
         const stream = (async function* () {
           for await (const message of prompt) { assert.equal(message.message.content, task.prompt); order.push('prompt'); }
           yield { type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {} };
         })();
         return Object.assign(stream, {
           initializationResult: async () => { order.push('initialize'); return {}; },
+          mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
           supportedModels: async () => [{ value: 'fixture', supportsEffort: true, supportedEffortLevels: ['high'] }],
           setPermissionMode: async (mode: string) => { assert.equal(mode, 'auto'); order.push('auto'); if (!available) throw Error('Auto unavailable'); },
           close: () => { closed = true; },
@@ -141,6 +168,33 @@ test('Claude configures actual native controls before releasing the prompt and r
       if (available) { await work; assert.deepEqual(order, ['initialize', 'auto', 'prompt']); }
       else { await assert.rejects(work, /Auto unavailable/); assert.deepEqual(order, ['initialize', 'auto']); }
       assert.equal(closed, true);
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+test('Claude holds the prompt unless the connected MCP bridge matches its SDK registration', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-mcp-'));
+  try {
+    for (const servers of [
+      [{ name: 'project', status: 'failed' }],
+      [{ name: 'project', status: 'connected' }, { name: 'host', status: 'connected' }],
+      [{ name: 'project', status: 'connected' }, { name: 'project', status: 'connected' }],
+      [{ name: 'project', status: 'connected', source: 'project' }],
+      [{ name: 'project', status: 'connected', source: 'sdk', tools: [{ name: 'workspace_list' }] }],
+    ]) {
+      const task = input();
+      let released = false;
+      const run = claudeEngine(root, undefined, ({ prompt }) => {
+        const stream = (async function* () {
+          for await (const _ of prompt) released = true;
+        })();
+        return Object.assign(stream, { initializationResult: async () => ({}),
+          mcpServerStatus: async () => servers, close: () => {} }) as any;
+      });
+      await assert.rejects(run({ input: task, session: { id: task.sessionId, peerId: 'B', projectId: task.projectId,
+        engine: 'claude', model: task.model }, signal: new AbortController().signal,
+        text: async () => {}, checkpoint: async () => {}, call: async () => { throw Error('Unexpected tool'); } }),
+      /MCP bridge did not connect|unexpected MCP server|MCP bridge source differs|MCP bridge tools differ/);
+      assert.equal(released, false);
     }
   } finally { await rm(root, { recursive: true, force: true }); }
 });
