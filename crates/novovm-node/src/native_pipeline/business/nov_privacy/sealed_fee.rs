@@ -1,13 +1,17 @@
 use super::{
-    spend_domain, BatchContext, CaptureBudget, CapturedSpends, NodeHash, PlanBudget,
+    spend_domain, BatchContext, CaptureBudget, CapturedSpends, NodeHash, PlanBudget, RingMember,
     SpendCandidate, SpendPlan, StateNodeReader, TrustedRing, MAX_BATCH_TRANSACTIONS,
-    MAX_TRANSACTION_BYTES,
+    MAX_TRANSACTION_BYTES, RING_SIZE,
+};
+use crate::native_pipeline::persistence::packet::{
+    ReplayedConfidentialArchive, ReplayedConfidentialOutput,
 };
 use anyhow::{ensure, Context, Result};
 use novovm_exec::{
     resident::classic_privacy::{FeeSealedStatement, FeeSealedTransaction, MAX_FEE_PROOF_BYTES},
     AoemExecFacade,
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAGIC: &[u8; 8] = b"NOVFEE01";
 const HEADER_BYTES: usize = MAGIC.len() + 4 + 2 + 7 * 32;
@@ -165,6 +169,23 @@ pub struct ResolvedFeeSealedSpend<'a> {
     pub rings: Vec<TrustedRing>,
 }
 
+/// The original public rings and exact output records recovered by replay.
+/// This contains no selected member, wallet opening, or finality proof.
+pub struct ResolvedFeeSealedSpendWithOrigins<'a> {
+    spend: ResolvedFeeSealedSpend<'a>,
+    ring_origins: Vec<[ReplayedConfidentialOutput; RING_SIZE]>,
+}
+
+impl<'a> ResolvedFeeSealedSpendWithOrigins<'a> {
+    pub fn spend(&self) -> &ResolvedFeeSealedSpend<'a> {
+        &self.spend
+    }
+
+    pub fn ring_origins(&self) -> &[[ReplayedConfidentialOutput; RING_SIZE]] {
+        &self.ring_origins
+    }
+}
+
 impl CapturedFeeSealedSpends {
     pub fn resolve(&self) -> Result<(&NodeHash, Vec<ResolvedFeeSealedSpend<'_>>)> {
         let rings = self.0.resolve_rings()?;
@@ -190,6 +211,80 @@ impl CapturedFeeSealedSpends {
             .collect::<Result<Vec<_>>>()?;
         Ok((&self.0.domain, resolved))
     }
+
+    /// Add ordered source metadata to every member in every signed ring.
+    /// The records are replay evidence and require certified history for
+    /// admission. The same captured parent must supply the ring points.
+    pub fn resolve_with_replayed_origins(
+        &self,
+        sources: &[&ReplayedConfidentialArchive<'_>],
+    ) -> Result<(&NodeHash, Vec<ResolvedFeeSealedSpendWithOrigins<'_>>)> {
+        let (domain, spends) = self.resolve()?;
+        let indices = spends
+            .iter()
+            .flat_map(|spend| &spend.rings)
+            .flat_map(|ring| &ring.members)
+            .map(|member| member.output_index)
+            .collect();
+        let origins = collect_replayed_origins(self.0.input.plan().context(), sources, &indices)?;
+        let spends = spends
+            .into_iter()
+            .map(|spend| {
+                let ring_origins = spend
+                    .rings
+                    .iter()
+                    .map(|ring| {
+                        ring.members
+                            .iter()
+                            .map(|member| match_replayed_origin(member, &origins))
+                            .collect::<Result<Vec<_>>>()?
+                            .try_into()
+                            .map_err(|_| anyhow::anyhow!("invalid replayed ring size"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(ResolvedFeeSealedSpendWithOrigins {
+                    spend,
+                    ring_origins,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((domain, spends))
+    }
+}
+
+pub(super) fn collect_replayed_origins(
+    context: &BatchContext,
+    sources: &[&ReplayedConfidentialArchive<'_>],
+    indices: &BTreeSet<u64>,
+) -> Result<BTreeMap<u64, ReplayedConfidentialOutput>> {
+    let mut origins = BTreeMap::new();
+    for source in sources {
+        for origin in source.output_origins_for_parent(context, indices)? {
+            ensure!(
+                origins.insert(origin.output_index, origin).is_none(),
+                "multiple replayed sources for a confidential ring position"
+            );
+        }
+    }
+    ensure!(
+        origins.len() == indices.len(),
+        "replayed source is missing a confidential ring position"
+    );
+    Ok(origins)
+}
+
+pub(super) fn match_replayed_origin(
+    member: &RingMember,
+    origins: &BTreeMap<u64, ReplayedConfidentialOutput>,
+) -> Result<ReplayedConfidentialOutput> {
+    let origin = origins
+        .get(&member.output_index)
+        .context("replayed source is missing a confidential ring position")?;
+    ensure!(
+        origin.public_key == member.public_key && origin.commitment == member.commitment,
+        "replayed confidential source differs from the captured ring member"
+    );
+    Ok(*origin)
 }
 
 #[cfg(test)]

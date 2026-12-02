@@ -1,7 +1,9 @@
 //! Content and replay records for verified, staged NOV spends.
 use super::*;
 use crate::native_pipeline::business::nov_privacy::{SpendReceipt, StagedSpends};
-use novovm_exec::resident::classic_privacy::{MAX_BATCH_TRANSACTIONS, MAX_TRANSACTION_BYTES};
+use novovm_exec::resident::classic_privacy::{
+    VerifiedTransaction, MAX_BATCH_TRANSACTIONS, MAX_TRANSACTION_BYTES,
+};
 
 /// Uses the native candidate record format but has no consensus or publication
 /// capability. Fee settlement must complete before preparing a voting candidate.
@@ -129,28 +131,86 @@ impl ReplayedConfidentialArchive<'_> {
                     .then_some((range, receipt, transaction))
             })
             .context("confidential output index is outside the replayed archive")?;
-        let transaction_hash = transaction.transaction_hash();
-        ensure!(
-            transaction_hash == receipt.transaction_hash()
-                && u64::try_from(transaction.outputs().len())? == range.end - range.start,
-            "confidential receipt differs from the verified transaction"
-        );
-        let output_ordinal = u8::try_from(output_index - range.start)?;
-        let output = transaction
-            .outputs()
-            .get(usize::from(output_ordinal))
-            .context("verified confidential output is absent")?;
-        Ok(ReplayedConfidentialOutput {
-            output_index,
-            transaction_hash,
-            transaction_public_key: transaction.transaction_public_key()?,
-            output_ordinal,
-            public_key: output.public_key,
-            commitment: output.commitment,
-            encrypted_amount: output.encrypted_amount,
-            view_tag: output.view_tag,
-        })
+        project_output_origin(output_index, range, receipt, transaction)
     }
+
+    /// Reuse this matched replay for all requested public positions. The
+    /// caller compares the projected records with its captured parent state.
+    /// Earlier replay evidence still needs independent ancestry certification.
+    pub(crate) fn output_origins_for_parent(
+        &self,
+        context: &BatchContext,
+        indices: &BTreeSet<u64>,
+    ) -> Result<Vec<ReplayedConfidentialOutput>> {
+        let source = self.replayed.effects().context();
+        let end_version = source
+            .parent_state_version
+            .checked_add(u64::try_from(self.replayed.transactions().len())?)
+            .context("replayed confidential source state version exhausted")?;
+        ensure!(
+            source.chain_id == context.chain_id
+                && source.genesis_config_commitment == context.genesis_config_commitment
+                && source.height <= context.parent_height
+                && end_version <= context.parent_state_version,
+            "replayed confidential source is outside the spend parent history"
+        );
+        if source.height == context.parent_height {
+            ensure!(
+                self.replayed.effects().update().root() == context.parent_state_root
+                    && self.replayed.receipt_batch_commitment() == context.parent_receipt_root
+                    && end_version == context.parent_state_version,
+                "replayed confidential source differs from the spend parent frontier"
+            );
+        }
+        let mut origins = Vec::new();
+        for (receipt, transaction) in self
+            .replayed
+            .receipts()
+            .iter()
+            .zip(self.replayed.transactions())
+        {
+            let range = receipt.output_indices();
+            for &index in indices.range(range.clone()) {
+                origins.push(project_output_origin(
+                    index,
+                    range.clone(),
+                    receipt,
+                    transaction,
+                )?);
+            }
+        }
+        Ok(origins)
+    }
+}
+
+fn project_output_origin(
+    output_index: u64,
+    range: std::ops::Range<u64>,
+    receipt: &SpendReceipt,
+    transaction: &VerifiedTransaction,
+) -> Result<ReplayedConfidentialOutput> {
+    let transaction_hash = transaction.transaction_hash();
+    ensure!(
+        range.contains(&output_index)
+            && transaction_hash == receipt.transaction_hash()
+            && u64::try_from(transaction.outputs().len())? == range.end - range.start,
+        "confidential receipt differs from the verified transaction"
+    );
+    let output_ordinal = u8::try_from(output_index - range.start)?;
+    let output = transaction
+        .outputs()
+        .get(usize::from(output_ordinal))
+        .context("verified confidential output is absent")?;
+    Ok(ReplayedConfidentialOutput {
+        output_index,
+        transaction_hash,
+        transaction_public_key: transaction.transaction_public_key()?,
+        output_ordinal,
+        public_key: output.public_key,
+        commitment: output.commitment,
+        encrypted_amount: output.encrypted_amount,
+        view_tag: output.view_tag,
+    })
 }
 
 // Recovery checks framing, order and commitments. Matching the exact raw spend

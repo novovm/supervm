@@ -220,6 +220,45 @@ fn verifies_and_stages_signed_spends_through_the_native_aoem_abi() -> Result<()>
         assert_eq!(cold.receipt(index)?, *receipt);
     }
     let checked = cold.checked_replay(&replayed, budget)?;
+    let next_context = BatchContext {
+        parent_height: context.height,
+        parent_state_root: root,
+        parent_receipt_root: replayed.receipt_batch_commitment(),
+        parent_state_version: context.parent_state_version + u64::try_from(rows.len())?,
+        height: context.height + 1,
+        ..context
+    };
+    let indices = (first..next).collect();
+    let origins = sealed_fee::collect_replayed_origins(&next_context, &[&checked], &indices)?;
+    let repeated = [&checked, &checked];
+    assert!(sealed_fee::collect_replayed_origins(&next_context, &repeated, &indices).is_err());
+    assert!(sealed_fee::collect_replayed_origins(
+        &next_context,
+        &[&checked],
+        &BTreeSet::from([first - 1]),
+    )
+    .is_err());
+    for wrong in [
+        context,
+        BatchContext {
+            chain_id: context.chain_id + 1,
+            ..next_context
+        },
+        BatchContext {
+            genesis_config_commitment: [0; 32],
+            ..next_context
+        },
+        BatchContext {
+            parent_state_root: parent.root(),
+            ..next_context
+        },
+        BatchContext {
+            parent_receipt_root: context.parent_receipt_root,
+            ..next_context
+        },
+    ] {
+        assert!(sealed_fee::collect_replayed_origins(&wrong, &[&checked], &indices).is_err());
+    }
     for ((row, receipt), initially_verified) in rows
         .iter()
         .zip(replayed.receipts())
@@ -231,6 +270,21 @@ fn verifies_and_stages_signed_spends_through_the_native_aoem_abi() -> Result<()>
             let origin = checked.output_origin(index)?;
             let ordinal = u8::try_from(index - range.start)?;
             let output = &row.outputs[usize::from(ordinal)];
+            let member = RingMember {
+                output_index: index,
+                public_key: output.public_key,
+                commitment: output.commitment,
+            };
+            assert_eq!(
+                sealed_fee::match_replayed_origin(&member, &origins)?,
+                origin
+            );
+            let mut wrong_key = member.clone();
+            wrong_key.public_key[0] ^= 1;
+            assert!(sealed_fee::match_replayed_origin(&wrong_key, &origins).is_err());
+            let mut wrong_commitment = member;
+            wrong_commitment.commitment[0] ^= 1;
+            assert!(sealed_fee::match_replayed_origin(&wrong_commitment, &origins).is_err());
             assert_eq!(origin.output_index, index);
             assert_eq!(origin.transaction_hash, row.transaction_hash);
             assert_eq!(origin.transaction_public_key, transaction_public_key);
