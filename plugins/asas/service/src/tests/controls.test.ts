@@ -131,6 +131,7 @@ test('Claude configures actual native controls before releasing the prompt and r
         })();
         return Object.assign(stream, {
           initializationResult: async () => { order.push('initialize'); return {}; },
+          mcpServerStatus: async () => [{ name: 'acode', status: 'connected' }],
           supportedModels: async () => [{ value: 'fixture', supportsEffort: true, supportedEffortLevels: ['high'] }],
           setPermissionMode: async (mode: string) => { assert.equal(mode, 'auto'); order.push('auto'); if (!available) throw Error('Auto unavailable'); },
           close: () => { closed = true; },
@@ -141,6 +142,30 @@ test('Claude configures actual native controls before releasing the prompt and r
       if (available) { await work; assert.deepEqual(order, ['initialize', 'auto', 'prompt']); }
       else { await assert.rejects(work, /Auto unavailable/); assert.deepEqual(order, ['initialize', 'auto']); }
       assert.equal(closed, true);
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+test('Claude does not release a prompt if the negotiated MCP bridge is missing or an extra server connects', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-mcp-'));
+  try {
+    for (const servers of [
+      [{ name: 'acode', status: 'failed' }],
+      [{ name: 'acode', status: 'connected' }, { name: 'host', status: 'connected' }],
+    ]) {
+      const task = input();
+      let released = false;
+      const run = claudeEngine(root, undefined, ({ prompt }) => {
+        const stream = (async function* () {
+          for await (const _ of prompt) released = true;
+        })();
+        return Object.assign(stream, { initializationResult: async () => ({}),
+          mcpServerStatus: async () => servers, close: () => {} }) as any;
+      });
+      await assert.rejects(run({ input: task, session: { id: task.sessionId, peerId: 'B', projectId: task.projectId,
+        engine: 'claude', model: task.model }, signal: new AbortController().signal,
+        text: async () => {}, checkpoint: async () => {}, call: async () => { throw Error('Unexpected tool'); } }),
+      /MCP bridge did not connect|unexpected MCP server/);
+      assert.equal(released, false);
     }
   } finally { await rm(root, { recursive: true, force: true }); }
 });

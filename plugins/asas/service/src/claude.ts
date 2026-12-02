@@ -68,6 +68,11 @@ export function claudeEngine(directory: string, executable?: string,
     let planAvailable = false;
     try {
       await stream.initializationResult();
+      const servers = await stream.mcpServerStatus();
+      if (!servers.some(server => server.name === 'acode' && server.status === 'connected'))
+        throw Error('Claude ACODE MCP bridge did not connect');
+      if (servers.some(server => server.name !== 'acode' && server.status === 'connected'))
+        throw Error('Claude connected to an unexpected MCP server');
       if (context.input.reasoningEffort) {
         const row = (await stream.supportedModels()).find(row => row.value === context.input.model || row.resolvedModel === context.input.model);
         if (!row?.supportsEffort || !row.supportedEffortLevels?.some(effort => effort === context.input.reasoningEffort))
