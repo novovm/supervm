@@ -118,6 +118,18 @@ test('Claude approves only negotiated project MCP tools available in the active 
     hookEventName: 'PreToolUse', permissionDecision: 'deny',
     permissionDecisionReason: 'Only negotiated ACODE project tools are available',
   } });
+  const delegate = { description: 'Read project', prompt: 'Check the current project', subagent_type: 'acode-project', run_in_background: false };
+  assert.equal((await options.canUseTool!('Agent', delegate, call))?.behavior, 'allow');
+  for (const extra of [{ run_in_background: true }, { model: 'opus' }, { mode: 'bypassPermissions' }, { subagent_type: 'general-purpose' }])
+    assert.equal((await options.canUseTool!('Agent', { ...delegate, ...extra }, call))?.behavior, 'deny');
+  assert.deepEqual(options.agents!['acode-project']!.tools, ['mcp__acode__file_read']);
+  const nested = (tool_name: string, agent_type: string) => hook.hooks[0]!({
+    hook_event_name: 'PreToolUse', tool_name, tool_input: delegate, tool_use_id: 'fixture',
+    session_id: task.sessionId, transcript_path: '', cwd: '', agent_id: 'child-1', agent_type,
+  }, 'fixture', { signal: call.signal });
+  assert.deepEqual(await nested('mcp__acode__file_read', 'acode-project'), {});
+  for (const [tool, agent] of [['Agent','acode-project'], ['Bash','acode-project'], ['mcp__acode__file_read','another']])
+    assert.deepEqual(await nested(tool!, agent!), await check('mcp__acode__command_run'));
 });
 test('Codex controls read only the pinned native catalog, not another model or provider preset', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-controls-')); const file = path.join(root, 'catalog.json');
@@ -135,7 +147,7 @@ test('Claude configures actual native controls before releasing the prompt and r
       const order: string[] = []; let closed = false;
       const task = { ...input(), reasoningEffort: 'high' as const, enginePermissionMode: 'auto' as const };
       const run = claudeEngine(root, undefined, ({ prompt, options }) => {
-        assert.equal(options.effort, 'high'); assert.deepEqual(options.tools, []);
+        assert.equal(options.effort, 'high'); assert.deepEqual(options.tools, ['Agent']);
         const stream = (async function* () {
           for await (const message of prompt) { assert.equal(message.message.content, task.prompt); order.push('prompt'); }
           yield { type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {} };
