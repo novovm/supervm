@@ -2,12 +2,16 @@
 
 C 是 ACODE 客户端和项目执行端。Y 是 ASAS 服务端和 Claude Code 引擎宿主。用户在 C 的 VS Code 或未来的 ACODE 桌面版发任务。Y 的 Claude Code 发出工具请求，C 的 ACODE Worker 核验请求、按现有策略向用户请求批准、执行并返回回执。项目路径、终端和 VS Code 均归 C 管理。
 
+Y 的最小部署包括 NOVONET 应用通道、ASAS Worker、本机官方 Claude Code 和用途授权只读查询。原生查询客户端负责核验访问资格。部署 ASAS 无需运行验证者、出块或保存完整账本。运营者将来可以单独选择在同一台机器提供 NOVOVM 全节点服务。
+
+C 的请求、Y 的模型事件和工具调用、C 的执行回执都经同一条已认证的 NOVONET 应用会话传递。链上用途授权绑定 C 的 UCA、C 的设备、ASAS 用途与 Y 服务公钥。协议把 Y 服务公钥作为授权范围的一部分，Y 独立申请的 UCA 有自己的注册进度。
+
 ## 协议和会话
 
 | 层 | 接口或数据 | 方向 | 用途与实际状态 |
 | --- | --- | --- | --- |
 | NOVONET | NovoRUDP 优先，经现有认证和选路；仅在策略允许时使用备用载体 | C ↔ Y | ASAS 复用原网络。Tailscale SSH 属于安装和诊断入口。 |
-| ASAS 登录 | NOVONET 会话、UCA 用途授权、一次性设备持钥挑战、服务与设备绑定 | C ↔ Y | 保留当前授权、撤销和代次校验。两端注册已获节点预检，仍待原链终局及 C → Y 用途授权。 |
+| ASAS 登录 | NOVONET 会话、UCA 用途授权、一次性设备持钥挑战、服务与设备绑定 | C ↔ Y | C 的原签名和成功回执均与原链已认证的 H5 单笔区块匹配。正式登录仍需读取 C → Y 的有效用途授权并完成设备挑战。 |
 | ASAS 业务流 | `NVASAS01`；`capabilities`、`submit`、`events`、`result`、`cancel` | C ↔ Y | 拉取引擎和模型能力；提交任务、按序追踪事件、返回工具回执及取消。 |
 | 会话和请求 | `sessionId`、`taskId`、`projectId`、`workerNodeId`、`model`、`reasoningEffort`、`enginePermissionMode` | C → Y | 以认证客户端和项目绑定 ASAS 会话。Y 记录独立的 Claude 原生会话 ID，支持恢复。 |
 | 工具请求 | AOEM Tool Contract v1，其中 `taskId/callId` 关联工具事件和回执 | Y → C → Y | C 保存已执行回执。连接中断或结果不确定时查看原任务，避免重复执行。 |
@@ -51,7 +55,7 @@ Y 的 SDK 工具许可允许发出协商范围内的请求。文件写入、命�
 同日，在 Y 上以同一官方 CLI 运行子代理候选。父会话请求前台 `acode-project`，子代理调用一次 `mcp__acode__workspace_list`，父会话返回预检时生成的文件名。任务记录同时包含启动与结束事件。C 的 Windows VSIX 已安装，并核对了扩展入口、Skills、会话模块和原生客户端的安装后摘要。包内 Worker 单独完成了文件修改、命令断言及四次审批回调。真实 C/Y 会话的界面审批仍待下列步骤验证。
 
 1. Y 使用新版 Worker 和本机官方 Claude Code 完成预检，记录制品来源、CLI 版本、原生会话和工具回调是否通过。
-2. 取得 C、Y 的 UCA 终局证据及 C → Y 用途授权，通过 C 日常 VS Code 的 ACODE 实际登录 Y。
+2. 核验 C 为本设备签发、指向 Y 服务公钥的当前用途授权，通过 C 日常 VS Code 的 ACODE 完成持钥挑战并登录 Y。Y 自身 UCA 注册单独记录。
 3. 在两个独立 ACODE 窗口交错提交。每个窗口分别跑一次写文件和测试，查看 C 端审批和成功或拒绝的工具回执。
 4. 切回两边续聊，核对原生会话、模型设置、项目路径、上下文和工具回执互相独立。
 
