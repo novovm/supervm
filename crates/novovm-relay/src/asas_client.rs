@@ -15,7 +15,10 @@ use novovm_network::{
         object_link::{NativeObjectLink, NativeSendPolicy},
         NovoRudpPacingProfile, NovoRudpWindowConfig,
     },
-    product_overlay::{peer_id_from_mldsa65_public_key_v1, MLDSA65_PUBLIC_KEY_BYTES},
+    product_overlay::{
+        peer_id_from_mldsa65_public_key_v1, MLDSA65_PUBLIC_KEY_BYTES,
+        PRODUCT_OVERLAY_CLOCK_SKEW_MS_V1,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -297,6 +300,12 @@ fn native_io_error(error: anyhow::Error) -> anyhow::Error {
 fn wall_ms() -> Result<u64> {
     novovm_network::product_rendezvous_daemon::now_ms()
 }
+
+fn challenge_fresh_at(now: u64, expires_at: u64) -> bool {
+    // The authenticated server still enforces its one-use 30-second deadline.
+    // Tolerate the existing NOVONET clock skew only on the future plausibility bound.
+    now < expires_at && expires_at <= now.saturating_add(30_000 + PRODUCT_OVERLAY_CLOCK_SKEW_MS_V1)
+}
 fn carrier_fallback_route(
     config: &ClientConfigV1,
     record: &novovm_network::product_directory::PeerSignedRelayRecordV1,
@@ -568,8 +577,7 @@ impl<'a> ClientOwnerV1<'a> {
             && challenge.selector.service == crate::asas_route::auth::key_ref(&config.server_key)?
             && challenge.selector.device == crate::asas_route::auth::key_ref(key.public_key())?
             && Some(challenge.session) == self.link.session_id(0)
-            && now < challenge.expires_at_ms
-            && challenge.expires_at_ms <= now.saturating_add(30_000);
+            && challenge_fresh_at(now, challenge.expires_at_ms);
         ensure!(binding_matches, ClientFailureStage::ChallengeBinding);
         let bytes = challenge
             .signing_bytes()
@@ -727,6 +735,17 @@ mod tests {
         config.validate()?;
         Ok(())
     }
+    #[test]
+    fn authentic_challenge_allows_network_clock_skew_but_rejects_expiry() {
+        let now = 1_000_000;
+        let upper = now + 30_000 + PRODUCT_OVERLAY_CLOCK_SKEW_MS_V1;
+        assert!(challenge_fresh_at(now, now + 30_038));
+        assert!(challenge_fresh_at(now, upper));
+        assert!(!challenge_fresh_at(now, upper + 1));
+        assert!(!challenge_fresh_at(now, now));
+        assert!(!challenge_fresh_at(now, now - 1));
+    }
+
     #[test]
     fn public_failure_stage_never_discloses_error_payload() {
         let private = "private custody path, token and remote error payload";
