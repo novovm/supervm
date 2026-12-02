@@ -1,9 +1,16 @@
 //! Typed binding for the canonical AOEM classical privacy verifier.
 
-mod wallet;
 mod sealed_fee;
-pub use sealed_fee::{FeeSealedStatement, FeeSealedTransaction, MAX_FEE_PROOF_BYTES};
-pub use wallet::{ClassicWalletSigner, LocalPayment, LocalSpend, SignedWalletTransfer, WalletBackend};
+mod wallet;
+pub use sealed_fee::{
+    ClassicFeeSealedVerifier, FeeSealedStatement, FeeSealedTransaction, PublicFeeSealedTransaction,
+    VerifiedFeeSealedBatch, MAX_FEE_PROOF_BYTES,
+};
+pub use wallet::{
+    ClassicWalletSigner, LocalPayment, LocalSpend, SignedFeeSealedWalletTransfer,
+    SignedWalletTransfer, WalletBackend, WalletFeePolicy, WalletFeeRounding, WalletFeeSeal,
+    WalletFeeSplitRemainder,
+};
 
 use crate::{to_hex_lower, AoemDyn};
 use anyhow::{bail, ensure, Context, Result};
@@ -18,6 +25,7 @@ pub const MAX_OUTPUTS: usize = 16;
 pub const MAX_TRANSACTION_BYTES: usize = 128 * 1024;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const INSPECT_SPENDS: &str = "InspectSpendLocations";
+const SEMANTIC_OP_HEADER_BYTES: usize = 13 + 36;
 
 pub(crate) type AoemPrivacyExecuteV1 =
     unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> i32;
@@ -37,7 +45,7 @@ pub struct TrustedRing {
 
 /// Resolve each ring from the authenticated parent state in transaction-input order.
 /// The chain owner supplies the expected domain and exact fee.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct VerificationContext<'a> {
     pub expected_domain: [u8; 32],
     pub expected_exact_fee: u64,
@@ -151,11 +159,14 @@ struct Response {
     status: String,
     error_reason: Option<String>,
     backend_used: String,
+    route_id: Option<String>,
+    verification_device: Option<String>,
     state_materialized: bool,
     ledger_committed: bool,
     post_quantum: bool,
     ring_ledger_authorization_verified: bool,
     historical_double_spend_checked: bool,
+    fee_output_roles_authenticated: Option<bool>,
     tx_results: Vec<TransactionResult>,
 }
 
@@ -303,60 +314,88 @@ fn decode_verified_batch(
 ) -> Result<Vec<VerifiedTransaction>> {
     let result: Response =
         serde_json::from_slice(reply).context("invalid AOEM privacy response")?;
-    ensure!(
-        result.version == 2 && result.profile == PROFILE,
-        "AOEM returned a different privacy verification profile"
-    );
-    ensure!(
-        !result.state_materialized
-            && !result.ledger_committed
-            && !result.post_quantum
-            && !result.ring_ledger_authorization_verified
-            && !result.historical_double_spend_checked,
-        "AOEM privacy response exceeds the proof-only contract"
-    );
-    if !result.accepted || !result.proof_verified || result.status != "Accepted" {
-        bail!(
-            "AOEM rejected the classical privacy batch: {}",
-            result
-                .error_reason
-                .as_deref()
-                .unwrap_or("verification failed")
+    result.validate_proof_only(backend)?;
+    result.into_verified_transactions(transactions.iter().map(|tx| tx.context))
+}
+
+impl Response {
+    fn validate_proof_only(&self, backend: VerificationBackend) -> Result<()> {
+        ensure!(
+            self.version == 2 && self.profile == PROFILE,
+            "AOEM returned a different privacy verification profile"
         );
+        ensure!(
+            !self.state_materialized
+                && !self.ledger_committed
+                && !self.post_quantum
+                && !self.ring_ledger_authorization_verified
+                && !self.historical_double_spend_checked
+                && self.fee_output_roles_authenticated != Some(true),
+            "AOEM privacy response exceeds the proof-only contract"
+        );
+        if !self.accepted || !self.proof_verified || self.status != "Accepted" {
+            bail!(
+                "AOEM rejected the classical privacy batch: {}",
+                self.error_reason
+                    .as_deref()
+                    .unwrap_or("verification failed")
+            );
+        }
+        ensure!(
+            match backend {
+                VerificationBackend::Auto =>
+                    matches!(self.backend_used.as_str(), "FullGpu" | "Cpu"),
+                required => self.backend_used == required.wire_name(),
+            },
+            "AOEM classical privacy proof used {} instead of required {}",
+            self.backend_used,
+            backend.wire_name()
+        );
+        Ok(())
     }
-    ensure!(
-        match backend {
-            VerificationBackend::Auto => matches!(result.backend_used.as_str(), "FullGpu" | "Cpu"),
-            required => result.backend_used == required.wire_name(),
-        },
-        "AOEM classical privacy proof used {} instead of required {}",
-        result.backend_used,
-        backend.wire_name()
-    );
-    ensure!(
-        result.tx_results.len() == transactions.len(),
-        "AOEM privacy result count differs from the request"
-    );
-    result
-        .tx_results
-        .into_iter()
-        .zip(transactions)
-        .map(|(item, tx)| {
-            ensure!(
-                item.accepted && item.proof_verified,
-                "AOEM returned an unverified item"
-            );
-            let verification = item.verification.context("AOEM proof summary is missing")?;
-            ensure!(
-                verification.domain == tx.context.expected_domain
-                    && verification.exact_fee == tx.context.expected_exact_fee
-                    && verification.key_images.len() == tx.context.rings.len()
-                    && (1..=MAX_OUTPUTS).contains(&verification.outputs.len()),
-                "AOEM proof summary differs from the requested chain context"
-            );
-            Ok(VerifiedTransaction { verification })
-        })
-        .collect()
+
+    fn into_verified_transactions<'a>(
+        self,
+        contexts: impl ExactSizeIterator<Item = VerificationContext<'a>>,
+    ) -> Result<Vec<VerifiedTransaction>> {
+        ensure!(
+            self.tx_results.len() == contexts.len(),
+            "AOEM privacy result count differs from the request"
+        );
+        self.tx_results
+            .into_iter()
+            .zip(contexts)
+            .map(|(item, context)| {
+                ensure!(
+                    item.accepted && item.proof_verified,
+                    "AOEM returned an unverified item"
+                );
+                let verification = item.verification.context("AOEM proof summary is missing")?;
+                ensure!(
+                    verification.domain == context.expected_domain
+                        && verification.exact_fee == context.expected_exact_fee
+                        && verification.key_images.len() == context.rings.len()
+                        && (1..=MAX_OUTPUTS).contains(&verification.outputs.len()),
+                    "AOEM proof summary differs from the requested chain context"
+                );
+                Ok(VerifiedTransaction { verification })
+            })
+            .collect()
+    }
+}
+
+fn encode_semantic_op_header(wire: &mut Vec<u8>, opcode: u8, key: &[u8], value_len: usize) {
+    wire.extend_from_slice(b"AOV2\0");
+    wire.extend_from_slice(&1u16.to_le_bytes());
+    wire.extend_from_slice(&0u16.to_le_bytes());
+    wire.extend_from_slice(&1u32.to_le_bytes());
+    wire.extend_from_slice(&[opcode, 0, 0, 0]);
+    wire.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&(value_len as u32).to_le_bytes());
+    wire.extend_from_slice(&0i64.to_le_bytes());
+    wire.extend_from_slice(&u64::MAX.to_le_bytes());
+    wire.extend_from_slice(&0u64.to_le_bytes());
+    wire.extend_from_slice(key);
 }
 
 #[cfg(test)]
@@ -414,7 +453,12 @@ mod tests {
             let mut observed = receipt.clone();
             observed["backend_used"] = json!(name);
             assert_eq!(
-                decode_verified_batch(&serde_json::to_vec(&observed).unwrap(), &[], VerificationBackend::Auto).is_ok(),
+                decode_verified_batch(
+                    &serde_json::to_vec(&observed).unwrap(),
+                    &[],
+                    VerificationBackend::Auto
+                )
+                .is_ok(),
                 matches!(name, "Cpu" | "FullGpu"),
             );
         }

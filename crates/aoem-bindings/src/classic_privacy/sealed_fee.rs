@@ -1,11 +1,24 @@
-use super::{AoemDyn, SpendLocations, MAX_BATCH_TRANSACTIONS, MAX_TRANSACTION_BYTES, PROFILE};
-use anyhow::{ensure, Result};
+use super::{
+    encode_semantic_op_header, AoemDyn, Response, SpendLocations, TrustedRing, VerificationBackend,
+    VerificationContext, VerifiedTransaction, WalletBackend, WalletFeePolicy, WalletFeeRounding,
+    WalletFeeSplitRemainder, MAX_BATCH_TRANSACTIONS, MAX_INPUTS, MAX_REQUEST_BYTES,
+    MAX_TRANSACTION_BYTES, PROFILE, SEMANTIC_OP_HEADER_BYTES,
+};
+use crate::AoemHandle;
+use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 
 // AOEMFEE1 header, two difference points, two disjunction proofs and three
 // length-prefixed range proofs, each bounded to the canonical maximum.
 pub const MAX_FEE_PROOF_BYTES: usize = 8 + 2 * 32 + 2 * 128 + 6 + 3 * (6 * 32 + 2 * (1 + 10 * 32));
 const INSPECT_SEALED: &str = "InspectFeeSealedSpendLocations";
+const VERIFY_SEALED: &str = "VerifyFeeSealedTransfers";
+const VERIFY_OPCODE: u8 = 117;
+const VERIFY_SEMANTIC_KEY: &[u8] = b"compute.crypto.classic_privacy_verify_v1";
+const VERIFY_CAPABILITY: &str = "compute_crypto_classic_privacy_verify_v1";
+const VERIFY_RESULT_ID: &str = "classic-fee-sealed-verify";
+// 32 rows with public outputs and key images, with room for JSON metadata.
+const MAX_VERIFY_REPLY_BYTES: usize = 1024 * 1024;
 
 /// Public commitments signed by the transaction's attachment seal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -25,6 +38,37 @@ pub struct FeeSealedTransaction<'a> {
     pub fee_proof: &'a [u8],
 }
 
+/// Each ring must be independently resolved from the authenticated parent.
+pub struct PublicFeeSealedTransaction<'a> {
+    pub transaction: FeeSealedTransaction<'a>,
+    pub expected_domain: [u8; 32],
+    pub rings: &'a [TrustedRing],
+}
+
+impl<'a> PublicFeeSealedTransaction<'a> {
+    fn context(&self) -> VerificationContext<'a> {
+        VerificationContext {
+            expected_domain: self.expected_domain,
+            expected_exact_fee: 0,
+            rings: self.rings,
+        }
+    }
+}
+
+/// Cryptographic results in input order. The caller authenticates output
+/// roles, checks authenticated state for historical spends, and owns ledger writes.
+pub struct VerifiedFeeSealedBatch {
+    pub transactions: Vec<VerifiedTransaction>,
+    pub backend: WalletBackend,
+    pub device_name: Option<String>,
+}
+
+/// Standalone public verifier context. Retain it to reuse AOEM's prepared backend.
+pub struct ClassicFeeSealedVerifier<'a> {
+    handle: AoemHandle<'a>,
+    sequence: u64,
+}
+
 #[derive(Serialize)]
 struct InspectRequest<'a> {
     version: u32,
@@ -41,7 +85,86 @@ struct Attachment<'a> {
     fee_proof_hex: String,
 }
 
+impl<'a> Attachment<'a> {
+    fn encode(tx: &FeeSealedTransaction<'a>) -> Result<Self> {
+        ensure!(
+            (1..=MAX_TRANSACTION_BYTES).contains(&tx.signed_transaction.len())
+                && (1..=MAX_FEE_PROOF_BYTES).contains(&tx.fee_proof.len()),
+            "sealed transaction or fee proof is outside the ABI byte bounds"
+        );
+        Ok(Self {
+            transaction_hex: crate::to_hex_lower(tx.signed_transaction),
+            fee_statement: tx.statement,
+            fee_proof_hex: crate::to_hex_lower(tx.fee_proof),
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct VerifyRequest<'a> {
+    version: u32,
+    profile: &'static str,
+    operation: &'static str,
+    backend: &'static str,
+    fee_policy: WirePolicy,
+    transactions: Vec<VerifyTransaction<'a>>,
+}
+
+#[derive(Serialize)]
+struct VerifyTransaction<'a> {
+    #[serde(flatten)]
+    attachment: Attachment<'a>,
+    context: VerificationContext<'a>,
+}
+
+#[derive(Serialize)]
+struct WirePolicy {
+    rate_bps: u16,
+    rounding: &'static str,
+    minimum: String,
+    maximum: String,
+    service_share_bps: u16,
+    split_remainder: &'static str,
+}
+
+impl From<WalletFeePolicy> for WirePolicy {
+    fn from(policy: WalletFeePolicy) -> Self {
+        Self {
+            rate_bps: policy.rate_bps,
+            rounding: match policy.rounding {
+                WalletFeeRounding::Floor => "Floor",
+                WalletFeeRounding::Ceil => "Ceil",
+            },
+            minimum: policy.minimum.to_string(),
+            maximum: policy.maximum.to_string(),
+            service_share_bps: policy.service_share_bps,
+            split_remainder: match policy.split_remainder {
+                WalletFeeSplitRemainder::Service => "Service",
+                WalletFeeSplitRemainder::Network => "Network",
+            },
+        }
+    }
+}
+
 impl AoemDyn {
+    pub fn classic_fee_sealed_verifier(&self) -> Result<ClassicFeeSealedVerifier<'_>> {
+        ensure!(
+            self.supports_execute_ops_wire_v1() && self.supports_compute_result_take_v1(),
+            "loaded AOEM package lacks semantic dispatch and result ownership"
+        );
+        ensure!(
+            self.capabilities()?
+                .get(VERIFY_CAPABILITY)
+                .and_then(serde_json::Value::as_bool)
+                == Some(true),
+            "loaded AOEM package lacks the fee-sealed classic verifier"
+        );
+        Ok(ClassicFeeSealedVerifier {
+            handle: self.create_handle()?,
+            sequence: 0,
+        })
+    }
+
     /// Recover the parent lookup coordinates bound by each attachment.
     /// The inspection response carries no authority to spend or settle fees.
     pub fn inspect_fee_sealed_spend_locations(
@@ -53,19 +176,10 @@ impl AoemDyn {
             (1..=MAX_BATCH_TRANSACTIONS).contains(&transactions.len()),
             "sealed spend-location inspection exceeds the ABI batch limit"
         );
-        let mut wire = Vec::with_capacity(transactions.len());
-        for tx in transactions {
-            ensure!(
-                (1..=MAX_TRANSACTION_BYTES).contains(&tx.signed_transaction.len())
-                    && (1..=MAX_FEE_PROOF_BYTES).contains(&tx.fee_proof.len()),
-                "sealed transaction or fee proof is outside the ABI byte bounds"
-            );
-            wire.push(Attachment {
-                transaction_hex: crate::to_hex_lower(tx.signed_transaction),
-                fee_statement: tx.statement,
-                fee_proof_hex: crate::to_hex_lower(tx.fee_proof),
-            });
-        }
+        let wire = transactions
+            .iter()
+            .map(Attachment::encode)
+            .collect::<Result<_>>()?;
         let payload = serde_json::to_vec(&InspectRequest {
             version: 2,
             profile: PROFILE,
@@ -80,5 +194,251 @@ impl AoemDyn {
             "AOEM sealed spend-location response contains a public fee"
         );
         Ok(locations)
+    }
+}
+
+impl ClassicFeeSealedVerifier<'_> {
+    /// Verify the signed transfers and their sealed fee proofs using AOEM's automatic backend.
+    pub fn verify(
+        &mut self,
+        transactions: &[PublicFeeSealedTransaction<'_>],
+        policy: WalletFeePolicy,
+    ) -> Result<VerifiedFeeSealedBatch> {
+        self.verify_with_backend(transactions, policy, VerificationBackend::Auto)
+    }
+
+    /// Require FULL GPU or select the CPU reference explicitly with the same proof contract.
+    pub fn verify_with_backend(
+        &mut self,
+        transactions: &[PublicFeeSealedTransaction<'_>],
+        policy: WalletFeePolicy,
+        backend: VerificationBackend,
+    ) -> Result<VerifiedFeeSealedBatch> {
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .context("fee-sealed verifier sequence exhausted")?;
+        let wire = encode_verify_request(sequence, transactions, policy, backend)?;
+        self.sequence = sequence;
+        let progress = self.handle.execute_ops_wire_v1(&wire)?;
+        ensure!(
+            progress.processed == 1 && progress.success == 1 && progress.total_writes == 0,
+            "AOEM sealed proof operation violated the read-only progress contract"
+        );
+        let reply = self.handle.dynlib.take_compute_result(
+            self.handle.raw,
+            VERIFY_RESULT_ID,
+            sequence,
+            MAX_VERIFY_REPLY_BYTES,
+        )?;
+        decode_verify_reply(&reply, transactions, backend)
+    }
+}
+
+fn encode_verify_request(
+    sequence: u64,
+    transactions: &[PublicFeeSealedTransaction<'_>],
+    policy: WalletFeePolicy,
+    backend: VerificationBackend,
+) -> Result<Vec<u8>> {
+    ensure!(
+        (1..=MAX_BATCH_TRANSACTIONS).contains(&transactions.len()),
+        "sealed proof verification exceeds the ABI batch limit"
+    );
+    policy.validate()?;
+    let mut items = Vec::with_capacity(transactions.len());
+    for tx in transactions {
+        ensure!(
+            (1..=MAX_INPUTS).contains(&tx.rings.len()),
+            "sealed verification input count is outside the ABI bounds"
+        );
+        items.push(VerifyTransaction {
+            attachment: Attachment::encode(&tx.transaction)?,
+            context: tx.context(),
+        });
+    }
+    let json = serde_json::to_vec(&VerifyRequest {
+        version: 2,
+        profile: PROFILE,
+        operation: VERIFY_SEALED,
+        backend: backend.wire_name(),
+        fee_policy: policy.into(),
+        transactions: items,
+    })?;
+    ensure!(
+        json.len() <= MAX_REQUEST_BYTES,
+        "sealed proof verification exceeds the ABI byte limit"
+    );
+    let value_len = 8 + 8 + 2 + VERIFY_RESULT_ID.len() + json.len();
+    let mut wire =
+        Vec::with_capacity(SEMANTIC_OP_HEADER_BYTES + VERIFY_SEMANTIC_KEY.len() + value_len);
+    encode_semantic_op_header(&mut wire, VERIFY_OPCODE, VERIFY_SEMANTIC_KEY, value_len);
+    wire.extend_from_slice(b"AOPV0001");
+    wire.extend_from_slice(&sequence.to_le_bytes());
+    wire.extend_from_slice(&(VERIFY_RESULT_ID.len() as u16).to_le_bytes());
+    wire.extend_from_slice(VERIFY_RESULT_ID.as_bytes());
+    wire.extend_from_slice(&json);
+    Ok(wire)
+}
+
+fn decode_verify_reply(
+    reply: &[u8],
+    transactions: &[PublicFeeSealedTransaction<'_>],
+    backend: VerificationBackend,
+) -> Result<VerifiedFeeSealedBatch> {
+    let mut result: Response =
+        serde_json::from_slice(reply).context("invalid AOEM sealed proof response")?;
+    result.validate_proof_only(backend)?;
+    ensure!(
+        result.fee_output_roles_authenticated == Some(false) && result.error_reason.is_none(),
+        "AOEM sealed proof response differs from the proof-only contract"
+    );
+    let device_name = result.verification_device.take();
+    let backend = match (
+        result.route_id.as_deref(),
+        result.backend_used.as_str(),
+        device_name.as_deref(),
+    ) {
+        (Some("classic_confidential_cpu_fee_sealed_verify_v1"), "Cpu", None) => WalletBackend::Cpu,
+        (Some("classic_confidential_cuda_fee_sealed_verify_v1"), "FullGpu", Some(device))
+            if !device.is_empty() =>
+        {
+            WalletBackend::Cuda
+        }
+        (Some("classic_confidential_vulkan_fee_sealed_verify_v1"), "FullGpu", Some(device))
+            if !device.is_empty() =>
+        {
+            WalletBackend::Vulkan
+        }
+        _ => bail!("AOEM sealed proof response has inconsistent route or device"),
+    };
+    Ok(VerifiedFeeSealedBatch {
+        transactions: result
+            .into_verified_transactions(transactions.iter().map(|tx| tx.context()))?,
+        backend,
+        device_name,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classic_privacy::{RingMember, RING_SIZE};
+    use serde_json::json;
+
+    #[test]
+    fn sealed_verification_encodes_the_unified_semantic_request() {
+        let statement = FeeSealedStatement {
+            spend_binding: [1; 32],
+            transfer_amount: [2; 32],
+            rounded_quote: [3; 32],
+            charged_fee: [4; 32],
+            authorized_cap: [5; 32],
+            service_budget: [6; 32],
+            network_budget: [7; 32],
+        };
+        let rings = [TrustedRing {
+            members: std::array::from_fn(|index| RingMember {
+                output_index: index as u64,
+                public_key: [8; 32],
+                commitment: [9; 32],
+            }),
+        }];
+        let transactions = [PublicFeeSealedTransaction {
+            transaction: FeeSealedTransaction {
+                signed_transaction: &[0xab],
+                statement: &statement,
+                fee_proof: &[0xcd],
+            },
+            expected_domain: [10; 32],
+            rings: &rings,
+        }];
+        let policy = WalletFeePolicy {
+            rate_bps: 100,
+            rounding: WalletFeeRounding::Floor,
+            minimum: 0,
+            maximum: u128::MAX,
+            service_share_bps: 7000,
+            split_remainder: WalletFeeSplitRemainder::Service,
+        };
+        let wire =
+            encode_verify_request(9, &transactions, policy, VerificationBackend::CpuReference)
+                .unwrap();
+        let value_start = SEMANTIC_OP_HEADER_BYTES + VERIFY_SEMANTIC_KEY.len();
+        assert_eq!(wire[13], 117);
+        assert_eq!(
+            &wire[SEMANTIC_OP_HEADER_BYTES..value_start],
+            VERIFY_SEMANTIC_KEY
+        );
+        let value = &wire[value_start..];
+        assert_eq!(&value[..8], b"AOPV0001");
+        assert_eq!(&value[8..16], &9u64.to_le_bytes());
+        assert_eq!(
+            &value[16..18],
+            &(VERIFY_RESULT_ID.len() as u16).to_le_bytes()
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&value[18 + VERIFY_RESULT_ID.len()..]).unwrap();
+        assert_eq!(payload["operation"], VERIFY_SEALED);
+        assert_eq!(payload["backend"], "Cpu");
+        assert_eq!(payload["fee_policy"]["maximum"], u128::MAX.to_string());
+        assert_eq!(payload["fee_policy"]["split_remainder"], "Service");
+        let tx = &payload["transactions"][0];
+        assert_eq!(tx["transaction_hex"], "ab");
+        assert_eq!(tx["fee_proof_hex"], "cd");
+        assert_eq!(tx["fee_statement"]["network_budget"], json!(vec![7u8; 32]));
+        assert_eq!(tx["context"]["expected_exact_fee"], 0);
+        assert_eq!(
+            tx["context"]["rings"][0]["members"]
+                .as_array()
+                .unwrap()
+                .len(),
+            RING_SIZE
+        );
+    }
+
+    #[test]
+    fn sealed_verification_demands_proof_only_flags_and_real_backend_route() {
+        let mut reply = json!({
+            "version": 2,
+            "profile": PROFILE,
+            "accepted": true,
+            "proof_verified": true,
+            "status": "Accepted",
+            "backend_used": "Cpu",
+            "route_id": "classic_confidential_cpu_fee_sealed_verify_v1",
+            "state_materialized": false,
+            "ledger_committed": false,
+            "post_quantum": false,
+            "ring_ledger_authorization_verified": false,
+            "historical_double_spend_checked": false,
+            "fee_output_roles_authenticated": false,
+            "tx_results": []
+        });
+        let decode = |reply: &serde_json::Value, backend| {
+            decode_verify_reply(&serde_json::to_vec(reply).unwrap(), &[], backend)
+        };
+        let cpu = decode(&reply, VerificationBackend::CpuReference).unwrap();
+        assert_eq!(cpu.backend, WalletBackend::Cpu);
+        assert!(cpu.device_name.is_none());
+        assert!(decode(&reply, VerificationBackend::FullGpu).is_err());
+
+        reply["backend_used"] = json!("FullGpu");
+        reply["route_id"] = json!("classic_confidential_vulkan_fee_sealed_verify_v1");
+        assert!(decode(&reply, VerificationBackend::FullGpu).is_err());
+        reply["verification_device"] = json!("discrete GPU");
+        let gpu = decode(&reply, VerificationBackend::FullGpu).unwrap();
+        assert_eq!(gpu.backend, WalletBackend::Vulkan);
+
+        reply["ledger_committed"] = json!(true);
+        assert!(decode(&reply, VerificationBackend::FullGpu).is_err());
+        reply["ledger_committed"] = json!(false);
+        reply["fee_output_roles_authenticated"] = json!(true);
+        assert!(decode(&reply, VerificationBackend::FullGpu).is_err());
+        reply
+            .as_object_mut()
+            .unwrap()
+            .remove("fee_output_roles_authenticated");
+        assert!(decode(&reply, VerificationBackend::FullGpu).is_err());
     }
 }
