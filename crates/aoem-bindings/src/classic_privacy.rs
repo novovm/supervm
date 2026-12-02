@@ -1,5 +1,8 @@
 //! Typed binding for the canonical AOEM classical privacy verifier.
 
+mod wallet;
+pub use wallet::{LocalPayment, LocalSpend, SignedWalletTransfer, WalletBackend};
+
 use crate::{to_hex_lower, AoemDyn};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -18,6 +21,7 @@ pub(crate) type AoemPrivacyExecuteV1 =
     unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> i32;
 
 #[derive(Debug, Clone, Serialize)]
+#[repr(C)]
 pub struct RingMember {
     pub output_index: u64,
     pub public_key: [u8; 32],
