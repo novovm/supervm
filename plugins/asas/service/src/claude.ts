@@ -18,16 +18,22 @@ export const claudeToolDefinitions = (input: ClaudeToolSelection) => claudeToolN
 
 export class ClaudeAccountOnHold extends Error {}
 
-export function claudeTaskControls(input: TaskInput): Pick<Options, 'effort' | 'permissionMode' | 'allowedTools' | 'canUseTool'> {
+export function claudeTaskControls(input: TaskInput): Pick<Options, 'effort' | 'permissionMode' | 'allowedTools' | 'canUseTool' | 'hooks'> {
   const automatic = input.enginePermissionMode === 'auto';
   if (automatic && input.mode === 'plan') throw Error('Plan mode cannot enable Auto');
   if (input.reasoningEffort === 'none' || input.reasoningEffort === 'minimal' || input.reasoningEffort === 'ultra') throw Error('Unsupported Claude effort');
-  const remoteTools = claudeToolNames(input).map(name => `mcp__acode__${name}`);
+  const remoteTools = new Set(claudeToolNames(input).map(name => `mcp__acode__${name}`));
   return {
     ...(input.reasoningEffort ? { effort: input.reasoningEffort } : {}),
-    allowedTools: automatic ? [] : remoteTools, permissionMode: input.mode === 'plan' ? 'plan' : 'default',
-    canUseTool: async name => !automatic && remoteTools.includes(name) ? { behavior: 'allow' as const }
+    allowedTools: automatic ? [] : [...remoteTools], permissionMode: input.mode === 'plan' ? 'plan' : 'default',
+    canUseTool: async name => !automatic && remoteTools.has(name) ? { behavior: 'allow' as const }
       : { behavior: 'deny' as const, message: 'Only B-authorized tools approved by the selected engine policy may run' },
+    hooks: { PreToolUse: [{ onFailure: 'block', hooks: [async event => {
+      if (event.hook_event_name !== 'PreToolUse') throw Error('Unexpected Claude tool hook event');
+      if (remoteTools.has(event.tool_name)) return {};
+      return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+        permissionDecisionReason: 'Only negotiated ACODE project tools are available' } };
+    }] }] },
   };
 }
 

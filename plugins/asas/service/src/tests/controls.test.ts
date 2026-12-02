@@ -107,6 +107,17 @@ test('Claude approves only negotiated project MCP tools available in the active 
   }
   assert.deepEqual(claudeTaskControls({ ...task, mode: 'develop' }).allowedTools,
     ['mcp__acode__file_read', 'mcp__acode__file_patch', 'mcp__acode__command_run']);
+  const hook = options.hooks!.PreToolUse![0]!;
+  assert.equal(hook.onFailure, 'block');
+  const check = (tool_name: string) => hook.hooks[0]!({
+    hook_event_name: 'PreToolUse', tool_name, tool_input: {}, tool_use_id: 'fixture',
+    session_id: task.sessionId, transcript_path: '', cwd: '',
+  }, 'fixture', { signal: call.signal });
+  assert.deepEqual(await check('mcp__acode__file_read'), {});
+  assert.deepEqual(await check('mcp__acode__command_run'), { hookSpecificOutput: {
+    hookEventName: 'PreToolUse', permissionDecision: 'deny',
+    permissionDecisionReason: 'Only negotiated ACODE project tools are available',
+  } });
 });
 test('Codex controls read only the pinned native catalog, not another model or provider preset', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-controls-')); const file = path.join(root, 'catalog.json');
