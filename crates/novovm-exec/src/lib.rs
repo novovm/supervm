@@ -2067,6 +2067,14 @@ impl AoemExecFacade {
         self.dynlib.inspect_classic_spend_locations(transactions, expected_domain)
     }
 
+    pub fn inspect_fee_sealed_spend_locations(
+        &self,
+        transactions: &[resident::classic_privacy::FeeSealedTransaction<'_>],
+        expected_domain: [u8; 32],
+    ) -> Result<Vec<resident::classic_privacy::SpendLocations>> {
+        self.dynlib.inspect_fee_sealed_spend_locations(transactions, expected_domain)
+    }
+
     /// Verify the canonical privacy batch with AOEM's automatic hardware selection.
     /// The state owner supplies authenticated context and handles settlement.
     pub fn verify_classic_privacy(

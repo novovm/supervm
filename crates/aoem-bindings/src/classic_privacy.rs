@@ -1,6 +1,8 @@
 //! Typed binding for the canonical AOEM classical privacy verifier.
 
 mod wallet;
+mod sealed_fee;
+pub use sealed_fee::{FeeSealedStatement, FeeSealedTransaction, MAX_FEE_PROOF_BYTES};
 pub use wallet::{ClassicWalletSigner, LocalPayment, LocalSpend, SignedWalletTransfer, WalletBackend};
 
 use crate::{to_hex_lower, AoemDyn};
@@ -196,13 +198,22 @@ impl AoemDyn {
                 .map(|bytes| to_hex_lower(bytes))
                 .collect(),
         })?;
-        let (rc, reply) = self.execute_classic_privacy_request(&payload)?;
+        self.decode_spend_locations(&payload, INSPECT_SPENDS, transactions.len())
+    }
+
+    fn decode_spend_locations(
+        &self,
+        payload: &[u8],
+        operation: &str,
+        requested: usize,
+    ) -> Result<Vec<SpendLocations>> {
+        let (rc, reply) = self.execute_classic_privacy_request(payload)?;
         let result: InspectResponse =
             serde_json::from_slice(&reply).context("invalid AOEM spend-location response")?;
         ensure!(
             result.version == 2
                 && result.profile == PROFILE
-                && result.operation == INSPECT_SPENDS
+                && result.operation == operation
                 && !result.proof_verified,
             "AOEM response differs from the spend-location contract"
         );
@@ -215,7 +226,7 @@ impl AoemDyn {
                 .unwrap_or("inspection unavailable")
         );
         ensure!(
-            result.locations.len() == transactions.len()
+            result.locations.len() == requested
                 && result.locations.iter().all(|item| {
                     (1..=MAX_INPUTS).contains(&item.inputs.len())
                         && (2..=MAX_OUTPUTS).contains(&item.output_count)

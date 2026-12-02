@@ -12,13 +12,18 @@ use crate::native_pipeline::state::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use novovm_exec::resident::classic_privacy::{
-    PublicOutput, PublicTransaction, RingMember, TrustedRing, VerificationContext,
+    PublicOutput, PublicTransaction, RingMember, SpendLocations, TrustedRing, VerificationContext,
     VerifiedTransaction, MAX_BATCH_TRANSACTIONS, MAX_INPUTS, MAX_OUTPUTS, MAX_TRANSACTION_BYTES,
     RING_SIZE,
 };
 use novovm_exec::AoemExecFacade;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod sealed_fee;
+pub use sealed_fee::{
+    CapturedFeeSealedSpends, FeeSealedSpend, FeeSealedSpendPlan, ResolvedFeeSealedSpend,
+};
 
 const SPEND_DOMAIN: &[u8] = b"novovm/native-nov/confidential-spend/v1\0";
 const OUTPUT_KEY: &[u8] = b"novovm/native-nov/confidential-output/v1\0";
@@ -111,6 +116,23 @@ pub struct SpendCandidate {
     pub output_count: usize,
 }
 
+impl SpendCandidate {
+    fn from_inspected(signed_transaction: Vec<u8>, item: SpendLocations) -> Self {
+        Self {
+            signed_transaction,
+            inputs: item
+                .inputs
+                .into_iter()
+                .map(|input| SpendInputHint {
+                    output_indices: input.output_indices,
+                    key_image: input.key_image,
+                })
+                .collect(),
+            output_count: item.output_count,
+        }
+    }
+}
+
 /// Chain-stable transaction domain. Bind genesis, not an individual block, so
 /// a valid transaction can be proposed after a round or height has advanced.
 pub fn spend_domain(chain_id: u64, genesis_config_commitment: NodeHash) -> NodeHash {
@@ -187,18 +209,7 @@ impl SpendPlan {
         let candidates = transactions
             .into_iter()
             .zip(locations)
-            .map(|(signed_transaction, item)| SpendCandidate {
-                signed_transaction,
-                inputs: item
-                    .inputs
-                    .into_iter()
-                    .map(|input| SpendInputHint {
-                        output_indices: input.output_indices,
-                        key_image: input.key_image,
-                    })
-                    .collect(),
-                output_count: item.output_count,
-            })
+            .map(|(bytes, locations)| SpendCandidate::from_inspected(bytes, locations))
             .collect();
         Self::new(context, candidates, budget)
     }
