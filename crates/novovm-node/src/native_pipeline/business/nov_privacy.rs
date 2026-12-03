@@ -23,7 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 mod sealed_fee;
 pub use sealed_fee::{
     CapturedFeeSealedSpends, FeeSealedSpend, FeeSealedSpendPlan, ResolvedFeeSealedSpend,
-    ResolvedFeeSealedSpendWithOrigins, RingOriginStatementV1,
+    ResolvedFeeSealedSpendWithOrigins, RingOriginStatementV1, VerifiedFeeSealedOriginBatch,
+    VerifiedFeeSealedSpendWithOrigins,
 };
 
 const SPEND_DOMAIN: &[u8] = b"novovm/native-nov/confidential-spend/v1\0";
@@ -549,6 +550,19 @@ impl CapturedSpends {
             })
             .collect();
         let verified = runtime.verify_classic_privacy(&requests)?;
+        self.check_verified_spend_layout(&verified)?;
+        Ok(VerifiedSpends {
+            captured: self,
+            verified,
+            expected_fees: expected_fees.to_vec(),
+        })
+    }
+
+    fn check_verified_spend_layout(&self, verified: &[VerifiedTransaction]) -> Result<()> {
+        ensure!(
+            verified.len() == self.hints.len() && verified.len() == self.output_counts.len(),
+            "confidential NOV proof count differs from captured plan"
+        );
         for ((proof, inputs), output_count) in
             verified.iter().zip(&self.hints).zip(&self.output_counts)
         {
@@ -565,11 +579,7 @@ impl CapturedSpends {
                 "confidential NOV verified output count differs from captured plan"
             );
         }
-        Ok(VerifiedSpends {
-            captured: self,
-            verified,
-            expected_fees: expected_fees.to_vec(),
-        })
+        Ok(())
     }
 
     fn stage_verified_records<'a>(

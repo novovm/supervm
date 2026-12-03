@@ -2075,6 +2075,13 @@ impl AoemExecFacade {
         self.dynlib.inspect_fee_sealed_spend_locations(transactions, expected_domain)
     }
 
+    /// Retain a context for the formal fee-sealed verifier on the selected AOEM library.
+    pub fn classic_fee_sealed_verifier(
+        &self,
+    ) -> Result<resident::classic_privacy::ClassicFeeSealedVerifier<'_>> {
+        self.dynlib.classic_fee_sealed_verifier()
+    }
+
     /// Verify the canonical privacy batch with AOEM's automatic hardware selection.
     /// The state owner supplies authenticated context and handles settlement.
     pub fn verify_classic_privacy(

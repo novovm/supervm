@@ -8,7 +8,11 @@ use crate::native_pipeline::persistence::packet::{
 };
 use anyhow::{ensure, Context, Result};
 use novovm_exec::{
-    resident::classic_privacy::{FeeSealedStatement, FeeSealedTransaction, MAX_FEE_PROOF_BYTES},
+    resident::classic_privacy::{
+        ClassicFeeSealedVerifier, FeeSealedStatement, FeeSealedTransaction,
+        PublicFeeSealedTransaction, VerifiedFeeSealedBatch, VerifiedTransaction, WalletBackend,
+        WalletFeePolicy, MAX_FEE_PROOF_BYTES,
+    },
     AoemExecFacade,
 };
 use sha2::{Digest, Sha256};
@@ -193,6 +197,50 @@ impl<'a> ResolvedFeeSealedSpendWithOrigins<'a> {
     }
 }
 
+/// Verifier-produced transaction facts paired with the exact captured ring evidence.
+/// Use the verified fee ordinals to obtain output bytes for a separate ZK ownership proof.
+pub struct VerifiedFeeSealedSpendWithOrigins<'a> {
+    resolved: ResolvedFeeSealedSpendWithOrigins<'a>,
+    verified: VerifiedTransaction,
+    signed_transaction_sha256: NodeHash,
+}
+
+impl<'a> VerifiedFeeSealedSpendWithOrigins<'a> {
+    pub fn resolved(&self) -> &ResolvedFeeSealedSpendWithOrigins<'a> {
+        &self.resolved
+    }
+
+    pub fn verified(&self) -> &VerifiedTransaction {
+        &self.verified
+    }
+
+    pub fn signed_transaction_sha256(&self) -> NodeHash {
+        self.signed_transaction_sha256
+    }
+}
+
+pub struct VerifiedFeeSealedOriginBatch<'a> {
+    parent: &'a BatchContext,
+    fee_policy: WalletFeePolicy,
+    spends: Vec<VerifiedFeeSealedSpendWithOrigins<'a>>,
+    pub backend: WalletBackend,
+    pub device_name: Option<String>,
+}
+
+impl<'a> VerifiedFeeSealedOriginBatch<'a> {
+    pub fn parent(&self) -> &'a BatchContext {
+        self.parent
+    }
+
+    pub fn fee_policy(&self) -> WalletFeePolicy {
+        self.fee_policy
+    }
+
+    pub fn spends(&self) -> &[VerifiedFeeSealedSpendWithOrigins<'a>] {
+        &self.spends
+    }
+}
+
 /// Commitment to replay-bound evidence. Chain finality and the ownership proof
 /// have to be established independently.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -279,6 +327,56 @@ impl CapturedFeeSealedSpends {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok((&self.0.domain, resolved))
+    }
+
+    /// Check fee and CLSAG proofs for the exact replay-resolved envelopes and
+    /// pair each result with its captured parent inputs. The caller supplies
+    /// certified source history and the policy authorized for that parent.
+    pub fn verify_with_replayed_origins(
+        &self,
+        verifier: &mut ClassicFeeSealedVerifier<'_>,
+        fee_policy: WalletFeePolicy,
+        sources: &[&ReplayedConfidentialArchive<'_>],
+    ) -> Result<VerifiedFeeSealedOriginBatch<'_>> {
+        let (domain, resolved) = self.resolve_with_replayed_origins(sources)?;
+        let requests: Vec<_> = resolved
+            .iter()
+            .map(|resolved| PublicFeeSealedTransaction {
+                transaction: resolved.spend.spend.as_aoem_input(),
+                expected_domain: *domain,
+                rings: &resolved.spend.rings,
+            })
+            .collect();
+        let VerifiedFeeSealedBatch {
+            transactions,
+            backend,
+            device_name,
+        } = verifier.verify(&requests, fee_policy)?;
+        self.0.check_verified_spend_layout(&transactions)?;
+        let spends = resolved
+            .into_iter()
+            .zip(transactions)
+            .map(|(resolved, verified)| {
+                verified.transaction_public_key()?;
+                ensure!(
+                    verified.fee_sealed_output_ordinals().is_some(),
+                    "sealed NOV proof result has no verified fee output order"
+                );
+                Ok(VerifiedFeeSealedSpendWithOrigins {
+                    signed_transaction_sha256: Sha256::digest(resolved.spend.spend.transaction)
+                        .into(),
+                    resolved,
+                    verified,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(VerifiedFeeSealedOriginBatch {
+            parent: self.0.input.plan().context(),
+            fee_policy,
+            spends,
+            backend,
+            device_name,
+        })
     }
 
     /// Add ordered source metadata to every member in every signed ring.
