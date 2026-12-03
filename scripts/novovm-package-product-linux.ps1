@@ -11,6 +11,7 @@ param(
   [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$VerifiedBaseManifestSha256,
   [ValidatePattern('^[a-f0-9]{40}$')][string]$ReleaseCommit,
   [ValidatePattern('^[a-f0-9]{40}$')][string]$ReleaseAoemCommit,
+  [switch]$WindowsAcodeClientOnly,
   [switch]$Force
 )
 
@@ -356,6 +357,10 @@ try {
   }
   $issuedProfile = if ($windowsPackage) { $WindowsClientProfile } else { $LinuxClientProfile }
   $issuedProfilePin = if ($windowsPackage) { $WindowsClientProfileSha256 } else { $LinuxClientProfileSha256 }
+  if ($WindowsAcodeClientOnly -and (!$windowsPackage -or !$issuedProfile -or
+      $VerifiedBasePackageRoot -or $VerifiedBaseManifestSha256 -or !$PSBoundParameters.ContainsKey('PackageDir'))) {
+    throw 'Acode client packaging requires Windows x64, an explicit package destination, and an issued discovery profile.'
+  }
   $platform = if ($windowsPackage) { 'windows' } else { 'linux' }
   $platformId = "$platform-x86_64"
   $coreName = if ($windowsPackage) { 'aoem_ffi.dll' } else { 'libaoem_ffi.so' }
@@ -463,6 +468,9 @@ try {
     [PSCustomObject]@{ package = 'novovm-relay'; binary = 'supervm-relay'; features = @('iroh-transport', 'tls-transport'); default_features = $true },
     [PSCustomObject]@{ package = 'novovmctl'; binary = 'novovmctl'; features = @($ctlFeatures); default_features = $true }
   )
+  if ($WindowsAcodeClientOnly) {
+    $buildContracts = @($buildContracts | Where-Object binary -in @('novovm-native-client', 'novovmctl'))
+  }
   $bins = @($buildContracts | ForEach-Object binary)
   $metadataOutput = @(cargo metadata --locked --no-deps --format-version 1)
   if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed; package identities cannot be verified.' }
@@ -561,6 +569,56 @@ try {
     if ($runtimeData.$field -isnot [bool] -or $runtimeData.$field) {
       throw "Native identity runtime qualification report exceeds its read-only scope: $field"
     }
+  }
+  if ($WindowsAcodeClientOnly) {
+    $stage = Resolve-PackageDestination $repo ($destination + '.staging.' + [Guid]::NewGuid().ToString('N'))
+    foreach ($directory in @('bin', 'aoem/windows/core/bin', 'resources/scripts/windows', 'reports')) {
+      New-Item -ItemType Directory -Path (Join-Path $stage $directory) -Force | Out-Null
+    }
+    $binary = Join-Path $stage 'bin/novovm-native-client.exe'
+    Copy-Item -LiteralPath $executables['novovm-native-client'] -Destination $binary
+    if ((Get-FileHash -LiteralPath $binary).Hash -ne $executableHashes['novovm-native-client']) {
+      throw 'Native Client changed during packaging.'
+    }
+    $coreBin = Join-Path $aoemPlatform 'core/bin'
+    $stagedCore = Join-Path $stage 'aoem/windows/core/bin'
+    foreach ($file in Get-ChildItem -LiteralPath $coreBin -Force -File) {
+      Assert-PlainPackagePath $file.FullName
+      $pin = (Get-FileHash -LiteralPath $file.FullName).Hash
+      Copy-Item -LiteralPath $file.FullName -Destination $stagedCore
+      if ((Get-FileHash -LiteralPath (Join-Path $stagedCore $file.Name)).Hash -ne $pin) {
+        throw "AOEM runtime changed during packaging: $($file.Name)"
+      }
+    }
+    if ((Get-FileHash -LiteralPath (Join-Path $stagedCore $coreName)).Hash -ne $actualAoemSha -or
+        (Get-VerifiedAoemInventorySha256 $aoemPlatform "core/bin/$coreName") -cne $aoemInventorySha256) {
+      throw 'AOEM runtime inventory changed during packaging.'
+    }
+    $qualification = 'reports/native-identity-runtime-qualification.json'
+    $runtimeQualificationOutput -join "`n" | Set-Content -Encoding utf8 -LiteralPath (Join-Path $stage $qualification)
+    Copy-Item -LiteralPath (Join-Path $repo 'scripts/windows/install-novovm-client.ps1') `
+      -Destination (Join-Path $stage 'resources/scripts/windows/install-novovm-client.ps1')
+    Set-ClientJoinInputs $stage $clientJoinInputs $binary $issuedProfilePin
+    $entries = @(Get-ChildItem -LiteralPath $stage -Force -File -Recurse | Sort-Object FullName | ForEach-Object {
+      [ordered]@{
+        path = [IO.Path]::GetRelativePath($stage, $_.FullName).Replace('\', '/')
+        bytes = $_.Length
+        sha256 = (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+      }
+    })
+    $manifest = [ordered]@{
+      scope = 'novovm_windows_acode_client_v1'; target = $Target; git_commit = $commit
+      release_source = $releaseSource; generated_at_utc = [DateTime]::UtcNow.ToString('o')
+      build_contracts = $buildContracts
+      aoem_runtime = [ordered]@{path = "aoem/windows/core/bin/$coreName"; sha256 = $actualAoemSha;
+        verification_qualified = $true; qualification_report = $qualification}
+      artifacts = $entries
+    }
+    Write-PackageInventory $stage $entries
+    $manifest | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 -LiteralPath (Join-Path $stage 'release-manifest.json')
+    Publish-LinuxPackage $repo $stage $destination -Replace:$Force
+    Write-Host "Packaged Windows Acode Client: $destination"
+    return
   }
   $nativeNodeServiceContract = $null
   if ($windowsPackage) {
