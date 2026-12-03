@@ -10,10 +10,7 @@ use anyhow::{ensure, Context, Result};
 use novovm_exec::{
     resident::classic_privacy::{
         ClassicFeeSealedVerifier, FeeSealedStatement, FeeSealedTransaction,
-        OwnershipFeeRecipients, OwnershipHistoryContext, OwnershipHistoryInput,
-        OwnershipHistoryOrigin, OwnershipHistoryOutput, OwnershipHistoryRecipient,
-        OwnershipHistoryStatement, PublicFeeSealedTransaction, VerifiedFeeSealedBatch,
-        VerifiedTransaction, WalletBackend,
+        PublicFeeSealedTransaction, VerifiedFeeSealedBatch, VerifiedTransaction, WalletBackend,
         WalletFeePolicy, MAX_FEE_PROOF_BYTES,
     },
     AoemExecFacade,
@@ -241,108 +238,6 @@ impl<'a> VerifiedFeeSealedOriginBatch<'a> {
 
     pub fn spends(&self) -> &[VerifiedFeeSealedSpendWithOrigins<'a>] {
         &self.spends
-    }
-
-    /// Reconstruct the claim from checked bytes. The policy commitment must
-    /// come from the caller's authenticated parent, never from the proof.
-    pub fn ownership_statement(
-        &self,
-        spend_index: usize,
-        recipients: OwnershipFeeRecipients,
-        parent_recipient_policy: NodeHash,
-    ) -> Result<OwnershipHistoryStatement> {
-        let recipient_policy_commitment = recipients.commitment(self.fee_policy)?;
-        ensure!(
-            recipient_policy_commitment == parent_recipient_policy,
-            "NOV ownership receiver policy differs from the authenticated parent"
-        );
-        let spend = self.spends.get(spend_index).context("NOV ownership spend index is outside the verified batch")?;
-        let verified = spend.verified();
-        let outputs = verified.outputs();
-        let ordinals = verified.fee_sealed_output_ordinals().context("missing verified NOV fee output order")?;
-        ensure!(
-            outputs.len() == 3 + usize::from(ordinals.unclassified_output.is_some()),
-            "signed NOV outputs cannot be uniquely assigned an ownership role"
-        );
-        let output = |ordinal: usize| -> Result<OwnershipHistoryOutput> {
-            let row = outputs.get(ordinal).context("verified NOV role output is absent")?;
-            Ok(OwnershipHistoryOutput {
-                ordinal: u8::try_from(ordinal)?,
-                one_time_key: row.public_key,
-                commitment: row.commitment,
-                encrypted_amount: row.encrypted_amount,
-                view_tag: row.view_tag,
-            })
-        };
-        let origins = spend.resolved().ring_origins();
-        ensure!(
-            origins.len() == verified.key_images().len(),
-            "NOV ownership ring count differs from signed inputs"
-        );
-        let inputs = verified.key_images().iter().zip(origins).map(|(&signed_key_image, ring)| {
-            OwnershipHistoryInput {
-                signed_key_image,
-                ring: Box::new(ring.map(|source| OwnershipHistoryOrigin {
-                    output_index: source.output_index,
-                    transaction_hash: source.transaction_hash,
-                    transaction_key: source.transaction_public_key,
-                    output: OwnershipHistoryOutput {
-                        ordinal: source.output_ordinal,
-                        one_time_key: source.public_key,
-                        commitment: source.commitment,
-                        encrypted_amount: source.encrypted_amount,
-                        view_tag: source.view_tag,
-                    },
-                })),
-            }
-        }).collect();
-        let parent = self.parent;
-        Ok(OwnershipHistoryStatement {
-            context: OwnershipHistoryContext {
-                chain_id: parent.chain_id,
-                genesis: parent.genesis_config_commitment,
-                protocol: parent.protocol_commitment,
-                business_program: parent.business_program,
-                semantic_version: parent.semantic_version,
-                effect_contract: parent.effect_contract,
-                receipt_codec: parent.receipt_codec,
-                parent_height: parent.parent_height,
-                parent_block: parent.parent_block_hash,
-                parent_state_root: parent.parent_state_root,
-                parent_receipt_root: parent.parent_receipt_root,
-                parent_state_version: parent.parent_state_version,
-                recipient_policy_commitment,
-                signed_transaction_sha256: spend.signed_transaction_sha256(),
-                origin_statement_commitment: spend.resolved().origin_statement().commitment(),
-            },
-            transaction_key: verified.transaction_public_key()?,
-            network: OwnershipHistoryRecipient {
-                view: recipients.network.view,
-                spend: recipients.network.spend,
-                output: output(ordinals.network_budget)?,
-            },
-            service: OwnershipHistoryRecipient {
-                view: recipients.service.view,
-                spend: recipients.service.spend,
-                output: output(ordinals.service_budget)?,
-            },
-            change: ordinals.unclassified_output.map(output).transpose()?,
-            inputs,
-        })
-    }
-
-    /// Use the locally prepared verifier. This receipt authenticates the
-    /// ownership relation for this statement; ledger admission stays with the node.
-    pub fn verify_ownership(
-        &self,
-        verifier: &mut ClassicFeeSealedVerifier<'_>,
-        spend_index: usize,
-        recipients: OwnershipFeeRecipients,
-        parent_recipient_policy: NodeHash,
-        proof: &[u8],
-    ) -> Result<NodeHash> {
-        let statement = self.ownership_statement(spend_index, recipients, parent_recipient_policy)?;
-        verifier.verify_ownership_history(&statement, proof)
     }
 }
 

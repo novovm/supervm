@@ -1,8 +1,7 @@
 use super::{
     encode_semantic_op_header, AoemDyn, Response, SpendLocations, TrustedRing, VerificationBackend,
-    VerificationContext, VerifiedTransaction, WalletBackend, WalletFeePolicy, WalletFeeRounding,
-    WalletFeeSplitRemainder, MAX_BATCH_TRANSACTIONS, MAX_INPUTS, MAX_REQUEST_BYTES,
-    MAX_TRANSACTION_BYTES, PROFILE, SEMANTIC_OP_HEADER_BYTES,
+    VerificationContext, VerifiedTransaction, MAX_BATCH_TRANSACTIONS, MAX_INPUTS,
+    MAX_REQUEST_BYTES, MAX_TRANSACTION_BYTES, PROFILE, SEMANTIC_OP_HEADER_BYTES,
 };
 use crate::AoemHandle;
 use anyhow::{bail, ensure, Context, Result};
@@ -13,12 +12,58 @@ use serde::Serialize;
 pub const MAX_FEE_PROOF_BYTES: usize = 8 + 2 * 32 + 2 * 128 + 6 + 3 * (6 * 32 + 2 * (1 + 10 * 32));
 const INSPECT_SEALED: &str = "InspectFeeSealedSpendLocations";
 const VERIFY_SEALED: &str = "VerifyFeeSealedTransfers";
-pub(super) const VERIFY_OPCODE: u8 = 117;
-pub(super) const VERIFY_SEMANTIC_KEY: &[u8] = b"compute.crypto.classic_privacy_verify_v1";
+const VERIFY_OPCODE: u8 = 117;
+const VERIFY_SEMANTIC_KEY: &[u8] = b"compute.crypto.classic_privacy_verify_v1";
 const VERIFY_CAPABILITY: &str = "compute_crypto_classic_privacy_verify_v1";
 const VERIFY_RESULT_ID: &str = "classic-fee-sealed-verify";
 // 32 rows with public outputs and key images, with room for JSON metadata.
 const MAX_VERIFY_REPLY_BYTES: usize = 1024 * 1024;
+
+const BASIS_POINTS: u16 = 10_000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WalletBackend {
+    Cpu,
+    Cuda,
+    Vulkan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalletFeeRounding {
+    Floor,
+    Ceil,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalletFeeSplitRemainder {
+    Service,
+    Network,
+}
+
+/// Fee policy used to verify the transaction against authenticated chain state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalletFeePolicy {
+    pub rate_bps: u16,
+    pub rounding: WalletFeeRounding,
+    pub minimum: u128,
+    pub maximum: u128,
+    pub service_share_bps: u16,
+    pub split_remainder: WalletFeeSplitRemainder,
+}
+
+impl WalletFeePolicy {
+    pub(super) fn validate(self) -> Result<()> {
+        ensure!(
+            (1..=BASIS_POINTS).contains(&self.rate_bps)
+                && self.service_share_bps <= BASIS_POINTS
+                && self.maximum != 0
+                && self.minimum <= self.maximum
+                && self.minimum <= u128::from(u64::MAX),
+            "fee-sealed policy outside the canonical bounds"
+        );
+        Ok(())
+    }
+}
 
 /// Public commitments signed by the transaction's attachment seal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -75,7 +120,7 @@ pub struct VerifiedFeeSealedBatch {
 
 /// Standalone public verifier context. Retain it to reuse AOEM's prepared backend.
 pub struct ClassicFeeSealedVerifier<'a> {
-    pub(super) handle: AoemHandle<'a>,
+    handle: AoemHandle<'a>,
     sequence: u64,
 }
 
@@ -224,32 +269,24 @@ impl ClassicFeeSealedVerifier<'_> {
         policy: WalletFeePolicy,
         backend: VerificationBackend,
     ) -> Result<VerifiedFeeSealedBatch> {
-        let reply = self.execute_readonly(VERIFY_RESULT_ID, MAX_VERIFY_REPLY_BYTES, |sequence| {
-            encode_verify_request(sequence, transactions, policy, backend)
-        })?;
-        decode_verify_reply(&reply, transactions, backend)
-    }
-
-    pub(super) fn execute_readonly(
-        &mut self,
-        result_id: &str,
-        max_reply_bytes: usize,
-        encode: impl FnOnce(u64) -> Result<Vec<u8>>,
-    ) -> Result<Vec<u8>> {
-        let sequence = self.sequence.checked_add(1).context("sealed verifier sequence exhausted")?;
-        let wire = encode(sequence)?;
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .context("fee-sealed verifier sequence exhausted")?;
+        let wire = encode_verify_request(sequence, transactions, policy, backend)?;
         self.sequence = sequence;
         let progress = self.handle.execute_ops_wire_v1(&wire)?;
         ensure!(
             progress.processed == 1 && progress.success == 1 && progress.total_writes == 0,
             "AOEM sealed proof operation violated the read-only progress contract"
         );
-        self.handle.dynlib.take_compute_result(
+        let reply = self.handle.dynlib.take_compute_result(
             self.handle.raw,
-            result_id,
+            VERIFY_RESULT_ID,
             sequence,
-            max_reply_bytes,
-        )
+            MAX_VERIFY_REPLY_BYTES,
+        )?;
+        decode_verify_reply(&reply, transactions, backend)
     }
 }
 

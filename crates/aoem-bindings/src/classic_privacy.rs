@@ -1,20 +1,10 @@
 //! Typed binding for the canonical AOEM classical privacy verifier.
 
-mod ownership;
 mod sealed_fee;
-mod wallet;
-pub use ownership::{
-    OwnershipFeeRecipients, OwnershipHistoryContext, OwnershipHistoryInput, OwnershipHistoryOrigin,
-    OwnershipHistoryOutput, OwnershipHistoryRecipient, OwnershipHistoryStatement, OwnershipReceiver,
-};
 pub use sealed_fee::{
     ClassicFeeSealedVerifier, FeeSealedOutputOrdinals, FeeSealedStatement, FeeSealedTransaction,
-    PublicFeeSealedTransaction, VerifiedFeeSealedBatch, MAX_FEE_PROOF_BYTES,
-};
-pub use wallet::{
-    ClassicWalletSigner, LocalPayment, LocalSpend, SignedFeeSealedWalletTransfer,
-    SignedOwnershipWalletTransfer, SignedWalletTransfer, WalletBackend, WalletFeeOwnership,
-    WalletFeePolicy, WalletFeeRounding, WalletFeeSeal, WalletFeeSplitRemainder,
+    PublicFeeSealedTransaction, VerifiedFeeSealedBatch, WalletBackend, WalletFeePolicy,
+    WalletFeeRounding, WalletFeeSplitRemainder, MAX_FEE_PROOF_BYTES,
 };
 
 use crate::{to_hex_lower, AoemDyn};
