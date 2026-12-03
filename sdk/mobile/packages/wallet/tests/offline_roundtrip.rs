@@ -124,7 +124,7 @@ fn private_payment_signs_only_the_reviewed_conserving_notes() -> Result<()> {
     use novovm_protocol::{native_query::AccountId, uca_spend::spend_key_ref_v1};
     use novovm_wallet::{
         prepare_private_note, ExpectedNovRecipientAuthority, NovNoteViewingKeyV1,
-        NovViewingKeyClaimV1, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V1,
+        NovViewingKeyClaimV2, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V2,
     };
 
     let (runtime, genesis) = qualified_wallet_runtime()?;
@@ -137,21 +137,22 @@ fn private_payment_signs_only_the_reviewed_conserving_notes() -> Result<()> {
     let payer = account(&payer_key)?;
     let recipient = account(&recipient_key)?;
     let collector = account(&collector_key)?;
+    let view = NovNoteViewingKeyV1::generate()?;
     let note = |key: &MldsaKeyPair, amount: u128| {
         let owner = account(key)?;
-        let view = NovNoteViewingKeyV1::generate()?;
-        let claim = NovViewingKeyClaimV1 {
+        let claim = NovViewingKeyClaimV2 {
             chain_id,
             genesis,
             account: owner.clone(),
             authorization_epoch: 1,
             viewing_public_key: view.public_key(),
+            nullifier_key_commitment: view.nullifier_key_commitment(chain_id, &genesis, &owner)?,
         };
         let signature = signer.sign(
             &key.public_key,
             &key.expanded_secret_key,
             &claim.signing_bytes()?,
-            NOV_VIEWING_KEY_CONTEXT_V1,
+            NOV_VIEWING_KEY_CONTEXT_V2,
         )?;
         prepare_private_note(
             &signer,
@@ -178,6 +179,11 @@ fn private_payment_signs_only_the_reviewed_conserving_notes() -> Result<()> {
     // The output order carries no public recipient or fee role.
     let produced = [change.witness(), fee.witness(), incoming.witness()];
     let spent = [source.witness()];
+    let key = view.nullifier_key(chain_id, &genesis, &payer)?;
+    let nullifier = |out| {
+        novovm_protocol::private_nov::private_nov_note_nullifier_v1(chain_id, &genesis, out, &key)
+    };
+    let spending_keys = [&*key];
     let allocations = [PrivateNovFeeOutputV1 {
         index: 1,
         recipient: &collector,
@@ -185,6 +191,7 @@ fn private_payment_signs_only_the_reviewed_conserving_notes() -> Result<()> {
     }];
     let witness = PrivateNovPaymentWitnessV1 {
         consumed: &spent,
+        input_nullifier_keys: &spending_keys,
         produced: &produced,
         recipient_index: 2,
         fee_outputs: &allocations,
@@ -196,7 +203,7 @@ fn private_payment_signs_only_the_reviewed_conserving_notes() -> Result<()> {
         anchor_block_hash: [1; 32],
         anchor_state_root: [2; 32],
         effect_contract: [3; 32],
-        nullifiers: vec![[4; 32]],
+        nullifiers: vec![nullifier(&source.output)],
         outputs: produced.iter().map(|note| note.output).collect(),
     };
     let mut intent = TransferRequest {
@@ -235,6 +242,39 @@ fn private_payment_signs_only_the_reviewed_conserving_notes() -> Result<()> {
     let independent_verifier = runtime.mldsa(AoemMldsaParameterSet::MlDsa65)?;
     independent_verifier.verify(&payer_key.public_key, &message, context, &signature)?;
 
+    // The signature authority can change while the note's identifier stays
+    // unchanged. This exercises the wallet contract without a chain write.
+    let next_controller = signer.generate_keypair()?;
+    let mut rotated = intent.clone();
+    rotated.authorization_epoch += 1;
+    rotated.spend_key_ref = spend_key_ref_v1(&next_controller.public_key)?;
+    let replacement = ReviewedPayment::import(
+        &rotated.signing_bytes()?,
+        ReviewScope {
+            chain_id,
+            genesis,
+            payer: payer.as_bytes(),
+            public_key: &next_controller.public_key,
+        },
+    )?
+    .approve(recipient.as_bytes(), 100, 2)?;
+    let (rotated_context, rotated_message) =
+        replacement.private_signing_request(&inputs, &witness)?;
+    assert_ne!(rotated_message, message);
+    let rotated_signature = signer.sign(
+        &next_controller.public_key,
+        &next_controller.expanded_secret_key,
+        &rotated_message,
+        rotated_context,
+    )?;
+    independent_verifier.verify(
+        &next_controller.public_key,
+        &rotated_message,
+        rotated_context,
+        &rotated_signature,
+    )?;
+    assert_eq!(inputs.nullifiers, [nullifier(&source.output)]);
+
     assert!(verify_signed_transfer(
         &runtime.asset_spend_verifier()?,
         &intent,
@@ -271,27 +311,57 @@ fn private_payment_signs_only_the_reviewed_conserving_notes() -> Result<()> {
     ));
     inputs.outputs[0] = original_change;
 
+    let original_nullifier = inputs.nullifiers[0];
+    inputs.nullifiers[0] = [0xef; 32];
+    assert!(matches!(
+        inputs.checked_private_signing_bytes(&intent, &witness),
+        Err(novovm_protocol::private_nov::PrivateNovInputError::Nullifier)
+    ));
+    inputs.nullifiers[0] = original_nullifier;
+    let restored = NovNoteViewingKeyV1::restore(view.protected_seed())?;
+    let restored_key = restored.nullifier_key(chain_id, &genesis, &payer)?;
+    assert_eq!(&*restored_key, &*key);
+    let wrong_view = NovNoteViewingKeyV1::generate()?;
+    let wrong_key = wrong_view.nullifier_key(chain_id, &genesis, &payer)?;
+    assert!(matches!(
+        inputs.checked_private_signing_bytes(
+            &intent,
+            &PrivateNovPaymentWitnessV1 {
+                input_nullifier_keys: &[&*wrong_key],
+                ..witness
+            }
+        ),
+        Err(novovm_protocol::private_nov::PrivateNovInputError::Nullifier)
+    ));
+
     let oversized_source = note(&payer_key, u128::MAX)?;
     let wrapping_source = note(&payer_key, 112)?;
     let overflowing_spent = [oversized_source.witness(), wrapping_source.witness()];
-    inputs.nullifiers.push([9; 32]);
+    let both_keys = [&*key, &*key];
+    inputs.nullifiers = vec![
+        nullifier(&oversized_source.output),
+        nullifier(&wrapping_source.output),
+    ];
     // The exact sum is 2^128 + 111, while the produced value is 111.
     assert!(matches!(
         inputs.checked_private_signing_bytes(
             &intent,
             &PrivateNovPaymentWitnessV1 {
                 consumed: &overflowing_spent,
+                input_nullifier_keys: &both_keys,
                 ..witness
             }
         ),
         Err(novovm_protocol::private_nov::PrivateNovInputError::Value)
     ));
+    inputs.nullifiers[0] = original_nullifier;
     let repeated = [source.witness(), source.witness()];
     assert!(matches!(
         inputs.checked_private_signing_bytes(
             &intent,
             &PrivateNovPaymentWitnessV1 {
                 consumed: &repeated,
+                input_nullifier_keys: &both_keys,
                 ..witness
             }
         ),
@@ -345,23 +415,25 @@ fn private_payment_signs_only_the_reviewed_conserving_notes() -> Result<()> {
 #[test]
 fn recovery_opening_must_match_the_committed_note_and_selected_account() -> Result<()> {
     use novovm_protocol::native_query::AccountId;
-    use novovm_wallet::{check_recovered_note, PrivateNovNoteOpeningV1};
+    use novovm_wallet::{check_recovered_note, PrivateNovNoteOpeningV2};
 
     let chain_id = 7;
     let genesis = [0x11; 32];
     let account = AccountId::Bytes20([0x42; 20]);
-    let mut opening = PrivateNovNoteOpeningV1 {
+    let mut opening = PrivateNovNoteOpeningV2 {
         owner: account.clone(),
         amount: 72,
         blinding: [0x73; 32],
+        nullifier_key_commitment:
+            novovm_protocol::private_nov::private_nov_nullifier_key_commitment_v1(&[0x34; 32]),
     };
     // The AOEM value proof checks the same byte-level vector.
     let ciphertext = b"NOV recovery fixture";
     let output = opening.output(chain_id, &genesis, ciphertext)?;
     let expected_commitment = [
-        0x91, 0xd7, 0x82, 0xc5, 0x18, 0x97, 0x0a, 0x01, 0x19, 0x03, 0x14, 0xdf, 0x8b, 0xee, 0x02,
-        0x86, 0xeb, 0x24, 0x55, 0xa3, 0x28, 0xae, 0x00, 0xff, 0x12, 0xdb, 0x6d, 0xfd, 0xe7, 0xd2,
-        0x95, 0x00,
+        0x3a, 0xbb, 0x85, 0x9b, 0x00, 0x58, 0xa7, 0xdd, 0xc5, 0xcc, 0x42, 0x3c, 0x85, 0x50, 0xb4,
+        0xb5, 0x92, 0xe2, 0x61, 0xd9, 0x97, 0x11, 0xdb, 0x8e, 0xb4, 0xb6, 0x03, 0x7e, 0x82, 0xfb,
+        0xca, 0x74,
     ];
     let expected_recovery = [
         0x82, 0x7f, 0x02, 0x8b, 0xeb, 0xe1, 0x5f, 0xcf, 0xef, 0xb6, 0xbf, 0x42, 0x28, 0x4c, 0x9f,
@@ -415,7 +487,7 @@ fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Resu
     use novovm_protocol::{native_query::AccountId, uca_spend::spend_key_ref_v1};
     use novovm_wallet::{
         prepare_private_note, recover_private_note, ExpectedNovRecipientAuthority,
-        NovNoteViewingKeyV1, NovViewingKeyClaimV1, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V1,
+        NovNoteViewingKeyV1, NovViewingKeyClaimV2, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V2,
     };
 
     let chain_id = 91129655606029;
@@ -424,12 +496,12 @@ fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Resu
     let key = controller.generate_keypair()?;
     let management_key_ref = spend_key_ref_v1(&key.public_key)?;
     let view = NovNoteViewingKeyV1::generate()?;
-    let sign_view = |claim: &NovViewingKeyClaimV1| {
+    let sign_view = |claim: &NovViewingKeyClaimV2| {
         Ok::<_, anyhow::Error>(controller.sign(
             &key.public_key,
             &key.expanded_secret_key,
             &claim.signing_bytes()?,
-            NOV_VIEWING_KEY_CONTEXT_V1,
+            NOV_VIEWING_KEY_CONTEXT_V2,
         )?)
     };
     let owner = AccountId::Bytes32([0x42; 32]);
@@ -441,12 +513,13 @@ fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Resu
         authorization_epoch: 1,
         management_key_ref,
     };
-    let claim = NovViewingKeyClaimV1 {
+    let claim = NovViewingKeyClaimV2 {
         chain_id,
         genesis,
         account: owner.clone(),
         authorization_epoch: 1,
         viewing_public_key: view.public_key(),
+        nullifier_key_commitment: view.nullifier_key_commitment(chain_id, &genesis, &owner)?,
     };
     let signature = sign_view(&claim)?;
     let signed = SignedNovViewingKey {
@@ -456,7 +529,7 @@ fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Resu
     };
     let outgoing = prepare_private_note(&controller, &expected, &signed, 72)?;
     let second = prepare_private_note(&controller, &expected, &signed, 72)?;
-    let substituted_claim = NovViewingKeyClaimV1 {
+    let substituted_claim = NovViewingKeyClaimV2 {
         account: claim.account.clone(),
         viewing_public_key: NovNoteViewingKeyV1::generate()?.public_key(),
         ..claim
@@ -486,7 +559,7 @@ fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Resu
         &rotated_key.public_key,
         &rotated_key.expanded_secret_key,
         &substituted_claim.signing_bytes()?,
-        NOV_VIEWING_KEY_CONTEXT_V1,
+        NOV_VIEWING_KEY_CONTEXT_V2,
     )?;
     assert!(prepare_private_note(
         &controller,
@@ -539,8 +612,13 @@ fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Resu
         second.recovery_ciphertext.len()
     );
     let short_owner = AccountId::Bytes20([0x42; 20]);
-    let short_claim = NovViewingKeyClaimV1 {
+    let short_claim = NovViewingKeyClaimV2 {
         account: short_owner.clone(),
+        nullifier_key_commitment: view.nullifier_key_commitment(
+            chain_id,
+            &genesis,
+            &short_owner,
+        )?,
         ..claim
     };
     let short_signature = sign_view(&short_claim)?;
@@ -657,7 +735,7 @@ fn original_chain_recipient_authority_is_read_from_certified_state() -> Result<(
     use novovm_protocol::native_query::AccountId;
     use novovm_wallet::{
         native::{prepare_private_note_from_installed_state, InstalledNovRecipientState},
-        NovNoteViewingKeyV1, NovViewingKeyClaimV1, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V1,
+        NovNoteViewingKeyV1, NovViewingKeyClaimV2, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V2,
     };
 
     fn decode_hex(value: &str) -> Result<Vec<u8>> {
@@ -723,9 +801,14 @@ fn original_chain_recipient_authority_is_read_from_certified_state() -> Result<(
     let verifier = runtime.mldsa(AoemMldsaParameterSet::MlDsa65)?;
     let other_controller = verifier.generate_keypair()?;
     let viewing = NovNoteViewingKeyV1::generate()?;
-    let claim = NovViewingKeyClaimV1 {
+    let claim = NovViewingKeyClaimV2 {
         chain_id: authority.chain_id,
         genesis: authority.genesis,
+        nullifier_key_commitment: viewing.nullifier_key_commitment(
+            authority.chain_id,
+            &authority.genesis,
+            &account,
+        )?,
         account,
         authorization_epoch: authority.authorization_epoch,
         viewing_public_key: viewing.public_key(),
@@ -734,7 +817,7 @@ fn original_chain_recipient_authority_is_read_from_certified_state() -> Result<(
         &other_controller.public_key,
         &other_controller.expanded_secret_key,
         &claim.signing_bytes()?,
-        NOV_VIEWING_KEY_CONTEXT_V1,
+        NOV_VIEWING_KEY_CONTEXT_V2,
     )?;
     let signed = SignedNovViewingKey {
         claim: &claim,
@@ -782,7 +865,7 @@ fn private_nov_paths_and_spent_keys_use_the_original_state_tree() -> Result<()> 
     };
     use novovm_wallet::{
         native::InstalledNovRecipientState, prepare_private_note, ExpectedNovRecipientAuthority,
-        NovNoteViewingKeyV1, NovViewingKeyClaimV1, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V1,
+        NovNoteViewingKeyV1, NovViewingKeyClaimV2, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V2,
     };
     use std::{collections::BTreeMap, fs, io, path::PathBuf};
 
@@ -846,18 +929,24 @@ fn private_nov_paths_and_spent_keys_use_the_original_state_tree() -> Result<()> 
     let controller_key = controller.generate_keypair()?;
     let key_ref = spend_key_ref_v1(&controller_key.public_key)?;
     let owner = AccountId::Bytes32(key_ref);
-    let claim = NovViewingKeyClaimV1 {
+    let viewing = NovNoteViewingKeyV1::generate()?;
+    let claim = NovViewingKeyClaimV2 {
         chain_id: 91129655606029,
         genesis,
         account: owner.clone(),
         authorization_epoch: 1,
-        viewing_public_key: NovNoteViewingKeyV1::generate()?.public_key(),
+        viewing_public_key: viewing.public_key(),
+        nullifier_key_commitment: viewing.nullifier_key_commitment(
+            91129655606029,
+            &genesis,
+            &owner,
+        )?,
     };
     let sign = controller.sign(
         &controller_key.public_key,
         &controller_key.expanded_secret_key,
         &claim.signing_bytes()?,
-        NOV_VIEWING_KEY_CONTEXT_V1,
+        NOV_VIEWING_KEY_CONTEXT_V2,
     )?;
     let expected = ExpectedNovRecipientAuthority {
         chain_id: claim.chain_id,

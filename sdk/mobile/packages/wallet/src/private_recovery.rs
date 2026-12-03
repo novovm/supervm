@@ -1,15 +1,20 @@
 //! Recipient-only recovery of a private NOV note. The network sees ciphertext
 //! and the committed output, never these plaintext fields.
-use crate::{check_recovered_note, PrivateNovNoteOpeningV1, PrivateNovOutputV1};
+use crate::{check_recovered_note, PrivateNovNoteOpeningV2, PrivateNovOutputV1};
 use anyhow::{bail, ensure, Result};
 use hpke::{
     aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, Kem,
     Serializable,
 };
 use novovm_exec::pq_signature::{AoemMldsaParameterSet, MldsaRuntime};
-pub use novovm_protocol::private_nov::{NovViewingKeyClaimV1, NOV_VIEWING_KEY_CONTEXT_V1};
+pub use novovm_protocol::private_nov::{NovViewingKeyClaimV2, NOV_VIEWING_KEY_CONTEXT_V2};
 use novovm_protocol::{
-    native_query::AccountId, private_nov::PrivateNovNoteWitnessV1, uca_spend::spend_key_ref_v1,
+    native_query::AccountId,
+    private_nov::{
+        private_nov_nullifier_key_commitment_v1, private_nov_nullifier_key_v1,
+        PrivateNovNoteWitnessV1,
+    },
+    uca_spend::spend_key_ref_v1,
 };
 use rand::{
     rngs::{OsRng, StdRng},
@@ -57,6 +62,29 @@ impl NovNoteViewingKeyV1 {
             .1
             .to_bytes()
             .into()
+    }
+
+    /// Keep the derived spend identifier secret in protected wallet memory.
+    /// It cannot sign a payment and remains stable across controller changes.
+    pub fn nullifier_key(
+        &self,
+        chain_id: u64,
+        genesis: &[u8; 32],
+        account: &AccountId,
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        Ok(Zeroizing::new(private_nov_nullifier_key_v1(
+            chain_id, genesis, account, &self.0,
+        )?))
+    }
+
+    pub fn nullifier_key_commitment(
+        &self,
+        chain_id: u64,
+        genesis: &[u8; 32],
+        account: &AccountId,
+    ) -> Result<[u8; 32]> {
+        let key = self.nullifier_key(chain_id, genesis, account)?;
+        Ok(private_nov_nullifier_key_commitment_v1(&key))
     }
 
     fn open_note(&self, sealed: &[u8], aad: &[u8; 40]) -> Result<Zeroizing<Vec<u8>>> {
@@ -107,7 +135,7 @@ fn seal_note(
 pub struct PreparedPrivateNote {
     pub output: PrivateNovOutputV1,
     pub recovery_ciphertext: Vec<u8>,
-    opening: PrivateNovNoteOpeningV1,
+    opening: PrivateNovNoteOpeningV2,
 }
 
 impl PreparedPrivateNote {
@@ -122,7 +150,7 @@ impl PreparedPrivateNote {
     }
 
     /// For the local prover only. The network submits the output and ciphertext.
-    pub fn opening(&self) -> &PrivateNovNoteOpeningV1 {
+    pub fn opening(&self) -> &PrivateNovNoteOpeningV2 {
         &self.opening
     }
 }
@@ -159,7 +187,7 @@ pub struct ExpectedNovRecipientAuthority<'a> {
 
 /// A detached representation of the account controller's viewing-key signature.
 pub struct SignedNovViewingKey<'a> {
-    pub claim: &'a NovViewingKeyClaimV1,
+    pub claim: &'a NovViewingKeyClaimV2,
     pub controller_public_key: &'a [u8],
     pub signature: &'a [u8],
 }
@@ -186,7 +214,7 @@ pub fn prepare_private_note(
     verifier.verify(
         recipient.controller_public_key,
         &claim.signing_bytes()?,
-        NOV_VIEWING_KEY_CONTEXT_V1,
+        NOV_VIEWING_KEY_CONTEXT_V2,
         recipient.signature,
     )?;
     let aad = recovery_scope(claim.chain_id, &claim.genesis)?;
@@ -200,10 +228,11 @@ pub fn prepare_private_note(
     plaintext[49..].copy_from_slice(blind.as_ref());
 
     let recovery_ciphertext = seal_note(claim.viewing_public_key, &plaintext, &aad)?;
-    let opening = PrivateNovNoteOpeningV1 {
+    let opening = PrivateNovNoteOpeningV2 {
         owner: claim.account.clone(),
         amount,
         blinding: *blind,
+        nullifier_key_commitment: claim.nullifier_key_commitment,
     };
     let output = opening.output(claim.chain_id, &claim.genesis, &recovery_ciphertext)?;
     Ok(PreparedPrivateNote {
@@ -222,7 +251,7 @@ pub fn recover_private_note(
     viewing_key: &NovNoteViewingKeyV1,
     output: &PrivateNovOutputV1,
     ciphertext: &[u8],
-) -> Result<PrivateNovNoteOpeningV1> {
+) -> Result<PrivateNovNoteOpeningV2> {
     let aad = recovery_scope(chain_id, genesis)?;
     let plaintext = viewing_key.open_note(ciphertext, &aad)?;
     let &[size, ref bytes @ ..] = plaintext.as_slice() else {
@@ -234,10 +263,12 @@ pub fn recover_private_note(
         32 => AccountId::Bytes32(bytes[..32].try_into()?),
         _ => bail!("invalid NOV recovery account"),
     };
-    let mut opening = PrivateNovNoteOpeningV1 {
+    let mut opening = PrivateNovNoteOpeningV2 {
         owner,
         amount: u128::from_be_bytes(bytes[32..48].try_into()?),
         blinding: bytes[48..].try_into()?,
+        nullifier_key_commitment: viewing_key
+            .nullifier_key_commitment(chain_id, genesis, account)?,
     };
     if let Err(error) =
         check_recovered_note(chain_id, genesis, account, output, ciphertext, &opening)

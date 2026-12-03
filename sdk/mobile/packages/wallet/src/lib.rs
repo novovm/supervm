@@ -4,13 +4,13 @@ mod private_recovery;
 
 pub use private_recovery::{
     prepare_private_note, recover_private_note, ExpectedNovRecipientAuthority, NovNoteViewingKeyV1,
-    NovViewingKeyClaimV1, PreparedPrivateNote, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V1,
+    NovViewingKeyClaimV2, PreparedPrivateNote, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V2,
 };
 
 use anyhow::{ensure, Context, Result};
 use novovm_exec::uca_spend::{AssetSpendVerifierV3, SignatureCheckedAssetSpendV3};
 use novovm_protocol::native_query::AccountId;
-pub use novovm_protocol::private_nov::{PrivateNovNoteOpeningV1, PrivateNovOutputV1};
+pub use novovm_protocol::private_nov::{PrivateNovNoteOpeningV2, PrivateNovOutputV1};
 use novovm_protocol::uca_spend::{spend_key_ref_v1, NATIVE_NOV_ASSET};
 pub use novovm_protocol::uca_spend::{
     AssetSpendAuthorityV3, AssetSpendIntentV3, SignedAssetSpendV3,
@@ -108,7 +108,7 @@ pub fn check_recovered_note(
     account: &AccountId,
     output: &PrivateNovOutputV1,
     ciphertext: &[u8],
-    opening: &PrivateNovNoteOpeningV1,
+    opening: &PrivateNovNoteOpeningV2,
 ) -> Result<u128> {
     ensure!(
         opening.owner.as_bytes() == account.as_bytes()

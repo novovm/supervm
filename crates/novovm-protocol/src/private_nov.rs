@@ -6,11 +6,14 @@ use thiserror::Error;
 
 use crate::{native_query::AccountId, uca_spend::AssetSpendIntentV3};
 
-pub const NOV_VIEWING_KEY_CONTEXT_V1: &[u8] = b"NOVOVM/asset/NOV-viewing-key/v1";
-const VIEWING_KEY_HEADER: &[u8; 5] = b"NVVK\x01";
+pub const NOV_VIEWING_KEY_CONTEXT_V2: &[u8] = b"NOVOVM/asset/NOV-viewing-key/v2";
+const VIEWING_KEY_HEADER: &[u8; 5] = b"NVVK\x02";
 pub const PRIVATE_NOV_SPEND_CONTEXT_V1: &[u8] = b"NOVOVM/asset/NOV-private-spend/v1";
 const PUBLIC_INPUT_DOMAIN: &[u8] = b"NOVOVM/asset/private-payment-public-inputs/v1\0";
-const NOTE_DOMAIN: &[u8] = b"NOVOVM/private-note/v1\0";
+const NOTE_DOMAIN: &[u8] = b"NOVOVM/private-note/v2\0";
+const NULLIFIER_SEED_DOMAIN: &[u8] = b"NOVOVM/private-nullifier-seed/v1\0";
+const NULLIFIER_KEY_DOMAIN: &[u8] = b"NOVOVM/private-nullifier-key/v1\0";
+const NULLIFIER_DOMAIN: &[u8] = b"NOVOVM/private-note-nullifier/v1\0";
 const OWNER_DOMAIN: &[u8] = b"NOVOVM/private-note-owner/v1\0";
 const RECOVERY_DOMAIN: &[u8] = b"NOVOVM/private-recovery/v1\0";
 const NOTE_STATE_KEY_V1: &[u8] = b"NOVOVM/asset/private-note-state/v1\0";
@@ -34,6 +37,8 @@ pub enum PrivateNovInputError {
     Note,
     #[error("invalid NOV viewing key or account authorization epoch")]
     ViewingKey,
+    #[error("private NOV input uses a different nullifier key or identifier")]
+    Nullifier,
 }
 
 fn private_state_key(
@@ -72,25 +77,29 @@ pub fn private_nullifier_state_key_v1(
 
 /// A receiving account's authorization for a viewing key. The signature
 /// must be verified against the current account controller at a trusted root.
-pub struct NovViewingKeyClaimV1 {
+pub struct NovViewingKeyClaimV2 {
     pub chain_id: u64,
     pub genesis: [u8; 32],
     pub account: AccountId,
     pub authorization_epoch: u64,
     pub viewing_public_key: [u8; 32],
+    pub nullifier_key_commitment: [u8; 32],
 }
 
-impl NovViewingKeyClaimV1 {
+impl NovViewingKeyClaimV2 {
     pub fn signing_bytes(&self) -> Result<Vec<u8>, PrivateNovInputError> {
         if self.chain_id == 0 || self.genesis == [0; 32] {
             return Err(PrivateNovInputError::Domain);
         }
-        if self.authorization_epoch == 0 || self.viewing_public_key == [0; 32] {
+        if self.authorization_epoch == 0
+            || self.viewing_public_key == [0; 32]
+            || self.nullifier_key_commitment == [0; 32]
+        {
             return Err(PrivateNovInputError::ViewingKey);
         }
         let account = self.account.as_bytes();
         let mut bytes =
-            Vec::with_capacity(VIEWING_KEY_HEADER.len() + 8 + 32 + 1 + account.len() + 8 + 32);
+            Vec::with_capacity(VIEWING_KEY_HEADER.len() + 8 + 32 + 1 + account.len() + 8 + 64);
         bytes.extend_from_slice(VIEWING_KEY_HEADER);
         bytes.extend_from_slice(&self.chain_id.to_be_bytes());
         bytes.extend_from_slice(&self.genesis);
@@ -98,6 +107,7 @@ impl NovViewingKeyClaimV1 {
         bytes.extend_from_slice(account);
         bytes.extend_from_slice(&self.authorization_epoch.to_be_bytes());
         bytes.extend_from_slice(&self.viewing_public_key);
+        bytes.extend_from_slice(&self.nullifier_key_commitment);
         Ok(bytes)
     }
 }
@@ -113,13 +123,14 @@ pub struct PrivateNovOutputV1 {
 
 /// Wallet-only note data. The sender must use an independently generated
 /// secret blinding value for each output. Never publish the opening.
-pub struct PrivateNovNoteOpeningV1 {
+pub struct PrivateNovNoteOpeningV2 {
     pub owner: AccountId,
     pub amount: u128,
     pub blinding: [u8; 32],
+    pub nullifier_key_commitment: [u8; 32],
 }
 
-impl PrivateNovNoteOpeningV1 {
+impl PrivateNovNoteOpeningV2 {
     /// Hidden owner reference used by the note commitment and spend circuit.
     pub fn owner_reference(&self) -> [u8; 32] {
         let owner = self.owner.as_bytes();
@@ -142,7 +153,10 @@ impl PrivateNovNoteOpeningV1 {
         if chain_id == 0 || *genesis == [0; 32] {
             return Err(PrivateNovInputError::Domain);
         }
-        if self.blinding == [0; 32] || recovery_ciphertext.is_empty() {
+        if self.blinding == [0; 32]
+            || self.nullifier_key_commitment == [0; 32]
+            || recovery_ciphertext.is_empty()
+        {
             return Err(PrivateNovInputError::Note);
         }
 
@@ -159,11 +173,59 @@ impl PrivateNovNoteOpeningV1 {
         note.update(self.amount.to_be_bytes());
         note.update(self.blinding);
         note.update(recovery_ciphertext_digest);
+        note.update(self.nullifier_key_commitment);
         Ok(PrivateNovOutputV1 {
             note_commitment: note.finalize().into(),
             recovery_ciphertext_digest,
         })
     }
+}
+
+/// Domain separation on the existing wallet recovery seed. This creates no
+/// signing credential. The seed is retained by the wallet owner on restore.
+pub fn private_nov_nullifier_key_v1(
+    chain_id: u64,
+    genesis: &[u8; 32],
+    account: &AccountId,
+    recovery_seed: &[u8; 32],
+) -> Result<[u8; 32], PrivateNovInputError> {
+    if chain_id == 0 || *genesis == [0; 32] || *recovery_seed == [0; 32] {
+        return Err(PrivateNovInputError::Domain);
+    }
+    let account = account.as_bytes();
+    let mut h = Sha256::new();
+    h.update(NULLIFIER_SEED_DOMAIN);
+    h.update(chain_id.to_be_bytes());
+    h.update(genesis);
+    h.update([account.len() as u8]);
+    h.update(account);
+    h.update(recovery_seed);
+    Ok(h.finalize().into())
+}
+
+/// Sent to the payer only as part of the receiving account's signed claim.
+pub fn private_nov_nullifier_key_commitment_v1(key: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(NULLIFIER_KEY_DOMAIN);
+    h.update(key);
+    h.finalize().into()
+}
+
+/// The same output and secret always give the same identifier, independently
+/// of controller epochs and subsequent signing keys.
+pub fn private_nov_note_nullifier_v1(
+    chain_id: u64,
+    genesis: &[u8; 32],
+    output: &PrivateNovOutputV1,
+    key: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(NULLIFIER_DOMAIN);
+    h.update(chain_id.to_be_bytes());
+    h.update(genesis);
+    h.update(output.note_commitment);
+    h.update(key);
+    h.finalize().into()
 }
 
 /// No stable account ID, signing key, amount, fee or per-account nonce is a
@@ -182,7 +244,7 @@ pub struct PrivateNovPublicInputsV1 {
 
 /// Wallet-local opening, commitment and exact encrypted recovery body.
 pub struct PrivateNovNoteWitnessV1<'a> {
-    pub opening: &'a PrivateNovNoteOpeningV1,
+    pub opening: &'a PrivateNovNoteOpeningV2,
     pub output: PrivateNovOutputV1,
     pub recovery_ciphertext: &'a [u8],
 }
@@ -199,6 +261,7 @@ pub struct PrivateNovFeeOutputV1<'a> {
 /// Output roles are local to the wallet and must never be sent with the proof.
 pub struct PrivateNovPaymentWitnessV1<'a> {
     pub consumed: &'a [PrivateNovNoteWitnessV1<'a>],
+    pub input_nullifier_keys: &'a [&'a [u8; 32]],
     pub produced: &'a [PrivateNovNoteWitnessV1<'a>],
     pub recipient_index: usize,
     pub fee_outputs: &'a [PrivateNovFeeOutputV1<'a>],
@@ -271,6 +334,7 @@ impl PrivateNovPublicInputsV1 {
     ) -> Result<Vec<u8>, PrivateNovInputError> {
         let transcript = self.private_signing_bytes(intent)?;
         if witness.consumed.len() != self.nullifiers.len()
+            || witness.input_nullifier_keys.len() != self.nullifiers.len()
             || witness.produced.len() != self.outputs.len()
             || witness.recipient_index >= witness.produced.len()
         {
@@ -288,7 +352,12 @@ impl PrivateNovPublicInputsV1 {
         }
 
         let mut spent = BTreeSet::new();
-        for note in witness.consumed {
+        for ((note, key), identifier) in witness
+            .consumed
+            .iter()
+            .zip(witness.input_nullifier_keys)
+            .zip(&self.nullifiers)
+        {
             if note.opening.owner.as_bytes() != intent.payer
                 || !spent.insert(note.output.note_commitment)
                 || note
@@ -297,6 +366,14 @@ impl PrivateNovPublicInputsV1 {
                     != note.output
             {
                 return Err(PrivateNovInputError::Witness);
+            }
+            if **key == [0; 32]
+                || private_nov_nullifier_key_commitment_v1(key)
+                    != note.opening.nullifier_key_commitment
+                || private_nov_note_nullifier_v1(self.chain_id, &self.genesis, &note.output, key)
+                    != *identifier
+            {
+                return Err(PrivateNovInputError::Nullifier);
             }
         }
         for (index, (note, commitment)) in witness.produced.iter().zip(&self.outputs).enumerate() {
