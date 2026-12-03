@@ -2,6 +2,9 @@
 use crate::{AoemExecFacade, AoemExecSession, OpsWireOp, OpsWireV1Builder};
 use anyhow::{ensure, Context, Result};
 
+mod wallet;
+pub use wallet::{NovWalletInputPath, NovWalletPathBranch, NovWalletProofWitness};
+
 const SEMANTIC: &[u8] = b"compute.zk.nov_payment_verify_v1";
 const REQUEST_ID: &str = "novovm-nov-payment";
 const MAX_TRANSCRIPT: usize = 1024 * 1024;
