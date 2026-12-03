@@ -43,6 +43,22 @@ pub struct ApplicationEncodingError;
 type Result<T> = std::result::Result<T, ApplicationEncodingError>;
 
 impl ApplicationGrantSelectorV1 {
+    pub fn novonet_self_device(
+        chain_id: u64,
+        genesis: [u8; 32],
+        identity: UcaIdentityIdV1,
+        device_public_key: &[u8],
+    ) -> Self {
+        Self {
+            chain_id,
+            genesis,
+            identity,
+            application: Sha256::digest(b"NOVOVM/NOVONET/application/v1\0").into(),
+            service: Sha256::digest(b"NOVOVM/NOVONET/self-authorized-device/v1\0").into(),
+            device: Sha256::digest(device_public_key).into(),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.chain_id == 0
             || self.genesis == [0; 32]

@@ -7,7 +7,6 @@ use novovm_network::{
 };
 use novovm_protocol::{native_query::UcaIdentityIdV1, uca_application::ApplicationGrantSelectorV1};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{
     num::NonZeroU64,
     path::{Path, PathBuf},
@@ -15,9 +14,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::watch;
-
-const APPLICATION: &[u8] = b"NOVOVM/NOVONET/application/v1\0";
-const SELF_DEVICE_SCOPE: &[u8] = b"NOVOVM/NOVONET/self-authorized-device/v1\0";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,14 +57,7 @@ pub(crate) fn self_device_selector(
     identity: UcaIdentityIdV1,
     device_public_key: &[u8],
 ) -> ApplicationGrantSelectorV1 {
-    ApplicationGrantSelectorV1 {
-        chain_id,
-        genesis,
-        identity,
-        application: Sha256::digest(APPLICATION).into(),
-        service: Sha256::digest(SELF_DEVICE_SCOPE).into(),
-        device: Sha256::digest(device_public_key).into(),
-    }
+    ApplicationGrantSelectorV1::novonet_self_device(chain_id, genesis, identity, device_public_key)
 }
 
 fn evidence(

@@ -8,7 +8,13 @@ mod signer {
     use anyhow::{anyhow, ensure, Context, Result};
     use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
     use novovm_exec::{pq_signature::AoemMldsaParameterSet, AoemExecFacade, AoemExecOpenOptions};
-    use novovm_protocol::uca_registration::UcaRegistrationIntentV1;
+    use novovm_protocol::{
+        uca_application::{
+            ApplicationGrantActionV1, ApplicationGrantIntentV1, ApplicationGrantSelectorV1,
+            SignedApplicationGrantV1, APPLICATION_CONTEXT_V1,
+        },
+        uca_registration::UcaRegistrationIntentV1,
+    };
     use serde::Deserialize;
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -27,6 +33,7 @@ mod signer {
         runtime_sha256: String,
         probe_ports: [u16; 2],
         review: Option<Review>,
+        device_review: Option<DeviceReview>,
     }
 
     #[derive(Deserialize)]
@@ -35,6 +42,13 @@ mod signer {
         version: u8,
         execution_height: u64,
         intent: UcaRegistrationIntentV1,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DeviceReview {
+        intent: ApplicationGrantIntentV1,
+        device_public_key: Vec<u8>,
     }
 
     const DOMAIN: &[u8] = b"NOVOVM/Acode/UCA/backup/v1\0";
@@ -99,6 +113,10 @@ mod signer {
             request.chain_id != 0 && request.genesis != [0; 32],
             "missing chain scope"
         );
+        ensure!(
+            request.review.is_none() || request.device_review.is_none(),
+            "only one signing review is permitted"
+        );
         let library = directory.join("aoem_ffi.dll");
         ensure!(
             digest(&library)? == request.runtime_sha256,
@@ -124,7 +142,7 @@ mod signer {
             );
             Ok(key)
         };
-        if request.review.is_none() && !key_path.try_exists()? {
+        if request.review.is_none() && request.device_review.is_none() && !key_path.try_exists()? {
             if backup_path.try_exists()? {
                 let _ = unseal(&backup_path).context("recovering encrypted backup")?;
                 write_new(&key_path, &read(&backup_path, STORAGE_LIMIT)?)?;
@@ -177,6 +195,40 @@ mod signer {
                 review.execution_height,
             )?;
             write_new(&directory.join("signed.nuir"), &signed.encode()?)?;
+        }
+        if let Some(review) = request.device_review {
+            let intent = review.intent;
+            ensure!(
+                review.device_public_key.len() == PUBLIC_BYTES
+                    && review.device_public_key != public,
+                "a separate ML-DSA-65 device key is required"
+            );
+            ensure!(
+                intent.selector.identity.as_str() == identity
+                    && fingerprint == intent.issuer_key_ref
+                    && matches!(intent.action, ApplicationGrantActionV1::Authorize { .. })
+                    && intent.selector
+                        == ApplicationGrantSelectorV1::novonet_self_device(
+                            request.chain_id,
+                            request.genesis,
+                            intent.selector.identity.clone(),
+                            &review.device_public_key,
+                        ),
+                "wrong owner, action, or NOVONET device scope"
+            );
+            let message = intent.signing_bytes()?;
+            let signature = runtime
+                .sign(public, secret, &message, APPLICATION_CONTEXT_V1)
+                .map_err(|error| anyhow!("{error}"))?;
+            runtime
+                .verify(public, &message, APPLICATION_CONTEXT_V1, &signature)
+                .map_err(|error| anyhow!("{error}"))?;
+            let signed = SignedApplicationGrantV1 {
+                intent,
+                public_key: public.to_vec(),
+                signature,
+            };
+            write_new(&directory.join("signed.nuap"), &signed.encode()?)?;
         }
         Ok(
             json!({"identity":identity,"public_key_hex":hex(public),"backup_verified":true,
