@@ -45,7 +45,9 @@ pub use discovery::{
     verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
     ReceiptLocation, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
-pub use discovery::{CertifiedNovRecipientAuthority, InstalledNovRecipientState};
+pub use discovery::{
+    CertifiedNovRecipientAuthority, CertifiedNovSpendPaths, InstalledNovRecipientState,
+};
 #[cfg(any(windows, target_os = "linux"))]
 pub use discovery_bootstrap::run_discovery_bootstrap;
 mod observation;
