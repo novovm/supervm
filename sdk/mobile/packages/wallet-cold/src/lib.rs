@@ -1,11 +1,11 @@
 //! Offline review and command assembly for the canonical NOV spend.
 mod mobile;
 
-use novovm_protocol::private_nov::PrivateNovInputError;
 pub use novovm_protocol::private_nov::{
     PrivateNovFeeOutputV1, PrivateNovNoteWitnessV1, PrivateNovOutputV1, PrivateNovPaymentWitnessV1,
     PrivateNovPublicInputsV1, PRIVATE_NOV_SPEND_CONTEXT_V1,
 };
+use novovm_protocol::private_nov::{PrivateNovInputError, PrivateNovTransactionV1};
 use novovm_protocol::uca_spend::{spend_key_ref_v1, SpendEncodingError, SPEND_CONTEXT_V3};
 pub use novovm_protocol::uca_spend::{
     AssetSpendAuthorityV3, AssetSpendIntentV3, SignedAssetSpendV3,
@@ -134,6 +134,30 @@ impl ApprovedPayment {
             PRIVATE_NOV_SPEND_CONTEXT_V1,
             public_inputs.checked_private_signing_bytes(&self.0.intent, witness)?,
         ))
+    }
+
+    /// Carry the already-generated wallet proof into the native candidate.
+    /// Review the same private openings again before using their encrypted
+    /// recovery bodies. The network receives no signing message, signature,
+    /// account key, note opening or private output role.
+    pub fn assemble_private_payment(
+        self,
+        public_inputs: PrivateNovPublicInputsV1,
+        witness: &PrivateNovPaymentWitnessV1<'_>,
+        proof: &[u8],
+        max_transaction_bytes: usize,
+    ) -> Result<Vec<u8>, ReviewError> {
+        public_inputs.checked_private_signing_bytes(&self.0.intent, witness)?;
+        let candidate = PrivateNovTransactionV1 {
+            public: public_inputs,
+            recovery_ciphertexts: witness
+                .produced
+                .iter()
+                .map(|note| note.recovery_ciphertext)
+                .collect(),
+            proof,
+        };
+        Ok(candidate.encode(max_transaction_bytes)?)
     }
 
     /// Package a detached signature. The online wallet verifies it before submission.
