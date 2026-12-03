@@ -58,7 +58,7 @@ impl RpcLifecycle {
                 || {
                     json!({
                         "source_ref":Arc::as_ptr(batch) as usize,"index":index,"tx":hex(&id),
-                        "nonce":intent.nonce,"payer":hex(&intent.payer),"broadcast":broadcast
+                        "broadcast":broadcast
                     })
                 },
             );
@@ -258,8 +258,7 @@ impl RpcLifecycle {
                 || {
                     json!({
                         "source_ref":source_ref,"index":source_index,"tx":hex(&id),
-                        "nonce":nonce,"signer":hex(&signer),"parent_height":parent.height,
-                        "parent_root":hex(&parent.state_root),"parent_nonce":state.next_nonce()
+                        "parent_height":parent.height,"parent_root":hex(&parent.state_root)
                     })
                 },
             );

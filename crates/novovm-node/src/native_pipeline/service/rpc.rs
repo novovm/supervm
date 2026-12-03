@@ -1007,7 +1007,6 @@ impl RpcLifecycle {
                                     || {
                                         json!({"source_ref": Arc::as_ptr(batch) as usize,
                                         "index": index, "tx": hex(hash),
-                                        "position": format!("{:?}", entry.position),
                                         "parent_state_root": hex(&parent.state_root)})
                                     },
                                 );
@@ -1111,10 +1110,10 @@ impl RpcLifecycle {
                 self.nonce_window.as_ref().and_then(|(_, window)| {
                     window.iter().find_map(|hash| {
                         let entry = self.pending.get(hash)?;
-                        let (signer, nonce) = entry.asset_position()?;
+                        let (signer, _) = entry.asset_position()?;
                         (!self.nonces.values.contains_key(&signer)
                             && !nonce_after.is_some_and(|next| next.contains_key(&signer)))
-                        .then_some((*hash, nonce, signer))
+                        .then_some(*hash)
                     })
                 })
             })
@@ -1132,9 +1131,7 @@ impl RpcLifecycle {
                 "nonce_scan": self.nonce_scan, "selected": selected,
                 "budget_full": budget_full, "boundary": state.boundary,
                 "awaiting_admission": state.awaiting_admission, "pending": state.pending,
-                "first_unknown_nonce": first_unknown.map(|(hash, nonce, signer)|
-                    json!({"tx": hex(&hash), "actual": nonce, "expected": null,
-                        "signer": hex(&signer)}))})
+                "first_unknown_nonce_tx": first_unknown.as_ref().map(|hash| hex(hash))})
         });
     }
 
