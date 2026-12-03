@@ -51,6 +51,22 @@ impl IdentityAccessV1 {
         Ok(binding.proof_payload.as_slice().try_into()?)
     }
 
+    pub(crate) fn verify_registration_binding(
+        &self,
+        input: &OwnedStateInput,
+        public_key: &[u8],
+        intent_digest: NodeHash,
+    ) -> Result<()> {
+        let binding = self.original_binding(input, true)?;
+        ensure!(
+            binding.proof_type == UcaKeyProofType::NativeRegistrationV1
+                && binding.public_key == public_key
+                && binding.proof_payload.as_slice() == intent_digest,
+            "certified identity does not match the signed registration intent"
+        );
+        Ok(())
+    }
+
     pub(super) fn original_binding(
         &self,
         input: &OwnedStateInput,

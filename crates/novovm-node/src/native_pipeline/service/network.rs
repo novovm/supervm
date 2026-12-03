@@ -41,7 +41,8 @@ pub use discovery::{
     run_installed_public_read_snapshot, run_installed_uca_registration,
     serve_installed_public_read_snapshot, serve_installed_read_snapshot, sync_installed_chain,
     sync_installed_chain_with_identity, sync_installed_state, uca_number_proof,
-    verify_installed_receipt_proof, verify_installed_uca_authority, verify_installed_uca_execution,
+    verify_installed_receipt_proof, verify_installed_registration_evidence,
+    verify_installed_uca_authority, verify_installed_uca_execution,
     verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
     ReceiptLocation, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
