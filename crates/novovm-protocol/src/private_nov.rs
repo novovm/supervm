@@ -1,6 +1,7 @@
 //! Public inputs for an independent proof of a private NOV payment.
 //! A transcript digest authenticates neither the anchor nor the proof.
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use thiserror::Error;
 
 use crate::{native_query::AccountId, uca_spend::AssetSpendIntentV3};
@@ -23,6 +24,10 @@ pub enum PrivateNovInputError {
     Shape,
     #[error("private NOV authorization must be for a NOV payment on this chain")]
     Payment,
+    #[error("private NOV note witnesses do not match the approved payment")]
+    Witness,
+    #[error("private NOV amounts do not conserve value within the approved fee ceiling")]
+    Value,
     #[error("invalid private NOV note opening or recovery payload")]
     Note,
     #[error("invalid NOV viewing key or account authorization epoch")]
@@ -139,6 +144,40 @@ pub struct PrivateNovPublicInputsV1 {
     pub outputs: Vec<PrivateNovOutputV1>,
 }
 
+/// Wallet-local opening, commitment and exact encrypted recovery body.
+pub struct PrivateNovNoteWitnessV1<'a> {
+    pub opening: &'a PrivateNovNoteOpeningV1,
+    pub output: PrivateNovOutputV1,
+    pub recovery_ciphertext: &'a [u8],
+}
+
+/// One expected allocation from the selected fee policy. The caller and the
+/// proof must independently authenticate the policy and its destinations.
+pub struct PrivateNovFeeOutputV1<'a> {
+    pub index: usize,
+    pub recipient: &'a AccountId,
+    pub amount: u128,
+}
+
+/// Private inputs to a payment. Input order corresponds to nullifier order.
+/// Output roles are local to the wallet and must never be sent with the proof.
+pub struct PrivateNovPaymentWitnessV1<'a> {
+    pub consumed: &'a [PrivateNovNoteWitnessV1<'a>],
+    pub produced: &'a [PrivateNovNoteWitnessV1<'a>],
+    pub recipient_index: usize,
+    pub fee_outputs: &'a [PrivateNovFeeOutputV1<'a>],
+}
+
+fn amount_sum(values: impl IntoIterator<Item = u128>) -> (u128, u128) {
+    // Protocol-bounded note counts can exceed a single u128 in aggregate.
+    values
+        .into_iter()
+        .fold((0u128, 0u128), |(high, low), next| {
+            let (low, carry) = low.overflowing_add(next);
+            (high + u128::from(carry), low)
+        })
+}
+
 impl PrivateNovPublicInputsV1 {
     /// Canonical public-input digest for the prover and verifier. Order is
     /// significant. Counts are encoded as u8 after checking protocol bounds.
@@ -185,6 +224,72 @@ impl PrivateNovPublicInputsV1 {
             hash.update(output.recovery_ciphertext_digest);
         }
         Ok(hash.finalize().into())
+    }
+
+    /// Check the exact notes used to form a wallet-local signing request. This
+    /// is not a proof of chain membership, authorization or nullifier validity.
+    pub fn checked_private_signing_bytes(
+        &self,
+        intent: &AssetSpendIntentV3,
+        witness: &PrivateNovPaymentWitnessV1<'_>,
+    ) -> Result<Vec<u8>, PrivateNovInputError> {
+        let transcript = self.private_signing_bytes(intent)?;
+        if witness.consumed.len() != self.nullifiers.len()
+            || witness.produced.len() != self.outputs.len()
+            || witness.recipient_index >= witness.produced.len()
+        {
+            return Err(PrivateNovInputError::Witness);
+        }
+
+        let mut positions = vec![None; witness.produced.len()];
+        for fee in witness.fee_outputs {
+            let slot = positions
+                .get_mut(fee.index)
+                .ok_or(PrivateNovInputError::Witness)?;
+            if fee.index == witness.recipient_index || slot.replace(fee).is_some() {
+                return Err(PrivateNovInputError::Witness);
+            }
+        }
+
+        let mut spent = BTreeSet::new();
+        for note in witness.consumed {
+            if note.opening.owner.as_bytes() != intent.payer
+                || !spent.insert(note.output.note_commitment)
+                || note
+                    .opening
+                    .output(self.chain_id, &self.genesis, note.recovery_ciphertext)?
+                    != note.output
+            {
+                return Err(PrivateNovInputError::Witness);
+            }
+        }
+        for (index, (note, commitment)) in witness.produced.iter().zip(&self.outputs).enumerate() {
+            let opening = note.opening;
+            let owner = opening.owner.as_bytes();
+            let role_matches = match positions[index] {
+                Some(fee) => owner == fee.recipient.as_bytes() && opening.amount == fee.amount,
+                None if index == witness.recipient_index => {
+                    owner == intent.recipient && opening.amount == intent.amount
+                }
+                None => owner == intent.payer,
+            };
+            if !role_matches
+                || note.output != *commitment
+                || spent.contains(&commitment.note_commitment)
+                || opening.output(self.chain_id, &self.genesis, note.recovery_ciphertext)?
+                    != *commitment
+            {
+                return Err(PrivateNovInputError::Witness);
+            }
+        }
+
+        let (fee_high, fee) = amount_sum(witness.fee_outputs.iter().map(|fee| fee.amount));
+        let consumed = amount_sum(witness.consumed.iter().map(|note| note.opening.amount));
+        let produced = amount_sum(witness.produced.iter().map(|note| note.opening.amount));
+        if fee_high != 0 || fee > intent.max_fee || consumed != produced {
+            return Err(PrivateNovInputError::Value);
+        }
+        Ok(transcript)
     }
 
     /// Witness-only message under PRIVATE_NOV_SPEND_CONTEXT_V1. A prover must

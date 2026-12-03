@@ -8,7 +8,9 @@ use hpke::{
 };
 use novovm_exec::pq_signature::{AoemMldsaParameterSet, MldsaRuntime};
 pub use novovm_protocol::private_nov::{NovViewingKeyClaimV1, NOV_VIEWING_KEY_CONTEXT_V1};
-use novovm_protocol::{native_query::AccountId, uca_spend::spend_key_ref_v1};
+use novovm_protocol::{
+    native_query::AccountId, private_nov::PrivateNovNoteWitnessV1, uca_spend::spend_key_ref_v1,
+};
 use rand::{
     rngs::{OsRng, StdRng},
     SeedableRng, TryRngCore,
@@ -109,6 +111,16 @@ pub struct PreparedPrivateNote {
 }
 
 impl PreparedPrivateNote {
+    /// Local payment witness. Only the public output and ciphertext may leave
+    /// the protected wallet.
+    pub fn witness(&self) -> PrivateNovNoteWitnessV1<'_> {
+        PrivateNovNoteWitnessV1 {
+            opening: &self.opening,
+            output: self.output,
+            recovery_ciphertext: &self.recovery_ciphertext,
+        }
+    }
+
     /// For the local prover only. The network submits the output and ciphertext.
     pub fn opening(&self) -> &PrivateNovNoteOpeningV1 {
         &self.opening

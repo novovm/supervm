@@ -3,7 +3,8 @@ mod mobile;
 
 use novovm_protocol::private_nov::PrivateNovInputError;
 pub use novovm_protocol::private_nov::{
-    PrivateNovOutputV1, PrivateNovPublicInputsV1, PRIVATE_NOV_SPEND_CONTEXT_V1,
+    PrivateNovFeeOutputV1, PrivateNovNoteWitnessV1, PrivateNovOutputV1, PrivateNovPaymentWitnessV1,
+    PrivateNovPublicInputsV1, PRIVATE_NOV_SPEND_CONTEXT_V1,
 };
 use novovm_protocol::uca_spend::{spend_key_ref_v1, SpendEncodingError, SPEND_CONTEXT_V3};
 pub use novovm_protocol::uca_spend::{
@@ -127,10 +128,11 @@ impl ApprovedPayment {
     pub fn private_signing_request(
         &self,
         public_inputs: &PrivateNovPublicInputsV1,
+        witness: &PrivateNovPaymentWitnessV1<'_>,
     ) -> Result<(&'static [u8], Vec<u8>), ReviewError> {
         Ok((
             PRIVATE_NOV_SPEND_CONTEXT_V1,
-            public_inputs.private_signing_bytes(&self.0.intent)?,
+            public_inputs.checked_private_signing_bytes(&self.0.intent, witness)?,
         ))
     }
 

@@ -4,8 +4,8 @@ use novovm_wallet::{
     parse_nov_decimal, verify_signed_transfer, AssetSpendAuthorityV3, TransferRequest,
 };
 use novovm_wallet_cold::{
-    PrivateNovOutputV1, PrivateNovPublicInputsV1, ReviewScope, ReviewedPayment,
-    PRIVATE_NOV_SPEND_CONTEXT_V1,
+    PrivateNovFeeOutputV1, PrivateNovNoteWitnessV1, PrivateNovPaymentWitnessV1,
+    PrivateNovPublicInputsV1, ReviewScope, ReviewedPayment, PRIVATE_NOV_SPEND_CONTEXT_V1,
 };
 use std::{env, path::Path};
 
@@ -109,6 +109,86 @@ fn isolated_online_prepare_offline_review_sign_online_verify() -> Result<()> {
     let mut substituted = intent.clone();
     substituted.recipient = payer.to_vec();
     assert!(verify_signed_transfer(&verifier, &substituted, &signed).is_err());
+    let mut tampered = signed;
+    *tampered
+        .last_mut()
+        .context("signed payment cannot be empty")? ^= 1;
+    assert!(verify_signed_transfer(&verifier, &intent, &tampered).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires approved AOEM runtime and original genesis pin"]
+fn private_payment_signs_only_the_reviewed_conserving_notes() -> Result<()> {
+    use novovm_exec::pq_signature::MldsaKeyPair;
+    use novovm_protocol::{native_query::AccountId, uca_spend::spend_key_ref_v1};
+    use novovm_wallet::{
+        prepare_private_note, ExpectedNovRecipientAuthority, NovNoteViewingKeyV1,
+        NovViewingKeyClaimV1, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V1,
+    };
+
+    let (runtime, genesis) = qualified_wallet_runtime()?;
+    let signer = runtime.mldsa(AoemMldsaParameterSet::MlDsa65)?;
+    let chain_id = 91129655606029;
+    let payer_key = signer.generate_keypair()?;
+    let recipient_key = signer.generate_keypair()?;
+    let collector_key = signer.generate_keypair()?;
+    let account = |key: &MldsaKeyPair| spend_key_ref_v1(&key.public_key).map(AccountId::Bytes32);
+    let payer = account(&payer_key)?;
+    let recipient = account(&recipient_key)?;
+    let collector = account(&collector_key)?;
+    let note = |key: &MldsaKeyPair, amount: u128| {
+        let owner = account(key)?;
+        let view = NovNoteViewingKeyV1::generate()?;
+        let claim = NovViewingKeyClaimV1 {
+            chain_id,
+            genesis,
+            account: owner.clone(),
+            authorization_epoch: 1,
+            viewing_public_key: view.public_key(),
+        };
+        let signature = signer.sign(
+            &key.public_key,
+            &key.expanded_secret_key,
+            &claim.signing_bytes()?,
+            NOV_VIEWING_KEY_CONTEXT_V1,
+        )?;
+        prepare_private_note(
+            &signer,
+            &ExpectedNovRecipientAuthority {
+                chain_id,
+                genesis: &genesis,
+                account: &owner,
+                active: true,
+                authorization_epoch: 1,
+                management_key_ref: spend_key_ref_v1(&key.public_key)?,
+            },
+            &SignedNovViewingKey {
+                claim: &claim,
+                controller_public_key: &key.public_key,
+                signature: &signature,
+            },
+            amount,
+        )
+    };
+    let source = note(&payer_key, 111)?;
+    let incoming = note(&recipient_key, 100)?;
+    let change = note(&payer_key, 9)?;
+    let fee = note(&collector_key, 2)?;
+    // The output order carries no public recipient or fee role.
+    let produced = [change.witness(), fee.witness(), incoming.witness()];
+    let spent = [source.witness()];
+    let allocations = [PrivateNovFeeOutputV1 {
+        index: 1,
+        recipient: &collector,
+        amount: 2,
+    }];
+    let witness = PrivateNovPaymentWitnessV1 {
+        consumed: &spent,
+        produced: &produced,
+        recipient_index: 2,
+        fee_outputs: &allocations,
+    };
     let mut inputs = PrivateNovPublicInputsV1 {
         chain_id,
         genesis,
@@ -117,60 +197,148 @@ fn isolated_online_prepare_offline_review_sign_online_verify() -> Result<()> {
         anchor_state_root: [2; 32],
         effect_contract: [3; 32],
         nullifiers: vec![[4; 32]],
-        outputs: vec![PrivateNovOutputV1 {
-            note_commitment: [5; 32],
-            recovery_ciphertext_digest: [6; 32],
-        }],
+        outputs: produced.iter().map(|note| note.output).collect(),
     };
-    let approved = review()?.approve(&recipient, amount, fee)?;
-    let (private_context, private_message) = approved.private_signing_request(&inputs)?;
-    assert_eq!(private_context, PRIVATE_NOV_SPEND_CONTEXT_V1);
-    let private_signature = signer.sign(
-        &key.public_key,
-        &key.expanded_secret_key,
-        &private_message,
-        private_context,
+    let mut intent = TransferRequest {
+        chain_id,
+        genesis,
+        authority: AssetSpendAuthorityV3::Controller,
+        payer: payer.as_bytes().to_vec(),
+        recipient: recipient.as_bytes().to_vec(),
+        authorization_epoch: 1,
+        amount_base_units: 100,
+        max_fee_base_units: 2,
+        nonce: 0,
+        not_before_height: 5,
+        expires_at_height: 6,
+    }
+    .into_intent(&payer_key.public_key)?;
+
+    let approved = ReviewedPayment::import(
+        &intent.signing_bytes()?,
+        ReviewScope {
+            chain_id,
+            genesis,
+            payer: payer.as_bytes(),
+            public_key: &payer_key.public_key,
+        },
+    )?
+    .approve(recipient.as_bytes(), 100, 2)?;
+    let (context, message) = approved.private_signing_request(&inputs, &witness)?;
+    assert_eq!(context, PRIVATE_NOV_SPEND_CONTEXT_V1);
+    let signature = signer.sign(
+        &payer_key.public_key,
+        &payer_key.expanded_secret_key,
+        &message,
+        context,
     )?;
-    signer.verify(
-        &key.public_key,
-        &private_message,
-        private_context,
-        &private_signature,
-    )?;
+    let independent_verifier = runtime.mldsa(AoemMldsaParameterSet::MlDsa65)?;
+    independent_verifier.verify(&payer_key.public_key, &message, context, &signature)?;
+
     assert!(verify_signed_transfer(
-        &verifier,
+        &runtime.asset_spend_verifier()?,
         &intent,
-        &approved.assemble(private_signature.clone())?
+        &approved.assemble(signature.clone())?,
     )
     .is_err());
-    inputs.anchor_state_root = [7; 32];
-    let other_root_message = inputs.private_signing_bytes(&intent)?;
-    assert!(signer
-        .verify(
-            &key.public_key,
-            &other_root_message,
-            private_context,
-            &private_signature
+
+    let redirected = note(&collector_key, 9)?;
+    let redirected_outputs = [redirected.witness(), fee.witness(), incoming.witness()];
+    let original_change = std::mem::replace(&mut inputs.outputs[0], redirected.output);
+    assert!(inputs
+        .checked_private_signing_bytes(
+            &intent,
+            &PrivateNovPaymentWitnessV1 {
+                produced: &redirected_outputs,
+                ..witness
+            }
         )
         .is_err());
-    inputs.anchor_state_root = [2; 32];
-    inputs.outputs[0].recovery_ciphertext_digest = [8; 32];
-    let changed_recovery_message = inputs.private_signing_bytes(&intent)?;
-    assert!(signer
-        .verify(
-            &key.public_key,
-            &changed_recovery_message,
-            private_context,
-            &private_signature
-        )
-        .is_err());
-    inputs.nullifiers.push(inputs.nullifiers[0]);
+    inputs.outputs[0] = original_change;
+
+    let minted = note(&payer_key, 10)?;
+    let minted_outputs = [minted.witness(), fee.witness(), incoming.witness()];
+    inputs.outputs[0] = minted.output;
+    assert!(matches!(
+        inputs.checked_private_signing_bytes(
+            &intent,
+            &PrivateNovPaymentWitnessV1 {
+                produced: &minted_outputs,
+                ..witness
+            }
+        ),
+        Err(novovm_protocol::private_nov::PrivateNovInputError::Value)
+    ));
+    inputs.outputs[0] = original_change;
+
+    let oversized_source = note(&payer_key, u128::MAX)?;
+    let wrapping_source = note(&payer_key, 112)?;
+    let overflowing_spent = [oversized_source.witness(), wrapping_source.witness()];
+    inputs.nullifiers.push([9; 32]);
+    // The exact sum is 2^128 + 111, while the produced value is 111.
+    assert!(matches!(
+        inputs.checked_private_signing_bytes(
+            &intent,
+            &PrivateNovPaymentWitnessV1 {
+                consumed: &overflowing_spent,
+                ..witness
+            }
+        ),
+        Err(novovm_protocol::private_nov::PrivateNovInputError::Value)
+    ));
+    let repeated = [source.witness(), source.witness()];
+    assert!(matches!(
+        inputs.checked_private_signing_bytes(
+            &intent,
+            &PrivateNovPaymentWitnessV1 {
+                consumed: &repeated,
+                ..witness
+            }
+        ),
+        Err(novovm_protocol::private_nov::PrivateNovInputError::Witness)
+    ));
+    inputs.nullifiers[1] = inputs.nullifiers[0];
     assert!(inputs.private_signing_bytes(&intent).is_err());
-    let mut tampered = signed;
-    *tampered
-        .last_mut()
-        .context("signed payment cannot be empty")? ^= 1;
-    assert!(verify_signed_transfer(&verifier, &intent, &tampered).is_err());
+    inputs.nullifiers.pop();
+
+    intent.max_fee = 1;
+    assert!(matches!(
+        inputs.checked_private_signing_bytes(&intent, &witness),
+        Err(novovm_protocol::private_nov::PrivateNovInputError::Value)
+    ));
+    intent.max_fee = 2;
+
+    let changed_recovery = [
+        change.witness(),
+        fee.witness(),
+        PrivateNovNoteWitnessV1 {
+            recovery_ciphertext: &change.recovery_ciphertext,
+            ..incoming.witness()
+        },
+    ];
+    assert!(inputs
+        .checked_private_signing_bytes(
+            &intent,
+            &PrivateNovPaymentWitnessV1 {
+                produced: &changed_recovery,
+                ..witness
+            }
+        )
+        .is_err());
+    assert!(inputs
+        .checked_private_signing_bytes(
+            &intent,
+            &PrivateNovPaymentWitnessV1 {
+                recipient_index: 0,
+                ..witness
+            }
+        )
+        .is_err());
+    inputs.anchor_state_root = [7; 32];
+    let new_root = inputs.checked_private_signing_bytes(&intent, &witness)?;
+    assert!(independent_verifier
+        .verify(&payer_key.public_key, &new_root, context, &signature)
+        .is_err());
     Ok(())
 }
 
