@@ -1,10 +1,12 @@
 //! Native candidate records for an independently verified private payment batch.
 use super::*;
 use crate::native_pipeline::{
-    business::nov_privacy::note_state::{ExecutedPrivatePayments, PrivateNovBatchStatePlan},
+    business::nov_privacy::note_state::{
+        ExecutedPrivatePayments, PrivateNovBatchStatePlan, PrivateNovPaymentRules,
+    },
     state::{frontier::CaptureBudget, tree::StateNodeReader},
 };
-use novovm_exec::nov_payment_proof::{NovPaymentProofSession, NovPaymentVerificationGeometry};
+use novovm_exec::nov_payment_proof::NovPaymentProofSession;
 use novovm_protocol::private_nov::PrivateNovTransactionV1;
 
 /// Prepared proof-verified records. This archive grants no voting or finality
@@ -90,8 +92,7 @@ impl RecoveredPrivatePaymentArchive {
         &self,
         parent: &dyn StateNodeReader,
         verifier: &mut NovPaymentProofSession,
-        geometry: &NovPaymentVerificationGeometry<'_>,
-        authenticated_fee_policy: NodeHash,
+        rules: &PrivateNovPaymentRules<'_>,
         packet_budget: PacketBudget,
         capture_budget: CaptureBudget,
     ) -> Result<()> {
@@ -105,8 +106,7 @@ impl RecoveredPrivatePaymentArchive {
             "private payment replay has a different ordered plan"
         );
         let input = plan.capture(parent, capture_budget)?;
-        let executed =
-            payments.verify_and_stage(input, verifier, geometry, authenticated_fee_policy)?;
+        let executed = payments.verify_and_stage(input, verifier, rules)?;
         let replay = StagedPrivatePaymentArchive::from_executed(&executed, packet_budget)?;
         ensure!(
             replay.0.matches(&self.0),

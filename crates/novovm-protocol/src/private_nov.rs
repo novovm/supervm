@@ -18,6 +18,7 @@ const NULLIFIER_SEED_DOMAIN: &[u8] = b"NOVOVM/private-nullifier-seed/v1\0";
 const NULLIFIER_KEY_DOMAIN: &[u8] = b"NOVOVM/private-nullifier-key/v1\0";
 const NULLIFIER_DOMAIN: &[u8] = b"NOVOVM/private-note-nullifier/v1\0";
 const OWNER_DOMAIN: &[u8] = b"NOVOVM/private-note-owner/v1\0";
+const FEE_POLICY_DOMAIN: &[u8] = b"NOVOVM/private-payment/fee-policy/v1\0";
 const RECOVERY_DOMAIN: &[u8] = b"NOVOVM/private-recovery/v1\0";
 const NOTE_STATE_KEY_V1: &[u8] = b"NOVOVM/asset/private-note-state/v1\0";
 const SPENT_STATE_KEY_V1: &[u8] = b"NOVOVM/asset/private-nullifier-state/v1\0";
@@ -44,6 +45,8 @@ pub enum PrivateNovInputError {
     Nullifier,
     #[error("invalid private NOV transaction encoding or size")]
     Wire,
+    #[error("invalid private NOV fee policy")]
+    FeePolicy,
 }
 
 fn private_state_key(
@@ -138,12 +141,7 @@ pub struct PrivateNovNoteOpeningV2 {
 impl PrivateNovNoteOpeningV2 {
     /// Hidden owner reference used by the note commitment and spend circuit.
     pub fn owner_reference(&self) -> [u8; 32] {
-        let owner = self.owner.as_bytes();
-        let mut hash = Sha256::new();
-        hash.update(OWNER_DOMAIN);
-        hash.update([owner.len() as u8]);
-        hash.update(owner);
-        hash.finalize().into()
+        private_nov_owner_reference(&self.owner)
     }
 
     /// Derive the public output from its opening and exact ciphertext bytes.
@@ -180,6 +178,59 @@ impl PrivateNovNoteOpeningV2 {
             note_commitment: note.finalize().into(),
             recovery_ciphertext_digest,
         })
+    }
+}
+
+/// The proof uses the same account reference for note ownership and the vault.
+pub fn private_nov_owner_reference(account: &AccountId) -> [u8; 32] {
+    let owner = account.as_bytes();
+    Sha256::new()
+        .chain_update(OWNER_DOMAIN)
+        .chain_update([owner.len() as u8])
+        .chain_update(owner)
+        .finalize()
+        .into()
+}
+
+/// Public fee inputs committed by the complete NOV payment circuit.
+pub struct PrivateNovFeePolicyV1 {
+    pub vault: [u8; 32],
+    pub rate_bps: u16,
+    pub round_up: bool,
+    pub minimum: u128,
+    pub maximum: u128,
+}
+
+impl PrivateNovFeePolicyV1 {
+    /// Public input to the payment proof, with no payer or recipient data.
+    pub fn digest(
+        &self,
+        chain_id: u64,
+        genesis: &[u8; 32],
+        effect_contract: &[u8; 32],
+    ) -> Result<[u8; 32], PrivateNovInputError> {
+        if chain_id == 0 || *genesis == [0; 32] || *effect_contract == [0; 32] {
+            return Err(PrivateNovInputError::Domain);
+        }
+        if self.vault == [0; 32]
+            || !(1..=10_000).contains(&self.rate_bps)
+            || self.maximum == 0
+            || self.minimum > self.maximum
+        {
+            return Err(PrivateNovInputError::FeePolicy);
+        }
+        Ok(Sha256::new()
+            .chain_update(FEE_POLICY_DOMAIN)
+            .chain_update(chain_id.to_be_bytes())
+            .chain_update(genesis)
+            .chain_update(effect_contract)
+            .chain_update(self.vault)
+            .chain_update(self.rate_bps.to_be_bytes())
+            .chain_update([u8::from(self.round_up)])
+            .chain_update(self.minimum.to_be_bytes())
+            .chain_update(self.maximum.to_be_bytes())
+            .finalize()
+            .into())
     }
 }
 
@@ -434,5 +485,37 @@ impl PrivateNovPublicInputsV1 {
             .map_err(|_| PrivateNovInputError::Payment)?;
         bytes.extend_from_slice(&self.digest()?);
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod fee_policy_tests {
+    use super::*;
+
+    #[test]
+    fn fee_digest_matches_the_independently_verified_k19_payment() {
+        let mut policy = PrivateNovFeePolicyV1 {
+            vault: private_nov_owner_reference(&AccountId::Bytes32([0x23; 32])),
+            rate_bps: 200,
+            round_up: false,
+            minimum: 0,
+            maximum: 1_000,
+        };
+        let genesis = [0x1a; 32];
+        let effect = [0x43; 32];
+        let expected = [
+            186, 157, 100, 142, 234, 3, 164, 105, 61, 138, 144, 118, 56, 91, 195, 128, 158, 123,
+            252, 1, 33, 145, 148, 54, 90, 73, 56, 21, 231, 88, 18, 95,
+        ];
+        assert_eq!(policy.digest(31, &genesis, &effect), Ok(expected));
+        assert_ne!(policy.digest(32, &genesis, &effect), Ok(expected));
+        assert_ne!(policy.digest(31, &genesis, &[0x44; 32]), Ok(expected));
+        policy.round_up = true;
+        assert_ne!(policy.digest(31, &genesis, &effect), Ok(expected));
+        policy.maximum = 0;
+        assert_eq!(
+            policy.digest(31, &genesis, &effect),
+            Err(PrivateNovInputError::FeePolicy)
+        );
     }
 }

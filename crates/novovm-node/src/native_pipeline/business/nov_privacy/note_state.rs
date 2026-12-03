@@ -2,6 +2,10 @@
 //! authenticate the complete payment proof before staging these effects.
 
 use crate::native_pipeline::{
+    business::{
+        direct_nov_fee::{DirectNovFeePolicy, FeeRoundingV2},
+        nov_transfer_batch,
+    },
     execution::plan::{
         BatchContext, BatchPlan, OwnedBatchInput, PlanBudget, UnpublishedBatchEffects,
     },
@@ -15,9 +19,11 @@ use crate::native_pipeline::{
 };
 use anyhow::{ensure, Context, Result};
 use novovm_exec::nov_payment_proof::{NovPaymentProofSession, NovPaymentVerificationGeometry};
+use novovm_protocol::native_query::AccountId;
 use novovm_protocol::private_nov::{
-    private_note_state_key_v1, private_nullifier_state_key_v1, PrivateNovNoteWitnessV1,
-    PrivateNovPublicInputsV1, PrivateNovTransactionV1,
+    private_note_state_key_v1, private_nov_owner_reference, private_nullifier_state_key_v1,
+    PrivateNovFeePolicyV1, PrivateNovNoteWitnessV1, PrivateNovPublicInputsV1,
+    PrivateNovTransactionV1,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -33,6 +39,89 @@ pub fn payment_receipt_codec() -> NodeHash {
 pub(crate) fn is_payment_profile(context: &BatchContext) -> bool {
     context.business_program == payment_program_id()
         && context.receipt_codec == payment_receipt_codec()
+}
+
+/// Resolved rules for the private payment program. The authenticated execution
+/// context must commit these same rules before any candidate can use them.
+pub struct PrivateNovPaymentRules<'a> {
+    effect_contract: NodeHash,
+    fee: PrivateNovFeePolicyV1,
+    geometry: NovPaymentVerificationGeometry<'a>,
+}
+
+impl<'a> PrivateNovPaymentRules<'a> {
+    pub fn new(
+        direct_policy: &DirectNovFeePolicy,
+        vault: &AccountId,
+        geometry: NovPaymentVerificationGeometry<'a>,
+    ) -> Result<Self> {
+        // The existing effect contract already binds every field of the
+        // resolved fee policy, including economic parameters outside the proof.
+        let direct_effect = nov_transfer_batch::effect_contract(direct_policy)?;
+        let amount = direct_policy
+            .amount_fee_v3
+            .as_ref()
+            .context("private NOV payments require the proportional amount policy")?;
+        ensure!(
+            matches!(geometry.payer_bytes, 20 | 32)
+                && matches!(geometry.recipient_bytes, 20 | 32)
+                && (1..=32).contains(&geometry.input_path_depths.len())
+                && (1..=16).contains(&geometry.outputs)
+                && geometry
+                    .input_path_depths
+                    .iter()
+                    .chain(&geometry.controller_depths)
+                    .all(|&depth| depth <= 256),
+            "unsupported private NOV payment proof geometry"
+        );
+        let fee = PrivateNovFeePolicyV1 {
+            vault: private_nov_owner_reference(vault),
+            rate_bps: amount.rate_bps.try_into()?,
+            round_up: amount.rounding == FeeRoundingV2::Ceil,
+            minimum: amount.minimum_fee_units,
+            maximum: amount.maximum_fee_units,
+        };
+        let mut digest = Sha256::new()
+            .chain_update(b"novovm/native-nov/private-note-payment-effects/v1\0")
+            .chain_update(payment_program_id())
+            .chain_update(payment_receipt_codec())
+            .chain_update(direct_effect)
+            .chain_update(fee.vault)
+            .chain_update([
+                geometry.payer_bytes,
+                geometry.recipient_bytes,
+                geometry.input_path_depths.len() as u8,
+                geometry.outputs,
+            ]);
+        for depth in geometry
+            .input_path_depths
+            .iter()
+            .chain(&geometry.controller_depths)
+        {
+            digest.update(depth.to_be_bytes());
+        }
+        Ok(Self {
+            effect_contract: digest.finalize().into(),
+            fee,
+            geometry,
+        })
+    }
+
+    pub fn effect_contract(&self) -> NodeHash {
+        self.effect_contract
+    }
+
+    fn fee_digest_for(&self, context: &BatchContext) -> Result<NodeHash> {
+        ensure!(
+            is_payment_profile(context) && context.effect_contract == self.effect_contract,
+            "private NOV proof rules differ from the authenticated effect contract"
+        );
+        Ok(self.fee.digest(
+            context.chain_id,
+            &context.genesis_config_commitment,
+            &self.effect_contract,
+        )?)
+    }
 }
 
 /// Receipt contains the public payment commitment only. The enclosing ordered
@@ -190,13 +279,14 @@ impl PrivateNovBatchStatePlan {
         self,
         input: OwnedBatchInput,
         verifier: &mut NovPaymentProofSession,
-        geometry: &NovPaymentVerificationGeometry<'_>,
-        authenticated_fee_policy: NodeHash,
+        rules: &PrivateNovPaymentRules<'_>,
     ) -> Result<ExecutedPrivatePayments> {
         ensure!(
             input.plan().commitment() == self.batch_commitment,
             "private NOV capture differs from the admitted ordered batch"
         );
+        let fee_digest = rules.fee_digest_for(input.plan().context())?;
+        let geometry = &rules.geometry;
         ensure!(
             self.payments
                 .iter()
@@ -220,7 +310,7 @@ impl PrivateNovBatchStatePlan {
                 .get(payment.proof_offset..)
                 .context("private NOV proof outside the captured transaction")?;
             verifier
-                .verify(geometry, payment.digest, authenticated_fee_policy, proof)
+                .verify(geometry, payment.digest, fee_digest, proof)
                 .with_context(|| format!("private NOV proof at candidate position {index}"))?;
         }
         let effects = input.stage(&self.writes)?;
