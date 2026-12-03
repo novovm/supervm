@@ -433,6 +433,9 @@ try {
     [PSCustomObject]@{ package = 'novovm-relay'; binary = 'supervm-relay'; features = @('iroh-transport', 'tls-transport'); default_features = $true },
     [PSCustomObject]@{ package = 'novovmctl'; binary = 'novovmctl'; features = @($ctlFeatures); default_features = $true }
   )
+  if ($windowsPackage) {
+    $buildContracts += [PSCustomObject]@{ package = 'novovm-exec'; binary = 'novovm-uca-signer'; features = @(); default_features = $true }
+  }
   $bins = @($buildContracts | ForEach-Object binary)
   $metadataOutput = @(cargo metadata --locked --no-deps --format-version 1)
   if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed; package identities cannot be verified.' }
