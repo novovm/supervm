@@ -6,6 +6,9 @@ use thiserror::Error;
 
 use crate::{native_query::AccountId, uca_spend::AssetSpendIntentV3};
 
+mod transaction;
+pub use transaction::PrivateNovTransactionV1;
+
 pub const NOV_VIEWING_KEY_CONTEXT_V2: &[u8] = b"NOVOVM/asset/NOV-viewing-key/v2";
 const VIEWING_KEY_HEADER: &[u8; 5] = b"NVVK\x02";
 pub const PRIVATE_NOV_SPEND_CONTEXT_V1: &[u8] = b"NOVOVM/asset/NOV-private-spend/v1";
@@ -39,6 +42,8 @@ pub enum PrivateNovInputError {
     ViewingKey,
     #[error("private NOV input uses a different nullifier key or identifier")]
     Nullifier,
+    #[error("invalid private NOV transaction encoding or size")]
+    Wire,
 }
 
 fn private_state_key(
@@ -160,10 +165,7 @@ impl PrivateNovNoteOpeningV2 {
             return Err(PrivateNovInputError::Note);
         }
 
-        let mut recovery = Sha256::new();
-        recovery.update(RECOVERY_DOMAIN);
-        recovery.update(recovery_ciphertext);
-        let recovery_ciphertext_digest: [u8; 32] = recovery.finalize().into();
+        let recovery_ciphertext_digest = recovery_digest(recovery_ciphertext);
 
         let mut note = Sha256::new();
         note.update(NOTE_DOMAIN);
@@ -179,6 +181,13 @@ impl PrivateNovNoteOpeningV2 {
             recovery_ciphertext_digest,
         })
     }
+}
+
+fn recovery_digest(ciphertext: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(RECOVERY_DOMAIN);
+    hash.update(ciphertext);
+    hash.finalize().into()
 }
 
 /// Domain separation on the existing wallet recovery seed. This creates no
