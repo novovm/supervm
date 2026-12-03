@@ -2690,14 +2690,17 @@ name = "novovm-wallet"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hpke",
  "novovm-aoem-crypto",
  "novovm-exec",
  "novovm-node",
  "novovm-protocol",
  "novovm-sdk-mobile-ffi",
  "novovm-wallet-cold",
+ "rand 0.9.3",
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]

@@ -235,3 +235,122 @@ fn recovery_opening_must_match_the_committed_note_and_selected_account() -> Resu
     );
     Ok(())
 }
+
+#[test]
+fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Result<()> {
+    use hpke::{kem::X25519HkdfSha256, Kem, Serializable};
+    use novovm_protocol::native_query::AccountId;
+    use novovm_wallet::{prepare_private_note, recover_private_note, NovNoteViewingKeyV1};
+
+    let chain_id = 7;
+    let genesis = [0x31; 32];
+    let owner = AccountId::Bytes32([0x42; 32]);
+    let view = NovNoteViewingKeyV1::generate()?;
+    let outgoing = prepare_private_note(chain_id, &genesis, owner.clone(), view.public_key(), 72)?;
+    let second = prepare_private_note(chain_id, &genesis, owner.clone(), view.public_key(), 72)?;
+    assert_ne!(outgoing.output, second.output);
+    assert_ne!(outgoing.opening().blinding, second.opening().blinding);
+    assert_eq!(
+        outgoing.recovery_ciphertext.len(),
+        second.recovery_ciphertext.len()
+    );
+    let short_owner = AccountId::Bytes20([0x42; 20]);
+    let short_note = prepare_private_note(
+        chain_id,
+        &genesis,
+        short_owner.clone(),
+        view.public_key(),
+        72,
+    )?;
+    assert_eq!(
+        outgoing.recovery_ciphertext.len(),
+        short_note.recovery_ciphertext.len()
+    );
+    assert!(recover_private_note(
+        chain_id,
+        &genesis,
+        &short_owner,
+        &view,
+        &outgoing.output,
+        &outgoing.recovery_ciphertext,
+    )
+    .is_err());
+    assert_eq!(
+        recover_private_note(
+            chain_id,
+            &genesis,
+            &short_owner,
+            &view,
+            &short_note.output,
+            &short_note.recovery_ciphertext,
+        )?
+        .amount,
+        72
+    );
+    let restored = NovNoteViewingKeyV1::restore(view.protected_seed())?;
+    let recovered = recover_private_note(
+        chain_id,
+        &genesis,
+        &owner,
+        &restored,
+        &outgoing.output,
+        &outgoing.recovery_ciphertext,
+    )?;
+    assert_eq!(recovered.amount, 72);
+    assert_eq!(recovered.blinding, outgoing.opening().blinding);
+
+    let wrong_key = NovNoteViewingKeyV1::generate()?;
+    assert!(recover_private_note(
+        chain_id,
+        &genesis,
+        &owner,
+        &wrong_key,
+        &outgoing.output,
+        &outgoing.recovery_ciphertext,
+    )
+    .is_err());
+    assert!(recover_private_note(
+        chain_id + 1,
+        &genesis,
+        &owner,
+        &view,
+        &outgoing.output,
+        &outgoing.recovery_ciphertext,
+    )
+    .is_err());
+    assert!(recover_private_note(
+        chain_id,
+        &genesis,
+        &owner,
+        &view,
+        &outgoing.output,
+        &second.recovery_ciphertext,
+    )
+    .is_err());
+    let mut tampered = outgoing.recovery_ciphertext.clone();
+    *tampered.last_mut().context("nonempty NOV note envelope")? ^= 1;
+    assert!(recover_private_note(
+        chain_id,
+        &genesis,
+        &owner,
+        &view,
+        &outgoing.output,
+        &tampered,
+    )
+    .is_err());
+
+    let legacy_public = X25519HkdfSha256::derive_keypair(view.protected_seed().as_ref()).1;
+    assert_ne!(legacy_public.to_bytes().as_slice(), &view.public_key());
+    let mut foreign_envelope = outgoing.recovery_ciphertext.clone();
+    foreign_envelope[..8].copy_from_slice(b"NVHPKE01");
+    assert!(recover_private_note(
+        chain_id,
+        &genesis,
+        &owner,
+        &view,
+        &outgoing.output,
+        &foreign_envelope,
+    )
+    .is_err());
+    Ok(())
+}
