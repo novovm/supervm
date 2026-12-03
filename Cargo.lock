@@ -2962,6 +2962,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sha3",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

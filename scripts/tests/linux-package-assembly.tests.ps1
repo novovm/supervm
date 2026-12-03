@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 $windowsPackage = $Target -eq 'x86_64-pc-windows-msvc'
 $platform = if ($windowsPackage) { 'windows' } else { 'linux' }
 $platformId = "$platform-x86_64"
+$expectedBinaryCount = if ($windowsPackage) { 11 } else { 10 }
 $coreName = if ($windowsPackage) { 'aoem_ffi.dll' } else { 'libaoem_ffi.so' }
 $binarySuffix = if ($windowsPackage) { '.exe' } else { '' }
 $source = (Resolve-Path (Join-Path $PSScriptRoot '../novovm-package-product-linux.ps1')).Path
@@ -91,7 +92,7 @@ function rustup {
 function cargo {
   $global:LASTEXITCODE = 0
   if ($args[0] -eq 'metadata') {
-    @{packages=@(@('novovm-node', 'novovm-relay', 'novovmctl') | ForEach-Object {
+    @{packages=@(@('novovm-node', 'novovm-relay', 'novovmctl', 'novovm-exec') | ForEach-Object {
       @{name=$_;id="path+file://fixture#$_@0.1.0"}
     })} | ConvertTo-Json -Depth 4 -Compress
     return
@@ -278,7 +279,7 @@ if (Test-Path -LiteralPath (Join-Path $output $unlistedShared)) {
 }
 Write-Output "PASS: $Target rejects unlisted platform files and edited AOEM bytes and copies only approved shared configuration"
 $manifest = Get-Content -LiteralPath (Join-Path $output 'release-manifest.json') -Raw | ConvertFrom-Json
-if ($manifest.git_commit -ne $fixtureState.commit -or $fixtureState.buildCalls -ne 10 -or
+if ($manifest.git_commit -ne $fixtureState.commit -or $fixtureState.buildCalls -ne $expectedBinaryCount -or
     $manifest.aoem_runtime.sha256 -ne $coreSha -or $manifest.native_release_http_listener -ne $false) {
   throw 'Package manifest, build count or native boundary differs from inputs'
 }
@@ -306,7 +307,7 @@ if ($windowsPackage -and [IO.Path]::DirectorySeparatorChar -eq '\' -and
   throw 'Windows assembly must exercise the real Rust extended canonical path report'
 }
 $expectedScope = if ($windowsPackage) { 'novovm_unified_windows_release_v1' } else { 'novovm_unified_linux_release_v3' }
-if ($manifest.scope -ne $expectedScope -or $manifest.target -ne $Target -or $manifest.build_contracts.Count -ne 10 -or
+if ($manifest.scope -ne $expectedScope -or $manifest.target -ne $Target -or $manifest.build_contracts.Count -ne $expectedBinaryCount -or
     $manifest.deployment.auto_start -ne $false -or $manifest.deployment.new_chain_created -ne $false -or
     $manifest.deployment.existing_services_modified -ne $false -or $manifest.deployment.services_configured -ne $false -or
     $manifest.capabilities.service_settlement_to_provider_uca -ne 'unavailable' -or
@@ -364,6 +365,7 @@ foreach ($file in @(Get-ChildItem (Join-Path $output 'config') -File -Recurse) +
   if ([IO.File]::ReadAllText($file.FullName).Contains("`r")) { throw 'Linux template contains CR' }
 }
 if (!(Test-Path (Join-Path $output "bin/novovm-native-client$binarySuffix"))) { throw 'Native client missing' }
+if ($windowsPackage -and !(Test-Path (Join-Path $output 'bin/novovm-uca-signer.exe'))) { throw 'Windows isolated UCA signer missing' }
 $managerConfig = Get-Content -LiteralPath (Join-Path $output 'config/unified-node.json.example') -Raw | ConvertFrom-Json
 if ($managerConfig.schema_version -ne 1 -or $managerConfig.services.Count -ne 0 -or
     $managerConfig.expected_release_manifest_sha256 -notlike 'REVIEW_*') {
@@ -835,4 +837,4 @@ if ($fixtureState.buildCalls -ne $buildCallsBefore -or (Test-Path -LiteralPath (
   throw 'Invalid base issuance invoked Cargo or published a release'
 }
 Write-Output "PASS: $Target base issuance rejects altered manifest, wrong target and edited payload before build or publication"
-Write-Output "PASS: original unified assembly (10 binary contracts), verification-only runtime preflight plus 7 failure propagation cases, manifest, checksums, original resources, unconfigured management, explicit duplex default, WSS-mainchain retirement and changed-hardlink rejection. Synthetic artifacts only; retained: $fixture"
+Write-Output "PASS: original unified assembly ($expectedBinaryCount binary contracts), verification-only runtime preflight plus 7 failure propagation cases, manifest, checksums, original resources, unconfigured management, explicit duplex default, WSS-mainchain retirement and changed-hardlink rejection. Synthetic artifacts only; retained: $fixture"

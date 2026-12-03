@@ -236,6 +236,12 @@ if ($Action -eq 'RegisterAcode') {
             throw 'Acode trust directory must not be redirected.'
         }
     }
+    $signer = 'bin/novovm-uca-signer.exe'
+    $hasSigner = @($manifest.artifacts | Where-Object { $_.path -ceq $signer }).Count -gt 0
+    if ($hasSigner) {
+        $files[$signer] = Get-ArtifactPin $manifest $signer
+        Assert-ClientFile $root $signer $files[$signer]
+    }
     $release = Join-Path $target $manifestHash.ToLowerInvariant()
     Install-ClientFiles $root $release $files
     $descriptor = [ordered]@{
@@ -245,20 +251,31 @@ if ($Action -eq 'RegisterAcode') {
         client = @{ path = (Join-Path $release $entryPoint); sha256 = $files[$entryPoint] }
         discovery_profile = @{ path = (Join-Path $release $profileEntry); sha256 = $profilePin }
     }
-    $config = Join-Path $target 'uca-registration.json'
-    if ((Test-Path -LiteralPath $config) -and
-        ((Get-Item -LiteralPath $config -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw 'Acode trust descriptor must not be redirected.'
+    $descriptors = [ordered]@{ 'uca-registration.json' = $descriptor }
+    if ($hasSigner) {
+        $descriptors['uca-signer.json'] = @{
+            version = 1
+            signer = @{ path = (Join-Path $release $signer); sha256 = $files[$signer].ToLowerInvariant() }
+            runtime = @{ path = (Join-Path $release $runtime); sha256 = $files[$runtime].ToLowerInvariant() }
+        }
     }
-    $temporary = $config + '.pending.' + [guid]::NewGuid().ToString('N')
-    try {
-        $descriptor | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $temporary -Encoding utf8NoBOM
-        [IO.File]::Move($temporary, $config, $true)
-    } finally {
-        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary }
+    foreach ($entry in $descriptors.GetEnumerator()) {
+        $file = Join-Path $target $entry.Key
+        if ((Test-Path -LiteralPath $file) -and
+            ((Get-Item -LiteralPath $file -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Acode trust descriptor must not be redirected.'
+        }
+        $tempDescriptor = $file + '.pending.' + [guid]::NewGuid().ToString('N')
+        try {
+            $entry.Value | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $tempDescriptor -Encoding utf8NoBOM
+            [IO.File]::Move($tempDescriptor, $file, $true)
+        } finally {
+            if (Test-Path -LiteralPath $tempDescriptor) { Remove-Item -LiteralPath $tempDescriptor }
+        }
     }
     [pscustomobject]@{ action = 'register_acode'; chain_id = $descriptor.chain_id;
-        descriptor = $config; release_manifest_sha256 = $manifestHash.ToLowerInvariant() } | ConvertTo-Json
+        descriptor = (Join-Path $target 'uca-registration.json'); signer_registered = $hasSigner;
+        release_manifest_sha256 = $manifestHash.ToLowerInvariant() } | ConvertTo-Json
     return
 }
 

@@ -1,0 +1,198 @@
+#[cfg(not(windows))]
+fn main() {
+    std::process::exit(1);
+}
+
+#[cfg(windows)]
+mod signer {
+    use anyhow::{anyhow, ensure, Context, Result};
+    use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
+    use novovm_exec::{pq_signature::AoemMldsaParameterSet, AoemExecFacade, AoemExecOpenOptions};
+    use novovm_protocol::uca_registration::UcaRegistrationIntentV1;
+    use serde::Deserialize;
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs::{self, OpenOptions},
+        io::{Read, Write},
+        path::{Path, PathBuf},
+    };
+    use zeroize::Zeroizing;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        chain_id: u64,
+        genesis: [u8; 32],
+        runtime_sha256: String,
+        probe_ports: [u16; 2],
+        review: Option<Review>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Review {
+        version: u8,
+        execution_height: u64,
+        intent: UcaRegistrationIntentV1,
+    }
+
+    const DOMAIN: &[u8] = b"NOVOVM/Acode/UCA/backup/v1\0";
+    const PUBLIC_BYTES: usize = 1952;
+    const SECRET_BYTES: usize = 4032;
+    const STORAGE_LIMIT: u64 = 16 * 1024;
+
+    fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(limit + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            !bytes.is_empty() && bytes.len() as u64 <= limit,
+            "invalid input size"
+        );
+        Ok(bytes)
+    }
+
+    fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    fn digest(path: &Path) -> Result<String> {
+        let mut hash = Sha256::new();
+        std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    pub fn run() -> Result<()> {
+        // Verify the effective Windows token and the actual loopback firewall before opening a key.
+
+        let mut args = std::env::args_os().skip(1);
+        let directory = PathBuf::from(args.next().context("request directory required")?);
+        ensure!(
+            directory.is_absolute() && args.next().is_none(),
+            "invalid request directory"
+        );
+        let result = process(&directory);
+        let receipt = match result {
+            Ok(data) => json!({"ok":true,"data":data}),
+            Err(error) => json!({"ok":false,"error":format!("{error:#}")}),
+        };
+        write_new(
+            &directory.join("response.json"),
+            &serde_json::to_vec(&receipt)?,
+        )
+    }
+
+    fn process(directory: &Path) -> Result<Value> {
+        let request: Request =
+            serde_json::from_slice(&read(&directory.join("request.json"), STORAGE_LIMIT)?)?;
+        super::windows::require_isolation(request.probe_ports)?;
+        ensure!(
+            request.chain_id != 0 && request.genesis != [0; 32],
+            "missing chain scope"
+        );
+        let library = directory.join("aoem_ffi.dll");
+        ensure!(
+            digest(&library)? == request.runtime_sha256,
+            "untrusted AOEM runtime"
+        );
+        let facade = AoemExecFacade::open(&library, AoemExecOpenOptions::default())?;
+        let runtime = facade.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+        ensure!(
+            digest(&library)? == request.runtime_sha256,
+            "AOEM runtime changed"
+        );
+        let vault = directory.parent().context("missing vault directory")?;
+        let key_path = vault.join("identity.protected");
+        let backup_path = vault.join("identity.backup");
+        let scope = [DOMAIN, &request.chain_id.to_be_bytes(), &request.genesis].concat();
+
+        // Keep the recovered key in zeroizing memory. No secret leaves the worker.
+        let unseal = |path: &Path| -> Result<Zeroizing<Vec<u8>>> {
+            let key = novovm_exec::windows_custody::unprotect(&read(path, STORAGE_LIMIT)?)?;
+            ensure!(
+                key.len() == scope.len() + PUBLIC_BYTES + SECRET_BYTES && key.starts_with(&scope),
+                "invalid vault binding"
+            );
+            Ok(key)
+        };
+        if request.review.is_none() && !key_path.try_exists()? {
+            if backup_path.try_exists()? {
+                let _ = unseal(&backup_path).context("recovering encrypted backup")?;
+                write_new(&key_path, &read(&backup_path, STORAGE_LIMIT)?)?;
+            } else {
+                let pair = runtime.generate_keypair().map_err(|e| anyhow!("{e}"))?;
+                let mut material = Zeroizing::new(scope.clone());
+                material.extend_from_slice(&pair.public_key);
+                material.extend_from_slice(&pair.expanded_secret_key);
+                write_new(
+                    &backup_path,
+                    &novovm_exec::windows_custody::protect(&material)?,
+                )?;
+                write_new(
+                    &key_path,
+                    &novovm_exec::windows_custody::protect(&material)?,
+                )?;
+            }
+        }
+        let key = unseal(&key_path).context("opening protected identity")?;
+        let restored = unseal(&backup_path).context("recovering encrypted backup")?;
+        let (public, secret) = key[scope.len()..].split_at(PUBLIC_BYTES);
+        let (restored_public, restored_secret) = restored[scope.len()..].split_at(PUBLIC_BYTES);
+        ensure!(restored_public == public, "recovered public key differs");
+        let challenge = digest(&directory.join("request.json"))?;
+        let context = b"NOVOVM/Acode/UCA/backup-check/v1";
+        let signature = runtime
+            .sign(
+                restored_public,
+                restored_secret,
+                challenge.as_bytes(),
+                context,
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+        runtime
+            .verify(public, challenge.as_bytes(), context, &signature)
+            .map_err(|e| anyhow!("{e}"))?;
+        let fingerprint = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, public);
+        let identity = format!("uca:{}", hex(&fingerprint));
+        if let Some(review) = request.review {
+            ensure!(
+                review.version == 1 && review.intent.identity.as_str() == identity,
+                "wrong identity in signing request"
+            );
+            let signed = facade.sign_uca_registration_v1(
+                review.intent,
+                public,
+                secret,
+                request.chain_id,
+                request.genesis,
+                review.execution_height,
+            )?;
+            write_new(&directory.join("signed.nuir"), &signed.encode()?)?;
+        }
+        Ok(
+            json!({"identity":identity,"public_key_hex":hex(public),"backup_verified":true,
+            "appcontainer":true,"network_blocked":true}),
+        )
+    }
+}
+
+#[cfg(windows)]
+#[path = "uca_signer/windows.rs"]
+mod windows;
+
+#[cfg(windows)]
+fn main() {
+    if let Err(error) = signer::run() {
+        eprintln!("Isolated UCA signer: {error:#}");
+        std::process::exit(1);
+    }
+}

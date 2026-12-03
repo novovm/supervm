@@ -11,6 +11,8 @@ use std::time::Instant;
 
 mod ingress_codec;
 pub mod pq_signature;
+#[cfg(windows)]
+pub mod windows_custody;
 pub mod resident;
 mod semantic_compute;
 mod semantic_graph_v3;

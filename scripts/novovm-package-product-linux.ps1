@@ -468,8 +468,11 @@ try {
     [PSCustomObject]@{ package = 'novovm-relay'; binary = 'supervm-relay'; features = @('iroh-transport', 'tls-transport'); default_features = $true },
     [PSCustomObject]@{ package = 'novovmctl'; binary = 'novovmctl'; features = @($ctlFeatures); default_features = $true }
   )
+  if ($windowsPackage) {
+    $buildContracts += [PSCustomObject]@{ package = 'novovm-exec'; binary = 'novovm-uca-signer'; features = @(); default_features = $true }
+  }
   if ($WindowsAcodeClientOnly) {
-    $buildContracts = @($buildContracts | Where-Object binary -in @('novovm-native-client', 'novovmctl'))
+    $buildContracts = @($buildContracts | Where-Object binary -in @('novovm-native-client', 'novovmctl', 'novovm-uca-signer'))
   }
   $bins = @($buildContracts | ForEach-Object binary)
   $metadataOutput = @(cargo metadata --locked --no-deps --format-version 1)
@@ -579,6 +582,11 @@ try {
     Copy-Item -LiteralPath $executables['novovm-native-client'] -Destination $binary
     if ((Get-FileHash -LiteralPath $binary).Hash -ne $executableHashes['novovm-native-client']) {
       throw 'Native Client changed during packaging.'
+    }
+    $signer = Join-Path $stage 'bin/novovm-uca-signer.exe'
+    Copy-Item -LiteralPath $executables['novovm-uca-signer'] -Destination $signer
+    if ((Get-FileHash -LiteralPath $signer).Hash -ne $executableHashes['novovm-uca-signer']) {
+      throw 'Isolated UCA signer changed during packaging.'
     }
     $coreBin = Join-Path $aoemPlatform 'core/bin'
     $stagedCore = Join-Path $stage 'aoem/windows/core/bin'
