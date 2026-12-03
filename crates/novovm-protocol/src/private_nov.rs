@@ -1,0 +1,115 @@
+//! Public inputs for an independent proof of a private NOV payment.
+//! A transcript digest authenticates neither the anchor nor the proof.
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::uca_spend::AssetSpendIntentV3;
+
+pub const PRIVATE_NOV_SPEND_CONTEXT_V1: &[u8] = b"NOVOVM/asset/NOV-private-spend/v1";
+const PUBLIC_INPUT_DOMAIN: &[u8] = b"NOVOVM/asset/private-payment-public-inputs/v1\0";
+const MAX_INPUTS: usize = 32;
+const MAX_OUTPUTS: usize = 16;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PrivateNovInputError {
+    #[error("invalid private NOV chain, anchor or execution policy")]
+    Domain,
+    #[error("invalid or repeated private NOV nullifier or output")]
+    Shape,
+    #[error("private NOV authorization must be for a NOV payment on this chain")]
+    Payment,
+}
+
+/// The commitment hides the note. The ciphertext digest binds the recovery
+/// payload to that same output. The proof must check the note opening and
+/// recipient independently of this public structure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrivateNovOutputV1 {
+    pub note_commitment: [u8; 32],
+    pub recovery_ciphertext_digest: [u8; 32],
+}
+
+/// No stable account ID, signing key, amount, fee or per-account nonce is a
+/// public input. Consensus must authenticate the anchor and enforce freshness,
+/// current authorization and nullifier uniqueness against the current parent.
+pub struct PrivateNovPublicInputsV1 {
+    pub chain_id: u64,
+    pub genesis: [u8; 32],
+    pub anchor_height: u64,
+    pub anchor_block_hash: [u8; 32],
+    pub anchor_state_root: [u8; 32],
+    pub effect_contract: [u8; 32],
+    pub nullifiers: Vec<[u8; 32]>,
+    pub outputs: Vec<PrivateNovOutputV1>,
+}
+
+impl PrivateNovPublicInputsV1 {
+    /// Canonical public-input digest for the prover and verifier. Order is
+    /// significant. Counts are encoded as u8 after checking protocol bounds.
+    pub fn digest(&self) -> Result<[u8; 32], PrivateNovInputError> {
+        if self.chain_id == 0
+            || self.genesis == [0; 32]
+            || self.anchor_block_hash == [0; 32]
+            || self.anchor_state_root == [0; 32]
+            || self.effect_contract == [0; 32]
+        {
+            return Err(PrivateNovInputError::Domain);
+        }
+        if !(1..=MAX_INPUTS).contains(&self.nullifiers.len())
+            || !(1..=MAX_OUTPUTS).contains(&self.outputs.len())
+        {
+            return Err(PrivateNovInputError::Shape);
+        }
+        let mut hash = Sha256::new();
+        hash.update(PUBLIC_INPUT_DOMAIN);
+        hash.update(self.chain_id.to_be_bytes());
+        hash.update(self.genesis);
+        hash.update(self.anchor_height.to_be_bytes());
+        hash.update(self.anchor_block_hash);
+        hash.update(self.anchor_state_root);
+        hash.update(self.effect_contract);
+        hash.update([self.nullifiers.len() as u8]);
+        for (index, nullifier) in self.nullifiers.iter().enumerate() {
+            if *nullifier == [0; 32] || self.nullifiers[..index].contains(nullifier) {
+                return Err(PrivateNovInputError::Shape);
+            }
+            hash.update(nullifier);
+        }
+        hash.update([self.outputs.len() as u8]);
+        for (index, output) in self.outputs.iter().enumerate() {
+            if output.note_commitment == [0; 32]
+                || output.recovery_ciphertext_digest == [0; 32]
+                || self.outputs[..index]
+                    .iter()
+                    .any(|prior| prior.note_commitment == output.note_commitment)
+            {
+                return Err(PrivateNovInputError::Shape);
+            }
+            hash.update(output.note_commitment);
+            hash.update(output.recovery_ciphertext_digest);
+        }
+        Ok(hash.finalize().into())
+    }
+
+    /// Witness-only message under PRIVATE_NOV_SPEND_CONTEXT_V1. A prover must
+    /// verify ML-DSA-65 over these exact bytes and enforce that the hidden intent
+    /// matches the note transition before exposing the public digest.
+    pub fn private_signing_bytes(
+        &self,
+        intent: &AssetSpendIntentV3,
+    ) -> Result<Vec<u8>, PrivateNovInputError> {
+        if intent.chain_id != self.chain_id
+            || intent.genesis != self.genesis
+            || intent.amount == 0
+            || intent.authority_update.is_some()
+            || intent.recipient_creation.is_some()
+        {
+            return Err(PrivateNovInputError::Payment);
+        }
+        let mut bytes = intent
+            .signing_bytes()
+            .map_err(|_| PrivateNovInputError::Payment)?;
+        bytes.extend_from_slice(&self.digest()?);
+        Ok(bytes)
+    }
+}

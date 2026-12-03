@@ -1,6 +1,10 @@
 //! Offline review and command assembly for the canonical NOV spend.
 mod mobile;
 
+use novovm_protocol::private_nov::PrivateNovInputError;
+pub use novovm_protocol::private_nov::{
+    PrivateNovOutputV1, PrivateNovPublicInputsV1, PRIVATE_NOV_SPEND_CONTEXT_V1,
+};
 use novovm_protocol::uca_spend::{spend_key_ref_v1, SpendEncodingError, SPEND_CONTEXT_V3};
 pub use novovm_protocol::uca_spend::{
     AssetSpendAuthorityV3, AssetSpendIntentV3, SignedAssetSpendV3,
@@ -12,6 +16,8 @@ use thiserror::Error;
 pub enum ReviewError {
     #[error(transparent)]
     Encoding(#[from] SpendEncodingError),
+    #[error(transparent)]
+    PrivateInput(#[from] PrivateNovInputError),
     #[error("payment uses the wrong chain, payer or asset signing key")]
     AccountScope,
     #[error("expected a canonical ordinary NOV transfer")]
@@ -113,6 +119,19 @@ impl ApprovedPayment {
     /// The protected signing owner receives the context and message separately.
     pub fn signing_request(&self) -> (&'static [u8], &[u8]) {
         (SPEND_CONTEXT_V3, &self.0.transcript)
+    }
+
+    /// Prepare the reviewed payment for the private proof. The message and the
+    /// resulting signature are prover witnesses and must stay on the wallet.
+    /// This does not construct a network transaction.
+    pub fn private_signing_request(
+        &self,
+        public_inputs: &PrivateNovPublicInputsV1,
+    ) -> Result<(&'static [u8], Vec<u8>), ReviewError> {
+        Ok((
+            PRIVATE_NOV_SPEND_CONTEXT_V1,
+            public_inputs.private_signing_bytes(&self.0.intent)?,
+        ))
     }
 
     /// Package a detached signature. The online wallet verifies it before submission.

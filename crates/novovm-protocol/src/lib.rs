@@ -16,6 +16,7 @@ pub mod native_nonce;
 pub mod native_parent_nonce;
 pub mod native_query;
 pub mod native_treasury;
+pub mod private_nov;
 pub mod protocol_catalog;
 pub mod tx_wire;
 pub mod uca_application;

@@ -3,7 +3,10 @@ use novovm_aoem_crypto::{AoemCrypto, AoemMldsaParameterSet};
 use novovm_wallet::{
     parse_nov_decimal, verify_signed_transfer, AssetSpendAuthorityV3, TransferRequest,
 };
-use novovm_wallet_cold::{ReviewScope, ReviewedPayment};
+use novovm_wallet_cold::{
+    PrivateNovOutputV1, PrivateNovPublicInputsV1, ReviewScope, ReviewedPayment,
+    PRIVATE_NOV_SPEND_CONTEXT_V1,
+};
 use std::{env, path::Path};
 
 #[test]
@@ -102,6 +105,63 @@ fn isolated_online_prepare_offline_review_sign_online_verify() -> Result<()> {
     let mut substituted = intent.clone();
     substituted.recipient = payer.to_vec();
     assert!(verify_signed_transfer(&verifier, &substituted, &signed).is_err());
+    let mut inputs = PrivateNovPublicInputsV1 {
+        chain_id,
+        genesis,
+        anchor_height: 4,
+        anchor_block_hash: [1; 32],
+        anchor_state_root: [2; 32],
+        effect_contract: [3; 32],
+        nullifiers: vec![[4; 32]],
+        outputs: vec![PrivateNovOutputV1 {
+            note_commitment: [5; 32],
+            recovery_ciphertext_digest: [6; 32],
+        }],
+    };
+    let approved = review()?.approve(&recipient, amount, fee)?;
+    let (private_context, private_message) = approved.private_signing_request(&inputs)?;
+    assert_eq!(private_context, PRIVATE_NOV_SPEND_CONTEXT_V1);
+    let private_signature = signer.sign(
+        &key.public_key,
+        &key.expanded_secret_key,
+        &private_message,
+        private_context,
+    )?;
+    signer.verify(
+        &key.public_key,
+        &private_message,
+        private_context,
+        &private_signature,
+    )?;
+    assert!(verify_signed_transfer(
+        &verifier,
+        &intent,
+        &approved.assemble(private_signature.clone())?
+    )
+    .is_err());
+    inputs.anchor_state_root = [7; 32];
+    let other_root_message = inputs.private_signing_bytes(&intent)?;
+    assert!(signer
+        .verify(
+            &key.public_key,
+            &other_root_message,
+            private_context,
+            &private_signature
+        )
+        .is_err());
+    inputs.anchor_state_root = [2; 32];
+    inputs.outputs[0].recovery_ciphertext_digest = [8; 32];
+    let changed_recovery_message = inputs.private_signing_bytes(&intent)?;
+    assert!(signer
+        .verify(
+            &key.public_key,
+            &changed_recovery_message,
+            private_context,
+            &private_signature
+        )
+        .is_err());
+    inputs.nullifiers.push(inputs.nullifiers[0]);
+    assert!(inputs.private_signing_bytes(&intent).is_err());
     let mut tampered = signed;
     *tampered
         .last_mut()
