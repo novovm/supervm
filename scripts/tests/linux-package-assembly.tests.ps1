@@ -717,6 +717,13 @@ if (!$windowsPackage) {
       !(Test-Path -LiteralPath (Join-Path $bundle 'resources/scripts/linux/install-novovm-client.py'))) {
     throw 'Linux Client discovery bytes or installer missing'
   }
+  $readInstaller = 'scripts/linux/install-novovm-certified-read-role.py'
+  $packagedReadInstaller = Join-Path $bundle "resources/$readInstaller"
+  if (!(Test-Path -LiteralPath $packagedReadInstaller) -or
+      (Get-FileHash -LiteralPath $packagedReadInstaller).Hash -cne
+        (Get-FileHash -LiteralPath (Join-Path $repo $readInstaller)).Hash) {
+    throw 'Linux certified read-role installer is missing or differs from the reviewed source'
+  }
   Write-Output 'PASS: pinned Linux discovery profile, original AOEM, bootstrap locator and user installer'
 
 }
