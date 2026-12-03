@@ -19,7 +19,8 @@ pub use novovm_node::native_pipeline::service::client::{
     NativeApplicationClient, PreparedApplicationInput, PreparedQuery,
 };
 pub use novovm_node::native_pipeline::service::network::{
-    verify_installed_receipt_proof, InstalledNovRecipientState,
+    verify_installed_private_payment_archive, verify_installed_receipt_proof,
+    InstalledNovRecipientState,
 };
 pub use novovm_protocol::native_query::{Answer, AssetState, Balance, ReceiptState, Response};
 

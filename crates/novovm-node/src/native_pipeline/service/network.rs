@@ -47,7 +47,8 @@ pub use discovery::{
     ReceiptLocation, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use discovery::{
-    CertifiedNovRecipientAuthority, CertifiedNovSpendPaths, InstalledNovRecipientState,
+    verify_installed_private_payment_archive, CertifiedNovRecipientAuthority,
+    CertifiedNovSpendPaths, InstalledNovRecipientState,
 };
 #[cfg(any(windows, target_os = "linux"))]
 pub use discovery_bootstrap::run_discovery_bootstrap;

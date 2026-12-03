@@ -1,33 +1,135 @@
 //! Private wallet lookup against the installed, independently verified cache.
 //! The account address is not sent to the synchronization peer.
 use super::{
-    cached_header_paths, checkpoint_root_in, minimum_checkpoint, profile_base,
-    read_installed_profile,
+    cached_header_paths, checkpoint_root, checkpoint_root_in, installed_chain_profile,
+    minimum_checkpoint, profile_base, read_installed_profile,
     read_snapshot::{plain_directory, read_cache_file, SnapshotNodes},
-    state_tip_readiness, validate_parent, wall_ms, FinalityVerifier, MinimumFinalizedCheckpoint,
-    ParentPoint,
+    state_tip_readiness, validate_parent, verify_cached_header, verify_through_minimum, wall_ms,
+    FinalityVerifier, MinimumFinalizedCheckpoint, ParentPoint,
 };
 use crate::native_pipeline::{
     business::{
-        nov_privacy::note_state::{check_private_nov_parent, read_private_nov_input_paths},
+        nov_privacy::note_state::{
+            check_private_nov_parent, is_payment_profile, read_private_nov_input_paths,
+            PrivateNovPaymentRules,
+        },
         quoted_transfer::Account,
         uca_spend_state::read_account_authority_with,
     },
     consensus::statement::finalized_header,
-    state::tree::{read_state_value, read_state_value_with_path, StateMembershipBranchV1},
+    persistence::{DetachedCandidateArchive, PacketBudget, StorageDomain},
+    service::rpc::hex,
+    state::{
+        frontier::CaptureBudget,
+        tree::{read_state_value, read_state_value_with_path, StateMembershipBranchV1},
+    },
 };
 use anyhow::{ensure, Context, Result};
-use novovm_exec::nov_payment_proof::{NovPaymentVerificationGeometry, NovWalletPathBranch};
+use novovm_exec::nov_payment_proof::{
+    NovPaymentProofSession, NovPaymentVerificationGeometry, NovWalletPathBranch,
+};
 use novovm_protocol::{
     native_query::AccountId,
     private_nov::{PrivateNovNoteWitnessV1, PrivateNovPublicInputsV1},
     uca_spend::{AssetSpendAuthorityV3, AssetSpendIntentV3},
 };
-use novovm_relay::transport_identity::load_transport_verifier;
+use novovm_relay::transport_identity::{
+    load_qualified_facade_and_verifier, load_transport_verifier,
+};
 use std::{
     io,
     path::{Path, PathBuf},
 };
+
+/// Verify the private payment archive for one finalized height. Read the local
+/// header cache and explicitly selected detached database without opening a
+/// voting store or publishing a head.
+pub fn verify_installed_private_payment_archive(
+    profile_path: &Path,
+    profile_sha256: &str,
+    archive_path: &Path,
+    height: u64,
+    rules: &PrivateNovPaymentRules<'_>,
+    packet_budget: PacketBudget,
+    capture_budget: CaptureBudget,
+) -> Result<serde_json::Value> {
+    let (profile, domain, anchor) = installed_chain_profile(profile_path, Some(profile_sha256))?;
+    ensure!(
+        height > anchor.height,
+        "private payment height precedes cached successors"
+    );
+    let minimum = minimum_checkpoint(&profile);
+    let cache = checkpoint_root(&profile, anchor)?;
+    let history = cached_header_paths(&cache)?;
+    let library = profile_base(profile_path)?
+        .join(&profile.library)
+        .canonicalize()?;
+    let (facade, signatures) =
+        load_qualified_facade_and_verifier(&library, &profile.library_sha256)?;
+    let verifier = FinalityVerifier::new(&domain, signatures);
+    let mut parent = anchor;
+    for (&number, path) in history.range(..height) {
+        parent = verify_cached_header(&verifier, parent, number, path, minimum)?;
+    }
+    ensure!(
+        parent.height.checked_add(1) == Some(height),
+        "private payment parent is not synchronized"
+    );
+    let path = history
+        .get(&height)
+        .context("private payment header is not synchronized")?;
+    let header = verifier.verify_header(
+        &read_cache_file(path, finalized_header::MAX_BYTES)?,
+        &parent,
+    )?;
+    let point = header.point();
+    if let Some(pin) = minimum {
+        pin.check(point)?;
+    }
+    verify_through_minimum(
+        &verifier,
+        &history,
+        point,
+        minimum,
+        "private NOV payment evidence",
+    )?;
+    ensure!(
+        is_payment_profile(header.execution_context())
+            && header.execution_context().effect_contract == rules.effect_contract(),
+        "certified block does not use these private NOV payment rules"
+    );
+
+    let store = DetachedCandidateArchive::open(
+        archive_path,
+        StorageDomain {
+            chain_id: domain.chain_id,
+            genesis_config_commitment: domain.genesis,
+            protocol_commitment: domain.protocol,
+        },
+    )?;
+    let candidate = store
+        .read_private_payment(header.candidate_id(), packet_budget)?
+        .context("certified private payment candidate is missing from the archive")?;
+    candidate.bind_certified_header(&header)?;
+    let nodes = SnapshotNodes::proof_source(cache.join("state-nodes"))?;
+    candidate.verify_replay(
+        &nodes,
+        &mut NovPaymentProofSession::new(&facade)?,
+        rules,
+        packet_budget,
+        capture_budget,
+    )?;
+    Ok(serde_json::json!({
+        "kind": "certified_private_nov_execution",
+        "chain_id": domain.chain_id,
+        "height": height,
+        "block_hash": hex(&point.block_hash),
+        "state_root": hex(&point.state_root),
+        "receipt_batch_commitment": hex(&point.receipt_batch_commitment),
+        "candidate_id": hex(&header.candidate_id()),
+        "transaction_count": header.transaction_count(),
+    }))
+}
 
 /// A retained read-only client. The existing follower remains the sole writer.
 pub struct InstalledNovRecipientState {

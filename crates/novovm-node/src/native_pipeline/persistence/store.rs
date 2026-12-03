@@ -272,16 +272,26 @@ impl DetachedCandidateArchive {
     }
 
     pub(crate) fn read(&self, id: NodeHash) -> Result<Option<StoredCandidate>> {
-        StoredCandidate::load(id, PacketBudget::default(), |keys| {
-            self.database
-                .multi_get(
-                    keys.iter()
-                        .map(|key| [self.prefix.as_slice(), key.as_slice()].concat()),
-                )
-                .into_iter()
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(Into::into)
-        })
+        StoredCandidate::load(id, PacketBudget::default(), |keys| self.read_relative(keys))
+    }
+
+    pub(crate) fn read_private_payment(
+        &self,
+        id: NodeHash,
+        budget: PacketBudget,
+    ) -> Result<Option<RecoveredPrivatePaymentArchive>> {
+        RecoveredPrivatePaymentArchive::load(id, budget, |keys| self.read_relative(keys))
+    }
+
+    fn read_relative(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+        self.database
+            .multi_get(
+                keys.iter()
+                    .map(|key| [self.prefix.as_slice(), key.as_slice()].concat()),
+            )
+            .into_iter()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 }
 

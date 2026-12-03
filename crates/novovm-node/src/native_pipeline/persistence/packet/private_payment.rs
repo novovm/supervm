@@ -86,6 +86,14 @@ impl RecoveredPrivatePaymentArchive {
             .ok()
     }
 
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn bind_certified_header(
+        &self,
+        header: &crate::native_pipeline::consensus::statement::finalized_header::VerifiedHeader,
+    ) -> Result<()> {
+        header.check_recovered_candidate(&self.0)
+    }
+
     /// Execute from independently authenticated parent nodes using the same
     /// native proof and atomic note write path as first execution.
     pub fn verify_replay(
