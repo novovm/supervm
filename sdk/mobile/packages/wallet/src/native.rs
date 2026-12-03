@@ -1,19 +1,17 @@
 //! Uses the application's retained, already authenticated native client.
 //! This module never dials a peer or owns a second endpoint.
-use crate::AssetSpendIntentV3;
+use crate::{prove_local_private_payment, AssetSpendIntentV3, PrivateNovProofPaths};
 use anyhow::{anyhow, Result};
-use novovm_exec::nov_payment_proof::{
-    NovPaymentProofSession, NovWalletInputPath, NovWalletProofWitness,
-};
+use novovm_exec::nov_payment_proof::NovPaymentProofSession;
 use novovm_exec::uca_spend::SignatureCheckedAssetSpendV3;
 use novovm_node::native_pipeline::business::nov_privacy::note_state::PrivateNovPaymentRules;
 use novovm_protocol::native_query::{AccountId, AssetReadIntentV2, Query};
 use novovm_protocol::private_nov::{PrivateNovPaymentWitnessV1, PrivateNovPublicInputsV1};
-use novovm_protocol::uca_spend::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
 use novovm_protocol::uca_spend_batch::{AssetSpendBatchLimitsV3, AssetSpendBatchV3};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use zeroize::Zeroizing;
+
+pub use crate::PrivateNovPaymentApproval;
 
 pub use novovm_node::native_pipeline::service::client::{
     NativeApplicationClient, PreparedApplicationInput, PreparedQuery,
@@ -82,14 +80,6 @@ pub fn prepare_private_note_from_installed_state(
     crate::prepare_private_note(verifier, &expected, recipient, amount)
 }
 
-/// The protected wallet signed the reviewed private payment in its private
-/// payment signature context. No signing key is passed to the proof backend.
-pub struct PrivateNovPaymentApproval<'a> {
-    pub intent: &'a AssetSpendIntentV3,
-    pub public_key: &'a [u8; MLDSA65_PUBLIC_KEY_BYTES],
-    pub signature: &'a [u8; MLDSA65_SIGNATURE_BYTES],
-}
-
 /// Generate the wallet proof using only the local verified follower cache.
 /// This returns proof bytes with no transport or submission side effect.
 pub fn prove_private_payment_from_installed_state(
@@ -102,36 +92,23 @@ pub fn prove_private_payment_from_installed_state(
     column_bytes: NonZeroUsize,
 ) -> Result<Vec<u8>> {
     let (geometry, fee) = rules.wallet_parameters(public)?;
-    let signed_message =
-        Zeroizing::new(public.checked_private_signing_bytes(approval.intent, payment)?);
     let paths = resolver.read_private_spend_proof_paths(
         public,
         approval.intent,
         payment.consumed,
         geometry,
     )?;
-    let inputs: Vec<_> = payment
-        .input_nullifier_keys
-        .iter()
-        .zip(&paths.notes)
-        .map(|(&nullifier_seed, state_path)| NovWalletInputPath {
-            nullifier_seed,
-            state_path,
-        })
-        .collect();
-    prover.prove_wallet(
-        geometry,
+    prove_local_private_payment(
+        prover,
         public,
-        fee,
-        &NovWalletProofWitness {
-            public_key: approval.public_key,
-            signature: approval.signature,
-            signed_message: &signed_message,
-            payment,
-            inputs: &inputs,
+        (geometry, fee),
+        approval,
+        payment,
+        &PrivateNovProofPaths {
+            notes: &paths.notes,
             controller_recovery: paths.controller_recovery,
-            controller_length_path: &paths.controller_length,
-            controller_page_path: &paths.controller_page,
+            controller_length: &paths.controller_length,
+            controller_page: &paths.controller_page,
         },
         column_bytes,
     )

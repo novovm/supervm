@@ -1,7 +1,11 @@
 //! NOV payment details and authenticated native wallet operations.
 mod mobile;
+mod private_payment;
 mod private_recovery;
 
+pub use private_payment::{
+    prove_local_private_payment, PrivateNovPaymentApproval, PrivateNovProofPaths,
+};
 pub use private_recovery::{
     prepare_private_note, recover_private_note, ExpectedNovRecipientAuthority, NovNoteViewingKeyV1,
     NovViewingKeyClaimV2, PreparedPrivateNote, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V2,
