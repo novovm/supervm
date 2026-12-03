@@ -7,11 +7,12 @@ use super::{
     state_tip_readiness, validate_parent, verify_cached_header, verify_through_minimum, wall_ms,
     FinalityVerifier, MinimumFinalizedCheckpoint, ParentPoint,
 };
+pub use crate::native_pipeline::business::nov_privacy::note_state::PrivateNovSpendPaths as CertifiedNovSpendPaths;
 use crate::native_pipeline::{
     business::{
         nov_privacy::note_state::{
             check_private_nov_parent, is_payment_profile, read_private_nov_input_paths,
-            PrivateNovPaymentRules,
+            read_private_nov_spend_proof_paths, PrivateNovPaymentRules,
         },
         quoted_transfer::Account,
         uca_spend_state::read_account_authority_with,
@@ -21,17 +22,15 @@ use crate::native_pipeline::{
     service::rpc::hex,
     state::{
         frontier::CaptureBudget,
-        tree::{read_state_value, read_state_value_with_path, StateMembershipBranchV1},
+        tree::{read_state_value, StateMembershipBranchV1},
     },
 };
 use anyhow::{ensure, Context, Result};
-use novovm_exec::nov_payment_proof::{
-    NovPaymentProofSession, NovPaymentVerificationGeometry, NovWalletPathBranch,
-};
+use novovm_exec::nov_payment_proof::{NovPaymentProofSession, NovPaymentVerificationGeometry};
 use novovm_protocol::{
     native_query::AccountId,
     private_nov::{PrivateNovNoteWitnessV1, PrivateNovPublicInputsV1},
-    uca_spend::{AssetSpendAuthorityV3, AssetSpendIntentV3},
+    uca_spend::AssetSpendIntentV3,
 };
 use novovm_relay::transport_identity::{
     load_qualified_facade_and_verifier, load_transport_verifier,
@@ -157,14 +156,6 @@ pub struct CertifiedNovRecipientAuthority {
     pub management_key_ref: [u8; 32],
 }
 
-/// Wallet-local paths at one certified state root, padded to the proof profile.
-pub struct CertifiedNovSpendPaths {
-    pub notes: Vec<Vec<Option<NovWalletPathBranch>>>,
-    pub controller_length: Vec<Option<NovWalletPathBranch>>,
-    pub controller_page: Vec<Option<NovWalletPathBranch>>,
-    pub controller_recovery: Option<[u8; 32]>,
-}
-
 impl InstalledNovRecipientState {
     pub fn open(profile_path: &Path, profile_sha256: &str, state_dir: &Path) -> Result<Self> {
         let profile = read_installed_profile(profile_path, Some(profile_sha256))?;
@@ -258,6 +249,12 @@ impl InstalledNovRecipientState {
         public: &PrivateNovPublicInputsV1,
         consumed: &[PrivateNovNoteWitnessV1<'_>],
     ) -> Result<Vec<Vec<StateMembershipBranchV1>>> {
+        self.refresh_private_spend_anchor(public)?;
+        check_private_nov_parent(&self.nodes, self.tip.state_root, public)?;
+        read_private_nov_input_paths(&self.nodes, public, consumed)
+    }
+
+    fn refresh_private_spend_anchor(&mut self, public: &PrivateNovPublicInputsV1) -> Result<()> {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
         ensure!(
@@ -268,12 +265,10 @@ impl InstalledNovRecipientState {
                 && public.anchor_state_root == self.tip.state_root,
             "private NOV anchor does not match the latest verified local head"
         );
-        check_private_nov_parent(&self.nodes, self.tip.state_root, public)?;
-        read_private_nov_input_paths(&self.nodes, public, consumed)
+        Ok(())
     }
 
-    /// Collect the notes and the exact canonical controller pages from the same
-    /// installed state root. The proof still checks the signature and all paths.
+    /// Collect the notes and exact controller pages from the installed cache.
     pub fn read_private_spend_proof_paths(
         &mut self,
         public: &PrivateNovPublicInputsV1,
@@ -281,51 +276,8 @@ impl InstalledNovRecipientState {
         consumed: &[PrivateNovNoteWitnessV1<'_>],
         geometry: &NovPaymentVerificationGeometry<'_>,
     ) -> Result<CertifiedNovSpendPaths> {
-        intent.validate()?;
-        ensure!(
-            intent.authority == AssetSpendAuthorityV3::Controller
-                && intent.chain_id == public.chain_id
-                && intent.genesis == public.genesis
-                && intent.payer.len() == usize::from(geometry.payer_bytes)
-                && intent.recipient.len() == usize::from(geometry.recipient_bytes)
-                && consumed.len() == geometry.input_path_depths.len()
-                && public.outputs.len() == usize::from(geometry.outputs)
-                && consumed
-                    .iter()
-                    .all(|note| note.opening.owner.as_bytes() == intent.payer),
-            "private NOV spend inputs differ from the controller or proof profile"
-        );
-        let notes = self
-            .read_private_spend_inputs(public, consumed)?
-            .into_iter()
-            .zip(geometry.input_path_depths)
-            .map(|(path, &depth)| pad_proof_path(path, depth))
-            .collect::<Result<_>>()?;
-
-        let payer = Account::try_from(intent.payer.as_slice()).map_err(anyhow::Error::msg)?;
-        let mut controller_paths = Vec::new();
-        let record = read_account_authority_with(self.chain_id, &self.genesis, &payer, |key| {
-            let (value, path) = read_state_value_with_path(&self.nodes, self.tip.state_root, key)?;
-            if value.is_some() {
-                controller_paths.push(path);
-            }
-            Ok(value)
-        })?;
-        ensure!(
-            record.active
-                && record.current_spend_epoch == intent.authorization_epoch
-                && record.management_key_ref == intent.spend_key_ref,
-            "private NOV controller does not match the authorization at the verified head"
-        );
-        let [length, page] = <[_; 2]>::try_from(controller_paths)
-            .ok()
-            .context("private NOV controller does not use the one-page record format")?;
-        Ok(CertifiedNovSpendPaths {
-            notes,
-            controller_length: pad_proof_path(length, geometry.controller_depths[0])?,
-            controller_page: pad_proof_path(page, geometry.controller_depths[1])?,
-            controller_recovery: record.recovery_key_ref,
-        })
+        self.refresh_private_spend_anchor(public)?;
+        read_private_nov_spend_proof_paths(&self.nodes, public, intent, consumed, geometry)
     }
 
     pub fn read_account(&mut self, account: &AccountId) -> Result<CertifiedNovRecipientAuthority> {
@@ -345,75 +297,5 @@ impl InstalledNovRecipientState {
             authorization_epoch: record.current_spend_epoch,
             management_key_ref: record.management_key_ref,
         })
-    }
-}
-
-fn pad_proof_path(
-    path: Vec<StateMembershipBranchV1>,
-    depth: u16,
-) -> Result<Vec<Option<NovWalletPathBranch>>> {
-    ensure!(
-        depth <= 256 && path.len() <= usize::from(depth),
-        "authenticated private NOV state path exceeds the proof profile"
-    );
-    let mut branches = Vec::with_capacity(usize::from(depth));
-    // The state reader walks from the root. AOEM rebuilds it from the leaf.
-    for branch in path.into_iter().rev() {
-        branches.push(Some(NovWalletPathBranch {
-            bit: branch.bit.try_into()?,
-            sibling: branch.sibling,
-        }));
-    }
-    branches.resize(usize::from(depth), None);
-    Ok(branches)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::native_pipeline::state::tree::{
-        empty_root, stage_state_update, NodeHash, StagedStateUpdate, StateChange, StateNodeReader,
-    };
-
-    struct Nodes(Option<StagedStateUpdate>);
-
-    impl StateNodeReader for Nodes {
-        fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
-            Ok(self
-                .0
-                .as_ref()
-                .and_then(|update| update.nodes().get(hash))
-                .cloned())
-        }
-    }
-
-    #[test]
-    fn wallet_paths_rebuild_the_state_tree_leaf_first() -> Result<()> {
-        let keys = [vec![1], vec![2], vec![3]];
-        let changes = keys.each_ref().map(|key| StateChange::Put {
-            key: key.clone(),
-            value: vec![9],
-        });
-        let update = stage_state_update(&Nodes(None), empty_root(), &changes)?;
-        let root = update.root();
-        let nodes = Nodes(Some(update));
-        for key in keys {
-            let (_, path) = read_state_value_with_path(&nodes, root, &key)?;
-            if path.len() == 2 {
-                let [rootward, leafward] = [
-                    (path[0].bit as u8, path[0].sibling),
-                    (path[1].bit as u8, path[1].sibling),
-                ];
-                assert!(rootward.0 < leafward.0);
-                let proof = pad_proof_path(path, 3)?;
-                let slots: Vec<_> = proof
-                    .iter()
-                    .map(|branch| branch.as_ref().map(|branch| (branch.bit, branch.sibling)))
-                    .collect();
-                assert_eq!(slots, [Some(leafward), Some(rootward), None]);
-                return Ok(());
-            }
-        }
-        anyhow::bail!("three populated leaves must include a two-branch membership path")
     }
 }

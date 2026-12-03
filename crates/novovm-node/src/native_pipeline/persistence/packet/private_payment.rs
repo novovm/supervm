@@ -86,6 +86,21 @@ impl RecoveredPrivatePaymentArchive {
             .ok()
     }
 
+    /// Read the proof and ordered encrypted outputs from the stored body.
+    /// Wallets still require replay and a certified header for chain inclusion.
+    pub fn payment(
+        &self,
+        index: usize,
+        max_transaction_bytes: usize,
+    ) -> Result<Option<PrivateNovTransactionV1<'_>>> {
+        self.0
+            .raw_transactions()
+            .get(index)
+            .map(|raw| PrivateNovTransactionV1::decode(raw, max_transaction_bytes))
+            .transpose()
+            .map_err(Into::into)
+    }
+
     #[cfg(feature = "iroh-transport")]
     pub(crate) fn bind_certified_header(
         &self,
