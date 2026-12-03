@@ -111,6 +111,19 @@ impl<'a> PrivateNovPaymentRules<'a> {
         self.effect_contract
     }
 
+    /// Resolve wallet parameters from the same rules used for native verification.
+    /// The caller obtains these rules from the authenticated execution profile.
+    pub fn wallet_parameters(
+        &self,
+        public: &PrivateNovPublicInputsV1,
+    ) -> Result<(&NovPaymentVerificationGeometry<'a>, &PrivateNovFeePolicyV1)> {
+        ensure!(
+            public.effect_contract == self.effect_contract,
+            "private NOV payment differs from the configured effect contract"
+        );
+        Ok((&self.geometry, &self.fee))
+    }
+
     fn fee_digest_for(&self, context: &BatchContext) -> Result<NodeHash> {
         ensure!(
             is_payment_profile(context) && context.effect_contract == self.effect_contract,
