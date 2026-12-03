@@ -13,8 +13,8 @@ use serde::Serialize;
 pub const MAX_FEE_PROOF_BYTES: usize = 8 + 2 * 32 + 2 * 128 + 6 + 3 * (6 * 32 + 2 * (1 + 10 * 32));
 const INSPECT_SEALED: &str = "InspectFeeSealedSpendLocations";
 const VERIFY_SEALED: &str = "VerifyFeeSealedTransfers";
-const VERIFY_OPCODE: u8 = 117;
-const VERIFY_SEMANTIC_KEY: &[u8] = b"compute.crypto.classic_privacy_verify_v1";
+pub(super) const VERIFY_OPCODE: u8 = 117;
+pub(super) const VERIFY_SEMANTIC_KEY: &[u8] = b"compute.crypto.classic_privacy_verify_v1";
 const VERIFY_CAPABILITY: &str = "compute_crypto_classic_privacy_verify_v1";
 const VERIFY_RESULT_ID: &str = "classic-fee-sealed-verify";
 // 32 rows with public outputs and key images, with room for JSON metadata.
@@ -75,7 +75,7 @@ pub struct VerifiedFeeSealedBatch {
 
 /// Standalone public verifier context. Retain it to reuse AOEM's prepared backend.
 pub struct ClassicFeeSealedVerifier<'a> {
-    handle: AoemHandle<'a>,
+    pub(super) handle: AoemHandle<'a>,
     sequence: u64,
 }
 
@@ -224,24 +224,32 @@ impl ClassicFeeSealedVerifier<'_> {
         policy: WalletFeePolicy,
         backend: VerificationBackend,
     ) -> Result<VerifiedFeeSealedBatch> {
-        let sequence = self
-            .sequence
-            .checked_add(1)
-            .context("fee-sealed verifier sequence exhausted")?;
-        let wire = encode_verify_request(sequence, transactions, policy, backend)?;
+        let reply = self.execute_readonly(VERIFY_RESULT_ID, MAX_VERIFY_REPLY_BYTES, |sequence| {
+            encode_verify_request(sequence, transactions, policy, backend)
+        })?;
+        decode_verify_reply(&reply, transactions, backend)
+    }
+
+    pub(super) fn execute_readonly(
+        &mut self,
+        result_id: &str,
+        max_reply_bytes: usize,
+        encode: impl FnOnce(u64) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let sequence = self.sequence.checked_add(1).context("sealed verifier sequence exhausted")?;
+        let wire = encode(sequence)?;
         self.sequence = sequence;
         let progress = self.handle.execute_ops_wire_v1(&wire)?;
         ensure!(
             progress.processed == 1 && progress.success == 1 && progress.total_writes == 0,
             "AOEM sealed proof operation violated the read-only progress contract"
         );
-        let reply = self.handle.dynlib.take_compute_result(
+        self.handle.dynlib.take_compute_result(
             self.handle.raw,
-            VERIFY_RESULT_ID,
+            result_id,
             sequence,
-            MAX_VERIFY_REPLY_BYTES,
-        )?;
-        decode_verify_reply(&reply, transactions, backend)
+            max_reply_bytes,
+        )
     }
 }
 
