@@ -606,7 +606,7 @@ try {
     $runtimeQualificationOutput -join "`n" | Set-Content -Encoding utf8 -LiteralPath (Join-Path $stage $qualification)
     Copy-Item -LiteralPath (Join-Path $repo 'scripts/windows/install-novovm-client.ps1') `
       -Destination (Join-Path $stage 'resources/scripts/windows/install-novovm-client.ps1')
-    Set-ClientJoinInputs $stage $clientJoinInputs $binary $issuedProfilePin
+    Set-ClientJoinInputs $stage $clientJoinInputs $executables['novovm-native-client'] $issuedProfilePin
     $entries = @(Get-ChildItem -LiteralPath $stage -Force -File -Recurse | Sort-Object FullName | ForEach-Object {
       [ordered]@{
         path = [IO.Path]::GetRelativePath($stage, $_.FullName).Replace('\', '/')

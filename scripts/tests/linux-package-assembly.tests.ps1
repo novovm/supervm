@@ -610,6 +610,16 @@ if ($windowsPackage) {
   [IO.File]::WriteAllText($profileFile, ($discoveryConfig | ConvertTo-Json -Depth 6))
   $profilePin = (Get-FileHash -LiteralPath $profileFile).Hash.ToLowerInvariant()
   $bundledName = 'artifacts/product-overlay/windows-client-bundled'
+  $acodeName = 'artifacts/product-overlay/windows-acode-client'
+  & $packager -Target $Target -PackageDir $acodeName -WindowsClientProfile $profileFile `
+    -WindowsClientProfileSha256 $profilePin -WindowsAcodeClientOnly
+  $acodeRoot = Join-Path $fixture $acodeName
+  $acodeManifest = Get-Content -LiteralPath (Join-Path $acodeRoot 'release-manifest.json') -Raw | ConvertFrom-Json
+  $acodeSigner = @($acodeManifest.artifacts | Where-Object path -ceq 'bin/novovm-uca-signer.exe')
+  if ($acodeManifest.scope -ne 'novovm_windows_acode_client_v1' -or $acodeSigner.Count -ne 1 -or
+      $acodeSigner[0].sha256 -ne (Get-FileHash (Join-Path $acodeRoot 'bin/novovm-uca-signer.exe')).Hash) {
+    throw 'The Windows Acode Client package must carry a pinned isolated UCA signer'
+  }
   try {
     & $packager -Target $Target -PackageDir $bundledName -WindowsClientProfile $profileFile -WindowsClientProfileSha256 ('0' * 64)
     throw 'Assembly accepted a wrong issuer profile digest'
