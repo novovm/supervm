@@ -566,6 +566,34 @@ fn run_configured(
     let config = read_client_config(&config_path)?;
     let operation = select(&config);
     let (identity, domain) = config.identity(config_path.parent().context("config directory")?)?;
+    run_connected(&config, identity, domain, operation)
+}
+
+#[cfg(feature = "iroh-transport")]
+pub(crate) fn run_discovered_registration(
+    config: &ClientConfig,
+    identity: TransportIdentity,
+    action: &str,
+    input: Option<&Path>,
+) -> Result<Value> {
+    ensure!(
+        matches!(
+            action,
+            "status" | "submit-registration" | "registration-status"
+        ),
+        "unexpected discovered registration action"
+    );
+    let operation = operation(action, input)?;
+    let domain = config.domain(identity.public_key())?;
+    run_connected(config, identity, domain, operation)
+}
+
+fn run_connected(
+    config: &ClientConfig,
+    identity: TransportIdentity,
+    domain: MessageDomain,
+    operation: Operation,
+) -> Result<Value> {
     let mut client = config.connect(identity, domain)?;
     let started = Instant::now();
     let deadline = started + Duration::from_millis(config.timeout_ms);

@@ -717,6 +717,138 @@ async fn discover(
     Ok(report)
 }
 
+/// Use release-pinned validator identities and the normal signed locator directory
+/// to choose a native registration endpoint. Resolve again for each invocation,
+/// so a mobility or NAT change does not retain the former address.
+pub fn run_installed_uca_registration(
+    path: &Path,
+    profile_sha256: &str,
+    signed: &Path,
+    submit: bool,
+) -> Result<serde_json::Value> {
+    use crate::native_pipeline::service::{
+        client::operator::{run_discovered_registration, ClientConfig},
+        NativePeerConfig,
+    };
+    use novovm_network::discovery_control::native_chain_query_address;
+
+    let (mut profile, domain, _) = installed_chain_profile(path, Some(profile_sha256))?;
+    let base = profile_base(path)?;
+    let verification = profile
+        .verification
+        .as_ref()
+        .context("installed validator pins")?;
+    let validators = verification.validators.clone();
+    let validator_epoch = verification.validator_epoch;
+    let library = base.join(&profile.library);
+    let data = installed_state_base()?;
+    let identity = local_identity(&data, base, &profile)?;
+    ensure!(
+        validators
+            .iter()
+            .all(|member| member.public_key != identity.public_key()
+                && member.transport_public_key != identity.public_key()),
+        "ordinary registration requires a nonvalidator transport identity"
+    );
+
+    // Derive writable targets from the installed validator set, not from public
+    // reader referrals or arbitrary transport addresses supplied by an app.
+    profile.lookup_transport_keys = validators
+        .iter()
+        .map(|member| member.transport_public_key.clone())
+        .collect();
+    profile.native_query_peers.clear();
+    profile.validate()?;
+    let seeds = read_seeds(base, &profile);
+    let report = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(discover(
+            profile.carrier_config()?,
+            identity.clone(),
+            &profile,
+            seeds,
+        ))?;
+    let now = wall_ms()?;
+    let mut last = None;
+    let mut pending = None;
+    let mut retryable = None;
+
+    for member in &validators {
+        let Some(record) = report.records.get(&member.transport_public_key) else {
+            continue;
+        };
+        if record.expires_at_ms <= now {
+            continue;
+        }
+        let Some(address) = native_chain_query_address(record)? else {
+            continue;
+        };
+        let config = ClientConfig {
+            chain_id: domain.chain_id,
+            genesis: domain.genesis,
+            protocol: domain.protocol,
+            validator_epoch,
+            validators: validators.clone(),
+            node: Some(NativePeerConfig {
+                public_key: member.public_key.clone(),
+                address,
+            }),
+            bind_addr: if address.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            }
+            .parse()?,
+            transport_key_file: state_path(&data, &profile).join("transport.protected"),
+            library: library.clone(),
+            library_sha256: profile.library_sha256.clone(),
+            timeout_ms: 8_000,
+        };
+        let observed = match run_discovered_registration(
+            &config,
+            identity.clone(),
+            "registration-status",
+            Some(signed),
+        ) {
+            Ok(status) => status,
+            Err(error) => {
+                last = Some(error);
+                continue;
+            }
+        };
+        let status = &observed["result"]["answer"]["UcaRegistration"];
+        if status.get("Finalized").is_some() {
+            return Ok(observed);
+        }
+        match status.as_str() {
+            Some(
+                "Received" | "Verified" | "IdentityAlreadyRegistered" | "OutsideValidityWindow",
+            ) => {
+                pending.get_or_insert(observed);
+            }
+            Some("NotRecent" | "RetryQueueFull" | "RetryVerification") => {
+                retryable.get_or_insert((config, observed));
+            }
+            _ => anyhow::bail!("invalid registration observation from authenticated validator"),
+        }
+    }
+    if let Some(observed) = pending {
+        return Ok(observed);
+    }
+    if let Some((config, observed)) = retryable {
+        if !submit {
+            return Ok(observed);
+        }
+        // Once submission starts, report its outcome unchanged. After a
+        // disconnect the caller can query the same signed request on a freshly
+        // resolved route; never silently transmit to another node.
+        return run_discovered_registration(&config, identity, "submit-registration", Some(signed));
+    }
+    Err(last
+        .unwrap_or_else(|| anyhow::anyhow!("no authenticated signed native registration route")))
+}
+
 async fn bind_carrier(carrier: IrohConfigV1) -> Result<IrohEndpointOwnerV1> {
     tokio::time::timeout(
         Duration::from_secs(8),
