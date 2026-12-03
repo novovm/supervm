@@ -205,7 +205,6 @@ fn private_nov_state_values(
 }
 
 /// Read the replay exclusion markers and new notes at a recovered poststate.
-#[cfg(feature = "iroh-transport")]
 pub(crate) fn verify_private_nov_persisted_writes(
     reader: &dyn StateNodeReader,
     root: NodeHash,

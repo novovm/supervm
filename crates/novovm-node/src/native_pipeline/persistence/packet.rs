@@ -83,7 +83,7 @@ impl Default for PacketBudget {
 }
 
 impl PacketBudget {
-    fn plan(self) -> PlanBudget {
+    pub(super) fn plan(self) -> PlanBudget {
         PlanBudget {
             transactions: self.max_transactions,
             transaction_bytes: self.max_transaction_bytes,

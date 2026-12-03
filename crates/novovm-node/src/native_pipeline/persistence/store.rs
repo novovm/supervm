@@ -4,11 +4,18 @@
 
 use super::packet::{marker_key, node_key, PacketBudget, PreparedCandidate, StoredCandidate};
 use super::packet::{RecoveredPrivatePaymentArchive, StagedPrivatePaymentArchive};
-use crate::native_pipeline::execution::plan::BatchContext;
-use crate::native_pipeline::state::tree::{
-    empty_root, validate_state_node_bytes, NodeHash, StagedStateUpdate, StateNodeReader,
+use crate::native_pipeline::{
+    business::nov_privacy::note_state::{PrivateNovBatchStatePlan, PrivateNovPaymentRules},
+    execution::plan::BatchContext,
+    state::{
+        frontier::CaptureBudget,
+        tree::{
+            empty_root, validate_state_node_bytes, NodeHash, StagedStateUpdate, StateNodeReader,
+        },
+    },
 };
 use anyhow::{ensure, Context, Result};
+use novovm_exec::nov_payment_proof::NovPaymentProofSession;
 use novovm_exec::resident::{StorageConfig, StorageSession, StorageWrite};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -427,6 +434,30 @@ impl CandidateStore {
         self.persist(archive.packet()).map(|_| ())
     }
 
+    /// Verify payments against the parent authorized by the caller, then
+    /// commit the ordered candidate and its complete write set atomically.
+    /// This local archive operation does not advance the chain head or vote.
+    pub fn verify_and_persist_private_payment_archive(
+        &self,
+        context: BatchContext,
+        transactions: Vec<Vec<u8>>,
+        verifier: &mut NovPaymentProofSession,
+        rules: &PrivateNovPaymentRules<'_>,
+        capture_budget: CaptureBudget,
+    ) -> Result<PersistedCandidate> {
+        self.writable()?;
+        ensure!(
+            self.domain.matches(&context),
+            "private payment belongs to a different archive domain"
+        );
+        let (payments, plan) =
+            PrivateNovBatchStatePlan::new(context, transactions, self.budget.plan())?;
+        let input = plan.capture(self, capture_budget)?;
+        let executed = payments.verify_and_stage(input, verifier, rules)?;
+        let archive = StagedPrivatePaymentArchive::from_executed(&executed, self.budget)?;
+        self.persist(archive.packet())
+    }
+
     pub fn recover_private_payment_archive(
         &self,
         id: NodeHash,
@@ -440,6 +471,7 @@ impl CandidateStore {
             );
             self.check_root(archive.context().parent_state_root)?;
             self.check_root(archive.state_root())?;
+            archive.verify_persisted_writes(self, self.budget)?;
         }
         Ok(archive)
     }
