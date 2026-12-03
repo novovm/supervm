@@ -757,3 +757,215 @@ fn original_chain_recipient_authority_is_read_from_certified_state() -> Result<(
     assert!(error.to_string().contains("different receiving account"));
     Ok(())
 }
+
+#[cfg(feature = "native-client")]
+#[test]
+#[ignore = "requires the independently verified original-chain H4 cache and pinned runtime"]
+fn private_nov_paths_and_spent_keys_use_the_original_state_tree() -> Result<()> {
+    use novovm_node::native_pipeline::{
+        business::nov_privacy::note_state::{
+            check_private_nov_parent, read_private_nov_input_paths,
+        },
+        state::tree::{
+            stage_state_update, state_key_hash, validate_state_node_bytes, NodeHash, StateChange,
+            StateNodeReader,
+        },
+    };
+    use novovm_protocol::{
+        native_query::AccountId,
+        private_nov::{private_note_state_key_v1, private_nullifier_state_key_v1},
+        uca_spend::spend_key_ref_v1,
+    };
+    use novovm_wallet::{
+        native::InstalledNovRecipientState, prepare_private_note, ExpectedNovRecipientAuthority,
+        NovNoteViewingKeyV1, NovViewingKeyClaimV1, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V1,
+    };
+    use std::{collections::BTreeMap, fs, io, path::PathBuf};
+
+    struct ReadOnlyArchive {
+        directory: PathBuf,
+        overlay: BTreeMap<NodeHash, Vec<u8>>,
+    }
+
+    impl StateNodeReader for ReadOnlyArchive {
+        fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
+            if let Some(bytes) = self.overlay.get(hash) {
+                return Ok(Some(bytes.clone()));
+            }
+            let id: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+            match fs::read(self.directory.join(format!("0x{id}.node"))) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        }
+    }
+
+    let fixture: serde_json::Value = serde_json::from_slice(&fs::read(
+        env::var_os("NOVOVM_TEST_CERTIFIED_RECIPIENT").context("original-chain fixture")?,
+    )?)?;
+    let field = |name: &str| {
+        fixture[name]
+            .as_str()
+            .with_context(|| format!("missing {name}"))
+    };
+    let state = Path::new(field("state_dir")?);
+    let mut wallet = InstalledNovRecipientState::open(
+        Path::new(field("profile")?),
+        field("profile_sha256")?,
+        state,
+    )?;
+    let mut directories = vec![state.join("NOVOVM/native-discovery")];
+    let mut leaves = Vec::new();
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                if entry.file_name() == "state-nodes" {
+                    if entry
+                        .path()
+                        .join(format!("0x{}.node", field("state_root")?))
+                        .is_file()
+                    {
+                        leaves.push(entry.path());
+                    }
+                } else {
+                    directories.push(entry.path());
+                }
+            }
+        }
+    }
+    anyhow::ensure!(leaves.len() == 1, "expected one installed archive cache");
+
+    let (runtime, genesis) = qualified_wallet_runtime()?;
+    let controller = runtime.mldsa(AoemMldsaParameterSet::MlDsa65)?;
+    let controller_key = controller.generate_keypair()?;
+    let key_ref = spend_key_ref_v1(&controller_key.public_key)?;
+    let owner = AccountId::Bytes32(key_ref);
+    let claim = NovViewingKeyClaimV1 {
+        chain_id: 91129655606029,
+        genesis,
+        account: owner.clone(),
+        authorization_epoch: 1,
+        viewing_public_key: NovNoteViewingKeyV1::generate()?.public_key(),
+    };
+    let sign = controller.sign(
+        &controller_key.public_key,
+        &controller_key.expanded_secret_key,
+        &claim.signing_bytes()?,
+        NOV_VIEWING_KEY_CONTEXT_V1,
+    )?;
+    let expected = ExpectedNovRecipientAuthority {
+        chain_id: claim.chain_id,
+        genesis: &genesis,
+        account: &owner,
+        active: true,
+        authorization_epoch: 1,
+        management_key_ref: key_ref,
+    };
+    let signed = SignedNovViewingKey {
+        claim: &claim,
+        controller_public_key: &controller_key.public_key,
+        signature: &sign,
+    };
+    let note = prepare_private_note(&controller, &expected, &signed, 72)?;
+    let outgoing = prepare_private_note(&controller, &expected, &signed, 72)?;
+    let as_hash = |s: &str| -> Result<NodeHash> {
+        anyhow::ensure!(s.len() == 64);
+        let mut hash = [0; 32];
+        for (i, byte) in hash.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)?;
+        }
+        Ok(hash)
+    };
+    let mut public = PrivateNovPublicInputsV1 {
+        chain_id: claim.chain_id,
+        genesis,
+        anchor_height: 4,
+        anchor_block_hash: as_hash(
+            "00cb379a3547af82ab61e1aebbab7b1d4cc6b966afdce887618876b2ce1411b7",
+        )?,
+        anchor_state_root: as_hash(field("state_root")?)?,
+        effect_contract: [0x34; 32],
+        nullifiers: vec![[0x35; 32]],
+        outputs: vec![outgoing.output],
+    };
+    let witness = [note.witness()];
+    let absent = match wallet.read_private_spend_inputs(&public, &witness) {
+        Ok(_) => anyhow::bail!("new note cannot exist at original H4"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        absent.to_string(),
+        "private NOV input note is absent from the authenticated anchor"
+    );
+    public.anchor_block_hash[0] ^= 1;
+    assert!(wallet.read_private_spend_inputs(&public, &witness).is_err());
+    public.anchor_block_hash[0] ^= 1;
+
+    // The overlay is an unpublished native tree result over the original
+    // archive. The wallet will continue to trust only its signed H4.
+    let mut archive = ReadOnlyArchive {
+        directory: leaves.pop().context("missing archived nodes")?,
+        overlay: BTreeMap::new(),
+    };
+    let note_key = |commitment| private_note_state_key_v1(claim.chain_id, &genesis, commitment);
+    let source_key = note_key(&note.output.note_commitment)?;
+    let mut insert = |root, key, value| {
+        let stage = stage_state_update(&archive, root, &[StateChange::Put { key, value }])?;
+        archive.overlay.extend(stage.nodes().clone());
+        Ok::<_, anyhow::Error>(stage.root())
+    };
+    let with_note = insert(
+        public.anchor_state_root,
+        source_key.clone(),
+        note.output.recovery_ciphertext_digest.to_vec(),
+    )?;
+    let with_wrong_digest = insert(with_note, source_key.clone(), vec![0xee; 32])?;
+    let with_spent_identifier = insert(
+        with_note,
+        private_nullifier_state_key_v1(public.chain_id, &genesis, &public.nullifiers[0])?,
+        vec![1],
+    )?;
+    let with_duplicate_output = insert(
+        with_note,
+        note_key(&outgoing.output.note_commitment)?,
+        outgoing.output.recovery_ciphertext_digest.to_vec(),
+    )?;
+
+    public.anchor_state_root = with_note;
+    assert!(wallet.read_private_spend_inputs(&public, &witness).is_err());
+    check_private_nov_parent(&archive, with_note, &public)?;
+    let paths = read_private_nov_input_paths(&archive, &public, &witness)?;
+    let [path] = paths.as_slice() else {
+        anyhow::bail!("expected one note path");
+    };
+    assert!(!path.is_empty());
+    let key_hash = state_key_hash(&source_key)?;
+    let mut current = with_note;
+    for branch in path {
+        let raw = archive.read_node(&current)?.context("missing branch")?;
+        validate_state_node_bytes(&current, &raw)?;
+        assert_eq!(raw[0], 2);
+        assert_eq!(u16::from_be_bytes(raw[1..3].try_into()?), branch.bit);
+        let right = key_hash[usize::from(branch.bit / 8)] & (0x80 >> (branch.bit % 8)) != 0;
+        let (child, sibling) = if right {
+            (&raw[67..99], &raw[35..67])
+        } else {
+            (&raw[35..67], &raw[67..99])
+        };
+        assert_eq!(sibling, branch.sibling);
+        current = child.try_into()?;
+    }
+    let leaf = archive.read_node(&current)?.context("missing leaf")?;
+    validate_state_node_bytes(&current, &leaf)?;
+    assert_eq!(leaf[0], 1);
+    assert_eq!(&leaf[1..33], &key_hash);
+    assert_eq!(&leaf[35..], &note.output.recovery_ciphertext_digest);
+
+    public.anchor_state_root = with_wrong_digest;
+    assert!(read_private_nov_input_paths(&archive, &public, &witness).is_err());
+    assert!(check_private_nov_parent(&archive, with_spent_identifier, &public).is_err());
+    assert!(check_private_nov_parent(&archive, with_duplicate_output, &public).is_err());
+    Ok(())
+}

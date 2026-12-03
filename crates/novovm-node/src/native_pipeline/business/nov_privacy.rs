@@ -20,6 +20,7 @@ use novovm_exec::AoemExecFacade;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod note_state;
 mod sealed_fee;
 pub use sealed_fee::{
     CapturedFeeSealedSpends, FeeSealedSpend, FeeSealedSpendPlan, ResolvedFeeSealedSpend,

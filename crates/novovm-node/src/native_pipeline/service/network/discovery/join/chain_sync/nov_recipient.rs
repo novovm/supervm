@@ -8,12 +8,19 @@ use super::{
     ParentPoint,
 };
 use crate::native_pipeline::{
-    business::{quoted_transfer::Account, uca_spend_state::read_account_authority_with},
+    business::{
+        nov_privacy::note_state::{check_private_nov_parent, read_private_nov_input_paths},
+        quoted_transfer::Account,
+        uca_spend_state::read_account_authority_with,
+    },
     consensus::statement::finalized_header,
-    state::tree::read_state_value,
+    state::tree::{read_state_value, StateMembershipBranchV1},
 };
 use anyhow::{ensure, Context, Result};
-use novovm_protocol::native_query::AccountId;
+use novovm_protocol::{
+    native_query::AccountId,
+    private_nov::{PrivateNovNoteWitnessV1, PrivateNovPublicInputsV1},
+};
 use novovm_relay::transport_identity::load_transport_verifier;
 use std::{
     io,
@@ -128,6 +135,27 @@ impl InstalledNovRecipientState {
             };
             self.accept_header(height, &bytes)?;
         }
+    }
+
+    /// Use only the installed verified cache. The selected note paths do not
+    /// go to a synchronization or query peer.
+    pub fn read_private_spend_inputs(
+        &mut self,
+        public: &PrivateNovPublicInputsV1,
+        consumed: &[PrivateNovNoteWitnessV1<'_>],
+    ) -> Result<Vec<Vec<StateMembershipBranchV1>>> {
+        self.refresh()?;
+        state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
+        ensure!(
+            public.chain_id == self.chain_id
+                && public.genesis == self.genesis
+                && public.anchor_height == self.tip.height
+                && public.anchor_block_hash == self.tip.block_hash
+                && public.anchor_state_root == self.tip.state_root,
+            "private NOV anchor does not match the latest verified local head"
+        );
+        check_private_nov_parent(&self.nodes, self.tip.state_root, public)?;
+        read_private_nov_input_paths(&self.nodes, public, consumed)
     }
 
     pub fn read_account(&mut self, account: &AccountId) -> Result<CertifiedNovRecipientAuthority> {

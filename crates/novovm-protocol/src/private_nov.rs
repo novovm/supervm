@@ -13,6 +13,8 @@ const PUBLIC_INPUT_DOMAIN: &[u8] = b"NOVOVM/asset/private-payment-public-inputs/
 const NOTE_DOMAIN: &[u8] = b"NOVOVM/private-note/v1\0";
 const OWNER_DOMAIN: &[u8] = b"NOVOVM/private-note-owner/v1\0";
 const RECOVERY_DOMAIN: &[u8] = b"NOVOVM/private-recovery/v1\0";
+const NOTE_STATE_KEY_V1: &[u8] = b"NOVOVM/asset/private-note-state/v1\0";
+const SPENT_STATE_KEY_V1: &[u8] = b"NOVOVM/asset/private-nullifier-state/v1\0";
 const MAX_INPUTS: usize = 32;
 const MAX_OUTPUTS: usize = 16;
 
@@ -32,6 +34,40 @@ pub enum PrivateNovInputError {
     Note,
     #[error("invalid NOV viewing key or account authorization epoch")]
     ViewingKey,
+}
+
+fn private_state_key(
+    domain: &[u8],
+    chain_id: u64,
+    genesis: &[u8; 32],
+    id: &[u8; 32],
+) -> Result<Vec<u8>, PrivateNovInputError> {
+    if chain_id == 0 || *genesis == [0; 32] {
+        return Err(PrivateNovInputError::Domain);
+    }
+    if *id == [0; 32] {
+        return Err(PrivateNovInputError::Shape);
+    }
+    Ok([domain, &chain_id.to_be_bytes(), genesis, id].concat())
+}
+
+/// Native tree key for an output. Its value is precisely the 32-byte recovery
+/// ciphertext digest. The note commitment is part of the key, not the value.
+pub fn private_note_state_key_v1(
+    chain_id: u64,
+    genesis: &[u8; 32],
+    commitment: &[u8; 32],
+) -> Result<Vec<u8>, PrivateNovInputError> {
+    private_state_key(NOTE_STATE_KEY_V1, chain_id, genesis, commitment)
+}
+
+/// The presence of any authenticated value at this key marks a spent identifier.
+pub fn private_nullifier_state_key_v1(
+    chain_id: u64,
+    genesis: &[u8; 32],
+    nullifier: &[u8; 32],
+) -> Result<Vec<u8>, PrivateNovInputError> {
+    private_state_key(SPENT_STATE_KEY_V1, chain_id, genesis, nullifier)
 }
 
 /// A receiving account's authorization for a viewing key. The signature
