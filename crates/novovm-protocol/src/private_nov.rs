@@ -3,10 +3,13 @@
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::uca_spend::AssetSpendIntentV3;
+use crate::{native_query::AccountId, uca_spend::AssetSpendIntentV3};
 
 pub const PRIVATE_NOV_SPEND_CONTEXT_V1: &[u8] = b"NOVOVM/asset/NOV-private-spend/v1";
 const PUBLIC_INPUT_DOMAIN: &[u8] = b"NOVOVM/asset/private-payment-public-inputs/v1\0";
+const NOTE_DOMAIN: &[u8] = b"NOVOVM/private-note/v1\0";
+const OWNER_DOMAIN: &[u8] = b"NOVOVM/private-note-owner/v1\0";
+const RECOVERY_DOMAIN: &[u8] = b"NOVOVM/private-recovery/v1\0";
 const MAX_INPUTS: usize = 32;
 const MAX_OUTPUTS: usize = 16;
 
@@ -18,6 +21,8 @@ pub enum PrivateNovInputError {
     Shape,
     #[error("private NOV authorization must be for a NOV payment on this chain")]
     Payment,
+    #[error("invalid private NOV note opening or recovery payload")]
+    Note,
 }
 
 /// The commitment hides the note. The ciphertext digest binds the recovery
@@ -27,6 +32,61 @@ pub enum PrivateNovInputError {
 pub struct PrivateNovOutputV1 {
     pub note_commitment: [u8; 32],
     pub recovery_ciphertext_digest: [u8; 32],
+}
+
+/// Wallet-only note data. The sender must use an independently generated
+/// secret blinding value for each output. Never publish the opening.
+pub struct PrivateNovNoteOpeningV1 {
+    pub owner: AccountId,
+    pub amount: u128,
+    pub blinding: [u8; 32],
+}
+
+impl PrivateNovNoteOpeningV1 {
+    /// Hidden owner reference used by the note commitment and spend circuit.
+    pub fn owner_reference(&self) -> [u8; 32] {
+        let owner = self.owner.as_bytes();
+        let mut hash = Sha256::new();
+        hash.update(OWNER_DOMAIN);
+        hash.update([owner.len() as u8]);
+        hash.update(owner);
+        hash.finalize().into()
+    }
+
+    /// Derive the public output from its opening and exact ciphertext bytes.
+    /// This binds already-encrypted bytes. Decryption and authentication are
+    /// the receiving wallet's responsibility.
+    pub fn output(
+        &self,
+        chain_id: u64,
+        genesis: &[u8; 32],
+        recovery_ciphertext: &[u8],
+    ) -> Result<PrivateNovOutputV1, PrivateNovInputError> {
+        if chain_id == 0 || *genesis == [0; 32] {
+            return Err(PrivateNovInputError::Domain);
+        }
+        if self.blinding == [0; 32] || recovery_ciphertext.is_empty() {
+            return Err(PrivateNovInputError::Note);
+        }
+
+        let mut recovery = Sha256::new();
+        recovery.update(RECOVERY_DOMAIN);
+        recovery.update(recovery_ciphertext);
+        let recovery_ciphertext_digest: [u8; 32] = recovery.finalize().into();
+
+        let mut note = Sha256::new();
+        note.update(NOTE_DOMAIN);
+        note.update(chain_id.to_be_bytes());
+        note.update(genesis);
+        note.update(self.owner_reference());
+        note.update(self.amount.to_be_bytes());
+        note.update(self.blinding);
+        note.update(recovery_ciphertext_digest);
+        Ok(PrivateNovOutputV1 {
+            note_commitment: note.finalize().into(),
+            recovery_ciphertext_digest,
+        })
+    }
 }
 
 /// No stable account ID, signing key, amount, fee or per-account nonce is a

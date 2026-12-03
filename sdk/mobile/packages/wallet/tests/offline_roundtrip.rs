@@ -169,3 +169,69 @@ fn isolated_online_prepare_offline_review_sign_online_verify() -> Result<()> {
     assert!(verify_signed_transfer(&verifier, &intent, &tampered).is_err());
     Ok(())
 }
+
+#[test]
+fn recovery_opening_must_match_the_committed_note_and_selected_account() -> Result<()> {
+    use novovm_protocol::native_query::AccountId;
+    use novovm_wallet::{check_recovered_note, PrivateNovNoteOpeningV1};
+
+    let chain_id = 7;
+    let genesis = [0x11; 32];
+    let account = AccountId::Bytes20([0x42; 20]);
+    let mut opening = PrivateNovNoteOpeningV1 {
+        owner: account.clone(),
+        amount: 72,
+        blinding: [0x73; 32],
+    };
+    // The AOEM value proof checks the same byte-level vector.
+    let ciphertext = b"NOV recovery fixture";
+    let output = opening.output(chain_id, &genesis, ciphertext)?;
+    let expected_commitment = [
+        0x91, 0xd7, 0x82, 0xc5, 0x18, 0x97, 0x0a, 0x01, 0x19, 0x03, 0x14, 0xdf, 0x8b, 0xee, 0x02,
+        0x86, 0xeb, 0x24, 0x55, 0xa3, 0x28, 0xae, 0x00, 0xff, 0x12, 0xdb, 0x6d, 0xfd, 0xe7, 0xd2,
+        0x95, 0x00,
+    ];
+    let expected_recovery = [
+        0x82, 0x7f, 0x02, 0x8b, 0xeb, 0xe1, 0x5f, 0xcf, 0xef, 0xb6, 0xbf, 0x42, 0x28, 0x4c, 0x9f,
+        0x93, 0xac, 0x9b, 0x31, 0x71, 0xa6, 0x2e, 0xdc, 0x4e, 0x51, 0xcf, 0xbf, 0xe9, 0x36, 0xc5,
+        0x2f, 0x9a,
+    ];
+    assert_eq!(output.note_commitment, expected_commitment);
+    assert_eq!(output.recovery_ciphertext_digest, expected_recovery);
+    assert_eq!(
+        check_recovered_note(chain_id, &genesis, &account, &output, ciphertext, &opening)?,
+        72
+    );
+    assert!(check_recovered_note(
+        chain_id + 1,
+        &genesis,
+        &account,
+        &output,
+        ciphertext,
+        &opening
+    )
+    .is_err());
+    assert!(check_recovered_note(
+        chain_id,
+        &genesis,
+        &AccountId::Bytes20([0x43; 20]),
+        &output,
+        ciphertext,
+        &opening
+    )
+    .is_err());
+    assert!(check_recovered_note(
+        chain_id,
+        &genesis,
+        &account,
+        &output,
+        b"other ciphertext",
+        &opening
+    )
+    .is_err());
+    opening.amount += 1;
+    assert!(
+        check_recovered_note(chain_id, &genesis, &account, &output, ciphertext, &opening).is_err()
+    );
+    Ok(())
+}

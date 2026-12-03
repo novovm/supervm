@@ -3,6 +3,8 @@ mod mobile;
 
 use anyhow::{ensure, Context, Result};
 use novovm_exec::uca_spend::{AssetSpendVerifierV3, SignatureCheckedAssetSpendV3};
+use novovm_protocol::native_query::AccountId;
+pub use novovm_protocol::private_nov::{PrivateNovNoteOpeningV1, PrivateNovOutputV1};
 use novovm_protocol::uca_spend::{spend_key_ref_v1, NATIVE_NOV_ASSET};
 pub use novovm_protocol::uca_spend::{
     AssetSpendAuthorityV3, AssetSpendIntentV3, SignedAssetSpendV3,
@@ -89,4 +91,23 @@ pub fn verify_signed_transfer(
         "signed payment differs from the intended payment"
     );
     verifier.verify(signed)
+}
+
+/// Check an authenticated decryption against the locally selected account
+/// and an already authenticated output. This does not determine chain finality
+/// or spendability.
+pub fn check_recovered_note(
+    chain_id: u64,
+    genesis: &[u8; 32],
+    account: &AccountId,
+    output: &PrivateNovOutputV1,
+    ciphertext: &[u8],
+    opening: &PrivateNovNoteOpeningV1,
+) -> Result<u128> {
+    ensure!(
+        opening.owner.as_bytes() == account.as_bytes()
+            && opening.output(chain_id, genesis, ciphertext)? == *output,
+        "recovered NOV note does not match the output and selected account"
+    );
+    Ok(opening.amount)
 }
