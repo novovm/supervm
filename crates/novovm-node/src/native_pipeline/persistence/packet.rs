@@ -9,6 +9,7 @@
 
 use crate::native_pipeline::business::direct_nov_fee::{FeeFailure, FeeQuote, ThresholdState};
 use crate::native_pipeline::business::nov_privacy;
+use crate::native_pipeline::business::nov_privacy::note_state;
 use crate::native_pipeline::business::nov_transfer_batch::{
     program_id, receipt_codec, ExecutedNovBatch, SpendOutput, SEMANTIC_VERSION,
 };
@@ -36,14 +37,17 @@ const APPLICATION_DOCUMENT_MAGIC: &[u8; 8] = b"NVCAND04";
 const V4_ASSET_DOCUMENT_MAGIC: &[u8; 8] = b"NVCAND05";
 const REGISTRATION_DOCUMENT_MAGIC: &[u8; 8] = b"NVCAND06";
 const STAGED_CONFIDENTIAL_DOCUMENT_MAGIC: &[u8; 8] = b"NVCAND07";
+const STAGED_PRIVATE_PAYMENT_DOCUMENT_MAGIC: &[u8; 8] = b"NVCAND08";
 mod application;
 mod confidential;
+mod private_payment;
 mod registration;
 mod uca;
 pub use confidential::{
     RecoveredConfidentialArchive, ReplayedConfidentialArchive, ReplayedConfidentialOutput,
     StagedConfidentialArchive,
 };
+pub use private_payment::{RecoveredPrivatePaymentArchive, StagedPrivatePaymentArchive};
 pub(crate) use uca::receipt_hash_with_spend;
 const MARKER_MAGIC: &[u8; 8] = b"NVCOMP01";
 const MARKER_BYTES: usize = 8 + 32 + 8 + 4 + 32;
@@ -310,14 +314,14 @@ impl StoredCandidate {
         budget: PacketBudget,
         read_batch: impl FnMut(&[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>>,
     ) -> Result<Option<Self>> {
-        Self::load_records(candidate_id, budget, read_batch, false)
+        Self::load_records(candidate_id, budget, read_batch, CandidateKind::Consensus)
     }
 
     fn load_records(
         candidate_id: NodeHash,
         budget: PacketBudget,
         mut read_batch: impl FnMut(&[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>>,
-        staged_confidential: bool,
+        expected: CandidateKind,
     ) -> Result<Option<Self>> {
         let key = marker_key(candidate_id);
         let mut read = read_exact_batch(&mut read_batch, std::slice::from_ref(&key))?;
@@ -357,7 +361,7 @@ impl StoredCandidate {
         );
         let decoded = decode_document(&document, candidate_id, budget)?;
         ensure!(
-            nov_privacy::is_spend_profile(decoded.plan.context()) == staged_confidential,
+            CandidateKind::for_context(decoded.plan.context()) == expected,
             "candidate archive does not match the requested execution stage"
         );
         let mut nodes = BTreeMap::new();
@@ -465,7 +469,7 @@ impl StoredCandidate {
     /// construct an executed batch, durable candidate or signing permission.
     pub fn receipt_view(&self, index: usize) -> Result<ReceiptView> {
         ensure!(
-            !nov_privacy::is_spend_profile(self.context())
+            CandidateKind::for_context(self.context()) == CandidateKind::Consensus
                 && (!(application::is_profile(self.context())
                     || registration::is_profile(self.context()))
                     || self.spend_outputs.is_some()),
@@ -486,6 +490,25 @@ impl StoredCandidate {
     /// receipt and state node on a control thread.
     pub fn record_bytes(&self) -> usize {
         self.record_bytes
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum CandidateKind {
+    Consensus,
+    ConfidentialHistory,
+    PrivatePayment,
+}
+
+impl CandidateKind {
+    fn for_context(context: &BatchContext) -> Self {
+        if note_state::is_payment_profile(context) {
+            Self::PrivatePayment
+        } else if nov_privacy::is_spend_profile(context) {
+            Self::ConfidentialHistory
+        } else {
+            Self::Consensus
+        }
     }
 }
 
@@ -622,6 +645,7 @@ fn prepare_with_spend(
         application::is_profile(plan.context()) || registration::is_profile(plan.context());
     let registration = registration_body(plan)?;
     let confidential = nov_privacy::is_spend_profile(plan.context());
+    let private_payment = note_state::is_payment_profile(plan.context());
     let is_uca = spend_outputs.is_some();
     ensure!(
         (composite || uca::is_profile(plan.context()) == is_uca) && !(registration && is_uca),
@@ -632,7 +656,9 @@ fn prepare_with_spend(
         "candidate node count exceeds budget"
     );
     let mut document = Encoder::new(budget.max_bytes);
-    document.put(if confidential {
+    document.put(if private_payment {
+        STAGED_PRIVATE_PAYMENT_DOCUMENT_MAGIC
+    } else if confidential {
         STAGED_CONFIDENTIAL_DOCUMENT_MAGIC
     } else if registration {
         REGISTRATION_DOCUMENT_MAGIC
@@ -686,11 +712,13 @@ fn prepare_with_spend(
     // The immutable plan already owns its canonical body/access commitment.
     // Validate the same receipt/economic relations as cold recovery without
     // decoding a second full plan from bytes that this function just encoded.
-    let mut receipt_projection = Vec::with_capacity(if confidential || (composite && !is_uca) {
-        0
-    } else {
-        receipts.len()
-    });
+    let mut receipt_projection = Vec::with_capacity(
+        if private_payment || confidential || (composite && !is_uca) {
+            0
+        } else {
+            receipts.len()
+        },
+    );
     validate_effects(
         plan,
         root,
@@ -933,7 +961,8 @@ fn decode_plan(input: &mut Reader<'_>, budget: PacketBudget) -> Result<BatchPlan
             || uca::is_profile(&context)
             || application::is_profile(&context)
             || registration::is_profile(&context)
-            || nov_privacy::is_spend_profile(&context),
+            || nov_privacy::is_spend_profile(&context)
+            || note_state::is_payment_profile(&context),
         "unsupported candidate business/receipt profile"
     );
     let count = input.count(budget.max_transactions, 9)?;
@@ -986,7 +1015,8 @@ fn decode_document(bytes: &[u8], id: NodeHash, budget: PacketBudget) -> Result<D
             || magic == APPLICATION_DOCUMENT_MAGIC
             || magic == V4_ASSET_DOCUMENT_MAGIC
             || magic == REGISTRATION_DOCUMENT_MAGIC
-            || magic == STAGED_CONFIDENTIAL_DOCUMENT_MAGIC,
+            || magic == STAGED_CONFIDENTIAL_DOCUMENT_MAGIC
+            || magic == STAGED_PRIVATE_PAYMENT_DOCUMENT_MAGIC,
         "unsupported candidate document codec"
     );
     ensure!(input.hash()? == id, "candidate document identity mismatch");
@@ -995,7 +1025,9 @@ fn decode_document(bytes: &[u8], id: NodeHash, budget: PacketBudget) -> Result<D
         application::is_profile(plan.context()) || registration::is_profile(plan.context());
     let is_uca = magic == UCA_DOCUMENT_MAGIC || magic == V4_ASSET_DOCUMENT_MAGIC;
     ensure!(
-        if nov_privacy::is_spend_profile(plan.context()) {
+        if note_state::is_payment_profile(plan.context()) {
+            magic == STAGED_PRIVATE_PAYMENT_DOCUMENT_MAGIC
+        } else if nov_privacy::is_spend_profile(plan.context()) {
             magic == STAGED_CONFIDENTIAL_DOCUMENT_MAGIC
         } else if registration_body(&plan)? {
             magic == REGISTRATION_DOCUMENT_MAGIC
@@ -1104,8 +1136,10 @@ fn validate_effects(
     let composite = application::is_profile(context) || registration::is_profile(context);
     let registration = registration_body(plan)?;
     let confidential = nov_privacy::is_spend_profile(context);
+    let private_payment = note_state::is_payment_profile(context);
     ensure!(
-        confidential
+        private_payment
+            || confidential
             || is_uca
             || composite
             || (context.business_program == program_id()
@@ -1122,7 +1156,9 @@ fn validate_effects(
         state_root != [0; 32],
         "candidate output root must be nonzero"
     );
-    if confidential {
+    if private_payment {
+        private_payment::validate_receipts(plan, receipts, budget)?;
+    } else if confidential {
         confidential::validate_receipts(plan, receipts)?;
     } else if let Some(outputs) = spend_outputs {
         uca::validate_receipts(plan, receipts, outputs, budget, projection)?;

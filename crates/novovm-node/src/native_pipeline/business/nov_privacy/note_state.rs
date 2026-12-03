@@ -19,7 +19,34 @@ use novovm_protocol::private_nov::{
     private_note_state_key_v1, private_nullifier_state_key_v1, PrivateNovNoteWitnessV1,
     PrivateNovPublicInputsV1, PrivateNovTransactionV1,
 };
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+
+pub fn payment_program_id() -> NodeHash {
+    Sha256::digest(b"novovm/native-nov/private-note-payment-program/v1\0").into()
+}
+
+pub fn payment_receipt_codec() -> NodeHash {
+    Sha256::digest(b"novovm/native-nov/private-note-payment-receipt/v1\0").into()
+}
+
+pub(crate) fn is_payment_profile(context: &BatchContext) -> bool {
+    context.business_program == payment_program_id()
+        && context.receipt_codec == payment_receipt_codec()
+}
+
+/// Receipt contains the public payment commitment only. The enclosing ordered
+/// candidate binds its complete wire body, poststate and receipt position.
+pub struct ExecutedPrivatePayments {
+    effects: UnpublishedBatchEffects,
+    payment_receipts: Vec<NodeHash>,
+}
+
+impl ExecutedPrivatePayments {
+    pub(crate) fn parts(&self) -> (&UnpublishedBatchEffects, &[NodeHash]) {
+        (&self.effects, &self.payment_receipts)
+    }
+}
 
 /// Confirm that the declared public identifiers and new commitments are free
 /// at the authenticated parent. This does not prove that a nullifier was
@@ -86,6 +113,10 @@ impl PrivateNovBatchStatePlan {
         transactions: Vec<Vec<u8>>,
         budget: PlanBudget,
     ) -> Result<(Self, BatchPlan)> {
+        ensure!(
+            is_payment_profile(&context),
+            "private NOV payment program or receipt codec differs from the batch context"
+        );
         ensure!(
             (1..=budget.transactions).contains(&transactions.len()),
             "private NOV batch count exceeds its execution budget or is empty"
@@ -161,7 +192,7 @@ impl PrivateNovBatchStatePlan {
         verifier: &mut NovPaymentProofSession,
         geometry: &NovPaymentVerificationGeometry<'_>,
         authenticated_fee_policy: NodeHash,
-    ) -> Result<UnpublishedBatchEffects> {
+    ) -> Result<ExecutedPrivatePayments> {
         ensure!(
             input.plan().commitment() == self.batch_commitment,
             "private NOV capture differs from the admitted ordered batch"
@@ -192,7 +223,15 @@ impl PrivateNovBatchStatePlan {
                 .verify(geometry, payment.digest, authenticated_fee_policy, proof)
                 .with_context(|| format!("private NOV proof at candidate position {index}"))?;
         }
-        input.stage(&self.writes)
+        let effects = input.stage(&self.writes)?;
+        Ok(ExecutedPrivatePayments {
+            effects,
+            payment_receipts: self
+                .payments
+                .into_iter()
+                .map(|payment| payment.digest)
+                .collect(),
+        })
     }
 }
 

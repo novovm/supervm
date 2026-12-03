@@ -54,7 +54,13 @@ impl RecoveredConfidentialArchive {
         budget: PacketBudget,
         read_batch: impl FnMut(&[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>>,
     ) -> Result<Option<Self>> {
-        Ok(StoredCandidate::load_records(candidate_id, budget, read_batch, true)?.map(Self))
+        Ok(StoredCandidate::load_records(
+            candidate_id,
+            budget,
+            read_batch,
+            CandidateKind::ConfidentialHistory,
+        )?
+        .map(Self))
     }
 
     /// Compare a fresh replay's metadata after both archives checked their records.

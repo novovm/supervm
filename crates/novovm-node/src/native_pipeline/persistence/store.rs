@@ -3,6 +3,7 @@
 //! per-transaction sync, intent catalog, implicit repair, or head promotion.
 
 use super::packet::{marker_key, node_key, PacketBudget, PreparedCandidate, StoredCandidate};
+use super::packet::{RecoveredPrivatePaymentArchive, StagedPrivatePaymentArchive};
 use crate::native_pipeline::execution::plan::BatchContext;
 use crate::native_pipeline::state::tree::{
     empty_root, validate_state_node_bytes, NodeHash, StagedStateUpdate, StateNodeReader,
@@ -393,6 +394,32 @@ impl CandidateStore {
                 return Ok(done);
             }
         }
+    }
+
+    /// Writes the complete private payment archive in the existing atomic
+    /// candidate transaction. Archive persistence never issues a vote handle.
+    pub fn persist_private_payment_archive(
+        &self,
+        archive: &StagedPrivatePaymentArchive,
+    ) -> Result<()> {
+        self.persist(archive.packet()).map(|_| ())
+    }
+
+    pub fn recover_private_payment_archive(
+        &self,
+        id: NodeHash,
+    ) -> Result<Option<RecoveredPrivatePaymentArchive>> {
+        let archive =
+            RecoveredPrivatePaymentArchive::load(id, self.budget, |keys| self.read_relative(keys))?;
+        if let Some(archive) = &archive {
+            ensure!(
+                self.domain.matches(archive.context()),
+                "recovered private payment domain mismatch"
+            );
+            self.check_root(archive.context().parent_state_root)?;
+            self.check_root(archive.state_root())?;
+        }
+        Ok(archive)
     }
 
     /// Install a content-only empty-parent state during local initialization.
