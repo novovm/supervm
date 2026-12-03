@@ -10,7 +10,9 @@ use std::sync::Arc;
 pub use novovm_node::native_pipeline::service::client::{
     NativeApplicationClient, PreparedApplicationInput, PreparedQuery,
 };
-pub use novovm_node::native_pipeline::service::network::verify_installed_receipt_proof;
+pub use novovm_node::native_pipeline::service::network::{
+    verify_installed_receipt_proof, InstalledNovRecipientState,
+};
 pub use novovm_protocol::native_query::{Answer, AssetState, Balance, ReceiptState, Response};
 
 pub fn prepare_balance(
@@ -44,4 +46,29 @@ pub fn prepare_submission(
 ) -> Result<PreparedApplicationInput> {
     let batch = AssetSpendBatchV3::from_raw(&[verified.signed().encode()?], limits)?;
     client.prepare_asset_spend(Arc::new(batch))
+}
+
+/// Prepare encrypted recovery data using the controller record authenticated by
+/// the existing installed chain follower. This lookup stays local.
+pub fn prepare_private_note_from_installed_state(
+    resolver: &mut InstalledNovRecipientState,
+    verifier: &novovm_exec::pq_signature::MldsaRuntime,
+    selected_account: &AccountId,
+    recipient: &crate::SignedNovViewingKey<'_>,
+    amount: u128,
+) -> Result<crate::PreparedPrivateNote> {
+    anyhow::ensure!(
+        &recipient.claim.account == selected_account,
+        "NOV viewing claim is for a different receiving account"
+    );
+    let authority = resolver.read_account(selected_account)?;
+    let expected = crate::ExpectedNovRecipientAuthority {
+        chain_id: authority.chain_id,
+        genesis: &authority.genesis,
+        account: &authority.account,
+        active: authority.active,
+        authorization_epoch: authority.authorization_epoch,
+        management_key_ref: authority.management_key_ref,
+    };
+    crate::prepare_private_note(verifier, &expected, recipient, amount)
 }

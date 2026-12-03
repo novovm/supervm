@@ -91,6 +91,21 @@ fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
     Ok(value)
 }
 
+/// Read the native controller record at a caller-verified root. The reader
+/// must authenticate state nodes against that root.
+pub(crate) fn read_account_authority_with(
+    chain: u64,
+    genesis: &NodeHash,
+    account: &Account,
+    read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
+) -> Result<AssetAccountAuthorityV2> {
+    let prefix = account_prefix(chain, genesis, account)?;
+    let record: AssetAccountAuthorityV2 =
+        decode(&record_pages::read_with(read, &prefix, ACCOUNT_BYTES)?)?;
+    record.validate(account)?;
+    Ok(record)
+}
+
 /// Pure encoding for authorized initialization/transition. The caller must
 /// establish asset management authority and retain unrelated identity records.
 /// Never apply these changes merely because an incoming packet asks for them.
@@ -501,12 +516,12 @@ impl AssetSpendStateAccessV2 {
                 creates_recipient = true;
                 continue;
             }
-            let record: AssetAccountAuthorityV2 = decode(&record_pages::read_with(
+            let record = read_account_authority_with(
+                self.intent.chain_id,
+                &self.intent.genesis,
+                address,
                 &mut read,
-                &account_prefix(self.intent.chain_id, &self.intent.genesis, address)?,
-                ACCOUNT_BYTES,
-            )?)?;
-            record.validate(address)?;
+            )?;
             let balance = read(&nov_transfer_batch::balance_key(address))?
                 .context("UCA balance uninitialized")?;
             balances.push(u128::from_le_bytes(

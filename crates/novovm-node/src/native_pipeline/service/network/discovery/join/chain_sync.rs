@@ -9,6 +9,7 @@ use novovm_protocol::native_query::{Answer, Query};
 mod follow;
 #[cfg(test)]
 pub(super) use follow::check_locator_role_transition;
+mod nov_recipient;
 mod read_route;
 mod receipt;
 pub(super) use novovm_network::iroh_transport::approved_read_relay;
@@ -22,6 +23,7 @@ pub(crate) mod uca_network_admission;
 pub use follow::{
     follow_and_serve_installed_state, follow_installed_execution, follow_installed_state,
 };
+pub use nov_recipient::{CertifiedNovRecipientAuthority, InstalledNovRecipientState};
 use state::{StateCache, StateProgress};
 pub use uca_authority::{
     prepare_uca_authority_transfer, prove_installed_uca_authority, uca_number_proof,

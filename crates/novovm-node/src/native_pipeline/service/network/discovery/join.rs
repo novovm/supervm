@@ -25,7 +25,6 @@ use std::{collections::BTreeMap, fs, io::Write};
 pub(crate) mod chain_sync;
 mod locator_publisher;
 mod read_snapshot_service;
-pub use locator_publisher::run_installed_native_locator_publisher;
 pub use chain_sync::{
     export_activation_parent, follow_and_serve_installed_state, follow_installed_execution,
     follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
@@ -34,6 +33,8 @@ pub use chain_sync::{
     verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
     UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
+pub use chain_sync::{CertifiedNovRecipientAuthority, InstalledNovRecipientState};
+pub use locator_publisher::run_installed_native_locator_publisher;
 pub use read_snapshot_service::{
     run_installed_public_read_archive, run_installed_public_read_snapshot,
     serve_installed_public_read_snapshot, serve_installed_read_snapshot,

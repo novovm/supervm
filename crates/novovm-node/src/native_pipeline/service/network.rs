@@ -38,22 +38,23 @@ pub use discovery::{
     export_discovered_receipt_proof, follow_and_serve_installed_state, follow_installed_execution,
     follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
     run_installed_native_locator_publisher, run_installed_public_read_archive,
-    run_installed_public_read_snapshot,
-    serve_installed_public_read_snapshot, serve_installed_read_snapshot, sync_installed_chain,
-    sync_installed_chain_with_identity, sync_installed_state, uca_number_proof,
-    verify_installed_receipt_proof, verify_installed_uca_authority, verify_installed_uca_execution,
+    run_installed_public_read_snapshot, serve_installed_public_read_snapshot,
+    serve_installed_read_snapshot, sync_installed_chain, sync_installed_chain_with_identity,
+    sync_installed_state, uca_number_proof, verify_installed_receipt_proof,
+    verify_installed_uca_authority, verify_installed_uca_execution,
     verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
     ReceiptLocation, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
+pub use discovery::{CertifiedNovRecipientAuthority, InstalledNovRecipientState};
 #[cfg(any(windows, target_os = "linux"))]
 pub use discovery_bootstrap::run_discovery_bootstrap;
 mod observation;
 mod probe;
 mod query_carrier;
-#[cfg(feature = "iroh-transport")]
-pub(crate) use query_carrier::{connect_route, QuerySession};
 #[cfg(test)]
 pub(super) use query_carrier::test_same_identity_reconnect;
+#[cfg(feature = "iroh-transport")]
+pub(crate) use query_carrier::{connect_route, QuerySession};
 mod relay;
 use discovery::Discovery;
 use serde::{Deserialize, Serialize};

@@ -481,3 +481,111 @@ fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Resu
     .is_err());
     Ok(())
 }
+
+#[cfg(feature = "native-client")]
+#[test]
+#[ignore = "requires the independently verified original-chain H4 cache"]
+fn original_chain_recipient_authority_is_read_from_certified_state() -> Result<()> {
+    use novovm_protocol::native_query::AccountId;
+    use novovm_wallet::{
+        native::{prepare_private_note_from_installed_state, InstalledNovRecipientState},
+        NovNoteViewingKeyV1, NovViewingKeyClaimV1, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V1,
+    };
+
+    fn decode_hex(value: &str) -> Result<Vec<u8>> {
+        anyhow::ensure!(value.len() % 2 == 0 && value.bytes().all(|b| b.is_ascii_hexdigit()));
+        (0..value.len())
+            .step_by(2)
+            .map(|i| Ok(u8::from_str_radix(&value[i..i + 2], 16)?))
+            .collect()
+    }
+
+    let fixture: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        env::var_os("NOVOVM_TEST_CERTIFIED_RECIPIENT").context("original-chain fixture")?,
+    )?)?;
+    let field = |name: &str| {
+        fixture[name]
+            .as_str()
+            .with_context(|| format!("missing {name}"))
+    };
+    let profile = Path::new(field("profile")?);
+    let profile_pin = field("profile_sha256")?;
+    let state = Path::new(field("state_dir")?);
+    let identity = decode_hex(field("account")?)?;
+    let account = match identity.len() {
+        20 => AccountId::Bytes20(identity.as_slice().try_into()?),
+        32 => AccountId::Bytes32(identity.as_slice().try_into()?),
+        _ => anyhow::bail!("invalid fixture account width"),
+    };
+    assert!(InstalledNovRecipientState::open(profile, &"0".repeat(64), state).is_err());
+    let mut resolver = InstalledNovRecipientState::open(profile, profile_pin, state)?;
+    let authority = resolver.read_account(&account)?;
+    assert_eq!(authority.chain_id, 91129655606029);
+    assert_eq!(
+        authority.height,
+        fixture["height"]
+            .as_u64()
+            .context("missing fixture height")?
+    );
+    assert_eq!(
+        authority.state_root.as_slice(),
+        decode_hex(field("state_root")?)?
+    );
+    assert_eq!(authority.account, account);
+    assert!(authority.active);
+    assert_eq!(
+        authority.authorization_epoch,
+        fixture["epoch"]
+            .as_u64()
+            .context("missing expected epoch")?
+    );
+    assert_eq!(
+        authority.management_key_ref.as_slice(),
+        decode_hex(field("key_ref")?)?
+    );
+    assert!(resolver
+        .read_account(&AccountId::Bytes32([0xfe; 32]))
+        .is_err());
+
+    let mut altered =
+        InstalledNovRecipientState::open(profile, profile_pin, Path::new(field("tampered_dir")?))?;
+    assert!(altered.read_account(&account).is_err());
+
+    let (runtime, _) = qualified_wallet_runtime()?;
+    let verifier = runtime.mldsa(AoemMldsaParameterSet::MlDsa65)?;
+    let other_controller = verifier.generate_keypair()?;
+    let viewing = NovNoteViewingKeyV1::generate()?;
+    let claim = NovViewingKeyClaimV1 {
+        chain_id: authority.chain_id,
+        genesis: authority.genesis,
+        account,
+        authorization_epoch: authority.authorization_epoch,
+        viewing_public_key: viewing.public_key(),
+    };
+    let signature = verifier.sign(
+        &other_controller.public_key,
+        &other_controller.expanded_secret_key,
+        &claim.signing_bytes()?,
+        NOV_VIEWING_KEY_CONTEXT_V1,
+    )?;
+    let signed = SignedNovViewingKey {
+        claim: &claim,
+        controller_public_key: &other_controller.public_key,
+        signature: &signature,
+    };
+    assert!(prepare_private_note_from_installed_state(
+        &mut resolver,
+        &verifier,
+        &claim.account,
+        &signed,
+        1
+    )
+    .is_err());
+    let unrelated = AccountId::Bytes20([0xfd; 20]);
+    let error =
+        prepare_private_note_from_installed_state(&mut resolver, &verifier, &unrelated, &signed, 1)
+            .err()
+            .context("wallet must reject a descriptor swapped for a different account")?;
+    assert!(error.to_string().contains("different receiving account"));
+    Ok(())
+}
