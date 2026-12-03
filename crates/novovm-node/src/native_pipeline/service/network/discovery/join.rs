@@ -33,7 +33,9 @@ pub use chain_sync::{
     verify_installed_uca_execution, verify_transferred_uca_authority, verify_uca_authority_object,
     InstalledUcaAuthority, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
-pub use chain_sync::{CertifiedNovRecipientAuthority, InstalledNovRecipientState};
+pub use chain_sync::{
+    CertifiedNovRecipientAuthority, CertifiedNovSpendPaths, InstalledNovRecipientState,
+};
 pub use locator_publisher::run_installed_native_locator_publisher;
 pub use read_snapshot_service::{
     run_installed_public_read_archive, run_installed_public_read_snapshot,

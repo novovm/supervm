@@ -24,7 +24,9 @@ mod uca_registration_evidence;
 pub use follow::{
     follow_and_serve_installed_state, follow_installed_execution, follow_installed_state,
 };
-pub use nov_recipient::{CertifiedNovRecipientAuthority, InstalledNovRecipientState};
+pub use nov_recipient::{
+    CertifiedNovRecipientAuthority, CertifiedNovSpendPaths, InstalledNovRecipientState,
+};
 use state::{StateCache, StateProgress};
 pub use uca_authority::{
     prepare_uca_authority_transfer, prove_installed_uca_authority, uca_number_proof,

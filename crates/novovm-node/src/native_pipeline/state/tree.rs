@@ -608,9 +608,18 @@ pub(crate) fn read_state_membership_v1(
     key: &[u8],
     expected: &[u8],
 ) -> Result<Option<Vec<StateMembershipBranchV1>>> {
+    let (value, path) = read_state_value_with_path(reader, root, key)?;
+    Ok((value.as_deref() == Some(expected)).then_some(path))
+}
+
+pub(crate) fn read_state_value_with_path(
+    reader: &dyn StateNodeReader,
+    root: NodeHash,
+    key: &[u8],
+) -> Result<(Option<Vec<u8>>, Vec<StateMembershipBranchV1>)> {
     let mut path = Vec::new();
     let value = walk_state_value(reader, root, key, |branch| path.push(branch))?;
-    Ok((value.as_deref() == Some(expected)).then_some(path))
+    Ok((value, path))
 }
 
 fn walk_state_value(

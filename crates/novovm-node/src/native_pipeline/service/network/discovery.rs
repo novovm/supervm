@@ -35,7 +35,9 @@ pub use join::{
     verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
     ReceiptLocation, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
-pub use join::{CertifiedNovRecipientAuthority, InstalledNovRecipientState};
+pub use join::{
+    CertifiedNovRecipientAuthority, CertifiedNovSpendPaths, InstalledNovRecipientState,
+};
 struct Seed<'a> {
     path: PathBuf,
     book: Option<ServiceLeaseBookV1>,
