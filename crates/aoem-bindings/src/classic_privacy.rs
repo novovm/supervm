@@ -13,8 +13,8 @@ pub use sealed_fee::{
 };
 pub use wallet::{
     ClassicWalletSigner, LocalPayment, LocalSpend, SignedFeeSealedWalletTransfer,
-    SignedWalletTransfer, WalletBackend, WalletFeePolicy, WalletFeeRounding, WalletFeeSeal,
-    WalletFeeSplitRemainder,
+    SignedOwnershipWalletTransfer, SignedWalletTransfer, WalletBackend, WalletFeeOwnership,
+    WalletFeePolicy, WalletFeeRounding, WalletFeeSeal, WalletFeeSplitRemainder,
 };
 
 use crate::{to_hex_lower, AoemDyn};

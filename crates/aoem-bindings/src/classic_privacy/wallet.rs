@@ -2,12 +2,15 @@
 //! Only signed bytes belong in an outgoing node request.
 
 use super::{
-    encode_semantic_op_header, FeeSealedStatement, FeeSealedTransaction, TrustedRing,
+    encode_semantic_op_header, FeeSealedStatement, FeeSealedTransaction, OwnershipHistoryContext,
+    OwnershipHistoryOrigin, TrustedRing,
     MAX_FEE_PROOF_BYTES, MAX_INPUTS, MAX_OUTPUTS, MAX_TRANSACTION_BYTES, RING_SIZE,
     SEMANTIC_OP_HEADER_BYTES,
 };
 use crate::{AoemDyn, AoemHandle};
 use anyhow::{ensure, Context, Result};
+use serde::Serialize;
+use std::num::NonZeroUsize;
 use zeroize::Zeroizing;
 
 const SEMANTIC_KEY: &[u8] = b"compute.crypto.classic_wallet_build_transfer_v1";
@@ -19,6 +22,10 @@ const REQUEST_HEADER_BYTES: usize = 8 + 8 + 2 + 1 + 1 + 3 * 32;
 const FEE_SEALED_POLICY_BYTES: usize = 2 + 1 + 16 + 16 + 2 + 1 + 8 + 3;
 const RESULT_HEADER_BYTES: usize = 8 + 4 + 2 + 4;
 const FEE_SEALED_RESULT_HEADER_BYTES: usize = RESULT_HEADER_BYTES + 2 + 7 * 32;
+const OWNERSHIP_CAPABILITY: &str = "classic_wallet_nov_ownership_frame_v1";
+const OWNERSHIP_HEADER_BYTES: usize = FEE_SEALED_RESULT_HEADER_BYTES + 4 + 32;
+const MAX_OWNERSHIP_PROOF_BYTES: usize = 1024 * 1024;
+const MAX_OWNERSHIP_CONTEXT_BYTES: usize = 1024 * 1024;
 const MAX_DEVICE_NAME_BYTES: usize = 255;
 const BASIS_POINTS: u16 = 10_000;
 
@@ -113,12 +120,32 @@ impl SignedFeeSealedWalletTransfer {
     }
 }
 
+/// Public data recovered from the authenticated parent for local NOV proving.
+/// Supply origins once in ascending global output-index order. Keep the two
+/// signed commitments in `context` zero until AOEM computes them from the spend.
+#[derive(Serialize)]
+pub struct WalletFeeOwnership<'a> {
+    pub context: &'a OwnershipHistoryContext,
+    pub k: u32,
+    pub evaluation_cache_bytes: Option<NonZeroUsize>,
+    pub origins: &'a [OwnershipHistoryOrigin],
+}
+
+/// Signed spend and its detached public ownership proof. The proof binds the
+/// fee-sealed body and authenticated parent, so the sealed body stays intact.
+pub struct SignedOwnershipWalletTransfer {
+    pub transfer: SignedFeeSealedWalletTransfer,
+    pub statement_sha256: [u8; 32],
+    pub ownership_proof: Vec<u8>,
+}
+
 /// Wallet-local AOEM context. Reuse it for further payments in the same wallet session.
 /// A single mutable owner keeps the context's request sequence in dispatch order.
 pub struct ClassicWalletSigner<'a> {
     handle: AoemHandle<'a>,
     sequence: u64,
     fee_sealed: bool,
+    ownership: bool,
 }
 
 impl AoemDyn {
@@ -140,6 +167,10 @@ impl AoemDyn {
             sequence: 0,
             fee_sealed: capabilities
                 .get(FEE_SEALED_CAPABILITY)
+                .and_then(serde_json::Value::as_bool)
+                == Some(true),
+            ownership: capabilities
+                .get(OWNERSHIP_CAPABILITY)
                 .and_then(serde_json::Value::as_bool)
                 == Some(true),
         })
@@ -210,6 +241,33 @@ impl ClassicWalletSigner<'_> {
         decode_fee_sealed_result(&result)
     }
 
+    /// Sign once and produce an ownership proof for the same fee-sealed body.
+    /// The wallet owns authentication of parent history and provisioned geometry.
+    pub fn build_fee_sealed_with_ownership(
+        &mut self,
+        domain: [u8; 32],
+        spend_key: &[u8; 32],
+        view_key: &[u8; 32],
+        inputs: &[LocalSpend<'_>],
+        payments: &[LocalPayment],
+        fee: &WalletFeeSeal,
+        ownership: &WalletFeeOwnership<'_>,
+    ) -> Result<SignedOwnershipWalletTransfer> {
+        ensure!(
+            self.fee_sealed && self.ownership,
+            "loaded AOEM package lacks local NOV ownership proof generation"
+        );
+        let result = self.dispatch_transfer(
+            domain,
+            spend_key,
+            view_key,
+            inputs,
+            payments,
+            WalletFee::Ownership(fee, ownership),
+        )?;
+        decode_ownership_result(&result)
+    }
+
     fn dispatch_transfer(
         &mut self,
         domain: [u8; 32],
@@ -237,6 +295,7 @@ impl ClassicWalletSigner<'_> {
             + match fee {
                 WalletFee::Exact(_) => RESULT_HEADER_BYTES,
                 WalletFee::Sealed(_) => FEE_SEALED_RESULT_HEADER_BYTES + MAX_FEE_PROOF_BYTES,
+                WalletFee::Ownership(..) => OWNERSHIP_HEADER_BYTES + MAX_FEE_PROOF_BYTES + MAX_OWNERSHIP_PROOF_BYTES,
             };
         self.handle
             .dynlib
@@ -248,6 +307,7 @@ impl ClassicWalletSigner<'_> {
 enum WalletFee<'a> {
     Exact(u64),
     Sealed(&'a WalletFeeSeal),
+    Ownership(&'a WalletFeeSeal, &'a WalletFeeOwnership<'a>),
 }
 
 fn validate_fee_seal(fee: &WalletFeeSeal, payments: usize) -> Result<()> {
@@ -278,11 +338,32 @@ fn encode_request(
         (1..=MAX_INPUTS).contains(&inputs.len()) && (1..MAX_OUTPUTS).contains(&payments.len()),
         "wallet input or payment count outside the canonical bounds"
     );
+    let history = match fee {
+        WalletFee::Ownership(_, history) => {
+            ensure!(
+                (19..=25).contains(&history.k)
+                    && !history.origins.is_empty()
+                    && history.origins.len() <= inputs.len() * RING_SIZE
+                    && history.origins.windows(2).all(|rows| rows[0].output_index < rows[1].output_index)
+                    && history.context.signed_transaction_sha256 == [0; 32]
+                    && history.context.origin_statement_commitment == [0; 32],
+                "NOV ownership history is outside canonical bounds"
+            );
+            let bytes = serde_json::to_vec(history)?;
+            ensure!(bytes.len() <= MAX_OWNERSHIP_CONTEXT_BYTES, "NOV ownership history is too large");
+            bytes
+        }
+        _ => Vec::new(),
+    };
     let (magic, fee_bytes) = match fee {
         WalletFee::Exact(_) => (b"AOWV0001", 8),
         WalletFee::Sealed(fee) => {
             validate_fee_seal(fee, payments.len())?;
             (b"AOWV0002", FEE_SEALED_POLICY_BYTES)
+        }
+        WalletFee::Ownership(fee, _) => {
+            validate_fee_seal(fee, payments.len())?;
+            (b"AOWV0003", FEE_SEALED_POLICY_BYTES + 4 + history.len())
         }
     };
     let mut value_len = REQUEST_HEADER_BYTES + fee_bytes + RESULT_ID.len() + payments.len() * 72;
@@ -309,7 +390,7 @@ fn encode_request(
     wire.extend_from_slice(view_key);
     match fee {
         WalletFee::Exact(exact_fee) => wire.extend_from_slice(&exact_fee.to_le_bytes()),
-        WalletFee::Sealed(fee) => {
+        WalletFee::Sealed(fee) | WalletFee::Ownership(fee, _) => {
             let policy = fee.policy;
             wire.extend_from_slice(&policy.rate_bps.to_le_bytes());
             wire.push(match policy.rounding {
@@ -330,6 +411,10 @@ fn encode_request(
                 fee.network_ordinal,
             ]);
         }
+    }
+    if !history.is_empty() {
+        wire.extend_from_slice(&(history.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&history);
     }
     wire.extend_from_slice(RESULT_ID.as_bytes());
     for input in inputs {
@@ -387,6 +472,34 @@ fn decode_fee_sealed_result(result: &[u8]) -> Result<SignedFeeSealedWalletTransf
         result.len() >= FEE_SEALED_RESULT_HEADER_BYTES && &result[..8] == b"AOWR0002",
         "invalid AOEM fee-sealed wallet result header"
     );
+    decode_fee_sealed_fields(result, 20)
+}
+
+fn decode_ownership_result(result: &[u8]) -> Result<SignedOwnershipWalletTransfer> {
+    ensure!(
+        result.len() >= OWNERSHIP_HEADER_BYTES && &result[..8] == b"AOWR0003",
+        "invalid AOEM ownership wallet result header"
+    );
+    let proof_bytes = u32::from_le_bytes(result[20..24].try_into().unwrap()) as usize;
+    ensure!(
+        (1..=MAX_OWNERSHIP_PROOF_BYTES).contains(&proof_bytes)
+            && proof_bytes <= result.len() - OWNERSHIP_HEADER_BYTES,
+        "AOEM ownership proof is outside the wire bounds"
+    );
+    let (sealed, ownership) = result.split_at(result.len() - proof_bytes);
+    let transfer = decode_fee_sealed_fields(sealed, 56)?;
+    Ok(SignedOwnershipWalletTransfer {
+        transfer,
+        statement_sha256: result[24..56].try_into().unwrap(),
+        ownership_proof: ownership.to_vec(),
+    })
+}
+
+fn decode_fee_sealed_fields(
+    result: &[u8],
+    commitments_start: usize,
+) -> Result<SignedFeeSealedWalletTransfer> {
+    let header_bytes = commitments_start + 7 * 32;
     let backend = decode_backend(&result[8..12])?;
     let name_len = usize::from(u16::from_le_bytes(result[12..14].try_into().unwrap()));
     let tx_len = u32::from_le_bytes(result[14..18].try_into().unwrap()) as usize;
@@ -396,11 +509,11 @@ fn decode_fee_sealed_result(result: &[u8]) -> Result<SignedFeeSealedWalletTransf
             && (name_len == 0) == (backend == WalletBackend::Cpu)
             && (1..=MAX_TRANSACTION_BYTES).contains(&tx_len)
             && (1..=MAX_FEE_PROOF_BYTES).contains(&proof_len)
-            && result.len() == FEE_SEALED_RESULT_HEADER_BYTES + name_len + tx_len + proof_len,
+            && result.len() == header_bytes + name_len + tx_len + proof_len,
         "invalid AOEM fee-sealed wallet result extent or device name"
     );
     let commitment = |index: usize| {
-        result[20 + index * 32..20 + (index + 1) * 32]
+        result[commitments_start + index * 32..commitments_start + (index + 1) * 32]
             .try_into()
             .unwrap()
     };
@@ -413,7 +526,7 @@ fn decode_fee_sealed_result(result: &[u8]) -> Result<SignedFeeSealedWalletTransf
         service_budget: commitment(5),
         network_budget: commitment(6),
     };
-    let (device, payload) = result[FEE_SEALED_RESULT_HEADER_BYTES..].split_at(name_len);
+    let (device, payload) = result[header_bytes..].split_at(name_len);
     let (bytes, fee_proof) = payload.split_at(tx_len);
     Ok(SignedFeeSealedWalletTransfer {
         bytes: bytes.to_vec(),
@@ -428,6 +541,29 @@ fn decode_fee_sealed_result(result: &[u8]) -> Result<SignedFeeSealedWalletTransf
 mod tests {
     use super::*;
     use crate::classic_privacy::RingMember;
+
+    #[test]
+    fn ownership_receipt_requires_complete_detached_proof() {
+        let digest = [18; 32];
+        let mut frame = b"AOWR0003".to_vec();
+        frame.extend_from_slice(&1u32.to_le_bytes()); // CPU
+        frame.extend_from_slice(&0u16.to_le_bytes()); // no device name
+        frame.extend_from_slice(&2u32.to_le_bytes());
+        frame.extend_from_slice(&1u16.to_le_bytes());
+        frame.extend_from_slice(&3u32.to_le_bytes());
+        frame.extend_from_slice(&digest);
+        frame.extend_from_slice(&[72; 7 * 32]);
+        frame.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+        let decoded = decode_ownership_result(&frame).unwrap();
+        assert_eq!(decoded.statement_sha256, digest);
+        assert_eq!(decoded.transfer.bytes, [1, 2]);
+        assert_eq!(decoded.transfer.fee_proof, [3]);
+        assert_eq!(decoded.ownership_proof, [4, 5, 6]);
+        frame.pop();
+        assert!(decode_ownership_result(&frame).is_err());
+        frame.extend_from_slice(&[6, 7]);
+        assert!(decode_ownership_result(&frame).is_err());
+    }
 
     #[test]
     fn wallet_fee_sealed_request_preserves_legacy_payload_and_requires_all_roles() {
