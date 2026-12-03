@@ -94,6 +94,25 @@ impl RecoveredPrivatePaymentArchive {
         header.check_recovered_candidate(&self.0)
     }
 
+    /// Check that the actual reopened database can serve the writes which make
+    /// each payment non-replayable. The cached parent is not used for this read.
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn verify_persisted_writes(
+        &self,
+        archive: &crate::native_pipeline::persistence::DetachedCandidateArchive,
+        budget: PacketBudget,
+    ) -> Result<()> {
+        for raw in self.0.raw_transactions() {
+            let payment = PrivateNovTransactionV1::decode(raw, budget.max_transaction_bytes)?;
+            note_state::verify_private_nov_persisted_writes(
+                archive,
+                self.state_root(),
+                &payment.public,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Execute from independently authenticated parent nodes using the same
     /// native proof and atomic note write path as first execution.
     pub fn verify_replay(

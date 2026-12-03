@@ -295,6 +295,18 @@ impl DetachedCandidateArchive {
     }
 }
 
+#[cfg(feature = "iroh-transport")]
+impl StateNodeReader for DetachedCandidateArchive {
+    fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
+        let key = [self.prefix.as_slice(), node_key(*hash).as_slice()].concat();
+        let value = self.database.get(key)?;
+        if let Some(bytes) = &value {
+            validate_state_node_bytes(hash, bytes)?;
+        }
+        Ok(value)
+    }
+}
+
 impl CandidateStore {
     /// Blocking startup, on the eventual I/O-owner thread. A failure never
     /// removes or clears the directory; an incomplete initialization is not

@@ -193,6 +193,35 @@ fn private_nov_state_keys(public: &PrivateNovPublicInputsV1) -> Result<Vec<Vec<u
     Ok(keys)
 }
 
+fn private_nov_state_values(
+    public: &PrivateNovPublicInputsV1,
+) -> impl Iterator<Item = Vec<u8>> + '_ {
+    std::iter::repeat_n(vec![1], public.nullifiers.len()).chain(
+        public
+            .outputs
+            .iter()
+            .map(|output| output.recovery_ciphertext_digest.to_vec()),
+    )
+}
+
+/// Read the replay exclusion markers and new notes at a recovered poststate.
+#[cfg(feature = "iroh-transport")]
+pub(crate) fn verify_private_nov_persisted_writes(
+    reader: &dyn StateNodeReader,
+    root: NodeHash,
+    public: &PrivateNovPublicInputsV1,
+) -> Result<()> {
+    let keys = private_nov_state_keys(public)?;
+    let values = read_state_values(reader, root, &keys)?;
+    ensure!(
+        values
+            .into_iter()
+            .eq(private_nov_state_values(public).map(Some)),
+        "recovered private NOV poststate is missing a spent identifier or output"
+    );
+    Ok(())
+}
+
 /// Ordered state writes for the public half of private payments. Plans are
 /// prepared before spending GPU resources on proofs. They certify neither the
 /// wallet's authorization nor the derivation of its nullifiers.
@@ -253,12 +282,7 @@ impl PrivateNovBatchStatePlan {
                 keys.len() <= budget.access_keys.saturating_sub(writes.len()),
                 "private NOV batch exceeds its access key budget"
             );
-            let values = std::iter::repeat_n(vec![1], payment.nullifiers.len()).chain(
-                payment
-                    .outputs
-                    .iter()
-                    .map(|output| output.recovery_ciphertext_digest.to_vec()),
-            );
+            let values = private_nov_state_values(payment);
             for (key, value) in keys.into_iter().zip(values) {
                 ensure!(
                     taken.insert(key.clone()),

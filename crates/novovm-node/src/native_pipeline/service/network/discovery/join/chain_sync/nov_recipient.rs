@@ -119,6 +119,7 @@ pub fn verify_installed_private_payment_archive(
         packet_budget,
         capture_budget,
     )?;
+    candidate.verify_persisted_writes(&store, packet_budget)?;
     Ok(serde_json::json!({
         "kind": "certified_private_nov_execution",
         "chain_id": domain.chain_id,
@@ -128,6 +129,7 @@ pub fn verify_installed_private_payment_archive(
         "receipt_batch_commitment": hex(&point.receipt_batch_commitment),
         "candidate_id": hex(&header.candidate_id()),
         "transaction_count": header.transaction_count(),
+        "spent_markers_and_outputs_verified": true,
     }))
 }
 
