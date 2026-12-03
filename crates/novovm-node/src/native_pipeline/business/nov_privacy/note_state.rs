@@ -2,7 +2,7 @@
 //! authenticate the complete payment proof before staging these effects.
 
 use crate::native_pipeline::{
-    execution::plan::{BatchContext, OwnedBatchInput},
+    execution::plan::{BatchContext, OwnedBatchInput, UnpublishedBatchEffects},
     state::{
         frontier::DeclaredAccess,
         tree::{
@@ -12,6 +12,7 @@ use crate::native_pipeline::{
     },
 };
 use anyhow::{ensure, Context, Result};
+use novovm_exec::nov_payment_proof::VerifiedNovPayment;
 use novovm_protocol::private_nov::{
     private_note_state_key_v1, private_nullifier_state_key_v1, PrivateNovNoteWitnessV1,
     PrivateNovPublicInputsV1,
@@ -66,6 +67,7 @@ fn private_nov_state_keys(public: &PrivateNovPublicInputsV1) -> Result<Vec<Vec<u
 /// wallet's authorization nor the derivation of its nullifiers.
 pub struct PrivateNovBatchStatePlan {
     context: BatchContext,
+    payment_digests: Vec<NodeHash>,
     writes: Vec<StateChange>,
 }
 
@@ -78,6 +80,7 @@ impl PrivateNovBatchStatePlan {
         ensure!(!payments.is_empty(), "private NOV batch is empty");
         let mut writes = Vec::new();
         let mut taken = BTreeSet::new();
+        let mut payment_digests = Vec::with_capacity(payments.len());
         for payment in payments {
             ensure!(
                 payment.chain_id == context.chain_id
@@ -89,6 +92,7 @@ impl PrivateNovBatchStatePlan {
                 "private NOV payment does not match the batch parent and effect contract"
             );
             let keys = private_nov_state_keys(payment)?;
+            payment_digests.push(payment.digest()?);
             ensure!(
                 keys.len() <= access_keys.saturating_sub(writes.len()),
                 "private NOV batch exceeds its access key budget"
@@ -107,7 +111,11 @@ impl PrivateNovBatchStatePlan {
                 writes.push(StateChange::Put { key, value });
             }
         }
-        Ok(Self { context, writes })
+        Ok(Self {
+            context,
+            payment_digests,
+            writes,
+        })
     }
 
     fn keys(&self) -> impl Iterator<Item = &[u8]> {
@@ -127,13 +135,34 @@ impl PrivateNovBatchStatePlan {
             .collect()
     }
 
-    /// Check the shared captured parent and return the entire ordered write
-    /// set together. The caller still has to bind these public inputs to the
-    /// exact fully verified proofs before calling the native batch owner.
-    pub fn checked_changes(&self, input: &OwnedBatchInput) -> Result<&[StateChange]> {
+    /// Stage nullifiers and outputs together after AOEM has verified every
+    /// payment in order against the fee policy authenticated by the caller.
+    /// The captured parent must still have no consumed identifiers or outputs.
+    pub fn stage_verified(
+        self,
+        input: OwnedBatchInput,
+        authenticated_fee_policy: NodeHash,
+        verified: &[VerifiedNovPayment],
+    ) -> Result<UnpublishedBatchEffects> {
+        let changes = self.checked_changes(&input, authenticated_fee_policy, verified)?;
+        input.stage(changes)
+    }
+
+    fn checked_changes(
+        &self,
+        input: &OwnedBatchInput,
+        authenticated_fee_policy: NodeHash,
+        verified: &[VerifiedNovPayment],
+    ) -> Result<&[StateChange]> {
         ensure!(
             input.plan().context() == &self.context,
             "private NOV batch supplied a different captured parent"
+        );
+        ensure!(
+            verified.len() == self.payment_digests.len()
+                && verified.iter().zip(&self.payment_digests)
+                    .all(|(approval, payment)| approval.matches(payment, &authenticated_fee_policy)),
+            "private NOV batch lacks matching proof verification"
         );
         let keys: Vec<_> = self.keys().map(<[u8]>::to_vec).collect();
         let prior = input.read_many(&keys)?;
