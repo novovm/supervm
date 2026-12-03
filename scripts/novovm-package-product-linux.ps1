@@ -670,6 +670,7 @@ try {
   ) } else { @(
     'config/rendezvous-linux/novonet-mailbox.service',
     'scripts/linux/install-novovm-client.py',
+    'scripts/linux/install-novovm-certified-read-role.py',
     'config/rendezvous-linux/README.md',
     'scripts/linux/install-owned-mailbox.sh',
     'config/relay/supervm-relay.service',
