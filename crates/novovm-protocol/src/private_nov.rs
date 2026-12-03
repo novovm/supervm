@@ -5,6 +5,8 @@ use thiserror::Error;
 
 use crate::{native_query::AccountId, uca_spend::AssetSpendIntentV3};
 
+pub const NOV_VIEWING_KEY_CONTEXT_V1: &[u8] = b"NOVOVM/asset/NOV-viewing-key/v1";
+const VIEWING_KEY_HEADER: &[u8; 5] = b"NVVK\x01";
 pub const PRIVATE_NOV_SPEND_CONTEXT_V1: &[u8] = b"NOVOVM/asset/NOV-private-spend/v1";
 const PUBLIC_INPUT_DOMAIN: &[u8] = b"NOVOVM/asset/private-payment-public-inputs/v1\0";
 const NOTE_DOMAIN: &[u8] = b"NOVOVM/private-note/v1\0";
@@ -23,6 +25,40 @@ pub enum PrivateNovInputError {
     Payment,
     #[error("invalid private NOV note opening or recovery payload")]
     Note,
+    #[error("invalid NOV viewing key or account authorization epoch")]
+    ViewingKey,
+}
+
+/// A receiving account's authorization for a viewing key. The signature
+/// must be verified against the current account controller at a trusted root.
+pub struct NovViewingKeyClaimV1 {
+    pub chain_id: u64,
+    pub genesis: [u8; 32],
+    pub account: AccountId,
+    pub authorization_epoch: u64,
+    pub viewing_public_key: [u8; 32],
+}
+
+impl NovViewingKeyClaimV1 {
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, PrivateNovInputError> {
+        if self.chain_id == 0 || self.genesis == [0; 32] {
+            return Err(PrivateNovInputError::Domain);
+        }
+        if self.authorization_epoch == 0 || self.viewing_public_key == [0; 32] {
+            return Err(PrivateNovInputError::ViewingKey);
+        }
+        let account = self.account.as_bytes();
+        let mut bytes =
+            Vec::with_capacity(VIEWING_KEY_HEADER.len() + 8 + 32 + 1 + account.len() + 8 + 32);
+        bytes.extend_from_slice(VIEWING_KEY_HEADER);
+        bytes.extend_from_slice(&self.chain_id.to_be_bytes());
+        bytes.extend_from_slice(&self.genesis);
+        bytes.push(account.len() as u8);
+        bytes.extend_from_slice(account);
+        bytes.extend_from_slice(&self.authorization_epoch.to_be_bytes());
+        bytes.extend_from_slice(&self.viewing_public_key);
+        Ok(bytes)
+    }
 }
 
 /// The commitment hides the note. The ciphertext digest binds the recovery

@@ -6,7 +6,9 @@ use hpke::{
     aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, Kem,
     Serializable,
 };
-use novovm_protocol::native_query::AccountId;
+use novovm_exec::pq_signature::{AoemMldsaParameterSet, MldsaRuntime};
+pub use novovm_protocol::private_nov::{NovViewingKeyClaimV1, NOV_VIEWING_KEY_CONTEXT_V1};
+use novovm_protocol::{native_query::AccountId, uca_spend::spend_key_ref_v1};
 use rand::{
     rngs::{OsRng, StdRng},
     SeedableRng, TryRngCore,
@@ -131,32 +133,67 @@ fn recovery_scope(chain_id: u64, genesis: &[u8; 32]) -> Result<[u8; 40]> {
     Ok(aad)
 }
 
-/// The caller must resolve the viewing key from the authenticated recipient.
-/// The wallet generates a new secret blinding value for each output.
+/// Read by the caller from its current, independently authenticated account
+/// state. An unauthenticated RPC response or the viewing-key claim itself
+/// cannot supply this authority.
+pub struct ExpectedNovRecipientAuthority<'a> {
+    pub chain_id: u64,
+    pub genesis: &'a [u8; 32],
+    pub account: &'a AccountId,
+    pub active: bool,
+    pub authorization_epoch: u64,
+    pub management_key_ref: [u8; 32],
+}
+
+/// A detached representation of the account controller's viewing-key signature.
+pub struct SignedNovViewingKey<'a> {
+    pub claim: &'a NovViewingKeyClaimV1,
+    pub controller_public_key: &'a [u8],
+    pub signature: &'a [u8],
+}
+
+/// Authenticate the receiving account's viewing key before encrypting. The
+/// wallet generates a fresh secret blinding value for every output.
 pub fn prepare_private_note(
-    chain_id: u64,
-    genesis: &[u8; 32],
-    recipient: AccountId,
-    authenticated_viewing_key: [u8; 32],
+    verifier: &MldsaRuntime,
+    expected: &ExpectedNovRecipientAuthority<'_>,
+    recipient: &SignedNovViewingKey<'_>,
     amount: u128,
 ) -> Result<PreparedPrivateNote> {
-    let aad = recovery_scope(chain_id, genesis)?;
+    let claim = recipient.claim;
+    ensure!(
+        verifier.parameters() == AoemMldsaParameterSet::MlDsa65
+            && expected.active
+            && claim.chain_id == expected.chain_id
+            && &claim.genesis == expected.genesis
+            && &claim.account == expected.account
+            && claim.authorization_epoch == expected.authorization_epoch
+            && spend_key_ref_v1(recipient.controller_public_key)? == expected.management_key_ref,
+        "NOV viewing claim does not match current recipient authority"
+    );
+    verifier.verify(
+        recipient.controller_public_key,
+        &claim.signing_bytes()?,
+        NOV_VIEWING_KEY_CONTEXT_V1,
+        recipient.signature,
+    )?;
+    let aad = recovery_scope(claim.chain_id, &claim.genesis)?;
     let mut blind = Zeroizing::new([0; 32]);
     OsRng.try_fill_bytes(blind.as_mut())?;
     let mut plaintext = Zeroizing::new([0; NOTE_BYTES]);
-    let account = recipient.as_bytes();
+    let account = claim.account.as_bytes();
     plaintext[0] = account.len() as u8;
     plaintext[1..1 + account.len()].copy_from_slice(account);
     plaintext[33..49].copy_from_slice(&amount.to_be_bytes());
     plaintext[49..].copy_from_slice(blind.as_ref());
 
-    let recovery_ciphertext = seal_note(authenticated_viewing_key, &plaintext, &aad)?;
+    let recovery_ciphertext = seal_note(claim.viewing_public_key, &plaintext, &aad)?;
     let opening = PrivateNovNoteOpeningV1 {
-        owner: recipient,
+        owner: claim.account.clone(),
         amount,
         blinding: *blind,
     };
-    let output = opening.output(chain_id, genesis, &recovery_ciphertext)?;
+    let output = opening.output(claim.chain_id, &claim.genesis, &recovery_ciphertext)?;
     Ok(PreparedPrivateNote {
         output,
         recovery_ciphertext,

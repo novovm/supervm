@@ -29,15 +29,19 @@ fn digest(name: &str) -> Result<[u8; 32]> {
     Ok(digest)
 }
 
-#[test]
-#[ignore = "requires approved AOEM runtime and original genesis pin"]
-fn isolated_online_prepare_offline_review_sign_online_verify() -> Result<()> {
+fn qualified_wallet_runtime() -> Result<(AoemCrypto, [u8; 32])> {
     let path = env::var_os("NOVOVM_AOEM_TEST_LIBRARY").context("approved runtime path")?;
     let pin = digest("NOVOVM_AOEM_TEST_LIBRARY_SHA256")?;
     let genesis = digest("NOVOVM_UCA_TEST_GENESIS_HEX")?;
     let path = Path::new(&path);
     assert!(AoemCrypto::open(path, [0; 32]).is_err());
-    let runtime = AoemCrypto::open(path, pin)?;
+    Ok((AoemCrypto::open(path, pin)?, genesis))
+}
+
+#[test]
+#[ignore = "requires approved AOEM runtime and original genesis pin"]
+fn isolated_online_prepare_offline_review_sign_online_verify() -> Result<()> {
+    let (runtime, genesis) = qualified_wallet_runtime()?;
     let signer = runtime.mldsa(AoemMldsaParameterSet::MlDsa65)?;
     let key = signer.generate_keypair()?;
     let receiver = signer.generate_keypair()?;
@@ -237,17 +241,129 @@ fn recovery_opening_must_match_the_committed_note_and_selected_account() -> Resu
 }
 
 #[test]
+#[ignore = "requires approved AOEM runtime and original genesis pin"]
 fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Result<()> {
     use hpke::{kem::X25519HkdfSha256, Kem, Serializable};
-    use novovm_protocol::native_query::AccountId;
-    use novovm_wallet::{prepare_private_note, recover_private_note, NovNoteViewingKeyV1};
+    use novovm_protocol::{native_query::AccountId, uca_spend::spend_key_ref_v1};
+    use novovm_wallet::{
+        prepare_private_note, recover_private_note, ExpectedNovRecipientAuthority,
+        NovNoteViewingKeyV1, NovViewingKeyClaimV1, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V1,
+    };
 
-    let chain_id = 7;
-    let genesis = [0x31; 32];
-    let owner = AccountId::Bytes32([0x42; 32]);
+    let chain_id = 91129655606029;
+    let (runtime, genesis) = qualified_wallet_runtime()?;
+    let controller = runtime.mldsa(AoemMldsaParameterSet::MlDsa65)?;
+    let key = controller.generate_keypair()?;
+    let management_key_ref = spend_key_ref_v1(&key.public_key)?;
     let view = NovNoteViewingKeyV1::generate()?;
-    let outgoing = prepare_private_note(chain_id, &genesis, owner.clone(), view.public_key(), 72)?;
-    let second = prepare_private_note(chain_id, &genesis, owner.clone(), view.public_key(), 72)?;
+    let sign_view = |claim: &NovViewingKeyClaimV1| {
+        Ok::<_, anyhow::Error>(controller.sign(
+            &key.public_key,
+            &key.expanded_secret_key,
+            &claim.signing_bytes()?,
+            NOV_VIEWING_KEY_CONTEXT_V1,
+        )?)
+    };
+    let owner = AccountId::Bytes32([0x42; 32]);
+    let expected = ExpectedNovRecipientAuthority {
+        chain_id,
+        genesis: &genesis,
+        account: &owner,
+        active: true,
+        authorization_epoch: 1,
+        management_key_ref,
+    };
+    let claim = NovViewingKeyClaimV1 {
+        chain_id,
+        genesis,
+        account: owner.clone(),
+        authorization_epoch: 1,
+        viewing_public_key: view.public_key(),
+    };
+    let signature = sign_view(&claim)?;
+    let signed = SignedNovViewingKey {
+        claim: &claim,
+        controller_public_key: &key.public_key,
+        signature: &signature,
+    };
+    let outgoing = prepare_private_note(&controller, &expected, &signed, 72)?;
+    let second = prepare_private_note(&controller, &expected, &signed, 72)?;
+    let substituted_claim = NovViewingKeyClaimV1 {
+        account: claim.account.clone(),
+        viewing_public_key: NovNoteViewingKeyV1::generate()?.public_key(),
+        ..claim
+    };
+    assert!(prepare_private_note(
+        &controller,
+        &expected,
+        &SignedNovViewingKey {
+            claim: &substituted_claim,
+            ..signed
+        },
+        72
+    )
+    .is_err());
+    assert!(prepare_private_note(
+        &controller,
+        &ExpectedNovRecipientAuthority {
+            authorization_epoch: 2,
+            ..expected
+        },
+        &signed,
+        72
+    )
+    .is_err());
+    let rotated_key = controller.generate_keypair()?;
+    let forged_signature = controller.sign(
+        &rotated_key.public_key,
+        &rotated_key.expanded_secret_key,
+        &substituted_claim.signing_bytes()?,
+        NOV_VIEWING_KEY_CONTEXT_V1,
+    )?;
+    assert!(prepare_private_note(
+        &controller,
+        &expected,
+        &SignedNovViewingKey {
+            claim: &substituted_claim,
+            controller_public_key: &rotated_key.public_key,
+            signature: &forged_signature,
+        },
+        72
+    )
+    .is_err());
+
+    assert!(prepare_private_note(
+        &controller,
+        &ExpectedNovRecipientAuthority {
+            authorization_epoch: 2,
+            management_key_ref: spend_key_ref_v1(&rotated_key.public_key)?,
+            ..expected
+        },
+        &signed,
+        72
+    )
+    .is_err());
+    assert!(prepare_private_note(
+        &controller,
+        &ExpectedNovRecipientAuthority {
+            active: false,
+            ..expected
+        },
+        &signed,
+        72
+    )
+    .is_err());
+    assert!(prepare_private_note(
+        &controller,
+        &ExpectedNovRecipientAuthority {
+            chain_id: chain_id + 1,
+            ..expected
+        },
+        &signed,
+        72
+    )
+    .is_err());
+
     assert_ne!(outgoing.output, second.output);
     assert_ne!(outgoing.opening().blinding, second.opening().blinding);
     assert_eq!(
@@ -255,11 +371,22 @@ fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Resu
         second.recovery_ciphertext.len()
     );
     let short_owner = AccountId::Bytes20([0x42; 20]);
+    let short_claim = NovViewingKeyClaimV1 {
+        account: short_owner.clone(),
+        ..claim
+    };
+    let short_signature = sign_view(&short_claim)?;
     let short_note = prepare_private_note(
-        chain_id,
-        &genesis,
-        short_owner.clone(),
-        view.public_key(),
+        &controller,
+        &ExpectedNovRecipientAuthority {
+            account: &short_owner,
+            ..expected
+        },
+        &SignedNovViewingKey {
+            claim: &short_claim,
+            controller_public_key: &key.public_key,
+            signature: &short_signature,
+        },
         72,
     )?;
     assert_eq!(

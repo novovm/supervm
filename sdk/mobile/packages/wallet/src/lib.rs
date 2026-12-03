@@ -3,7 +3,8 @@ mod mobile;
 mod private_recovery;
 
 pub use private_recovery::{
-    prepare_private_note, recover_private_note, NovNoteViewingKeyV1, PreparedPrivateNote,
+    prepare_private_note, recover_private_note, ExpectedNovRecipientAuthority, NovNoteViewingKeyV1,
+    NovViewingKeyClaimV1, PreparedPrivateNote, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V1,
 };
 
 use anyhow::{ensure, Context, Result};
