@@ -1,12 +1,14 @@
 //! Uses the application's retained, already authenticated native client.
 //! This module never dials a peer or owns a second endpoint.
-use crate::{prove_local_private_payment, AssetSpendIntentV3, PrivateNovProofPaths};
+use crate::{
+    prove_local_private_payment, AssetSpendIntentV3, LocalPrivateNovWitness, PrivateNovProofPaths,
+};
 use anyhow::{anyhow, Result};
 use novovm_exec::nov_payment_proof::NovPaymentProofSession;
 use novovm_exec::uca_spend::SignatureCheckedAssetSpendV3;
 use novovm_node::native_pipeline::business::nov_privacy::note_state::PrivateNovPaymentRules;
 use novovm_protocol::native_query::{AccountId, AssetReadIntentV2, Query};
-use novovm_protocol::private_nov::{PrivateNovPaymentWitnessV1, PrivateNovPublicInputsV1};
+use novovm_protocol::private_nov::PrivateNovPublicInputsV1;
 use novovm_protocol::uca_spend_batch::{AssetSpendBatchLimitsV3, AssetSpendBatchV3};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -88,14 +90,14 @@ pub fn prove_private_payment_from_installed_state(
     public: &PrivateNovPublicInputsV1,
     rules: &PrivateNovPaymentRules<'_>,
     approval: &PrivateNovPaymentApproval<'_>,
-    payment: &PrivateNovPaymentWitnessV1<'_>,
+    witness: &LocalPrivateNovWitness<'_>,
     column_bytes: NonZeroUsize,
 ) -> Result<Vec<u8>> {
     let (geometry, fee) = rules.wallet_parameters(public)?;
     let paths = resolver.read_private_spend_proof_paths(
         public,
         approval.intent,
-        payment.consumed,
+        witness.payment.consumed,
         geometry,
     )?;
     prove_local_private_payment(
@@ -103,7 +105,7 @@ pub fn prove_private_payment_from_installed_state(
         public,
         (geometry, fee),
         approval,
-        payment,
+        witness,
         &PrivateNovProofPaths {
             notes: &paths.notes,
             controller_recovery: paths.controller_recovery,

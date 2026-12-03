@@ -357,7 +357,8 @@ fn pad_proof_path(
         "authenticated private NOV state path exceeds the proof profile"
     );
     let mut branches = Vec::with_capacity(usize::from(depth));
-    for branch in path {
+    // The state reader walks from the root. AOEM rebuilds it from the leaf.
+    for branch in path.into_iter().rev() {
         branches.push(Some(NovWalletPathBranch {
             bit: branch.bit.try_into()?,
             sibling: branch.sibling,
@@ -365,4 +366,54 @@ fn pad_proof_path(
     }
     branches.resize(usize::from(depth), None);
     Ok(branches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_pipeline::state::tree::{
+        empty_root, stage_state_update, NodeHash, StagedStateUpdate, StateChange, StateNodeReader,
+    };
+
+    struct Nodes(Option<StagedStateUpdate>);
+
+    impl StateNodeReader for Nodes {
+        fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
+            Ok(self
+                .0
+                .as_ref()
+                .and_then(|update| update.nodes().get(hash))
+                .cloned())
+        }
+    }
+
+    #[test]
+    fn wallet_paths_rebuild_the_state_tree_leaf_first() -> Result<()> {
+        let keys = [vec![1], vec![2], vec![3]];
+        let changes = keys.each_ref().map(|key| StateChange::Put {
+            key: key.clone(),
+            value: vec![9],
+        });
+        let update = stage_state_update(&Nodes(None), empty_root(), &changes)?;
+        let root = update.root();
+        let nodes = Nodes(Some(update));
+        for key in keys {
+            let (_, path) = read_state_value_with_path(&nodes, root, &key)?;
+            if path.len() == 2 {
+                let [rootward, leafward] = [
+                    (path[0].bit as u8, path[0].sibling),
+                    (path[1].bit as u8, path[1].sibling),
+                ];
+                assert!(rootward.0 < leafward.0);
+                let proof = pad_proof_path(path, 3)?;
+                let slots: Vec<_> = proof
+                    .iter()
+                    .map(|branch| branch.as_ref().map(|branch| (branch.bit, branch.sibling)))
+                    .collect();
+                assert_eq!(slots, [Some(leafward), Some(rootward), None]);
+                return Ok(());
+            }
+        }
+        anyhow::bail!("three populated leaves must include a two-branch membership path")
+    }
 }

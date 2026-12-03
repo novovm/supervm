@@ -1,5 +1,5 @@
 //! Wallet-local proof preparation for native and mobile Rust hosts.
-use crate::AssetSpendIntentV3;
+use crate::{AssetSpendIntentV3, NovNoteViewingKeyV1};
 use anyhow::{ensure, Result};
 use novovm_exec::nov_payment_proof::{
     NovPaymentProofSession, NovPaymentVerificationGeometry, NovWalletInputPath,
@@ -27,6 +27,12 @@ pub struct PrivateNovProofPaths<'a> {
     pub controller_recovery: Option<[u8; 32]>,
 }
 
+/// Private payment openings and the protected viewing key that recovers them.
+pub struct LocalPrivateNovWitness<'a> {
+    pub payment: &'a PrivateNovPaymentWitnessV1<'a>,
+    pub viewing_key: &'a NovNoteViewingKeyV1,
+}
+
 /// Prove an approved payment with the host's local AOEM runtime. The host
 /// must authenticate the finalized anchor and the execution profile before
 /// calling. Only proof bytes leave this API. It neither signs nor submits.
@@ -35,22 +41,34 @@ pub fn prove_local_private_payment(
     public: &PrivateNovPublicInputsV1,
     profile: (&NovPaymentVerificationGeometry<'_>, &PrivateNovFeePolicyV1),
     approval: &PrivateNovPaymentApproval<'_>,
-    payment: &PrivateNovPaymentWitnessV1<'_>,
+    witness: &LocalPrivateNovWitness<'_>,
     paths: &PrivateNovProofPaths<'_>,
     column_bytes: NonZeroUsize,
 ) -> Result<Vec<u8>> {
+    let payment = witness.payment;
     let signed_message =
         Zeroizing::new(public.checked_private_signing_bytes(approval.intent, payment)?);
     ensure!(
         paths.notes.len() == payment.input_nullifier_keys.len(),
         "private NOV note path count differs from the approved input count"
     );
-    let inputs: Vec<_> = payment
-        .input_nullifier_keys
+    for (note, &key) in payment.consumed.iter().zip(payment.input_nullifier_keys) {
+        let derived = witness.viewing_key.nullifier_key(
+            public.chain_id,
+            &public.genesis,
+            &note.opening.owner,
+        )?;
+        ensure!(
+            &*derived == key,
+            "NOV viewing key does not match the approved input"
+        );
+    }
+    let seed = witness.viewing_key.protected_seed();
+    let inputs: Vec<_> = paths
+        .notes
         .iter()
-        .zip(paths.notes)
-        .map(|(&nullifier_seed, state_path)| NovWalletInputPath {
-            nullifier_seed,
+        .map(|state_path| NovWalletInputPath {
+            nullifier_seed: &seed,
             state_path,
         })
         .collect();

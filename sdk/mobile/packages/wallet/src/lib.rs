@@ -4,7 +4,8 @@ mod private_payment;
 mod private_recovery;
 
 pub use private_payment::{
-    prove_local_private_payment, PrivateNovPaymentApproval, PrivateNovProofPaths,
+    prove_local_private_payment, LocalPrivateNovWitness, PrivateNovPaymentApproval,
+    PrivateNovProofPaths,
 };
 pub use private_recovery::{
     prepare_private_note, recover_private_note, ExpectedNovRecipientAuthority, NovNoteViewingKeyV1,
