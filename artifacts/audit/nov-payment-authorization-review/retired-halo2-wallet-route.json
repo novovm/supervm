@@ -1,0 +1,24 @@
+{
+  "scope": "Historical V10 wallet implementation identification. Excluded from production NOV privacy-payment performance results.",
+  "sdk_revision": "092ec865f9f39665cac5ab613404c421b4f5c243",
+  "fullmax_source": "015e7b5ac6fd097c2337851ef16b92a1dcd016e7",
+  "fullmax_core_sha256": "a5938d67066bc01ca72cd67230187eabb1dc2755653dad9d1d5a937f6d49e64d",
+  "wallet_host_sha256": "5289ed4fc4c04e3e74b87d066801ea005711ae8d6bea5480d7a272356e4dfaf6",
+  "semantic": "confidential_transfer_v1",
+  "prover_opcode": 102,
+  "implementation": "zkvm-executor halo2_backend::mldsa65_signature::NovPaymentProver",
+  "dispatch_source": "crates/ffi/aoem-ffi/src/nov_payment_prove_wire.rs",
+  "prover_source": "crates/optional/zkvm-executor/src/halo2_backend/mldsa65_signature.rs",
+  "backend": "CPU",
+  "final_run": {
+    "status": "stopped_on_architecture_correction",
+    "column_budget_bytes": 358322176,
+    "planned_parts": 512,
+    "last_logged_part_index": 357,
+    "exported_payment": false,
+    "independent_verification_run": false,
+    "complete_payment_latency_seconds": null
+  },
+  "deployed": false,
+  "broadcast": false
+}
