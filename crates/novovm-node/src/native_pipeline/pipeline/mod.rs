@@ -312,16 +312,22 @@ impl BatchRequest {
                 && c.protocol_commitment == domain.protocol_commitment,
             "pipeline request/store domain mismatch"
         );
-        let row_limit = if matches!(
+        let private_payment = matches!(
             &self.request.raw_transactions,
             compute::CandidateInput::PrivatePayment { .. }
-        ) {
-            config.store.packet_budget.max_transaction_bytes
+        );
+        let plan = if private_payment {
+            config.store.packet_budget.private_payment_plan(config.plan)
+        } else {
+            config.plan
+        };
+        let row_limit = if private_payment {
+            plan.transaction_bytes
         } else {
             config
                 .authentication
                 .transaction_bytes
-                .min(config.plan.transaction_bytes)
+                .min(plan.transaction_bytes)
         };
         let origin_rows_fit = self.max_transaction_bytes > row_limit
             && super::business::uca_registration::supports_origin_registration(c)
@@ -330,13 +336,9 @@ impl BatchRequest {
                     novovm_protocol::uca_registration::is_origin_claim(row) &&
                     row.len() <= novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES));
         ensure!(
-            self.transaction_count
-                <= config
-                    .authentication
-                    .transactions
-                    .min(config.plan.transactions)
+            self.transaction_count <= config.authentication.transactions.min(plan.transactions)
                 && (self.max_transaction_bytes <= row_limit || origin_rows_fit)
-                && self.body_bytes <= config.authentication.body_bytes.min(config.plan.body_bytes),
+                && self.body_bytes <= config.authentication.body_bytes.min(plan.body_bytes),
             "pipeline request exceeds input budget"
         );
         // Reserve the maximum retained logical batch content through all stages,

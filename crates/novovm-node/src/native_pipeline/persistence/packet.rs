@@ -83,6 +83,19 @@ impl Default for PacketBudget {
 }
 
 impl PacketBudget {
+    /// Private proofs use the packet row bound while sharing the native
+    /// candidate's aggregate body, access and retention budgets.
+    pub(crate) fn private_payment_plan(self, local: PlanBudget) -> PlanBudget {
+        let packet = self.plan();
+        let body_bytes = local.body_bytes.min(packet.body_bytes);
+        PlanBudget {
+            transactions: local.transactions.min(packet.transactions),
+            transaction_bytes: packet.transaction_bytes.min(body_bytes),
+            body_bytes,
+            access_keys: local.access_keys.min(packet.access_keys),
+        }
+    }
+
     pub(crate) fn plan(self) -> PlanBudget {
         PlanBudget {
             transactions: self.max_transactions,

@@ -539,10 +539,7 @@ fn prepare(
         let (payments, plan) = PrivateNovBatchStatePlan::new(
             request.context,
             rows,
-            PlanBudget {
-                transaction_bytes: config.packet.max_transaction_bytes,
-                ..config.plan
-            },
+            config.packet.private_payment_plan(config.plan),
         )?;
         return Ok(NovTransferPlan::PrivatePayment(
             plan,

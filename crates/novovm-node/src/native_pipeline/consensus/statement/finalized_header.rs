@@ -198,15 +198,25 @@ pub(crate) fn archived_body(
 }
 
 #[cfg(feature = "iroh-transport")]
+fn private_payment_plan_budget() -> crate::native_pipeline::execution::plan::PlanBudget {
+    use crate::native_pipeline::{persistence::PacketBudget, service::native_asset_plan_budget};
+    PacketBudget::default().private_payment_plan(native_asset_plan_budget())
+}
+
+#[cfg(feature = "iroh-transport")]
 pub(crate) fn private_payment_body_limits() -> super::super::transport::DecodeLimits {
-    use crate::native_pipeline::{consensus::transport::DecodeLimits, persistence::PacketBudget};
+    use crate::native_pipeline::{
+        consensus::transport::DecodeLimits,
+        service::{native_asset_plan_budget, native_decode_limits},
+    };
     use novovm_protocol::native_query::MAX_ARCHIVE_PROOF_BYTES;
-    let packet = PacketBudget::default();
+    let plan = private_payment_plan_budget();
+    let lane = native_decode_limits(native_asset_plan_budget().transactions, true);
     DecodeLimits {
-        transactions: packet.max_transactions,
-        transaction_bytes: packet.max_transaction_bytes.min(packet.max_bytes),
-        body_bytes: packet.max_bytes.min(MAX_ARCHIVE_PROOF_BYTES),
-        message_bytes: MAX_ARCHIVE_PROOF_BYTES,
+        transactions: plan.transactions,
+        transaction_bytes: plan.transaction_bytes,
+        body_bytes: plan.body_bytes,
+        message_bytes: lane.message_bytes.min(MAX_ARCHIVE_PROOF_BYTES),
     }
 }
 
@@ -218,7 +228,6 @@ pub(crate) fn decode_private_payment_body(
     use crate::native_pipeline::{
         business::nov_privacy::note_state::{is_payment_profile, PrivateNovBatchStatePlan},
         consensus::transport::{self, Message},
-        persistence::PacketBudget,
     };
     ensure!(
         is_payment_profile(header.execution_context()),
@@ -239,7 +248,7 @@ pub(crate) fn decode_private_payment_body(
     // Reject bad bytes on the query side so another authenticated source can
     // be tried without submitting them to the execution owner.
     let (_, plan) =
-        PrivateNovBatchStatePlan::new(context, raw_transactions, PacketBudget::default().plan())?;
+        PrivateNovBatchStatePlan::new(context, raw_transactions, private_payment_plan_budget())?;
     header.bind_execution_plan(&plan)?;
     plan.into_raw_transactions()
 }

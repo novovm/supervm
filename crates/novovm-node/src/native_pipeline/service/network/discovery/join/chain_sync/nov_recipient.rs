@@ -32,7 +32,7 @@ use crate::native_pipeline::{
     execution::plan::BatchContext,
     persistence::{DetachedCandidateArchive, PacketBudget, StorageDomain},
     pipeline::{BatchRequest, CandidatePipeline, DurableBatch, Submission},
-    service::{native_decode_limits, rpc::hex},
+    service::rpc::hex,
     state::{
         frontier::CaptureBudget,
         tree::{read_state_value, StateMembershipBranchV1},
@@ -46,9 +46,7 @@ use novovm_protocol::{
     private_nov::{PrivateNovNoteWitnessV1, PrivateNovPublicInputsV1},
     uca_spend::AssetSpendIntentV3,
 };
-use novovm_relay::transport_identity::{
-    load_qualified_facade_and_verifier, load_transport_verifier,
-};
+use novovm_relay::transport_identity::load_qualified_facade_and_verifier;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -351,7 +349,7 @@ pub struct InstalledNovRecipientState {
     minimum: Option<MinimumFinalizedCheckpoint>,
     chain_id: u64,
     genesis: [u8; 32],
-    library: PathBuf,
+    runtime: Arc<novovm_exec::AoemExecFacade>,
     library_sha256: String,
     anchor: ParentPoint,
     tip: ParentPoint,
@@ -394,10 +392,9 @@ impl InstalledNovRecipientState {
         );
         let nodes = SnapshotNodes::proof_source(headers.join("state-nodes"))?;
         let library = profile_base(profile_path)?.join(&profile.library);
-        let verifier = FinalityVerifier::new(
-            &domain,
-            load_transport_verifier(&library, &profile.library_sha256)?,
-        );
+        let (runtime, transport_verifier) =
+            load_qualified_facade_and_verifier(&library, &profile.library_sha256)?;
+        let verifier = FinalityVerifier::new(&domain, transport_verifier);
         let mut session = Self {
             headers,
             nodes,
@@ -405,7 +402,7 @@ impl InstalledNovRecipientState {
             minimum: minimum_checkpoint(&profile),
             chain_id: domain.chain_id,
             genesis: domain.genesis,
-            library,
+            runtime: Arc::new(runtime),
             library_sha256: profile.library_sha256.to_ascii_lowercase(),
             anchor,
             tip: anchor,
@@ -603,7 +600,7 @@ impl InstalledNovRecipientState {
             parent_execution,
             activation.activation.next,
         )?;
-        let limits = native_decode_limits(1, true);
+        let limits = finalized_header::private_payment_body_limits();
         let message = transport::Message::Body {
             context,
             raw_transactions: transactions,
@@ -616,10 +613,9 @@ impl InstalledNovRecipientState {
         else {
             unreachable!("constructed an exact candidate body");
         };
-        let (facade, _) = load_qualified_facade_and_verifier(&self.library, &self.library_sha256)?;
         let verification = PrivatePaymentVerification {
             rules: rules.bind_execution(context)?,
-            facade: Arc::new(facade),
+            facade: self.runtime.clone(),
             library_sha256: self.library_sha256.clone(),
         };
         let request = BatchRequest::from_private_payment(

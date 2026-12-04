@@ -437,30 +437,29 @@ fn native_body_retention_limit(codec: DecodeLimits) -> usize {
     (16 * codec.message_bytes).max(64 * 1024 * 1024)
 }
 
+pub(crate) fn native_asset_plan_budget() -> PlanBudget {
+    // Ordinary account management fits 31 keys; policy and fees add 42 per
+    // batch. Richer rows share this key budget and charge their actual access.
+    PlanBudget {
+        transactions: NATIVE_ASSET_MAX_ROWS,
+        transaction_bytes: NATIVE_ASSET_ROW_BYTES,
+        body_bytes: uca_body_byte_limit(NATIVE_ASSET_MAX_ROWS),
+        access_keys: rpc::ASSET_PLAN_ACCESS_KEYS,
+    }
+}
+
 fn pipeline_config(config: &ResidentConfig) -> PipelineConfig {
-    // Arbitrary RPC transfers may have three distinct keys each (payer,
-    // recipient and signer nonce), not the load fixture's shared recipient.
     let uca = config.uca_initialization.is_some();
-    let size = if uca {
-        NATIVE_ASSET_MAX_ROWS
+    let plan = if uca {
+        native_asset_plan_budget()
     } else {
-        config.batch_size
-    };
-    let row_bytes = if uca { NATIVE_ASSET_ROW_BYTES } else { 1024 };
-    let body_bytes = if uca {
-        uca_body_byte_limit(size)
-    } else {
-        size * 1024
-    };
-    // Asset transactions do not read UCA identity mappings. The largest
-    // Ordinary account-management fits 31 keys; policy/fee adds 42 per batch.
-    // Rich opening rows select fewer rows within this SAME common key budget.
-    // Charge actual supported access, not 128 old identity pages per row: the
-    // latter would unnecessarily consume the second candidate's reservation.
-    let keys = if uca {
-        rpc::ASSET_PLAN_ACCESS_KEYS
-    } else {
-        3 * size + 128
+        // Payer, recipient and signer nonce can be distinct in the legacy plan.
+        PlanBudget {
+            transactions: config.batch_size,
+            transaction_bytes: 1024,
+            body_bytes: config.batch_size * 1024,
+            access_keys: 3 * config.batch_size + 128,
+        }
     };
     PipelineConfig {
         store: StoreConfig {
@@ -481,18 +480,13 @@ fn pipeline_config(config: &ResidentConfig) -> PipelineConfig {
         max_batches: 2,
         max_retained_bytes: 256 * 1024 * 1024,
         authentication: AuthenticationBudget {
-            transactions: size,
-            transaction_bytes: row_bytes,
-            body_bytes,
+            transactions: plan.transactions,
+            transaction_bytes: plan.transaction_bytes,
+            body_bytes: plan.body_bytes,
         },
-        plan: PlanBudget {
-            transactions: size,
-            transaction_bytes: row_bytes,
-            body_bytes,
-            access_keys: keys,
-        },
+        plan,
         capture: CaptureBudget {
-            keys,
+            keys: plan.access_keys,
             nodes: 65_536,
             bytes: 16 * 1024 * 1024,
         },
