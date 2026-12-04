@@ -60,7 +60,7 @@ mod query_carrier;
 #[cfg(test)]
 pub(super) use query_carrier::test_same_identity_reconnect;
 #[cfg(feature = "iroh-transport")]
-pub(crate) use query_carrier::{connect_route, QuerySession};
+pub(crate) use query_carrier::{connect_route, connect_route_observed, QuerySession};
 mod relay;
 use discovery::Discovery;
 use serde::{Deserialize, Serialize};

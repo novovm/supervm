@@ -1,13 +1,67 @@
 use super::*;
-use crate::native_pipeline::service::network::{connect_route, QuerySession};
+use crate::native_pipeline::service::network::{connect_route_observed, QuerySession};
 use novovm_network::{
+    bound_session::BoundSessionError,
     discovery_control::NativeLocatorDiscoveryV1,
-    iroh_transport::{IrohConnectUnavailableV1, IrohEndpointOwnerV1},
+    iroh_transport::{
+        iroh_stream_failure_kind_v1, IrohConnectUnavailableV1, IrohConnectionFailureKindV1,
+        IrohEndpointOwnerV1, IrohStreamFailureKindV1,
+    },
     native_application::timing::record,
     novorudp::endpoint::NativePeer,
     product_service_lease::IrohServiceEndpointV1,
 };
 use std::{cell::RefCell, rc::Rc};
+
+fn query_carrier_unavailable(error: &anyhow::Error) -> bool {
+    let transport = match error.downcast_ref::<BoundSessionError>() {
+        Some(BoundSessionError::Transport(cause)) => cause,
+        Some(_) => return false,
+        None => error,
+    };
+    transport.is::<IrohConnectUnavailableV1>()
+        || matches!(
+            iroh_stream_failure_kind_v1(transport),
+            Some(
+                IrohStreamFailureKindV1::FinishedEarly
+                    | IrohStreamFailureKindV1::Reset
+                    | IrohStreamFailureKindV1::Connection(
+                        IrohConnectionFailureKindV1::Timeout
+                            | IrohConnectionFailureKindV1::Reset
+                            | IrohConnectionFailureKindV1::RemoteGracefulClose
+                    )
+            )
+        )
+}
+
+async fn connect_authority_route<'a>(
+    scope: &'a novovm_network::iroh_transport::IrohScopeV1,
+    route: &novovm_network::iroh_transport::IrohAddressV1,
+    peer: &[u8],
+    identity: TransportIdentity,
+    domain: &MessageDomain,
+    expires_at_ms: u64,
+) -> Result<(
+    novovm_network::carrier_stream::CarrierStreamV1<'a>,
+    novovm_network::transport_binding::BoundSecureChannelV1,
+)> {
+    let observe = |stage| record("authority-followed", format_args!("{stage}"));
+    let attempt =
+        connect_route_observed(scope, route, peer, identity.clone(), domain, observe).await;
+    match attempt {
+        Err(error) if query_carrier_unavailable(&error) => {
+            if wall_ms()? >= expires_at_ms {
+                return Err(error);
+            }
+            record(
+                "authority-followed",
+                format_args!("retry_same_signed_carrier"),
+            );
+            connect_route_observed(scope, route, peer, identity, domain, observe).await
+        }
+        result => result,
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,8 +131,7 @@ pub(super) fn certified_local_with_head(
                     }
                     let checked = route.run_with_owner(scope, Some(budget), Some(&relay_owner), async |scope, address| {
                         let (mut stream, channel) =
-                            connect_route(scope, &address, &peer, identity.clone(), &domain).await?;
-                        record("authority-followed", format_args!("peer_authenticated"));
+                            connect_authority_route(scope, &address, &peer, identity.clone(), &domain, locator.expires_at_ms).await?;
                         let session = QuerySession::attach(&mut stream, channel, domain.clone())?;
                         read_at_live_head(session, &authority, selector.clone()).await
                     }).await;
@@ -87,7 +140,7 @@ pub(super) fn certified_local_with_head(
                             record("authority-followed", format_args!("verified_live_carrier_head"));
                             return Ok(head);
                         }
-                        Err(error) if error.is::<IrohConnectUnavailableV1>() => {
+                        Err(error) if query_carrier_unavailable(&error) => {
                             record("authority-followed", format_args!("transport_unavailable"));
                         }
                         Err(error) => return Err(error),
@@ -101,8 +154,16 @@ pub(super) fn certified_local_with_head(
                         continue;
                     };
                     let route = IrohServiceEndpointV1::from_record(&locator)?.address;
-                    let (mut stream, channel) =
-                        connect_route(scope, &route, &peer, identity.clone(), &domain).await?;
+                    let (mut stream, channel) = match connect_authority_route(
+                        scope, &route, &peer, identity.clone(), &domain, locator.expires_at_ms,
+                    ).await {
+                        Ok(connection) => connection,
+                        Err(error) if query_carrier_unavailable(&error) => {
+                            record("authority-followed", format_args!("transport_unavailable"));
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
                     let session = QuerySession::attach(&mut stream, channel, domain.clone())?;
                     return read_at_live_head(session, &authority, selector).await;
                 }
@@ -150,4 +211,23 @@ async fn read_at_live_head(
         "independently certified grant state differs from the live original chain"
     );
     Ok((view, after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_retry_does_not_treat_policy_or_unclassified_errors_as_transport() {
+        for error in [
+            BoundSessionError::Authentication(anyhow::anyhow!("peer authentication failed")).into(),
+            BoundSessionError::Local(anyhow::anyhow!("local key unavailable")).into(),
+            BoundSessionError::Transport(anyhow::anyhow!("unclassified carrier failure")).into(),
+            anyhow::anyhow!(
+                "independently certified grant state differs from the live original chain"
+            ),
+        ] {
+            assert!(!query_carrier_unavailable(&error));
+        }
+    }
 }

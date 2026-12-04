@@ -360,7 +360,7 @@ pub(crate) async fn connect_route<'a>(
     connect_route_observed(scope, route, peer, identity, domain, |_| {}).await
 }
 
-pub(super) async fn connect_route_observed<'a>(
+pub(crate) async fn connect_route_observed<'a>(
     scope: &'a IrohScopeV1,
     route: &IrohAddressV1,
     peer: &[u8],
