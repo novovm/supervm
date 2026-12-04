@@ -74,5 +74,75 @@
       }
     }
   },
-  "production_activation": false
+  "production_activation": false,
+  "phone_backend_and_payment": {
+    "model": "OPPO PKL110",
+    "forced_vulkan_verifier": {
+      "device": "Mali-G57 MC2",
+      "shaderInt64": false,
+      "maxStorageBufferRange": 268435456,
+      "maxPerStageDescriptorStorageBuffers": 500000,
+      "lib_sha256": "994377caf3d10657fdf910466c3d76ed1d770c912b6f5c3b752e9a09eb925481",
+      "forced_vulkan_rc": 1,
+      "log": "RUNTIME_OPEN_US 6981758\n[uca-halo2] stage=nov_verify_backend k=19 elapsed_ms=73\nError: aoem_execute_ops_wire_v1 failed: rc=-4, err=NOV verification accelerator or profile unavailable",
+      "elapsed_s": 7.194,
+      "previous_wallet_sample_peaks_kib": {
+        "rss_kib": 1459352,
+        "peak_kib": 1474592,
+        "swap_kib": 306040
+      }
+    },
+    "prior_auto_prover": {
+      "source": "a5c9e59f12fbb3a3ea819d08feca2a237869539e",
+      "library_sha256": "1d2f2d23ed376f4772382485f7a54b70ceb432a8be21aa201fb75371812e9bd1",
+      "rlimit_data_kib": 2207220,
+      "elapsed_s": 516.609,
+      "exit": 134,
+      "wallet_proved_and_checked": false,
+      "log": [
+        "data_limit_kib=2207220",
+        "LOCAL_SIGNED|runtime_ms=6843|sign_ms=0|prepared_ms=6864",
+        "[uca-halo2] backend=cpu preparation=no eligible discrete GPU",
+        "memory allocation of 16777216 bytes failed",
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+      ]
+    },
+    "prior_cpu_verifier": {
+      "source": "0e6dc91a8251578e736352616a9ca20c46aa34bb",
+      "library_sha256": "994377caf3d10657fdf910466c3d76ed1d770c912b6f5c3b752e9a09eb925481",
+      "stages_ms": [
+        [
+          "nov_verify_backend",
+          "19",
+          "76"
+        ],
+        [
+          "nov_verify_params",
+          "19",
+          "4134"
+        ],
+        [
+          "nov_verify_key",
+          "19",
+          "464423"
+        ],
+        [
+          "nov_verify_transcript",
+          "19",
+          "2884"
+        ],
+        [
+          "nov_verify_transcript",
+          "19",
+          "2947"
+        ],
+        [
+          "nov_verify_transcript",
+          "19",
+          "2980"
+        ]
+      ]
+    },
+    "scope": "Forced Vulkan requested on the installed handset using the pinned packaged Android library and an archived proof. Device capabilities came from cmd gpu vkjson. Prior CPU wallet and verifier figures are from separate executions. The allocator call site is unknown. No payment was submitted."
+  }
 }
