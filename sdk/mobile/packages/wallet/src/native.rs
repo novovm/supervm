@@ -3,7 +3,7 @@
 use crate::{
     prove_local_private_payment, AssetSpendIntentV3, LocalPrivateNovWitness, PrivateNovProofPaths,
 };
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use novovm_exec::nov_payment_proof::NovPaymentProofSession;
 use novovm_exec::uca_spend::SignatureCheckedAssetSpendV3;
 use novovm_node::native_pipeline::{
@@ -12,11 +12,14 @@ use novovm_node::native_pipeline::{
 };
 use novovm_protocol::native_query::{AccountId, AssetReadIntentV2, Query};
 use novovm_protocol::private_nov::{PrivateNovPublicInputsV1, PrivateNovTransactionV1};
+use novovm_protocol::uca_spend::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
 use novovm_protocol::uca_spend_batch::{AssetSpendBatchLimitsV3, AssetSpendBatchV3};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 pub use crate::PrivateNovPaymentApproval;
+pub use novovm_wallet_cold::ApprovedPayment;
 
 pub use novovm_node::native_pipeline::service::client::{
     NativeApplicationClient, PreparedApplicationInput, PreparedQuery,
@@ -108,6 +111,96 @@ pub fn prepare_private_note_from_installed_state(
         management_key_ref: authority.management_key_ref,
     };
     crate::prepare_private_note(verifier, &expected, recipient, amount)
+}
+
+/// Keep separate proving and verifying sessions on the wallet's qualified runtime.
+pub struct PrivatePaymentProofSessions<'a> {
+    pub prover: &'a mut NovPaymentProofSession,
+    pub verifier: &'a mut NovPaymentProofSession,
+    pub column_bytes: NonZeroUsize,
+}
+
+/// Only the canonical encrypted wire transaction and its receipt identity.
+pub struct VerifiedWalletPrivatePayment {
+    transaction: Vec<u8>,
+    payment_digest: [u8; 32],
+}
+
+impl VerifiedWalletPrivatePayment {
+    pub fn into_parts(self) -> (Vec<u8>, [u8; 32]) {
+        (self.transaction, self.payment_digest)
+    }
+}
+
+/// Resolve the approved spend against the local verified chain, call the
+/// wallet's protected signer, prove, and verify the resulting public wire in a
+/// separate AOEM session. The signer retains custody of its key.
+pub fn finish_approved_private_payment(
+    resolver: &mut InstalledNovRecipientState,
+    sessions: PrivatePaymentProofSessions<'_>,
+    public: PrivateNovPublicInputsV1,
+    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    approved: ApprovedPayment,
+    witness: &LocalPrivateNovWitness<'_>,
+    sign: impl FnOnce(
+        &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        &'static [u8],
+        &[u8],
+    ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
+) -> Result<VerifiedWalletPrivatePayment> {
+    let (rules, activation) = profile;
+    let (intent, public_key) = approved.spend_identity();
+    let public_key = <&[u8; MLDSA65_PUBLIC_KEY_BYTES]>::try_from(public_key)
+        .context("approved NOV spend does not use an ML-DSA-65 public key")?;
+    let paths = resolver.read_private_spend_proof_paths(
+        &public,
+        intent,
+        witness.payment.consumed,
+        rules,
+        activation,
+    )?;
+    let (geometry, fee) = rules.wallet_parameters(&public)?;
+    let (context, transcript) = approved.private_signing_request(&public, witness.payment)?;
+    let transcript = Zeroizing::new(transcript);
+    let signature = Zeroizing::new(sign(public_key, context, &transcript)?);
+    drop(transcript);
+    let proof = prove_local_private_payment(
+        sessions.prover,
+        &public,
+        (geometry, fee),
+        &PrivateNovPaymentApproval {
+            intent,
+            public_key,
+            signature: &signature,
+        },
+        witness,
+        &PrivateNovProofPaths {
+            notes: &paths.notes,
+            controller_recovery: paths.controller_recovery,
+            controller_length: &paths.controller_length,
+            controller_page: &paths.controller_page,
+        },
+        sessions.column_bytes,
+    )?;
+    drop(signature);
+
+    let maximum = PacketBudget::default().max_transaction_bytes;
+    let transaction =
+        approved.assemble_private_payment(public, witness.payment, &proof, maximum)?;
+    let encoded = PrivateNovTransactionV1::decode(&transaction, maximum)?;
+    let payment_digest = encoded.public.digest()?;
+    let policy_digest = fee.digest(
+        encoded.public.chain_id,
+        &encoded.public.genesis,
+        &encoded.public.effect_contract,
+    )?;
+    sessions
+        .verifier
+        .verify(geometry, payment_digest, policy_digest, encoded.proof)?;
+    Ok(VerifiedWalletPrivatePayment {
+        transaction,
+        payment_digest,
+    })
 }
 
 /// Generate the wallet proof using only the local verified follower cache.

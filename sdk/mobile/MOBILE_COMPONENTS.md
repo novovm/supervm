@@ -69,9 +69,16 @@ precision across hosts.
 - Offline `prepare_signature` additionally takes `approval` with
   `recipient`, `amount_base_units`, and `max_fee_base_units`.
   `assemble` also takes the detached `signature`.
-- Native transport and independent proof verification are Rust host
-  integrations in this release. The wallet AAR and Swift entry points
-  provide command preparation and offline review.
+- A Rust host using `novovm-wallet` with `native-client` calls
+  `finish_approved_private_payment` with the approved spend, the installed
+  chain follower, and separate proof sessions from its pinned AOEM runtime.
+  The host supplies a callback to its protected ML-DSA-65 signer. The SDK
+  verifies the finished public wire in the separate session and returns the
+  encrypted transaction and receipt digest. The same receipt still requires
+  native admission and independent finality verification.
+- The wallet AAR and Swift JSON entry points provide command preparation
+  and offline review. Native transport and the private proving workflow are
+  integrated through the Rust host.
 
 ## AOEM Crypto
 

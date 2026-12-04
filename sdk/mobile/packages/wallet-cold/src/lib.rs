@@ -117,6 +117,11 @@ impl ReviewedPayment {
 pub struct ApprovedPayment(ReviewedPayment);
 
 impl ApprovedPayment {
+    /// The exact approved spend and its original ML-DSA public key.
+    pub fn spend_identity(&self) -> (&AssetSpendIntentV3, &[u8]) {
+        (&self.0.intent, &self.0.public_key)
+    }
+
     /// The protected signing owner receives the context and message separately.
     pub fn signing_request(&self) -> (&'static [u8], &[u8]) {
         (SPEND_CONTEXT_V3, &self.0.transcript)
