@@ -36,8 +36,8 @@ pub use join::{
     ReceiptLocation, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use join::{
-    verify_installed_private_payment_archive, CertifiedNovRecipientAuthority,
-    CertifiedNovSpendPaths, InstalledNovRecipientState,
+    replay_installed_private_payment_body, verify_installed_private_payment_archive,
+    CertifiedNovRecipientAuthority, CertifiedNovSpendPaths, InstalledNovRecipientState,
 };
 struct Seed<'a> {
     path: PathBuf,

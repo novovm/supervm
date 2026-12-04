@@ -18,7 +18,7 @@ use crate::native_pipeline::{
         uca_spend_state::read_account_authority_with,
     },
     consensus::statement::finalized_header,
-    persistence::{DetachedCandidateArchive, PacketBudget, StorageDomain},
+    persistence::{CandidateStore, DetachedCandidateArchive, PacketBudget, StorageDomain},
     service::rpc::hex,
     state::{
         frontier::CaptureBudget,
@@ -52,6 +52,59 @@ pub fn verify_installed_private_payment_archive(
     packet_budget: PacketBudget,
     capture_budget: CaptureBudget,
 ) -> Result<serde_json::Value> {
+    let (store_domain, cache, facade, header) =
+        certified_private_payment_header(profile_path, profile_sha256, height, rules)?;
+    let store = DetachedCandidateArchive::open(archive_path, store_domain)?;
+    let candidate = store
+        .read_private_payment(header.candidate_id(), packet_budget)?
+        .context("certified private payment candidate is missing from the archive")?;
+    candidate.bind_certified_header(&header)?;
+    let nodes = SnapshotNodes::proof_source(cache.join("state-nodes"))?;
+    candidate.verify_replay(
+        &nodes,
+        &mut NovPaymentProofSession::new(&facade)?,
+        rules,
+        packet_budget,
+        capture_budget,
+    )?;
+    candidate.verify_persisted_writes(&store, packet_budget)?;
+    Ok(private_payment_evidence(store_domain.chain_id, &header))
+}
+
+/// Apply ordered private payment rows from a certified block to the local
+/// execution store. The store must already contain the authenticated parent.
+pub fn replay_installed_private_payment_body(
+    profile_path: &Path,
+    profile_sha256: &str,
+    height: u64,
+    transactions: Vec<Vec<u8>>,
+    store: &CandidateStore,
+    rules: &PrivateNovPaymentRules<'_>,
+    capture_budget: CaptureBudget,
+) -> Result<serde_json::Value> {
+    let (domain, _, facade, header) =
+        certified_private_payment_header(profile_path, profile_sha256, height, rules)?;
+    store.replay_certified_private_payment(
+        &header,
+        transactions,
+        &mut NovPaymentProofSession::new(&facade)?,
+        rules,
+        capture_budget,
+    )?;
+    Ok(private_payment_evidence(domain.chain_id, &header))
+}
+
+fn certified_private_payment_header(
+    profile_path: &Path,
+    profile_sha256: &str,
+    height: u64,
+    rules: &PrivateNovPaymentRules<'_>,
+) -> Result<(
+    StorageDomain,
+    PathBuf,
+    novovm_exec::AoemExecFacade,
+    finalized_header::VerifiedHeader,
+)> {
     let (profile, domain, anchor) = installed_chain_profile(profile_path, Some(profile_sha256))?;
     ensure!(
         height > anchor.height,
@@ -98,38 +151,34 @@ pub fn verify_installed_private_payment_archive(
         "certified block does not use these private NOV payment rules"
     );
 
-    let store = DetachedCandidateArchive::open(
-        archive_path,
+    Ok((
         StorageDomain {
             chain_id: domain.chain_id,
             genesis_config_commitment: domain.genesis,
             protocol_commitment: domain.protocol,
         },
-    )?;
-    let candidate = store
-        .read_private_payment(header.candidate_id(), packet_budget)?
-        .context("certified private payment candidate is missing from the archive")?;
-    candidate.bind_certified_header(&header)?;
-    let nodes = SnapshotNodes::proof_source(cache.join("state-nodes"))?;
-    candidate.verify_replay(
-        &nodes,
-        &mut NovPaymentProofSession::new(&facade)?,
-        rules,
-        packet_budget,
-        capture_budget,
-    )?;
-    candidate.verify_persisted_writes(&store, packet_budget)?;
-    Ok(serde_json::json!({
+        cache,
+        facade,
+        header,
+    ))
+}
+
+fn private_payment_evidence(
+    chain_id: u64,
+    header: &finalized_header::VerifiedHeader,
+) -> serde_json::Value {
+    let point = header.point();
+    serde_json::json!({
         "kind": "certified_private_nov_execution",
-        "chain_id": domain.chain_id,
-        "height": height,
+        "chain_id": chain_id,
+        "height": point.height,
         "block_hash": hex(&point.block_hash),
         "state_root": hex(&point.state_root),
         "receipt_batch_commitment": hex(&point.receipt_batch_commitment),
         "candidate_id": hex(&header.candidate_id()),
         "transaction_count": header.transaction_count(),
         "spent_markers_and_outputs_verified": true,
-    }))
+    })
 }
 
 /// A retained read-only client. The existing follower remains the sole writer.
