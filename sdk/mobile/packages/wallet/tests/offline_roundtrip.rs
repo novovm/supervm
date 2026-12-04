@@ -240,7 +240,50 @@ fn private_payment_signs_only_the_reviewed_conserving_notes() -> Result<()> {
         context,
     )?;
     let independent_verifier = runtime.mldsa(AoemMldsaParameterSet::MlDsa65)?;
-    independent_verifier.verify(&payer_key.public_key, &message, context, &signature)?;
+    // Even a pinned historical FULLMAX with opcode 102 cannot select the retired writer.
+    assert!(runtime.open_nov_payment_verifier().is_ok());
+    assert!(runtime.open_nov_payment_proof().is_err());
+    let policy = novovm_protocol::private_nov::PrivateNovFeePolicyV1 {
+        vault: novovm_protocol::private_nov::private_nov_owner_reference(&collector),
+        rate_bps: 200,
+        round_up: false,
+        minimum: 0,
+        maximum: u128::MAX,
+    };
+    let approval = novovm_wallet::PrivateNovPaymentApproval {
+        intent: &intent,
+        public_key: payer_key.public_key.as_slice().try_into()?,
+        signature: signature.as_slice().try_into()?,
+    };
+    approval.verify_local(&independent_verifier, &inputs, &policy, &witness)?;
+    let other_key = novovm_wallet::PrivateNovPaymentApproval {
+        public_key: recipient_key.public_key.as_slice().try_into()?,
+        ..approval
+    };
+    assert!(other_key
+        .verify_local(&independent_verifier, &inputs, &policy, &witness)
+        .is_err());
+    let mut wrong_signature = *approval.signature;
+    wrong_signature[0] ^= 1;
+    let changed = novovm_wallet::PrivateNovPaymentApproval {
+        signature: &wrong_signature,
+        ..approval
+    };
+    assert!(changed
+        .verify_local(&independent_verifier, &inputs, &policy, &witness)
+        .is_err());
+    for other_height in [3, 5, u64::MAX] {
+        inputs.anchor_height = other_height;
+        assert!(inputs
+            .checked_private_signing_bytes(&intent, &witness)
+            .is_err());
+    }
+    inputs.anchor_height = 4;
+    inputs.anchor_state_root[0] ^= 1;
+    assert!(approval
+        .verify_local(&independent_verifier, &inputs, &policy, &witness)
+        .is_err());
+    inputs.anchor_state_root[0] ^= 1;
 
     // The signature authority can change while the note's identifier stays
     // unchanged. This exercises the wallet contract without a chain write.

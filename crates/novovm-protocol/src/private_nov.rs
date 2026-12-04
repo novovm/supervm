@@ -202,6 +202,47 @@ pub struct PrivateNovFeePolicyV1 {
 }
 
 impl PrivateNovFeePolicyV1 {
+    fn validate(&self) -> Result<(), PrivateNovInputError> {
+        if self.vault == [0; 32]
+            || !(1..=10_000).contains(&self.rate_bps)
+            || self.maximum == 0
+            || self.minimum > self.maximum
+        {
+            return Err(PrivateNovInputError::FeePolicy);
+        }
+        Ok(())
+    }
+
+    /// Check private fee allocations against the locally authenticated rules.
+    /// The signing request separately binds each allocation to its actual note.
+    pub fn check_allocations(
+        &self,
+        transfer: u128,
+        outputs: &[PrivateNovFeeOutputV1<'_>],
+    ) -> Result<(), PrivateNovInputError> {
+        self.validate()?;
+        let expected = crate::native_arithmetic::bounded_proportional_fee(
+            transfer,
+            u32::from(self.rate_bps),
+            self.round_up,
+            self.minimum,
+            self.maximum,
+        );
+        let mut total = 0u128;
+        for output in outputs {
+            if private_nov_owner_reference(output.recipient) != self.vault {
+                return Err(PrivateNovInputError::FeePolicy);
+            }
+            total = total
+                .checked_add(output.amount)
+                .ok_or(PrivateNovInputError::Value)?;
+        }
+        if total != expected {
+            return Err(PrivateNovInputError::FeePolicy);
+        }
+        Ok(())
+    }
+
     /// Public input to the payment proof, with no payer or recipient data.
     pub fn digest(
         &self,
@@ -212,13 +253,7 @@ impl PrivateNovFeePolicyV1 {
         if chain_id == 0 || *genesis == [0; 32] || *effect_contract == [0; 32] {
             return Err(PrivateNovInputError::Domain);
         }
-        if self.vault == [0; 32]
-            || !(1..=10_000).contains(&self.rate_bps)
-            || self.maximum == 0
-            || self.minimum > self.maximum
-        {
-            return Err(PrivateNovInputError::FeePolicy);
-        }
+        self.validate()?;
         Ok(Sha256::new()
             .chain_update(FEE_POLICY_DOMAIN)
             .chain_update(chain_id.to_be_bytes())
@@ -392,6 +427,13 @@ impl PrivateNovPublicInputsV1 {
         intent: &AssetSpendIntentV3,
         witness: &PrivateNovPaymentWitnessV1<'_>,
     ) -> Result<Vec<u8>, PrivateNovInputError> {
+        let height = self
+            .anchor_height
+            .checked_add(1)
+            .ok_or(PrivateNovInputError::Domain)?;
+        if !(intent.not_before_height..intent.expires_at_height).contains(&height) {
+            return Err(PrivateNovInputError::Payment);
+        }
         let transcript = self.private_signing_bytes(intent)?;
         if witness.consumed.len() != self.nullifiers.len()
             || witness.input_nullifier_keys.len() != self.nullifiers.len()
@@ -491,6 +533,54 @@ impl PrivateNovPublicInputsV1 {
 #[cfg(test)]
 mod fee_policy_tests {
     use super::*;
+
+    #[test]
+    fn wallet_checks_the_fee_rate_rounding_bounds_and_destination() {
+        let vault = AccountId::Bytes32([1; 32]);
+        let other = AccountId::Bytes32([2; 32]);
+        let mut policy = PrivateNovFeePolicyV1 {
+            vault: private_nov_owner_reference(&vault),
+            rate_bps: 200,
+            round_up: false,
+            minimum: 0,
+            maximum: 10,
+        };
+        let allocation = |amount| PrivateNovFeeOutputV1 {
+            index: 0,
+            recipient: &vault,
+            amount,
+        };
+        assert!(policy.check_allocations(49, &[]).is_ok());
+        assert_eq!(
+            policy.check_allocations(100, &[allocation(1)]),
+            Err(PrivateNovInputError::FeePolicy)
+        );
+        assert!(policy.check_allocations(100, &[allocation(2)]).is_ok());
+        let wrong = PrivateNovFeeOutputV1 {
+            recipient: &other,
+            ..allocation(2)
+        };
+        assert_eq!(
+            policy.check_allocations(100, &[wrong]),
+            Err(PrivateNovInputError::FeePolicy)
+        );
+        policy.round_up = true;
+        assert!(policy.check_allocations(51, &[allocation(2)]).is_ok());
+        policy.minimum = 3;
+        assert!(policy.check_allocations(1, &[allocation(3)]).is_ok());
+        assert!(policy
+            .check_allocations(u128::MAX, &[allocation(10)])
+            .is_ok());
+        policy.rate_bps = 10_000;
+        policy.maximum = u128::MAX;
+        assert!(policy
+            .check_allocations(u128::MAX, &[allocation(u128::MAX)])
+            .is_ok());
+        assert_eq!(
+            policy.check_allocations(u128::MAX, &[allocation(u128::MAX), allocation(1)]),
+            Err(PrivateNovInputError::Value)
+        );
+    }
 
     #[test]
     fn fee_digest_matches_the_independently_verified_k19_payment() {

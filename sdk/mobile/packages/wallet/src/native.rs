@@ -149,6 +149,7 @@ pub fn finish_approved_private_payment(
     ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
 ) -> Result<VerifiedWalletPrivatePayment> {
     let (rules, activation) = profile;
+    sessions.prover.require_wallet_prover()?;
     let (intent, public_key) = approved.spend_identity();
     let public_key = <&[u8; MLDSA65_PUBLIC_KEY_BYTES]>::try_from(public_key)
         .context("approved NOV spend does not use an ML-DSA-65 public key")?;
@@ -160,6 +161,7 @@ pub fn finish_approved_private_payment(
         activation,
     )?;
     let (geometry, fee) = rules.wallet_parameters(&public)?;
+    fee.check_allocations(intent.amount, witness.payment.fee_outputs)?;
     let (context, transcript) = approved.private_signing_request(&public, witness.payment)?;
     let transcript = Zeroizing::new(transcript);
     let signature = Zeroizing::new(sign(public_key, context, &transcript)?);
@@ -201,6 +203,28 @@ pub fn finish_approved_private_payment(
         transaction,
         payment_digest,
     })
+}
+
+/// Check the signed note transition on this wallet's installed finalized state.
+/// Returns no broadcastable artifact. The openings and the payer stay local.
+pub fn verify_local_private_spend_from_installed_state(
+    resolver: &mut InstalledNovRecipientState,
+    verifier: &novovm_exec::pq_signature::MldsaRuntime,
+    public: &PrivateNovPublicInputsV1,
+    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    approval: &PrivateNovPaymentApproval<'_>,
+    witness: &novovm_protocol::private_nov::PrivateNovPaymentWitnessV1<'_>,
+) -> Result<()> {
+    let (rules, activation) = profile;
+    resolver.read_private_spend_proof_paths(
+        public,
+        approval.intent,
+        witness.consumed,
+        rules,
+        activation,
+    )?;
+    let (_, fee) = rules.wallet_parameters(public)?;
+    approval.verify_local(verifier, public, fee, witness)
 }
 
 /// Generate the wallet proof using only the local verified follower cache.

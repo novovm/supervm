@@ -6,11 +6,11 @@ use std::{fs::File, io::Read, path::Path};
 
 pub use novovm_exec::nov_payment_proof::NovPaymentProofSession;
 mod recovery;
-pub use recovery::UcaRecoveryPhraseV1;
 pub use novovm_exec::pq_signature::{
     AoemMldsaParameterSet, Mldsa65RecoverySession, MldsaKeyPair, MldsaRuntime,
 };
 pub use novovm_exec::uca_authority::UcaProofSession;
+pub use recovery::UcaRecoveryPhraseV1;
 
 pub struct AoemCrypto {
     facade: AoemExecFacade,
@@ -62,19 +62,15 @@ impl AoemCrypto {
         UcaProofSession::new(&self.facade)
     }
 
-    /// Open a wallet-local payment proof session on the same pinned runtime as
-    /// the wallet's ML-DSA signer. The host supplies the certified state and
-    /// execution profile to the wallet proving API.
-    pub fn open_nov_payment_proof(&self) -> Result<NovPaymentProofSession> {
-        let capabilities = self.facade.capabilities_json()?;
-        ensure!(
-            self.facade.supports_ops_wire_v1()
-                && capabilities
-                    .get("compute_zk_nov_payment_prove_v1")
-                    .and_then(|value| value.as_bool())
-                    == Some(true),
-            "The pinned AOEM runtime does not support private NOV payment proving"
-        );
+    /// Open verification of archived NOV payment receipts on the pinned library.
+    pub fn open_nov_payment_verifier(&self) -> Result<NovPaymentProofSession> {
         NovPaymentProofSession::new(&self.facade)
+    }
+
+    /// The old library's opcode-102 capability cannot select a new payment suite.
+    pub fn open_nov_payment_proof(&self) -> Result<NovPaymentProofSession> {
+        let session = NovPaymentProofSession::new(&self.facade)?;
+        session.require_wallet_prover()?;
+        Ok(session)
     }
 }

@@ -19,6 +19,39 @@ pub struct PrivateNovPaymentApproval<'a> {
     pub signature: &'a [u8; MLDSA65_SIGNATURE_BYTES],
 }
 
+impl PrivateNovPaymentApproval<'_> {
+    /// Verify the protected signer's response against the exact local openings.
+    /// State membership and controller authorization require a trusted parent.
+    /// This consumes private data locally and yields no public payment proof.
+    pub fn verify_local(
+        &self,
+        verifier: &novovm_exec::pq_signature::MldsaRuntime,
+        public: &PrivateNovPublicInputsV1,
+        fee: &PrivateNovFeePolicyV1,
+        witness: &PrivateNovPaymentWitnessV1<'_>,
+    ) -> Result<()> {
+        use novovm_exec::pq_signature::AoemMldsaParameterSet;
+        use novovm_protocol::{
+            private_nov::PRIVATE_NOV_SPEND_CONTEXT_V1, uca_spend::spend_key_ref_v1,
+        };
+
+        ensure!(
+            verifier.parameters() == AoemMldsaParameterSet::MlDsa65
+                && spend_key_ref_v1(self.public_key)? == self.intent.spend_key_ref,
+            "NOV spend approval requires the selected ML-DSA-65 key"
+        );
+        fee.check_allocations(self.intent.amount, witness.fee_outputs)?;
+        let message = Zeroizing::new(public.checked_private_signing_bytes(self.intent, witness)?);
+        verifier.verify(
+            self.public_key,
+            &message,
+            PRIVATE_NOV_SPEND_CONTEXT_V1,
+            self.signature,
+        )?;
+        Ok(())
+    }
+}
+
 /// Wallet-local paths returned by the host's authenticated state reader.
 pub struct PrivateNovProofPaths<'a> {
     pub notes: &'a [Vec<Option<NovWalletPathBranch>>],
@@ -45,7 +78,11 @@ pub fn prove_local_private_payment(
     paths: &PrivateNovProofPaths<'_>,
     column_bytes: NonZeroUsize,
 ) -> Result<Vec<u8>> {
+    prover.require_wallet_prover()?;
     let payment = witness.payment;
+    profile
+        .1
+        .check_allocations(approval.intent.amount, payment.fee_outputs)?;
     let signed_message =
         Zeroizing::new(public.checked_private_signing_bytes(approval.intent, payment)?);
     ensure!(
