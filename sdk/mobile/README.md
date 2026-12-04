@@ -52,6 +52,14 @@ separate byte arrays. Then call `encode_registration` or
 Encoding checks structure only. Use the normal native admission route and
 verify the same intent's finalized result or proof before enabling access.
 
+NOVOCHAT uses `novochat_device_selector` with the application ID returned by
+`novochat_application_id_v1`. The application ID is SHA-256 of ASCII
+`NOVOVM/NOVOCHAT/application/v1` followed by one zero byte. The service and
+device fields are the existing ML-DSA-65 UCA key references. Supply the actual
+application service key authenticated under the product's trust policy and the
+device key that signs the session challenge. The same selector is used for
+authorization, current-grant query, proof and login.
+
 Use `prepare_device_challenge` with the domain `novovm` for the ecosystem
 protocol, or explicitly `legacy_novochat` for the previously deployed
 NOVOCHAT transcript. The relying service sets the required domain for its session. The challenge carries `grant_id`, `revision`,

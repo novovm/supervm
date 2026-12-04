@@ -25,6 +25,10 @@ pub fn application_grant_allows_height(expires_at_height: u64, height: u64) -> b
     expires_at_height == APPLICATION_GRANT_NO_EXPIRY || height < expires_at_height
 }
 
+pub fn novochat_application_id_v1() -> [u8; 32] {
+    Sha256::digest(b"NOVOVM/NOVOCHAT/application/v1\0").into()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplicationGrantSelectorV1 {
     pub chain_id: u64,

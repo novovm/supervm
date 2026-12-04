@@ -13,8 +13,8 @@ use novovm_exec::uca_registration::registration_transcript_v1;
 pub use novovm_protocol::{
     native_query::UcaIdentityIdV1,
     uca_application::{
-        ApplicationGrantActionV1, ApplicationGrantIntentV1, ApplicationGrantSelectorV1,
-        SignedApplicationGrantV1, APPLICATION_GRANT_NO_EXPIRY,
+        novochat_application_id_v1, ApplicationGrantActionV1, ApplicationGrantIntentV1,
+        ApplicationGrantSelectorV1, SignedApplicationGrantV1, APPLICATION_GRANT_NO_EXPIRY,
     },
     uca_registration::{SignedUcaRegistrationV1, UcaRegistrationIntentV1},
 };
@@ -116,6 +116,28 @@ pub fn prepare_device_command(
     ))
 }
 
+/// Construct the NOVOCHAT authorization selector using the service identity
+/// authenticated under the host's existing product trust policy and the device
+/// key used for the login challenge. Query and proof callers reuse this selector.
+pub fn novochat_device_selector(
+    chain_id: u64,
+    genesis: [u8; 32],
+    identity: UcaIdentityIdV1,
+    authenticated_service_public_key: &[u8],
+    device_public_key: &[u8],
+) -> Result<ApplicationGrantSelectorV1> {
+    let selector = ApplicationGrantSelectorV1 {
+        chain_id,
+        genesis,
+        identity,
+        application: novochat_application_id_v1(),
+        service: checked_key_ref(authenticated_service_public_key)?,
+        device: checked_key_ref(device_public_key)?,
+    };
+    selector.validate()?;
+    Ok(selector)
+}
+
 fn checked_key_ref(public_key: &[u8]) -> Result<[u8; 32]> {
     ensure!(
         public_key.len() == MLDSA65_PUBLIC_KEY_BYTES,
@@ -123,4 +145,35 @@ fn checked_key_ref(public_key: &[u8]) -> Result<[u8; 32]> {
     );
     let reference = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, public_key);
     Ok(reference.as_slice().try_into()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn novochat_scope_binds_the_service_and_device_keys() -> Result<()> {
+        let identity =
+            UcaIdentityIdV1::new(&format!("uca:{}", "1".repeat(64))).map_err(anyhow::Error::msg)?;
+        let service_key = [1; MLDSA65_PUBLIC_KEY_BYTES];
+        let device_key = [2; MLDSA65_PUBLIC_KEY_BYTES];
+        let selector =
+            novochat_device_selector(1, [3; 32], identity.clone(), &service_key, &device_key)?;
+        let application = selector
+            .application
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            application,
+            "4188ccca2801ce6d05865157e270ccfd8aa580e25a619c8dd35da1a881313ab1"
+        );
+        assert_eq!(selector.service, checked_key_ref(&service_key)?);
+        assert_eq!(selector.device, checked_key_ref(&device_key)?);
+        let other_service =
+            novochat_device_selector(1, [3; 32], identity.clone(), &device_key, &device_key)?;
+        assert_ne!(selector.grant_id()?, other_service.grant_id()?);
+        assert!(novochat_device_selector(1, [3; 32], identity, &[], &device_key).is_err());
+        Ok(())
+    }
 }
