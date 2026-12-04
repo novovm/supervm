@@ -1,6 +1,8 @@
 //! NOV payment verification through AOEM's existing computation wire.
 use crate::{AoemExecFacade, AoemExecSession, OpsWireOp, OpsWireV1Builder};
 use anyhow::{ensure, Context, Result};
+use novovm_protocol::native_query::MAX_ARCHIVE_PROOF_BYTES;
+use sha2::{Digest, Sha256};
 
 mod wallet;
 pub use wallet::{NovWalletInputPath, NovWalletPathBranch, NovWalletProofWitness};
@@ -34,6 +36,7 @@ impl VerifiedNovPayment {
 pub struct NovPaymentProofSession {
     runtime: AoemExecSession,
     sequence: u64,
+    batch_verification: bool,
 }
 
 impl NovPaymentProofSession {
@@ -41,6 +44,9 @@ impl NovPaymentProofSession {
         Ok(Self {
             runtime: facade.create_session()?,
             sequence: 0,
+            batch_verification: facade.capabilities_json().is_ok_and(|capabilities| {
+                capabilities["compute_zk_nov_payment_verify_v1_batch"].as_bool() == Some(true)
+            }),
         })
     }
 
@@ -55,13 +61,70 @@ impl NovPaymentProofSession {
             (1..=MAX_TRANSCRIPT).contains(&proof.len()),
             "NOV proof size"
         );
+        self.verify_frame(geometry, b"AONV0001", payment, policy, proof)?;
+        Ok(VerifiedNovPayment { payment, policy })
+    }
+
+    /// Verify an immutable ordered batch before any chain write. Older
+    /// qualified runtimes can verify the identical proofs individually.
+    pub fn verify_batch(
+        &mut self,
+        geometry: &NovPaymentVerificationGeometry<'_>,
+        policy: [u8; 32],
+        rows: &[([u8; 32], &[u8])],
+    ) -> Result<()> {
+        ensure!(!rows.is_empty(), "empty NOV proof batch");
+        if !self.batch_verification || rows.len() == 1 {
+            for (position, (payment, proof)) in rows.iter().enumerate() {
+                self.verify(geometry, *payment, policy, proof)
+                    .with_context(|| {
+                        format!("private NOV proof at candidate position {position}")
+                    })?;
+            }
+            return Ok(());
+        }
+        let bytes = rows.iter().try_fold(4usize, |bytes, (_, proof)| {
+            ensure!(
+                (1..=MAX_TRANSCRIPT).contains(&proof.len()),
+                "NOV proof size"
+            );
+            bytes
+                .checked_add(32 + 4 + proof.len())
+                .filter(|&length| length <= MAX_ARCHIVE_PROOF_BYTES)
+                .context("NOV proof batch byte budget")
+        })?;
+        let mut payload = Vec::with_capacity(bytes);
+        payload.extend_from_slice(&u32::try_from(rows.len())?.to_le_bytes());
+        for (payment, proof) in rows {
+            payload.extend_from_slice(payment);
+            payload.extend_from_slice(&u32::try_from(proof.len())?.to_le_bytes());
+            payload.extend_from_slice(proof);
+        }
+        self.verify_frame(
+            geometry,
+            b"AONV0002",
+            Sha256::digest(&payload).into(),
+            policy,
+            &payload,
+        )
+    }
+
+    fn verify_frame(
+        &mut self,
+        geometry: &NovPaymentVerificationGeometry<'_>,
+        version: &[u8; 8],
+        subject: [u8; 32],
+        policy: [u8; 32],
+        proof_payload: &[u8],
+    ) -> Result<()> {
         let input_count = u8::try_from(geometry.input_path_depths.len())?;
         self.sequence = self
             .sequence
             .checked_add(1)
             .context("NOV proof sequence exhausted")?;
-        let mut payload = Vec::with_capacity(88 + usize::from(input_count) * 2 + proof.len());
-        payload.extend_from_slice(b"AONV0001");
+        let mut payload =
+            Vec::with_capacity(88 + usize::from(input_count) * 2 + proof_payload.len());
+        payload.extend_from_slice(version);
         payload.extend_from_slice(&self.sequence.to_le_bytes());
         payload.extend_from_slice(&[
             geometry.payer_bytes,
@@ -72,12 +135,12 @@ impl NovPaymentProofSession {
         for depth in geometry.controller_depths {
             payload.extend_from_slice(&depth.to_le_bytes());
         }
-        payload.extend_from_slice(&payment);
+        payload.extend_from_slice(&subject);
         payload.extend_from_slice(&policy);
         for depth in geometry.input_path_depths {
             payload.extend_from_slice(&depth.to_le_bytes());
         }
-        payload.extend_from_slice(proof);
+        payload.extend_from_slice(proof_payload);
         let mut wire = OpsWireV1Builder::new();
         wire.push(OpsWireOp {
             opcode: 101,
@@ -105,6 +168,6 @@ impl NovPaymentProofSession {
             acknowledgement == payload[24..88],
             "AOEM NOV proof digest binding differs"
         );
-        Ok(VerifiedNovPayment { payment, policy })
+        Ok(())
     }
 }

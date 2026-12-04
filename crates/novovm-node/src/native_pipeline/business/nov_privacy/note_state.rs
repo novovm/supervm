@@ -405,15 +405,23 @@ impl PrivateNovBatchStatePlan {
             prior.iter().all(Option::is_none),
             "private NOV batch spends an existing identifier or overwrites an output"
         );
-        for (index, payment) in self.payments.iter().enumerate() {
-            let raw = input.plan().canonical_transaction(index)?;
-            let proof = raw
-                .get(payment.proof_offset..)
-                .context("private NOV proof outside the captured transaction")?;
-            verifier
-                .verify(geometry, payment.digest, fee_digest, proof)
-                .with_context(|| format!("private NOV proof at candidate position {index}"))?;
-        }
+        let rows = input
+            .plan()
+            .raw_transactions_if_materialized()
+            .context("private NOV capture requires its immutable raw transaction rows")?;
+        let proofs = self
+            .payments
+            .iter()
+            .enumerate()
+            .map(|(index, payment)| {
+                let raw = rows.get(index).context("private NOV proof row missing")?;
+                let proof = raw
+                    .get(payment.proof_offset..)
+                    .context("private NOV proof outside the captured transaction")?;
+                Ok((payment.digest, proof))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        verifier.verify_batch(geometry, fee_digest, &proofs)?;
         let effects = input.stage(&self.writes)?;
         Ok(ExecutedPrivatePayments {
             effects,
