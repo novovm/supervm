@@ -1,6 +1,8 @@
 //! Versioned best-effort raw transaction dissemination, not a body or decision.
 //! Session/sequence provide only a bounded replay hint, never durable identity.
 use super::*;
+use crate::native_pipeline::persistence::PacketBudget;
+use novovm_protocol::private_nov::PrivateNovTransactionV1;
 
 const VERSION: u16 = 1;
 const FIXED_BYTES: usize = PREFIX_BYTES + 2 + 8 + 32 + 32 + 8 + 32 + 32 + 8 + 4;
@@ -46,12 +48,12 @@ pub(super) fn append(
         !raw.is_empty() && raw.len() <= limits.transactions,
         "input gossip count exceeds bound"
     );
+    let private = raw
+        .first()
+        .is_some_and(|row| PrivateNovTransactionV1::has_wire_tag(row));
     let mut bytes = 0usize;
     for tx in raw {
-        ensure!(
-            super::raw_row_fits(tx, limits, true),
-            "input gossip transaction exceeds bound"
-        );
+        validate_row(tx, scope, limits, private)?;
         bytes = bytes
             .checked_add(tx.len())
             .context("input gossip size overflow")?;
@@ -118,9 +120,11 @@ pub(super) fn decode(reader: &mut Reader<'_>, limits: DecodeLimits) -> Result<Me
     // Validate every length and the complete retained charge before allocation.
     let mut scan = reader.clone();
     let mut bytes = 0usize;
+    let mut private = None;
     for _ in 0..count {
-        let tx = scan.raw_row(limits, true)?;
-        ensure!(!tx.is_empty(), "empty input gossip transaction");
+        let tx = scan.blob(limits.body_bytes)?;
+        let private = *private.get_or_insert_with(|| PrivateNovTransactionV1::has_wire_tag(tx));
+        validate_row(tx, &scope, limits, private)?;
         bytes = bytes
             .checked_add(tx.len())
             .context("input gossip size overflow")?;
@@ -132,12 +136,40 @@ pub(super) fn decode(reader: &mut Reader<'_>, limits: DecodeLimits) -> Result<Me
     ensure!(scan.remaining() == 0, "input gossip trailing bytes");
     let mut raw_transactions = Vec::with_capacity(count);
     for _ in 0..count {
-        raw_transactions.push(reader.raw_row(limits, true)?.to_vec());
+        raw_transactions.push(reader.blob(limits.body_bytes)?.to_vec());
     }
     Ok(Message::Transactions {
         scope,
         raw_transactions,
     })
+}
+
+fn validate_row(
+    row: &[u8],
+    scope: &TransactionsScope,
+    limits: DecodeLimits,
+    private: bool,
+) -> Result<()> {
+    ensure!(
+        PrivateNovTransactionV1::has_wire_tag(row) == private,
+        "private NOV and other application inputs must use separate envelopes"
+    );
+    if private {
+        let max_bytes = PacketBudget::default()
+            .max_transaction_bytes
+            .min(limits.body_bytes);
+        let payment = PrivateNovTransactionV1::decode(row, max_bytes)?;
+        ensure!(
+            payment.public.chain_id == scope.chain_id && payment.public.genesis == scope.genesis,
+            "private NOV payment differs from the input envelope's chain"
+        );
+    } else {
+        ensure!(
+            super::raw_row_fits(row, limits, true),
+            "input gossip transaction exceeds bound"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn append_taken(

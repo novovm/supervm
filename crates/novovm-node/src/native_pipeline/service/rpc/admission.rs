@@ -1028,6 +1028,18 @@ impl RpcLifecycle {
             raw_transactions, ..
         } = message.as_ref()
         {
+            // A peer cannot route proof-bearing input through legacy signature
+            // admission while the private payment program has no proposal intake.
+            if raw_transactions.first().is_some_and(|raw| {
+                novovm_protocol::private_nov::PrivateNovTransactionV1::has_wire_tag(raw)
+            }) {
+                self.gossip_rejected = self
+                    .gossip_rejected
+                    .saturating_add(raw_transactions.len() as u64);
+                self.admission.incoming_origin = None;
+                self.admission.made_progress = true;
+                return Ok(None);
+            }
             let height = self.node.controller.context().height;
             let batched =
                 crate::native_pipeline::business::uca_registration::supports_origin_registration(

@@ -15,6 +15,11 @@ pub struct PrivateNovTransactionV1<'a> {
 }
 
 impl<'a> PrivateNovTransactionV1<'a> {
+    /// A wire family discriminator. This alone does not validate a payment.
+    pub fn has_wire_tag(bytes: &[u8]) -> bool {
+        bytes.starts_with(MAGIC)
+    }
+
     pub fn encode(&self, max_bytes: usize) -> Result<Vec<u8>, PrivateNovInputError> {
         self.public.digest()?;
         if self.recovery_ciphertexts.len() != self.public.outputs.len() || self.proof.is_empty() {

@@ -20,6 +20,7 @@ use novovm_network::novorudp::{
 use novovm_network::product_overlay::TransportIdentity;
 use novovm_protocol::{
     native_query::{self as query, Frame, Query, Request, Response},
+    private_nov::PrivateNovTransactionV1,
     uca_application::{ApplicationGrantActionV1, SignedApplicationGrantV1},
     uca_registration::SignedUcaRegistrationV1,
     uca_spend_batch::AssetSpendBatchV3,
@@ -235,6 +236,19 @@ impl NativeApplicationClient {
         batch: Arc<AssetSpendBatchV3>,
     ) -> Result<PreparedApplicationInput> {
         self.prepare_input(|scope| Message::AssetTransactions { scope, batch })
+    }
+
+    /// Keep the canonical proof-bearing bytes on the original authenticated
+    /// application stream. Preparing an object has no transport side effect.
+    pub fn prepare_private_payment(&mut self, raw: Vec<u8>) -> Result<PreparedApplicationInput> {
+        ensure!(
+            PrivateNovTransactionV1::has_wire_tag(&raw),
+            "expected a canonical private NOV payment"
+        );
+        self.prepare_input(|scope| Message::Transactions {
+            scope,
+            raw_transactions: vec![raw],
+        })
     }
 
     /// Purpose-bound application commands over the existing authenticated input

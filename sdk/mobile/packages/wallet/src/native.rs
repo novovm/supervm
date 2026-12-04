@@ -8,10 +8,10 @@ use novovm_exec::nov_payment_proof::NovPaymentProofSession;
 use novovm_exec::uca_spend::SignatureCheckedAssetSpendV3;
 use novovm_node::native_pipeline::{
     business::nov_privacy::note_state::PrivateNovPaymentRules,
-    consensus::business_activation::BusinessActivationConfig,
+    consensus::business_activation::BusinessActivationConfig, persistence::PacketBudget,
 };
 use novovm_protocol::native_query::{AccountId, AssetReadIntentV2, Query};
-use novovm_protocol::private_nov::PrivateNovPublicInputsV1;
+use novovm_protocol::private_nov::{PrivateNovPublicInputsV1, PrivateNovTransactionV1};
 use novovm_protocol::uca_spend_batch::{AssetSpendBatchLimitsV3, AssetSpendBatchV3};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -58,6 +58,31 @@ pub fn prepare_submission(
 ) -> Result<PreparedApplicationInput> {
     let batch = AssetSpendBatchV3::from_raw(&[verified.signed().encode()?], limits)?;
     client.prepare_asset_spend(Arc::new(batch))
+}
+
+/// An immutable submission plus its public receipt identity. A transport
+/// acknowledgement does not establish admission or finality.
+pub struct PreparedPrivatePayment {
+    pub input: PreparedApplicationInput,
+    pub payment_digest: [u8; 32],
+}
+
+pub fn prepare_private_payment_submission(
+    client: &mut NativeApplicationClient,
+    resolver: &mut InstalledNovRecipientState,
+    raw: Vec<u8>,
+    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+) -> Result<PreparedPrivatePayment> {
+    let payment =
+        PrivateNovTransactionV1::decode(&raw, PacketBudget::default().max_transaction_bytes)?;
+    let (rules, activation) = profile;
+    resolver.verify_private_spend_profile(&payment.public, rules, activation)?;
+    let payment_digest = payment.public.digest()?;
+    let input = client.prepare_private_payment(raw)?;
+    Ok(PreparedPrivatePayment {
+        input,
+        payment_digest,
+    })
 }
 
 /// Prepare encrypted recovery data using the controller record authenticated by
