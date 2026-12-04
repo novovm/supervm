@@ -6,7 +6,10 @@ use crate::{
 use anyhow::{anyhow, Result};
 use novovm_exec::nov_payment_proof::NovPaymentProofSession;
 use novovm_exec::uca_spend::SignatureCheckedAssetSpendV3;
-use novovm_node::native_pipeline::business::nov_privacy::note_state::PrivateNovPaymentRules;
+use novovm_node::native_pipeline::{
+    business::nov_privacy::note_state::PrivateNovPaymentRules,
+    consensus::business_activation::BusinessActivationConfig,
+};
 use novovm_protocol::native_query::{AccountId, AssetReadIntentV2, Query};
 use novovm_protocol::private_nov::PrivateNovPublicInputsV1;
 use novovm_protocol::uca_spend_batch::{AssetSpendBatchLimitsV3, AssetSpendBatchV3};
@@ -88,18 +91,20 @@ pub fn prove_private_payment_from_installed_state(
     resolver: &mut InstalledNovRecipientState,
     prover: &mut NovPaymentProofSession,
     public: &PrivateNovPublicInputsV1,
-    rules: &PrivateNovPaymentRules<'_>,
+    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
     approval: &PrivateNovPaymentApproval<'_>,
     witness: &LocalPrivateNovWitness<'_>,
     column_bytes: NonZeroUsize,
 ) -> Result<Vec<u8>> {
-    let (geometry, fee) = rules.wallet_parameters(public)?;
+    let (rules, activation) = profile;
     let paths = resolver.read_private_spend_proof_paths(
         public,
         approval.intent,
         witness.payment.consumed,
-        geometry,
+        rules,
+        activation,
     )?;
+    let (geometry, fee) = rules.wallet_parameters(public)?;
     prove_local_private_payment(
         prover,
         public,

@@ -273,7 +273,7 @@ pub(crate) struct BusinessSchedule {
     boundaries: Vec<VerifiedBusinessActivation>,
 }
 
-fn rules(context: &BatchContext) -> BusinessRules {
+pub(crate) fn rules(context: &BatchContext) -> BusinessRules {
     BusinessRules {
         program: context.business_program,
         semantic_version: context.semantic_version,

@@ -218,6 +218,27 @@ impl FinalityVerifier {
     }
 
     #[cfg(feature = "iroh-transport")]
+    pub(crate) fn verify_business_activation(
+        &self,
+        config: &crate::native_pipeline::consensus::business_activation::BusinessActivationConfig,
+        parent: &ParentPoint,
+        previous: novovm_consensus::round_bft::wire::activation::BusinessRules,
+    ) -> Result<()> {
+        use novovm_consensus::round_bft::wire::activation::VerifiedBusinessActivation;
+        let subject = config.activation;
+        ensure!(
+            subject.context == self.context(parent)?
+                && subject.parent_state_root == parent.state_root
+                && subject.parent_receipt_root == parent.receipt_batch_commitment
+                && subject.parent_state_version == parent.state_version
+                && subject.previous == previous,
+            "business activation differs from the certified parent or its rules"
+        );
+        VerifiedBusinessActivation::verify(subject, &config.approvals, &self.set)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "iroh-transport")]
     pub(crate) fn verify_header(
         &self,
         bytes: &[u8],

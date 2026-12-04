@@ -20,7 +20,10 @@ use crate::native_pipeline::{
         quoted_transfer::Account,
         uca_spend_state::read_account_authority_with,
     },
-    consensus::statement::finalized_header,
+    consensus::{
+        business_activation::{rules as committed_business_rules, BusinessActivationConfig},
+        statement::finalized_header,
+    },
     persistence::{DetachedCandidateArchive, PacketBudget, StorageDomain},
     pipeline::{BatchRequest, CandidatePipeline, Submission},
     service::rpc::hex,
@@ -30,7 +33,8 @@ use crate::native_pipeline::{
     },
 };
 use anyhow::{ensure, Context, Result};
-use novovm_exec::nov_payment_proof::{NovPaymentProofSession, NovPaymentVerificationGeometry};
+use novovm_consensus::round_bft::wire::activation::{BusinessActivation, BusinessRules};
+use novovm_exec::nov_payment_proof::NovPaymentProofSession;
 use novovm_protocol::{
     native_query::AccountId,
     private_nov::{PrivateNovNoteWitnessV1, PrivateNovPublicInputsV1},
@@ -304,7 +308,10 @@ pub struct InstalledNovRecipientState {
     minimum: Option<MinimumFinalizedCheckpoint>,
     chain_id: u64,
     genesis: [u8; 32],
+    anchor: ParentPoint,
     tip: ParentPoint,
+    tip_rules: Option<BusinessRules>,
+    approved_payment_activation: Option<BusinessActivation>,
 }
 
 /// The controller authorization as it appears at the certified cache head.
@@ -353,7 +360,10 @@ impl InstalledNovRecipientState {
             minimum: minimum_checkpoint(&profile),
             chain_id: domain.chain_id,
             genesis: domain.genesis,
+            anchor,
             tip: anchor,
+            tip_rules: None,
+            approved_payment_activation: None,
         };
         // Check the complete local chain on startup, including gaps. Later
         // lookups read only newly published successors and the target leaf path.
@@ -373,10 +383,12 @@ impl InstalledNovRecipientState {
             self.tip.height.checked_add(1) == Some(height),
             "NOV recipient header has a height gap"
         );
-        let tip = self.verifier.verify_header(bytes, &self.tip)?.point();
+        let header = self.verifier.verify_header(bytes, &self.tip)?;
+        let tip = header.point();
         if let Some(minimum) = self.minimum {
             minimum.check(tip)?;
         }
+        self.tip_rules = Some(committed_business_rules(header.execution_context()));
         self.tip = tip;
         Ok(())
     }
@@ -432,16 +444,114 @@ impl InstalledNovRecipientState {
         Ok(())
     }
 
-    /// Collect the notes and exact controller pages from the installed cache.
+    /// Authenticate the payment program at the current wallet anchor before
+    /// reading any secret note paths for the proof.
     pub fn read_private_spend_proof_paths(
         &mut self,
         public: &PrivateNovPublicInputsV1,
         intent: &AssetSpendIntentV3,
         consumed: &[PrivateNovNoteWitnessV1<'_>],
-        geometry: &NovPaymentVerificationGeometry<'_>,
+        rules: &PrivateNovPaymentRules<'_>,
+        activation: &BusinessActivationConfig,
     ) -> Result<CertifiedNovSpendPaths> {
-        self.refresh_private_spend_anchor(public)?;
+        self.verify_private_spend_profile(public, rules, activation)?;
+        let (geometry, _) = rules.wallet_parameters(public)?;
         read_private_nov_spend_proof_paths(&self.nodes, public, intent, consumed, geometry)
+    }
+
+    /// Run before asking a wallet to sign. The approval is bound to the same
+    /// original-chain parent and effect contract that the proof will use.
+    pub fn verify_private_spend_profile(
+        &mut self,
+        public: &PrivateNovPublicInputsV1,
+        rules: &PrivateNovPaymentRules<'_>,
+        activation: &BusinessActivationConfig,
+    ) -> Result<()> {
+        self.refresh_private_spend_anchor(public)?;
+        rules.wallet_parameters(public)?;
+        self.verify_private_payment_activation(rules, activation)
+    }
+
+    fn verify_private_payment_activation(
+        &mut self,
+        rules: &PrivateNovPaymentRules<'_>,
+        activation: &BusinessActivationConfig,
+    ) -> Result<()> {
+        use crate::native_pipeline::business::nov_privacy::note_state::{
+            payment_program_id, payment_receipt_codec,
+        };
+        let subject = activation.activation;
+        let next = subject.next;
+        ensure!(
+            next.program == payment_program_id()
+                && next.receipts == payment_receipt_codec()
+                && next.effects == rules.effect_contract(),
+            "approved activation does not select these private NOV payment rules"
+        );
+        let boundary = subject.context.height;
+        let tip_rules = self
+            .tip_rules
+            .context("wallet needs a verified execution header")?;
+        if self.tip.height.checked_add(1) == Some(boundary) {
+            return self
+                .verifier
+                .verify_business_activation(activation, &self.tip, tip_rules);
+        }
+        ensure!(
+            boundary <= self.tip.height && tip_rules == next,
+            "private NOV payment rules are not active at the wallet anchor"
+        );
+        if self.approved_payment_activation == Some(subject) {
+            return Ok(());
+        }
+
+        // On a reopened wallet verify the boundary once from the installed
+        // anchor. Later requests reuse the exact subject, never a caller hint.
+        let mut parent = self.anchor;
+        let mut previous = None;
+        let parent_height = boundary
+            .checked_sub(1)
+            .context("invalid private NOV boundary")?;
+        ensure!(
+            parent_height > parent.height,
+            "wallet needs the certified pre-activation header"
+        );
+        while parent.height < parent_height {
+            let height = parent.height + 1;
+            let header = self.cached_execution_header(height, &parent)?;
+            previous = Some(committed_business_rules(header.execution_context()));
+            parent = header.point();
+        }
+        self.verifier.verify_business_activation(
+            activation,
+            &parent,
+            previous.context("wallet is missing the original business rules")?,
+        )?;
+        ensure!(
+            committed_business_rules(
+                self.cached_execution_header(boundary, &parent)?
+                    .execution_context()
+            ) == next,
+            "certified activation block uses different private NOV rules"
+        );
+        self.approved_payment_activation = Some(subject);
+        Ok(())
+    }
+
+    fn cached_execution_header(
+        &self,
+        height: u64,
+        parent: &ParentPoint,
+    ) -> Result<finalized_header::VerifiedHeader> {
+        let path = self.headers.join(format!("{height:020}.proof"));
+        let header = self.verifier.verify_header(
+            &read_cache_file(&path, finalized_header::MAX_BYTES)?,
+            parent,
+        )?;
+        if let Some(minimum) = self.minimum {
+            minimum.check(header.point())?;
+        }
+        Ok(header)
     }
 
     pub fn read_account(&mut self, account: &AccountId) -> Result<CertifiedNovRecipientAuthority> {
