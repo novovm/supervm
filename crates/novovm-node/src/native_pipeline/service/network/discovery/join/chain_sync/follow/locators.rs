@@ -13,7 +13,7 @@ mod tests;
 pub(in super::super::super) use tests::check_locator_role_transition;
 
 const MAX_PUBLIC_READERS: usize = 8;
-const MAX_FIXED_READERS: usize = 28;
+pub(super) const MAX_FIXED_READERS: usize = 28;
 
 type Records = BTreeMap<Vec<u8>, PeerSignedRelayRecordV1>;
 

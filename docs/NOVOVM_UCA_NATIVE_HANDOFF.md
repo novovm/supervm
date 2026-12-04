@@ -148,6 +148,7 @@ NOVOCHAT 首装登录和注册、ASAS 端的授权接入、ACODE 用户端接入
 - 原链批准并激活 V9 后，用户不设置设备授权截止时，首次授权和原子换机的签名命令使用 `APPLICATION_GRANT_NO_EXPIRY`（线值 0）。有限期授权继续执行原来签署的高度。单次签名命令的提交窗口仍由 `valid_from_height` 和 `valid_until_height` 限定。应用通过 `InstalledUcaAuthority::supports_persistent_device_grants_at_latest_finalized` 核对最新独立验证的业务规则，配套 AOEM 从终局状态页验证无截止值、授权起始高度、设备及代次。
 - Windows 桌面客户端可在同步正式安装 profile 后运行 `persistent-uca-device-grants <profile-sha256>`，以独立验过的最新终局判断是否可创建无期限授权。已签 NUAP 通过 `submit-installed-application <profile-sha256> <signed.nuap>` 沿签名发现发送至原验证者。发送结果不明时，保存原文件并通过 `installed-application-status` 查询同一笔。节点返回的状态需要与独立核验的终局及用途授权证明对照，才能用于设备接入。
 - 不投票的完整执行节点可给 `follow-execution` 提供 `NOVOVM_LOCAL_FINALIZED_ROW_ARCHIVE`。该变量指向节点可读的绝对目录，文件名为 20 位十进制区块高度加 `.row`，文件内容是该已终局区块的唯一原签交易。节点先独立验终局头和原共识，再用原执行器核验候选承诺、状态根和回执根；已验证结果才落盘。没有对应原件的高度继续使用原归档取件。这个入口只消费本机原件，普通读服务的授权范围不变。
+- 完整执行节点会在现有定位查询的容量内一并发现原链验证者，使用认证连接试取正文。若连接失效或来源无权返回正文，节点按已有候选换源规则继续，并在本进程内用已收偏移和正文摘要继续下载。来源不支持该摘要时，只有它确实返回了新的首段，才丢弃旧片段重取。同一正文仍须通过独立终局和原执行器验证。
 - NOVOCHAT 客户端使用自己的应用和服务标识，设备钥须绑定到实际通信会话的持钥身份。ASAS/ACODE 使用原 ASAS 选择器和会话挑战。服务端和客户端须各自固定用途，不能把对方提交的用途标识作为本地信任策略。引擎凭据和项目授权留在各自的原所有者处。
 - 现有 ASAS 查询适配器在固定节点上核对同一发布头和回滚边界。它可以联调选择器、设备挑战与撤销处理。正式接入的授权决策要由下面的独立验证链路承接。NOVOCHAT、ASAS、ACODE 的客户端产品接入分别验收。
 

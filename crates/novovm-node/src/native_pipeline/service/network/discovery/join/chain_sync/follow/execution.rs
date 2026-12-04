@@ -33,6 +33,7 @@ pub(super) struct ExecutionFollower {
     timestamp: u64,
     cache_root: PathBuf,
     local_rows: Option<PathBuf>,
+    pending_body: Option<(u64, Download)>,
     pub(super) tip: ParentPoint,
 }
 
@@ -140,6 +141,7 @@ impl ExecutionFollower {
             timestamp: config.genesis.timestamp_unix_ms,
             cache_root,
             local_rows,
+            pending_body: None,
             tip: anchor,
         })
     }
@@ -240,7 +242,10 @@ impl ExecutionFollower {
             let local_row = local.is_some();
             let body = match (local, session) {
                 (Some(bytes), _) => bytes,
-                (None, Some(session)) => fetch_body(session, height, limits.message_bytes).await?,
+                (None, Some(session)) => {
+                    self.fetch_body(session, height, limits.message_bytes)
+                        .await?
+                }
                 (None, None) => return Ok(None),
             };
             let pipeline = self.pipeline.clone();
@@ -272,6 +277,7 @@ impl ExecutionFollower {
         }
         self.tip = point;
         self.timestamp = timestamp;
+        self.pending_body = None;
         Ok(Some((point, recovered)))
     }
 
@@ -300,27 +306,106 @@ impl ExecutionFollower {
         );
         Ok(Some(bytes))
     }
-}
 
-async fn fetch_body(
-    session: &mut QuerySession<'_>,
-    height: u64,
-    maximum: usize,
-) -> Result<Vec<u8>> {
-    let mut deadline = query_deadline();
-    let mut download = Download::body(height, maximum);
-    loop {
-        let answer = session.query_until(download.selector()?, deadline).await?;
-        if matches!(answer, Answer::Error(QueryError::Busy)) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        } else {
-            deadline = query_deadline();
+    async fn fetch_body(
+        &mut self,
+        session: &mut QuerySession<'_>,
+        height: u64,
+        maximum: usize,
+    ) -> Result<Vec<u8>> {
+        if self
+            .pending_body
+            .as_ref()
+            .is_none_or(|(pending, _)| *pending != height)
+        {
+            self.pending_body = Some((height, Download::body(height, maximum)));
         }
-        if let Some(bytes) = download.accept(answer)? {
-            return Ok(bytes);
+        let (_, download) = self
+            .pending_body
+            .as_mut()
+            .context("missing body download")?;
+        let mut deadline = query_deadline();
+        loop {
+            let answer = session
+                .query_until(download.selector()?, deadline)
+                .await
+                .map_err(|source| BodySourceUnavailable {
+                    height,
+                    offset: download.offset(),
+                    source,
+                })?;
+            if matches!(answer, Answer::Error(QueryError::Busy)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            let answer = if matches!(answer, Answer::Error(QueryError::Unavailable))
+                && download.offset() > 0
+            {
+                // An authenticated source may serve a different canonical transport encoding.
+                // Keep the partial body unless this source actually returns a fresh first chunk.
+                let empty = Download::body(height, maximum);
+                let first = session
+                    .query_until(empty.selector()?, deadline)
+                    .await
+                    .map_err(|source| BodySourceUnavailable {
+                        height,
+                        offset: download.offset(),
+                        source,
+                    })?;
+                if matches!(first, Answer::FinalizedBody(_)) {
+                    *download = empty;
+                }
+                first
+            } else {
+                answer
+            };
+            if matches!(answer, Answer::Error(_)) {
+                return Err(BodySourceUnavailable {
+                    height,
+                    offset: download.offset(),
+                    source: anyhow::anyhow!(
+                        "authenticated peer did not provide the finalized body"
+                    ),
+                }
+                .into());
+            }
+            deadline = query_deadline();
+            match download.accept(answer) {
+                Ok(Some(bytes)) => return Ok(bytes),
+                Ok(None) => {}
+                Err(source) => {
+                    let offset = download.offset();
+                    *download = Download::body(height, maximum);
+                    return Err(BodySourceUnavailable {
+                        height,
+                        offset,
+                        source,
+                    }
+                    .into());
+                }
+            }
         }
     }
 }
+
+#[derive(Debug)]
+pub(super) struct BodySourceUnavailable {
+    pub(super) height: u64,
+    pub(super) offset: usize,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for BodySourceUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "finalized body unavailable at height {} offset {}: {}",
+            self.height, self.offset, self.source
+        )
+    }
+}
+
+impl std::error::Error for BodySourceUnavailable {}
 
 fn ordinary_replay_request(
     header: VerifiedHeader,

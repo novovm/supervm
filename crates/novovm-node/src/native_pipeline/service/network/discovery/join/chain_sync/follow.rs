@@ -10,7 +10,7 @@ use tokio::sync::watch;
 mod execution;
 mod locators;
 mod native_round;
-use execution::ExecutionFollower;
+use execution::{BodySourceUnavailable, ExecutionFollower};
 #[cfg(test)]
 mod successor_tests;
 #[cfg(test)]
@@ -106,7 +106,27 @@ fn follow_on_worker(
     public: Option<FollowedRead<'_>>,
     original_config: Option<&Path>,
 ) -> Result<()> {
-    let (profile, domain, anchor) = installed_chain_profile(path, profile_sha256)?;
+    let (mut profile, domain, anchor) = installed_chain_profile(path, profile_sha256)?;
+    if original_config.is_some() {
+        let approved = profile
+            .verification
+            .as_ref()
+            .context("installed validator pins")?;
+        for member in &approved.validators {
+            if profile.lookup_transport_keys.len() == locators::MAX_FIXED_READERS {
+                break;
+            }
+            if !profile
+                .lookup_transport_keys
+                .contains(&member.transport_public_key)
+            {
+                profile
+                    .lookup_transport_keys
+                    .push(member.transport_public_key.clone());
+            }
+        }
+        profile.validate()?;
+    }
     if let Some(public) = &public {
         if public.stopped_before_start(&profile)? {
             return Ok(());
@@ -494,7 +514,20 @@ impl Follower {
         let mut observed_path = None;
         let mut route_checked = false;
         loop {
-            let progress = self.sync(session).await?;
+            let progress = match self.sync(session).await {
+                Ok(progress) => progress,
+                Err(error) => {
+                    if let Some(body) = error.downcast_ref::<BodySourceUnavailable>() {
+                        self.emit(serde_json::json!({
+                            "event": "finalized_body_source_unavailable",
+                            "height": body.height,
+                            "resume_offset": body.offset,
+                            "peer_transport_sha256": route.peer,
+                        }))?;
+                    }
+                    return Err(error);
+                }
+            };
             if let Some(state) = progress {
                 let tip = self.chain.tip;
                 let selected = path.as_ref().and_then(IrohPathObserverV1::sample);

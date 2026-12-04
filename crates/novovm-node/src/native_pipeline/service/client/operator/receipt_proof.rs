@@ -276,6 +276,11 @@ impl Download {
         Self::with_target(DownloadTarget::Body(height, max_bytes), [0; 32])
     }
 
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn offset(&self) -> usize {
+        self.bytes.len()
+    }
+
     pub(crate) fn uca_origin_proof(digest: [u8; 32], max_bytes: usize) -> Self {
         Self::with_target(DownloadTarget::UcaOriginProof(max_bytes), digest)
     }
