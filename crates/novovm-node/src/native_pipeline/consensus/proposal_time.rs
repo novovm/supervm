@@ -1,7 +1,10 @@
 //! V7 proposer timestamps and validator admission. Historical verification uses
 //! the committed time and its certified parent, never the reader's current clock.
 use super::wire::{Context, Hash, Phase, VerifiedQuorum};
-use crate::native_pipeline::{business::uca_registration, execution::plan::BatchContext};
+use crate::native_pipeline::{
+    business::{nov_privacy::note_state::is_payment_profile, uca_registration},
+    execution::plan::BatchContext,
+};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,6 +21,9 @@ pub(crate) fn enabled(body: &BatchContext) -> bool {
     (body.semantic_version == uca_registration::NUMBERED_REGISTRATION_SEMANTIC_VERSION
         && uca_registration::supports_numbered_registration(body))
         || uca_registration::supports_origin_registration(body)
+        || (is_payment_profile(body)
+            && body.semantic_version
+                == super::business_activation::PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION)
 }
 
 fn local_utc_ms() -> Option<u64> {
@@ -125,6 +131,28 @@ mod tests {
         assert!(timely_for_new_vote(&original, || panic!(
             "legacy path read a clock"
         )));
+
+        use crate::native_pipeline::business::nov_privacy::note_state::{
+            payment_program_id, payment_receipt_codec,
+        };
+        let private = BatchContext {
+            business_program: payment_program_id(),
+            semantic_version:
+                super::super::business_activation::PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION,
+            receipt_codec: payment_receipt_codec(),
+            ..block
+        };
+        assert!(!follows_parent(&private, Some(private.timestamp_unix_ms)));
+        assert!(follows_parent(
+            &private,
+            Some(private.timestamp_unix_ms - 1)
+        ));
+        assert!(!timely_for_new_vote(&private, || Some(94_999)));
+        assert!(timely_for_new_vote(&private, || Some(95_000)));
+        assert!(!enabled(&BatchContext {
+            semantic_version: 1,
+            ..private
+        }));
     }
 
     #[test]

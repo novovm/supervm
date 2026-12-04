@@ -25,11 +25,14 @@ use crate::native_pipeline::{
             private_payment_business_rules, rules as committed_business_rules,
             BusinessActivationConfig,
         },
+        proposal_time,
         statement::finalized_header,
+        transport,
     },
+    execution::plan::BatchContext,
     persistence::{DetachedCandidateArchive, PacketBudget, StorageDomain},
-    pipeline::{BatchRequest, CandidatePipeline, Submission},
-    service::rpc::hex,
+    pipeline::{BatchRequest, CandidatePipeline, DurableBatch, Submission},
+    service::{native_decode_limits, rpc::hex},
     state::{
         frontier::CaptureBudget,
         tree::{read_state_value, StateMembershipBranchV1},
@@ -303,7 +306,43 @@ fn private_payment_evidence(
     })
 }
 
-/// A retained read-only client. The existing follower remains the sole writer.
+/// Prepared proposal material and the native pipeline's atomic completion.
+pub struct PreparedPrivatePaymentProposal {
+    pub body_id: [u8; 32],
+    pub body: Vec<u8>,
+    pub completion: DurableBatch,
+}
+
+fn private_payment_proposal_context(
+    parent: ParentPoint,
+    executed: BatchContext,
+    next: BusinessRules,
+) -> Result<BatchContext> {
+    let height = parent
+        .height
+        .checked_add(1)
+        .context("private NOV proposal height exhausted")?;
+    let timestamp_unix_ms = proposal_time::proposer_timestamp(executed.timestamp_unix_ms)
+        .context("local UTC cannot propose after the certified private NOV parent")?;
+    Ok(BatchContext {
+        business_program: next.program,
+        semantic_version: next.semantic_version,
+        effect_contract: next.effects,
+        receipt_codec: next.receipts,
+        parent_block_hash: parent.block_hash,
+        parent_height: parent.height,
+        parent_state_root: parent.state_root,
+        parent_receipt_root: parent.receipt_batch_commitment,
+        parent_state_version: parent.state_version,
+        height,
+        slot: height,
+        timestamp_unix_ms,
+        ..executed
+    })
+}
+
+/// A retained read-only state client. Candidate writes require an explicitly
+/// supplied native execution pipeline.
 pub struct InstalledNovRecipientState {
     headers: PathBuf,
     nodes: SnapshotNodes,
@@ -311,9 +350,11 @@ pub struct InstalledNovRecipientState {
     minimum: Option<MinimumFinalizedCheckpoint>,
     chain_id: u64,
     genesis: [u8; 32],
+    library: PathBuf,
+    library_sha256: String,
     anchor: ParentPoint,
     tip: ParentPoint,
-    tip_rules: Option<BusinessRules>,
+    tip_execution: Option<BatchContext>,
     approved_payment_activation: Option<BusinessActivation>,
 }
 
@@ -363,9 +404,11 @@ impl InstalledNovRecipientState {
             minimum: minimum_checkpoint(&profile),
             chain_id: domain.chain_id,
             genesis: domain.genesis,
+            library,
+            library_sha256: profile.library_sha256.to_ascii_lowercase(),
             anchor,
             tip: anchor,
-            tip_rules: None,
+            tip_execution: None,
             approved_payment_activation: None,
         };
         // Check the complete local chain on startup, including gaps. Later
@@ -391,7 +434,7 @@ impl InstalledNovRecipientState {
         if let Some(minimum) = self.minimum {
             minimum.check(tip)?;
         }
-        self.tip_rules = Some(committed_business_rules(header.execution_context()));
+        self.tip_execution = Some(*header.execution_context());
         self.tip = tip;
         Ok(())
     }
@@ -487,9 +530,11 @@ impl InstalledNovRecipientState {
             "approved activation does not select these private NOV payment rules"
         );
         let boundary = subject.context.height;
-        let tip_rules = self
-            .tip_rules
-            .context("wallet needs a verified execution header")?;
+        let tip_rules = committed_business_rules(
+            &self
+                .tip_execution
+                .context("wallet needs a verified execution header")?,
+        );
         if self.tip.height.checked_add(1) == Some(boundary) {
             return self
                 .verifier
@@ -534,6 +579,63 @@ impl InstalledNovRecipientState {
         );
         self.approved_payment_activation = Some(subject);
         Ok(())
+    }
+
+    /// Build and independently execute the original wire body against the
+    /// installed certified parent and the exact signed activation rules.
+    pub fn prepare_private_payment_proposal(
+        &mut self,
+        pipeline: &CandidatePipeline,
+        transactions: Vec<Vec<u8>>,
+        policy: &DirectNovFeePolicy,
+        rules: &PrivateNovPaymentRules<'_>,
+        activation: &BusinessActivationConfig,
+    ) -> Result<PreparedPrivatePaymentProposal> {
+        self.refresh()?;
+        state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
+        self.verify_private_payment_activation(rules, activation)?;
+        let parent_execution = self
+            .tip_execution
+            .context("certified proposal parent is missing")?;
+        let context = private_payment_proposal_context(
+            self.tip,
+            parent_execution,
+            activation.activation.next,
+        )?;
+        let limits = native_decode_limits(1, true);
+        let message = transport::Message::Body {
+            context,
+            raw_transactions: transactions,
+        };
+        let body = transport::encode(&message, limits)?;
+        let body_id = transport::encoded_raw_body_id(&body)?;
+        let transport::Message::Body {
+            raw_transactions, ..
+        } = message
+        else {
+            unreachable!("constructed an exact candidate body");
+        };
+        let (facade, _) = load_qualified_facade_and_verifier(&self.library, &self.library_sha256)?;
+        let verification = PrivatePaymentVerification {
+            rules: rules.bind_execution(context)?,
+            facade,
+            library_sha256: self.library_sha256.clone(),
+        };
+        let request = BatchRequest::from_private_payment(
+            raw_transactions,
+            context,
+            policy.clone(),
+            verification,
+        )?;
+        let Submission::Accepted(ticket) = pipeline.try_submit(request)? else {
+            anyhow::bail!("private NOV proposal execution pipeline is busy");
+        };
+        let completion = ticket.wait()?;
+        Ok(PreparedPrivatePaymentProposal {
+            body_id,
+            body,
+            completion,
+        })
     }
 
     fn cached_execution_header(

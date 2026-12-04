@@ -49,7 +49,7 @@ pub use discovery::{
 pub use discovery::{
     replay_discovered_private_payment_body, replay_installed_private_payment_body,
     verify_installed_private_payment_archive, CertifiedNovRecipientAuthority,
-    CertifiedNovSpendPaths, InstalledNovRecipientState,
+    CertifiedNovSpendPaths, InstalledNovRecipientState, PreparedPrivatePaymentProposal,
 };
 #[cfg(any(windows, target_os = "linux"))]
 pub use discovery_bootstrap::run_discovery_bootstrap;

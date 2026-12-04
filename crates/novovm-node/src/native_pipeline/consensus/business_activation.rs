@@ -487,7 +487,12 @@ pub(crate) fn matches_configured(
     parent: ParentPoint,
 ) -> bool {
     schedule.map_or_else(
-        || !uca_registration::is_profile(candidate),
+        || {
+            !uca_registration::is_profile(candidate)
+                && !crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(
+                    candidate,
+                )
+        },
         |schedule| schedule.matches(candidate, context, parent),
     )
 }
@@ -606,6 +611,19 @@ mod tests {
             }
         ));
         assert!(!matches_configured(None, &upgraded, boundary, parent));
+        let private = BatchContext {
+            business_program: payment_program_id(),
+            semantic_version: PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION,
+            receipt_codec: payment_receipt_codec(),
+            ..original
+        };
+        assert!(!matches_configured(None, &private, boundary, parent));
+        assert!(!matches_configured(
+            Some(&schedule),
+            &private,
+            boundary,
+            parent
+        ));
         let next = replacement_rules(&policy)?;
         let replacement = BatchContext {
             business_program: next.program,

@@ -27,7 +27,7 @@ pub use follow::{
 pub use nov_recipient::{
     replay_discovered_private_payment_body, replay_installed_private_payment_body,
     verify_installed_private_payment_archive, CertifiedNovRecipientAuthority,
-    CertifiedNovSpendPaths, InstalledNovRecipientState,
+    CertifiedNovSpendPaths, InstalledNovRecipientState, PreparedPrivatePaymentProposal,
 };
 use state::{StateCache, StateProgress};
 pub use uca_authority::{

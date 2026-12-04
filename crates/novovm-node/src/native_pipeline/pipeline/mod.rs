@@ -164,6 +164,17 @@ impl BatchRequest {
         header: super::consensus::statement::finalized_header::VerifiedHeader,
     ) -> Result<Self> {
         let context = *header.execution_context();
+        Self::from_private_payment(raw_transactions, context, policy, verification)?
+            .require_certified_replay(header)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn from_private_payment(
+        raw_transactions: Vec<Vec<u8>>,
+        context: BatchContext,
+        policy: DirectNovFeePolicy,
+        verification: super::business::native_business::PrivatePaymentVerification,
+    ) -> Result<Self> {
         Self::from_input(
             compute::CandidateInput::PrivatePayment {
                 source: BatchSource::Raw(raw_transactions),
@@ -171,8 +182,7 @@ impl BatchRequest {
             },
             context,
             policy,
-        )?
-        .require_certified_replay(header)
+        )
     }
 
     pub fn from_application(

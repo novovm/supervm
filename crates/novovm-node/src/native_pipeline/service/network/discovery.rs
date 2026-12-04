@@ -38,7 +38,7 @@ pub use join::{
 pub use join::{
     replay_discovered_private_payment_body, replay_installed_private_payment_body,
     verify_installed_private_payment_archive, CertifiedNovRecipientAuthority,
-    CertifiedNovSpendPaths, InstalledNovRecipientState,
+    CertifiedNovSpendPaths, InstalledNovRecipientState, PreparedPrivatePaymentProposal,
 };
 struct Seed<'a> {
     path: PathBuf,

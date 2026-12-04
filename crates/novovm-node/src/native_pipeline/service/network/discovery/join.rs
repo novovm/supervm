@@ -36,7 +36,7 @@ pub use chain_sync::{
 pub use chain_sync::{
     replay_discovered_private_payment_body, replay_installed_private_payment_body,
     verify_installed_private_payment_archive, CertifiedNovRecipientAuthority,
-    CertifiedNovSpendPaths, InstalledNovRecipientState,
+    CertifiedNovSpendPaths, InstalledNovRecipientState, PreparedPrivatePaymentProposal,
 };
 pub use locator_publisher::run_installed_native_locator_publisher;
 pub use read_snapshot_service::{
