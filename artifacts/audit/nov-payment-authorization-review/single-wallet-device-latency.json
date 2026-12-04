@@ -1,0 +1,476 @@
+{
+  "scope": "Offline Windows single-wallet qualification. No live chain admission or broadcast. Classic and authenticated NOV statements are distinct.",
+  "host": {
+    "cpu": "Intel Core i9-14900HX",
+    "discrete": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "integrated": "Intel UHD Graphics"
+  },
+  "classic": {
+    "intent": "One previously recovered local input, ring size 16, three committed payment roles and change, same intent and independently randomized signatures and proofs.",
+    "metric": "Five alternating package comparisons per device, one retained wallet per sample, fresh verifier process. All raw samples in acquisition order. Cold includes wallet unlock, not driver cache reset.",
+    "result": {
+      "scope": "Classic sealed-fee offline signed payment; no NOV ML-DSA-65 or fee output role authorization qualification.",
+      "repetitions": 5,
+      "results": {
+        "base": {
+          "source": "10bac9c102da26e5eafda4c057e8bc74a39abb5c",
+          "core": "25fdc1ec5fc611487b667e8101d335521371c190a0654eeb8b8a1218c1c3582e",
+          "inventory": "5c7279a0df33d6e7f2583d1fcaa19c94fe9d6314c4d3b11ca5d3e74faa6551a9",
+          "receipt": "1a975b1e80ead2daa8c90a87637f5de040efe7b3ece75d95c2946c4e31136e74",
+          "timings": {
+            "cuda": {
+              "first_wallet_call": {
+                "wallet_construct_sign_prove_ms": {
+                  "samples": [
+                    1011.225,
+                    754.99,
+                    752.231,
+                    756.333,
+                    747.502
+                  ],
+                  "median": 754.99
+                },
+                "end_to_end_ms": {
+                  "samples": [
+                    5601.837,
+                    1343.717,
+                    1323.215,
+                    1201.536,
+                    1250.978
+                  ],
+                  "median": 1323.215
+                },
+                "independent_verify_ms": {
+                  "samples": [
+                    409.735,
+                    244.318,
+                    249.052,
+                    244.043,
+                    253.013
+                  ],
+                  "median": 249.052
+                }
+              },
+              "retained_wallet_context": {
+                "wallet_construct_sign_prove_ms": {
+                  "samples": [
+                    532.572,
+                    513.45,
+                    510.824,
+                    492.975,
+                    547.848
+                  ],
+                  "median": 513.45
+                },
+                "end_to_end_ms": {
+                  "samples": [
+                    4803.378,
+                    987.628,
+                    900.92,
+                    889.556,
+                    1085.829
+                  ],
+                  "median": 987.628
+                },
+                "independent_verify_ms": {
+                  "samples": [
+                    457.889,
+                    271.226,
+                    245.65,
+                    238.842,
+                    306.894
+                  ],
+                  "median": 271.226
+                }
+              }
+            },
+            "vulkan": {
+              "first_wallet_call": {
+                "wallet_construct_sign_prove_ms": {
+                  "samples": [
+                    2450.327,
+                    1661.307,
+                    1790.668,
+                    1631.149,
+                    1802.528
+                  ],
+                  "median": 1790.668
+                },
+                "end_to_end_ms": {
+                  "samples": [
+                    8468.653,
+                    2531.512,
+                    2654.593,
+                    2514.963,
+                    2804.488
+                  ],
+                  "median": 2654.593
+                },
+                "independent_verify_ms": {
+                  "samples": [
+                    1534.869,
+                    651.223,
+                    651.378,
+                    660.727,
+                    705.186
+                  ],
+                  "median": 660.727
+                }
+              },
+              "retained_wallet_context": {
+                "wallet_construct_sign_prove_ms": {
+                  "samples": [
+                    1895.817,
+                    1259.808,
+                    1251.128,
+                    1292.43,
+                    1337.39
+                  ],
+                  "median": 1292.43
+                },
+                "end_to_end_ms": {
+                  "samples": [
+                    8789.492,
+                    2065.667,
+                    2100.304,
+                    2229.68,
+                    2574.256
+                  ],
+                  "median": 2229.68
+                },
+                "independent_verify_ms": {
+                  "samples": [
+                    2177.066,
+                    656.379,
+                    644.769,
+                    721.339,
+                    940.995
+                  ],
+                  "median": 721.339
+                }
+              }
+            },
+            "cpu": {
+              "first_wallet_call": {
+                "wallet_construct_sign_prove_ms": {
+                  "samples": [
+                    766.35,
+                    205.427,
+                    189.112,
+                    206.306,
+                    272.779
+                  ],
+                  "median": 206.306
+                },
+                "end_to_end_ms": {
+                  "samples": [
+                    2782.633,
+                    479.897,
+                    432.984,
+                    524.393,
+                    614.263
+                  ],
+                  "median": 524.393
+                },
+                "independent_verify_ms": {
+                  "samples": [
+                    103.897,
+                    25.651,
+                    25.851,
+                    35.108,
+                    32.104
+                  ],
+                  "median": 32.104
+                }
+              },
+              "retained_wallet_context": {
+                "wallet_construct_sign_prove_ms": {
+                  "samples": [
+                    785.091,
+                    205.775,
+                    199.119,
+                    269.658,
+                    282.518
+                  ],
+                  "median": 269.658
+                },
+                "end_to_end_ms": {
+                  "samples": [
+                    1560.888,
+                    395.717,
+                    450.406,
+                    485.106,
+                    584.834
+                  ],
+                  "median": 485.106
+                },
+                "independent_verify_ms": {
+                  "samples": [
+                    109.518,
+                    25.683,
+                    27.067,
+                    31.302,
+                    41.597
+                  ],
+                  "median": 31.302
+                }
+              }
+            }
+          }
+        },
+        "candidate": {
+          "source": "015e7b5ac6fd097c2337851ef16b92a1dcd016e7",
+          "core": "a5938d67066bc01ca72cd67230187eabb1dc2755653dad9d1d5a937f6d49e64d",
+          "inventory": "0f9a32df7e01a2060ec1bf132f46694a1323e36b0442113a7d9baaff09872364",
+          "receipt": "1a975b1e80ead2daa8c90a87637f5de040efe7b3ece75d95c2946c4e31136e74",
+          "timings": {
+            "cuda": {
+              "first_wallet_call": {
+                "wallet_construct_sign_prove_ms": {
+                  "samples": [
+                    1238.764,
+                    1087.341,
+                    690.775,
+                    718.537,
+                    754.527
+                  ],
+                  "median": 754.527
+                },
+                "end_to_end_ms": {
+                  "samples": [
+                    3166.467,
+                    2493.595,
+                    1132.109,
+                    1180.247,
+                    1276.534
+                  ],
+                  "median": 1276.534
+                },
+                "independent_verify_ms": {
+                  "samples": [
+                    801.64,
+                    723.458,
+                    241.115,
+                    244.251,
+                    260.385
+                  ],
+                  "median": 260.385
+                }
+              },
+              "retained_wallet_context": {
+                "wallet_construct_sign_prove_ms": {
+                  "samples": [
+                    589.788,
+                    487.02,
+                    467.216,
+                    450.021,
+                    430.666
+                  ],
+                  "median": 467.216
+                },
+                "end_to_end_ms": {
+                  "samples": [
+                    2813.528,
+                    1683.622,
+                    914.982,
+                    846.05,
+                    869.559
+                  ],
+                  "median": 914.982
+                },
+                "independent_verify_ms": {
+                  "samples": [
+                    906.769,
+                    704.025,
+                    242.197,
+                    236.659,
+                    269.014
+                  ],
+                  "median": 269.014
+                }
+              }
+            },
+            "vulkan": {
+              "first_wallet_call": {
+                "wallet_construct_sign_prove_ms": {
+                  "samples": [
+                    3551.361,
+                    1706.218,
+                    1686.371,
+                    1755.706,
+                    1763.572
+                  ],
+                  "median": 1755.706
+                },
+                "end_to_end_ms": {
+                  "samples": [
+                    5617.821,
+                    2502.004,
+                    2746.872,
+                    2724.187,
+                    2668.215
+                  ],
+                  "median": 2724.187
+                },
+                "independent_verify_ms": {
+                  "samples": [
+                    1483.331,
+                    602.854,
+                    830.616,
+                    734.996,
+                    679.938
+                  ],
+                  "median": 734.996
+                }
+              },
+              "retained_wallet_context": {
+                "wallet_construct_sign_prove_ms": {
+                  "samples": [
+                    1733.469,
+                    1246.341,
+                    1283.413,
+                    1232.645,
+                    1284.67
+                  ],
+                  "median": 1283.413
+                },
+                "end_to_end_ms": {
+                  "samples": [
+                    3989.88,
+                    2097.951,
+                    2142.19,
+                    2017.745,
+                    2400.757
+                  ],
+                  "median": 2142.19
+                },
+                "independent_verify_ms": {
+                  "samples": [
+                    1697.041,
+                    701.781,
+                    720.172,
+                    648.293,
+                    877.459
+                  ],
+                  "median": 720.172
+                }
+              }
+            },
+            "cpu": {
+              "first_wallet_call": {
+                "wallet_construct_sign_prove_ms": {
+                  "samples": [
+                    651.565,
+                    201.712,
+                    222.84,
+                    211.877,
+                    218.323
+                  ],
+                  "median": 218.323
+                },
+                "end_to_end_ms": {
+                  "samples": [
+                    1424.82,
+                    449.271,
+                    472.042,
+                    462.243,
+                    460.174
+                  ],
+                  "median": 462.243
+                },
+                "independent_verify_ms": {
+                  "samples": [
+                    81.507,
+                    24.517,
+                    25.196,
+                    25.874,
+                    26.611
+                  ],
+                  "median": 25.874
+                }
+              },
+              "retained_wallet_context": {
+                "wallet_construct_sign_prove_ms": {
+                  "samples": [
+                    578.882,
+                    180.319,
+                    192.266,
+                    203.71,
+                    203.614
+                  ],
+                  "median": 203.614
+                },
+                "end_to_end_ms": {
+                  "samples": [
+                    1161.663,
+                    365.963,
+                    379.277,
+                    396.798,
+                    385.045
+                  ],
+                  "median": 385.045
+                },
+                "independent_verify_ms": {
+                  "samples": [
+                    62.239,
+                    23.466,
+                    26.596,
+                    26.035,
+                    25.273
+                  ],
+                  "median": 26.035
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "independent_tamper_rejected": true,
+    "fee_output_roles_authenticated": false,
+    "published_ledger_state_changed": false
+  },
+  "qualification": {
+    "fullmax_core_commit": "015e7b5ac6fd097c2337851ef16b92a1dcd016e7",
+    "wallet_header_commit": "f616fb44",
+    "header_built_separately_against_fullmax_core": true,
+    "measure_scope": "One signer and separate prepared verifier per device. An external verifier checked each result. The previously observed failed Intel attempt was reused on the same core, host and workload.",
+    "qualified": [
+      "cuda",
+      "vulkan",
+      "cpu"
+    ],
+    "selected": "cpu",
+    "integrated": {
+      "prepared": true,
+      "actual_signing_rc": -4,
+      "verified_payment": false,
+      "latency_ms": null
+    },
+    "prepared_payment_and_verify_ms": {
+      "cpu": 228.346,
+      "cuda": 535.5550000000001,
+      "vulkan": 1523.536
+    },
+    "restart_qualified": [],
+    "restart_storage_events": [
+      "load"
+    ]
+  },
+  "profile_warm_ms": {
+    "baseline_cuda_clsag": 109.516,
+    "candidate_cuda_clsag": 43.256,
+    "candidate_cuda_sealed_fee": 222.682,
+    "candidate_cuda_output_range": 66.355,
+    "candidate_cpu_output_range": 25.42
+  },
+  "authenticated_nov_archive": {
+    "profile": "confidential_transfer_v1",
+    "statement": "4deebff520c25c7927c24854542eec8a8a6643b6003ff68d5ab52d9aabff9197",
+    "verified": true,
+    "corrupt_proof_rejected": true,
+    "wrong_statement_rejected": true,
+    "cold_seconds": 26.811977100005606
+  },
+  "nov_archive_scope": "An already signed NOV authorization and state-bound proof from unpublished local qualification, checked with the final packaged core via the new semantic key. This check does not time proof generation."
+}
