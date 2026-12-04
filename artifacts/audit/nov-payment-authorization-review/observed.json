@@ -105,7 +105,44 @@
         "[uca-halo2] backend=cpu preparation=no eligible discrete GPU",
         "memory allocation of 16777216 bytes failed",
         "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
-      ]
+      ],
+      "symbolicated_crash": {
+        "device_local_time": "2026-12-04 23:31:15 +08:00",
+        "source": "Android SYSTEM_TOMBSTONE, first aborting thread",
+        "library_sha256": "1d2f2d23ed376f4772382485f7a54b70ceb432a8be21aa201fb75371812e9bd1",
+        "symbolizer": "Android NDK 28.2.13676358 llvm-addr2line -Cf; packaged ELF symbol table",
+        "wallet_allocation_request_bytes": 16777216,
+        "rows_at_k19": 524288,
+        "bytes_per_fp": 32,
+        "frames": [
+          {
+            "frame": 9,
+            "relative_pc": "0x000000000417620c",
+            "function": "<alloc::vec::Vec<pasta_curves::fields::fp::Fp> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<pasta_curves::fields::fp::Fp, core::iter::adapters::map::Map<core::iter::adapters::map::Map<core::ops::range::Range<usize>, <halo2_proofs::plonk::permutation::MappedColumn>::cells::{closure#0}>, <halo2_proofs::plonk::permutation::keygen::Assembly>::build_pk<pasta_curves::curves::EqAffine, halo2_proofs::plonk::keygen::keygen_pk_with_evaluation_budget<pasta_curves::curves::EqAffine, zkvm_executor::native_uca::mldsa65_signature::ChallengeTranscript>::{closure#0}>::{closure#2}>>>::from_iter"
+          },
+          {
+            "frame": 10,
+            "relative_pc": "0x0000000003f56bb8",
+            "function": "<halo2_proofs::plonk::permutation::keygen::Assembly>::build_pk::<pasta_curves::curves::EqAffine, halo2_proofs::plonk::keygen::keygen_pk_with_evaluation_budget<pasta_curves::curves::EqAffine, zkvm_executor::native_uca::mldsa65_signature::ChallengeTranscript>::{closure#0}>"
+          },
+          {
+            "frame": 11,
+            "relative_pc": "0x0000000003fd8eb0",
+            "function": "halo2_proofs::plonk::keygen::prepare_pk::<pasta_curves::curves::EqAffine, zkvm_executor::native_uca::mldsa65_signature::ChallengeTranscript, halo2_proofs::plonk::keygen::keygen_pk_with_evaluation_budget<pasta_curves::curves::EqAffine, zkvm_executor::native_uca::mldsa65_signature::ChallengeTranscript>::{closure#0}>"
+          },
+          {
+            "frame": 12,
+            "relative_pc": "0x0000000003ff8a04",
+            "function": "std::sys::backtrace::__rust_begin_short_backtrace::<<zkvm_executor::native_uca::mldsa65_signature::NovPaymentProver>::prepare::{closure#0}, core::result::Result<zkvm_executor::native_uca::mldsa65_signature::NovPaymentProver, anyhow::Error>>"
+          },
+          {
+            "frame": 13,
+            "relative_pc": "0x00000000040c2728",
+            "function": "<std::thread::lifecycle::spawn_unchecked<<zkvm_executor::native_uca::mldsa65_signature::NovPaymentProver>::prepare::{closure#0}, core::result::Result<zkvm_executor::native_uca::mldsa65_signature::NovPaymentProver, anyhow::Error>>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}"
+          }
+        ],
+        "attribution": "Collecting the mapped permutation basis column into a dense Fp vector in Assembly::build_pk during wallet proving-key preparation. The tombstone does not identify the basis-column index or its allocation history."
+      }
     },
     "prior_cpu_verifier": {
       "source": "0e6dc91a8251578e736352616a9ca20c46aa34bb",
