@@ -10,7 +10,7 @@ use crate::native_pipeline::state::tree::{InitialStateBuilder, StagedStateUpdate
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -68,6 +68,10 @@ pub struct ResidentConfig {
     /// Publish ordered signed bodies from the durable original-chain archive.
     #[serde(default)]
     pub public_finalized_bodies: bool,
+    /// Local disclosure authority for exact finalized bodies. These recipients
+    /// never affect NOVONET admission, discovery, voting or ordinary reads.
+    #[serde(default)]
+    pub scoped_finalized_body_reads: BTreeMap<u64, ScopedFinalizedBodyRead>,
     /// Enables export of raw native tree data reachable from the published state root.
     #[serde(default)]
     pub public_state_sync: bool,
@@ -92,6 +96,34 @@ pub struct ResidentConfig {
     #[serde(default)]
     pub signature_backend: novovm_exec::pq_signature::MldsaVerificationBackendV1,
     pub batch_size: usize,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedFinalizedBodyRead {
+    pub block_hash: Hash,
+    pub readers: BTreeSet<String>,
+}
+
+impl ScopedFinalizedBodyRead {
+    fn validate(&self, height: u64) -> Result<()> {
+        ensure!(
+            height > 0 && self.block_hash != [0; 32] && !self.readers.is_empty(),
+            "scoped body disclosure requires an exact finalized block and recipients"
+        );
+        ensure!(
+            self.readers
+                .iter()
+                .all(|peer| peer
+                    .strip_prefix("novovm-mldsa65:")
+                    .is_some_and(|id| id.len() == 64
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))),
+            "scoped body disclosure requires canonical ML-DSA-65 transport peer IDs"
+        );
+        Ok(())
+    }
 }
 
 /// Test-driver input only; the running node reads the typed configuration,
@@ -227,6 +259,9 @@ impl ResidentConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        for (&height, access) in &self.scoped_finalized_body_reads {
+            access.validate(height)?;
+        }
         if let Some(network) = &self.novonet_config_file {
             ensure!(
                 cfg!(feature = "iroh-transport"),
@@ -887,6 +922,7 @@ mod tests {
             native_client_limit: 0,
             public_asset_receipt_proofs: false,
             public_finalized_bodies: false,
+            scoped_finalized_body_reads: Default::default(),
             public_state_sync: false,
             learn_authenticated_peer_routes: false,
             novonet_config_file: None,

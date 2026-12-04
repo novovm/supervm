@@ -105,6 +105,7 @@ fn config(size: usize) -> ResidentConfig {
         native_client_limit: 1,
         public_asset_receipt_proofs: false,
         public_finalized_bodies: false,
+        scoped_finalized_body_reads: Default::default(),
         public_state_sync: false,
         uca_initialization: None,
         business_activation: None,

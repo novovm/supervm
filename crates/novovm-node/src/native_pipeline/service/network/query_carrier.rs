@@ -41,6 +41,7 @@ pub(super) fn query_deadline() -> Instant {
 pub(super) struct Read {
     pub(super) request: Request,
     pub(super) answer: oneshot::Sender<Answer>,
+    pub(super) peer_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -250,6 +251,7 @@ pub(super) async fn accept(
         NativeCarrierPump::attach_continuous_v7(&mut stream, channel, vec![wire::STREAM])?;
     let domain = fragment_domain(pins.0, pins.1, pins.2);
     let mut link = NativeObjectLink::new(endpoint, vec![query_lane(domain)], policy())?;
+    let peer_id = novovm_network::product_overlay::peer_id_from_mldsa65_public_key_v1(&remote);
     let mut admission = slot.enter(remote)?;
     // Observe revocation even during an outstanding read and release the old
     // receiver before serving more of that stream. The RPC queue stays bounded.
@@ -263,7 +265,7 @@ pub(super) async fn accept(
                 std::future::pending::<()>().await;
             }
         } => Ok(()),
-        result = serve(&mut link, &mut pump, domain, &ingress.requests) => result,
+        result = serve(&mut link, &mut pump, domain, &peer_id, &ingress.requests) => result,
     }
 }
 
@@ -271,6 +273,7 @@ async fn serve(
     link: &mut NativeObjectLink,
     pump: &mut NativeCarrierPump<'_>,
     domain: [u8; 32],
+    peer_id: &str,
     requests: &mpsc::SyncSender<Read>,
 ) -> Result<()> {
     let mut expires = Instant::now() + IDLE;
@@ -301,6 +304,8 @@ async fn serve(
             expires = now + IDLE;
             let (answer, waiting) = oneshot::channel();
             let answer = match requests.try_send(Read {
+                peer_id: matches!(&request.query, wire::Query::FinalizedBody(_))
+                    .then(|| peer_id.to_owned()),
                 request: request.clone(),
                 answer,
             }) {

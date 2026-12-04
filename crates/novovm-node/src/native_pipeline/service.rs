@@ -69,6 +69,7 @@ pub struct ResidentNode {
     pub profile: String,
     public_asset_receipt_proofs: bool,
     public_finalized_bodies: bool,
+    scoped_finalized_body_reads: std::collections::BTreeMap<u64, config::ScopedFinalizedBodyRead>,
     public_state_sync: bool,
     #[cfg(feature = "iroh-transport")]
     native_client_limit: usize,
@@ -203,6 +204,7 @@ impl ResidentNode {
                 profile: config.profile.clone(),
                 public_asset_receipt_proofs: config.public_asset_receipt_proofs,
                 public_finalized_bodies: config.public_finalized_bodies,
+                scoped_finalized_body_reads: config.scoped_finalized_body_reads.clone(),
                 public_state_sync: config.public_state_sync,
                 #[cfg(feature = "iroh-transport")]
                 native_client_limit: config.native_client_limit,

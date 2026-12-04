@@ -69,6 +69,10 @@ impl NativeLifecycle {
             }
         }
     }
+    pub(crate) fn client_query_peer_id(&self, peer: usize) -> Option<&str> {
+        self.channel.peer_id(peer).ok()
+    }
+
     pub fn reply_client_query(
         &mut self,
         peer: usize,

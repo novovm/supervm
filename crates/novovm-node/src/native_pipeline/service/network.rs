@@ -449,7 +449,11 @@ impl Driver {
         self.step(&mut product.node.controller, now)?;
         if let Ok(read) = self.queries.try_recv() {
             if !read.answer.is_closed() {
-                let answer = product.answer_carrier_query(&read.request.query, now)?;
+                let answer = product.answer_carrier_query(
+                    &read.request.query,
+                    read.peer_id.as_deref(),
+                    now,
+                )?;
                 let _ = read.answer.send(answer);
             }
         }
