@@ -123,7 +123,7 @@ impl<T: ResourceTransport> ResourceOwner<T> {
             binding(&mut body, output, &arities)?;
         }
         let sequence = REQUEST_SEQUENCE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| anyhow::anyhow!("integer request sequence exhausted"))?
             + 1;
         let id = resources[0].id;

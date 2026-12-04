@@ -189,7 +189,7 @@ impl ProductRelayConnectionAdmissionV1 {
     fn try_acquire(self: &Arc<Self>) -> Option<ProductRelayConnectionPermitV1> {
         let acquired = self
             .active_connections
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < self.max_connections).then_some(active.saturating_add(1))
             })
             .is_ok();

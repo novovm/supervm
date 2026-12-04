@@ -39,7 +39,7 @@ pub fn handoff_trace(phase: &'static str, details: impl FnOnce() -> serde_json::
         "main.overlay_ready" => 13,
         _ => return,
     };
-    let Ok(index) = COUNTS[counter].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+    let Ok(index) = COUNTS[counter].try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
         (count < 64).then_some(count + 1)
     }) else {
         return;

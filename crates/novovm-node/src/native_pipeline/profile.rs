@@ -387,12 +387,12 @@ impl Counter {
     fn record(&self, ns: u64) {
         let _ = self
             .calls
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_add(1))
             });
         let _ = self
             .ns
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_add(ns))
             });
         self.max_ns.fetch_max(ns, Ordering::Relaxed);
