@@ -361,8 +361,10 @@ impl ReadSnapshot {
             self.load_verified_header(selector.height, None)?;
             let (_, digest, header) = self.cached_header.as_ref()?;
             let archive = self.archive.as_ref()?;
-            let body =
-                finalized_header::archived_body(header, *digest, |id| archive.read(id)).ok()?;
+            let body = finalized_header::archived_body(header, *digest, |id, context| {
+                archive.read_finalized_body(id, context)
+            })
+            .ok()?;
             if body.len() > MAX_ARCHIVE_PROOF_BYTES {
                 return None;
             }

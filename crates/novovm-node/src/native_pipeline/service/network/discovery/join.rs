@@ -34,8 +34,9 @@ pub use chain_sync::{
     InstalledUcaAuthority, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use chain_sync::{
-    replay_installed_private_payment_body, verify_installed_private_payment_archive,
-    CertifiedNovRecipientAuthority, CertifiedNovSpendPaths, InstalledNovRecipientState,
+    replay_discovered_private_payment_body, replay_installed_private_payment_body,
+    verify_installed_private_payment_archive, CertifiedNovRecipientAuthority,
+    CertifiedNovSpendPaths, InstalledNovRecipientState,
 };
 pub use locator_publisher::run_installed_native_locator_publisher;
 pub use read_snapshot_service::{

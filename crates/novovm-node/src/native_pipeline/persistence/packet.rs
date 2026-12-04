@@ -83,7 +83,7 @@ impl Default for PacketBudget {
 }
 
 impl PacketBudget {
-    pub(super) fn plan(self) -> PlanBudget {
+    pub(crate) fn plan(self) -> PlanBudget {
         PlanBudget {
             transactions: self.max_transactions,
             transaction_bytes: self.max_transaction_bytes,
@@ -315,6 +315,21 @@ impl StoredCandidate {
         read_batch: impl FnMut(&[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>>,
     ) -> Result<Option<Self>> {
         Self::load_records(candidate_id, budget, read_batch, CandidateKind::Consensus)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn load_finalized_body(
+        candidate_id: NodeHash,
+        context: &BatchContext,
+        budget: PacketBudget,
+        read_batch: impl FnMut(&[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>>,
+    ) -> Result<Option<Self>> {
+        let kind = if note_state::is_payment_profile(context) {
+            CandidateKind::PrivatePayment
+        } else {
+            CandidateKind::Consensus
+        };
+        Self::load_records(candidate_id, budget, read_batch, kind)
     }
 
     fn load_records(

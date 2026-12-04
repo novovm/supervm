@@ -251,6 +251,14 @@ impl BatchPlan {
         }
     }
 
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn into_raw_transactions(self) -> Result<Vec<Vec<u8>>> {
+        let BatchSource::Raw(rows) = self.source else {
+            bail!("batch plan does not own raw transaction rows");
+        };
+        Ok(rows)
+    }
+
     #[cfg(test)]
     pub(crate) fn canonical_transactions_for_test(&self) -> Vec<Vec<u8>> {
         (0..self.transaction_count())

@@ -278,8 +278,14 @@ impl DetachedCandidateArchive {
         })
     }
 
-    pub(crate) fn read(&self, id: NodeHash) -> Result<Option<StoredCandidate>> {
-        StoredCandidate::load(id, PacketBudget::default(), |keys| self.read_relative(keys))
+    pub(crate) fn read_finalized_body(
+        &self,
+        id: NodeHash,
+        context: &BatchContext,
+    ) -> Result<Option<StoredCandidate>> {
+        StoredCandidate::load_finalized_body(id, context, PacketBudget::default(), |keys| {
+            self.read_relative(keys)
+        })
     }
 
     pub(crate) fn read_private_payment(

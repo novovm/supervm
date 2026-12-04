@@ -1,11 +1,12 @@
 //! Private wallet lookup against the installed, independently verified cache.
 //! The account address is not sent to the synchronization peer.
 use super::{
-    cached_header_paths, checkpoint_root, checkpoint_root_in, installed_chain_profile,
-    minimum_checkpoint, profile_base, read_installed_profile,
+    bind_carrier, cached_header_paths, checkpoint_root, checkpoint_root_in, collect, fingerprint,
+    installed_chain_profile, installed_state_base, local_identity, minimum_checkpoint,
+    order_installed_candidates, profile_base, read_installed_profile, read_route, read_seeds,
     read_snapshot::{plain_directory, read_cache_file, SnapshotNodes},
     state_tip_readiness, validate_parent, verify_cached_header, verify_through_minimum, wall_ms,
-    FinalityVerifier, MinimumFinalizedCheckpoint, ParentPoint,
+    Download, FinalityVerifier, MessageDomain, MinimumFinalizedCheckpoint, ParentPoint, Profile,
 };
 pub use crate::native_pipeline::business::nov_privacy::note_state::PrivateNovSpendPaths as CertifiedNovSpendPaths;
 use crate::native_pipeline::{
@@ -41,6 +42,7 @@ use novovm_relay::transport_identity::{
 use std::{
     io,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 /// Verify the private payment archive for one finalized height. Read the local
@@ -90,18 +92,103 @@ pub fn replay_installed_private_payment_body(
     policy: &DirectNovFeePolicy,
     rules: &PrivateNovPaymentRules<'_>,
 ) -> Result<serde_json::Value> {
+    let certified = certified_private_payment_header(profile_path, profile_sha256, height, rules)?;
+    apply_certified_private_payment(certified, transactions, pipeline, policy, rules)
+}
+
+/// Discover authenticated archive peers, download a certified private body and
+/// replay it through the local pipeline. No wallet credential or witness is sent.
+pub fn replay_discovered_private_payment_body(
+    profile_path: &Path,
+    profile_sha256: &str,
+    height: u64,
+    pipeline: &CandidatePipeline,
+    policy: &DirectNovFeePolicy,
+    rules: &PrivateNovPaymentRules<'_>,
+) -> Result<serde_json::Value> {
+    let certified = certified_private_payment_header(profile_path, profile_sha256, height, rules)?;
+    let base = profile_base(profile_path)?;
+    let (transactions, serving) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(read_route::boxed_read(|| {
+            fetch_private_payment_body(base, &certified)
+        }))?;
+    let mut report =
+        apply_certified_private_payment(certified, transactions, pipeline, policy, rules)?;
+    report["serving_transport_sha256"] = serving.into();
+    Ok(report)
+}
+
+async fn fetch_private_payment_body(
+    base: &Path,
+    certified: &CertifiedPrivatePaymentHeader,
+) -> Result<(Vec<Vec<u8>>, String)> {
+    let profile = &certified.profile;
+    let identity = local_identity(&installed_state_base()?, base, profile)?;
+    let carrier = profile.carrier_config()?;
+    let owner = read_route::boxed_read(|| bind_carrier(carrier)).await?;
+    let outcome = read_route::boxed_read(|| async {
+        let discovered =
+            collect(&owner, identity.clone(), profile, read_seeds(base, profile)).await?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let height = certified.header.point().height;
+        let maximum = finalized_header::private_payment_body_limits().message_bytes;
+        let mut last_error = None;
+        for peer in order_installed_candidates(discovered.records.into_values(), profile) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let result = read_route::boxed_read(|| {
+                read_route::query_archive(
+                    &owner,
+                    &peer,
+                    identity.clone(),
+                    certified.query_domain.clone(),
+                    profile,
+                    Duration::from_secs(10).min(remaining),
+                    async move |session| session.fetch(Download::body(height, maximum)).await,
+                )
+            })
+            .await
+            .and_then(|bytes| {
+                finalized_header::decode_private_payment_body(&certified.header, &bytes)
+            });
+            match result {
+                Ok(transactions) => return Ok((transactions, fingerprint(&peer.relay_public_key))),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error
+            .unwrap_or_else(|| anyhow::anyhow!("no authenticated private NOV body source")))
+    })
+    .await;
+    let closed = read_route::boxed_read(|| owner.close()).await;
+    let value = outcome?;
+    closed?;
+    Ok(value)
+}
+
+fn apply_certified_private_payment(
+    certified: CertifiedPrivatePaymentHeader,
+    transactions: Vec<Vec<u8>>,
+    pipeline: &CandidatePipeline,
+    policy: &DirectNovFeePolicy,
+    rules: &PrivateNovPaymentRules<'_>,
+) -> Result<serde_json::Value> {
     let CertifiedPrivatePaymentHeader {
         store_domain,
         facade,
         header,
-        library_sha256,
+        profile,
         ..
-    } = certified_private_payment_header(profile_path, profile_sha256, height, rules)?;
+    } = certified;
     let evidence = private_payment_evidence(store_domain.chain_id, &header);
     let verification = PrivatePaymentVerification {
         rules: rules.bind_execution(*header.execution_context())?,
         facade,
-        library_sha256,
+        library_sha256: profile.library_sha256.to_ascii_lowercase(),
     };
     let request = BatchRequest::from_certified_private_payment(
         transactions,
@@ -121,7 +208,8 @@ struct CertifiedPrivatePaymentHeader {
     cache: PathBuf,
     facade: novovm_exec::AoemExecFacade,
     header: finalized_header::VerifiedHeader,
-    library_sha256: String,
+    profile: Profile,
+    query_domain: MessageDomain,
 }
 
 fn certified_private_payment_header(
@@ -185,7 +273,8 @@ fn certified_private_payment_header(
         cache,
         facade,
         header,
-        library_sha256: profile.library_sha256.to_ascii_lowercase(),
+        profile,
+        query_domain: domain,
     })
 }
 

@@ -152,9 +152,15 @@ pub(crate) fn encode(block: &ArchiveBlock) -> Result<Vec<u8>> {
 pub(crate) fn archived_body(
     bytes: &[u8],
     certified_digest: Hash,
-    read: impl FnOnce(Hash) -> Result<Option<crate::native_pipeline::persistence::StoredCandidate>>,
+    read: impl FnOnce(
+        Hash,
+        &BatchContext,
+    ) -> Result<Option<crate::native_pipeline::persistence::StoredCandidate>>,
 ) -> Result<Vec<u8>> {
-    use crate::native_pipeline::{consensus::transport, service::native_decode_limits};
+    use crate::native_pipeline::{
+        business::nov_privacy::note_state::is_payment_profile, consensus::transport,
+        service::native_decode_limits,
+    };
     use sha2::{Digest, Sha256};
     ensure!(
         Hash::from(Sha256::digest(bytes)) == certified_digest,
@@ -165,7 +171,8 @@ pub(crate) fn archived_body(
             .strip_prefix(MAGIC)
             .context("unrecognized certified header")?,
     )?;
-    let stored = read(header.candidate_id)?.context("certified block body missing in archive")?;
+    let stored = read(header.candidate_id, &header.execution)?
+        .context("certified block body missing in archive")?;
     ensure!(
         &header.execution == stored.context()
             && header.candidate_id == stored.candidate_id()
@@ -176,9 +183,65 @@ pub(crate) fn archived_body(
             && header.transaction_count == u64::try_from(stored.raw_transactions().len())?,
         "archived body differs from the verified header"
     );
+    if is_payment_profile(&header.execution) {
+        return transport::encode(
+            &transport::Message::Body {
+                context: header.execution,
+                raw_transactions: stored.raw_transactions().to_vec(),
+            },
+            private_payment_body_limits(),
+        );
+    }
     let limits = native_decode_limits(1, true);
     let body = transport::stored_body(&stored, limits)?;
     transport::encode(&body, limits)
+}
+
+#[cfg(feature = "iroh-transport")]
+pub(crate) fn private_payment_body_limits() -> super::super::transport::DecodeLimits {
+    use crate::native_pipeline::{consensus::transport::DecodeLimits, persistence::PacketBudget};
+    use novovm_protocol::native_query::MAX_ARCHIVE_PROOF_BYTES;
+    let packet = PacketBudget::default();
+    DecodeLimits {
+        transactions: packet.max_transactions,
+        transaction_bytes: packet.max_transaction_bytes.min(packet.max_bytes),
+        body_bytes: packet.max_bytes.min(MAX_ARCHIVE_PROOF_BYTES),
+        message_bytes: MAX_ARCHIVE_PROOF_BYTES,
+    }
+}
+
+#[cfg(feature = "iroh-transport")]
+pub(crate) fn decode_private_payment_body(
+    header: &VerifiedHeader,
+    bytes: &[u8],
+) -> Result<Vec<Vec<u8>>> {
+    use crate::native_pipeline::{
+        business::nov_privacy::note_state::{is_payment_profile, PrivateNovBatchStatePlan},
+        consensus::transport::{self, Message},
+        persistence::PacketBudget,
+    };
+    ensure!(
+        is_payment_profile(header.execution_context()),
+        "certified block does not use the private NOV payment profile"
+    );
+    let Message::Body {
+        context,
+        raw_transactions,
+    } = transport::decode(bytes, private_payment_body_limits())?
+    else {
+        anyhow::bail!("certified private NOV block requires an ordered raw body");
+    };
+    ensure!(
+        &context == header.execution_context()
+            && u64::try_from(raw_transactions.len())? == header.transaction_count(),
+        "downloaded private NOV body differs from the certified context or count"
+    );
+    // Reject bad bytes on the query side so another authenticated source can
+    // be tried without submitting them to the execution owner.
+    let (_, plan) =
+        PrivateNovBatchStatePlan::new(context, raw_transactions, PacketBudget::default().plan())?;
+    header.bind_execution_plan(&plan)?;
+    plan.into_raw_transactions()
 }
 
 fn encode_evidence(

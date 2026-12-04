@@ -25,8 +25,9 @@ pub use follow::{
     follow_and_serve_installed_state, follow_installed_execution, follow_installed_state,
 };
 pub use nov_recipient::{
-    replay_installed_private_payment_body, verify_installed_private_payment_archive,
-    CertifiedNovRecipientAuthority, CertifiedNovSpendPaths, InstalledNovRecipientState,
+    replay_discovered_private_payment_body, replay_installed_private_payment_body,
+    verify_installed_private_payment_archive, CertifiedNovRecipientAuthority,
+    CertifiedNovSpendPaths, InstalledNovRecipientState,
 };
 use state::{StateCache, StateProgress};
 pub use uca_authority::{
