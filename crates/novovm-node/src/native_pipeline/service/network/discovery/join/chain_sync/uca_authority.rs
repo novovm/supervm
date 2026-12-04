@@ -380,7 +380,7 @@ impl InstalledUcaAuthority {
         Ok(cached_header_paths(&self.cache)?.contains_key(&height.get()))
     }
 
-    pub(crate) fn prove_current_device(
+    pub fn prove_current_device(
         &mut self,
         selector: novovm_protocol::uca_application::ApplicationGrantSelectorV1,
     ) -> Result<(UcaAuthorityReviewV1, Vec<u8>)> {

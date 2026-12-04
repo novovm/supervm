@@ -15,6 +15,23 @@ pub use novovm_network::{
     product_overlay::TransportIdentity,
 };
 
+/// UCA over the application's retained NOVONET owner and its native IO lane.
+#[cfg(feature = "uca")]
+pub mod uca {
+    pub use novovm_network::novorudp::carrier::NativeDatagramIo;
+    pub use novovm_node::native_pipeline::service::{
+        client::{
+            operator::ClientConfig, uca_application_status_query, uca_registration_status_query,
+            NativeApplicationClient,
+        },
+        network::{
+            discover_uca_command_routes, sync_installed_chain_with_identity,
+            sync_installed_state_with_identity, uca_number_proof::fetch_origin_proof_with_identity,
+            InstalledUcaAuthority, UcaAuthorityReviewV1,
+        },
+    };
+}
+
 /// Select the existing Iroh mailbox protocol from an authorized continuous
 /// scope and authenticate its first mailbox lane.
 /// The caller supplies the pinned peer from the original discovery and privacy

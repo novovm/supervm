@@ -122,6 +122,7 @@ fn real_registration_proof_falls_back_between_independent_snapshot_readers() -> 
                         &recipient,
                         vec![bad, good.clone()],
                         digest,
+                        true,
                     )
                 })
                 .await;

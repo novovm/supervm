@@ -161,6 +161,34 @@ impl NativeApplicationClient {
         wall_ms: u64,
         now: Instant,
     ) -> Result<Self> {
+        socket.set_nonblocking(true)?;
+        Self::connect_with_io(
+            Arc::new(socket),
+            identity,
+            node,
+            domain,
+            codec,
+            limits,
+            policy,
+            wall_ms,
+            now,
+        )
+    }
+
+    /// Use the caller's existing native datagram lane. The owner continues to
+    /// drive the IO and must reserve its receive lane for this authenticated peer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_io(
+        io: Arc<dyn novovm_network::novorudp::carrier::NativeDatagramIo>,
+        identity: TransportIdentity,
+        node: NativePeer,
+        domain: MessageDomain,
+        codec: DecodeLimits,
+        limits: LaneLimits,
+        policy: NativeSendPolicy,
+        wall_ms: u64,
+        now: Instant,
+    ) -> Result<Self> {
         ensure!(
             domain.chain_id == domain.validators.chain_id()
                 && domain.genesis != [0; 32]
@@ -171,10 +199,10 @@ impl NativeApplicationClient {
             limits.receive.max_message_bytes <= codec.message_bytes,
             "application decoder budget mismatch"
         );
-        let endpoint = NativeEndpoint::connect_client(
-            socket,
+        let endpoint = NativeEndpoint::connect_clients_with_io(
+            io,
             identity,
-            node,
+            vec![node.into()],
             NativeHandshakeBudget {
                 lifetime: INITIAL_HANDSHAKE_LIFETIME,
                 retry: Duration::from_millis(50),

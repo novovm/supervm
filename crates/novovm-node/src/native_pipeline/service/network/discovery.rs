@@ -22,18 +22,19 @@ pub(super) use join::chain_sync::uca_network_admission::{AdmissionEvidence, Netw
 pub(in crate::native_pipeline::service) use join::test_slow_cached_receipt;
 pub use join::{
     check_installed_profile, discover_existing_verified_receipt_at, discover_installed,
-    discover_installed_from_profile, discover_verified_receipt, discover_verified_receipt_at,
-    discover_verified_receipt_from_profile, export_activation_parent,
+    discover_installed_from_profile, discover_uca_command_routes, discover_verified_receipt,
+    discover_verified_receipt_at, discover_verified_receipt_from_profile, export_activation_parent,
     export_discovered_receipt_proof, follow_and_serve_installed_state, follow_installed_execution,
     follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
     run_installed_native_locator_publisher, run_installed_public_read_archive,
     run_installed_public_read_snapshot, run_installed_uca_application,
     run_installed_uca_registration, serve_installed_public_read_snapshot,
     serve_installed_read_snapshot, sync_installed_chain, sync_installed_chain_with_identity,
-    sync_installed_state, uca_number_proof, verify_installed_receipt_proof,
-    verify_installed_registration_evidence, verify_installed_uca_authority,
-    verify_installed_uca_execution, verify_transferred_uca_authority, verify_uca_authority_object,
-    InstalledUcaAuthority, ReceiptLocation, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
+    sync_installed_state, sync_installed_state_with_identity, uca_number_proof,
+    verify_installed_receipt_proof, verify_installed_registration_evidence,
+    verify_installed_uca_authority, verify_installed_uca_execution,
+    verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
+    ReceiptLocation, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use join::{
     replay_discovered_private_payment_body, replay_installed_private_payment_body,

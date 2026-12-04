@@ -29,9 +29,10 @@ pub use chain_sync::{
     export_activation_parent, follow_and_serve_installed_state, follow_installed_execution,
     follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
     sync_installed_chain, sync_installed_chain_with_identity, sync_installed_state,
-    uca_number_proof, verify_installed_registration_evidence, verify_installed_uca_authority,
-    verify_installed_uca_execution, verify_transferred_uca_authority, verify_uca_authority_object,
-    InstalledUcaAuthority, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
+    sync_installed_state_with_identity, uca_number_proof, verify_installed_registration_evidence,
+    verify_installed_uca_authority, verify_installed_uca_execution,
+    verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
+    UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use chain_sync::{
     replay_discovered_private_payment_body, replay_installed_private_payment_body,
@@ -744,34 +745,19 @@ pub fn run_installed_uca_application(
     run_installed_uca_command(path, profile_sha256, signed, submit, true)
 }
 
-fn run_installed_uca_command(
-    path: &Path,
+/// Resolve the existing writable validator routes with the application's
+/// retained endpoint and transport signer. This function only reads discovery.
+pub async fn discover_uca_command_routes(
+    profile_path: &Path,
     profile_sha256: &str,
-    signed: &Path,
-    submit: bool,
-    application: bool,
-) -> Result<serde_json::Value> {
-    use crate::native_pipeline::service::{
-        client::operator::{run_discovered_uca_command, ClientConfig},
-        NativePeerConfig,
-    };
+    owner: &IrohEndpointOwnerV1,
+    identity: TransportIdentity,
+) -> Result<Vec<crate::native_pipeline::service::client::operator::ClientConfig>> {
+    use crate::native_pipeline::service::{client::operator::ClientConfig, NativePeerConfig};
     use novovm_network::discovery_control::native_chain_query_address;
 
-    let (status_action, submit_action, answer_key) = if application {
-        (
-            "application-status",
-            "submit-application",
-            "UcaApplicationCommand",
-        )
-    } else {
-        (
-            "registration-status",
-            "submit-registration",
-            "UcaRegistration",
-        )
-    };
-    let (mut profile, domain, _) = installed_chain_profile(path, Some(profile_sha256))?;
-    let base = profile_base(path)?;
+    let (mut profile, domain, _) = installed_chain_profile(profile_path, Some(profile_sha256))?;
+    let base = profile_base(profile_path)?;
     let verification = profile
         .verification
         .as_ref()
@@ -779,8 +765,6 @@ fn run_installed_uca_command(
     let validators = verification.validators.clone();
     let validator_epoch = verification.validator_epoch;
     let library = base.join(&profile.library);
-    let data = installed_state_base()?;
-    let identity = local_identity(&data, base, &profile)?;
     ensure!(
         validators
             .iter()
@@ -798,19 +782,9 @@ fn run_installed_uca_command(
     profile.native_query_peers.clear();
     profile.validate()?;
     let seeds = read_seeds(base, &profile);
-    let report = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(discover(
-            profile.carrier_config()?,
-            identity.clone(),
-            &profile,
-            seeds,
-        ))?;
+    let report = collect(owner, identity, &profile, seeds).await?;
     let now = wall_ms()?;
-    let mut last = None;
-    let mut pending = None;
-    let mut retryable = None;
+    let mut routes = Vec::new();
 
     for member in &validators {
         let Some(record) = report.records.get(&member.transport_public_key) else {
@@ -822,7 +796,7 @@ fn run_installed_uca_command(
         let Some(address) = native_chain_query_address(record)? else {
             continue;
         };
-        let config = ClientConfig {
+        routes.push(ClientConfig {
             chain_id: domain.chain_id,
             genesis: domain.genesis,
             protocol: domain.protocol,
@@ -838,11 +812,59 @@ fn run_installed_uca_command(
                 "[::]:0"
             }
             .parse()?,
-            transport_key_file: state_path(&data, &profile).join("transport.protected"),
+            transport_key_file: PathBuf::new(),
             library: library.clone(),
             library_sha256: profile.library_sha256.clone(),
             timeout_ms: 8_000,
-        };
+        });
+    }
+    ensure!(
+        !routes.is_empty(),
+        "no authenticated signed native UCA command route"
+    );
+    Ok(routes)
+}
+
+fn run_installed_uca_command(
+    path: &Path,
+    profile_sha256: &str,
+    signed: &Path,
+    submit: bool,
+    application: bool,
+) -> Result<serde_json::Value> {
+    use crate::native_pipeline::service::client::operator::run_discovered_uca_command;
+    let (status_action, submit_action, answer_key) = if application {
+        (
+            "application-status",
+            "submit-application",
+            "UcaApplicationCommand",
+        )
+    } else {
+        (
+            "registration-status",
+            "submit-registration",
+            "UcaRegistration",
+        )
+    };
+    let profile = read_installed_profile(path, Some(profile_sha256))?;
+    let base = profile_base(path)?;
+    let identity = local_identity(&installed_state_base()?, base, &profile)?;
+    let routes = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let owner = bind_carrier(profile.carrier_config()?).await?;
+            let routes =
+                discover_uca_command_routes(path, profile_sha256, &owner, identity.clone()).await;
+            let closed = owner.close().await;
+            let routes = routes?;
+            closed?;
+            Ok::<_, anyhow::Error>(routes)
+        })?;
+    let mut last = None;
+    let mut pending = None;
+    let mut retryable = None;
+    for config in routes {
         let observed = match run_discovered_uca_command(
             &config,
             identity.clone(),

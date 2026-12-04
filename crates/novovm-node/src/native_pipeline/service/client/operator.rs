@@ -79,6 +79,29 @@ impl ClientConfig {
         self.connect_with_policy(identity, domain, limits, policy)
     }
 
+    /// Attach the existing client protocol to the application's reserved UDP
+    /// lane. The SDK does not bind a socket or load another transport key.
+    pub fn connect_with_owned_io(
+        &self,
+        io: Arc<dyn novovm_network::novorudp::carrier::NativeDatagramIo>,
+        identity: TransportIdentity,
+        limits: LaneLimits,
+        policy: NativeSendPolicy,
+    ) -> Result<NativeApplicationClient> {
+        let domain = self.domain(identity.public_key())?;
+        NativeApplicationClient::connect_with_io(
+            io,
+            identity,
+            self.pinned_peer()?,
+            domain,
+            native_decode_limits(MAX_ROWS, true),
+            limits,
+            policy,
+            wall_ms()?,
+            Instant::now(),
+        )
+    }
+
     fn domain(&self, public_key: &[u8]) -> Result<MessageDomain> {
         ensure!(
             public_key.len() == 1952,
@@ -205,6 +228,21 @@ impl ClientConfig {
         limits: LaneLimits,
         policy: NativeSendPolicy,
     ) -> Result<NativeApplicationClient> {
+        let peer = self.pinned_peer()?;
+        NativeApplicationClient::connect(
+            UdpSocket::bind(self.bind_addr)?,
+            key,
+            peer,
+            domain,
+            native_decode_limits(MAX_ROWS, true),
+            limits,
+            policy,
+            wall_ms()?,
+            Instant::now(),
+        )
+    }
+
+    fn pinned_peer(&self) -> Result<NativePeer> {
         let node = self
             .node
             .as_ref()
@@ -214,20 +252,10 @@ impl ClientConfig {
             .iter()
             .find(|validator| validator.public_key == node.public_key)
             .context("target node lacks approved transport binding")?;
-        NativeApplicationClient::connect(
-            UdpSocket::bind(self.bind_addr)?,
-            key,
-            NativePeer {
-                key: validator.transport_public_key.clone(),
-                address: node.address,
-            },
-            domain,
-            native_decode_limits(MAX_ROWS, true),
-            limits,
-            policy,
-            wall_ms()?,
-            Instant::now(),
-        )
+        Ok(NativePeer {
+            key: validator.transport_public_key.clone(),
+            address: node.address,
+        })
     }
 }
 

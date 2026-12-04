@@ -2632,6 +2632,7 @@ dependencies = [
  "anyhow",
  "novovm-aoem-crypto",
  "novovm-network",
+ "novovm-node",
  "sha2 0.10.9",
  "tempfile",
  "tokio",

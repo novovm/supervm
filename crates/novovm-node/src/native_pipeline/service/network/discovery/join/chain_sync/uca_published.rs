@@ -6,6 +6,7 @@ use super::super::{
     Download, IrohEndpointOwnerV1, MessageDomain, PeerSignedRelayRecordV1, Profile,
     TransportIdentity,
 };
+use super::uca_number_proof::VerifiedUcaOriginV1;
 use super::uca_number_proof::MAX_UCA_NUMBER_PROOF_BYTES;
 use super::{
     read_cache_file, read_review, report, staged_proof_file, InstalledUcaAuthority,
@@ -118,6 +119,37 @@ fn require_registration(review: &UcaAuthorityReviewV1) -> Result<()> {
     Ok(())
 }
 
+/// Use the original NOVONET owner for discovery and proof transfer, then
+/// independently verify the requested registration and its two-way number.
+/// The mobile caller retains the approved profile and private header cache.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_origin_proof_with_identity(
+    profile_path: &Path,
+    profile_sha256: &str,
+    state_dir: &Path,
+    owner: &IrohEndpointOwnerV1,
+    identity: TransportIdentity,
+    review: &UcaAuthorityReviewV1,
+    number: UcaOriginV1,
+    digest: [u8; 32],
+) -> Result<(VerifiedUcaOriginV1, Vec<u8>)> {
+    require_registration(review)?;
+    let mut authority =
+        InstalledUcaAuthority::open_with_state_dir(profile_path, profile_sha256, state_dir)?;
+    let profile = read_installed_profile(profile_path, Some(profile_sha256))?;
+    let (bytes, _) = fetch_with_owner(
+        owner,
+        &profile,
+        profile_base(profile_path)?,
+        &identity,
+        digest,
+        true,
+    )
+    .await?;
+    let verified = authority.verify_origin(review, number, &bytes)?;
+    Ok((verified, bytes))
+}
+
 /// Fetch using the installed referral network and verify with the relying
 /// application's own pinned review. The expected digest comes from the sender.
 pub fn fetch_origin_proof_installed(
@@ -134,7 +166,6 @@ pub fn fetch_origin_proof_installed(
     require_registration(&review)?;
     let mut authority = InstalledUcaAuthority::open(profile_path, profile_sha256)?;
     let profile = read_installed_profile(profile_path, Some(profile_sha256))?;
-    let (domain, _) = profile.verification_domain()?;
     let base = profile_base(profile_path)?;
     let identity = client_identity(&installed_state_base()?, base, &profile, false)?;
     let carrier = profile.carrier_config()?;
@@ -143,19 +174,8 @@ pub fn fetch_origin_proof_installed(
         .build()?
         .block_on(read_route::boxed_read(|| async {
             let owner = read_route::boxed_read(|| bind_carrier(carrier)).await?;
-            let outcome = read_route::boxed_read(|| async {
-                let locations = collect(
-                    &owner,
-                    identity.clone(),
-                    &profile,
-                    read_seeds(base, &profile),
-                )
-                .await?;
-                let readers = order_installed_candidates(locations.records.into_values(), &profile);
-                read_route::boxed_read(|| {
-                    fetch_from_readers(&owner, &profile, &domain, &identity, readers, digest)
-                })
-                .await
+            let outcome = read_route::boxed_read(|| {
+                fetch_with_owner(&owner, &profile, base, &identity, digest, false)
             })
             .await;
             let closed = read_route::boxed_read(|| owner.close()).await;
@@ -177,6 +197,32 @@ pub fn fetch_origin_proof_installed(
     Ok(result)
 }
 
+async fn fetch_with_owner(
+    owner: &IrohEndpointOwnerV1,
+    profile: &Profile,
+    base: &Path,
+    identity: &TransportIdentity,
+    digest: [u8; 32],
+    borrow_only: bool,
+) -> Result<(Vec<u8>, String)> {
+    ensure!(digest != [0; 32], "zero UCA proof digest");
+    let (domain, _) = profile.verification_domain()?;
+    let locations = collect(owner, identity.clone(), profile, read_seeds(base, profile)).await?;
+    let readers = order_installed_candidates(locations.records.into_values(), profile);
+    read_route::boxed_read(|| {
+        fetch_from_readers(
+            owner,
+            profile,
+            &domain,
+            identity,
+            readers,
+            digest,
+            borrow_only,
+        )
+    })
+    .await
+}
+
 async fn fetch_from_readers(
     owner: &IrohEndpointOwnerV1,
     profile: &Profile,
@@ -184,6 +230,7 @@ async fn fetch_from_readers(
     identity: &TransportIdentity,
     readers: Vec<PeerSignedRelayRecordV1>,
     digest: [u8; 32],
+    borrow_only: bool,
 ) -> Result<(Vec<u8>, String)> {
     let deadline = Instant::now() + Duration::from_secs(30);
     for candidate in readers {
@@ -192,13 +239,14 @@ async fn fetch_from_readers(
             break;
         }
         let result = read_route::boxed_read(|| {
-            read_route::query_archive(
+            read_route::query_archive_on(
                 owner,
                 &candidate,
                 identity.clone(),
                 domain.clone(),
                 profile,
                 Duration::from_secs(10).min(remaining),
+                borrow_only,
                 async move |session| {
                     session
                         .fetch(Download::uca_origin_proof(
@@ -211,6 +259,9 @@ async fn fetch_from_readers(
         })
         .await;
         if let Ok(bytes) = result {
+            if <[u8; 32]>::from(Sha256::digest(&bytes)) != digest {
+                continue;
+            }
             return Ok((bytes, fingerprint(&candidate.relay_public_key)));
         }
     }

@@ -66,6 +66,26 @@ pub fn sync_installed_state(path: &Path) -> Result<serde_json::Value> {
     sync_installed(path, None, true)
 }
 
+/// Read certified state via the application's retained endpoint when the
+/// installed read service already offers the consensus snapshot. A caller can
+/// then derive the scoped device proof in its approved private cache.
+pub async fn sync_installed_state_with_identity(
+    path: &Path,
+    profile_sha256: &str,
+    state_dir: &Path,
+    owner: &IrohEndpointOwnerV1,
+    identity: TransportIdentity,
+) -> Result<serde_json::Value> {
+    sync_installed_in(
+        path,
+        Some(profile_sha256),
+        state_dir,
+        Some((owner, identity)),
+        true,
+    )
+    .await
+}
+
 fn sync_installed_chain_pinned(path: &Path, profile_sha256: &str) -> Result<serde_json::Value> {
     sync_installed(path, Some(profile_sha256), false)
 }
@@ -272,6 +292,7 @@ async fn sync_installed_in(
     let owner = existing_owner
         .or(local_owner.as_ref())
         .context("missing NOVONET endpoint owner")?;
+    let borrow_only = existing_owner.is_some();
     let result = async {
         let report = collect(owner, identity.clone(), &profile, seeds).await?;
         owner
@@ -298,21 +319,24 @@ async fn sync_installed_in(
                                     continue;
                                 }
                             };
-                            let attempt = route
-                                .run(scope, Some(budget), async |scope, address| {
-                                    sync_peer(
-                                        scope,
-                                        &address,
-                                        &candidate,
-                                        identity.clone(),
-                                        domain.clone(),
-                                        &mut chain,
-                                        cap,
-                                        cache.as_mut(),
-                                    )
-                                    .await
-                                })
-                                .await;
+                            let operation = async |scope: &IrohScopeV1, address: IrohAddressV1| {
+                                sync_peer(
+                                    scope,
+                                    &address,
+                                    &candidate,
+                                    identity.clone(),
+                                    domain.clone(),
+                                    &mut chain,
+                                    cap,
+                                    cache.as_mut(),
+                                )
+                                .await
+                            };
+                            let attempt = if borrow_only {
+                                route.run_borrowed(scope, budget, operation).await
+                            } else {
+                                route.run(scope, Some(budget), operation).await
+                            };
                             match attempt {
                                 Ok((peer, Some(state))) => {
                                     return Ok((chain.tip, Some(peer), Some(state)));
