@@ -472,5 +472,33 @@
     "wrong_statement_rejected": true,
     "cold_seconds": 26.811977100005606
   },
-  "nov_archive_scope": "An already signed NOV authorization and state-bound proof from unpublished local qualification, checked with the final packaged core via the new semantic key. This check does not time proof generation."
+  "nov_archive_scope": "An already signed NOV authorization and state-bound proof from unpublished local qualification, checked with the final packaged core via the new semantic key. This check does not time proof generation.",
+  "authenticated_same_witness_trial": {
+    "scope": "Published pre-signed NOV ML-DSA-65 controller input and native payment proving/verification interface. No transaction sent.",
+    "public_vector_sha256": "4194b261a4cf2dbb38ee7951b11a82446ef0046ea1461cd8e67be18c22b659c2",
+    "column_budget_bytes": 358322176,
+    "core_sha256": "a5938d67066bc01ca72cd67230187eabb1dc2755653dad9d1d5a937f6d49e64d",
+    "backends": {
+      "cuda": {
+        "proof_result": "incomplete",
+        "stop_reason": "Windows system commit headroom triggered the local proof-runner guard",
+        "complete_prove_ms": null,
+        "independently_verified_new_proof": false,
+        "quotient_parts_total": 512,
+        "logged_completed_parts": 441,
+        "gpu_parts": 0,
+        "log_sha256": "fa04908fe99bd8772fbf7c6611a09b36d706390c565beefd0a63b89321ca26cd"
+      },
+      "cpu": {
+        "proof_result": "incomplete",
+        "stop_reason": "Windows system commit headroom triggered the local proof-runner guard",
+        "complete_prove_ms": null,
+        "independently_verified_new_proof": false,
+        "quotient_parts_total": 512,
+        "logged_completed_parts": 0,
+        "gpu_parts": 0,
+        "log_sha256": "918aeaeb3641c674561f2753f59adc5f609839410366c2d4e60b81ed71921b43"
+      }
+    }
+  }
 }
