@@ -9,7 +9,13 @@ use super::{
     },
 };
 use crate::native_pipeline::{
-    business::{direct_nov_fee::DirectNovFeePolicy, uca_registration},
+    business::{
+        direct_nov_fee::DirectNovFeePolicy,
+        nov_privacy::note_state::{
+            payment_program_id, payment_receipt_codec, PrivateNovPaymentRules,
+        },
+        uca_registration,
+    },
     execution::plan::BatchContext,
 };
 use anyhow::{ensure, Result};
@@ -27,6 +33,40 @@ pub struct BusinessActivationConfig {
 }
 
 pub const MAX_ACTIVATION_HEADER_BYTES: usize = super::statement::finalized_header::MAX_BYTES;
+pub const PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION: u32 =
+    uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION + 1;
+
+/// Fee custody and the circuit dimensions must be explicitly reviewed.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateNovPaymentActivationProfileV1 {
+    pub fee_vault: novovm_protocol::native_query::AccountId,
+    pub payer_bytes: u8,
+    pub recipient_bytes: u8,
+    pub input_path_depths: Vec<u16>,
+    pub outputs: u8,
+    pub controller_depths: [u16; 2],
+}
+
+impl PrivateNovPaymentActivationProfileV1 {
+    pub fn payment_rules(&self, policy: &DirectNovFeePolicy) -> Result<PrivateNovPaymentRules<'_>> {
+        ensure!(
+            self.fee_vault.as_bytes().iter().any(|byte| *byte != 0),
+            "private NOV fee vault must identify an explicit account"
+        );
+        PrivateNovPaymentRules::new(
+            policy,
+            &self.fee_vault,
+            novovm_exec::nov_payment_proof::NovPaymentVerificationGeometry {
+                payer_bytes: self.payer_bytes,
+                recipient_bytes: self.recipient_bytes,
+                input_path_depths: &self.input_path_depths,
+                outputs: self.outputs,
+                controller_depths: self.controller_depths,
+            },
+        )
+    }
+}
 
 pub struct ReviewedBusinessActivation {
     subject: BusinessActivation,
@@ -100,6 +140,51 @@ pub fn review_activation_for(
     header: &[u8],
     target_version: u32,
 ) -> Result<ReviewedBusinessActivation> {
+    let policy = &config.genesis.policy;
+    let next = match target_version {
+        uca_registration::DEVICE_REPLACEMENT_SEMANTIC_VERSION => replacement_rules(policy)?,
+        uca_registration::NUMBERED_REGISTRATION_SEMANTIC_VERSION => numbered_rules(policy)?,
+        uca_registration::ORIGIN_REGISTRATION_SEMANTIC_VERSION => origin_rules(policy)?,
+        uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION => {
+            persistent_device_grant_rules(policy)?
+        }
+        _ => anyhow::bail!("unsupported target business version"),
+    };
+    review_activation_subject(config, runtime, preceding, header, next)
+}
+
+/// Build the exact private payment activation transcript for public review.
+/// Only the unsigned subject is returned by this entry point.
+pub fn review_private_payment_activation(
+    config: &crate::native_pipeline::service::config::ResidentConfig,
+    runtime: &novovm_exec::AoemExecFacade,
+    preceding: &ParentPoint,
+    header: &[u8],
+    profile: &PrivateNovPaymentActivationProfileV1,
+) -> Result<BusinessActivation> {
+    let payment = profile.payment_rules(&config.genesis.policy)?;
+    let next = private_payment_business_rules(&payment);
+    Ok(*review_activation_subject(config, runtime, preceding, header, next)?.subject())
+}
+
+pub(crate) fn private_payment_business_rules(
+    payment: &PrivateNovPaymentRules<'_>,
+) -> BusinessRules {
+    BusinessRules {
+        program: payment_program_id(),
+        semantic_version: PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION,
+        effects: payment.effect_contract(),
+        receipts: payment_receipt_codec(),
+    }
+}
+
+fn review_activation_subject(
+    config: &crate::native_pipeline::service::config::ResidentConfig,
+    runtime: &novovm_exec::AoemExecFacade,
+    preceding: &ParentPoint,
+    header: &[u8],
+    next: BusinessRules,
+) -> Result<ReviewedBusinessActivation> {
     use super::{crypto::AoemConsensusCrypto, statement::finalized_header, wire::Validator};
     use crate::native_pipeline::business::{nov_transfer_batch as asset, uca_application as app};
     use std::sync::Arc;
@@ -150,19 +235,6 @@ pub fn review_activation_for(
         }
     };
     let previous = rules(anchor.execution_context());
-    let next = match target_version {
-        uca_registration::DEVICE_REPLACEMENT_SEMANTIC_VERSION => {
-            replacement_rules(&genesis.policy)?
-        }
-        uca_registration::NUMBERED_REGISTRATION_SEMANTIC_VERSION => {
-            numbered_rules(&genesis.policy)?
-        }
-        uca_registration::ORIGIN_REGISTRATION_SEMANTIC_VERSION => origin_rules(&genesis.policy)?,
-        uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION => {
-            persistent_device_grant_rules(&genesis.policy)?
-        }
-        _ => anyhow::bail!("unsupported target business version"),
-    };
     ensure!(
         next.semantic_version > previous.semantic_version,
         "activation must advance business rules"

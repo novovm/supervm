@@ -6,7 +6,9 @@ use novovm_exec::{AoemExecFacade, AoemExecOpenOptions};
 use novovm_node::native_pipeline::{
     consensus::{
         business_activation::{
-            review_activation_for, BusinessActivationConfig, MAX_ACTIVATION_HEADER_BYTES,
+            review_activation_for, review_private_payment_activation, BusinessActivationConfig,
+            PrivateNovPaymentActivationProfileV1, MAX_ACTIVATION_HEADER_BYTES,
+            PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION,
         },
         statement::ParentPoint,
         wire::activation::ActivationApproval,
@@ -41,8 +43,9 @@ pub struct Args {
     finalized_anchor: PathBuf,
     /// V6 enables device replacement, V7 sequential numbers and certified time,
     /// V8 first-authorization position numbers, V9 device grants without expiry.
-    #[arg(long, default_value_t = 6)]
-    target_semantic_version: u32,
+    /// UCA commands default to V6. The private payment review uses its own version.
+    #[arg(long)]
+    target_semantic_version: Option<u32>,
     #[command(subcommand)]
     command: Command,
 }
@@ -51,6 +54,13 @@ pub struct Args {
 enum Command {
     /// Verify finality and render the exact subject for operator review.
     Prepare,
+    /// Render the unsigned private NOV activation subject and policy commitments.
+    PreparePrivatePayment {
+        #[arg(long)]
+        profile: PathBuf,
+        #[arg(long)]
+        profile_sha256: String,
+    },
     /// Approve the reviewed subject with this node's existing validator key.
     Approve {
         #[arg(long)]
@@ -103,12 +113,43 @@ fn execute(args: Args) -> Result<Value, CtlError> {
     check_library(&config.library, library_sha256)?;
     let runtime =
         AoemExecFacade::open(&config.library, AoemExecOpenOptions::default()).map_err(invalid)?;
+    if let Command::PreparePrivatePayment {
+        profile,
+        profile_sha256,
+    } = &args.command
+    {
+        if args
+            .target_semantic_version
+            .is_some_and(|version| version != PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION)
+        {
+            return Err(invalid("unexpected private NOV payment activation version"));
+        }
+        let bytes = bounded(profile, 4096)?;
+        let profile_digest: [u8; 32] = Sha256::digest(&bytes).into();
+        if profile_digest != parse_digest(profile_sha256)? {
+            return Err(invalid("private NOV payment profile SHA-256 mismatch"));
+        }
+        let profile: PrivateNovPaymentActivationProfileV1 =
+            serde_json::from_slice(&bytes).map_err(invalid)?;
+        let subject =
+            review_private_payment_activation(&config, &runtime, &preceding, &anchor, &profile)
+                .map_err(invalid)?;
+        check_library(&config.library, library_sha256)?;
+        return Ok(json!({
+            "action":"prepare-private-payment",
+            "subject_sha256":format!("{:x}", Sha256::digest(subject.signing_bytes().map_err(invalid)?)),
+            "profile_sha256":profile_sha256.to_ascii_lowercase(),
+            "activation":subject,
+            "profile":profile,
+            "proportional_fee":config.genesis.policy.amount_fee_v3,
+        }));
+    }
     let reviewed = review_activation_for(
         &config,
         &runtime,
         &preceding,
         &anchor,
-        args.target_semantic_version,
+        args.target_semantic_version.unwrap_or(6),
     )
     .map_err(invalid)?;
     let subject = reviewed.subject();
@@ -119,6 +160,9 @@ fn execute(args: Args) -> Result<Value, CtlError> {
     let report = match args.command {
         Command::Prepare => {
             json!({"action":"prepare", "subject_sha256":subject_sha256, "activation":subject})
+        }
+        Command::PreparePrivatePayment { .. } => {
+            unreachable!("private payment review handled before signer construction")
         }
         Command::Approve {
             subject_sha256: expected,

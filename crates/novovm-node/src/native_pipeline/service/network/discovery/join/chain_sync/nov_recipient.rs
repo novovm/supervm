@@ -21,7 +21,10 @@ use crate::native_pipeline::{
         uca_spend_state::read_account_authority_with,
     },
     consensus::{
-        business_activation::{rules as committed_business_rules, BusinessActivationConfig},
+        business_activation::{
+            private_payment_business_rules, rules as committed_business_rules,
+            BusinessActivationConfig,
+        },
         statement::finalized_header,
     },
     persistence::{DetachedCandidateArchive, PacketBudget, StorageDomain},
@@ -477,15 +480,10 @@ impl InstalledNovRecipientState {
         rules: &PrivateNovPaymentRules<'_>,
         activation: &BusinessActivationConfig,
     ) -> Result<()> {
-        use crate::native_pipeline::business::nov_privacy::note_state::{
-            payment_program_id, payment_receipt_codec,
-        };
         let subject = activation.activation;
         let next = subject.next;
         ensure!(
-            next.program == payment_program_id()
-                && next.receipts == payment_receipt_codec()
-                && next.effects == rules.effect_contract(),
+            next == private_payment_business_rules(rules),
             "approved activation does not select these private NOV payment rules"
         );
         let boundary = subject.context.height;
