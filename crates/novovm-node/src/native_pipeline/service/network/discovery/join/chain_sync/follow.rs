@@ -206,6 +206,14 @@ impl Follower {
         self.emit(
             serde_json::json!({"event":"starting", "reopened_height":self.chain.tip.height}),
         )?;
+        if self
+            .execution
+            .as_ref()
+            .is_some_and(ExecutionFollower::has_local_rows)
+            && self.chain.state_readiness(wall_ms()?).is_ok()
+        {
+            self.advance_execution(None).await?;
+        }
         let mut owner = None;
         let mut backoff = Duration::from_secs(1);
         let mut native_round = NativeRound::default();
@@ -647,20 +655,7 @@ impl Follower {
             return Err(reason.into());
         }
         self.waiting_finality = None;
-        if let Some(execution) = &mut self.execution {
-            while let Some((point, recovered)) = execution.next(&self.chain, session).await? {
-                use super::super::super::super::super::rpc::hex;
-                let event = serde_json::json!({
-                    "event": if recovered { "reopened_executed_block" } else { "independently_executed_block" },
-                    "height": point.height,
-                    "block_hash": hex(&point.block_hash),
-                    "state_root": hex(&point.state_root),
-                    "receipt_batch_commitment": hex(&point.receipt_batch_commitment),
-                });
-                let identity = &self.identity;
-                emit(identity, event)?;
-            }
-        }
+        self.advance_execution(Some(session)).await?;
         if let Some((verified, state)) = self.snapshot.filter(|(verified, _)| *verified == tip) {
             debug_assert_eq!(verified, tip);
             return Ok(Some(state));
@@ -672,6 +667,29 @@ impl Follower {
             height.send_replace(Some(tip.height));
         }
         Ok(Some(state))
+    }
+
+    async fn advance_execution(
+        &mut self,
+        mut session: Option<&mut QuerySession<'_>>,
+    ) -> Result<()> {
+        let Some(execution) = &mut self.execution else {
+            return Ok(());
+        };
+        while let Some((point, recovered)) =
+            execution.next(&self.chain, session.as_deref_mut()).await?
+        {
+            use super::super::super::super::super::rpc::hex;
+            let event = serde_json::json!({
+                "event": if recovered { "reopened_executed_block" } else { "independently_executed_block" },
+                "height": point.height,
+                "block_hash": hex(&point.block_hash),
+                "state_root": hex(&point.state_root),
+                "receipt_batch_commitment": hex(&point.receipt_batch_commitment),
+            });
+            emit(&self.identity, event)?;
+        }
+        Ok(())
     }
 
     fn observe_locators(&mut self, mut report: DiscoveryReport) -> Result<()> {

@@ -32,10 +32,15 @@ pub(super) struct ExecutionFollower {
     library_sha256: String,
     timestamp: u64,
     cache_root: PathBuf,
+    local_rows: Option<PathBuf>,
     pub(super) tip: ParentPoint,
 }
 
 impl ExecutionFollower {
+    pub(super) fn has_local_rows(&self) -> bool {
+        self.local_rows.is_some()
+    }
+
     pub(super) fn open(
         config_path: &Path,
         profile_path: &Path,
@@ -111,6 +116,18 @@ impl ExecutionFollower {
         let mut pipeline =
             CandidatePipeline::start_with_initial_state(pipeline_config(&config), mode, initial)?;
         pipeline.origin_trust = registration_origin_trust(&config, &template, &validators);
+        let local_rows = std::env::var_os("NOVOVM_LOCAL_FINALIZED_ROW_ARCHIVE")
+            .map(PathBuf::from)
+            .map(|directory| {
+                ensure!(
+                    directory.is_absolute() && directory.is_dir(),
+                    "local finalized row archive must be an absolute directory"
+                );
+                directory
+                    .canonicalize()
+                    .context("resolve local finalized row archive")
+            })
+            .transpose()?;
         Ok(Self {
             pipeline: Arc::new(pipeline),
             policy: config.genesis.policy,
@@ -122,6 +139,7 @@ impl ExecutionFollower {
             library_sha256: profile.library_sha256.to_ascii_lowercase(),
             timestamp: config.genesis.timestamp_unix_ms,
             cache_root,
+            local_rows,
             tip: anchor,
         })
     }
@@ -131,7 +149,7 @@ impl ExecutionFollower {
     pub(super) async fn next(
         &mut self,
         chain: &VerifiedHeaders,
-        session: &mut QuerySession<'_>,
+        session: Option<&mut QuerySession<'_>>,
     ) -> Result<Option<(ParentPoint, bool)>> {
         if self.tip == chain.tip {
             return Ok(None);
@@ -214,7 +232,17 @@ impl ExecutionFollower {
             } else {
                 (self.limits, None)
             };
-            let body = fetch_body(session, height, limits.message_bytes).await?;
+            let local = if verification.is_none() && header.transaction_count() == 1 {
+                self.local_row(height)?
+            } else {
+                None
+            };
+            let local_row = local.is_some();
+            let body = match (local, session) {
+                (Some(bytes), _) => bytes,
+                (None, Some(session)) => fetch_body(session, height, limits.message_bytes).await?,
+                (None, None) => return Ok(None),
+            };
             let pipeline = self.pipeline.clone();
             let policy = self.policy.clone();
             tokio::task::spawn_blocking(move || {
@@ -228,6 +256,14 @@ impl ExecutionFollower {
                             header,
                         )?
                     }
+                    None if local_row => {
+                        let message = transport::Message::Body {
+                            context: *header.execution_context(),
+                            raw_transactions: vec![body],
+                        };
+                        transport::candidate_request(&message, &policy)?
+                            .require_certified_replay(header)?
+                    }
                     None => ordinary_replay_request(header, &body, limits, &policy)?,
                 };
                 execute_request(&pipeline, request, cache_root)
@@ -237,6 +273,32 @@ impl ExecutionFollower {
         self.tip = point;
         self.timestamp = timestamp;
         Ok(Some((point, recovered)))
+    }
+
+    fn local_row(&self, height: u64) -> Result<Option<Vec<u8>>> {
+        let Some(directory) = &self.local_rows else {
+            return Ok(None);
+        };
+        let path = directory.join(format!("{height:020}.row"));
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("inspect local finalized row"),
+        };
+        let limit = u64::try_from(self.limits.transaction_bytes)?;
+        ensure!(
+            metadata.is_file() && metadata.len() > 0 && metadata.len() <= limit,
+            "invalid local finalized row"
+        );
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(limit + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            u64::try_from(bytes.len())? == metadata.len(),
+            "local finalized row changed while reading"
+        );
+        Ok(Some(bytes))
     }
 }
 
