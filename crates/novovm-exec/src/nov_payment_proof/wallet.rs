@@ -60,7 +60,11 @@ impl NovPaymentProofSession {
             opcode: 102,
             flags: 0,
             reserved: 0,
-            key: WALLET_SEMANTIC,
+            key: if self.unified_nov_transfer {
+                CONFIDENTIAL_TRANSFER
+            } else {
+                WALLET_SEMANTIC
+            },
             value: &payload,
             delta: 0,
             expect_version: None,

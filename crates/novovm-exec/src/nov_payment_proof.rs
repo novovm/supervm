@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 mod wallet;
 pub use wallet::{NovWalletInputPath, NovWalletPathBranch, NovWalletProofWitness};
 
+const CONFIDENTIAL_TRANSFER: &[u8] = b"confidential_transfer_v1";
 const SEMANTIC: &[u8] = b"compute.zk.nov_payment_verify_v1";
 const REQUEST_ID: &str = "novovm-nov-payment";
 const MAX_TRANSCRIPT: usize = 1024 * 1024;
@@ -37,16 +38,25 @@ pub struct NovPaymentProofSession {
     runtime: AoemExecSession,
     sequence: u64,
     batch_verification: bool,
+    unified_nov_transfer: bool,
 }
 
 impl NovPaymentProofSession {
     pub fn new(facade: &AoemExecFacade) -> Result<Self> {
+        let runtime = facade.create_session()?;
+        let capabilities = facade.capabilities_json().ok();
+        let supports = |key: &str| {
+            capabilities
+                .as_ref()
+                .and_then(|caps| caps.get(key))
+                .and_then(|value| value.as_bool())
+                == Some(true)
+        };
         Ok(Self {
-            runtime: facade.create_session()?,
+            runtime,
             sequence: 0,
-            batch_verification: facade.capabilities_json().is_ok_and(|capabilities| {
-                capabilities["compute_zk_nov_payment_verify_v1_batch"].as_bool() == Some(true)
-            }),
+            batch_verification: supports("compute_zk_nov_payment_verify_v1_batch"),
+            unified_nov_transfer: supports("confidential_transfer_v1_nov_payment"),
         })
     }
 
@@ -146,7 +156,11 @@ impl NovPaymentProofSession {
             opcode: 101,
             flags: 0,
             reserved: 0,
-            key: SEMANTIC,
+            key: if self.unified_nov_transfer {
+                CONFIDENTIAL_TRANSFER
+            } else {
+                SEMANTIC
+            },
             value: &payload,
             delta: 0,
             expect_version: None,
