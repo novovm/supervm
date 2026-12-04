@@ -326,6 +326,7 @@ pub fn private_nov_note_nullifier_v1(
 /// No stable account ID, signing key, amount, fee or per-account nonce is a
 /// public input. Consensus must authenticate the anchor and enforce freshness,
 /// current authorization and nullifier uniqueness against the current parent.
+#[derive(Clone)]
 pub struct PrivateNovPublicInputsV1 {
     pub chain_id: u64,
     pub genesis: [u8; 32],

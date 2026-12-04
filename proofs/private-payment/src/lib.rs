@@ -11,6 +11,8 @@ use novovm_protocol::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod delegated;
+
 pub type Hash = [u8; 32];
 // The guest reads one local frame. No consensus batch or throughput limit.
 pub const MAX_WITNESS_BYTES: usize = 16 * 1024 * 1024;
@@ -134,11 +136,39 @@ pub fn check(bytes: &[u8]) -> Result<[u8; 64], &'static str> {
 
 impl Witness {
     pub fn verify(&self) -> Result<[u8; 64], &'static str> {
+        let (intent, public, fee) = self.relation(|_, _| Ok(()))?;
+        if spend_key_ref_v1(&self.key).map_err(|_| "key reference")? != intent.spend_key_ref {
+            return Err("controller key mismatch");
+        }
+        verify_signature(
+            &self.key,
+            &self.signature,
+            &public
+                .private_signing_bytes(&intent)
+                .map_err(|_| "invalid signed payment")?,
+            PRIVATE_NOV_SPEND_CONTEXT_V1,
+        )?;
+        journal(&public, &fee)
+    }
+
+    fn relation(
+        &self,
+        check_authority: impl FnOnce(
+            &AssetSpendIntentV3,
+            &[PrivateNovNoteWitnessV1<'_>],
+        ) -> Result<(), &'static str>,
+    ) -> Result<
+        (
+            AssetSpendIntentV3,
+            PrivateNovPublicInputsV1,
+            PrivateNovFeePolicyV1,
+        ),
+        &'static str,
+    > {
         let intent =
             AssetSpendIntentV3::decode_signing_bytes(&self.intent).map_err(|_| "intent")?;
         if intent.authority != AssetSpendAuthorityV3::Controller
             || intent.asset != NATIVE_NOV_ASSET
-            || spend_key_ref_v1(&self.key).map_err(|_| "key reference")? != intent.spend_key_ref
             || self
                 .recovery_key
                 .is_some_and(|x| x == [0; 32] || x == intent.spend_key_ref)
@@ -235,6 +265,7 @@ impl Witness {
             ));
             keys.push(key);
         }
+        check_authority(&intent, consumed)?;
         let keys: Vec<_> = keys.iter().collect();
         let fee_outputs: Vec<_> = self
             .fee_indices
@@ -275,22 +306,26 @@ impl Witness {
             recipient_index: usize::from(self.recipient_index),
             fee_outputs: &fee_outputs,
         };
-        let message = public
+        public
             .checked_private_signing_bytes(&intent, &payment)
             .map_err(|_| "payment relation")?;
-        let pk = ml_dsa_65::PublicKey::try_from_bytes(
-            self.key.as_slice().try_into().map_err(|_| "key width")?,
-        )?;
-        if !pk.verify(
-            &message,
-            self.signature
-                .as_slice()
-                .try_into()
-                .map_err(|_| "signature width")?,
-            PRIVATE_NOV_SPEND_CONTEXT_V1,
-        ) {
-            return Err("invalid ML-DSA-65 spend");
-        }
-        journal(&public, &fee)
+        Ok((intent, public, fee))
     }
+}
+
+fn verify_signature(
+    key: &[u8],
+    signature: &[u8],
+    message: &[u8],
+    context: &[u8],
+) -> Result<(), &'static str> {
+    let pk = ml_dsa_65::PublicKey::try_from_bytes(key.try_into().map_err(|_| "key width")?)?;
+    if !pk.verify(
+        message,
+        signature.try_into().map_err(|_| "signature width")?,
+        context,
+    ) {
+        return Err("invalid ML-DSA-65 spend");
+    }
+    Ok(())
 }
