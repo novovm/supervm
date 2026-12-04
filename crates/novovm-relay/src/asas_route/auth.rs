@@ -44,7 +44,8 @@ fn pinned(path: &Path, digest: &str, max: u64) -> Result<()> {
     Ok(())
 }
 struct Authority {
-    _child: Child,
+    child: Child,
+    config: UcaAuthorityConfigV1,
     input: tokio::process::ChildStdin,
     output: BufReader<tokio::process::ChildStdout>,
     next: u64,
@@ -121,7 +122,8 @@ impl Authority {
         let input = child.stdin.take().context("authority pipe")?;
         let output = BufReader::new(child.stdout.take().context("authority output")?);
         let mut owner = Self {
-            _child: child,
+            child,
+            config: config.clone(),
             input,
             output,
             next: 0,
@@ -163,7 +165,20 @@ impl Authority {
         selector: &ApplicationGrantSelectorV1,
         number: Option<&str>,
     ) -> Result<ApplicationGrantViewV1> {
-        ensure!(!self.failed, "authority pipe requires restart");
+        if self.failed {
+            // A timed-out or partial response cannot be matched to a later query.
+            // Retire that pipe before starting a pinned child for this new read.
+            if self.child.try_wait()?.is_none() {
+                timeout(Duration::from_secs(2), self.child.kill()).await??;
+            }
+            let replacement = Self::start(&self.config).await?;
+            ensure!(
+                replacement.domain() == self.domain(),
+                "restarted authority changed original chain domain"
+            );
+            *self = replacement;
+            timing("authority", "pipe", "restored");
+        }
         let result = async {
             self.next = self
                 .next
@@ -178,7 +193,9 @@ impl Authority {
             self.input.write_all(b"\n").await?;
             self.input.flush().await?;
             let reply = self
-                .read(Duration::from_secs(if number.is_some() { 30 } else { 10 }))
+                // The unnumbered child can spend 9s reading and 5s closing
+                // its carrier owner. Leave time to flush the bounded response.
+                .read(Duration::from_secs(if number.is_some() { 30 } else { 16 }))
                 .await?;
             ensure!(
                 reply["id"].as_u64() == Some(self.next),
@@ -189,6 +206,7 @@ impl Authority {
         .await;
         if result.is_err() {
             self.failed = true;
+            timing("authority", "pipe", "retired");
         }
         let reply = result?;
         ensure!(

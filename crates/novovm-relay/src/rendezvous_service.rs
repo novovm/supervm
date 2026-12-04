@@ -23,9 +23,9 @@ mod rendezvous_owner;
 #[cfg(any(windows, target_os = "linux"))]
 mod rendezvous_self_owned_owner;
 #[cfg(windows)]
-mod windows_custody;
-#[cfg(windows)]
 mod windows_owner_files;
+#[cfg(windows)]
+use novovm_relay::windows_custody;
 
 #[cfg(windows)]
 mod windows {
