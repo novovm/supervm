@@ -10,7 +10,7 @@ implementation. Build versions are independent of original-chain activation.
 | NOVONET | `novovm-novonet` | Rust host using the retained owner | 0.1.0 |
 | NOV Wallet | `novovm-wallet` | Android AAR, iOS C/Swift and Rust host | 0.1.0 |
 | NOV Cold Wallet | `novovm-wallet-cold` | Android AAR and iOS C/Swift | 0.1.0 |
-| AOEM Crypto | `novovm-aoem-crypto` | Android NDK C SDK and Rust host | 0.1.0 |
+| AOEM Crypto | `novovm-aoem-crypto` | Android NDK C SDK and Rust host | 0.2.0 |
 
 ## Identity and NOVONET
 
@@ -81,6 +81,17 @@ precision across hosts.
   integrated through the Rust host.
 
 ## AOEM Crypto
+
+UCA recovery V1 uses the English BIP-39 encoding of 256 bits of OS entropy.
+`UcaRecoveryPhraseV1` validates the 24 words and their checksum. Its private
+ML-DSA-65 seed is SHA-256 of the bytes `NOVOVM/UCA/root-ML-DSA-65/recovery/v1\0`
+followed by the decoded 32-byte entropy, where `\0` is a single zero byte.
+Use the native host's protected storage for this seed. `AoemCrypto::open_uca_recovery`
+uses the pinned AOEM runtime to derive the public key or sign an existing UCA
+transcript. Only the public key or signature leaves the native cryptography
+owner. The wallet and UCA device keys use separate key material. The app shows
+or accepts the words in its local backup UI and keeps them out of transport,
+chain state, telemetry, and general-purpose JSON bridges.
 
 Bind the original AOEM C header to the matching `libaoem_ffi.so`. Use the
 signed/immutable application native library path and verify the pinned

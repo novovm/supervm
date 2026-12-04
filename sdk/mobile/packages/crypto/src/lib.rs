@@ -5,7 +5,11 @@ use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
 
 pub use novovm_exec::nov_payment_proof::NovPaymentProofSession;
-pub use novovm_exec::pq_signature::{AoemMldsaParameterSet, MldsaKeyPair, MldsaRuntime};
+mod recovery;
+pub use recovery::UcaRecoveryPhraseV1;
+pub use novovm_exec::pq_signature::{
+    AoemMldsaParameterSet, Mldsa65RecoverySession, MldsaKeyPair, MldsaRuntime,
+};
 pub use novovm_exec::uca_authority::UcaProofSession;
 
 pub struct AoemCrypto {
@@ -43,6 +47,10 @@ impl AoemCrypto {
     /// Existing AOEM qualification checks run when acquiring the long-lived owner.
     pub fn mldsa(&self, parameters: AoemMldsaParameterSet) -> Result<MldsaRuntime> {
         Ok(self.facade.mldsa_runtime_v1(parameters)?)
+    }
+
+    pub fn open_uca_recovery(&self) -> Result<Mldsa65RecoverySession> {
+        self.facade.mldsa65_recovery_session()
     }
 
     pub fn asset_spend_verifier(&self) -> Result<novovm_exec::uca_spend::AssetSpendVerifierV3> {

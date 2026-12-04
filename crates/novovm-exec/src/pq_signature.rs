@@ -9,6 +9,10 @@ use serde::Deserialize;
 use std::{fmt, sync::Arc};
 use zeroize::Zeroizing;
 
+#[path = "pq_signature_recovery.rs"]
+mod recovery;
+pub use recovery::Mldsa65RecoverySession;
+
 #[path = "pq_signature_semantic.rs"]
 mod semantic;
 pub use semantic::{MldsaVerificationBackendV1, MldsaVerificationExecutionV1};

@@ -1,11 +1,14 @@
 [package]
 name = "novovm-aoem-crypto"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
 anyhow = "1"
+bip39 = { version = "=2.2.2", default-features = false, features = ["zeroize"] }
+getrandom = "0.2"
 novovm-exec = { path = "../../../../crates/novovm-exec" }
 sha2 = "0.10"
+zeroize = "1"
