@@ -1,0 +1,129 @@
+{
+  "source_commit": "10bac9c102da26e5eafda4c057e8bc74a39abb5c",
+  "package_inventory_sha256": "5c7279a0df33d6e7f2583d1fcaa19c94fe9d6314c4d3b11ca5d3e74faa6551a9",
+  "core_sha256": "25fdc1ec5fc611487b667e8101d335521371c190a0654eeb8b8a1218c1c3582e",
+  "workload": "Offline local-wallet spend with one input, 16 ring members, three committed payment roles and change. CLSAG signed transaction and Bulletproofs+ and sealed fee verified in a separate process with the same packaged core.",
+  "timing": "First end-to-end starts before verifying the saved receipt, unlocking DPAPI inputs and loading the library. Retained end-to-end starts with the wallet and AOEM context ready. Both include a fresh verifier process and stop at its successful result, before the tamper checks. Existing driver caches are retained.",
+  "backend_policy": "Wallet uses the release AUTO path on every run. Vulkan qualification hides CUDA in the child process. CPU qualification also makes Vulkan unavailable to the process-local loader. The independent verifier exercises GPU-only, explicit CPU, and CPU AUTO fallback. Cross-backend checks are outside the timed window.",
+  "observations": [
+    {
+      "mode": "cuda",
+      "timing": {
+        "first_wallet_call": {
+          "backend": "cuda",
+          "wallet_device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+          "wallet_construct_sign_prove_ms": 785.212,
+          "end_to_end_ms": 1352.415,
+          "tamper_rejected": true,
+          "independent_verifier": {
+            "route": "classic_confidential_cuda_fee_sealed_verify_v1",
+            "backend": "FullGpu",
+            "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+            "init_ms": 56.949,
+            "verify_ms": 261.97
+          },
+          "cpu_verified_gpu_proof": true
+        },
+        "retained_wallet_context": {
+          "backend": "cuda",
+          "wallet_device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+          "wallet_construct_sign_prove_ms": 508.861,
+          "end_to_end_ms": 883.806,
+          "tamper_rejected": true,
+          "independent_verifier": {
+            "route": "classic_confidential_cuda_fee_sealed_verify_v1",
+            "backend": "FullGpu",
+            "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+            "init_ms": 50.356,
+            "verify_ms": 234.818
+          },
+          "cpu_verified_gpu_proof": true
+        }
+      },
+      "submitted": false,
+      "ledger_committed": false,
+      "fee_output_roles_authenticated": false,
+      "original_report_sha256": "ff29441a0e32c145a6dfde5557c617572f1c8d9b878d2beb13f48daacf82191e"
+    },
+    {
+      "mode": "vulkan",
+      "timing": {
+        "first_wallet_call": {
+          "backend": "vulkan",
+          "wallet_device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+          "wallet_construct_sign_prove_ms": 1717.393,
+          "end_to_end_ms": 2580.267,
+          "tamper_rejected": true,
+          "independent_verifier": {
+            "route": "classic_confidential_vulkan_fee_sealed_verify_v1",
+            "backend": "FullGpu",
+            "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+            "init_ms": 50.714,
+            "verify_ms": 634.049
+          },
+          "cpu_verified_gpu_proof": true
+        },
+        "retained_wallet_context": {
+          "backend": "vulkan",
+          "wallet_device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+          "wallet_construct_sign_prove_ms": 1257.169,
+          "end_to_end_ms": 2054.252,
+          "tamper_rejected": true,
+          "independent_verifier": {
+            "route": "classic_confidential_vulkan_fee_sealed_verify_v1",
+            "backend": "FullGpu",
+            "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+            "init_ms": 54.586,
+            "verify_ms": 627.743
+          },
+          "cpu_verified_gpu_proof": true
+        }
+      },
+      "submitted": false,
+      "ledger_committed": false,
+      "fee_output_roles_authenticated": false,
+      "original_report_sha256": "a09bbaedfd483e2637264298d25aca28f32be354e20bfd2a2f5372c3596f2d81"
+    },
+    {
+      "mode": "cpu",
+      "timing": {
+        "first_wallet_call": {
+          "backend": "cpu",
+          "wallet_device": "",
+          "wallet_construct_sign_prove_ms": 205.656,
+          "end_to_end_ms": 446.538,
+          "tamper_rejected": true,
+          "independent_verifier": {
+            "route": "classic_confidential_cpu_fee_sealed_verify_v1",
+            "backend": "Cpu",
+            "device": null,
+            "init_ms": 56.051,
+            "verify_ms": 25.972
+          },
+          "auto_cpu_fallback_verified": true,
+          "full_gpu_unavailable_rejected": true
+        },
+        "retained_wallet_context": {
+          "backend": "cpu",
+          "wallet_device": "",
+          "wallet_construct_sign_prove_ms": 191.377,
+          "end_to_end_ms": 357.66,
+          "tamper_rejected": true,
+          "independent_verifier": {
+            "route": "classic_confidential_cpu_fee_sealed_verify_v1",
+            "backend": "Cpu",
+            "device": null,
+            "init_ms": 53.474,
+            "verify_ms": 24.556
+          },
+          "auto_cpu_fallback_verified": true,
+          "full_gpu_unavailable_rejected": true
+        }
+      },
+      "submitted": false,
+      "ledger_committed": false,
+      "fee_output_roles_authenticated": false,
+      "original_report_sha256": "9fc6bcbdad6340fdca2b880890da5cc1197a5a7a9a74d206a0563a40dc86a568"
+    }
+  ]
+}

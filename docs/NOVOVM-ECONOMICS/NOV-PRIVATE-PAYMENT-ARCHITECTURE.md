@@ -17,6 +17,30 @@
 
 ## 实现替换与研究产物处理
 
+### 支付算法与设备选择
+
+先按相同的支付安全关系和整笔耗时选择算法。选定的证明套件由原链规则识别；钱包与节点可各自选择数学结果等价的后端。Halo2 是候选之一。已有完整实现和沉没成本均不构成算法优先权。
+
+|AUTO 设备顺序|选择依据|
+|---|---|
+|NVIDIA 独显 CUDA|发现独显后检查驱动、显存及本次操作需要的全部内核。通过准备和正确性检查时优先使用原生 CUDA。|
+|独显 Vulkan|CUDA 无法执行该操作时，选择能够完成该操作的独显 Vulkan，包括同一张 NVIDIA 卡；同时有核显时仍优先独显。|
+|核显 Vulkan 或 CPU|独显路径均不可用时，按同一安全套件、同一操作和代表性输入比较核显与 CPU 的实测表现。钱包看整笔延迟和可用内存，服务节点看持续吞吐与尾延迟。核显不具备所需内核时直接使用 CPU。驱动、设备或负载明显变化时重新评估。|
+
+AUTO 在签名或提交状态变更前完成选择。钱包构造与出证、陌生节点独立验真分别记录实际设备及覆盖范围。FULL GPU 须有主要密码运算在同一设备完成的证据。缓存接纳单列，局部 MSM 的加速另列。支付协议、安全条件和随机数使用不随设备切换。
+
+**当前实现边界。** 历史 `confidential_transfer_v1` 的金额证明仍调用 `BpRangeProof::prove_single`，其同进程接纳命中不执行完整验真。Classic 钱包已有依次准备 CUDA、独显 Vulkan 和 CPU 的代码。核显与 CPU 的整笔实测择优仍待接入。下列数据只覆盖 Classic 的现有安全关系，不具备作为 NOV 正式协议替换证据所需的完整支出授权和费用归属验证。[历史生成入口](https://github.com/AOEM-Core/AOEM/blob/10bac9c102da26e5eafda4c057e8bc74a39abb5c/crates/ffi/aoem-ffi/src/privacy_ffi.rs#L7254) · [Classic 钱包 AUTO](https://github.com/AOEM-Core/AOEM/blob/10bac9c102da26e5eafda4c057e8bc74a39abb5c/crates/optional/zk-privacy/src/classic_privacy/wallet.rs#L187)
+
+在 C 的 RTX 4060 Laptop 与 Intel UHD 共存环境，用干净 AOEM `10bac9c1` 正式 Windows FULLMAX 做离线对照。一个输入、16 个环成员、三个付款角色及找零。三种模式均走钱包 AUTO，仅在子进程中改变后端可见性。每种模式一个首次样本和一个复用钱包会话样本；每次整笔计时都含新进程独立验真，篡改拒绝另验。Vulkan 行使用 RTX 4060；此轮未测 Intel 核显或节点持续吞吐。[逐项结果](../../artifacts/audit/nov-payment-authorization-review/classic-auto-fullmax.json)
+
+|实际设备|首次钱包至独立验真|热态钱包构造、签名和出证|热态钱包至独立验真|
+|---|---:|---:|---:|
+|RTX 4060 CUDA|1,352.415 ms|508.861 ms|883.806 ms|
+|RTX 4060 Vulkan|2,580.267 ms|1,257.169 ms|2,054.252 ms|
+|CPU|446.538 ms|191.377 ms|357.660 ms|
+
+### 替换与清理
+
 AOEM 与 SUPERVM 均可替换现有实现。`confidential_transfer_v1` 提供历史语义设计参考，RingCT、Classic 和 Halo2 都须用相同的支付要求证明适用性。AOEM 可以在同一证明套件内自适应选择数学等价的设备实现。改变证明格式、安全假设或节点接受条件时，由 NOVOVM 统一版本化并沿原链升级。
 
 1. **替换依据。** 候选应能在同样的父状态、隐私与授权条件下完成整笔支付，独立验真通过；记录手机和桌面的首次及连续支付耗时、内存、证明大小与节点批量吞吐。确认收益且覆盖既有业务与历史回放后，及时替换产品默认入口。一次性公钥加匿名授权列为优先比较对象，尚无整笔验收结论。
