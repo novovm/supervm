@@ -1,0 +1,78 @@
+{
+  "direct_signature": {
+    "scope": "Published isolated controller vector, no payment broadcast or full proving benchmark",
+    "fixture_sha256": "4194b261a4cf2dbb38ee7951b11a82446ef0046ea1461cd8e67be18c22b659c2",
+    "verifier": "OpenSSL 3.5.4 30 Sep 2025 (Library: OpenSSL 3.5.4 30 Sep 2025)",
+    "signature_verification": {
+      "parent_epoch_original": true,
+      "parent_epoch_external_mu": true,
+      "other_epoch_original": true,
+      "other_epoch_external_mu": true,
+      "substituted_message": false,
+      "substituted_mu": false,
+      "payment_digest_alone": false
+    },
+    "controller_at_same_parent": {
+      "parent_epoch": true,
+      "other_epoch": false
+    },
+    "input_note_at_same_parent": {
+      "signed_payer_owns_input": true,
+      "input_at_controller_parent": true,
+      "key_matches_input_commitment": true,
+      "derived_identifier_matches_signed_input": true,
+      "substituted_owner_at_same_parent": false
+    },
+    "same_public_payment_digest": true,
+    "same_spend_public_key": true,
+    "raw_message_bytes": 232,
+    "representative_bytes": 64
+  },
+  "phone_signature": {
+    "scope": "Original signature verification only, full payment proving and finality excluded",
+    "model": "PKL110",
+    "aoem": "994377caf3d10657fdf910466c3d76ed1d770c912b6f5c3b752e9a09eb925481",
+    "caller_sha256": "8fc2865e0a4fbd9efe80d0730d0c37123fd6c806cdc1b9d8fbbd604ec9727c7e",
+    "log": [
+      "open_us 6910389",
+      "message=0 signature=0 valid=true us=183",
+      "message=1 signature=1 valid=true us=179",
+      "message=0 signature=1 valid=false us=179",
+      "message=1 signature=0 valid=false us=177",
+      "message=0 signature=0 valid=true us=177"
+    ]
+  },
+  "node_verifier": {
+    "scope": "Two alternating signed statements, single node verifier, 60 seconds per backend. Includes binding and verifier, excludes wallet, network and finality.",
+    "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU, 591.44",
+    "source": "0e6dc91a8251578e736352616a9ca20c46aa34bb",
+    "dll_sha256": "6e09c0c5ab24a34a4c3f26cc917bd34719ff3bdac8cc38918fad65f4a0c81a0b",
+    "results": {
+      "cuda": {
+        "exit": 0,
+        "accepted": true,
+        "logged_batches": 441,
+        "stdout_sha256": "ed055454dca65b60ba8a8cd8867a80dfaa7835c271cb15d14c8612dfb3bfe58f",
+        "stderr_sha256": "a1aa4a52fd9485a5208c64fd0bcf56f20bb24abe6ce0f544faeafa9200e55d4f",
+        "proofs": 872,
+        "seconds": 60.015688,
+        "per_second": 14.52953434442008,
+        "p50_pair_ms": 115.833,
+        "p95_pair_ms": 238.696
+      },
+      "vulkan": {
+        "exit": 0,
+        "accepted": true,
+        "logged_batches": 212,
+        "stdout_sha256": "bd52e3338f37e354af25d5b1048367e5d98dbf9d0503160a6a39288b10a524da",
+        "stderr_sha256": "91362c4774302711646d93b860378fe5f5e97c224bb8ad097f001b30e0e99802",
+        "proofs": 414,
+        "seconds": 60.089597,
+        "per_second": 6.889711708334473,
+        "p50_pair_ms": 287.479,
+        "p95_pair_ms": 352.288
+      }
+    }
+  },
+  "production_activation": false
+}
