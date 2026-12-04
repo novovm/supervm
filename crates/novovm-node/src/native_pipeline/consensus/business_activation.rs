@@ -30,6 +30,9 @@ pub struct BusinessActivationConfig {
     /// file has no predecessor and still verifies against the genesis rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predecessor: Option<Box<BusinessActivationConfig>>,
+    /// Reproduce the payment effect contract approved by this certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_payment_profile: Option<PrivateNovPaymentActivationProfileV1>,
 }
 
 pub const MAX_ACTIVATION_HEADER_BYTES: usize = super::statement::finalized_header::MAX_BYTES;
@@ -112,6 +115,7 @@ impl ReviewedBusinessActivation {
             activation: self.subject,
             approvals,
             predecessor: self.predecessor.clone(),
+            private_payment_profile: None,
         })
     }
 }
@@ -264,6 +268,7 @@ fn review_activation_subject(
             genesis_rules,
             &genesis.policy,
             &validators,
+            None,
         )?;
         ensure!(
             schedule.matches(anchor.execution_context(), context, *preceding),
@@ -396,7 +401,33 @@ impl BusinessSchedule {
         policy: &DirectNovFeePolicy,
         validators: &ValidatorSet,
     ) -> Result<Self> {
-        Self::verify_history(config, genesis, rules(genesis), policy, validators)
+        Self::verify_history(config, genesis, rules(genesis), policy, validators, None)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn verify_for_execution_follower(
+        config: &BusinessActivationConfig,
+        genesis: &BatchContext,
+        policy: &DirectNovFeePolicy,
+        validators: &ValidatorSet,
+    ) -> Result<Self> {
+        let private_rules = config
+            .private_payment_profile
+            .as_ref()
+            .map(|profile| -> Result<_> {
+                Ok(private_payment_business_rules(
+                    &profile.payment_rules(policy)?,
+                ))
+            })
+            .transpose()?;
+        Self::verify_history(
+            config,
+            genesis,
+            rules(genesis),
+            policy,
+            validators,
+            private_rules,
+        )
     }
 
     fn verify_history(
@@ -405,6 +436,7 @@ impl BusinessSchedule {
         genesis_rules: BusinessRules,
         policy: &DirectNovFeePolicy,
         validators: &ValidatorSet,
+        private_rules: Option<BusinessRules>,
     ) -> Result<Self> {
         let supported = [
             registration_rules(policy)?,
@@ -417,8 +449,13 @@ impl BusinessSchedule {
         let mut cursor = Some(config);
         while let Some(entry) = cursor {
             ensure!(
-                history.len() < supported.len(),
+                history.len() < supported.len() + usize::from(private_rules.is_some()),
                 "too many business activation boundaries"
+            );
+            ensure!(
+                entry.private_payment_profile.is_none()
+                    || (history.is_empty() && private_rules.is_some()),
+                "private payment profile must describe the latest approved replay boundary"
             );
             history.push(entry);
             cursor = entry.predecessor.as_deref();
@@ -428,6 +465,11 @@ impl BusinessSchedule {
         let mut boundaries = Vec::with_capacity(history.len());
         for entry in history.into_iter().rev() {
             let activation = entry.activation;
+            let supported_next = if entry.private_payment_profile.is_some() {
+                private_rules == Some(activation.next)
+            } else {
+                supported.contains(&activation.next)
+            };
             ensure!(
                 activation.context.chain_id == domain.chain_id
                     && activation.context.genesis_config_commitment
@@ -436,7 +478,7 @@ impl BusinessSchedule {
                     && activation.context.height > last_height
                     && activation.previous == previous
                     && activation.next.semantic_version > previous.semantic_version
-                    && supported.contains(&activation.next),
+                    && supported_next,
                 "business activation does not extend the approved rules and height"
             );
             boundaries.push(VerifiedBusinessActivation::verify(
@@ -565,6 +607,7 @@ mod tests {
             activation,
             approvals: vec![],
             predecessor: None,
+            private_payment_profile: None,
         };
         assert!(BusinessSchedule::verify(&config, &original, &policy, &set).is_err());
         config.approvals.push(ActivationApproval {

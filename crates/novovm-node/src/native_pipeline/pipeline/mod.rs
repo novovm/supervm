@@ -962,7 +962,31 @@ impl CandidatePipeline {
         self.metadata
             .as_ref()
             .context("pipeline metadata closed")?
-            .try_recover(candidate)
+            .try_recover(
+                candidate,
+                super::persistence::io::RecoveryProfile::Consensus,
+            )
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn try_recover_finalized_private_payment(
+        &self,
+        header: &super::consensus::statement::finalized_header::VerifiedHeader,
+    ) -> Result<Option<IoTicket<Option<crate::native_pipeline::persistence::StoredCandidate>>>>
+    {
+        ensure!(
+            super::business::nov_privacy::note_state::is_payment_profile(
+                header.execution_context()
+            ),
+            "private archive recovery requires a certified private payment"
+        );
+        self.metadata
+            .as_ref()
+            .context("pipeline metadata closed")?
+            .try_recover(
+                header.candidate_id(),
+                super::persistence::io::RecoveryProfile::PrivatePayment,
+            )
     }
 
     pub(crate) fn storage_domain(&self) -> crate::native_pipeline::persistence::StorageDomain {

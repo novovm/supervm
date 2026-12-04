@@ -52,6 +52,7 @@ use novovm_relay::transport_identity::{
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -197,7 +198,7 @@ fn apply_certified_private_payment(
     let evidence = private_payment_evidence(store_domain.chain_id, &header);
     let verification = PrivatePaymentVerification {
         rules: rules.bind_execution(*header.execution_context())?,
-        facade,
+        facade: Arc::new(facade),
         library_sha256: profile.library_sha256.to_ascii_lowercase(),
     };
     let request = BatchRequest::from_certified_private_payment(
@@ -618,7 +619,7 @@ impl InstalledNovRecipientState {
         let (facade, _) = load_qualified_facade_and_verifier(&self.library, &self.library_sha256)?;
         let verification = PrivatePaymentVerification {
             rules: rules.bind_execution(context)?,
-            facade,
+            facade: Arc::new(facade),
             library_sha256: self.library_sha256.clone(),
         };
         let request = BatchRequest::from_private_payment(

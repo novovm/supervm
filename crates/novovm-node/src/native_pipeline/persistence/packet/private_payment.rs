@@ -59,6 +59,11 @@ impl StagedPrivatePaymentArchive {
 pub struct RecoveredPrivatePaymentArchive(StoredCandidate);
 
 impl RecoveredPrivatePaymentArchive {
+    #[cfg(feature = "iroh-transport")]
+    pub(in crate::native_pipeline::persistence) fn into_stored(self) -> StoredCandidate {
+        self.0
+    }
+
     pub(in crate::native_pipeline::persistence) fn load(
         candidate_id: NodeHash,
         budget: PacketBudget,

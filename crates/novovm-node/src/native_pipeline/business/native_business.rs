@@ -58,7 +58,7 @@ impl Body {
 
 pub(crate) struct PrivatePaymentVerification {
     pub rules: BoundPrivateNovPaymentRules,
-    pub facade: novovm_exec::AoemExecFacade,
+    pub facade: Arc<novovm_exec::AoemExecFacade>,
     pub library_sha256: String,
 }
 

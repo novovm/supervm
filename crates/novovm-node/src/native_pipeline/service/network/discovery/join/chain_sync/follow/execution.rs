@@ -1,18 +1,22 @@
 //! Non-voting replay of the original finalized prefix.
 use super::*;
 use crate::native_pipeline::{
+    business::{
+        native_business::PrivatePaymentVerification, nov_privacy::note_state::is_payment_profile,
+    },
     consensus::{
-        business_activation::BusinessSchedule, proposal_time,
-        statement::finalized_header::VerifiedHeader, transport,
+        business_activation::{BusinessSchedule, PrivateNovPaymentActivationProfileV1},
+        proposal_time,
+        statement::finalized_header::VerifiedHeader,
+        transport,
     },
     execution::plan::BatchContext,
     persistence::OpenMode,
-    pipeline::{CandidatePipeline, Submission},
+    pipeline::{BatchRequest, CandidatePipeline, Submission},
     service::{
         config::{self, ResidentConfig},
-        native_business_schedule, native_business_template, native_decode_limits,
-        native_genesis_anchor, pipeline_config, registration_origin_trust, AoemConsensusCrypto,
-        StartMode,
+        native_business_template, native_decode_limits, native_genesis_anchor, pipeline_config,
+        registration_origin_trust, AoemConsensusCrypto,
     },
 };
 use novovm_protocol::native_query::QueryError;
@@ -22,7 +26,10 @@ pub(super) struct ExecutionFollower {
     policy: crate::native_pipeline::business::direct_nov_fee::DirectNovFeePolicy,
     limits: transport::DecodeLimits,
     template: BatchContext,
-    schedule: Option<Arc<BusinessSchedule>>,
+    schedule: Option<BusinessSchedule>,
+    private_payment_profile: Option<PrivateNovPaymentActivationProfileV1>,
+    runtime: Arc<novovm_exec::AoemExecFacade>,
+    library_sha256: String,
     timestamp: u64,
     cache_root: PathBuf,
     pub(super) tip: ParentPoint,
@@ -51,9 +58,9 @@ impl ExecutionFollower {
             .canonicalize()?;
         config.database = chain.root.join("executed-candidates");
         config.workers = u32::try_from(std::thread::available_parallelism()?.get())?;
-        let runtime = novovm_exec::AoemExecFacade::open(
+        let (runtime, _) = novovm_relay::transport_identity::load_qualified_facade_and_verifier(
             &config.library,
-            novovm_exec::AoemExecOpenOptions::default(),
+            &profile.library_sha256,
         )?;
         let initial = initialization
             .verify(&config.genesis, &runtime)?
@@ -80,8 +87,22 @@ impl ExecutionFollower {
         } else {
             OpenMode::CreateNew
         };
-        let schedule =
-            native_business_schedule(&config, StartMode::Existing, &template, &validators)?;
+        let schedule = config
+            .business_activation
+            .as_ref()
+            .map(|activation| {
+                BusinessSchedule::verify_for_execution_follower(
+                    activation,
+                    &template,
+                    &config.genesis.policy,
+                    &validators,
+                )
+            })
+            .transpose()?;
+        let private_payment_profile = config
+            .business_activation
+            .as_ref()
+            .and_then(|activation| activation.private_payment_profile.clone());
         let cache_root = chain.root.join("state-nodes");
         let cache = StateCache::open(cache_root.clone())?;
         for (hash, bytes) in initial.nodes() {
@@ -96,6 +117,9 @@ impl ExecutionFollower {
             limits: native_decode_limits(config.batch_size, true),
             template,
             schedule,
+            private_payment_profile,
+            runtime: Arc::new(runtime),
+            library_sha256: profile.library_sha256.to_ascii_lowercase(),
             timestamp: config.genesis.timestamp_unix_ms,
             cache_root,
             tip: anchor,
@@ -144,15 +168,20 @@ impl ExecutionFollower {
         );
         let timestamp = context.timestamp_unix_ms;
         let point = header.point();
-        let candidate_id = header.candidate_id();
-        let pipeline = self.pipeline.clone();
-        let stored = tokio::task::spawn_blocking(move || {
-            pipeline
-                .try_recover_consensus_candidate(candidate_id)?
-                .context("execution archive reader is busy")?
-                .wait()
-        })
-        .await??;
+        let private_payment = is_payment_profile(context);
+        let (header, stored) = {
+            let pipeline = self.pipeline.clone();
+            tokio::task::spawn_blocking(move || {
+                let ticket = if private_payment {
+                    pipeline.try_recover_finalized_private_payment(&header)?
+                } else {
+                    pipeline.try_recover_consensus_candidate(header.candidate_id())?
+                };
+                let stored = ticket.context("execution archive reader is busy")?.wait()?;
+                Ok::<_, anyhow::Error>((header, stored))
+            })
+            .await??
+        };
         let recovered = stored.is_some();
         let cache_root = self.cache_root.clone();
         if let Some(stored) = stored {
@@ -166,12 +195,42 @@ impl ExecutionFollower {
             })
             .await??;
         } else {
-            let body = fetch_body(session, height, self.limits.message_bytes).await?;
+            let (limits, verification) = if private_payment {
+                let profile = self
+                    .private_payment_profile
+                    .as_ref()
+                    .context("certified private payment has no approved replay profile")?;
+                let rules = profile
+                    .payment_rules(&self.policy)?
+                    .bind_execution(*header.execution_context())?;
+                (
+                    finalized_header::private_payment_body_limits(),
+                    Some(PrivatePaymentVerification {
+                        rules,
+                        facade: self.runtime.clone(),
+                        library_sha256: self.library_sha256.clone(),
+                    }),
+                )
+            } else {
+                (self.limits, None)
+            };
+            let body = fetch_body(session, height, limits.message_bytes).await?;
             let pipeline = self.pipeline.clone();
             let policy = self.policy.clone();
-            let limits = self.limits;
             tokio::task::spawn_blocking(move || {
-                execute_body(&pipeline, header, &body, limits, &policy, cache_root)
+                let request = match verification {
+                    Some(verification) => {
+                        let rows = finalized_header::decode_private_payment_body(&header, &body)?;
+                        BatchRequest::from_certified_private_payment(
+                            rows,
+                            policy,
+                            verification,
+                            header,
+                        )?
+                    }
+                    None => ordinary_replay_request(header, &body, limits, &policy)?,
+                };
+                execute_request(&pipeline, request, cache_root)
             })
             .await??;
         }
@@ -201,14 +260,12 @@ async fn fetch_body(
     }
 }
 
-fn execute_body(
-    pipeline: &CandidatePipeline,
+fn ordinary_replay_request(
     header: VerifiedHeader,
     bytes: &[u8],
     limits: transport::DecodeLimits,
     policy: &crate::native_pipeline::business::direct_nov_fee::DirectNovFeePolicy,
-    cache_root: PathBuf,
-) -> Result<()> {
+) -> Result<BatchRequest> {
     let message = transport::decode(bytes, limits)?;
     let (context, count) = match &message {
         transport::Message::Body {
@@ -224,8 +281,14 @@ fn execute_body(
             && u64::try_from(count)? == header.transaction_count(),
         "downloaded body context or transaction count differs from the certified block"
     );
-    let request =
-        transport::candidate_request(&message, policy)?.require_certified_replay(header)?;
+    transport::candidate_request(&message, policy)?.require_certified_replay(header)
+}
+
+fn execute_request(
+    pipeline: &CandidatePipeline,
+    request: BatchRequest,
+    cache_root: PathBuf,
+) -> Result<()> {
     let Submission::Accepted(ticket) = pipeline.try_submit(request)? else {
         anyhow::bail!("local execution owner is busy");
     };
