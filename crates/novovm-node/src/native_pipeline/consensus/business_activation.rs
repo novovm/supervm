@@ -76,6 +76,7 @@ pub struct ReviewedBusinessActivation {
     validators: ValidatorSet,
     signing_key_file: std::path::PathBuf,
     predecessor: Option<Box<BusinessActivationConfig>>,
+    private_payment_profile: Option<PrivateNovPaymentActivationProfileV1>,
 }
 
 impl ReviewedBusinessActivation {
@@ -115,7 +116,7 @@ impl ReviewedBusinessActivation {
             activation: self.subject,
             approvals,
             predecessor: self.predecessor.clone(),
-            private_payment_profile: None,
+            private_payment_profile: self.private_payment_profile.clone(),
         })
     }
 }
@@ -154,21 +155,21 @@ pub fn review_activation_for(
         }
         _ => anyhow::bail!("unsupported target business version"),
     };
-    review_activation_subject(config, runtime, preceding, header, next)
+    review_activation_subject(config, runtime, preceding, header, next, None)
 }
 
-/// Build the exact private payment activation transcript for public review.
-/// Only the unsigned subject is returned by this entry point.
+/// Review a private payment activation against the original finalized prefix.
+/// The same reviewed subject is used for preparation, approval and assembly.
 pub fn review_private_payment_activation(
     config: &crate::native_pipeline::service::config::ResidentConfig,
     runtime: &novovm_exec::AoemExecFacade,
     preceding: &ParentPoint,
     header: &[u8],
-    profile: &PrivateNovPaymentActivationProfileV1,
-) -> Result<BusinessActivation> {
+    profile: PrivateNovPaymentActivationProfileV1,
+) -> Result<ReviewedBusinessActivation> {
     let payment = profile.payment_rules(&config.genesis.policy)?;
     let next = private_payment_business_rules(&payment);
-    Ok(*review_activation_subject(config, runtime, preceding, header, next)?.subject())
+    review_activation_subject(config, runtime, preceding, header, next, Some(profile))
 }
 
 pub(crate) fn private_payment_business_rules(
@@ -188,6 +189,7 @@ fn review_activation_subject(
     preceding: &ParentPoint,
     header: &[u8],
     next: BusinessRules,
+    private_payment_profile: Option<PrivateNovPaymentActivationProfileV1>,
 ) -> Result<ReviewedBusinessActivation> {
     use super::{crypto::AoemConsensusCrypto, statement::finalized_header, wire::Validator};
     use crate::native_pipeline::business::{nov_transfer_batch as asset, uca_application as app};
@@ -262,13 +264,17 @@ fn review_activation_subject(
     let predecessor = if let Some(history) = &config.business_activation {
         let mut original_domain = *anchor.execution_context();
         original_domain.timestamp_unix_ms = genesis.timestamp_unix_ms;
+        let private_rules = (private_payment_profile.is_some()
+            && history.activation == activation
+            && history.private_payment_profile == private_payment_profile)
+            .then_some(next);
         let schedule = BusinessSchedule::verify_history(
             history,
             &original_domain,
             genesis_rules,
             &genesis.policy,
             &validators,
-            None,
+            private_rules,
         )?;
         ensure!(
             schedule.matches(anchor.execution_context(), context, *preceding),
@@ -296,6 +302,7 @@ fn review_activation_subject(
         validators,
         signing_key_file: config.signing_key_file.clone(),
         predecessor,
+        private_payment_profile,
     })
 }
 
