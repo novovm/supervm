@@ -570,7 +570,7 @@ fn run_configured(
 }
 
 #[cfg(feature = "iroh-transport")]
-pub(crate) fn run_discovered_registration(
+pub(crate) fn run_discovered_uca_command(
     config: &ClientConfig,
     identity: TransportIdentity,
     action: &str,
@@ -579,9 +579,12 @@ pub(crate) fn run_discovered_registration(
     ensure!(
         matches!(
             action,
-            "status" | "submit-registration" | "registration-status"
+            "submit-registration"
+                | "registration-status"
+                | "submit-application"
+                | "application-status"
         ),
-        "unexpected discovered registration action"
+        "unexpected discovered UCA command action"
     );
     let operation = operation(action, input)?;
     let domain = config.domain(identity.public_key())?;

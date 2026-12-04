@@ -730,12 +730,46 @@ pub fn run_installed_uca_registration(
     signed: &Path,
     submit: bool,
 ) -> Result<serde_json::Value> {
+    run_installed_uca_command(path, profile_sha256, signed, submit, false)
+}
+
+/// Submit or observe an existing signed application grant using the same
+/// verified validator locators as installed UCA registration.
+pub fn run_installed_uca_application(
+    path: &Path,
+    profile_sha256: &str,
+    signed: &Path,
+    submit: bool,
+) -> Result<serde_json::Value> {
+    run_installed_uca_command(path, profile_sha256, signed, submit, true)
+}
+
+fn run_installed_uca_command(
+    path: &Path,
+    profile_sha256: &str,
+    signed: &Path,
+    submit: bool,
+    application: bool,
+) -> Result<serde_json::Value> {
     use crate::native_pipeline::service::{
-        client::operator::{run_discovered_registration, ClientConfig},
+        client::operator::{run_discovered_uca_command, ClientConfig},
         NativePeerConfig,
     };
     use novovm_network::discovery_control::native_chain_query_address;
 
+    let (status_action, submit_action, answer_key) = if application {
+        (
+            "application-status",
+            "submit-application",
+            "UcaApplicationCommand",
+        )
+    } else {
+        (
+            "registration-status",
+            "submit-registration",
+            "UcaRegistration",
+        )
+    };
     let (mut profile, domain, _) = installed_chain_profile(path, Some(profile_sha256))?;
     let base = profile_base(path)?;
     let verification = profile
@@ -752,7 +786,7 @@ pub fn run_installed_uca_registration(
             .iter()
             .all(|member| member.public_key != identity.public_key()
                 && member.transport_public_key != identity.public_key()),
-        "ordinary registration requires a nonvalidator transport identity"
+        "ordinary UCA commands require a nonvalidator transport identity"
     );
 
     // Derive writable targets from the installed validator set, not from public
@@ -809,10 +843,10 @@ pub fn run_installed_uca_registration(
             library_sha256: profile.library_sha256.clone(),
             timeout_ms: 8_000,
         };
-        let observed = match run_discovered_registration(
+        let observed = match run_discovered_uca_command(
             &config,
             identity.clone(),
-            "registration-status",
+            status_action,
             Some(signed),
         ) {
             Ok(status) => status,
@@ -821,20 +855,29 @@ pub fn run_installed_uca_registration(
                 continue;
             }
         };
-        let status = &observed["result"]["answer"]["UcaRegistration"];
+        let status = &observed["result"]["answer"][answer_key];
         if status.get("Finalized").is_some() {
             return Ok(observed);
         }
-        match status.as_str() {
-            Some(
-                "Received" | "Verified" | "IdentityAlreadyRegistered" | "OutsideValidityWindow",
+        match (application, status.as_str()) {
+            (true, Some("Received" | "Rejected")) => {
+                pending.get_or_insert(observed);
+            }
+            (true, Some("NotRecent")) => {
+                retryable.get_or_insert((config, observed));
+            }
+            (
+                false,
+                Some(
+                    "Received" | "Verified" | "IdentityAlreadyRegistered" | "OutsideValidityWindow",
+                ),
             ) => {
                 pending.get_or_insert(observed);
             }
-            Some("NotRecent" | "RetryQueueFull" | "RetryVerification") => {
+            (false, Some("NotRecent" | "RetryQueueFull" | "RetryVerification")) => {
                 retryable.get_or_insert((config, observed));
             }
-            _ => anyhow::bail!("invalid registration observation from authenticated validator"),
+            _ => anyhow::bail!("invalid UCA command observation from authenticated validator"),
         }
     }
     if let Some(observed) = pending {
@@ -847,10 +890,9 @@ pub fn run_installed_uca_registration(
         // Once submission starts, report its outcome unchanged. After a
         // disconnect the caller can query the same signed request on a freshly
         // resolved route; never silently transmit to another node.
-        return run_discovered_registration(&config, identity, "submit-registration", Some(signed));
+        return run_discovered_uca_command(&config, identity, submit_action, Some(signed));
     }
-    Err(last
-        .unwrap_or_else(|| anyhow::anyhow!("no authenticated signed native registration route")))
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no authenticated signed native UCA command route")))
 }
 
 async fn bind_carrier(carrier: IrohConfigV1) -> Result<IrohEndpointOwnerV1> {
