@@ -1,0 +1,15 @@
+[package]
+name = "nov-private-statement"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+exclude = ["guest", "host"]
+
+[dependencies]
+novovm-protocol = { path = "../../crates/novovm-protocol" }
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+postcard = { version = "1", features = ["alloc"] }
