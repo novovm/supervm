@@ -1,5 +1,9 @@
 # NOVOVM Economics
 
+## NOV 原生隐私支付
+
+钱包、AOEM 和节点的开发与交接共用[身份、支出授权与证明选择](NOV-PRIVATE-PAYMENT-ARCHITECTURE.md)。文档区分产品目标、协议接受条件、已有实测与待验证候选，并记录实现何时可以替换。
+
 ## Reading entry for external economics, formulas and development — 2026-11-05
 
 - Read the [current design/formula reference](NOV-ECONOMICS-DESIGN-AND-FORMULA-REFERENCE-2026-11-05.md) alongside the first-release contract and authoritative Chinese baseline. Three user-supplied ChatGPT attachments are preserved in full, with later corrections, candidate status, unit/arithmetic checks and actual source mappings. Saving them does not approve allocations, vesting, governance thresholds or fees.
