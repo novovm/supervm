@@ -60,6 +60,16 @@ application service key authenticated under the product's trust policy and the
 device key that signs the session challenge. The same selector is used for
 authorization, current-grant query, proof and login.
 
+On an existing NOVONET native application lane, use
+`NativeApplicationClientV1::authenticated_peer()` to obtain the other end.
+The selected verifier supplies its own application peer key inside that lane.
+Use `authenticates_mldsa65_key` to match the key to the authenticated peer,
+and apply the product's verifier trust policy before building the selector.
+The verifier uses its own service key and the authenticated client session.
+Use `AuthenticatedApplicationPeerV1::channel_binding()` on both ends for the
+challenge's `session_binding`. Recheck the live session and the current
+independently finalized grant at verification, and consume the challenge once.
+
 Use `prepare_device_challenge` with the domain `novovm` for the ecosystem
 protocol, or explicitly `legacy_novochat` for the previously deployed
 NOVOCHAT transcript. The relying service sets the required domain for its session. The challenge carries `grant_id`, `revision`,

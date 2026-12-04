@@ -143,6 +143,10 @@ async fn real_udp_application_roundtrip_preserves_utf8_and_exact_authenticated_p
     let principal = peer_id_from_mldsa65_public_key_v1(b.local_identity());
     let mut route = dispatcher(principal, calls.clone());
     let mut client = NativeApplicationClientV1::attach(&mut b, 0, STREAM, DOMAIN)?;
+    let service = client.authenticated_peer()?.clone();
+    assert!(service.authenticates_mldsa65_key(a.local_identity()));
+    assert!(!service.authenticates_mldsa65_key(b.local_identity()));
+    assert!(!service.authenticates_mldsa65_key(&[]));
     for payload in [
         "B instruction: 读取文件\n".repeat(3000),
         "B tool receipt: 修改已验证".into(),
@@ -154,7 +158,20 @@ async fn real_udp_application_roundtrip_preserves_utf8_and_exact_authenticated_p
         );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let claimant = &route.bindings[&0].peer;
+    assert!(claimant.authenticates_mldsa65_key(b.local_identity()));
+    assert_eq!(claimant.channel_binding()?, service.channel_binding()?);
+    let (_, mut other) = pair()?;
+    let new_session = NativeApplicationClientV1::attach(&mut other, 0, STREAM, DOMAIN)?;
+    assert_ne!(
+        new_session.authenticated_peer()?.channel_binding()?,
+        service.channel_binding()?
+    );
     assert!(NativeApplicationClientV1::attach(&mut b, 0, STREAM, DOMAIN).is_err());
+    drop(b);
+    assert!(!service.authenticates_mldsa65_key(a.local_identity()));
+    assert!(service.channel_binding().is_err());
+    assert!(client.authenticated_peer().is_err());
     Ok(())
 }
 #[tokio::test]

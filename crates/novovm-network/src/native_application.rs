@@ -8,10 +8,12 @@ use crate::{
             NativeSendLimits, NativeSessionValidity,
         },
     },
+    product_overlay::{peer_id_from_mldsa65_public_key_v1, MLDSA65_PUBLIC_KEY_BYTES},
     service_concurrency::{ServiceConcurrencyV1, ServiceWorkPermitV1},
 };
 use anyhow::{ensure, Context, Result};
 use futures_util::FutureExt;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -34,6 +36,7 @@ const REJECTED: &[u8; 8] = b"NVAPP01E";
 pub struct AuthenticatedApplicationPeerV1 {
     id: String,
     session: [u8; 16],
+    channel_binding: [u8; 32],
     validity: NativeSessionValidity,
 }
 impl AuthenticatedApplicationPeerV1 {
@@ -45,6 +48,22 @@ impl AuthenticatedApplicationPeerV1 {
     }
     pub fn is_current(&self) -> bool {
         self.validity.is_current()
+    }
+
+    /// Check that the presented public key belongs to this live, authenticated
+    /// peer. The application still decides whether to trust this peer for its
+    /// particular purpose.
+    pub fn authenticates_mldsa65_key(&self, public_key: &[u8]) -> bool {
+        self.is_current()
+            && public_key.len() == MLDSA65_PUBLIC_KEY_BYTES
+            && self.id == peer_id_from_mldsa65_public_key_v1(public_key)
+    }
+
+    /// Both sides of the current application lane derive the same value from
+    /// the authenticated session, identities and application roles.
+    pub fn channel_binding(&self) -> Result<[u8; 32]> {
+        ensure!(self.is_current(), "application session retired");
+        Ok(self.channel_binding)
     }
 }
 pub type ApplicationFutureV1 = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>;
@@ -138,10 +157,25 @@ impl Binding {
         role: NativeApplicationRole,
     ) -> Result<Self> {
         let session = link.claim_application_session(peer, stream, domain, role)?;
+        let remote = link.peer_id(peer)?.to_owned();
+        let local = peer_id_from_mldsa65_public_key_v1(link.local_identity());
+        let (client, service) = match role {
+            NativeApplicationRole::Client => (&local, &remote),
+            NativeApplicationRole::Service => (&remote, &local),
+        };
+        let mut binding = Sha256::new();
+        binding.update(b"NOVOVM/NOVONET/native-application-channel/v1\0");
+        binding.update(session);
+        binding.update(stream.to_be_bytes());
+        binding.update(domain);
+        binding.update(client.as_bytes());
+        binding.update([0]);
+        binding.update(service.as_bytes());
         Ok(Self {
             peer: AuthenticatedApplicationPeerV1 {
-                id: link.peer_id(peer)?.to_owned(),
+                id: remote,
                 session,
+                channel_binding: binding.finalize().into(),
                 validity: link.session_validity(peer)?,
             },
             session,
@@ -348,6 +382,16 @@ impl NativeApplicationClientV1 {
             failed: false,
         })
     }
+
+    /// The remote identity established by the retained application session.
+    pub fn authenticated_peer(&self) -> Result<&AuthenticatedApplicationPeerV1> {
+        ensure!(
+            !self.failed && self.binding.peer.is_current(),
+            "application session retired"
+        );
+        Ok(&self.binding.peer)
+    }
+
     pub fn begin(&mut self, payload: &[u8], now: Instant) -> Result<()> {
         ensure!(
             !self.failed && self.binding.peer.is_current() && self.pending.is_none(),

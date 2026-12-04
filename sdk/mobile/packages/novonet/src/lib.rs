@@ -11,7 +11,10 @@ pub use novovm_network::{
     iroh_transport::{IrohAddressV1, IrohControlV1, IrohEndpointOwnerV1},
     mailbox_rpc::{MailboxClientSessionV2, MailboxReplyV1, MailboxRequestV1},
     mailbox_structured,
-    native_application::{AuthenticatedApplicationPeerV1, NativeApplicationClientV1},
+    native_application::{
+        ApplicationFutureV1, AuthenticatedApplicationPeerV1, NativeApplicationClientV1,
+        NativeApplicationDispatcherV1, NativeApplicationHandlerV1, NativeApplicationRouteV1,
+    },
     product_overlay::TransportIdentity,
 };
 
