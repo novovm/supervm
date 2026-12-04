@@ -13,8 +13,11 @@ use novovm_protocol::private_nov::PrivateNovTransactionV1;
 /// capability and can be persisted through the store's existing atomic write.
 pub struct StagedPrivatePaymentArchive(PreparedCandidate);
 
-impl StagedPrivatePaymentArchive {
-    pub fn from_executed(batch: &ExecutedPrivatePayments, budget: PacketBudget) -> Result<Self> {
+impl PreparedCandidate {
+    pub(in crate::native_pipeline) fn from_private_payment_executed(
+        batch: &ExecutedPrivatePayments,
+        budget: PacketBudget,
+    ) -> Result<Self> {
         let (effects, payments) = batch.parts();
         ensure!(
             note_state::is_payment_profile(effects.context())
@@ -34,7 +37,12 @@ impl StagedPrivatePaymentArchive {
             budget,
             None,
         )
-        .map(Self)
+    }
+}
+
+impl StagedPrivatePaymentArchive {
+    pub fn from_executed(batch: &ExecutedPrivatePayments, budget: PacketBudget) -> Result<Self> {
+        PreparedCandidate::from_private_payment_executed(batch, budget).map(Self)
     }
 
     pub fn candidate_id(&self) -> NodeHash {

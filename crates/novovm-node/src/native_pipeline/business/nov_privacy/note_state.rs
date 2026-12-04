@@ -129,6 +129,21 @@ impl<'a> PrivateNovPaymentRules<'a> {
         Ok((&self.geometry, &self.fee))
     }
 
+    pub(crate) fn bind_execution(
+        &self,
+        context: BatchContext,
+    ) -> Result<BoundPrivateNovPaymentRules> {
+        Ok(BoundPrivateNovPaymentRules {
+            fee_digest: self.fee_digest_for(&context)?,
+            context,
+            payer_bytes: self.geometry.payer_bytes,
+            recipient_bytes: self.geometry.recipient_bytes,
+            input_path_depths: self.geometry.input_path_depths.into(),
+            outputs: self.geometry.outputs,
+            controller_depths: self.geometry.controller_depths,
+        })
+    }
+
     fn fee_digest_for(&self, context: &BatchContext) -> Result<NodeHash> {
         ensure!(
             is_payment_profile(context) && context.effect_contract == self.effect_contract,
@@ -139,6 +154,29 @@ impl<'a> PrivateNovPaymentRules<'a> {
             &context.genesis_config_commitment,
             &self.effect_contract,
         )?)
+    }
+}
+
+/// Owned profile resolved against the exact certified execution context.
+pub(crate) struct BoundPrivateNovPaymentRules {
+    context: BatchContext,
+    fee_digest: NodeHash,
+    payer_bytes: u8,
+    recipient_bytes: u8,
+    input_path_depths: Box<[u16]>,
+    outputs: u8,
+    controller_depths: [u16; 2],
+}
+
+impl BoundPrivateNovPaymentRules {
+    fn geometry(&self) -> NovPaymentVerificationGeometry<'_> {
+        NovPaymentVerificationGeometry {
+            payer_bytes: self.payer_bytes,
+            recipient_bytes: self.recipient_bytes,
+            input_path_depths: &self.input_path_depths,
+            outputs: self.outputs,
+            controller_depths: self.controller_depths,
+        }
     }
 }
 
@@ -322,12 +360,34 @@ impl PrivateNovBatchStatePlan {
         verifier: &mut NovPaymentProofSession,
         rules: &PrivateNovPaymentRules<'_>,
     ) -> Result<ExecutedPrivatePayments> {
+        let fee_digest = rules.fee_digest_for(input.plan().context())?;
+        self.verify_and_stage_with(input, verifier, &rules.geometry, fee_digest)
+    }
+
+    pub(crate) fn verify_and_stage_bound(
+        self,
+        input: OwnedBatchInput,
+        verifier: &mut NovPaymentProofSession,
+        rules: &BoundPrivateNovPaymentRules,
+    ) -> Result<ExecutedPrivatePayments> {
+        ensure!(
+            input.plan().context() == &rules.context,
+            "private NOV captured context differs from the bound proof profile"
+        );
+        self.verify_and_stage_with(input, verifier, &rules.geometry(), rules.fee_digest)
+    }
+
+    fn verify_and_stage_with(
+        self,
+        input: OwnedBatchInput,
+        verifier: &mut NovPaymentProofSession,
+        geometry: &NovPaymentVerificationGeometry<'_>,
+        fee_digest: NodeHash,
+    ) -> Result<ExecutedPrivatePayments> {
         ensure!(
             input.plan().commitment() == self.batch_commitment,
             "private NOV capture differs from the admitted ordered batch"
         );
-        let fee_digest = rules.fee_digest_for(input.plan().context())?;
-        let geometry = &rules.geometry;
         ensure!(
             self.payments
                 .iter()

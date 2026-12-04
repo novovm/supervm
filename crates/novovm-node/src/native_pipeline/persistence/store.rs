@@ -445,26 +445,6 @@ impl CandidateStore {
         rules: &PrivateNovPaymentRules<'_>,
         capture_budget: CaptureBudget,
     ) -> Result<PersistedCandidate> {
-        let archive = self.stage_private_payment(
-            context,
-            transactions,
-            verifier,
-            rules,
-            capture_budget,
-            |_| Ok(()),
-        )?;
-        self.persist(archive.packet())
-    }
-
-    fn stage_private_payment(
-        &self,
-        context: BatchContext,
-        transactions: Vec<Vec<u8>>,
-        verifier: &mut NovPaymentProofSession,
-        rules: &PrivateNovPaymentRules<'_>,
-        capture_budget: CaptureBudget,
-        check_plan: impl FnOnce(&crate::native_pipeline::execution::plan::BatchPlan) -> Result<()>,
-    ) -> Result<StagedPrivatePaymentArchive> {
         self.writable()?;
         ensure!(
             self.domain.matches(&context),
@@ -472,32 +452,9 @@ impl CandidateStore {
         );
         let (payments, plan) =
             PrivateNovBatchStatePlan::new(context, transactions, self.budget.plan())?;
-        check_plan(&plan)?;
         let input = plan.capture(self, capture_budget)?;
         let executed = payments.verify_and_stage(input, verifier, rules)?;
-        StagedPrivatePaymentArchive::from_executed(&executed, self.budget)
-    }
-
-    /// Replay a certified block in a local execution store. The existing
-    /// atomic writer is reached only after the entire candidate matches finality.
-    #[cfg(feature = "iroh-transport")]
-    pub(crate) fn replay_certified_private_payment(
-        &self,
-        header: &crate::native_pipeline::consensus::statement::finalized_header::VerifiedHeader,
-        transactions: Vec<Vec<u8>>,
-        verifier: &mut NovPaymentProofSession,
-        rules: &PrivateNovPaymentRules<'_>,
-        capture_budget: CaptureBudget,
-    ) -> Result<PersistedCandidate> {
-        let archive = self.stage_private_payment(
-            *header.execution_context(),
-            transactions,
-            verifier,
-            rules,
-            capture_budget,
-            |plan| header.bind_execution_plan(plan).map(|_| ()),
-        )?;
-        header.check_replayed_candidate(archive.packet())?;
+        let archive = StagedPrivatePaymentArchive::from_executed(&executed, self.budget)?;
         self.persist(archive.packet())
     }
 

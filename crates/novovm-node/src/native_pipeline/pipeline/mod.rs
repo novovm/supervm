@@ -156,6 +156,25 @@ impl BatchRequest {
         )
     }
 
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn from_certified_private_payment(
+        raw_transactions: Vec<Vec<u8>>,
+        policy: DirectNovFeePolicy,
+        verification: super::business::native_business::PrivatePaymentVerification,
+        header: super::consensus::statement::finalized_header::VerifiedHeader,
+    ) -> Result<Self> {
+        let context = *header.execution_context();
+        Self::from_input(
+            compute::CandidateInput::PrivatePayment {
+                source: BatchSource::Raw(raw_transactions),
+                verification: Box::new(verification),
+            },
+            context,
+            policy,
+        )?
+        .require_certified_replay(header)
+    }
+
     pub fn from_application(
         raw_transactions: Vec<Vec<u8>>,
         context: BatchContext,
@@ -283,10 +302,17 @@ impl BatchRequest {
                 && c.protocol_commitment == domain.protocol_commitment,
             "pipeline request/store domain mismatch"
         );
-        let row_limit = config
-            .authentication
-            .transaction_bytes
-            .min(config.plan.transaction_bytes);
+        let row_limit = if matches!(
+            &self.request.raw_transactions,
+            compute::CandidateInput::PrivatePayment { .. }
+        ) {
+            config.store.packet_budget.max_transaction_bytes
+        } else {
+            config
+                .authentication
+                .transaction_bytes
+                .min(config.plan.transaction_bytes)
+        };
         let origin_rows_fit = self.max_transaction_bytes > row_limit
             && super::business::uca_registration::supports_origin_registration(c)
             && matches!(&self.request.raw_transactions, compute::CandidateInput::Registration(BatchSource::Raw(rows))

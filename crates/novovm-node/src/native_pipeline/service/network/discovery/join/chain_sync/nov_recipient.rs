@@ -10,6 +10,8 @@ use super::{
 pub use crate::native_pipeline::business::nov_privacy::note_state::PrivateNovSpendPaths as CertifiedNovSpendPaths;
 use crate::native_pipeline::{
     business::{
+        direct_nov_fee::DirectNovFeePolicy,
+        native_business::PrivatePaymentVerification,
         nov_privacy::note_state::{
             check_private_nov_parent, is_payment_profile, read_private_nov_input_paths,
             read_private_nov_spend_proof_paths, PrivateNovPaymentRules,
@@ -18,7 +20,8 @@ use crate::native_pipeline::{
         uca_spend_state::read_account_authority_with,
     },
     consensus::statement::finalized_header,
-    persistence::{CandidateStore, DetachedCandidateArchive, PacketBudget, StorageDomain},
+    persistence::{DetachedCandidateArchive, PacketBudget, StorageDomain},
+    pipeline::{BatchRequest, CandidatePipeline, Submission},
     service::rpc::hex,
     state::{
         frontier::CaptureBudget,
@@ -52,8 +55,13 @@ pub fn verify_installed_private_payment_archive(
     packet_budget: PacketBudget,
     capture_budget: CaptureBudget,
 ) -> Result<serde_json::Value> {
-    let (store_domain, cache, facade, header) =
-        certified_private_payment_header(profile_path, profile_sha256, height, rules)?;
+    let CertifiedPrivatePaymentHeader {
+        store_domain,
+        cache,
+        facade,
+        header,
+        ..
+    } = certified_private_payment_header(profile_path, profile_sha256, height, rules)?;
     let store = DetachedCandidateArchive::open(archive_path, store_domain)?;
     let candidate = store
         .read_private_payment(header.candidate_id(), packet_budget)?
@@ -71,27 +79,49 @@ pub fn verify_installed_private_payment_archive(
     Ok(private_payment_evidence(store_domain.chain_id, &header))
 }
 
-/// Apply ordered private payment rows from a certified block to the local
-/// execution store. The store must already contain the authenticated parent.
+/// Replay ordered private payment rows through the bounded native execution
+/// pipeline. Its store must already contain the authenticated parent.
 pub fn replay_installed_private_payment_body(
     profile_path: &Path,
     profile_sha256: &str,
     height: u64,
     transactions: Vec<Vec<u8>>,
-    store: &CandidateStore,
+    pipeline: &CandidatePipeline,
+    policy: &DirectNovFeePolicy,
     rules: &PrivateNovPaymentRules<'_>,
-    capture_budget: CaptureBudget,
 ) -> Result<serde_json::Value> {
-    let (domain, _, facade, header) =
-        certified_private_payment_header(profile_path, profile_sha256, height, rules)?;
-    store.replay_certified_private_payment(
-        &header,
+    let CertifiedPrivatePaymentHeader {
+        store_domain,
+        facade,
+        header,
+        library_sha256,
+        ..
+    } = certified_private_payment_header(profile_path, profile_sha256, height, rules)?;
+    let evidence = private_payment_evidence(store_domain.chain_id, &header);
+    let verification = PrivatePaymentVerification {
+        rules: rules.bind_execution(*header.execution_context())?,
+        facade,
+        library_sha256,
+    };
+    let request = BatchRequest::from_certified_private_payment(
         transactions,
-        &mut NovPaymentProofSession::new(&facade)?,
-        rules,
-        capture_budget,
+        policy.clone(),
+        verification,
+        header,
     )?;
-    Ok(private_payment_evidence(domain.chain_id, &header))
+    let Submission::Accepted(ticket) = pipeline.try_submit(request)? else {
+        anyhow::bail!("private NOV execution pipeline is busy");
+    };
+    ticket.wait()?;
+    Ok(evidence)
+}
+
+struct CertifiedPrivatePaymentHeader {
+    store_domain: StorageDomain,
+    cache: PathBuf,
+    facade: novovm_exec::AoemExecFacade,
+    header: finalized_header::VerifiedHeader,
+    library_sha256: String,
 }
 
 fn certified_private_payment_header(
@@ -99,12 +129,7 @@ fn certified_private_payment_header(
     profile_sha256: &str,
     height: u64,
     rules: &PrivateNovPaymentRules<'_>,
-) -> Result<(
-    StorageDomain,
-    PathBuf,
-    novovm_exec::AoemExecFacade,
-    finalized_header::VerifiedHeader,
-)> {
+) -> Result<CertifiedPrivatePaymentHeader> {
     let (profile, domain, anchor) = installed_chain_profile(profile_path, Some(profile_sha256))?;
     ensure!(
         height > anchor.height,
@@ -151,8 +176,8 @@ fn certified_private_payment_header(
         "certified block does not use these private NOV payment rules"
     );
 
-    Ok((
-        StorageDomain {
+    Ok(CertifiedPrivatePaymentHeader {
+        store_domain: StorageDomain {
             chain_id: domain.chain_id,
             genesis_config_commitment: domain.genesis,
             protocol_commitment: domain.protocol,
@@ -160,7 +185,8 @@ fn certified_private_payment_header(
         cache,
         facade,
         header,
-    ))
+        library_sha256: profile.library_sha256.to_ascii_lowercase(),
+    })
 }
 
 fn private_payment_evidence(
