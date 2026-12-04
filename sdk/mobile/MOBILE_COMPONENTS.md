@@ -117,6 +117,13 @@ using a Mac with the official iPhoneOS and simulator SDKs. See the
 - [build-ndk-sdk.ps1](packages/crypto/android/build-ndk-sdk.ps1) packages a
   matching AOEM ARM64 Android library and its original C header after verifying
   both the library SHA-256 and the AOEM source commit.
+- For a V10 Android wallet, build the runtime with the pinned FULLMAX public
+  parameters included. From this directory run
+  `python packages/crypto/android/build-wallet-runtime.py --aoem <clean-AOEM-checkout> --commit <full-commit> --ndk-bin <NDK-host-bin> --params <pinned-IPA-directory> --output <wallet-sdk.zip>`.
+  This requires Python 3.11+, PowerShell 7, the AOEM Rust toolchain with the
+  Android ARM64 target, and the Vulkan shader tools used by AOEM. The script
+  verifies every embedded table in the linked ELF and the library hash in
+  the SDK archive. Hardware timings require a physical device.
 - Record platform and ABI, actual loaded library SHA-256, release source,
   account custody and proof verification evidence. An artifact build does not
   establish handset operation, transaction finality, or original-chain V9
