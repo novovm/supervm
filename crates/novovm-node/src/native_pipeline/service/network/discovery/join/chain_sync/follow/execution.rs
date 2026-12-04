@@ -371,7 +371,10 @@ impl ExecutionFollower {
             }
             deadline = query_deadline();
             match download.accept(answer) {
-                Ok(Some(bytes)) => return Ok(bytes),
+                Ok(Some(bytes)) => {
+                    self.pending_body = None;
+                    return Ok(bytes);
+                }
                 Ok(None) => {}
                 Err(source) => {
                     let offset = download.offset();
