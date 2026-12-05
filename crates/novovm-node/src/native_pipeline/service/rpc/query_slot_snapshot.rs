@@ -2,7 +2,7 @@
 use super::{ResidentConfig, ResidentNode, RpcLifecycle, StartMode};
 use crate::native_pipeline::consensus::{statement::ReceiptFinalityProof, wire, ArchiveRead};
 use anyhow::{ensure, Context, Result};
-use novovm_protocol::native_query::{self, Frame, Query};
+use novovm_protocol::native_query::{self, Answer, Frame, Query};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
