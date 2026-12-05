@@ -252,7 +252,7 @@ test('Claude Auto does not preapprove MCP or override a classifier denial; local
   assert.equal(options.effort, 'xhigh'); assert.deepEqual(options.allowedTools, []);
   assert.equal((await options.canUseTool!('mcp__project__command_run', {}, { signal: new AbortController().signal, toolUseID: 'fixture', requestId: 'fixture' }))?.behavior, 'deny');
   assert.deepEqual(isolatedClaudeOptions('/private/isolated'), { cwd: '/private/isolated', tools: [], settingSources: [],
-    strictMcpConfig: true, settings: { disableAllHooks: true } });
+    strictMcpConfig: true, settings: { disableAllHooks: true }, managedSettings: { disableSkillShellExecution: true } });
   assert.equal(claudeTaskControls({ ...input(), mode: 'plan' }).permissionMode, 'plan');
   assert.throws(() => claudeTaskControls({ ...task, mode: 'plan' }));
 });

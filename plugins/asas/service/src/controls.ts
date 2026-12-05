@@ -27,6 +27,8 @@ export function cachedControls(load: () => Promise<EngineControls>): ControlProv
 export const isolatedClaudeOptions = (cwd: string, executable?: string): Options => ({ cwd,
   ...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
   tools: [], settingSources: [], strictMcpConfig: true, settings: { disableAllHooks: true },
+  // Skill expansion happens before the ordinary project tool approval path.
+  managedSettings: { disableSkillShellExecution: true },
 });
 
 export async function readClaudeControls(stream: Pick<Query, 'supportedModels' | 'setModel' | 'setPermissionMode'>,
