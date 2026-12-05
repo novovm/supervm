@@ -507,8 +507,14 @@ impl RoundProgress {
     pub(super) fn current_local_candidate(
         &self,
         hash: Hash,
+        matches_private_body: impl Fn(Hash) -> bool,
     ) -> Option<(Hash, Hash, Option<&super::wire::Proposal>)> {
         let contains = |candidate: &Candidate| {
+            if crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(
+                candidate.candidate.packet().context(),
+            ) {
+                return matches_private_body(candidate.body_id);
+            }
             candidate
                 .candidate
                 .packet()

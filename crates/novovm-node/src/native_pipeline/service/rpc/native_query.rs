@@ -63,7 +63,7 @@ impl RpcLifecycle {
             round: core.round(),
             recovering: core.is_recovering(),
             projection_failed: self.projection_error.is_some(),
-            pending: self.pending.len() as u64,
+            pending: (self.pending.len() + self.private_payments.count_at(core.parent())) as u64,
             apfl_rows: core.apfl_execution_rows(),
             integer_rows: core.integer_execution().0,
             integer_plans: core.integer_execution().1,
@@ -89,7 +89,8 @@ impl RpcLifecycle {
         };
         let observation = if (height, round) == (current_height, current_round) {
             Some(ProposalObservation {
-                in_pending_pool: self.pending.contains_key(&hash),
+                in_pending_pool: self.pending.contains_key(&hash)
+                    || self.private_payments.contains_at(core.parent(), hash),
                 selection_gate: self
                     .selection_diagnostic
                     .filter(|s| matches(s.position))

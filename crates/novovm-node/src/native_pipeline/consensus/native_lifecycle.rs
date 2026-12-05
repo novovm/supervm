@@ -520,8 +520,15 @@ impl NativeLifecycle {
         &self,
         hash: Hash,
     ) -> Result<Option<CandidateObservation>> {
+        use sha2::{Digest, Sha256};
+
         self.progress
-            .current_local_candidate(hash)
+            .current_local_candidate(hash, |body_id| {
+                self.bodies.response(body_id, &self.progress).is_some_and(|body| {
+                    matches!(body.as_ref(), Message::Body { raw_transactions, .. }
+                        if raw_transactions.iter().any(|raw| <Hash>::from(Sha256::digest(raw)) == hash))
+                })
+            })
             .map(|(value, body_id, proposal)| {
                 let signed_proposal = if let Some(proposal) = proposal {
                     let dispatch = self

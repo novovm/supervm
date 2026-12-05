@@ -29,6 +29,14 @@ struct Entry {
 }
 
 impl Queue {
+    pub(super) fn count_at(&self, parent: ParentPoint) -> usize {
+        self.entries.len() * usize::from(self.parent == Some(parent))
+    }
+
+    pub(super) fn contains_at(&self, parent: ParentPoint, hash: Hash) -> bool {
+        self.parent == Some(parent) && self.entries.iter().any(|entry| entry.hash == hash)
+    }
+
     fn advance(&mut self, parent: ParentPoint) {
         if self.parent != Some(parent) {
             self.entries.clear();
