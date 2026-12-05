@@ -6,7 +6,7 @@ use crate::native_pipeline::{
         direct_nov_fee::{DirectNovFeePolicy, FeeRoundingV2},
         nov_transfer_batch,
         quoted_transfer::Account,
-        uca_spend_state::read_account_authority_with,
+        uca_spend_state::{account_read_declarations, read_account_authority_with},
     },
     execution::plan::{
         BatchContext, BatchPlan, OwnedBatchInput, PlanBudget, UnpublishedBatchEffects,
@@ -29,7 +29,9 @@ use novovm_protocol::private_nov::{
     PrivateNovFeePolicyV1, PrivateNovNoteWitnessV1, PrivateNovPublicInputsV1,
     PrivateNovTransactionV1,
 };
-use novovm_protocol::private_nov_b2::{self, Authorization, MAX_PATH_DEPTH};
+use novovm_protocol::private_nov_b2::{
+    self, Authorization, GrantIntent, PrivateNovRow, MAX_PATH_DEPTH,
+};
 use novovm_protocol::uca_spend::{AssetSpendAuthorityV3, AssetSpendIntentV3};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -42,7 +44,7 @@ pub fn payment_receipt_codec() -> NodeHash {
     Sha256::digest(b"novovm/native-nov/private-note-payment-receipt/v1\0").into()
 }
 
-fn b2_receipt_codec() -> NodeHash {
+pub(crate) fn b2_receipt_codec() -> NodeHash {
     Sha256::digest(b"novovm/native-nov/private-note-payment-receipt/halo2-b2-k15/v1\0").into()
 }
 
@@ -328,7 +330,7 @@ pub(crate) fn verify_private_nov_persisted_writes(
 /// wallet's authorization nor the derivation of its nullifiers.
 pub struct PrivateNovBatchStatePlan {
     batch_commitment: NodeHash,
-    payments: Vec<PlannedPayment>,
+    rows: Vec<PlannedRow>,
     writes: Vec<StateChange>,
 }
 
@@ -337,6 +339,24 @@ struct PlannedPayment {
     proof_offset: usize,
     inputs: usize,
     outputs: usize,
+}
+
+enum PlannedRow {
+    Payment(PlannedPayment),
+    Grant(NodeHash),
+}
+
+impl PlannedRow {
+    fn digest(self) -> NodeHash {
+        match self {
+            Self::Payment(payment) => payment.digest,
+            Self::Grant(digest) => digest,
+        }
+    }
+}
+
+fn grant_controller(intent: &GrantIntent) -> Result<Account> {
+    Account::try_from(intent.account.as_slice()).map_err(anyhow::Error::msg)
 }
 
 impl PrivateNovBatchStatePlan {
@@ -355,13 +375,49 @@ impl PrivateNovBatchStatePlan {
         );
         let mut writes = Vec::new();
         let mut taken = BTreeSet::new();
-        let mut payments = Vec::with_capacity(transactions.len());
+        let mut rows = Vec::with_capacity(transactions.len());
+        let mut controller_reads = BTreeSet::new();
+        let b2 = context.receipt_codec == b2_receipt_codec();
         let mut remaining_body_bytes = budget.body_bytes;
         for raw in &transactions {
             remaining_body_bytes = remaining_body_bytes
                 .checked_sub(raw.len())
                 .context("private NOV batch exceeds its body byte budget")?;
-            let transaction = PrivateNovTransactionV1::decode(raw, budget.transaction_bytes)?;
+            let row = PrivateNovRow::decode(raw, budget.transaction_bytes)?;
+            let transaction = match row {
+                PrivateNovRow::Payment(transaction) => transaction,
+                PrivateNovRow::Grant(grant) => {
+                    let intent = &grant.intent;
+                    ensure!(
+                        b2 && intent.chain_id == context.chain_id
+                            && intent.genesis == context.genesis_config_commitment
+                            && intent.anchor_height == context.parent_height
+                            && intent.anchor_block == context.parent_block_hash
+                            && intent.anchor_root == context.parent_state_root
+                            && intent.effect == context.effect_contract,
+                        "NOV B2 grant does not match the authenticated suite and parent"
+                    );
+                    let controller = grant_controller(intent)?;
+                    for access in
+                        account_read_declarations(intent.chain_id, &intent.genesis, &controller)?
+                    {
+                        controller_reads.insert(access.key);
+                    }
+                    let (key, value) = intent.state_entry();
+                    ensure!(
+                        taken.insert(key.clone()),
+                        "duplicate NOV B2 grant state key"
+                    );
+                    writes.push(StateChange::Put {
+                        key,
+                        value: value.to_vec(),
+                    });
+                    rows.push(PlannedRow::Grant(
+                        Sha256::digest(intent.signing_bytes()?).into(),
+                    ));
+                    continue;
+                }
+            };
             let payment = &transaction.public;
             ensure!(
                 payment.chain_id == context.chain_id
@@ -373,7 +429,6 @@ impl PrivateNovBatchStatePlan {
                 "private NOV payment does not match the batch parent and effect contract"
             );
             let mut keys = private_nov_state_keys(payment)?;
-            let b2 = context.receipt_codec == b2_receipt_codec();
             if b2 {
                 let authorization = Authorization::decode(transaction.proof)?;
                 keys.push(private_nov_b2::used_key_slot(
@@ -381,12 +436,12 @@ impl PrivateNovBatchStatePlan {
                     authorization.public_key,
                 )?);
             }
-            payments.push(PlannedPayment {
+            rows.push(PlannedRow::Payment(PlannedPayment {
                 digest: payment.digest()?,
                 proof_offset: raw.len() - transaction.proof.len(),
                 inputs: payment.nullifiers.len(),
                 outputs: payment.outputs.len(),
-            });
+            }));
             ensure!(
                 keys.len() <= budget.access_keys.saturating_sub(writes.len()),
                 "private NOV batch exceeds its access key budget"
@@ -407,12 +462,17 @@ impl PrivateNovBatchStatePlan {
                 may_put: true,
                 may_delete: false,
             })
+            .chain(controller_reads.into_iter().map(|key| DeclaredAccess {
+                key,
+                may_put: false,
+                may_delete: false,
+            }))
             .collect();
         let batch = BatchPlan::new(context, transactions, declarations, budget)?;
         Ok((
             Self {
                 batch_commitment: batch.commitment(),
-                payments,
+                rows,
                 writes,
             },
             batch,
@@ -456,10 +516,12 @@ impl PrivateNovBatchStatePlan {
             "private NOV capture differs from the admitted ordered batch"
         );
         ensure!(
-            self.payments
-                .iter()
-                .all(|payment| payment.inputs == geometry.input_path_depths.len()
-                    && payment.outputs == usize::from(geometry.outputs)),
+            self.rows.iter().all(|row| match row {
+                PlannedRow::Payment(payment) =>
+                    payment.inputs == geometry.input_path_depths.len()
+                        && payment.outputs == usize::from(geometry.outputs),
+                PlannedRow::Grant(_) => true,
+            }),
             "private NOV payment does not match the authenticated proof profile"
         );
         let keys: Vec<_> = self
@@ -478,24 +540,40 @@ impl PrivateNovBatchStatePlan {
             .context("private NOV capture requires its immutable raw transaction rows")?;
         if input.plan().context().receipt_codec == b2_receipt_codec() {
             for raw in rows {
-                let transaction = PrivateNovTransactionV1::decode(raw, raw.len())?;
-                verifier.verify_b2(&transaction, fee_digest)?;
+                match PrivateNovRow::decode(raw, raw.len())? {
+                    PrivateNovRow::Payment(transaction) => {
+                        verifier.verify_b2(&transaction, fee_digest)?
+                    }
+                    PrivateNovRow::Grant(grant) => {
+                        let intent = &grant.intent;
+                        let controller = grant_controller(intent)?;
+                        let authority = read_account_authority_with(
+                            intent.chain_id,
+                            &intent.genesis,
+                            &controller,
+                            |key| input.read(key),
+                        )?;
+                        ensure!(authority.active && authority.current_spend_epoch == intent.epoch
+                            && authority.management_key_ref == intent.controller,
+                            "NOV B2 grant issuer is not the active controller at the certified parent");
+                        verifier.verify_b2_grant(&grant)?;
+                    }
+                }
             }
             let effects = input.stage(&self.writes)?;
             return Ok(ExecutedPrivatePayments {
                 effects,
-                payment_receipts: self
-                    .payments
-                    .into_iter()
-                    .map(|payment| payment.digest)
-                    .collect(),
+                payment_receipts: self.rows.into_iter().map(PlannedRow::digest).collect(),
             });
         }
         let proofs = self
-            .payments
+            .rows
             .iter()
             .enumerate()
             .map(|(index, payment)| {
+                let PlannedRow::Payment(payment) = payment else {
+                    anyhow::bail!("NOV B2 grant cannot use the legacy verification profile");
+                };
                 let raw = rows.get(index).context("private NOV proof row missing")?;
                 let proof = raw
                     .get(payment.proof_offset..)
@@ -507,11 +585,7 @@ impl PrivateNovBatchStatePlan {
         let effects = input.stage(&self.writes)?;
         Ok(ExecutedPrivatePayments {
             effects,
-            payment_receipts: self
-                .payments
-                .into_iter()
-                .map(|payment| payment.digest)
-                .collect(),
+            payment_receipts: self.rows.into_iter().map(PlannedRow::digest).collect(),
         })
     }
 }

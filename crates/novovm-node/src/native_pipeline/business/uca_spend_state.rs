@@ -166,6 +166,18 @@ pub(crate) fn account_write_declarations(
     )
 }
 
+pub(crate) fn account_read_declarations(
+    chain: u64,
+    genesis: &NodeHash,
+    account: &Account,
+) -> Result<Vec<DeclaredAccess>> {
+    record_pages::declarations(
+        &account_prefix(chain, genesis, account)?,
+        ACCOUNT_BYTES,
+        false,
+    )
+}
+
 pub(crate) fn authority_failure(
     intent: &AssetSpendIntentV3,
     parent: NodeHash,

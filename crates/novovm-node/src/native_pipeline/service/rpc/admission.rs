@@ -1031,7 +1031,7 @@ impl RpcLifecycle {
             // A peer cannot route proof-bearing input through legacy signature
             // admission while the private payment program has no proposal intake.
             if raw_transactions.first().is_some_and(|raw| {
-                novovm_protocol::private_nov::PrivateNovTransactionV1::has_wire_tag(raw)
+                novovm_protocol::private_nov_b2::PrivateNovRow::has_wire_tag(raw)
             }) {
                 self.gossip_rejected = self
                     .gossip_rejected

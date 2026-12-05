@@ -7,6 +7,9 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
+mod grant;
+pub use grant::{GrantIntent, SignedGrant, GRANT_CONTEXT};
+
 pub const SPEND_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-note-delegated-spend/v1";
 pub const PROOF_BYTES: usize = 28_736;
 pub const PUBLIC_BYTES: usize = 368;
@@ -26,6 +29,42 @@ pub enum NovB2Error {
     Payment,
     #[error("invalid NOV B2 one-time public key")]
     Key,
+}
+
+pub enum PrivateNovRow<'a> {
+    Payment(crate::private_nov::PrivateNovTransactionV1<'a>),
+    Grant(SignedGrant<'a>),
+}
+
+impl<'a> PrivateNovRow<'a> {
+    pub fn has_wire_tag(bytes: &[u8]) -> bool {
+        crate::private_nov::PrivateNovTransactionV1::has_wire_tag(bytes)
+            || SignedGrant::has_wire_tag(bytes)
+    }
+
+    pub fn decode(bytes: &'a [u8], max_bytes: usize) -> Result<Self> {
+        if SignedGrant::has_wire_tag(bytes) {
+            SignedGrant::decode(bytes, max_bytes).map(Self::Grant)
+        } else {
+            crate::private_nov::PrivateNovTransactionV1::decode(bytes, max_bytes)
+                .map(Self::Payment)
+                .map_err(|_| NovB2Error::Payment)
+        }
+    }
+
+    pub fn domain(&self) -> (u64, [u8; 32]) {
+        match self {
+            Self::Payment(row) => (row.public.chain_id, row.public.genesis),
+            Self::Grant(row) => (row.intent.chain_id, row.intent.genesis),
+        }
+    }
+
+    pub fn receipt_digest(&self) -> Result<[u8; 32]> {
+        match self {
+            Self::Payment(row) => row.public.digest().map_err(|_| NovB2Error::Payment),
+            Self::Grant(row) => Ok(Sha256::digest(row.intent.signing_bytes()?).into()),
+        }
+    }
 }
 
 pub fn statement(
@@ -100,10 +139,27 @@ pub fn grant_entry(
     one_time: &[u8; 32],
     salt: &[u8; 32],
 ) -> Result<(Vec<u8>, [u8; 32])> {
+    let commitment = grant_commitment(intent, note, one_time, salt)?;
+    Ok(grant::state_entry(
+        intent.chain_id,
+        &intent.genesis,
+        &intent.payer,
+        intent.authorization_epoch,
+        &intent.spend_key_ref,
+        &commitment,
+    ))
+}
+
+fn grant_commitment(
+    intent: &AssetSpendIntentV3,
+    note: &[u8; 32],
+    one_time: &[u8; 32],
+    salt: &[u8; 32],
+) -> Result<[u8; 32]> {
     if *salt == [0; 32] || *one_time == [0; 32] || one_time == &intent.spend_key_ref {
         return Err(NovB2Error::Grant);
     }
-    let commitment: [u8; 32] = Sha256::new()
+    Ok(Sha256::new()
         .chain_update(b"NOVOVM/asset/NOV-note-delegation/v1\0")
         .chain_update(intent.chain_id.to_be_bytes())
         .chain_update(intent.genesis)
@@ -115,24 +171,7 @@ pub fn grant_entry(
         .chain_update(one_time)
         .chain_update(salt)
         .finalize()
-        .into();
-    let key = [
-        b"novovm/asset/private-note-delegation/v1/".as_slice(),
-        &commitment,
-    ]
-    .concat();
-    let value = Sha256::new()
-        .chain_update(b"NOVOVM/asset/NOV-note-grant-issuer/v1\0")
-        .chain_update(intent.chain_id.to_be_bytes())
-        .chain_update(intent.genesis)
-        .chain_update((intent.payer.len() as u64).to_be_bytes())
-        .chain_update(&intent.payer)
-        .chain_update(intent.authorization_epoch.to_be_bytes())
-        .chain_update(intent.spend_key_ref)
-        .chain_update(&key)
-        .finalize()
-        .into();
-    Ok((key, value))
+        .into())
 }
 
 pub fn used_key_slot(public: &PrivateNovPublicInputsV1, public_key: &[u8]) -> Result<Vec<u8>> {

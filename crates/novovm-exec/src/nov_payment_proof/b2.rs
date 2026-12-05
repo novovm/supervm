@@ -6,7 +6,9 @@ use novovm_protocol::{
         PrivateNovFeePolicyV1, PrivateNovNoteWitnessV1, PrivateNovPaymentWitnessV1,
         PrivateNovPublicInputsV1, PrivateNovTransactionV1,
     },
-    private_nov_b2::{self, Authorization, MAX_PATH_DEPTH, PROOF_BYTES, SPEND_CONTEXT},
+    private_nov_b2::{
+        self, Authorization, SignedGrant, GRANT_CONTEXT, MAX_PATH_DEPTH, PROOF_BYTES, SPEND_CONTEXT,
+    },
     uca_spend::{
         AssetSpendAuthorityV3, AssetSpendIntentV3, MLDSA65_PUBLIC_KEY_BYTES,
         MLDSA65_SIGNATURE_BYTES,
@@ -38,7 +40,8 @@ impl NovPaymentProofSession {
 
     fn verify_b2_signature(
         &mut self,
-        statement: &[u8; 96],
+        statement: &[u8],
+        context: &[u8],
         key: &[u8],
         signature: &[u8],
     ) -> Result<()> {
@@ -54,10 +57,20 @@ impl NovPaymentProofSession {
             .verify(MldsaVerifyInput {
                 public_key: key,
                 message: statement,
-                context: SPEND_CONTEXT,
+                context,
                 signature,
             })?;
         Ok(())
+    }
+
+    pub fn verify_b2_grant(&mut self, grant: &SignedGrant<'_>) -> Result<()> {
+        self.require_b2()?;
+        self.verify_b2_signature(
+            &grant.signing_bytes()?,
+            GRANT_CONTEXT,
+            grant.public_key,
+            grant.signature,
+        )
     }
 
     /// Call only with a transaction captured under authenticated B2 rules.
@@ -72,6 +85,7 @@ impl NovPaymentProofSession {
             private_nov_b2::statement(&transaction.public, &fee_digest, authorization.public_key)?;
         self.verify_b2_signature(
             &statement,
+            SPEND_CONTEXT,
             authorization.public_key,
             authorization.signature,
         )?;
@@ -121,7 +135,12 @@ impl NovPaymentProofSession {
         let _checked = Zeroizing::new(public.checked_private_signing_bytes(intent, payment)?);
         let fee_digest = fee.digest(public.chain_id, &public.genesis, &public.effect_contract)?;
         let statement = private_nov_b2::statement(public, &fee_digest, approval.public_key)?;
-        self.verify_b2_signature(&statement, approval.public_key, approval.signature)?;
+        self.verify_b2_signature(
+            &statement,
+            SPEND_CONTEXT,
+            approval.public_key,
+            approval.signature,
+        )?;
 
         // Reserve the largest legal frame before copying any private opening.
         let mut witness = Zeroizing::new(Vec::with_capacity(1692));

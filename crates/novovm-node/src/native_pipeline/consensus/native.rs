@@ -52,7 +52,7 @@ fn application_input(message: &transport::Message) -> bool {
             // The live application owner does not admit private spends until
             // the certified private payment rules are connected to proposal intake.
             if raw_transactions.first().is_some_and(|raw| {
-                novovm_protocol::private_nov::PrivateNovTransactionV1::has_wire_tag(raw)
+                novovm_protocol::private_nov_b2::PrivateNovRow::has_wire_tag(raw)
             }) {
                 return false;
             }

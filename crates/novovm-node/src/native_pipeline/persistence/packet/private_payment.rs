@@ -8,6 +8,7 @@ use crate::native_pipeline::{
 };
 use novovm_exec::nov_payment_proof::NovPaymentProofSession;
 use novovm_protocol::private_nov::PrivateNovTransactionV1;
+use novovm_protocol::private_nov_b2::PrivateNovRow;
 
 /// Prepared proof-verified records. This archive grants no voting or finality
 /// capability and can be persisted through the store's existing atomic write.
@@ -106,12 +107,13 @@ impl RecoveredPrivatePaymentArchive {
         index: usize,
         max_transaction_bytes: usize,
     ) -> Result<Option<PrivateNovTransactionV1<'_>>> {
-        self.0
-            .raw_transactions()
-            .get(index)
-            .map(|raw| PrivateNovTransactionV1::decode(raw, max_transaction_bytes))
-            .transpose()
-            .map_err(Into::into)
+        let Some(raw) = self.0.raw_transactions().get(index) else {
+            return Ok(None);
+        };
+        match PrivateNovRow::decode(raw, max_transaction_bytes)? {
+            PrivateNovRow::Payment(payment) => Ok(Some(payment)),
+            PrivateNovRow::Grant(_) => Ok(None),
+        }
     }
 
     #[cfg(feature = "iroh-transport")]
@@ -130,13 +132,24 @@ impl RecoveredPrivatePaymentArchive {
         budget: PacketBudget,
     ) -> Result<()> {
         for raw in self.0.raw_transactions() {
-            let payment = PrivateNovTransactionV1::decode(raw, budget.max_transaction_bytes)?;
-            note_state::verify_private_nov_persisted_writes(
-                archive,
-                self.state_root(),
-                &payment,
-                self.context(),
-            )?;
+            match PrivateNovRow::decode(raw, budget.max_transaction_bytes)? {
+                PrivateNovRow::Payment(payment) => note_state::verify_private_nov_persisted_writes(
+                    archive,
+                    self.state_root(),
+                    &payment,
+                    self.context(),
+                )?,
+                PrivateNovRow::Grant(grant) => {
+                    use crate::native_pipeline::state::tree::read_state_value;
+                    let (key, value) = grant.intent.state_entry();
+                    ensure!(
+                        self.context().receipt_codec == note_state::b2_receipt_codec()
+                            && read_state_value(archive, self.state_root(), &key)?.as_deref()
+                                == Some(value.as_slice()),
+                        "reopened private NOV state is missing its B2 grant"
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -182,9 +195,14 @@ pub(super) fn validate_receipts(
     );
     for (index, receipt) in receipts.iter().enumerate() {
         let raw = plan.canonical_transaction(index)?;
-        let payment = PrivateNovTransactionV1::decode(raw.as_ref(), budget.max_transaction_bytes)?;
+        let row = PrivateNovRow::decode(raw.as_ref(), budget.max_transaction_bytes)?;
         ensure!(
-            receipt.as_slice() == payment.public.digest()?,
+            !matches!(&row, PrivateNovRow::Grant(_))
+                || plan.context().receipt_codec == note_state::b2_receipt_codec(),
+            "NOV B2 grant cannot carry a legacy receipt"
+        );
+        ensure!(
+            receipt.as_slice() == row.receipt_digest()?,
             "private payment receipt does not match the ordered body"
         );
     }

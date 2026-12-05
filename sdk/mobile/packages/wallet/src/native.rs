@@ -128,6 +128,63 @@ pub struct VerifiedWalletPrivatePayment {
     payment_digest: [u8; 32],
 }
 
+/// Prepare an offline, owner-signed authorization for the same hidden note
+/// and one-time key that will be used in B2 proving after finalization.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_approved_private_b2_grant(
+    resolver: &mut InstalledNovRecipientState,
+    verifier: &mut NovPaymentProofSession,
+    public: &PrivateNovPublicInputsV1,
+    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    approved: &ApprovedPayment,
+    payment: &novovm_protocol::private_nov::PrivateNovPaymentWitnessV1<'_>,
+    one_time_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+    grant_salt: &[u8; 32],
+    sign: impl FnOnce(
+        &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        &'static [u8],
+        &[u8],
+    ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
+) -> Result<Vec<u8>> {
+    use novovm_protocol::private_nov_b2::{GrantIntent, SignedGrant, GRANT_CONTEXT};
+
+    verifier.require_b2()?;
+    let (rules, activation) = profile;
+    anyhow::ensure!(
+        rules.uses_halo2_b2(),
+        "verified payment rules do not select NOV B2"
+    );
+    let (controller, public_key) = approved.spend_identity();
+    let public_key = <&[u8; MLDSA65_PUBLIC_KEY_BYTES]>::try_from(public_key)
+        .context("NOV B2 controller does not use an ML-DSA-65 public key")?;
+    let [note] = payment.consumed else {
+        anyhow::bail!("NOV B2 grant requires one consumed note");
+    };
+    resolver.read_private_spend_proof_paths(
+        public,
+        controller,
+        payment.consumed,
+        rules,
+        activation,
+    )?;
+    let intent = GrantIntent::for_payment(
+        public,
+        controller,
+        &note.output.note_commitment,
+        one_time_key,
+        grant_salt,
+    )?;
+    let message = intent.signing_bytes()?;
+    let signature = Zeroizing::new(sign(public_key, GRANT_CONTEXT, &message)?);
+    let grant = SignedGrant {
+        intent,
+        public_key,
+        signature: &signature,
+    };
+    verifier.verify_b2_grant(&grant)?;
+    Ok(grant.encode()?)
+}
+
 impl VerifiedWalletPrivatePayment {
     pub fn into_parts(self) -> (Vec<u8>, [u8; 32]) {
         (self.transaction, self.payment_digest)

@@ -2,7 +2,7 @@
 //! Session/sequence provide only a bounded replay hint, never durable identity.
 use super::*;
 use crate::native_pipeline::persistence::PacketBudget;
-use novovm_protocol::private_nov::PrivateNovTransactionV1;
+use novovm_protocol::private_nov_b2::PrivateNovRow;
 
 const VERSION: u16 = 1;
 const FIXED_BYTES: usize = PREFIX_BYTES + 2 + 8 + 32 + 32 + 8 + 32 + 32 + 8 + 4;
@@ -50,7 +50,7 @@ pub(super) fn append(
     );
     let private = raw
         .first()
-        .is_some_and(|row| PrivateNovTransactionV1::has_wire_tag(row));
+        .is_some_and(|row| PrivateNovRow::has_wire_tag(row));
     let mut bytes = 0usize;
     for tx in raw {
         validate_row(tx, scope, limits, private)?;
@@ -123,7 +123,7 @@ pub(super) fn decode(reader: &mut Reader<'_>, limits: DecodeLimits) -> Result<Me
     let mut private = None;
     for _ in 0..count {
         let tx = scan.blob(limits.body_bytes)?;
-        let private = *private.get_or_insert_with(|| PrivateNovTransactionV1::has_wire_tag(tx));
+        let private = *private.get_or_insert_with(|| PrivateNovRow::has_wire_tag(tx));
         validate_row(tx, &scope, limits, private)?;
         bytes = bytes
             .checked_add(tx.len())
@@ -151,16 +151,16 @@ fn validate_row(
     private: bool,
 ) -> Result<()> {
     ensure!(
-        PrivateNovTransactionV1::has_wire_tag(row) == private,
+        PrivateNovRow::has_wire_tag(row) == private,
         "private NOV and other application inputs must use separate envelopes"
     );
     if private {
         let max_bytes = PacketBudget::default()
             .max_transaction_bytes
             .min(limits.body_bytes);
-        let payment = PrivateNovTransactionV1::decode(row, max_bytes)?;
+        let input = PrivateNovRow::decode(row, max_bytes)?;
         ensure!(
-            payment.public.chain_id == scope.chain_id && payment.public.genesis == scope.genesis,
+            input.domain() == (scope.chain_id, scope.genesis),
             "private NOV payment differs from the input envelope's chain"
         );
     } else {

@@ -558,12 +558,18 @@ fn raw_row_fits(row: &[u8], limits: DecodeLimits, allow_origin_claim: bool) -> b
 
 fn body_row_fits(row: &[u8], context: &BatchContext, limits: DecodeLimits) -> bool {
     use crate::native_pipeline::{
-        business::{nov_privacy::note_state::is_payment_profile, uca_registration},
+        business::{
+            nov_privacy::note_state::{b2_receipt_codec, is_payment_profile},
+            uca_registration,
+        },
         persistence::PacketBudget,
     };
-    let tagged = novovm_protocol::private_nov::PrivateNovTransactionV1::has_wire_tag(row);
+    use novovm_protocol::private_nov_b2::{PrivateNovRow, SignedGrant};
+    let tagged = PrivateNovRow::has_wire_tag(row);
     if is_payment_profile(context) {
-        tagged && row.len() <= PacketBudget::default().max_transaction_bytes
+        tagged
+            && row.len() <= PacketBudget::default().max_transaction_bytes
+            && (!SignedGrant::has_wire_tag(row) || context.receipt_codec == b2_receipt_codec())
     } else {
         !tagged
             && raw_row_fits(
