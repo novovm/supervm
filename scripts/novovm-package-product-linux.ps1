@@ -59,6 +59,15 @@ function Assert-PlainPackagePath([string]$Path, [switch]$Tree, [switch]$AllowFil
   }
 }
 
+function Assert-AoemB2WalletReleaseScope([string]$Core) {
+  Assert-PlainPackagePath $Core
+  $binary = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($Core))
+  if (!$binary.Contains('aoem-nov-b2-wallet-production-disabled-v1') -or
+      $binary.Contains('aoem-nov-b2-wallet-qualification-only-v1')) {
+    throw 'NOVOVM release requires a B2 verification-only AOEM core.'
+  }
+}
+
 function Get-VerifiedAoemInventorySha256([string]$PlatformRoot, [string]$CorePath) {
   $PlatformRoot = [IO.Path]::GetFullPath($PlatformRoot)
   Assert-PlainPackagePath $PlatformRoot -Tree
@@ -81,6 +90,11 @@ function Get-VerifiedAoemInventorySha256([string]$PlatformRoot, [string]$CorePat
   if (!$expected.ContainsKey($CorePath) -or !$expected.ContainsKey('manifest.json')) {
     throw 'AOEM platform checksum inventory must cover the core and platform manifest.'
   }
+  $platformManifest = Get-Content -LiteralPath (Join-Path $PlatformRoot 'manifest.json') -Raw | ConvertFrom-Json -AsHashtable
+  if ($platformManifest.nov_b2_wallet_release_status -cne 'aoem-nov-b2-wallet-production-disabled-v1') {
+    throw 'AOEM platform manifest lacks the NOV B2 wallet release gate.'
+  }
+  Assert-AoemB2WalletReleaseScope (Join-Path $PlatformRoot $CorePath)
   $files = @(Get-ChildItem -LiteralPath $PlatformRoot -File -Recurse -Force |
     Where-Object { $_.FullName -cne (Join-Path $PlatformRoot $tableName) })
   if ($files.Count -ne $expected.Count) {
@@ -276,6 +290,7 @@ function Publish-ProfileFromVerifiedBase(
       $manifest.aoem_runtime.path -cne $core -or !$manifest.aoem_runtime.verification_qualified) {
     throw 'Profile issuance requires a standard base manifest for the selected target with qualified AOEM.'
   }
+  Assert-AoemB2WalletReleaseScope (Join-Path $Base $core)
 
   $entries = @{}
   foreach ($entry in $manifest.artifacts) {
