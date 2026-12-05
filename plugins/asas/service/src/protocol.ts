@@ -1,4 +1,5 @@
 import { z } from 'zod';
+export { ClaudeHookCondition, claudeHookConditionMatches } from './claude-hook-condition';
 
 export const VERSION = 2;
 export const MAX_BYTES = 1024 * 1024;

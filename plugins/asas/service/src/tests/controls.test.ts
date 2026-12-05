@@ -11,9 +11,27 @@ import { Application } from '../application';
 import { TaskInput, EngineControls, CLAUDE_ATTACHMENT_BYTES } from '../protocol';
 import { nativeLifecyclePrefix, projectLifecycleHooks } from '../claude-native-hooks';
 import { SubagentEvents } from '../claude-subagents';
+import { modelHookPrefix, nativeModelHooks, readModelHooks } from '../claude-model-hooks';
 
 const input = (): TaskInput => ({ id: randomUUID(), sessionId: randomUUID(), projectId: 'a'.repeat(64),
   engine: 'claude', model: 'fixture', mode: 'develop', prompt: 'Protocol fixture, no model inference' });
+test('Claude runs a model hook only for the admitted tool input matching its condition', async () => {
+  const definitions = readModelHooks(modelHookPrefix + JSON.stringify([{ event: 'PreToolUse', type: 'prompt', prompt: 'Review this change',
+    matcher: 'Bash', if: 'Bash(node --test*)', timeout: 2, onFailure: 'continue' }]));
+  const signal = new AbortController().signal;
+  let queries = 0;
+  const hook = nativeModelHooks(definitions, { query: () => { queries++; throw Error('Fixture excludes inference'); },
+    cwd: 'unused', session: 'model-hook', model: 'fixture', readTools: new Set(), signal,
+    allowProjectRead: () => false, mcp: () => ({}), report: async () => {}, usage: async () => {} },
+    event => event.hook_event_name === 'PreToolUse' && event.tool_name === 'mcp__project__command_run')!.PreToolUse![0].hooks[0];
+  const check = (tool_name: string, args: string[]) => hook({ hook_event_name: 'PreToolUse', tool_name,
+    tool_input: { command: 'node', args }, tool_use_id: 'call', session_id: 'model-hook', cwd: '', transcript_path: '' }, 'call', { signal });
+  await check('mcp__project__command_run', ['--version']);
+  await check('mcp__unauthorized__command_run', ['--test']);
+  assert.equal(queries, 0);
+  await check('mcp__project__command_run', ['--test', 'project.test.js']);
+  assert.equal(queries, 1);
+});
 test('Claude subagent events bind progress and final output to the actual Agent call', async () => {
   const projected: unknown[] = [];
   const tracker = new SubagentEvents(async value => { projected.push(value); });

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { ClaudeUsage } from './claude-usage';
 import { isolatedClaudeOptions } from './controls';
 import type { TokenCounts } from './protocol';
+import { ClaudeHookCondition, claudeHookConditionMatches } from './claude-hook-condition';
 import type { HookCallback, HookInput, HookJSONOutput, Options, Query } from '@anthropic-ai/claude-agent-sdk' with { 'resolution-mode': 'import' };
 
 const events = ['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure',
@@ -10,6 +11,7 @@ const config = z.array(z.object({
   event: z.enum(events), matcher: z.string().max(200), type: z.enum(['prompt', 'agent']),
   prompt: z.string().min(1).max(4000), timeout: z.number().positive().max(120),
   onFailure: z.enum(['block', 'continue']), model: z.string().min(1).max(200).optional(), continueOnBlock: z.boolean().optional(),
+  if: ClaudeHookCondition.optional(),
 }).strict()).max(20);
 type Definition = z.infer<typeof config>[number];
 export const modelHookPrefix = 'Project model hooks v1: ';
@@ -45,6 +47,13 @@ function matches(matcher: string, input: HookInput) {
   return matcher.split('|').some(pattern => selectors.some(selector => selector === pattern ||
     (pattern.endsWith('.*') && selector.startsWith(pattern.slice(0, -2))) ||
     (pattern.endsWith('*') && selector.startsWith(pattern.slice(0, -1)))));
+}
+
+function matchesCondition(hook: Definition, input: HookInput) {
+  if (!hook.if) return true;
+  if (!('tool_name' in input) || !('tool_input' in input) || !input.tool_name) return false;
+  return claudeHookConditionMatches(hook.if, input.tool_name.replace(/^mcp__project__/, ''),
+    name => matches(name, input), input.tool_input);
 }
 
 async function evaluate(hook: Definition, input: HookInput, runtime: Runtime, callbackSignal: AbortSignal, key: number) {
@@ -113,7 +122,7 @@ export function nativeModelHooks(definitions: Definition[], runtime: Runtime, pe
     if (!candidates.length) continue;
     const callback: HookCallback = async (input, _tool, { signal }) => {
       if (!permitInput(input) || ('stop_hook_active' in input && input.stop_hook_active)) return {};
-      for (const hook of candidates.filter(item => matches(item.matcher, input))) {
+      for (const hook of candidates.filter(item => matches(item.matcher, input) && matchesCondition(item, input))) {
         let result;
         try { result = await evaluate(hook, input, runtime, signal, ++sequence); }
         catch {
