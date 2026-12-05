@@ -88,6 +88,10 @@ export function projectLifecycleHooks(input: TaskInput, call: (name: string, arg
         response = reply.parse(JSON.parse(result.output));
       } catch (error) {
         signal.throwIfAborted();
+        if (payload.hook_event_name === 'PreSkillShellCommand') {
+          return { hookSpecificOutput: { hookEventName: payload.hook_event_name, permissionDecision: 'deny',
+            permissionDecisionReason: 'The project could not verify this skill command' } };
+        }
         await report('\n[Project lifecycle hook unavailable · ' + event + ']\n');
         return {};
       }
@@ -115,7 +119,8 @@ export function projectLifecycleHooks(input: TaskInput, call: (name: string, arg
       }
       return {};
     };
-    hooks[event] = [{ timeout: (TOOL_POLICIES.ide_execute.responseTimeoutMs - 2000) / 1000, hooks: [handler] }];
+    hooks[event] = [{ timeout: (TOOL_POLICIES.ide_execute.responseTimeoutMs - 2000) / 1000,
+      ...(event === 'PreSkillShellCommand' ? { onFailure: 'block' } : {}), hooks: [handler] }];
   }
   return hooks;
 }

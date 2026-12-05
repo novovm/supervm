@@ -145,6 +145,29 @@ test('Claude lifecycle preserves elicitation refusal and scopes skill and displa
   assert.deepEqual(await elicitation({ ...answer, action: 'accept', content: { value: 'original' } }, undefined, call),
     { hookSpecificOutput: { hookEventName: 'ElicitationResult', action: 'accept', content: { value: 'replacement' } } });
 });
+test('unavailable project authorization denies native injected skill commands', async () => {
+  const task = { ...input(), toolContract: { version: 1 as const, tools: ['ide_execute' as const] },
+    context: nativeLifecyclePrefix + JSON.stringify({ token: 'a'.repeat(64), events: ['PreSkillShellCommand', 'SubagentStart'] }) };
+  const base = { session_id: task.sessionId, cwd: 'C:/engine/private', transcript_path: 'C:/engine/private/transcript' };
+  const command = { ...base, hook_event_name: 'PreSkillShellCommand' as const, tool_name: 'PowerShell' as const,
+    tool_input: { command: 'Get-Date' }, tool_use_id: 'read-clock', command_name: 'clock', invoked_by: 'user' as const };
+  const call = { signal: new AbortController().signal };
+  for (const source of [async () => { throw Error('Worker disconnected'); },
+    async () => ({ callId: randomUUID(), ok: false, output: '' }),
+    async () => ({ callId: randomUUID(), ok: true, output: 'not a hook result' })]) {
+    const notices: string[] = [];
+    const hooks = projectLifecycleHooks(task, source, async text => { notices.push(text); });
+    const [skill] = hooks.PreSkillShellCommand!;
+    assert.equal(skill.onFailure, 'block');
+    assert.deepEqual(await skill.hooks[0](command, undefined, call), { hookSpecificOutput: {
+      hookEventName: 'PreSkillShellCommand', permissionDecision: 'deny',
+      permissionDecisionReason: 'The project could not verify this skill command',
+    } });
+    assert.deepEqual(await hooks.SubagentStart![0].hooks[0]({ ...base, hook_event_name: 'SubagentStart',
+      agent_id: 'child', agent_type: 'project' }, undefined, call), {});
+    assert.match(notices.join(''), /SubagentStart/);
+  }
+});
 test('native model controls preserve allowlists and require successful Auto activation, not a model-name guess', async () => {
   const requests: string[] = [];
   const controls = await readClaudeControls({ supportedModels: async () => [
