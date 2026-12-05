@@ -9,9 +9,30 @@ import { cachedControls, readClaudeControls, readCodexControls, isolatedClaudeOp
 import { claudeTaskControls, claudeEngine } from '../claude';
 import { Application } from '../application';
 import { TaskInput, EngineControls, CLAUDE_ATTACHMENT_BYTES } from '../protocol';
+import { nativeLifecyclePrefix, projectLifecycleHooks } from '../claude-native-hooks';
 
 const input = (): TaskInput => ({ id: randomUUID(), sessionId: randomUUID(), projectId: 'a'.repeat(64),
   engine: 'claude', model: 'fixture', mode: 'develop', prompt: 'Protocol fixture, no model inference' });
+test('Claude lifecycle bridge can block project config reload and preserves managed policy', async () => {
+  const token = 'a'.repeat(64);
+  const task = { ...input(), toolContract: { version: 1 as const, tools: ['ide_execute' as const] },
+    context: nativeLifecyclePrefix + JSON.stringify({ token, events: ['ConfigChange', 'PostToolBatch'] }) };
+  const captured: unknown[] = [];
+  const hooks = projectLifecycleHooks(task, async (_tool, args) => {
+    captured.push(args);
+    return { callId: randomUUID(), ok: true, output: JSON.stringify({ blocked: true, reason: 'fixture decision' }) };
+  }, async () => {});
+  const base = { session_id: task.sessionId, cwd: 'C:/engine/private', transcript_path: 'C:/engine/private/transcript' };
+  const signal = new AbortController().signal;
+  const config = hooks.ConfigChange![0].hooks[0];
+  const reload = (source: 'project_settings' | 'policy_settings') => config({
+    ...base, hook_event_name: 'ConfigChange', source, file_path: 'C:/engine/private/settings.json',
+  }, undefined, { signal });
+  assert.deepEqual(await reload('project_settings'), { decision: 'block', reason: 'fixture decision' });
+  assert.deepEqual(await reload('policy_settings'), {});
+  assert.deepEqual(captured[0], { request: { tool: 'project_native_lifecycle_v1', token, event: 'ConfigChange',
+    selector: 'project_settings', data: { source: 'project_settings' } } });
+});
 test('native model controls preserve allowlists and require successful Auto activation, not a model-name guess', async () => {
   const requests: string[] = [];
   const controls = await readClaudeControls({ supportedModels: async () => [

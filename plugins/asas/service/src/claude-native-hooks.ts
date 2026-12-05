@@ -1,10 +1,9 @@
 import { z } from 'zod';
 import type { HookCallback, HookInput, Options } from '@anthropic-ai/claude-agent-sdk' with { 'resolution-mode': 'import' };
-import { TOOL_POLICIES, type TaskInput, type ToolResult } from './protocol';
+import { CLAUDE_LIFECYCLE_EVENTS as events, TOOL_POLICIES, type TaskInput, type ToolResult } from './protocol';
 
 export const nativeLifecycleTool = 'project_native_lifecycle_v1';
 export const nativeLifecyclePrefix = 'Project native lifecycle v1: ';
-const events = ['PreCompact', 'PostCompact', 'SubagentStart', 'SubagentStop', 'TaskCreated', 'TaskCompleted', 'TeammateIdle'] as const;
 type Event = typeof events[number];
 const subscription = z.object({ token: z.string().regex(/^[a-f0-9]{64}$/), events: z.array(z.enum(events)).min(1).max(events.length) }).strict();
 const reply = z.object({ ran: z.boolean().optional(), blocked: z.literal(true).optional(), reason: z.string().max(2000).optional(),
@@ -19,7 +18,25 @@ const allowedFields: Record<Event, string[]> = {
   TaskCreated: teamFields,
   TaskCompleted: teamFields,
   TeammateIdle: teamFields,
+  Setup: ['trigger'],
+  Notification: ['notification_type', 'title', 'message'],
+  PostToolBatch: [],
+  ConfigChange: ['source'],
+  InstructionsLoaded: ['memory_type', 'load_reason'],
+  UserPromptExpansion: ['expansion_type', 'command_name', 'command_source', 'command_args', 'prompt'],
+  PreModelSwitch: ['from_model', 'to_model', 'source'],
+  PostModelSwitch: ['from_model', 'to_model', 'source'],
+  Elicitation: ['mcp_server_name', 'message', 'mode', 'elicitation_id'],
+  ElicitationResult: ['mcp_server_name', 'mode', 'elicitation_id', 'action'],
+  CwdChanged: [],
+  DirectoryAdded: ['source'],
+  FileChanged: ['event'],
+  WorktreeCreate: ['name'],
+  WorktreeRemove: [],
+  MessageDisplay: ['turn_id', 'message_id', 'delta', 'final', 'index'],
 };
+const blockingEvents = new Set<Event>(['PreCompact', 'SubagentStop', 'TaskCreated', 'TaskCompleted', 'TeammateIdle',
+  'ConfigChange', 'PreModelSwitch', 'PostToolBatch', 'UserPromptExpansion']);
 
 export function nativeLifecycleCall(name: string, args: unknown) {
   if (name !== 'ide_execute' || !args || typeof args !== 'object') return false;
@@ -37,13 +54,20 @@ export function projectLifecycleHooks(input: TaskInput, call: (name: string, arg
     const handler: HookCallback = async (payload: HookInput, _callId, { signal }) => {
       if (payload.hook_event_name !== event) return {};
       signal.throwIfAborted();
-      const data: Record<string, string | boolean | null> = {};
+      const data: Record<string, string | boolean | number | null> = {};
       for (const [key, value] of Object.entries(payload)) {
         if (!allowedFields[event].includes(key)) continue;
         if (typeof value === 'string') data[key] = value.slice(0, 12000);
         else if (typeof value === 'boolean' || value === null) data[key] = value;
+        else if (typeof value === 'number' && Number.isSafeInteger(value)) data[key] = value;
       }
-      const selector = String(data.trigger ?? data.agent_type ?? '').slice(0, 200);
+      if (payload.hook_event_name === 'PostToolBatch') {
+        data.tool_calls = JSON.stringify(payload.tool_calls.slice(0, 64).map(tool => ({
+          tool_name: tool.tool_name.slice(0, 200), tool_use_id: tool.tool_use_id.slice(0, 160),
+        }))).slice(0, 12000);
+      }
+      const selector = String(data.trigger ?? data.agent_type ?? data.notification_type ?? data.source ??
+        data.load_reason ?? data.mcp_server_name ?? data.command_name ?? '').slice(0, 200);
       let response;
       try {
         const result = await call('ide_execute', { request: { tool: nativeLifecycleTool, token, event, selector, data } });
@@ -55,11 +79,11 @@ export function projectLifecycleHooks(input: TaskInput, call: (name: string, arg
         await report('\n[Project lifecycle hook unavailable · ' + event + ']\n');
         return {};
       }
-      if (response.blocked && event !== 'PostCompact' && event !== 'SubagentStart') {
+      if (response.blocked && blockingEvents.has(event) && !(event === 'ConfigChange' && data.source === 'policy_settings')) {
         return { decision: 'block', reason: response.reason || 'The project hook rejected this operation' };
       }
-      if (event === 'SubagentStart' && response.context)
-        return { hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: response.context } };
+      if (response.context && (event === 'SubagentStart' || event === 'PostToolBatch' || event === 'Notification' || event === 'Setup'))
+        return { hookSpecificOutput: { hookEventName: event, additionalContext: response.context } };
       return {};
     };
     hooks[event] = [{ timeout: (TOOL_POLICIES.ide_execute.responseTimeoutMs - 2000) / 1000, hooks: [handler] }];
