@@ -503,6 +503,58 @@ impl InstalledNovRecipientState {
         read_private_nov_spend_proof_paths(&self.nodes, public, intent, consumed, geometry)
     }
 
+    /// Resolve the note and its anonymous B2 grant at the same verified parent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_private_b2_spend_paths(
+        &mut self,
+        public: &PrivateNovPublicInputsV1,
+        intent: &AssetSpendIntentV3,
+        consumed: &[PrivateNovNoteWitnessV1<'_>],
+        public_key: &[u8],
+        salt: &[u8; 32],
+        rules: &PrivateNovPaymentRules<'_>,
+        activation: &BusinessActivationConfig,
+    ) -> Result<(
+        CertifiedNovSpendPaths,
+        Vec<novovm_exec::nov_payment_proof::NovWalletPathBranch>,
+    )> {
+        use crate::native_pipeline::state::tree::{read_state_membership_v1, read_state_value};
+        use novovm_exec::nov_payment_proof::NovWalletPathBranch;
+        use novovm_protocol::{private_nov_b2, uca_spend::spend_key_ref_v1};
+
+        ensure!(
+            rules.uses_halo2_b2(),
+            "verified payment rules do not select NOV B2"
+        );
+        let paths =
+            self.read_private_spend_proof_paths(public, intent, consumed, rules, activation)?;
+        let note = consumed.first().context("NOV B2 input note missing")?;
+        let key_ref = spend_key_ref_v1(public_key)?;
+        let spent = private_nov_b2::used_key_slot(public, public_key)?;
+        ensure!(
+            read_state_value(&self.nodes, public.anchor_state_root, &spent)?.is_none(),
+            "NOV B2 one-time key already used"
+        );
+        let (key, value) =
+            private_nov_b2::grant_entry(intent, &note.output.note_commitment, &key_ref, salt)?;
+        let grant = read_state_membership_v1(&self.nodes, public.anchor_state_root, &key, &value)?
+            .context("NOV B2 anonymous authorization is absent from the verified parent")?;
+        ensure!(
+            grant.len() <= usize::from(private_nov_b2::MAX_PATH_DEPTH),
+            "NOV B2 grant path exceeds the fixed proof profile"
+        );
+        let grant = grant
+            .into_iter()
+            .map(|branch| {
+                Ok(NovWalletPathBranch {
+                    bit: branch.bit.try_into()?,
+                    sibling: branch.sibling,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((paths, grant))
+    }
+
     /// Run before asking a wallet to sign. The approval is bound to the same
     /// original-chain parent and effect contract that the proof will use.
     pub fn verify_private_spend_profile(

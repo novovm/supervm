@@ -4,7 +4,9 @@ use anyhow::{ensure, Context, Result};
 use novovm_protocol::native_query::MAX_ARCHIVE_PROOF_BYTES;
 use sha2::{Digest, Sha256};
 
+mod b2;
 mod wallet;
+pub use b2::NovB2WalletApproval;
 pub use wallet::{NovWalletInputPath, NovWalletPathBranch, NovWalletProofWitness};
 
 const SEMANTIC: &[u8] = b"compute.zk.nov_payment_verify_v1";
@@ -37,16 +39,25 @@ pub struct NovPaymentProofSession {
     runtime: AoemExecSession,
     sequence: u64,
     batch_verification: bool,
+    b2_available: bool,
+    b2_runtime: std::sync::Arc<crate::AoemDyn>,
+    b2_signature: Option<crate::pq_signature::OwnedMldsaVerifier>,
 }
 
 impl NovPaymentProofSession {
     pub fn new(facade: &AoemExecFacade) -> Result<Self> {
+        let capabilities = facade.capabilities_json().ok();
         Ok(Self {
             runtime: facade.create_session()?,
             sequence: 0,
-            batch_verification: facade.capabilities_json().is_ok_and(|capabilities| {
+            batch_verification: capabilities.as_ref().is_some_and(|capabilities| {
                 capabilities["compute_zk_nov_payment_verify_v1_batch"].as_bool() == Some(true)
             }),
+            b2_available: capabilities.as_ref().is_some_and(|capabilities| {
+                capabilities["compute_zk_nov_payment_b2_frame_v1"].as_bool() == Some(true)
+            }),
+            b2_runtime: std::sync::Arc::clone(&facade.dynlib),
+            b2_signature: None,
         })
     }
 

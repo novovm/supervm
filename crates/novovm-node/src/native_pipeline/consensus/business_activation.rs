@@ -49,6 +49,8 @@ pub struct PrivateNovPaymentActivationProfileV1 {
     pub input_path_depths: Vec<u16>,
     pub outputs: u8,
     pub controller_depths: [u16; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub halo2_b2: bool,
 }
 
 impl PrivateNovPaymentActivationProfileV1 {
@@ -57,7 +59,7 @@ impl PrivateNovPaymentActivationProfileV1 {
             self.fee_vault.as_bytes().iter().any(|byte| *byte != 0),
             "private NOV fee vault must identify an explicit account"
         );
-        PrivateNovPaymentRules::new(
+        PrivateNovPaymentRules::with_proof_suite(
             policy,
             &self.fee_vault,
             novovm_exec::nov_payment_proof::NovPaymentVerificationGeometry {
@@ -67,6 +69,7 @@ impl PrivateNovPaymentActivationProfileV1 {
                 outputs: self.outputs,
                 controller_depths: self.controller_depths,
             },
+            self.halo2_b2,
         )
     }
 }
@@ -179,7 +182,7 @@ pub(crate) fn private_payment_business_rules(
         program: payment_program_id(),
         semantic_version: PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION,
         effects: payment.effect_contract(),
-        receipts: payment_receipt_codec(),
+        receipts: payment.receipt_codec(),
     }
 }
 

@@ -4,7 +4,9 @@ use crate::{
     prove_local_private_payment, AssetSpendIntentV3, LocalPrivateNovWitness, PrivateNovProofPaths,
 };
 use anyhow::{anyhow, Context, Result};
-use novovm_exec::nov_payment_proof::NovPaymentProofSession;
+use novovm_exec::nov_payment_proof::{
+    NovB2WalletApproval, NovPaymentProofSession, NovWalletInputPath,
+};
 use novovm_exec::uca_spend::SignatureCheckedAssetSpendV3;
 use novovm_node::native_pipeline::{
     business::nov_privacy::note_state::PrivateNovPaymentRules,
@@ -199,6 +201,96 @@ pub fn finish_approved_private_payment(
     sessions
         .verifier
         .verify(geometry, payment_digest, policy_digest, encoded.proof)?;
+    Ok(VerifiedWalletPrivatePayment {
+        transaction,
+        payment_digest,
+    })
+}
+
+/// Complete a B2 payment using a one-time key and a grant already present at
+/// the authenticated parent. As with the legacy entry, the signer keeps custody.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_approved_private_payment_b2(
+    resolver: &mut InstalledNovRecipientState,
+    sessions: PrivatePaymentProofSessions<'_>,
+    public: PrivateNovPublicInputsV1,
+    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    approved: ApprovedPayment,
+    witness: &LocalPrivateNovWitness<'_>,
+    one_time_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+    grant_salt: &[u8; 32],
+    sign: impl FnOnce(
+        &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        &'static [u8],
+        &[u8],
+    ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
+) -> Result<VerifiedWalletPrivatePayment> {
+    use novovm_protocol::private_nov_b2;
+    let (rules, activation) = profile;
+    sessions.prover.require_b2()?;
+    sessions.verifier.require_b2()?;
+    let (intent, _) = approved.spend_identity();
+    let payment = witness.payment;
+    let (paths, grant_path) = resolver.read_private_b2_spend_paths(
+        &public,
+        intent,
+        payment.consumed,
+        one_time_key,
+        grant_salt,
+        rules,
+        activation,
+    )?;
+    let (_, fee) = rules.wallet_parameters(&public)?;
+    fee.check_allocations(intent.amount, payment.fee_outputs)?;
+    // Check local openings and the approved spend before asking for a signature.
+    let _checked = Zeroizing::new(public.checked_private_signing_bytes(intent, payment)?);
+    let note = payment
+        .consumed
+        .first()
+        .context("verified B2 input missing")?;
+    let nullifier_key =
+        witness
+            .viewing_key
+            .nullifier_key(public.chain_id, &public.genesis, &note.opening.owner)?;
+    anyhow::ensure!(
+        payment.input_nullifier_keys.first().copied() == Some(&*nullifier_key),
+        "NOV B2 viewing key differs from the approved input"
+    );
+    let seed = witness.viewing_key.protected_seed();
+    let fee_digest = fee.digest(public.chain_id, &public.genesis, &public.effect_contract)?;
+    let statement = private_nov_b2::statement(&public, &fee_digest, one_time_key)?;
+    let signature = Zeroizing::new(sign(
+        one_time_key,
+        private_nov_b2::SPEND_CONTEXT,
+        &statement,
+    )?);
+    let proof = sessions.prover.prove_b2(
+        &public,
+        fee,
+        &NovB2WalletApproval {
+            intent,
+            public_key: one_time_key,
+            signature: &signature,
+            grant_salt,
+            grant_path: &grant_path,
+        },
+        payment,
+        &NovWalletInputPath {
+            nullifier_seed: &seed,
+            state_path: paths
+                .notes
+                .first()
+                .context("verified B2 note path missing")?,
+        },
+        paths.controller_recovery,
+        &paths.controller_length,
+        &paths.controller_page,
+    )?;
+    let maximum = PacketBudget::default().max_transaction_bytes;
+    let transaction = approved.assemble_private_payment(public, payment, &proof, maximum)?;
+    let encoded = PrivateNovTransactionV1::decode(&transaction, maximum)?;
+    sessions.verifier.verify_b2(&encoded, fee_digest)?;
+    let payment_digest = encoded.public.digest()?;
     Ok(VerifiedWalletPrivatePayment {
         transaction,
         payment_digest,

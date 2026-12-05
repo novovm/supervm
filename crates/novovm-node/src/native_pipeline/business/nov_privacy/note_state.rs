@@ -29,6 +29,7 @@ use novovm_protocol::private_nov::{
     PrivateNovFeePolicyV1, PrivateNovNoteWitnessV1, PrivateNovPublicInputsV1,
     PrivateNovTransactionV1,
 };
+use novovm_protocol::private_nov_b2::{self, Authorization, MAX_PATH_DEPTH};
 use novovm_protocol::uca_spend::{AssetSpendAuthorityV3, AssetSpendIntentV3};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -41,9 +42,14 @@ pub fn payment_receipt_codec() -> NodeHash {
     Sha256::digest(b"novovm/native-nov/private-note-payment-receipt/v1\0").into()
 }
 
+fn b2_receipt_codec() -> NodeHash {
+    Sha256::digest(b"novovm/native-nov/private-note-payment-receipt/halo2-b2-k15/v1\0").into()
+}
+
 pub(crate) fn is_payment_profile(context: &BatchContext) -> bool {
     context.business_program == payment_program_id()
-        && context.receipt_codec == payment_receipt_codec()
+        && (context.receipt_codec == payment_receipt_codec()
+            || context.receipt_codec == b2_receipt_codec())
 }
 
 /// Resolved rules for the private payment program. The authenticated execution
@@ -52,6 +58,7 @@ pub struct PrivateNovPaymentRules<'a> {
     effect_contract: NodeHash,
     fee: PrivateNovFeePolicyV1,
     geometry: NovPaymentVerificationGeometry<'a>,
+    halo2_b2: bool,
 }
 
 impl<'a> PrivateNovPaymentRules<'a> {
@@ -59,6 +66,15 @@ impl<'a> PrivateNovPaymentRules<'a> {
         direct_policy: &DirectNovFeePolicy,
         vault: &AccountId,
         geometry: NovPaymentVerificationGeometry<'a>,
+    ) -> Result<Self> {
+        Self::with_proof_suite(direct_policy, vault, geometry, false)
+    }
+
+    pub(crate) fn with_proof_suite(
+        direct_policy: &DirectNovFeePolicy,
+        vault: &AccountId,
+        geometry: NovPaymentVerificationGeometry<'a>,
+        halo2_b2: bool,
     ) -> Result<Self> {
         // The existing effect contract already binds every field of the
         // resolved fee policy, including economic parameters outside the proof.
@@ -79,6 +95,20 @@ impl<'a> PrivateNovPaymentRules<'a> {
                     .all(|&depth| depth <= 256),
             "unsupported private NOV payment proof geometry"
         );
+        if halo2_b2 {
+            ensure!(
+                geometry.payer_bytes == 32
+                    && geometry.recipient_bytes == 20
+                    && geometry.outputs == 3
+                    && geometry.input_path_depths.len() == 1
+                    && geometry
+                        .input_path_depths
+                        .iter()
+                        .chain(&geometry.controller_depths)
+                        .all(|&depth| depth <= MAX_PATH_DEPTH),
+                "unsupported NOV B2 proof geometry"
+            );
+        }
         let fee = PrivateNovFeePolicyV1 {
             vault: private_nov_owner_reference(vault),
             rate_bps: amount.rate_bps.try_into()?,
@@ -89,7 +119,11 @@ impl<'a> PrivateNovPaymentRules<'a> {
         let mut digest = Sha256::new()
             .chain_update(b"novovm/native-nov/private-note-payment-effects/v1\0")
             .chain_update(payment_program_id())
-            .chain_update(payment_receipt_codec())
+            .chain_update(if halo2_b2 {
+                b2_receipt_codec()
+            } else {
+                payment_receipt_codec()
+            })
             .chain_update(direct_effect)
             .chain_update(fee.vault)
             .chain_update([
@@ -109,11 +143,24 @@ impl<'a> PrivateNovPaymentRules<'a> {
             effect_contract: digest.finalize().into(),
             fee,
             geometry,
+            halo2_b2,
         })
     }
 
     pub fn effect_contract(&self) -> NodeHash {
         self.effect_contract
+    }
+
+    pub fn uses_halo2_b2(&self) -> bool {
+        self.halo2_b2
+    }
+
+    pub(crate) fn receipt_codec(&self) -> NodeHash {
+        if self.halo2_b2 {
+            b2_receipt_codec()
+        } else {
+            payment_receipt_codec()
+        }
     }
 
     /// Resolve wallet parameters from the same rules used for native verification.
@@ -146,7 +193,9 @@ impl<'a> PrivateNovPaymentRules<'a> {
 
     fn fee_digest_for(&self, context: &BatchContext) -> Result<NodeHash> {
         ensure!(
-            is_payment_profile(context) && context.effect_contract == self.effect_contract,
+            context.business_program == payment_program_id()
+                && context.receipt_codec == self.receipt_codec()
+                && context.effect_contract == self.effect_contract,
             "private NOV proof rules differ from the authenticated effect contract"
         );
         Ok(self.fee.digest(
@@ -251,14 +300,24 @@ fn private_nov_state_values(
 pub(crate) fn verify_private_nov_persisted_writes(
     reader: &dyn StateNodeReader,
     root: NodeHash,
-    public: &PrivateNovPublicInputsV1,
+    transaction: &PrivateNovTransactionV1<'_>,
+    context: &BatchContext,
 ) -> Result<()> {
-    let keys = private_nov_state_keys(public)?;
+    let public = &transaction.public;
+    let mut keys = private_nov_state_keys(public)?;
+    let b2 = context.receipt_codec == b2_receipt_codec();
+    if b2 {
+        let authorization = Authorization::decode(transaction.proof)?;
+        keys.push(private_nov_b2::used_key_slot(
+            public,
+            authorization.public_key,
+        )?);
+    }
     let values = read_state_values(reader, root, &keys)?;
     ensure!(
-        values
-            .into_iter()
-            .eq(private_nov_state_values(public).map(Some)),
+        values.into_iter().eq(private_nov_state_values(public)
+            .chain(b2.then(|| vec![1]))
+            .map(Some)),
         "recovered private NOV poststate is missing a spent identifier or output"
     );
     Ok(())
@@ -313,7 +372,15 @@ impl PrivateNovBatchStatePlan {
                     && payment.effect_contract == context.effect_contract,
                 "private NOV payment does not match the batch parent and effect contract"
             );
-            let keys = private_nov_state_keys(payment)?;
+            let mut keys = private_nov_state_keys(payment)?;
+            let b2 = context.receipt_codec == b2_receipt_codec();
+            if b2 {
+                let authorization = Authorization::decode(transaction.proof)?;
+                keys.push(private_nov_b2::used_key_slot(
+                    payment,
+                    authorization.public_key,
+                )?);
+            }
             payments.push(PlannedPayment {
                 digest: payment.digest()?,
                 proof_offset: raw.len() - transaction.proof.len(),
@@ -324,7 +391,7 @@ impl PrivateNovBatchStatePlan {
                 keys.len() <= budget.access_keys.saturating_sub(writes.len()),
                 "private NOV batch exceeds its access key budget"
             );
-            let values = private_nov_state_values(payment);
+            let values = private_nov_state_values(payment).chain(b2.then(|| vec![1]));
             for (key, value) in keys.into_iter().zip(values) {
                 ensure!(
                     taken.insert(key.clone()),
@@ -409,6 +476,21 @@ impl PrivateNovBatchStatePlan {
             .plan()
             .raw_transactions_if_materialized()
             .context("private NOV capture requires its immutable raw transaction rows")?;
+        if input.plan().context().receipt_codec == b2_receipt_codec() {
+            for raw in rows {
+                let transaction = PrivateNovTransactionV1::decode(raw, raw.len())?;
+                verifier.verify_b2(&transaction, fee_digest)?;
+            }
+            let effects = input.stage(&self.writes)?;
+            return Ok(ExecutedPrivatePayments {
+                effects,
+                payment_receipts: self
+                    .payments
+                    .into_iter()
+                    .map(|payment| payment.digest)
+                    .collect(),
+            });
+        }
         let proofs = self
             .payments
             .iter()

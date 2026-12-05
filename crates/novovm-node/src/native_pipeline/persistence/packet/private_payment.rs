@@ -134,7 +134,8 @@ impl RecoveredPrivatePaymentArchive {
             note_state::verify_private_nov_persisted_writes(
                 archive,
                 self.state_root(),
-                &payment.public,
+                &payment,
+                self.context(),
             )?;
         }
         Ok(())
