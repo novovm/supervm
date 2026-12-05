@@ -15,13 +15,13 @@ C 的请求、Y 的模型事件和工具调用、C 的执行回执都经同一�
 | ASAS 业务流 | `NVASAS01`；`capabilities`、`submit`、`events`、`result`、`cancel` | C ↔ Y | 拉取引擎和模型能力；提交任务、按序追踪事件、返回工具回执及取消。 |
 | 会话和请求 | `sessionId`、`taskId`、`projectId`、`workerNodeId`、`model`、`reasoningEffort`、`enginePermissionMode` | C → Y | 以认证客户端和项目绑定 ASAS 会话。Y 记录独立的 Claude 原生会话 ID，支持恢复。 |
 | 工具请求 | AOEM Tool Contract v1，其中 `taskId/callId` 关联工具事件和回执 | Y → C → Y | C 保存已执行回执。连接中断或结果不确定时查看原任务，避免重复执行。 |
-| 引擎接口 | Claude Agent SDK 调 Y 本机官方 Claude Code，SDK 内注册 `acode` MCP Server | Y 内部 | Claude 调用 `mcp__acode__*`；命名空间由 Y 适配为约定的 ACODE 工具。 |
+| 引擎接口 | Claude Agent SDK 调 Y 本机官方 Claude Code，SDK 内注册 `project` MCP Server | Y 内部 | Claude 调用 `mcp__project__*`；ASAS 的线协议工具名保持不变。 |
 
 ASAS 事件包括 `started`、`text`、`tool`、`tool_result`、`completed`、`failed`、`cancelled` 和 `needs_recovery`。桌面版可用同一套事件显示输出、工具结果和任务状态。用户批准和执行结果由 C 确认。
 
 ## C 端工具
 
-Claude 看到的工具全名为 `mcp__acode__` 加下表名称。会话只暴露协商过的工具。计划模式只暴露允许的只读工具。
+Claude 看到的工具全名为 `mcp__project__` 加下表名称。会话只暴露协商过的工具。计划模式只暴露允许的只读工具。Windows 客户端的窗口观察结果携带 JPEG 时，Y 将图片作为独立 MCP 图像内容交给 Claude，同时保留窗口原尺寸和控件描述。
 Y 的 SDK 工具许可允许发出协商范围内的请求。文件写入、命令及 IDE 操作的用户批准由 C 的 Worker 在实际执行前收集。
 
 | 分类 | 名称 | 关键输入 | C 端执行与回执 | 权限 | 计划模式 |
@@ -45,7 +45,7 @@ Y 的 SDK 工具许可允许发出协商范围内的请求。文件写入、命�
 | MCP 管理 | 能力与连接 → ASAS 工具连接 | C 显示当前会话协商的工具、计划模式限制及审批规则。Y 在放行任务前核验 SDK 的 `acode` 连接状态 | C/Y 登录后核对实时清单与实际审批回执 |
 | Hooks | 当前任务的工具审批与执行记录 | `PreToolUse` 验证工具归属。受控的 `SubagentStart`、`SubagentStop` 把子代理的启停送回原任务。允许、拒绝和子代理生命周期均已有 Y 真机记录 | 两窗交错时逐笔核对事件归属 |
 | Skills | 能力与连接 → 本项目共享技能 | C 显示项目路径和版本摘要，允许用户共享指定版本、重新批准变更或撤回授权。读取端校验归属和摘要 | 在已授权的两个窗口核验隔离 |
-| 子代理 | 当前任务的生命周期和工具回执 | Claude 可以启动前台 `acode-project`。它继承模型及项目工具范围，操作走原任务的 MCP。计划模式保留只读范围 | Y 已实测子代理读取预检目录并向父会话返回结果。跨机批准、双窗续聊及按子代理分组的界面待验或待接 |
+| 子代理 | 当前任务的生命周期和工具回执 | Claude 可以启动前台 `project`，也可调用当前任务提供的插件子代理。子代理继承模型及项目工具范围，操作走原任务的 MCP。计划模式保留只读范围 | 内置子代理已有历史预检。插件子代理的 C/Y 运行和按子代理分组的界面待验或待接 |
 | 用量与错误 | 会话用量、失败原因 | 已接 Claude SDK 用量和任务结果 | 核对续聊累计、取消、超时和账号错误；从实际事件展示 |
 
 ## 真机验收
