@@ -278,11 +278,16 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                 "authority discovery requires matching chain pins and no fixed query endpoint"
             );
             discovery.validate()?;
-            Ok::<_, anyhow::Error>(
+            let mut runtime = if local_state.is_some() {
+                // The pipe reads stdin synchronously. Keep the retained
+                // carrier's I/O driver running between serial requests.
+                let mut runtime = tokio::runtime::Builder::new_multi_thread();
+                runtime.worker_threads(1);
+                runtime
+            } else {
                 tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?,
-            )
+            };
+            Ok::<_, anyhow::Error>(runtime.enable_all().build()?)
         })
         .transpose()?;
     #[cfg(feature = "iroh-transport")]
@@ -313,9 +318,7 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
             .map(|authority| std::rc::Rc::new(std::cell::RefCell::new(authority)))
     }).transpose()?;
     #[cfg(feature = "iroh-transport")]
-    let followed_relay = std::rc::Rc::new(
-        tokio::sync::OnceCell::<novovm_network::iroh_transport::IrohEndpointOwnerV1>::new(),
-    );
+    let authority_carriers = std::rc::Rc::new(authority_local::AuthorityCarriers::default());
     let (identity, domain) = config.identity(path.parent().context("authority directory")?)?;
     // The pipe may sit idle before ASAS sees its first login. Start the
     // bounded native handshake only once there is a verified read to serve.
@@ -335,8 +338,8 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         let n = (&mut input).take(4097).read_until(b'\n', &mut bytes)?;
         if n == 0 {
             #[cfg(feature = "iroh-transport")]
-            if let Some((runtime, relay)) = runtime.as_ref().zip(followed_relay.get()) {
-                runtime.block_on(relay.close())?;
+            if let Some(runtime) = runtime.as_ref() {
+                runtime.block_on(authority_carriers.close())?;
             }
             return Ok(());
         }
@@ -374,7 +377,7 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                         &identity,
                         &domain,
                         local.clone(),
-                        followed_relay.clone(),
+                        authority_carriers.clone(),
                         request.selector.clone(),
                     )?)
                 }
@@ -446,7 +449,7 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                             &identity,
                             &domain,
                             local.clone(),
-                            followed_relay.clone(),
+                            authority_carriers.clone(),
                             selector,
                         )?
                         .1
