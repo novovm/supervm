@@ -121,7 +121,7 @@ export class Broker extends EventEmitter {
         usage: async (counts, final, cumulative) => {
           if (task.engine !== 'claude') return;
           await this.meter.observe(task.id, counts, final);
-          if (final && cumulative) { session.claudeUsageTotal = TokenCounts.parse(cumulative); await this.save('sessions', session.id, session); }
+          if (cumulative) { session.claudeUsageTotal = TokenCounts.parse(cumulative); await this.save('sessions', session.id, session); }
           if (!final && this.meter.view(task.peerId, task.workerNodeId).status === 'exhausted') controller.abort(Error('Claude allocation reached its token limit'));
         },
         plan: snapshot => this.meter.plan(snapshot),
