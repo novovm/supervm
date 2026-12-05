@@ -71,6 +71,37 @@ test('concurrent duplicate tool receipts are durable and resolve the engine only
   assert.equal(resumed, 1);
 });
 
+test('A successful skill model hook receipt belongs to one durable Claude conversation', { timeout: 10000 }, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-model-hook-once-'));
+  const activation = randomUUID(), key = 'c'.repeat(64), observed: number[] = [];
+  const run: Engine = async context => {
+    const saved = context.session.claudeModelHooks?.completed ?? [];
+    observed.push(saved.length);
+    await context.completeModelHook!(activation, key);
+    await context.completeModelHook!(activation, key);
+  };
+  const engines: Engines = { claude: { models: ['fixture'], run } };
+  let app = await Application.open(root, [peer], engines);
+  t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
+  async function submit(input: TaskInput) {
+    await app.dispatch(peer.id, 'submit', input);
+    let after = 0, status = 'running';
+    while (status === 'running') {
+      const page = await app.broker.events(peer, input.id, after);
+      after += page.events.length;
+      status = page.status;
+    }
+    assert.equal(status, 'completed');
+  }
+  const first = task('claude');
+  await submit(first);
+  await app.close();
+  app = await Application.open(root, [peer], engines);
+  await submit({ ...first, id: randomUUID() });
+  await submit(task('claude'));
+  assert.deepEqual(observed, [0, 1, 0]);
+});
+
 test('one ASAS route keeps native sessions separate by authenticated device, conversation and model', { timeout: 10000 }, async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-session-isolation-'));
   const observations = new Map<string, { resumed?: string; native: string; model: string }>();

@@ -5,16 +5,22 @@ import type { TokenCounts } from './protocol';
 import { ClaudeHookCondition, claudeHookConditionMatches } from './claude-hook-condition';
 import type { HookCallback, HookInput, HookJSONOutput, Options, Query } from '@anthropic-ai/claude-agent-sdk' with { 'resolution-mode': 'import' };
 
-const events = ['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure',
+export const CLAUDE_MODEL_HOOK_EVENTS = ['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure',
   'PermissionRequest', 'PermissionDenied', 'Stop', 'SubagentStop', 'TaskCreated', 'TaskCompleted', 'TeammateIdle'] as const;
+const events = CLAUDE_MODEL_HOOK_EVENTS;
+const modelHookLimit = 20;
+const modelHookTimeout = 120;
 const config = z.array(z.object({
   event: z.enum(events), matcher: z.string().max(200), type: z.enum(['prompt', 'agent']),
-  prompt: z.string().min(1).max(4000), timeout: z.number().positive().max(120),
+  prompt: z.string().min(1).max(4000), timeout: z.number().positive().max(modelHookTimeout),
   onFailure: z.enum(['block', 'continue']), model: z.string().min(1).max(200).optional(), continueOnBlock: z.boolean().optional(),
   if: ClaudeHookCondition.optional(),
-}).strict()).max(20);
+  once: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+}).strict()).max(modelHookLimit);
 type Definition = z.infer<typeof config>[number];
 export const modelHookPrefix = 'Project model hooks v1: ';
+export const skillModelHookPrefix = 'Project skill model hooks v1: ';
+const skillMode = z.object({ activation: z.string().uuid(), events: z.array(z.enum(events)).max(events.length) }).strict();
 export const emptyUsage = (): TokenCounts => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 const parseDecision = z.object({ ok: z.boolean(), reason: z.string().max(2000).optional(), impossible: z.boolean().optional() })
   .refine(value => value.ok || !!value.reason, { message: 'A rejected hook requires a reason' });
@@ -29,12 +35,29 @@ type Runtime = {
   report: (text: string) => Promise<void>;
   usage: (key: number, counts: TokenCounts, final: boolean) => Promise<void>;
   allowProjectRead: (name: string) => boolean;
+  once?: { has: (key: string) => boolean; complete: (key: string) => Promise<void> };
 };
 
 export function readModelHooks(context?: string) {
   const encoded = context?.split('\n').find(line => line.startsWith(modelHookPrefix));
   if (!encoded) return [];
   return config.parse(JSON.parse(encoded.slice(modelHookPrefix.length)));
+}
+
+export function readSkillModelHookMode(context?: string) {
+  const metadata = context?.split('\n').find(line => line.startsWith(skillModelHookPrefix));
+  return metadata ? skillMode.parse(JSON.parse(metadata.slice(skillModelHookPrefix.length))) : undefined;
+}
+
+export function takeSkillModelHookUpdate<T extends { output: string }>(result: T, definitions: Definition[], selected: ReadonlySet<typeof events[number]>): T {
+  const parsed: unknown = JSON.parse(result.output);
+  if (!parsed || typeof parsed !== 'object' || !Object.hasOwn(parsed, 'skillModelHooks')) return result;
+  const { skillModelHooks, ...content } = parsed as Record<string, unknown>;
+  const next = config.parse(skillModelHooks);
+  if (next.some(hook => !selected.has(hook.event))) throw Error('Skill supplied a model hook outside the admitted events');
+  const updated = config.parse([...definitions.filter(hook => !selected.has(hook.event)), ...next]);
+  definitions.splice(0, definitions.length, ...updated);
+  return { ...result, output: JSON.stringify(content) };
 }
 
 const aliases: Record<string, string> = { file_read: 'Read', file_patch: 'Edit', command_run: 'Bash', text_search: 'Grep', workspace_list: 'Glob' };
@@ -114,31 +137,41 @@ function block(hook: Definition, reason: string): HookJSONOutput {
   }
 }
 
-export function nativeModelHooks(definitions: Definition[], runtime: Runtime, permitInput: (input: HookInput) => boolean) {
+export function nativeModelHooks(definitions: Definition[], runtime: Runtime, permitInput: (input: HookInput) => boolean,
+  dynamic: ReadonlySet<typeof events[number]> = new Set()) {
   const hooks: Options['hooks'] = {};
+  const running = new Set<string>();
   let sequence = 0;
   for (const event of events) {
-    const candidates = definitions.filter(hook => hook.event === event && !(event === 'PermissionRequest' && hook.type === 'agent'));
-    if (!candidates.length) continue;
+    const candidates = () => definitions.filter(hook => hook.event === event && !(event === 'PermissionRequest' && hook.type === 'agent'));
+    const initial = candidates();
+    if (!initial.length && !dynamic.has(event)) continue;
     const callback: HookCallback = async (input, _tool, { signal }) => {
       if (!permitInput(input) || ('stop_hook_active' in input && input.stop_hook_active)) return {};
-      for (const hook of candidates.filter(item => matches(item.matcher, input) && matchesCondition(item, input))) {
+      for (const hook of candidates().filter(item => matches(item.matcher, input) && matchesCondition(item, input))) {
+        const once = hook.once;
+        if (once && (!runtime.once || running.has(once) || runtime.once.has(once))) continue;
+        if (once) running.add(once);
         let result;
-        try { result = await evaluate(hook, input, runtime, signal, ++sequence); }
+        try {
+          result = await evaluate(hook, input, runtime, signal, ++sequence);
+          if (once && result.ok) await runtime.once!.complete(once);
+        }
         catch {
           runtime.signal.throwIfAborted();
           signal.throwIfAborted();
           await runtime.report('\n[Claude model hook failed · ' + event + ']\n');
           if (hook.onFailure === 'block') return block(hook, 'The configured Claude hook could not complete.');
           continue;
-        }
+        } finally { if (once) running.delete(once); }
         if (!result.ok && !(hook.type === 'prompt' && result.impossible && (event === 'Stop' || event === 'SubagentStop'))) {
           return block(hook, result.reason!);
         }
       }
       return {};
     };
-    hooks[event] = [{ hooks: [callback], timeout: candidates.reduce((seconds, hook) => seconds + hook.timeout, 0) + 2 }];
+    hooks[event] = [{ hooks: [callback], timeout: (dynamic.has(event) ? modelHookLimit * modelHookTimeout
+      : initial.reduce((seconds, hook) => seconds + hook.timeout, 0)) + 2 }];
   }
   return hooks;
 }

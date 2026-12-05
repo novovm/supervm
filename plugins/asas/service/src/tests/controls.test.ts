@@ -11,7 +11,7 @@ import { Application } from '../application';
 import { TaskInput, EngineControls, CLAUDE_ATTACHMENT_BYTES } from '../protocol';
 import { nativeLifecyclePrefix, projectLifecycleHooks } from '../claude-native-hooks';
 import { SubagentEvents } from '../claude-subagents';
-import { modelHookPrefix, nativeModelHooks, readModelHooks } from '../claude-model-hooks';
+import { modelHookPrefix, nativeModelHooks, readModelHooks, takeSkillModelHookUpdate } from '../claude-model-hooks';
 
 const input = (): TaskInput => ({ id: randomUUID(), sessionId: randomUUID(), projectId: 'a'.repeat(64),
   engine: 'claude', model: 'fixture', mode: 'develop', prompt: 'Protocol fixture, no model inference' });
@@ -31,6 +31,49 @@ test('Claude runs a model hook only for the admitted tool input matching its con
   assert.equal(queries, 0);
   await check('mcp__project__command_run', ['--test', 'project.test.js']);
   assert.equal(queries, 1);
+});
+test('An admitted skill can install a model hook this turn and consume it only after success', async () => {
+  const definitions = readModelHooks();
+  const key = 'b'.repeat(64);
+  const controller = new AbortController(), completed = new Set<string>();
+  const events = new Set(['PostToolUse'] as const);
+  let evaluations = 0;
+  let release: () => void = () => {};
+  let running: () => void = () => {};
+  const started = new Promise<void>(resolve => { running = resolve; });
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const query = (() => {
+    if (++evaluations === 1) throw Error('first evaluation failed');
+    return Object.assign((async function* () {
+      running();
+      await wait;
+      yield { type: 'result', subtype: 'success', is_error: false, structured_output: { ok: true },
+        usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {} };
+    })(), { close() {} });
+  }) as unknown as Parameters<typeof nativeModelHooks>[1]['query'];
+  const hooks = nativeModelHooks(definitions, { query, cwd: 'unused', session: 'skill', model: 'fixture', readTools: new Set(),
+    signal: controller.signal, allowProjectRead: () => false, mcp: () => ({}), report: async () => {}, usage: async () => {},
+    once: { has: id => completed.has(id), complete: async id => { completed.add(id); } } }, () => true, events)!;
+  const run = () => hooks.PostToolUse![0].hooks[0]({ hook_event_name: 'PostToolUse', tool_name: 'mcp__project__file_read',
+    tool_input: { path: 'fixture.txt' }, tool_response: 'fixture', tool_use_id: 'call', session_id: 'skill', cwd: '', transcript_path: '' },
+    'call', { signal: controller.signal });
+  await run();
+  assert.equal(evaluations, 0);
+  const definition = { event: 'PostToolUse', type: 'prompt', prompt: 'Review the project read', matcher: 'Read', timeout: 5, onFailure: 'continue', once: key };
+  const makeResult = (skillModelHooks: unknown) => ({ ok: true, output: JSON.stringify({ contents: 'skill contents', skillModelHooks }) });
+  assert.throws(() => takeSkillModelHookUpdate(makeResult([{ ...definition, event: 'Stop' }]), definitions, events), /outside the admitted/);
+  const result = takeSkillModelHookUpdate(makeResult([definition]), definitions, events);
+  assert.deepEqual(JSON.parse(result.output), { contents: 'skill contents' });
+  await run();
+  assert.equal(completed.size, 0);
+  const second = run();
+  await started;
+  try { await run(); assert.equal(evaluations, 2); }
+  finally { release(); }
+  await second;
+  await run();
+  assert.deepEqual([...completed], [key]);
+  assert.equal(evaluations, 2);
 });
 test('Claude subagent events bind progress and final output to the actual Agent call', async () => {
   const projected: unknown[] = [];

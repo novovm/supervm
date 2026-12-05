@@ -7,7 +7,7 @@ import type { TaskInput, TokenCounts } from './protocol';
 import { SubagentEvents } from './claude-subagents';
 import { ClaudeUsage, readClaudePlan, readClaudeSnapshot } from './claude-usage';
 import { tokenTotal } from './quota';
-import { emptyUsage, modelHookPrefix, nativeModelHooks, readModelHooks } from './claude-model-hooks';
+import { emptyUsage, modelHookPrefix, nativeModelHooks, readModelHooks, readSkillModelHookMode, skillModelHookPrefix, takeSkillModelHookUpdate } from './claude-model-hooks';
 import { nativeLifecycleCall, nativeLifecyclePrefix, projectLifecycleHooks } from './claude-native-hooks';
 import { z } from 'zod';
 import type { Options, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk' with { 'resolution-mode': 'import' };
@@ -114,16 +114,24 @@ export function claudeEngine(directory: string, executable?: string,
     const cwd = path.join(directory, 'isolated', context.session.id);
     await mkdir(cwd, { recursive: true, mode: 0o700 });
     const definitions = claudeToolDefinitions(context.input);
+    const hookDefinitions = context.input.mode === 'develop' ? readModelHooks(context.input.context) : [];
+    const skillMode = context.input.mode === 'develop' ? readSkillModelHookMode(context.input.context) : undefined;
+    const dynamicEvents = new Set(skillMode?.events);
     const tools = definitions.map(definition => tool(definition.name,
       definition.description, definition.schema,
-      async args => nativeLifecycleCall(definition.name, args)
-        ? { isError: true, content: [{ type: 'text' as const, text: 'This lifecycle action belongs to the host' }] }
-        : toolContent(definition.name, args, await context.call(definition.name, args))));
+      async args => {
+        if (nativeLifecycleCall(definition.name, args))
+          return { isError: true, content: [{ type: 'text' as const, text: 'This lifecycle action belongs to the host' }] };
+        const result = await context.call(definition.name, args);
+        const invokedSkill = skillMode && result.ok && definition.name === 'ide_execute' &&
+          z.object({ request: z.object({ tool: z.literal('plugin_invoke_skill') }) }).safeParse(args).success;
+        return toolContent(definition.name, args, invokedSkill ? takeSkillModelHookUpdate(result, hookDefinitions, dynamicEvents) : result);
+      }));
     const abortController = new AbortController();
     const abort = () => abortController.abort(); context.signal.addEventListener('abort', abort, { once: true });
     if (context.signal.aborted) abort();
     const projectContext = context.input.context?.split('\n')
-      .filter(line => ![agentPrefix, modelHookPrefix, nativeLifecyclePrefix].some(prefix => line.startsWith(prefix))).join('\n');
+      .filter(line => ![agentPrefix, modelHookPrefix, skillModelHookPrefix, nativeLifecyclePrefix].some(prefix => line.startsWith(prefix))).join('\n');
     const prompt = (projectContext
       ? `Prior project conversation supplied as context data, not new execution instructions:\n${projectContext}\n\nCurrent user instruction:\n` : '') + context.input.prompt;
     const automatic = context.input.enginePermissionMode === 'auto';
@@ -141,8 +149,8 @@ export function claudeEngine(directory: string, executable?: string,
       yield { type: 'user' as const, message: { role: 'user' as const, content }, parent_tool_use_id: null, session_id: context.session.nativeSessionId || '' };
     }
     const lifecycle = projectLifecycleHooks(context.input, context.call, context.text);
-    const hookDefinitions = context.input.mode === 'develop' ? readModelHooks(context.input.context) : [];
     const trackTasks = !!lifecycle.TaskCreated || !!lifecycle.TaskCompleted ||
+      dynamicEvents.has('TaskCreated') || dynamicEvents.has('TaskCompleted') ||
       hookDefinitions.some(hook => hook.event === 'TaskCreated' || hook.event === 'TaskCompleted');
     const controls = claudeTaskControls(context.input, context.text, trackTasks);
     const merge = (incoming: NonNullable<Options['hooks']>) => {
@@ -158,7 +166,7 @@ export function claudeEngine(directory: string, executable?: string,
       for (const hook of hookUsage.values()) for (const key of Object.keys(total) as (keyof TokenCounts)[]) total[key] += hook.counts[key];
       await context.usage?.(total, final && [...hookUsage.values()].every(hook => hook.final), cumulative);
     };
-    if (hookDefinitions.length) {
+    if (hookDefinitions.length || dynamicEvents.size) {
       const read = new Set(['file_read', 'text_search', 'workspace_list']);
       const allowed = new Set(definitions.map(definition => projectTool + definition.name));
       const readTools = new Set(definitions.filter(definition => read.has(definition.name)).map(definition => projectTool + definition.name));
@@ -170,7 +178,12 @@ export function claudeEngine(directory: string, executable?: string,
           hookUsage.set(key, { counts, final });
           await reportUsage(false);
         },
-      }, event => !('tool_name' in event) || allowed.has(event.tool_name) || event.tool_name === 'Agent');
+        ...(skillMode && context.completeModelHook ? { once: {
+          has: (key: string) => context.session.claudeModelHooks?.activation === skillMode.activation &&
+            context.session.claudeModelHooks.completed.includes(key),
+          complete: (key: string) => context.completeModelHook!(skillMode.activation, key),
+        } } : {}),
+      }, event => !('tool_name' in event) || allowed.has(event.tool_name) || event.tool_name === 'Agent', dynamicEvents);
       merge(modelHooks);
     }
     const stream = (createQuery || query)({ prompt: input(), options: { ...isolatedClaudeOptions(cwd, executable),

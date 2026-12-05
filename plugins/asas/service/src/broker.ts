@@ -10,11 +10,15 @@ import type { ControlProvider } from './controls';
 import { TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, SubagentUpdate, type AgentEvent, type TaskState, type ClaudeAttachment } from './protocol';
 
 export type Peer = { id: string; tokenSha256: string; projects: string[]; nodeId?: string };
+const hookIdentity = z.string().regex(/^[a-f0-9]{64}$/);
 const SessionSchema = z.object({ id, peerId: z.string().min(1).max(200), projectId: z.string().regex(/^[a-f0-9]{64}$/),
-  engine: EngineName, model: z.string().min(1).max(200), workerNodeId: NodeId.optional(), nativeSessionId: z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/).optional(), claudeUsageTotal: TokenCounts.optional(), active: id.optional(), recovery: z.boolean().optional() }).strict();
+  engine: EngineName, model: z.string().min(1).max(200), workerNodeId: NodeId.optional(), nativeSessionId: z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/).optional(),
+  claudeUsageTotal: TokenCounts.optional(), claudeModelHooks: z.object({ activation: id, completed: z.array(hookIdentity) }).strict().optional(),
+  active: id.optional(), recovery: z.boolean().optional() }).strict();
 export type Session = z.infer<typeof SessionSchema>;
 export type EngineContext = { input: TaskInput; session: Session; signal: AbortSignal;
   text: (text: string) => Promise<void>; call: (name: string, args: unknown) => Promise<ToolResult>; checkpoint: (id: string) => Promise<void>;
+  completeModelHook?: (activation: string, key: string) => Promise<void>;
   subagent?: (update: SubagentUpdate) => Promise<void>;
   usage?: (counts: TokenCounts, final: boolean, cumulative?: TokenCounts) => Promise<void>; plan?: (snapshot: PlanSnapshot) => Promise<void> };
 export type Engine = (context: EngineContext) => Promise<void>;
@@ -120,6 +124,14 @@ export class Broker extends EventEmitter {
     try {
       await this.append(task, { type: 'started' });
       await this.engines[task.engine]!.run({ input: attachments ? { ...task, attachments } : task, session, signal: controller.signal,
+        completeModelHook: async (activation, key) => {
+          controller.signal.throwIfAborted();
+          if (task.engine !== 'claude' || session.active !== task.id) throw Error('Model hook is outside its active Claude session');
+          const completed = session.claudeModelHooks?.activation === activation ? session.claudeModelHooks.completed : [];
+          if (completed.includes(key)) return;
+          session.claudeModelHooks = { activation: id.parse(activation), completed: [...completed, hookIdentity.parse(key)] };
+          await this.save('sessions', session.id, session);
+        },
         ...(task.engine === 'claude' && task.claudeSubagents ? { subagent: async (update: SubagentUpdate) => {
           controller.signal.throwIfAborted();
           await this.append(task, { type: 'subagent', subagent: SubagentUpdate.parse(update) });
