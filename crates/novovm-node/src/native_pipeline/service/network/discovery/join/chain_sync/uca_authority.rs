@@ -11,6 +11,7 @@ use crate::native_pipeline::{
 };
 use anyhow::{ensure, Context, Result};
 use novovm_exec::uca_authority::{UcaProofSession, MAX_RECEIPT_BYTES, RECEIPT_MAGIC};
+use novovm_network::native_application::AuthenticatedApplicationPeerV1;
 use novovm_network::novorudp::fragments::{CompletedMessage, FragmentProfile, OutgoingMessage};
 use novovm_relay::transport_identity::load_qualified_facade_and_verifier;
 use serde::{Deserialize, Serialize};
@@ -372,6 +373,27 @@ impl InstalledUcaAuthority {
         self.verify_selected(review, None::<u64>, bytes)
     }
 
+    /// Verify a portable, owner-issued NOVONET device proof on an already
+    /// authenticated application lane. The proof applies to the device across
+    /// services. Application requests still enforce their own session challenge
+    /// and resource policy.
+    pub fn verify_novonet_application_peer(
+        &mut self,
+        peer: &AuthenticatedApplicationPeerV1,
+        device_public_key: &[u8],
+        review: &UcaAuthorityReviewV1,
+        proof: &[u8],
+    ) -> Result<UcaAuthorityStatementV1> {
+        ensure!(
+            peer.authenticates_mldsa65_key(device_public_key),
+            "NOVONET device key differs from the authenticated application peer"
+        );
+        check_novonet_device_review(self.domain, device_public_key, review)?;
+        let statement = self.verify(review, proof)?;
+        ensure!(peer.is_current(), "NOVONET application session retired");
+        Ok(statement)
+    }
+
     pub(crate) fn knows_finalized_height(&self, height: NonZeroU64) -> Result<bool> {
         Ok(cached_header_paths(&self.cache)?.contains_key(&height.get()))
     }
@@ -484,6 +506,28 @@ impl InstalledUcaAuthority {
         self.verified_proof = Some((digest, statement.clone()));
         Ok(statement)
     }
+}
+
+fn check_novonet_device_review(
+    domain: (u64, [u8; 32]),
+    device_public_key: &[u8],
+    review: &UcaAuthorityReviewV1,
+) -> Result<()> {
+    let UcaAuthorityClaimV1::DeviceGrant { selector, .. } = &review.claim else {
+        anyhow::bail!("NOVONET application admission requires a device grant");
+    };
+    ensure!(
+        *selector
+            == super::uca_network_admission::self_device_selector(
+                domain.0,
+                domain.1,
+                selector.identity.clone(),
+                device_public_key,
+            )
+            && review.max_age_ms.is_none(),
+        "NOVONET application admission requires owner-issued device authority"
+    );
+    Ok(())
 }
 
 struct SelectedProof<'a, N> {
@@ -675,6 +719,40 @@ mod tests {
     use super::*;
     use novovm_network::novorudp::fragments::{Reassembler, ReassemblyLimits};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn novonet_application_admission_uses_the_owner_scope_and_bound_device() -> Result<()> {
+        let domain = (9, [5; 32]);
+        let identity = novovm_protocol::native_query::UcaIdentityIdV1::new("fixture")
+            .map_err(anyhow::Error::msg)?;
+        let device = [7; 32];
+        let selector = super::super::uca_network_admission::self_device_selector(
+            domain.0, domain.1, identity, &device,
+        );
+        let mut review = UcaAuthorityReviewV1 {
+            height: NonZeroU64::new(8).unwrap(),
+            max_age_ms: None,
+            claim: UcaAuthorityClaimV1::DeviceGrant {
+                selector: selector.clone(),
+                revision: 1,
+            },
+        };
+        check_novonet_device_review(domain, &device, &review)?;
+        assert!(check_novonet_device_review(domain, &[8; 32], &review).is_err());
+        assert!(check_novonet_device_review((10, domain.1), &device, &review).is_err());
+        review.max_age_ms = NonZeroU64::new(1);
+        assert!(check_novonet_device_review(domain, &device, &review).is_err());
+        review.max_age_ms = None;
+        review.claim = UcaAuthorityClaimV1::DeviceGrant {
+            selector: novovm_protocol::uca_application::ApplicationGrantSelectorV1 {
+                service: [9; 32],
+                ..selector
+            },
+            revision: 1,
+        };
+        assert!(check_novonet_device_review(domain, &device, &review).is_err());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires archived original-chain proof and already synchronized signed headers"]
