@@ -365,35 +365,46 @@ async fn read_at_live_head(
         anyhow::bail!("authenticated original chain status missing");
     };
     record("authority-followed", format_args!("first_status"));
-    ensure!(
-        !before.recovering && !before.projection_failed && before.indexed_height == before.height,
-        "authenticated original chain is not ready for an authority read"
-    );
+    if before.recovering || before.projection_failed || before.indexed_height != before.height {
+        record(
+            "authority-followed",
+            format_args!(
+                "initial_status_not_ready height={} indexed={} recovering={} projection_failed={}",
+                before.height, before.indexed_height, before.recovering, before.projection_failed,
+            ),
+        );
+        anyhow::bail!("authenticated original chain is not ready for an authority read");
+    }
     let (view, certified_block_hash) = {
         let mut authority = authority.borrow_mut();
         let view = authority.read_current_device_grant(selector)?;
         (view, authority.authenticated_grant_block_hash())
     };
     record("authority-followed", format_args!("certified_local_grant"));
-    ensure!(
-        certified_block_hash == Some(before.block_hash)
-            && view.height == before.height
-            && view.state_root == before.state_root,
-        "independently certified grant state differs from the live original chain"
-    );
+    let block_matches = certified_block_hash == Some(before.block_hash);
+    let root_matches = view.state_root == before.state_root;
+    if view.height != before.height || !block_matches || !root_matches {
+        record("authority-followed", format_args!(
+            "certified_head_mismatch local_height={} online_height={} block_matches={} root_matches={}",
+            view.height, before.height, block_matches, root_matches,
+        ));
+        anyhow::bail!("independently certified grant state differs from the live original chain");
+    }
     let Answer::Status(after) = session.query(Query::Status).await? else {
         anyhow::bail!("authenticated original chain status missing after local grant check");
     };
     record("authority-followed", format_args!("second_status"));
-    ensure!(
-        !after.recovering
-            && !after.projection_failed
-            && after.indexed_height == after.height
-            && before.height == after.height
-            && before.block_hash == after.block_hash
-            && before.state_root == after.state_root,
-        "independently certified grant state differs from the live original chain"
-    );
+    let ready =
+        !after.recovering && !after.projection_failed && after.indexed_height == after.height;
+    let block_matches = before.block_hash == after.block_hash;
+    let root_matches = before.state_root == after.state_root;
+    if !ready || before.height != after.height || !block_matches || !root_matches {
+        record("authority-followed", format_args!(
+            "final_status_mismatch initial_height={} final_height={} ready={} block_matches={} root_matches={}",
+            before.height, after.height, ready, block_matches, root_matches,
+        ));
+        anyhow::bail!("independently certified grant state differs from the live original chain");
+    }
     Ok((view, after))
 }
 
