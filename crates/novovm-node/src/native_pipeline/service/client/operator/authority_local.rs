@@ -290,7 +290,7 @@ pub(super) fn certified_local_with_head(
     let budget = Duration::from_millis(config.timeout_ms.min(9000));
     let retained = carriers.clone();
     carriers.tasks.block_on(runtime, async move {
-        tokio::time::timeout(budget, Box::pin(async move {
+        let read = tokio::time::timeout(budget, Box::pin(async move {
             let owner = retained.discovery(|| discovery.carrier_config()).await?;
             let retained = retained.clone();
             owner.with_continuous_service_v4(|| Ok(()), move |scope| Box::pin(async move {
@@ -352,7 +352,11 @@ pub(super) fn certified_local_with_head(
                 }
                 anyhow::bail!("no signed original validator carrier for current authorization")
             })).await
-        })).await?
+        })).await;
+        if read.is_err() {
+            record("authority-followed", format_args!("authority_budget_exhausted"));
+        }
+        read?
     })
 }
 
@@ -390,8 +394,40 @@ async fn read_at_live_head(
         ));
         anyhow::bail!("independently certified grant state differs from the live original chain");
     }
-    let Answer::Status(after) = session.query(Query::Status).await? else {
-        anyhow::bail!("authenticated original chain status missing after local grant check");
+    record("authority-followed", format_args!("second_status_started"));
+    let after = match session.query(Query::Status).await {
+        Ok(Answer::Status(status)) => status,
+        Ok(answer) => {
+            let kind = match answer {
+                Answer::Error(novovm_protocol::native_query::QueryError::Busy) => "busy",
+                Answer::Error(novovm_protocol::native_query::QueryError::Unavailable) => {
+                    "unavailable"
+                }
+                _ => "unexpected_response",
+            };
+            record(
+                "authority-followed",
+                format_args!("second_status_no_result {kind}"),
+            );
+            anyhow::bail!("authenticated original chain status missing after local grant check");
+        }
+        Err(error) => {
+            let kind = if query_carrier_unavailable(&error) {
+                "carrier_unavailable"
+            } else {
+                match error.downcast_ref::<BoundSessionError>() {
+                    Some(BoundSessionError::Transport(_)) => "other_transport",
+                    Some(BoundSessionError::Authentication(_)) => "authentication",
+                    Some(BoundSessionError::Local(_)) => "local",
+                    _ => "unclassified",
+                }
+            };
+            record(
+                "authority-followed",
+                format_args!("second_status_failed {kind}"),
+            );
+            return Err(error);
+        }
     };
     record("authority-followed", format_args!("second_status"));
     let ready =
