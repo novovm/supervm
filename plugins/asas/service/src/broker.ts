@@ -7,7 +7,7 @@ import { saveJson } from './storage';
 import { QuotaStore, type PlanSnapshot } from './quota';
 import { ClaudeAccountOnHold } from './claude';
 import type { ControlProvider } from './controls';
-import { TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, SubagentUpdate, type AgentEvent, type TaskState, type ClaudeAttachment } from './protocol';
+import { TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, SubagentUpdate, ClaudeReportedModel, CLAUDE_MODEL_RECEIPT_LIMIT, type AgentEvent, type TaskState, type ClaudeAttachment } from './protocol';
 
 export type Peer = { id: string; tokenSha256: string; projects: string[]; nodeId?: string };
 const hookIdentity = z.string().regex(/^[a-f0-9]{64}$/);
@@ -20,6 +20,7 @@ export type EngineContext = { input: TaskInput; session: Session; signal: AbortS
   text: (text: string) => Promise<void>; call: (name: string, args: unknown) => Promise<ToolResult>; checkpoint: (id: string) => Promise<void>;
   completeModelHook?: (activation: string, key: string) => Promise<void>;
   subagent?: (update: SubagentUpdate) => Promise<void>;
+  observeClaudeModel?: (model: string) => void;
   usage?: (counts: TokenCounts, final: boolean, cumulative?: TokenCounts) => Promise<void>; plan?: (snapshot: PlanSnapshot) => Promise<void> };
 export type Engine = (context: EngineContext) => Promise<void>;
 export type Engines = Partial<Record<EngineName, {
@@ -122,6 +123,9 @@ export class Broker extends EventEmitter {
     this.mutations = work.catch(() => undefined); return work;
   }
   private async run(task: TaskState, session: Session, controller: AbortController, attachments?: ClaudeAttachment[]): Promise<void> {
+    const models = new Set<string>();
+    // Use the existing event payload field so older clients and workers can still read the same task ledger.
+    const modelReceipt = () => models.size ? { arguments: { claudeModels: [...models] } } : {};
     try {
       await this.append(task, { type: 'started' });
       await this.engines[task.engine]!.run({ input: attachments ? { ...task, attachments } : task, session, signal: controller.signal,
@@ -136,6 +140,11 @@ export class Broker extends EventEmitter {
         ...(task.engine === 'claude' && task.claudeSubagents ? { subagent: async (update: SubagentUpdate) => {
           controller.signal.throwIfAborted();
           await this.append(task, { type: 'subagent', subagent: SubagentUpdate.parse(update) });
+        } } : {}),
+        ...(task.engine === 'claude' ? { observeClaudeModel: (model: string) => {
+          if (models.size >= CLAUDE_MODEL_RECEIPT_LIMIT) return;
+          const observed = ClaudeReportedModel.safeParse(model);
+          if (observed.success) models.add(observed.data);
         } } : {}),
         usage: async (counts, final, cumulative) => {
           if (task.engine !== 'claude') return;
@@ -171,14 +180,14 @@ export class Broker extends EventEmitter {
         } });
       controller.signal.throwIfAborted();
       if ([...this.pending.values()].some(value => value.taskId === task.id)) throw Error('Engine returned with unresolved tool calls');
-      await this.append(task, { type: 'completed' }, 'completed');
+      await this.append(task, { type: 'completed', ...modelReceipt() }, 'completed');
     } catch (error) {
       const unresolved = session.recovery || [...this.pending.values()].some(value => value.taskId === task.id);
       const status = unresolved ? 'needs_recovery' : controller.signal.aborted ? 'cancelled' : 'failed';
       if (unresolved) session.recovery = true;
       const text = status === 'failed' && error instanceof ClaudeAccountOnHold ? 'Claude Code account is on hold'
         : 'Engine stopped; inspect private diagnostics or recover the original task';
-      try { await this.append(task, { type: status, text }, status); }
+      try { await this.append(task, { type: status, text, ...modelReceipt() }, status); }
       catch { task.status = 'needs_recovery'; session.recovery = true; await this.save('tasks', task.id, task).catch(() => undefined); }
     } finally {
       if (task.engine === 'claude') await this.meter.finish(task.id).catch(() => { session.recovery = true; this.storageFailed = true; });

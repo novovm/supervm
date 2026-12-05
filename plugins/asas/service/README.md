@@ -131,6 +131,11 @@ the state is NEEDS_RECOVERY. There is no automatic rerun. The operator must insp
 A's task and B's tool journal before creating a new session. Do not delete these
 records to pretend an uncertain write never happened.
 
+A Claude task can carry `arguments.claudeModels` on its terminal event. The worker
+records the unique model IDs reported by the SDK for the task's top-level assistant
+messages. The receipt is available to the authorized peer through the original task
+cursor and uses the existing event format.
+
 Initial scope: bounded workspace listing, text reads/search, hash-checked exact
 patches, the existing ACODE IDE host and approved bounded argv commands for B
 terminal/build/test/Git. Commands have ordinary B user authority, not a filesystem

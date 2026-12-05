@@ -106,6 +106,8 @@ export const SubagentUpdate = z.object({
   tokens: z.number().int().nonnegative().safe().optional(), lastTool: z.string().max(180).optional(),
 }).strict();
 export type SubagentUpdate = z.infer<typeof SubagentUpdate>;
+export const ClaudeReportedModel = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$/);
+export const CLAUDE_MODEL_RECEIPT_LIMIT = 32;
 export const Event = z.object({ sequence: z.number().int().positive(), taskId: id,
   type: z.enum(['started', 'text', 'tool', 'tool_result', 'completed', 'failed', 'cancelled', 'needs_recovery', 'subagent']),
   text: z.string().max(240000).optional(), callId: id.optional(), tool: ToolName.optional(), arguments: z.record(z.string(), z.unknown()).optional(),

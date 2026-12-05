@@ -246,6 +246,7 @@ export function claudeEngine(directory: string, executable?: string,
         if (automatic && message.type === 'system' && message.subtype === 'status' && message.permissionMode && message.permissionMode !== 'auto')
           throw Error('Native Claude Auto became unavailable; task stopped without changing B permissions');
         if (message.type === 'assistant' && !message.parent_tool_use_id) {
+          if (!message.error) context.observeClaudeModel?.(message.message.model);
           const value = usage.assistant(message.message.id, message.message.usage);
           if (value) { parentUsage = value; await reportUsage(false); }
         }
