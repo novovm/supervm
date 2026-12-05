@@ -38,7 +38,6 @@ pub fn verify_installed_registration_evidence(
 ) -> Result<serde_json::Value> {
     let (profile, domain, anchor) = installed_chain_profile(profile_path, Some(profile_sha256))?;
     let minimum = minimum_checkpoint(&profile);
-    checkpoint_validity(minimum, wall_ms()?)?;
     ensure!(
         height > anchor.height,
         "registration height must follow the installed anchor"
@@ -137,7 +136,6 @@ pub fn verify_installed_registration_evidence(
         header.bind_execution_plan(&plan)?;
         "certified_singleton_registration_receipt"
     };
-    checkpoint_validity(minimum, wall_ms()?)?;
     Ok(serde_json::json!({
         "kind": evidence, "independently_verified_finality": true, "success": true,
         "request_sha256": request_sha256, "height": height, "chain_id": domain.chain_id,

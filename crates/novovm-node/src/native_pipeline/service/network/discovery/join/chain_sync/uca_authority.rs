@@ -1,7 +1,7 @@
 //! Produce and independently verify a portable UCA authority receipt.
 use super::{
     cached_header_paths, checkpoint_root, checkpoint_root_in, installed_state_base,
-    minimum_checkpoint, profile_base, read_installed_profile, state_tip_readiness, validate_parent,
+    minimum_checkpoint, profile_base, read_installed_profile, validate_parent,
     verify_cached_header, wall_ms, FinalityVerifier, ParentPoint,
 };
 use crate::native_pipeline::{
@@ -88,7 +88,8 @@ struct AcceptedHead {
 
 /// Context for one independently pinned installation. Keep it across application
 /// requests to reuse Halo2 verification keys. Every request rechecks the header,
-/// local high-water mark, wall clock and exact relying-party claim.
+/// local high-water mark and exact relying-party claim. A review may explicitly
+/// opt into an additional maximum age.
 pub struct InstalledUcaAuthority {
     profile: super::Profile,
     cache: PathBuf,
@@ -267,20 +268,15 @@ impl InstalledUcaAuthority {
                 "UCA registration proof",
             )?;
         }
-        self.check_freshness(accepted, policy)?;
+        Self::check_review_age(accepted, policy)?;
         Ok(accepted)
     }
 
-    // Historical evidence is authenticated through the installed pin in certified_head.
-    fn check_freshness(&self, accepted: AcceptedHead, policy: EvidencePolicy) -> Result<()> {
-        let EvidencePolicy::Current(max_age_ms) = policy else {
-            return Ok(());
-        };
-        let now = wall_ms()?;
-        state_tip_readiness(self.minimum, accepted.point.height, now)?;
-        if let Some(max_age_ms) = max_age_ms {
+    fn check_review_age(accepted: AcceptedHead, policy: EvidencePolicy) -> Result<()> {
+        if let EvidencePolicy::Current(Some(max_age_ms)) = policy {
             ensure!(
-                now.checked_sub(accepted.timestamp_ms)
+                wall_ms()?
+                    .checked_sub(accepted.timestamp_ms)
                     .is_some_and(|age| age <= max_age_ms.get()),
                 "UCA finalized header is outside the local freshness window"
             );
@@ -320,7 +316,7 @@ impl InstalledUcaAuthority {
                 );
             }
         }
-        self.check_freshness(accepted, policy)
+        Self::check_review_age(accepted, policy)
     }
 
     fn local_header(&self, height: NonZeroU64) -> Result<Vec<u8>> {

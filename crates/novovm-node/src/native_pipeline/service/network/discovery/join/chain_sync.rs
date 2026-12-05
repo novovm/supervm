@@ -451,14 +451,12 @@ async fn sync_peer(
     let advertised = peer_status(&mut session, chain.tip).await?;
     sync_headers(&mut session, chain, cap, &advertised).await?;
     let state = if let Some(cache) = cache {
-        chain.state_readiness(wall_ms()?)?;
+        minimum_finality_readiness(chain.minimum, chain.tip.height)?;
         ensure!(
             chain.tip.height == advertised.height,
             "pass verified headers only; rerun to continue state synchronization"
         );
-        let progress = cache.sync(&mut session, chain.tip).await?;
-        chain.state_readiness(wall_ms()?)?;
-        Some(progress)
+        Some(cache.sync(&mut session, chain.tip).await?)
     } else {
         None
     };
@@ -610,15 +608,25 @@ fn state_tip_readiness(
     verified_height: u64,
     now: u64,
 ) -> std::result::Result<(), PendingFinality> {
+    minimum_finality_readiness(minimum, verified_height)?;
+    if minimum.is_some_and(|pin| verified_height == pin.height) {
+        checkpoint_validity(minimum, now)?;
+    }
+    Ok(())
+}
+
+/// The installed reader admits certified state through the pinned block hash.
+/// Header verification enforces the hash before checking this height floor.
+fn minimum_finality_readiness(
+    minimum: Option<MinimumFinalizedCheckpoint>,
+    verified_height: u64,
+) -> std::result::Result<(), PendingFinality> {
     let Some(pin) = minimum else { return Ok(()) };
     if verified_height < pin.height {
         return Err(PendingFinality::Checkpoint {
             required_height: pin.height,
             verified_height,
         });
-    }
-    if verified_height == pin.height {
-        checkpoint_validity(minimum, now)?;
     }
     Ok(())
 }
@@ -723,8 +731,10 @@ mod checkpoint_tests {
                 valid_until_unix_ms: 100
             })
         );
+        assert_eq!(minimum_finality_readiness(minimum, 2), Ok(()));
+        assert_eq!(minimum_finality_readiness(minimum, 3), Ok(()));
         assert_eq!(
-            state_tip_readiness(minimum, 1, 100),
+            minimum_finality_readiness(minimum, 1),
             Err(PendingFinality::Checkpoint {
                 required_height: 2,
                 verified_height: 1
