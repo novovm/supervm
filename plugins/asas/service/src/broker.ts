@@ -7,7 +7,7 @@ import { saveJson } from './storage';
 import { QuotaStore, type PlanSnapshot } from './quota';
 import { ClaudeAccountOnHold } from './claude';
 import type { ControlProvider } from './controls';
-import { TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, type AgentEvent, type TaskState, type ClaudeAttachment } from './protocol';
+import { TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, SubagentUpdate, type AgentEvent, type TaskState, type ClaudeAttachment } from './protocol';
 
 export type Peer = { id: string; tokenSha256: string; projects: string[]; nodeId?: string };
 const SessionSchema = z.object({ id, peerId: z.string().min(1).max(200), projectId: z.string().regex(/^[a-f0-9]{64}$/),
@@ -15,6 +15,7 @@ const SessionSchema = z.object({ id, peerId: z.string().min(1).max(200), project
 export type Session = z.infer<typeof SessionSchema>;
 export type EngineContext = { input: TaskInput; session: Session; signal: AbortSignal;
   text: (text: string) => Promise<void>; call: (name: string, args: unknown) => Promise<ToolResult>; checkpoint: (id: string) => Promise<void>;
+  subagent?: (update: SubagentUpdate) => Promise<void>;
   usage?: (counts: TokenCounts, final: boolean, cumulative?: TokenCounts) => Promise<void>; plan?: (snapshot: PlanSnapshot) => Promise<void> };
 export type Engine = (context: EngineContext) => Promise<void>;
 export type Engines = Partial<Record<EngineName, {
@@ -119,6 +120,10 @@ export class Broker extends EventEmitter {
     try {
       await this.append(task, { type: 'started' });
       await this.engines[task.engine]!.run({ input: attachments ? { ...task, attachments } : task, session, signal: controller.signal,
+        ...(task.engine === 'claude' && task.claudeSubagents ? { subagent: async (update: SubagentUpdate) => {
+          controller.signal.throwIfAborted();
+          await this.append(task, { type: 'subagent', subagent: SubagentUpdate.parse(update) });
+        } } : {}),
         usage: async (counts, final, cumulative) => {
           if (task.engine !== 'claude') return;
           await this.meter.observe(task.id, counts, final);

@@ -10,9 +10,31 @@ import { claudeTaskControls, claudeEngine } from '../claude';
 import { Application } from '../application';
 import { TaskInput, EngineControls, CLAUDE_ATTACHMENT_BYTES } from '../protocol';
 import { nativeLifecyclePrefix, projectLifecycleHooks } from '../claude-native-hooks';
+import { SubagentEvents } from '../claude-subagents';
 
 const input = (): TaskInput => ({ id: randomUUID(), sessionId: randomUUID(), projectId: 'a'.repeat(64),
   engine: 'claude', model: 'fixture', mode: 'develop', prompt: 'Protocol fixture, no model inference' });
+test('Claude subagent events bind progress and final output to the actual Agent call', async () => {
+  const projected: unknown[] = [];
+  const tracker = new SubagentEvents(async value => { projected.push(value); });
+  const feed = (fixture: unknown) => tracker.receive(fixture as Parameters<SubagentEvents['receive']>[0]);
+  await feed({ type: 'assistant', parent_tool_use_id: null, message: { content: [
+    { type: 'tool_use', id: 'agent-call', name: 'Agent', input: { subagent_type: 'research', description: 'Review project' } },
+    { type: 'tool_use', id: 'ordinary-tool', name: 'Read', input: {} },
+  ] } });
+  await feed({ type: 'system', subtype: 'task_started', task_id: 'native-task', tool_use_id: 'agent-call' });
+  await feed({ type: 'system', subtype: 'task_progress', task_id: 'native-task', last_tool_name: 'Read',
+    usage: { total_tokens: 12, tool_uses: 1, duration_ms: 25 } });
+  await feed({ type: 'system', subtype: 'task_notification', task_id: 'other-task', status: 'completed', summary: 'Unrelated' });
+  await feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-call' }] },
+    tool_use_result: { status: 'completed', agentId: 'native-task', content: [{ type: 'text', text: 'Actual agent result' }],
+      totalToolUseCount: 1, totalDurationMs: 29, totalTokens: 18 } });
+  assert.deepEqual(projected, [
+    { id: 'agent-call', status: 'running', name: 'research', description: 'Review project' },
+    { id: 'agent-call', status: 'running', tokens: 12, toolUses: 1, durationMs: 25, lastTool: 'Read' },
+    { id: 'agent-call', status: 'completed', result: 'Actual agent result', toolUses: 1, durationMs: 29, tokens: 18 },
+  ]);
+});
 test('Claude lifecycle bridge can block project config reload and preserves managed policy', async () => {
   const token = 'a'.repeat(64);
   const task = { ...input(), toolContract: { version: 1 as const, tools: ['ide_execute' as const] },

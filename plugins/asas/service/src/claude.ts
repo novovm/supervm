@@ -4,6 +4,7 @@ import { TOOL_POLICIES, ToolShapes, toolNamesFor, toolDescription, workerInstruc
 import { isolatedClaudeOptions } from './controls';
 import type { Engine } from './broker';
 import type { TaskInput, TokenCounts } from './protocol';
+import { SubagentEvents } from './claude-subagents';
 import { ClaudeUsage, readClaudePlan, readClaudeSnapshot } from './claude-usage';
 import { tokenTotal } from './quota';
 import { emptyUsage, modelHookPrefix, nativeModelHooks, readModelHooks } from './claude-model-hooks';
@@ -185,6 +186,7 @@ export function claudeEngine(directory: string, executable?: string,
         + (context.input.mode === 'plan' ? ' Current task is plan mode: inspect and propose; do not modify files or execute IDE actions.' : ' Current task is development mode.') },
     } });
     let succeeded = false;
+    const subagents = context.subagent && new SubagentEvents(context.subagent);
     const usage = new ClaudeUsage();
     let baseline = context.session.nativeSessionId ? context.session.claudeUsageTotal : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     let planAvailable = false;
@@ -214,6 +216,7 @@ export function claudeEngine(directory: string, executable?: string,
       if (automatic) await stream.setPermissionMode('auto');
       release();
       for await (const message of stream) {
+        await subagents?.receive(message);
         if (automatic && message.type === 'system' && message.subtype === 'status' && message.permissionMode && message.permissionMode !== 'auto')
           throw Error('Native Claude Auto became unavailable; task stopped without changing B permissions');
         if (message.type === 'assistant' && !message.parent_tool_use_id) {
