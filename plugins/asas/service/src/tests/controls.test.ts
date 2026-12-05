@@ -303,13 +303,16 @@ test('Codex controls read only the pinned native catalog, not another model or p
 test('Claude configures actual native controls before releasing the prompt and rejects unsupported Auto without sending it', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-gate-'));
   try {
-    for (const available of [true, false]) {
+    for (const [available, promptText] of [[true, 'Review the project'], [true, '  /practice-status'], [false, 'Review the project']] as const) {
       const order: string[] = []; let closed = false;
-      const task = { ...input(), reasoningEffort: 'high' as const, enginePermissionMode: 'auto' as const };
+      const task = { ...input(), prompt: promptText, reasoningEffort: 'high' as const, enginePermissionMode: 'auto' as const };
       const run = claudeEngine(root, undefined, ({ prompt, options }) => {
         assert.equal(options.effort, 'high'); assert.deepEqual(options.tools, ['Agent']);
         const stream = (async function* () {
-          for await (const message of prompt) { assert.equal(message.message.content, task.prompt); order.push('prompt'); }
+          for await (const message of prompt) {
+            assert.equal(message.message.content, promptText.startsWith('  /') ? 'Current user instruction:\n' + promptText : promptText);
+            order.push('prompt');
+          }
           yield { type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {} };
         })();
         return Object.assign(stream, {
