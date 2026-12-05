@@ -34,9 +34,12 @@ export const isolatedClaudeOptions = (cwd: string, executable?: string): Options
 export async function readClaudeControls(stream: Pick<Query, 'supportedModels' | 'setModel' | 'setPermissionMode'>,
   models: string[]): Promise<EngineControls> {
   const native = await stream.supportedModels(), result: EngineControls = { version: 1, models: {} };
+  const catalog: NonNullable<EngineControls['catalog']> = [];
   for (const model of models) {
     const row = native.find(row => row.value === model || row.resolvedModel === model);
     if (!row) continue;
+    catalog.push({ id: model, label: row.displayName?.trim().slice(0, 200) || row.resolvedModel?.slice(0, 200) || model,
+      description: row.description?.slice(0, 2000) || '' });
     const efforts = row.supportsEffort === true ? [...new Set(row.supportedEffortLevels || [])] : [];
     const controls: ModelControls = { efforts, permissionModes: ['default'] };
     if (row.supportsAutoMode === true) {
@@ -49,7 +52,7 @@ export async function readClaudeControls(stream: Pick<Query, 'supportedModels' |
     }
     result.models[model] = controls;
   }
-  return EngineControls.parse(result);
+  return EngineControls.parse({ ...result, catalog });
 }
 
 export async function discoverClaudeControls(directory: string, models: string[], executable?: string): Promise<EngineControls> {

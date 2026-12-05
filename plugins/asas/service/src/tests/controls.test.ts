@@ -171,7 +171,7 @@ test('unavailable project authorization denies native injected skill commands', 
 test('native model controls preserve allowlists and require successful Auto activation, not a model-name guess', async () => {
   const requests: string[] = [];
   const controls = await readClaudeControls({ supportedModels: async () => [
-    { value: 'alias', resolvedModel: 'fixture', displayName: 'Fixture', description: '', supportsEffort: true,
+    { value: 'alias', resolvedModel: 'fixture', displayName: 'Fixture', description: 'Official model name', supportsEffort: true,
       supportedEffortLevels: ['low', 'xhigh'], supportsAutoMode: true },
     { value: 'blocked', displayName: '', description: '', supportsAutoMode: true },
     { value: 'downgraded', displayName: '', description: '', supportsAutoMode: true },
@@ -186,6 +186,11 @@ test('native model controls preserve allowlists and require successful Auto acti
   assert.deepEqual(controls.models.blocked, { efforts: [], permissionModes: ['default'] });
   assert.deepEqual(controls.models.downgraded, { efforts: [], permissionModes: ['default'] });
   assert.equal(controls.models.unknown, undefined); assert.equal(controls.models['not-granted'], undefined);
+  assert.deepEqual(controls.catalog, [
+    { id: 'fixture', label: 'Fixture', description: 'Official model name' },
+    { id: 'blocked', label: 'blocked', description: '' },
+    { id: 'downgraded', label: 'downgraded', description: '' },
+  ]);
   assert.equal(requests.at(-1), 'default');
 });
 test('controls coalesce concurrent native initialization and reject malformed metadata', async () => {
