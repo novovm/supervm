@@ -164,8 +164,35 @@ fn completed_receipt(locator: Locator, block: Option<ArchiveBlock>) -> Result<Va
         block.point().height == locator.height,
         "historical receipt archive returned another height"
     );
+    if block.stored().is_private_payment() {
+        use sha2::{Digest, Sha256};
+        if let Some((index, _)) = block
+            .stored()
+            .raw_transactions()
+            .iter()
+            .enumerate()
+            .find(|(_, raw)| <[u8; 32]>::from(Sha256::digest(raw)) == locator.hash)
+        {
+            let receipt = block
+                .stored()
+                .receipt_bytes()
+                .get(index)
+                .context("private NOV receipt missing from the decided archive")?;
+            return Ok(json!({
+                "tx_hash": hex(&locator.hash),
+                "block_height": locator.height,
+                "block_hash": hex(&block.point().block_hash),
+                "state": "finalized",
+                "receipt_digest": hex(receipt),
+                "lookup_complete": true,
+                "query_scope": "block",
+                "executed": true,
+                "finalized": true
+            }));
+        }
+    }
     for index in 0..block.stored().receipt_bytes().len() {
-        if block.stored().is_registration() {
+        if block.stored().is_registration() || block.stored().is_private_payment() {
             continue;
         }
         if block.stored().is_application_grant() {

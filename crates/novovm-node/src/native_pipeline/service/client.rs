@@ -279,6 +279,18 @@ impl NativeApplicationClient {
         })
     }
 
+    /// Prepare a signed B2 authorization on the same authenticated input lane.
+    pub fn prepare_private_b2_grant(&mut self, raw: Vec<u8>) -> Result<PreparedApplicationInput> {
+        novovm_protocol::private_nov_b2::SignedGrant::decode(
+            &raw,
+            crate::native_pipeline::persistence::PacketBudget::default().max_transaction_bytes,
+        )?;
+        self.prepare_input(|scope| Message::Transactions {
+            scope,
+            raw_transactions: vec![raw],
+        })
+    }
+
     /// Purpose-bound application commands over the existing authenticated input
     /// channel. Delivery acknowledges custody only, never grant publication.
     pub fn prepare_application_grants(

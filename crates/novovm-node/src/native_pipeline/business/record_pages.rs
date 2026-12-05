@@ -65,13 +65,24 @@ pub(crate) fn declarations(
     Ok(access)
 }
 
+#[derive(Debug)]
+pub(super) struct MissingRecordHeader;
+
+impl std::fmt::Display for MissingRecordHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("record length header missing")
+    }
+}
+
+impl std::error::Error for MissingRecordHeader {}
+
 pub(super) fn read_with(
     mut read_value: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
     prefix: &[u8],
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
     let (header_key, page_keys) = keys(prefix, max_bytes)?;
-    let header = read_value(&header_key)?.context("record length header missing")?;
+    let header = read_value(&header_key)?.context(MissingRecordHeader)?;
     let header: [u8; 4] = header
         .as_slice()
         .try_into()

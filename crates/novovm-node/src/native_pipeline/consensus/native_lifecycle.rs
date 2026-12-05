@@ -313,7 +313,7 @@ impl NativeLifecycle {
         &self,
         body: &Message,
     ) -> Result<crate::native_pipeline::pipeline::BatchRequest> {
-        super::transport::candidate_request(body, &self.bodies.policy)
+        self.progress.candidate_request(body, &self.bodies.policy)
     }
 
     pub fn offer(&mut self, body: &Arc<Message>) -> Result<bool> {

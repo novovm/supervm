@@ -270,6 +270,38 @@ pub(crate) fn candidate_body_id_and_wire_len(
     }
 }
 
+/// Locally installed verifier for the already verified business schedule.
+pub(crate) struct PrivatePaymentRuntime {
+    pub profile: crate::native_pipeline::consensus::business_activation::PrivateNovPaymentActivationProfileV1,
+    pub facade: Arc<novovm_exec::AoemExecFacade>,
+    pub library_sha256: String,
+}
+
+impl PrivatePaymentRuntime {
+    pub(crate) fn request(
+        &self,
+        context: BatchContext,
+        rows: Vec<Vec<u8>>,
+        policy: &DirectNovFeePolicy,
+    ) -> Result<BatchRequest> {
+        use crate::native_pipeline::business::native_business::PrivatePaymentVerification;
+        let rules = self
+            .profile
+            .payment_rules(policy)?
+            .bind_execution(context)?;
+        BatchRequest::from_private_payment(
+            rows,
+            context,
+            policy.clone(),
+            PrivatePaymentVerification {
+                rules,
+                facade: self.facade.clone(),
+                library_sha256: self.library_sha256.clone(),
+            },
+        )
+    }
+}
+
 /// Shared by live body admission and cold replay. No signature-checked object
 /// can be reconstructed from a peer assertion or a persisted result alone.
 pub(crate) fn candidate_request(
@@ -350,7 +382,9 @@ fn legacy_profile(context: &BatchContext, policy: &DirectNovFeePolicy) -> Result
 pub(crate) fn stored_body(stored: &StoredCandidate, limits: DecodeLimits) -> Result<Message> {
     let context = *stored.context();
     let composite = native_v4(&context) || uca_registration::is_profile(&context);
-    if composite && stored.spend_outputs().is_none() {
+    if crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(&context)
+        || (composite && stored.spend_outputs().is_none())
+    {
         let message = Message::Body {
             context,
             raw_transactions: stored.raw_transactions().to_vec(),

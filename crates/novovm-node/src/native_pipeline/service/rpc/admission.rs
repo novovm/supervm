@@ -1028,16 +1028,24 @@ impl RpcLifecycle {
             raw_transactions, ..
         } = message.as_ref()
         {
-            // A peer cannot route proof-bearing input through legacy signature
-            // admission while the private payment program has no proposal intake.
             if raw_transactions.first().is_some_and(|raw| {
                 novovm_protocol::private_nov_b2::PrivateNovRow::has_wire_tag(raw)
             }) {
-                self.gossip_rejected = self
-                    .gossip_rejected
-                    .saturating_add(raw_transactions.len() as u64);
-                self.admission.incoming_origin = None;
+                let end = (index + self.batch_size).min(raw_transactions.len());
+                for raw in &raw_transactions[index..end] {
+                    if self
+                        .receive_private_payment(raw, self.incoming_from_client)
+                        .is_err()
+                    {
+                        self.gossip_rejected = self.gossip_rejected.saturating_add(1);
+                    }
+                }
                 self.admission.made_progress = true;
+                if end < raw_transactions.len() {
+                    self.incoming = Some((message, end));
+                } else {
+                    self.admission.incoming_origin = None;
+                }
                 return Ok(None);
             }
             let height = self.node.controller.context().height;

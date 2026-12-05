@@ -168,7 +168,6 @@ impl BatchRequest {
             .require_certified_replay(header)
     }
 
-    #[cfg(feature = "iroh-transport")]
     pub(crate) fn from_private_payment(
         raw_transactions: Vec<Vec<u8>>,
         context: BatchContext,
@@ -650,6 +649,7 @@ pub struct CandidatePipeline {
     config: PipelineConfig,
     pub(crate) business_schedule:
         Option<Arc<super::consensus::business_activation::BusinessSchedule>>,
+    pub(crate) private_payment: Option<Arc<super::consensus::transport::PrivatePaymentRuntime>>,
     sender: Option<mpsc::SyncSender<DriverMessage>>,
     worker: Option<JoinHandle<Result<()>>>,
     io: Option<Arc<IoService>>,
@@ -748,6 +748,7 @@ impl CandidatePipeline {
         Ok(Self {
             config,
             business_schedule: None,
+            private_payment: None,
             origin_trust: None,
             sender: Some(sender),
             worker: Some(worker),

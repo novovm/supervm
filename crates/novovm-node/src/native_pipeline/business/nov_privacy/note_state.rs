@@ -36,6 +36,28 @@ use novovm_protocol::uca_spend::{AssetSpendAuthorityV3, AssetSpendIntentV3};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+#[derive(Debug)]
+struct PrivateInputRejected(&'static str);
+
+impl std::fmt::Display for PrivateInputRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PrivateInputRejected {}
+
+pub(crate) fn private_input_rejected(error: &anyhow::Error) -> bool {
+    error.is::<PrivateInputRejected>()
+        || matches!(
+            error.downcast_ref::<novovm_exec::pq_signature::PqVerificationError>(),
+            Some(novovm_exec::pq_signature::PqVerificationError::InvalidSignature)
+        )
+        || error
+            .downcast_ref::<aoem_bindings::AoemWireExecutionError>()
+            .is_some_and(|failure| failure.code == -2)
+}
+
 pub fn payment_program_id() -> NodeHash {
     Sha256::digest(b"novovm/native-nov/private-note-payment-program/v1\0").into()
 }
@@ -522,7 +544,9 @@ impl PrivateNovBatchStatePlan {
                         && payment.outputs == usize::from(geometry.outputs),
                 PlannedRow::Grant(_) => true,
             }),
-            "private NOV payment does not match the authenticated proof profile"
+            PrivateInputRejected(
+                "private NOV payment does not match the authenticated proof profile"
+            )
         );
         let keys: Vec<_> = self
             .writes
@@ -532,7 +556,9 @@ impl PrivateNovBatchStatePlan {
         let prior = input.read_many(&keys)?;
         ensure!(
             prior.iter().all(Option::is_none),
-            "private NOV batch spends an existing identifier or overwrites an output"
+            PrivateInputRejected(
+                "private NOV batch spends an existing identifier or overwrites an output"
+            )
         );
         let rows = input
             .plan()
@@ -552,10 +578,16 @@ impl PrivateNovBatchStatePlan {
                             &intent.genesis,
                             &controller,
                             |key| input.read(key),
-                        )?;
+                        ).map_err(|error| {
+                            if error.is::<crate::native_pipeline::business::record_pages::MissingRecordHeader>() {
+                                error.context(PrivateInputRejected("NOV B2 grant issuer missing at the certified parent"))
+                            } else {
+                                error
+                            }
+                        })?;
                         ensure!(authority.active && authority.current_spend_epoch == intent.epoch
                             && authority.management_key_ref == intent.controller,
-                            "NOV B2 grant issuer is not the active controller at the certified parent");
+                            PrivateInputRejected("NOV B2 grant issuer is not the active controller at the certified parent"));
                         verifier.verify_b2_grant(&grant)?;
                     }
                 }

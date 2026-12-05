@@ -173,6 +173,7 @@ impl ResidentNode {
             validators,
             initial,
             identities,
+            runtime,
         } = prepared;
         let pipeline_config = pipeline_config(&config);
         let template = native_business_template(&config, initial.root())?;
@@ -187,6 +188,7 @@ impl ResidentNode {
             },
             initial,
         )?;
+        pipeline.private_payment = private_payment_runtime(&config, runtime)?;
         pipeline.business_schedule = schedule;
         pipeline.origin_trust = registration_origin_trust(&config, &template, &validators);
         #[cfg(feature = "iroh-transport")]
@@ -267,6 +269,7 @@ struct StartupPreparation {
     validators: Arc<ValidatorSet>,
     initial: super::state::tree::StagedStateUpdate,
     identities: NodeIdentities,
+    runtime: novovm_exec::AoemExecFacade,
 }
 
 fn prepare_startup(config: &ResidentConfig) -> Result<StartupPreparation> {
@@ -328,6 +331,7 @@ fn prepare_startup(config: &ResidentConfig) -> Result<StartupPreparation> {
         validators,
         initial,
         identities,
+        runtime,
     })
 }
 
@@ -612,6 +616,7 @@ pub fn review_existing_activation(
         OpenMode::Existing,
         initial,
     )?;
+    pipeline.private_payment = private_payment_runtime(&config, runtime)?;
     pipeline.business_schedule = Some(schedule.clone());
     pipeline.origin_trust = registration_origin_trust(&config, &template, &validators);
     let check = (|| {
@@ -754,6 +759,31 @@ fn native_business_schedule(
         .map(|schedule| schedule.map(Arc::new))
 }
 
+fn private_payment_runtime(
+    config: &ResidentConfig,
+    runtime: novovm_exec::AoemExecFacade,
+) -> Result<Option<Arc<super::consensus::transport::PrivatePaymentRuntime>>> {
+    use sha2::{Digest, Sha256};
+    let Some(profile) = config
+        .business_activation
+        .as_ref()
+        .and_then(|activation| activation.private_payment_profile.as_ref())
+        .filter(|profile| profile.halo2_b2)
+    else {
+        return Ok(None);
+    };
+    let mut library = std::fs::File::open(&config.library)?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut library, &mut digest)?;
+    Ok(Some(Arc::new(
+        super::consensus::transport::PrivatePaymentRuntime {
+            profile: profile.clone(),
+            facade: Arc::new(runtime),
+            library_sha256: format!("{:x}", digest.finalize()),
+        },
+    )))
+}
+
 fn open_native_progress(
     config: &ResidentConfig,
     pipeline: &CandidatePipeline,
@@ -883,6 +913,9 @@ fn start_native(
     )?;
     if config.learn_authenticated_peer_routes {
         channel.enable_configured_route_learning_v1()?;
+    }
+    if pipeline.private_payment.is_some() {
+        channel.enable_private_payment_inputs();
     }
     NativeLifecycle::new(
         progress,

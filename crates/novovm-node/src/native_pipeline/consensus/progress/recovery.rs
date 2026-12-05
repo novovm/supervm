@@ -30,6 +30,39 @@ pub(super) enum Work {
 }
 
 impl RoundProgress {
+    pub(in crate::native_pipeline::consensus) fn candidate_request(
+        &self,
+        body: &Message,
+        policy: &DirectNovFeePolicy,
+    ) -> Result<BatchRequest> {
+        if let Message::Body {
+            context,
+            raw_transactions,
+        } = body
+        {
+            if crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(
+                context,
+            ) {
+                ensure!(
+                    self.business_schedule
+                        .as_ref()
+                        .is_some_and(|schedule| schedule.matches(
+                            context,
+                            self.context(),
+                            self.parent()
+                        )),
+                    "private NOV body does not match the authenticated chain schedule"
+                );
+                return self
+                    .private_payment
+                    .as_ref()
+                    .context("private NOV body has no installed B2 verification profile")?
+                    .request(*context, raw_transactions.clone(), policy);
+            }
+        }
+        transport::candidate_request(body, policy)
+    }
+
     /// At most one bounded cold body is read/prepared/executed at a time. The
     /// same pipeline revalidates signatures, exact parent and all business
     /// effects; stored bytes alone never become a DurableCandidate. Call this
@@ -126,7 +159,7 @@ impl RoundProgress {
                 // rechecks them and re-executes before any signing is resumed.
                 let body = transport::stored_body(&stored, limits)?;
                 let body_id = transport::candidate_body_id(&body, limits)?;
-                let request = transport::candidate_request(&body, policy)?;
+                let request = self.candidate_request(&body, policy)?;
                 self.recovery_work = Some(Work::Execute {
                     locator,
                     body_id,

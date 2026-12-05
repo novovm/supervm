@@ -524,7 +524,7 @@ fn run_owner(
                         crate::native_pipeline::profile::Phase::IoRecover,
                     );
                     let recovered = match profile {
-                        RecoveryProfile::Consensus => store.recover(candidate),
+                        RecoveryProfile::Consensus => store.recover_resident(candidate),
                         #[cfg(feature = "iroh-transport")]
                         RecoveryProfile::PrivatePayment => store
                             .recover_private_payment_archive(candidate)

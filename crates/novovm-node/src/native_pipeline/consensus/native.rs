@@ -42,19 +42,20 @@ use query::{QueryDelivery, QueryInbox};
 
 // Shape-only admission to the client lane. The resident signature/state owners
 // still establish authorization; a client cannot inject body or vote traffic.
-fn application_input(message: &transport::Message) -> bool {
+fn application_input(message: &transport::Message, private_payments: bool) -> bool {
     match message {
         transport::Message::ApflTransactions { .. }
         | transport::Message::AssetTransactions { .. } => true,
         transport::Message::Transactions {
             raw_transactions, ..
         } => {
-            // The live application owner does not admit private spends until
-            // the certified private payment rules are connected to proposal intake.
             if raw_transactions.first().is_some_and(|raw| {
                 novovm_protocol::private_nov_b2::PrivateNovRow::has_wire_tag(raw)
             }) {
-                return false;
+                return private_payments
+                    && raw_transactions.iter().all(|raw| {
+                        novovm_protocol::private_nov_b2::PrivateNovRow::has_wire_tag(raw)
+                    });
             }
             if raw_transactions
                 .first()
@@ -236,6 +237,7 @@ pub struct NativeChannel {
     owner: Arc<()>,
     receive_turn: usize,
     applications: bool,
+    private_payment_inputs: bool,
     query_replies: std::collections::VecDeque<QueryDelivery>,
     query_inbox: QueryInbox,
     ingress_observation: NativeIngressObservation,
@@ -482,12 +484,16 @@ impl NativeChannel {
             owner: Arc::new(()),
             receive_turn: 0,
             applications,
+            private_payment_inputs: false,
             query_replies: Default::default(),
             query_inbox: QueryInbox::default(),
             ingress_observation: NativeIngressObservation::default(),
             io_progress: IoProgressHint::default(),
             input_trace,
         }
+    }
+    pub(crate) fn enable_private_payment_inputs(&mut self) {
+        self.private_payment_inputs = true;
     }
     pub fn ingress_observation(&self) -> NativeIngressObservation {
         self.ingress_observation
@@ -905,7 +911,7 @@ impl NativeChannel {
             }
             let message = transport::decode(&bytes, self.codec)?;
             ensure!(
-                !application || application_input(&message),
+                !application || application_input(&message, self.private_payment_inputs),
                 "application lane accepts only signed asset, registration or application inputs"
             );
             let evidence = message_evidence::verify(&message, &self.domain).inspect_err(|_| {

@@ -100,6 +100,7 @@ mod admitted_tests;
 mod application;
 mod gossip;
 mod pending_recovery;
+mod private_payment;
 mod registration;
 pub use pending_recovery::{NilPrecommitRecovery, PendingAssetRecovery};
 mod history;
@@ -500,6 +501,7 @@ pub struct RpcLifecycle {
     application_selection: Option<application::ApplicationSelection>,
     prefer_application: bool,
     registrations: registration::RegistrationQueue,
+    private_payments: private_payment::Queue,
 }
 
 impl RpcLifecycle {
@@ -624,6 +626,7 @@ impl RpcLifecycle {
             state_node_queries: native_query::StateNodeQueries::default(),
             application_selection: None,
             prefer_application: true,
+            private_payments: private_payment::Queue::default(),
             registrations: registration::RegistrationQueue::new(
                 registration_workers,
                 registration_bytes,
@@ -703,6 +706,9 @@ impl RpcLifecycle {
         // exact published projection. Neither it nor selection mutates nonces.
         if self.indexed_height != self.node.controller.parent().height {
             self.record_selection_gate("projection_pending", None, 0, None, None);
+            return Ok(());
+        }
+        if self.poll_private_payments()? {
             return Ok(());
         }
         if self.poll_registration(now)? || self.poll_application_selection()? {
@@ -1147,7 +1153,11 @@ impl RpcLifecycle {
         // cache hit. Cold/history/missed-slot paths retain the full validator.
         // Application packets deliberately have NO asset receipt projection.
         // Use the existing validated archive reader until a typed warm view exists.
-        let warm = !application::is_application_context(&self.node.business_context(head.height))
+        let context = self.node.business_context(head.height);
+        let warm = !application::is_application_context(&context)
+            && !crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(
+                &context,
+            )
             && self.archive.is_none()
             && self.indexed_height.checked_add(1) == Some(head.height)
             && self.node.controller.published_packet(head).is_some();
@@ -1195,6 +1205,19 @@ impl RpcLifecycle {
                     application::finalized_status(receipt, point),
                 );
             }
+            self.indexed_height = point.height;
+            self.archive_projection_blocks = self.archive_projection_blocks.saturating_add(1);
+            self.archive = None;
+            crate::native_pipeline::profile::critical_projection_visible(
+                point.height,
+                point.block_hash,
+            );
+            return Ok(());
+        }
+        if block
+            .as_ref()
+            .is_some_and(|block| block.stored().is_private_payment())
+        {
             self.indexed_height = point.height;
             self.archive_projection_blocks = self.archive_projection_blocks.saturating_add(1);
             self.archive = None;

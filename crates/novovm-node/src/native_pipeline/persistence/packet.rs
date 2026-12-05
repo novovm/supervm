@@ -330,6 +330,14 @@ impl StoredCandidate {
         Self::load_records(candidate_id, budget, read_batch, CandidateKind::Consensus)
     }
 
+    pub(super) fn load_resident(
+        candidate_id: NodeHash,
+        budget: PacketBudget,
+        read_batch: impl FnMut(&[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>>,
+    ) -> Result<Option<Self>> {
+        Self::load_records(candidate_id, budget, read_batch, CandidateKind::Resident)
+    }
+
     #[cfg(feature = "iroh-transport")]
     pub(super) fn load_finalized_body(
         candidate_id: NodeHash,
@@ -388,8 +396,14 @@ impl StoredCandidate {
             "candidate document has an unexpected tail chunk"
         );
         let decoded = decode_document(&document, candidate_id, budget)?;
+        let actual = CandidateKind::for_context(decoded.plan.context());
         ensure!(
-            CandidateKind::for_context(decoded.plan.context()) == expected,
+            actual == expected
+                || (expected == CandidateKind::Resident
+                    && matches!(
+                        actual,
+                        CandidateKind::Consensus | CandidateKind::PrivatePayment
+                    )),
             "candidate archive does not match the requested execution stage"
         );
         let mut nodes = BTreeMap::new();
@@ -462,6 +476,10 @@ impl StoredCandidate {
         &self.receipts
     }
 
+    pub(crate) fn is_private_payment(&self) -> bool {
+        note_state::is_payment_profile(self.context())
+    }
+
     pub(crate) fn is_registration(&self) -> bool {
         registration::is_profile(self.context())
             && self
@@ -523,6 +541,7 @@ impl StoredCandidate {
 
 #[derive(PartialEq, Eq)]
 enum CandidateKind {
+    Resident,
     Consensus,
     ConfidentialHistory,
     PrivatePayment,

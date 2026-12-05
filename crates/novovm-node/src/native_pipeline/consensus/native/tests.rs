@@ -155,19 +155,36 @@ fn application_input_accepts_shaped_nuap_without_claiming_signature_authority() 
     revoke.intent.expected_revision = 1;
     revoke.signature[0] ^= 1;
     for raw_transactions in [vec![raw.clone()], vec![raw, revoke.encode()?]] {
-        assert!(application_input(&transport::Message::Transactions {
-            scope: application_lane_scope(),
-            raw_transactions,
-        }));
+        assert!(application_input(
+            &transport::Message::Transactions {
+                scope: application_lane_scope(),
+                raw_transactions,
+            },
+            false
+        ));
     }
     Ok(())
 }
 
 #[test]
+fn application_input_requires_the_private_profile_and_separate_private_envelopes() {
+    // Canonical decoding and domain checks run before this lane predicate.
+    let input = |raw_transactions| transport::Message::Transactions {
+        scope: application_lane_scope(),
+        raw_transactions,
+    };
+    let private = input(vec![b"NOVB2GR1".to_vec(), b"NVNPAY01".to_vec()]);
+    assert!(!application_input(&private, false));
+    assert!(application_input(&private, true));
+    let mixed = input(vec![b"NOVB2GR1".to_vec(), b"NUAP".to_vec()]);
+    assert!(!application_input(&mixed, true));
+}
+
+#[test]
 fn application_input_preserves_both_structured_input_types() -> Result<()> {
     let (apfl, asset) = application_lane_structured_inputs()?;
-    assert!(application_input(&apfl));
-    assert!(application_input(&asset));
+    assert!(application_input(&apfl, false));
+    assert!(application_input(&asset, false));
     Ok(())
 }
 
@@ -205,10 +222,13 @@ fn application_input_rejects_empty_malformed_mixed_and_v3_raw_rows() -> Result<(
     .enumerate()
     {
         assert!(
-            !application_input(&transport::Message::Transactions {
-                scope: application_lane_scope(),
-                raw_transactions,
-            }),
+            !application_input(
+                &transport::Message::Transactions {
+                    scope: application_lane_scope(),
+                    raw_transactions,
+                },
+                false
+            ),
             "case {case}"
         );
     }
@@ -272,7 +292,7 @@ fn application_input_rejects_body_and_control_messages_even_with_nuap_rows() -> 
         },
     ] {
         assert!(
-            !application_input(&message),
+            !application_input(&message, false),
             "unexpected client input: {message:?}"
         );
     }

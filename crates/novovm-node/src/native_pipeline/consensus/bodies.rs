@@ -283,7 +283,7 @@ impl CandidateBodies {
             return Ok(false);
         }
         let request = match message.as_ref() {
-            Message::Body { .. } => transport::candidate_request(message, &self.policy)?,
+            Message::Body { .. } => progress.candidate_request(message, &self.policy)?,
             Message::ApflBody { batch, .. } => match admitted {
                 Some((pipeline, rows)) => {
                     let checked = pipeline.rebind_admitted_apfl(batch.clone(), rows)?;
@@ -397,8 +397,9 @@ impl CandidateBodies {
                         // Authentication/domain failures are input rejection.
                         // Persist failures (including unknown commit outcome)
                         // and unclassified owner failures stop this lifecycle.
-                        if error
-                            .downcast_ref::<PipelineFailure>()
+                        if !(crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(&body.context)
+                            && crate::native_pipeline::business::nov_privacy::note_state::private_input_rejected(&error))
+                            && error.downcast_ref::<PipelineFailure>()
                             .is_none_or(|failure| !matches!(failure.stage, FailureStage::Prepare))
                         {
                             return Err(error.context("body execution/storage owner failed"));

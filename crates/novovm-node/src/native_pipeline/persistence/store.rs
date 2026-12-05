@@ -409,6 +409,19 @@ impl CandidateStore {
     /// Missing complete marker is None; present-but-damaged never auto-repairs.
     pub fn recover(&self, id: NodeHash) -> Result<Option<StoredCandidate>> {
         let candidate = StoredCandidate::load(id, self.budget, |keys| self.read_relative(keys))?;
+        self.validate_recovered_candidate(candidate)
+    }
+
+    pub(crate) fn recover_resident(&self, id: NodeHash) -> Result<Option<StoredCandidate>> {
+        let candidate =
+            StoredCandidate::load_resident(id, self.budget, |keys| self.read_relative(keys))?;
+        self.validate_recovered_candidate(candidate)
+    }
+
+    fn validate_recovered_candidate(
+        &self,
+        candidate: Option<StoredCandidate>,
+    ) -> Result<Option<StoredCandidate>> {
         if let Some(candidate) = &candidate {
             ensure!(
                 self.domain.matches(candidate.context()),

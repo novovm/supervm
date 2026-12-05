@@ -187,6 +187,7 @@ fn collector_limits_with_future_custody(
 /// or an explicit retry/error; take_message is NOT delivery acknowledgement.
 pub struct RoundProgress {
     pub(super) business_schedule: Option<Arc<BusinessSchedule>>,
+    private_payment: Option<Arc<super::transport::PrivatePaymentRuntime>>,
     journal: ValidatorJournal,
     domain: MessageDomain,
     owner: Arc<()>,
@@ -252,6 +253,7 @@ impl RoundProgress {
             collector: VoteCollector::new(context, validators, journal.round(), vote_limits)?,
             pacemaker: Pacemaker::new(timeouts)?,
             business_schedule: pipeline.business_schedule.clone(),
+            private_payment: pipeline.private_payment.clone(),
             journal,
             domain,
             owner: pipeline.owner_identity(),

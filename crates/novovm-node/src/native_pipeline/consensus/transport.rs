@@ -33,7 +33,7 @@ mod uca;
 pub use uca::uca_body_id;
 pub(crate) use uca::{
     candidate_body_id, candidate_body_id_and_wire_len, candidate_request, native_v4,
-    native_v4_policy, stored_body, uca_body_reference,
+    native_v4_policy, stored_body, uca_body_reference, PrivatePaymentRuntime,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

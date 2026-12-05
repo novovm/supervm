@@ -3633,11 +3633,33 @@ impl<'a> AoemHandle<'a> {
             let err = unsafe { cstr_to_string((self.dynlib.last_error)(self.raw)) }.unwrap_or_else(
                 || format!("aoem_execute_ops_wire_v1 failed rc={rc} and no last_error"),
             );
-            bail!("aoem_execute_ops_wire_v1 failed: rc={rc}, err={err}");
+            return Err(AoemWireExecutionError {
+                code: rc,
+                detail: err,
+            }
+            .into());
         }
         Ok(result)
     }
 }
+
+#[derive(Debug)]
+pub struct AoemWireExecutionError {
+    pub code: std::ffi::c_int,
+    pub detail: String,
+}
+
+impl std::fmt::Display for AoemWireExecutionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "aoem_execute_ops_wire_v1 failed: rc={}, err={}",
+            self.code, self.detail
+        )
+    }
+}
+
+impl std::error::Error for AoemWireExecutionError {}
 
 impl AoemSharedHandle {
     /// Consume a context/identity/sequence-bound compute result exactly once.
@@ -3704,7 +3726,6 @@ impl AoemDyn {
 }
 
 impl AoemSharedHandle {
-
     /// Consume a completed context-owned result; never a compute bypass.
     pub fn integer_result_take_v1(&self, resource: u64, sequence: u64) -> Result<Vec<u8>> {
         let call = self
@@ -3784,7 +3805,11 @@ impl AoemSharedHandle {
             let err = unsafe { cstr_to_string((self.dynlib.last_error)(self.raw)) }.unwrap_or_else(
                 || format!("aoem_execute_ops_wire_v1 failed rc={rc} and no last_error"),
             );
-            bail!("aoem_execute_ops_wire_v1 failed: rc={rc}, err={err}");
+            return Err(AoemWireExecutionError {
+                code: rc,
+                detail: err,
+            }
+            .into());
         }
         Ok(result)
     }
