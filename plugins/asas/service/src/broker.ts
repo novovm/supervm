@@ -26,6 +26,7 @@ export type Engines = Partial<Record<EngineName, {
   models: string[]; run: Engine; controls?: ControlProvider; admissionControls?: () => Promise<EngineControls>;
 }>>;
 const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const EVENT_PAGE_MAX_BYTES = 900_000;
 
 export class Broker extends EventEmitter {
   private tasks = new Map<string, TaskState>();
@@ -222,9 +223,13 @@ export class Broker extends EventEmitter {
       const timer = setTimeout(done, waitMs); this.once(id, done);
     });
     const events: AgentEvent[] = [];
-    for (const event of task.events.slice(after, after + 4)) {
-      if (events.length && Buffer.byteLength(JSON.stringify([...events, event])) > 900000) break;
+    let bytes = 2; // JSON array brackets
+    for (let index = after; index < task.events.length; index++) {
+      const event = task.events[index];
+      const size = Buffer.byteLength(JSON.stringify(event)) + (events.length ? 1 : 0);
+      if (events.length && bytes + size > EVENT_PAGE_MAX_BYTES) break;
       events.push(event);
+      bytes += size;
     }
     return { status: after + events.length < task.events.length || this.controllers.has(task.id) ? 'running' : task.status, events,
       activeCallIds: [...this.pending].filter(([, value]) => value.taskId === id).map(([callId]) => callId) };

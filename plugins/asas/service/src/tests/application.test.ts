@@ -39,6 +39,32 @@ test('one host runs separate Codex/Claude fixture engines without cross-engine s
   assert.equal(claudeCalls, 1); assert.equal(codexCalls, 1);
 });
 
+test('event recovery fills the byte budget without dropping consecutive events', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-event-page-'));
+  const chunks = [...Array.from({ length: 24 }, (_, index) => `Chapter ${index + 1}\n`),
+    ...Array.from({ length: 6 }, () => '练习'.repeat(29000))];
+  const app = await Application.open(root, [peer], { claude: { models: ['fixture'], run: async context => {
+    for (const text of chunks) await context.text(text);
+  } } });
+  t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
+  const input = task('claude');
+  await app.dispatch('B', 'submit', input);
+  let status = 'running';
+  while (status === 'running') {
+    const after = app.broker.get(peer, input.id).events.length;
+    ({ status } = await app.broker.events(peer, input.id, after, 50));
+  }
+  const first = await app.broker.events(peer, input.id, 0);
+  assert.ok(first.events.length > 25);
+  assert.ok(Buffer.byteLength(JSON.stringify(first.events)) <= 900_000);
+  assert.equal(first.status, 'running');
+  const second = await app.broker.events(peer, input.id, first.events.length);
+  assert.equal(second.status, 'completed');
+  const received = [...first.events, ...second.events];
+  assert.deepEqual(received.map(event => event.sequence), Array.from({ length: chunks.length + 2 }, (_, index) => index + 1));
+  assert.deepEqual(received.filter(event => event.type === 'text').map(event => event.text), chunks);
+});
+
 test('exclusive data ownership and malformed durable records fail closed', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-data-'));
   const engines: Engines = { claude: { models: ['fixture'], run: async () => {} } };

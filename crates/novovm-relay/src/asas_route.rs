@@ -175,13 +175,8 @@ impl RouteDriverV1 {
                 continue;
             }
             let operation = work.request.operation;
-            let login_operation = matches!(
-                operation.as_str(),
-                "login_begin" | "login_complete" | "capabilities"
-            );
-            if login_operation {
-                timing("start", &operation, "-");
-            }
+            timing("start", &operation, "-");
+            let mut stage = "authorization";
             let result = async {
                 if let Some(gate) = &mut self.login {
                     if let Some(response) = gate
@@ -197,46 +192,48 @@ impl RouteDriverV1 {
                         "UCA login not configured on A"
                     );
                 }
-                self.worker
+                stage = "worker";
+                let mut value = self
+                    .worker
                     .request_from_node(
                         &work.principal,
                         Some(work.peer.id()),
                         &operation,
                         work.request.input,
                     )
-                    .await
-                    .and_then(|mut value| {
-                        ensure!(
-                            work.peer.is_current(),
-                            "ASAS session retired while executing; no replay"
+                    .await?;
+                stage = "reply";
+                ensure!(
+                    work.peer.is_current(),
+                    "ASAS session retired while executing; no replay"
+                );
+                if operation == "capabilities" {
+                    value["remoteRouteReady"] = true.into();
+                    value["ucaLogin"] = self
+                        .login
+                        .as_ref()
+                        .map(|gate| gate.status(&work.peer))
+                        .unwrap_or_else(
+                            || serde_json::json!({"version":1,"status":"not_configured"}),
                         );
-                        if operation == "capabilities" {
-                            value["remoteRouteReady"] = true.into();
-                            value["ucaLogin"] = self
-                                .login
-                                .as_ref()
-                                .map(|gate| gate.status(&work.peer))
-                                .unwrap_or_else(
-                                    || serde_json::json!({"version":1,"status":"not_configured"}),
-                                );
-                        }
-                        let bytes = serde_json::to_vec(&value)?;
-                        ensure!(bytes.len() < MAX_FRAME_BYTES, "ASAS result budget");
-                        Ok(bytes)
-                    })
+                }
+                let bytes = serde_json::to_vec(&value)?;
+                ensure!(bytes.len() < MAX_FRAME_BYTES, "ASAS result budget");
+                Ok(bytes)
             }
             .await;
-            if login_operation {
-                timing(
-                    "finish",
-                    &operation,
-                    if result.is_ok() {
-                        "accepted"
-                    } else {
-                        "rejected"
-                    },
-                );
+            if result.is_err() {
+                timing("reject_at", &operation, stage);
             }
+            timing(
+                "finish",
+                &operation,
+                if result.is_ok() {
+                    "accepted"
+                } else {
+                    "rejected"
+                },
+            );
             let _ = work.reply.send(result);
         }
     }
