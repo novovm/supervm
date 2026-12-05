@@ -8,9 +8,11 @@ const result = z.object({ status: z.literal('completed'), agentId: z.string(),
   totalToolUseCount: z.number().int().nonnegative().safe(), totalDurationMs: z.number().int().nonnegative().safe(),
   totalTokens: z.number().int().nonnegative().safe(),
 });
+const toolResultStatus = z.object({ status: z.string() });
 
 export class SubagentEvents {
-  private readonly tracked = new Map<string, { terminal: boolean; progress: number }>();
+  private readonly tracked = new Map<string, { status: SubagentUpdate['status']; progress: number; result?: string;
+    backgrounded?: true; notified?: true; structured?: true }>();
   private readonly tasks = new Map<string, string>();
   constructor(private readonly emit: (update: SubagentUpdate) => Promise<void>) {}
 
@@ -20,24 +22,33 @@ export class SubagentEvents {
         if (block.type !== 'tool_use' || !['Agent', 'Task'].includes(block.name) || this.tracked.has(block.id) ||
             !block.id || block.id.length > 200 || this.tracked.size >= 32) continue;
         const { data } = request.safeParse(block.input);
-        this.tracked.set(block.id, { terminal: false, progress: 0 });
+        this.tracked.set(block.id, { status: 'running', progress: 0 });
         await this.emit({ id: block.id, status: 'running', name: data?.subagent_type?.slice(0, 180), description: data?.description?.slice(0, 1000) });
       }
       return;
     }
     if (message.type === 'system' && ['task_started', 'task_progress', 'task_notification'].some(event => message.subtype === event)) {
       if (message.subtype !== 'task_started' && message.subtype !== 'task_progress' && message.subtype !== 'task_notification') return;
-      const id = message.tool_use_id ?? this.tasks.get(message.task_id);
+      const registered = this.tasks.get(message.task_id);
+      if (registered && message.tool_use_id && registered !== message.tool_use_id) return;
+      const id = message.tool_use_id ?? registered;
       const active = id && this.tracked.get(id);
       if (!id || !active) return;
-      if (message.subtype === 'task_started') { this.tasks.set(message.task_id, id); return; }
-      if (active.terminal) return;
+      if (message.subtype === 'task_started') {
+        this.tasks.set(message.task_id, id);
+        if (message.is_backgrounded) active.backgrounded = true;
+        return;
+      }
       const usage = message.usage && { tokens: message.usage.total_tokens, toolUses: message.usage.tool_uses, durationMs: message.usage.duration_ms };
       if (message.subtype === 'task_progress') {
-        if (active.progress++ < 8) await this.emit({ id, status: 'running', ...usage, lastTool: message.last_tool_name?.slice(0, 180) });
+        if (active.status === 'running' && active.progress++ < 8)
+          await this.emit({ id, status: 'running', ...usage, lastTool: message.last_tool_name?.slice(0, 180) });
       } else {
-        active.terminal = true;
-        await this.emit({ id, status: message.status, ...usage, result: message.summary.slice(0, 12000) });
+        if (active.structured || active.notified || (active.status !== 'running' && active.status !== message.status)) return;
+        active.notified = true;
+        active.status = message.status;
+        active.result ??= message.summary.slice(0, 12000);
+        await this.emit({ id, status: message.status, ...usage, result: active.result });
       }
       return;
     }
@@ -46,16 +57,31 @@ export class SubagentEvents {
     for (const block of results) {
       if (block.type !== 'tool_result') continue;
       const id = block.tool_use_id, active = this.tracked.get(id);
-      if (!active) continue;
-      const output = result.safeParse(results.length === 1 ? message.tool_use_result : undefined);
+      if (!active || active.structured) continue;
+      const metadata = results.length === 1 ? message.tool_use_result : undefined;
+      const output = result.safeParse(metadata);
       if (output.success) {
         const value = output.data;
-        active.terminal = true;
-        await this.emit({ id, status: 'completed', result: value.content.map(part => part.text).join('\n').slice(0, 12000),
+        active.status = 'completed';
+        active.structured = true;
+        const text = value.content.map(part => part.text).join('\n').slice(0, 12000);
+        await this.emit({ id, status: 'completed', ...(text ? { result: text } : {}),
           toolUses: value.totalToolUseCount, durationMs: value.totalDurationMs, tokens: value.totalTokens });
-      } else if (!active.terminal && block.is_error) {
-        active.terminal = true;
-        await this.emit({ id, status: 'failed' });
+      } else if (block.is_error) {
+        if (active.status === 'running') {
+          active.status = 'failed';
+          await this.emit({ id, status: 'failed' });
+        }
+      } else if (active.status === 'running' || active.status === 'completed') {
+        const status = toolResultStatus.safeParse(metadata);
+        if (active.backgrounded || (status.success && status.data.status !== 'completed')) continue;
+        const content = block.content;
+        const text = (typeof content === 'string' ? content : (content ?? []).flatMap(part =>
+          part.type === 'text' ? [part.text] : []).join('\n')).slice(0, 12000);
+        if (active.status === 'completed' && (!text || text === active.result)) continue;
+        active.status = 'completed';
+        if (text) active.result = text;
+        await this.emit({ id, status: 'completed', ...(text ? { result: text } : {}) });
       }
     }
   }

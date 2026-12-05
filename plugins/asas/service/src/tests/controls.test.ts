@@ -95,6 +95,37 @@ test('Claude subagent events bind progress and final output to the actual Agent 
     { id: 'agent-call', status: 'running', tokens: 12, toolUses: 1, durationMs: 25, lastTool: 'Read' },
     { id: 'agent-call', status: 'completed', result: 'Actual agent result', toolUses: 1, durationMs: 29, tokens: 18 },
   ]);
+  projected.length = 0;
+  await feed({ type: 'assistant', parent_tool_use_id: null, message: { content: [
+    { type: 'tool_use', id: 'search-agent', name: 'Agent', input: {} },
+    { type: 'tool_use', id: 'review-agent', name: 'Agent', input: {} },
+  ] } });
+  const batch = { type: 'user', message: { content: [
+    { type: 'tool_result', tool_use_id: 'search-agent', content: [{ type: 'text', text: 'Search report' }] },
+    { type: 'tool_result', tool_use_id: 'review-agent', content: 'Review report' },
+    { type: 'tool_result', tool_use_id: 'ordinary-tool', content: 'Ordinary file output' },
+  ] } };
+  await feed(batch);
+  await feed(batch);
+  await feed({ type: 'system', subtype: 'task_notification', task_id: 'search-task', tool_use_id: 'search-agent',
+    status: 'completed', summary: 'Short summary', usage: { total_tokens: 30, tool_uses: 2, duration_ms: 60 } });
+  assert.deepEqual(projected.slice(2), [
+    { id: 'search-agent', status: 'completed', result: 'Search report' },
+    { id: 'review-agent', status: 'completed', result: 'Review report' },
+    { id: 'search-agent', status: 'completed', result: 'Search report', toolUses: 2, durationMs: 60, tokens: 30 },
+  ]);
+  projected.length = 0;
+  await feed({ type: 'assistant', parent_tool_use_id: null, message: { content: [
+    { type: 'tool_use', id: 'pending-agent', name: 'Agent', input: {} },
+  ] } });
+  await feed({ type: 'system', subtype: 'task_started', task_id: 'pending-task', tool_use_id: 'pending-agent', is_backgrounded: true });
+  await feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'pending-agent', content: 'Agent started' }] },
+    tool_use_result: { status: 'async_launched' } });
+  await feed({ type: 'system', subtype: 'task_notification', task_id: 'pending-task', tool_use_id: 'review-agent',
+    status: 'completed', summary: 'Wrong child' });
+  assert.equal(projected.length, 1);
+  await feed({ type: 'system', subtype: 'task_notification', task_id: 'pending-task', status: 'completed', summary: 'Actual completion' });
+  assert.deepEqual(projected.at(-1), { id: 'pending-agent', status: 'completed', result: 'Actual completion' });
 });
 test('Claude lifecycle bridge can block project config reload and preserves managed policy', async () => {
   const token = 'a'.repeat(64);
