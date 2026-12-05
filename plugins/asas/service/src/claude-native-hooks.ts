@@ -6,8 +6,11 @@ export const nativeLifecycleTool = 'project_native_lifecycle_v1';
 export const nativeLifecyclePrefix = 'Project native lifecycle v1: ';
 type Event = typeof events[number];
 const subscription = z.object({ token: z.string().regex(/^[a-f0-9]{64}$/), events: z.array(z.enum(events)).min(1).max(events.length) }).strict();
+const elicitationAction = z.enum(['accept', 'decline', 'cancel']);
+const elicitationContent = z.record(z.string(), z.unknown()).refine(value => JSON.stringify(value).length <= 12000);
 const reply = z.object({ ran: z.boolean().optional(), blocked: z.literal(true).optional(), reason: z.string().max(2000).optional(),
-  context: z.string().max(24000).optional() }).strict();
+  context: z.string().max(24000).optional(), displayContent: z.string().max(24000).optional(),
+  elicitation: z.object({ action: elicitationAction.optional(), content: elicitationContent.optional() }).strict().optional() }).strict();
 
 const teamFields = ['team_name', 'teammate_name', 'task_id', 'task_subject', 'task_description', 'agent_id'];
 const allowedFields: Record<Event, string[]> = {
@@ -34,6 +37,7 @@ const allowedFields: Record<Event, string[]> = {
   WorktreeCreate: ['name'],
   WorktreeRemove: [],
   MessageDisplay: ['turn_id', 'message_id', 'delta', 'final', 'index'],
+  PreSkillShellCommand: ['tool_name', 'tool_use_id', 'command_name', 'command_source', 'invoked_by'],
 };
 const blockingEvents = new Set<Event>(['PreCompact', 'SubagentStop', 'TaskCreated', 'TaskCompleted', 'TeammateIdle',
   'ConfigChange', 'PreModelSwitch', 'PostToolBatch', 'UserPromptExpansion']);
@@ -53,6 +57,7 @@ export function projectLifecycleHooks(input: TaskInput, call: (name: string, arg
   for (const event of new Set(selected)) {
     const handler: HookCallback = async (payload: HookInput, _callId, { signal }) => {
       if (payload.hook_event_name !== event) return {};
+      if (payload.hook_event_name === 'MessageDisplay' && (payload.agent_id || payload.index !== 0 || !payload.final)) return {};
       signal.throwIfAborted();
       const data: Record<string, string | boolean | number | null> = {};
       for (const [key, value] of Object.entries(payload)) {
@@ -66,7 +71,14 @@ export function projectLifecycleHooks(input: TaskInput, call: (name: string, arg
           tool_name: tool.tool_name.slice(0, 200), tool_use_id: tool.tool_use_id.slice(0, 160),
         }))).slice(0, 12000);
       }
-      const selector = String(data.trigger ?? data.agent_type ?? data.notification_type ?? data.source ??
+      if (payload.hook_event_name === 'PreSkillShellCommand')
+        data.command = payload.tool_input.command.slice(0, 12000);
+      if (payload.hook_event_name === 'MessageDisplay' && payload.delta.length > 12000) data.truncated = true;
+      if (payload.hook_event_name === 'ElicitationResult' && payload.action === 'accept' && payload.content) {
+        const content = JSON.stringify(payload.content);
+        if (content.length <= 12000) data.content = content;
+      }
+      const selector = String(data.tool_name ?? data.trigger ?? data.agent_type ?? data.notification_type ?? data.source ??
         data.load_reason ?? data.mcp_server_name ?? data.command_name ?? '').slice(0, 200);
       let response;
       try {
@@ -79,11 +91,28 @@ export function projectLifecycleHooks(input: TaskInput, call: (name: string, arg
         await report('\n[Project lifecycle hook unavailable · ' + event + ']\n');
         return {};
       }
+      if (payload.hook_event_name === 'PreSkillShellCommand' && response.blocked)
+        return { hookSpecificOutput: { hookEventName: payload.hook_event_name, permissionDecision: 'deny',
+          permissionDecisionReason: response.reason || 'The project hook rejected this command' } };
+      if (payload.hook_event_name === 'ElicitationResult' && response.elicitation && payload.action === 'accept') {
+        const { action, content } = response.elicitation;
+        return { hookSpecificOutput: { hookEventName: payload.hook_event_name, action: action ?? payload.action,
+          ...((!action || action === 'accept') && content !== undefined ? { content } : {}) } };
+      }
+      if (payload.hook_event_name === 'MessageDisplay' && data.truncated !== true && response.displayContent !== undefined)
+        return { hookSpecificOutput: { hookEventName: payload.hook_event_name, displayContent: response.displayContent } };
       if (response.blocked && blockingEvents.has(event) && !(event === 'ConfigChange' && data.source === 'policy_settings')) {
         return { decision: 'block', reason: response.reason || 'The project hook rejected this operation' };
       }
-      if (response.context && (event === 'SubagentStart' || event === 'PostToolBatch' || event === 'Notification' || event === 'Setup'))
-        return { hookSpecificOutput: { hookEventName: event, additionalContext: response.context } };
+      if (response.context) {
+        const additionalContext = response.context;
+        switch (event) {
+          case 'SubagentStart': return { hookSpecificOutput: { hookEventName: event, additionalContext } };
+          case 'PostToolBatch': return { hookSpecificOutput: { hookEventName: event, additionalContext } };
+          case 'Notification': return { hookSpecificOutput: { hookEventName: event, additionalContext } };
+          case 'Setup': return { hookSpecificOutput: { hookEventName: event, additionalContext } };
+        }
+      }
       return {};
     };
     hooks[event] = [{ timeout: (TOOL_POLICIES.ide_execute.responseTimeoutMs - 2000) / 1000, hooks: [handler] }];

@@ -3,9 +3,10 @@ import { z } from 'zod';
 export const VERSION = 2;
 export const MAX_BYTES = 1024 * 1024;
 export const CLAUDE_LIFECYCLE_V1 = ['PreCompact', 'PostCompact', 'SubagentStart', 'SubagentStop', 'TaskCreated', 'TaskCompleted', 'TeammateIdle'] as const;
-export const CLAUDE_LIFECYCLE_EVENTS = [...CLAUDE_LIFECYCLE_V1, 'Setup', 'Notification', 'PostToolBatch', 'ConfigChange',
+export const CLAUDE_LIFECYCLE_V2 = [...CLAUDE_LIFECYCLE_V1, 'Setup', 'Notification', 'PostToolBatch', 'ConfigChange',
   'InstructionsLoaded', 'UserPromptExpansion', 'PreModelSwitch', 'PostModelSwitch', 'Elicitation', 'ElicitationResult',
   'CwdChanged', 'DirectoryAdded', 'FileChanged', 'WorktreeCreate', 'WorktreeRemove', 'MessageDisplay'] as const;
+export const CLAUDE_LIFECYCLE_EVENTS = [...CLAUDE_LIFECYCLE_V2, 'PreSkillShellCommand'] as const;
 export const id = z.string().uuid();
 export const EngineName = z.enum(['claude', 'codex']);
 export type EngineName = z.infer<typeof EngineName>;

@@ -39,8 +39,9 @@ export async function readClaudeControls(stream: Pick<Query, 'supportedModels' |
     const controls: ModelControls = { efforts, permissionModes: ['default'] };
     if (row.supportsAutoMode === true) {
       try {
-        await stream.setModel(model); await stream.setPermissionMode('auto');
-        controls.permissionModes.push('auto');
+        await stream.setModel(model);
+        const selected = await stream.setPermissionMode('auto');
+        if (!selected?.mode || selected.mode === 'auto') controls.permissionModes.push('auto');
       } catch { /* Account/model restrictions take precedence over catalog hints. */ }
       finally { await stream.setPermissionMode('default'); }
     }

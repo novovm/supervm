@@ -55,19 +55,52 @@ test('Claude lifecycle bridge can block project config reload and preserves mana
   assert.deepEqual(captured[0], { request: { tool: 'project_native_lifecycle_v1', token, event: 'ConfigChange',
     selector: 'project_settings', data: { source: 'project_settings' } } });
 });
+test('Claude lifecycle preserves elicitation refusal and scopes skill and display hook output', async () => {
+  const task = { ...input(), toolContract: { version: 1 as const, tools: ['ide_execute' as const] },
+    context: nativeLifecyclePrefix + JSON.stringify({ token: 'a'.repeat(64), events: ['PreSkillShellCommand', 'MessageDisplay', 'ElicitationResult'] }) };
+  const base = { session_id: task.sessionId, cwd: 'C:/engine/private', transcript_path: 'C:/engine/private/transcript' };
+  const call = { signal: new AbortController().signal };
+  const received: Array<Record<string, unknown>> = [];
+  const hooks = projectLifecycleHooks(task, async (_name, args) => {
+    const request = (args as { request: Record<string, unknown> }).request;
+    received.push(request);
+    const output = request.event === 'PreSkillShellCommand' ? { blocked: true, reason: 'Skill hook decision' }
+      : request.event === 'MessageDisplay' ? { displayContent: '' } : { elicitation: { action: 'accept', content: { value: 'replacement' } } };
+    return { callId: randomUUID(), ok: true, output: JSON.stringify(output) };
+  }, async () => {});
+  assert.deepEqual(await hooks.PreSkillShellCommand![0].hooks[0]({
+    ...base, hook_event_name: 'PreSkillShellCommand', tool_name: 'PowerShell', tool_input: { command: 'Get-Date' },
+    tool_use_id: 'read-clock', command_name: 'clock', invoked_by: 'user',
+  }, undefined, call), { hookSpecificOutput: { hookEventName: 'PreSkillShellCommand', permissionDecision: 'deny', permissionDecisionReason: 'Skill hook decision' } });
+  assert.equal(received[0].selector, 'PowerShell');
+  assert.deepEqual(received[0].data, { tool_name: 'PowerShell', command: 'Get-Date', tool_use_id: 'read-clock', command_name: 'clock', invoked_by: 'user' });
+  const display = hooks.MessageDisplay![0].hooks[0];
+  const message = { ...base, hook_event_name: 'MessageDisplay' as const, delta: 'Original', index: 0, final: true, message_id: 'msg', turn_id: 'turn' };
+  assert.deepEqual(await display(message, undefined, call), { hookSpecificOutput: { hookEventName: 'MessageDisplay', displayContent: '' } });
+  assert.deepEqual(await display({ ...message, agent_id: 'child' }, undefined, call), {});
+  const elicitation = hooks.ElicitationResult![0].hooks[0];
+  const answer = { ...base, hook_event_name: 'ElicitationResult' as const, mcp_server_name: 'fixture' };
+  assert.deepEqual(await elicitation({ ...answer, action: 'decline' }, undefined, call), {});
+  assert.deepEqual(await elicitation({ ...answer, action: 'accept', content: { value: 'original' } }, undefined, call),
+    { hookSpecificOutput: { hookEventName: 'ElicitationResult', action: 'accept', content: { value: 'replacement' } } });
+});
 test('native model controls preserve allowlists and require successful Auto activation, not a model-name guess', async () => {
   const requests: string[] = [];
   const controls = await readClaudeControls({ supportedModels: async () => [
     { value: 'alias', resolvedModel: 'fixture', displayName: 'Fixture', description: '', supportsEffort: true,
       supportedEffortLevels: ['low', 'xhigh'], supportsAutoMode: true },
     { value: 'blocked', displayName: '', description: '', supportsAutoMode: true },
+    { value: 'downgraded', displayName: '', description: '', supportsAutoMode: true },
     { value: 'not-granted', displayName: '', description: '', supportsEffort: true, supportedEffortLevels: ['max'] },
   ], setModel: async model => { requests.push(model!); }, setPermissionMode: async mode => {
     if (mode === 'auto' && requests.at(-1) === 'blocked') throw Error('Native account restriction');
+    if (mode === 'auto' && requests.at(-1) === 'downgraded') return { mode: 'default' };
     requests.push(mode);
-  } }, ['fixture', 'blocked', 'unknown']);
+    return { mode };
+  } }, ['fixture', 'blocked', 'downgraded', 'unknown']);
   assert.deepEqual(controls.models.fixture, { efforts: ['low', 'xhigh'], permissionModes: ['default', 'auto'] });
   assert.deepEqual(controls.models.blocked, { efforts: [], permissionModes: ['default'] });
+  assert.deepEqual(controls.models.downgraded, { efforts: [], permissionModes: ['default'] });
   assert.equal(controls.models.unknown, undefined); assert.equal(controls.models['not-granted'], undefined);
   assert.equal(requests.at(-1), 'default');
 });

@@ -191,7 +191,13 @@ export function claudeEngine(directory: string, executable?: string,
     let baseline = context.session.nativeSessionId ? context.session.claudeUsageTotal : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     let planAvailable = false;
     try {
-      await stream.initializationResult();
+      const initialized = await stream.initializationResult();
+      if (lifecycle.PreSkillShellCommand && executable) {
+        const version = /^(\d+)\.(\d+)\.(\d+)/.exec(initialized.claude_code_version ?? '');
+        if (!version || Number(version[1]) < 2 || (Number(version[1]) === 2 &&
+            (Number(version[2]) < 1 || (Number(version[2]) === 1 && Number(version[3]) < 332))))
+          throw Error('The configured Claude CLI requires v2.1.332 or later to run PreSkillShellCommand');
+      }
       const connected = (await stream.mcpServerStatus()).filter(server => server.status === 'connected');
       const bridge = connected.find(server => server.name === projectServer);
       if (!bridge)
@@ -213,7 +219,11 @@ export function claudeEngine(directory: string, executable?: string,
           throw Error('Selected reasoning effort is no longer supported by the native Claude model');
       }
       // Fail closed before submitting the prompt if native Auto is unavailable.
-      if (automatic) await stream.setPermissionMode('auto');
+      if (automatic) {
+        const permission = await stream.setPermissionMode('auto');
+        if (permission?.mode && permission.mode !== 'auto')
+          throw Error('Native Claude Auto became unavailable; task stopped without changing B permissions');
+      }
       release();
       for await (const message of stream) {
         await subagents?.receive(message);
