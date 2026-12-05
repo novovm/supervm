@@ -136,6 +136,7 @@ pub struct PrivateApflIngress {
     scope: [u8; 32],
     predecessors: Vec<Vec<u8>>,
     successor: Option<PrivateApflSuccessor>,
+    terminal_clients: Option<Vec<Vec<u8>>>,
     mailbox_admission: Option<super::PrivateMailboxAdmission>,
     origin_admission: Option<super::PrivateMailboxAdmission>,
     budget: HopBudget,
@@ -170,6 +171,7 @@ impl PrivateApflIngress {
             scope,
             predecessors: predecessors.into_iter().collect(),
             successor,
+            terminal_clients: None,
             mailbox_admission: None,
             origin_admission: None,
             renewal_budget: None,
@@ -182,6 +184,26 @@ impl PrivateApflIngress {
             successor_update: Mutex::new(()),
             publish: Box::new(publish),
         })
+    }
+
+    /// Define the terminal's private rendezvous and pinned mailbox clients.
+    /// Autonomous mailbox sessions still require their own admission grant.
+    pub fn with_terminal_clients(mut self, clients: BTreeSet<Vec<u8>>) -> Result<Self> {
+        ensure!(
+            self.successor.is_none()
+                && !clients.is_empty()
+                && clients
+                    .iter()
+                    .all(|key| key.len() == MLDSA65_PUBLIC_KEY_BYTES
+                        && key.iter().any(|byte| *byte != 0)),
+            "private APFL terminal client policy is invalid"
+        );
+        self.terminal_clients = Some(clients.into_iter().collect());
+        Ok(self)
+    }
+
+    pub(super) fn terminal_clients(&self) -> Option<&[Vec<u8>]> {
+        self.terminal_clients.as_deref()
     }
 
     pub fn with_autonomous_mailbox(

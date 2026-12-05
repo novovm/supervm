@@ -199,7 +199,7 @@ pub(crate) fn mailbox_link_with_resources(
 ) -> Result<NativeObjectLink> {
     mailbox_link_with_application(endpoint, reliable_carrier, concurrency, transport, None)
 }
-fn mailbox_link_with_application(
+pub(crate) fn mailbox_link_with_application(
     endpoint: NativeEndpoint,
     reliable_carrier: bool,
     concurrency: Option<&Arc<ServiceConcurrencyV1>>,
@@ -288,7 +288,7 @@ pub(super) enum NativeCarrierHandshake {
 /// UDP listener's signed wire budget is not a global cross-carrier rate limit.
 // One common owner/pump for both explicit handshake versions.
 #[allow(clippy::too_many_arguments)]
-#[cfg(any(feature = "tls-transport", feature = "mailbox-seal"))]
+#[cfg(feature = "tls-transport")]
 pub(super) async fn serve_carrier(
     stream: &mut CarrierStreamV1<'_>,
     key: &TransportIdentity,
@@ -989,8 +989,15 @@ async fn serve_link_with_application(
         // No-progress/pacing/blocked writes still use the bounded wait below.
         let mut progress = report.data_sent > 0 || report.feedback_sent > 0;
         if let Some(route) = &mut application {
-            match route.poll(&mut link, now, concurrency.as_ref()) {
+            match route.poll_with_admission(&mut link, now, concurrency.as_ref(), || {
+                grant
+                    .map_or(Ok(()), |grant| grant.charge_at(1, now))
+                    .context(PrivateApplicationAdmissionDenied)
+            }) {
                 Ok(advanced) => progress |= advanced,
+                Err(error) if error.is::<PrivateApplicationAdmissionDenied>() => {
+                    return Err(error);
+                }
                 // Application failure is isolated; the original mailbox and
                 // authenticated node transport keep their own lifecycle.
                 Err(_) => application = None,
@@ -1242,6 +1249,10 @@ async fn serve_link_with_application(
         }
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("private APFL application request denied")]
+struct PrivateApplicationAdmissionDenied;
 
 #[cfg(test)]
 #[path = "product_rendezvous_native_failure_tests.rs"]

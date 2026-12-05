@@ -239,6 +239,18 @@ impl NativeApplicationDispatcherV1 {
         now: Instant,
         controller: Option<&Arc<ServiceConcurrencyV1>>,
     ) -> Result<bool> {
+        self.poll_with_admission(link, now, controller, || Ok(()))
+    }
+
+    /// Charge a valid application request against its enclosing session's
+    /// allowance before handing the payload to the application.
+    pub(crate) fn poll_with_admission(
+        &mut self,
+        link: &mut NativeObjectLink,
+        now: Instant,
+        controller: Option<&Arc<ServiceConcurrencyV1>>,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
         self.bindings.retain(|_, b| b.peer.is_current());
         let mut progress = false;
         let mut index = 0;
@@ -326,6 +338,7 @@ impl NativeApplicationDispatcherV1 {
             binding.busy = true;
             return Ok(true);
         }
+        admit()?;
         let sequence = binding.next;
         binding.next = binding
             .next

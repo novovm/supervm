@@ -18,6 +18,12 @@ pub use novovm_network::{
     product_overlay::TransportIdentity,
 };
 
+#[cfg(feature = "private-apfl-listener")]
+pub use novovm_network::product_rendezvous_owned::{
+    run_self_owned_mailbox_on_endpoint_with_private_apfl_v8, NativeMailboxListenerV7,
+    PrivateApflIngress,
+};
+
 /// UCA over the application's retained NOVONET owner and its native IO lane.
 #[cfg(feature = "uca")]
 pub mod uca {
