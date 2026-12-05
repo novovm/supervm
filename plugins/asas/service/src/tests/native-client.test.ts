@@ -41,6 +41,24 @@ test('B network health rejects a private-pipe health response', async () => {
   finally { client.close(); input.end(); output.end(); }
 });
 
+test('cold network capabilities can finish after the task IPC deadline without retrying', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const input = new PassThrough(), output = new PassThrough(), client = new NetworkClient(input, output);
+  const frames: string[] = [];
+  output.on('data', bytes => frames.push(JSON.parse(bytes.toString()).operation));
+  try {
+    const capabilities = client.health();
+    t.mock.timers.tick(38_000);
+    input.write(JSON.stringify({ id: 0, result: { version: 2, peerId: 'granted-B', projects: ['a'.repeat(64)], remoteRouteReady: true,
+      serverNodeId: 'novovm-mldsa65:' + 'b'.repeat(64), engines: { claude: { models: ['fixture'] } } } }) + '\n');
+    assert.equal((await capabilities).peerId, 'granted-B');
+    const events = assert.rejects(client.events(randomUUID(), 0), /timed out; do not replay/);
+    t.mock.timers.tick(35_000);
+    await events;
+    assert.deepEqual(frames, ['capabilities', 'events']);
+  } finally { client.close(); input.end(); output.end(); }
+});
+
 test('native private pipe enforces peer, returns UTF-8 tools and never replays terminal calls', { timeout: 10000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-native-')), projectId = 'a'.repeat(64);
   const input = new PassThrough(), output = new PassThrough(); let calls = 0;

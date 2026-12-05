@@ -2,6 +2,10 @@ import type { Readable, Writable } from 'node:stream';
 import { Event, id, TaskInput, ToolResult, MAX_BYTES, VERSION, OwnUsage, EngineControls, type AgentEvent, type TaskStatus } from './protocol';
 import { followTask } from './client';
 
+const IPC_TIMEOUT_MS = 35_000;
+// The first native network reply includes discovery, UCA login and capabilities.
+const NETWORK_STARTUP_TIMEOUT_MS = 60_000;
+
 export class NativeClient {
   ownUsage?: OwnUsage;
   private nextId = 0;
@@ -18,9 +22,10 @@ export class NativeClient {
     const requestId = this.nextId++, frame = JSON.stringify({ id: requestId, operation: this.network && operation === 'health' ? 'capabilities' : operation,
       ...(this.network ? { input: value } : operation === 'health' ? {} : { peerId: this.peerId, input: value }) }) + '\n';
     if (Buffer.byteLength(frame) > MAX_BYTES) return Promise.reject(Error('ASAS IPC request exceeds limit'));
+    const timeout = this.network && requestId === 0 && operation === 'health' ? NETWORK_STARTUP_TIMEOUT_MS : IPC_TIMEOUT_MS;
     return new Promise((resolve, reject) => {
       const abort = () => { clearTimeout(timer); this.pending.delete(requestId); reject(Error('ASAS IPC cancelled; task effects may persist')); };
-      const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); this.pending.delete(requestId); reject(Error('ASAS IPC timed out; do not replay')); }, 35000);
+      const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); this.pending.delete(requestId); reject(Error('ASAS IPC timed out; do not replay')); }, timeout);
       this.pending.set(requestId, { timer, resolve: value => { signal?.removeEventListener('abort', abort); resolve(value); }, reject: error => { signal?.removeEventListener('abort', abort); reject(error); } });
       signal?.addEventListener('abort', abort, { once: true });
       this.output.write(frame, error => { if (error) this.close(); });
