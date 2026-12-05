@@ -118,6 +118,7 @@ impl NovPaymentProofSession {
         controller_page: &[Option<NovWalletPathBranch>],
     ) -> Result<Vec<u8>> {
         self.require_b2()?;
+        ensure!(self.b2_wallet_admitted, "NOV B2 wallet proving has no production side-channel approval");
         let intent = approval.intent;
         ensure!(
             intent.authority == AssetSpendAuthorityV3::Controller

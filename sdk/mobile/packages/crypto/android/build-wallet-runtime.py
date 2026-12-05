@@ -45,6 +45,8 @@ def wallet_library_sha256(lib, tables):
 def build(args):
     if args.output.suffix.lower() != ".zip":
         raise ValueError("Expected an output ZIP path")
+    if args.qualification and not args.output.name.endswith(".qualification.zip"):
+        raise ValueError("Isolated Android wallet packages must use .qualification.zip")
     check_source(args.aoem, args.commit)
     tables = parameter_files(args.aoem, args.params)
     suffix = ".cmd" if os.name == "nt" else ""
@@ -55,8 +57,11 @@ def build(args):
                CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=str(cc),
                CC_aarch64_linux_android=str(cc), CXX_aarch64_linux_android=str(cxx),
                AR_aarch64_linux_android=str(args.ndk_bin / ar))
+    features = ["native-uca-vulkan", "mldsa"]
+    if args.qualification:
+        features.append("nov-b2-wallet-qualification")
     command = ["cargo", "build", "--locked", "--release", "--target", "aarch64-linux-android",
-               "--no-default-features", "--features", "native-uca-vulkan,mldsa", "--lib",
+               "--no-default-features", "--features", ",".join(features), "--lib",
                "--manifest-path", "crates/ffi/aoem-ffi/Cargo.toml",
                "--message-format=json-render-diagnostics"]
     output = subprocess.check_output(command, cwd=args.aoem, env=env, encoding="utf-8")
@@ -73,15 +78,18 @@ def build(args):
     check_source(args.aoem, args.commit)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
+        qualification_args = ["-Qualification"] if args.qualification else []
         subprocess.run(["pwsh", "-NoProfile", "-File", str(Path(__file__).with_name("build-ndk-sdk.ps1")),
                         "-Library", str(lib), "-ExpectedSha256", sha, "-AoemRoot", str(args.aoem),
-                        "-AoemCommit", args.commit, "-OutputDir", tmp], check=True)
+                        "-AoemCommit", args.commit, "-OutputDir", tmp, *qualification_args], check=True)
         archive, = Path(tmp).glob("*.zip")
         with zipfile.ZipFile(archive) as package:
             manifest = json.loads(package.read("manifest.json").decode("utf-8-sig"))
             with package.open("jni/arm64-v8a/libaoem_ffi.so") as member:
                 packed_sha = hashlib.file_digest(member, "sha256").hexdigest()
-            if manifest["source_commit"] != args.commit or manifest["library_sha256"] != sha or packed_sha != sha:
+            expected_scope = "qualification-only" if args.qualification else "verification-only"
+            if (manifest["source_commit"] != args.commit or manifest["library_sha256"] != sha
+                    or packed_sha != sha or manifest["nov_b2_wallet_scope"] != expected_scope):
                 raise ValueError("Packaged Android library or source differs from the verified build")
         archive.replace(args.output)
     print(f"{args.output}  libaoem_ffi.so SHA-256 {sha}")
@@ -90,6 +98,7 @@ def build(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--commit", required=True, help="full AOEM commit ID")
+    parser.add_argument("--qualification", action="store_true", help="build a local-only B2 proving candidate")
     for name in ("aoem", "ndk-bin", "params", "output"):
         parser.add_argument("--" + name, type=lambda value: Path(value).resolve(), required=True)
     build(parser.parse_args())

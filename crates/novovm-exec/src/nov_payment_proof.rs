@@ -40,6 +40,7 @@ pub struct NovPaymentProofSession {
     sequence: u64,
     batch_verification: bool,
     b2_available: bool,
+    b2_wallet_admitted: bool,
     b2_runtime: std::sync::Arc<crate::AoemDyn>,
     b2_signature: Option<crate::pq_signature::OwnedMldsaVerifier>,
 }
@@ -55,6 +56,11 @@ impl NovPaymentProofSession {
             }),
             b2_available: capabilities.as_ref().is_some_and(|capabilities| {
                 capabilities["compute_zk_nov_payment_b2_frame_v1"].as_bool() == Some(true)
+            }),
+            b2_wallet_admitted: capabilities.as_ref().is_some_and(|capabilities| {
+                capabilities["compute_zk_nov_payment_b2_wallet_release_status"].as_str()
+                    == Some("aoem-nov-b2-wallet-production-approved-v1")
+                    && capabilities["compute_zk_nov_payment_prove_v1"].as_bool() == Some(true)
             }),
             b2_runtime: std::sync::Arc::clone(&facade.dynlib),
             b2_signature: None,
