@@ -7,7 +7,7 @@ import { saveJson } from './storage';
 import { QuotaStore, type PlanSnapshot } from './quota';
 import { ClaudeAccountOnHold } from './claude';
 import type { ControlProvider } from './controls';
-import { TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, type AgentEvent, type TaskState } from './protocol';
+import { TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, type AgentEvent, type TaskState, type ClaudeAttachment } from './protocol';
 
 export type Peer = { id: string; tokenSha256: string; projects: string[]; nodeId?: string };
 const SessionSchema = z.object({ id, peerId: z.string().min(1).max(200), projectId: z.string().regex(/^[a-f0-9]{64}$/),
@@ -70,7 +70,8 @@ export class Broker extends EventEmitter {
   submit(peer: Peer, value: unknown): Promise<TaskState> {
     const work = this.admissions.then(async () => {
       if (this.storageFailed) throw Error('503 storage requires operator recovery');
-      const input = TaskInput.parse(value);
+      const { attachments, ...body } = TaskInput.parse(value);
+      const input = attachments ? { ...body, attachmentSha256: fingerprint(attachments) } : body;
       if (input.workerNodeId !== peer.nodeId || (input.toolContract?.tools.some(name => name.startsWith('skills_')) && !peer.nodeId)) throw Error('403 authenticated worker identity required; body cannot select another B node');
       const engine = this.engines[input.engine];
       if (!peer.projects.includes(input.projectId) || !engine?.models.includes(input.model)) throw Error('403 project, engine or model not authorized');
@@ -99,7 +100,7 @@ export class Broker extends EventEmitter {
       try { await this.save('sessions', session.id, session); await this.save('tasks', task.id, task); }
       catch (error) { session.recovery = true; task.status = 'needs_recovery'; throw error; }
       const controller = new AbortController(); this.controllers.set(task.id, controller);
-      void this.run(task, session, controller); return task;
+      void this.run(task, session, controller, attachments); return task;
     });
     this.admissions = work.catch(() => undefined); return work;
   }
@@ -114,10 +115,10 @@ export class Broker extends EventEmitter {
     });
     this.mutations = work.catch(() => undefined); return work;
   }
-  private async run(task: TaskState, session: Session, controller: AbortController): Promise<void> {
+  private async run(task: TaskState, session: Session, controller: AbortController, attachments?: ClaudeAttachment[]): Promise<void> {
     try {
       await this.append(task, { type: 'started' });
-      await this.engines[task.engine]!.run({ input: task, session, signal: controller.signal,
+      await this.engines[task.engine]!.run({ input: attachments ? { ...task, attachments } : task, session, signal: controller.signal,
         usage: async (counts, final, cumulative) => {
           if (task.engine !== 'claude') return;
           await this.meter.observe(task.id, counts, final);

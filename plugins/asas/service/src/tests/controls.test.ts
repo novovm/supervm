@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { cachedControls, readClaudeControls, readCodexControls, isolatedClaudeOptions } from '../controls';
 import { claudeTaskControls, claudeEngine } from '../claude';
 import { Application } from '../application';
-import { TaskInput, EngineControls } from '../protocol';
+import { TaskInput, EngineControls, CLAUDE_ATTACHMENT_BYTES } from '../protocol';
 
 const input = (): TaskInput => ({ id: randomUUID(), sessionId: randomUUID(), projectId: 'a'.repeat(64),
   engine: 'claude', model: 'fixture', mode: 'develop', prompt: 'Protocol fixture, no model inference' });
@@ -194,6 +194,53 @@ test('Claude holds the prompt unless the connected MCP bridge matches its SDK re
       assert.equal(released, false);
     }
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+test('ASAS sends image and PDF blocks through the Claude SDK without storing raw attachments or replaying a task', { timeout: 10000 }, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-attachments-'));
+  const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: ['a'.repeat(64)] };
+  const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD1sAAAAASUVORK5CYII=';
+  const pdf = Buffer.from('%PDF-1.7\n% ASAS attachment fixture\n%%EOF\n').toString('base64');
+  const request = TaskInput.parse({ ...input(), attachments: [
+    { name: 'pixel.png', mediaType: 'image/png', data: image },
+    { name: 'sample.pdf', mediaType: 'application/pdf', data: pdf },
+  ] });
+  assert.equal(TaskInput.safeParse({ ...request, engine: 'codex' }).success, false);
+  assert.equal(TaskInput.safeParse({ ...request, attachments: [{ ...request.attachments![0], data: pdf }] }).success, false);
+  assert.equal(TaskInput.safeParse({ ...request, attachments: [{ ...request.attachments![1], name: '../sample.pdf' }] }).success, false);
+  const large = Buffer.concat([Buffer.from('%PDF-'), Buffer.alloc(CLAUDE_ATTACHMENT_BYTES - 5)]).toString('base64');
+  assert.equal(TaskInput.safeParse({ ...request, attachments: [request.attachments![0], { ...request.attachments![1], data: large }] }).success, false);
+  let turns = 0;
+  const run = claudeEngine(root, undefined, ({ prompt }) => Object.assign((async function* () {
+    for await (const message of prompt) {
+      turns++;
+      assert.deepEqual(message.message.content, [
+        { type: 'text', text: request.prompt },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: image } },
+        { type: 'document', title: 'sample.pdf', source: { type: 'base64', media_type: 'application/pdf', data: pdf } },
+      ]);
+    }
+    yield { type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {} };
+  })(), { initializationResult: async () => ({}), mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
+    supportedModels: async () => [{ value: 'fixture' }], close: () => {} }) as any);
+  const engines = { claude: { models: ['fixture'], run } };
+  let app = await Application.open(root, [peer], engines);
+  t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
+  assert.equal(app.health().claudeAttachments, 1);
+  await app.dispatch('B', 'submit', request);
+  let after = 0;
+  for (;;) {
+    const page = await app.broker.events(peer, request.id, after);
+    if (page.status !== 'running') { assert.equal(page.status, 'completed'); break; }
+    after += page.events.length;
+  }
+  const durable = await readFile(path.join(root, 'tasks', request.id + '.json'), 'utf8');
+  assert.match(JSON.parse(durable).attachmentSha256, /^[a-f0-9]{64}$/);
+  assert.ok(!durable.includes(image) && !durable.includes(pdf));
+  await app.close();
+  app = await Application.open(root, [peer], engines);
+  assert.deepEqual(await app.dispatch('B', 'submit', request), { id: request.id, status: 'completed' });
+  await assert.rejects(app.dispatch('B', 'submit', { ...request, attachments: request.attachments!.slice(1) }), /409/);
+  assert.equal(turns, 1);
 });
 test('admission persists per-turn settings without replacing sessions, rejects unavailable controls before inference and forbids changed retries', { timeout: 10000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-control-task-'));

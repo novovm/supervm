@@ -130,7 +130,14 @@ export function claudeEngine(directory: string, executable?: string,
     const configured = new Promise<void>(resolve => { release = resolve; });
     async function* input() {
       await configured; abortController.signal.throwIfAborted();
-      yield { type: 'user' as const, message: { role: 'user' as const, content: prompt }, parent_tool_use_id: null, session_id: context.session.nativeSessionId || '' };
+      const attachments = context.input.attachments;
+      const content: SDKUserMessage['message']['content'] = attachments ? [
+        { type: 'text', text: prompt },
+        ...attachments.map(({ name, mediaType, data }) => mediaType === 'application/pdf'
+          ? { type: 'document' as const, title: name, source: { type: 'base64' as const, media_type: mediaType, data } }
+          : { type: 'image' as const, source: { type: 'base64' as const, media_type: mediaType, data } }),
+      ] : prompt;
+      yield { type: 'user' as const, message: { role: 'user' as const, content }, parent_tool_use_id: null, session_id: context.session.nativeSessionId || '' };
     }
     const lifecycle = projectLifecycleHooks(context.input, context.call, context.text);
     const hookDefinitions = context.input.mode === 'develop' ? readModelHooks(context.input.context) : [];

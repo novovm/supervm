@@ -54,12 +54,41 @@ export const EngineControls = z.object({ version: z.literal(1),
   rateLimits: ProviderRateLimits.optional(),
 }).strict();
 export type EngineControls = z.infer<typeof EngineControls>;
-export const TaskInput = z.object({
+export const CLAUDE_ATTACHMENT_BYTES = 512 * 1024;
+export const CLAUDE_ATTACHMENT_COUNT = 8;
+const attachmentMedia = z.enum(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf']);
+const attachmentStarts: Record<z.infer<typeof attachmentMedia>, Buffer> = {
+  'image/png': Buffer.from('89504e470d0a1a0a', 'hex'),
+  'image/jpeg': Buffer.from('ffd8ff', 'hex'),
+  'image/gif': Buffer.from('GIF8'),
+  'image/webp': Buffer.from('RIFF'),
+  'application/pdf': Buffer.from('%PDF-'),
+};
+const maxAttachmentBase64 = Math.ceil(CLAUDE_ATTACHMENT_BYTES / 3) * 4;
+const Attachment = z.object({ name: z.string().min(1).max(255).refine(name => !/[\\/\x00-\x1f\x7f]/.test(name) && name !== '.' && name !== '..'),
+  mediaType: attachmentMedia, data: z.string().min(4).max(maxAttachmentBase64) }).strict();
+export type ClaudeAttachment = z.infer<typeof Attachment>;
+export const ClaudeAttachments = z.array(Attachment).min(1).max(CLAUDE_ATTACHMENT_COUNT).refine(attachments => {
+  let bytesUsed = 0;
+  for (const { mediaType, data } of attachments) {
+    if (data.length % 4 || /[^a-zA-Z0-9+/=]/.test(data)) return false;
+    const bytes = Buffer.from(data, 'base64');
+    bytesUsed += bytes.length;
+    if (bytesUsed > CLAUDE_ATTACHMENT_BYTES || bytes.toString('base64') !== data ||
+        !bytes.subarray(0, attachmentStarts[mediaType].length).equals(attachmentStarts[mediaType])) return false;
+    if (mediaType === 'image/webp' && bytes.toString('ascii', 8, 12) !== 'WEBP') return false;
+    if (mediaType === 'image/gif' && !['GIF87a', 'GIF89a'].includes(bytes.toString('ascii', 0, 6))) return false;
+  }
+  return true;
+}, 'Invalid attachment encoding, file type, or total byte limit');
+const TaskBody = z.object({
   id, sessionId: id, projectId: z.string().regex(/^[a-f0-9]{64}$/), engine: EngineName,
   prompt: z.string().min(1).max(250000), model: z.string().min(1).max(200),
   mode: z.enum(['develop', 'plan']), context: z.string().max(250000).optional(), toolContract: ToolCapability.optional(), workerNodeId: NodeId.optional(),
   reasoningEffort: ReasoningEffort.optional(), enginePermissionMode: EnginePermissionMode.optional(),
 }).strict();
+export const TaskInput = TaskBody.extend({ attachments: ClaudeAttachments.optional() }).strict()
+  .refine(task => task.engine === 'claude' || !task.attachments, 'Attachments require Claude Code');
 export type TaskInput = z.infer<typeof TaskInput>;
 export const ToolResult = z.object({ callId: id, ok: z.boolean(), output: z.string().max(240000) }).strict();
 export type ToolResult = z.infer<typeof ToolResult>;
@@ -69,8 +98,8 @@ export const Event = z.object({ sequence: z.number().int().positive(), taskId: i
 }).strict();
 export type AgentEvent = z.infer<typeof Event>;
 export type TaskStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'needs_recovery';
-export type TaskState = TaskInput & { peerId: string; status: TaskStatus; events: AgentEvent[] };
-export const StoredTask = TaskInput.extend({ peerId: z.string().min(1).max(200),
+export type TaskState = z.infer<typeof StoredTask>;
+export const StoredTask = TaskBody.extend({ attachmentSha256: sha256.optional(), peerId: z.string().min(1).max(200),
   status: z.enum(['running', 'completed', 'failed', 'cancelled', 'needs_recovery']), events: z.array(Event).max(2048) }).strict();
 export const ToolShapes = {
   workspace_list: { path: z.string().max(2000).default('.') },
