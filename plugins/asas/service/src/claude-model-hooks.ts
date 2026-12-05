@@ -5,7 +5,7 @@ import type { TokenCounts } from './protocol';
 import type { HookCallback, HookInput, HookJSONOutput, Options, Query } from '@anthropic-ai/claude-agent-sdk' with { 'resolution-mode': 'import' };
 
 const events = ['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure',
-  'PermissionRequest', 'PermissionDenied', 'Stop', 'SubagentStop', 'TaskCompleted'] as const;
+  'PermissionRequest', 'PermissionDenied', 'Stop', 'SubagentStop', 'TaskCreated', 'TaskCompleted', 'TeammateIdle'] as const;
 const config = z.array(z.object({
   event: z.enum(events), matcher: z.string().max(200), type: z.enum(['prompt', 'agent']),
   prompt: z.string().min(1).max(4000), timeout: z.number().positive().max(120),
@@ -37,7 +37,7 @@ export function readModelHooks(context?: string) {
 
 const aliases: Record<string, string> = { file_read: 'Read', file_patch: 'Edit', command_run: 'Bash', text_search: 'Grep', workspace_list: 'Glob' };
 function matches(matcher: string, input: HookInput) {
-  if (!matcher || matcher === '*') return true;
+  if (!matcher || matcher === '*' || ['TaskCreated', 'TaskCompleted', 'TeammateIdle'].includes(input.hook_event_name)) return true;
   const tool = 'tool_name' in input ? input.tool_name : '';
   const raw = tool.replace(/^mcp__project__/, '');
   const selectors = [tool, raw, aliases[raw], 'agent_type' in input ? input.agent_type : '']

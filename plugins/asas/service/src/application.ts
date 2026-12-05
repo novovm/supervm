@@ -27,7 +27,8 @@ export class Application {
     } catch (error) { await broker.close(); await release(); throw error; }
   }
   health() { return { version: VERSION, toolContract: TOOL_CAPABILITY, engines: Object.fromEntries(Object.entries(this.engines).map(([name, value]) =>
-    [name, { models: value!.models, inferenceVerified: false }])), remoteRouteReady: false }; }
+    [name, { models: value!.models, inferenceVerified: false }])), remoteRouteReady: false,
+    ...(this.engines.claude ? { claudeLifecycleHooks: 1 } : {}) }; }
   // Only an authenticated transport owner may resolve this local principal.
   async dispatch(peerId: string, operation: string, input: any, nodeId?: string): Promise<unknown> {
     const grant = this.peers.find(peer => peer.id === peerId);
