@@ -339,7 +339,7 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         if n == 0 {
             #[cfg(feature = "iroh-transport")]
             if let Some(runtime) = runtime.as_ref() {
-                runtime.block_on(authority_carriers.close())?;
+                authority_carriers.close(runtime)?;
             }
             return Ok(());
         }

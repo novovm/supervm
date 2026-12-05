@@ -31,6 +31,7 @@ mod discovery;
 mod discovery_bootstrap;
 #[cfg(test)]
 pub(in crate::native_pipeline::service) use discovery::test_slow_cached_receipt;
+pub(crate) use discovery::ReadRoute;
 pub use discovery::{
     check_installed_profile, discover_existing_verified_receipt_at, discover_installed,
     discover_installed_from_profile, discover_uca_command_routes, discover_verified_receipt,

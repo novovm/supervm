@@ -1,5 +1,6 @@
 use super::*;
-use crate::native_pipeline::service::network::{connect_route_observed, QuerySession};
+use crate::native_pipeline::consensus::native::NATIVE_QUERY_IDLE_TIMEOUT;
+use crate::native_pipeline::service::network::{connect_route_observed, QuerySession, ReadRoute};
 use novovm_network::{
     bound_session::BoundSessionError,
     discovery_control::NativeLocatorDiscoveryV1,
@@ -13,6 +14,49 @@ use novovm_network::{
     product_service_lease::IrohServiceEndpointV1,
 };
 use std::{cell::RefCell, rc::Rc};
+use tokio::{
+    sync::{mpsc, oneshot, OnceCell},
+    task::{JoinHandle, LocalSet},
+};
+
+type HeadReadResult = Result<(ApplicationGrantViewV1, Status)>;
+
+struct HeadRead {
+    selector: ApplicationGrantSelectorV1,
+    reply: oneshot::Sender<HeadReadResult>,
+}
+
+struct RetainedCarrierQuery {
+    locator: PeerSignedRelayRecordV1,
+    requests: mpsc::Sender<HeadRead>,
+    task: JoinHandle<()>,
+    observed_at: Instant,
+}
+
+impl RetainedCarrierQuery {
+    fn matches(&self, locator: &PeerSignedRelayRecordV1, budget: Duration) -> bool {
+        self.locator == *locator
+            && !self.requests.is_closed()
+            && self.observed_at.elapsed() < NATIVE_QUERY_IDLE_TIMEOUT.saturating_sub(budget)
+    }
+
+    async fn read(&self, selector: ApplicationGrantSelectorV1) -> HeadReadResult {
+        let (reply, response) = oneshot::channel();
+        self.requests
+            .send(HeadRead { selector, reply })
+            .await
+            .map_err(|_| anyhow::anyhow!("authenticated read connection retired"))?;
+        response
+            .await
+            .context("authenticated read connection ended")?
+    }
+}
+
+impl Drop for RetainedCarrierQuery {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 fn query_carrier_unavailable(error: &anyhow::Error) -> bool {
     let transport = match error.downcast_ref::<BoundSessionError>() {
@@ -55,8 +99,8 @@ async fn read_carrier_head(
             observe,
         )
         .await?;
-        let session = QuerySession::attach(&mut stream, channel, domain.clone())?;
-        read_at_live_head(session, authority, selector).await
+        let mut session = QuerySession::attach(&mut stream, channel, domain.clone())?;
+        read_at_live_head(&mut session, authority, selector).await
     };
     match read(identity.clone(), selector.clone()).await {
         Err(error) if query_carrier_unavailable(&error) => {
@@ -73,10 +117,62 @@ async fn read_carrier_head(
     }
 }
 
+async fn serve_carrier_queries(
+    scope: &IrohScopeV1,
+    address: &IrohAddressV1,
+    identity: &TransportIdentity,
+    domain: &MessageDomain,
+    locator: &PeerSignedRelayRecordV1,
+    authority: &RefCell<InstalledUcaAuthority>,
+    active: &mut Option<HeadRead>,
+    requests: &mut mpsc::Receiver<HeadRead>,
+) -> Result<()> {
+    ensure!(
+        wall_ms()? < locator.expires_at_ms,
+        "authority locator expired"
+    );
+    let (mut stream, channel) = connect_route_observed(
+        scope,
+        address,
+        &locator.relay_public_key,
+        identity.clone(),
+        domain,
+        |stage| record("authority-followed", format_args!("{stage}")),
+    )
+    .await?;
+    let mut session = QuerySession::attach(&mut stream, channel, domain.clone())?;
+    while let Some(request) = active.as_ref() {
+        ensure!(
+            wall_ms()? < locator.expires_at_ms,
+            "authority locator expired"
+        );
+        let checked = read_at_live_head(&mut session, authority, request.selector.clone()).await;
+        if checked.as_ref().is_err_and(query_carrier_unavailable) {
+            return checked.map(|_| ());
+        }
+        ensure!(
+            wall_ms()? < locator.expires_at_ms,
+            "authority locator expired"
+        );
+        let checked_ok = checked.is_ok();
+        let Some(request) = active.take() else { break };
+        if request.reply.send(checked).is_err() || !checked_ok {
+            break;
+        }
+        *active = tokio::time::timeout(NATIVE_QUERY_IDLE_TIMEOUT, requests.recv())
+            .await
+            .ok()
+            .flatten();
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct AuthorityCarriers {
-    discovery: tokio::sync::OnceCell<IrohEndpointOwnerV1>,
-    relay_only: tokio::sync::OnceCell<IrohEndpointOwnerV1>,
+    discovery: Rc<OnceCell<IrohEndpointOwnerV1>>,
+    relay_only: Rc<OnceCell<IrohEndpointOwnerV1>>,
+    queries: RefCell<Option<RetainedCarrierQuery>>,
+    tasks: LocalSet,
 }
 
 impl AuthorityCarriers {
@@ -89,7 +185,58 @@ impl AuthorityCarriers {
             .await
     }
 
-    pub(super) async fn close(&self) -> Result<()> {
+    fn start_query(
+        &self,
+        route: ReadRoute,
+        locator: PeerSignedRelayRecordV1,
+        identity: TransportIdentity,
+        domain: MessageDomain,
+        authority: Rc<RefCell<InstalledUcaAuthority>>,
+    ) -> RetainedCarrierQuery {
+        let (requests, mut inbox) = mpsc::channel(1);
+        let fixed = self.discovery.clone();
+        let restricted = self.relay_only.clone();
+        let signed = locator.clone();
+        let task = tokio::task::spawn_local(Box::pin(async move {
+            let Some(fixed) = fixed.get() else { return };
+            let result = fixed.with_continuous_service_v4(|| Ok(()), move |scope| Box::pin(async move {
+                let mut active = inbox.recv().await;
+                if active.is_none() { return Ok(()); }
+                let outcome = route.run_with_owner(scope, None, Some(&restricted), async |scope, address| {
+                    let run = async |active: &mut Option<HeadRead>, inbox: &mut mpsc::Receiver<HeadRead>| {
+                        serve_carrier_queries(scope, &address, &identity, &domain, &signed, &authority, active, inbox).await
+                    };
+                    match run(&mut active, &mut inbox).await {
+                        Err(error) if query_carrier_unavailable(&error) && wall_ms()? < signed.expires_at_ms => {
+                            record("authority-followed", format_args!("retry_same_signed_carrier"));
+                            run(&mut active, &mut inbox).await
+                        }
+                        result => result,
+                    }
+                }).await;
+                if let (Err(error), Some(request)) = (outcome, active) {
+                    let _ = request.reply.send(Err(error));
+                }
+                Ok(())
+            })).await;
+            if result.is_err() {
+                record("authority-followed", format_args!("query_scope_stopped"));
+            }
+        }));
+        RetainedCarrierQuery {
+            locator,
+            requests,
+            task,
+            observed_at: Instant::now(),
+        }
+    }
+
+    pub(super) fn close(&self, runtime: &tokio::runtime::Runtime) -> Result<()> {
+        self.queries.take();
+        self.tasks.block_on(runtime, self.close_endpoints())
+    }
+
+    async fn close_endpoints(&self) -> Result<()> {
         let mut result = Ok(());
         for owner in [&self.discovery, &self.relay_only]
             .into_iter()
@@ -139,33 +286,41 @@ pub(super) fn certified_local_with_head(
     let identity = identity.clone();
     let domain = domain.clone();
     let validators = config.validators.clone();
-    // The worker gives unnumbered requests ten seconds. Keep time for the pipe
-    // reply after the two authenticated status reads.
+    // Leave time for the pipe reply after the two authenticated status reads.
     let budget = Duration::from_millis(config.timeout_ms.min(9000));
-    runtime.block_on(async move {
+    let retained = carriers.clone();
+    carriers.tasks.block_on(runtime, async move {
         tokio::time::timeout(budget, Box::pin(async move {
-            let owner = carriers.discovery(|| discovery.carrier_config()).await?;
-            let retained = carriers.clone();
+            let owner = retained.discovery(|| discovery.carrier_config()).await?;
+            let retained = retained.clone();
             owner.with_continuous_service_v4(|| Ok(()), move |scope| Box::pin(async move {
                 let followed = authority.borrow().followed_query_locators(&identity)?;
                 for (locator, route) in followed {
                     record("authority-followed", format_args!("verified_locator"));
-                    let peer = locator.relay_public_key.clone();
                     if let Some(address) = route.native_address(&locator)? {
-                        let session = QuerySession::connect_native(
-                            identity.clone(), NativePeer { key: peer, address }, domain.clone(),
+                        retained.queries.take();
+                        let mut session = QuerySession::connect_native(
+                            identity.clone(), NativePeer { key: locator.relay_public_key, address }, domain.clone(),
                         )?;
-                        let checked = read_at_live_head(session, &authority, selector).await;
+                        let checked = read_at_live_head(&mut session, &authority, selector).await;
                         if checked.is_ok() {
                             record("authority-followed", format_args!("verified_live_native_head"));
                         }
                         return checked;
                     }
-                    let checked = route.run_with_owner(scope, Some(budget), Some(&retained.relay_only), async |scope, address| {
-                        read_carrier_head(scope, &address, identity.clone(), &domain, &locator, &authority, selector.clone()).await
-                    }).await;
+                    let prior = retained.queries.take().filter(|entry| entry.matches(&locator, budget));
+                    let mut source = match prior {
+                        Some(entry) => {
+                            record("authority-followed", format_args!("reuse_authenticated_query"));
+                            entry
+                        }
+                        None => retained.start_query(route, locator, identity.clone(), domain.clone(), authority.clone()),
+                    };
+                    let checked = source.read(selector.clone()).await;
                     match checked {
                         Ok(head) => {
+                            source.observed_at = Instant::now();
+                            retained.queries.replace(Some(source));
                             record("authority-followed", format_args!("verified_live_carrier_head"));
                             return Ok(head);
                         }
@@ -176,6 +331,7 @@ pub(super) fn certified_local_with_head(
                     }
                 }
 
+                retained.queries.take();
                 record("authority-followed", format_args!("validator_discovery"));
                 for validator in validators {
                     let peer = validator.transport_public_key;
@@ -201,7 +357,7 @@ pub(super) fn certified_local_with_head(
 }
 
 async fn read_at_live_head(
-    mut session: QuerySession<'_>,
+    session: &mut QuerySession<'_>,
     authority: &RefCell<InstalledUcaAuthority>,
     selector: ApplicationGrantSelectorV1,
 ) -> Result<(ApplicationGrantViewV1, Status)> {
@@ -261,7 +417,7 @@ mod tests {
                 .await?;
         }
         assert_eq!(subsequent.snapshot().operations_started, 2);
-        carriers.close().await?;
+        carriers.close_endpoints().await?;
         assert!(initial.snapshot().closed);
         Ok(())
     }
