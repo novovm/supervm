@@ -478,7 +478,27 @@ impl NativeMailboxListenerV7 {
         max_bytes_per_minute: u64,
         concurrency: Arc<ServiceConcurrencyV1>,
     ) -> Result<Self> {
-        let mut listener = Self::bind_with_resources(
+        Self::bind_adaptive_route(
+            listen,
+            advertised,
+            key,
+            stop,
+            max_bytes_per_minute,
+            concurrency,
+            None,
+        )
+    }
+
+    fn bind_adaptive_route(
+        listen: SocketAddr,
+        advertised: SocketAddr,
+        key: TransportIdentity,
+        stop: Arc<AtomicBool>,
+        max_bytes_per_minute: u64,
+        concurrency: Arc<ServiceConcurrencyV1>,
+        application: Option<NativeApplicationRouteV1>,
+    ) -> Result<Self> {
+        let mut listener = Self::bind_with_application(
             listen,
             advertised,
             key,
@@ -486,6 +506,7 @@ impl NativeMailboxListenerV7 {
             u16::MAX,
             max_bytes_per_minute,
             Some(concurrency),
+            application,
         )?;
         listener.wire_ceiling = None;
         Ok(listener)
@@ -500,10 +521,36 @@ impl NativeMailboxListenerV7 {
         concurrency: Arc<ServiceConcurrencyV1>,
         peers: ObservationSourcesV2,
     ) -> Result<Self> {
-        let mut listener =
-            Self::bind_adaptive(listen, listen, key, stop, max_bytes_per_minute, concurrency)?;
-        listener.observation = Some(listener.link.observe_listener_mapping(peers)?);
-        Ok(listener)
+        Self::bind_adaptive(listen, listen, key, stop, max_bytes_per_minute, concurrency)?
+            .with_listener_observation(peers)
+    }
+
+    /// Attach an opt-in application route without losing the mailbox owner's
+    /// adaptive admission, address observation or shared carrier.
+    pub fn bind_adaptive_observed_with_application_v2(
+        listen: SocketAddr,
+        key: TransportIdentity,
+        stop: Arc<AtomicBool>,
+        max_bytes_per_minute: u64,
+        concurrency: Arc<ServiceConcurrencyV1>,
+        peers: ObservationSourcesV2,
+        application: NativeApplicationRouteV1,
+    ) -> Result<Self> {
+        Self::bind_adaptive_route(
+            listen,
+            listen,
+            key,
+            stop,
+            max_bytes_per_minute,
+            concurrency,
+            Some(application),
+        )?
+        .with_listener_observation(peers)
+    }
+
+    fn with_listener_observation(mut self, peers: ObservationSourcesV2) -> Result<Self> {
+        self.observation = Some(self.link.observe_listener_mapping(peers)?);
+        Ok(self)
     }
 
     /// Explicit local ceilings constrain the same adaptive owner. Omitted
