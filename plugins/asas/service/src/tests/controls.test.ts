@@ -689,6 +689,35 @@ test('ASAS sends image and PDF blocks through the Claude SDK without storing raw
   await assert.rejects(app.dispatch('B', 'submit', { ...request, attachments: request.attachments!.slice(1) }), /409/);
   assert.equal(turns, 1);
 });
+test('the terminal Claude receipt retains the parent failure category and omits raw provider diagnostics', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-failure-'));
+  const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: ['a'.repeat(64)] };
+  const privateDetail = 'provider diagnostics held on the Worker';
+  const run = claudeEngine(root, undefined, ({ prompt }) => Object.assign((async function* () {
+    for await (const _ of prompt) break;
+    for (const [parent, error] of [[null, 'overloaded'], ['child-call', 'authentication_failed']]) {
+      yield { type: 'assistant', parent_tool_use_id: parent, error,
+        message: { id: randomUUID(), model: 'fixture', content: [], usage: { input_tokens: 0, output_tokens: 0 } } };
+    }
+    yield { type: 'result', subtype: 'success', is_error: true, result: privateDetail,
+      usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {} };
+  })(), { initializationResult: async () => ({}), mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
+    close: () => {} }) as any);
+  const app = await Application.open(root, [peer], { claude: { models: ['fixture'], run } });
+  t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
+  const request = input();
+  await app.dispatch('B', 'submit', request);
+  let after = 0;
+  for (;;) {
+    const page = await app.broker.events(peer, request.id, after);
+    after += page.events.length;
+    if (page.status !== 'running') { assert.equal(page.status, 'failed'); break; }
+  }
+  const original = await app.broker.events(peer, request.id, 0);
+  assert.equal(original.events.at(-1)?.arguments?.claudeFailure, 'server_error');
+  assert.doesNotMatch(JSON.stringify(original), /provider diagnostics held on the Worker/);
+});
+
 test('admission persists per-turn settings without replacing sessions, rejects unavailable controls before inference and forbids changed retries', { timeout: 10000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-control-task-'));
   const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: ['a'.repeat(64)] }, seen: TaskInput[] = [];

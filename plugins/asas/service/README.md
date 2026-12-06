@@ -175,6 +175,11 @@ model and the agent registration before receiving the prompt. The agent's
 observed model IDs are attached to its own subagent event arguments, separate
 from the parent model receipt and the requested model.
 
+Claude failed task receipts can carry a `claudeFailure` code in the event arguments.
+This code comes from the parent SDK response and excludes child-agent failures.
+The Worker maps SDK overload to `server_error` and keeps provider diagnostics local.
+Clients can use the saved code to select the matching `StopFailure` hook.
+
 The authenticated capabilities response can carry `engines.codex.controls.catalog`
 and `rateLimits`. Discovery uses the pinned official App Server's `model/list`
 and, only with `codex.shareRateLimits: true`, `account/rateLimits/read`. It never

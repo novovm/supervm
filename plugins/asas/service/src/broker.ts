@@ -5,7 +5,7 @@ import { z } from 'zod';
 import path from 'node:path';
 import { saveJson } from './storage';
 import { QuotaStore, type PlanSnapshot } from './quota';
-import { ClaudeAccountOnHold } from './claude';
+import { ClaudeTaskFailure } from './claude';
 import type { ControlProvider } from './controls';
 import { TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, SubagentUpdate, ClaudeReportedModel, CLAUDE_MODEL_RECEIPT_LIMIT, type AgentEvent, type TaskState, type ClaudeAttachment } from './protocol';
 import { ClaudeQuestionResponse, ClaudeQuestions, claudeQuestionAnswers } from './protocol';
@@ -199,9 +199,12 @@ export class Broker extends EventEmitter {
       const unresolved = session.recovery || [...this.pending.values()].some(value => value.taskId === task.id);
       const status = unresolved ? 'needs_recovery' : controller.signal.aborted ? 'cancelled' : 'failed';
       if (unresolved) session.recovery = true;
-      const text = status === 'failed' && error instanceof ClaudeAccountOnHold ? 'Claude Code account is on hold'
+      const claudeFailure = status === 'failed' && task.engine === 'claude' && error instanceof ClaudeTaskFailure ? error.code : undefined;
+      const text = claudeFailure === 'account_on_hold' ? 'Claude Code account is on hold'
         : 'Engine stopped; inspect private diagnostics or recover the original task';
-      try { await this.append(task, { type: status, text, ...modelReceipt() }, status); }
+      const receipt = modelReceipt();
+      try { await this.append(task, { type: status, text, ...receipt,
+        ...(claudeFailure ? { arguments: { ...receipt.arguments, claudeFailure } } : {}) }, status); }
       catch { task.status = 'needs_recovery'; session.recovery = true; await this.save('tasks', task.id, task).catch(() => undefined); }
     } finally {
       if (task.engine === 'claude') await this.meter.finish(task.id).catch(() => { session.recovery = true; this.storageFailed = true; });

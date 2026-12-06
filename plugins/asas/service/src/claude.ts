@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { mkdir } from 'node:fs/promises';
-import { ClaudeAgentDefinition, ClaudeQuestions, ClaudeQuestionResponse, claudeQuestionAnswers, TOOL_POLICIES, ToolShapes,
+import { ClaudeAgentDefinition, ClaudeFailureCode, ClaudeQuestions, ClaudeQuestionResponse, claudeQuestionAnswers, TOOL_POLICIES, ToolShapes,
   toolNamesFor, toolDescription, workerInstructions, type ToolResult } from './protocol';
 import { isolatedClaudeOptions } from './controls';
 import type { Engine } from './broker';
@@ -21,7 +21,9 @@ const claudeToolNames = (input: ClaudeToolSelection) =>
 export const claudeToolDefinitions = (input: ClaudeToolSelection) => claudeToolNames(input).map(name =>
   ({ name, description: toolDescription(name), schema: ToolShapes[name] }));
 
-export class ClaudeAccountOnHold extends Error {}
+export class ClaudeTaskFailure extends Error {
+  constructor(readonly code: ClaudeFailureCode) { super(`Claude Code failed (${code})`); }
+}
 
 const projectServer = 'project';
 const projectTool = `mcp__${projectServer}__`;
@@ -238,6 +240,7 @@ export function claudeEngine(directory: string, executable?: string,
         + (context.input.mode === 'plan' ? ' Current task is plan mode: inspect and propose; do not modify files or execute IDE actions.' : ' Current task is development mode.') },
     } });
     let succeeded = false;
+    let lastParentFailure: ClaudeFailureCode | undefined;
     const subagents = context.subagent && new SubagentEvents(context.subagent);
     const usage = new ClaudeUsage();
     let baseline = context.session.nativeSessionId ? context.session.claudeUsageTotal : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -292,6 +295,7 @@ export function claudeEngine(directory: string, executable?: string,
           throw Error('Native Claude Auto became unavailable; task stopped without changing B permissions');
         if (message.type === 'assistant' && !message.parent_tool_use_id && !message.agent_id) {
           if (!message.error) context.observeClaudeModel?.(message.message.model);
+          lastParentFailure = ClaudeFailureCode.safeParse(message.error === 'overloaded' ? 'server_error' : message.error).data;
           const value = usage.assistant(message.message.id, message.message.usage);
           if (value) { parentUsage = value; await reportUsage(false); }
         }
@@ -316,8 +320,11 @@ export function claudeEngine(directory: string, executable?: string,
             message.event.type === 'content_block_delta' && message.event.delta.type === 'text_delta') await context.text(message.event.delta.text);
         if (message.type === 'result') {
           if (message.subtype === 'success' && message.is_error &&
-              /\baccount_on_hold\b|^Your account is on hold\b/i.test(message.result)) throw new ClaudeAccountOnHold();
-          if (message.subtype !== 'success' || message.is_error) throw Error(`Claude task failed: ${message.subtype}`);
+              /\baccount_on_hold\b|^Your account is on hold\b/i.test(message.result)) throw new ClaudeTaskFailure('account_on_hold');
+          if (message.subtype !== 'success' || message.is_error) {
+            if (lastParentFailure) throw new ClaudeTaskFailure(lastParentFailure);
+            throw Error(`Claude task failed: ${message.subtype}`);
+          }
           succeeded = true;
         }
       }

@@ -149,6 +149,9 @@ export const SubagentUpdate = z.object({
   transcript: ClaudeSubagentTranscript.optional(),
 }).strict();
 export type SubagentUpdate = z.infer<typeof SubagentUpdate>;
+export const ClaudeFailureCode = z.enum(['authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'billing_error',
+  'rate_limit', 'invalid_request', 'model_not_found', 'server_error', 'max_output_tokens', 'cloud_credential_error', 'unknown']);
+export type ClaudeFailureCode = z.infer<typeof ClaudeFailureCode>;
 export const Event = z.object({ sequence: z.number().int().positive(), taskId: id,
   type: z.enum(['started', 'text', 'tool', 'tool_result', 'completed', 'failed', 'cancelled', 'needs_recovery', 'subagent']),
   text: z.string().max(240000).optional(), callId: id.optional(), tool: ToolName.optional(), arguments: z.record(z.string(), z.unknown()).optional(),
