@@ -150,6 +150,14 @@ Sources: [Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview),
 [authentication and branding](https://code.claude.com/docs/en/legal-and-compliance).
 # Codex model and quota projection (2026-11-29)
 
+For Claude, `claudeAgentToolPolicy: 1` in the authenticated capabilities response
+enables typed `claudeAgents` definitions in a task. Their allowlists and denylists
+use AOEM Tool Contract names. The Worker intersects those lists with the current
+task's approved tools, gives the result to the Claude SDK, and checks subagent tool
+events again before dispatch. Main-session tools retain the original policy.
+Clients without this capability can still use version 1 agent definitions that
+inherit the parent project's toolset.
+
 The authenticated capabilities response can carry `engines.codex.controls.catalog`
 and `rateLimits`. Discovery uses the pinned official App Server's `model/list`
 and, only with `codex.shareRateLimits: true`, `account/rateLimits/read`. It never

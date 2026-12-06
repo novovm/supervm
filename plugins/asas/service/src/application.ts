@@ -29,7 +29,7 @@ export class Application {
   health() { return { version: VERSION, toolContract: TOOL_CAPABILITY, engines: Object.fromEntries(Object.entries(this.engines).map(([name, value]) =>
     [name, { models: value!.models, inferenceVerified: false }])), remoteRouteReady: false,
     ...(this.engines.claude ? { claudeLifecycleHooks: 1, claudeLifecycleEvents: 3, claudeModelHookConditions: 1,
-      claudeSkillModelHooks: 1, claudeAttachments: 1, claudeSubagents: 1 } : {}) }; }
+      claudeSkillModelHooks: 1, claudeAttachments: 1, claudeSubagents: 1, claudeAgentToolPolicy: 1 } : {}) }; }
   // Only an authenticated transport owner may resolve this local principal.
   async dispatch(peerId: string, operation: string, input: any, nodeId?: string): Promise<unknown> {
     const grant = this.peers.find(peer => peer.id === peerId);

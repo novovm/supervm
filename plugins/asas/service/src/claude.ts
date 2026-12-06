@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { mkdir } from 'node:fs/promises';
-import { TOOL_POLICIES, ToolShapes, toolNamesFor, toolDescription, workerInstructions } from './protocol';
+import { ClaudeAgentDefinition, TOOL_POLICIES, ToolShapes, toolNamesFor, toolDescription, workerInstructions } from './protocol';
 import { isolatedClaudeOptions } from './controls';
 import type { Engine } from './broker';
 import type { TaskInput, TokenCounts } from './protocol';
@@ -27,15 +27,15 @@ const projectTool = `mcp__${projectServer}__`;
 const agentName = 'project';
 const taskTrackingTools = ['TaskCreate', 'TaskGet', 'TaskList', 'TaskUpdate'];
 const agentPrefix = 'Project agent definitions v1: ';
-const agentList = z.array(z.object({ name: z.string().regex(/^project_[a-z0-9_-]{1,54}$/),
-  description: z.string().min(1).max(180), prompt: z.string().min(1).max(3200) }).strict()).max(6);
+const agentList = z.array(ClaudeAgentDefinition).max(6);
 const delegation = z.object({
   subagent_type: z.string(), description: z.string().min(1), prompt: z.string().min(1),
   run_in_background: z.literal(false),
 }).strict();
 
-function projectAgents(context?: string) {
-  const line = context?.split('\n').find(value => value.startsWith(agentPrefix));
+function projectAgents(input: TaskInput): ClaudeAgentDefinition[] {
+  if (input.claudeAgents) return input.claudeAgents;
+  const line = input.context?.split('\n').find(value => value.startsWith(agentPrefix));
   if (!line) return [];
   const agents = agentList.parse(JSON.parse(line.slice(agentPrefix.length)));
   if (new Set(agents.map(agent => agent.name)).size !== agents.length) throw Error('Duplicate project agent name');
@@ -67,11 +67,19 @@ export function claudeTaskControls(input: TaskInput, report?: (text: string) => 
   const remoteTools = new Set(claudeToolNames(input).map(name => projectTool + name));
   const taskTools = [...remoteTools];
   const tracking = new Set(input.mode === 'develop' && trackTasks ? taskTrackingTools : []);
-  const configured = projectAgents(input.context);
-  const agentNames = new Set([agentName, ...configured.map(agent => agent.name)]);
+  const configured = projectAgents(input);
+  const agentTools = new Map([[agentName, remoteTools]]);
+  for (const agent of configured) {
+    const allowed = new Set(agent.tools?.map(name => projectTool + name) ?? remoteTools);
+    const denied = new Set(agent.disallowedTools?.map(name => projectTool + name));
+    const tools = taskTools.filter(name => allowed.has(name) && !denied.has(name));
+    if (agent.tools && !tools.length) throw Error(`Claude subagent ${agent.name} has no tools available in this session`);
+    agentTools.set(agent.name, new Set(tools));
+  }
+  const runningAgents = new Map<string, string>();
   const mayDelegate = (name: string, args: unknown) => {
     const request = name === 'Agent' && delegation.safeParse(args);
-    return !!request && request.success && agentNames.has(request.data.subagent_type);
+    return !!request && request.success && agentTools.has(request.data.subagent_type);
   };
   const projectOnly = 'Use only the current project MCP tools for all project operations. Report results using their actual receipts.';
   return {
@@ -81,27 +89,33 @@ export function claudeTaskControls(input: TaskInput, report?: (text: string) => 
       prompt: projectOnly,
       tools: taskTools, model: 'inherit', omitClaudeMd: true, background: false,
     }, ...Object.fromEntries(configured.map(agent => [agent.name, { description: agent.description,
-      prompt: projectOnly + '\n\n' + agent.prompt, tools: taskTools, model: 'inherit' as const,
+      prompt: projectOnly + '\n\n' + agent.prompt, tools: [...agentTools.get(agent.name)!], model: 'inherit' as const,
       omitClaudeMd: true, background: false }])) },
     ...(input.reasoningEffort ? { effort: input.reasoningEffort } : {}),
     allowedTools: automatic ? [] : [...remoteTools, ...tracking], permissionMode: input.mode === 'plan' ? 'plan' : 'default',
-    canUseTool: async (name, args) => !automatic && (remoteTools.has(name) || tracking.has(name) || mayDelegate(name, args)) ? { behavior: 'allow' as const }
+    canUseTool: async (name, args, metadata) => !automatic && (metadata.agentID
+      ? agentTools.get(runningAgents.get(metadata.agentID) ?? '')?.has(name)
+      : remoteTools.has(name) || tracking.has(name) || mayDelegate(name, args)) ? { behavior: 'allow' as const }
       : { behavior: 'deny' as const, message: 'Only B-authorized tools approved by the selected engine policy may run' },
     hooks: { PreToolUse: [{ onFailure: 'block', hooks: [async event => {
       if (event.hook_event_name !== 'PreToolUse') throw Error('Unexpected Claude tool hook event');
-      if (event.agent_id ? !!event.agent_type && agentNames.has(event.agent_type) && remoteTools.has(event.tool_name)
+      if (event.agent_id ? !!event.agent_type && agentTools.get(event.agent_type)?.has(event.tool_name)
         : remoteTools.has(event.tool_name) || tracking.has(event.tool_name) || mayDelegate(event.tool_name, event.tool_input)) return {};
       return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
         permissionDecisionReason: 'Only negotiated project tools are available' } };
     }] }],
     SubagentStart: [{ hooks: [async e => {
-      if (e.hook_event_name === 'SubagentStart' && agentNames.has(e.agent_type))
+      if (e.hook_event_name === 'SubagentStart' && agentTools.has(e.agent_type)) {
+        runningAgents.set(e.agent_id, e.agent_type);
         await report?.(`\n[Claude 子代理 ${e.agent_type} 已启动]\n`);
+      }
       return {};
     }] }],
     SubagentStop: [{ hooks: [async e => {
-      if (e.hook_event_name === 'SubagentStop' && agentNames.has(e.agent_type))
+      if (e.hook_event_name === 'SubagentStop' && agentTools.has(e.agent_type)) {
+        runningAgents.delete(e.agent_id);
         await report?.(`\n[Claude 子代理 ${e.agent_type} 已结束]\n`);
+      }
       return {};
     }] }] },
   };
@@ -197,7 +211,7 @@ export function claudeEngine(directory: string, executable?: string,
       mcpServers: { [projectServer]: createSdkMcpServer({ name: projectServer, version: '0.1.0', tools }) },
       abortController, maxTurns: 100, maxBudgetUsd: 5, includePartialMessages: true,
       systemPrompt: { type: 'preset', preset: 'claude_code', append: `You are serving a remote project workspace. Use ${projectTool} tools for project operations. Report actual tool receipts. The engine workspace is separate from the user project.`
-        + ` To delegate within this task, use Agent with subagent_type ${[agentName, ...projectAgents(context.input.context).map(agent => agent.name)].join(' or ')} and run_in_background=false. The child inherits this project, model and tool permissions.`
+        + ` To delegate within this task, use Agent with subagent_type ${Object.keys(controls.agents ?? {}).join(' or ')} and run_in_background=false. The child inherits this project and model and can use only its configured project tools.`
         + workerInstructions(context.input)
         + (context.input.mode === 'plan' ? ' Current task is plan mode: inspect and propose; do not modify files or execute IDE actions.' : ' Current task is development mode.') },
     } });

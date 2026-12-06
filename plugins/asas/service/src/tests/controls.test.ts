@@ -327,6 +327,41 @@ test('Claude approves only negotiated project MCP tools available in the active 
   for (const [tool, agent] of [['Agent','project'], ['Bash','project'], ['mcp__project__file_read','another']])
     assert.deepEqual(await nested(tool!, agent!), await check('mcp__project__command_run'));
 });
+test('Claude limits each custom agent to its negotiated tools and enforces the limits at dispatch', async () => {
+  const name = 'project_reader', auditor = 'project_auditor';
+  const task: TaskInput = { ...input(), engine: 'claude', mode: 'develop',
+    toolContract: { version: 1, tools: ['file_read', 'file_patch', 'text_search', 'command_run'] },
+    claudeAgents: [
+      { name, description: 'Review changes', prompt: 'Read the current file.', tools: ['file_read', 'text_search', 'ide_execute'], disallowedTools: ['text_search'] },
+      { name: auditor, description: 'Audit changes', prompt: 'Look for regressions.', disallowedTools: ['file_patch', 'command_run'] },
+    ] };
+  assert.deepEqual(TaskInput.parse(task).claudeAgents, task.claudeAgents);
+  assert.equal(TaskInput.safeParse({ ...task, engine: 'codex' }).success, false);
+  assert.equal(TaskInput.safeParse({ ...task, claudeAgents: [{ ...task.claudeAgents![0], tools: ['Bash'] }] }).success, false);
+  const options = claudeTaskControls(task);
+  assert.deepEqual(options.agents![name]!.tools, ['mcp__project__file_read']);
+  assert.deepEqual(options.agents![auditor]!.tools, ['mcp__project__file_read', 'mcp__project__text_search']);
+  const signal = new AbortController().signal;
+  const common = { session_id: task.sessionId, transcript_path: '', cwd: '' };
+  const call = { signal, toolUseID: 'fixture', requestId: 'fixture' };
+  const beforeTool = (tool_name: string, agent_type?: string) => options.hooks!.PreToolUse![0]!.hooks[0]!({
+    ...common, hook_event_name: 'PreToolUse', tool_use_id: 'fixture', tool_name, tool_input: {},
+    ...(agent_type ? { agent_id: 'child', agent_type } : {}),
+  }, 'fixture', { signal });
+  assert.deepEqual(await beforeTool('mcp__project__file_patch'), {});
+  assert.deepEqual(await beforeTool('mcp__project__file_read', name), {});
+  for (const restricted of ['file_patch', 'text_search', 'command_run', 'ide_execute']) {
+    assert.deepEqual(await beforeTool('mcp__project__' + restricted, name), { hookSpecificOutput: {
+      hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Only negotiated project tools are available',
+    } });
+  }
+  assert.equal((await options.canUseTool!('mcp__project__file_read', {}, { ...call, agentID: 'child' }))?.behavior, 'deny');
+  await options.hooks!.SubagentStart![0]!.hooks[0]!({ ...common, hook_event_name: 'SubagentStart', agent_id: 'child', agent_type: name }, undefined, { signal });
+  assert.equal((await options.canUseTool!('mcp__project__file_read', {}, { ...call, agentID: 'child' }))?.behavior, 'allow');
+  assert.equal((await options.canUseTool!('mcp__project__file_patch', {}, { ...call, agentID: 'child' }))?.behavior, 'deny');
+  assert.equal((await options.canUseTool!('mcp__project__file_patch', {}, call))?.behavior, 'allow');
+  assert.throws(() => claudeTaskControls({ ...task, toolContract: { version: 1, tools: ['command_run'] } }), /has no tools available/);
+});
 test('Codex controls read only the pinned native catalog, not another model or provider preset', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-controls-')); const file = path.join(root, 'catalog.json');
   try {

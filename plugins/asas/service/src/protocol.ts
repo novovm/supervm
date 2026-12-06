@@ -37,6 +37,13 @@ export const SkillListResult = z.object({ owner: SkillOwner, skills: z.array(Ski
 export const SkillReadResult = z.object({ owner: SkillOwner, skill: SkillEntry, resource: z.string().min(1).max(2000), resourceSha256: sha256,
   text: z.string().max(65536), resources: z.array(z.object({ path: z.string().min(1).max(2000), sha256, bytes: z.number().int().min(0).max(65536) }).strict()).max(64) }).strict();
 export const ToolName = z.enum(['workspace_list', 'file_read', 'file_patch', 'text_search', 'ide_execute', 'command_run', 'skills_list', 'skills_read']);
+export const ClaudeAgentDefinition = z.object({ name: z.string().regex(/^project_[a-z0-9_-]{1,54}$/),
+  description: z.string().min(1).max(180), prompt: z.string().min(1).max(3200) }).strict();
+export const ClaudeAgentDefinitions = z.array(ClaudeAgentDefinition.extend({
+  tools: z.array(ToolName).min(1).max(ToolName.options.length).optional(),
+  disallowedTools: z.array(ToolName).min(1).max(ToolName.options.length).optional(),
+})).min(1).max(6).refine(agents => new Set(agents.map(agent => agent.name)).size === agents.length, 'Duplicate project agent name');
+export type ClaudeAgentDefinition = z.infer<typeof ClaudeAgentDefinitions>[number];
 export const ToolCapability = z.object({ version: z.literal(1), tools: z.array(ToolName).min(1).max(32)
   .refine(names => new Set(names).size === names.length, 'Duplicate tool capability') }).strict();
 export type ToolCapability = z.infer<typeof ToolCapability>;
@@ -93,9 +100,10 @@ const TaskBody = z.object({
   mode: z.enum(['develop', 'plan']), context: z.string().max(250000).optional(), toolContract: ToolCapability.optional(), workerNodeId: NodeId.optional(),
   reasoningEffort: ReasoningEffort.optional(), enginePermissionMode: EnginePermissionMode.optional(),
   claudeSubagents: z.literal(1).optional(),
+  claudeAgents: ClaudeAgentDefinitions.optional(),
 }).strict();
 export const TaskInput = TaskBody.extend({ attachments: ClaudeAttachments.optional() }).strict()
-  .refine(task => task.engine === 'claude' || !task.attachments, 'Attachments require Claude Code');
+  .refine(task => task.engine === 'claude' || !task.attachments && !task.claudeAgents, 'Attachments and agent definitions require Claude Code');
 export type TaskInput = z.infer<typeof TaskInput>;
 export const ToolResult = z.object({ callId: id, ok: z.boolean(), output: z.string().max(240000) }).strict();
 export type ToolResult = z.infer<typeof ToolResult>;
