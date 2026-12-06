@@ -9,7 +9,8 @@ use novovm_node::native_pipeline::service::config::uca_genesis::{
     MAX_INITIAL_GRANTS_PER_ACCOUNT,
 };
 use novovm_node::native_pipeline::service::config::{
-    protocol_commitment, GenesisAllocation, GenesisConfig, GenesisValidator, NativePeerConfig,
+    economic_genesis_protocol_commitment, protocol_commitment, GenesisAllocation, GenesisConfig,
+    GenesisValidator, NativePeerConfig,
     NodeKeyStorage, ResidentConfig, MAX_STARTUP_DOCUMENT_BYTES,
 };
 use novovm_protocol::uca_spend::{spend_key_ref_v1, MLDSA65_PUBLIC_KEY_BYTES};
@@ -1225,6 +1226,11 @@ fn native_protocol_commitment_uses_original_owner_without_runtime_or_state() -> 
     let fixture = Fixture::new("native-protocol-commitment")?;
     let report = data(&fixture.invoke("protocol", &["protocol-commitment".into()])?)?;
     assert_eq!(report["protocol_commitment"], hex(&protocol_commitment()));
+    assert_eq!(
+        report["economic_protocol_commitment"],
+        hex(&economic_genesis_protocol_commitment())
+    );
+    assert_ne!(report["protocol_commitment"], report["economic_protocol_commitment"]);
     assert_eq!(report["observed_only"], true);
     assert_eq!(report["database_created"], false);
     assert_eq!(report["network_opened"], false);

@@ -12,7 +12,7 @@ pub struct NativeGenesisArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum NativeGenesisCommand {
-    /// Observe this binary's original native protocol commitment; no state or runtime access.
+    /// Observe the original and economic genesis commitments without opening a runtime or store.
     ProtocolCommitment,
     /// Review the manifest and optionally select one original approval transcript.
     Prepare(PrepareArgs),
