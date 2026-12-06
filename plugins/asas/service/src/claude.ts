@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { mkdir } from 'node:fs/promises';
-import { ClaudeAgentDefinition, TOOL_POLICIES, ToolShapes, toolNamesFor, toolDescription, workerInstructions } from './protocol';
+import { ClaudeAgentDefinition, ClaudeQuestions, ClaudeQuestionResponse, claudeQuestionAnswers, TOOL_POLICIES, ToolShapes,
+  toolNamesFor, toolDescription, workerInstructions, type ToolResult } from './protocol';
 import { isolatedClaudeOptions } from './controls';
 import type { Engine } from './broker';
 import type { TaskInput, TokenCounts } from './protocol';
@@ -15,7 +16,7 @@ import type { Options, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-
 type ClaudeToolSelection = Pick<TaskInput, 'toolContract'> & Partial<Pick<TaskInput, 'mode'>>;
 
 const claudeToolNames = (input: ClaudeToolSelection) =>
-  toolNamesFor(input).filter(name => input.mode !== 'plan' || TOOL_POLICIES[name].planAllowed);
+  toolNamesFor(input).filter(name => name !== 'user_question' && (input.mode !== 'plan' || TOOL_POLICIES[name].planAllowed));
 
 export const claudeToolDefinitions = (input: ClaudeToolSelection) => claudeToolNames(input).map(name =>
   ({ name, description: toolDescription(name), schema: ToolShapes[name] }));
@@ -59,7 +60,8 @@ function toolContent(name: string, args: unknown, result: { ok: boolean; output:
     imageWidth: image.width, imageHeight: image.height }) }, { type: 'image' as const, data: image.data, mimeType: image.type }] };
 }
 
-export function claudeTaskControls(input: TaskInput, report?: (text: string) => Promise<void>, trackTasks = false): Pick<Options,
+export function claudeTaskControls(input: TaskInput, report?: (text: string) => Promise<void>, trackTasks = false,
+  call?: (name: string, args: unknown) => Promise<ToolResult>): Pick<Options,
   'effort' | 'permissionMode' | 'tools' | 'agents' | 'allowedTools' | 'canUseTool' | 'hooks'> {
   const automatic = input.enginePermissionMode === 'auto';
   if (automatic && input.mode === 'plan') throw Error('Plan mode cannot enable Auto');
@@ -67,6 +69,7 @@ export function claudeTaskControls(input: TaskInput, report?: (text: string) => 
   const remoteTools = new Set(claudeToolNames(input).map(name => projectTool + name));
   const taskTools = [...remoteTools];
   const tracking = new Set(input.mode === 'develop' && trackTasks ? taskTrackingTools : []);
+  const ask = toolNamesFor(input).includes('user_question') ? call : undefined;
   const configured = projectAgents(input);
   const agentTools = new Map([[agentName, remoteTools]]);
   for (const agent of configured) {
@@ -83,7 +86,7 @@ export function claudeTaskControls(input: TaskInput, report?: (text: string) => 
   };
   const projectOnly = 'Use only the current project MCP tools for all project operations. Report results using their actual receipts.';
   return {
-    tools: ['Agent', ...tracking],
+    tools: ['Agent', ...tracking, ...(ask ? ['AskUserQuestion'] : [])],
     agents: { [agentName]: {
       description: 'Carry out a delegated part of the current project task using its negotiated tools.',
       prompt: projectOnly,
@@ -93,12 +96,29 @@ export function claudeTaskControls(input: TaskInput, report?: (text: string) => 
       omitClaudeMd: true, background: false }])) },
     ...(input.reasoningEffort ? { effort: input.reasoningEffort } : {}),
     allowedTools: automatic ? [] : [...remoteTools, ...tracking], permissionMode: input.mode === 'plan' ? 'plan' : 'default',
-    canUseTool: async (name, args, metadata) => !automatic && (metadata.agentID
-      ? agentTools.get(runningAgents.get(metadata.agentID) ?? '')?.has(name)
-      : remoteTools.has(name) || tracking.has(name) || mayDelegate(name, args)) ? { behavior: 'allow' as const }
-      : { behavior: 'deny' as const, message: 'Only B-authorized tools approved by the selected engine policy may run' },
+    canUseTool: async (name, args, metadata) => {
+      if (name === 'AskUserQuestion' && ask && !metadata.agentID) {
+        const deny = { behavior: 'deny' as const, message: 'The user did not answer the current questions' };
+        try {
+          metadata.signal.throwIfAborted();
+          const questions = ClaudeQuestions.parse(args.questions);
+          const result = await ask('user_question', { questions });
+          metadata.signal.throwIfAborted();
+          if (!result.ok) return deny;
+          const answers = claudeQuestionAnswers(questions, ClaudeQuestionResponse.parse(JSON.parse(result.output)));
+          return answers ? { behavior: 'allow' as const, updatedInput: { ...args, answers } } : deny;
+        } catch {
+          metadata.signal.throwIfAborted();
+          return deny;
+        }
+      }
+      return !automatic && (metadata.agentID ? agentTools.get(runningAgents.get(metadata.agentID) ?? '')?.has(name)
+        : remoteTools.has(name) || tracking.has(name) || mayDelegate(name, args)) ? { behavior: 'allow' as const }
+        : { behavior: 'deny' as const, message: 'Only B-authorized tools approved by the selected engine policy may run' };
+    },
     hooks: { PreToolUse: [{ onFailure: 'block', hooks: [async event => {
       if (event.hook_event_name !== 'PreToolUse') throw Error('Unexpected Claude tool hook event');
+      if (ask && event.tool_name === 'AskUserQuestion' && !event.agent_id) return {};
       if (event.agent_id ? !!event.agent_type && agentTools.get(event.agent_type)?.has(event.tool_name)
         : remoteTools.has(event.tool_name) || tracking.has(event.tool_name) || mayDelegate(event.tool_name, event.tool_input)) return {};
       return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
@@ -169,7 +189,7 @@ export function claudeEngine(directory: string, executable?: string,
     const trackTasks = !!lifecycle.TaskCreated || !!lifecycle.TaskCompleted ||
       dynamicEvents.has('TaskCreated') || dynamicEvents.has('TaskCompleted') ||
       hookDefinitions.some(hook => hook.event === 'TaskCreated' || hook.event === 'TaskCompleted');
-    const controls = claudeTaskControls(context.input, context.text, trackTasks);
+    const controls = claudeTaskControls(context.input, context.text, trackTasks, context.call);
     const merge = (incoming: NonNullable<Options['hooks']>) => {
       controls.hooks ??= {};
       for (const event of Object.keys(incoming) as (keyof NonNullable<Options['hooks']>)[])

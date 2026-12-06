@@ -353,6 +353,33 @@ test('Claude approves only negotiated project MCP tools available in the active 
   for (const [tool, agent] of [['Agent','project'], ['Bash','project'], ['mcp__project__file_read','another']])
     assert.deepEqual(await nested(tool!, agent!), await check('mcp__project__command_run'));
 });
+test('native Claude questions use the original project response in plan, development and Auto', async () => {
+  const questions = [
+    { question: 'What format?', header: 'Format', options: [{ label: 'Report', description: '' }, { label: 'List', description: '' }], multiSelect: false },
+    { question: 'Include which?', header: 'Sections', options: [{ label: 'A, B', description: '' }, { label: 'C', description: '' }], multiSelect: true },
+  ];
+  const task: TaskInput = { ...input(), toolContract: { version: 1, tools: ['file_read', 'user_question'] } };
+  const metadata = { signal: new AbortController().signal, toolUseID: 'question', requestId: 'question' };
+  const router = async (name: string, args: unknown) => {
+    assert.equal(name, 'user_question');
+    assert.deepEqual(args, { questions });
+    return { callId: randomUUID(), ok: true, output: JSON.stringify({ action: 'answer', answers: [
+      { kind: 'text', text: 'Brief note' }, { kind: 'choice', indices: [0, 1] },
+    ] }) };
+  };
+  for (const configuration of [task, { ...task, mode: 'plan' as const }, { ...task, enginePermissionMode: 'auto' as const }]) {
+    const controls = claudeTaskControls(configuration, undefined, false, router);
+    assert.ok(Array.isArray(controls.tools) && controls.tools.includes('AskUserQuestion'));
+    assert.ok(!controls.allowedTools?.includes('AskUserQuestion'));
+    assert.deepEqual(await controls.canUseTool!('AskUserQuestion', { questions }, metadata),
+      { behavior: 'allow', updatedInput: { questions, answers: { 'What format?': 'Brief note', 'Include which?': ['A, B', 'C'] } } });
+    assert.equal((await controls.canUseTool!('AskUserQuestion', { questions }, { ...metadata, agentID: 'child' }))?.behavior, 'deny');
+  }
+  assert.equal((await claudeTaskControls(input(), undefined, false, router).canUseTool!('AskUserQuestion', { questions }, metadata))?.behavior, 'deny');
+  const cancelled = claudeTaskControls(task, undefined, false, async () => ({ callId: randomUUID(), ok: true, output: '{"action":"cancel"}' }));
+  assert.equal((await cancelled.canUseTool!('AskUserQuestion', { questions }, metadata))?.behavior, 'deny');
+});
+
 test('Claude limits each custom agent to its negotiated tools and enforces the limits at dispatch', async () => {
   const name = 'project_reader', auditor = 'project_auditor';
   const task: TaskInput = { ...input(), engine: 'claude', mode: 'develop',

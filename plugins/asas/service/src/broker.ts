@@ -8,6 +8,7 @@ import { QuotaStore, type PlanSnapshot } from './quota';
 import { ClaudeAccountOnHold } from './claude';
 import type { ControlProvider } from './controls';
 import { TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, SubagentUpdate, ClaudeReportedModel, CLAUDE_MODEL_RECEIPT_LIMIT, type AgentEvent, type TaskState, type ClaudeAttachment } from './protocol';
+import { ClaudeQuestionResponse, ClaudeQuestions, claudeQuestionAnswers } from './protocol';
 
 export type Peer = { id: string; tokenSha256: string; projects: string[]; nodeId?: string };
 const hookIdentity = z.string().regex(/^[a-f0-9]{64}$/);
@@ -173,6 +174,7 @@ export class Broker extends EventEmitter {
             controller.abort(Error('Claude allocation exhausted')); controller.signal.throwIfAborted();
           }
           if (!toolNamesFor(task).includes(key)) return { callId: randomUUID(), ok: false, output: 'B did not advertise this tool capability' };
+          if (key === 'user_question' && task.engine !== 'claude') return { callId: randomUUID(), ok: false, output: 'This question belongs to a Claude session' };
           if (key === 'skills_list' || key === 'skills_read') {
             const owner = parsed.owner as { nodeId: string; projectId: string };
             if (owner.nodeId !== task.workerNodeId || owner.projectId !== task.projectId) return { callId: randomUUID(), ok: false, output: 'Skill owner does not match the authenticated task worker' };
@@ -222,6 +224,8 @@ export class Broker extends EventEmitter {
     const pending = this.pending.get(result.callId);
     if (task.status !== 'running' || !pending || pending.taskId !== task.id) throw Error('409 tool call is no longer active');
     const call = task.events.find(event => event.type === 'tool' && event.callId === result.callId);
+    if (result.ok && call?.tool === 'user_question')
+      claudeQuestionAnswers(ClaudeQuestions.parse(call.arguments?.questions), ClaudeQuestionResponse.parse(JSON.parse(result.output)));
     if (result.ok && (call?.tool === 'skills_list' || call?.tool === 'skills_read')) {
       const receipt = (call.tool === 'skills_list' ? SkillListResult : SkillReadResult).parse(JSON.parse(result.output));
       if (receipt.owner.nodeId !== task.workerNodeId || receipt.owner.projectId !== task.projectId) throw Error('403 skill receipt belongs to another worker');

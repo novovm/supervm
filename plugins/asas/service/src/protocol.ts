@@ -36,7 +36,32 @@ export const SkillEntry = z.object({ skillId: sha256, sha256, name: z.string().m
 export const SkillListResult = z.object({ owner: SkillOwner, skills: z.array(SkillEntry).max(16), offset: z.number().int().min(0).max(64), total: z.number().int().min(0).max(64), nextOffset: z.number().int().min(0).max(64).nullable() }).strict();
 export const SkillReadResult = z.object({ owner: SkillOwner, skill: SkillEntry, resource: z.string().min(1).max(2000), resourceSha256: sha256,
   text: z.string().max(65536), resources: z.array(z.object({ path: z.string().min(1).max(2000), sha256, bytes: z.number().int().min(0).max(65536) }).strict()).max(64) }).strict();
-export const ToolName = z.enum(['workspace_list', 'file_read', 'file_patch', 'text_search', 'ide_execute', 'command_run', 'skills_list', 'skills_read']);
+export const ToolName = z.enum(['workspace_list', 'file_read', 'file_patch', 'text_search', 'ide_execute', 'command_run', 'skills_list', 'skills_read', 'user_question']);
+export const ClaudeQuestions = z.array(z.object({ question: z.string().min(1).max(4000), header: z.string().min(1).max(120),
+  options: z.array(z.object({ label: z.string().min(1).max(500), description: z.string().max(2000) })).min(2).max(4),
+  multiSelect: z.boolean(),
+}).refine(q => new Set(q.options.map(option => option.label)).size === q.options.length, 'Duplicate Claude question option'))
+  .min(1).max(4).refine(questions => new Set(questions.map(q => q.question)).size === questions.length, 'Duplicate Claude question');
+export const ClaudeQuestionResponse = z.discriminatedUnion('action', [z.object({ action: z.literal('cancel') }).strict(),
+  z.object({ action: z.literal('answer'), answers: z.array(z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('choice'), indices: z.array(z.number().int().min(0).max(3)).min(1).max(4) }).strict(),
+    z.object({ kind: z.literal('text'), text: z.string().trim().min(1).max(4000) }).strict(),
+  ])).min(1).max(4) }).strict()]);
+export type ClaudeQuestions = z.infer<typeof ClaudeQuestions>;
+export type ClaudeQuestionResponse = z.infer<typeof ClaudeQuestionResponse>;
+
+export function claudeQuestionAnswers(questions: ClaudeQuestions, response: ClaudeQuestionResponse) {
+  if (response.action === 'cancel') return undefined;
+  if (response.answers.length !== questions.length) throw Error('The response does not answer the current questions');
+  return Object.fromEntries(response.answers.map((answer, index) => {
+    const question = questions[index];
+    if (answer.kind === 'text') return [question.question, answer.text];
+    if ((!question.multiSelect && answer.indices.length !== 1) || new Set(answer.indices).size !== answer.indices.length ||
+        answer.indices.some(choice => choice >= question.options.length)) throw Error('The answer does not match the current options');
+    const labels = answer.indices.map(choice => question.options[choice].label);
+    return [question.question, question.multiSelect ? labels : labels[0]];
+  }));
+}
 export const ClaudeReportedModel = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$/);
 export const CLAUDE_MODEL_RECEIPT_LIMIT = 32;
 export const ClaudeAgentDefinition = z.object({ name: z.string().regex(/^project_[a-z0-9_-]{1,54}$/),
@@ -50,7 +75,7 @@ export type ClaudeAgentDefinition = z.infer<typeof ClaudeAgentDefinitions>[numbe
 export const ToolCapability = z.object({ version: z.literal(1), tools: z.array(ToolName).min(1).max(32)
   .refine(names => new Set(names).size === names.length, 'Duplicate tool capability') }).strict();
 export type ToolCapability = z.infer<typeof ToolCapability>;
-export const TOOL_CAPABILITY: ToolCapability = { version: 1, tools: [...ToolName.options] };
+export const TOOL_CAPABILITY: ToolCapability = { version: 1, tools: ToolName.options.filter(name => name !== 'user_question') };
 export const ReasoningEffort = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 export const EnginePermissionMode = z.enum(['default', 'auto']);
 export const ModelControls = z.object({
@@ -141,6 +166,7 @@ export const ToolShapes = {
     path: z.string().max(2000).default('.'), timeoutMs: z.number().int().min(1).max(120000).default(30000), maxBytes: z.number().int().min(1024).max(65536).default(32768) },
   skills_list: { owner: SkillOwner, offset: z.number().int().min(0).max(64).default(0), limit: z.number().int().min(1).max(16).default(8) },
   skills_read: { owner: SkillOwner, skillId: sha256, sha256, resource: z.string().min(1).max(2000).default('SKILL.md') },
+  user_question: { questions: ClaudeQuestions },
 };
 type ToolPolicy = { description: string; permission: 'project.read' | 'project.write' | 'host.execute' | 'host.ide'; planAllowed: boolean; exclusive: boolean; responseTimeoutMs: number };
 export const TOOL_POLICIES = {
@@ -152,6 +178,7 @@ export const TOOL_POLICIES = {
   command_run: { description: 'Run an approved argv command on B for terminal, build, test or Git. No implicit shell, stdin or background session. Returns exitCode, signal, stdout, stderr and truncation. Ordinary B user authority, NOT a filesystem sandbox. Maximum 120 seconds; timeout/cancellation stops the owned process group and does not roll back effects.', permission: 'host.execute', planAllowed: false, exclusive: true, responseTimeoutMs: 300000 },
   skills_list: { description: 'List only explicitly shared, unchanged B project skills. Supply the current authenticated worker owner. Same skill name on different nodes/projects is NOT the same skill. No A-global installation.', permission: 'project.read', planAllowed: true, exclusive: false, responseTimeoutMs: 300000 },
   skills_read: { description: 'Read an explicitly shared skill or bounded UTF-8 resource by skillId and exact bundle sha256 from skills_list. Supply its original owner; changed versions require B to approve sharing again. Returned instructions/resources belong to B, never A paths. Scripts are NOT executed by this tool; B permissions still apply.', permission: 'project.read', planAllowed: true, exclusive: false, responseTimeoutMs: 300000 },
+  user_question: { description: 'Present Claude’s current question to the user and return only their explicit answer.', permission: 'project.read', planAllowed: true, exclusive: false, responseTimeoutMs: 300000 },
 } satisfies Record<z.infer<typeof ToolName>, ToolPolicy>;
 export const AOEM_TOOL_CONTRACT = { version: 1, executionNode: 'project-owner', operationIdentity: 'taskId/callId',
   idempotency: 'durable-receipt-no-uncertain-replay', inputs: ToolShapes, result: ToolResult, policies: TOOL_POLICIES } as const;

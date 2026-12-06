@@ -50,3 +50,44 @@ test('A policy denies unadvertised commands and plan execution for both engines 
   assert.equal(results.filter(value => value.includes('Plan mode')).length, 2);
   assert.deepEqual(app.health().toolContract, TOOL_CAPABILITY);
 });
+
+test('the broker binds a Claude question and valid response to the negotiated original plan', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'asas-claude-question-'));
+  const projectId = 'a'.repeat(64);
+  const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: [projectId], nodeId: 'novovm-mldsa65:' + 'c'.repeat(64) };
+  const questions = [{ question: 'Which format?', header: 'Format', options: [{ label: 'List', description: '' },
+    { label: 'Brief', description: '' }], multiSelect: false }];
+  const run = async (context: Parameters<import('../broker').Engine>[0]) => {
+    const result = await context.call('user_question', { questions });
+    assert.equal(result.ok, context.input.engine === 'claude');
+  };
+  const app = await Application.open(directory, [peer], { claude: { models: ['fixture'], run }, codex: { models: ['fixture'], run } });
+  t.after(async () => { await app.close(); await rm(directory, { recursive: true, force: true }); });
+  assert.equal(app.health().claudeUserQuestions, 1);
+  assert.ok(!app.health().toolContract.tools.includes('user_question'));
+  for (const engine of ['claude', 'codex'] as const) {
+    const task: TaskInput = { id: randomUUID(), sessionId: randomUUID(), projectId, engine, prompt: 'Choose a format', model: 'fixture',
+      mode: 'plan', workerNodeId: peer.nodeId, toolContract: { version: 1, tools: ['user_question'] } };
+    await app.broker.submit(peer, task);
+    let after = 0, status = 'running', asked = 0;
+    while (status === 'running') {
+      const page = await app.broker.events(peer, task.id, after, 1000);
+      after += page.events.length;
+      status = page.status;
+      for (const event of page.events) if (event.type === 'tool') {
+        asked++;
+        assert.equal(engine, 'claude');
+        assert.equal(event.taskId, task.id);
+        assert.equal(event.tool, 'user_question');
+        assert.deepEqual(event.arguments, { questions });
+        const receipt = (indices: number[]) => ({ callId: event.callId, ok: true, output: JSON.stringify({ action: 'answer', answers: [{ kind: 'choice', indices }] }) });
+        await assert.rejects(app.broker.result(peer, task.id, receipt([3])), /current options/);
+        await app.broker.result(peer, task.id, receipt([0]));
+        await app.broker.result(peer, task.id, receipt([0]));
+        await assert.rejects(app.broker.result(peer, task.id, receipt([1])), /conflicting tool result/);
+      }
+    }
+    assert.equal(status, 'completed');
+    assert.equal(asked, engine === 'claude' ? 1 : 0);
+  }
+});

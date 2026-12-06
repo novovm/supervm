@@ -30,6 +30,12 @@ the shared execution standard and prioritize real official Codex/Claude sharing.
 protocol, negotiated project tools, approvals, and desktop mappings.
 These are development contracts, not a claim of completed cross-device delivery.
 Native host and synchronization instructions: [ASAS plugin](../README.md).
+
+Claude's SDK `AskUserQuestion` can reach the project user when the client admits
+`user_question` and the worker advertises `claudeUserQuestions: 1`. The same task
+and call IDs bind the question and answer in plan and development modes. The
+broker validates the answer against the recorded choices before saving it. Older
+clients can continue using the original tool list.
 Codex and Claude have separate engine identities and native sessions. The real
 Codex adapter and same-device native pipe have passed actual inference and ACODE
 file-tool checks in same-device isolation: [Codex setup](docs/CODEX.md). The spawning
