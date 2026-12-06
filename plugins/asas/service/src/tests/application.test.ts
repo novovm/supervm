@@ -138,7 +138,7 @@ test('one ASAS route keeps native sessions separate by authenticated device, con
     await context.checkpoint(native);
     await context.text(context.input.prompt);
   };
-  const engines: Engines = { codex: { models: ['codex-one', 'codex-two'], run }, claude: { models: ['claude-one'], run } };
+  const engines: Engines = { codex: { models: ['codex-one', 'codex-two'], run }, claude: { models: ['claude-one', 'claude-two'], run } };
   const [f, h, i] = ['c', 'd', 'e'].map(key => 'novovm-mldsa65:' + key.repeat(64));
   const request = (node: string, engine: TaskInput['engine'], model: string): TaskInput => ({
     ...task(engine), workerNodeId: node, model, prompt: randomUUID(),
@@ -164,8 +164,17 @@ test('one ASAS route keeps native sessions separate by authenticated device, con
   await Promise.all(sessions.map(submit));
   await Promise.all(sessions.map(verify));
   assert.equal(new Set(sessions.map(input => observations.get(input.id)?.native)).size, sessions.length);
-  const [first, second] = sessions;
+  const [first, second, , claude] = sessions;
   assert.equal(observations.get(first.id)?.resumed, undefined);
+  assert.equal(app.health().claudeSessionModelSelection, 1);
+  await assert.rejects(submit({ ...request(f, 'claude', 'claude-two'), sessionId: claude.sessionId }), /403 session binding mismatch/);
+  await assert.rejects(submit({ ...request(i, 'claude', 'unauthorized'), sessionId: claude.sessionId }), /not authorized/);
+  const switched = { ...request(i, 'claude', 'claude-two'), sessionId: claude.sessionId };
+  await submit(switched);
+  await verify(switched);
+  const claudeNative = observations.get(claude.id)?.native;
+  assert.deepEqual(observations.get(switched.id), { native: claudeNative, resumed: claudeNative, model: 'claude-two' });
+  await assert.rejects(submit({ ...switched, model: 'claude-one' }), /task identity reused with different input/);
   await assert.rejects(submit({ ...request(h, first.engine, first.model), sessionId: first.sessionId }), /403 session binding mismatch/);
   await assert.rejects(submit({ ...request(f, second.engine, second.model), sessionId: first.sessionId }), /403 session binding mismatch/);
   for (const operation of ['events', 'result', 'cancel']) {
@@ -173,6 +182,8 @@ test('one ASAS route keeps native sessions separate by authenticated device, con
   }
   await app.close();
   app = await Application.open(root, [peer], engines);
+  await verify(claude);
+  await verify(switched);
   const followups = sessions.map(input => ({ ...input, id: randomUUID(), prompt: randomUUID() }));
   await Promise.all(followups.map(submit));
   await Promise.all(followups.map(verify));

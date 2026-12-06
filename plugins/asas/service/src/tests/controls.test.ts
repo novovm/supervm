@@ -374,11 +374,16 @@ test('Codex controls read only the pinned native catalog, not another model or p
 test('Claude configures actual native controls before releasing the prompt and rejects unsupported Auto without sending it', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-gate-'));
   try {
-    for (const [available, promptText] of [[true, 'Review the project'], [true, '  /practice-status'], [false, 'Review the project']] as const) {
+    for (const [available, promptText, resumeDefault] of [[true, 'Review the project', false], [true, '  /practice-status', false],
+      [false, 'Review the project', false], [true, 'Review the project', true]] as const) {
       const order: string[] = []; let closed = false;
-      const task = { ...input(), prompt: promptText, reasoningEffort: 'high' as const, enginePermissionMode: 'auto' as const };
+      const task = { ...input(), prompt: promptText, model: resumeDefault ? 'default' : 'fixture',
+        reasoningEffort: 'high' as const, enginePermissionMode: 'auto' as const };
+      const nativeSessionId = resumeDefault ? 'original-native-session' : undefined;
       const run = claudeEngine(root, undefined, ({ prompt, options }) => {
         assert.equal(options.effort, 'high'); assert.deepEqual(options.tools, ['Agent']);
+        assert.equal(options.resume, nativeSessionId);
+        assert.equal(options.model, task.model);
         const stream = (async function* () {
           for await (const message of prompt) {
             assert.equal(message.message.content, promptText.startsWith('  /') ? 'Current user instruction:\n' + promptText : promptText);
@@ -389,12 +394,12 @@ test('Claude configures actual native controls before releasing the prompt and r
         return Object.assign(stream, {
           initializationResult: async () => { order.push('initialize'); return {}; },
           mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
-          supportedModels: async () => [{ value: 'fixture', supportsEffort: true, supportedEffortLevels: ['high'] }],
+          supportedModels: async () => [{ value: task.model, supportsEffort: true, supportedEffortLevels: ['high'] }],
           setPermissionMode: async (mode: string) => { assert.equal(mode, 'auto'); order.push('auto'); if (!available) throw Error('Auto unavailable'); },
           close: () => { closed = true; },
         }) as any;
       });
-      const work = run({ input: task, session: { id: task.sessionId, peerId: 'B', projectId: task.projectId, engine: 'claude', model: 'fixture' },
+      const work = run({ input: task, session: { id: task.sessionId, peerId: 'B', projectId: task.projectId, engine: 'claude', model: 'fixture', nativeSessionId },
         signal: new AbortController().signal, text: async () => {}, checkpoint: async () => {}, call: async () => { throw Error('No tool in SDK fixture'); } });
       if (available) { await work; assert.deepEqual(order, ['initialize', 'auto', 'prompt']); }
       else { await assert.rejects(work, /Auto unavailable/); assert.deepEqual(order, ['initialize', 'auto']); }

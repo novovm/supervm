@@ -29,6 +29,11 @@ export type Engines = Partial<Record<EngineName, {
 const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const EVENT_PAGE_MAX_BYTES = 900_000;
 
+function matchesSession(session: Session, peerId: string, task: Pick<TaskInput, 'workerNodeId' | 'projectId' | 'engine' | 'model'>) {
+  return session.peerId === peerId && session.workerNodeId === task.workerNodeId && session.projectId === task.projectId &&
+    session.engine === task.engine && (session.engine === 'claude' || session.model === task.model);
+}
+
 export class Broker extends EventEmitter {
   private tasks = new Map<string, TaskState>();
   private sessions = new Map<string, Session>();
@@ -64,7 +69,7 @@ export class Broker extends EventEmitter {
     }
     for (const task of this.tasks.values()) {
       const session = this.sessions.get(task.sessionId);
-      if (!session || session.peerId !== task.peerId || session.workerNodeId !== task.workerNodeId || session.projectId !== task.projectId || session.engine !== task.engine || session.model !== task.model)
+      if (!session || !matchesSession(session, task.peerId, task))
         throw Error('Persisted task/session binding mismatch');
       if (task.status === 'needs_recovery') { session.recovery = true; await this.save('sessions', session.id, session); }
     }
@@ -99,7 +104,7 @@ export class Broker extends EventEmitter {
       }
       if (this.controllers.size >= 8) throw Error('429 active task limit');
       let session = this.sessions.get(input.sessionId);
-      if (session && (session.peerId !== peer.id || session.workerNodeId !== peer.nodeId || session.projectId !== input.projectId || session.model !== input.model || session.engine !== input.engine)) throw Error('403 session binding mismatch');
+      if (session && !matchesSession(session, peer.id, input)) throw Error('403 session binding mismatch');
       if (session?.active || session?.recovery) throw Error('409 session busy or needs operator recovery');
       if (input.engine === 'claude') await this.meter.admit(peer.id, peer.nodeId, input.id);
       session ??= { id: input.sessionId, peerId: peer.id, projectId: input.projectId, model: input.model, engine: input.engine, ...(peer.nodeId ? { workerNodeId: peer.nodeId } : {}) };

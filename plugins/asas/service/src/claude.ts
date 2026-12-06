@@ -205,7 +205,8 @@ export function claudeEngine(directory: string, executable?: string,
     }
     const stream = (createQuery || query)({ prompt: input(), options: { ...isolatedClaudeOptions(cwd, executable),
       ...(trackTasks ? { env: { ...process.env, CLAUDE_CODE_ENABLE_TASKS: '1', CLAUDE_CODE_TASK_LIST_ID: `asas-${context.session.id}` } } : {}),
-      ...(context.input.model === 'default' ? {} : { model: context.input.model }),
+      // Pass the explicit default alias on resume so Claude does not restore the previous turn's model.
+      ...(context.input.model === 'default' && !context.session.nativeSessionId ? {} : { model: context.input.model }),
       ...(context.session.nativeSessionId ? { resume: context.session.nativeSessionId } : {}),
       ...controls,
       mcpServers: { [projectServer]: createSdkMcpServer({ name: projectServer, version: '0.1.0', tools }) },
