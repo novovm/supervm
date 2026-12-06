@@ -89,7 +89,7 @@ export function claudeTaskControls(input: TaskInput, report?: (text: string) => 
       prompt: projectOnly,
       tools: taskTools, model: 'inherit', omitClaudeMd: true, background: false,
     }, ...Object.fromEntries(configured.map(agent => [agent.name, { description: agent.description,
-      prompt: projectOnly + '\n\n' + agent.prompt, tools: [...agentTools.get(agent.name)!], model: 'inherit' as const,
+      prompt: projectOnly + '\n\n' + agent.prompt, tools: [...agentTools.get(agent.name)!], model: agent.model ?? 'inherit',
       omitClaudeMd: true, background: false }])) },
     ...(input.reasoningEffort ? { effort: input.reasoningEffort } : {}),
     allowedTools: automatic ? [] : [...remoteTools, ...tracking], permissionMode: input.mode === 'plan' ? 'plan' : 'default',
@@ -211,7 +211,7 @@ export function claudeEngine(directory: string, executable?: string,
       mcpServers: { [projectServer]: createSdkMcpServer({ name: projectServer, version: '0.1.0', tools }) },
       abortController, maxTurns: 100, maxBudgetUsd: 5, includePartialMessages: true,
       systemPrompt: { type: 'preset', preset: 'claude_code', append: `You are serving a remote project workspace. Use ${projectTool} tools for project operations. Report actual tool receipts. The engine workspace is separate from the user project.`
-        + ` To delegate within this task, use Agent with subagent_type ${Object.keys(controls.agents ?? {}).join(' or ')} and run_in_background=false. The child inherits this project and model and can use only its configured project tools.`
+        + ` To delegate within this task, use Agent with subagent_type ${Object.keys(controls.agents ?? {}).join(' or ')} and run_in_background=false. The child uses its configured model and project tools.`
         + workerInstructions(context.input)
         + (context.input.mode === 'plan' ? ' Current task is plan mode: inspect and propose; do not modify files or execute IDE actions.' : ' Current task is development mode.') },
     } });
@@ -243,9 +243,18 @@ export function claudeEngine(directory: string, executable?: string,
         if (bridge.tools.length !== definitions.length || definitions.some(tool => !actual.has(tool.name)))
           throw Error('Claude project MCP bridge tools differ from the negotiated inventory');
       }
-      if (context.input.reasoningEffort) {
-        const row = (await stream.supportedModels()).find(row => row.value === context.input.model || row.resolvedModel === context.input.model);
-        if (!row?.supportsEffort || !row.supportedEffortLevels?.some(effort => effort === context.input.reasoningEffort))
+      const modelAgents = context.input.claudeAgents?.filter(agent => agent.model && agent.model !== 'inherit') ?? [];
+      if (context.input.reasoningEffort || modelAgents.length) {
+        const nativeModels = await stream.supportedModels();
+        for (const agent of modelAgents) {
+          const row = nativeModels.find(model => model.value === agent.model || model.resolvedModel === agent.model);
+          const registered = initialized.agents?.find(value => value.name === agent.name)?.model;
+          if (!row || !registered || registered !== agent.model && registered !== row.resolvedModel)
+            throw Error('Selected Claude subagent model is not registered by the native engine');
+        }
+        const row = nativeModels.find(row => row.value === context.input.model || row.resolvedModel === context.input.model);
+        if (context.input.reasoningEffort &&
+          (!row?.supportsEffort || !row.supportedEffortLevels?.some(effort => effort === context.input.reasoningEffort)))
           throw Error('Selected reasoning effort is no longer supported by the native Claude model');
       }
       // Fail closed before submitting the prompt if native Auto is unavailable.

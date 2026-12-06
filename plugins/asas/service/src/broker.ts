@@ -89,6 +89,8 @@ export class Broker extends EventEmitter {
         if (fingerprint(original) !== fingerprint(input)) throw Error('409 task identity reused with different input');
         return prior;
       }
+      if (input.claudeAgents?.some(agent => agent.model && agent.model !== 'inherit' && !engine.models.includes(agent.model)))
+        throw Error('403 requested Claude subagent model not authorized');
       if (input.reasoningEffort || input.enginePermissionMode === 'auto') {
         const controls = EngineControls.parse(await (engine.admissionControls ?? engine.controls)?.()).models[input.model];
         if (input.reasoningEffort && !controls?.efforts.includes(input.reasoningEffort)
@@ -139,7 +141,8 @@ export class Broker extends EventEmitter {
         },
         ...(task.engine === 'claude' && task.claudeSubagents ? { subagent: async (update: SubagentUpdate) => {
           controller.signal.throwIfAborted();
-          await this.append(task, { type: 'subagent', subagent: SubagentUpdate.parse(update) });
+          const { models, ...subagent } = SubagentUpdate.parse(update);
+          await this.append(task, { type: 'subagent', subagent, ...(models ? { arguments: { claudeSubagentModels: models } } : {}) });
         } } : {}),
         ...(task.engine === 'claude' ? { observeClaudeModel: (model: string) => {
           if (models.size >= CLAUDE_MODEL_RECEIPT_LIMIT) return;

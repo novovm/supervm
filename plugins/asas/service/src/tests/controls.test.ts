@@ -402,6 +402,74 @@ test('Claude configures actual native controls before releasing the prompt and r
     }
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+test('Claude admits an explicit subagent model through the engine allowlist and verifies SDK registration before releasing the prompt', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-agent-model-'));
+  const agent = { name: 'project_reviewer', description: 'Review files', prompt: 'Review changes.', model: 'haiku' };
+  const task: TaskInput = { ...input(), claudeAgents: [agent], claudeSubagents: 1 };
+  const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: [task.projectId] };
+  const app = await Application.open(path.join(root, 'app'), [peer], { claude: { models: [task.model, 'haiku'],
+    run: async context => {
+      assert.equal(context.input.claudeAgents?.[0]?.model, 'haiku');
+      await context.subagent?.({ id: 'review-call', status: 'running', models: ['claude-haiku-4-5'] });
+    } } });
+  try {
+    assert.equal(app.health().claudeAgentModelSelection, 1);
+    await assert.rejects(app.broker.submit(peer, { ...task, claudeAgents: [{ ...agent, model: 'opus' }] }), /subagent model not authorized/);
+    assert.throws(() => app.broker.get(peer, task.id), /404/);
+    await app.broker.submit(peer, task);
+    let after = 0, observed;
+    for (;;) {
+      const page = await app.broker.events(peer, task.id, after);
+      observed ??= page.events.find(event => event.type === 'subagent');
+      after += page.events.length;
+      if (page.status !== 'running') break;
+    }
+    assert.deepEqual(observed?.subagent, { id: 'review-call', status: 'running' });
+    assert.deepEqual(observed?.arguments, { claudeSubagentModels: ['claude-haiku-4-5'] });
+    for (const sdkModel of ['haiku', 'inherit', undefined]) {
+      let released = false;
+      const run = claudeEngine(root, undefined, ({ prompt, options }) => {
+        assert.equal(options.agents?.[agent.name]?.model, 'haiku');
+        assert.equal(options.model, task.model);
+        const stream = (async function* () {
+          for await (const _ of prompt) released = true;
+          yield { type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {} };
+        })();
+        return Object.assign(stream, {
+          initializationResult: async () => ({ agents: [{ name: agent.name, model: sdkModel }] }),
+          supportedModels: async () => [{ value: 'haiku', resolvedModel: 'claude-haiku-4-5' }],
+          mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
+          close: () => {},
+        }) as any;
+      });
+      const work = run({ input: task, session: { id: task.sessionId, peerId: peer.id, projectId: task.projectId,
+        engine: 'claude', model: task.model }, signal: new AbortController().signal, text: async () => {},
+        checkpoint: async () => {}, call: async () => assert.fail('No tool in the SDK fixture') });
+      if (sdkModel === 'haiku') await work;
+      else await assert.rejects(work, /not registered by the native engine/);
+      assert.equal(released, sdkModel === 'haiku');
+    }
+  } finally { await app.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('Claude reports only models observed inside the matching subagent', async () => {
+  const updates: unknown[] = [];
+  const events = new SubagentEvents(async update => { updates.push(update); });
+  const start = { type: 'assistant', parent_tool_use_id: null, message: { content: [
+    { type: 'tool_use', id: 'agent-one', name: 'Agent', input: { description: 'Outline' } },
+    { type: 'tool_use', id: 'agent-two', name: 'Agent', input: { description: 'Review' } },
+  ] } };
+  await events.receive(start as any);
+  for (const [id, model, error] of [['agent-one', 'claude-haiku-4-5', undefined],
+    ['agent-two', 'claude-sonnet-5', undefined], ['agent-one', 'claude-haiku-4-5', undefined],
+    ['unknown', 'claude-opus-5', undefined], ['agent-one', 'claude-opus-5', 'model_not_found']] as const)
+    await events.receive({ type: 'assistant', parent_tool_use_id: id, message: { model, content: [] }, error } as any);
+  assert.deepEqual(updates.slice(2), [
+    { id: 'agent-one', status: 'running', models: ['claude-haiku-4-5'] },
+    { id: 'agent-two', status: 'running', models: ['claude-sonnet-5'] },
+  ]);
+});
+
 test('Claude holds the prompt unless the connected MCP bridge matches its SDK registration', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-mcp-'));
   try {

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk' with { 'resolution-mode': 'import' };
-import type { SubagentUpdate } from './protocol';
+import { CLAUDE_MODEL_RECEIPT_LIMIT, ClaudeReportedModel, type SubagentUpdate } from './protocol';
 
 const request = z.object({ description: z.string().optional(), subagent_type: z.string().optional() });
 const result = z.object({ status: z.literal('completed'), agentId: z.string(),
@@ -12,12 +12,23 @@ const toolResultStatus = z.object({ status: z.string() });
 
 export class SubagentEvents {
   private readonly tracked = new Map<string, { status: SubagentUpdate['status']; progress: number; result?: string;
-    backgrounded?: true; notified?: true; structured?: true }>();
+    backgrounded?: true; notified?: true; structured?: true; models?: Set<string> }>();
   private readonly tasks = new Map<string, string>();
   constructor(private readonly emit: (update: SubagentUpdate) => Promise<void>) {}
 
   async receive(message: SDKMessage) {
-    if (message.type === 'assistant' && !message.parent_tool_use_id) {
+    if (message.type === 'assistant') {
+      if (message.parent_tool_use_id) {
+        if (message.error) return;
+        const id = message.parent_tool_use_id, active = this.tracked.get(id);
+        const model = ClaudeReportedModel.safeParse(message.message.model);
+        if (!active || !model.success) return;
+        const seen = active.models ??= new Set();
+        if (seen.has(model.data) || seen.size >= CLAUDE_MODEL_RECEIPT_LIMIT) return;
+        seen.add(model.data);
+        await this.emit({ id, status: active.status, models: [...seen] });
+        return;
+      }
       for (const block of message.message.content) {
         if (block.type !== 'tool_use' || !['Agent', 'Task'].includes(block.name) || this.tracked.has(block.id) ||
             !block.id || block.id.length > 200 || this.tracked.size >= 32) continue;

@@ -158,6 +158,12 @@ events again before dispatch. Main-session tools retain the original policy.
 Clients without this capability can still use version 1 agent definitions that
 inherit the parent project's toolset.
 
+`claudeAgentModelSelection: 1` allows an agent definition to name a model in
+the authenticated Claude engine allowlist. The native SDK must confirm the
+model and the agent registration before receiving the prompt. The agent's
+observed model IDs are attached to its own subagent event arguments, separate
+from the parent model receipt and the requested model.
+
 The authenticated capabilities response can carry `engines.codex.controls.catalog`
 and `rateLimits`. Discovery uses the pinned official App Server's `model/list`
 and, only with `codex.shareRateLimits: true`, `account/rateLimits/read`. It never

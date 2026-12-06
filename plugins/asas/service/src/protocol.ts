@@ -37,11 +37,14 @@ export const SkillListResult = z.object({ owner: SkillOwner, skills: z.array(Ski
 export const SkillReadResult = z.object({ owner: SkillOwner, skill: SkillEntry, resource: z.string().min(1).max(2000), resourceSha256: sha256,
   text: z.string().max(65536), resources: z.array(z.object({ path: z.string().min(1).max(2000), sha256, bytes: z.number().int().min(0).max(65536) }).strict()).max(64) }).strict();
 export const ToolName = z.enum(['workspace_list', 'file_read', 'file_patch', 'text_search', 'ide_execute', 'command_run', 'skills_list', 'skills_read']);
+export const ClaudeReportedModel = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$/);
+export const CLAUDE_MODEL_RECEIPT_LIMIT = 32;
 export const ClaudeAgentDefinition = z.object({ name: z.string().regex(/^project_[a-z0-9_-]{1,54}$/),
   description: z.string().min(1).max(180), prompt: z.string().min(1).max(3200) }).strict();
 export const ClaudeAgentDefinitions = z.array(ClaudeAgentDefinition.extend({
   tools: z.array(ToolName).min(1).max(ToolName.options.length).optional(),
   disallowedTools: z.array(ToolName).min(1).max(ToolName.options.length).optional(),
+  model: ClaudeReportedModel.optional(),
 })).min(1).max(6).refine(agents => new Set(agents.map(agent => agent.name)).size === agents.length, 'Duplicate project agent name');
 export type ClaudeAgentDefinition = z.infer<typeof ClaudeAgentDefinitions>[number];
 export const ToolCapability = z.object({ version: z.literal(1), tools: z.array(ToolName).min(1).max(32)
@@ -112,14 +115,13 @@ export const SubagentUpdate = z.object({
   name: z.string().max(180).optional(), description: z.string().max(1000).optional(), result: z.string().max(12000).optional(),
   toolUses: z.number().int().nonnegative().safe().optional(), durationMs: z.number().int().nonnegative().safe().optional(),
   tokens: z.number().int().nonnegative().safe().optional(), lastTool: z.string().max(180).optional(),
+  models: z.array(ClaudeReportedModel).min(1).max(CLAUDE_MODEL_RECEIPT_LIMIT).optional(),
 }).strict();
 export type SubagentUpdate = z.infer<typeof SubagentUpdate>;
-export const ClaudeReportedModel = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$/);
-export const CLAUDE_MODEL_RECEIPT_LIMIT = 32;
 export const Event = z.object({ sequence: z.number().int().positive(), taskId: id,
   type: z.enum(['started', 'text', 'tool', 'tool_result', 'completed', 'failed', 'cancelled', 'needs_recovery', 'subagent']),
   text: z.string().max(240000).optional(), callId: id.optional(), tool: ToolName.optional(), arguments: z.record(z.string(), z.unknown()).optional(),
-  subagent: SubagentUpdate.optional(),
+  subagent: SubagentUpdate.omit({ models: true }).optional(),
 }).strict().refine(event => (event.type === 'subagent') === !!event.subagent, 'Invalid subagent event');
 export type AgentEvent = z.infer<typeof Event>;
 export type TaskStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'needs_recovery';
