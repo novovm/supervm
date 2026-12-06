@@ -52,14 +52,19 @@ export class SubagentEvents {
       }
       const usage = message.usage && { tokens: message.usage.total_tokens, toolUses: message.usage.tool_uses, durationMs: message.usage.duration_ms };
       if (message.subtype === 'task_progress') {
-        if (active.status === 'running' && active.progress++ < 8)
-          await this.emit({ id, status: 'running', ...usage, lastTool: message.last_tool_name?.slice(0, 180) });
+        if (active.status === 'running' && active.progress++ < 8) {
+          const progressSummary = message.summary?.trim().slice(0, 1000);
+          await this.emit({ id, status: 'running', ...usage, lastTool: message.last_tool_name?.slice(0, 180),
+            ...(progressSummary && { progressSummary }) });
+        }
       } else {
-        if (active.structured || active.notified || (active.status !== 'running' && active.status !== message.status)) return;
+        if (message.ambient || active.notified || (active.status !== 'running' && active.status !== message.status)) return;
         active.notified = true;
         active.status = message.status;
-        active.result ??= message.summary.slice(0, 12000);
-        await this.emit({ id, status: message.status, ...usage, result: active.result });
+        const completionSummary = message.summary.trim().slice(0, 12000);
+        // Older clients display result. Keep that fallback without treating it as actual Agent output here.
+        await this.emit({ id, status: message.status, ...(!active.structured && usage),
+          ...(completionSummary && { completionSummary }), result: active.result ?? (completionSummary || undefined) });
       }
       return;
     }
@@ -76,6 +81,7 @@ export class SubagentEvents {
         active.status = 'completed';
         active.structured = true;
         const text = value.content.map(part => part.text).join('\n').slice(0, 12000);
+        if (text) active.result = text;
         await this.emit({ id, status: 'completed', ...(text ? { result: text } : {}),
           toolUses: value.totalToolUseCount, durationMs: value.totalDurationMs, tokens: value.totalTokens });
       } else if (block.is_error) {

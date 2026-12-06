@@ -84,16 +84,19 @@ test('Claude subagent events bind progress and final output to the actual Agent 
     { type: 'tool_use', id: 'ordinary-tool', name: 'Read', input: {} },
   ] } });
   await feed({ type: 'system', subtype: 'task_started', task_id: 'native-task', tool_use_id: 'agent-call' });
-  await feed({ type: 'system', subtype: 'task_progress', task_id: 'native-task', last_tool_name: 'Read',
+  await feed({ type: 'system', subtype: 'task_progress', task_id: 'native-task', last_tool_name: 'Read', summary: 'Reading fixtures',
     usage: { total_tokens: 12, tool_uses: 1, duration_ms: 25 } });
   await feed({ type: 'system', subtype: 'task_notification', task_id: 'other-task', status: 'completed', summary: 'Unrelated' });
   await feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-call' }] },
     tool_use_result: { status: 'completed', agentId: 'native-task', content: [{ type: 'text', text: 'Actual agent result' }],
       totalToolUseCount: 1, totalDurationMs: 29, totalTokens: 18 } });
+  await feed({ type: 'system', subtype: 'task_notification', task_id: 'native-task', status: 'completed', summary: 'Finished project review',
+    output_file: 'C:/engine/private/transcript', usage: { total_tokens: 1, tool_uses: 0, duration_ms: 1 } });
   assert.deepEqual(projected, [
     { id: 'agent-call', status: 'running', name: 'research', description: 'Review project' },
-    { id: 'agent-call', status: 'running', tokens: 12, toolUses: 1, durationMs: 25, lastTool: 'Read' },
+    { id: 'agent-call', status: 'running', tokens: 12, toolUses: 1, durationMs: 25, lastTool: 'Read', progressSummary: 'Reading fixtures' },
     { id: 'agent-call', status: 'completed', result: 'Actual agent result', toolUses: 1, durationMs: 29, tokens: 18 },
+    { id: 'agent-call', status: 'completed', result: 'Actual agent result', completionSummary: 'Finished project review' },
   ]);
   projected.length = 0;
   await feed({ type: 'assistant', parent_tool_use_id: null, message: { content: [
@@ -112,7 +115,7 @@ test('Claude subagent events bind progress and final output to the actual Agent 
   assert.deepEqual(projected.slice(2), [
     { id: 'search-agent', status: 'completed', result: 'Search report' },
     { id: 'review-agent', status: 'completed', result: 'Review report' },
-    { id: 'search-agent', status: 'completed', result: 'Search report', toolUses: 2, durationMs: 60, tokens: 30 },
+    { id: 'search-agent', status: 'completed', result: 'Search report', completionSummary: 'Short summary', toolUses: 2, durationMs: 60, tokens: 30 },
   ]);
   projected.length = 0;
   await feed({ type: 'assistant', parent_tool_use_id: null, message: { content: [
@@ -125,7 +128,7 @@ test('Claude subagent events bind progress and final output to the actual Agent 
     status: 'completed', summary: 'Wrong child' });
   assert.equal(projected.length, 1);
   await feed({ type: 'system', subtype: 'task_notification', task_id: 'pending-task', status: 'completed', summary: 'Actual completion' });
-  assert.deepEqual(projected.at(-1), { id: 'pending-agent', status: 'completed', result: 'Actual completion' });
+  assert.deepEqual(projected.at(-1), { id: 'pending-agent', status: 'completed', result: 'Actual completion', completionSummary: 'Actual completion' });
 });
 test('Claude lifecycle bridge can block project config reload and preserves managed policy', async () => {
   const token = 'a'.repeat(64);
@@ -415,7 +418,7 @@ test('Claude admits an explicit subagent model through the engine allowlist and 
   const app = await Application.open(path.join(root, 'app'), [peer], { claude: { models: [task.model, 'haiku'],
     run: async context => {
       assert.equal(context.input.claudeAgents?.[0]?.model, 'haiku');
-      await context.subagent?.({ id: 'review-call', status: 'running', models: ['claude-haiku-4-5'] });
+      await context.subagent?.({ id: 'review-call', status: 'running', models: ['claude-haiku-4-5'], progressSummary: 'Reading files' });
     } } });
   try {
     assert.equal(app.health().claudeAgentModelSelection, 1);
@@ -430,7 +433,7 @@ test('Claude admits an explicit subagent model through the engine allowlist and 
       if (page.status !== 'running') break;
     }
     assert.deepEqual(observed?.subagent, { id: 'review-call', status: 'running' });
-    assert.deepEqual(observed?.arguments, { claudeSubagentModels: ['claude-haiku-4-5'] });
+    assert.deepEqual(observed?.arguments, { claudeSubagentModels: ['claude-haiku-4-5'], claudeSubagentProgressSummary: 'Reading files' });
     for (const sdkModel of ['haiku', 'inherit', undefined]) {
       let released = false;
       const run = claudeEngine(root, undefined, ({ prompt, options }) => {

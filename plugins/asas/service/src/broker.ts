@@ -146,8 +146,11 @@ export class Broker extends EventEmitter {
         },
         ...(task.engine === 'claude' && task.claudeSubagents ? { subagent: async (update: SubagentUpdate) => {
           controller.signal.throwIfAborted();
-          const { models, ...subagent } = SubagentUpdate.parse(update);
-          await this.append(task, { type: 'subagent', subagent, ...(models ? { arguments: { claudeSubagentModels: models } } : {}) });
+          const { models, progressSummary, completionSummary, ...subagent } = SubagentUpdate.parse(update);
+          const metadata = { ...(models && { claudeSubagentModels: models }),
+            ...(progressSummary && { claudeSubagentProgressSummary: progressSummary }),
+            ...(completionSummary && { claudeSubagentCompletionSummary: completionSummary }) };
+          await this.append(task, { type: 'subagent', subagent, ...(Object.keys(metadata).length && { arguments: metadata }) });
         } } : {}),
         ...(task.engine === 'claude' ? { observeClaudeModel: (model: string) => {
           if (models.size >= CLAUDE_MODEL_RECEIPT_LIMIT) return;
