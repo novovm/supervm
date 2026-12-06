@@ -31,6 +31,8 @@ mod discovery;
 mod discovery_bootstrap;
 #[cfg(test)]
 pub(in crate::native_pipeline::service) use discovery::test_slow_cached_receipt;
+#[cfg(test)]
+pub(in crate::native_pipeline::service) use discovery::validated_uca_node_locator;
 pub(crate) use discovery::ReadRoute;
 pub use discovery::{
     check_installed_profile, discover_existing_verified_receipt_at, discover_installed,
@@ -38,7 +40,8 @@ pub use discovery::{
     discover_verified_receipt_at, discover_verified_receipt_from_profile, export_activation_parent,
     export_discovered_receipt_proof, follow_and_serve_installed_state, follow_installed_execution,
     follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
-    run_installed_native_locator_publisher, run_installed_public_read_archive,
+    run_installed_native_locator_publisher, run_installed_native_uca_locator_publisher,
+    run_installed_public_read_archive,
     run_installed_public_read_snapshot, run_installed_uca_application,
     run_installed_uca_registration, serve_installed_public_read_snapshot,
     serve_installed_read_snapshot, sync_installed_chain, sync_installed_chain_with_identity,
@@ -833,6 +836,8 @@ async fn serve<'a>(
     };
     let mut refresh = Instant::now();
     let mut publish_at = refresh;
+    let mut local_address = scope.service_address()?;
+    let mut address_changed = Box::pin(scope.service_address_changed(&local_address));
     let mut accepting = Box::pin(scope.accept_inbound());
     let mut incoming: Vec<Job<'a>> = Vec::new();
     let mut diagnostic_job: Option<Job<'a>> = None;
@@ -1179,7 +1184,19 @@ async fn serve<'a>(
             Poll::Ready(())
         })
         .await;
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        let changed = tokio::select! {
+            update = &mut address_changed => Some(update?),
+            _ = tokio::time::sleep(Duration::from_millis(1)) => None,
+        };
+        if let Some(update) = changed {
+            drop(address_changed);
+            local_address = update;
+            address_changed = Box::pin(scope.service_address_changed(&local_address));
+            // The same owner renews signed coordinates without leaving active
+            // streams or waiting for its normal lease refresh.
+            refresh = Instant::now();
+            publish_at = refresh;
+        }
     }
 }
 

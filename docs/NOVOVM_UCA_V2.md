@@ -30,6 +30,10 @@ UCA 是 L1 至 L4 的逻辑身份及目的地址。每台设备以独立 ML-DSA-
 
 已同步认证状态后，运行 `novovm-native-client <installed-profile.json> verify-node-enrollment <profile-sha256> <uca-number> <raw-device-public-key> <receiving-number>`。预检在同一个终局根核对 UCA、当前 NOVONET 本人设备授权和同笔开户生成的默认收款账号，返回具体资产账户、已验高度和状态根。原生会话仍按现有握手验证设备持钥。这个入口只读，可同时用于创始人节点及普通开户节点。
 
+### 常驻节点发布 UCA 地址
+
+节点保留正式运行时生成的签名定位文件。设备授权终局并同步认证状态后，用同一设备持钥运行 `novovm-native-client <installed-profile.json> run-native-uca-locator-publisher <profile-sha256> <signed-node-locator.json> <transport-custody-file> <uca-number>`。发布器从原定位提取坐标和有效期，按 UCA 数字号重新签名，并用现有目录接口发布。每次续租重新核对同一终局根下的设备授权和收款账户。常驻节点观察本地地址变化并刷新签名坐标。发布器原子保留已用的序号及签名字节，重启可继续同一份定位。缺少授权、授权撤销、序号倒退或同序号坐标冲突均拒绝发布。
+
 ## 上线验收
 
 逐端核对同一创世、链域和包摘要。用正式入口验证两份证明、收费与空投、真实券兑换、次月价格更新、自动发现和换址后的设备认证。Android 和 iOS 使用同一协议，验证助记词恢复公钥、正式开户和独立验真。五台节点的旧数据只在上述验收完成后按授权统一清除。

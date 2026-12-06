@@ -13,6 +13,7 @@ fn main() -> Result<()> {
         println!("       novovm-native-client <installed-discovery-profile.json> check-uca-network-device <profile-sha256> <uca-identity> <raw-transport-public-key>");
         println!("       novovm-native-client <installed-discovery-profile.json> verify-enrollment-voucher <profile-sha256> <raw-voucher-public-key>");
         println!("       novovm-native-client <installed-discovery-profile.json> verify-node-enrollment <profile-sha256> <uca-number> <raw-device-public-key> <receiving-number>");
+        println!("       novovm-native-client <installed-discovery-profile.json> run-native-uca-locator-publisher <profile-sha256> <signed-node-locator.json> <transport-custody-file> <uca-number>");
         return Ok(());
     }
     ensure!(args.len() >= 2, "{USAGE}");
@@ -122,6 +123,22 @@ fn main() -> Result<()> {
         );
         #[cfg(not(feature = "iroh-transport"))]
         anyhow::bail!("native locator publication requires the NOVONET carrier feature");
+    }
+    if action == "run-native-uca-locator-publisher" {
+        ensure!(
+            args.len() == 6,
+            "usage: novovm-native-client <installed-discovery-profile.json> run-native-uca-locator-publisher <profile-sha256> <signed-node-locator.json> <transport-custody-file> <uca-number>"
+        );
+        #[cfg(feature = "iroh-transport")]
+        return novovm_node::native_pipeline::service::network::run_installed_native_uca_locator_publisher(
+            config,
+            args[2].to_str().context("profile SHA-256")?,
+            Path::new(&args[3]),
+            Path::new(&args[4]),
+            args[5].to_str().context("UCA number")?,
+        );
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("native UCA locator publication requires the NOVONET carrier feature");
     }
     if action == "run-discovery-bootstrap" {
         ensure!(args.len() == 3, "bootstrap config and SHA-256 required");

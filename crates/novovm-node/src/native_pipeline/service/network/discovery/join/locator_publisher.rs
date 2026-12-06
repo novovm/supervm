@@ -1,11 +1,47 @@
 //! Refresh the directory lease of a locator signed by the running node.
 use super::*;
+use novovm_network::discovery_control::{encode_uca_node_locator_v2, uca_node_locator_id_v2};
+use novovm_protocol::uca_receiving_number::UcaReceivingNumberV2;
 
 pub fn run_installed_native_locator_publisher(
     profile_path: &Path,
     profile_sha256: &str,
     signed_locator_path: &Path,
     custody_path: &Path,
+) -> Result<()> {
+    run_locator_publisher(profile_path, profile_sha256, signed_locator_path, custody_path, None)
+}
+
+/// Publish a running node's existing signed coordinates under its finalized
+/// UCA. The same device key signs both records. Initial chain synchronization
+/// and the original consensus transport keep their existing entrances.
+pub fn run_installed_native_uca_locator_publisher(
+    profile_path: &Path,
+    profile_sha256: &str,
+    signed_locator_path: &Path,
+    custody_path: &Path,
+    uca_number: &str,
+) -> Result<()> {
+    let position: ProofPositionV2 = uca_number.parse()?;
+    ensure!(
+        position.proof_index == ProofPositionV2::IDENTITY && position.block_height > 0,
+        "native locator publication requires a finalized UCA number"
+    );
+    run_locator_publisher(
+        profile_path,
+        profile_sha256,
+        signed_locator_path,
+        custody_path,
+        Some(position),
+    )
+}
+
+fn run_locator_publisher(
+    profile_path: &Path,
+    profile_sha256: &str,
+    signed_locator_path: &Path,
+    custody_path: &Path,
+    position: Option<ProofPositionV2>,
 ) -> Result<()> {
     let (profile, _, _) = installed_chain_profile(profile_path, Some(profile_sha256))?;
     let base = profile_base(profile_path)?;
@@ -21,11 +57,30 @@ pub fn run_installed_native_locator_publisher(
         .context("validator pins")?
         .validators;
     ensure!(
-        validators
-            .iter()
-            .any(|v| v.transport_public_key == identity.public_key()),
+        position.is_some()
+            || validators
+                .iter()
+                .any(|v| v.transport_public_key == identity.public_key()),
         "locator publisher custody is not a validator transport identity of the installed chain"
     );
+
+    ensure!(
+        position.is_none()
+            || profile.protocol == crate::native_pipeline::service::config::economic_genesis_protocol_commitment(),
+        "native UCA locator requires the economic genesis profile"
+    );
+    let authority = position
+        .map(|_| InstalledUcaAuthority::open(profile_path, profile_sha256))
+        .transpose()?;
+    let checkpoint = position.map(|address| {
+        signed_locator_path.with_extension(format!("uca-{address}.json"))
+    });
+    let _ownership = checkpoint.as_ref().map(|path| -> Result<_> {
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+            .open(path.with_extension("lock"))?;
+        lock.try_lock().context("another publisher owns this UCA locator")?;
+        Ok(lock)
+    }).transpose()?;
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -34,6 +89,10 @@ pub fn run_installed_native_locator_publisher(
             let owner = bind_carrier(profile.carrier_config()?).await?;
             let pins = profile.pins();
             let mut previous: Option<PeerSignedRelayRecordV1> = None;
+            let mut projected = match &checkpoint {
+                Some(path) if path.try_exists()? => Some(read_document(path)?),
+                _ => None,
+            };
             loop {
                 let result = async {
                     let record: PeerSignedRelayRecordV1 = read_document(signed_locator_path)?;
@@ -49,6 +108,21 @@ pub fn run_installed_native_locator_publisher(
                             "signed node locator regressed or conflicts with an accepted sequence"
                         );
                     }
+                    let (record_to_publish, bytes) = if let (Some(address), Some(authority), Some(path)) =
+                        (position, authority.as_ref(), checkpoint.as_ref())
+                    {
+                        let published = validated_uca_node_locator(
+                            authority, &identity, pins, address, &record, projected.as_ref(),
+                        )?;
+                        let bytes = encode_uca_node_locator_v2(&published, pins, address)?;
+                        if projected.as_ref() != Some(&published) {
+                            publish(path, &published)?;
+                            projected = Some(published.clone());
+                        }
+                        (published, bytes)
+                    } else {
+                        (record.clone(), bytes)
+                    };
                     let [first, second] =
                         prepare_directory_sources(&profile, &identity, read_seeds(base, &profile))?;
                     previous = Some(record.clone());
@@ -58,13 +132,14 @@ pub fn run_installed_native_locator_publisher(
                         IrohControlV1::new(Instant::now() + INSTALLED_SOURCE_BUDGET + Duration::from_secs(1), || Ok(()))?,
                         |scope| Box::pin(async move {
                             let (first, second) = tokio::join!(
-                                publish_to_source(scope, &identity, pins, first, &record, &bytes),
-                                publish_to_source(scope, &identity, pins, second, &record, &bytes),
+                                publish_to_source(scope, &identity, pins, first, &record_to_publish, &bytes, position),
+                                publish_to_source(scope, &identity, pins, second, &record_to_publish, &bytes, position),
                             );
                             for (source, result) in sources.into_iter().zip([first, second]) {
                                 match result {
                                     Ok(()) => println!("{}", serde_json::json!({
-                                        "event": "native_node_locator_published",
+                                        "event": if position.is_some() { "native_uca_locator_published" } else { "native_node_locator_published" },
+                                        "uca_number": position.map(|value| value.to_string()),
                                         "source_transport_sha256": source,
                                         "transport_identity_sha256": fingerprint(identity.public_key()),
                                         "sequence": record.sequence,
@@ -87,6 +162,56 @@ pub fn run_installed_native_locator_publisher(
         })
 }
 
+pub(in crate::native_pipeline::service) fn validated_uca_node_locator(
+    authority: &InstalledUcaAuthority,
+    identity: &TransportIdentity,
+    pins: Pins,
+    address: ProofPositionV2,
+    ordinary: &PeerSignedRelayRecordV1,
+    checkpoint: Option<&PeerSignedRelayRecordV1>,
+) -> Result<PeerSignedRelayRecordV1> {
+    let receiving = UcaReceivingNumberV2::for_enrollment(address.transaction());
+    authority.verify_node_enrollment(
+        &address.to_string(),
+        identity.public_key(),
+        &receiving.to_string(),
+    )?;
+
+    let record_id = uca_node_locator_id_v2(pins, address)?;
+    ensure!(
+        ordinary.relay_public_key == identity.public_key()
+            && ordinary.record_id == native_locator_id_v1(pins),
+        "UCA locator source does not belong to the local node"
+    );
+    verify_relay_record_authenticity_v1(ordinary, identity)?;
+    if let Some(prior) = checkpoint {
+        verify_relay_record_authenticity_v1(prior, identity)?;
+        ensure!(
+            prior.relay_public_key == identity.public_key()
+                && prior.record_id == record_id
+                && prior.sequence <= ordinary.sequence,
+            "UCA locator checkpoint belongs to another publisher or is newer than its source"
+        );
+        if prior.sequence == ordinary.sequence {
+            ensure!(
+                prior.endpoints == ordinary.endpoints
+                    && prior.issued_at_ms == ordinary.issued_at_ms
+                    && prior.expires_at_ms == ordinary.expires_at_ms,
+                "same UCA locator sequence changed coordinates or lease"
+            );
+            return Ok(prior.clone());
+        }
+    }
+    Ok(sign_relay_record_v1(
+        identity,
+        record_id,
+        ordinary.endpoints.clone(),
+        ordinary.issued_at_ms,
+        ordinary.expires_at_ms,
+        ordinary.sequence,
+    )?)
+}
+
 async fn publish_to_source(
     scope: &IrohScopeV1,
     identity: &TransportIdentity,
@@ -94,6 +219,7 @@ async fn publish_to_source(
     candidates: Result<SeedCandidates>,
     record: &PeerSignedRelayRecordV1,
     bytes: &[u8],
+    position: Option<ProofPositionV2>,
 ) -> Result<()> {
     let SeedCandidates {
         preferred,
@@ -106,11 +232,21 @@ async fn publish_to_source(
             identity.clone(),
             candidate,
             pins,
-            Exchange::Publisher(LocalLocators {
-                ordinary: bytes.to_vec(),
-                read_service: None,
-            }),
-            vec![record.relay_public_key.clone()],
+            match position {
+                Some(address) => Exchange::UcaPublisher {
+                    address,
+                    publication: PublicReadPublication {
+                        bytes: bytes.to_vec(),
+                        sequence: record.sequence,
+                        expires_at_ms: record.expires_at_ms,
+                    },
+                },
+                None => Exchange::Publisher(LocalLocators {
+                    ordinary: bytes.to_vec(),
+                    read_service: None,
+                }),
+            },
+            position.is_none().then(|| record.relay_public_key.clone()).into_iter().collect(),
             failures.clone(),
         )
     };
@@ -127,7 +263,7 @@ async fn publish_to_source(
     .await
     .context("locator publication deadline")??;
     ensure!(
-        result.records.as_slice() == std::slice::from_ref(record),
+        position.is_some() || result.records.as_slice() == std::slice::from_ref(record),
         "directory did not return the exact signed locator after publication"
     );
     Ok(())

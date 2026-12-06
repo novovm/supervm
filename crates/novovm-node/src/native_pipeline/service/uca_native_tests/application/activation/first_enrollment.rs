@@ -11,7 +11,7 @@ use novovm_protocol::{
         SignedUcaFirstEnrollmentV1, UcaFirstEnrollmentIntentV1, FIRST_ENROLLMENT_DEVICE_CONTEXT,
         FIRST_ENROLLMENT_ROOT_CONTEXT,
     },
-    uca_number::UcaOriginV1,
+    uca_number::{ProofPositionV2, UcaOriginV1},
 };
 use std::fs;
 
@@ -512,6 +512,114 @@ fn run_first_paid_enrollment(
     assert_eq!(recovered.certified_height, replacement_height);
     assert_eq!(recovered.state_root, replaced[0].state_root);
     println!("H4 finalized atomic NOVONET device replacement; node enrollment rejects the old device and preserves the UCA and receiving account");
+
+    check_native_uca_locator(
+        owner,
+        &current,
+        (context.chain_id, context.genesis_config_commitment, context.protocol_commitment),
+        identity_position,
+        replacement_key,
+        device,
+    )?;
+    Ok(())
+}
+
+fn check_native_uca_locator(
+    owner: &AoemExecFacade,
+    authority: &InstalledUcaAuthority,
+    pins: (u64, [u8; 32], [u8; 32]),
+    position: ProofPositionV2,
+    authorized: MldsaKeyPair,
+    revoked: MldsaKeyPair,
+) -> Result<()> {
+    use crate::native_pipeline::service::network::validated_uca_node_locator;
+    use novovm_network::{
+        discovery_control::{
+            decode_uca_node_locator_v2, encode_uca_node_locator_v2, native_locator_id_v1,
+            NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE,
+        },
+        iroh_transport::{IrohConfigV1, IrohControlV1, IrohEndpointOwnerV1},
+        product_directory::sign_relay_record_v1,
+        product_service_lease::IrohServiceEndpointV1,
+    };
+    use novovm_relay::{purpose_keys::PurposeKeyMaterialV3, transport_identity::from_mldsa};
+
+    let transport = |key: MldsaKeyPair| {
+        from_mldsa(
+            owner.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?,
+            PurposeKeyMaterialV3::new(key.public_key, key.expanded_secret_key)?,
+        )
+    };
+    let authorized = transport(authorized)?;
+    let revoked = transport(revoked)?;
+    let routes = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut routes = Vec::with_capacity(2);
+            for _ in 0..2 {
+                let config = IrohConfigV1::new(&[], "127.0.0.1".parse()?)?
+                    .with_bind_address("127.0.0.1:0".parse()?)?;
+                let owner = IrohEndpointOwnerV1::bind(config, || Ok(())).await?;
+                let control = IrohControlV1::new(Instant::now() + TIMEOUT, || Ok(()))?;
+                let route = owner.with_operation(control, |scope| Box::pin(async move {
+                    Ok(IrohServiceEndpointV1 {
+                        instance: rand::random(),
+                        address: scope.address()?,
+                    })
+                })).await?;
+                owner.close().await?;
+                routes.push(route);
+            }
+            Ok::<_, anyhow::Error>(routes)
+        })?;
+    assert_ne!(routes[0].address, routes[1].address);
+
+    let wall = wall_ms()?;
+    let ordinary = |transport: &TransportIdentity, route: IrohServiceEndpointV1, sequence| {
+        let mut endpoint = route.endpoint()?;
+        endpoint.max_bytes_per_minute = NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE;
+        sign_relay_record_v1(
+            transport,
+            native_locator_id_v1(pins),
+            vec![endpoint],
+            wall,
+            wall + 60_000,
+            sequence,
+        ).map_err(anyhow::Error::from)
+    };
+    let first = ordinary(&authorized, routes[0].clone(), 1)?;
+    let second = ordinary(&authorized, routes[1].clone(), 2)?;
+    let revoked_source = ordinary(&revoked, routes[1].clone(), 2)?;
+    let first_uca = validated_uca_node_locator(authority, &authorized, pins, position, &first, None)?;
+
+    let scratch = tempfile::tempdir()?;
+    let checkpoint = scratch.path().join("uca-locator.json");
+    fs::write(&checkpoint, serde_json::to_vec(&first_uca)?)?;
+    let restarted = serde_json::from_slice(&fs::read(&checkpoint)?)?;
+    let unchanged = validated_uca_node_locator(
+        authority, &authorized, pins, position, &first, Some(&restarted),
+    )?;
+    assert_eq!(unchanged, first_uca, "restart changed an already published sequence");
+    let rebound = validated_uca_node_locator(
+        authority, &authorized, pins, position, &second, Some(&restarted),
+    )?;
+    assert_eq!(rebound.record_id, first_uca.record_id);
+    assert_ne!(rebound.endpoints, first_uca.endpoints);
+    assert_eq!(rebound.sequence, 2);
+    let wire = encode_uca_node_locator_v2(&rebound, pins, position)?;
+    let decoded = decode_uca_node_locator_v2(
+        &wire, authorized.public_key(), pins, position, wall, &authorized,
+    )?;
+    assert_eq!(decoded, rebound);
+
+    assert!(validated_uca_node_locator(
+        authority, &revoked, pins, position, &revoked_source, None,
+    ).is_err());
+    assert!(validated_uca_node_locator(
+        authority, &authorized, pins, position, &first, Some(&rebound),
+    ).is_err());
+    println!("Native UCA locator resumed identical signed bytes after restart, rebound real local Iroh coordinates, and refused the revoked publisher");
     Ok(())
 }
 

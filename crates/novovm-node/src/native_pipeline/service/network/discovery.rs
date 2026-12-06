@@ -22,6 +22,8 @@ type Lookup<'a> = Pin<Box<dyn Future<Output = Result<LookupResult>> + 'a>>;
 mod dial_tests;
 mod join;
 pub(super) use join::chain_sync::uca_network_admission::{AdmissionEvidence, NetworkUcaAdmission};
+#[cfg(test)]
+pub(in crate::native_pipeline::service) use join::validated_uca_node_locator;
 pub(crate) use join::chain_sync::ReadRoute;
 #[cfg(test)]
 pub(in crate::native_pipeline::service) use join::test_slow_cached_receipt;
@@ -31,7 +33,8 @@ pub use join::{
     discover_verified_receipt_at, discover_verified_receipt_from_profile, export_activation_parent,
     export_discovered_receipt_proof, follow_and_serve_installed_state, follow_installed_execution,
     follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
-    run_installed_native_locator_publisher, run_installed_public_read_archive,
+    run_installed_native_locator_publisher, run_installed_native_uca_locator_publisher,
+    run_installed_public_read_archive,
     run_installed_public_read_snapshot, run_installed_uca_application,
     run_installed_uca_registration, serve_installed_public_read_snapshot,
     serve_installed_read_snapshot, sync_installed_chain, sync_installed_chain_with_identity,

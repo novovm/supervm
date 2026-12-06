@@ -40,7 +40,9 @@ pub use chain_sync::{
     verify_installed_private_payment_archive, CertifiedNovRecipientAuthority,
     CertifiedNovSpendPaths, InstalledNovRecipientState, PreparedPrivatePaymentProposal,
 };
-pub use locator_publisher::run_installed_native_locator_publisher;
+pub use locator_publisher::{run_installed_native_locator_publisher, run_installed_native_uca_locator_publisher};
+#[cfg(test)]
+pub(in crate::native_pipeline::service) use locator_publisher::validated_uca_node_locator;
 pub use read_snapshot_service::{
     run_installed_public_read_archive, run_installed_public_read_snapshot,
     serve_installed_public_read_snapshot, serve_installed_read_snapshot,
