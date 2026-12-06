@@ -548,12 +548,13 @@ fn append_blob(out: &mut Vec<u8>, bytes: &[u8], limits: DecodeLimits) -> Result<
     Ok(())
 }
 
-fn raw_row_fits(row: &[u8], limits: DecodeLimits, allow_origin_claim: bool) -> bool {
+fn raw_intake_row_fits(row: &[u8], limits: DecodeLimits) -> bool {
     !row.is_empty()
         && (row.len() <= limits.transaction_bytes
-            || allow_origin_claim
-                && novovm_protocol::uca_registration::is_origin_claim(row)
+            || (novovm_protocol::uca_registration::is_origin_claim(row)
                 && row.len() <= novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES)
+            || (novovm_protocol::uca_enrollment::is_first_enrollment(row)
+                && row.len() <= novovm_protocol::uca_enrollment::MAX_FIRST_ENROLLMENT_BYTES))
 }
 
 fn body_row_fits(row: &[u8], context: &BatchContext, limits: DecodeLimits) -> bool {
@@ -566,11 +567,9 @@ fn body_row_fits(row: &[u8], context: &BatchContext, limits: DecodeLimits) -> bo
         tagged && row.len() <= PacketBudget::default().max_transaction_bytes
     } else {
         !tagged
-            && raw_row_fits(
-                row,
-                limits,
-                uca_registration::supports_origin_registration(context),
-            )
+            && !row.is_empty()
+            && (row.len() <= limits.transaction_bytes
+                || uca_registration::permits_expanded_registration_row(context, row))
     }
 }
 

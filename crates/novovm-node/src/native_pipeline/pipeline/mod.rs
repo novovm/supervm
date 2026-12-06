@@ -329,15 +329,14 @@ impl BatchRequest {
                 .transaction_bytes
                 .min(plan.transaction_bytes)
         };
-        let origin_rows_fit = self.max_transaction_bytes > row_limit
+        let expanded_rows_fit = self.max_transaction_bytes > row_limit
             && super::business::uca_registration::supports_origin_registration(c)
             && matches!(&self.request.raw_transactions, compute::CandidateInput::Registration(BatchSource::Raw(rows))
                 if rows.iter().all(|row| row.len() <= row_limit ||
-                    novovm_protocol::uca_registration::is_origin_claim(row) &&
-                    row.len() <= novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES));
+                    super::business::uca_registration::permits_expanded_registration_row(c, row)));
         ensure!(
             self.transaction_count <= config.authentication.transactions.min(plan.transactions)
-                && (self.max_transaction_bytes <= row_limit || origin_rows_fit)
+                && (self.max_transaction_bytes <= row_limit || expanded_rows_fit)
                 && self.body_bytes <= config.authentication.body_bytes.min(plan.body_bytes),
             "pipeline request exceeds input budget"
         );

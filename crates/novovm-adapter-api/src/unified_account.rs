@@ -133,6 +133,8 @@ pub enum UcaKeyProofType {
     GenesisInitializationV1,
     /// Commitment to a verified, consensus-admitted native registration proof.
     NativeRegistrationV1,
+    /// Commitment to the exact signed first enrollment command.
+    NativeFirstEnrollmentV1,
 }
 
 impl UcaKeyProofType {
@@ -142,6 +144,7 @@ impl UcaKeyProofType {
             Self::SignatureV1 => "signature_v1",
             Self::GenesisInitializationV1 => "genesis_initialization_v1",
             Self::NativeRegistrationV1 => "native_registration_v1",
+            Self::NativeFirstEnrollmentV1 => "native_first_enrollment_v1",
         }
     }
 }

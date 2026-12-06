@@ -61,8 +61,7 @@ fn application_input(message: &transport::Message) -> bool {
                 .is_some_and(|raw| raw.starts_with(b"NUIR"))
             {
                 return raw_transactions.iter().all(|raw| {
-                    novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(raw)
-                        .is_ok()
+                    novovm_protocol::uca_enrollment::decode_registration_intake(raw).is_ok()
                 });
             }
             !raw_transactions.is_empty()

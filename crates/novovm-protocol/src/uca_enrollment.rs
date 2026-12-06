@@ -3,7 +3,7 @@ use crate::{
     uca_application::{
         ApplicationGrantActionV1, ApplicationGrantIntentV1, ApplicationGrantSelectorV1,
     },
-    uca_registration::UcaRegistrationIntentV1,
+    uca_registration::{RegistrationCommand, SignedUcaRegistrationV1, UcaRegistrationIntentV1},
     uca_spend::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES},
 };
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,23 @@ pub const FIRST_ENROLLMENT_DEVICE_CONTEXT: &[u8] = b"NOVOVM/UCA/first-enrollment
 
 pub fn is_first_enrollment(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)
+}
+
+/// Decode only the intake fields. Authorization and feature activation belong to the node.
+pub fn decode_registration_intake(
+    bytes: &[u8],
+) -> Result<(UcaRegistrationIntentV1, Option<RegistrationCommand>)> {
+    if is_first_enrollment(bytes) {
+        return Ok((
+            SignedUcaFirstEnrollmentV1::decode(bytes)?
+                .intent
+                .registration,
+            None,
+        ));
+    }
+    let (signed, command) =
+        SignedUcaRegistrationV1::decode_command(bytes).map_err(|_| EnrollmentEncodingError)?;
+    Ok((signed.intent, Some(command)))
 }
 
 #[derive(Debug, Error)]

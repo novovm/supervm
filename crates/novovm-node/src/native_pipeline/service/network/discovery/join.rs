@@ -32,7 +32,7 @@ pub use chain_sync::{
     sync_installed_state_with_identity, uca_number_proof, verify_installed_registration_evidence,
     verify_installed_uca_authority, verify_installed_uca_execution,
     verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
-    UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
+    UcaAuthorityReviewV1, VerifiedFirstEnrollment, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use chain_sync::{
     replay_discovered_private_payment_body, replay_installed_private_payment_body,

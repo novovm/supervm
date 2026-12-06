@@ -2,6 +2,7 @@
 use super::*;
 use crate::native_pipeline::business::uca_registration as business;
 use novovm_protocol::{
+    uca_enrollment::{is_first_enrollment, SignedUcaFirstEnrollmentV1},
     uca_number::UcaOriginV1,
     uca_registration::{RegistrationCommand, SignedUcaRegistrationV1},
 };
@@ -60,13 +61,52 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
     let mut unique = business::origin_batch::UniqueOrigins::default();
     let mut expected = Vec::new();
     for (index, actual) in receipts.iter().enumerate() {
-        let (signed, command) =
-            SignedUcaRegistrationV1::decode_command(plan.canonical_transaction(index)?.as_ref())?;
-        let origin = match command {
-            RegistrationCommand::Register => UcaOriginV1 {
+        let raw = plan.canonical_transaction(index)?;
+        if is_first_enrollment(&raw) {
+            ensure!(
+                business::supports_first_enrollment(context),
+                "first enrollment rules are not active"
+            );
+            let signed = SignedUcaFirstEnrollmentV1::decode(&raw)?;
+            let origin = UcaOriginV1 {
                 height: context.height,
                 index: u32::try_from(index)?,
-            },
+            };
+            let transcript = novovm_exec::uca_enrollment::first_enrollment_transcript(
+                &signed,
+                context.chain_id,
+                context.genesis_config_commitment,
+                context.height,
+            )?;
+            unique.insert(&signed.intent.registration, origin)?;
+            ensure!(
+                *actual
+                    == business::origin_batch::first_enrollment_receipt(
+                        Sha256::digest(&raw).into(),
+                        Sha256::digest(transcript).into(),
+                        signed.intent.device_scope.grant_id()?,
+                        origin
+                    ),
+                "receipt does not bind the exact first enrollment command and its scope"
+            );
+            expected.extend(business::origin_batch::first_enrollment_declarations(
+                &signed.intent,
+                origin,
+            )?);
+            continue;
+        }
+        let (signed, command) = SignedUcaRegistrationV1::decode_command(&raw)?;
+        let origin = match command {
+            RegistrationCommand::Register => {
+                ensure!(
+                    !business::supports_first_enrollment(context),
+                    "standalone registration is disabled under first enrollment rules"
+                );
+                UcaOriginV1 {
+                    height: context.height,
+                    index: u32::try_from(index)?,
+                }
+            }
             RegistrationCommand::ClaimOrigin => {
                 let origin = signed
                     .origin_claim

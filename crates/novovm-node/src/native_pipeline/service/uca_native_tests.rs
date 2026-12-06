@@ -564,7 +564,34 @@ enum FixtureFlow {
     ActivationV2,
     Numbered,
     Origin,
+    #[cfg(feature = "iroh-transport")]
+    FirstEnrollment,
     Pressure,
+}
+
+impl FixtureFlow {
+    fn uses_origin(self) -> bool {
+        match self {
+            Self::Origin => true,
+            #[cfg(feature = "iroh-transport")]
+            Self::FirstEnrollment => true,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(feature = "iroh-transport")]
+#[test]
+#[ignore = "requires qualified AOEM and four local resident nodes"]
+fn actual_native_atomic_first_enrollment_finalizes_once_and_verifies_offline() -> Result<()> {
+    run_native_uca_service_fixture_with_versioned(
+        false,
+        None,
+        None,
+        false,
+        false,
+        FixtureFlow::FirstEnrollment,
+    )
 }
 
 fn run_native_uca_service_fixture_with_versioned(
@@ -633,7 +660,7 @@ fn run_native_uca_service_fixture_with_versioned(
             genesis_config_commitment: [0; 32],
             // The opt-in offline client checks the wall-clock freshness of a
             // newly initialized isolated chain. Keep the historical fixture clock otherwise.
-            timestamp_unix_ms: if matches!(flow, FixtureFlow::Numbered | FixtureFlow::Origin) {
+            timestamp_unix_ms: if flow == FixtureFlow::Numbered || flow.uses_origin() {
                 // A real restart with a checkpoint already older than the app's one-hour login policy.
                 wall_ms()?
                     .checked_sub(7_200_000)
@@ -957,11 +984,9 @@ fn run_native_uca_service_fixture_with_versioned(
     let transfer = signer.sign(intent(0, 1, 100, 1)?, &keys[2].0, &keys[2].1)?;
     if matches!(
         flow,
-        FixtureFlow::ActivationV2
-            | FixtureFlow::Numbered
-            | FixtureFlow::Origin
-            | FixtureFlow::Pressure
-    ) {
+        FixtureFlow::ActivationV2 | FixtureFlow::Numbered | FixtureFlow::Pressure
+    ) || flow.uses_origin()
+    {
         assert_eq!(configs[0].uca_initialization.as_ref().unwrap().version, 2);
         assert!(!nodes[0].supports_application());
         send(&mut nodes, &mut clients[ingress], &transfer, 0, 1)?;

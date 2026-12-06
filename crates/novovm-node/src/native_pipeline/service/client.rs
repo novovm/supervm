@@ -22,7 +22,7 @@ use novovm_protocol::{
     native_query::{self as query, Frame, Query, Request, Response},
     private_nov::PrivateNovTransactionV1,
     uca_application::{ApplicationGrantActionV1, SignedApplicationGrantV1},
-    uca_registration::SignedUcaRegistrationV1,
+    uca_enrollment::decode_registration_intake,
     uca_spend_batch::AssetSpendBatchV3,
 };
 use sha2::{Digest, Sha256};
@@ -43,7 +43,7 @@ pub struct PreparedQuery {
 /// The original signed command identifies the request after a delivery timeout.
 /// The reply is a node observation until separately verified against finality.
 pub fn uca_registration_status_query(signed_command: &[u8]) -> Result<Query> {
-    SignedUcaRegistrationV1::decode_command(signed_command)?;
+    decode_registration_intake(signed_command)?;
     Ok(Query::UcaRegistration {
         request_hash: Sha256::digest(signed_command).into(),
     })
@@ -334,10 +334,9 @@ impl NativeApplicationClient {
     ) -> Result<PreparedApplicationInput> {
         ensure!(!raw_transactions.is_empty(), "empty registration input");
         for raw in &raw_transactions {
-            let (signed, _) = SignedUcaRegistrationV1::decode_command(raw)?;
+            let (intent, _) = decode_registration_intake(raw)?;
             ensure!(
-                signed.intent.chain_id == self.domain.chain_id
-                    && signed.intent.genesis == self.domain.genesis,
+                intent.chain_id == self.domain.chain_id && intent.genesis == self.domain.genesis,
                 "registration input does not match the client's pinned chain"
             );
         }

@@ -27,6 +27,68 @@ pub use state::{ApplicationGrantAccessV1, ApplicationGrantObservationV1};
 use state::{GrantRecordV1, GRANT_BYTES};
 
 impl ApplicationGrantAccessV1 {
+    pub(super) fn first_enrollment_declarations(&self) -> &[DeclaredAccess] {
+        self.grant_declarations()
+    }
+
+    pub(super) fn stage_first_enrollment_grant(
+        &self,
+        input: &OwnedStateInput,
+        proof: &novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1,
+    ) -> Result<Vec<StateChange>> {
+        let keys = self
+            .grant_declarations()
+            .iter()
+            .map(|entry| entry.key.clone())
+            .collect::<Vec<_>>();
+        ensure!(
+            input.read_many(&keys)?.iter().all(Option::is_none),
+            "first enrollment grant pages already exist"
+        );
+        let record = self.first_enrollment_record(proof)?;
+        record_pages::record_changes(&self.prefix, &postcard::to_allocvec(&record)?, GRANT_BYTES)
+    }
+
+    pub(crate) fn verify_first_enrollment_grant(
+        &self,
+        input: &OwnedStateInput,
+        proof: &novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1,
+    ) -> Result<()> {
+        let observed = self.read_under_rules(input, input.parent_root(), proof.height(), true)?;
+        observed.check_at_root(input.parent_root(), proof.height(), 1)?;
+        ensure!(
+            observed.record == Some(self.first_enrollment_record(proof)?),
+            "certified first device grant does not bind the signed enrollment"
+        );
+        Ok(())
+    }
+
+    fn first_enrollment_record(
+        &self,
+        proof: &novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1,
+    ) -> Result<GrantRecordV1> {
+        let intent = proof.intent().first_grant()?;
+        ensure!(
+            intent.selector == self.selector,
+            "first enrollment grant selector mismatch"
+        );
+        let ApplicationGrantActionV1::Authorize {
+            not_before_height,
+            expires_at_height,
+        } = intent.action
+        else {
+            anyhow::bail!("first enrollment requires initial authorization");
+        };
+        Ok(GrantRecordV1 {
+            grant_id: self.selector.grant_id()?,
+            issuer_key_ref: intent.issuer_key_ref,
+            revision: 1,
+            revoked: false,
+            not_before_height,
+            expires_at_height,
+        })
+    }
+
     /// Compiles effects only. Never publish without the original admission,
     /// immutable-parent and atomic-commit owners, or reuse after the parent changes.
     pub fn transition(

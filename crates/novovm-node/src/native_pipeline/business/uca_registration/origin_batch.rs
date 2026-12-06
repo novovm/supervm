@@ -1,17 +1,22 @@
 //! One captured parent and ordered receipts for a batch of registration origins.
 use super::*;
 use crate::native_pipeline::business::{
+    uca_application::ApplicationGrantAccessV1,
     uca_identity::IdentityAccessV1,
     uca_number::{identity_number_key, identity_origin_key, origin_identity_key},
     uca_registration_origin::{verify_origin_claim, RegistrationOriginTrust, VerifiedOriginClaim},
 };
 use anyhow::Context;
-use novovm_protocol::uca_registration::{is_origin_claim, MAX_ORIGIN_CLAIM_BYTES};
+use novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1;
+use novovm_protocol::uca_enrollment::{
+    is_first_enrollment, SignedUcaFirstEnrollmentV1, UcaFirstEnrollmentIntentV1,
+};
 use novovm_protocol::{native_query::IdentityStatusV1, uca_number::UcaOriginV1};
 use std::collections::BTreeSet;
 
 /// 33 original identity pages, one old-number guard and two origin keys.
 pub(crate) const ORIGIN_REGISTRATION_ROW_KEYS: usize = 36;
+pub(crate) const FIRST_ENROLLMENT_ROW_KEYS: usize = ORIGIN_REGISTRATION_ROW_KEYS + 2;
 
 pub(crate) struct OriginPlan {
     plan: BatchPlan,
@@ -19,9 +24,17 @@ pub(crate) struct OriginPlan {
 }
 pub(crate) struct OriginRows(Vec<AuthorizedRow>);
 struct AuthorizedRow {
-    proof: VerifiedUcaRegistrationV1,
+    proof: RegistrationProof,
     origin: UcaOriginV1,
     claim: Option<VerifiedOriginClaim>,
+}
+
+enum RegistrationProof {
+    Legacy(VerifiedUcaRegistrationV1),
+    FirstEnrollment {
+        proof: VerifiedUcaFirstEnrollmentV1,
+        request_hash: NodeHash,
+    },
 }
 pub(crate) struct OriginInput {
     input: OwnedBatchInput,
@@ -41,10 +54,16 @@ impl OriginPlan {
             supports_origin_registration(&context) && matches_profile(&context, policy)?,
             "origin registration business contract mismatch"
         );
+        let atomic = supports_first_enrollment(&context);
+        let row_keys = if atomic {
+            FIRST_ENROLLMENT_ROW_KEYS
+        } else {
+            ORIGIN_REGISTRATION_ROW_KEYS
+        };
         ensure!(
             !raws.is_empty()
                 && raws.len() <= budget.transactions
-                && raws.len() <= budget.access_keys / ORIGIN_REGISTRATION_ROW_KEYS,
+                && raws.len() <= budget.access_keys / row_keys,
             "registration row count exceeds plan resources"
         );
         let mut size = 0usize;
@@ -55,33 +74,67 @@ impl OriginPlan {
                 .context("registration body overflow")?;
             ensure!(
                 (raw.len() <= budget.transaction_bytes
-                    || (is_origin_claim(raw) && raw.len() <= MAX_ORIGIN_CLAIM_BYTES))
+                    || permits_expanded_registration_row(&context, raw))
                     && size <= budget.body_bytes,
                 "registration body exceeds budget"
             );
             approved_max_bytes = approved_max_bytes.max(raw.len());
         }
         let mut rows = Vec::with_capacity(raws.len());
-        let mut access = Vec::with_capacity(raws.len() * ORIGIN_REGISTRATION_ROW_KEYS);
+        let mut access = Vec::with_capacity(raws.len() * row_keys);
         let mut unique = UniqueOrigins::default();
         let commands = raws
             .iter()
+            .filter(|raw| !is_first_enrollment(raw))
             .map(|raw| {
                 let (signed, command) = SignedUcaRegistrationV1::decode_command(raw)?;
                 ensure!(
-                    command != RegistrationCommand::ClaimNumber,
-                    "sequential number claims are not active under V8"
+                    command == RegistrationCommand::ClaimOrigin
+                        || (!atomic && command == RegistrationCommand::Register),
+                    "registration command is not active under these rules"
                 );
                 Ok((signed, command))
             })
             .collect::<Result<Vec<_>>>()?;
-        let authorized = owner.verify_registration_batch(
-            commands,
-            context.chain_id,
-            context.genesis_config_commitment,
-            context.height,
-        )?;
-        for (index, proof) in authorized.into_iter().enumerate() {
+        let mut authorized = if commands.is_empty() {
+            Vec::new()
+        } else {
+            owner.verify_registration_batch(
+                commands,
+                context.chain_id,
+                context.genesis_config_commitment,
+                context.height,
+            )?
+        }
+        .into_iter();
+        for (index, raw) in raws.iter().enumerate() {
+            if is_first_enrollment(raw) {
+                ensure!(atomic, "first enrollment rules are not active");
+                let proof = owner.verify_first_enrollment(
+                    SignedUcaFirstEnrollmentV1::decode(raw)?,
+                    context.chain_id,
+                    context.genesis_config_commitment,
+                    context.height,
+                )?;
+                let origin = UcaOriginV1 {
+                    height: context.height,
+                    index: u32::try_from(index)?,
+                };
+                unique.insert(&proof.intent().registration, origin)?;
+                access.extend(first_enrollment_declarations(proof.intent(), origin)?);
+                rows.push(AuthorizedRow {
+                    proof: RegistrationProof::FirstEnrollment {
+                        proof,
+                        request_hash: Sha256::digest(raw).into(),
+                    },
+                    origin,
+                    claim: None,
+                });
+                continue;
+            }
+            let proof = authorized
+                .next()
+                .context("missing verified registration row")?;
             let command = proof.command();
             let claim = match command {
                 RegistrationCommand::Register => None,
@@ -105,7 +158,7 @@ impl OriginPlan {
             unique.insert(proof.intent(), origin)?;
             access.extend(row_declarations(proof.intent(), command, origin)?);
             rows.push(AuthorizedRow {
-                proof,
+                proof: RegistrationProof::Legacy(proof),
                 origin,
                 claim,
             });
@@ -133,6 +186,32 @@ impl OriginPlan {
     ) -> Result<(BoundBatchCapture, OriginRows)> {
         Ok((self.plan.begin_capture(budget)?, self.rows))
     }
+}
+
+pub(crate) fn first_enrollment_declarations(
+    intent: &UcaFirstEnrollmentIntentV1,
+    origin: UcaOriginV1,
+) -> Result<Vec<DeclaredAccess>> {
+    let mut access = row_declarations(&intent.registration, RegistrationCommand::Register, origin)?;
+    let grant = ApplicationGrantAccessV1::new(intent.device_scope.clone())?;
+    access.extend_from_slice(grant.first_enrollment_declarations());
+    Ok(access)
+}
+
+pub(crate) fn first_enrollment_receipt(
+    request_hash: NodeHash,
+    intent_digest: NodeHash,
+    grant_id: NodeHash,
+    origin: UcaOriginV1,
+) -> Vec<u8> {
+    [
+        b"NUIE\x04".as_slice(),
+        &request_hash,
+        &intent_digest,
+        &grant_id,
+        &origin.to_bytes(),
+    ]
+    .concat()
 }
 
 impl OriginRows {
@@ -216,12 +295,15 @@ impl OriginInput {
         let mut changes = Vec::new();
         let mut receipts = Vec::with_capacity(self.rows.0.len());
         for row in self.rows.0 {
-            let intent = row.proof.intent();
+            let intent = match &row.proof {
+                RegistrationProof::Legacy(proof) => proof.intent(),
+                RegistrationProof::FirstEnrollment { proof, .. } => &proof.intent().registration,
+            };
             let id = intent.identity.as_str();
             let forward = identity_origin_key(intent.chain_id, &intent.genesis, id)?;
             let reverse = origin_identity_key(intent.chain_id, &intent.genesis, row.origin)?;
-            if let Some(claim) = &row.claim {
-                verify_original_binding(&self.input, &row.proof, claim)?;
+            if let (RegistrationProof::Legacy(proof), Some(claim)) = (&row.proof, &row.claim) {
+                verify_original_binding(&self.input, proof, claim)?;
             }
             if self
                 .input
@@ -235,13 +317,42 @@ impl OriginInput {
                 self.input.read(&reverse)?.is_none(),
                 "UCA origin already assigned to an identity"
             );
-            if row.claim.is_none() {
-                changes.extend(register_identity(
-                    &row.proof,
-                    self.input.state_input(),
-                    context,
-                )?);
-            }
+            receipts.push(match &row.proof {
+                RegistrationProof::Legacy(proof) => {
+                    if row.claim.is_none() {
+                        changes.extend(register_identity(
+                            proof,
+                            self.input.state_input(),
+                            context,
+                        )?);
+                    }
+                    receipt(proof.proof_id(), row.origin)
+                }
+                RegistrationProof::FirstEnrollment {
+                    proof,
+                    request_hash,
+                } => {
+                    changes.extend(stage_new_identity(
+                        intent,
+                        proof.height(),
+                        proof.root_public_key(),
+                        *request_hash,
+                        UcaKeyProofType::NativeFirstEnrollmentV1,
+                        self.input.state_input(),
+                        context,
+                    )?);
+                    let grant = ApplicationGrantAccessV1::new(proof.intent().device_scope.clone())?;
+                    changes.extend(
+                        grant.stage_first_enrollment_grant(self.input.state_input(), proof)?,
+                    );
+                    first_enrollment_receipt(
+                        *request_hash,
+                        proof.intent_digest(),
+                        proof.intent().device_scope.grant_id()?,
+                        row.origin,
+                    )
+                }
+            });
             changes.push(StateChange::Put {
                 key: forward,
                 value: row.origin.to_bytes().to_vec(),
@@ -250,7 +361,6 @@ impl OriginInput {
                 key: reverse,
                 value: id.as_bytes().to_vec(),
             });
-            receipts.push(receipt(row.proof.proof_id(), row.origin));
         }
         Ok(ExecutedRegistration {
             effects: self.input.stage(&changes)?,

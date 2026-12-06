@@ -52,6 +52,9 @@ impl ApplicationGrantAccessV1 {
     pub fn declarations(&self) -> &[DeclaredAccess] {
         &self.declarations
     }
+    pub(super) fn grant_declarations(&self) -> &[DeclaredAccess] {
+        &self.declarations[self.identity.declarations().len()..]
+    }
     pub fn read(
         &self,
         input: &OwnedStateInput,
@@ -73,7 +76,8 @@ impl ApplicationGrantAccessV1 {
             self.identity
                 .require_original_binding(input, native_registration)?;
         }
-        let keys: Vec<_> = self.declarations[self.identity.declarations().len()..]
+        let keys: Vec<_> = self
+            .grant_declarations()
             .iter()
             .map(|d| d.key.clone())
             .collect();

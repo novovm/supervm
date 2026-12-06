@@ -35,7 +35,7 @@ pub use join::{
     verify_installed_receipt_proof, verify_installed_registration_evidence,
     verify_installed_uca_authority, verify_installed_uca_execution,
     verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
-    ReceiptLocation, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
+    ReceiptLocation, UcaAuthorityReviewV1, VerifiedFirstEnrollment, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use join::{
     replay_discovered_private_payment_body, replay_installed_private_payment_body,

@@ -153,6 +153,7 @@ pub fn review_activation_for(
         uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION => {
             persistent_device_grant_rules(policy)?
         }
+        uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION => first_enrollment_rules(policy)?,
         _ => anyhow::bail!("unsupported target business version"),
     };
     review_activation_subject(config, runtime, preceding, header, next, None)
@@ -241,6 +242,11 @@ fn review_activation_subject(
         }
     };
     let previous = rules(anchor.execution_context());
+    ensure!(
+        next.semantic_version != uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION
+            || previous == persistent_device_grant_rules(&genesis.policy)?,
+        "first enrollment requires the approved V9 predecessor"
+    );
     ensure!(
         next.semantic_version > previous.semantic_version,
         "activation must advance business rules"
@@ -351,6 +357,15 @@ fn persistent_device_grant_rules(policy: &DirectNovFeePolicy) -> Result<Business
     })
 }
 
+fn first_enrollment_rules(policy: &DirectNovFeePolicy) -> Result<BusinessRules> {
+    Ok(BusinessRules {
+        program: uca_registration::first_enrollment_program_id(),
+        semantic_version: uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION,
+        effects: uca_registration::first_enrollment_effect_contract(policy)?,
+        receipts: uca_registration::first_enrollment_receipt_codec(),
+    })
+}
+
 pub(crate) struct BusinessSchedule {
     pub(super) genesis_timestamp_ms: u64,
     genesis_rules: BusinessRules,
@@ -387,8 +402,11 @@ impl BusinessSchedule {
 
     pub(crate) fn supports_persistent_device_grants_at(&self, height: u64) -> bool {
         self.active_boundary(height).is_some_and(|boundary| {
-            boundary.next.semantic_version
-                == uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION
+            matches!(
+                boundary.next.semantic_version,
+                uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION
+                    | uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION
+            )
         })
     }
 
@@ -451,6 +469,7 @@ impl BusinessSchedule {
             numbered_rules(policy)?,
             origin_rules(policy)?,
             persistent_device_grant_rules(policy)?,
+            first_enrollment_rules(policy)?,
         ];
         let mut history = Vec::new();
         let mut cursor = Some(config);
@@ -485,6 +504,9 @@ impl BusinessSchedule {
                     && activation.context.height > last_height
                     && activation.previous == previous
                     && activation.next.semantic_version > previous.semantic_version
+                    && (activation.next.semantic_version
+                        != uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION
+                        || previous == persistent_device_grant_rules(policy)?)
                     && supported_next,
                 "business activation does not extend the approved rules and height"
             );

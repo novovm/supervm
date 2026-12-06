@@ -128,6 +128,44 @@ pub fn persistent_device_grant_program_id() -> NodeHash {
     Sha256::digest(b"novovm/uca/native-persistent-device-grant/v9").into()
 }
 
+pub const FIRST_ENROLLMENT_SEMANTIC_VERSION: u32 = 11;
+
+pub fn first_enrollment_program_id() -> NodeHash {
+    Sha256::digest(b"novovm/uca/first-enrollment/v11").into()
+}
+
+pub fn first_enrollment_receipt_codec() -> NodeHash {
+    Sha256::digest(b"novovm/uca/first-enrollment/receipt/v11").into()
+}
+
+pub fn first_enrollment_effect_contract(
+    policy: &super::direct_nov_fee::DirectNovFeePolicy,
+) -> Result<NodeHash> {
+    let mut hash = Sha256::new();
+    hash.update(b"novovm/uca/first-enrollment/effects/v11\0");
+    hash.update(persistent_device_grant_effect_contract(policy)?);
+    hash.update(first_enrollment_program_id());
+    hash.update(first_enrollment_receipt_codec());
+    hash.update(b"NUIR4:NUIE4:raw-sha256,intent-sha256,grant-id,origin;original-identity-and-origin-mappings;empty-grant-pages:authorize-revision-1;single-commit\0");
+    hash.update((novovm_protocol::uca_enrollment::MAX_FIRST_ENROLLMENT_BYTES as u64).to_be_bytes());
+    Ok(hash.finalize().into())
+}
+
+pub(crate) fn supports_first_enrollment(context: &BatchContext) -> bool {
+    context.business_program == first_enrollment_program_id()
+        && context.semantic_version == FIRST_ENROLLMENT_SEMANTIC_VERSION
+        && context.receipt_codec == first_enrollment_receipt_codec()
+}
+
+pub(crate) fn permits_expanded_registration_row(context: &BatchContext, row: &[u8]) -> bool {
+    (supports_origin_registration(context)
+        && novovm_protocol::uca_registration::is_origin_claim(row)
+        && row.len() <= novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES)
+        || (supports_first_enrollment(context)
+            && novovm_protocol::uca_enrollment::is_first_enrollment(row)
+            && row.len() <= novovm_protocol::uca_enrollment::MAX_FIRST_ENROLLMENT_BYTES)
+}
+
 pub fn persistent_device_grant_effect_contract(
     policy: &super::direct_nov_fee::DirectNovFeePolicy,
 ) -> Result<NodeHash> {
@@ -140,9 +178,10 @@ pub fn persistent_device_grant_effect_contract(
 }
 
 pub(crate) fn supports_persistent_device_grants(context: &BatchContext) -> bool {
-    context.business_program == persistent_device_grant_program_id()
-        && context.semantic_version == PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION
-        && context.receipt_codec == origin_receipt_codec()
+    supports_first_enrollment(context)
+        || (context.business_program == persistent_device_grant_program_id()
+            && context.semantic_version == PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION
+            && context.receipt_codec == origin_receipt_codec())
 }
 
 pub(crate) fn supports_origin_registration(context: &BatchContext) -> bool {
@@ -178,7 +217,9 @@ pub(crate) fn matches_profile(
 ) -> Result<bool> {
     Ok(is_profile(context)
         && context.effect_contract
-            == if supports_persistent_device_grants(context) {
+            == if supports_first_enrollment(context) {
+                first_enrollment_effect_contract(policy)?
+            } else if supports_persistent_device_grants(context) {
                 persistent_device_grant_effect_contract(policy)?
             } else if supports_origin_registration(context) {
                 origin_effect_contract(policy)?
@@ -351,14 +392,33 @@ pub fn register_identity(
         proof.command() == RegistrationCommand::Register,
         "a number claim cannot create an identity"
     );
-    let intent = proof.intent();
+    stage_new_identity(
+        proof.intent(),
+        proof.height(),
+        proof.public_key(),
+        proof.proof_id(),
+        UcaKeyProofType::NativeRegistrationV1,
+        input,
+        context,
+    )
+}
+
+fn stage_new_identity(
+    intent: &UcaRegistrationIntentV1,
+    height: u64,
+    public_key: &[u8],
+    proof_digest: NodeHash,
+    proof_type: UcaKeyProofType,
+    input: &OwnedStateInput,
+    context: &BatchContext,
+) -> Result<Vec<StateChange>> {
     ensure!(
         context.parent_state_root != [0; 32]
             && context.parent_state_root == input.parent_root()
             && context.parent_height.checked_add(1) == Some(context.height)
             && intent.chain_id == context.chain_id
             && intent.genesis == context.genesis_config_commitment
-            && proof.height() == context.height,
+            && height == context.height,
         "registration capture or consensus domain mismatch"
     );
     if supports_numbered_registration(context) || supports_origin_registration(context) {
@@ -387,9 +447,9 @@ pub fn register_identity(
         primary_key_ref: intent.primary_key_ref.to_vec(),
         primary_key_binding: Some(UcaPrimaryKeyBinding {
             key_algo: UcaKeyAlgo::Mldsa65,
-            public_key: proof.public_key().to_vec(),
-            proof_type: UcaKeyProofType::NativeRegistrationV1,
-            proof_payload: proof.proof_id().to_vec(),
+            public_key: public_key.to_vec(),
+            proof_type,
+            proof_payload: proof_digest.to_vec(),
             verified_at: timestamp,
         }),
         status: UcaStatus::Active,

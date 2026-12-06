@@ -165,7 +165,7 @@ fn validate_row(
         );
     } else {
         ensure!(
-            super::raw_row_fits(row, limits, true),
+            super::raw_intake_row_fits(row, limits),
             "input gossip transaction exceeds bound"
         );
     }

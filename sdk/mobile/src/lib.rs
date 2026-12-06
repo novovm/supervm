@@ -38,6 +38,7 @@ pub mod native_client {
         client::operator::ClientConfig,
         network::{
             sync_installed_chain_with_identity, InstalledUcaAuthority, UcaAuthorityReviewV1,
+            VerifiedFirstEnrollment,
         },
     };
 }

@@ -24,8 +24,11 @@ use std::{
 
 use super::read_snapshot::{read_cache_file, SnapshotNodes};
 
+#[path = "uca_first_enrollment.rs"]
+mod uca_first_enrollment;
 #[path = "uca_number_proof.rs"]
 pub mod uca_number_proof;
+pub use uca_first_enrollment::VerifiedFirstEnrollment;
 use uca_number_proof::PublicNumber;
 #[path = "uca_published.rs"]
 pub(in super::super) mod published;
@@ -85,6 +88,8 @@ struct AcceptedHead {
     point: ParentPoint,
     timestamp_ms: u64,
     persistent_device_grants: bool,
+    first_enrollment: bool,
+    transaction_count: u64,
 }
 
 /// Context for one independently pinned installation. Keep it across application
@@ -100,6 +105,7 @@ pub struct InstalledUcaAuthority {
     domain: (u64, [u8; 32]),
     protocol: [u8; 32],
     session: UcaProofSession,
+    facade: novovm_exec::AoemExecFacade,
     last_accepted: Option<AcceptedHead>,
     verified_proof: Option<([u8; 32], UcaAuthorityStatementV1)>,
 }
@@ -135,6 +141,7 @@ impl InstalledUcaAuthority {
             domain: (domain.chain_id, domain.genesis),
             protocol: domain.protocol,
             session: UcaProofSession::new(&facade)?,
+            facade,
             last_accepted: None,
             verified_proof: None,
         })
@@ -259,6 +266,8 @@ impl InstalledUcaAuthority {
             persistent_device_grants: crate::native_pipeline::business::uca_registration::supports_persistent_device_grants(
                 certified.execution_context(),
             ),
+            first_enrollment: crate::native_pipeline::business::uca_registration::supports_first_enrollment(certified.execution_context()),
+            transaction_count: certified.transaction_count(),
         };
         if !policy.current() {
             super::verify_through_minimum(

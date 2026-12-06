@@ -42,7 +42,8 @@ pub struct Args {
     #[arg(long)]
     finalized_anchor: PathBuf,
     /// V6 enables device replacement, V7 sequential numbers and certified time,
-    /// V8 first-authorization position numbers, V9 device grants without expiry.
+    /// V8 first-authorization position numbers, V9 device grants without expiry,
+    /// and V11 atomic UCA first enrollment after the approved V9 rules.
     /// UCA commands default to V6. The private payment review uses its own version.
     #[arg(long)]
     target_semantic_version: Option<u32>,

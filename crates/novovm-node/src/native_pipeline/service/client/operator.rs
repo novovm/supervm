@@ -5,6 +5,7 @@ use super::{uca_application_status_query, uca_registration_status_query, NativeA
 use crate::native_pipeline::{
     consensus::{
         native::{LaneLimits, MessageDomain, ValidatorTransportBindings},
+        transport::DecodeLimits,
         wire::{Validator, ValidatorSet},
     },
     service::{native_decode_limits, GenesisValidator, NativePeerConfig},
@@ -458,14 +459,11 @@ fn operation(action: &str, input: Option<&Path>) -> Result<Operation> {
             },
         )?)))),
         ("submit-registration", Some(path)) => {
-            let raw = read_bounded(path, codec.body_bytes.min(novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES))?;
-            ensure!(raw.len() <= codec.transaction_bytes || novovm_protocol::uca_registration::is_origin_claim(&raw), "registration exceeds original row limit");
-            novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(&raw)?;
+            let raw = read_registration_command(path, codec)?;
             Ok(Operation::Submit(SignedInput::Registration(raw)))
         }
         ("registration-status", Some(path)) => {
-            let raw = read_bounded(path, codec.body_bytes.min(novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES))?;
-            ensure!(raw.len() <= codec.transaction_bytes || novovm_protocol::uca_registration::is_origin_claim(&raw), "registration exceeds original row limit");
+            let raw = read_registration_command(path, codec)?;
             Ok(Operation::Query(uca_registration_status_query(&raw)?))
         }
         ("submit-application", Some(path)) => {
@@ -481,6 +479,21 @@ fn operation(action: &str, input: Option<&Path>) -> Result<Operation> {
             "expected status, query <request.nvquery>, submit <signed-batch.nuapfl>, submit-registration <signed.nuir>, registration-status <signed.nuir>, submit-application <signed.nuap>, or application-status <signed.nuap>"
         ),
     }
+}
+
+fn read_registration_command(path: &Path, codec: DecodeLimits) -> Result<Vec<u8>> {
+    use novovm_protocol::{uca_enrollment as enrollment, uca_registration as legacy};
+    let maximum = legacy::MAX_ORIGIN_CLAIM_BYTES.max(enrollment::MAX_FIRST_ENROLLMENT_BYTES);
+    let raw = read_bounded(path, codec.body_bytes.min(maximum))?;
+    ensure!(
+        raw.len() <= codec.transaction_bytes
+            || legacy::is_origin_claim(&raw) && raw.len() <= legacy::MAX_ORIGIN_CLAIM_BYTES
+            || enrollment::is_first_enrollment(&raw)
+                && raw.len() <= enrollment::MAX_FIRST_ENROLLMENT_BYTES,
+        "registration exceeds its command row limit"
+    );
+    enrollment::decode_registration_intake(&raw)?;
+    Ok(raw)
 }
 
 /// Read-only local files; submit is an explicit network write of already-signed
