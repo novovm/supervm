@@ -41,6 +41,7 @@ pub mod mailbox_structured;
 pub mod native_application;
 pub mod network_time;
 pub mod novorudp;
+#[cfg(feature = "iroh-transport")]
 pub mod opaque_rendezvous;
 pub mod overlay;
 pub mod overlay_runtime;
