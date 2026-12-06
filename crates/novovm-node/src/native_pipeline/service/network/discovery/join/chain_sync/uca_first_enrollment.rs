@@ -2,6 +2,7 @@
 use super::*;
 use crate::native_pipeline::{
     business::{
+        nov_transfer_batch::{balance_key, nonce_key},
         quoted_transfer::Account,
         record_pages,
         uca_application::ApplicationGrantAccessV1,
@@ -19,15 +20,16 @@ use crate::native_pipeline::{
 use novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1;
 use novovm_protocol::{
     native_economics::{
-        is_economic_enrollment, FounderReceivingRecordV1, NativeEconomicStateV1,
-        SignedEconomicEnrollmentV1, FOUNDER_RECEIVING_POSITION, FOUNDER_UCA_ORIGIN,
+        is_economic_enrollment, EnrollmentSponsorIntent, FounderReceivingRecordV1,
+        NativeEconomicStateV1, SignedEconomicEnrollmentV1, FOUNDER_RECEIVING_POSITION,
+        FOUNDER_UCA_ORIGIN, UCA_FEE_ATOMS,
     },
     native_query::{AccountId, UcaIdentityIdV1},
     uca_application::{ApplicationGrantIntentV1, ApplicationGrantSelectorV1},
     uca_enrollment::SignedUcaFirstEnrollmentV1,
     uca_number::{ProofPositionV2, UcaOriginV1},
     uca_receiving_number::UcaReceivingNumberV2,
-    uca_spend::{spend_key_ref_v1, MLDSA65_PUBLIC_KEY_BYTES},
+    uca_spend::{asset_spend_nonce_identity, spend_key_ref_v1, MLDSA65_PUBLIC_KEY_BYTES},
 };
 
 const MAGIC: &[u8; 8] = b"NVUCAE01";
@@ -97,6 +99,14 @@ pub struct ResolvedReceivingV2 {
     pub account: AccountId,
     pub public_key: Vec<u8>,
     pub certified_height: u64,
+    pub state_root: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifiedEnrollmentVoucher {
+    pub account: AccountId,
+    pub certified_height: u64,
+    pub block_hash: [u8; 32],
     pub state_root: [u8; 32],
 }
 
@@ -297,6 +307,49 @@ impl InstalledUcaAuthority {
             account,
             public_key,
             certified_height: head.point.height,
+            state_root: root,
+        })
+    }
+
+    /// Check the exact voucher account against the latest independently
+    /// certified local state. Sync state before releasing the QR.
+    /// Neither the voucher seed nor a server balance is needed.
+    pub fn verify_enrollment_voucher(
+        &self,
+        voucher_public_key: &[u8],
+    ) -> Result<VerifiedEnrollmentVoucher> {
+        let (chain, genesis) = self.domain;
+        let voucher = EnrollmentSponsorIntent::for_voucher(
+            chain,
+            &genesis,
+            spend_key_ref_v1(voucher_public_key)?,
+        )?;
+        let (head, nodes) = self.current_economic_state()?;
+        let root = head.point.state_root;
+        let account = Account::try_from(voucher.payer.as_bytes()).map_err(anyhow::Error::msg)?;
+        let read = |key: &[u8]| read_state_value(&nodes, root, key);
+        let authority = read_account_authority_with(chain, &genesis, &account, read)?;
+        let balance = read(&balance_key(&account))?.context("voucher funding is not finalized")?;
+        let nonce = read(&nonce_key(&asset_spend_nonce_identity(
+            chain,
+            &genesis,
+            voucher.payer.as_bytes(),
+        )))?
+        .context("voucher nonce is not initialized")?;
+        let nonce = u64::from_le_bytes(nonce.as_slice().try_into()?);
+        ensure!(
+            authority.active
+                && authority.current_spend_epoch == voucher.authorization_epoch
+                && authority.management_key_ref == voucher.payer_key_ref
+                && authority.recovery_key_ref.is_none()
+                && nonce == voucher.nonce
+                && u128::from_le_bytes(balance.as_slice().try_into()?) == UCA_FEE_ATOMS,
+            "voucher must still be controlled by the original key and hold exactly one unspent NOV"
+        );
+        Ok(VerifiedEnrollmentVoucher {
+            account: voucher.payer,
+            certified_height: head.point.height,
+            block_hash: head.point.block_hash,
             state_root: root,
         })
     }

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const RECEIVING_KEY_BYTES: usize = MLDSA65_PUBLIC_KEY_BYTES;
-pub(crate) const ROW_KEYS: usize = super::origin_batch::ECONOMIC_ENROLLMENT_ROW_KEYS + 22;
+pub(crate) const ROW_KEYS: usize = super::origin_batch::ECONOMIC_ENROLLMENT_ROW_KEYS + 23;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceivingRecord {
@@ -125,11 +125,11 @@ fn account(address: AccountId) -> Result<Account> {
     Account::try_from(address.as_bytes()).map_err(anyhow::Error::msg)
 }
 
-fn sponsor_nonce_key(context: &BatchContext, payer: AccountId) -> Vec<u8> {
+fn account_nonce_key(context: &BatchContext, account: AccountId) -> Vec<u8> {
     nonce_key(&novovm_protocol::uca_spend::asset_spend_nonce_identity(
         context.chain_id,
         &context.genesis_config_commitment,
-        payer.as_bytes(),
+        account.as_bytes(),
     ))
 }
 
@@ -139,7 +139,8 @@ pub(crate) fn declarations(
     binding: &EnrollmentAccountIntent,
     origin: UcaOriginV1,
 ) -> Result<Vec<DeclaredAccess>> {
-    let receiver = account(binding.receiving_account()?)?;
+    let receiver_id = binding.receiving_account()?;
+    let receiver = account(receiver_id)?;
     let treasury = account(signed.treasury_account)?;
     ensure!(
         receiver != treasury,
@@ -154,6 +155,7 @@ pub(crate) fn declarations(
         declaration(NativeEconomicStateV1::STATE_KEY.to_vec(), true),
         declaration(balance_key(&treasury), true),
         declaration(balance_key(&receiver), true),
+        declaration(account_nonce_key(context, receiver_id), true),
         declaration(
             FounderReceivingRecordV1::state_key(
                 context.chain_id,
@@ -198,7 +200,7 @@ pub(crate) fn declarations(
         )?);
         access.extend([
             declaration(balance_key(&payer), true),
-            declaration(sponsor_nonce_key(context, sponsor.intent.payer), true),
+            declaration(account_nonce_key(context, sponsor.intent.payer), true),
         ]);
     }
     Ok(access)
@@ -286,9 +288,11 @@ impl LedgerOverlay {
         );
 
         let receiving_balance_key = balance_key(&receiving_account);
+        let receiving_nonce_key = account_nonce_key(context, receiver);
         ensure!(
-            self.read(input, &receiving_balance_key)?.is_none(),
-            "receiving account is already funded"
+            self.read(input, &receiving_balance_key)?.is_none()
+                && self.read(input, &receiving_nonce_key)?.is_none(),
+            "receiving account already has a balance or nonce"
         );
         for item in account_write_declarations(
             context.chain_id,
@@ -321,6 +325,7 @@ impl LedgerOverlay {
             receiving_balance_key,
             amounts.recipient_atoms.to_le_bytes().to_vec(),
         );
+        self.values.insert(receiving_nonce_key, 0u64.to_le_bytes().to_vec());
         self.values
             .insert(ledger_key.to_vec(), postcard::to_allocvec(&ledger)?);
 
@@ -392,9 +397,13 @@ impl LedgerOverlay {
                 && authority.management_key_ref == sponsor.payer_key_ref,
             "sponsor no longer controls the NOV account"
         );
-        let nonce = sponsor_nonce_key(context, sponsor.payer);
-        let next = self
-            .read(input, &nonce)?
+        let nonce = account_nonce_key(context, sponsor.payer);
+        let current_nonce = self.read(input, &nonce)?;
+        ensure!(
+            sponsor.kind != EnrollmentSponsorKind::Voucher || current_nonce.is_some(),
+            "voucher nonce is uninitialized"
+        );
+        let next = current_nonce
             .map(|value| <[u8; 8]>::try_from(value.as_slice()).map(u64::from_le_bytes))
             .transpose()?
             .unwrap_or(0);

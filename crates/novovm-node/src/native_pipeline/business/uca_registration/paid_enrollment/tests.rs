@@ -45,7 +45,9 @@ fn funded_sponsor_and_scanned_voucher_debit_once_after_reward_cutoff() -> Result
     let signer = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
     let coupon = signer.generate_keypair()?;
     let payer = signer.generate_keypair()?;
-    let coupon_account = AccountId::Bytes20([9; 20]);
+    let coupon_account = EnrollmentSponsorIntent::for_voucher(
+        CHAIN, &GENESIS, spend_key_ref_v1(&coupon.public_key)?,
+    )?.payer;
     let payer_account = AccountId::Bytes20([10; 20]);
 
     let mut ledger = NativeEconomicStateV1::genesis(TREASURY, 0);
@@ -90,6 +92,12 @@ fn funded_sponsor_and_scanned_voucher_debit_once_after_reward_cutoff() -> Result
         state.push(StateChange::Put {
             key: balance_key(&account(id)?),
             value: amount.to_le_bytes().to_vec(),
+        });
+        state.push(StateChange::Put {
+            key: nonce_key(&novovm_protocol::uca_spend::asset_spend_nonce_identity(
+                CHAIN, &GENESIS, id.as_bytes(),
+            )),
+            value: 0u64.to_le_bytes().to_vec(),
         });
     }
     let initial = stage_state_update(&Nodes::default(), empty_root(), &state)?;

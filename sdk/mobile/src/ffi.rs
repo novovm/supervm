@@ -285,17 +285,13 @@ mod tests {
 
     #[test]
     fn paid_enrollment_abi_binds_receiving_and_voucher_to_one_uca() -> Result<()> {
-        use crate::{
-            AccountId, EnrollmentSponsorIntent, EnrollmentSponsorKind, SignedEconomicEnrollmentV1,
-        };
+        use crate::{AccountId, EnrollmentSponsorIntent, SignedEconomicEnrollmentV1};
         let coupon_key = vec![7; MLDSA65_PUBLIC_KEY_BYTES];
-        let fee = EnrollmentSponsorIntent {
-            kind: EnrollmentSponsorKind::Voucher,
-            payer: AccountId::Bytes20([9; 20]),
-            payer_key_ref: novovm_protocol::uca_spend::spend_key_ref_v1(&coupon_key)?,
-            authorization_epoch: 1,
-            nonce: 0,
-        };
+        let fee = EnrollmentSponsorIntent::for_voucher(
+            17,
+            &[7; 32],
+            novovm_protocol::uca_spend::spend_key_ref_v1(&coupon_key)?,
+        )?;
         let mut request = json!({
             "operation": "prepare_paid_enrollment",
             "request": {

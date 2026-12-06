@@ -207,6 +207,7 @@ pub fn economic_genesis_protocol_commitment() -> Hash {
     let mut hash = Sha256::new();
     hash.update(b"novovm/native-resident/economic-genesis-uca-proof-position-v2\0");
     hash.update(b"economic-enrollment-owner-device-grants-v1\0");
+    hash.update(b"economic-enrollment-canonical-voucher-v1\0");
     hash.update(protocol_commitment());
     hash.update(GENESIS_ALLOCATION_ATOMS.to_be_bytes());
     hash.update(USD_MICROS_PER_DOLLAR.to_be_bytes());

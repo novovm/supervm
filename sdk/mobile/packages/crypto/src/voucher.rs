@@ -3,11 +3,11 @@ use crate::AoemCrypto;
 use anyhow::{ensure, Context, Result};
 use novovm_protocol::{
     native_economics::{
-        EnrollmentAccountIntent, EnrollmentSponsorIntent, EnrollmentSponsorKind,
-        SignedEnrollmentSponsorV1, ENROLLMENT_SPONSOR_CONTEXT,
+        EnrollmentAccountIntent, EnrollmentSponsorIntent, SignedEnrollmentSponsorV1,
+        ENROLLMENT_SPONSOR_CONTEXT, UCA_FEE_ATOMS,
     },
     native_query::AccountId,
-    uca_spend::{spend_key_ref_v1, AssetAccountCreationV2},
+    uca_spend::{spend_key_ref_v1, AssetAccountCreationV2, AssetSpendIntentV3, NATIVE_NOV_ASSET},
 };
 use std::fmt::Write;
 use zeroize::Zeroizing;
@@ -24,7 +24,39 @@ pub struct EnrollmentVoucherV1 {
 
 pub struct VoucherFundingTarget {
     pub account: AccountId,
+    pub public_key: Vec<u8>,
     pub creation: AssetAccountCreationV2,
+}
+
+impl VoucherFundingTarget {
+    /// Attach the voucher's creation descriptor to the seller's ordinary
+    /// signed NOV transfer. The caller retains control of the paying account,
+    /// its nonce and fee approval. The payload can be submitted unchanged.
+    pub fn prepare_funding(&self, mut intent: AssetSpendIntentV3) -> Result<AssetSpendIntentV3> {
+        let expected = EnrollmentSponsorIntent::for_voucher(
+            intent.chain_id,
+            &intent.genesis,
+            spend_key_ref_v1(&self.public_key)?,
+        )?;
+        ensure!(
+            self.creation
+                == EnrollmentSponsorIntent::voucher_account_creation(expected.payer_key_ref)
+                && self.account == expected.payer
+                && intent.recipient.as_slice() == self.account.as_bytes()
+                && intent.asset == NATIVE_NOV_ASSET
+                && intent.amount == UCA_FEE_ATOMS
+                && intent.payer.as_slice() != self.account.as_bytes()
+                && intent.authority_update.is_none()
+                && intent
+                    .recipient_creation
+                    .as_ref()
+                    .is_none_or(|existing| existing == &self.creation),
+            "voucher funding requires an exact one-NOV transfer to its dedicated account"
+        );
+        intent.recipient_creation = Some(self.creation.clone());
+        intent.validate()?;
+        Ok(intent)
+    }
 }
 
 impl EnrollmentVoucherV1 {
@@ -100,13 +132,15 @@ impl EnrollmentVoucherV1 {
     }
 
     fn target_for_key(&self, public_key: &[u8]) -> Result<VoucherFundingTarget> {
-        let creation = AssetAccountCreationV2 {
-            management_key_ref: spend_key_ref_v1(public_key)?,
-            recovery_key_ref: None,
-            grants: Vec::new(),
-        };
-        let account = AccountId::Bytes32(creation.account(self.chain_id, &self.genesis)?);
-        Ok(VoucherFundingTarget { account, creation })
+        let key_ref = spend_key_ref_v1(public_key)?;
+        let creation = EnrollmentSponsorIntent::voucher_account_creation(key_ref);
+        let account =
+            EnrollmentSponsorIntent::for_voucher(self.chain_id, &self.genesis, key_ref)?.payer;
+        Ok(VoucherFundingTarget {
+            account,
+            public_key: public_key.to_vec(),
+            creation,
+        })
     }
 
     /// Prepare a payment authorization bound to this receiving account and
@@ -122,14 +156,11 @@ impl EnrollmentVoucherV1 {
         );
         let mut session = crypto.open_uca_recovery()?;
         let public_key = session.public_key(&self.seed)?;
-        let target = self.target_for_key(&public_key)?;
-        let intent = EnrollmentSponsorIntent {
-            kind: EnrollmentSponsorKind::Voucher,
-            payer: target.account,
-            payer_key_ref: target.creation.management_key_ref,
-            authorization_epoch: 1,
-            nonce: 0,
-        };
+        let intent = EnrollmentSponsorIntent::for_voucher(
+            self.chain_id,
+            &self.genesis,
+            spend_key_ref_v1(&public_key)?,
+        )?;
         let signature = session.sign(
             &self.seed,
             &public_key,

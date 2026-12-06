@@ -111,8 +111,10 @@ pub(in super::super::super) fn run_founder(
     let receiving_proof = producer.prove_founder_receiving(&raw)?;
     let enrollment = verifier.verify_first_enrollment(&raw, &enrollment_proof)?;
     let chat = ApplicationGrantSelectorV1::novochat_self_device(
-        context.chain_id, context.genesis_config_commitment,
-        enrollment.device_scope.identity.clone(), &device.public_key,
+        context.chain_id,
+        context.genesis_config_commitment,
+        enrollment.device_scope.identity.clone(),
+        &device.public_key,
     );
     assert_eq!(enrollment.initial_device_scopes.len(), 2);
     assert!(enrollment.initial_device_scopes.contains(&chat));
@@ -164,11 +166,12 @@ pub(in super::super::super) fn run_founder(
     assert!(verifier.verify_founder_receiving(&raw, &corrupted).is_err());
     assert_eq!(heads(&mut nodes, &mut clients, 1, 0)?, finalized);
     println!("Founder block finalized on four validators with independent UCA and receiving proofs, two numbers, unchanged founder and treasury balances");
-    run_first_paid_enrollment(&crypto, configs, &mut nodes, &mut clients)?;
+    run_first_paid_enrollment(owner, &crypto, configs, &mut nodes, &mut clients)?;
     shutdown(nodes)
 }
 
 fn run_first_paid_enrollment(
+    owner: &AoemExecFacade,
     crypto: &MldsaRuntime,
     configs: &[ResidentConfig],
     nodes: &mut [rpc::RpcLifecycle],
@@ -186,7 +189,7 @@ fn run_first_paid_enrollment(
     let context = nodes[0].node.controller.context();
     let root = crypto.generate_keypair()?;
     let device = crypto.generate_keypair()?;
-    let wallet = crypto.generate_keypair()?;
+    let wallet_key = crypto.generate_keypair()?;
     let key_ref = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &root.public_key);
     let identity = UcaIdentityIdV1::new(
         &novovm_exec::uca_registration::registration_identity_from_key_ref(&key_ref),
@@ -217,7 +220,7 @@ fn run_first_paid_enrollment(
         device_public_key: device.public_key.clone(),
         intent,
     };
-    let binding = SignedEconomicEnrollmentV1::binding(&first, &wallet.public_key, None)?;
+    let binding = SignedEconomicEnrollmentV1::binding(&first, &wallet_key.public_key, None)?;
     let message = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)?;
     first.root_signature = sign(crypto, &root, &message, FIRST_ENROLLMENT_ROOT_CONTEXT)?;
     first.device_signature = sign(crypto, &device, &message, FIRST_ENROLLMENT_DEVICE_CONTEXT)?;
@@ -226,11 +229,11 @@ fn run_first_paid_enrollment(
         treasury_account: treasury,
         receiving_signature: sign(
             crypto,
-            &wallet,
+            &wallet_key,
             &binding.signing_bytes()?,
             ENROLLMENT_RECEIVING_CONTEXT,
         )?,
-        receiving_public_key: wallet.public_key,
+        receiving_public_key: wallet_key.public_key.clone(),
         founder_asset_account: None,
         sponsor: None,
     };
@@ -271,11 +274,11 @@ fn run_first_paid_enrollment(
         .all(|node| node.node.controller.parent().height == 1));
     submit(nodes, &mut clients[0], &raw)?;
     submit(nodes, &mut clients[1], &raw)?;
-    let heads = heads(nodes, clients, 2, 0)?;
-    assert!(heads.iter().all(|head| head == &heads[0]));
+    let paid_heads = heads(nodes, clients, 2, 0)?;
+    assert!(paid_heads.iter().all(|head| head == &paid_heads[0]));
     let state = authority_proof::read_certified_state(
         nodes,
-        heads[0].state_root,
+        paid_heads[0].state_root,
         Instant::now() + TIMEOUT,
     )?;
     let header = header_at(nodes, &mut clients[0], 2)?;
@@ -295,8 +298,10 @@ fn run_first_paid_enrollment(
     let receiving = producer.prove_paid_receiving(&raw, origin)?;
     let identity = verifier.verify_first_enrollment(&raw, &enrollment)?;
     let network = ApplicationGrantSelectorV1::novonet_self_device(
-        context.chain_id, context.genesis_config_commitment,
-        identity.device_scope.identity.clone(), &device.public_key,
+        context.chain_id,
+        context.genesis_config_commitment,
+        identity.device_scope.identity.clone(),
+        &device.public_key,
     );
     assert_eq!(identity.initial_device_scopes.len(), 2);
     assert!(identity.initial_device_scopes.contains(&network));
@@ -364,6 +369,64 @@ fn run_first_paid_enrollment(
     println!(
         "Ordinary H2 finalized both proofs, 49 NOV to the receiving account and 1 NOV to treasury"
     );
+    let key = crypto.generate_keypair()?;
+    assert!(producer.verify_enrollment_voucher(&key.public_key).is_err());
+    let key_ref = spend_key_ref_v1(&key.public_key)?;
+    let voucher = novovm_protocol::native_economics::EnrollmentSponsorIntent::for_voucher(
+        context.chain_id,
+        &context.genesis_config_commitment,
+        key_ref,
+    )?;
+    let third_parent = nodes[0].node.controller.parent();
+    assert_eq!(third_parent.height, 2);
+    let intent = novovm_protocol::uca_spend::AssetSpendIntentV3 {
+        authority: novovm_protocol::uca_spend::AssetSpendAuthorityV3::Controller,
+        chain_id: context.chain_id,
+        genesis: context.genesis_config_commitment,
+        payer: wallet.account.as_bytes().to_vec(),
+        authorization_epoch: 1,
+        spend_key_ref: spend_key_ref_v1(&wallet.asset_public_key)?,
+        recipient: voucher.payer.as_bytes().to_vec(),
+        asset: novovm_protocol::uca_spend::NATIVE_NOV_ASSET,
+        amount: NOV_ATOMS_PER_NOV,
+        max_fee: NOV_ATOMS_PER_NOV,
+        nonce: 0,
+        not_before_height: 3,
+        expires_at_height: 12,
+        authority_update: None,
+        recipient_creation: Some(
+            novovm_protocol::native_economics::EnrollmentSponsorIntent::voucher_account_creation(
+                key_ref,
+            ),
+        ),
+    };
+    let funded = owner.asset_spend_signer_v3()?.sign(
+        intent,
+        &wallet_key.public_key,
+        &wallet_key.expanded_secret_key,
+    )?;
+    super::super::super::send(nodes, &mut clients[0], &funded, 0, 0)?;
+    let finalized = heads(nodes, clients, 3, 0)?;
+    assert!(finalized.iter().all(|head| *head == finalized[0]));
+    let header = header_at(nodes, &mut clients[0], 3)?;
+    let state = authority_proof::read_certified_state(
+        nodes,
+        finalized[0].state_root,
+        Instant::now() + TIMEOUT,
+    )?;
+    let (_voucher_dir, funded_authority, _) = offline_authorities(
+        &configs[0],
+        nodes[0].node.validators.hash(),
+        third_parent,
+        3,
+        &header,
+        &state,
+    )?;
+    let ready = funded_authority.verify_enrollment_voucher(&key.public_key)?;
+    assert_eq!(ready.account, voucher.payer);
+    assert_eq!(ready.certified_height, 3);
+    assert_eq!(ready.state_root, finalized[0].state_root);
+    println!("H3 finalized a one-NOV funding transfer to the dedicated voucher; client confirmed funding at the same state root");
     Ok(())
 }
 

@@ -11,6 +11,7 @@ fn main() -> Result<()> {
         println!("       novovm-native-client <installed-discovery-profile.json> submit-installed-application | installed-application-status <profile-sha256> <signed.nuap>");
         println!("       novovm-native-client <installed-discovery-profile.json> persistent-uca-device-grants <profile-sha256>");
         println!("       novovm-native-client <installed-discovery-profile.json> check-uca-network-device <profile-sha256> <uca-identity> <raw-transport-public-key>");
+        println!("       novovm-native-client <installed-discovery-profile.json> verify-enrollment-voucher <profile-sha256> <raw-voucher-public-key>");
         return Ok(());
     }
     ensure!(args.len() >= 2, "{USAGE}");
@@ -295,6 +296,31 @@ fn main() -> Result<()> {
     } else if matches!(action, "sync-chain" | "sync-state") {
         ensure!(args.len() == 2, "{USAGE}");
         sync_chain(config, action == "sync-state")?
+    } else if action == "verify-enrollment-voucher" {
+        ensure!(args.len() == 4, "{USAGE}");
+        #[cfg(feature = "iroh-transport")]
+        {
+            use novovm_node::native_pipeline::service::network::InstalledUcaAuthority;
+            use novovm_protocol::uca_spend::MLDSA65_PUBLIC_KEY_BYTES;
+            use std::{fs::File, io::Read};
+
+            let mut key = Vec::with_capacity(MLDSA65_PUBLIC_KEY_BYTES);
+            File::open(Path::new(&args[3]))?
+                .take((MLDSA65_PUBLIC_KEY_BYTES + 1) as u64)
+                .read_to_end(&mut key)?;
+            ensure!(
+                key.len() == MLDSA65_PUBLIC_KEY_BYTES,
+                "expected a raw ML-DSA-65 voucher public key"
+            );
+            let authority = InstalledUcaAuthority::open(
+                config,
+                args[2].to_str().context("profile SHA-256")?,
+            )?;
+            let verified = authority.verify_enrollment_voucher(&key)?;
+            serde_json::to_value(verified)?
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("voucher funding checks require installed chain verification");
     } else if action == "check-uca-network-device" {
         ensure!(args.len() == 5,
             "usage: novovm-native-client <installed-profile.json> check-uca-network-device <profile-sha256> <uca-identity> <raw-transport-public-key>");

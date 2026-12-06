@@ -173,6 +173,32 @@ pub struct EnrollmentSponsorIntent {
 }
 
 impl EnrollmentSponsorIntent {
+    pub fn voucher_account_creation(payer_key_ref: [u8; 32]) -> AssetAccountCreationV2 {
+        AssetAccountCreationV2 {
+            management_key_ref: payer_key_ref,
+            recovery_key_ref: None,
+            grants: Vec::new(),
+        }
+    }
+
+    pub fn for_voucher(
+        chain_id: u64,
+        genesis: &[u8; 32],
+        payer_key_ref: [u8; 32],
+    ) -> Result<Self, EnrollmentIntentError> {
+        let payer = Self::voucher_account_creation(payer_key_ref)
+            .account(chain_id, genesis)
+            .map(AccountId::Bytes32)
+            .map_err(|_| EnrollmentIntentError)?;
+        Ok(Self {
+            kind: EnrollmentSponsorKind::Voucher,
+            payer,
+            payer_key_ref,
+            authorization_epoch: 1,
+            nonce: 0,
+        })
+    }
+
     pub fn signing_bytes(
         &self,
         account: &EnrollmentAccountIntent,
@@ -182,6 +208,11 @@ impl EnrollmentSponsorIntent {
             || self.authorization_epoch == 0
             || self.payer == account.receiving_account()?
             || self.payer_key_ref == account.receiving_key_ref
+        {
+            return Err(EnrollmentIntentError);
+        }
+        if self.kind == EnrollmentSponsorKind::Voucher
+            && *self != Self::for_voucher(account.chain_id, &account.genesis, self.payer_key_ref)?
         {
             return Err(EnrollmentIntentError);
         }

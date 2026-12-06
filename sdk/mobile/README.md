@@ -131,8 +131,14 @@ certified treasury ledger, supply, initial subscription quote, and UCA fee total
 
 The crypto SDK's `EnrollmentVoucherV1` generates the bearer QR, derives
 its unique funding target, parses the scanned payload against the installed
-chain, and signs the exact paid enrollment. Keep the QR in protected storage
-and release it only after confirming the one-NOV funding transaction.
+chain, and signs the exact paid enrollment. Use the public funding target's
+`prepare_funding` method to attach the account descriptor to the ordinary
+one-NOV transfer before the payer signs. Before releasing the QR, use
+`InstalledUcaAuthority::verify_enrollment_voucher` with the voucher public key
+from the funding target. Sync first and confirm the balance, original controller
+and unused nonce at the latest independently certified local state root. The native Client command
+`verify-enrollment-voucher <profile-sha256> <raw-voucher-public-key>` performs
+the same check. The QR stays in protected custody.
 The native protocol has no USD checkout. Seller-side payment confirmation,
 funding, secure delivery of the coupon credential and the mobile QR scanner
 must be integrated before enabling external purchase in the product. The
