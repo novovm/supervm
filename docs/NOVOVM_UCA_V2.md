@@ -14,6 +14,10 @@
 
 国库和创始人各获 1 亿 NOV 创世余额。创始人首块使用创世批准的收款公钥另签证明，免身份费，也不进入普通排行。普通用户的注册顺序由共识执行决定。前 1 万名的 1 NOV 由空投扣下并全额进国库。其余用户由既有账户代付，或核销事先到账 1 NOV 的单次券。资产支出由收款账户自身密钥签署。
 
+### 组装待批准创世
+
+`novovmctl native-genesis assemble-economic --input <public-inputs.json> --output <manifest.json>` 接受各端的验证者、设备传输、创始人和收款公钥，以及经审核的网络标识、创世时间和费用政策。收款账户地址和国库地址单独提供。命令生成创始人和国库各 1 亿 NOV 两笔分配，以及从根公钥派生的待登记身份。输出包含原生创世签署域、清单 SHA-256 和批准数量，可以直接交给原 `prepare`、`approve` 与 `verify-approvals`。所有权批准和启动仍按原有流程执行。
+
 ### 创始人首块签署
 
 创始人根钥沿用移动 SDK 的 24 词 UCA 恢复格式。使用 `novovmctl native-genesis founder-public` 从本机受控输入恢复根公钥，用于准备创世清单。创世审核通过后，`approve --recovery-stdin` 签署身份批准。默认收款账户另用其受保护的资产管理钥批准。设备持钥和收款持钥由原 `native-identity` 的对应用途管理。

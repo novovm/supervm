@@ -102,11 +102,46 @@ impl FounderOperator {
     ) -> Result<(Vec<config::uca_genesis::UcaGenesisApprovalV2>, Vec<u8>)> {
         use config::uca_genesis::UcaGenesisApprovalSubjectV2;
 
+        use config::uca_genesis::EconomicGenesisInputsV1;
+
         let manifest_path = directory.join("reviewed-founder-manifest.json");
         let approvals_path = directory.join("reviewed-founder-approvals.json");
         let receiving_path = directory.join("founder-receiving.sealed");
         let command_path = directory.join("founder-h1.nuir");
-        std::fs::write(&manifest_path, serde_json::to_vec(manifest)?)?;
+        let inputs_path = directory.join("public-economic-genesis-inputs.json");
+        let inputs = EconomicGenesisInputsV1 {
+            chain_id: manifest.genesis.chain_id,
+            validator_epoch: manifest.genesis.validator_epoch,
+            timestamp_unix_ms: manifest.genesis.timestamp_unix_ms,
+            validators: manifest.genesis.validators.clone(),
+            policy: manifest.genesis.policy.clone(),
+            founder_identity_public_key: manifest.identities[0].identity_public_key.clone(),
+            founder_receiving_account_hex: manifest.genesis.allocations[0].account_hex.clone(),
+            founder_receiving_public_key: manifest.accounts[0].management_public_key.clone(),
+            founder_asset_recovery_public_key: manifest.accounts[0].recovery_public_key.clone(),
+            treasury_account_hex: manifest.genesis.allocations[1].account_hex.clone(),
+        };
+        std::fs::write(&inputs_path, serde_json::to_vec(&inputs)?)?;
+        let result = Command::new(&self.cli)
+            .args(["native-genesis", "assemble-economic", "--input"])
+            .arg(&inputs_path)
+            .arg("--output")
+            .arg(&manifest_path)
+            .output()?;
+        let report = Self::public_report(result)?;
+        assert_eq!(
+            report["total_atoms"],
+            novovm_protocol::native_economics::INITIAL_SUPPLY_ATOMS.to_string()
+        );
+        assert_eq!(report["approval_written"], false);
+        let manifest_bytes = std::fs::read(&manifest_path)?;
+        assert_eq!(
+            report["manifest_sha256"],
+            format!("{:x}", Sha256::digest(&manifest_bytes))
+        );
+        let assembled: UcaGenesisManifestV2 = serde_json::from_slice(&manifest_bytes)?;
+        assert_eq!(assembled.canonical_bytes()?, manifest.canonical_bytes()?);
+        println!("Native operator assembled the same 200 million NOV economic genesis from reviewed public inputs");
         let signer = runtime.mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)?;
         let receiving_key = &keys[0];
         purpose_keys::generate_mldsa(

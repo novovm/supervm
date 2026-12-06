@@ -14,6 +14,8 @@ pub struct NativeGenesisArgs {
 pub enum NativeGenesisCommand {
     /// Observe the original and economic genesis commitments without opening a runtime or store.
     ProtocolCommitment,
+    /// Assemble an unsigned 200 million NOV economic genesis from reviewed public inputs.
+    AssembleEconomic(AssembleEconomicArgs),
     /// Review the manifest and optionally select one original approval transcript.
     Prepare(PrepareArgs),
     /// Sign one reviewed original approval with its protected purpose key; public output only.
@@ -26,6 +28,16 @@ pub enum NativeGenesisCommand {
     VerifyApprovals(VerifyArgs),
     /// Create initial persistent content from a fully approved original node configuration, without networking or votes.
     Initialize(InitializeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AssembleEconomicArgs {
+    /// Public economic genesis input, including validator keys, explicit policy and timestamp.
+    #[arg(long)]
+    pub input: PathBuf,
+    /// Exclusively create the unsigned manifest for the original approval workflow.
+    #[arg(long)]
+    pub output: PathBuf,
 }
 
 #[derive(Debug, Args)]

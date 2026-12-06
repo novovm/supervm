@@ -2,12 +2,13 @@
 //! Explicit initialize creates initial content only; no journal, service or network.
 use super::native_nonce_migration::read_bounded_document_v1;
 use crate::cli::native_genesis::{
-    ApproveArgs, InitializeArgs, NativeGenesisArgs, NativeGenesisCommand, VerifyArgs,
+    ApproveArgs, AssembleEconomicArgs, InitializeArgs, NativeGenesisArgs, NativeGenesisCommand,
+    VerifyArgs,
 };
 use crate::{error::CtlError, output};
 use novovm_exec::{pq_signature::AoemMldsaParameterSet, AoemExecFacade, AoemExecOpenOptions};
 use novovm_node::native_pipeline::service::config::uca_genesis::{
-    UcaGenesisApprovalSubjectV2, UcaGenesisApprovalV2, UcaGenesisManifestV2,
+    EconomicGenesisInputsV1, UcaGenesisApprovalSubjectV2, UcaGenesisApprovalV2, UcaGenesisManifestV2,
     UcaInitializationConfigV2, INITIALIZATION_CONTEXT_V2,
 };
 use novovm_node::native_pipeline::service::config::MAX_STARTUP_DOCUMENT_BYTES;
@@ -65,6 +66,7 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
                 review_only_startup_fragment: None,
             })
         }
+        NativeGenesisCommand::AssembleEconomic(args) => return assemble_economic(args),
         NativeGenesisCommand::Prepare(args) => args,
         NativeGenesisCommand::Approve(args) => return approve(args),
         NativeGenesisCommand::FounderPublic(args) => return founder::public(args),
@@ -154,6 +156,44 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
         verify(args, &manifest, domain, &mut report)?;
     }
     Ok(report)
+}
+
+fn assemble_economic(args: &AssembleEconomicArgs) -> Result<Review, CtlError> {
+    use novovm_protocol::native_economics::{GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS};
+    check_new_output(&args.output, "economic genesis manifest")?;
+    let input = read_bounded_document_v1(&args.input, MAX_DOCUMENT_BYTES, "economic genesis inputs")?;
+    let settings: EconomicGenesisInputsV1 = serde_json::from_slice(&input)
+        .map_err(|error| CtlError::InvalidArgument(format!("economic genesis inputs: {error}")))?;
+    let manifest = settings.assemble()
+        .map_err(|error| CtlError::InvalidArgument(format!("economic genesis inputs: {error:#}")))?;
+    let plan = manifest.prepare_approvals()
+        .map_err(|error| CtlError::InvalidArgument(format!("original signing domain: {error:#}")))?;
+    let bytes = serde_json::to_vec(&manifest)
+        .map_err(|error| CtlError::FileWriteFailed(format!("economic genesis manifest: {error}")))?;
+    write_new_output(&args.output, &bytes, "economic genesis manifest")?;
+    Ok(Review {
+        metadata: json!({
+            "action": "assemble-economic",
+            "output": args.output,
+            "public_input_sha256": hex(&Sha256::digest(&input)),
+            "manifest_sha256": hex(&Sha256::digest(&bytes)),
+            "chain_id": manifest.genesis.chain_id,
+            "validator_epoch": manifest.genesis.validator_epoch,
+            "validator_count": manifest.genesis.validators.len(),
+            "protocol_commitment": hex(&manifest.genesis.protocol_commitment),
+            "observed_signing_domain": hex(&plan.domain()),
+            "founder_atoms": GENESIS_ALLOCATION_ATOMS.to_string(),
+            "treasury_atoms": GENESIS_ALLOCATION_ATOMS.to_string(),
+            "total_atoms": INITIAL_SUPPLY_ATOMS.to_string(),
+            "required_approvals_total": plan.subjects().count(),
+            "approval_written": false,
+            "database_created": false,
+            "node_started": false,
+            "network_opened": false,
+            "private_material_exported": false
+        }),
+        review_only_startup_fragment: None,
+    })
 }
 
 fn initialize(args: &InitializeArgs) -> Result<Review, CtlError> {

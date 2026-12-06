@@ -97,6 +97,68 @@ pub struct UcaGenesisManifestV2 {
     pub accounts: Vec<UcaGenesisAccountV2>,
 }
 
+/// Public input for the new economic genesis. The compiler continues to check
+/// canonical policy, approvals and state separately.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EconomicGenesisInputsV1 {
+    pub chain_id: u64,
+    pub validator_epoch: u64,
+    pub timestamp_unix_ms: u64,
+    pub validators: Vec<super::GenesisValidator>,
+    pub policy: super::DirectNovFeePolicy,
+    pub founder_identity_public_key: Vec<u8>,
+    pub founder_receiving_account_hex: String,
+    pub founder_receiving_public_key: Vec<u8>,
+    pub founder_asset_recovery_public_key: Option<Vec<u8>>,
+    pub treasury_account_hex: String,
+}
+
+impl EconomicGenesisInputsV1 {
+    pub fn assemble(self) -> Result<UcaGenesisManifestV2> {
+        use novovm_protocol::native_economics::GENESIS_ALLOCATION_ATOMS;
+        let reference = derive_primary_key_ref_from_binding_v1(
+            UcaKeyAlgo::Mldsa65,
+            &self.founder_identity_public_key,
+        );
+        let identity = registration_identity_from_key_ref(&reference);
+        let receiving = decode_hex(&self.founder_receiving_account_hex)?;
+        // These are the only funds written at H0. Founder enrollment and the
+        // ordered ordinary airdrops are separate native transitions.
+        let allocations = [self.founder_receiving_account_hex, self.treasury_account_hex]
+            .map(|account_hex| super::GenesisAllocation {
+                account_hex,
+                amount: GENESIS_ALLOCATION_ATOMS.to_string(),
+            })
+            .into();
+        let manifest = UcaGenesisManifestV2 {
+            genesis: GenesisConfig {
+                chain_id: self.chain_id,
+                validator_epoch: self.validator_epoch,
+                protocol_commitment: economic_genesis_protocol_commitment(),
+                genesis_config_commitment: [0; 32],
+                timestamp_unix_ms: self.timestamp_unix_ms,
+                validators: self.validators,
+                allocations,
+                policy: self.policy,
+            },
+            identities: vec![UcaGenesisIdentityV2 {
+                uca_id: identity.clone(),
+                identity_public_key: self.founder_identity_public_key,
+            }],
+            accounts: vec![UcaGenesisAccountV2 {
+                uca_id: identity,
+                asset_account: receiving,
+                management_public_key: self.founder_receiving_public_key,
+                recovery_public_key: self.founder_asset_recovery_public_key,
+                grants: Vec::new(),
+            }],
+        };
+        manifest.canonical_bytes()?;
+        Ok(manifest)
+    }
+}
+
 /// Authority recorded at height zero. The first block must independently
 /// verify possession and publish the registry entries and device grant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
