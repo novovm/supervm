@@ -14,15 +14,22 @@ use novovm_exec::{
     uca_registration::registration_transcript_v1,
 };
 pub use novovm_protocol::{
-    native_query::UcaIdentityIdV1,
+    native_economics::{
+        EnrollmentSponsorIntent, EnrollmentSponsorKind, SignedEconomicEnrollmentV1,
+        SignedEnrollmentSponsorV1,
+    },
+    native_query::{AccountId, UcaIdentityIdV1},
     uca_application::{
         novochat_application_id_v1, ApplicationGrantActionV1, ApplicationGrantIntentV1,
         ApplicationGrantSelectorV1, SignedApplicationGrantV1, APPLICATION_GRANT_NO_EXPIRY,
     },
     uca_enrollment::{SignedUcaFirstEnrollmentV1, UcaFirstEnrollmentIntentV1},
+    uca_number::ProofPositionV2,
+    uca_receiving_number::UcaReceivingNumberV2,
     uca_registration::{SignedUcaRegistrationV1, UcaRegistrationIntentV1},
 };
 use novovm_protocol::{
+    native_economics::{ENROLLMENT_RECEIVING_CONTEXT, ENROLLMENT_SPONSOR_CONTEXT},
     uca_application::APPLICATION_CONTEXT_V1,
     uca_enrollment::{FIRST_ENROLLMENT_DEVICE_CONTEXT, FIRST_ENROLLMENT_ROOT_CONTEXT},
     uca_registration::REGISTRATION_CONTEXT_V1,
@@ -37,15 +44,58 @@ pub mod native_client {
     pub use novovm_node::native_pipeline::service::{
         client::operator::ClientConfig,
         network::{
-            sync_installed_chain_with_identity, InstalledUcaAuthority, UcaAuthorityReviewV1,
-            VerifiedFirstEnrollment,
+            sync_installed_chain_with_identity, InstalledUcaAuthority, ResolvedReceivingV2,
+            ResolvedUcaAddressV2, UcaAuthorityReviewV1, VerifiedFirstEnrollment,
+            VerifiedFounderReceiving, VerifiedNativeEconomics, VerifiedPaidReceiving,
         },
     };
+
+    pub fn verify_paid_credentials(
+        authority: &InstalledUcaAuthority,
+        signed_enrollment: &[u8],
+        uca_proof: &[u8],
+        receiving_proof: &[u8],
+    ) -> anyhow::Result<(VerifiedFirstEnrollment, VerifiedPaidReceiving)> {
+        let uca = authority.verify_first_enrollment(signed_enrollment, uca_proof)?;
+        let receiving = authority.verify_paid_receiving(signed_enrollment, receiving_proof)?;
+        anyhow::ensure!(
+            uca.enrollment_id == receiving.enrollment_id
+                && uca.position.is_some_and(
+                    |position| position.transaction() == receiving.position.transaction()
+                )
+                && uca.number == receiving.owner_number
+                && uca.block_hash == receiving.block_hash
+                && uca.state_root == receiving.state_root,
+            "paid enrollment credentials do not share one finalized state"
+        );
+        Ok((uca, receiving))
+    }
+
+    pub fn verify_founder_credentials(
+        authority: &InstalledUcaAuthority,
+        signed_enrollment: &[u8],
+        uca_proof: &[u8],
+        receiving_proof: &[u8],
+    ) -> anyhow::Result<(VerifiedFirstEnrollment, VerifiedFounderReceiving)> {
+        let uca = authority.verify_first_enrollment(signed_enrollment, uca_proof)?;
+        let receiving = authority.verify_founder_receiving(signed_enrollment, receiving_proof)?;
+        anyhow::ensure!(
+            uca.enrollment_id == receiving.enrollment_id
+                && uca.position.is_some_and(
+                    |position| position.transaction() == receiving.position.transaction()
+                )
+                && uca.number == receiving.owner_number
+                && uca.block_hash == receiving.block_hash
+                && uca.state_root == receiving.state_root,
+            "founder credentials do not share one finalized state"
+        );
+        Ok((uca, receiving))
+    }
 }
 
 pub const ABI_VERSION: u32 = 1;
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrationRequest {
     pub chain_id: u64,
@@ -110,6 +160,158 @@ pub struct FirstEnrollmentRequest {
     pub application: [u8; 32],
     pub service: [u8; 32],
     pub expires_at_height: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FounderEnrollmentRequest {
+    pub chain_id: u64,
+    pub genesis: [u8; 32],
+    pub receiving_account: AccountId,
+    pub receiving_public_key: Vec<u8>,
+    pub treasury_account: AccountId,
+}
+
+/// H1 is the only founder signing window. The economic genesis rules add the
+/// founder's local NOVOCHAT grant to the same finalized enrollment.
+pub fn founder_enrollment_request(
+    request: FounderEnrollmentRequest,
+    root_public_key: &[u8],
+    device_public_key: &[u8],
+) -> Result<PaidEnrollmentRequest> {
+    let registration = RegistrationRequest {
+        chain_id: request.chain_id,
+        genesis: request.genesis,
+        valid_from_height: 1,
+        valid_until_height: 2,
+    };
+    let identity = registration_intent(registration, root_public_key)?.identity;
+    let scope = ApplicationGrantSelectorV1::novonet_self_device(
+        request.chain_id,
+        request.genesis,
+        identity,
+        device_public_key,
+    );
+    Ok(PaidEnrollmentRequest {
+        first_enrollment: FirstEnrollmentRequest {
+            registration,
+            application: scope.application,
+            service: scope.service,
+            expires_at_height: APPLICATION_GRANT_NO_EXPIRY,
+        },
+        root_public_key: root_public_key.to_vec(),
+        device_public_key: device_public_key.to_vec(),
+        treasury_account: request.treasury_account,
+        receiving_public_key: request.receiving_public_key,
+        founder_asset_account: Some(request.receiving_account),
+        sponsor: None,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaidEnrollmentRequest {
+    pub first_enrollment: FirstEnrollmentRequest,
+    pub root_public_key: Vec<u8>,
+    pub device_public_key: Vec<u8>,
+    pub treasury_account: AccountId,
+    pub receiving_public_key: Vec<u8>,
+    pub founder_asset_account: Option<AccountId>,
+    pub sponsor: Option<EnrollmentSponsorIntent>,
+}
+
+#[derive(Serialize)]
+pub struct PaidEnrollmentSigningRequests {
+    pub root: SigningRequest,
+    pub device: SigningRequest,
+    pub receiving: SigningRequest,
+    pub sponsor: Option<SigningRequest>,
+}
+
+pub fn prepare_paid_enrollment(
+    request: PaidEnrollmentRequest,
+) -> Result<(SignedUcaFirstEnrollmentV1, PaidEnrollmentSigningRequests)> {
+    let registration = request.first_enrollment.registration;
+    if request.founder_asset_account.is_some() {
+        ensure!(
+            registration.valid_from_height == 1
+                && registration.valid_until_height == 2
+                && request.sponsor.is_none(),
+            "founder enrollment requires exactly the first block and no fee"
+        );
+    } else {
+        ensure!(
+            registration.valid_from_height >= 2,
+            "ordinary enrollment starts after genesis founder"
+        );
+    }
+    let (first, _) = prepare_first_enrollment(
+        request.first_enrollment,
+        &request.root_public_key,
+        &request.device_public_key,
+    )?;
+    let binding = SignedEconomicEnrollmentV1::binding(
+        &first,
+        &request.receiving_public_key,
+        request.founder_asset_account,
+    )?;
+    let command =
+        SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, request.treasury_account)?;
+    let sponsor = request
+        .sponsor
+        .map(|intent| -> Result<SigningRequest> {
+            Ok(SigningRequest {
+                context: ENROLLMENT_SPONSOR_CONTEXT,
+                message: intent.signing_bytes(&binding)?,
+            })
+        })
+        .transpose()?;
+    Ok((
+        first,
+        PaidEnrollmentSigningRequests {
+            root: SigningRequest {
+                context: FIRST_ENROLLMENT_ROOT_CONTEXT,
+                message: command.clone(),
+            },
+            device: SigningRequest {
+                context: FIRST_ENROLLMENT_DEVICE_CONTEXT,
+                message: command,
+            },
+            receiving: SigningRequest {
+                context: ENROLLMENT_RECEIVING_CONTEXT,
+                message: binding.signing_bytes()?,
+            },
+            sponsor,
+        },
+    ))
+}
+
+pub fn encode_paid_enrollment(
+    request: PaidEnrollmentRequest,
+    root_signature: Vec<u8>,
+    device_signature: Vec<u8>,
+    receiving_signature: Vec<u8>,
+    sponsor: Option<SignedEnrollmentSponsorV1>,
+) -> Result<Vec<u8>> {
+    ensure!(
+        sponsor.as_ref().map(|sponsor| sponsor.intent) == request.sponsor,
+        "supplied sponsor does not match the fee authorization prepared by the SDK"
+    );
+    let treasury_account = request.treasury_account;
+    let founder_asset_account = request.founder_asset_account;
+    let receiving_public_key = request.receiving_public_key.clone();
+    let (mut first, _) = prepare_paid_enrollment(request)?;
+    first.root_signature = root_signature;
+    first.device_signature = device_signature;
+    Ok(SignedEconomicEnrollmentV1 {
+        first_enrollment: first.encode()?,
+        treasury_account,
+        founder_asset_account,
+        receiving_public_key,
+        receiving_signature,
+        sponsor,
+    }
+    .encode()?)
 }
 
 /// The host supplies the two signatures and encodes one enrollment command.
@@ -201,6 +403,27 @@ pub fn novochat_device_selector(
         service: checked_key_ref(authenticated_service_public_key)?,
         device: checked_key_ref(device_public_key)?,
     };
+    selector.validate()?;
+    Ok(selector)
+}
+
+/// Form the owner's local NOVOCHAT scope for UCA V2 enrollment and login.
+pub fn novochat_local_device_selector(
+    chain_id: u64,
+    genesis: [u8; 32],
+    identity: UcaIdentityIdV1,
+    device_public_key: &[u8],
+) -> Result<ApplicationGrantSelectorV1> {
+    ensure!(
+        device_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES,
+        "invalid ML-DSA-65 device key"
+    );
+    let selector = ApplicationGrantSelectorV1::novochat_self_device(
+        chain_id,
+        genesis,
+        identity,
+        device_public_key,
+    );
     selector.validate()?;
     Ok(selector)
 }

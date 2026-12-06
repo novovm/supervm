@@ -46,7 +46,8 @@ pub use discovery::{
     verify_installed_receipt_proof, verify_installed_registration_evidence,
     verify_installed_uca_authority, verify_installed_uca_execution,
     verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
-    ReceiptLocation, UcaAuthorityReviewV1, VerifiedFirstEnrollment, MAX_UCA_AUTHORITY_PROOF_BYTES,
+    ReceiptLocation, UcaAuthorityReviewV1, VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics, ResolvedReceivingV2, ResolvedUcaAddressV2, VerifiedPaidReceiving,
+    MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use discovery::{
     replay_discovered_private_payment_body, replay_installed_private_payment_body,
@@ -451,11 +452,11 @@ impl Driver {
         self.step(&mut product.node.controller, now)?;
         if let Ok(read) = self.queries.try_recv() {
             if !read.answer.is_closed() {
-                let answer = product.answer_carrier_query(
-                    &read.request.query,
-                    read.peer_id.as_deref(),
-                    now,
-                )?;
+                let answer = if read.locator_authority {
+                    product.answer_locator_authority_query(&read.request.query, now)?
+                } else {
+                    product.answer_carrier_query(&read.request.query, read.peer_id.as_deref(), now)?
+                };
                 let _ = read.answer.send(answer);
             }
         }
@@ -1239,11 +1240,13 @@ async fn incoming_connection(
         .await;
     }
     if entry == DISCOVERY_ENTRY {
-        return discovery::serve(
+        let authority = discovery::resident_locator_authority(queries, pins);
+        return discovery::serve_with_uca(
             stream,
             identity,
             pins,
             store.context("node discovery disabled")?,
+            authority.as_deref(),
         )
         .await;
     }

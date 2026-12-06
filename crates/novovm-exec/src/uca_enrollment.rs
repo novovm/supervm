@@ -44,6 +44,20 @@ pub fn first_enrollment_selector(
         novonet.validate()?;
         return Ok(novonet);
     }
+    let chat = ApplicationGrantSelectorV1::novochat_self_device(
+        chain_id,
+        genesis,
+        identity.clone(),
+        device_public_key,
+    );
+    if service == chat.service {
+        ensure!(
+            application == chat.application,
+            "incomplete NOVOCHAT self-device scope"
+        );
+        chat.validate()?;
+        return Ok(chat);
+    }
     let selector = ApplicationGrantSelectorV1 {
         chain_id,
         genesis,
@@ -112,6 +126,10 @@ impl VerifiedUcaFirstEnrollmentV1 {
         &self.signed.root_public_key
     }
 
+    pub fn device_public_key(&self) -> &[u8] {
+        &self.signed.device_public_key
+    }
+
     pub fn height(&self) -> u64 {
         self.height
     }
@@ -130,23 +148,54 @@ impl AoemExecFacade {
         height: u64,
     ) -> Result<VerifiedUcaFirstEnrollmentV1> {
         let message = first_enrollment_transcript(&signed, chain_id, genesis, height)?;
+        let intent_digest = Sha256::digest(&message).into();
+        self.verify_first_enrollment_signatures(signed, height, intent_digest, &message)
+    }
+
+    pub fn verify_paid_first_enrollment(
+        &self,
+        envelope: &novovm_protocol::native_economics::SignedEconomicEnrollmentV1,
+        chain_id: u64,
+        genesis: [u8; 32],
+        height: u64,
+    ) -> Result<VerifiedUcaFirstEnrollmentV1> {
+        let (signed, binding) = envelope.check_shape()?;
+        let canonical = first_enrollment_transcript(&signed, chain_id, genesis, height)?;
+        let intent_digest = Sha256::digest(canonical).into();
+        ensure!(
+            binding.enrollment_intent_digest == intent_digest,
+            "paid enrollment is outside its signed UCA intent"
+        );
+        let message = novovm_protocol::native_economics::SignedEconomicEnrollmentV1::registration_signing_bytes(
+            &binding, envelope.treasury_account,
+        )?;
+        self.verify_first_enrollment_signatures(signed, height, intent_digest, &message)
+    }
+
+    fn verify_first_enrollment_signatures(
+        &self,
+        signed: SignedUcaFirstEnrollmentV1,
+        height: u64,
+        intent_digest: [u8; 32],
+        message: &[u8],
+    ) -> Result<VerifiedUcaFirstEnrollmentV1> {
         let verifier = self.mldsa_verifier_v1(AoemMldsaParameterSet::MlDsa65)?;
         verifier.verify(
             &signed.root_public_key,
-            &message,
+            message,
             FIRST_ENROLLMENT_ROOT_CONTEXT,
             &signed.root_signature,
         )?;
         verifier.verify(
             &signed.device_public_key,
-            &message,
+            message,
             FIRST_ENROLLMENT_DEVICE_CONTEXT,
             &signed.device_signature,
         )?;
         Ok(VerifiedUcaFirstEnrollmentV1 {
             signed,
             height,
-            intent_digest: Sha256::digest(message).into(),
+            intent_digest,
         })
     }
 }

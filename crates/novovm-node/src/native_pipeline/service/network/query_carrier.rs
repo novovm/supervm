@@ -42,6 +42,7 @@ pub(super) struct Read {
     pub(super) request: Request,
     pub(super) answer: oneshot::Sender<Answer>,
     pub(super) peer_id: Option<String>,
+    pub(super) locator_authority: bool,
 }
 
 #[derive(Clone)]
@@ -50,6 +51,38 @@ pub(super) struct Ingress {
     pub(super) slot: Option<Arc<QuerySlot>>,
     pub(super) peers: Option<Arc<[Vec<u8>]>>,
     pub(super) uca_admission: Option<Arc<NetworkUcaAdmission>>,
+}
+
+impl Ingress {
+    /// Use the resident node's finalized-state owner without expanding the
+    /// externally accessible original-chain query profile.
+    pub(super) async fn locator_authority_read(&self, query: wire::Query) -> Result<Answer> {
+        let mut backoff = Duration::from_millis(15);
+        loop {
+            let (answer, waiting) = oneshot::channel();
+            let response = match self.requests.try_send(Read {
+                request: Request { session: [0; 32], sequence: 0, query: query.clone() },
+                answer,
+                peer_id: None,
+                locator_authority: true,
+            }) {
+                Ok(()) => waiting.await?,
+                Err(mpsc::TrySendError::Full(_)) => Answer::Error(wire::QueryError::Busy),
+                Err(mpsc::TrySendError::Disconnected(_)) => anyhow::bail!("node state owner stopped"),
+            };
+            if !matches!(
+                response,
+                Answer::Error(wire::QueryError::Busy)
+                    | Answer::UcaOrigin(wire::UcaOriginStateV1::Pending)
+                    | Answer::UcaApplicationGrant(wire::ApplicationGrantStateV1::Pending)
+            ) {
+                return Ok(response);
+            }
+            // The already bounded discovery session cancels this read on timeout.
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_millis(200));
+        }
+    }
 }
 
 /// Each authenticated identity may resume its read stream even when its
@@ -308,6 +341,7 @@ async fn serve(
                     .then(|| peer_id.to_owned()),
                 request: request.clone(),
                 answer,
+                locator_authority: false,
             }) {
                 Ok(()) => tokio::time::timeout(Duration::from_secs(2), waiting).await??,
                 Err(mpsc::TrySendError::Full(_)) => Answer::Error(wire::QueryError::Busy),

@@ -268,6 +268,13 @@ impl BatchRequest {
         context: BatchContext,
         policy: DirectNovFeePolicy,
     ) -> Result<Self> {
+        if super::business::uca_registration::supports_founder_enrollment(&context) {
+            ensure!(
+                context.height == 1
+                    && matches!(&raw_transactions, compute::CandidateInput::Registration(_)),
+                "economic genesis can only execute its founder registration at height one"
+            );
+        }
         ensure!(
             !raw_transactions.source().is_empty(),
             "empty pipeline request"

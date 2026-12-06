@@ -33,6 +33,13 @@ pub fn decode_registration_intake(
             None,
         ));
     }
+    use crate::native_economics::{is_economic_enrollment, SignedEconomicEnrollmentV1};
+    if is_economic_enrollment(bytes) {
+        let signed =
+            SignedEconomicEnrollmentV1::decode(bytes).map_err(|_| EnrollmentEncodingError)?;
+        let (first, _) = signed.check_shape().map_err(|_| EnrollmentEncodingError)?;
+        return Ok((first.intent.registration, None));
+    }
     let (signed, command) =
         SignedUcaRegistrationV1::decode_command(bytes).map_err(|_| EnrollmentEncodingError)?;
     Ok((signed.intent, Some(command)))
@@ -78,6 +85,56 @@ impl UcaFirstEnrollmentIntentV1 {
         };
         grant.validate().map_err(|_| EnrollmentEncodingError)?;
         Ok(grant)
+    }
+
+    /// The economic genesis enrollment includes the device's network scope.
+    /// The same signed input commits its device key, chosen scope and expiry.
+    /// The founder also receives the local NOVOCHAT scope from the same action.
+    pub fn economic_device_grants(
+        &self,
+        device_public_key: &[u8],
+        founder: bool,
+    ) -> Result<Vec<ApplicationGrantIntentV1>> {
+        use crate::uca_application::{novochat_application_id_v1, APPLICATION_GRANT_NO_EXPIRY};
+
+        let declared = self.first_grant()?;
+        let owner = &self.registration;
+        let identity = owner.identity.clone();
+        let network = ApplicationGrantSelectorV1::novonet_self_device(
+            owner.chain_id,
+            owner.genesis,
+            identity.clone(),
+            device_public_key,
+        );
+        let mut grants = vec![declared.clone()];
+        if declared.selector != network {
+            grants.push(ApplicationGrantIntentV1 {
+                selector: network,
+                action: ApplicationGrantActionV1::Authorize {
+                    not_before_height: owner.valid_from_height,
+                    expires_at_height: APPLICATION_GRANT_NO_EXPIRY,
+                },
+                ..declared.clone()
+            });
+        }
+        if founder || declared.selector.application == novochat_application_id_v1() {
+            let chat = ApplicationGrantSelectorV1::novochat_self_device(
+                owner.chain_id,
+                owner.genesis,
+                identity,
+                device_public_key,
+            );
+            if declared.selector != chat {
+                grants.push(ApplicationGrantIntentV1 {
+                    selector: chat,
+                    ..declared
+                });
+            }
+        }
+        for grant in &grants {
+            grant.validate().map_err(|_| EnrollmentEncodingError)?;
+        }
+        Ok(grants)
     }
 
     fn encoded(&self) -> Result<Vec<u8>> {

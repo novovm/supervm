@@ -1,0 +1,274 @@
+use super::*;
+use crate::native_pipeline::{
+    pipeline::test_fee_policy,
+    service::config::economic_genesis_protocol_commitment,
+    state::tree::{empty_root, read_state_value, stage_state_update, StateNodeReader},
+};
+use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
+use novovm_exec::{
+    pq_signature::{AoemMldsaParameterSet, MldsaKeyPair, MldsaRuntime},
+    AoemExecOpenOptions,
+};
+use novovm_protocol::{
+    native_economics::{
+        SignedEnrollmentSponsorV1, ENROLLMENT_RECEIVING_CONTEXT, ENROLLMENT_SPONSOR_CONTEXT,
+    },
+    native_query::UcaIdentityIdV1,
+    uca_application::ApplicationGrantSelectorV1,
+    uca_enrollment::{
+        SignedUcaFirstEnrollmentV1, UcaFirstEnrollmentIntentV1, FIRST_ENROLLMENT_DEVICE_CONTEXT,
+        FIRST_ENROLLMENT_ROOT_CONTEXT,
+    },
+    uca_spend::spend_key_ref_v1,
+};
+use std::path::Path;
+
+const CHAIN: u64 = 37;
+const GENESIS: NodeHash = [7; 32];
+const HEIGHT: u64 = 10_002;
+const TREASURY: AccountId = AccountId::Bytes20([5; 20]);
+
+#[derive(Default)]
+struct Nodes(BTreeMap<NodeHash, Vec<u8>>);
+
+impl StateNodeReader for Nodes {
+    fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
+        Ok(self.0.get(hash).cloned())
+    }
+}
+
+#[test]
+#[ignore = "requires AOEM ML-DSA; uses an isolated state at the reward cutoff"]
+fn funded_sponsor_and_scanned_voucher_debit_once_after_reward_cutoff() -> Result<()> {
+    let path = std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY").context("AOEM runtime path")?;
+    let runtime = AoemExecFacade::open(Path::new(&path), AoemExecOpenOptions::default())?;
+    let signer = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+    let coupon = signer.generate_keypair()?;
+    let payer = signer.generate_keypair()?;
+    let coupon_account = AccountId::Bytes20([9; 20]);
+    let payer_account = AccountId::Bytes20([10; 20]);
+
+    let mut ledger = NativeEconomicStateV1::genesis(TREASURY, 0);
+    for _ in 0..10_000 {
+        ledger.apply_enrollment(EnrollmentFeeSource::Reward)?;
+    }
+    let accrued = ledger.identity_fees_atoms;
+    let mut state = vec![
+        StateChange::Put {
+            key: FounderReceivingRecordV1::state_key(CHAIN, &GENESIS),
+            value: postcard::to_allocvec(&FounderReceivingRecordV1 {
+                account: AccountId::Bytes20([19; 20]),
+                asset_key_ref: spend_key_ref_v1(&signer.generate_keypair()?.public_key)?,
+                enrollment_request_hash: [6; 32],
+            })?,
+        },
+        StateChange::Put {
+            key: NativeEconomicStateV1::STATE_KEY.to_vec(),
+            value: postcard::to_allocvec(&ledger)?,
+        },
+        StateChange::Put {
+            key: balance_key(&account(TREASURY)?),
+            value: accrued.to_le_bytes().to_vec(),
+        },
+    ];
+    for (id, key, amount) in [
+        (coupon_account, &coupon, UCA_FEE_ATOMS),
+        (payer_account, &payer, 2 * UCA_FEE_ATOMS),
+    ] {
+        state.extend(account_record_changes(
+            CHAIN,
+            &GENESIS,
+            &AssetAccountAuthorityV2 {
+                account: id.as_bytes().to_vec(),
+                asset: NATIVE_NOV_ASSET,
+                active: true,
+                current_spend_epoch: 1,
+                management_key_ref: spend_key_ref_v1(&key.public_key)?,
+                recovery_key_ref: None,
+            },
+        )?);
+        state.push(StateChange::Put {
+            key: balance_key(&account(id)?),
+            value: amount.to_le_bytes().to_vec(),
+        });
+    }
+    let initial = stage_state_update(&Nodes::default(), empty_root(), &state)?;
+    let mut nodes = Nodes(initial.nodes().clone());
+    let policy = test_fee_policy();
+    let context = BatchContext {
+        chain_id: CHAIN,
+        genesis_config_commitment: GENESIS,
+        protocol_commitment: economic_genesis_protocol_commitment(),
+        business_program: founder_enrollment_program_id(),
+        semantic_version: FOUNDER_ENROLLMENT_SEMANTIC_VERSION,
+        effect_contract: founder_enrollment_effect_contract(&policy)?,
+        parent_block_hash: [2; 32],
+        parent_height: HEIGHT - 1,
+        parent_state_root: initial.root(),
+        parent_receipt_root: [3; 32],
+        parent_state_version: HEIGHT - 1,
+        receipt_codec: founder_enrollment_receipt_codec(),
+        height: HEIGHT,
+        slot: HEIGHT,
+        timestamp_unix_ms: 23,
+    };
+    let voucher = encode_signed(
+        &signer,
+        &coupon,
+        coupon_account,
+        EnrollmentSponsorKind::Voucher,
+    )?;
+    let replay = encode_signed(
+        &signer,
+        &coupon,
+        coupon_account,
+        EnrollmentSponsorKind::Voucher,
+    )?;
+    let sponsored = encode_signed(
+        &signer,
+        &payer,
+        payer_account,
+        EnrollmentSponsorKind::Direct,
+    )?;
+    let execute = |raws| -> Result<ExecutedRegistration> {
+        let plan = super::super::origin_batch::OriginPlan::prepare(
+            raws,
+            context,
+            &policy,
+            PlanBudget {
+                transactions: 4,
+                transaction_bytes: 8192,
+                body_bytes: 128 * 1024,
+                access_keys: 4 * ROW_KEYS,
+            },
+            &runtime,
+            None,
+        )?;
+        let budget = CaptureBudget {
+            keys: 4 * ROW_KEYS,
+            nodes: 8192,
+            bytes: 4 * 1024 * 1024,
+        };
+        let (mut capture, rows) = plan.begin_capture(budget)?;
+        loop {
+            use crate::native_pipeline::state::frontier::CaptureStep;
+            match capture.advance(256)? {
+                CaptureStep::Complete => break,
+                CaptureStep::More => (),
+                CaptureStep::NeedRead => {
+                    let keys = capture.next_request()?.context("missing capture reads")?;
+                    capture.accept(
+                        keys.iter()
+                            .map(|key| nodes.read_node(key))
+                            .collect::<Result<_>>()?,
+                    )?;
+                }
+            }
+        }
+        rows.finish(capture.finish()?).execute()
+    };
+
+    let error = execute(vec![voucher.clone(), replay])
+        .err()
+        .context("voucher was reused in one block")?;
+    assert!(
+        error.to_string().contains("nonce"),
+        "unexpected error {error:#}"
+    );
+    let accepted = execute(vec![voucher, sponsored])?;
+    assert_eq!(accepted.receipts.len(), 2);
+    let update = accepted.effects.update();
+    nodes.0.extend(update.nodes().clone());
+    let root = update.root();
+    for (id, expected) in [
+        (coupon_account, 0),
+        (payer_account, UCA_FEE_ATOMS),
+        (TREASURY, accrued + 2 * UCA_FEE_ATOMS),
+    ] {
+        let value = read_state_value(&nodes, root, &balance_key(&account(id)?))?
+            .context("missing resulting balance")?;
+        assert_eq!(value, expected.to_le_bytes());
+    }
+    let value = read_state_value(&nodes, root, NativeEconomicStateV1::STATE_KEY)?
+        .context("missing economic ledger")?;
+    let result: NativeEconomicStateV1 = postcard::from_bytes(&value)?;
+    assert_eq!(result.issued_atoms, ledger.issued_atoms);
+    assert_eq!(result.nonfounder_count, 10_002);
+    assert_eq!(result.identity_fees_atoms, accrued + 2 * UCA_FEE_ATOMS);
+    println!("Native cutoff execution rejected a reused voucher and credited both paid fees to treasury without minting");
+    Ok(())
+}
+
+fn encode_signed(
+    signer: &MldsaRuntime,
+    sponsor: &MldsaKeyPair,
+    payer: AccountId,
+    kind: EnrollmentSponsorKind,
+) -> Result<Vec<u8>> {
+    let root = signer.generate_keypair()?;
+    let device = signer.generate_keypair()?;
+    let wallet = signer.generate_keypair()?;
+    let key_ref = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &root.public_key);
+    let identity = UcaIdentityIdV1::new(
+        &novovm_exec::uca_registration::registration_identity_from_key_ref(&key_ref),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let mut first = SignedUcaFirstEnrollmentV1 {
+        intent: UcaFirstEnrollmentIntentV1 {
+            registration: UcaRegistrationIntentV1 {
+                chain_id: CHAIN,
+                genesis: GENESIS,
+                identity: identity.clone(),
+                primary_key_ref: key_ref.as_slice().try_into()?,
+                valid_from_height: HEIGHT,
+                valid_until_height: HEIGHT + 1,
+            },
+            device_scope: ApplicationGrantSelectorV1::novonet_self_device(
+                CHAIN,
+                GENESIS,
+                identity,
+                &device.public_key,
+            ),
+            expires_at_height: 0,
+        },
+        root_public_key: root.public_key.clone(),
+        device_public_key: device.public_key.clone(),
+        root_signature: Vec::new(),
+        device_signature: Vec::new(),
+    };
+    let sign = |key: &MldsaKeyPair, message: &[u8], context: &[u8]| -> Result<Vec<u8>> {
+        Ok(signer.sign(&key.public_key, &key.expanded_secret_key, message, context)?)
+    };
+    let binding = SignedEconomicEnrollmentV1::binding(&first, &wallet.public_key, None)?;
+    let message = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, TREASURY)?;
+    first.root_signature = sign(&root, &message, FIRST_ENROLLMENT_ROOT_CONTEXT)?;
+    first.device_signature = sign(&device, &message, FIRST_ENROLLMENT_DEVICE_CONTEXT)?;
+    let fee = EnrollmentSponsorIntent {
+        kind,
+        payer,
+        payer_key_ref: spend_key_ref_v1(&sponsor.public_key)?,
+        authorization_epoch: 1,
+        nonce: 0,
+    };
+    Ok(SignedEconomicEnrollmentV1 {
+        first_enrollment: first.encode()?,
+        treasury_account: TREASURY,
+        founder_asset_account: None,
+        receiving_signature: sign(
+            &wallet,
+            &binding.signing_bytes()?,
+            ENROLLMENT_RECEIVING_CONTEXT,
+        )?,
+        receiving_public_key: wallet.public_key,
+        sponsor: Some(SignedEnrollmentSponsorV1 {
+            signature: sign(
+                sponsor,
+                &fee.signing_bytes(&binding)?,
+                ENROLLMENT_SPONSOR_CONTEXT,
+            )?,
+            public_key: sponsor.public_key.clone(),
+            intent: fee,
+        }),
+    }
+    .encode()?)
+}

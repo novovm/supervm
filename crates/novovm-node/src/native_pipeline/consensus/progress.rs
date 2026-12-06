@@ -187,6 +187,7 @@ fn collector_limits_with_future_custody(
 /// or an explicit retry/error; take_message is NOT delivery acknowledgement.
 pub struct RoundProgress {
     pub(super) business_schedule: Option<Arc<BusinessSchedule>>,
+    native_genesis_timestamp_ms: Option<u64>,
     journal: ValidatorJournal,
     domain: MessageDomain,
     owner: Arc<()>,
@@ -252,6 +253,7 @@ impl RoundProgress {
             collector: VoteCollector::new(context, validators, journal.round(), vote_limits)?,
             pacemaker: Pacemaker::new(timeouts)?,
             business_schedule: pipeline.business_schedule.clone(),
+            native_genesis_timestamp_ms: None,
             journal,
             domain,
             owner: pipeline.owner_identity(),
@@ -302,13 +304,19 @@ impl RoundProgress {
             .bind_to(&self.owner)
             .ok()
     }
+    pub(crate) fn with_native_genesis_timestamp(mut self, timestamp_ms: u64) -> Self {
+        self.native_genesis_timestamp_ms = Some(timestamp_ms);
+        self
+    }
+
     pub(super) fn parent_timestamp_ms(&self) -> Option<u64> {
         let parent = self.parent();
         if parent.height == 0 {
             return self
                 .business_schedule
                 .as_ref()
-                .map(|schedule| schedule.genesis_timestamp_ms);
+                .map(|schedule| schedule.genesis_timestamp_ms)
+                .or(self.native_genesis_timestamp_ms);
         }
         self.journal
             .head_record()

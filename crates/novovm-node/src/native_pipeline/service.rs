@@ -688,7 +688,7 @@ fn native_business_template(
         .uca_initialization
         .as_ref()
         .is_some_and(config::uca_genesis::UcaInitializationConfigV2::application_authority_enabled);
-    Ok(BatchContext {
+    let mut template = BatchContext {
         chain_id: config.genesis.chain_id,
         genesis_config_commitment: config.genesis.genesis_config_commitment,
         protocol_commitment: config.genesis.protocol_commitment,
@@ -726,7 +726,16 @@ fn native_business_template(
         height: 1,
         slot: 0,
         timestamp_unix_ms: config.genesis.timestamp_unix_ms,
-    })
+    };
+    if config.genesis.protocol_commitment == config::economic_genesis_protocol_commitment() {
+        use super::business::uca_registration as enrollment;
+        template.business_program = enrollment::founder_enrollment_program_id();
+        template.semantic_version = enrollment::FOUNDER_ENROLLMENT_SEMANTIC_VERSION;
+        template.effect_contract =
+            enrollment::founder_enrollment_effect_contract(&config.genesis.policy)?;
+        template.receipt_codec = enrollment::founder_enrollment_receipt_codec();
+    }
+    Ok(template)
 }
 
 fn native_business_schedule(
@@ -797,6 +806,13 @@ fn open_native_progress(
             round_increment: Duration::from_secs(1),
         },
     )
+    .map(|progress| {
+        if super::business::uca_registration::supports_founder_enrollment(template) {
+            progress.with_native_genesis_timestamp(config.genesis.timestamp_unix_ms)
+        } else {
+            progress
+        }
+    })
 }
 
 fn start_native(

@@ -7,10 +7,19 @@
 //! schedules expiry checks or drops the store. A record is opaque ciphertext:
 //! neither ownership nor a receipt proves the enclosed address/identity valid.
 //! No record, slot capability, owner, digest or instance is exposed by Debug.
-use crate::product_overlay::MLDSA65_PUBLIC_KEY_BYTES;
+use crate::{
+    product_overlay::MLDSA65_PUBLIC_KEY_BYTES,
+    service_concurrency::{ServiceConcurrencyV1, ServiceRequestBodyPermitV1},
+};
+use novovm_protocol::uca_number::ProofPositionV2;
 use rand::seq::IteratorRandom;
 use sha2::{Digest, Sha256};
-use std::time::{Duration, Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound::{Excluded, Included},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use thiserror::Error;
 
 pub const RENDEZVOUS_MAX_CIPHERTEXT_BYTES_V1: usize = 4096;
@@ -87,18 +96,55 @@ struct Entry {
     digest: [u8; 32],
     expires_at: Instant,
     ciphertext: Option<Box<[u8]>>,
-    public_read_key: Option<Box<[u8]>>,
+    publisher_key: Option<Box<[u8]>>,
 }
 
 impl Entry {
     fn live_bytes(&self) -> usize {
         self.ciphertext.as_ref().map_or(0, |body| body.len())
-            + self.public_read_key.as_ref().map_or(0, |key| key.len())
+            + self.publisher_key.as_ref().map_or(0, |key| key.len())
     }
 
     fn retire(&mut self) {
         self.ciphertext = None;
-        self.public_read_key = None;
+        self.publisher_key = None;
+    }
+}
+
+type UcaLocatorKey = (ProofPositionV2, [u8; 32]);
+
+struct UcaLocatorEntry {
+    revision: u64,
+    digest: [u8; 32],
+    expires_at: Instant,
+    live: Option<(Box<[u8]>, Box<[u8]>)>,
+    // Retained revisions stay charged until the directory instance rotates.
+    _memory: ServiceRequestBodyPermitV1,
+}
+
+#[derive(Default)]
+struct UcaLocatorDirectory {
+    resources: Option<Arc<ServiceConcurrencyV1>>,
+    entries: BTreeMap<UcaLocatorKey, UcaLocatorEntry>,
+    expiry: BTreeSet<(Instant, UcaLocatorKey)>,
+    live_bytes: usize,
+}
+
+impl UcaLocatorDirectory {
+    fn expire(&mut self, now: Instant) {
+        while let Some(&(deadline, key)) = self.expiry.first() {
+            if deadline > now {
+                break;
+            }
+            self.expiry.pop_first();
+            if let Some((publisher, payload)) = self
+                .entries
+                .get_mut(&key)
+                .and_then(|entry| entry.live.take())
+            {
+                self.live_bytes -= publisher.len() + payload.len();
+            }
+        }
     }
 }
 
@@ -121,10 +167,29 @@ pub struct RendezvousStoreV1 {
     last_now: Instant,
     terminal: Option<RendezvousErrorV1>,
     entries: Vec<Entry>,
+    uca: UcaLocatorDirectory,
 }
 
 impl RendezvousStoreV1 {
     pub fn new(instance: [u8; 32], expires_at: Instant) -> Result<Self, RendezvousErrorV1> {
+        Self::with_resources(instance, expires_at, None)
+    }
+
+    /// The native directory shares adaptive retained-memory admission with the
+    /// carrier. Existing private rendezvous retains its original contract.
+    pub fn with_service_resources(
+        instance: [u8; 32],
+        expires_at: Instant,
+        resources: Arc<ServiceConcurrencyV1>,
+    ) -> Result<Self, RendezvousErrorV1> {
+        Self::with_resources(instance, expires_at, Some(resources))
+    }
+
+    fn with_resources(
+        instance: [u8; 32],
+        expires_at: Instant,
+        resources: Option<Arc<ServiceConcurrencyV1>>,
+    ) -> Result<Self, RendezvousErrorV1> {
         let now = Instant::now();
         if instance == [0; 32]
             || expires_at <= now
@@ -142,6 +207,10 @@ impl RendezvousStoreV1 {
             last_now: now,
             terminal: None,
             entries,
+            uca: UcaLocatorDirectory {
+                resources,
+                ..UcaLocatorDirectory::default()
+            },
         })
     }
 
@@ -207,13 +276,149 @@ impl RendezvousStoreV1 {
         )
     }
 
+    /// A directory must check the owner's current NOVONET device grant before
+    /// adding this signed locator. Each authorized device has its own lease.
+    pub(crate) fn put_uca_locator_v2(
+        &mut self,
+        publisher: &[u8],
+        address: ProofPositionV2,
+        revision: u64,
+        ttl: Duration,
+        bytes: Vec<u8>,
+        now: Instant,
+    ) -> Result<RendezvousReceiptV1, RendezvousErrorV1> {
+        self.observe(now)?;
+        if address.proof_index != ProofPositionV2::IDENTITY || address.block_height == 0 {
+            return Err(RendezvousErrorV1::InvalidCapability);
+        }
+        if revision == 0
+            || ttl.is_zero()
+            || ttl > RENDEZVOUS_MAX_TTL_V1
+            || bytes.is_empty()
+            || bytes.len() > RENDEZVOUS_MAX_CIPHERTEXT_BYTES_V1
+        {
+            return Err(RendezvousErrorV1::InvalidRecord);
+        }
+        let key = (address, publisher_id(publisher)?);
+        let digest = Sha256::digest(&bytes).into();
+        if let Some(prior) = self.uca.entries.get(&key) {
+            if prior.revision > revision {
+                return Err(RendezvousErrorV1::StaleRevision);
+            }
+            if prior.revision == revision {
+                let (key, ciphertext) = prior
+                    .live
+                    .as_ref()
+                    .ok_or(RendezvousErrorV1::RetiredRevision)?;
+                if prior.digest != digest
+                    || key.as_ref() != publisher
+                    || ciphertext.as_ref() != bytes.as_slice()
+                {
+                    return Err(RendezvousErrorV1::Conflict);
+                }
+                return Ok(RendezvousReceiptV1 {
+                    revision,
+                    digest,
+                    remaining_ttl_ms: remaining_ms(prior.expires_at, now),
+                });
+            }
+        }
+        let expires_at = now
+            .checked_add(ttl)
+            .ok_or(RendezvousErrorV1::InvalidRecord)?
+            .min(self.expires_at);
+        let memory = self
+            .uca
+            .resources
+            .as_ref()
+            .ok_or(RendezvousErrorV1::InvalidInstance)?
+            .try_reserve_request_body(
+                publisher.len()
+                    + bytes.len()
+                    + std::mem::size_of::<(UcaLocatorKey, UcaLocatorEntry)>()
+                    + std::mem::size_of::<(Instant, UcaLocatorKey)>(),
+            )
+            .ok_or(RendezvousErrorV1::LiveQuota)?;
+        let payload = Some((
+            copy_bounded(publisher)?.into_boxed_slice(),
+            copy_bounded(&bytes)?.into_boxed_slice(),
+        ));
+        let entry = UcaLocatorEntry {
+            revision,
+            digest,
+            expires_at,
+            live: payload,
+            _memory: memory,
+        };
+        if let Some(prior) = self.uca.entries.insert(key, entry) {
+            self.uca.expiry.remove(&(prior.expires_at, key));
+            if let Some((publisher, payload)) = prior.live {
+                self.uca.live_bytes -= publisher.len() + payload.len();
+            }
+        }
+        self.uca.live_bytes += publisher.len() + bytes.len();
+        self.uca.expiry.insert((expires_at, key));
+        Ok(RendezvousReceiptV1 {
+            revision,
+            digest,
+            remaining_ttl_ms: remaining_ms(expires_at, now),
+        })
+    }
+
+    pub(crate) fn uca_locator_v2(
+        &mut self,
+        publisher: &[u8],
+        address: ProofPositionV2,
+        now: Instant,
+    ) -> Result<Option<RendezvousRecordV1>, RendezvousErrorV1> {
+        self.observe(now)?;
+        let key = (address, publisher_id(publisher)?);
+        let Some(entry) = self.uca.entries.get(&key) else {
+            return Ok(None);
+        };
+        let Some((_, bytes)) = &entry.live else {
+            return Ok(None);
+        };
+        let remaining_ttl_ms = remaining_ms(entry.expires_at, now);
+        if remaining_ttl_ms == 0 {
+            return Ok(None);
+        }
+        Ok(Some(RendezvousRecordV1 {
+            revision: entry.revision,
+            digest: entry.digest,
+            ciphertext: copy_bounded(bytes)?,
+            remaining_ttl_ms,
+        }))
+    }
+
+    /// Enumerate devices of a single UCA using an ordered opaque key cursor.
+    pub(crate) fn next_uca_locator_key_v2(
+        &mut self,
+        address: ProofPositionV2,
+        after: [u8; 32],
+        now: Instant,
+    ) -> Result<Option<Vec<u8>>, RendezvousErrorV1> {
+        self.observe(now)?;
+        self.uca
+            .entries
+            .range((Excluded((address, after)), Included((address, [255; 32]))))
+            .find_map(|(_, entry)| {
+                entry
+                    .live
+                    .as_ref()
+                    .filter(|_| remaining_ms(entry.expires_at, now) > 0)
+                    .map(|(publisher, _)| copy_bounded(publisher))
+            })
+            .transpose()
+    }
+
     fn put_hashed(
         &mut self,
         (owner, slot_hash): ([u8; 32], [u8; 32]),
         revision: u64,
         ttl: Duration,
         ciphertext: Vec<u8>,
-        public_read_key: Option<&[u8]>,
+        publisher_key: Option<&[u8]>,
         now: Instant,
     ) -> Result<RendezvousReceiptV1, RendezvousErrorV1> {
         if owner == [0; 32] {
@@ -285,7 +490,7 @@ impl RendezvousStoreV1 {
             .live_bytes
             .checked_sub(old_size)
             .and_then(|value| {
-                value.checked_add(ciphertext.len() + public_read_key.map_or(0, <[u8]>::len))
+                value.checked_add(ciphertext.len() + publisher_key.map_or(0, <[u8]>::len))
             })
             .ok_or(RendezvousErrorV1::CounterExhausted)?;
         if live_records > RENDEZVOUS_MAX_LIVE_RECORDS_V1
@@ -307,7 +512,7 @@ impl RendezvousStoreV1 {
             digest,
             expires_at,
             ciphertext: Some(payload),
-            public_read_key: public_read_key
+            publisher_key: publisher_key
                 .map(copy_bounded)
                 .transpose()?
                 .map(Vec::into_boxed_slice),
@@ -365,7 +570,7 @@ impl RendezvousStoreV1 {
         self.entries
             .iter()
             .filter(|entry| remaining_ms(entry.expires_at, now) > 0)
-            .filter_map(|entry| entry.public_read_key.as_deref())
+            .filter_map(|entry| entry.publisher_key.as_deref())
             .choose(&mut rand::thread_rng())
             .map(copy_bounded)
             .transpose()
@@ -421,7 +626,11 @@ impl RendezvousStoreV1 {
 
     pub fn stats(&mut self, now: Instant) -> Result<RendezvousStatsV1, RendezvousErrorV1> {
         self.observe(now)?;
-        self.usage()
+        let mut usage = self.usage()?;
+        usage.live_bytes += self.uca.live_bytes;
+        usage.live_records += self.uca.expiry.len();
+        usage.retained_slots += self.uca.entries.len();
+        Ok(usage)
     }
 
     fn slot_hash(&self, slot: [u8; 32]) -> Result<[u8; 32], RendezvousErrorV1> {
@@ -471,12 +680,16 @@ impl RendezvousStoreV1 {
         };
         if let Some(error) = failure {
             self.terminal = Some(error);
+            self.uca.entries.clear();
+            self.uca.expiry.clear();
+            self.uca.live_bytes = 0;
             for entry in &mut self.entries {
                 entry.retire();
             }
             return Err(error);
         }
         self.last_now = now;
+        self.uca.expire(now);
         for entry in &mut self.entries {
             if now >= entry.expires_at {
                 entry.retire();
@@ -534,6 +747,95 @@ fn receipt(entry: &Entry, now: Instant) -> RendezvousReceiptV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uca_directory_uses_shared_memory_and_retains_each_device_revision() {
+        let resources = ServiceConcurrencyV1::from_host();
+        let mut directory = RendezvousStoreV1::with_service_resources(
+            [1; 32],
+            Instant::now() + Duration::from_secs(60),
+            resources.clone(),
+        )
+        .unwrap();
+        let now = Instant::now();
+        let address = ProofPositionV2 {
+            block_height: 14,
+            transaction_index: 2,
+            proof_index: 0,
+        };
+        let other = ProofPositionV2 {
+            transaction_index: 3,
+            ..address
+        };
+        let key = |byte| vec![byte; MLDSA65_PUBLIC_KEY_BYTES];
+        let devices = RENDEZVOUS_MAX_LIVE_RECORDS_V1 + 1;
+        for byte in 1..=u8::try_from(devices).unwrap() {
+            directory
+                .put_uca_locator_v2(
+                    &key(byte),
+                    address,
+                    1,
+                    Duration::from_secs(5),
+                    vec![byte],
+                    now,
+                )
+                .unwrap();
+        }
+        assert_eq!(directory.stats(now).unwrap().live_records, devices);
+        assert!(directory.sample_public_read_key_v1(now).unwrap().is_none());
+        assert!(directory
+            .next_uca_locator_key_v2(other, [0; 32], now)
+            .unwrap()
+            .is_none());
+        directory
+            .put_uca_locator_v2(&key(1), address, 2, Duration::from_secs(5), vec![99], now)
+            .unwrap();
+        let mut count = 0;
+        let mut after = [0; 32];
+        while let Some(publisher) = directory
+            .next_uca_locator_key_v2(address, after, now)
+            .unwrap()
+        {
+            after = publisher_id(&publisher).unwrap();
+            count += 1;
+        }
+        assert_eq!(count, devices);
+        assert_eq!(
+            directory
+                .put_uca_locator_v2(&key(1), address, 1, Duration::from_secs(5), vec![1], now)
+                .err(),
+            Some(RendezvousErrorV1::StaleRevision),
+        );
+        assert_eq!(
+            directory
+                .uca_locator_v2(&key(1), address, now)
+                .unwrap()
+                .unwrap()
+                .ciphertext,
+            vec![99]
+        );
+        let expired = now + Duration::from_secs(6);
+        assert!(directory
+            .next_uca_locator_key_v2(address, [0; 32], expired)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            directory
+                .put_uca_locator_v2(
+                    &key(1),
+                    address,
+                    2,
+                    Duration::from_secs(5),
+                    vec![99],
+                    expired
+                )
+                .err(),
+            Some(RendezvousErrorV1::RetiredRevision),
+        );
+        assert!(resources.snapshot().reserved_bytes > 0);
+        drop(directory);
+        assert_eq!(resources.snapshot().reserved_bytes, 0);
+    }
 
     #[test]
     fn public_read_sample_requires_a_live_opt_in_and_shares_the_byte_budget() {

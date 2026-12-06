@@ -64,7 +64,15 @@ fn evidence(
     authority: &mut InstalledUcaAuthority,
     selector: ApplicationGrantSelectorV1,
 ) -> Result<AdmissionEvidence> {
+    let address = authority
+        .uses_uca_proof_positions()
+        .then(|| authority.resolve_uca_identity(&selector.identity))
+        .transpose()?;
     let (review, proof) = authority.prove_current_device(selector)?;
+    ensure!(
+        address.is_none_or(|address| address.certified_height == review.height.get()),
+        "NOVONET UCA address changed while proving the current device"
+    );
     let UcaAuthorityClaimV1::DeviceGrant { selector, revision } = review.claim else {
         anyhow::bail!("NOVONET authority produced a different claim");
     };
@@ -136,6 +144,25 @@ impl NetworkUcaAdmission {
     pub(crate) async fn wait_for_successor(&self, height: u64) {
         let mut observed = self.observed_height.subscribe();
         let _ = observed.wait_for(|current| *current != height).await;
+    }
+
+    pub(crate) fn locator_address(
+        &self,
+        (chain, genesis, _): (u64, [u8; 32], [u8; 32]),
+        key: &[u8],
+    ) -> Result<novovm_protocol::uca_number::ProofPositionV2> {
+        let mut authority = InstalledUcaAuthority::open(&self.profile, &self.profile_sha256)?;
+        let address = authority.resolve_uca_identity(&self.policy.identity)?;
+        let selector = self_device_selector(chain, genesis, address.identity, key);
+        let grant = authority.read_current_device_grant(selector.clone())?;
+        ensure!(
+            grant.height == address.certified_height
+                && grant.state_root == address.state_root
+                && grant.height == self.current_height()?
+                && grant.permits_device_at_observed_height(&selector, grant.revision),
+            "local NOVONET locator device grant is inactive or under a different state"
+        );
+        Ok(address.position)
     }
 
     pub(crate) fn prove_devices(

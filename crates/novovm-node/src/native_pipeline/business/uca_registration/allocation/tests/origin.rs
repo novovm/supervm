@@ -296,7 +296,7 @@ fn atomic_first_enrollment_rolls_back_grant_conflicts_and_preserves_both_number_
     let transferred = input.encode_witness(budget)?;
     let verified =
         OwnedStateInput::from_witness(finalized, first_grant.declarations(), &transferred, budget)?;
-    first_grant.verify_first_enrollment_grant(&verified, &proof)?;
+    first_grant.verify_first_enrollment_grant(&verified, &proof.intent().first_grant()?, proof.height())?;
     let access = IdentityAccessV1::new(
         CHAIN,
         &GENESIS,

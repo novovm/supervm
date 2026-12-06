@@ -120,8 +120,8 @@ impl NumberPolicy {
         number: &str,
     ) -> Result<crate::native_pipeline::proof::uca_authority::UcaAuthorityStatementV1> {
         use crate::native_pipeline::proof::uca_authority::UcaAuthorityClaimV1;
-        use novovm_protocol::uca_number::UcaOriginV1;
-        let origin = number.parse::<UcaOriginV1>()?;
+        use novovm_protocol::uca_number::parse_identity_number;
+        let origin = parse_identity_number(number)?;
         let proof = read_bounded(
             &self.proof_directory.join(format!("{origin}.proof")),
             1024 * 1024,
@@ -133,6 +133,10 @@ impl NumberPolicy {
                 &self.profile_sha256,
             )?),
         };
+        ensure!(
+            authority.uses_uca_proof_positions() == number.starts_with('3'),
+            "UCA number format differs from the installed chain protocol"
+        );
         let review = UcaAuthorityReviewV1 {
             height: view.height.try_into()?,
             max_age_ms: None,

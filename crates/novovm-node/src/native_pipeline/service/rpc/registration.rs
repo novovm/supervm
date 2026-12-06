@@ -2,6 +2,7 @@
 use super::*;
 use crate::native_pipeline::{
     business::uca_registration,
+    consensus::business_activation::matches_configured,
     pipeline::{PipelineTicket, Submission},
 };
 use novovm_protocol::{
@@ -207,6 +208,11 @@ impl RpcLifecycle {
         );
         let (intent, command) = decode_registration_intake(raw)?;
         ensure!(
+            uca_registration::is_economic_enrollment_profile(&context)
+                == novovm_protocol::native_economics::is_economic_enrollment(raw),
+            "paid enrollment requires the economic command under the active rules"
+        );
+        ensure!(
             intent.chain_id == vote.chain_id && intent.genesis == vote.genesis_config_commitment,
             "registration command not valid for the current chain"
         );
@@ -281,7 +287,11 @@ impl RpcLifecycle {
     fn registration_batch_rows(&self) -> usize {
         let height = self.node.controller.context().height;
         let context = self.node.business_context(height);
-        let row_keys = if uca_registration::supports_first_enrollment(&context) {
+        let row_keys = if uca_registration::supports_founder_enrollment(&context) {
+            uca_registration::origin_batch::FOUNDER_ENROLLMENT_ROW_KEYS
+        } else if uca_registration::supports_paid_enrollment(&context) {
+            uca_registration::paid_enrollment::ROW_KEYS
+        } else if uca_registration::supports_first_enrollment(&context) {
             uca_registration::origin_batch::FIRST_ENROLLMENT_ROW_KEYS
         } else {
             uca_registration::ORIGIN_REGISTRATION_ROW_KEYS
@@ -308,7 +318,8 @@ impl RpcLifecycle {
             source: None,
         };
         let may_offer = self.offered != Some(position) && self.node.controller.is_local_leader()?;
-        let batch = uca_registration::supports_origin_registration(&context);
+        let batch = uca_registration::supports_origin_registration(&context)
+            && !uca_registration::supports_founder_enrollment(&context);
         if batch {
             self.poll_registration_group(context, vote, parent, now)?;
         }
@@ -460,12 +471,12 @@ impl RpcLifecycle {
             entry.ticket.is_some()
                 || (!(entry.group_eligible || verified_at_parent)
                     && entry.valid_until_height > vote.height)
-        }) || !self
-            .node
-            .pipeline
-            .business_schedule
-            .as_ref()
-            .is_some_and(|schedule| schedule.matches(&context, vote, parent))
+        }) || !matches_configured(
+            self.node.pipeline.business_schedule.as_deref(),
+            &context,
+            vote,
+            parent,
+        )
         {
             return Ok(());
         }
@@ -568,12 +579,12 @@ impl RpcLifecycle {
             return Ok(true);
         }
         if !*may_verify
-            || !self
-                .node
-                .pipeline
-                .business_schedule
-                .as_ref()
-                .is_some_and(|schedule| schedule.matches(&context, vote, parent))
+            || !matches_configured(
+                self.node.pipeline.business_schedule.as_deref(),
+                &context,
+                vote,
+                parent,
+            )
         {
             return Ok(false);
         }

@@ -118,6 +118,7 @@ fn connect(
             .business_activation
             .as_ref()
             .is_some_and(|bundle| bundle.activation.next.semantic_version == 8)
+            || config.genesis.protocol_commitment == config::economic_genesis_protocol_commitment()
         {
             native_decode_limits(config.batch_size, true)
         } else {
@@ -566,7 +567,23 @@ enum FixtureFlow {
     Origin,
     #[cfg(feature = "iroh-transport")]
     FirstEnrollment,
+    #[cfg(feature = "iroh-transport")]
+    FounderEnrollment,
     Pressure,
+}
+
+#[cfg(feature = "iroh-transport")]
+#[test]
+#[ignore = "requires qualified AOEM and four loopback native validators"]
+fn actual_economic_founder_first_block_and_receiving_proof() -> Result<()> {
+    run_native_uca_service_fixture_with_versioned(
+        false,
+        None,
+        None,
+        false,
+        false,
+        FixtureFlow::FounderEnrollment,
+    )
 }
 
 impl FixtureFlow {
@@ -603,6 +620,10 @@ fn run_native_uca_service_fixture_with_versioned(
     flow: FixtureFlow,
 ) -> Result<()> {
     let application_mode = flow == FixtureFlow::ApplicationV3;
+    #[cfg(feature = "iroh-transport")]
+    let founder_enrollment = flow == FixtureFlow::FounderEnrollment;
+    #[cfg(not(feature = "iroh-transport"))]
+    let founder_enrollment = false;
     let library = PathBuf::from(
         std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY")
             .context("explicit trusted library required")?,
@@ -652,7 +673,7 @@ fn run_native_uca_service_fixture_with_versioned(
             Ok((pair.public_key, pair.expanded_secret_key))
         })
         .collect::<Result<Vec<_>>>()?;
-    let manifest = UcaGenesisManifestV2 {
+    let mut manifest = UcaGenesisManifestV2 {
         genesis: GenesisConfig {
             chain_id: 781,
             validator_epoch: 1,
@@ -721,6 +742,23 @@ fn run_native_uca_service_fixture_with_versioned(
             })
             .collect::<Result<Vec<_>>>()?,
     };
+    if founder_enrollment {
+        use novovm_protocol::native_economics::GENESIS_ALLOCATION_ATOMS;
+        manifest.genesis.protocol_commitment = config::economic_genesis_protocol_commitment();
+        manifest.genesis.timestamp_unix_ms = wall_ms()?;
+        for allocation in &mut manifest.genesis.allocations {
+            allocation.amount = GENESIS_ALLOCATION_ATOMS.to_string();
+        }
+        let key_ref = novovm_adapter_api::uca_key_binding::derive_primary_key_ref_from_binding_v1(
+            novovm_adapter_api::UcaKeyAlgo::Mldsa65,
+            &keys[4].0,
+        );
+        manifest.identities[0].uca_id =
+            novovm_exec::uca_registration::registration_identity_from_key_ref(&key_ref);
+        manifest.accounts.truncate(1);
+        manifest.accounts[0].uca_id = manifest.identities[0].uca_id.clone();
+        manifest.accounts[0].grants.clear();
+    }
     let version = if application_mode { 3 } else { 2 };
     let domain = manifest.signing_domain_for_version(version)?;
     let approval_keys = keys
@@ -843,6 +881,10 @@ fn run_native_uca_service_fixture_with_versioned(
         .iter()
         .map(|config| connect(config, validators.clone(), client_identity.clone()))
         .collect::<Result<Vec<_>>>()?;
+    #[cfg(feature = "iroh-transport")]
+    if founder_enrollment {
+        return application::run_founder(&runtime, &configs, &keys, nodes, clients);
+    }
     if application_mode {
         return application::run(
             &runtime,

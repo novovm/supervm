@@ -2,10 +2,15 @@
 use super::*;
 use crate::native_pipeline::{
     business::{
+        quoted_transfer::Account,
+        record_pages,
         uca_application::ApplicationGrantAccessV1,
         uca_identity::IdentityAccessV1,
         uca_number::{identity_origin_key, origin_identity_key},
+        uca_registration::{origin_batch::initial_device_grants, paid_enrollment},
+        uca_spend_state::read_account_authority_with,
     },
+    service::config::uca_genesis::GenesisFounderAuthorityV1,
     state::{
         frontier::{CaptureBudget, DeclaredAccess, OwnedStateInput},
         tree::{read_state_value, StateNodeReader},
@@ -13,15 +18,26 @@ use crate::native_pipeline::{
 };
 use novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1;
 use novovm_protocol::{
-    uca_application::ApplicationGrantSelectorV1, uca_enrollment::SignedUcaFirstEnrollmentV1,
-    uca_number::UcaOriginV1,
+    native_economics::{
+        is_economic_enrollment, FounderReceivingRecordV1, NativeEconomicStateV1,
+        SignedEconomicEnrollmentV1, FOUNDER_RECEIVING_POSITION, FOUNDER_UCA_ORIGIN,
+    },
+    native_query::{AccountId, UcaIdentityIdV1},
+    uca_application::{ApplicationGrantIntentV1, ApplicationGrantSelectorV1},
+    uca_enrollment::SignedUcaFirstEnrollmentV1,
+    uca_number::{ProofPositionV2, UcaOriginV1},
+    uca_receiving_number::UcaReceivingNumberV2,
+    uca_spend::{spend_key_ref_v1, MLDSA65_PUBLIC_KEY_BYTES},
 };
 
 const MAGIC: &[u8; 8] = b"NVUCAE01";
-const PREFIX_BYTES: usize = MAGIC.len() + 4 + 12;
+const IDENTITY_V2_MAGIC: &[u8; 8] = b"NVUCAE02";
+const RECEIVING_MAGIC: &[u8; 8] = b"NVUCAR03";
+const PAID_RECEIVING_MAGIC: &[u8; 8] = b"NVUCAR04";
+const ECONOMICS_MAGIC: &[u8; 8] = b"NVECON01";
 const BUDGET: CaptureBudget = CaptureBudget {
-    keys: 37,
-    nodes: 37 * 257,
+    keys: 41,
+    nodes: 41 * 257,
     bytes: 1024 * 1024,
 };
 const MAX_WITNESS_WIRE_BYTES: usize = BUDGET.bytes + BUDGET.nodes * 34 + BUDGET.keys * 259 + 48;
@@ -32,14 +48,299 @@ const MAX_WITNESS_WIRE_BYTES: usize = BUDGET.bytes + BUDGET.nodes * 34 + BUDGET.
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifiedFirstEnrollment {
     pub request_hash: [u8; 32],
+    pub enrollment_id: [u8; 32],
+    pub position: Option<ProofPositionV2>,
     pub origin: UcaOriginV1,
     pub number: String,
     pub block_hash: [u8; 32],
     pub state_root: [u8; 32],
     pub device_scope: ApplicationGrantSelectorV1,
+    pub initial_device_scopes: Vec<ApplicationGrantSelectorV1>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifiedFounderReceiving {
+    pub enrollment_id: [u8; 32],
+    pub position: ProofPositionV2,
+    pub owner_number: String,
+    pub receiving_number: String,
+    pub block_hash: [u8; 32],
+    pub state_root: [u8; 32],
+    pub record: FounderReceivingRecordV1,
+    pub asset_public_key: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifiedPaidReceiving {
+    pub enrollment_id: [u8; 32],
+    pub position: ProofPositionV2,
+    pub owner_number: String,
+    pub receiving_number: String,
+    pub block_hash: [u8; 32],
+    pub state_root: [u8; 32],
+    pub account: novovm_protocol::native_query::AccountId,
+    pub asset_public_key: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedUcaAddressV2 {
+    pub position: ProofPositionV2,
+    pub identity: UcaIdentityIdV1,
+    pub certified_height: u64,
+    pub state_root: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedReceivingV2 {
+    pub position: ProofPositionV2,
+    pub number: String,
+    pub account: AccountId,
+    pub public_key: Vec<u8>,
+    pub certified_height: u64,
+    pub state_root: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifiedNativeEconomics {
+    pub height: u64,
+    pub block_hash: [u8; 32],
+    pub state_root: [u8; 32],
+    pub ledger: NativeEconomicStateV1,
+    pub novochat_monthly_atoms: u128,
 }
 
 impl InstalledUcaAuthority {
+    pub fn resolve_uca_address(&self, number: &str) -> Result<ResolvedUcaAddressV2> {
+        let position: ProofPositionV2 = number.parse()?;
+        ensure!(
+            position.proof_index == ProofPositionV2::IDENTITY,
+            "expected a UCA identity number"
+        );
+        let (head, nodes) = self.current_economic_state()?;
+        self.read_uca_position(&head, &nodes, position)
+    }
+
+    pub(crate) fn resolve_uca_identity(&self, identity: &UcaIdentityIdV1) -> Result<ResolvedUcaAddressV2> {
+        let (head, nodes) = self.current_economic_state()?;
+        let (chain, genesis) = self.domain;
+        let forward = identity_origin_key(chain, &genesis, identity.as_str())?;
+        let bytes = read_state_value(&nodes, head.point.state_root, &forward)?
+            .context("device identity has no certified UCA address")?;
+        let position = ProofPositionV2::identity(UcaOriginV1::from_bytes(&bytes)?);
+        let result = self.read_uca_position(&head, &nodes, position)?;
+        ensure!(&result.identity == identity, "UCA address belongs to another identity");
+        Ok(result)
+    }
+
+    fn read_uca_position(&self, head: &AcceptedHead, nodes: &SnapshotNodes, position: ProofPositionV2) -> Result<ResolvedUcaAddressV2> {
+        let (chain, genesis) = self.domain;
+        let origin = position.transaction();
+        let reverse = origin_identity_key(chain, &genesis, origin)?;
+        let bytes = read_state_value(nodes, head.point.state_root, &reverse)?
+            .context("UCA number is not in certified state")?;
+        let identity =
+            UcaIdentityIdV1::new(std::str::from_utf8(&bytes)?).map_err(anyhow::Error::msg)?;
+        let forward = identity_origin_key(chain, &genesis, identity.as_str())?;
+        ensure!(
+            read_state_value(nodes, head.point.state_root, &forward)?.as_deref()
+                == Some(&origin.to_bytes()),
+            "certified UCA number does not map back to its identity"
+        );
+        Ok(ResolvedUcaAddressV2 {
+            position,
+            identity,
+            certified_height: head.point.height,
+            state_root: head.point.state_root,
+        })
+    }
+
+    /// Authenticate a discovered route for the intended UCA, using the existing
+    /// peer challenge and current, owner-issued device authorization.
+    pub fn verify_addressed_novonet_peer(
+        &mut self,
+        number: &str,
+        peer: &novovm_network::native_application::AuthenticatedApplicationPeerV1,
+        device_public_key: &[u8],
+        review: &UcaAuthorityReviewV1,
+        proof: &[u8],
+    ) -> Result<ResolvedUcaAddressV2> {
+        let address = self.resolve_uca_address(number)?;
+        let crate::native_pipeline::proof::uca_authority::UcaAuthorityClaimV1::DeviceGrant {
+            selector,
+            ..
+        } = &review.claim
+        else {
+            anyhow::bail!("addressed peer requires a device grant");
+        };
+        ensure!(
+            selector.identity == address.identity
+                && review.height.get() == address.certified_height,
+            "authenticated device grant does not belong to the addressed UCA at the current head"
+        );
+        let verified =
+            self.verify_novonet_application_peer(peer, device_public_key, review, proof)?;
+        ensure!(
+            verified.state_root == address.state_root,
+            "UCA address and device use different certified roots"
+        );
+        Ok(address)
+    }
+
+    pub fn resolve_receiving_number(&self, number: &str) -> Result<ResolvedReceivingV2> {
+        let number: UcaReceivingNumberV2 = number.parse()?;
+        let (head, nodes) = self.current_economic_state()?;
+        self.read_receiving_position(&head, &nodes, number.receiving())
+    }
+
+    pub fn resolve_receiving_public_key(&self, public_key: &[u8]) -> Result<ResolvedReceivingV2> {
+        let key_ref = spend_key_ref_v1(public_key)?;
+        let (head, nodes) = self.current_economic_state()?;
+        let (chain, genesis) = self.domain;
+        let root = head.point.state_root;
+        let key = paid_enrollment::receiving_key_index(chain, &genesis, &key_ref);
+        let position = match read_state_value(&nodes, root, &key)? {
+            Some(bytes) => ProofPositionV2::from_bytes(&bytes)?,
+            None => FOUNDER_RECEIVING_POSITION,
+        };
+        let record = self.read_receiving_position(&head, &nodes, position)?;
+        ensure!(
+            record.public_key == public_key,
+            "public key has no certified receiving account"
+        );
+        Ok(record)
+    }
+
+    fn current_economic_state(&self) -> Result<(AcceptedHead, SnapshotNodes)> {
+        self.require_economic_domain()?;
+        let height = self.latest_cached_height()?;
+        let header = self.local_header(height)?;
+        let policy = EvidencePolicy::Current(None);
+        let head = self.certified_head(self.domain, height, policy, &header)?;
+        self.confirm_fresh_head(head, policy, &header)?;
+        let nodes = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
+        Ok((head, nodes))
+    }
+
+    fn read_receiving_position(
+        &self,
+        head: &AcceptedHead,
+        nodes: &SnapshotNodes,
+        position: ProofPositionV2,
+    ) -> Result<ResolvedReceivingV2> {
+        ensure!(
+            position.proof_index == ProofPositionV2::RECEIVING,
+            "expected a receiving proof position"
+        );
+        let (chain, genesis) = self.domain;
+        let root = head.point.state_root;
+        let read = |key: &[u8]| read_state_value(nodes, root, key);
+        let (account, key_ref, key_prefix) = if position == FOUNDER_RECEIVING_POSITION {
+            let bytes = read(&FounderReceivingRecordV1::state_key(chain, &genesis))?
+                .context("founder receiving record is missing")?;
+            let record = FounderReceivingRecordV1::from_state(&bytes)?;
+            (
+                record.account,
+                record.asset_key_ref,
+                GenesisFounderAuthorityV1::ASSET_KEY_PREFIX.to_vec(),
+            )
+        } else {
+            let key = paid_enrollment::receiving_prefix(chain, &genesis, position.transaction());
+            let bytes = read(&key)?.context("receiving record is missing")?;
+            let record: paid_enrollment::ReceivingRecord = postcard::from_bytes(&bytes)?;
+            ensure!(
+                read(&paid_enrollment::receiving_key_index(
+                    chain,
+                    &genesis,
+                    &record.key_ref
+                ))?
+                .as_deref()
+                    == Some(&position.to_bytes()),
+                "receiving key does not map back to the proven position"
+            );
+            (
+                record.account,
+                record.key_ref,
+                paid_enrollment::public_key_prefix(&key),
+            )
+        };
+        let public_key = record_pages::read_with(read, &key_prefix, MLDSA65_PUBLIC_KEY_BYTES)?;
+        ensure!(
+            spend_key_ref_v1(&public_key)? == key_ref,
+            "receiving record key commitment differs"
+        );
+        let asset = Account::try_from(account.as_bytes()).map_err(anyhow::Error::msg)?;
+        let authority = read_account_authority_with(chain, &genesis, &asset, read)?;
+        ensure!(authority.active, "receiving account is inactive");
+        Ok(ResolvedReceivingV2 {
+            position,
+            number: UcaReceivingNumberV2::for_enrollment(position.transaction()).to_string(),
+            account,
+            public_key,
+            certified_height: head.point.height,
+            state_root: root,
+        })
+    }
+
+    pub fn prove_native_economics(&self, height: NonZeroU64) -> Result<Vec<u8>> {
+        self.require_economic_domain()?;
+        let header = self.local_header(height)?;
+        let head = self.certified_head(self.domain, height, EvidencePolicy::Historical, &header)?;
+        let nodes = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
+        let state = OwnedStateInput::capture(
+            &nodes,
+            head.point.state_root,
+            &economic_declarations(),
+            BUDGET,
+        )?;
+        decode_economic_state(&state)?;
+        encode_proof(
+            ECONOMICS_MAGIC,
+            UcaOriginV1 {
+                height: height.get(),
+                index: 0,
+            },
+            &header,
+            &state.encode_witness(BUDGET)?,
+        )
+    }
+
+    pub fn verify_native_economics(&self, wire: &[u8]) -> Result<VerifiedNativeEconomics> {
+        self.require_economic_domain()?;
+        let (point, header, witness) = decode_proof(ECONOMICS_MAGIC, wire)?;
+        ensure!(point.index == 0, "invalid economics proof selector");
+        let height = NonZeroU64::new(point.height).context("missing economic finality height")?;
+        let head = self.certified_head(self.domain, height, EvidencePolicy::Historical, header)?;
+        let state = OwnedStateInput::from_witness(
+            head.point.state_root,
+            &economic_declarations(),
+            witness,
+            BUDGET,
+        )?;
+        let ledger = decode_economic_state(&state)?;
+        self.confirm_fresh_head(head, EvidencePolicy::Historical, header)?;
+        Ok(VerifiedNativeEconomics {
+            height: point.height,
+            block_hash: head.point.block_hash,
+            state_root: head.point.state_root,
+            ledger,
+            novochat_monthly_atoms: ledger.reference_price.novochat_monthly_atoms()?,
+        })
+    }
+
+    pub fn uses_uca_proof_positions(&self) -> bool {
+        self.protocol
+            == crate::native_pipeline::service::config::economic_genesis_protocol_commitment()
+    }
+
+    fn require_economic_domain(&self) -> Result<()> {
+        ensure!(
+            self.protocol
+                == crate::native_pipeline::service::config::economic_genesis_protocol_commitment(),
+            "this chain has no native economic ledger"
+        );
+        Ok(())
+    }
+
     pub fn supports_first_enrollment_at_latest_finalized(&self) -> Result<bool> {
         let height = self.latest_cached_height()?;
         let header = self.local_header(height)?;
@@ -52,7 +353,7 @@ impl InstalledUcaAuthority {
     /// Resolve a previously submitted request using the independently verified
     /// state cache. The caller owns synchronization via the existing connection.
     pub fn first_enrollment_origin(&self, raw: &[u8]) -> Result<Option<UcaOriginV1>> {
-        let signed = SignedUcaFirstEnrollmentV1::decode(raw)?;
+        let signed = decode_first_enrollment(raw)?;
         let intent = &signed.intent.registration;
         let history = cached_header_paths(&self.cache)?;
         let (&height, path) = history
@@ -100,17 +401,24 @@ impl InstalledUcaAuthority {
         let header = self.local_header(height)?;
         let (accepted, signed) = self.checked_first_enrollment(raw, origin, &header)?;
         let nodes = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
-        let (grant, keys) = declarations(&signed.intent().device_scope, origin)?;
+        let grants = initial_device_grants(
+            signed.intent(), signed.device_public_key(),
+            self.uses_uca_proof_positions(), origin == FOUNDER_UCA_ORIGIN,
+        )?;
+        let keys = declarations(&grants, origin)?;
         let input = OwnedStateInput::capture(&nodes, accepted.point.state_root, &keys, BUDGET)?;
-        check_binding(&input, &grant, &signed, origin, Sha256::digest(raw).into())?;
+        check_binding(&input, &grants, &signed, origin, Sha256::digest(raw).into())?;
         let witness = input.encode_witness(BUDGET)?;
-        let mut wire = Vec::with_capacity(PREFIX_BYTES + header.len() + witness.len());
-        wire.extend_from_slice(MAGIC);
-        wire.extend_from_slice(&u32::try_from(header.len())?.to_be_bytes());
-        wire.extend_from_slice(&origin.to_bytes());
-        wire.extend_from_slice(&header);
-        wire.extend_from_slice(&witness);
-        Ok(wire)
+        if self.uses_uca_proof_positions() {
+            encode_position_proof(
+                IDENTITY_V2_MAGIC,
+                ProofPositionV2::identity(origin),
+                &header,
+                &witness,
+            )
+        } else {
+            encode_proof(MAGIC, origin, &header, &witness)
+        }
     }
 
     pub fn verify_first_enrollment(
@@ -118,35 +426,172 @@ impl InstalledUcaAuthority {
         raw: &[u8],
         wire: &[u8],
     ) -> Result<VerifiedFirstEnrollment> {
-        ensure!(
-            (PREFIX_BYTES..=PREFIX_BYTES + finalized_header::MAX_BYTES + MAX_WITNESS_WIRE_BYTES)
-                .contains(&wire.len())
-                && wire.starts_with(MAGIC),
-            "invalid finalized first enrollment proof envelope"
-        );
-        let length = u32::from_be_bytes(wire[8..12].try_into()?) as usize;
-        ensure!(
-            (1..=finalized_header::MAX_BYTES).contains(&length)
-                && length < wire.len() - PREFIX_BYTES,
-            "invalid first enrollment header length"
-        );
-        let origin = UcaOriginV1::from_bytes(&wire[12..PREFIX_BYTES])?;
-        let (header, witness) = wire[PREFIX_BYTES..].split_at(length);
+        let (origin, position, header, witness) = if self.uses_uca_proof_positions() {
+            let (position, header, witness) = decode_position_proof(IDENTITY_V2_MAGIC, wire)?;
+            ensure!(
+                position.proof_index == ProofPositionV2::IDENTITY,
+                "expected identity proof index 0"
+            );
+            (position.transaction(), Some(position), header, witness)
+        } else {
+            let (origin, header, witness) = decode_proof(MAGIC, wire)?;
+            (origin, None, header, witness)
+        };
         let (accepted, signed) = self.checked_first_enrollment(raw, origin, header)?;
-        let (grant, keys) = declarations(&signed.intent().device_scope, origin)?;
+        let grants = initial_device_grants(
+            signed.intent(), signed.device_public_key(),
+            self.uses_uca_proof_positions(), origin == FOUNDER_UCA_ORIGIN,
+        )?;
+        let keys = declarations(&grants, origin)?;
         let input =
             OwnedStateInput::from_witness(accepted.point.state_root, &keys, witness, BUDGET)?;
         let request_hash = Sha256::digest(raw).into();
-        check_binding(&input, &grant, &signed, origin, request_hash)?;
+        check_binding(&input, &grants, &signed, origin, request_hash)?;
         self.confirm_fresh_head(accepted, EvidencePolicy::Historical, header)?;
         Ok(VerifiedFirstEnrollment {
             request_hash,
+            enrollment_id: request_hash,
+            position,
             origin,
-            number: origin.to_string(),
+            number: position.map_or_else(|| origin.to_string(), |value| value.to_string()),
             block_hash: accepted.point.block_hash,
             state_root: accepted.point.state_root,
             device_scope: signed.intent().device_scope.clone(),
+            initial_device_scopes: grants.into_iter().map(|grant| grant.selector).collect(),
         })
+    }
+
+    pub fn prove_founder_receiving(&self, raw: &[u8]) -> Result<Vec<u8>> {
+        let header = self.local_header(NonZeroU64::MIN)?;
+        let (accepted, signed) = self.checked_founder_enrollment(raw, &header)?;
+        let (key, declarations) = founder_receiving_declarations(signed.intent())?;
+        let nodes = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
+        let state =
+            OwnedStateInput::capture(&nodes, accepted.point.state_root, &declarations, BUDGET)?;
+        check_founder_receiving(&state, &key, raw)?;
+        encode_position_proof(
+            RECEIVING_MAGIC,
+            FOUNDER_RECEIVING_POSITION,
+            &header,
+            &state.encode_witness(BUDGET)?,
+        )
+    }
+
+    pub fn verify_founder_receiving(
+        &self,
+        raw: &[u8],
+        wire: &[u8],
+    ) -> Result<VerifiedFounderReceiving> {
+        let (issuance, header, witness) = decode_position_proof(RECEIVING_MAGIC, wire)?;
+        ensure!(
+            issuance == FOUNDER_RECEIVING_POSITION,
+            "incorrect founder receiving position"
+        );
+        let (accepted, signed) = self.checked_founder_enrollment(raw, header)?;
+        let (key, declarations) = founder_receiving_declarations(signed.intent())?;
+        let state = OwnedStateInput::from_witness(
+            accepted.point.state_root,
+            &declarations,
+            witness,
+            BUDGET,
+        )?;
+        let (record, asset_public_key) = check_founder_receiving(&state, &key, raw)?;
+        self.confirm_fresh_head(accepted, EvidencePolicy::Historical, header)?;
+        Ok(VerifiedFounderReceiving {
+            enrollment_id: record.enrollment_request_hash,
+            position: issuance,
+            owner_number: ProofPositionV2::identity(FOUNDER_UCA_ORIGIN).to_string(),
+            receiving_number: UcaReceivingNumberV2::for_enrollment(FOUNDER_UCA_ORIGIN).to_string(),
+            block_hash: accepted.point.block_hash,
+            state_root: accepted.point.state_root,
+            record,
+            asset_public_key,
+        })
+    }
+
+    pub fn prove_paid_receiving(&self, raw: &[u8], origin: UcaOriginV1) -> Result<Vec<u8>> {
+        let height =
+            NonZeroU64::new(origin.height).context("missing finalized enrollment height")?;
+        let header = self.local_header(height)?;
+        let (accepted, prefix, declarations) = self.checked_paid_receiving(raw, origin, &header)?;
+        let nodes = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
+        let state =
+            OwnedStateInput::capture(&nodes, accepted.point.state_root, &declarations, BUDGET)?;
+        check_paid_receiving(&state, &prefix, raw)?;
+        encode_position_proof(
+            PAID_RECEIVING_MAGIC,
+            ProofPositionV2::receiving(origin),
+            &header,
+            &state.encode_witness(BUDGET)?,
+        )
+    }
+
+    pub fn verify_paid_receiving(&self, raw: &[u8], wire: &[u8]) -> Result<VerifiedPaidReceiving> {
+        let (position, header, witness) = decode_position_proof(PAID_RECEIVING_MAGIC, wire)?;
+        ensure!(
+            position.proof_index == ProofPositionV2::RECEIVING,
+            "expected receiving proof index 1"
+        );
+        let origin = position.transaction();
+        let (accepted, prefix, declarations) = self.checked_paid_receiving(raw, origin, header)?;
+        let state = OwnedStateInput::from_witness(
+            accepted.point.state_root,
+            &declarations,
+            witness,
+            BUDGET,
+        )?;
+        let (account, asset_public_key) = check_paid_receiving(&state, &prefix, raw)?;
+        self.confirm_fresh_head(accepted, EvidencePolicy::Historical, header)?;
+        Ok(VerifiedPaidReceiving {
+            enrollment_id: Sha256::digest(raw).into(),
+            position,
+            owner_number: ProofPositionV2::identity(origin).to_string(),
+            receiving_number: UcaReceivingNumberV2::for_enrollment(origin).to_string(),
+            block_hash: accepted.point.block_hash,
+            state_root: accepted.point.state_root,
+            account,
+            asset_public_key,
+        })
+    }
+
+    fn checked_paid_receiving(
+        &self,
+        raw: &[u8],
+        origin: UcaOriginV1,
+        header: &[u8],
+    ) -> Result<(AcceptedHead, Vec<u8>, Vec<DeclaredAccess>)> {
+        ensure!(origin.height > 1 && self.protocol
+            == crate::native_pipeline::service::config::economic_genesis_protocol_commitment(),
+            "paid receiving proof requires the economic enrollment domain");
+        SignedEconomicEnrollmentV1::decode(raw)?;
+        let (head, signed) = self.checked_first_enrollment(raw, origin, header)?;
+        let registration = &signed.intent().registration;
+        let prefix =
+            paid_enrollment::receiving_prefix(registration.chain_id, &registration.genesis, origin);
+        let mut declarations = record_pages::declarations(
+            &paid_enrollment::public_key_prefix(&prefix),
+            MLDSA65_PUBLIC_KEY_BYTES,
+            false,
+        )?;
+        declarations.push(DeclaredAccess {
+            key: prefix.clone(),
+            may_put: false,
+            may_delete: false,
+        });
+        Ok((head, prefix, declarations))
+    }
+
+    fn checked_founder_enrollment(
+        &self,
+        raw: &[u8],
+        header: &[u8],
+    ) -> Result<(AcceptedHead, VerifiedUcaFirstEnrollmentV1)> {
+        ensure!(
+            self.protocol
+                == crate::native_pipeline::service::config::economic_genesis_protocol_commitment(),
+            "founder receiving proof requires the approved economic genesis domain"
+        );
+        self.checked_first_enrollment(raw, FOUNDER_UCA_ORIGIN, header)
     }
 
     fn checked_first_enrollment(
@@ -155,7 +600,7 @@ impl InstalledUcaAuthority {
         origin: UcaOriginV1,
         header: &[u8],
     ) -> Result<(AcceptedHead, VerifiedUcaFirstEnrollmentV1)> {
-        let signed = SignedUcaFirstEnrollmentV1::decode(raw)?;
+        let signed = decode_first_enrollment(raw)?;
         let chain = signed.intent.registration.chain_id;
         let genesis = signed.intent.registration.genesis;
         let height = NonZeroU64::new(origin.height)
@@ -166,11 +611,200 @@ impl InstalledUcaAuthority {
             accepted.first_enrollment && u64::from(origin.index) < accepted.transaction_count,
             "certified block does not admit the first enrollment position"
         );
-        let signed = self
-            .facade
-            .verify_first_enrollment(signed, chain, genesis, height.get())?;
+        let signed = if is_economic_enrollment(raw) {
+            self.require_economic_domain()?;
+            let payment = SignedEconomicEnrollmentV1::decode(raw)?;
+            ensure!(
+                payment.founder_asset_account.is_some() == (height.get() == 1),
+                "founder proof differs from economic enrollment mode"
+            );
+            let proof =
+                self.facade
+                    .verify_paid_first_enrollment(&payment, chain, genesis, height.get())?;
+            let (_, binding) = payment.check_shape()?;
+            paid_enrollment::PaidEnrollment::verify(&self.facade, payment, &proof, binding)?;
+            proof
+        } else {
+            self.facade
+                .verify_first_enrollment(signed, chain, genesis, height.get())?
+        };
         Ok((accepted, signed))
     }
+}
+
+fn economic_declarations() -> [DeclaredAccess; 1] {
+    [DeclaredAccess {
+        key: NativeEconomicStateV1::STATE_KEY.to_vec(),
+        may_put: false,
+        may_delete: false,
+    }]
+}
+
+fn decode_economic_state(state: &OwnedStateInput) -> Result<NativeEconomicStateV1> {
+    let value = state
+        .read(NativeEconomicStateV1::STATE_KEY)?
+        .context("missing native economic ledger")?;
+    let ledger: NativeEconomicStateV1 = postcard::from_bytes(&value)?;
+    ensure!(
+        postcard::to_allocvec(&ledger)? == value,
+        "noncanonical native economic ledger"
+    );
+    Ok(ledger)
+}
+
+fn decode_first_enrollment(raw: &[u8]) -> Result<SignedUcaFirstEnrollmentV1> {
+    if is_economic_enrollment(raw) {
+        let (first, _) = SignedEconomicEnrollmentV1::decode(raw)?.check_shape()?;
+        Ok(first)
+    } else {
+        Ok(SignedUcaFirstEnrollmentV1::decode(raw)?)
+    }
+}
+
+fn check_paid_receiving(
+    state: &OwnedStateInput,
+    prefix: &[u8],
+    raw: &[u8],
+) -> Result<(novovm_protocol::native_query::AccountId, Vec<u8>)> {
+    let value = state
+        .read(prefix)?
+        .context("certified receiving account is missing")?;
+    let record: paid_enrollment::ReceivingRecord = postcard::from_bytes(&value)?;
+    let signed = SignedEconomicEnrollmentV1::decode(raw)?;
+    let (_, binding) = signed.check_shape()?;
+    let public_key = record_pages::read_with(
+        |key| state.read(key),
+        &paid_enrollment::public_key_prefix(prefix),
+        MLDSA65_PUBLIC_KEY_BYTES,
+    )?;
+    let request_hash: [u8; 32] = Sha256::digest(raw).into();
+    ensure!(
+        record.enrollment_hash == request_hash
+            && record.account == binding.receiving_account()?
+            && record.key_ref == binding.receiving_key_ref
+            && public_key == signed.receiving_public_key
+            && spend_key_ref_v1(&public_key)? == record.key_ref,
+        "certified receiving credential does not match the enrollment"
+    );
+    Ok((record.account, public_key))
+}
+
+fn founder_receiving_declarations(
+    intent: &novovm_protocol::uca_enrollment::UcaFirstEnrollmentIntentV1,
+) -> Result<(Vec<u8>, Vec<DeclaredAccess>)> {
+    let key = FounderReceivingRecordV1::state_key(
+        intent.registration.chain_id,
+        &intent.registration.genesis,
+    );
+    let mut declarations = record_pages::declarations(
+        GenesisFounderAuthorityV1::ASSET_KEY_PREFIX,
+        MLDSA65_PUBLIC_KEY_BYTES,
+        false,
+    )?;
+    declarations.push(DeclaredAccess {
+        key: key.clone(),
+        may_put: false,
+        may_delete: false,
+    });
+    Ok((key, declarations))
+}
+
+fn check_founder_receiving(
+    state: &OwnedStateInput,
+    key: &[u8],
+    raw: &[u8],
+) -> Result<(FounderReceivingRecordV1, Vec<u8>)> {
+    let value = state
+        .read(key)?
+        .context("certified founder receiving credential is missing")?;
+    let record = FounderReceivingRecordV1::from_state(&value)?;
+    let request_hash: [u8; 32] = Sha256::digest(raw).into();
+    ensure!(
+        record.enrollment_request_hash == request_hash,
+        "founder receiving credential differs from the signed UCA enrollment"
+    );
+    let asset_public_key = record_pages::read_with(
+        |page| {
+            state
+                .read(page)
+                .map(|value| value.map(|bytes| bytes.to_vec()))
+        },
+        GenesisFounderAuthorityV1::ASSET_KEY_PREFIX,
+        MLDSA65_PUBLIC_KEY_BYTES,
+    )?;
+    ensure!(
+        spend_key_ref_v1(&asset_public_key)? == record.asset_key_ref,
+        "certified founder receiving public key differs from its record"
+    );
+    Ok((record, asset_public_key))
+}
+
+fn encode_proof(
+    magic: &[u8; 8],
+    origin: UcaOriginV1,
+    header: &[u8],
+    witness: &[u8],
+) -> Result<Vec<u8>> {
+    encode_proof_bytes(magic, &origin.to_bytes(), header, witness)
+}
+
+fn encode_position_proof(
+    magic: &[u8; 8],
+    position: ProofPositionV2,
+    header: &[u8],
+    witness: &[u8],
+) -> Result<Vec<u8>> {
+    encode_proof_bytes(magic, &position.to_bytes(), header, witness)
+}
+
+fn encode_proof_bytes(
+    magic: &[u8; 8],
+    position: &[u8],
+    header: &[u8],
+    witness: &[u8],
+) -> Result<Vec<u8>> {
+    let mut wire =
+        Vec::with_capacity(magic.len() + 4 + position.len() + header.len() + witness.len());
+    wire.extend_from_slice(magic);
+    wire.extend_from_slice(&u32::try_from(header.len())?.to_be_bytes());
+    wire.extend_from_slice(position);
+    wire.extend_from_slice(header);
+    wire.extend_from_slice(witness);
+    Ok(wire)
+}
+
+fn decode_proof<'a>(magic: &[u8; 8], wire: &'a [u8]) -> Result<(UcaOriginV1, &'a [u8], &'a [u8])> {
+    let (position, header, witness) = decode_proof_bytes(magic, wire, 12)?;
+    Ok((UcaOriginV1::from_bytes(position)?, header, witness))
+}
+
+fn decode_position_proof<'a>(
+    magic: &[u8; 8],
+    wire: &'a [u8],
+) -> Result<(ProofPositionV2, &'a [u8], &'a [u8])> {
+    let (position, header, witness) = decode_proof_bytes(magic, wire, 13)?;
+    Ok((ProofPositionV2::from_bytes(position)?, header, witness))
+}
+
+fn decode_proof_bytes<'a>(
+    magic: &[u8; 8],
+    wire: &'a [u8],
+    position_bytes: usize,
+) -> Result<(&'a [u8], &'a [u8], &'a [u8])> {
+    let prefix = magic.len() + 4 + position_bytes;
+    ensure!(
+        (prefix..=prefix + finalized_header::MAX_BYTES + MAX_WITNESS_WIRE_BYTES)
+            .contains(&wire.len())
+            && wire.starts_with(magic),
+        "invalid finalized enrollment proof envelope"
+    );
+    let length = u32::from_be_bytes(wire[8..12].try_into()?) as usize;
+    ensure!(
+        (1..=finalized_header::MAX_BYTES).contains(&length) && length < wire.len() - prefix,
+        "invalid enrollment proof header length"
+    );
+    let (header, witness) = wire[prefix..].split_at(length);
+    Ok((&wire[12..prefix], header, witness))
 }
 
 fn read_origin(
@@ -184,11 +818,16 @@ fn read_origin(
 }
 
 fn declarations(
-    scope: &ApplicationGrantSelectorV1,
+    grants: &[ApplicationGrantIntentV1],
     origin: UcaOriginV1,
-) -> Result<(ApplicationGrantAccessV1, Vec<DeclaredAccess>)> {
-    let grant = ApplicationGrantAccessV1::new(scope.clone())?;
-    let mut keys = grant.declarations().to_vec();
+) -> Result<Vec<DeclaredAccess>> {
+    let scope = &grants.first().context("missing signed enrollment scope")?.selector;
+    let mut keys = Vec::new();
+    for intent in grants {
+        keys.extend_from_slice(ApplicationGrantAccessV1::new(intent.selector.clone())?.declarations());
+    }
+    keys.sort_by(|a, b| a.key.cmp(&b.key));
+    keys.dedup_by(|a, b| a.key == b.key);
     for key in [
         identity_origin_key(scope.chain_id, &scope.genesis, scope.identity.as_str())?,
         origin_identity_key(scope.chain_id, &scope.genesis, origin)?,
@@ -199,12 +838,12 @@ fn declarations(
             may_delete: false,
         });
     }
-    Ok((grant, keys))
+    Ok(keys)
 }
 
 fn check_binding(
     input: &OwnedStateInput,
-    grant: &ApplicationGrantAccessV1,
+    grants: &[ApplicationGrantIntentV1],
     signed: &VerifiedUcaFirstEnrollmentV1,
     origin: UcaOriginV1,
     request_hash: [u8; 32],
@@ -213,7 +852,10 @@ fn check_binding(
     let id = intent.identity.as_str();
     let identity = IdentityAccessV1::new(intent.chain_id, &intent.genesis, id)?;
     identity.verify_first_enrollment_binding(input, signed.root_public_key(), request_hash)?;
-    grant.verify_first_enrollment_grant(input, signed)?;
+    for intent in grants {
+        ApplicationGrantAccessV1::new(intent.selector.clone())?
+            .verify_first_enrollment_grant(input, intent, signed.height())?;
+    }
     ensure!(
         input
             .read(&identity_origin_key(intent.chain_id, &intent.genesis, id)?)?

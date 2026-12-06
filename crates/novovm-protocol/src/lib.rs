@@ -12,6 +12,7 @@ pub mod evm_block_access_list;
 pub mod ids;
 pub mod messages;
 pub mod native_arithmetic;
+pub mod native_economics;
 pub mod native_nonce;
 pub mod native_parent_nonce;
 pub mod native_query;

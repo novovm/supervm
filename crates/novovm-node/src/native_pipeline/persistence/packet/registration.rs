@@ -2,6 +2,7 @@
 use super::*;
 use crate::native_pipeline::business::uca_registration as business;
 use novovm_protocol::{
+    native_economics::{is_economic_enrollment, SignedEconomicEnrollmentV1},
     uca_enrollment::{is_first_enrollment, SignedUcaFirstEnrollmentV1},
     uca_number::UcaOriginV1,
     uca_registration::{RegistrationCommand, SignedUcaRegistrationV1},
@@ -58,16 +59,32 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
         "origin archive command/receipt count mismatch"
     );
     let context = plan.context();
+    let founder = business::supports_founder_enrollment(context);
+    let paid = business::supports_paid_enrollment(context);
+    if founder {
+        ensure!(
+            context.height == 1 && receipts.len() == 1,
+            "founder archive requires one command at height one"
+        );
+    }
     let mut unique = business::origin_batch::UniqueOrigins::default();
     let mut expected = Vec::new();
     for (index, actual) in receipts.iter().enumerate() {
         let raw = plan.canonical_transaction(index)?;
-        if is_first_enrollment(&raw) {
+        if is_first_enrollment(&raw) || is_economic_enrollment(&raw) {
             ensure!(
                 business::supports_first_enrollment(context),
                 "first enrollment rules are not active"
             );
-            let signed = SignedUcaFirstEnrollmentV1::decode(&raw)?;
+            ensure!((paid || founder) == is_economic_enrollment(&raw), "incorrect enrollment wire for certified rules");
+            let (signed, payment) = if paid || founder {
+                let economic = SignedEconomicEnrollmentV1::decode(&raw)?;
+                ensure!(economic.founder_asset_account.is_some() == founder, "archive founder payment mode differs");
+                let (first, binding) = economic.check_shape()?;
+                (first, Some((economic, binding)))
+            } else {
+                (SignedUcaFirstEnrollmentV1::decode(&raw)?, None)
+            };
             let origin = UcaOriginV1 {
                 height: context.height,
                 index: u32::try_from(index)?,
@@ -81,7 +98,8 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
             unique.insert(&signed.intent.registration, origin)?;
             ensure!(
                 *actual
-                    == business::origin_batch::first_enrollment_receipt(
+                    == business::origin_batch::enrollment_receipt(
+                        context,
                         Sha256::digest(&raw).into(),
                         Sha256::digest(transcript).into(),
                         signed.intent.device_scope.grant_id()?,
@@ -90,11 +108,17 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
                 "receipt does not bind the exact first enrollment command and its scope"
             );
             expected.extend(business::origin_batch::first_enrollment_declarations(
-                &signed.intent,
-                origin,
+                &signed.intent, &signed.device_public_key, origin, paid || founder, founder,
             )?);
+            if founder {
+                expected.extend(business::origin_batch::founder_declarations(context));
+            }
+            if let Some((payment, binding)) = payment.filter(|_| paid) {
+                expected.extend(business::paid_enrollment::declarations(context, &payment, &binding, origin)?);
+            }
             continue;
         }
+        ensure!(!founder && !paid, "economic archive requires its signed enrollment wire");
         let (signed, command) = SignedUcaRegistrationV1::decode_command(&raw)?;
         let origin = match command {
             RegistrationCommand::Register => {
@@ -140,6 +164,9 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
             command,
             origin,
         )?);
+    }
+    if paid {
+        business::paid_enrollment::merge_access(&mut expected);
     }
     validate_access(plan, &mut expected)
 }

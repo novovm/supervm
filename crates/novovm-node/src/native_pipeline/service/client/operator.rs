@@ -361,7 +361,7 @@ fn proposal_view(
 }
 
 // Local presentation only. Never round or narrow monetary u128s through f64/u64.
-fn answer_view(answer: Answer) -> Value {
+fn answer_view(answer: Answer, proof_positions: bool) -> Value {
     use native_query::AssetState;
     match answer {
         Answer::Status(status) => json!({"Status":status}),
@@ -376,7 +376,12 @@ fn answer_view(answer: Answer) -> Value {
             identity,
             origin,
         }) => {
-            json!({"UcaOrigin":{"Present":{"state_root":state_root,"height":height,"identity":identity,"origin":origin,"uca_number":origin.to_string()}}})
+            let number = if proof_positions {
+                novovm_protocol::uca_number::ProofPositionV2::identity(origin).to_string()
+            } else {
+                origin.to_string()
+            };
+            json!({"UcaOrigin":{"Present":{"state_root":state_root,"height":height,"identity":identity,"origin":origin,"uca_number":number}}})
         }
         Answer::UcaOriginMaterial(material) => json!({"UcaOriginMaterial":material}),
         Answer::UcaOrigin(state) => json!({"UcaOrigin": state}),
@@ -483,13 +488,18 @@ fn operation(action: &str, input: Option<&Path>) -> Result<Operation> {
 
 fn read_registration_command(path: &Path, codec: DecodeLimits) -> Result<Vec<u8>> {
     use novovm_protocol::{uca_enrollment as enrollment, uca_registration as legacy};
-    let maximum = legacy::MAX_ORIGIN_CLAIM_BYTES.max(enrollment::MAX_FIRST_ENROLLMENT_BYTES);
+    use novovm_protocol::native_economics;
+    let maximum = legacy::MAX_ORIGIN_CLAIM_BYTES
+        .max(enrollment::MAX_FIRST_ENROLLMENT_BYTES)
+        .max(native_economics::MAX_ECONOMIC_ENROLLMENT_BYTES);
     let raw = read_bounded(path, codec.body_bytes.min(maximum))?;
     ensure!(
         raw.len() <= codec.transaction_bytes
             || legacy::is_origin_claim(&raw) && raw.len() <= legacy::MAX_ORIGIN_CLAIM_BYTES
             || enrollment::is_first_enrollment(&raw)
-                && raw.len() <= enrollment::MAX_FIRST_ENROLLMENT_BYTES,
+                && raw.len() <= enrollment::MAX_FIRST_ENROLLMENT_BYTES
+            || native_economics::is_economic_enrollment(&raw)
+                && raw.len() <= native_economics::MAX_ECONOMIC_ENROLLMENT_BYTES,
         "registration exceeds its command row limit"
     );
     enrollment::decode_registration_intake(&raw)?;
@@ -652,7 +662,7 @@ fn run_connected(
             } else {
                 authority::query(&mut client, selector, deadline)?
             };
-            let mut view = json!({"kind":"node_observation", "answer":answer_view(answer),
+            let mut view = json!({"kind":"node_observation", "answer":answer_view(answer, config.protocol == crate::native_pipeline::service::config::economic_genesis_protocol_commitment()),
                 "independently_verified_finality":false});
             if let Some((height, round, hash)) = coordinates {
                 view["selector"] = json!({"height":height,"round":round,
@@ -783,7 +793,7 @@ mod tests {
             amount: u128::MAX,
             state_root: [1; 32],
             height: 1,
-        })));
+        })), false);
         assert_eq!(balance["NovBalance"]["amount"], text);
         let receipt = receipt_view(native_query::ReceiptState::Finalized {
             success: true,
@@ -814,7 +824,7 @@ mod tests {
                 payer_balance: u128::MAX,
                 recipient_balance: u128::MAX,
             }),
-        )));
+        )), false);
         for field in [
             "max_debit_per_intent",
             "remaining_debit_budget",

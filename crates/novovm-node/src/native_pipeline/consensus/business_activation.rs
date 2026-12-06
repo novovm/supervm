@@ -559,6 +559,10 @@ pub(crate) fn matches_configured(
 ) -> bool {
     schedule.map_or_else(
         || {
+            if uca_registration::is_economic_enrollment_profile(candidate) {
+                return candidate.height == context.height
+                    && parent.height.checked_add(1) == Some(candidate.height);
+            }
             !uca_registration::is_profile(candidate)
                 && !crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(
                     candidate,

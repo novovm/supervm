@@ -554,7 +554,9 @@ fn raw_intake_row_fits(row: &[u8], limits: DecodeLimits) -> bool {
             || (novovm_protocol::uca_registration::is_origin_claim(row)
                 && row.len() <= novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES)
             || (novovm_protocol::uca_enrollment::is_first_enrollment(row)
-                && row.len() <= novovm_protocol::uca_enrollment::MAX_FIRST_ENROLLMENT_BYTES))
+                && row.len() <= novovm_protocol::uca_enrollment::MAX_FIRST_ENROLLMENT_BYTES)
+            || (novovm_protocol::native_economics::is_economic_enrollment(row)
+                && row.len() <= novovm_protocol::native_economics::MAX_ECONOMIC_ENROLLMENT_BYTES))
 }
 
 fn body_row_fits(row: &[u8], context: &BatchContext, limits: DecodeLimits) -> bool {

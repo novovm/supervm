@@ -178,6 +178,19 @@ impl RpcLifecycle {
         }
     }
 
+    pub(crate) fn answer_locator_authority_query(
+        &mut self,
+        query: &Query,
+        now: Instant,
+    ) -> Result<Answer> {
+        match query {
+            Query::UcaOrigin { .. } | Query::UcaApplicationGrant { .. } => {
+                self.answer_native_query(query, now)
+            }
+            _ => Ok(Answer::Error(QueryError::Unavailable)),
+        }
+    }
+
     fn answer_authenticated_query(
         &mut self,
         query: &Query,

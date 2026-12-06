@@ -81,6 +81,113 @@ impl FromStr for UcaOriginV1 {
     }
 }
 
+/// One logical proof inside a finalized transaction. The transaction index
+/// always identifies an actual row in the certified block body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProofPositionV2 {
+    pub block_height: u64,
+    pub transaction_index: u32,
+    pub proof_index: u8,
+}
+
+impl ProofPositionV2 {
+    pub const IDENTITY: u8 = 0;
+    pub const RECEIVING: u8 = 1;
+
+    pub const fn identity(transaction: UcaOriginV1) -> Self {
+        Self::at(transaction, Self::IDENTITY)
+    }
+
+    pub const fn receiving(transaction: UcaOriginV1) -> Self {
+        Self::at(transaction, Self::RECEIVING)
+    }
+
+    const fn at(transaction: UcaOriginV1, proof_index: u8) -> Self {
+        Self {
+            block_height: transaction.height,
+            transaction_index: transaction.index,
+            proof_index,
+        }
+    }
+
+    pub const fn transaction(self) -> UcaOriginV1 {
+        UcaOriginV1 {
+            height: self.block_height,
+            index: self.transaction_index,
+        }
+    }
+
+    pub fn to_bytes(self) -> [u8; 13] {
+        let mut bytes = [0; 13];
+        bytes[..12].copy_from_slice(&self.transaction().to_bytes());
+        bytes[12] = self.proof_index;
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, InvalidUcaNumber> {
+        let bytes: &[u8; 13] = bytes.try_into().map_err(|_| InvalidUcaNumber)?;
+        let origin = UcaOriginV1::from_bytes(&bytes[..12])?;
+        match bytes[12] {
+            Self::IDENTITY => Ok(Self::identity(origin)),
+            Self::RECEIVING => Ok(Self::receiving(origin)),
+            _ => Err(InvalidUcaNumber),
+        }
+    }
+}
+
+// 3 | two-digit transaction-index width | height | transaction index | proof index.
+// The leading namespace is disjoint from legacy UCA and receiving numbers.
+impl fmt::Display for ProofPositionV2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let width = self.transaction_index.checked_ilog10().unwrap_or(0) + 1;
+        write!(
+            f,
+            "3{width:02}{}{}{}",
+            self.block_height, self.transaction_index, self.proof_index
+        )
+    }
+}
+
+impl FromStr for ProofPositionV2 {
+    type Err = InvalidUcaNumber;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if !(6..=34).contains(&text.len()) || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(InvalidUcaNumber);
+        }
+        let digits = text.strip_prefix('3').ok_or(InvalidUcaNumber)?;
+        let width = digits[..2].parse::<usize>().map_err(|_| InvalidUcaNumber)?;
+        let body = &digits[2..digits.len() - 1];
+        if !(1..=10).contains(&width) || body.len() <= width {
+            return Err(InvalidUcaNumber);
+        }
+        let (height, transaction) = body.split_at(body.len() - width);
+        let origin = UcaOriginV1 {
+            height: height.parse().map_err(|_| InvalidUcaNumber)?,
+            index: transaction.parse().map_err(|_| InvalidUcaNumber)?,
+        };
+        let position = Self::at(origin, digits.as_bytes()[digits.len() - 1] - b'0');
+        if !matches!(position.proof_index, Self::IDENTITY | Self::RECEIVING)
+            || position.to_string() != text
+        {
+            return Err(InvalidUcaNumber);
+        }
+        Ok(position)
+    }
+}
+
+/// Compatibility decoding is used only where a chain can serve both number formats.
+pub fn parse_identity_number(number: &str) -> Result<UcaOriginV1, InvalidUcaNumber> {
+    if number.starts_with('3') {
+        let position = number.parse::<ProofPositionV2>()?;
+        if position.proof_index != ProofPositionV2::IDENTITY {
+            return Err(InvalidUcaNumber);
+        }
+        return Ok(position.transaction());
+    }
+    number.parse()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

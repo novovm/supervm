@@ -154,6 +154,14 @@ pub fn identity_record_changes(
     record_pages::record_changes(&prefix, &postcard::to_allocvec(identity)?, 8192)
 }
 
+pub(crate) fn account_read_declarations(
+    chain: u64,
+    genesis: &NodeHash,
+    account: &Account,
+) -> Result<Vec<DeclaredAccess>> {
+    record_pages::declarations(&account_prefix(chain, genesis, account)?, ACCOUNT_BYTES, false)
+}
+
 pub(crate) fn account_write_declarations(
     chain: u64,
     genesis: &NodeHash,

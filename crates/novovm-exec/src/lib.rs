@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+pub mod economic_enrollment;
 mod ingress_codec;
 pub mod pq_signature;
 #[cfg(windows)]

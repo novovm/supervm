@@ -7,7 +7,7 @@ pub(crate) mod native_business;
 pub mod nov_privacy;
 pub mod nov_transfer_batch;
 pub mod quoted_transfer;
-mod record_pages;
+pub(crate) mod record_pages;
 pub mod uca_application;
 pub(crate) mod uca_identity;
 pub mod uca_number;

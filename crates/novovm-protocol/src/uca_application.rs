@@ -63,6 +63,22 @@ impl ApplicationGrantSelectorV1 {
         }
     }
 
+    pub fn novochat_self_device(
+        chain_id: u64,
+        genesis: [u8; 32],
+        identity: UcaIdentityIdV1,
+        device_public_key: &[u8],
+    ) -> Self {
+        Self {
+            chain_id,
+            genesis,
+            identity,
+            application: novochat_application_id_v1(),
+            service: Sha256::digest(b"NOVOVM/NOVOCHAT/self-authorized-device/v1\0").into(),
+            device: Sha256::digest(device_public_key).into(),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.chain_id == 0
             || self.genesis == [0; 32]

@@ -2484,6 +2484,7 @@ dependencies = [
  "bip39",
  "getrandom 0.2.17",
  "novovm-exec",
+ "novovm-protocol",
  "sha2 0.10.9",
  "zeroize",
 ]

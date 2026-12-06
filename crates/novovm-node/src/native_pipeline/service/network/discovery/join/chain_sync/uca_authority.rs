@@ -28,7 +28,7 @@ use super::read_snapshot::{read_cache_file, SnapshotNodes};
 mod uca_first_enrollment;
 #[path = "uca_number_proof.rs"]
 pub mod uca_number_proof;
-pub use uca_first_enrollment::VerifiedFirstEnrollment;
+pub use uca_first_enrollment::{VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics, ResolvedReceivingV2, ResolvedUcaAddressV2, VerifiedPaidReceiving};
 use uca_number_proof::PublicNumber;
 #[path = "uca_published.rs"]
 pub(in super::super) mod published;
@@ -327,6 +327,11 @@ impl InstalledUcaAuthority {
             }
         }
         Self::check_review_age(accepted, policy)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_cache_path(&self) -> &Path {
+        &self.cache
     }
 
     fn local_header(&self, height: NonZeroU64) -> Result<Vec<u8>> {

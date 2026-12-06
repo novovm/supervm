@@ -34,7 +34,7 @@ impl ApplicationGrantAccessV1 {
     pub(super) fn stage_first_enrollment_grant(
         &self,
         input: &OwnedStateInput,
-        proof: &novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1,
+        intent: &ApplicationGrantIntentV1,
     ) -> Result<Vec<StateChange>> {
         let keys = self
             .grant_declarations()
@@ -45,19 +45,20 @@ impl ApplicationGrantAccessV1 {
             input.read_many(&keys)?.iter().all(Option::is_none),
             "first enrollment grant pages already exist"
         );
-        let record = self.first_enrollment_record(proof)?;
+        let record = self.first_enrollment_record(intent)?;
         record_pages::record_changes(&self.prefix, &postcard::to_allocvec(&record)?, GRANT_BYTES)
     }
 
     pub(crate) fn verify_first_enrollment_grant(
         &self,
         input: &OwnedStateInput,
-        proof: &novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1,
+        intent: &ApplicationGrantIntentV1,
+        height: u64,
     ) -> Result<()> {
-        let observed = self.read_under_rules(input, input.parent_root(), proof.height(), true)?;
-        observed.check_at_root(input.parent_root(), proof.height(), 1)?;
+        let observed = self.read_under_rules(input, input.parent_root(), height, true)?;
+        observed.check_at_root(input.parent_root(), height, 1)?;
         ensure!(
-            observed.record == Some(self.first_enrollment_record(proof)?),
+            observed.record == Some(self.first_enrollment_record(intent)?),
             "certified first device grant does not bind the signed enrollment"
         );
         Ok(())
@@ -65,9 +66,8 @@ impl ApplicationGrantAccessV1 {
 
     fn first_enrollment_record(
         &self,
-        proof: &novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1,
+        intent: &ApplicationGrantIntentV1,
     ) -> Result<GrantRecordV1> {
-        let intent = proof.intent().first_grant()?;
         ensure!(
             intent.selector == self.selector,
             "first enrollment grant selector mismatch"

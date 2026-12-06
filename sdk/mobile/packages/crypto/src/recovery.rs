@@ -77,6 +77,107 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a pinned AOEM runtime with the production recovery semantic"]
+    fn founder_mnemonic_restores_same_public_key_and_signs() -> Result<()> {
+        use crate::AoemCrypto;
+
+        let (library, digest) = pinned_runtime()?;
+        let phrase = UcaRecoveryPhraseV1::generate()?;
+        let mut words = Zeroizing::new(String::with_capacity(24 * 9));
+        for word in phrase.words() {
+            if !words.is_empty() {
+                words.push(' ');
+            }
+            words.push_str(word);
+        }
+        let enrolled_public_key = {
+            let runtime = AoemCrypto::open(&library, digest)?;
+            runtime
+                .open_uca_recovery()?
+                .public_key(&*phrase.derive_mldsa65_seed()?)?
+        };
+        drop(phrase);
+        let runtime = AoemCrypto::open(&library, digest)?;
+        let restored = UcaRecoveryPhraseV1::parse(&words)?;
+        let recovered_seed = restored.derive_mldsa65_seed()?;
+        let mut session = runtime.open_uca_recovery()?;
+        assert_eq!(session.public_key(&recovered_seed)?, enrolled_public_key);
+        session.sign(
+            &recovered_seed,
+            &enrolled_public_key,
+            b"NOVOVM economic genesis recovery qualification",
+            b"NOVOVM/identity-and-asset/genesis-init/v3",
+        )?;
+        println!("Fresh mnemonic restored the same founder-purpose ML-DSA-65 public key in a fresh AOEM session");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a pinned AOEM runtime with the production recovery semantic"]
+    fn scanned_voucher_retains_funding_account_and_signs_only_one_fee() -> Result<()> {
+        use crate::{AoemCrypto, AoemMldsaParameterSet, EnrollmentVoucherV1};
+        use novovm_protocol::native_economics::{
+            EnrollmentAccountIntent, EnrollmentSponsorKind, ENROLLMENT_SPONSOR_CONTEXT,
+        };
+
+        let (library, digest) = pinned_runtime()?;
+        let genesis = [3; 32];
+        let runtime = AoemCrypto::open(&library, digest)?;
+        let original = EnrollmentVoucherV1::generate(17, genesis)?;
+        let funding = original.funding_target(&runtime)?;
+        let code = original.qr_payload()?;
+        drop(original);
+        assert!(EnrollmentVoucherV1::from_scanned_code(&code, 18, genesis).is_err());
+        let scanned = EnrollmentVoucherV1::from_scanned_code(&code, 17, genesis)?;
+        assert_eq!(scanned.funding_target(&runtime)?.account, funding.account);
+        let mut enrollment = EnrollmentAccountIntent {
+            founder_asset_account: None,
+            chain_id: 17,
+            genesis,
+            enrollment_intent_digest: [4; 32],
+            receiving_key_ref: [5; 32],
+        };
+        let fee = scanned.sign_fee(&runtime, &enrollment)?;
+        assert_eq!(fee.intent.kind, EnrollmentSponsorKind::Voucher);
+        assert_eq!(fee.intent.payer, funding.account);
+        assert_eq!(fee.intent.nonce, 0);
+        let verifier = runtime.mldsa(AoemMldsaParameterSet::MlDsa65)?;
+        verifier.verify(
+            &fee.public_key,
+            &fee.intent.signing_bytes(&enrollment)?,
+            ENROLLMENT_SPONSOR_CONTEXT,
+            &fee.signature,
+        )?;
+        enrollment.enrollment_intent_digest = [6; 32];
+        assert!(verifier
+            .verify(
+                &fee.public_key,
+                &fee.intent.signing_bytes(&enrollment)?,
+                ENROLLMENT_SPONSOR_CONTEXT,
+                &fee.signature,
+            )
+            .is_err());
+        println!("Scanned voucher retained the same funding account and rejected reuse of its signature for another enrollment");
+        Ok(())
+    }
+
+    fn pinned_runtime() -> Result<(std::path::PathBuf, [u8; 32])> {
+        let path = std::env::var_os("NOVOVM_AOEM_RECOVERY_LIBRARY")
+            .context("AOEM recovery library path")?;
+        let expected =
+            std::env::var("NOVOVM_AOEM_RECOVERY_SHA256").context("AOEM recovery library digest")?;
+        ensure!(
+            expected.len() == 64 && expected.is_ascii(),
+            "invalid AOEM digest length"
+        );
+        let mut digest = [0_u8; 32];
+        for (i, byte) in digest.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&expected[i * 2..i * 2 + 2], 16)?;
+        }
+        Ok((std::path::PathBuf::from(path), digest))
+    }
+
+    #[test]
     fn generated_phrase_restores_the_same_seed() -> Result<()> {
         let generated = UcaRecoveryPhraseV1::generate()?;
         let mut words = Zeroizing::new(String::with_capacity(24 * 9));

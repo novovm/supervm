@@ -199,6 +199,20 @@ pub fn protocol_commitment() -> Hash {
     hash.finalize().into()
 }
 
+/// Domain of the approved two-allocation genesis. The legacy domain remains
+/// available for independent verification of certificates already produced.
+pub fn economic_genesis_protocol_commitment() -> Hash {
+    use novovm_protocol::native_economics::{GENESIS_ALLOCATION_ATOMS, USD_MICROS_PER_DOLLAR};
+
+    let mut hash = Sha256::new();
+    hash.update(b"novovm/native-resident/economic-genesis-uca-proof-position-v2\0");
+    hash.update(b"economic-enrollment-owner-device-grants-v1\0");
+    hash.update(protocol_commitment());
+    hash.update(GENESIS_ALLOCATION_ATOMS.to_be_bytes());
+    hash.update(USD_MICROS_PER_DOLLAR.to_be_bytes());
+    hash.finalize().into()
+}
+
 impl ResidentConfig {
     pub(crate) fn historical_http_addr(&self) -> Result<Option<SocketAddr>> {
         ensure!(self.rpc_addr.is_none() || cfg!(feature = "historical-http"),
@@ -341,6 +355,11 @@ impl ResidentConfig {
                 "unconfigured native peer key"
             );
         }
+        ensure!(
+            self.genesis.protocol_commitment != economic_genesis_protocol_commitment()
+                || (self.uca_initialization.is_some() && self.business_activation.is_none()),
+            "economic genesis requires approved founder initialization and its native first-block rules"
+        );
         if let Some(initialization) = &self.uca_initialization {
             initialization.validate_manifest(&self.genesis)?;
         } else {
@@ -434,6 +453,8 @@ impl GenesisConfig {
         let (set, allocations) = self.validated_allocations()?;
         let mut initial = InitialStateBuilder::new();
         initial.extend(fee_record_changes(&self.policy, &FeeState::default())?)?;
+        initial.extend(self.economic_genesis_state()?)?;
+        initial.extend(self.economic_ledger_state()?)?;
         for (account, amount) in allocations {
             initial.extend([StateChange::Put {
                 key: balance_key(&account),
@@ -443,12 +464,57 @@ impl GenesisConfig {
         Ok((set, initial.finish()?))
     }
 
+    pub(super) fn economic_genesis_state(&self) -> Result<Option<StateChange>> {
+        use novovm_protocol::native_economics::{INITIAL_SUPPLY_ATOMS, USD_MICROS_PER_DOLLAR};
+
+        if self.protocol_commitment != economic_genesis_protocol_commitment() {
+            return Ok(None);
+        }
+        // For this protocol domain the manifest orders the founder first and
+        // the native treasury second. Both positions are signed below.
+        let [founder, treasury] = self.allocations.as_slice() else {
+            anyhow::bail!("economic genesis requires exactly two allocations");
+        };
+        let value = postcard::to_allocvec(&(
+            decode_hex(&founder.account_hex)?,
+            decode_hex(&treasury.account_hex)?,
+            INITIAL_SUPPLY_ATOMS,
+            USD_MICROS_PER_DOLLAR,
+        ))?;
+        Ok(Some(StateChange::Put {
+            key: b"novovm/native-economics/genesis/v1".to_vec(),
+            value,
+        }))
+    }
+
+    pub(super) fn economic_ledger_state(&self) -> Result<Option<StateChange>> {
+        use novovm_protocol::{native_economics::NativeEconomicStateV1, native_query::AccountId};
+
+        if self.protocol_commitment != economic_genesis_protocol_commitment() {
+            return Ok(None);
+        }
+        let [_, treasury] = self.allocations.as_slice() else {
+            anyhow::bail!("economic genesis requires exactly two allocations");
+        };
+        let bytes = decode_hex(&treasury.account_hex)?;
+        let treasury = match bytes.len() {
+            20 => AccountId::Bytes20(bytes.as_slice().try_into()?),
+            32 => AccountId::Bytes32(bytes.as_slice().try_into()?),
+            _ => anyhow::bail!("invalid native treasury account"),
+        };
+        Ok(Some(StateChange::Put {
+            key: NativeEconomicStateV1::STATE_KEY.to_vec(),
+            value: postcard::to_allocvec(&NativeEconomicStateV1::genesis(treasury, 0))?,
+        }))
+    }
+
     /// Shared pure validation for manifest commitments and actual staging.
     /// Reviewing a manifest must not construct the entire allocation tree.
     pub(super) fn validated_allocations(
         &self,
     ) -> Result<(Arc<ValidatorSet>, ValidatedGenesisAllocations)> {
-        ensure!(self.protocol_commitment == protocol_commitment(), "resident protocol pin mismatch; old V3 and arbitrary protocol domains are not accepted");
+        let economic_genesis = self.protocol_commitment == economic_genesis_protocol_commitment();
+        ensure!(economic_genesis || self.protocol_commitment == protocol_commitment(), "resident protocol pin mismatch; old V3 and arbitrary protocol domains are not accepted");
         ensure!(
             self.chain_id != 0 && self.validator_epoch != 0 && self.timestamp_unix_ms > 0,
             "invalid resident genesis domain/time"
@@ -495,7 +561,22 @@ impl GenesisConfig {
                 .context("genesis allocation supply overflow")?;
             allocations.push((account, amount));
         }
-        crate::native_pipeline::business::fixed_supply::validate_genesis_supply([supply])?;
+        if economic_genesis {
+            use novovm_protocol::native_economics::{
+                GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS,
+            };
+
+            ensure!(
+                allocations.len() == 2
+                    && supply == INITIAL_SUPPLY_ATOMS
+                    && allocations
+                        .iter()
+                        .all(|(_, amount)| *amount == GENESIS_ALLOCATION_ATOMS),
+                "economic genesis requires 100000000 NOV each for founder and treasury"
+            );
+        } else {
+            crate::native_pipeline::business::fixed_supply::validate_genesis_supply([supply])?;
+        }
         Ok((set, allocations))
     }
 }
@@ -687,6 +768,41 @@ mod tests {
         let mut old_protocol = base;
         old_protocol.protocol_commitment = [7; 32];
         assert!(old_protocol.derive_commitment().is_err());
+    }
+
+    #[test]
+    fn economic_genesis_requires_two_equal_allocations_and_binds_their_roles() {
+        use novovm_protocol::native_economics::{GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS};
+
+        let mut config = genesis();
+        config.protocol_commitment = economic_genesis_protocol_commitment();
+        config.allocations.truncate(2);
+        for allocation in &mut config.allocations {
+            allocation.amount = GENESIS_ALLOCATION_ATOMS.to_string();
+        }
+        config.genesis_config_commitment = config.derive_commitment().unwrap();
+        config.validate().unwrap();
+
+        let mut swapped = config.clone();
+        swapped.allocations.swap(0, 1);
+        assert_ne!(
+            swapped.derive_commitment().unwrap(),
+            config.genesis_config_commitment
+        );
+        assert!(swapped.validate().is_err());
+
+        let mut unequal = config.clone();
+        unequal.allocations[0].amount = (GENESIS_ALLOCATION_ATOMS - 1).to_string();
+        unequal.allocations[1].amount = (GENESIS_ALLOCATION_ATOMS + 1).to_string();
+        assert!(unequal.derive_commitment().is_err());
+
+        let mut lump_sum = config.clone();
+        lump_sum.allocations.truncate(1);
+        lump_sum.allocations[0].amount = INITIAL_SUPPLY_ATOMS.to_string();
+        assert!(lump_sum.derive_commitment().is_err());
+
+        config.protocol_commitment = protocol_commitment();
+        assert!(config.derive_commitment().is_err());
     }
 
     #[test]

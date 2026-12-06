@@ -6,8 +6,8 @@
 //! configured recovery key approves its subject and whole manifest through AOEM.
 //! A supplied manifest/hash or proof
 //! of a spending key alone is not authority to alter an existing chain.
-use super::{decode_hex, GenesisConfig};
-use crate::native_pipeline::business::direct_nov_fee::FeeState;
+use super::{decode_hex, economic_genesis_protocol_commitment, GenesisConfig};
+use crate::native_pipeline::business::{direct_nov_fee::FeeState, record_pages};
 use crate::native_pipeline::business::nov_transfer_batch::{
     balance_key, fee_record_changes, nonce_key, uca_effect_contract, uca_program_id,
     uca_receipt_codec,
@@ -31,6 +31,7 @@ use novovm_adapter_api::unified_account::{
     UcaAccount, UcaKeyAlgo, UcaKeyProofType, UcaPrimaryKeyBinding, UcaStatus,
 };
 use novovm_exec::pq_signature::AoemMldsaParameterSet;
+use novovm_exec::uca_registration::registration_identity_from_key_ref;
 use novovm_exec::AoemExecFacade;
 use novovm_protocol::uca_spend::{
     spend_key_ref_v1, AssetSpendAuthorityV3, AssetSpendIntentV3, MAX_UCA_ID_BYTES,
@@ -94,6 +95,22 @@ pub struct UcaGenesisManifestV2 {
     pub genesis: GenesisConfig,
     pub identities: Vec<UcaGenesisIdentityV2>,
     pub accounts: Vec<UcaGenesisAccountV2>,
+}
+
+/// Authority recorded at height zero. The first block must independently
+/// verify possession and publish the registry entries and device grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GenesisFounderAuthorityV1 {
+    pub identity: String,
+    pub identity_key_ref: Vec<u8>,
+    pub asset_account: Vec<u8>,
+    pub asset_key_ref: [u8; 32],
+}
+
+impl GenesisFounderAuthorityV1 {
+    pub(crate) const STATE_KEY: &'static [u8] = b"novovm/native-economics/genesis-founder/v1";
+    pub(crate) const ASSET_KEY_PREFIX: &'static [u8] =
+        b"novovm/native-economics/genesis-founder-asset-key/v1";
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -289,11 +306,46 @@ impl VerifiedUcaGenesisV2 {
 }
 
 impl UcaGenesisManifestV2 {
+    fn economic_founder_authority(&self) -> Result<Option<GenesisFounderAuthorityV1>> {
+        if self.genesis.protocol_commitment != economic_genesis_protocol_commitment() {
+            return Ok(None);
+        }
+        let ([founder_allocation, _treasury], [identity], [asset]) = (
+            self.genesis.allocations.as_slice(),
+            self.identities.as_slice(),
+            self.accounts.as_slice(),
+        ) else {
+            anyhow::bail!(
+                "economic genesis requires one pending founder and one founder asset authority"
+            );
+        };
+        ensure!(
+            asset.uca_id == identity.uca_id
+                && asset.asset_account == decode_hex(&founder_allocation.account_hex)?,
+            "genesis founder authority must control the declared founder allocation"
+        );
+        let identity_key_ref = derive_primary_key_ref_from_binding_v1(
+            UcaKeyAlgo::Mldsa65,
+            &identity.identity_public_key,
+        );
+        ensure!(
+            identity.uca_id == registration_identity_from_key_ref(&identity_key_ref),
+            "genesis founder identity must be derived from its approved ML-DSA-65 root"
+        );
+        Ok(Some(GenesisFounderAuthorityV1 {
+            identity: identity.uca_id.clone(),
+            identity_key_ref,
+            asset_account: asset.asset_account.clone(),
+            asset_key_ref: spend_key_ref_v1(&asset.management_public_key)?,
+        }))
+    }
+
     /// Compact v3 canonical commitment signed separately by EVERY identity,
     /// account-management and configured account-recovery key. Identity
     /// ownership does not replace either concrete account's approval.
     /// Proofs, the resulting root and the old claimed final pin are absent.
-    /// Input vector ordering is immaterial; all identities are unique/sorted.
+    /// Identities and account approvals are unique and sorted. The economic
+    /// genesis separately commits the ordered founder and treasury allocations.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
         ensure!(
             self.genesis.genesis_config_commitment == [0; 32]
@@ -304,6 +356,7 @@ impl UcaGenesisManifestV2 {
         // Original validator, allocation, policy and overflow validation. This
         // pure preparation neither reads nor writes an existing database.
         let (validators, allocations) = self.genesis.validated_allocations()?;
+        self.economic_founder_authority()?;
         let mut identities = BTreeMap::new();
         let mut identity_keys = BTreeSet::new();
         for identity in &self.identities {
@@ -409,6 +462,9 @@ impl UcaGenesisManifestV2 {
         }
         out.extend_from_slice(&(allocations.len() as u64).to_be_bytes());
         out.extend_from_slice(&allocation_hash.finalize());
+        if let Some(StateChange::Put { value, .. }) = self.genesis.economic_genesis_state()? {
+            append(&mut out, &value)?;
+        }
         out.extend_from_slice(&(identities.len() as u64).to_be_bytes());
         let mut identity_hash = Sha256::new();
         for identity in identities.values() {
@@ -538,6 +594,20 @@ impl UcaGenesisManifestV2 {
             &self.genesis.policy,
             &FeeState::default(),
         )?)?;
+        state.extend(self.genesis.economic_genesis_state()?)?;
+        state.extend(self.genesis.economic_ledger_state()?)?;
+        let economic_founder = self.economic_founder_authority()?;
+        if let Some(founder) = &economic_founder {
+            state.extend([StateChange::Put {
+                key: GenesisFounderAuthorityV1::STATE_KEY.to_vec(),
+                value: postcard::to_allocvec(founder)?,
+            }])?;
+            state.extend(record_pages::record_changes(
+                GenesisFounderAuthorityV1::ASSET_KEY_PREFIX,
+                &self.accounts[0].management_public_key,
+                MLDSA65_PUBLIC_KEY_BYTES,
+            )?)?;
+        }
         let mut funded = BTreeSet::new();
         for allocation in &self.genesis.allocations {
             let address = decode_hex(&allocation.account_hex)?;
@@ -548,7 +618,11 @@ impl UcaGenesisManifestV2 {
                 value: allocation.amount.parse::<u128>()?.to_le_bytes().to_vec(),
             }])?;
         }
-        for identity in &self.identities {
+        for identity in self
+            .identities
+            .iter()
+            .filter(|_| economic_founder.is_none())
+        {
             let record = UcaAccount {
                 uca_id: identity.uca_id.clone(),
                 primary_key_ref: derive_primary_key_ref_from_binding_v1(
@@ -594,12 +668,15 @@ impl UcaGenesisManifestV2 {
                 &domain,
                 &record,
             )?)?;
-            state.extend(identity_association_changes(
-                self.genesis.chain_id,
-                &domain,
-                &account.uca_id,
-                &Account::try_from(account.asset_account.as_slice()).map_err(anyhow::Error::msg)?,
-            )?)?;
+            if economic_founder.is_none() {
+                state.extend(identity_association_changes(
+                    self.genesis.chain_id,
+                    &domain,
+                    &account.uca_id,
+                    &Account::try_from(account.asset_account.as_slice())
+                        .map_err(anyhow::Error::msg)?,
+                )?)?;
+            }
             if !funded.contains(&account.asset_account) {
                 let address = Account::try_from(account.asset_account.as_slice())
                     .map_err(anyhow::Error::msg)?;
@@ -931,6 +1008,90 @@ mod tests {
             }
             assert_ne!(domain, changed.signing_domain().unwrap(), "field {field}");
         }
+    }
+
+    #[test]
+    #[ignore = "requires trusted NOVOVM_AOEM_TEST_LIBRARY and isolated genesis verification"]
+    fn economic_genesis_authenticates_the_only_founder_without_activating_a_uca() -> Result<()> {
+        use crate::native_pipeline::{
+            business::uca_identity::IdentityAccessV1,
+            service::config::test_asset_genesis::approve_manifest,
+            state::tree::{read_state_value, StateNodeReader},
+        };
+        use novovm_protocol::native_economics::GENESIS_ALLOCATION_ATOMS;
+
+        let library = std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY")
+            .context("explicit trusted AOEM library required")?;
+        let runtime = AoemExecFacade::open(
+            std::path::Path::new(&library),
+            novovm_exec::AoemExecOpenOptions::default(),
+        )?;
+        let signer = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+        let identity = signer.generate_keypair()?;
+        let wallet = signer.generate_keypair()?;
+        let identity_ref =
+            derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &identity.public_key);
+        let mut launch = manifest();
+        launch.genesis.protocol_commitment = economic_genesis_protocol_commitment();
+        launch.genesis.allocations[0].amount = GENESIS_ALLOCATION_ATOMS.to_string();
+        launch.genesis.allocations.push(GenesisAllocation {
+            account_hex: "02".repeat(20),
+            amount: GENESIS_ALLOCATION_ATOMS.to_string(),
+        });
+        launch.identities.truncate(1);
+        launch.identities[0].uca_id = registration_identity_from_key_ref(&identity_ref);
+        launch.identities[0].identity_public_key = identity.public_key.clone();
+        launch.accounts.truncate(1);
+        launch.accounts[0].uca_id = launch.identities[0].uca_id.clone();
+        launch.accounts[0].management_public_key = wallet.public_key.clone();
+        launch.accounts[0].recovery_public_key = None;
+        launch.accounts[0].grants.clear();
+
+        let approvals = approve_manifest(
+            &runtime,
+            &launch,
+            &[
+                (
+                    identity.public_key.as_slice(),
+                    identity.expanded_secret_key.as_slice(),
+                ),
+                (
+                    wallet.public_key.as_slice(),
+                    wallet.expanded_secret_key.as_slice(),
+                ),
+            ],
+        )?;
+        let domain = launch.signing_domain()?;
+        let verified = launch.compile(&runtime, domain, &approvals)?;
+        struct InitialNodes<'a>(&'a BTreeMap<NodeHash, Vec<u8>>);
+        impl StateNodeReader for InitialNodes<'_> {
+            fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
+                Ok(self.0.get(hash).cloned())
+            }
+        }
+        let reader = InitialNodes(verified.state().nodes());
+        let read = |key: &[u8]| read_state_value(&reader, verified.state().root(), key);
+        let raw_founder =
+            read(GenesisFounderAuthorityV1::STATE_KEY)?.context("missing founder authority")?;
+        let founder: GenesisFounderAuthorityV1 = postcard::from_bytes(&raw_founder)?;
+        assert_eq!(founder, launch.economic_founder_authority()?.unwrap());
+        let identity_access =
+            IdentityAccessV1::new(launch.genesis.chain_id, &domain, &founder.identity)?;
+        for page in identity_access.declarations() {
+            assert!(read(&page.key)?.is_none());
+        }
+        for allocation in &launch.genesis.allocations {
+            let account = Account::try_from(decode_hex(&allocation.account_hex)?)
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(
+                read(&balance_key(&account))?.unwrap(),
+                GENESIS_ALLOCATION_ATOMS.to_le_bytes()
+            );
+        }
+        let mut incorrect = launch.clone();
+        incorrect.genesis.allocations.swap(0, 1);
+        assert!(incorrect.signing_domain().is_err());
+        Ok(())
     }
 
     #[test]

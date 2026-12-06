@@ -6,11 +6,13 @@ use std::{fs::File, io::Read, path::Path};
 
 pub use novovm_exec::nov_payment_proof::NovPaymentProofSession;
 mod recovery;
+mod voucher;
 pub use novovm_exec::pq_signature::{
     AoemMldsaParameterSet, Mldsa65RecoverySession, MldsaKeyPair, MldsaRuntime,
 };
 pub use novovm_exec::uca_authority::UcaProofSession;
 pub use recovery::UcaRecoveryPhraseV1;
+pub use voucher::{EnrollmentVoucherV1, VoucherFundingTarget};
 
 pub struct AoemCrypto {
     facade: AoemExecFacade,

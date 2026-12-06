@@ -94,6 +94,8 @@ impl CandidateBodies {
         );
         ensure!(
             transport::native_v4_policy(&pin, &policy)?
+                || (super::super::business::uca_registration::supports_founder_enrollment(&pin)
+                    && super::super::business::uca_registration::matches_profile(&pin, &policy)?)
                 || (pin.semantic_version == SEMANTIC_VERSION
                     && ((pin.business_program == program_id()
                         && pin.receipt_codec == receipt_codec()

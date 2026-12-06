@@ -1,10 +1,18 @@
 //! Authorized UCA rendezvous on the existing NOVONET node-locator directory.
-use super::{previous_worker_sequence, staged_proof_file};
-use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
+use super::{previous_worker_sequence, staged_proof_file, NetworkUcaAdmission};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{ensure, Context, Result};
 use novovm_network::{
-    discovery_control::{encode_node_locator_v1, native_locator_id_v1},
+    discovery_control::{
+        encode_node_locator_v1, encode_uca_node_locator_v2, native_locator_id_v1,
+        uca_node_locator_id_v2,
+    },
     iroh_transport::{approved_read_relay, IrohScopeV1},
     product_directory::{sign_relay_record_v1, PeerSignedRelayRecordV1},
     product_overlay::TransportIdentity,
@@ -16,12 +24,14 @@ use crate::native_pipeline::service::network::{
         join::{
             lookup_sources, prepare_seed_candidates, read_seeds, wall_ms, InstalledLookups, Profile,
         },
-        query, Exchange, LocalLocators,
+        query, Exchange, LocalLocators, PublicReadPublication,
     },
     NetworkFailures,
 };
 
-// Existing ordinary locator RPC accepts a lease of at most 30 seconds.
+use novovm_protocol::uca_number::ProofPositionV2;
+
+// Existing directory RPC accepts a lease of at most 30 seconds.
 const DIRECTORY_LEASE_MS: u64 = 30_000;
 
 pub(super) async fn lookup_worker_route(
@@ -61,6 +71,119 @@ pub(super) async fn lookup_worker_route(
     Ok(record)
 }
 
+pub(super) async fn lookup_uca_worker_routes(
+    scope: &IrohScopeV1,
+    profile: &Profile,
+    base: &Path,
+    identity: &TransportIdentity,
+    address: ProofPositionV2,
+    budget: Duration,
+) -> Result<Vec<PeerSignedRelayRecordV1>> {
+    let [first, second] = prepare_seed_candidates(profile, identity, read_seeds(base, profile))?;
+    let pins = profile.pins();
+    let failures = Arc::new(NetworkFailures::default());
+    let started = tokio::time::Instant::now();
+    let deadline = started + budget;
+    let from_seed = |seed: Result<super::super::super::SeedCandidates>| {
+        let failures = failures.clone();
+        async move {
+            let mut discovered = Vec::new();
+            let Ok(seed) = seed else { return discovered };
+            for route in seed.routes() {
+                let mut after = [0; 32];
+                loop {
+                    let Ok(result) = query(
+                        scope,
+                        identity.clone(),
+                        route.clone(),
+                        pins,
+                        Exchange::UcaReader { address, after },
+                        Vec::new(),
+                        failures.clone(),
+                    )
+                    .await
+                    else {
+                        break;
+                    };
+                    discovered.extend(result.records.into_iter().filter(|record| {
+                        IrohServiceEndpointV1::from_record(record).is_ok_and(|carrier| {
+                            carrier.address.direct.is_empty()
+                                && !carrier.address.relays.is_empty()
+                                && carrier
+                                    .address
+                                    .relays
+                                    .iter()
+                                    .all(|relay| approved_read_relay(&profile.relays, relay))
+                        })
+                    }));
+                    let Some(next) = result.uca_continuation else {
+                        if discovered.is_empty() {
+                            break;
+                        }
+                        return discovered;
+                    };
+                    if next <= after {
+                        return discovered;
+                    }
+                    after = next;
+                }
+            }
+            discovered
+        }
+    };
+    let first = std::pin::pin!(from_seed(first));
+    let second = std::pin::pin!(from_seed(second));
+    // Keep authenticated results from the faster directory even when the
+    // other directory is offline. Spend at most the observed first lookup
+    // time on collecting additional routes after a useful response.
+    let (first, pending) = tokio::time::timeout_at(deadline, async {
+        let mut first = first;
+        let mut second = second;
+        tokio::select! {
+            ready = &mut first => (ready, second),
+            ready = &mut second => (ready, first),
+        }
+    })
+    .await
+    .context("UCA directory lookup deadline")?;
+    let now = tokio::time::Instant::now();
+    let merge = if first.is_empty() {
+        deadline
+    } else {
+        deadline.min(now + (now - started))
+    };
+    let second = tokio::time::timeout_at(merge, pending)
+        .await
+        .unwrap_or_default();
+    let mut devices: BTreeMap<Vec<u8>, PeerSignedRelayRecordV1> = BTreeMap::new();
+    let mut conflicts = BTreeSet::new();
+    for record in first.into_iter().chain(second) {
+        let key = record.relay_public_key.clone();
+        match devices.get(&key) {
+            Some(prior) if prior.sequence > record.sequence => continue,
+            Some(prior) if prior.sequence == record.sequence => {
+                if *prior != record {
+                    conflicts.insert(key);
+                }
+            }
+            _ => {
+                conflicts.remove(&key);
+                devices.insert(key, record);
+            }
+        }
+    }
+    for key in conflicts {
+        devices.remove(&key);
+    }
+    let mut devices: Vec<_> = devices.into_values().collect();
+    devices.sort_by_key(|record| std::cmp::Reverse(record.sequence));
+    ensure!(
+        !devices.is_empty(),
+        "UCA has no current signed worker locator"
+    );
+    Ok(devices)
+}
+
 pub(super) async fn publish_worker_routes(
     scope: &IrohScopeV1,
     identity: &TransportIdentity,
@@ -69,13 +192,44 @@ pub(super) async fn publish_worker_routes(
     locator_path: &Path,
     instance: [u8; 32],
     lease_ms: u64,
+    admission: Arc<NetworkUcaAdmission>,
 ) -> Result<()> {
     let pins = profile.pins();
     let lease_ms = lease_ms.min(DIRECTORY_LEASE_MS);
     let period = Duration::from_millis(lease_ms / 3);
-    let mut previous = previous_worker_sequence(locator_path, identity, pins)?;
+    let uses_uca =
+        pins.2 == crate::native_pipeline::service::config::economic_genesis_protocol_commitment();
+    let mut published: Option<(String, u64)> = None;
     let mut current = scope.service_address()?;
     loop {
+        let position = if uses_uca {
+            let admission = admission.clone();
+            let key = identity.public_key().to_vec();
+            match tokio::task::spawn_blocking(move || admission.locator_address(pins, &key)).await?
+            {
+                Ok(address) => Some(address),
+                Err(error) => {
+                    eprintln!(
+                        "UCA directory publication awaiting certified device grant: {error:#}"
+                    );
+                    current = tokio::select! {
+                        changed = scope.service_address_changed(&current) => changed?,
+                        _ = tokio::time::sleep(period) => scope.service_address()?,
+                    };
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let record_id = position
+            .map(|position| uca_node_locator_id_v2(pins, position))
+            .transpose()?
+            .unwrap_or_else(|| native_locator_id_v1(pins));
+        let previous = match &published {
+            Some((known, sequence)) if known == &record_id => *sequence,
+            _ => previous_worker_sequence(locator_path, identity, &record_id)?,
+        };
         let mut address = current.clone();
         address.direct.clear();
         address
@@ -94,21 +248,29 @@ pub(super) async fn publish_worker_routes(
         );
         let record = sign_relay_record_v1(
             identity,
-            native_locator_id_v1(pins),
+            record_id.clone(),
             vec![IrohServiceEndpointV1 { instance, address }.endpoint()?],
             now,
             now.checked_add(lease_ms)
                 .context("UCA directory lease overflow")?,
             sequence,
         )?;
-        let bytes = encode_node_locator_v1(&record, pins)?;
+        let bytes = match position {
+            Some(address) => encode_uca_node_locator_v2(&record, pins, address)?,
+            None => encode_node_locator_v1(&record, pins)?,
+        };
         // Reserve the sequence before a bootstrap can acknowledge publication.
         staged_proof_file(locator_path, &serde_json::to_vec(&record)?)?.persist(locator_path)?;
-        previous = sequence;
+        published = Some((record_id, sequence));
+        let publication = PublicReadPublication {
+            bytes,
+            sequence,
+            expires_at_ms: record.expires_at_ms,
+        };
         let renewal = async {
             let _ = tokio::time::timeout_at(
                 next,
-                publish_to_seeds(scope, identity, profile, base, &bytes),
+                publish_to_seeds(scope, identity, profile, base, position, &publication),
             )
             .await;
             tokio::time::sleep_until(next).await;
@@ -126,7 +288,8 @@ async fn publish_to_seeds(
     identity: &TransportIdentity,
     profile: &Profile,
     base: &Path,
-    bytes: &[u8],
+    position: Option<ProofPositionV2>,
+    publication: &PublicReadPublication,
 ) {
     let Ok([first, second]) = prepare_seed_candidates(profile, identity, read_seeds(base, profile))
     else {
@@ -144,10 +307,16 @@ async fn publish_to_seeds(
                     identity.clone(),
                     route.clone(),
                     pins,
-                    Exchange::Publisher(LocalLocators {
-                        ordinary: bytes.to_vec(),
-                        read_service: None,
-                    }),
+                    match position {
+                        Some(address) => Exchange::UcaPublisher {
+                            address,
+                            publication: publication.clone(),
+                        },
+                        None => Exchange::Publisher(LocalLocators {
+                            ordinary: publication.bytes.clone(),
+                            read_service: None,
+                        }),
+                    },
                     Vec::new(),
                     failures.clone(),
                 )

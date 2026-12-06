@@ -3,14 +3,18 @@
 use super::*;
 use novovm_network::{
     discovery_control::{
-        decode_node_locator_v1, decode_public_read_locator_v1, encode_node_locator_v1,
+        decode_node_locator_v1, decode_public_read_locator_v1, decode_uca_node_locator_v2,
+        encode_node_locator_v1,
         encode_public_read_locator_v1, native_locator_id_v1, node_owner_id_v1,
-        serve_authenticated_node_locators_v1, DiscoveryClient, PublicReadReferralUnsupported,
+        serve_authenticated_node_locators_with_uca_v2, DiscoveryClient,
+        PublicReadReferralUnsupported, UcaLocatorAuthorityV2,
     },
     iroh_transport::IrohSelectedPathV1,
     opaque_rendezvous::RendezvousStoreV1,
     transport_binding::BoundSecureChannelV1,
 };
+
+use novovm_protocol::uca_number::ProofPositionV2;
 
 pub(super) type Pins = (u64, [u8; 32], [u8; 32]);
 type Lookup<'a> = Pin<Box<dyn Future<Output = Result<LookupResult>> + 'a>>;
@@ -35,7 +39,8 @@ pub use join::{
     verify_installed_receipt_proof, verify_installed_registration_evidence,
     verify_installed_uca_authority, verify_installed_uca_execution,
     verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
-    ReceiptLocation, UcaAuthorityReviewV1, VerifiedFirstEnrollment, MAX_UCA_AUTHORITY_PROOF_BYTES,
+    ReceiptLocation, UcaAuthorityReviewV1, VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics, ResolvedReceivingV2, ResolvedUcaAddressV2, VerifiedPaidReceiving,
+    MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use join::{
     replay_discovered_private_payment_body, replay_installed_private_payment_body,
@@ -133,6 +138,11 @@ struct LocalLocators {
 enum Exchange {
     Publisher(LocalLocators),
     PublicReader(PublicReadPublication),
+    UcaPublisher {
+        address: ProofPositionV2,
+        publication: PublicReadPublication,
+    },
+    UcaReader { address: ProofPositionV2, after: [u8; 32] },
     Reader { sample_until: Option<Instant> },
 }
 
@@ -180,14 +190,16 @@ impl<'a> Discovery<'a> {
                     == cached.len(),
             "bounded unique discovery bootstrap checkpoint"
         );
+        let resources = scope.service_concurrency().unwrap_or_else(ServiceConcurrencyV1::from_host);
         Ok(Self {
             scope,
             identity: identity.clone(),
             keys: keys.to_vec(),
             pins,
-            store: Arc::new(Mutex::new(RendezvousStoreV1::new(
+            store: Arc::new(Mutex::new(RendezvousStoreV1::with_service_resources(
                 rand::random(),
                 now + Duration::from_secs(120),
+                resources,
             )?)),
             rotate_at: now + Duration::from_secs(100),
             local: None,
@@ -226,9 +238,10 @@ impl<'a> Discovery<'a> {
         }
         // Old RPCs keep their original Arc/expiry. Existing object sessions are
         // NOT coupled to an ephemeral discovery instance or its publication TTL.
-        self.store = Arc::new(Mutex::new(RendezvousStoreV1::new(
+        self.store = Arc::new(Mutex::new(RendezvousStoreV1::with_service_resources(
             rand::random(),
             now + Duration::from_secs(120),
+            self.scope.service_concurrency().unwrap_or_else(ServiceConcurrencyV1::from_host),
         )?));
         self.rotate_at = now + Duration::from_secs(100);
         self.local = None;
@@ -671,6 +684,33 @@ async fn query(
                     .await
                     .context("public read publication")?;
             }
+            Exchange::UcaPublisher { address, publication } => {
+                observation.stage("UCA locator publication");
+                let ttl = publication.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
+                ensure!(ttl > 0, "UCA directory lease expired before publication");
+                client.put_uca_locator_v2(
+                    address, publication.sequence, ttl.try_into()?, publication.bytes,
+                ).await?;
+            }
+            Exchange::UcaReader { address, mut after } => {
+                observation.stage("UCA lookup");
+                while client.can_read_uca_locator_v2() {
+                    let Some(key) = client.next_uca_locator_key_v2(address, after).await? else {
+                        break;
+                    };
+                    after = node_owner_id_v1(&key)?;
+                    if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
+                        let record = decode_uca_node_locator_v2(
+                            &wire.ciphertext, &key, pins, address, wall_ms()?, &identity,
+                        )?;
+                        ensure!(wire.revision == record.sequence, "UCA directory sequence differs");
+                        found.records.push(record);
+                    }
+                    if !client.can_read_uca_locator_v2() {
+                        found.uca_continuation = Some(after);
+                    }
+                }
+            }
             Exchange::Reader {
                 sample_until: Some(until),
             } => {
@@ -712,6 +752,7 @@ async fn query(
 
 #[derive(Debug, Default)]
 struct LookupResult {
+    uca_continuation: Option<[u8; 32]>,
     records: Vec<PeerSignedRelayRecordV1>,
     referral_status: Option<&'static str>,
     path_at_authentication: Option<AuthenticatedDiscoveryPath>,
@@ -777,11 +818,22 @@ async fn finish_reader_lookup(
     Ok(found)
 }
 
+#[cfg(test)]
 pub(super) async fn serve(
+    stream: CarrierStreamV1<'_>,
+    identity: TransportIdentity,
+    pins: Pins,
+    store: Arc<Mutex<RendezvousStoreV1>>,
+) -> Result<()> {
+    serve_with_uca(stream, identity, pins, store, None).await
+}
+
+pub(super) async fn serve_with_uca(
     mut stream: CarrierStreamV1<'_>,
     identity: TransportIdentity,
     pins: Pins,
     store: Arc<Mutex<RendezvousStoreV1>>,
+    authority: Option<&UcaLocatorAuthorityV2>,
 ) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(8), async {
         let (mut channel, _) = authenticate_structured_service_client_observed(
@@ -797,11 +849,103 @@ pub(super) async fn serve(
             .map_err(|_| anyhow::anyhow!("discovery store poisoned"))?
             .instance();
         select(&mut stream, &mut channel, pins, Some(instance)).await?;
-        serve_authenticated_node_locators_v1(&mut stream, channel, store, pins, &identity).await?;
+        serve_authenticated_node_locators_with_uca_v2(
+            &mut stream, channel, store, pins, &identity, authority,
+        ).await?;
         Ok(())
     })
     .await?
 }
+pub(super) fn resident_locator_authority(
+    queries: query_carrier::Ingress,
+    pins: Pins,
+) -> Option<Arc<UcaLocatorAuthorityV2>> {
+    if pins.2 != crate::native_pipeline::service::config::economic_genesis_protocol_commitment() {
+        return None;
+    }
+    let authority: Arc<UcaLocatorAuthorityV2> = Arc::new(move |address, key| {
+        Box::pin(authorize_locator_device(queries.clone(), pins, address, key))
+    });
+    Some(authority)
+}
+
+pub(super) fn followed_locator_authority(
+    profile: PathBuf,
+    profile_sha256: String,
+    (chain, genesis, protocol): Pins,
+    resources: Arc<ServiceConcurrencyV1>,
+) -> Result<Arc<UcaLocatorAuthorityV2>> {
+    ensure!(
+        protocol == crate::native_pipeline::service::config::economic_genesis_protocol_commitment(),
+        "UCA locator authority requires the original UCA V2 genesis domain"
+    );
+    let profile = profile.canonicalize()?;
+    ensure!(
+        join::installed_locator_pins(&profile, &profile_sha256)? == (chain, genesis, protocol),
+        "bootstrap and verified profile domains differ"
+    );
+    Ok(Arc::new(move |address: ProofPositionV2, key: Vec<u8>| {
+        let profile = profile.clone();
+        let profile_sha256 = profile_sha256.clone();
+        let resources = resources.clone();
+        Box::pin(async move {
+            let mut permit = resources.try_acquire_work(key.len())
+                .context("UCA locator authority is busy; retry on a healthy directory")?;
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let mut authority = InstalledUcaAuthority::open(&profile, &profile_sha256)?;
+                let resolved = authority.resolve_uca_address(&address.to_string())?;
+                let selector = novovm_protocol::uca_application::ApplicationGrantSelectorV1::novonet_self_device(
+                    chain, genesis, resolved.identity, &key,
+                );
+                let grant = authority.read_current_device_grant(selector.clone())?;
+                ensure!(
+                    grant.height == resolved.certified_height && grant.state_root == resolved.state_root
+                        && grant.permits_device_at_observed_height(&selector, grant.revision),
+                    "publisher has no current UCA device grant at the certified address"
+                );
+                permit.completed();
+                Ok(())
+            }).await?
+        })
+    }))
+}
+
+async fn authorize_locator_device(
+    reader: query_carrier::Ingress,
+    (chain_id, genesis, _): Pins,
+    address: novovm_protocol::uca_number::ProofPositionV2,
+    key: Vec<u8>,
+) -> Result<()> {
+    use novovm_protocol::{
+        native_query::{Answer, ApplicationGrantStateV1, Query, UcaOriginSelectorV1, UcaOriginStateV1},
+        uca_application::ApplicationGrantSelectorV1,
+    };
+
+    let origin = address.transaction();
+    let Answer::UcaOrigin(UcaOriginStateV1::Present {
+        origin: actual, identity, height, state_root,
+    }) = reader.locator_authority_read(Query::UcaOrigin {
+        chain_id, genesis, selector: UcaOriginSelectorV1::Origin(origin),
+    }).await? else {
+        anyhow::bail!("UCA locator identity has no finalized origin");
+    };
+    ensure!(actual == origin && height >= origin.height, "UCA locator origin differs");
+    let selector = ApplicationGrantSelectorV1::novonet_self_device(
+        chain_id, genesis, identity, &key,
+    );
+    let Answer::UcaApplicationGrant(ApplicationGrantStateV1::Present(grant)) = reader
+        .locator_authority_read(Query::UcaApplicationGrant { selector: selector.clone() })
+        .await? else {
+        anyhow::bail!("UCA locator publisher has no current device grant");
+    };
+    ensure!(
+        grant.height == height && grant.state_root == state_root
+            && grant.permits_device_at_observed_height(&selector, grant.revision),
+        "UCA locator publisher grant is inactive or finalized state advanced"
+    );
+    Ok(())
+}
+
 async fn select(
     stream: &mut CarrierStreamV1<'_>,
     channel: &mut BoundSecureChannelV1,
