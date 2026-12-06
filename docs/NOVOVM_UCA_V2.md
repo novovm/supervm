@@ -14,6 +14,12 @@
 
 国库和创始人各获 1 亿 NOV 创世余额。创始人首块使用创世批准的收款公钥另签证明，免身份费，也不进入普通排行。普通用户的注册顺序由共识执行决定。前 1 万名的 1 NOV 由空投扣下并全额进国库。其余用户由既有账户代付，或核销事先到账 1 NOV 的单次券。资产支出由收款账户自身密钥签署。
 
+### 创始人首块签署
+
+创始人根钥沿用移动 SDK 的 24 词 UCA 恢复格式。使用 `novovmctl native-genesis founder-public` 从本机受控输入恢复根公钥，用于准备创世清单。创世审核通过后，`approve --recovery-stdin` 签署身份批准。默认收款账户另用其受保护的资产管理钥批准。设备持钥和收款持钥由原 `native-identity` 的对应用途管理。
+
+`novovmctl native-genesis founder-enrollment` 复验原始创世批准后，用恢复出的根钥、首台设备的传输钥和已批准的收款钥生成一份 H1 原子开户请求。用同一个已核验 AOEM 文件摘要固定签署运行时。恢复短语通过本机受控非交互标准输入提供，程序只写签名请求并返回公开摘要。随后通过原有 Client 提交这一份请求，超时查询和重试沿用同一份签名字节。两个数字号取自 H1 的已验证证明。
+
 ## 随包发现配置
 
 发行端在含实际 AOEM 文件和已获准的引导记录的目录中，使用原生 `novovmctl native-genesis verify-approvals` 验签创世。加 `--discovery-input <public-routes.json> --discovery-output <bundle>/installed-discovery.json` 可同时生成桌面或移动端配置。输入提供公开发现联系人、发件公钥、查询路由和目标设备随包 AOEM 的相对路径与 SHA-256。原生编译器提供链 ID、链域、经济协议、验证者承诺和 H0 状态根。H0 是安装的初始信任锚，客户端随后自行验签 H1 及后续终局。

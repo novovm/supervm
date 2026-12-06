@@ -32,6 +32,8 @@ use sha2::{Digest, Sha256};
 use std::{net::UdpSocket, path::PathBuf};
 
 mod application;
+#[cfg(feature = "iroh-transport")]
+mod founder_operator;
 
 const IDS: [&str; 2] = ["uca:native-alice", "uca:native-bob"];
 const ADDRESSES: [[u8; 20]; 2] = [[11; 20], [12; 20]];
@@ -667,7 +669,7 @@ fn run_native_uca_service_fixture_with_versioned(
     let keygen = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
     // Independent: two managers, two spending keys, one shared identity, two
     // recovery keys, two replacement spending keys and a replacement manager.
-    let keys = (0..10)
+    let mut keys = (0..10)
         .map(|_| {
             let pair = keygen.generate_keypair()?;
             Ok((pair.public_key, pair.expanded_secret_key))
@@ -742,7 +744,18 @@ fn run_native_uca_service_fixture_with_versioned(
             })
             .collect::<Result<Vec<_>>>()?,
     };
+    #[cfg(feature = "iroh-transport")]
+    let founder_operator = if founder_enrollment {
+        founder_operator::FounderOperator::from_environment(&library)?
+    } else {
+        None
+    };
     if founder_enrollment {
+        #[cfg(feature = "iroh-transport")]
+        if let Some(operator) = &founder_operator {
+            keys[4] = (operator.public_key()?, zeroize::Zeroizing::new(Vec::new()));
+            manifest.identities[0].identity_public_key = keys[4].0.clone();
+        }
         use novovm_protocol::native_economics::GENESIS_ALLOCATION_ATOMS;
         manifest.genesis.protocol_commitment = config::economic_genesis_protocol_commitment();
         manifest.genesis.timestamp_unix_ms = wall_ms()?;
@@ -765,7 +778,19 @@ fn run_native_uca_service_fixture_with_versioned(
         .iter()
         .map(|(p, s)| (p.as_slice(), s.as_slice()))
         .collect::<Vec<_>>();
-    let approvals = if application_mode {
+    #[cfg(feature = "iroh-transport")]
+    let operator_material = founder_operator.as_ref().map(|operator| {
+        operator.approve_and_sign(
+            &directory, &runtime, &manifest, &keys, &node_keys[0].transport_path,
+        )
+    }).transpose()?;
+    #[cfg(feature = "iroh-transport")]
+    let operator_approvals = operator_material.as_ref().map(|(approvals, _)| approvals.clone());
+    #[cfg(not(feature = "iroh-transport"))]
+    let operator_approvals: Option<Vec<_>> = None;
+    let approvals = if let Some(approvals) = operator_approvals {
+        approvals
+    } else if application_mode {
         let plan = manifest.prepare_approvals_for_version(version)?;
         let signer = runtime.mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)?;
         plan.subjects()
@@ -883,7 +908,9 @@ fn run_native_uca_service_fixture_with_versioned(
         .collect::<Result<Vec<_>>>()?;
     #[cfg(feature = "iroh-transport")]
     if founder_enrollment {
-        return application::run_founder(&runtime, &configs, &keys, nodes, clients);
+        return application::run_founder(
+            &runtime, &configs, &keys, nodes, clients, operator_material.map(|(_, signed)| signed),
+        );
     }
     if application_mode {
         return application::run(

@@ -17,6 +17,11 @@ novovm-governance-observability = { path = "../novovm-governance-observability" 
 novovm-node = { path = "../novovm-node" }
 novovm-relay = { path = "../novovm-relay" }
 novovm-exec = { path = "../novovm-exec" }
+novovm-adapter-api = { path = "../novovm-adapter-api" }
+novovm-aoem-crypto = { path = "../../sdk/mobile/packages/crypto" }
+novovm-protocol = { path = "../novovm-protocol" }
+zeroize = "1"
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8.1"
@@ -24,5 +29,4 @@ windows-service = "0.8.1"
 [dev-dependencies]
 aoem-bindings = { path = "../aoem-bindings" }
 ed25519-dalek = "2"
-novovm-protocol = { path = "../novovm-protocol" }
 rocksdb = { version = "0.22", default-features = false }

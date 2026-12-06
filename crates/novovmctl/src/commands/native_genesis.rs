@@ -15,6 +15,7 @@ use novovm_relay::purpose_keys::{self, PurposeV1};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+mod founder;
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -66,6 +67,8 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
         }
         NativeGenesisCommand::Prepare(args) => args,
         NativeGenesisCommand::Approve(args) => return approve(args),
+        NativeGenesisCommand::FounderPublic(args) => return founder::public(args),
+        NativeGenesisCommand::FounderEnrollment(args) => return founder::sign_enrollment(args),
         NativeGenesisCommand::VerifyApprovals(args) => &args.input,
         NativeGenesisCommand::Initialize(args) => return initialize(args),
     };
@@ -227,60 +230,42 @@ fn approve(args: &ApproveArgs) -> Result<Review, CtlError> {
             ));
         }
     };
-    // Fail before custody/signing if the caller selected an existing artifact.
-    // create_new below also closes the concurrent-creation overwrite window.
-    match std::fs::symlink_metadata(&args.output) {
-        Ok(_) => {
-            return Err(CtlError::InvalidArgument(
-                "approval output already exists; refusing overwrite".into(),
-            ))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(CtlError::FileReadFailed(format!(
-                "public approval output: {error}"
-            )))
-        }
+    if args.recovery_stdin
+        && (purpose != PurposeV1::Identity || !founder::is_economic_genesis(&manifest))
+    {
+        return Err(CtlError::InvalidArgument(
+            "recovery input is available only for the economic founder identity approval".into(),
+        ));
     }
+    // Fail before custody/signing if the caller selected an existing artifact.
+    check_new_output(&args.output, "approval")?;
     let expected_library = parse_digest(&args.library_sha256)?;
-    let library = args
-        .library
-        .canonicalize()
+    let library = args.library.canonicalize()
         .map_err(|error| CtlError::FileReadFailed(format!("explicit AOEM library: {error}")))?;
     if file_digest(&library)? != expected_library {
-        return Err(CtlError::InvalidArgument(
-            "AOEM library SHA-256 mismatch before load".into(),
-        ));
-    }
-    let key = purpose_keys::read_mldsa_material(&args.key_file, purpose, manifest.genesis.chain_id)
-        .map_err(|error| {
-            CtlError::IntegrationFailed(format!("protected approval purpose key: {error:#}"))
-        })?;
-    if key.public_key != public_key {
-        return Err(CtlError::InvalidArgument(
-            "protected key does not match the selected manifest approval subject".into(),
-        ));
+        return Err(CtlError::InvalidArgument("AOEM library SHA-256 mismatch before load".into()));
     }
     let message = plan.signing_bytes(subject).map_err(|error| {
         CtlError::InvalidArgument(format!("original approval transcript: {error:#}"))
     })?;
-    let runtime = AoemExecFacade::open(&library, AoemExecOpenOptions::default())
-        .map_err(|error| CtlError::IntegrationFailed(format!("original AOEM loader: {error:#}")))?;
-    let signer = runtime
-        .mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)
-        .map_err(|error| CtlError::IntegrationFailed(format!("AOEM ML-DSA-65 signer: {error}")))?;
-    // Original signer returns only after verification against this exact public
-    // key, subject/whole-manifest transcript and initialization context.
-    let signature = signer
-        .sign(
-            &key.public_key,
-            &key.expanded_secret_key,
-            &message,
-            INITIALIZATION_CONTEXT_V2,
-        )
-        .map_err(|error| {
-            CtlError::IntegrationFailed(format!("original approval signing: {error}"))
-        })?;
+    let signature = if let Some(path) = &args.key_file {
+        let key = purpose_keys::read_mldsa_material(path, purpose, manifest.genesis.chain_id)
+            .map_err(|error| CtlError::IntegrationFailed(format!("protected approval purpose key: {error:#}")))?;
+        if key.public_key != public_key {
+            return Err(CtlError::InvalidArgument(
+                "protected key does not match the selected manifest approval subject".into(),
+            ));
+        }
+        let runtime = AoemExecFacade::open(&library, AoemExecOpenOptions::default())
+            .map_err(|error| CtlError::IntegrationFailed(format!("original AOEM loader: {error:#}")))?;
+        runtime.mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)
+            .and_then(|signer| signer.sign(
+                &key.public_key, &key.expanded_secret_key, &message, plan.signing_context(),
+            ))
+            .map_err(|error| CtlError::IntegrationFailed(format!("original approval signing: {error}")))?
+    } else {
+        founder::sign_recovered_identity(&library, public_key, &message, plan.signing_context())?
+    };
     if file_digest(&library)? != expected_library {
         return Err(CtlError::IntegrationFailed(
             "AOEM library changed during approval signing".into(),
@@ -292,17 +277,7 @@ fn approve(args: &ApproveArgs) -> Result<Review, CtlError> {
     }];
     let bytes = serde_json::to_vec(&approvals)
         .map_err(|error| CtlError::FileWriteFailed(format!("public approval encoding: {error}")))?;
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&args.output)
-        .map_err(|error| {
-            CtlError::FileWriteFailed(format!("exclusive public approval output: {error}"))
-        })?;
-    output
-        .write_all(&bytes)
-        .and_then(|()| output.sync_all())
-        .map_err(|error| CtlError::FileWriteFailed(format!("public approval output: {error}")))?;
+    write_new_output(&args.output, &bytes, "approval")?;
     Ok(Review {
         metadata: json!({
             "schema_version": 3, "action": "approve",
@@ -320,6 +295,26 @@ fn approve(args: &ApproveArgs) -> Result<Review, CtlError> {
         }),
         review_only_startup_fragment: None,
     })
+}
+
+fn check_new_output(path: &Path, kind: &str) -> Result<(), CtlError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(CtlError::InvalidArgument(format!(
+            "{kind} output already exists; refusing overwrite"
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CtlError::FileReadFailed(format!("public {kind} output: {error}"))),
+    }
+}
+
+fn write_new_output(path: &Path, bytes: &[u8], kind: &str) -> Result<(), CtlError> {
+    let directory = path.parent().filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let failure = |error| CtlError::FileWriteFailed(format!("public {kind} output: {error}"));
+    let mut output = tempfile::NamedTempFile::new_in(directory).map_err(failure)?;
+    output.write_all(bytes).and_then(|()| output.as_file().sync_all()).map_err(failure)?;
+    output.persist_noclobber(path).map_err(|error| failure(error.error))?;
+    Ok(())
 }
 
 fn verify(

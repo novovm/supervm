@@ -18,6 +18,10 @@ pub enum NativeGenesisCommand {
     Prepare(PrepareArgs),
     /// Sign one reviewed original approval with its protected purpose key; public output only.
     Approve(ApproveArgs),
+    /// Derive the founder's public root from a recovery phrase supplied on non-interactive stdin.
+    FounderPublic(FounderPublicArgs),
+    /// Sign an offline height-one enrollment from approved genesis and protected device/receiving keys.
+    FounderEnrollment(FounderEnrollmentArgs),
     /// Verify independent identity/asset approvals and derive review-only startup material; not launch approval.
     VerifyApprovals(VerifyArgs),
     /// Create initial persistent content from a fully approved original node configuration, without networking or votes.
@@ -46,8 +50,11 @@ pub struct ApproveArgs {
     #[arg(long)]
     pub approval_index: usize,
     /// Absolute protected key path. Purpose, chain and public key must match the subject.
-    #[arg(long)]
-    pub key_file: PathBuf,
+    #[arg(long, required_unless_present = "recovery_stdin")]
+    pub key_file: Option<PathBuf>,
+    /// Read the economic founder's identity phrase from a protected non-interactive input stream.
+    #[arg(long, conflicts_with = "key_file")]
+    pub recovery_stdin: bool,
     /// Explicit trusted AOEM library; original ABI/manifest checks remain enabled.
     #[arg(long)]
     pub library: PathBuf,
@@ -55,6 +62,40 @@ pub struct ApproveArgs {
     #[arg(long)]
     pub library_sha256: String,
     /// Exclusively create a public one-element original approval array; never overwrite.
+    #[arg(long)]
+    pub output: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct FounderPublicArgs {
+    /// Explicit trusted AOEM library.
+    #[arg(long)]
+    pub library: PathBuf,
+    /// Independently verified SHA-256 of the library.
+    #[arg(long)]
+    pub library_sha256: String,
+}
+
+#[derive(Debug, Args)]
+pub struct FounderEnrollmentArgs {
+    /// The reviewed economic genesis manifest.
+    #[arg(long)]
+    pub manifest: PathBuf,
+    /// All final public identity and asset approvals for this economic genesis.
+    #[arg(long)]
+    pub approvals: PathBuf,
+    /// Independently reviewed canonical signing domain.
+    #[arg(long)]
+    pub expected_domain: String,
+    /// Protected transport-purpose key of the founder's first device.
+    #[arg(long)]
+    pub device_key_file: PathBuf,
+    /// Protected asset-management key approved for the default receiving account.
+    #[arg(long)]
+    pub receiving_key_file: PathBuf,
+    #[command(flatten)]
+    pub runtime: FounderPublicArgs,
+    /// Exclusively write the signed enrollment. Root phrase is read only from non-interactive stdin.
     #[arg(long)]
     pub output: PathBuf,
 }

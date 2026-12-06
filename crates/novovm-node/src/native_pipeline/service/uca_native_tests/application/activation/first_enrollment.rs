@@ -21,6 +21,7 @@ pub(in super::super::super) fn run_founder(
     keys: &[(Vec<u8>, zeroize::Zeroizing<Vec<u8>>)],
     mut nodes: Vec<rpc::RpcLifecycle>,
     mut clients: Vec<client::NativeApplicationClient>,
+    signed_founder: Option<Vec<u8>>,
 ) -> Result<()> {
     use novovm_protocol::native_economics::{
         SignedEconomicEnrollmentV1, ENROLLMENT_RECEIVING_CONTEXT, GENESIS_ALLOCATION_ATOMS,
@@ -30,64 +31,70 @@ pub(in super::super::super) fn run_founder(
     assert_eq!(parent.height, 0);
     let context = nodes[0].node.controller.context();
     let crypto = owner.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
-    let founder_root = &keys[4];
-    let device = crypto.generate_keypair()?;
-    let key_ref = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &founder_root.0);
-    let identity = UcaIdentityIdV1::new(
-        &novovm_exec::uca_registration::registration_identity_from_key_ref(&key_ref),
-    )
-    .map_err(anyhow::Error::msg)?;
-    let scope = ApplicationGrantSelectorV1::novonet_self_device(
-        context.chain_id,
-        context.genesis_config_commitment,
-        identity.clone(),
-        &device.public_key,
-    );
-    let intent = UcaFirstEnrollmentIntentV1 {
-        registration: UcaRegistrationIntentV1 {
-            chain_id: context.chain_id,
-            genesis: context.genesis_config_commitment,
-            identity,
-            primary_key_ref: key_ref.as_slice().try_into()?,
-            valid_from_height: 1,
-            valid_until_height: 2,
-        },
-        device_scope: scope,
-        expires_at_height: 0,
+    let raw = if let Some(raw) = signed_founder {
+        raw
+    } else {
+        let founder_root = &keys[4];
+        let device = crypto.generate_keypair()?;
+        let key_ref = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &founder_root.0);
+        let identity = UcaIdentityIdV1::new(
+            &novovm_exec::uca_registration::registration_identity_from_key_ref(&key_ref),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let scope = ApplicationGrantSelectorV1::novonet_self_device(
+            context.chain_id,
+            context.genesis_config_commitment,
+            identity.clone(),
+            &device.public_key,
+        );
+        let intent = UcaFirstEnrollmentIntentV1 {
+            registration: UcaRegistrationIntentV1 {
+                chain_id: context.chain_id,
+                genesis: context.genesis_config_commitment,
+                identity,
+                primary_key_ref: key_ref.as_slice().try_into()?,
+                valid_from_height: 1,
+                valid_until_height: 2,
+            },
+            device_scope: scope,
+            expires_at_height: 0,
+        };
+        let asset = &keys[0];
+        let treasury = AccountId::Bytes20([0xfe; 20]);
+        let founder_asset_account = Some(AccountId::Bytes20(ADDRESSES[0]));
+        let mut first = SignedUcaFirstEnrollmentV1 {
+            root_signature: Vec::new(),
+            device_signature: Vec::new(),
+            root_public_key: founder_root.0.clone(),
+            device_public_key: device.public_key.clone(),
+            intent,
+        };
+        let binding = SignedEconomicEnrollmentV1::binding(&first, &asset.0, founder_asset_account)?;
+        let message = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)?;
+        first.root_signature = crypto.sign(
+            &founder_root.0,
+            &founder_root.1,
+            &message,
+            FIRST_ENROLLMENT_ROOT_CONTEXT,
+        )?;
+        first.device_signature = sign(&crypto, &device, &message, FIRST_ENROLLMENT_DEVICE_CONTEXT)?;
+        SignedEconomicEnrollmentV1 {
+            first_enrollment: first.encode()?,
+            treasury_account: treasury,
+            founder_asset_account,
+            receiving_public_key: asset.0.clone(),
+            receiving_signature: crypto.sign(
+                &asset.0,
+                &asset.1,
+                &binding.signing_bytes()?,
+                ENROLLMENT_RECEIVING_CONTEXT,
+            )?,
+            sponsor: None,
+        }
+        .encode()?
     };
-    let asset = &keys[0];
-    let treasury = AccountId::Bytes20([0xfe; 20]);
-    let founder_asset_account = Some(AccountId::Bytes20(ADDRESSES[0]));
-    let mut first = SignedUcaFirstEnrollmentV1 {
-        root_signature: Vec::new(),
-        device_signature: Vec::new(),
-        root_public_key: founder_root.0.clone(),
-        device_public_key: device.public_key.clone(),
-        intent,
-    };
-    let binding = SignedEconomicEnrollmentV1::binding(&first, &asset.0, founder_asset_account)?;
-    let message = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)?;
-    first.root_signature = crypto.sign(
-        &founder_root.0,
-        &founder_root.1,
-        &message,
-        FIRST_ENROLLMENT_ROOT_CONTEXT,
-    )?;
-    first.device_signature = sign(&crypto, &device, &message, FIRST_ENROLLMENT_DEVICE_CONTEXT)?;
-    let raw = SignedEconomicEnrollmentV1 {
-        first_enrollment: first.encode()?,
-        treasury_account: treasury,
-        founder_asset_account,
-        receiving_public_key: asset.0.clone(),
-        receiving_signature: crypto.sign(
-            &asset.0,
-            &asset.1,
-            &binding.signing_bytes()?,
-            ENROLLMENT_RECEIVING_CONTEXT,
-        )?,
-        sponsor: None,
-    }
-    .encode()?;
+    let (first, _) = SignedEconomicEnrollmentV1::decode(&raw)?.check_shape()?;
+    let device_public_key = first.device_public_key;
     submit(&mut nodes, &mut clients[0], &raw)?;
     submit(&mut nodes, &mut clients[1], &raw)?;
     let finalized = heads(&mut nodes, &mut clients, 1, 0)?;
@@ -119,7 +126,7 @@ pub(in super::super::super) fn run_founder(
         context.chain_id,
         context.genesis_config_commitment,
         enrollment.device_scope.identity.clone(),
-        &device.public_key,
+        &device_public_key,
     );
     assert_eq!(enrollment.initial_device_scopes.len(), 2);
     assert!(enrollment.initial_device_scopes.contains(&chat));
@@ -148,7 +155,7 @@ pub(in super::super::super) fn run_founder(
     assert_eq!(receiving.asset_public_key, keys[0].0);
     let node_receiving = producer.verify_node_enrollment(
         &enrollment.number,
-        &device.public_key,
+        &device_public_key,
         &receiving.receiving_number,
     )?;
     assert_eq!(node_receiving.account, receiving.record.account);

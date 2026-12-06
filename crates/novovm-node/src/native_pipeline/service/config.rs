@@ -488,8 +488,8 @@ impl GenesisConfig {
         }))
     }
 
-    pub(super) fn economic_ledger_state(&self) -> Result<Option<StateChange>> {
-        use novovm_protocol::{native_economics::NativeEconomicStateV1, native_query::AccountId};
+    pub fn economic_treasury_account(&self) -> Result<Option<novovm_protocol::native_query::AccountId>> {
+        use novovm_protocol::native_query::AccountId;
 
         if self.protocol_commitment != economic_genesis_protocol_commitment() {
             return Ok(None);
@@ -502,6 +502,15 @@ impl GenesisConfig {
             20 => AccountId::Bytes20(bytes.as_slice().try_into()?),
             32 => AccountId::Bytes32(bytes.as_slice().try_into()?),
             _ => anyhow::bail!("invalid native treasury account"),
+        };
+        Ok(Some(treasury))
+    }
+
+    pub(super) fn economic_ledger_state(&self) -> Result<Option<StateChange>> {
+        use novovm_protocol::native_economics::NativeEconomicStateV1;
+
+        let Some(treasury) = self.economic_treasury_account()? else {
+            return Ok(None);
         };
         Ok(Some(StateChange::Put {
             key: NativeEconomicStateV1::STATE_KEY.to_vec(),
