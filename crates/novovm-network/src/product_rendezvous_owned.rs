@@ -621,7 +621,7 @@ impl Node {
             move |scope| Box::pin(self.serve(scope, activate, publish, route)),
         );
         let publishing = async {
-            let Some(discovery) = discovery else {
+            let Some((discovery, position)) = discovery else {
                 return std::future::pending::<Result<()>>().await;
             };
             // Publish only after the listener records its first serving state.
@@ -635,9 +635,29 @@ impl Node {
                     || Ok(()),
                     move |scope| {
                         Box::pin(async move {
-                            discovery
-                                .maintain(scope, &publisher_key, &publisher_stop, published_route)
-                                .await
+                            match position {
+                                Some(address) => {
+                                    discovery
+                                        .maintain_uca(
+                                            scope,
+                                            &publisher_key,
+                                            &publisher_stop,
+                                            published_route,
+                                            address,
+                                        )
+                                        .await
+                                }
+                                None => {
+                                    discovery
+                                        .maintain(
+                                            scope,
+                                            &publisher_key,
+                                            &publisher_stop,
+                                            published_route,
+                                        )
+                                        .await
+                                }
+                            }
                         })
                     },
                 )

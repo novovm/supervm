@@ -30,6 +30,14 @@ requests can attach to an existing authenticated native object link via
 `NativeApplicationClientV1`. A new session authenticates again. The caller
 maintains its original message/object identifier during retries.
 
+On a UCA V2 chain, the Rust NOVONET component resolves a numeric destination
+with `uca::resolve_uca_application_route`. This uses the retained Iroh scope
+and the application's independently verified checkpoint, then returns a route
+whose device key belongs to that UCA at the current verified root. Supply that
+key to the existing mailbox handshake. An application listener can publish
+the resolved position of its own UCA through `with_uca_application_discovery`.
+Address changes trigger a fresh publication from the same endpoint owner.
+
 NOVOCHAT's original application owner, privacy routing, attachment history,
 and device acknowledgement are application integrations. Use the same
 permissions and durable state from the existing host. A verified relay

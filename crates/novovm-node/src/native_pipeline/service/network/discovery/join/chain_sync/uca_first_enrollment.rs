@@ -120,6 +120,26 @@ impl InstalledUcaAuthority {
         self.read_uca_position(&head, &nodes, position)
     }
 
+    /// Check a directory device at the locally verified finalized root before
+    /// using its key to authenticate a new carrier session.
+    pub fn permits_uca_directory_device(
+        &mut self,
+        pins: (u64, [u8; 32], [u8; 32]),
+        position: ProofPositionV2,
+        device_public_key: &[u8],
+    ) -> Result<bool> {
+        let (chain, genesis) = self.domain;
+        ensure!(pins == (chain, genesis, self.protocol), "UCA directory and certified state domains differ");
+        ensure!(device_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES, "invalid locator device key");
+        let address = self.resolve_uca_address(&position.to_string())?;
+        let selector = ApplicationGrantSelectorV1::novonet_self_device(
+            chain, genesis, address.identity, device_public_key,
+        );
+        let Ok(grant) = self.read_current_device_grant(selector.clone()) else { return Ok(false) };
+        Ok(grant.height == address.certified_height && grant.state_root == address.state_root
+            && grant.permits_device_at_observed_height(&selector, grant.revision))
+    }
+
     pub(crate) fn resolve_uca_identity(&self, identity: &UcaIdentityIdV1) -> Result<ResolvedUcaAddressV2> {
         let (head, nodes) = self.current_economic_state()?;
         let (chain, genesis) = self.domain;

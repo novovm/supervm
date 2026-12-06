@@ -425,7 +425,10 @@ pub struct NativeMailboxListenerV7 {
     wire_ceiling: Option<u64>,
     transport: Option<ServiceTransportPermitV1>,
     application: Option<NativeApplicationDispatcherV1>,
-    discovery: Option<crate::discovery_control::NativeLocatorDiscoveryV1>,
+    discovery: Option<(
+        crate::discovery_control::NativeLocatorDiscoveryV1,
+        Option<novovm_protocol::uca_number::ProofPositionV2>,
+    )>,
 }
 impl NativeMailboxListenerV7 {
     /// The caller advertises its actually reachable address. Binding does not
@@ -731,15 +734,36 @@ impl NativeMailboxListenerV7 {
             "discovery requires the owner's application route"
         );
         config.validate()?;
-        self.discovery = Some(config);
+        self.discovery = Some((config, None));
         Ok(self)
     }
+
+    /// Give the existing application listener a certified logical address. The
+    /// directory checks this very device's current grant before indexing it.
+    pub fn with_uca_application_discovery(
+        self,
+        config: crate::discovery_control::NativeLocatorDiscoveryV1,
+        address: novovm_protocol::uca_number::ProofPositionV2,
+    ) -> Result<Self> {
+        crate::discovery_control::uca_node_locator_id_v2(config.pins(), address)?;
+        let mut listener = self.with_application_discovery(config)?;
+        if let Some((_, position)) = &mut listener.discovery {
+            *position = Some(address);
+        }
+        Ok(listener)
+    }
+
     pub(super) fn application_route(&mut self) -> Option<NativeApplicationRouteV1> {
         self.application
             .as_mut()
             .map(NativeApplicationDispatcherV1::share_route)
     }
-    pub(super) fn discovery(&self) -> Option<crate::discovery_control::NativeLocatorDiscoveryV1> {
+    pub(super) fn discovery(
+        &self,
+    ) -> Option<(
+        crate::discovery_control::NativeLocatorDiscoveryV1,
+        Option<novovm_protocol::uca_number::ProofPositionV2>,
+    )> {
         self.discovery.clone()
     }
 

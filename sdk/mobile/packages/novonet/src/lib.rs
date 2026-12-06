@@ -27,7 +27,12 @@ pub use novovm_network::product_rendezvous_owned::{
 /// UCA over the application's retained NOVONET owner and its native IO lane.
 #[cfg(feature = "uca")]
 pub mod uca {
-    pub use novovm_network::novorudp::carrier::NativeDatagramIo;
+    use std::cell::RefCell;
+
+    pub use novovm_network::{
+        discovery_control::NativeLocatorDiscoveryV1, iroh_transport::IrohScopeV1,
+        novorudp::carrier::NativeDatagramIo, product_directory::PeerSignedRelayRecordV1,
+    };
     pub use novovm_node::native_pipeline::service::{
         client::{
             operator::ClientConfig, uca_application_status_query, uca_registration_status_query,
@@ -39,6 +44,28 @@ pub mod uca {
             InstalledUcaAuthority, UcaAuthorityReviewV1,
         },
     };
+
+    /// Resolve a public UCA number to an independently authorized route.
+    /// Callers pin the returned device key in the existing mailbox handshake.
+    pub async fn resolve_uca_application_route(
+        authority: &mut InstalledUcaAuthority,
+        discovery: &NativeLocatorDiscoveryV1,
+        scope: &IrohScopeV1,
+        identity: &super::TransportIdentity,
+        uca_number: &str,
+    ) -> anyhow::Result<PeerSignedRelayRecordV1> {
+        let address = authority.resolve_uca_address(uca_number)?;
+        let authority = RefCell::new(authority);
+        discovery
+            .lookup_uca_device(scope, identity, address.position, |key| {
+                authority.borrow_mut().permits_uca_directory_device(
+                    discovery.pins(),
+                    address.position,
+                    key,
+                )
+            })
+            .await
+    }
 }
 
 /// Select the existing Iroh mailbox protocol from an authorized continuous
