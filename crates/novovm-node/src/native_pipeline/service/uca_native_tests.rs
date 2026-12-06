@@ -746,7 +746,7 @@ fn run_native_uca_service_fixture_with_versioned(
     };
     #[cfg(feature = "iroh-transport")]
     let founder_operator = if founder_enrollment {
-        founder_operator::FounderOperator::from_environment(&library)?
+        founder_operator::FounderOperator::from_environment(&library, &directory)?
     } else {
         None
     };

@@ -20,9 +20,9 @@
 
 ### 创始人首块签署
 
-创始人根钥沿用移动 SDK 的 24 词 UCA 恢复格式。使用 `novovmctl native-genesis founder-public` 从本机受控输入恢复根公钥，用于准备创世清单。创世审核通过后，`approve --recovery-stdin` 签署身份批准。默认收款账户另用其受保护的资产管理钥批准。设备持钥和收款持钥由原 `native-identity` 的对应用途管理。
+创始人根钥沿用移动 SDK 的 24 词 UCA 恢复格式。用 `novovmctl native-genesis founder-create --recovery-file <absolute-private-path>` 在本机生成并封存助记词。用 `founder-public --recovery-file` 重新取得同一根公钥，用于组装创世清单。创世审核后，用 `approve --recovery-file` 签署身份批准。默认收款账户使用独立的资产管理钥。设备和收款密钥沿用 `native-identity` 的对应用途。
 
-`novovmctl native-genesis founder-enrollment` 复验原始创世批准后，用恢复出的根钥、首台设备的传输钥和已批准的收款钥生成一份 H1 原子开户请求。用同一个已核验 AOEM 文件摘要固定签署运行时。恢复短语通过本机受控非交互标准输入提供，程序只写签名请求并返回公开摘要。随后通过原有 Client 提交这一份请求，超时查询和重试沿用同一份签名字节。两个数字号取自 H1 的已验证证明。
+`novovmctl native-genesis founder-enrollment` 复验原始创世批准后，用恢复出的根钥、首台设备的传输钥和已批准的收款钥生成一份 H1 原子开户请求。用同一个已核验 AOEM 文件摘要固定签署运行时。恢复短语可通过 `--recovery-file` 或受控的非交互标准输入提供，程序只写签名请求并返回公开摘要。随后通过原有 Client 提交这一份请求，超时查询和重试沿用同一份签名字节。两个数字号取自 H1 的已验证证明。
 
 ## 随包发现配置
 

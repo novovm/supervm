@@ -1,4 +1,4 @@
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Debug, Args)]
@@ -20,7 +20,9 @@ pub enum NativeGenesisCommand {
     Prepare(PrepareArgs),
     /// Sign one reviewed original approval with its protected purpose key; public output only.
     Approve(ApproveArgs),
-    /// Derive the founder's public root from a recovery phrase supplied on non-interactive stdin.
+    /// Create a founder's recovery phrase in the current local owner's protected custody.
+    FounderCreate(FounderCreateArgs),
+    /// Derive the founder's public root from local protected recovery custody.
     FounderPublic(FounderPublicArgs),
     /// Sign an offline height-one enrollment from approved genesis and protected device/receiving keys.
     FounderEnrollment(FounderEnrollmentArgs),
@@ -51,6 +53,7 @@ pub struct InitializeArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(group(ArgGroup::new("approval_custody").required(true).args(["key_file", "recovery_stdin", "recovery_file"])))]
 pub struct ApproveArgs {
     /// Public manifest reviewed by the holder; no state is initialized.
     #[arg(long)]
@@ -62,11 +65,14 @@ pub struct ApproveArgs {
     #[arg(long)]
     pub approval_index: usize,
     /// Absolute protected key path. Purpose, chain and public key must match the subject.
-    #[arg(long, required_unless_present = "recovery_stdin")]
+    #[arg(long)]
     pub key_file: Option<PathBuf>,
-    /// Read the economic founder's identity phrase from a protected non-interactive input stream.
-    #[arg(long, conflicts_with = "key_file")]
+    /// Read the economic founder's recovery phrase from a protected non-interactive input stream.
+    #[arg(long)]
     pub recovery_stdin: bool,
+    /// Absolute owner-protected custody file created by founder-create.
+    #[arg(long)]
+    pub recovery_file: Option<PathBuf>,
     /// Explicit trusted AOEM library; original ABI/manifest checks remain enabled.
     #[arg(long)]
     pub library: PathBuf,
@@ -79,13 +85,31 @@ pub struct ApproveArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct FounderPublicArgs {
+pub struct FounderRuntimeArgs {
     /// Explicit trusted AOEM library.
     #[arg(long)]
     pub library: PathBuf,
     /// Independently verified SHA-256 of the library.
     #[arg(long)]
     pub library_sha256: String,
+}
+
+#[derive(Debug, Args)]
+pub struct FounderCreateArgs {
+    #[command(flatten)]
+    pub runtime: FounderRuntimeArgs,
+    /// Exclusively create this absolute owner-protected recovery file.
+    #[arg(long)]
+    pub recovery_file: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct FounderPublicArgs {
+    #[command(flatten)]
+    pub runtime: FounderRuntimeArgs,
+    /// Read this owner-protected file or, when omitted, use non-interactive stdin.
+    #[arg(long)]
+    pub recovery_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -106,8 +130,8 @@ pub struct FounderEnrollmentArgs {
     #[arg(long)]
     pub receiving_key_file: PathBuf,
     #[command(flatten)]
-    pub runtime: FounderPublicArgs,
-    /// Exclusively write the signed enrollment. Root phrase is read only from non-interactive stdin.
+    pub founder: FounderPublicArgs,
+    /// Exclusively write the signed enrollment.
     #[arg(long)]
     pub output: PathBuf,
 }

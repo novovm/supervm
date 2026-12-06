@@ -69,6 +69,7 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
         NativeGenesisCommand::AssembleEconomic(args) => return assemble_economic(args),
         NativeGenesisCommand::Prepare(args) => args,
         NativeGenesisCommand::Approve(args) => return approve(args),
+        NativeGenesisCommand::FounderCreate(args) => return founder::create(args),
         NativeGenesisCommand::FounderPublic(args) => return founder::public(args),
         NativeGenesisCommand::FounderEnrollment(args) => return founder::sign_enrollment(args),
         NativeGenesisCommand::VerifyApprovals(args) => &args.input,
@@ -270,7 +271,7 @@ fn approve(args: &ApproveArgs) -> Result<Review, CtlError> {
             ));
         }
     };
-    if args.recovery_stdin
+    if (args.recovery_stdin || args.recovery_file.is_some())
         && (purpose != PurposeV1::Identity || !founder::is_economic_genesis(&manifest))
     {
         return Err(CtlError::InvalidArgument(
@@ -304,7 +305,13 @@ fn approve(args: &ApproveArgs) -> Result<Review, CtlError> {
             ))
             .map_err(|error| CtlError::IntegrationFailed(format!("original approval signing: {error}")))?
     } else {
-        founder::sign_recovered_identity(&library, public_key, &message, plan.signing_context())?
+        founder::sign_recovered_identity(
+            &library,
+            args.recovery_file.as_deref(),
+            public_key,
+            &message,
+            plan.signing_context(),
+        )?
     };
     if file_digest(&library)? != expected_library {
         return Err(CtlError::IntegrationFailed(

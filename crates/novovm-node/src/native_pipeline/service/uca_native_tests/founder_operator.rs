@@ -13,7 +13,7 @@ pub(super) struct FounderOperator {
     cli: PathBuf,
     library: PathBuf,
     library_sha256: String,
-    words: Zeroizing<String>,
+    recovery_path: PathBuf,
 }
 
 fn fresh_words() -> Result<Zeroizing<String>> {
@@ -29,7 +29,7 @@ fn fresh_words() -> Result<Zeroizing<String>> {
 }
 
 impl FounderOperator {
-    pub(super) fn from_environment(library: &Path) -> Result<Option<Self>> {
+    pub(super) fn from_environment(library: &Path, directory: &Path) -> Result<Option<Self>> {
         let Some(cli) = std::env::var_os("NOVOVM_UCA_FOUNDER_TEST_CTL") else {
             return Ok(None);
         };
@@ -37,12 +37,28 @@ impl FounderOperator {
             .map(PathBuf::from)
             .unwrap_or_else(|| library.to_path_buf())
             .canonicalize()?;
-        Ok(Some(Self {
+        let operator = Self {
             cli: PathBuf::from(cli).canonicalize()?,
             library_sha256: format!("{:x}", Sha256::digest(std::fs::read(&library)?)),
             library,
-            words: fresh_words()?,
-        }))
+            recovery_path: directory.join("founder-root.sealed"),
+        };
+        let mut create = operator.command("founder-create");
+        create.arg("--recovery-file").arg(&operator.recovery_path);
+        let report = Self::public_report(operator.run(&mut create, None)?)?;
+        let expected: Vec<u8> = serde_json::from_value(report["identity_public_key"].clone())?;
+        let first_digest = Sha256::digest(std::fs::read(&operator.recovery_path)?);
+        ensure!(
+            !operator.run(&mut create, None)?.status.success(),
+            "founder custody was overwritten"
+        );
+        assert_eq!(
+            first_digest,
+            Sha256::digest(std::fs::read(&operator.recovery_path)?)
+        );
+        assert_eq!(operator.public_key()?, expected);
+        println!("The native operator created sealed founder custody, rejected overwrite and restored the same root in a fresh process");
+        Ok(Some(operator))
     }
 
     fn command(&self, operation: &str) -> Command {
@@ -85,8 +101,9 @@ impl FounderOperator {
     }
 
     pub(super) fn public_key(&self) -> Result<Vec<u8>> {
-        let report =
-            Self::public_report(self.run(&mut self.command("founder-public"), Some(&self.words))?)?;
+        let mut cmd = self.command("founder-public");
+        cmd.arg("--recovery-file").arg(&self.recovery_path);
+        let report = Self::public_report(self.run(&mut cmd, None)?)?;
         Ok(serde_json::from_value(
             report["identity_public_key"].clone(),
         )?)
@@ -191,18 +208,16 @@ impl FounderOperator {
                 .arg(index.to_string())
                 .arg("--output")
                 .arg(&output);
-            let recovery_words = match subject {
+            match subject {
                 UcaGenesisApprovalSubjectV2::Identity(_) => {
-                    cmd.arg("--recovery-stdin");
-                    Some(self.words.as_str())
+                    cmd.arg("--recovery-file").arg(&self.recovery_path);
                 }
                 UcaGenesisApprovalSubjectV2::AssetManagement(_) => {
                     cmd.arg("--key-file").arg(&receiving_path);
-                    None
                 }
                 _ => anyhow::bail!("unexpected founder approval subject"),
-            };
-            Self::public_report(self.run(&mut cmd, recovery_words)?)?;
+            }
+            Self::public_report(self.run(&mut cmd, None)?)?;
             approvals.extend(UcaInitializationConfigV2::read_approvals_file(&output)?);
         }
         std::fs::write(&approvals_path, serde_json::to_vec(&approvals)?)?;
@@ -232,7 +247,9 @@ impl FounderOperator {
             "the wrong recovery phrase was not refused: {}",
             String::from_utf8_lossy(&wrong.stderr)
         );
-        let report = Self::public_report(self.run(&mut build(&command_path), Some(&self.words))?)?;
+        let mut signing = build(&command_path);
+        signing.arg("--recovery-file").arg(&self.recovery_path);
+        let report = Self::public_report(self.run(&mut signing, None)?)?;
         let request = std::fs::read(command_path)?;
         assert_eq!(
             report["enrollment_sha256"],

@@ -3,7 +3,9 @@ use super::{
     check_new_output, file_digest, hex, parse_digest, read_manifest, write_new_output, Review,
 };
 use crate::{
-    cli::native_genesis::{FounderEnrollmentArgs, FounderPublicArgs},
+    cli::native_genesis::{
+        FounderCreateArgs, FounderEnrollmentArgs, FounderPublicArgs, FounderRuntimeArgs,
+    },
     error::CtlError,
 };
 use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
@@ -42,7 +44,20 @@ pub(super) fn is_economic_genesis(manifest: &UcaGenesisManifestV2) -> bool {
     manifest.genesis.protocol_commitment == economic_genesis_protocol_commitment()
 }
 
-fn read_recovery_seed() -> Result<Zeroizing<[u8; 32]>, CtlError> {
+fn read_recovery_seed(path: Option<&Path>) -> Result<Zeroizing<[u8; 32]>, CtlError> {
+    let bytes = match path {
+        Some(path) => purpose_keys::read_founder_recovery(path)
+            .map_err(|error| IntegrationFailed(format!("founder recovery custody: {error:#}")))?,
+        None => read_recovery_stdin()?,
+    };
+    let words = std::str::from_utf8(&bytes)
+        .map_err(|_| InvalidArgument("malformed local recovery input".into()))?;
+    UcaRecoveryPhraseV1::parse(words.trim_ascii())
+        .and_then(|phrase| phrase.derive_mldsa65_seed())
+        .map_err(|_| InvalidArgument("invalid local UCA recovery phrase".into()))
+}
+
+fn read_recovery_stdin() -> Result<Zeroizing<Vec<u8>>, CtlError> {
     const MAX_LOCAL_INPUT: usize = 1024;
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
@@ -59,11 +74,7 @@ fn read_recovery_seed() -> Result<Zeroizing<[u8; 32]>, CtlError> {
     if bytes.len() > MAX_LOCAL_INPUT {
         return Err(InvalidArgument("malformed local recovery input".into()));
     }
-    let words = std::str::from_utf8(&bytes)
-        .map_err(|_| InvalidArgument("malformed local recovery input".into()))?;
-    UcaRecoveryPhraseV1::parse(words.trim_ascii())
-        .and_then(|phrase| phrase.derive_mldsa65_seed())
-        .map_err(|_| InvalidArgument("invalid local UCA recovery phrase".into()))
+    Ok(bytes)
 }
 
 fn recovery_session(runtime: &AoemExecFacade) -> Result<Mldsa65RecoverySession, CtlError> {
@@ -94,6 +105,7 @@ fn sign_root(
 
 pub(super) fn sign_recovered_identity(
     library: &Path,
+    recovery_file: Option<&Path>,
     expected_key: &[u8],
     message: &[u8],
     context: &[u8],
@@ -101,11 +113,13 @@ pub(super) fn sign_recovered_identity(
     let runtime = AoemExecFacade::open(library, AoemExecOpenOptions::default())
         .map_err(|error| IntegrationFailed(format!("original AOEM loader: {error:#}")))?;
     let mut recovery = recovery_session(&runtime)?;
-    let seed = read_recovery_seed()?;
+    let seed = read_recovery_seed(recovery_file)?;
     sign_root(&mut recovery, &seed, expected_key, message, context)
 }
 
-fn open_runtime(args: &FounderPublicArgs) -> Result<(PathBuf, [u8; 32], AoemExecFacade), CtlError> {
+fn open_runtime(
+    args: &FounderRuntimeArgs,
+) -> Result<(PathBuf, [u8; 32], AoemExecFacade), CtlError> {
     let digest = parse_digest(&args.library_sha256)?;
     let library = args
         .library
@@ -121,27 +135,60 @@ fn open_runtime(args: &FounderPublicArgs) -> Result<(PathBuf, [u8; 32], AoemExec
     Ok((library, digest, runtime))
 }
 
-pub(super) fn public(args: &FounderPublicArgs) -> Result<Review, CtlError> {
-    let (library, digest, runtime) = open_runtime(args)?;
-    let mut recovery = recovery_session(&runtime)?;
-    let seed = read_recovery_seed()?;
-    let key = recovery
-        .public_key(&seed)
+fn derive_public_key(
+    library: &Path,
+    digest: [u8; 32],
+    runtime: &AoemExecFacade,
+    seed: &[u8; 32],
+) -> Result<Vec<u8>, CtlError> {
+    let key = recovery_session(runtime)?
+        .public_key(seed)
         .map_err(|error| IntegrationFailed(format!("AOEM UCA recovery public key: {error:#}")))?;
-    let reference = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &key);
-    if file_digest(&library)? != digest {
+    if file_digest(library)? != digest {
         return Err(IntegrationFailed(
             "AOEM library changed while recovering the public key".into(),
         ));
     }
-    Ok(Review {
+    Ok(key)
+}
+
+fn public_report(action: &str, digest: [u8; 32], key: Vec<u8>) -> Review {
+    let reference = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &key);
+    Review {
         metadata: json!({
-            "action": "founder-public", "identity_public_key": key,
+            "action": action, "identity_public_key": key,
             "genesis_identity": registration_identity_from_key_ref(&reference),
             "aoem_library_sha256": hex(&digest), "private_material_exported": false
         }),
         review_only_startup_fragment: None,
-    })
+    }
+}
+
+pub(super) fn create(args: &FounderCreateArgs) -> Result<Review, CtlError> {
+    let (library, digest, runtime) = open_runtime(&args.runtime)?;
+    let phrase = UcaRecoveryPhraseV1::generate()
+        .map_err(|_| IntegrationFailed("UCA recovery phrase generation failed".into()))?;
+    let seed = phrase
+        .derive_mldsa65_seed()
+        .map_err(|_| IntegrationFailed("UCA recovery seed derivation failed".into()))?;
+    let key = derive_public_key(&library, digest, &runtime, &seed)?;
+    let mut words = Zeroizing::new(String::with_capacity(24 * 9));
+    for word in phrase.words() {
+        if !words.is_empty() {
+            words.push(' ');
+        }
+        words.push_str(word);
+    }
+    purpose_keys::create_founder_recovery(&args.recovery_file, words.as_bytes())
+        .map_err(|error| IntegrationFailed(format!("founder recovery custody: {error:#}")))?;
+    Ok(public_report("founder-create", digest, key))
+}
+
+pub(super) fn public(args: &FounderPublicArgs) -> Result<Review, CtlError> {
+    let (library, digest, runtime) = open_runtime(&args.runtime)?;
+    let seed = read_recovery_seed(args.recovery_file.as_deref())?;
+    let key = derive_public_key(&library, digest, &runtime, &seed)?;
+    Ok(public_report("founder-public", digest, key))
 }
 
 pub(super) fn sign_enrollment(args: &FounderEnrollmentArgs) -> Result<Review, CtlError> {
@@ -157,7 +204,7 @@ pub(super) fn sign_enrollment(args: &FounderEnrollmentArgs) -> Result<Review, Ct
         ));
     }
     check_new_output(&args.output, "founder enrollment")?;
-    let (library, digest, runtime) = open_runtime(&args.runtime)?;
+    let (library, digest, runtime) = open_runtime(&args.founder.runtime)?;
     let approvals = UcaInitializationConfigV2::read_approvals_file(&args.approvals)
         .map_err(|error| InvalidArgument(format!("founder genesis approvals: {error:#}")))?;
     let approved = manifest
@@ -247,7 +294,7 @@ pub(super) fn sign_enrollment(args: &FounderEnrollmentArgs) -> Result<Review, Ct
     let message = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)
         .map_err(enrollment_error)?;
     let mut recovery = recovery_session(&runtime)?;
-    let seed = read_recovery_seed()?;
+    let seed = read_recovery_seed(args.founder.recovery_file.as_deref())?;
     first.root_signature = sign_root(
         &mut recovery,
         &seed,

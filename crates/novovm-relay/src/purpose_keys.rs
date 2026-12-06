@@ -112,6 +112,10 @@ fn validate_path(path: &Path, chain_id: u64) -> Result<()> {
         chain_id != 0,
         "explicit nonzero isolated test chain id required"
     );
+    validate_private_path(path)
+}
+
+fn validate_private_path(path: &Path) -> Result<()> {
     ensure!(
         path.is_absolute()
             && !path
@@ -252,6 +256,10 @@ fn validate_pair(
 
 fn validate_creation(path: &Path, chain_id: u64) -> Result<()> {
     validate_path(path, chain_id)?;
+    validate_absent_custody(path)
+}
+
+fn validate_absent_custody(path: &Path) -> Result<()> {
     ensure_absent(path)?;
     #[cfg(target_os = "linux")]
     {
@@ -274,6 +282,10 @@ fn create_protected(path: &Path, envelope: &[u8]) -> Result<()> {
 
 fn read_stable(path: &Path, chain_id: u64) -> Result<Zeroizing<Vec<u8>>> {
     validate_path(path, chain_id)?;
+    read_stable_protected(path)
+}
+
+fn read_stable_protected(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let before = snapshot(path)?;
     #[cfg(target_os = "linux")]
     let lock_before = {
@@ -294,6 +306,43 @@ fn read_stable(path: &Path, chain_id: u64) -> Result<Zeroizing<Vec<u8>>> {
         "purpose custody lock changed during read"
     );
     Ok(bytes)
+}
+
+const FOUNDER_RECOVERY_MAGIC: &[u8; 8] = b"NVFR0001";
+const MAX_FOUNDER_RECOVERY_BYTES: usize = 1024;
+
+/// Store only the founder's recovery phrase in the current owner's OS custody.
+/// The root can be prepared before choosing a chain ID.
+pub fn create_founder_recovery(path: &Path, words: &[u8]) -> Result<()> {
+    validate_private_path(path)?;
+    validate_absent_custody(path)?;
+    ensure!(
+        (1..=MAX_FOUNDER_RECOVERY_BYTES).contains(&words.len()),
+        "invalid founder recovery length"
+    );
+    let mut envelope = Zeroizing::new(Vec::with_capacity(FOUNDER_RECOVERY_MAGIC.len() + words.len()));
+    envelope.extend_from_slice(FOUNDER_RECOVERY_MAGIC);
+    envelope.extend_from_slice(words);
+    create_protected(path, &envelope)?;
+    ensure!(
+        read_founder_recovery(path)?.as_slice() == words,
+        "created founder recovery custody readback differs"
+    );
+    Ok(())
+}
+
+/// Open this purpose's authenticated envelope without minting a new credential.
+pub fn read_founder_recovery(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    validate_private_path(path)?;
+    let envelope = read_stable_protected(path)?;
+    let words = envelope
+        .strip_prefix(FOUNDER_RECOVERY_MAGIC)
+        .context("unexpected founder recovery custody version or purpose")?;
+    ensure!(
+        (1..=MAX_FOUNDER_RECOVERY_BYTES).contains(&words.len()),
+        "invalid founder recovery length"
+    );
+    Ok(Zeroizing::new(words.to_vec()))
 }
 
 #[cfg(windows)]
