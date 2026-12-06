@@ -33,3 +33,5 @@ novovm-native-client <installed-profile> check-uca-network-device <profile-sha25
 ## 已验证进度
 
 SUPERVM `9c3067c6` 提供数字收款号编解码和 `check-uca-network-device`。协议库 110 项测试通过，Windows Client 已编译。原主网 H9 公共归档确认一组未绑定的身份与通信公钥被拒绝，截断公钥也被拒绝。五机终局收款证明、链上索引、联网验真及服务入账仍待正式接线和取证。
+
+`novovm_protocol::uca_receiving` 提供规范收款绑定请求和确定性命令标识。`novovm_exec::uca_receiving::ReceivingBindingVerifierV1` 使用已加载的 AOEM 检查两种签名职责及各自的公钥引用。协议回归 111 项，执行库回归 85 项。发布 AOEM 运行库额外实测复用根钥和独立收款钥，均验证通过，并拒绝复制另一角色签名和篡改用途。执行层须在原生父状态中继续核对两项权威、资产账户代次和绑定修订，然后才可签发与分配位置。

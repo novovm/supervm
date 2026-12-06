@@ -19,6 +19,7 @@ mod semantic_graph_v3;
 mod semantic_integer;
 pub mod uca_application;
 pub mod uca_authority;
+pub mod uca_receiving;
 pub mod nov_payment_proof;
 pub mod uca_registration;
 pub mod uca_spend;
