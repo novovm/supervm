@@ -93,7 +93,11 @@ fn run_locator_publisher(
                 Some(path) if path.try_exists()? => Some(read_document(path)?),
                 _ => None,
             };
+            let mut publication_tick =
+                tokio::time::interval(crate::native_pipeline::service::network::LOCATOR_PUBLICATION_INTERVAL);
+            publication_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
+                publication_tick.tick().await;
                 let result = async {
                     let record: PeerSignedRelayRecordV1 = read_document(signed_locator_path)?;
                     let bytes = encode_node_locator_v1(&record, pins)?;
@@ -155,9 +159,6 @@ fn run_locator_publisher(
                 if let Err(error) = result {
                     eprintln!("native node locator publication: {error:#}");
                 }
-                // Refresh within the existing 30-second directory lease, without
-                // changing the node's signature or extending its signed lifetime.
-                tokio::time::sleep(Duration::from_secs(10)).await;
             }
         })
 }
@@ -267,4 +268,26 @@ async fn publish_to_source(
         "directory did not return the exact signed locator after publication"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_pipeline::service::network::{
+        native_locator_renewal, LOCATOR_PUBLICATION_INTERVAL, RENDEZVOUS_MAX_TTL_V1,
+    };
+
+    #[test]
+    fn economic_genesis_locator_renews_inside_directory_lease_without_public_read() {
+        let protocol = crate::native_pipeline::service::config::economic_genesis_protocol_commitment();
+        let renewal = native_locator_renewal(protocol, false);
+        assert_eq!(renewal, native_locator_renewal(protocol, true));
+        // One signing interval, one publication interval and one directory
+        // exchange must fit before the previous revision is retired.
+        let publication_deadline = INSTALLED_SOURCE_BUDGET + Duration::from_secs(1);
+        assert!(
+            renewal + LOCATOR_PUBLICATION_INTERVAL + publication_deadline < RENDEZVOUS_MAX_TTL_V1
+        );
+        assert_eq!(native_locator_renewal([0; 32], false), Duration::from_secs(40));
+    }
 }

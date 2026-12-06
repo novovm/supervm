@@ -17,6 +17,7 @@ use novovm_network::{
         endpoint::NativeEndpoint, NovoRudpTransportFrameKindV0 as Kind,
         NovoRudpTransportFrameV0 as Frame,
     },
+    opaque_rendezvous::RENDEZVOUS_MAX_TTL_V1,
     product_directory::{
         sign_relay_record_v1, validate_relay_record_v1, PeerSignedRelayRecordV1,
         RelayCandidatePoolConfigV1, RelayCandidatePoolV1, RelayEndpointV1,
@@ -91,6 +92,21 @@ const OBJECT_ENTRY: &[u8; 8] = b"NVNETOB1";
 const DISCOVERY_ENTRY: &[u8; 8] = novovm_network::discovery_control::NATIVE_DISCOVERY_ENTRY;
 const RELAY_BYTES_PER_MINUTE: u64 =
     novovm_network::discovery_control::NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE;
+
+// Sign and retry well inside the directory lease. An identical revision
+// cannot extend the lease, even while its signed record is still valid.
+const LOCATOR_PUBLICATION_INTERVAL: Duration =
+    Duration::from_secs(RENDEZVOUS_MAX_TTL_V1.as_secs() / 3);
+
+fn native_locator_renewal(protocol: [u8; 32], publishes_public_read: bool) -> Duration {
+    if protocol == super::config::economic_genesis_protocol_commitment() {
+        LOCATOR_PUBLICATION_INTERVAL
+    } else if publishes_public_read {
+        RENDEZVOUS_MAX_TTL_V1 / 2
+    } else {
+        Duration::from_secs(40)
+    }
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -810,10 +826,7 @@ async fn serve<'a>(
     let public_read_kind = config
         .publish_public_read_provider
         .then(|| novovm_network::discovery_control::public_read_locator_id_v1(pins));
-    // The rendezvous store grants each distinct publication up to 30 seconds.
-    // Identical revisions retain their original expiry; issue a fresh sequence
-    // in time for the next ten-second remote publication tick.
-    let renewal = Duration::from_secs(if public_read_kind.is_some() { 15 } else { 40 });
+    let renewal = native_locator_renewal(pins.2, public_read_kind.is_some());
     let mut discovery = config
         .discovery
         .then(|| Discovery::new(scope, config, identity, keys, pins, failures.clone()))
