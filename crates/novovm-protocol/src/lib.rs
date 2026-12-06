@@ -25,6 +25,7 @@ pub mod uca_number;
 pub mod uca_receiving;
 pub mod uca_receiving_number;
 pub mod uca_registration;
+pub mod uca_service_payout;
 pub mod uca_spend;
 pub mod uca_spend_batch;
 pub mod uca_transaction;
