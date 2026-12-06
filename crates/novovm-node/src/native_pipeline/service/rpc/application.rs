@@ -2,7 +2,8 @@
 //! No application executor, grant database, asset nonce or fee lives here.
 use super::*;
 use crate::native_pipeline::{
-    business::uca_application::{self, ApplicationGrantAccessV1},
+    business::{uca_application::{self, ApplicationGrantAccessV1}, uca_registration},
+    execution::plan::BatchContext,
     persistence::io::NodeReadReply,
     pipeline::{CandidatePipeline, SignatureAdmissionOutput},
     state::frontier::{BulkCapture, CaptureStep, DeclaredAccess},
@@ -95,12 +96,14 @@ pub(super) struct ApplicationRead {
     capture: Option<BulkCapture>,
     ticket: Option<IoTicket<NodeReadReply>>,
     parent: ParentPoint,
+    native_registration: bool,
 }
 
 impl ApplicationRead {
     pub(super) fn new(
         pipeline: &CandidatePipeline,
         parent: ParentPoint,
+        candidate: &BatchContext,
         input: &AdmissionInput,
         admitted: &AdmittedTransfer,
     ) -> Result<Self> {
@@ -115,15 +118,18 @@ impl ApplicationRead {
             .replacement_effects()
             .map(|[_, next]| ApplicationGrantAccessV1::new(next.selector))
             .transpose()?;
+        let economic_genesis = uca_registration::is_economic_enrollment_profile(candidate);
         ensure!(
-            replacement.is_none()
+            economic_genesis
+                || replacement.is_none()
                 || pipeline.business_schedule.as_ref().is_some_and(|schedule| {
                     schedule.supports_device_replacement_at(parent.height.saturating_add(1))
                 }),
             "application device replacement is outside its activated business contract"
         );
         ensure!(
-            !checked.intent().action.creates_grant_without_expiry()
+            economic_genesis
+                || !checked.intent().action.creates_grant_without_expiry()
                 || pipeline.business_schedule.as_ref().is_some_and(|schedule| {
                     schedule.supports_persistent_device_grants_at(parent.height.saturating_add(1))
                 }),
@@ -152,6 +158,10 @@ impl ApplicationRead {
             capture: Some(capture),
             ticket: None,
             parent,
+            native_registration: economic_genesis
+                || pipeline.business_schedule.as_ref().is_some_and(|schedule| {
+                    schedule.is_active_at(parent.height)
+                }),
         })
     }
 
@@ -184,17 +194,13 @@ impl ApplicationRead {
             }
             CaptureStep::Complete => {
                 let input_state = self.capture.take().expect("application capture").finish()?;
-                let native_registration = pipeline
-                    .business_schedule
-                    .as_ref()
-                    .is_some_and(|schedule| schedule.is_active_at(self.parent.height));
                 let checked = reattach(input, admitted)?;
                 self.access.preflight(
                     &input_state,
                     &checked,
                     self.parent.state_root,
                     self.parent.height,
-                    native_registration,
+                    self.native_registration,
                 )?;
                 Ok(Some(()))
             }
@@ -363,6 +369,7 @@ impl RpcLifecycle {
                         work.read = Some(ApplicationRead::new(
                             &self.node.pipeline,
                             parent,
+                            &self.node.business_context(parent.height.saturating_add(1)),
                             input,
                             admitted,
                         )?);
@@ -579,6 +586,7 @@ impl RpcLifecycle {
                     selection.read = Some(ApplicationRead::new(
                         &self.node.pipeline,
                         parent,
+                        &self.node.business_context(parent.height.saturating_add(1)),
                         &entry.input,
                         admitted,
                     )?);

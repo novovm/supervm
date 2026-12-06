@@ -216,6 +216,48 @@ impl InstalledUcaAuthority {
         Ok(address)
     }
 
+    /// Check a node's current device grant and its initial receiving account in
+    /// one independently certified snapshot. Transport still verifies possession
+    /// of the device key for each new peer session.
+    pub fn verify_node_enrollment(
+        &self,
+        uca_number: &str,
+        device_public_key: &[u8],
+        receiving_number: &str,
+    ) -> Result<ResolvedReceivingV2> {
+        let position: ProofPositionV2 = uca_number.parse()?;
+        let receiving: UcaReceivingNumberV2 = receiving_number.parse()?;
+        ensure!(
+            position == receiving.identity(),
+            "receiving number refers to another UCA enrollment"
+        );
+        ensure!(
+            device_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES,
+            "invalid NOVONET device public key"
+        );
+
+        let (head, nodes) = self.current_economic_state()?;
+        let address = self.read_uca_position(&head, &nodes, position)?;
+        let (chain, genesis) = self.domain;
+        let selector = ApplicationGrantSelectorV1::novonet_self_device(
+            chain,
+            genesis,
+            address.identity,
+            device_public_key,
+        );
+        let grant = crate::native_pipeline::proof::uca_authority::current_device_grant(
+            &nodes,
+            head.point.state_root,
+            head.point.height,
+            selector.clone(),
+        )?;
+        ensure!(
+            grant.permits_device_at_observed_height(&selector, grant.revision),
+            "NOVONET device grant is inactive at the certified head"
+        );
+        self.read_receiving_position(&head, &nodes, receiving.receiving())
+    }
+
     pub fn resolve_receiving_number(&self, number: &str) -> Result<ResolvedReceivingV2> {
         let number: UcaReceivingNumberV2 = number.parse()?;
         let (head, nodes) = self.current_economic_state()?;

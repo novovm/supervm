@@ -136,6 +136,13 @@ pub(in super::super::super) fn run_founder(
     assert_eq!(receiving.state_root, enrollment.state_root);
     assert_eq!(receiving.record.account, AccountId::Bytes20(ADDRESSES[0]));
     assert_eq!(receiving.asset_public_key, keys[0].0);
+    let node_receiving = producer.verify_node_enrollment(
+        &enrollment.number,
+        &device.public_key,
+        &receiving.receiving_number,
+    )?;
+    assert_eq!(node_receiving.account, receiving.record.account);
+    assert_eq!(node_receiving.state_root, receiving.state_root);
     assert_eq!(
         receiving.record.asset_key_ref,
         spend_key_ref_v1(&keys[0].0)?
@@ -322,6 +329,24 @@ fn run_first_paid_enrollment(
     assert_eq!(by_number.account, by_key.account);
     assert_eq!(by_number.position, by_key.position);
     assert_eq!(by_number.account, wallet.account);
+    let node_receiving = producer.verify_node_enrollment(
+        &identity.number,
+        &device.public_key,
+        &wallet.receiving_number,
+    )?;
+    assert_eq!(node_receiving.account, wallet.account);
+    assert_eq!(node_receiving.state_root, wallet.state_root);
+    let unrelated_receiving =
+        novovm_protocol::uca_receiving_number::UcaReceivingNumberV2::for_enrollment(
+            novovm_protocol::native_economics::FOUNDER_UCA_ORIGIN,
+        )
+        .to_string();
+    assert!(producer
+        .verify_node_enrollment(&identity.number, &device.public_key, &unrelated_receiving)
+        .is_err());
+    assert!(producer
+        .verify_node_enrollment(&identity.number, &wallet_key.public_key, &wallet.receiving_number)
+        .is_err());
     let mut wrong_proof_index = receiving.clone();
     wrong_proof_index[24] = 0;
     assert!(verifier
@@ -368,11 +393,11 @@ fn run_first_paid_enrollment(
     );
     let key = crypto.generate_keypair()?;
     assert!(producer.verify_enrollment_voucher(&key.public_key).is_err());
-    let key_ref = spend_key_ref_v1(&key.public_key)?;
+    let voucher_key_ref = spend_key_ref_v1(&key.public_key)?;
     let voucher = novovm_protocol::native_economics::EnrollmentSponsorIntent::for_voucher(
         context.chain_id,
         &context.genesis_config_commitment,
-        key_ref,
+        voucher_key_ref,
     )?;
     let third_parent = nodes[0].node.controller.parent();
     assert_eq!(third_parent.height, 2);
@@ -393,7 +418,7 @@ fn run_first_paid_enrollment(
         authority_update: None,
         recipient_creation: Some(
             novovm_protocol::native_economics::EnrollmentSponsorIntent::voucher_account_creation(
-                key_ref,
+                voucher_key_ref,
             ),
         ),
     };
@@ -424,6 +449,69 @@ fn run_first_paid_enrollment(
     assert_eq!(ready.certified_height, 3);
     assert_eq!(ready.state_root, finalized[0].state_root);
     println!("H3 finalized a one-NOV funding transfer to the dedicated voucher; client confirmed funding at the same state root");
+
+    let replacement_key = crypto.generate_keypair()?;
+    let replacement_selector = ApplicationGrantSelectorV1::novonet_self_device(
+        context.chain_id,
+        context.genesis_config_commitment,
+        identity.device_scope.identity.clone(),
+        &replacement_key.public_key,
+    );
+    let parent = nodes[0].node.controller.parent();
+    let replacement_height = parent.height + 1;
+    let replacement_intent = ApplicationGrantIntentV1 {
+        selector: network.clone(),
+        issuer_key_ref: key_ref.as_slice().try_into()?,
+        expected_revision: 1,
+        valid_from_height: replacement_height,
+        valid_until_height: replacement_height + 8,
+        action: ApplicationGrantActionV1::Authorize {
+            not_before_height: replacement_height,
+            expires_at_height: novovm_protocol::uca_application::APPLICATION_GRANT_NO_EXPIRY,
+        },
+    }
+    .into_device_replacement(replacement_selector.device, 0)?;
+    let replacement = owner.application_grant_signer_v1()?.sign(
+        replacement_intent,
+        &root.public_key,
+        &root.expanded_secret_key,
+    )?;
+    send_application(nodes, &mut clients[0], &replacement)?;
+    let replaced = heads(nodes, clients, replacement_height, 0)?;
+    assert!(replaced.iter().all(|head| *head == replaced[0]));
+    let old_grants = grant_views(nodes, clients, &network, replacement_height)?;
+    let new_grants = grant_views(nodes, clients, &replacement_selector, replacement_height)?;
+    assert!(old_grants.iter().all(|grant| grant.revoked && grant.revision == 2));
+    assert!(new_grants.iter().all(|grant| !grant.revoked
+        && grant.revision == 1
+        && grant.state_root == replaced[0].state_root));
+    let header = header_at(nodes, &mut clients[0], replacement_height)?;
+    let state = authority_proof::read_certified_state(
+        nodes,
+        replaced[0].state_root,
+        Instant::now() + TIMEOUT,
+    )?;
+    let (_dir, current, _) = offline_authorities(
+        &configs[0],
+        nodes[0].node.validators.hash(),
+        parent,
+        replacement_height,
+        &header,
+        &state,
+    )?;
+    assert!(current
+        .verify_node_enrollment(&identity.number, &device.public_key, &wallet.receiving_number)
+        .is_err());
+    let recovered = current.verify_node_enrollment(
+        &identity.number,
+        &replacement_key.public_key,
+        &wallet.receiving_number,
+    )?;
+    assert_eq!(recovered.number, wallet.receiving_number);
+    assert_eq!(recovered.account, wallet.account);
+    assert_eq!(recovered.certified_height, replacement_height);
+    assert_eq!(recovered.state_root, replaced[0].state_root);
+    println!("H4 finalized atomic NOVONET device replacement; node enrollment rejects the old device and preserves the UCA and receiving account");
     Ok(())
 }
 

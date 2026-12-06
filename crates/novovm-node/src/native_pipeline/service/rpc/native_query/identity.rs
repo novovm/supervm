@@ -14,7 +14,10 @@ use novovm_protocol::native_query::{
 
 pub(super) enum AuthorityAccessV1 {
     Identity(IdentityAccessV1),
-    Application(Box<ApplicationGrantAccessV1>),
+    Application {
+        access: Box<ApplicationGrantAccessV1>,
+        native_registration: bool,
+    },
     Origin {
         selector: UcaOriginSelectorV1,
         read: DeclaredAccess,
@@ -28,7 +31,7 @@ impl AuthorityAccessV1 {
     fn declarations(&self) -> Vec<DeclaredAccess> {
         let declarations = match self {
             Self::Identity(access) => access.declarations(),
-            Self::Application(access) => access.declarations(),
+            Self::Application { access, .. } => access.declarations(),
             Self::Number { read, .. } | Self::Origin { read, .. } => std::slice::from_ref(read),
         };
         // A query never obtains the transition compiler's write declarations.
@@ -157,16 +160,16 @@ impl AuthorityReadV1 {
                         };
                         Answer::UcaNumber(state)
                     }
-                    AuthorityAccessV1::Application(access) => Answer::UcaApplicationGrant(
+                    AuthorityAccessV1::Application {
+                        access,
+                        native_registration,
+                    } => Answer::UcaApplicationGrant(
                         access
                             .read_under_rules(
                                 &input,
                                 self.root,
                                 self.height,
-                                pipeline
-                                    .business_schedule
-                                    .as_ref()
-                                    .is_some_and(|schedule| schedule.is_active_at(self.height)),
+                                *native_registration,
                             )?
                             .query_state(self.height)?,
                     ),
@@ -195,7 +198,10 @@ mod tests {
         })
         .unwrap();
         assert!(access.declarations().iter().any(|d| d.may_put));
-        let access = AuthorityAccessV1::Application(Box::new(access));
+        let access = AuthorityAccessV1::Application {
+            access: Box::new(access),
+            native_registration: false,
+        };
         let declarations = access.declarations();
         assert_eq!(declarations.len(), 35);
         assert!(declarations.iter().all(|d| !d.may_put && !d.may_delete));

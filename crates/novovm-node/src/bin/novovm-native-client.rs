@@ -12,6 +12,7 @@ fn main() -> Result<()> {
         println!("       novovm-native-client <installed-discovery-profile.json> persistent-uca-device-grants <profile-sha256>");
         println!("       novovm-native-client <installed-discovery-profile.json> check-uca-network-device <profile-sha256> <uca-identity> <raw-transport-public-key>");
         println!("       novovm-native-client <installed-discovery-profile.json> verify-enrollment-voucher <profile-sha256> <raw-voucher-public-key>");
+        println!("       novovm-native-client <installed-discovery-profile.json> verify-node-enrollment <profile-sha256> <uca-number> <raw-device-public-key> <receiving-number>");
         return Ok(());
     }
     ensure!(args.len() >= 2, "{USAGE}");
@@ -296,22 +297,31 @@ fn main() -> Result<()> {
     } else if matches!(action, "sync-chain" | "sync-state") {
         ensure!(args.len() == 2, "{USAGE}");
         sync_chain(config, action == "sync-state")?
+    } else if action == "verify-node-enrollment" {
+        ensure!(args.len() == 6, "{USAGE}");
+        #[cfg(feature = "iroh-transport")]
+        {
+            use novovm_node::native_pipeline::service::network::InstalledUcaAuthority;
+
+            let authority = InstalledUcaAuthority::open(
+                config,
+                args[2].to_str().context("profile SHA-256")?,
+            )?;
+            let receiving = authority.verify_node_enrollment(
+                args[3].to_str().context("UCA number")?,
+                &read_mldsa_public_key(Path::new(&args[4]))?,
+                args[5].to_str().context("receiving number")?,
+            )?;
+            serde_json::to_value(receiving)?
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("node enrollment checks require installed chain verification");
     } else if action == "verify-enrollment-voucher" {
         ensure!(args.len() == 4, "{USAGE}");
         #[cfg(feature = "iroh-transport")]
         {
             use novovm_node::native_pipeline::service::network::InstalledUcaAuthority;
-            use novovm_protocol::uca_spend::MLDSA65_PUBLIC_KEY_BYTES;
-            use std::{fs::File, io::Read};
-
-            let mut key = Vec::with_capacity(MLDSA65_PUBLIC_KEY_BYTES);
-            File::open(Path::new(&args[3]))?
-                .take((MLDSA65_PUBLIC_KEY_BYTES + 1) as u64)
-                .read_to_end(&mut key)?;
-            ensure!(
-                key.len() == MLDSA65_PUBLIC_KEY_BYTES,
-                "expected a raw ML-DSA-65 voucher public key"
-            );
+            let key = read_mldsa_public_key(Path::new(&args[3]))?;
             let authority = InstalledUcaAuthority::open(
                 config,
                 args[2].to_str().context("profile SHA-256")?,
@@ -686,4 +696,20 @@ fn sync_chain(config: &Path, with_state: bool) -> Result<serde_json::Value> {
 #[cfg(not(feature = "iroh-transport"))]
 fn sync_chain(_config: &Path, _with_state: bool) -> Result<serde_json::Value> {
     anyhow::bail!("installed discovery requires the NOVONET carrier feature")
+}
+
+#[cfg(feature = "iroh-transport")]
+fn read_mldsa_public_key(path: &Path) -> Result<Vec<u8>> {
+    use novovm_protocol::uca_spend::MLDSA65_PUBLIC_KEY_BYTES;
+    use std::{fs::File, io::Read};
+
+    let mut key = Vec::with_capacity(MLDSA65_PUBLIC_KEY_BYTES);
+    File::open(path)?
+        .take((MLDSA65_PUBLIC_KEY_BYTES + 1) as u64)
+        .read_to_end(&mut key)?;
+    ensure!(
+        key.len() == MLDSA65_PUBLIC_KEY_BYTES,
+        "expected a raw ML-DSA-65 public key"
+    );
+    Ok(key)
 }

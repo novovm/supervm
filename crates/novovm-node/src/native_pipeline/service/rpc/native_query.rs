@@ -369,12 +369,19 @@ impl RpcLifecycle {
                         Answer::Error(QueryError::Unavailable)
                     } else {
                         let parent = self.node.controller.parent();
+                        let context = self.node.business_context(parent.height);
+                        let native_registration =
+                            crate::native_pipeline::business::uca_registration::is_economic_enrollment_profile(&context)
+                                || self.node.pipeline.business_schedule.as_ref().is_some_and(|schedule| {
+                                    schedule.is_active_at(parent.height)
+                                });
                         self.uca_queries.read_application(
                             query.clone(),
                             parent.state_root,
                             parent.height,
                             now,
                             self.node.pipeline.capture_budget(),
+                            native_registration,
                         )
                     }
                 }
