@@ -14,6 +14,8 @@ implementation. Build versions are independent of original-chain activation.
 
 ## Identity and NOVONET
 
+See the [atomic first enrollment handoff](../../docs/UCA_ATOMIC_ENROLLMENT_HANDOFF.md) for the shared command, activation, historical compatibility, and cross-client acceptance. The following describes the current V1 baseline.
+
 The [UCA interface](README.md) uses the original registration and device
 commands plus the deployed NOVOCHAT login domain. A Rust host may enable
 `native-client` to verify original-chain UCA proofs and borrow an existing

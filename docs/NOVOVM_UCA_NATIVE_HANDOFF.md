@@ -1,5 +1,7 @@
 # NOVOVM 原生 UCA 节点交接
 
+首次登记的新规则、公共 SDK 责任和跨端验收见 [UCA 首次原子登记与跨端交接](UCA_ATOMIC_ENROLLMENT_HANDOFF.md)。本文其余开户说明记录现行 V1 链路。
+
 validator-C 维护 SUPERVM `main` 的开户和应用授权节点入口。开户是 UCA 根身份注册，资产账户开户和花费授权沿各自已有契约。NOVOCHAT 与 ASAS 继续分别验证设备持钥，以及同一可信发布状态上的当前权限。
 
 ## L1–L4 节点身份与 NOV 收款绑定
