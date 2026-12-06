@@ -16,9 +16,10 @@ pub const MAX_SIGNED_RECEIVING_BINDING_BYTES: usize =
     MAGIC.len() + 2 + MAX_INTENT_BYTES + SIGNER_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum ReceivingPurposeV1 {
-    Wallet,
-    NodeService,
+    Wallet = 0,
+    NodeService = 1,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +55,20 @@ impl ReceivingBindingIntentV1 {
             .account(self.chain_id, &self.genesis)
             .map(AccountId::Bytes32)
             .map_err(|_| ReceivingBindingEncodingError)
+    }
+
+    /// Registry identity for one account and purpose under a UCA number.
+    /// Retrying in another submission window retains the same binding.
+    pub fn binding_id(&self) -> Result<[u8; 32]> {
+        let account = self.account()?;
+        let mut digest = Sha256::new();
+        digest.update(b"NOVOVM/UCA/receiving-binding/v1\0");
+        digest.update(self.chain_id.to_be_bytes());
+        digest.update(self.genesis);
+        digest.update(self.uca_number.to_bytes());
+        digest.update(account.as_bytes());
+        digest.update([self.purpose as u8]);
+        Ok(digest.finalize().into())
     }
 
     fn encoded(&self) -> Result<Vec<u8>> {
@@ -149,6 +164,7 @@ impl SignedReceivingBindingV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uca_receiving_number::UcaReceivingNumberV1;
 
     #[test]
     fn receiving_binding_round_trip_and_intent_id() {
@@ -189,5 +205,55 @@ mod tests {
         assert_ne!(binding.intent.command_id().unwrap(), original_id);
         binding.intent.valid_until_height = binding.intent.valid_from_height;
         assert!(binding.encode().is_err());
+    }
+
+    #[test]
+    fn same_uca_and_purpose_keep_multiple_accounts_and_retry_ids_independent() {
+        let uca_number = UcaOriginV1 {
+            height: 24,
+            index: 1,
+        };
+        let first = ReceivingBindingIntentV1 {
+            chain_id: 10,
+            genesis: [1; 32],
+            uca_number,
+            purpose: ReceivingPurposeV1::NodeService,
+            account_key_ref: [2; 32],
+            valid_from_height: 40,
+            valid_until_height: 45,
+        };
+        let second = ReceivingBindingIntentV1 {
+            account_key_ref: [3; 32],
+            ..first.clone()
+        };
+        assert_ne!(first.account().unwrap(), second.account().unwrap());
+        let first_id = first.binding_id().unwrap();
+        assert_ne!(first_id, second.binding_id().unwrap());
+        let retry = ReceivingBindingIntentV1 {
+            valid_from_height: 44,
+            valid_until_height: 49,
+            ..first.clone()
+        };
+        assert_eq!(first_id, retry.binding_id().unwrap());
+        assert_ne!(first.command_id().unwrap(), retry.command_id().unwrap());
+        let other_number = ReceivingBindingIntentV1 {
+            uca_number: UcaOriginV1 {
+                index: 2,
+                ..uca_number
+            },
+            ..first.clone()
+        };
+        assert_ne!(first_id, other_number.binding_id().unwrap());
+        let other_use = ReceivingBindingIntentV1 {
+            purpose: ReceivingPurposeV1::Wallet,
+            ..first
+        };
+        assert_ne!(first_id, other_use.binding_id().unwrap());
+        let number = |index| {
+            UcaReceivingNumberV1::new(uca_number, UcaOriginV1 { height: 41, index })
+                .unwrap()
+                .to_string()
+        };
+        assert_ne!(number(0), number(1));
     }
 }
