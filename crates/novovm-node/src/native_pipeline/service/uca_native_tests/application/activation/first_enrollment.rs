@@ -961,19 +961,68 @@ fn verify_issued_genesis_profile(
         fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
         fs::write(&approvals_path, serde_json::to_vec(&initialization.approvals)?)?;
         let domain = rpc::hex(&verified.signing_domain());
-        let result = std::process::Command::new(ctl)
-            .args(["native-genesis", "verify-approvals", "--manifest"])
-            .arg(&manifest_path)
-            .arg("--approvals").arg(&approvals_path)
-            .arg("--expected-domain").arg(&domain[2..])
-            .arg("--library").arg(&config.library)
-            .arg("--library-sha256").arg(&library_sha)
-            .arg("--discovery-input").arg(&input)
-            .arg("--discovery-output").arg(&cli_profile)
-            .output()?;
+        let issue = |input: &std::path::Path, output: &std::path::Path| {
+            std::process::Command::new(&ctl)
+                .args(["native-genesis", "verify-approvals", "--manifest"])
+                .arg(&manifest_path)
+                .arg("--approvals")
+                .arg(&approvals_path)
+                .arg("--expected-domain")
+                .arg(&domain[2..])
+                .arg("--library")
+                .arg(&config.library)
+                .arg("--library-sha256")
+                .arg(&library_sha)
+                .arg("--discovery-input")
+                .arg(input)
+                .arg("--discovery-output")
+                .arg(output)
+                .output()
+        };
+        let result = issue(&input, &cli_profile)?;
         assert!(result.status.success(), "novovmctl failed: {}", String::from_utf8_lossy(&result.stdout));
         assert_eq!(fs::read(cli_profile)?, output_bytes);
         println!("Released novovmctl and native profile issuer produced identical bytes");
+
+        if let Some(arm64_library) = std::env::var_os("NOVOVM_UCA_TEST_ANDROID_AOEM") {
+            let expected = std::env::var("NOVOVM_UCA_TEST_ANDROID_AOEM_SHA256")?;
+            let android_profile_dir = base.join("android/config/discovery");
+            fs::create_dir_all(android_profile_dir.join("runtime"))?;
+            let target = android_profile_dir.join(library_relative);
+            fs::copy(arm64_library, &target)?;
+            let bytes = fs::read(&target)?;
+            assert_eq!(bytes.get(..6), Some(b"\x7fELF\x02\x01".as_slice()));
+            assert_eq!(bytes.get(18..20), Some([0xb7, 0x00].as_slice()));
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected);
+            for index in 0..2 {
+                let locator = format!("bootstrap-{index}.json");
+                fs::copy(base.join(&locator), android_profile_dir.join(locator))?;
+            }
+            let android_input = android_profile_dir.join("mobile-routes.json");
+            let android_output = android_profile_dir.join("installed-discovery.json");
+            let mut android_routes = routes.clone();
+            android_routes["library_sha256"] = serde_json::json!(expected);
+            fs::write(&android_input, serde_json::to_vec(&android_routes)?)?;
+            let embedded = issue(&android_input, &android_output)?;
+            assert!(
+                embedded.status.success(),
+                "Android profile issuance failed: {} {}",
+                String::from_utf8_lossy(&embedded.stdout),
+                String::from_utf8_lossy(&embedded.stderr),
+            );
+            let android_bytes = fs::read(&android_output)?;
+            let android_report: serde_json::Value = serde_json::from_slice(&embedded.stdout)?;
+            let android_digest = format!("{:x}", Sha256::digest(&android_bytes));
+            assert_eq!(
+                android_report["data"]["installed_discovery"]["sha256"],
+                android_digest
+            );
+            let mut android: serde_json::Value = serde_json::from_slice(&android_bytes)?;
+            assert_eq!(android["library_sha256"], expected);
+            android["library_sha256"] = rendered["library_sha256"].clone();
+            assert_eq!(android, rendered);
+            println!("Released novovmctl issued the same certified H0 and signed contacts for Android ARM64 AOEM {expected}; profile SHA-256 {android_digest}");
+        }
     }
 
     assert!(write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &output).is_err());
