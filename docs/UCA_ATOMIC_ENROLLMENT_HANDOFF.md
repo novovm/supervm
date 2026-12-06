@@ -41,6 +41,12 @@
 
 交接回执记录各端的开户入口、负责会话、受影响文件、SDK 提交、已覆盖的验收项和缺口。首次通报只同步规则和责任。实现、真机结果和上线状态按各自实际证据更新。
 
+## 开发进度
+
+共享协议已加入 `NUIR` 版本 `0x04`，SDK 提供同一份命令内容的主钥和设备钥签名请求。AOEM 使用不同签名上下文独立核对两把钥匙，绑定链域、身份、设备、用途和适用的服务范围。SDK 的 Rust 和 JSON ABI 共用构造逻辑。[SDK 调用方法](../sdk/mobile/README.md#first-enrollment-command-preparation)
+
+节点接入沿现有原链的签名激活、父状态捕获和有序提交。身份页、首设备用途授权、原有永久编号的正反向映射需要在同一次状态写入中提交，并从同一终局状态生成绑定证明。节点须按激活版本声明该命令的字节上限和状态读写预算。现行激活版本仍使用各自的登记与授权规则。各端在完成节点接入和独立验真前，仅使用新接口进行签名与编码联调。
+
 ## 源码基线
 
 2026-12-06 核对 NOVOVM 主线 `90ca1a0a63c19b1dd115a798ec61b043907672e1` 的 [UCA V1 注册命令](https://github.com/novovm/supervm/blob/90ca1a0a63c19b1dd115a798ec61b043907672e1/crates/novovm-protocol/src/uca_registration.rs#L50) 和 [设备用途选择器](https://github.com/novovm/supervm/blob/90ca1a0a63c19b1dd115a798ec61b043907672e1/crates/novovm-protocol/src/uca_application.rs#L33)。NOVOCHAT 现行 Android 路径在原生注册回执后完成首设备授权。[Android 现行入口](../../apps/mobile/android/app/src/main/kotlin/org/novochat/novochat/UcaInstalledRelease.kt)

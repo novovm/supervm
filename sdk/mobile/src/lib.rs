@@ -9,17 +9,23 @@ mod jni;
 
 use anyhow::{ensure, Result};
 use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
-use novovm_exec::uca_registration::registration_transcript_v1;
+use novovm_exec::{
+    uca_enrollment::{first_enrollment_selector, first_enrollment_transcript},
+    uca_registration::registration_transcript_v1,
+};
 pub use novovm_protocol::{
     native_query::UcaIdentityIdV1,
     uca_application::{
         novochat_application_id_v1, ApplicationGrantActionV1, ApplicationGrantIntentV1,
         ApplicationGrantSelectorV1, SignedApplicationGrantV1, APPLICATION_GRANT_NO_EXPIRY,
     },
+    uca_enrollment::{SignedUcaFirstEnrollmentV1, UcaFirstEnrollmentIntentV1},
     uca_registration::{SignedUcaRegistrationV1, UcaRegistrationIntentV1},
 };
 use novovm_protocol::{
-    uca_application::APPLICATION_CONTEXT_V1, uca_registration::REGISTRATION_CONTEXT_V1,
+    uca_application::APPLICATION_CONTEXT_V1,
+    uca_enrollment::{FIRST_ENROLLMENT_DEVICE_CONTEXT, FIRST_ENROLLMENT_ROOT_CONTEXT},
+    uca_registration::REGISTRATION_CONTEXT_V1,
     uca_spend::MLDSA65_PUBLIC_KEY_BYTES,
 };
 use serde::{Deserialize, Serialize};
@@ -58,37 +64,97 @@ pub fn prepare_registration(
     request: RegistrationRequest,
     public_key: &[u8],
 ) -> Result<(SignedUcaRegistrationV1, SigningRequest)> {
-    let primary_key_ref = checked_key_ref(public_key)?;
-    let mut identity = String::from("uca:");
-    for byte in primary_key_ref {
-        use std::fmt::Write;
-        write!(&mut identity, "{byte:02x}")?;
-    }
+    let intent = registration_intent(request, public_key)?;
+    let domain = (intent.chain_id, intent.genesis, intent.valid_from_height);
     let pending = SignedUcaRegistrationV1 {
-        intent: UcaRegistrationIntentV1 {
-            chain_id: request.chain_id,
-            genesis: request.genesis,
-            identity: UcaIdentityIdV1::new(&identity).map_err(anyhow::Error::msg)?,
-            primary_key_ref,
-            valid_from_height: request.valid_from_height,
-            valid_until_height: request.valid_until_height,
-        },
+        intent,
         public_key: public_key.to_vec(),
         signature: Vec::new(),
         origin_claim: None,
     };
-    let message = registration_transcript_v1(
-        &pending,
-        request.chain_id,
-        request.genesis,
-        request.valid_from_height,
-    )?;
+    let message = registration_transcript_v1(&pending, domain.0, domain.1, domain.2)?;
     Ok((
         pending,
         SigningRequest {
             context: REGISTRATION_CONTEXT_V1,
             message,
         },
+    ))
+}
+
+fn registration_intent(
+    request: RegistrationRequest,
+    public_key: &[u8],
+) -> Result<UcaRegistrationIntentV1> {
+    let primary_key_ref = checked_key_ref(public_key)?;
+    let mut identity = String::from("uca:");
+    for byte in primary_key_ref {
+        use std::fmt::Write;
+        write!(&mut identity, "{byte:02x}")?;
+    }
+    Ok(UcaRegistrationIntentV1 {
+        chain_id: request.chain_id,
+        genesis: request.genesis,
+        identity: UcaIdentityIdV1::new(&identity).map_err(anyhow::Error::msg)?,
+        primary_key_ref,
+        valid_from_height: request.valid_from_height,
+        valid_until_height: request.valid_until_height,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirstEnrollmentRequest {
+    pub registration: RegistrationRequest,
+    pub application: [u8; 32],
+    pub service: [u8; 32],
+    pub expires_at_height: u64,
+}
+
+/// The host supplies the two signatures and encodes one enrollment command.
+pub fn prepare_first_enrollment(
+    request: FirstEnrollmentRequest,
+    root_public_key: &[u8],
+    device_public_key: &[u8],
+) -> Result<(SignedUcaFirstEnrollmentV1, [SigningRequest; 2])> {
+    let registration = registration_intent(request.registration, root_public_key)?;
+    let domain = (
+        registration.chain_id,
+        registration.genesis,
+        registration.valid_from_height,
+    );
+    let device_scope = first_enrollment_selector(
+        domain.0,
+        domain.1,
+        registration.identity.clone(),
+        request.application,
+        request.service,
+        device_public_key,
+    )?;
+    let pending = SignedUcaFirstEnrollmentV1 {
+        intent: UcaFirstEnrollmentIntentV1 {
+            registration,
+            device_scope,
+            expires_at_height: request.expires_at_height,
+        },
+        root_public_key: root_public_key.to_vec(),
+        device_public_key: device_public_key.to_vec(),
+        root_signature: Vec::new(),
+        device_signature: Vec::new(),
+    };
+    let message = first_enrollment_transcript(&pending, domain.0, domain.1, domain.2)?;
+    Ok((
+        pending,
+        [
+            SigningRequest {
+                context: FIRST_ENROLLMENT_ROOT_CONTEXT,
+                message: message.clone(),
+            },
+            SigningRequest {
+                context: FIRST_ENROLLMENT_DEVICE_CONTEXT,
+                message,
+            },
+        ],
     ))
 }
 
@@ -150,6 +216,52 @@ fn checked_key_ref(public_key: &[u8]) -> Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_enrollment_builds_one_message_for_both_signing_contexts() -> Result<()> {
+        let request = || FirstEnrollmentRequest {
+            registration: RegistrationRequest {
+                chain_id: 17,
+                genesis: [7; 32],
+                valid_from_height: 21,
+                valid_until_height: 28,
+            },
+            application: novochat_application_id_v1(),
+            service: [3; 32],
+            expires_at_height: APPLICATION_GRANT_NO_EXPIRY,
+        };
+        let root = [1; MLDSA65_PUBLIC_KEY_BYTES];
+        let device = [2; MLDSA65_PUBLIC_KEY_BYTES];
+        let (pending, [root_request, device_request]) =
+            prepare_first_enrollment(request(), &root, &device)?;
+        assert_eq!(root_request.message, pending.intent.signing_bytes()?);
+        assert_eq!(root_request.message, device_request.message);
+        assert_ne!(root_request.context, device_request.context);
+        assert_eq!(
+            pending.intent.device_scope.device,
+            checked_key_ref(&device)?
+        );
+        let (_, registration_request) = prepare_registration(request().registration, &root)?;
+        assert_ne!(registration_request.message, root_request.message);
+        assert!(prepare_first_enrollment(request(), &root, &root).is_err());
+        assert!(prepare_first_enrollment(request(), &root, &[]).is_err());
+
+        let self_device = ApplicationGrantSelectorV1::novonet_self_device(
+            17,
+            [7; 32],
+            pending.intent.registration.identity,
+            &device,
+        );
+        let mut mixed_scope = request();
+        mixed_scope.application = self_device.application;
+        assert!(prepare_first_enrollment(mixed_scope, &root, &device).is_err());
+        let mut novonet = request();
+        novonet.application = self_device.application;
+        novonet.service = self_device.service;
+        let (pending, _) = prepare_first_enrollment(novonet, &root, &device)?;
+        assert_eq!(pending.intent.device_scope, self_device);
+        Ok(())
+    }
 
     #[test]
     fn novochat_scope_binds_the_service_and_device_keys() -> Result<()> {

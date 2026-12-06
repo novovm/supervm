@@ -52,6 +52,23 @@ separate byte arrays. Then call `encode_registration` or
 Encoding checks structure only. Use the normal native admission route and
 verify the same intent's finalized result or proof before enabling access.
 
+### First enrollment command preparation
+
+`prepare_first_enrollment` takes `root_public_key`, `device_public_key` (1952
+bytes each) and `request`. Include the existing registration request under
+`registration`, the 32-byte `application` and `service` scopes, and
+`expires_at_height` under `request`. The `sign_first_enrollment` response
+contains `root` and `device` signing requests. Both sign the same message
+with distinct ML-DSA-65 contexts. Pass each request to the corresponding
+protected signer. Call `encode_first_enrollment` with the same inputs and the
+3309-byte `root_signature` and `device_signature` to produce one `NUIR` command
+with version byte `0x04`.
+
+These operations prepare the wire format for the approved first enrollment
+design. Enable mainnet submission only after the shared node admission and
+execution rules, activation, and finalized binding proof are available. See
+[the implementation handoff](../../docs/UCA_ATOMIC_ENROLLMENT_HANDOFF.md).
+
 NOVOCHAT uses `novochat_device_selector` with the application ID returned by
 `novochat_application_id_v1`. The application ID is SHA-256 of ASCII
 `NOVOVM/NOVOCHAT/application/v1` followed by one zero byte. The service and

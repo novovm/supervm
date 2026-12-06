@@ -21,6 +21,7 @@ pub mod protocol_catalog;
 pub mod tx_wire;
 pub mod uca_application;
 pub mod uca_delegation;
+pub mod uca_enrollment;
 pub mod uca_number;
 pub mod uca_receiving;
 pub mod uca_receiving_number;
