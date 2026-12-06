@@ -101,7 +101,8 @@ impl FounderEnrollmentIntent {
 
 /// The receiving key holder binds its account to the independently signed
 /// enrollment. The digest excludes randomized signatures and block position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnrollmentAccountIntent {
     pub founder_asset_account: Option<AccountId>,
     pub chain_id: u64,

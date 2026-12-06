@@ -119,6 +119,10 @@ pub struct VerifiedNativeEconomics {
     pub novochat_monthly_atoms: u128,
 }
 
+#[path = "uca_first_enrollment/node_enrollment.rs"]
+mod node_enrollment;
+pub use node_enrollment::{NativeNodeEnrollment, NativeNodeEnrollmentCustody, NativeNodeEnrollmentMode};
+
 impl InstalledUcaAuthority {
     pub fn resolve_uca_address(&self, number: &str) -> Result<ResolvedUcaAddressV2> {
         let position: ProofPositionV2 = number.parse()?;

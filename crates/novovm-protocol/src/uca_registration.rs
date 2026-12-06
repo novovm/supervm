@@ -43,7 +43,7 @@ impl RegistrationCommand {
     }
 }
 const MAX_INTENT_BYTES: usize = 256;
-const MAX_WINDOW: u64 = 256;
+pub const UCA_REGISTRATION_MAX_WINDOW: u64 = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,7 +69,7 @@ impl UcaRegistrationIntentV1 {
             || self.primary_key_ref == [0; 32]
             || self.valid_from_height == 0
             || self.valid_until_height <= self.valid_from_height
-            || self.valid_until_height - self.valid_from_height > MAX_WINDOW
+            || self.valid_until_height - self.valid_from_height > UCA_REGISTRATION_MAX_WINDOW
         {
             return Err(RegistrationEncodingError);
         }

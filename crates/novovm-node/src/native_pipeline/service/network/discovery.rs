@@ -46,7 +46,7 @@ pub use join::{
     verify_installed_receipt_proof, verify_installed_registration_evidence,
     verify_installed_uca_authority, verify_installed_uca_execution,
     verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
-    ReceiptLocation, UcaAuthorityReviewV1, VerifiedEnrollmentVoucher, VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics, ResolvedReceivingV2, ResolvedUcaAddressV2, VerifiedPaidReceiving,
+    ReceiptLocation, UcaAuthorityReviewV1, VerifiedEnrollmentVoucher, VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics, NativeNodeEnrollment, NativeNodeEnrollmentCustody, NativeNodeEnrollmentMode, ResolvedReceivingV2, ResolvedUcaAddressV2, VerifiedPaidReceiving,
     MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use join::{

@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 mod founder;
+#[cfg(feature = "iroh-transport")]
+mod node_enrollment;
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -72,6 +74,14 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
         NativeGenesisCommand::FounderCreate(args) => return founder::create(args),
         NativeGenesisCommand::FounderPublic(args) => return founder::public(args),
         NativeGenesisCommand::FounderEnrollment(args) => return founder::sign_enrollment(args),
+        #[cfg(feature = "iroh-transport")]
+        NativeGenesisCommand::NodeEnrollment(args) => return node_enrollment::run(args),
+        #[cfg(not(feature = "iroh-transport"))]
+        NativeGenesisCommand::NodeEnrollment(_) => {
+            return Err(CtlError::InvalidArgument(
+                "node enrollment requires the NOVONET carrier feature".into(),
+            ))
+        }
         NativeGenesisCommand::VerifyApprovals(args) => &args.input,
         NativeGenesisCommand::Initialize(args) => return initialize(args),
     };

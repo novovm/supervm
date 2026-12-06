@@ -34,7 +34,7 @@ use state::{StateCache, StateProgress};
 pub use uca_authority::{
     prepare_uca_authority_transfer, prove_installed_uca_authority, uca_number_proof,
     verify_installed_uca_authority, verify_transferred_uca_authority, verify_uca_authority_object,
-    InstalledUcaAuthority, UcaAuthorityReviewV1, VerifiedEnrollmentVoucher, VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics, ResolvedReceivingV2, ResolvedUcaAddressV2, VerifiedPaidReceiving,
+    InstalledUcaAuthority, UcaAuthorityReviewV1, VerifiedEnrollmentVoucher, VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics, NativeNodeEnrollment, NativeNodeEnrollmentCustody, NativeNodeEnrollmentMode, ResolvedReceivingV2, ResolvedUcaAddressV2, VerifiedPaidReceiving,
     MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use uca_registration_evidence::verify_installed_registration_evidence;

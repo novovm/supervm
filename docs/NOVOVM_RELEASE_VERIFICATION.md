@@ -5,6 +5,13 @@ native runtime through the signed package for your platform. To assemble a
 platform package, use a clean Git checkout and the verified AOEM FULLMAX
 build for the pinned release commit.
 
+Materialize both the SUPERVM and AOEM release sources without automatic
+newline conversion. For a Git checkout, set repository-local
+`core.autocrlf=false` before materializing the pinned tree. Check both
+`Cargo.lock` files against the raw Git blobs for the pinned commits before
+building or signing. Do not edit a packaged lock digest or share a freshly
+generated lockfile across releases.
+
 Build the official Windows and Linux base packages with the same `-ReleaseCommit`
 and `-ReleaseAoemCommit`. Keep both `release-manifest.json` files byte-for-byte
 as produced by the packager. The publisher signs each manifest with its

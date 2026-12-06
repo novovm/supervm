@@ -28,7 +28,7 @@ use super::read_snapshot::{read_cache_file, SnapshotNodes};
 mod uca_first_enrollment;
 #[path = "uca_number_proof.rs"]
 pub mod uca_number_proof;
-pub use uca_first_enrollment::{VerifiedEnrollmentVoucher, VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics, ResolvedReceivingV2, ResolvedUcaAddressV2, VerifiedPaidReceiving};
+pub use uca_first_enrollment::{VerifiedEnrollmentVoucher, VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics, NativeNodeEnrollment, NativeNodeEnrollmentCustody, NativeNodeEnrollmentMode, ResolvedReceivingV2, ResolvedUcaAddressV2, VerifiedPaidReceiving};
 use uca_number_proof::PublicNumber;
 #[path = "uca_published.rs"]
 pub(in super::super) mod published;

@@ -190,7 +190,7 @@ pub(in super::super::super) fn run_founder(
     assert!(verifier.verify_founder_receiving(&raw, &corrupted).is_err());
     assert_eq!(heads(&mut nodes, &mut clients, 1, 0)?, finalized);
     println!("Founder block finalized on four validators with independent UCA and receiving proofs, two numbers, unchanged founder and treasury balances");
-    run_first_paid_enrollment(owner, &crypto, configs, &mut nodes, &mut clients)?;
+    run_first_paid_enrollment(owner, &crypto, configs, &mut nodes, &mut clients, _offline_dir.path())?;
     shutdown(nodes)
 }
 
@@ -200,6 +200,7 @@ fn run_first_paid_enrollment(
     configs: &[ResidentConfig],
     nodes: &mut [rpc::RpcLifecycle],
     clients: &mut [client::NativeApplicationClient],
+    enrollment_state: &std::path::Path,
 ) -> Result<()> {
     use novovm_protocol::{
         native_economics::{
@@ -219,48 +220,57 @@ fn run_first_paid_enrollment(
         &novovm_exec::uca_registration::registration_identity_from_key_ref(&key_ref),
     )
     .map_err(anyhow::Error::msg)?;
-    let intent = UcaFirstEnrollmentIntentV1 {
-        registration: UcaRegistrationIntentV1 {
-            chain_id: context.chain_id,
-            genesis: context.genesis_config_commitment,
-            identity: identity.clone(),
-            primary_key_ref: key_ref.as_slice().try_into()?,
-            valid_from_height: 2,
-            valid_until_height: 12,
-        },
-        device_scope: ApplicationGrantSelectorV1::novochat_self_device(
-            context.chain_id,
-            context.genesis_config_commitment,
-            identity,
-            &device.public_key,
-        ),
-        expires_at_height: 0,
-    };
     let treasury = AccountId::Bytes20([0xfe; 20]);
-    let mut first = SignedUcaFirstEnrollmentV1 {
-        root_signature: Vec::new(),
-        device_signature: Vec::new(),
-        root_public_key: root.public_key.clone(),
-        device_public_key: device.public_key.clone(),
-        intent,
+    let operator = std::env::var_os("NOVOVM_UCA_TEST_NODE_ENROLLMENT_CTL");
+    let used_node_operator = operator.is_some();
+    let signed = if let Some(ctl) = operator {
+        sign_ordinary_node_operator(
+            &ctl, enrollment_state, context.chain_id, crypto, [&root, &device, &wallet_key],
+        )?
+    } else {
+        let intent = UcaFirstEnrollmentIntentV1 {
+            registration: UcaRegistrationIntentV1 {
+                chain_id: context.chain_id,
+                genesis: context.genesis_config_commitment,
+                identity: identity.clone(),
+                primary_key_ref: key_ref.as_slice().try_into()?,
+                valid_from_height: 2,
+                valid_until_height: 12,
+            },
+            device_scope: ApplicationGrantSelectorV1::novochat_self_device(
+                context.chain_id,
+                context.genesis_config_commitment,
+                identity,
+                &device.public_key,
+            ),
+            expires_at_height: 0,
+        };
+        let mut first = SignedUcaFirstEnrollmentV1 {
+            root_signature: Vec::new(),
+            device_signature: Vec::new(),
+            root_public_key: root.public_key.clone(),
+            device_public_key: device.public_key.clone(),
+            intent,
+        };
+        let binding = SignedEconomicEnrollmentV1::binding(&first, &wallet_key.public_key, None)?;
+        let message = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)?;
+        first.root_signature = sign(crypto, &root, &message, FIRST_ENROLLMENT_ROOT_CONTEXT)?;
+        first.device_signature = sign(crypto, &device, &message, FIRST_ENROLLMENT_DEVICE_CONTEXT)?;
+        SignedEconomicEnrollmentV1 {
+            first_enrollment: first.encode()?,
+            treasury_account: treasury,
+            receiving_signature: sign(
+                crypto,
+                &wallet_key,
+                &binding.signing_bytes()?,
+                ENROLLMENT_RECEIVING_CONTEXT,
+            )?,
+            receiving_public_key: wallet_key.public_key.clone(),
+            founder_asset_account: None,
+            sponsor: None,
+        }
     };
-    let binding = SignedEconomicEnrollmentV1::binding(&first, &wallet_key.public_key, None)?;
-    let message = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)?;
-    first.root_signature = sign(crypto, &root, &message, FIRST_ENROLLMENT_ROOT_CONTEXT)?;
-    first.device_signature = sign(crypto, &device, &message, FIRST_ENROLLMENT_DEVICE_CONTEXT)?;
-    let signed = SignedEconomicEnrollmentV1 {
-        first_enrollment: first.encode()?,
-        treasury_account: treasury,
-        receiving_signature: sign(
-            crypto,
-            &wallet_key,
-            &binding.signing_bytes()?,
-            ENROLLMENT_RECEIVING_CONTEXT,
-        )?,
-        receiving_public_key: wallet_key.public_key.clone(),
-        founder_asset_account: None,
-        sponsor: None,
-    };
+    let (first, _) = signed.check_shape()?;
     let raw = signed.encode()?;
     let mut corrupted = signed.clone();
     corrupted.receiving_signature[0] ^= 1;
@@ -324,7 +334,7 @@ fn run_first_paid_enrollment(
         identity.device_scope.identity.clone(),
         &device.public_key,
     );
-    assert_eq!(identity.initial_device_scopes.len(), 2);
+    assert_eq!(identity.initial_device_scopes.len(), if used_node_operator { 1 } else { 2 });
     assert!(identity.initial_device_scopes.contains(&network));
     let wallet = verifier.verify_paid_receiving(&raw, &receiving)?;
     assert_eq!(wallet.asset_public_key, signed.receiving_public_key);
@@ -540,6 +550,73 @@ fn run_first_paid_enrollment(
         nodes,
     )?;
     Ok(())
+}
+
+fn sign_ordinary_node_operator(
+    ctl: &std::ffi::OsStr,
+    state: &std::path::Path,
+    chain: u64,
+    crypto: &MldsaRuntime,
+    keys: [&MldsaKeyPair; 3],
+) -> Result<novovm_protocol::native_economics::SignedEconomicEnrollmentV1> {
+    use novovm_relay::purpose_keys::{generate_mldsa, PurposeKeyMaterialV3, PurposeV1};
+    use std::process::Command;
+
+    let profile = state.join("profile.json");
+    let pin = format!("{:x}", Sha256::digest(fs::read(&profile)?));
+    let roles = [
+        (PurposeV1::Identity, "--identity-key-file"),
+        (PurposeV1::Transport, "--device-key-file"),
+        (PurposeV1::AssetManagement, "--receiving-key-file"),
+    ];
+    let custody = state.join("node-enrollment-custody");
+    let mut directory = fs::DirBuilder::new();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory.create(&custody)?;
+    let mut paths = Vec::new();
+    for ((purpose, flag), key) in roles.into_iter().zip(keys) {
+        let path = custody.join(format!("{purpose:?}.sealed"));
+        generate_mldsa(
+            &path, purpose, chain,
+            || PurposeKeyMaterialV3::new(key.public_key.clone(), key.expanded_secret_key.clone()),
+            |public, secret, message| {
+                crypto.sign(public, secret, message, purpose.pair_context())?;
+                Ok(())
+            },
+        )?;
+        paths.push((flag, path));
+    }
+    let command = || {
+        let mut cmd = Command::new(ctl);
+        cmd.args(["native-genesis", "node-enrollment", "--profile"])
+            .arg(&profile).arg("--profile-sha256").arg(&pin)
+            .arg("--state-dir").arg(state.join("producer"));
+        for (flag, path) in &paths {
+            cmd.arg(flag).arg(path);
+        }
+        cmd
+    };
+    let planned = command().output()?;
+    ensure!(planned.status.success(), "node enrollment review failed: {}", String::from_utf8_lossy(&planned.stderr));
+    let review: serde_json::Value = serde_json::from_slice(&planned.stdout)?;
+    assert_eq!(review["data"]["enrollment"]["verified_height"], 1);
+    assert_eq!(review["data"]["enrollment"]["reward_covers_fee"], true);
+    assert!(review["data"]["signed_enrollment_sha256"].is_null());
+    let output = state.join("signed-ordinary-node-enrollment.nuir");
+    let produced = command().arg("--output").arg(&output).output()?;
+    ensure!(produced.status.success(), "node enrollment signing failed: {}", String::from_utf8_lossy(&produced.stderr));
+    let raw = fs::read(&output)?;
+    assert!(!command().arg("--output").arg(&output).output()?.status.success());
+    assert_eq!(fs::read(&output)?, raw);
+    let signed = novovm_protocol::native_economics::SignedEconomicEnrollmentV1::decode(&raw)?;
+    let (_, binding) = signed.check_shape()?;
+    assert_eq!(review["data"]["enrollment"]["binding"], serde_json::to_value(binding)?);
+    println!("Native operator signed the ordinary node request from a certified H1 cache and refused to replace the original");
+    Ok(signed)
 }
 
 fn check_native_uca_locator(

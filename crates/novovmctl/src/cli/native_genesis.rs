@@ -26,6 +26,8 @@ pub enum NativeGenesisCommand {
     FounderPublic(FounderPublicArgs),
     /// Sign an offline height-one enrollment from approved genesis and protected device/receiving keys.
     FounderEnrollment(FounderEnrollmentArgs),
+    /// Prepare or sign a node's ordinary UCA and receiving-account enrollment offline.
+    NodeEnrollment(NodeEnrollmentArgs),
     /// Verify independent identity/asset approvals and derive review-only startup material; not launch approval.
     VerifyApprovals(VerifyArgs),
     /// Create initial persistent content from a fully approved original node configuration, without networking or votes.
@@ -134,6 +136,37 @@ pub struct FounderEnrollmentArgs {
     /// Exclusively write the signed enrollment.
     #[arg(long)]
     pub output: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct NodeEnrollmentArgs {
+    /// Verified installed discovery profile for the economic network.
+    #[arg(long)]
+    pub profile: PathBuf,
+    /// Independently pinned SHA-256 of the installed profile.
+    #[arg(long)]
+    pub profile_sha256: String,
+    /// Optional absolute directory used for independently verified synchronization.
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// Local protected identity-purpose key.
+    #[arg(long)]
+    pub identity_key_file: PathBuf,
+    /// Local protected transport-purpose key of the node.
+    #[arg(long)]
+    pub device_key_file: PathBuf,
+    /// Local protected key for the node's independent NOV receiving account.
+    #[arg(long)]
+    pub receiving_key_file: PathBuf,
+    /// First valid height from the public review. Retains the sponsor's original binding.
+    #[arg(long)]
+    pub valid_from_height: Option<u64>,
+    /// Canonical signed fee authorization supplied by the independent payer or voucher holder.
+    #[arg(long, requires = "output")]
+    pub signed_sponsor: Option<PathBuf>,
+    /// Exclusively write one signed enrollment. Omit to print its public fee binding for review.
+    #[arg(long)]
+    pub output: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

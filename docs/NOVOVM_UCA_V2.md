@@ -44,6 +44,10 @@ UCA 是 L1 至 L4 的逻辑身份及目的地址。每台设备以独立 ML-DSA-
 
 ### 节点身份与默认收款预检
 
+先在节点实际服务账号下使用原 `novovmctl native-identity` 准备独立的 identity、transport 和 asset-management 保管文件。transport 必须就是该节点运行时持有的设备钥。完成链同步后，使用 `novovmctl native-genesis node-enrollment --profile <installed-profile.json> --profile-sha256 <digest> --identity-key-file <path> --device-key-file <path> --receiving-key-file <path> --output <signed.nuir>`。如果同步用了非默认本地目录，同传 `--state-dir`。命令依据已验头选择交易签名窗口，在本机签出 UCA 和默认收款账户的同一原子请求。它只写签名原件，通过原 `submit-installed-registration` 提交，超时与重启沿用同一份字节。
+
+超出空投覆盖范围时，先省略 `--output` 读公开开户绑定和首个有效高度，交代付方用原协议签费。随后用同一 `--valid-from-height` 和 `--signed-sponsor` 提供代付或身份券的独立签名。节点用同一终局证据核对身份券仍未核销。实际扣费与两份证明仍由原生区块执行共同终局。
+
 已同步认证状态后，运行 `novovm-native-client <installed-profile.json> verify-node-enrollment <profile-sha256> <uca-number> <raw-device-public-key> <receiving-number>`。预检在同一个终局根核对 UCA、当前 NOVONET 本人设备授权和同笔开户生成的默认收款账号，返回具体资产账户、已验高度和状态根。原生会话仍按现有握手验证设备持钥。这个入口只读，可同时用于创始人节点及普通开户节点。
 
 ### 常驻节点发布 UCA 地址
