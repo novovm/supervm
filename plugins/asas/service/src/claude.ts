@@ -290,12 +290,13 @@ export function claudeEngine(directory: string, executable?: string,
         await subagents?.receive(message);
         if (automatic && message.type === 'system' && message.subtype === 'status' && message.permissionMode && message.permissionMode !== 'auto')
           throw Error('Native Claude Auto became unavailable; task stopped without changing B permissions');
-        if (message.type === 'assistant' && !message.parent_tool_use_id) {
+        if (message.type === 'assistant' && !message.parent_tool_use_id && !message.agent_id) {
           if (!message.error) context.observeClaudeModel?.(message.message.model);
           const value = usage.assistant(message.message.id, message.message.usage);
           if (value) { parentUsage = value; await reportUsage(false); }
         }
         if (message.type === 'result') {
+          await subagents?.flushTranscripts();
           const value = usage.complete(message.usage, message.modelUsage, baseline);
           parentUsage = value.counts;
           await reportUsage(value.final && (message.subtype === 'success' || tokenTotal(value.counts) > 0), value.cumulative);
@@ -311,7 +312,8 @@ export function claudeEngine(directory: string, executable?: string,
           planAvailable = snapshot.plan.available;
           await context.plan?.(snapshot.plan);
         }
-        if (message.type === 'stream_event' && !message.parent_tool_use_id && message.event.type === 'content_block_delta' && message.event.delta.type === 'text_delta') await context.text(message.event.delta.text);
+        if (message.type === 'stream_event' && !message.parent_tool_use_id && !('agent_id' in message && message.agent_id) &&
+            message.event.type === 'content_block_delta' && message.event.delta.type === 'text_delta') await context.text(message.event.delta.text);
         if (message.type === 'result') {
           if (message.subtype === 'success' && message.is_error &&
               /\baccount_on_hold\b|^Your account is on hold\b/i.test(message.result)) throw new ClaudeAccountOnHold();
@@ -319,6 +321,7 @@ export function claudeEngine(directory: string, executable?: string,
           succeeded = true;
         }
       }
+      await subagents?.flushTranscripts();
       if (!succeeded) throw Error('Claude exited without a successful result');
     } finally { abortController.abort(); release(); context.signal.removeEventListener('abort', abort); stream.close(); }
   };

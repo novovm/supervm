@@ -36,6 +36,11 @@ Claude's SDK `AskUserQuestion` can reach the project user when the client admits
 and call IDs bind the question and answer in plan and development modes. The
 broker validates the answer against the recorded choices before saving it. Older
 clients can continue using the original tool list.
+
+Long Claude subagent runs retain their latest twelve observed text frames after
+the live reporting allowance. When the SDK reports a result or closes its
+stream, the worker saves any remaining transcript for the original child.
+The parent stream excludes messages identified as child output.
 Codex and Claude have separate engine identities and native sessions. The real
 Codex adapter and same-device native pipe have passed actual inference and ACODE
 file-tool checks in same-device isolation: [Codex setup](docs/CODEX.md). The spawning

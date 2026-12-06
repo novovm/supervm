@@ -556,6 +556,53 @@ test('Claude keeps visible SDK frames under the matching subagent and replaces o
   ]);
 });
 
+test('long Claude subagent transcripts flush their latest corrected text without replaying streamed messages', async () => {
+  const updates: import('../protocol').SubagentUpdate[] = [];
+  const tracker = new SubagentEvents(async update => { updates.push(update); });
+  const feed = (message: unknown) => tracker.receive(message as Parameters<SubagentEvents['receive']>[0]);
+  await feed({ type: 'assistant', parent_tool_use_id: null, message: { content: [
+    { type: 'tool_use', id: 'review-a', name: 'Agent', input: {} }, { type: 'tool_use', id: 'review-b', name: 'Agent', input: {} },
+  ] } });
+  await feed({ type: 'system', subtype: 'task_started', task_id: 'native-b', tool_use_id: 'review-b' });
+  const frame = (number: number, text: string, supersedes?: string[]) => ({
+    type: 'assistant', uuid: `frame-${number}`, agent_id: 'native-b', parent_tool_use_id: null, supersedes,
+    message: { model: 'claude-haiku-4-5', content: [{ type: 'thinking', thinking: 'Private reasoning' }, { type: 'text', text }] },
+  });
+  for (let number = 1; number <= 36; number++) await feed(frame(number, `Observed ${number}`));
+  await feed({ type: 'system', subtype: 'task_notification', task_id: 'native-b', status: 'completed', summary: 'Finished review' });
+  await feed(frame(37, 'Replacement', ['frame-30']));
+  await feed(frame(38, '', ['frame-32']));
+  await feed(frame(30, 'Superseded text replayed'));
+  assert.equal(updates.filter(update => update.message).length, 24);
+  await tracker.flushTranscripts();
+  await tracker.flushTranscripts();
+  assert.deepEqual(updates.filter(update => update.transcript), [{ id: 'review-b', status: 'completed', transcript:
+    [25, 26, 27, 28, 29, 31, 33, 34, 35, 36, 37].map(number => ({ id: `frame-${number}`, text: number === 37 ? 'Replacement' : `Observed ${number}` })) }]);
+});
+
+test('Claude does not put agent-ID-only child text and model in the parent response', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-child-stream-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const task = input(), models: string[] = [], chunks: string[] = [];
+  const event = (text: string, agent_id?: string) => ({ type: 'stream_event', parent_tool_use_id: null, agent_id,
+    event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } });
+  const run = claudeEngine(root, undefined, () => {
+    const stream = (async function* () {
+      yield { type: 'assistant', parent_tool_use_id: null, agent_id: 'child', message: { model: 'child-model', content: [] } };
+      yield event('Child text', 'child');
+      yield event('Parent text');
+      yield { type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 0, output_tokens: 0 } };
+    })();
+    return Object.assign(stream, { initializationResult: async () => ({}), mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
+      close() {} }) as any;
+  });
+  await run({ input: task, session: { id: task.sessionId, peerId: 'B', projectId: task.projectId, engine: 'claude', model: task.model },
+    signal: new AbortController().signal, text: async text => { chunks.push(text); }, checkpoint: async () => {},
+    observeClaudeModel: model => { models.push(model); }, call: async () => { throw Error('Unexpected tool'); } });
+  assert.deepEqual(chunks, ['Parent text']);
+  assert.deepEqual(models, []);
+});
+
 test('Claude holds the prompt unless the connected MCP bridge matches its SDK registration', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-mcp-'));
   try {

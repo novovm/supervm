@@ -9,12 +9,24 @@ const result = z.object({ status: z.literal('completed'), agentId: z.string(),
   totalTokens: z.number().int().nonnegative().safe(),
 });
 const toolResultStatus = z.object({ status: z.string() });
+const recentMessages = 12;
+const streamedMessages = 24;
 
 export class SubagentEvents {
   private readonly tracked = new Map<string, { status: SubagentUpdate['status']; progress: number; result?: string;
-    backgrounded?: true; notified?: true; structured?: true; models?: Set<string>; frames?: Set<string>; visible?: Set<string> }>();
+    backgrounded?: true; notified?: true; structured?: true; models?: Set<string>; frames?: Set<string>;
+    transcript?: Map<string, string>; streamed?: number; transcriptPending?: boolean }>();
   private readonly tasks = new Map<string, string>();
   constructor(private readonly emit: (update: SubagentUpdate) => Promise<void>) {}
+
+  async flushTranscripts() {
+    for (const [id, active] of this.tracked) {
+      if (!active.transcriptPending) continue;
+      const transcript = Array.from(active.transcript!, ([id, text]) => ({ id, text }));
+      await this.emit({ id, status: active.status, transcript });
+      active.transcriptPending = false;
+    }
+  }
 
   async receive(message: SDKMessage) {
     if (message.type === 'assistant') {
@@ -29,16 +41,20 @@ export class SubagentEvents {
         if (newModel) seen.add(model.data);
         const frameId = message.uuid;
         const frames = active.frames ??= new Set();
-        const visible = active.visible ??= new Set();
+        const transcript = active.transcript ??= new Map();
         let update: SubagentUpdate['message'];
-        if (frameId && frameId.length <= 200 && !frames.has(frameId) && frames.size < 24) {
-          const supersedes = (message.supersedes ?? []).filter(previous => visible.delete(previous));
+        if (frameId && frameId.length <= 200 && !frames.has(frameId)) {
+          const supersedes = (message.supersedes ?? []).filter(previous => transcript.delete(previous));
           const text = message.message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n').trim().slice(0, 2000);
-          if (text && visible.size === 12) visible.delete(visible.values().next().value!);
           if (text || supersedes.length) {
             frames.add(frameId);
-            if (text) visible.add(frameId);
-            update = { id: frameId, ...(text && { text }), ...(supersedes.length && { supersedes }) };
+            if (frames.size > streamedMessages * 2) frames.delete(frames.values().next().value!);
+            if (text) transcript.set(frameId, text);
+            if (transcript.size > recentMessages) transcript.delete(transcript.keys().next().value!);
+            if ((active.streamed ?? 0) < streamedMessages) {
+              active.streamed = (active.streamed ?? 0) + 1;
+              update = { id: frameId, ...(text && { text }), ...(supersedes.length && { supersedes }) };
+            } else active.transcriptPending = true;
           }
         }
         if (newModel || update) await this.emit({ id, status: active.status, ...(newModel && { models: [...seen] }), ...(update && { message: update }) });
