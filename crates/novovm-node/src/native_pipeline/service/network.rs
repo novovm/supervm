@@ -68,6 +68,8 @@ pub(super) use query_carrier::test_same_identity_reconnect;
 #[cfg(feature = "iroh-transport")]
 pub(crate) use query_carrier::{connect_route, connect_route_observed, QuerySession};
 mod relay;
+#[cfg(test)]
+pub(in crate::native_pipeline::service) use discovery::assert_resident_uca_publication;
 use discovery::Discovery;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -132,6 +134,9 @@ pub struct Config {
     /// Locally selected bootstrap coordinates; they grant no consensus rights.
     #[serde(default)]
     pub discovery_seeds: Vec<PathBuf>,
+    /// Permanent owner enrollment for publication through this carrier.
+    #[serde(default)]
+    pub uca_number: Option<String>,
     /// Publish the original native query socket's concrete bound address.
     #[serde(default)]
     pub publish_native_query_address: bool,
@@ -206,6 +211,25 @@ impl Config {
         );
         Ok(config)
     }
+    fn publication_uca(
+        &self,
+        protocol: [u8; 32],
+    ) -> Result<Option<novovm_protocol::uca_number::ProofPositionV2>> {
+        use novovm_protocol::uca_number::ProofPositionV2;
+        let Some(number) = &self.uca_number else {
+            return Ok(None);
+        };
+        let position: ProofPositionV2 = number.parse()?;
+        ensure!(
+            self.discovery && !self.discovery_seeds.is_empty()
+                && protocol == super::config::economic_genesis_protocol_commitment()
+                && position.proof_index == ProofPositionV2::IDENTITY
+                && position.block_height != 0,
+            "UCA locator requires the economic genesis, an identity number and discovery sources"
+        );
+        Ok(Some(position))
+    }
+
     fn carrier(&self) -> Result<IrohConfigV1> {
         IrohConfigV1::new(&self.relays, self.nameserver)?.with_bind_address(self.bind_address)
     }
@@ -398,6 +422,7 @@ impl Driver {
                     || keys.len() == config.peer_records.len()),
             "NOVONET peer inventory"
         );
+        config.publication_uca(pins.2)?;
         let started = Instant::now();
         let views = Arc::new(Mutex::new(vec![
             PeerView {
@@ -908,6 +933,7 @@ async fn serve<'a>(
                     if let Some(discovery) = &mut discovery {
                         let public_read = public_read_kind.as_deref().map(sign).transpose()?;
                         discovery.set_local(&record, public_read.as_ref(), now)?;
+                        discovery.authorize_local_uca(&record, queries);
                     }
                     publish_at = now + renewal;
                 } else {

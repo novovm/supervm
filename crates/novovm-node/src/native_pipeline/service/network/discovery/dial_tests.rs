@@ -104,6 +104,8 @@ fn private_only_latest_retains_public_hint_without_sequence_authority_or_revocat
         bootstrap: None,
         fallback: false,
         job: None,
+        uca_job: None,
+        uca_sequence: None,
         next: Instant::now(),
         quarantined: None,
     };
@@ -176,5 +178,135 @@ fn private_only_latest_retains_public_hint_without_sequence_authority_or_revocat
         .revoke_self_owned(keys[0].public_key(), now)?;
     assert!(seed.dial_candidate(now)?.is_none());
     assert!(Discovery::update_seed(&mut seed, &root, pins, &keys[1], now).is_err());
+    Ok(())
+}
+
+pub(in crate::native_pipeline::service) fn assert_resident_uca_publication(
+    nodes: &mut [crate::native_pipeline::service::rpc::RpcLifecycle],
+    pins: Pins,
+    address: ProofPositionV2,
+    current: TransportIdentity,
+    revoked: TransportIdentity,
+) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let seed_path = dir.path().join("directory.json");
+    let signed_path = dir.path().join("resident.json");
+    let old_path = dir.path().join("revoked.json");
+    let config = |path, seeds, uca_number| -> Result<Config> {
+        Ok(Config {
+            probe_control_file: None,
+            relays: Vec::new(),
+            nameserver: "127.0.0.1".parse()?,
+            bind_address: "127.0.0.1:0".parse()?,
+            public_record_file: path,
+            carrier_identity_file: None,
+            peer_records: Vec::new(),
+            discovery: true,
+            discovery_seeds: seeds,
+            uca_number,
+            publish_native_query_address: false,
+            publish_public_read_provider: false,
+            relay_forwarding: false,
+            fallback_after_ms: 1_000,
+            retry_ms: 500,
+            udp_recovery_ms: 2_000,
+        })
+    };
+    let directory_identity = nodes[0].node.transport_identity();
+    let mut directory = Driver::new(config(seed_path.clone(), Vec::new(), None)?, &mut nodes[0].node)?;
+    let keys = (0..nodes[1].node.controller.peer_count())
+        .map(|peer| nodes[1].node.controller.peer_transport_key(peer))
+        .collect::<Result<Vec<_>>>()?;
+    let resident = |identity: TransportIdentity, path| {
+        Driver::with_material(
+            config(path, vec![seed_path.clone()], Some(address.to_string()))?,
+            identity, keys.clone(), pins, None, None, true, None,
+        )
+    };
+    let drive = |directory: &mut Driver,
+                 publisher: &mut Driver,
+                 nodes: &mut [crate::native_pipeline::service::rpc::RpcLifecycle]| -> Result<()> {
+        let now = Instant::now();
+        directory.step_product(&mut nodes[0], now)?;
+        publisher.step_product(&mut nodes[1], now)?;
+        nodes[0].poll(now)?;
+        nodes[1].poll(now)?;
+        std::thread::sleep(Duration::from_millis(2));
+        Ok(())
+    };
+
+    let mut denied = resident(revoked, old_path)?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        drive(&mut directory, &mut denied, nodes)?;
+        if denied.failures.observation()["last"]["stage"] == "discovery_local_uca_authority" {
+            break;
+        }
+        ensure!(Instant::now() < deadline, "revoked resident was not rejected by finalized state");
+    }
+    denied.close()?;
+
+    let mut publisher = resident(current.clone(), signed_path.clone())?;
+    let lookup = |publisher: &mut Driver,
+                  directory: &mut Driver,
+                  nodes: &mut [crate::native_pipeline::service::rpc::RpcLifecycle],
+                  after: u64| -> Result<PeerSignedRelayRecordV1> {
+        let expected = current.public_key().to_vec();
+        let candidate_record: PeerSignedRelayRecordV1 = read_document(&seed_path)?;
+        let candidate = DialCandidate {
+            key: directory_identity.public_key().to_vec(),
+            route: IrohServiceEndpointV1::from_record(&candidate_record)?.address,
+            source: "configured_seed",
+            sequence: candidate_record.sequence,
+        };
+        let reader_identity = nodes[2].node.transport_identity();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        std::thread::scope(|scope| -> Result<_> {
+            let reader = scope.spawn(move || -> Result<_> {
+                tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+                    let transport = IrohConfigV1::new(&[], "127.0.0.1".parse()?)?
+                        .with_bind_address("127.0.0.1:0".parse()?)?;
+                    let owner = IrohEndpointOwnerV1::bind(transport, || Ok(())).await?;
+                    let result = owner.with_operation(
+                        novovm_network::iroh_transport::IrohControlV1::new(deadline, || Ok(()))?,
+                        |scope| Box::pin(async move {
+                            let failures = Arc::new(NetworkFailures::default());
+                            loop {
+                                let result = query(
+                                    scope, reader_identity.clone(), candidate.clone(), pins,
+                                    Exchange::UcaReader { address, after: [0; 32] },
+                                    Vec::new(), failures.clone(),
+                                ).await?;
+                                if let Some(found) = result.records.into_iter().find(|record| {
+                                    record.relay_public_key == expected && record.sequence > after
+                                }) {
+                                    return Ok(found);
+                                }
+                                tokio::time::sleep(Duration::from_millis(75)).await;
+                            }
+                        })
+                    ).await;
+                    owner.close().await?;
+                    result
+                })
+            });
+            while !reader.is_finished() && Instant::now() < deadline {
+                drive(directory, publisher, nodes)?;
+            }
+            reader.join().map_err(|_| anyhow::anyhow!("locator reader panicked"))?
+        })
+    };
+
+    let first = lookup(&mut publisher, &mut directory, nodes, 0)?;
+    publisher.close()?;
+    drop(publisher);
+    let mut restarted = resident(current.clone(), signed_path)?;
+    let updated = lookup(&mut restarted, &mut directory, nodes, first.sequence)?;
+    assert_eq!(first.record_id, updated.record_id);
+    assert_eq!(first.relay_public_key, updated.relay_public_key);
+    assert_ne!(first.endpoints, updated.endpoints);
+    restarted.close()?;
+    directory.close()?;
+    println!("Resident UCA locator reached a real directory on the certified H4 root and recovered after Iroh restart; revoked device refused");
     Ok(())
 }

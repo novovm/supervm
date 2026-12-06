@@ -75,12 +75,9 @@ fn run_locator_publisher(
     let checkpoint = position.map(|address| {
         signed_locator_path.with_extension(format!("uca-{address}.json"))
     });
-    let _ownership = checkpoint.as_ref().map(|path| -> Result<_> {
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
-            .open(path.with_extension("lock"))?;
-        lock.try_lock().context("another publisher owns this UCA locator")?;
-        Ok(lock)
-    }).transpose()?;
+    let _ownership = position
+        .map(|address| lock_native_uca_locator(signed_locator_path, address))
+        .transpose()?;
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -163,6 +160,22 @@ fn run_locator_publisher(
         })
 }
 
+pub(crate) fn lock_native_uca_locator(
+    signed_locator_path: &Path,
+    address: ProofPositionV2,
+) -> Result<std::fs::File> {
+    let path = signed_locator_path.with_extension(format!("uca-{address}.lock"));
+    let parent = path.parent().context("UCA locator directory missing")?;
+    std::fs::create_dir_all(parent)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    lock.try_lock().context("another publisher owns this UCA locator")?;
+    Ok(lock)
+}
+
 pub(in crate::native_pipeline::service) fn validated_uca_node_locator(
     authority: &InstalledUcaAuthority,
     identity: &TransportIdentity,
@@ -203,6 +216,14 @@ pub(in crate::native_pipeline::service) fn validated_uca_node_locator(
             return Ok(prior.clone());
         }
     }
+    sign_uca_node_coordinates(identity, record_id, ordinary)
+}
+
+pub(crate) fn sign_uca_node_coordinates(
+    identity: &TransportIdentity,
+    record_id: String,
+    ordinary: &PeerSignedRelayRecordV1,
+) -> Result<PeerSignedRelayRecordV1> {
     Ok(sign_relay_record_v1(
         identity,
         record_id,

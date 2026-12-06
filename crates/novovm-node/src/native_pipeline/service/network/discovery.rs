@@ -4,8 +4,9 @@ use super::*;
 use novovm_network::{
     discovery_control::{
         decode_node_locator_v1, decode_public_read_locator_v1, decode_uca_node_locator_v2,
-        encode_node_locator_v1,
+        encode_node_locator_v1, encode_uca_node_locator_v2,
         encode_public_read_locator_v1, native_locator_id_v1, node_owner_id_v1,
+        uca_node_locator_id_v2,
         serve_authenticated_node_locators_with_uca_v2, DiscoveryClient,
         PublicReadReferralUnsupported, UcaLocatorAuthorityV2,
     },
@@ -20,6 +21,8 @@ pub(super) type Pins = (u64, [u8; 32], [u8; 32]);
 type Lookup<'a> = Pin<Box<dyn Future<Output = Result<LookupResult>> + 'a>>;
 #[cfg(test)]
 mod dial_tests;
+#[cfg(test)]
+pub(in crate::native_pipeline::service) use dial_tests::assert_resident_uca_publication;
 mod join;
 pub(super) use join::chain_sync::uca_network_admission::{AdmissionEvidence, NetworkUcaAdmission};
 #[cfg(test)]
@@ -58,6 +61,8 @@ struct Seed<'a> {
     bootstrap: Option<IrohAddressV1>,
     fallback: bool,
     job: Option<Lookup<'a>>,
+    uca_job: Option<Lookup<'a>>,
+    uca_sequence: Option<u64>,
     next: Instant,
     quarantined: Option<u64>,
 }
@@ -138,6 +143,13 @@ struct LocalLocators {
     read_service: Option<PublicReadPublication>,
 }
 
+struct LocalUcaLocator {
+    address: ProofPositionV2,
+    pending: Option<Pin<Box<dyn Future<Output = Result<PublicReadPublication>>>>>,
+    authorized: Option<PublicReadPublication>,
+    _ownership: std::fs::File,
+}
+
 enum Exchange {
     Publisher(LocalLocators),
     PublicReader(PublicReadPublication),
@@ -157,6 +169,7 @@ pub(super) struct Discovery<'a> {
     pub(super) store: Arc<Mutex<RendezvousStoreV1>>,
     rotate_at: Instant,
     local: Option<LocalLocators>,
+    uca: Option<LocalUcaLocator>,
     publish_at: Instant,
     revision: u64,
     seeds: Vec<Seed<'a>>,
@@ -206,6 +219,14 @@ impl<'a> Discovery<'a> {
             )?)),
             rotate_at: now + Duration::from_secs(100),
             local: None,
+            uca: config.publication_uca(pins.2)?.map(|address| -> Result<_> {
+                Ok(LocalUcaLocator {
+                    address,
+                    pending: None,
+                    authorized: None,
+                    _ownership: join::lock_native_uca_locator(&config.public_record_file, address)?,
+                })
+            }).transpose()?,
             publish_at: now,
             revision: 0,
             seeds: config
@@ -218,6 +239,8 @@ impl<'a> Discovery<'a> {
                     bootstrap: None,
                     fallback: false,
                     job: None,
+                    uca_job: None,
+                    uca_sequence: None,
                     next: now,
                     quarantined: None,
                 })
@@ -258,6 +281,45 @@ impl<'a> Discovery<'a> {
                 seed.job = None;
             }
         }
+        if let Some(uca) = &mut self.uca {
+            uca.pending = None;
+            uca.authorized = None;
+            for seed in &mut self.seeds {
+                seed.uca_job = None;
+            }
+        }
+    }
+
+    pub(super) fn authorize_local_uca(
+        &mut self,
+        ordinary: &PeerSignedRelayRecordV1,
+        queries: &query_carrier::Ingress,
+    ) {
+        let Some(uca) = &mut self.uca else {
+            return;
+        };
+        for seed in &mut self.seeds {
+            seed.uca_job = None;
+        }
+        uca.authorized = None;
+        let address = uca.address;
+        let ordinary = ordinary.clone();
+        let pins = self.pins;
+        let identity = self.identity.clone();
+        let queries = queries.clone();
+        // Read the same certified state that admits remote publications. This
+        // future is polled by the carrier while the resident advances normally.
+        uca.pending = Some(Box::pin(async move {
+            authorize_locator_device(queries, pins, address, identity.public_key().to_vec()).await?;
+            let record = join::sign_uca_node_coordinates(
+                &identity, uca_node_locator_id_v2(pins, address)?, &ordinary,
+            )?;
+            Ok(PublicReadPublication {
+                sequence: record.sequence,
+                expires_at_ms: record.expires_at_ms,
+                bytes: encode_uca_node_locator_v2(&record, pins, address)?,
+            })
+        }));
     }
 
     pub(super) fn set_local(
@@ -434,6 +496,24 @@ impl<'a> Discovery<'a> {
             self.publish_at = now + Duration::from_secs(10);
         }
         for seed in &mut self.seeds {
+            if let Some((address, publication)) = self.uca.as_ref()
+                .and_then(|uca| uca.authorized.as_ref().map(|record| (uca.address, record)))
+            {
+                if seed.uca_job.is_none() && seed.uca_sequence != Some(publication.sequence) {
+                    if let Some(candidate) = seed.dial_candidate(wall)? {
+                        seed.uca_sequence = Some(publication.sequence);
+                        seed.uca_job = Some(Box::pin(query(
+                            self.scope,
+                            self.identity.clone(),
+                            candidate,
+                            self.pins,
+                            Exchange::UcaPublisher { address, publication: publication.clone() },
+                            Vec::new(),
+                            self.failures.clone(),
+                        )));
+                    }
+                }
+            }
             if seed.job.is_some() || now < seed.next {
                 continue;
             }
@@ -528,7 +608,26 @@ impl<'a> Discovery<'a> {
     }
     pub(super) fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Vec<PeerSignedRelayRecordV1> {
         let mut records = Vec::new();
+        if let Some(uca) = &mut self.uca {
+            if let Some(pending) = &mut uca.pending {
+                if let Poll::Ready(result) = pending.as_mut().poll(cx) {
+                    uca.pending = None;
+                    match result {
+                        Ok(publication) => uca.authorized = Some(publication),
+                        Err(error) => self.failures.record("discovery_local_uca_authority", None, &error),
+                    }
+                }
+            }
+        }
         for seed in &mut self.seeds {
+            if let Some(job) = &mut seed.uca_job {
+                if let Poll::Ready(result) = job.as_mut().poll(cx) {
+                    seed.uca_job = None;
+                    if let Err(error) = result {
+                        self.failures.record("discovery_uca_publication", None, &error);
+                    }
+                }
+            }
             let Some(job) = &mut seed.job else { continue };
             if let Poll::Ready(result) = job.as_mut().poll(cx) {
                 seed.finish(&result);
@@ -1008,6 +1107,7 @@ mod tests {
                                     discovery_seeds: Vec::new(),
                                     publish_native_query_address: false,
                                     publish_public_read_provider: false,
+                                    uca_number: None,
                                     relay_forwarding: false,
                                     fallback_after_ms: 1000,
                                     retry_ms: 1000,
@@ -1105,6 +1205,8 @@ mod tests {
             bootstrap: None,
             fallback: false,
             job: None,
+            uca_job: None,
+            uca_sequence: None,
             next: Instant::now(),
             quarantined: None,
         };

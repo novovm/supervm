@@ -255,6 +255,7 @@ impl Pair {
                 discovery,
                 publish_native_query_address: false,
                 publish_public_read_provider: false,
+                uca_number: None,
                 discovery_seeds: if discovery && side != 0 {
                     vec![root.join("0.json")]
                 } else {

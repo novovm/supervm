@@ -41,6 +41,7 @@ pub use chain_sync::{
     CertifiedNovSpendPaths, InstalledNovRecipientState, PreparedPrivatePaymentProposal,
 };
 pub use locator_publisher::{run_installed_native_locator_publisher, run_installed_native_uca_locator_publisher};
+pub(super) use locator_publisher::{lock_native_uca_locator, sign_uca_node_coordinates};
 #[cfg(test)]
 pub(in crate::native_pipeline::service) use locator_publisher::validated_uca_node_locator;
 pub use read_snapshot_service::{
@@ -1101,6 +1102,8 @@ fn seed_candidate(
         bootstrap: None,
         fallback: false,
         job: None,
+        uca_job: None,
+        uca_sequence: None,
         next: Instant::now(),
         quarantined: None,
     };

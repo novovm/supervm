@@ -520,6 +520,7 @@ fn run_first_paid_enrollment(
         identity_position,
         replacement_key,
         device,
+        nodes,
     )?;
     Ok(())
 }
@@ -531,6 +532,7 @@ fn check_native_uca_locator(
     position: ProofPositionV2,
     authorized: MldsaKeyPair,
     revoked: MldsaKeyPair,
+    nodes: &mut [rpc::RpcLifecycle],
 ) -> Result<()> {
     use crate::native_pipeline::service::network::validated_uca_node_locator;
     use novovm_network::{
@@ -620,7 +622,9 @@ fn check_native_uca_locator(
         authority, &authorized, pins, position, &first, Some(&rebound),
     ).is_err());
     println!("Native UCA locator resumed identical signed bytes after restart, rebound real local Iroh coordinates, and refused the revoked publisher");
-    Ok(())
+    crate::native_pipeline::service::network::assert_resident_uca_publication(
+        nodes, pins, position, authorized, revoked,
+    )
 }
 
 pub(super) fn run(

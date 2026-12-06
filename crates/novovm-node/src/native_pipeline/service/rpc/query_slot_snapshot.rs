@@ -488,6 +488,7 @@ fn clean_device_discovers_and_verifies_original_receipt_over_same_carrier() -> R
         discovery: true,
         discovery_seeds: Vec::new(),
         publish_public_read_provider: false,
+        uca_number: None,
         publish_native_query_address: lan.is_none()
             && std::env::var("NOVOVM_QUERY_COPY_FOLLOW").as_deref() == Ok("2"),
         relay_forwarding: false,

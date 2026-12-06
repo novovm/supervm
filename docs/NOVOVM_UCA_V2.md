@@ -32,7 +32,9 @@ UCA 是 L1 至 L4 的逻辑身份及目的地址。每台设备以独立 ML-DSA-
 
 ### 常驻节点发布 UCA 地址
 
-节点保留正式运行时生成的签名定位文件。设备授权终局并同步认证状态后，用同一设备持钥运行 `novovm-native-client <installed-profile.json> run-native-uca-locator-publisher <profile-sha256> <signed-node-locator.json> <transport-custody-file> <uca-number>`。发布器从原定位提取坐标和有效期，按 UCA 数字号重新签名，并用现有目录接口发布。每次续租重新核对同一终局根下的设备授权和收款账户。常驻节点观察本地地址变化并刷新签名坐标。发布器原子保留已用的序号及签名字节，重启可继续同一份定位。缺少授权、授权撤销、序号倒退或同序号坐标冲突均拒绝发布。
+新创世的常驻节点在既有 NOVONET 配置中填入本设备获授权的数字 `uca_number`，复用已有 `discovery` 和至少一个 `discovery_seeds`。数值使用字符串。节点直接用常驻传输持有的设备钥签发，依据本机当前终局核对设备授权，收到更新的坐标后自动发布。目录按自己的终局独立核验同一设备。待开户终局、暂时跟不上终局或设备已撤销时，UCA 定位停止发布。公开发现和创世共识的已有入口继续运行。重启保留原签名定位文件和传输持钥；启动后首份新定位沿用原 UCA 并递增序号。
+
+需要单独运行发布器时，节点保留正式运行时生成的签名定位文件。设备授权终局并同步认证状态后，用同一设备持钥运行 `novovm-native-client <installed-profile.json> run-native-uca-locator-publisher <profile-sha256> <signed-node-locator.json> <transport-custody-file> <uca-number>`。发布器从原定位提取坐标和有效期，按 UCA 数字号重新签名，并用现有目录接口发布。每次续租重新核对同一终局根下的设备授权和收款账户。常驻节点观察本地地址变化并刷新签名坐标。发布器原子保留已用的序号及签名字节，重启可继续同一份定位。缺少授权、授权撤销、序号倒退或同序号坐标冲突均拒绝发布。与常驻发布器共用本地文件锁，同一个地址和定位文件只能由一个发布器持有。
 
 ## 上线验收
 
