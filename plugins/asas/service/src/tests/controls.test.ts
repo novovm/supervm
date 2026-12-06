@@ -179,6 +179,29 @@ test('Claude lifecycle preserves elicitation refusal and scopes skill and displa
   assert.deepEqual(await elicitation({ ...answer, action: 'accept', content: { value: 'original' } }, undefined, call),
     { hookSpecificOutput: { hookEventName: 'ElicitationResult', action: 'accept', content: { value: 'replacement' } } });
 });
+test('Claude uses the target model selector and returns native expansion context', async () => {
+  const task = { ...input(), toolContract: { version: 1 as const, tools: ['ide_execute' as const] },
+    context: nativeLifecyclePrefix + JSON.stringify({ token: 'a'.repeat(64), events: ['PreModelSwitch', 'PostModelSwitch', 'UserPromptExpansion'] }) };
+  const captured: Array<Record<string, unknown>> = [];
+  const hooks = projectLifecycleHooks(task, async (_tool, args) => {
+    captured.push((args as { request: Record<string, unknown> }).request);
+    return { callId: randomUUID(), ok: true, output: JSON.stringify(captured.at(-1)?.event === 'PreModelSwitch'
+      ? { blocked: true, reason: 'Keep the current model' } : { context: 'Use the project review checklist' }) };
+  }, async () => {});
+  const base = { session_id: task.sessionId, cwd: 'C:/engine/private', transcript_path: 'C:/engine/private/transcript' };
+  const call = { signal: new AbortController().signal };
+  const change = { ...base, from_model: 'claude-sonnet-5', to_model: 'claude-opus-5', requested_model: 'opus',
+    context_tokens: 0, prompt_cache_warm: false, cache_ttl: '5m' as const, estimated_cache_write_usd: 0, pricing: 'default' as const };
+  assert.deepEqual(await hooks.PreModelSwitch![0].hooks[0]({ ...change, hook_event_name: 'PreModelSwitch', source: 'sdk' }, undefined, call),
+    { decision: 'block', reason: 'Keep the current model' });
+  assert.deepEqual(await hooks.PostModelSwitch![0].hooks[0]({ ...change, hook_event_name: 'PostModelSwitch', source: 'resume' }, undefined, call),
+    { hookSpecificOutput: { hookEventName: 'PostModelSwitch', additionalContext: 'Use the project review checklist' } });
+  assert.deepEqual(await hooks.UserPromptExpansion![0].hooks[0]({ ...base, hook_event_name: 'UserPromptExpansion', expansion_type: 'mcp_prompt',
+    command_name: 'project:review', command_args: 'layout', prompt: 'Review the layout' }, undefined, call),
+    { hookSpecificOutput: { hookEventName: 'UserPromptExpansion', additionalContext: 'Use the project review checklist' } });
+  assert.deepEqual(captured.map(event => event.selector), ['claude-opus-5', 'claude-opus-5', 'project:review']);
+  assert.deepEqual(captured[0].data, { from_model: 'claude-sonnet-5', to_model: 'claude-opus-5', requested_model: 'opus', source: 'sdk' });
+});
 test('unavailable project authorization denies native injected skill commands', async () => {
   const task = { ...input(), toolContract: { version: 1 as const, tools: ['ide_execute' as const] },
     context: nativeLifecyclePrefix + JSON.stringify({ token: 'a'.repeat(64), events: ['PreSkillShellCommand', 'SubagentStart'] }) };

@@ -27,8 +27,8 @@ const allowedFields: Record<Event, string[]> = {
   ConfigChange: ['source'],
   InstructionsLoaded: ['memory_type', 'load_reason'],
   UserPromptExpansion: ['expansion_type', 'command_name', 'command_source', 'command_args', 'prompt'],
-  PreModelSwitch: ['from_model', 'to_model', 'source'],
-  PostModelSwitch: ['from_model', 'to_model', 'source'],
+  PreModelSwitch: ['from_model', 'to_model', 'requested_model', 'source'],
+  PostModelSwitch: ['from_model', 'to_model', 'requested_model', 'source'],
   Elicitation: ['mcp_server_name', 'message', 'mode', 'elicitation_id'],
   ElicitationResult: ['mcp_server_name', 'mode', 'elicitation_id', 'action'],
   CwdChanged: [],
@@ -78,8 +78,8 @@ export function projectLifecycleHooks(input: TaskInput, call: (name: string, arg
         const content = JSON.stringify(payload.content);
         if (content.length <= 12000) data.content = content;
       }
-      const selector = String(data.tool_name ?? data.trigger ?? data.agent_type ?? data.notification_type ?? data.source ??
-        data.load_reason ?? data.mcp_server_name ?? data.command_name ?? '').slice(0, 200);
+      const selector = String(data.tool_name ?? data.trigger ?? data.agent_type ?? data.notification_type ?? data.to_model ??
+        data.source ?? data.load_reason ?? data.mcp_server_name ?? data.command_name ?? '').slice(0, 200);
       let response;
       try {
         const result = await call('ide_execute', { request: { tool: nativeLifecycleTool, token, event, selector, data } });
@@ -115,6 +115,8 @@ export function projectLifecycleHooks(input: TaskInput, call: (name: string, arg
           case 'PostToolBatch': return { hookSpecificOutput: { hookEventName: event, additionalContext } };
           case 'Notification': return { hookSpecificOutput: { hookEventName: event, additionalContext } };
           case 'Setup': return { hookSpecificOutput: { hookEventName: event, additionalContext } };
+          case 'UserPromptExpansion': return { hookSpecificOutput: { hookEventName: event, additionalContext } };
+          case 'PostModelSwitch': return { hookSpecificOutput: { hookEventName: event, additionalContext } };
         }
       }
       return {};
