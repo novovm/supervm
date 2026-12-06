@@ -211,6 +211,7 @@ export function claudeEngine(directory: string, executable?: string,
       ...controls,
       mcpServers: { [projectServer]: createSdkMcpServer({ name: projectServer, version: '0.1.0', tools }) },
       abortController, maxTurns: 100, maxBudgetUsd: 5, includePartialMessages: true,
+      ...(context.subagent ? { forwardSubagentText: true } : {}),
       systemPrompt: { type: 'preset', preset: 'claude_code', append: `You are serving a remote project workspace. Use ${projectTool} tools for project operations. Report actual tool receipts. The engine workspace is separate from the user project.`
         + ` To delegate within this task, use Agent with subagent_type ${Object.keys(controls.agents ?? {}).join(' or ')} and run_in_background=false. The child uses its configured model and project tools.`
         + workerInstructions(context.input)

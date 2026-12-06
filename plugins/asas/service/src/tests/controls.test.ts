@@ -441,7 +441,8 @@ test('Claude admits an explicit subagent model through the engine allowlist and 
   const app = await Application.open(path.join(root, 'app'), [peer], { claude: { models: [task.model, 'haiku'],
     run: async context => {
       assert.equal(context.input.claudeAgents?.[0]?.model, 'haiku');
-      await context.subagent?.({ id: 'review-call', status: 'running', models: ['claude-haiku-4-5'], progressSummary: 'Reading files' });
+      await context.subagent?.({ id: 'review-call', status: 'running', models: ['claude-haiku-4-5'], progressSummary: 'Reading files',
+        message: { id: 'sdk-message', text: 'I found the checklist.' } });
     } } });
   try {
     assert.equal(app.health().claudeAgentModelSelection, 1);
@@ -456,12 +457,14 @@ test('Claude admits an explicit subagent model through the engine allowlist and 
       if (page.status !== 'running') break;
     }
     assert.deepEqual(observed?.subagent, { id: 'review-call', status: 'running' });
-    assert.deepEqual(observed?.arguments, { claudeSubagentModels: ['claude-haiku-4-5'], claudeSubagentProgressSummary: 'Reading files' });
+    assert.deepEqual(observed?.arguments, { claudeSubagentModels: ['claude-haiku-4-5'], claudeSubagentProgressSummary: 'Reading files',
+      claudeSubagentMessage: { id: 'sdk-message', text: 'I found the checklist.' } });
     for (const sdkModel of ['haiku', 'inherit', undefined]) {
       let released = false;
       const run = claudeEngine(root, undefined, ({ prompt, options }) => {
         assert.equal(options.agents?.[agent.name]?.model, 'haiku');
         assert.equal(options.model, task.model);
+        assert.equal(options.forwardSubagentText, true);
         const stream = (async function* () {
           for await (const _ of prompt) released = true;
           yield { type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {} };
@@ -475,7 +478,7 @@ test('Claude admits an explicit subagent model through the engine allowlist and 
       });
       const work = run({ input: task, session: { id: task.sessionId, peerId: peer.id, projectId: task.projectId,
         engine: 'claude', model: task.model }, signal: new AbortController().signal, text: async () => {},
-        checkpoint: async () => {}, call: async () => assert.fail('No tool in the SDK fixture') });
+        checkpoint: async () => {}, subagent: async () => {}, call: async () => assert.fail('No tool in the SDK fixture') });
       if (sdkModel === 'haiku') await work;
       else await assert.rejects(work, /not registered by the native engine/);
       assert.equal(released, sdkModel === 'haiku');
@@ -498,6 +501,31 @@ test('Claude reports only models observed inside the matching subagent', async (
   assert.deepEqual(updates.slice(2), [
     { id: 'agent-one', status: 'running', models: ['claude-haiku-4-5'] },
     { id: 'agent-two', status: 'running', models: ['claude-sonnet-5'] },
+  ]);
+});
+
+test('Claude keeps visible SDK frames under the matching subagent and replaces only the superseded frame', async () => {
+  const updates: unknown[] = [];
+  const tracker = new SubagentEvents(async update => { updates.push(update); });
+  const feed = (message: unknown) => tracker.receive(message as Parameters<SubagentEvents['receive']>[0]);
+  await feed({ type: 'assistant', parent_tool_use_id: null, message: { content: [
+    { type: 'tool_use', id: 'review-a', name: 'Agent', input: {} }, { type: 'tool_use', id: 'review-b', name: 'Agent', input: {} },
+  ] } });
+  for (const id of ['a', 'b']) await feed({ type: 'system', subtype: 'task_started', task_id: `native-${id}`, tool_use_id: `review-${id}` });
+  const frame = (uuid: string, text: string, extra: Record<string, unknown> = {}) => ({
+    type: 'assistant', uuid, agent_id: 'native-b', parent_tool_use_id: 'review-a',
+    message: { id: 'same-api-message', model: 'claude-haiku-4-5',
+      content: [{ type: 'thinking', thinking: 'Private reasoning' }, { type: 'text', text },
+        { type: 'tool_use', id: 'local-tool', name: 'Read', input: { path: 'C:/engine/private' } }] }, ...extra,
+  });
+  await feed(frame('first', 'Initial draft')); await feed(frame('first', 'Initial draft'));
+  await feed(frame('second', 'Checked both records.'));
+  await feed(frame('replacement', 'Corrected draft', { supersedes: ['first', 'unknown'] }));
+  await feed(frame('orphan', 'Wrong child', { agent_id: 'unregistered' }));
+  assert.deepEqual(updates.slice(2), [
+    { id: 'review-b', status: 'running', models: ['claude-haiku-4-5'], message: { id: 'first', text: 'Initial draft' } },
+    { id: 'review-b', status: 'running', message: { id: 'second', text: 'Checked both records.' } },
+    { id: 'review-b', status: 'running', message: { id: 'replacement', text: 'Corrected draft', supersedes: ['first'] } },
   ]);
 });
 

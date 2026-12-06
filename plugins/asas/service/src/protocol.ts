@@ -117,12 +117,14 @@ export const SubagentUpdate = z.object({
   tokens: z.number().int().nonnegative().safe().optional(), lastTool: z.string().max(180).optional(),
   models: z.array(ClaudeReportedModel).min(1).max(CLAUDE_MODEL_RECEIPT_LIMIT).optional(),
   progressSummary: z.string().min(1).max(1000).optional(), completionSummary: z.string().min(1).max(12000).optional(),
+  message: z.object({ id: z.string().min(1).max(200), text: z.string().min(1).max(2000).optional(),
+    supersedes: z.array(z.string().min(1).max(200)).min(1).max(12).optional() }).strict().optional(),
 }).strict();
 export type SubagentUpdate = z.infer<typeof SubagentUpdate>;
 export const Event = z.object({ sequence: z.number().int().positive(), taskId: id,
   type: z.enum(['started', 'text', 'tool', 'tool_result', 'completed', 'failed', 'cancelled', 'needs_recovery', 'subagent']),
   text: z.string().max(240000).optional(), callId: id.optional(), tool: ToolName.optional(), arguments: z.record(z.string(), z.unknown()).optional(),
-  subagent: SubagentUpdate.omit({ models: true, progressSummary: true, completionSummary: true }).optional(),
+  subagent: SubagentUpdate.omit({ models: true, progressSummary: true, completionSummary: true, message: true }).optional(),
 }).strict().refine(event => (event.type === 'subagent') === !!event.subagent, 'Invalid subagent event');
 export type AgentEvent = z.infer<typeof Event>;
 export type TaskStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'needs_recovery';

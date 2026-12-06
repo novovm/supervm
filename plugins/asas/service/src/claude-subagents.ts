@@ -12,21 +12,36 @@ const toolResultStatus = z.object({ status: z.string() });
 
 export class SubagentEvents {
   private readonly tracked = new Map<string, { status: SubagentUpdate['status']; progress: number; result?: string;
-    backgrounded?: true; notified?: true; structured?: true; models?: Set<string> }>();
+    backgrounded?: true; notified?: true; structured?: true; models?: Set<string>; frames?: Set<string>; visible?: Set<string> }>();
   private readonly tasks = new Map<string, string>();
   constructor(private readonly emit: (update: SubagentUpdate) => Promise<void>) {}
 
   async receive(message: SDKMessage) {
     if (message.type === 'assistant') {
-      if (message.parent_tool_use_id) {
+      if (message.agent_id || message.parent_tool_use_id) {
         if (message.error) return;
-        const id = message.parent_tool_use_id, active = this.tracked.get(id);
+        const id = message.agent_id ? this.tasks.get(message.agent_id) : message.parent_tool_use_id;
+        const active = id && this.tracked.get(id);
+        if (!active || !id) return;
         const model = ClaudeReportedModel.safeParse(message.message.model);
-        if (!active || !model.success) return;
         const seen = active.models ??= new Set();
-        if (seen.has(model.data) || seen.size >= CLAUDE_MODEL_RECEIPT_LIMIT) return;
-        seen.add(model.data);
-        await this.emit({ id, status: active.status, models: [...seen] });
+        const newModel = model.success && !seen.has(model.data) && seen.size < CLAUDE_MODEL_RECEIPT_LIMIT;
+        if (newModel) seen.add(model.data);
+        const frameId = message.uuid;
+        const frames = active.frames ??= new Set();
+        const visible = active.visible ??= new Set();
+        let update: SubagentUpdate['message'];
+        if (frameId && frameId.length <= 200 && !frames.has(frameId) && frames.size < 24) {
+          const supersedes = (message.supersedes ?? []).filter(previous => visible.delete(previous));
+          const text = message.message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n').trim().slice(0, 2000);
+          if (text && visible.size === 12) visible.delete(visible.values().next().value!);
+          if (text || supersedes.length) {
+            frames.add(frameId);
+            if (text) visible.add(frameId);
+            update = { id: frameId, ...(text && { text }), ...(supersedes.length && { supersedes }) };
+          }
+        }
+        if (newModel || update) await this.emit({ id, status: active.status, ...(newModel && { models: [...seen] }), ...(update && { message: update }) });
         return;
       }
       for (const block of message.message.content) {
