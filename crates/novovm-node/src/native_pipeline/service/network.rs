@@ -36,6 +36,7 @@ pub(in crate::native_pipeline::service) use discovery::test_slow_cached_receipt;
 pub(in crate::native_pipeline::service) use discovery::validated_uca_node_locator;
 pub(crate) use discovery::ReadRoute;
 pub use discovery::{
+    write_economic_genesis_discovery_profile,
     check_installed_profile, discover_existing_verified_receipt_at, discover_installed,
     discover_installed_from_profile, discover_uca_command_routes, discover_verified_receipt,
     discover_verified_receipt_at, discover_verified_receipt_from_profile, export_activation_parent,

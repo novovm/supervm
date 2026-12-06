@@ -333,6 +333,12 @@ fn verify(
             "manifest differs from independently reviewed signing domain; no auto-repin".into(),
         ));
     }
+    #[cfg(not(feature = "iroh-transport"))]
+    if args.discovery_input.is_some() || args.discovery_output.is_some() {
+        return Err(CtlError::InvalidArgument(
+            "discovery profile output requires the NOVONET carrier feature".into(),
+        ));
+    }
     let expected_library = parse_digest(&args.library_sha256)?;
     let approvals =
         UcaInitializationConfigV2::read_approvals_file(&args.approvals).map_err(|error| {
@@ -394,6 +400,19 @@ fn verify(
     } else {
         material
     };
+    #[cfg(feature = "iroh-transport")]
+    if let (Some(input), Some(output)) = (&args.discovery_input, &args.discovery_output) {
+        use novovm_node::native_pipeline::service::network::write_economic_genesis_discovery_profile;
+        let sha256 = write_economic_genesis_discovery_profile(
+            manifest, &verified, &runtime, input, output,
+        )
+        .map_err(|error| CtlError::IntegrationFailed(format!("installed discovery: {error:#}")))?;
+        report.metadata["installed_discovery"] = json!({
+            "path": output,
+            "sha256": hex(&sha256),
+            "trusted_height": 0
+        });
+    }
     report.review_only_startup_fragment = Some(StartupFragment {
         genesis,
         uca_initialization: material,

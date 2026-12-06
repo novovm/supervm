@@ -96,4 +96,10 @@ pub struct VerifyArgs {
     /// startup fragment referencing them. No database or service is modified.
     #[arg(long)]
     pub initialization_pages_dir: Option<PathBuf>,
+    /// Public NOVONET bootstrap contacts and the approved bundled AOEM path/digest.
+    #[arg(long, requires = "discovery_output")]
+    pub discovery_input: Option<PathBuf>,
+    /// Exclusively write the installed client profile after verifying the economic genesis.
+    #[arg(long, requires = "discovery_input")]
+    pub discovery_output: Option<PathBuf>,
 }

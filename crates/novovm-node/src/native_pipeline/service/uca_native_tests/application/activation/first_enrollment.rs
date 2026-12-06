@@ -110,6 +110,11 @@ pub(in super::super::super) fn run_founder(
         .prove_economic_enrollment(&raw)?
         .context("founder origin missing from synchronized state")?;
     let enrollment = verifier.verify_first_enrollment(&raw, &enrollment_proof)?;
+    let (_issued, issued_authority) = verify_issued_genesis_profile(owner, &configs[0], &nodes)?;
+    assert_eq!(
+        issued_authority.verify_first_enrollment(&raw, &enrollment_proof)?.number,
+        enrollment.number,
+    );
     let chat = ApplicationGrantSelectorV1::novochat_self_device(
         context.chain_id,
         context.genesis_config_commitment,
@@ -119,6 +124,11 @@ pub(in super::super::super) fn run_founder(
     assert_eq!(enrollment.initial_device_scopes.len(), 2);
     assert!(enrollment.initial_device_scopes.contains(&chat));
     let receiving = verifier.verify_founder_receiving(&raw, &receiving_proof)?;
+    assert_eq!(
+        issued_authority.verify_founder_receiving(&raw, &receiving_proof)?.receiving_number,
+        receiving.receiving_number,
+    );
+    println!("Issued H0 discovery profile from approved genesis and independently verified both H1 proofs");
     assert_eq!(receiving.owner_number, enrollment.number);
     let identity_position = enrollment
         .position
@@ -856,6 +866,142 @@ fn verify_offline(
     assert!(verifier.verify_first_enrollment(raw, &corrupted).is_err());
     println!("Independent verifier checked finality, permanent UCA and first device scope at one certified root");
     Ok(())
+}
+
+fn verify_issued_genesis_profile(
+    runtime: &AoemExecFacade,
+    config: &ResidentConfig,
+    nodes: &[rpc::RpcLifecycle],
+) -> Result<(tempfile::TempDir, InstalledUcaAuthority)> {
+    use crate::native_pipeline::service::network::{
+        check_installed_profile, write_economic_genesis_discovery_profile,
+    };
+    use novovm_network::{
+        discovery_control::{native_locator_id_v1, NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE},
+        iroh_transport::{IrohConfigV1, IrohControlV1, IrohEndpointOwnerV1},
+        product_directory::sign_relay_record_v1,
+        product_service_lease::IrohServiceEndpointV1,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let base = dir.path();
+    let input = base.join("mobile-routes.json");
+    let output = base.join("installed-discovery.json");
+    let library_relative = "runtime/libaoem_ffi.so";
+    fs::create_dir(base.join("runtime"))?;
+    let library = base.join(library_relative);
+    if fs::hard_link(&config.library, &library).is_err() {
+        fs::copy(&config.library, &library)?;
+    }
+    let library_sha = format!("{:x}", Sha256::digest(fs::read(library)?));
+    let initialization = config.uca_initialization.as_ref().context("approved initialization")?;
+    let manifest = initialization.validate_manifest(&config.genesis)?;
+    let verified = initialization.verify(&config.genesis, runtime)?;
+    let pins = (
+        config.genesis.chain_id,
+        config.genesis.genesis_config_commitment,
+        config.genesis.protocol_commitment,
+    );
+    let seeds = tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let mut seeds = Vec::new();
+        for (index, node) in nodes.iter().take(2).enumerate() {
+            let owner = IrohEndpointOwnerV1::bind(
+                IrohConfigV1::new(&[], "127.0.0.1".parse()?)?
+                    .with_bind_address("127.0.0.1:0".parse()?)?,
+                || Ok(()),
+            ).await?;
+            let address = owner.with_operation(
+                IrohControlV1::new(Instant::now() + TIMEOUT, || Ok(()))?,
+                |scope| Box::pin(async move { scope.address() }),
+            ).await?;
+            owner.close().await?;
+            let contact = address.clone();
+            let mut endpoint = IrohServiceEndpointV1 { instance: rand::random(), address }.endpoint()?;
+            endpoint.max_bytes_per_minute = NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE;
+            let device = node.node.transport_identity();
+            let now = wall_ms()?;
+            let record = sign_relay_record_v1(
+                &device, native_locator_id_v1(pins), vec![endpoint], now, now + 60_000, 1,
+            )?;
+            let locator = format!("bootstrap-{index}.json");
+            fs::write(base.join(&locator), serde_json::to_vec(&record)?)?;
+            seeds.push(serde_json::json!({
+                "locator": locator, "contact": contact, "transport_key": device.public_key()
+            }));
+        }
+        Ok::<_, anyhow::Error>(seeds)
+    })?;
+    let routes = serde_json::json!({
+        "library": library_relative, "library_sha256": library_sha,
+        "nameserver": "127.0.0.1", "relays": [], "seeds": seeds,
+        "lookup_transport_keys": [&config.genesis.validators[0].transport_public_key]
+    });
+    fs::write(&input, serde_json::to_vec(&routes)?)?;
+    let pin = write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &output)?;
+    let output_bytes = fs::read(&output)?;
+    let digest = Sha256::digest(&output_bytes);
+    let pin_hex = format!("{digest:x}");
+    assert_eq!(pin, <[u8; 32]>::from(digest));
+    let rendered: serde_json::Value = serde_json::from_slice(&output_bytes)?;
+    assert_eq!(rendered["genesis"], serde_json::to_value(pins.1)?);
+    assert_eq!(rendered["verification"]["trusted_parent"]["state_root"], serde_json::to_value(verified.state().root())?);
+    assert!(rendered["verification"].get("minimum_finalized_checkpoint").is_none());
+    assert_eq!(check_installed_profile(&output, &pin_hex)?["trusted_height"], 0);
+    if let Some(ctl) = std::env::var_os("NOVOVM_UCA_TEST_CTL") {
+        let manifest_path = base.join("genesis-manifest.json");
+        let approvals_path = base.join("genesis-approvals.json");
+        let cli_profile = base.join("installed-via-cli.json");
+        fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        fs::write(&approvals_path, serde_json::to_vec(&initialization.approvals)?)?;
+        let domain = rpc::hex(&verified.signing_domain());
+        let result = std::process::Command::new(ctl)
+            .args(["native-genesis", "verify-approvals", "--manifest"])
+            .arg(&manifest_path)
+            .arg("--approvals").arg(&approvals_path)
+            .arg("--expected-domain").arg(&domain[2..])
+            .arg("--library").arg(&config.library)
+            .arg("--library-sha256").arg(&library_sha)
+            .arg("--discovery-input").arg(&input)
+            .arg("--discovery-output").arg(&cli_profile)
+            .output()?;
+        assert!(result.status.success(), "novovmctl failed: {}", String::from_utf8_lossy(&result.stdout));
+        assert_eq!(fs::read(cli_profile)?, output_bytes);
+        println!("Released novovmctl and native profile issuer produced identical bytes");
+    }
+
+    assert!(write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &output).is_err());
+    let bad = base.join("rejected.json");
+    let mut without_contact = routes.clone();
+    without_contact["seeds"][0].as_object_mut().context("bootstrap seed object")?.remove("contact");
+    fs::write(&input, serde_json::to_vec(&without_contact)?)?;
+    let error = write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &bad).unwrap_err();
+    assert!(error.to_string().contains("two pinned contacts"));
+    assert!(!bad.exists());
+
+    let mut tampered = routes;
+    tampered["library_sha256"] = serde_json::json!("00".repeat(32));
+    fs::write(&input, serde_json::to_vec(&tampered)?)?;
+    let error = write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &bad).unwrap_err();
+    assert!(error.to_string().contains("bundled AOEM SHA-256"));
+    assert!(!bad.exists());
+
+    tampered["library_sha256"] = serde_json::json!(library_sha);
+    fs::write(&input, serde_json::to_vec(&tampered)?)?;
+    let path = base.join("bootstrap-1.json");
+    let mut record: novovm_network::product_directory::PeerSignedRelayRecordV1 =
+        serde_json::from_slice(&fs::read(&path)?)?;
+    record.signature[0] ^= 1;
+    fs::write(path, serde_json::to_vec(&record)?)?;
+    let error = write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &bad).unwrap_err();
+    assert!(error.to_string().contains("bootstrap locator signature"));
+    assert!(!bad.exists());
+    record.signature[0] ^= 1;
+    fs::write(base.join("bootstrap-1.json"), serde_json::to_vec(&record)?)?;
+
+    let authority = InstalledUcaAuthority::open_with_state_dir(
+        &output, &pin_hex, &base.join("fresh-mobile-state"),
+    )?;
+    Ok((dir, authority))
 }
 
 fn offline_authorities(

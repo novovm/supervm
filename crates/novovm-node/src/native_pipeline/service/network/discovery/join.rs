@@ -23,7 +23,9 @@ use novovm_relay::transport_identity::{
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, io::Write};
 pub(crate) mod chain_sync;
+mod genesis_profile;
 mod locator_publisher;
+pub use genesis_profile::write_economic_genesis_discovery_profile;
 mod read_snapshot_service;
 pub use chain_sync::{
     export_activation_parent, follow_and_serve_installed_state, follow_installed_execution,
@@ -459,6 +461,14 @@ fn validate_release_bootstraps(base: &Path, profile: &Profile) -> Result<()> {
     }
 
     let verifier = load_transport_verifier(&base.join(&profile.library), &profile.library_sha256)?;
+    validate_release_bootstraps_with(base, profile, &verifier)
+}
+
+fn validate_release_bootstraps_with(
+    base: &Path,
+    profile: &Profile,
+    verifier: &dyn novovm_network::product_overlay::TransportVerifier,
+) -> Result<()> {
     let now = wall_ms()?;
     let mut endpoints = [BTreeSet::new(), BTreeSet::new()];
     for (index, (seed, keys)) in profile.seeds.iter().zip(&mut endpoints).enumerate() {
@@ -473,7 +483,7 @@ fn validate_release_bootstraps(base: &Path, profile: &Profile) -> Result<()> {
                     && record.record_id == native_locator_id_v1(profile.pins()),
                 "bootstrap locator signer or chain domain differs from installed pin"
             );
-            verify_relay_record_authenticity_v1(&record, &verifier)
+            verify_relay_record_authenticity_v1(&record, verifier)
                 .context("verify installed bootstrap locator signature")?;
             ensure!(
                 record.issued_at_ms <= now,

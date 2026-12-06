@@ -548,15 +548,18 @@ fn native_genesis_anchor(
         parent_block_hash: [0; 32],
         parent_decision_hash: [0; 32],
     };
-    let parent = ParentPoint {
+    (context, native_genesis_parent(template.parent_state_root))
+}
+
+fn native_genesis_parent(state_root: [u8; 32]) -> ParentPoint {
+    ParentPoint {
         height: 0,
         block_hash: [0; 32],
-        state_root: template.parent_state_root,
+        state_root,
         receipt_batch_commitment: empty_root(),
         state_version: 0,
         decision_hash: [0; 32],
-    };
-    (context, parent)
+    }
 }
 
 /// Exercise existing recovery on a detached database without constructing
