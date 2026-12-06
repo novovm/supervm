@@ -123,6 +123,13 @@ enrollment. The original asset-account nonce is consumed with the fee,
 the identity, and the first receiving record in the same finalized block.
 Fund a fresh account for each voucher.
 
+After synchronizing independently verified chain state, call
+`InstalledUcaAuthority::prove_economic_enrollment` with the original signed
+command to export both envelopes in proof-index order. The client resolves
+the actual transaction position from certified state. A request absent from
+that state yields no proofs. The same export handles founder and ordinary
+enrollment.
+
 Use `native_client::verify_paid_credentials` to check both finalized
 credentials against the same state root. The verified receiving result
 returns the payment public key, numeric receiving reference and account.

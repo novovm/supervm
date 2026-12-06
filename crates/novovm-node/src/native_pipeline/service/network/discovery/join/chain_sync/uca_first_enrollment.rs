@@ -468,6 +468,25 @@ impl InstalledUcaAuthority {
         Ok(Some(origin))
     }
 
+    /// Export both original proof formats from independently synchronized
+    /// state. The signed request selects its actual finalized transaction.
+    /// A pending enrollment has no proof bytes yet.
+    pub fn prove_economic_enrollment(&self, raw: &[u8]) -> Result<Option<[Vec<u8>; 2]>> {
+        self.require_economic_domain()?;
+        let signed = SignedEconomicEnrollmentV1::decode(raw)?;
+        let Some(origin) = self.first_enrollment_origin(raw)? else {
+            return Ok(None);
+        };
+        let identity = self.prove_first_enrollment(raw, origin)?;
+        let receiving = if signed.founder_asset_account.is_some() {
+            ensure!(origin == FOUNDER_UCA_ORIGIN, "invalid founder enrollment position");
+            self.prove_founder_receiving(raw)?
+        } else {
+            self.prove_paid_receiving(raw, origin)?
+        };
+        Ok(Some([identity, receiving]))
+    }
+
     pub fn prove_first_enrollment(&self, raw: &[u8], origin: UcaOriginV1) -> Result<Vec<u8>> {
         let height = NonZeroU64::new(origin.height)
             .context("first enrollment cannot be a genesis record")?;

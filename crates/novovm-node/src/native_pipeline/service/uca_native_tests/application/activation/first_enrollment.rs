@@ -23,8 +23,7 @@ pub(in super::super::super) fn run_founder(
     mut clients: Vec<client::NativeApplicationClient>,
 ) -> Result<()> {
     use novovm_protocol::native_economics::{
-        SignedEconomicEnrollmentV1, ENROLLMENT_RECEIVING_CONTEXT, FOUNDER_UCA_ORIGIN,
-        GENESIS_ALLOCATION_ATOMS,
+        SignedEconomicEnrollmentV1, ENROLLMENT_RECEIVING_CONTEXT, GENESIS_ALLOCATION_ATOMS,
     };
     use novovm_protocol::native_query::AccountId;
     let parent = nodes[0].node.controller.parent();
@@ -107,8 +106,9 @@ pub(in super::super::super) fn run_founder(
         &header,
         &state,
     )?;
-    let enrollment_proof = producer.prove_first_enrollment(&raw, FOUNDER_UCA_ORIGIN)?;
-    let receiving_proof = producer.prove_founder_receiving(&raw)?;
+    let [enrollment_proof, receiving_proof] = producer
+        .prove_economic_enrollment(&raw)?
+        .context("founder origin missing from synchronized state")?;
     let enrollment = verifier.verify_first_enrollment(&raw, &enrollment_proof)?;
     let chat = ApplicationGrantSelectorV1::novochat_self_device(
         context.chain_id,
@@ -290,12 +290,9 @@ fn run_first_paid_enrollment(
         &header,
         &state,
     )?;
-    let origin = UcaOriginV1 {
-        height: 2,
-        index: 0,
-    };
-    let enrollment = producer.prove_first_enrollment(&raw, origin)?;
-    let receiving = producer.prove_paid_receiving(&raw, origin)?;
+    let [enrollment, receiving] = producer
+        .prove_economic_enrollment(&raw)?
+        .context("paid enrollment origin missing from synchronized state")?;
     let identity = verifier.verify_first_enrollment(&raw, &enrollment)?;
     let network = ApplicationGrantSelectorV1::novonet_self_device(
         context.chain_id,
