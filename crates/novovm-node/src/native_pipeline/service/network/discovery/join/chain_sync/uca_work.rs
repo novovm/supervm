@@ -280,6 +280,46 @@ pub fn uca_network_device_selector(
     }))
 }
 
+/// Inspect an explicitly supplied public transport key against the installed
+/// client's certified state. This does not load a device identity or sign.
+pub fn check_uca_network_device(
+    profile_path: &Path,
+    profile_sha256: &str,
+    owner: &str,
+    public_key_path: &Path,
+) -> Result<serde_json::Value> {
+    use novovm_protocol::native_query::UcaIdentityIdV1;
+
+    let public_key = read_cache_file(public_key_path, MLDSA65_PUBLIC_KEY_BYTES)?;
+    ensure!(
+        public_key.len() == MLDSA65_PUBLIC_KEY_BYTES && public_key.iter().any(|byte| *byte != 0),
+        "expected a raw ML-DSA-65 transport public key"
+    );
+    let mut authority = InstalledUcaAuthority::open(profile_path, profile_sha256)?;
+    let selector = super::super::uca_network_admission::self_device_selector(
+        authority.domain.0,
+        authority.domain.1,
+        UcaIdentityIdV1::new(owner).map_err(anyhow::Error::msg)?,
+        &public_key,
+    );
+    let grant = authority.read_current_device_grant(selector.clone())?;
+    let block_hash = authority
+        .authenticated_grant_block_hash()
+        .context("verified NOVONET device grant has no finalized block hash")?;
+    Ok(serde_json::json!({
+        "kind": "certified_novonet_device_grant",
+        "chain_id": selector.chain_id,
+        "identity": selector.identity,
+        "transport_key_sha256": hex(&selector.device),
+        "grant_id": hex(&selector.grant_id()?),
+        "height": grant.height,
+        "block_hash": hex(&block_hash),
+        "state_root": hex(&grant.state_root),
+        "revision": grant.revision,
+        "expires_at_height": grant.expires_at_height,
+    }))
+}
+
 pub fn run_uca_proof_worker(
     profile_path: &Path,
     profile_sha256: &str,

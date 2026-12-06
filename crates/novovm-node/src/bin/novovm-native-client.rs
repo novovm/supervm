@@ -10,6 +10,7 @@ fn main() -> Result<()> {
         println!("{USAGE}\n       novovm-native-client <installed-discovery-profile.json> verify-installed-registration <profile-sha256> <height> <signed.nuir>");
         println!("       novovm-native-client <installed-discovery-profile.json> submit-installed-application | installed-application-status <profile-sha256> <signed.nuap>");
         println!("       novovm-native-client <installed-discovery-profile.json> persistent-uca-device-grants <profile-sha256>");
+        println!("       novovm-native-client <installed-discovery-profile.json> check-uca-network-device <profile-sha256> <uca-identity> <raw-transport-public-key>");
         return Ok(());
     }
     ensure!(args.len() >= 2, "{USAGE}");
@@ -294,6 +295,20 @@ fn main() -> Result<()> {
     } else if matches!(action, "sync-chain" | "sync-state") {
         ensure!(args.len() == 2, "{USAGE}");
         sync_chain(config, action == "sync-state")?
+    } else if action == "check-uca-network-device" {
+        ensure!(args.len() == 5,
+            "usage: novovm-native-client <installed-profile.json> check-uca-network-device <profile-sha256> <uca-identity> <raw-transport-public-key>");
+        #[cfg(feature = "iroh-transport")]
+        {
+            novovm_node::native_pipeline::service::network::uca_number_proof::check_uca_network_device(
+                config,
+                args[2].to_str().context("profile SHA-256")?,
+                args[3].to_str().context("UCA identity")?,
+                Path::new(&args[4]),
+            )?
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("NOVONET device grant checks require installed chain verification");
     } else if action == "uca-network-device-selector" {
         ensure!(args.len() == 4, "{USAGE}");
         #[cfg(feature = "iroh-transport")]

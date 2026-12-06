@@ -17,7 +17,7 @@ pub use super::published::{
     fetch_origin_proof_installed, fetch_origin_proof_with_identity, publish_origin_proof_installed,
 };
 pub use super::work::{
-    dispatch_uca_proofs, probe_uca_proof_workers, run_uca_proof_worker,
+    check_uca_network_device, dispatch_uca_proofs, probe_uca_proof_workers, run_uca_proof_worker,
     uca_network_device_selector, uca_proof_peer_identity,
 };
 
