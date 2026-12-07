@@ -75,6 +75,8 @@ pub struct UcaGenesisGrantV2 {
 pub struct UcaGenesisIdentityV2 {
     pub uca_id: String,
     pub identity_public_key: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub founder_transport_public_key: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -108,6 +110,7 @@ pub struct EconomicGenesisInputsV1 {
     pub validators: Vec<super::GenesisValidator>,
     pub policy: super::DirectNovFeePolicy,
     pub founder_identity_public_key: Vec<u8>,
+    pub founder_transport_public_key: Vec<u8>,
     pub founder_receiving_account_hex: String,
     pub founder_receiving_public_key: Vec<u8>,
     pub founder_asset_recovery_public_key: Option<Vec<u8>>,
@@ -145,6 +148,7 @@ impl EconomicGenesisInputsV1 {
             identities: vec![UcaGenesisIdentityV2 {
                 uca_id: identity.clone(),
                 identity_public_key: self.founder_identity_public_key,
+                founder_transport_public_key: Some(self.founder_transport_public_key),
             }],
             accounts: vec![UcaGenesisAccountV2 {
                 uca_id: identity,
@@ -167,6 +171,12 @@ pub(crate) struct GenesisFounderAuthorityV1 {
     pub identity_key_ref: Vec<u8>,
     pub asset_account: Vec<u8>,
     pub asset_key_ref: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GenesisFounderAuthorityV14 {
+    pub founder: GenesisFounderAuthorityV1,
+    pub transport_key_sha256: NodeHash,
 }
 
 impl GenesisFounderAuthorityV1 {
@@ -368,6 +378,32 @@ impl VerifiedUcaGenesisV2 {
 }
 
 impl UcaGenesisManifestV2 {
+    /// The dedicated H1 device is selected and reviewed in the V14 manifest.
+    pub fn founder_transport_public_key(&self) -> Result<Option<&[u8]>> {
+        if self.genesis.protocol_commitment != phone_recovery_genesis_protocol_commitment() {
+            ensure!(
+                self.identities.iter().all(|identity| identity.founder_transport_public_key.is_none()),
+                "the H1 founder transport binding is only supported by V14"
+            );
+            return Ok(None);
+        }
+        let [founder] = self.identities.as_slice() else {
+            anyhow::bail!("V14 requires one approved founder identity");
+        };
+        let key = founder
+            .founder_transport_public_key
+            .as_deref()
+            .context("V14 requires the approved H1 founder transport public key")?;
+        ensure!(
+            key.len() == MLDSA65_PUBLIC_KEY_BYTES
+                && self.genesis.validators.iter().any(|validator| validator.transport_public_key.as_slice() == key)
+                && key != founder.identity_public_key.as_slice()
+                && self.accounts.iter().all(|account| account.management_public_key.as_slice() != key),
+            "V14 founder enrollment must authorize an original validator transport device selected for H1, distinct from the founder root and receiving keys"
+        );
+        Ok(Some(key))
+    }
+
     fn economic_founder_authority(&self) -> Result<Option<GenesisFounderAuthorityV1>> {
         if !is_economic_genesis_protocol(self.genesis.protocol_commitment) {
             return Ok(None);
@@ -567,6 +603,10 @@ impl UcaGenesisManifestV2 {
             account_hash.update(record);
         }
         out.extend_from_slice(&account_hash.finalize());
+        if let Some(key) = self.founder_transport_public_key()? {
+            append(&mut out, b"NOVOVM/V14/founder-h1-transport/v1")?;
+            append(&mut out, key)?;
+        }
         Ok(out)
     }
 
@@ -662,7 +702,13 @@ impl UcaGenesisManifestV2 {
         if let Some(founder) = &economic_founder {
             state.extend([StateChange::Put {
                 key: GenesisFounderAuthorityV1::STATE_KEY.to_vec(),
-                value: postcard::to_allocvec(founder)?,
+                value: match self.founder_transport_public_key()? {
+                    Some(key) => postcard::to_allocvec(&GenesisFounderAuthorityV14 {
+                        founder: founder.clone(),
+                        transport_key_sha256: Sha256::digest(key).into(),
+                    })?,
+                    None => postcard::to_allocvec(founder)?,
+                },
             }])?;
             state.extend(record_pages::record_changes(
                 GenesisFounderAuthorityV1::ASSET_KEY_PREFIX,
@@ -1016,10 +1062,12 @@ mod tests {
                 UcaGenesisIdentityV2 {
                     uca_id: "uca:owner".into(),
                     identity_public_key: vec![50; MLDSA65_PUBLIC_KEY_BYTES],
+                    founder_transport_public_key: None,
                 },
                 UcaGenesisIdentityV2 {
                     uca_id: "uca:observer".into(),
                     identity_public_key: vec![51; MLDSA65_PUBLIC_KEY_BYTES],
+                    founder_transport_public_key: None,
                 },
             ],
             accounts,
@@ -1095,6 +1143,8 @@ mod tests {
             derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &identity.public_key);
         let mut launch = manifest();
         launch.genesis.protocol_commitment = phone_recovery_genesis_protocol_commitment();
+        launch.identities[0].founder_transport_public_key =
+            Some(launch.genesis.validators[0].transport_public_key.clone());
         launch.genesis.allocations[0].amount = GENESIS_ALLOCATION_ATOMS.to_string();
         launch.genesis.allocations.push(GenesisAllocation {
             account_hex: "02".repeat(20),
@@ -1135,8 +1185,24 @@ mod tests {
         let read = |key: &[u8]| read_state_value(&reader, verified.state().root(), key);
         let raw_founder =
             read(GenesisFounderAuthorityV1::STATE_KEY)?.context("missing founder authority")?;
-        let founder: GenesisFounderAuthorityV1 = postcard::from_bytes(&raw_founder)?;
+        let authority: GenesisFounderAuthorityV14 = postcard::from_bytes(&raw_founder)?;
+        let founder = authority.founder;
         assert_eq!(founder, launch.economic_founder_authority()?.unwrap());
+        assert_eq!(
+            authority.transport_key_sha256,
+            <[u8; 32]>::from(Sha256::digest(launch.founder_transport_public_key()?.unwrap())),
+        );
+
+        let mut changed_device = launch.clone();
+        changed_device.identities[0].founder_transport_public_key =
+            Some(launch.genesis.validators[1].transport_public_key.clone());
+        let changed_domain = changed_device.signing_domain()?;
+        assert_ne!(changed_domain, domain);
+        assert!(changed_device.compile(&runtime, changed_domain, &approvals).is_err());
+        changed_device.identities[0].founder_transport_public_key = None;
+        assert!(changed_device.signing_domain().is_err());
+        changed_device.identities[0].founder_transport_public_key = Some(wallet.public_key.clone());
+        assert!(changed_device.signing_domain().is_err());
         let identity_access =
             IdentityAccessV1::new(launch.genesis.chain_id, &domain, &founder.identity)?;
         for page in identity_access.declarations() {

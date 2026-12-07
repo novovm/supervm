@@ -134,6 +134,10 @@ impl FounderOperator {
             validators: manifest.genesis.validators.clone(),
             policy: manifest.genesis.policy.clone(),
             founder_identity_public_key: manifest.identities[0].identity_public_key.clone(),
+            founder_transport_public_key: manifest
+                .founder_transport_public_key()?
+                .context("missing reviewed H1 founder transport")?
+                .to_vec(),
             founder_receiving_account_hex: manifest.genesis.allocations[0].account_hex.clone(),
             founder_receiving_public_key: manifest.accounts[0].management_public_key.clone(),
             founder_asset_recovery_public_key: manifest.accounts[0].recovery_public_key.clone(),

@@ -531,6 +531,7 @@ fn run_native_uca_load_mode(
             identities: vec![UcaGenesisIdentityV2 {
                 uca_id: account_name(0),
                 identity_public_key: keys[account_count].0.clone(),
+                founder_transport_public_key: None,
             }],
             accounts: (0..account_count)
                 .map(|i| {

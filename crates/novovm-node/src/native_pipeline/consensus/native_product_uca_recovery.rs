@@ -320,6 +320,7 @@ fn native_uca_process_late_validator_interrupted_catchup_respend_and_cold_recove
         identities: vec![UcaGenesisIdentityV2 {
             uca_id: ID.into(),
             identity_public_key: keys[2].0.clone(),
+            founder_transport_public_key: None,
         }],
         accounts: (0..2)
             .map(|i| {

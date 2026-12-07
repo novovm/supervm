@@ -124,6 +124,7 @@ fn actual_uca_startup_with_custody() -> Result<()> {
         identities: vec![UcaGenesisIdentityV2 {
             uca_id: id.into(),
             identity_public_key: identity.public_key.clone(),
+            founder_transport_public_key: None,
         }],
         accounts: vec![UcaGenesisAccountV2 {
             uca_id: id.into(),

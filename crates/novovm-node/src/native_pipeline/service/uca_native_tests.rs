@@ -749,6 +749,7 @@ fn run_native_uca_service_fixture_with_versioned(
         identities: vec![UcaGenesisIdentityV2 {
             uca_id: IDS[0].into(),
             identity_public_key: keys[4].0.clone(),
+            founder_transport_public_key: None,
         }],
         accounts: (0..2)
             .map(|i| {
@@ -796,6 +797,10 @@ fn run_native_uca_service_fixture_with_versioned(
         } else {
             config::economic_genesis_protocol_commitment()
         };
+        if phone_recovery {
+            manifest.identities[0].founder_transport_public_key =
+                Some(manifest.genesis.validators[0].transport_public_key.clone());
+        }
         manifest.genesis.timestamp_unix_ms = wall_ms()?;
         for allocation in &mut manifest.genesis.allocations {
             allocation.amount = GENESIS_ALLOCATION_ATOMS.to_string();

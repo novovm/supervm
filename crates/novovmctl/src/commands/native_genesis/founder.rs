@@ -242,14 +242,13 @@ pub(super) fn sign_enrollment(args: &FounderEnrollmentArgs) -> Result<Review, Ct
         purpose_keys::read_mldsa_material(&args.device_key_file, PurposeV1::Transport, chain)
             .map_err(|error| IntegrationFailed(format!("founder device custody: {error:#}")))?;
     if manifest.genesis.protocol_commitment == phone_recovery_genesis_protocol_commitment()
-        && !manifest
-            .genesis
-            .validators
-            .iter()
-            .any(|validator| validator.transport_public_key == device.public_key)
+        && manifest
+            .founder_transport_public_key()
+            .map_err(|error| InvalidArgument(format!("approved founder transport: {error:#}")))?
+            != Some(device.public_key.as_slice())
     {
         return Err(InvalidArgument(
-            "V14 founder enrollment must authorize an original validator transport device at H1 so it can open the first formal NOVONET entry".into(),
+            "V14 founder enrollment must authorize the original validator transport device selected in the approved H0 manifest".into(),
         ));
     }
     let receiving = purpose_keys::read_mldsa_material(

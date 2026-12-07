@@ -181,7 +181,7 @@ pub(crate) fn phone_recovery_effect_contract(
     hash.update(b"novovm/uca/economic-phone-recovery/effects/v14\0");
     hash.update(phone_replacement_effect_contract(policy)?);
     hash.update(phone_recovery_program_id());
-    hash.update(b"dual-scope-enrollment-records-phone-key-ref;atomic-replacement-updates-matching-ref;same-parent;node-only-no-ref\0");
+    hash.update(b"h1-device-matches-approved-genesis-founder-transport;dual-scope-enrollment-records-phone-key-ref;atomic-replacement-updates-matching-ref;same-parent;node-only-no-ref\0");
     Ok(hash.finalize().into())
 }
 

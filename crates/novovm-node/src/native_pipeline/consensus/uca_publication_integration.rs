@@ -214,6 +214,7 @@ fn actual_mldsa_uca_initialized_spend_respend_journal_recovery() -> Result<()> {
         identities: vec![UcaGenesisIdentityV2 {
             uca_id: ids[0].into(),
             identity_public_key: keys[4].0.clone(),
+            founder_transport_public_key: None,
         }],
         accounts: (0..2)
             .map(|i| {

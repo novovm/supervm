@@ -33,18 +33,8 @@ pub(in super::super::super) fn run_founder(
     let context = nodes[0].node.controller.context();
     let v14 = context.protocol_commitment == config::phone_recovery_genesis_protocol_commitment();
     let crypto = owner.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
-    let raw = if let Some(raw) = signed_founder {
-        raw
-    } else {
+    let sign_founder = |device: &MldsaKeyPair| -> Result<Vec<u8>> {
         let founder_root = &keys[4];
-        let device = if v14 {
-            let key = purpose_keys::read_mldsa_material(
-                &configs[0].transport_key_file, PurposeV1::Transport, context.chain_id,
-            )?;
-            MldsaKeyPair { public_key: key.public_key, expanded_secret_key: key.expanded_secret_key }
-        } else {
-            crypto.generate_keypair()?
-        };
         let key_ref = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &founder_root.0);
         let identity = UcaIdentityIdV1::new(
             &novovm_exec::uca_registration::registration_identity_from_key_ref(&key_ref),
@@ -86,8 +76,8 @@ pub(in super::super::super) fn run_founder(
             &message,
             FIRST_ENROLLMENT_ROOT_CONTEXT,
         )?;
-        first.device_signature = sign(&crypto, &device, &message, FIRST_ENROLLMENT_DEVICE_CONTEXT)?;
-        SignedEconomicEnrollmentV1 {
+        first.device_signature = sign(&crypto, device, &message, FIRST_ENROLLMENT_DEVICE_CONTEXT)?;
+        Ok(SignedEconomicEnrollmentV1 {
             first_enrollment: first.encode()?,
             treasury_account: treasury,
             founder_asset_account,
@@ -100,7 +90,59 @@ pub(in super::super::super) fn run_founder(
             )?,
             sponsor: None,
         }
-        .encode()?
+        .encode()?)
+    };
+    let raw = if let Some(raw) = signed_founder {
+        raw
+    } else if v14 {
+        use crate::native_pipeline::{
+            business::uca_registration::origin_batch::OriginPlan,
+            state::frontier::CaptureStep,
+            state::tree::StateNodeReader,
+        };
+        let capture_budget = nodes[0].node.pipeline.capture_budget();
+        let state = authority_proof::read_certified_state(
+            &mut nodes, parent.state_root, Instant::now() + TIMEOUT,
+        )?;
+        // Run signed inputs through the same native candidate preparation,
+        // authenticated capture and execution used by proposers and validators.
+        for wrong_device in [
+            crypto.generate_keypair()?,
+            read_founder_fixture_device(&configs[1], context.chain_id)?,
+        ] {
+            let plan = OriginPlan::prepare(
+                vec![sign_founder(&wrong_device)?],
+                nodes[0].node.template,
+                &configs[0].genesis.policy,
+                crate::native_pipeline::execution::plan::PlanBudget {
+                    transactions: 1,
+                    transaction_bytes: 8192,
+                    body_bytes: 128 * 1024,
+                    access_keys: capture_budget.keys,
+                },
+                owner,
+                None,
+            )?;
+            let (mut capture, rows) = plan.begin_capture(capture_budget)?;
+            loop {
+                match capture.advance(256)? {
+                    CaptureStep::Complete => break,
+                    CaptureStep::More => (),
+                    CaptureStep::NeedRead => {
+                        let keys = capture.next_request()?.context("missing H1 fixture reads")?;
+                        capture.accept(keys.iter().map(|key| state.read_node(key)).collect::<Result<_>>()?)?;
+                    }
+                }
+            }
+            let error = rows.finish(capture.finish()?).execute().err()
+                .context("H1 candidate executed with the wrong approved transport binding")?;
+            ensure!(error.to_string().contains("H1 device does not match the approved genesis"), "{error:#}");
+            assert!(nodes.iter().all(|node| node.node.controller.parent() == parent));
+        }
+        println!("The native H1 executor rejected valid signatures by both an unrelated device and another genesis validator device at the certified H0 root");
+        sign_founder(&read_founder_fixture_device(&configs[0], context.chain_id)?)?
+    } else {
+        sign_founder(&crypto.generate_keypair()?)?
     };
     let (first, _) = SignedEconomicEnrollmentV1::decode(&raw)?.check_shape()?;
     let device_public_key = first.device_public_key;
@@ -255,6 +297,15 @@ pub(in super::super::super) fn run_founder(
         owner, &crypto, &serving_configs, &mut nodes, &mut clients, _offline_dir.path(),
     )?;
     shutdown(nodes)
+}
+
+fn read_founder_fixture_device(config: &ResidentConfig, chain_id: u64) -> Result<MldsaKeyPair> {
+    let key = purpose_keys::read_mldsa_material(
+        &config.transport_key_file,
+        PurposeV1::Transport,
+        chain_id,
+    )?;
+    Ok(MldsaKeyPair { public_key: key.public_key, expanded_secret_key: key.expanded_secret_key })
 }
 
 fn run_first_paid_enrollment(

@@ -238,6 +238,7 @@ fn manifest() -> Result<UcaGenesisManifestV2, Box<dyn Error>> {
             .map(|index| UcaGenesisIdentityV2 {
                 uca_id: format!("uca:isolated-cli-test-{index}"),
                 identity_public_key: vec![index + 41; MLDSA65_PUBLIC_KEY_BYTES],
+                founder_transport_public_key: None,
             })
             .collect(),
         accounts,
@@ -362,6 +363,7 @@ fn maximum_shape_pretty_manifest_uses_text_budget_and_preserves_canonical_bound(
         .map(|(index, account)| UcaGenesisIdentityV2 {
             uca_id: account.uca_id.clone(),
             identity_public_key: metadata_key(5, index),
+            founder_transport_public_key: None,
         })
         .collect();
     let canonical = input.canonical_bytes()?;

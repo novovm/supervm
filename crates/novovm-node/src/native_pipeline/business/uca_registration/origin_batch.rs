@@ -7,7 +7,9 @@ use crate::native_pipeline::business::{
     uca_number::{identity_number_key, identity_origin_key, origin_identity_key},
     uca_registration_origin::{verify_origin_claim, RegistrationOriginTrust, VerifiedOriginClaim},
 };
-use crate::native_pipeline::service::config::uca_genesis::GenesisFounderAuthorityV1;
+use crate::native_pipeline::service::config::uca_genesis::{
+    GenesisFounderAuthorityV1, GenesisFounderAuthorityV14,
+};
 use anyhow::Context;
 use novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1;
 use novovm_protocol::uca_enrollment::{
@@ -284,7 +286,7 @@ pub(crate) fn founder_declarations(context: &BatchContext) -> [DeclaredAccess; 3
 fn stage_founder_receiving(
     input: &OwnedBatchInput,
     context: &BatchContext,
-    intent: &UcaRegistrationIntentV1,
+    proof: &VerifiedUcaFirstEnrollmentV1,
     payment: &PaidEnrollment,
     origin: UcaOriginV1,
     request_hash: NodeHash,
@@ -294,11 +296,21 @@ fn stage_founder_receiving(
         origin == FOUNDER_UCA_ORIGIN,
         "unexpected founder credential position"
     );
-    let founder: GenesisFounderAuthorityV1 = postcard::from_bytes(
-        &input
-            .read(&authority.key)?
-            .context("missing genesis founder approval")?,
-    )?;
+    let authority = input
+        .read(&authority.key)?
+        .context("missing genesis founder approval")?;
+    let founder = if supports_phone_recovery(context) {
+        let approved: GenesisFounderAuthorityV14 = postcard::from_bytes(&authority)?;
+        let submitted: NodeHash = Sha256::digest(proof.device_public_key()).into();
+        ensure!(
+            approved.transport_key_sha256 == submitted,
+            "V14 H1 device does not match the approved genesis founder transport"
+        );
+        approved.founder
+    } else {
+        postcard::from_bytes(&authority)?
+    };
+    let intent = &proof.intent().registration;
     ensure!(
         founder.identity == intent.identity.as_str()
             && founder.identity_key_ref == intent.primary_key_ref
@@ -554,7 +566,7 @@ impl OriginInput {
                         changes.push(stage_founder_receiving(
                             &self.input,
                             context,
-                            intent,
+                            proof,
                             paid.as_ref().context("missing signed founder receiving proof")?,
                             row.origin,
                             *request_hash,
