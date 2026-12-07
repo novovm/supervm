@@ -648,6 +648,21 @@ fn run_first_paid_enrollment(
                 body_bytes: signed.len() + MAX_SIGNED_SPEND_BYTES,
             },
         )?);
+        let recovery_dir = tempfile::tempdir()?;
+        let recovery_path = recovery_dir.path().join("pending.nuas");
+        let bytes = batch.encode()?;
+        fs::write(&recovery_path, &bytes)?;
+        let mut recovery = Some(rpc::PendingAssetRecovery::load(
+            StartMode::Existing, &recovery_path, Sha256::digest(&bytes).into(),
+        )?);
+        let error = nodes[1]
+            .poll_pending_asset_recovery(&mut recovery, Instant::now())
+            .err()
+            .context("bootstrap admitted a local pending asset recovery")?;
+        ensure!(error.to_string().contains("requires a formally authorized V14 device"), "{error:#}");
+        assert_eq!(nodes[1].node.controller.parent().height, 2);
+        println!("V14 bootstrap refused the signed pending asset recovery input");
+
         let target = nodes[1].node.transport_identity();
         let requested = (0..nodes[2].node.controller.peer_count())
             .map(|peer| {
