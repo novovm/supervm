@@ -129,6 +129,8 @@ pub struct VerifiedNativeEconomics {
     pub novochat_monthly_atoms: u128,
 }
 
+#[path = "uca_first_enrollment/device_revocation.rs"]
+mod device_revocation;
 #[path = "uca_first_enrollment/node_enrollment.rs"]
 mod node_enrollment;
 pub use node_enrollment::{NativeNodeEnrollment, NativeNodeEnrollmentCustody, NativeNodeEnrollmentMode};

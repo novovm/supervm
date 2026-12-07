@@ -10,4 +10,5 @@ pub mod native_network_probe;
 pub mod native_nonce_migration;
 pub mod rollout;
 pub mod rollout_control;
+pub mod uca_device;
 pub mod up;
