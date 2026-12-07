@@ -16,7 +16,7 @@ use novovm_exec::{
     AoemExecFacade, AoemExecOpenOptions,
 };
 use novovm_node::native_pipeline::service::config::{
-    economic_genesis_protocol_commitment,
+    is_economic_genesis_protocol,
     uca_genesis::{UcaGenesisManifestV2, UcaInitializationConfigV2},
 };
 use novovm_protocol::{
@@ -41,7 +41,7 @@ use zeroize::Zeroizing;
 use CtlError::{IntegrationFailed, InvalidArgument};
 
 pub(super) fn is_economic_genesis(manifest: &UcaGenesisManifestV2) -> bool {
-    manifest.genesis.protocol_commitment == economic_genesis_protocol_commitment()
+    is_economic_genesis_protocol(manifest.genesis.protocol_commitment)
 }
 
 fn read_recovery_seed(path: Option<&Path>) -> Result<Zeroizing<[u8; 32]>, CtlError> {

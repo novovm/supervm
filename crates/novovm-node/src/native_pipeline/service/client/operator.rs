@@ -662,7 +662,7 @@ fn run_connected(
             } else {
                 authority::query(&mut client, selector, deadline)?
             };
-            let mut view = json!({"kind":"node_observation", "answer":answer_view(answer, config.protocol == crate::native_pipeline::service::config::economic_genesis_protocol_commitment()),
+            let mut view = json!({"kind":"node_observation", "answer":answer_view(answer, crate::native_pipeline::service::config::is_economic_genesis_protocol(config.protocol)),
                 "independently_verified_finality":false});
             if let Some((height, round, hash)) = coordinates {
                 view["selector"] = json!({"height":height,"round":round,

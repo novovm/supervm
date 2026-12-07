@@ -114,28 +114,40 @@ impl ApplicationGrantAccessV1 {
         let height = parent_height
             .checked_add(1)
             .context("application height exhausted")?;
-        let read = |access: &Self| {
-            access.read_under_rules(state, parent_root, parent_height, native_registration)
-        };
-        let previous = read(self)?;
-        if let Some([old, new]) = checked.intent().replacement_effects() {
-            self.transition_record(&previous, &old, parent_root, height)?;
-            let next = Self::new(new.selector.clone())?;
-            let ApplicationGrantActionV1::Authorize {
-                not_before_height, ..
-            } = new.action
-            else {
-                unreachable!("replacement successor is an authorization")
-            };
-            ensure!(
-                not_before_height <= height,
-                "replacement device must be active at execution height"
-            );
-            next.transition_record(&read(&next)?, &new, parent_root, height)?;
-        } else {
-            self.transition_record(&previous, checked.intent(), parent_root, height)?;
-        }
+        self.checked_transitions(state, checked, parent_root, parent_height, height, native_registration)?;
         Ok(())
+    }
+
+    fn checked_transitions(
+        &self,
+        state: &OwnedStateInput,
+        checked: &CheckedApplicationGrantV1,
+        parent_root: NodeHash,
+        parent_height: u64,
+        execution_height: u64,
+        native_registration: bool,
+    ) -> Result<Vec<(Self, u64, GrantRecordV1)>> {
+        let intent = checked.intent();
+        ensure!(self.selector == intent.selector, "application grant selector mismatch");
+        let replacing = intent.action.is_device_replacement();
+        intent.state_effects().map(|effect| {
+            let access = Self::new(effect.selector.clone())?;
+            let previous = access.read_under_rules(state, parent_root, parent_height, native_registration)?;
+            if replacing {
+                match effect.action {
+                    ApplicationGrantActionV1::Authorize { not_before_height, .. } => ensure!(
+                        not_before_height <= execution_height,
+                        "replacement device must be active at execution height"
+                    ),
+                    ApplicationGrantActionV1::Revoke if intent.action.is_phone_replacement() => {
+                        previous.check_at_root(parent_root, parent_height, effect.expected_revision)?;
+                    }
+                    _ => {}
+                }
+            }
+            let record = access.transition_record(&previous, &effect, parent_root, execution_height)?;
+            Ok((access, previous.revision(), record))
+        }).collect()
     }
 
     fn transition_record(
@@ -187,7 +199,7 @@ impl ApplicationGrantAccessV1 {
                 ensure!(!previous.revoked, "application grant already revoked");
                 (previous.not_before_height, previous.expires_at_height, true)
             }
-            ApplicationGrantActionV1::ReplaceDevice { .. } => {
+            ApplicationGrantActionV1::ReplaceDevice { .. } | ApplicationGrantActionV1::ReplacePhoneDevice { .. } => {
                 anyhow::bail!("device replacement requires atomic application batch execution")
             }
         };

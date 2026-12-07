@@ -51,6 +51,23 @@ pub mod native_client {
         },
     };
 
+
+    /// Prepare one owner signature request for the previous and replacement
+    /// phone's NOVONET and NOVOCHAT authorizations.
+    pub fn prepare_phone_replacement(
+        authority: &InstalledUcaAuthority,
+        number: &str,
+        owner_public_key: &[u8],
+        previous_device_public_key: &[u8],
+        new_device_public_key: &[u8],
+        valid_until_height: u64,
+    ) -> anyhow::Result<(super::SignedApplicationGrantV1, super::SigningRequest)> {
+        let intent = authority.prepare_phone_replacement(
+            number, previous_device_public_key, new_device_public_key, valid_until_height,
+        )?;
+        super::prepare_device_command(intent, owner_public_key)
+    }
+
     pub fn verify_paid_credentials(
         authority: &InstalledUcaAuthority,
         signed_enrollment: &[u8],

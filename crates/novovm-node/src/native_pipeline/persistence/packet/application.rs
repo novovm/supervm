@@ -61,10 +61,6 @@ pub(super) fn validate_receipts(
             "application archive issuer/device mismatch"
         );
         let grant_id = intent.selector.grant_id()?;
-        ensure!(
-            grants.insert(grant_id),
-            "application archive repeated selector"
-        );
         let receipt = ApplicationGrantReceiptV1::decode(encoded)?;
         ensure!(
             crate::native_pipeline::business::uca_registration::supports_persistent_device_grants(
@@ -94,15 +90,18 @@ pub(super) fn validate_receipts(
                 );
             }
             ApplicationGrantActionV1::ReplaceDevice {
-                not_before_height,
-                expires_at_height,
-                ..
+                not_before_height, expires_at_height, ..
+            } | ApplicationGrantActionV1::ReplacePhoneDevice {
+                not_before_height, expires_at_height, ..
             } => {
+                use crate::native_pipeline::business::uca_registration;
+                let supported = if intent.action.is_phone_replacement() {
+                    uca_registration::supports_phone_replacement(context)
+                } else {
+                    uca_registration::supports_device_replacement(context)
+                };
                 ensure!(
-                    crate::native_pipeline::business::uca_registration::supports_device_replacement(
-                        context
-                    ) && receipt.revoked
-                        && receipt.previous_revision > 0
+                    supported && receipt.revoked && receipt.previous_revision > 0
                         && not_before_height <= context.height
                         && application_grant_allows_height(expires_at_height, context.height),
                     "application replacement receipt mismatch"
@@ -115,28 +114,21 @@ pub(super) fn validate_receipts(
                 );
             }
         }
-        let primary = ApplicationGrantAccessV1::new(intent.selector.clone())?;
-        let replacement = intent
-            .replacement_effects()
-            .map(|[_, next]| {
-                ensure!(
-                    grants.insert(next.selector.grant_id()?),
-                    "application archive repeated replacement selector"
-                );
-                ApplicationGrantAccessV1::new(next.selector)
-            })
-            .transpose()?;
-        for access in std::iter::once(&primary)
-            .chain(replacement.iter())
-            .flat_map(|target| target.declarations())
-        {
-            expected
-                .entry(access.key.clone())
-                .and_modify(|value| {
-                    value.may_put |= access.may_put;
-                    value.may_delete |= access.may_delete;
-                })
-                .or_insert_with(|| access.clone());
+        for effect in intent.state_effects() {
+            let access = ApplicationGrantAccessV1::new(effect.selector.clone())?;
+            ensure!(
+                grants.insert(effect.selector.grant_id()?),
+                "application archive repeated selector"
+            );
+            for declaration in access.declarations() {
+                expected
+                    .entry(declaration.key.clone())
+                    .and_modify(|value| {
+                        value.may_put |= declaration.may_put;
+                        value.may_delete |= declaration.may_delete;
+                    })
+                    .or_insert_with(|| declaration.clone());
+            }
         }
     }
     ensure!(

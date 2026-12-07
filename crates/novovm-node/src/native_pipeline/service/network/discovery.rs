@@ -963,7 +963,7 @@ pub(super) fn resident_locator_authority(
     queries: query_carrier::Ingress,
     pins: Pins,
 ) -> Option<Arc<UcaLocatorAuthorityV2>> {
-    if pins.2 != crate::native_pipeline::service::config::economic_genesis_protocol_commitment() {
+    if !crate::native_pipeline::service::config::is_economic_genesis_protocol(pins.2) {
         return None;
     }
     let authority: Arc<UcaLocatorAuthorityV2> = Arc::new(move |address, key| {
@@ -979,7 +979,7 @@ pub(super) fn followed_locator_authority(
     resources: Arc<ServiceConcurrencyV1>,
 ) -> Result<Arc<UcaLocatorAuthorityV2>> {
     ensure!(
-        protocol == crate::native_pipeline::service::config::economic_genesis_protocol_commitment(),
+        crate::native_pipeline::service::config::is_economic_genesis_protocol(protocol),
         "UCA locator authority requires the original UCA V2 genesis domain"
     );
     let profile = profile.canonicalize()?;

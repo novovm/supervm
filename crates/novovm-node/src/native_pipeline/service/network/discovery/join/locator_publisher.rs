@@ -66,7 +66,7 @@ fn run_locator_publisher(
 
     ensure!(
         position.is_none()
-            || profile.protocol == crate::native_pipeline::service::config::economic_genesis_protocol_commitment(),
+            || crate::native_pipeline::service::config::is_economic_genesis_protocol(profile.protocol),
         "native UCA locator requires the economic genesis profile"
     );
     let authority = position

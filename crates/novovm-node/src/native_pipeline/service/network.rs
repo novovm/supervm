@@ -102,7 +102,7 @@ const LOCATOR_PUBLICATION_INTERVAL: Duration =
     Duration::from_secs(RENDEZVOUS_MAX_TTL_V1.as_secs() / 3);
 
 fn native_locator_renewal(protocol: [u8; 32], publishes_public_read: bool) -> Duration {
-    if protocol == super::config::economic_genesis_protocol_commitment() {
+    if super::config::is_economic_genesis_protocol(protocol) {
         LOCATOR_PUBLICATION_INTERVAL
     } else if publishes_public_read {
         RENDEZVOUS_MAX_TTL_V1 / 2
@@ -223,7 +223,7 @@ impl Config {
         let position: ProofPositionV2 = number.parse()?;
         ensure!(
             self.discovery && !self.discovery_seeds.is_empty()
-                && protocol == super::config::economic_genesis_protocol_commitment()
+                && super::config::is_economic_genesis_protocol(protocol)
                 && position.proof_index == ProofPositionV2::IDENTITY
                 && position.block_height != 0,
             "UCA locator requires the economic genesis, an identity number and discovery sources"

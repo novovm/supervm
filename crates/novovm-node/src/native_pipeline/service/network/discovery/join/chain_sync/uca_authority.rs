@@ -88,6 +88,7 @@ struct AcceptedHead {
     point: ParentPoint,
     timestamp_ms: u64,
     persistent_device_grants: bool,
+    phone_replacement: bool,
     first_enrollment: bool,
     transaction_count: u64,
 }
@@ -266,6 +267,7 @@ impl InstalledUcaAuthority {
             persistent_device_grants: crate::native_pipeline::business::uca_registration::supports_persistent_device_grants(
                 certified.execution_context(),
             ),
+            phone_replacement: crate::native_pipeline::business::uca_registration::supports_phone_replacement(certified.execution_context()),
             first_enrollment: crate::native_pipeline::business::uca_registration::supports_first_enrollment(certified.execution_context()),
             transaction_count: certified.transaction_count(),
         };

@@ -730,12 +730,18 @@ fn native_business_template(
         slot: 0,
         timestamp_unix_ms: config.genesis.timestamp_unix_ms,
     };
-    if config.genesis.protocol_commitment == config::economic_genesis_protocol_commitment() {
+    if config::is_economic_genesis_protocol(config.genesis.protocol_commitment) {
         use super::business::uca_registration as enrollment;
-        template.business_program = enrollment::founder_enrollment_program_id();
-        template.semantic_version = enrollment::FOUNDER_ENROLLMENT_SEMANTIC_VERSION;
-        template.effect_contract =
-            enrollment::founder_enrollment_effect_contract(&config.genesis.policy)?;
+        let phone = config.genesis.protocol_commitment == config::phone_replacement_genesis_protocol_commitment();
+        if phone {
+            template.business_program = enrollment::phone_replacement_program_id();
+            template.semantic_version = enrollment::PHONE_REPLACEMENT_SEMANTIC_VERSION;
+            template.effect_contract = enrollment::phone_replacement_effect_contract(&config.genesis.policy)?;
+        } else {
+            template.business_program = enrollment::founder_enrollment_program_id();
+            template.semantic_version = enrollment::FOUNDER_ENROLLMENT_SEMANTIC_VERSION;
+            template.effect_contract = enrollment::founder_enrollment_effect_contract(&config.genesis.policy)?;
+        }
         template.receipt_codec = enrollment::founder_enrollment_receipt_codec();
     }
     Ok(template)

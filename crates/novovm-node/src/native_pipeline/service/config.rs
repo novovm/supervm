@@ -214,6 +214,20 @@ pub fn economic_genesis_protocol_commitment() -> Hash {
     hash.finalize().into()
 }
 
+/// New economic genesis profile. Past V12 chains keep their original protocol
+/// and application effects, even when read by a newer binary.
+pub fn phone_replacement_genesis_protocol_commitment() -> Hash {
+    let mut hash = Sha256::new();
+    hash.update(b"novovm/native-resident/economic-genesis-phone-replacement/v1\0");
+    hash.update(economic_genesis_protocol_commitment());
+    hash.finalize().into()
+}
+
+pub fn is_economic_genesis_protocol(protocol: Hash) -> bool {
+    protocol == economic_genesis_protocol_commitment()
+        || protocol == phone_replacement_genesis_protocol_commitment()
+}
+
 impl ResidentConfig {
     pub(crate) fn historical_http_addr(&self) -> Result<Option<SocketAddr>> {
         ensure!(self.rpc_addr.is_none() || cfg!(feature = "historical-http"),
@@ -357,7 +371,7 @@ impl ResidentConfig {
             );
         }
         ensure!(
-            self.genesis.protocol_commitment != economic_genesis_protocol_commitment()
+            !is_economic_genesis_protocol(self.genesis.protocol_commitment)
                 || (self.uca_initialization.is_some() && self.business_activation.is_none()),
             "economic genesis requires approved founder initialization and its native first-block rules"
         );
@@ -468,7 +482,7 @@ impl GenesisConfig {
     pub(super) fn economic_genesis_state(&self) -> Result<Option<StateChange>> {
         use novovm_protocol::native_economics::{INITIAL_SUPPLY_ATOMS, USD_MICROS_PER_DOLLAR};
 
-        if self.protocol_commitment != economic_genesis_protocol_commitment() {
+        if !is_economic_genesis_protocol(self.protocol_commitment) {
             return Ok(None);
         }
         // For this protocol domain the manifest orders the founder first and
@@ -491,7 +505,7 @@ impl GenesisConfig {
     pub fn economic_treasury_account(&self) -> Result<Option<novovm_protocol::native_query::AccountId>> {
         use novovm_protocol::native_query::AccountId;
 
-        if self.protocol_commitment != economic_genesis_protocol_commitment() {
+        if !is_economic_genesis_protocol(self.protocol_commitment) {
             return Ok(None);
         }
         let [_, treasury] = self.allocations.as_slice() else {
@@ -523,7 +537,7 @@ impl GenesisConfig {
     pub(super) fn validated_allocations(
         &self,
     ) -> Result<(Arc<ValidatorSet>, ValidatedGenesisAllocations)> {
-        let economic_genesis = self.protocol_commitment == economic_genesis_protocol_commitment();
+        let economic_genesis = is_economic_genesis_protocol(self.protocol_commitment);
         ensure!(economic_genesis || self.protocol_commitment == protocol_commitment(), "resident protocol pin mismatch; old V3 and arbitrary protocol domains are not accepted");
         ensure!(
             self.chain_id != 0 && self.validator_epoch != 0 && self.timestamp_unix_ms > 0,

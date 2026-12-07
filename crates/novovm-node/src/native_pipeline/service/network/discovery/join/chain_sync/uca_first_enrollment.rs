@@ -5,7 +5,7 @@ use crate::native_pipeline::{
         nov_transfer_batch::{balance_key, nonce_key},
         quoted_transfer::Account,
         record_pages,
-        uca_application::ApplicationGrantAccessV1,
+        uca_application::{ApplicationGrantAccessV1, ApplicationGrantObservationV1},
         uca_identity::IdentityAccessV1,
         uca_number::{identity_origin_key, origin_identity_key},
         uca_registration::{origin_batch::initial_device_grants, paid_enrollment},
@@ -24,8 +24,8 @@ use novovm_protocol::{
         NativeEconomicStateV1, SignedEconomicEnrollmentV1, FOUNDER_RECEIVING_POSITION,
         FOUNDER_UCA_ORIGIN, UCA_FEE_ATOMS,
     },
-    native_query::{AccountId, UcaIdentityIdV1},
-    uca_application::{ApplicationGrantIntentV1, ApplicationGrantSelectorV1},
+    native_query::{AccountId, ApplicationGrantStateV1, IdentityStatusV1, UcaIdentityIdV1},
+    uca_application::{ApplicationGrantActionV1, ApplicationGrantIntentV1, ApplicationGrantSelectorV1, APPLICATION_GRANT_NO_EXPIRY},
     uca_enrollment::SignedUcaFirstEnrollmentV1,
     uca_number::{ProofPositionV2, UcaOriginV1},
     uca_receiving_number::UcaReceivingNumberV2,
@@ -132,6 +132,115 @@ impl InstalledUcaAuthority {
         );
         let (head, nodes) = self.current_economic_state()?;
         self.read_uca_position(&head, &nodes, position)
+    }
+
+
+    /// Resolve the UCA and read all four revisions from one independently
+    /// certified root before asking the owner to sign a replacement.
+    pub fn prepare_phone_replacement(
+        &self,
+        number: &str,
+        previous_device_public_key: &[u8],
+        new_device_public_key: &[u8],
+        valid_until_height: u64,
+    ) -> Result<ApplicationGrantIntentV1> {
+        let position: ProofPositionV2 = number.parse()?;
+        ensure!(position.proof_index == ProofPositionV2::IDENTITY, "expected a UCA identity number");
+        ensure!(
+            previous_device_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES
+                && new_device_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES
+                && previous_device_public_key != new_device_public_key,
+            "phone replacement requires two distinct ML-DSA-65 device keys"
+        );
+        let (head, nodes) = self.current_economic_state()?;
+        ensure!(head.phone_replacement, "the certified chain has no atomic phone replacement rules");
+        let address = self.read_uca_position(&head, &nodes, position)?;
+        let (chain, genesis) = self.domain;
+        let network_old = ApplicationGrantSelectorV1::novonet_self_device(
+            chain, genesis, address.identity.clone(), previous_device_public_key,
+        );
+        let network_new = ApplicationGrantSelectorV1::novonet_self_device(
+            chain, genesis, address.identity.clone(), new_device_public_key,
+        );
+        let chat_old = ApplicationGrantSelectorV1::novochat_self_device(
+            chain, genesis, address.identity.clone(), previous_device_public_key,
+        );
+        let chat_new = ApplicationGrantSelectorV1::novochat_self_device(
+            chain, genesis, address.identity, new_device_public_key,
+        );
+        let height = head.point.height;
+        let root = head.point.state_root;
+        let old = phone_grant_observation(&nodes, &head, network_old.clone())?;
+        old.check_at_root(root, height, old.revision())?;
+        let ApplicationGrantStateV1::Present(owner) = old.query_state(height)? else {
+            anyhow::bail!("current network device grant is missing");
+        };
+        let old_chat = phone_grant_observation(&nodes, &head, chat_old)?;
+        old_chat.check_at_root(root, height, old_chat.revision())?;
+        let next_network = phone_grant_observation(&nodes, &head, network_new.clone())?.revision();
+        let next_chat = phone_grant_observation(&nodes, &head, chat_new)?.revision();
+        let execution_height = height.checked_add(1).context("application height exhausted")?;
+        let intent = ApplicationGrantIntentV1 {
+            selector: network_old,
+            issuer_key_ref: owner.issuer_key_ref,
+            expected_revision: old.revision(),
+            valid_from_height: execution_height,
+            valid_until_height,
+            action: ApplicationGrantActionV1::Authorize {
+                not_before_height: execution_height,
+                expires_at_height: APPLICATION_GRANT_NO_EXPIRY,
+            },
+        }.into_phone_replacement(network_new.device, next_network, old_chat.revision(), next_chat)?;
+        let header = self.local_header(height.try_into()?)?;
+        self.confirm_fresh_head(head, EvidencePolicy::Current(None), &header)?;
+        Ok(intent)
+    }
+
+    /// Verify the four expected postconditions at the current certified root.
+    /// The result describes the current state, independent of transport acknowledgements.
+    pub fn verify_phone_replacement_state(
+        &self,
+        number: &str,
+        intent: &ApplicationGrantIntentV1,
+    ) -> Result<ResolvedUcaAddressV2> {
+        intent.validate()?;
+        ensure!(intent.action.is_phone_replacement(), "expected one phone replacement command");
+        let position: ProofPositionV2 = number.parse()?;
+        ensure!(position.proof_index == ProofPositionV2::IDENTITY, "expected a UCA identity number");
+        let (head, nodes) = self.current_economic_state()?;
+        ensure!(head.phone_replacement, "the certified chain has no atomic phone replacement rules");
+        let address = self.read_uca_position(&head, &nodes, position)?;
+        ensure!(
+            (intent.selector.chain_id, intent.selector.genesis) == self.domain
+                && intent.selector.identity == address.identity
+                && address.certified_height >= intent.valid_from_height,
+            "phone replacement differs from the certified UCA"
+        );
+        for effect in intent.state_effects() {
+            let observation = phone_grant_observation(&nodes, &head, effect.selector.clone())?;
+            let ApplicationGrantStateV1::Present(view) = observation.query_state(address.certified_height)? else {
+                anyhow::bail!("replacement device grant is missing");
+            };
+            let revision = effect.expected_revision.checked_add(1).context("device grant revision exhausted")?;
+            let revoked = matches!(effect.action, ApplicationGrantActionV1::Revoke);
+            ensure!(
+                view.revision == revision && view.revoked == revoked
+                    && view.identity_status == IdentityStatusV1::Active
+                    && view.issuer_key_ref == intent.issuer_key_ref
+                    && view.identity_key_ref == intent.issuer_key_ref,
+                "certified phone grant differs from the signed replacement"
+            );
+            if let ApplicationGrantActionV1::Authorize { not_before_height, expires_at_height } = effect.action {
+                ensure!(
+                    view.not_before_height == not_before_height && view.expires_at_height == expires_at_height,
+                    "certified phone grant differs from the permitted authorization window"
+                );
+                observation.check_at_root(address.state_root, address.certified_height, revision)?;
+            }
+        }
+        let header = self.local_header(address.certified_height.try_into()?)?;
+        self.confirm_fresh_head(head, EvidencePolicy::Current(None), &header)?;
+        Ok(address)
     }
 
     /// Check a directory device at the locally verified finalized root before
@@ -447,14 +556,12 @@ impl InstalledUcaAuthority {
     }
 
     pub fn uses_uca_proof_positions(&self) -> bool {
-        self.protocol
-            == crate::native_pipeline::service::config::economic_genesis_protocol_commitment()
+        crate::native_pipeline::service::config::is_economic_genesis_protocol(self.protocol)
     }
 
     fn require_economic_domain(&self) -> Result<()> {
         ensure!(
-            self.protocol
-                == crate::native_pipeline::service::config::economic_genesis_protocol_commitment(),
+            crate::native_pipeline::service::config::is_economic_genesis_protocol(self.protocol),
             "this chain has no native economic ledger"
         );
         Ok(())
@@ -698,8 +805,7 @@ impl InstalledUcaAuthority {
         origin: UcaOriginV1,
         header: &[u8],
     ) -> Result<(AcceptedHead, Vec<u8>, Vec<DeclaredAccess>)> {
-        ensure!(origin.height > 1 && self.protocol
-            == crate::native_pipeline::service::config::economic_genesis_protocol_commitment(),
+        ensure!(origin.height > 1 && crate::native_pipeline::service::config::is_economic_genesis_protocol(self.protocol),
             "paid receiving proof requires the economic enrollment domain");
         SignedEconomicEnrollmentV1::decode(raw)?;
         let (head, signed) = self.checked_first_enrollment(raw, origin, header)?;
@@ -725,8 +831,7 @@ impl InstalledUcaAuthority {
         header: &[u8],
     ) -> Result<(AcceptedHead, VerifiedUcaFirstEnrollmentV1)> {
         ensure!(
-            self.protocol
-                == crate::native_pipeline::service::config::economic_genesis_protocol_commitment(),
+            crate::native_pipeline::service::config::is_economic_genesis_protocol(self.protocol),
             "founder receiving proof requires the approved economic genesis domain"
         );
         self.checked_first_enrollment(raw, FOUNDER_UCA_ORIGIN, header)
@@ -1010,4 +1115,15 @@ fn check_binding(
         "certified permanent UCA number differs from the enrolled identity"
     );
     Ok(())
+}
+
+fn phone_grant_observation(
+    nodes: &SnapshotNodes,
+    head: &AcceptedHead,
+    selector: ApplicationGrantSelectorV1,
+) -> Result<ApplicationGrantObservationV1> {
+    let access = ApplicationGrantAccessV1::new(selector)?;
+    let root = head.point.state_root;
+    let input = OwnedStateInput::capture(nodes, root, access.declarations(), BUDGET)?;
+    access.read_under_rules(&input, root, head.point.height, true)
 }

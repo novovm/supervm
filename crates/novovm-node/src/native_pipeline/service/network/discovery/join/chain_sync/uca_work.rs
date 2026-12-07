@@ -360,7 +360,7 @@ pub fn run_uca_proof_worker(
     );
     let pins = profile.pins();
     ensure!(
-        pins.2 != crate::native_pipeline::service::config::economic_genesis_protocol_commitment()
+        !crate::native_pipeline::service::config::is_economic_genesis_protocol(pins.2)
             || config.uca_admission.is_some(),
         "UCA V2 workers must use their own UCA device authorization"
     );

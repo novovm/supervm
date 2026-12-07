@@ -80,11 +80,8 @@ impl ApplicationGrantBodyV1 {
             );
             let command = fact.reattach(signed)?;
             let access = ApplicationGrantAccessV1::new(command.intent().selector.clone())?;
-            let replacement = command.intent().replacement_effects();
-            let replacement_access = replacement
-                .map(|[_, next]| ApplicationGrantAccessV1::new(next.selector))
-                .transpose()?;
-            for target in std::iter::once(&access).chain(replacement_access.iter()) {
+            for effect in command.intent().state_effects() {
+                let target = ApplicationGrantAccessV1::new(effect.selector.clone())?;
                 ensure!(
                     grants.insert(target.selector.grant_id()?),
                     "application batch contains repeated grant selector"
@@ -133,11 +130,13 @@ impl ApplicationGrantBodyV1 {
         );
         ensure!(
             uca_registration::supports_device_replacement(&context)
-                || self.checked.iter().all(|checked| {
-                    !matches!(checked.intent().action,
-                        novovm_protocol::uca_application::ApplicationGrantActionV1::ReplaceDevice { .. })
-                }),
+                || self.checked.iter().all(|checked| !checked.intent().action.is_device_replacement()),
             "application device replacement is outside its activated business contract"
+        );
+        ensure!(
+            uca_registration::supports_phone_replacement(&context)
+                || self.checked.iter().all(|checked| !checked.intent().action.is_phone_replacement()),
+            "phone replacement is outside its activated business contract"
         );
         ensure!(
             uca_registration::supports_persistent_device_grants(&context)
@@ -298,58 +297,22 @@ impl ApplicationGrantInputV1 {
         let mut changes = Vec::new();
         let mut receipts = Vec::with_capacity(self.checked.len());
         for (access, checked) in self.accesses.iter().zip(&self.checked) {
-            let state = access.read_under_rules(
-                self.input.state_input(),
-                context.parent_state_root,
-                context.parent_height,
-                uca_registration::is_profile(&context),
-            )?;
-            let replacement = checked.intent().replacement_effects();
-            let primary = replacement
-                .as_ref()
-                .map_or(checked.intent(), |[old, _]| old);
-            let record = access.transition_record(
-                &state,
-                primary,
-                context.parent_state_root,
-                context.height,
-            )?;
-            if let Some([_, new]) = replacement {
-                let novovm_protocol::uca_application::ApplicationGrantActionV1::Authorize {
-                    not_before_height,
-                    ..
-                } = new.action
-                else {
-                    unreachable!("replacement successor is an authorization")
-                };
-                ensure!(
-                    not_before_height <= context.height,
-                    "replacement device must be active at execution height"
-                );
-                let next_access = ApplicationGrantAccessV1::new(new.selector.clone())?;
-                let next_state = next_access.read_under_rules(
-                    self.input.state_input(),
-                    context.parent_state_root,
-                    context.parent_height,
-                    uca_registration::is_profile(&context),
-                )?;
-                let next = next_access.transition_record(
-                    &next_state,
-                    &new,
-                    context.parent_state_root,
-                    context.height,
-                )?;
+            let mut rows = access.checked_transitions(
+                self.input.state_input(), checked, context.parent_state_root,
+                context.parent_height, context.height, uca_registration::is_profile(&context),
+            )?.into_iter();
+            let (primary, previous_revision, record) = rows.next().context("application effect missing")?;
+            // Keep the original successor-before-primary update order.
+            for (access, _, successor) in rows {
                 changes.extend(record_pages::record_changes(
-                    &next_access.prefix,
-                    &postcard::to_allocvec(&next)?,
-                    GRANT_BYTES,
+                    &access.prefix, &postcard::to_allocvec(&successor)?, GRANT_BYTES,
                 )?);
             }
             let receipt = ApplicationGrantReceiptV1 {
                 command_id: application_command_id(checked.intent())?,
                 grant_id: record.grant_id,
                 issuer_key_ref: record.issuer_key_ref,
-                previous_revision: state.revision(),
+                previous_revision,
                 revision: record.revision,
                 revoked: record.revoked,
                 not_before_height: record.not_before_height,
@@ -357,7 +320,7 @@ impl ApplicationGrantInputV1 {
             };
             receipt.validate()?;
             changes.extend(record_pages::record_changes(
-                &access.prefix,
+                &primary.prefix,
                 &postcard::to_allocvec(&record)?,
                 GRANT_BYTES,
             )?);

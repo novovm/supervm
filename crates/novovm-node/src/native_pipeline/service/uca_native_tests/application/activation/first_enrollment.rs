@@ -486,7 +486,18 @@ fn run_first_paid_enrollment(
     );
     let parent = nodes[0].node.controller.parent();
     let replacement_height = parent.height + 1;
-    let replacement_intent = ApplicationGrantIntentV1 {
+    let phone_replacement = context.protocol_commitment
+        == crate::native_pipeline::service::config::phone_replacement_genesis_protocol_commitment()
+        && !used_node_operator;
+    let replacement_intent = if phone_replacement {
+        let intent = funded_authority.prepare_phone_replacement(
+            &identity.number, &device.public_key, &replacement_key.public_key,
+            replacement_height + 8,
+        )?;
+        assert!(funded_authority.verify_phone_replacement_state(&identity.number, &intent).is_err());
+        intent
+    } else {
+        ApplicationGrantIntentV1 {
         selector: network.clone(),
         issuer_key_ref: key_ref.as_slice().try_into()?,
         expected_revision: 1,
@@ -497,7 +508,8 @@ fn run_first_paid_enrollment(
             expires_at_height: novovm_protocol::uca_application::APPLICATION_GRANT_NO_EXPIRY,
         },
     }
-    .into_device_replacement(replacement_selector.device, 0)?;
+        .into_device_replacement(replacement_selector.device, 0)?
+    };
     let replacement = owner.application_grant_signer_v1()?.sign(
         replacement_intent,
         &root.public_key,
@@ -518,7 +530,7 @@ fn run_first_paid_enrollment(
         replaced[0].state_root,
         Instant::now() + TIMEOUT,
     )?;
-    let (_dir, current, _) = offline_authorities(
+    let (_dir, mut current, _) = offline_authorities(
         &configs[0],
         nodes[0].node.validators.hash(),
         parent,
@@ -538,6 +550,24 @@ fn run_first_paid_enrollment(
     assert_eq!(recovered.account, wallet.account);
     assert_eq!(recovered.certified_height, replacement_height);
     assert_eq!(recovered.state_root, replaced[0].state_root);
+    if phone_replacement {
+        let checked = current.verify_phone_replacement_state(&identity.number, &replacement.intent)?;
+        assert_eq!(checked.certified_height, replacement_height);
+        assert_eq!(checked.state_root, replaced[0].state_root);
+        let old_chat = ApplicationGrantSelectorV1::novochat_self_device(
+            context.chain_id, context.genesis_config_commitment,
+            identity.device_scope.identity.clone(), &device.public_key,
+        );
+        let new_chat = ApplicationGrantSelectorV1::novochat_self_device(
+            context.chain_id, context.genesis_config_commitment,
+            identity.device_scope.identity.clone(), &replacement_key.public_key,
+        );
+        assert!(current.read_current_device_grant(old_chat).is_err());
+        let new = current.read_current_device_grant(new_chat)?;
+        assert_eq!(new.state_root, checked.state_root);
+        assert_eq!(new.revision, 1);
+        println!("Four validators finalized H4; offline client certified both revoked and both active grants at one root");
+    }
     println!("H4 finalized atomic NOVONET device replacement; node enrollment rejects the old device and preserves the UCA and receiving account");
 
     check_native_uca_locator(

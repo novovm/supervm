@@ -21,7 +21,7 @@ use novovm_network::product_overlay::TransportIdentity;
 use novovm_protocol::{
     native_query::{self as query, Frame, Query, Request, Response},
     private_nov::PrivateNovTransactionV1,
-    uca_application::{ApplicationGrantActionV1, SignedApplicationGrantV1},
+    uca_application::{SignedApplicationGrantV1},
     uca_enrollment::decode_registration_intake,
     uca_spend_batch::AssetSpendBatchV3,
 };
@@ -310,10 +310,7 @@ impl NativeApplicationClient {
             "replacement input does not match the client's pinned chain"
         );
         ensure!(
-            matches!(
-                signed.intent.action,
-                ApplicationGrantActionV1::ReplaceDevice { .. }
-            ),
+            signed.intent.action.is_device_replacement(),
             "expected one atomic UCA device replacement command"
         );
         self.prepare_input(|scope| Message::Transactions {

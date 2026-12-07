@@ -368,8 +368,7 @@ pub fn dispatch_uca_proofs(
 }
 
 fn validate_directory_domain(config: &DispatchConfig, domain: &MessageDomain) -> Result<()> {
-    let uses_uca = domain.protocol
-        == crate::native_pipeline::service::config::economic_genesis_protocol_commitment();
+    let uses_uca = crate::native_pipeline::service::config::is_economic_genesis_protocol(domain.protocol);
     ensure!(
         config
             .workers

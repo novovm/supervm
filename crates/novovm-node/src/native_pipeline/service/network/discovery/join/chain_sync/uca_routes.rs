@@ -198,7 +198,7 @@ pub(super) async fn publish_worker_routes(
     let lease_ms = lease_ms.min(DIRECTORY_LEASE_MS);
     let period = Duration::from_millis(lease_ms / 3);
     let uses_uca =
-        pins.2 == crate::native_pipeline::service::config::economic_genesis_protocol_commitment();
+        crate::native_pipeline::service::config::is_economic_genesis_protocol(pins.2);
     let mut published: Option<(String, u64)> = None;
     let mut current = scope.service_address()?;
     loop {

@@ -6,7 +6,7 @@
 //! configured recovery key approves its subject and whole manifest through AOEM.
 //! A supplied manifest/hash or proof
 //! of a spending key alone is not authority to alter an existing chain.
-use super::{decode_hex, economic_genesis_protocol_commitment, GenesisConfig};
+use super::{decode_hex, is_economic_genesis_protocol, phone_replacement_genesis_protocol_commitment, GenesisConfig};
 use crate::native_pipeline::business::{direct_nov_fee::FeeState, record_pages};
 use crate::native_pipeline::business::nov_transfer_batch::{
     balance_key, fee_record_changes, nonce_key, uca_effect_contract, uca_program_id,
@@ -135,7 +135,7 @@ impl EconomicGenesisInputsV1 {
             genesis: GenesisConfig {
                 chain_id: self.chain_id,
                 validator_epoch: self.validator_epoch,
-                protocol_commitment: economic_genesis_protocol_commitment(),
+                protocol_commitment: phone_replacement_genesis_protocol_commitment(),
                 genesis_config_commitment: [0; 32],
                 timestamp_unix_ms: self.timestamp_unix_ms,
                 validators: self.validators,
@@ -369,7 +369,7 @@ impl VerifiedUcaGenesisV2 {
 
 impl UcaGenesisManifestV2 {
     fn economic_founder_authority(&self) -> Result<Option<GenesisFounderAuthorityV1>> {
-        if self.genesis.protocol_commitment != economic_genesis_protocol_commitment() {
+        if !is_economic_genesis_protocol(self.genesis.protocol_commitment) {
             return Ok(None);
         }
         let ([founder_allocation, _treasury], [identity], [asset]) = (
@@ -1094,7 +1094,7 @@ mod tests {
         let identity_ref =
             derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &identity.public_key);
         let mut launch = manifest();
-        launch.genesis.protocol_commitment = economic_genesis_protocol_commitment();
+        launch.genesis.protocol_commitment = phone_replacement_genesis_protocol_commitment();
         launch.genesis.allocations[0].amount = GENESIS_ALLOCATION_ATOMS.to_string();
         launch.genesis.allocations.push(GenesisAllocation {
             account_hex: "02".repeat(20),

@@ -2,7 +2,7 @@
 use super::*;
 use crate::native_pipeline::service::{
     config::{
-        economic_genesis_protocol_commitment,
+        is_economic_genesis_protocol,
         uca_genesis::{UcaGenesisManifestV2, VerifiedUcaGenesisV2},
     },
     native_genesis_parent,
@@ -40,7 +40,7 @@ pub fn write_economic_genesis_discovery_profile(
 ) -> Result<[u8; 32]> {
     let config = &manifest.genesis;
     ensure!(
-        config.protocol_commitment == economic_genesis_protocol_commitment()
+        is_economic_genesis_protocol(config.protocol_commitment)
             && manifest.signing_domain()? == genesis.signing_domain(),
         "discovery profile requires the same verified economic genesis"
     );

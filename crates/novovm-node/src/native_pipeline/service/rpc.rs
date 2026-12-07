@@ -2663,7 +2663,7 @@ mod tests {
                 admitted: None,
                 canonical_len: 7,
                 position: PendingPosition::Application(application::ApplicationPosition {
-                    replacement_grant_id: None,
+                    additional_grant_ids: [None; 3],
                     grant_id: application,
                     expected_revision: 1,
                 }),
@@ -2729,7 +2729,7 @@ mod tests {
             admitted: None,
             canonical_len: 64,
             position: PendingPosition::Application(application::ApplicationPosition {
-                replacement_grant_id: None,
+                additional_grant_ids: [None; 3],
                 grant_id: [1; 32],
                 expected_revision: 0,
             }),
