@@ -65,7 +65,15 @@ def select_scope(event_name, event, paths=None):
         profile = event.get("inputs", {}).get("profile")
         return profile if profile in ("security", "recovery") else "full"
     if event_name == "push" and event.get("ref") == "refs/heads/main" and paths:
-        return "sync"
+        rust = [
+            path for path in paths
+            if not path.startswith(("docs/", "docs_CN/", "legacy/"))
+            and (path.endswith((".rs", "Cargo.toml", "Cargo.lock")) or path == "rust-toolchain.toml")
+        ]
+        # Separately built Rust products keep their existing full gates.
+        if any(path.startswith(("runtime/", "sdk/", "proofs/")) for path in rust):
+            return "full"
+        return "rust-source" if rust else "sync"
     if event_name == "pull_request" and paths and all(
         p in PROSE_ONLY for p in paths
     ):
@@ -101,7 +109,7 @@ def check_sync(event_name, event, paths):
 
 
 def outputs_for(scope, tracked):
-    if scope not in ("sync", "docs", "security", "recovery", "full"):
+    if scope not in ("sync", "docs", "security", "recovery", "full", "rust-source"):
         raise ValueError("unknown CI scope")
     if "Cargo.toml" not in tracked:
         raise ValueError("required original product manifest is missing")
@@ -115,6 +123,7 @@ def outputs_for(scope, tracked):
         "scope": scope,
         "full": str(full).lower(),
         "has_rust": str(full and bool(manifest)).lower(),
+        "rust_source": str(scope == "rust-source").lower(),
         "rust_manifest": manifest,
         "security": str(scope in ("full", "security") and bool(manifest)).lower(),
         "recovery": str(scope in ("full", "recovery") and bool(manifest)).lower(),
@@ -129,7 +138,7 @@ def validate_results(needs):
         raise ValueError("CI routing did not succeed")
     out = needs["detect"]["outputs"]
     scope = out["scope"]
-    if scope not in ("full", "security", "recovery", "docs", "sync"):
+    if scope not in ("full", "security", "recovery", "docs", "sync", "rust-source"):
         raise ValueError("unknown CI scope")
     required = {
         "full": ("true", "true", "true", "true"),
@@ -137,8 +146,10 @@ def validate_results(needs):
         "recovery": ("false", "false", "false", "true"),
         "docs": ("false", "false", "false", "false"),
         "sync": ("false", "false", "false", "false"),
+        "rust-source": ("false", "false", "false", "false"),
     }[scope]
-    if (out["full"], out["has_rust"], out["security"], out["recovery"]) != required:
+    if ((out["full"], out["has_rust"], out["security"], out["recovery"]) != required
+            or out["rust_source"] != str(scope == "rust-source").lower()):
         raise ValueError("scope contradicts required product/security checks")
     if scope != "full" and (out["has_python"] != "false" or out["has_node"] != "false"):
         raise ValueError("non-full scope unexpectedly selects product checks")
@@ -149,6 +160,7 @@ def validate_results(needs):
         "native_transport_qualification": out["full"],
         "native_auth_relation": out["full"],
         "rust": out["has_rust"],
+        "rust_source": out["rust_source"],
         "native_recovery": out["recovery"],
         "rust_security": out["security"],
         "python": out["has_python"],
@@ -179,7 +191,7 @@ def main():
     scope = select_scope(event_name, event, paths)
     tracked = [p.decode("utf-8") for p in git("ls-files", "-z").split(b"\0") if p]
     outputs = outputs_for(scope, tracked)
-    if scope in ("sync", "docs"):
+    if scope in ("sync", "docs", "rust-source"):
         check_sync(event_name, event, paths)
     if scope == "docs":
         for name in paths:
@@ -197,6 +209,8 @@ def main():
         handle.write(f"## CI scope: {scope}\n\n")
         handle.write("Source synchronization only; product/platform/security tests NOT EXECUTED. Not release qualification.\n"
                      if scope == "sync" else
+                     "Rust workspace libraries plus native node/ctl compilation and selected V14 regression. Not release qualification.\n"
+                     if scope == "rust-source" else
                      "Reviewed prose only; product tests NOT EXECUTED. Not release qualification.\n"
                      if scope == "docs" else
                      "Security only; product tests NOT EXECUTED.\n" if scope == "security" else
@@ -212,6 +226,6 @@ if __name__ == "__main__":
         scope = validate_results(json.loads(os.environ["CI_NEEDS"]))
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
             handle.write(f"## Passed selected scope: {scope}\n\n")
-            handle.write("Sync/docs/security/recovery-only success is NOT full product or release qualification.\n")
+            handle.write("Only full scope can qualify the full candidate. Check the selected job results above.\n")
     else:
         main()

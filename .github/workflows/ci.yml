@@ -193,6 +193,7 @@ jobs:
       security: ${{ steps.detect.outputs.security }}
       recovery: ${{ steps.detect.outputs.recovery }}
       has_rust: ${{ steps.detect.outputs.has_rust }}
+      rust_source: ${{ steps.detect.outputs.rust_source }}
       rust_manifest: ${{ steps.detect.outputs.rust_manifest }}
       has_python: ${{ steps.detect.outputs.has_python }}
       has_node: ${{ steps.detect.outputs.has_node }}
@@ -209,6 +210,38 @@ jobs:
       - name: Classify complete change range (unknown means full)
         id: detect
         run: python3 scripts/ci_scope.py
+
+  rust_source:
+    name: Mainline Rust compile / ${{ matrix.os }}
+    needs: detect
+    if: needs.detect.outputs.rust_source == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mainline-rust-source
+      - name: Compile Rust workspace libraries
+        run: cargo check --locked --workspace --lib
+      - name: Compile native node and lifecycle with the shipped features
+        run: cargo check --locked -p novovm-node -p novovmctl --bin novovm-node --bin novovmctl --features iroh-transport
+      - name: Run the V14 relay revocation regression
+        shell: pwsh
+        run: |
+          $test = 'native_pipeline::service::network::relay::relay_pauses_on_successor_and_closes_after_revocation'
+          $listed = @(cargo test --locked -p novovm-node --lib --features iroh-transport $test -- --list)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($listed -notcontains "${test}: test") { throw "Required V14 regression was not discovered" }
+          cargo test --locked -p novovm-node --lib --features iroh-transport $test -- --exact
+          exit $LASTEXITCODE
 
   native_auth_relation:
     name: Original native auth relation
@@ -1059,7 +1092,7 @@ jobs:
   result:
     name: CI scope result
     if: always()
-    needs: [detect, lan_script_launch, rust, native_recovery, rust_security, python, node, runtime_modules, runtime_modules_release, native_transport_qualification, native_auth_relation]
+    needs: [detect, lan_script_launch, rust, rust_source, native_recovery, rust_security, python, node, runtime_modules, runtime_modules_release, native_transport_qualification, native_auth_relation]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
