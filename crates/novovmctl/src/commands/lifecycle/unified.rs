@@ -861,6 +861,21 @@ fn validate_native_config(
     // loads no signer/AOEM context and performs no initialization.
     let parsed = novovm_node::native_pipeline::service::ResidentConfig::load(path)
         .map_err(|e| bad(format!("original native configuration rejected: {e}")))?;
+    if parsed.genesis.protocol_commitment
+        == novovm_node::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment()
+    {
+        #[cfg(feature = "iroh-transport")]
+        {
+            let network = parsed.novonet_config_file.as_deref().ok_or_else(|| {
+                bad("managed V14 node requires NOVONET identity or bootstrap configuration")
+            })?;
+            novovm_node::native_pipeline::service::network::Config::load(network)
+                .and_then(|network| network.validate_node_identity(parsed.genesis.protocol_commitment))
+                .map_err(|error| bad(format!("V14 NOVONET startup configuration rejected: {error}")))?;
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        return Err(bad("managed V14 node requires the NOVONET transport feature"));
+    }
     same_library_binding(&parsed.library, env_library)?;
     if parsed.key_storage != novovm_node::native_pipeline::service::NodeKeyStorage::ProtectedV1 {
         return Err(bad(
