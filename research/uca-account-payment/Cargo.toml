@@ -1,0 +1,26 @@
+[package]
+name = "nov-uca-account-payment"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"] }
+getrandom = "=0.2.17"
+rayon = "=1.11.0"
+sha2 = "=0.10.9"
+sha3 = "=0.10.8"
+zeroize = "=1.9.0"
+chacha20poly1305 = "=0.10.1"
+hkdf = "=0.12.4"
+ml-kem = { version = "=0.3.4", features = ["hazmat", "zeroize"] }
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "=0.2.191"
+
+[build-dependencies]
+cc = "=1.2.57"
+sha2 = "=0.10.9"
