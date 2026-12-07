@@ -423,6 +423,7 @@ pub fn run_uca_proof_worker(
                 slot: Some(Arc::new(QuerySlot::with_controller(resources))),
                 peers: pinned_dispatchers.then(|| config.dispatchers.into()),
                 uca_admission,
+                uca_writer: None,
             };
             let result = owner.with_continuous_service_v4(|| Ok(()), |scope| {
                 super::super::boxed_read(|| async move {

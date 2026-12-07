@@ -880,7 +880,7 @@ impl NativeLifecycle {
         }
         // Reserve the application handoff before taking transport custody. It
         // neither enters RoundProgress nor participates in validator fanout.
-        if self.client_transactions.len() < 2 {
+        if self.client_transactions.len() < ingress::CLIENT_SOURCE_SLOTS {
             match self.channel.poll_application(now, 64)? {
                 Some(ReceiveEvent::Message(message)) => {
                     self.client_transactions

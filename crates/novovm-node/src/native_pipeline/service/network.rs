@@ -64,6 +64,8 @@ pub use discovery_bootstrap::run_discovery_bootstrap;
 mod observation;
 mod probe;
 mod query_carrier;
+mod uca_write;
+pub(crate) use uca_write::{Command as UcaCarrierCommand, Outcome as UcaCarrierOutcome, may_submit as uca_carrier_may_submit};
 #[cfg(test)]
 pub(super) use query_carrier::test_same_identity_reconnect;
 #[cfg(feature = "iroh-transport")]
@@ -357,6 +359,7 @@ pub struct Driver {
     views: Arc<Mutex<Vec<PeerView>>>,
     connected: mpsc::Receiver<Connected>,
     queries: mpsc::Receiver<query_carrier::Read>,
+    uca_writes: mpsc::Receiver<uca_write::Command>,
     stop: Arc<AtomicBool>,
     started: Instant,
     config: Config,
@@ -469,6 +472,9 @@ impl Driver {
         // One result per configured connection, not a business/data send queue.
         let (sender, connected) = mpsc::sync_channel(keys.len());
         let (requests, queries) = mpsc::sync_channel(1);
+        let (uca_write_tx, uca_writes) = mpsc::sync_channel(resources.snapshot().inbound_connections());
+        let uca_writer = (queries_enabled && super::config::is_economic_genesis_protocol(pins.2))
+            .then(|| uca_write::Ingress { writes: uca_write_tx, resources: resources.clone() });
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -485,6 +491,7 @@ impl Driver {
                 slot: queries_enabled.then(|| Arc::new(query_carrier::QuerySlot::default())),
                 peers: query_peers,
                 uca_admission: None,
+                uca_writer,
             },
             stop.clone(),
             failures.clone(),
@@ -509,6 +516,7 @@ impl Driver {
             views,
             connected,
             queries,
+            uca_writes,
             stop,
             started,
             config,
@@ -528,6 +536,9 @@ impl Driver {
         now: Instant,
     ) -> Result<()> {
         self.step(&mut product.node.controller, now)?;
+        if let Ok(command) = self.uca_writes.try_recv() {
+            product.handle_uca_carrier_command(command, now)?;
+        }
         if let Ok(read) = self.queries.try_recv() {
             if !read.answer.is_closed() {
                 let answer = if read.locator_authority {
@@ -1379,6 +1390,9 @@ async fn incoming_connection(
             authority.as_deref(),
         )
         .await;
+    }
+    if entry == uca_write::ENTRY {
+        return uca_write::accept(stream, identity, pins, queries.uca_writer.context("UCA command carrier disabled")?).await;
     }
     if entry == query_carrier::ENTRY {
         return query_carrier::accept(stream, identity, pins, queries).await;
