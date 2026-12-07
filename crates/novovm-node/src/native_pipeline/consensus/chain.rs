@@ -748,12 +748,9 @@ impl ChainRecovery {
                     ),
                     "archived block violates configured business activation"
                 );
-                let parent_time = self.previous_timestamp_ms.or_else(|| {
-                    pipeline
-                        .business_schedule
-                        .as_ref()
-                        .map(|schedule| schedule.genesis_timestamp_ms)
-                });
+                let parent_time = self
+                    .previous_timestamp_ms
+                    .or_else(|| pipeline.genesis_parent_timestamp_ms());
                 ensure!(
                     super::proposal_time::follows_parent(stored.context(), parent_time),
                     "archived V7 execution time does not extend its certified parent"

@@ -656,6 +656,7 @@ pub struct CandidatePipeline {
     config: PipelineConfig,
     pub(crate) business_schedule:
         Option<Arc<super::consensus::business_activation::BusinessSchedule>>,
+    pub(super) native_genesis_timestamp_ms: Option<u64>,
     sender: Option<mpsc::SyncSender<DriverMessage>>,
     worker: Option<JoinHandle<Result<()>>>,
     io: Option<Arc<IoService>>,
@@ -668,6 +669,13 @@ pub struct CandidatePipeline {
 }
 
 impl CandidatePipeline {
+    pub(super) fn genesis_parent_timestamp_ms(&self) -> Option<u64> {
+        self.business_schedule
+            .as_ref()
+            .map(|schedule| schedule.genesis_timestamp_ms)
+            .or(self.native_genesis_timestamp_ms)
+    }
+
     /// Process-local observations only, never part of any signed commitment.
     /// Counts successful strict row checks and actual candidate-row reuse.
     pub fn signature_counts(&self) -> (u64, u64) {
@@ -754,6 +762,7 @@ impl CandidatePipeline {
         Ok(Self {
             config,
             business_schedule: None,
+            native_genesis_timestamp_ms: None,
             origin_trust: None,
             sender: Some(sender),
             worker: Some(worker),

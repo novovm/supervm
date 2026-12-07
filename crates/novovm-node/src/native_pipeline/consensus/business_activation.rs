@@ -367,7 +367,7 @@ fn first_enrollment_rules(policy: &DirectNovFeePolicy) -> Result<BusinessRules> 
 }
 
 pub(crate) struct BusinessSchedule {
-    pub(super) genesis_timestamp_ms: u64,
+    pub(in crate::native_pipeline) genesis_timestamp_ms: u64,
     genesis_rules: BusinessRules,
     boundaries: Vec<VerifiedBusinessActivation>,
 }

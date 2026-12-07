@@ -188,6 +188,9 @@ impl ResidentNode {
             initial,
         )?;
         pipeline.business_schedule = schedule;
+        if super::business::uca_registration::supports_founder_enrollment(&template) {
+            pipeline.native_genesis_timestamp_ms = Some(config.genesis.timestamp_unix_ms);
+        }
         pipeline.origin_trust = registration_origin_trust(&config, &template, &validators);
         #[cfg(feature = "iroh-transport")]
         let transport_identity = identities.transport.clone();
@@ -819,13 +822,6 @@ fn open_native_progress(
             round_increment: Duration::from_secs(1),
         },
     )
-    .map(|progress| {
-        if super::business::uca_registration::supports_founder_enrollment(template) {
-            progress.with_native_genesis_timestamp(config.genesis.timestamp_unix_ms)
-        } else {
-            progress
-        }
-    })
 }
 
 fn start_native(
