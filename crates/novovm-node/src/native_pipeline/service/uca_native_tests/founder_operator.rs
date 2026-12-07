@@ -1,6 +1,7 @@
 //! Exercise the shipped operator entry points with disposable protected keys.
 use super::*;
 use novovm_aoem_crypto::UcaRecoveryPhraseV1;
+use novovm_exec::pq_signature::MldsaRuntime;
 use novovm_relay::purpose_keys::PurposeKeyMaterialV3;
 use std::{
     io::Write,
@@ -221,7 +222,7 @@ impl FounderOperator {
             approvals.extend(UcaInitializationConfigV2::read_approvals_file(&output)?);
         }
         std::fs::write(&approvals_path, serde_json::to_vec(&approvals)?)?;
-        let build = |output: &Path| {
+        let build = |device_key_path: &Path, output: &Path| {
             let mut cmd = self.command("founder-enrollment");
             cmd.arg("--manifest")
                 .arg(&manifest_path)
@@ -230,16 +231,43 @@ impl FounderOperator {
                 .arg("--expected-domain")
                 .arg(&domain)
                 .arg("--device-key-file")
-                .arg(device_path)
+                .arg(device_key_path)
                 .arg("--receiving-key-file")
                 .arg(&receiving_path)
                 .arg("--output")
                 .arg(output);
             cmd
         };
+        if manifest.genesis.protocol_commitment == config::phone_recovery_genesis_protocol_commitment() {
+            let nonvalidator_path = directory.join("nonvalidator-founder-device.sealed");
+            let crypto = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+            purpose_keys::generate_mldsa(
+                &nonvalidator_path,
+                PurposeV1::Transport,
+                manifest.genesis.chain_id,
+                || {
+                    let key = crypto.generate_keypair()?;
+                    PurposeKeyMaterialV3::new(key.public_key, key.expanded_secret_key)
+                },
+                |public, secret, challenge| {
+                    signer.sign(public, secret, challenge, PurposeV1::Transport.pair_context())?;
+                    Ok(())
+                },
+            )?;
+            let rejected_path = directory.join("nonvalidator-founder-h1.nuir");
+            let mut rejected = build(&nonvalidator_path, &rejected_path);
+            rejected.arg("--recovery-file").arg(&self.recovery_path);
+            let result = self.run(&mut rejected, None)?;
+            ensure!(
+                !result.status.success() && !rejected_path.exists()
+                    && String::from_utf8_lossy(&result.stderr).contains("original validator transport device"),
+                "founder command accepted a device that could not start the first formal node"
+            );
+            println!("Native founder command refused a non-validator device before signing H1");
+        }
         let bad_path = directory.join("wrong-founder-h1.nuir");
         let wrong_words = fresh_words()?;
-        let wrong = self.run(&mut build(&bad_path), Some(&wrong_words))?;
+        let wrong = self.run(&mut build(device_path, &bad_path), Some(&wrong_words))?;
         ensure!(
             !wrong.status.success()
                 && !bad_path.exists()
@@ -247,7 +275,7 @@ impl FounderOperator {
             "the wrong recovery phrase was not refused: {}",
             String::from_utf8_lossy(&wrong.stderr)
         );
-        let mut signing = build(&command_path);
+        let mut signing = build(device_path, &command_path);
         signing.arg("--recovery-file").arg(&self.recovery_path);
         let report = Self::public_report(self.run(&mut signing, None)?)?;
         let request = std::fs::read(command_path)?;

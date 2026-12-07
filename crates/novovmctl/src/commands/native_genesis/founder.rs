@@ -16,7 +16,7 @@ use novovm_exec::{
     AoemExecFacade, AoemExecOpenOptions,
 };
 use novovm_node::native_pipeline::service::config::{
-    is_economic_genesis_protocol,
+    is_economic_genesis_protocol, phone_recovery_genesis_protocol_commitment,
     uca_genesis::{UcaGenesisManifestV2, UcaInitializationConfigV2},
 };
 use novovm_protocol::{
@@ -241,6 +241,17 @@ pub(super) fn sign_enrollment(args: &FounderEnrollmentArgs) -> Result<Review, Ct
     let device =
         purpose_keys::read_mldsa_material(&args.device_key_file, PurposeV1::Transport, chain)
             .map_err(|error| IntegrationFailed(format!("founder device custody: {error:#}")))?;
+    if manifest.genesis.protocol_commitment == phone_recovery_genesis_protocol_commitment()
+        && !manifest
+            .genesis
+            .validators
+            .iter()
+            .any(|validator| validator.transport_public_key == device.public_key)
+    {
+        return Err(InvalidArgument(
+            "V14 founder enrollment must authorize an original validator transport device at H1 so it can open the first formal NOVONET entry".into(),
+        ));
+    }
     let receiving = purpose_keys::read_mldsa_material(
         &args.receiving_key_file,
         PurposeV1::AssetManagement,
