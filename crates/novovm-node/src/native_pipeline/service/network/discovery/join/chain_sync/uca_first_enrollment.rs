@@ -43,6 +43,8 @@ const BUDGET: CaptureBudget = CaptureBudget {
     bytes: 1024 * 1024,
 };
 const MAX_WITNESS_WIRE_BYTES: usize = BUDGET.bytes + BUDGET.nodes * 34 + BUDGET.keys * 259 + 48;
+const MAX_ECONOMICS_PROOF_BYTES: usize =
+    ECONOMICS_MAGIC.len() + 4 + 12 + finalized_header::MAX_BYTES + MAX_WITNESS_WIRE_BYTES;
 
 /// An independently verified historical enrollment, with its permanent number.
 /// The initial device grant is verified at this root; current authority still
@@ -562,6 +564,30 @@ impl InstalledUcaAuthority {
             &header,
             &state.encode_witness(BUDGET)?,
         )
+    }
+
+    /// Export an authenticated historical ledger without replacing an existing proof file.
+    pub fn export_native_economics_proof(
+        &self,
+        height: NonZeroU64,
+        output: &Path,
+    ) -> Result<VerifiedNativeEconomics> {
+        let wire = self.prove_native_economics(height)?;
+        let verified = self.verify_native_economics(&wire)?;
+        staged_proof_file(output, &wire)?.persist_noclobber(output)?;
+        Ok(verified)
+    }
+
+    /// Verify a bounded portable proof at the independently selected finalized height.
+    pub fn verify_native_economics_file(
+        &self,
+        height: NonZeroU64,
+        proof: &Path,
+    ) -> Result<VerifiedNativeEconomics> {
+        let wire = read_cache_file(proof, MAX_ECONOMICS_PROOF_BYTES)?;
+        let verified = self.verify_native_economics(&wire)?;
+        ensure!(verified.height == height.get(), "economic proof height mismatch");
+        Ok(verified)
     }
 
     pub fn verify_native_economics(&self, wire: &[u8]) -> Result<VerifiedNativeEconomics> {

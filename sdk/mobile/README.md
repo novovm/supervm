@@ -134,7 +134,17 @@ Use `native_client::verify_paid_credentials` to check both finalized
 credentials against the same state root. The verified receiving result
 returns the payment public key, numeric receiving reference and account.
 `InstalledUcaAuthority::verify_native_economics` independently checks the
-certified treasury ledger, supply, initial subscription quote, and UCA fee total.
+certified treasury ledger, supply, subscription quote, and UCA fee total.
+The native Client exposes this read path from an installed profile:
+
+```text
+novovm-native-client <installed-profile.json> prove-native-economics <profile-sha256> <finalized-height> <proof-file>
+novovm-native-client <installed-profile.json> verify-native-economics <profile-sha256> <finalized-height> <proof-file>
+```
+
+Export uses a synced local state snapshot. Verification checks the selected
+height and its certified root independently, offline. The reported quote and
+totals are for that height. Atomic monetary amounts are decimal strings.
 
 The crypto SDK's `EnrollmentVoucherV1` generates the bearer QR, derives
 its unique funding target, parses the scanned payload against the installed

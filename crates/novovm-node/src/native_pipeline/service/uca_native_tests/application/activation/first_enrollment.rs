@@ -386,8 +386,20 @@ fn run_first_paid_enrollment(
         .is_err());
 
     assert_eq!(wallet.state_root, identity.state_root);
-    let economics = producer.prove_native_economics(std::num::NonZeroU64::new(2).unwrap())?;
-    let ledger = verifier.verify_native_economics(&economics)?;
+    let height = std::num::NonZeroU64::new(2).unwrap();
+    let economics_dir = tempfile::tempdir()?;
+    let economics = economics_dir.path().join("economics.nvec");
+    let exported = producer.export_native_economics_proof(height, &economics)?;
+    assert!(producer.export_native_economics_proof(height, &economics).is_err());
+    let ledger = verifier.verify_native_economics_file(height, &economics)?;
+    assert_eq!(ledger.block_hash, exported.block_hash);
+    assert!(verifier
+        .verify_native_economics_file(std::num::NonZeroU64::new(1).unwrap(), &economics)
+        .is_err());
+    let mut tampered = std::fs::read(&economics)?;
+    *tampered.last_mut().context("empty economic proof")? ^= 1;
+    std::fs::write(&economics, tampered)?;
+    assert!(verifier.verify_native_economics_file(height, &economics).is_err());
     assert_eq!(ledger.state_root, identity.state_root);
     assert_eq!(ledger.ledger.nonfounder_count, 1);
     assert_eq!(ledger.ledger.identity_fees_atoms, NOV_ATOMS_PER_NOV);

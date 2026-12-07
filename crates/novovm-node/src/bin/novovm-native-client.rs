@@ -11,6 +11,7 @@ fn main() -> Result<()> {
         println!("       novovm-native-client <installed-discovery-profile.json> submit-installed-application | installed-application-status <profile-sha256> <signed.nuap>");
         println!("       novovm-native-client <installed-discovery-profile.json> persistent-uca-device-grants <profile-sha256>");
         println!("       novovm-native-client <installed-discovery-profile.json> check-uca-network-device <profile-sha256> <uca-identity> <raw-transport-public-key>");
+        println!("       novovm-native-client <installed-discovery-profile.json> prove-native-economics or verify-native-economics <profile-sha256> <height> <proof-file>");
         println!("       novovm-native-client <installed-discovery-profile.json> verify-enrollment-voucher <profile-sha256> <raw-voucher-public-key>");
         println!("       novovm-native-client <installed-discovery-profile.json> verify-node-enrollment <profile-sha256> <uca-number> <raw-device-public-key> <receiving-number>");
         println!("       novovm-native-client <installed-discovery-profile.json> run-native-uca-locator-publisher <profile-sha256> <signed-node-locator.json> <transport-custody-file> <uca-number>");
@@ -333,6 +334,39 @@ fn main() -> Result<()> {
         }
         #[cfg(not(feature = "iroh-transport"))]
         anyhow::bail!("node enrollment checks require installed chain verification");
+    } else if matches!(action, "prove-native-economics" | "verify-native-economics") {
+        ensure!(args.len() == 5, "economic proof requires profile SHA-256, height and proof file");
+        #[cfg(feature = "iroh-transport")]
+        {
+            use novovm_node::native_pipeline::service::{
+                network::InstalledUcaAuthority, rpc::hex,
+            };
+
+            let authority = InstalledUcaAuthority::open(
+                config,
+                args[2].to_str().context("profile SHA-256")?,
+            )?;
+            let height = args[3].to_str().context("finalized height")?.parse()?;
+            let file = Path::new(&args[4]);
+            let verified = if action == "prove-native-economics" {
+                authority.export_native_economics_proof(height, file)?
+            } else {
+                authority.verify_native_economics_file(height, file)?
+            };
+            serde_json::json!({
+                "height": verified.height,
+                "block_hash": hex(&verified.block_hash),
+                "state_root": hex(&verified.state_root),
+                "treasury_account": hex(verified.ledger.treasury.as_bytes()),
+                "nonfounder_count": verified.ledger.nonfounder_count,
+                "issued_atoms": verified.ledger.issued_atoms.to_string(),
+                "identity_fees_atoms": verified.ledger.identity_fees_atoms.to_string(),
+                "reference_price_effective_month": verified.ledger.reference_price.effective_month(),
+                "novochat_monthly_atoms": verified.novochat_monthly_atoms.to_string(),
+            })
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("native economics proofs require installed chain verification");
     } else if action == "verify-enrollment-voucher" {
         ensure!(args.len() == 4, "{USAGE}");
         #[cfg(feature = "iroh-transport")]
