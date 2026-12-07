@@ -198,6 +198,18 @@ impl RpcLifecycle {
         peer_id: Option<&str>,
         now: Instant,
     ) -> Result<Answer> {
+        if self.node.bootstrap_limited() {
+            if !super::super::node_admission::bootstrap_read(query) {
+                return Ok(Answer::Error(QueryError::Unavailable));
+            }
+            if matches!(query, Query::Receipt { .. }) {
+                return match self.answer_native_query(query, now)? {
+                    finalized @ Answer::Receipt { state: ReceiptState::Finalized { .. }, .. } => Ok(finalized),
+                    _ => Ok(Answer::Error(QueryError::Unavailable)),
+                };
+            }
+        }
+        let peer_id = peer_id.filter(|_| self.node.v14_node_startup.is_none());
         if let Query::FinalizedBody(selector) = query {
             let access = self.node.scoped_finalized_body_reads.get(&selector.height);
             if let Some(access) = access.filter(|access| {

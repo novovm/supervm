@@ -69,6 +69,7 @@ pub enum StartMode {
 pub struct ResidentNode {
     pub profile: String,
     v14_node_startup: Option<node_admission::V14NodeStartup>,
+    v14_device_authority: Option<node_admission::V14DeviceAuthority>,
     public_asset_receipt_proofs: bool,
     public_finalized_bodies: bool,
     scoped_finalized_body_reads: std::collections::BTreeMap<u64, config::ScopedFinalizedBodyRead>,
@@ -209,9 +210,10 @@ impl ResidentNode {
             v14_node_startup,
         );
         match result {
-            Ok(controller) => Ok(Self {
+            Ok((controller, v14_device_authority)) => Ok(Self {
                 profile: config.profile.clone(),
                 v14_node_startup,
+                v14_device_authority,
                 public_asset_receipt_proofs: config.public_asset_receipt_proofs,
                 public_finalized_bodies: config.public_finalized_bodies,
                 scoped_finalized_body_reads: config.scoped_finalized_body_reads.clone(),
@@ -247,7 +249,20 @@ impl ResidentNode {
         let _span = crate::native_pipeline::profile::span(
             crate::native_pipeline::profile::Phase::NativeAssembly,
         );
-        self.controller.poll(&self.pipeline, now)
+        self.controller.poll(&self.pipeline, now)?;
+        if let Some(authority) = &mut self.v14_device_authority {
+            if !self.controller.is_recovering() {
+                authority.poll(&self.pipeline, self.controller.parent())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn bootstrap_limited(&self) -> bool {
+        self.v14_node_startup.is_some()
+            && (self.controller.is_recovering()
+                || !self.v14_device_authority.as_ref()
+                    .is_some_and(|authority| authority.is_current(self.controller.parent())))
     }
 
     /// Share the already qualified purpose signer with NOVONET. No private
@@ -839,7 +854,7 @@ fn start_native(
     identities: NodeIdentities,
     transport: UdpTransport,
     v14_node_startup: Option<node_admission::V14NodeStartup>,
-) -> Result<NativeLifecycle> {
+) -> Result<(NativeLifecycle, Option<node_admission::V14DeviceAuthority>)> {
     let progress = open_native_progress(
         config,
         pipeline,
@@ -847,15 +862,17 @@ fn start_native(
         validators.clone(),
         identities.validator,
     )?;
-    if let Some(node_admission::V14NodeStartup::Authorized(address)) = v14_node_startup {
-        node_admission::require_device(
+    let v14_device_authority = if let Some(node_admission::V14NodeStartup::Authorized(address)) = v14_node_startup {
+        Some(node_admission::require_device(
             pipeline,
             progress.parent(),
             (template.chain_id, template.genesis_config_commitment),
             address,
             identities.transport.public_key(),
-        )?;
-    }
+        )?)
+    } else {
+        None
+    };
     let codec = native_decode_limits(config.batch_size, config.uca_initialization.is_some());
     let bodies = CandidateBodies::new(
         pipeline,
@@ -926,7 +943,7 @@ fn start_native(
     if config.learn_authenticated_peer_routes {
         channel.enable_configured_route_learning_v1()?;
     }
-    NativeLifecycle::new(
+    let lifecycle = NativeLifecycle::new(
         progress,
         bodies,
         channel,
@@ -937,5 +954,6 @@ fn start_native(
         },
         config.genesis.policy.clone(),
         codec,
-    )
+    )?;
+    Ok((lifecycle, v14_device_authority))
 }

@@ -1528,6 +1528,16 @@ impl RpcLifecycle {
             TransactionSource::Raw { message, origin } => {
                 ensure!(self.incoming.is_none(), "original input handoff occupied");
                 self.incoming_from_client = origin == TransactionOrigin::Client;
+                if self.incoming_from_client
+                    && self.node.bootstrap_limited()
+                    && !super::super::node_admission::bootstrap_intake(
+                        self.node.controller.parent(), &message,
+                    )
+                {
+                    self.gossip_rejected = self.gossip_rejected.saturating_add(1);
+                    self.admission.made_progress = true;
+                    return Ok(false);
+                }
                 self.admission.incoming_origin = Some(origin);
                 self.incoming = Some((message, 0));
                 Ok(true)

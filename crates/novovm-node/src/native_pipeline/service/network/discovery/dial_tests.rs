@@ -213,7 +213,12 @@ pub(in crate::native_pipeline::service) fn assert_resident_uca_publication(
             udp_recovery_ms: 2_000,
         })
     };
-    let directory_identity = nodes[0].node.transport_identity();
+    let directory_index = nodes.iter().position(|resident| {
+        resident.node.v14_node_startup
+            == Some(crate::native_pipeline::service::node_admission::V14NodeStartup::Bootstrap)
+    }).context("locator fixture has no resident admitted in bootstrap mode")?;
+    let publisher_index = usize::from(directory_index == 0);
+    let directory_identity = nodes[directory_index].node.transport_identity();
     let bootstrap = config(seed_path.clone(), Vec::new(), None)?;
     let mut missing_identity = bootstrap.clone();
     missing_identity.uca_bootstrap_only = false;
@@ -229,9 +234,9 @@ pub(in crate::native_pipeline::service) fn assert_resident_uca_publication(
     bootstrap_relay.relay_forwarding = true;
     assert!(bootstrap_relay.validate_node_identity(pins.2).is_err());
     assert!(bootstrap.validate_node_identity(pins.2).is_ok());
-    let mut directory = Driver::new(bootstrap, &mut nodes[0].node)?;
-    let keys = (0..nodes[1].node.controller.peer_count())
-        .map(|peer| nodes[1].node.controller.peer_transport_key(peer))
+    let mut directory = Driver::new(bootstrap, &mut nodes[directory_index].node)?;
+    let keys = (0..nodes[publisher_index].node.controller.peer_count())
+        .map(|peer| nodes[publisher_index].node.controller.peer_transport_key(peer))
         .collect::<Result<Vec<_>>>()?;
     let resident = |identity: TransportIdentity, path| {
         Driver::with_material(
@@ -243,10 +248,10 @@ pub(in crate::native_pipeline::service) fn assert_resident_uca_publication(
                  publisher: &mut Driver,
                  nodes: &mut [crate::native_pipeline::service::rpc::RpcLifecycle]| -> Result<()> {
         let now = Instant::now();
-        directory.step_product(&mut nodes[0], now)?;
-        publisher.step_product(&mut nodes[1], now)?;
-        nodes[0].poll(now)?;
-        nodes[1].poll(now)?;
+        directory.step_product(&mut nodes[directory_index], now)?;
+        publisher.step_product(&mut nodes[publisher_index], now)?;
+        nodes[directory_index].poll(now)?;
+        nodes[publisher_index].poll(now)?;
         std::thread::sleep(Duration::from_millis(2));
         Ok(())
     };

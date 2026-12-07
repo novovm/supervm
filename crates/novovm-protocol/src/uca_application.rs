@@ -76,6 +76,11 @@ impl ApplicationGrantSelectorV1 {
         }
     }
 
+    pub fn is_novonet_self_device(&self) -> bool {
+        self.application == novonet_application_id_v1()
+            && self.service == novonet_self_service_id_v1()
+    }
+
     pub fn novochat_self_device(
         chain_id: u64,
         genesis: [u8; 32],

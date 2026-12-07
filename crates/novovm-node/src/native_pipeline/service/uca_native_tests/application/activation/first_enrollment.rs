@@ -21,6 +21,7 @@ pub(in super::super::super) fn run_founder(
     keys: &[(Vec<u8>, zeroize::Zeroizing<Vec<u8>>)],
     mut nodes: Vec<rpc::RpcLifecycle>,
     mut clients: Vec<client::NativeApplicationClient>,
+    client_identity: TransportIdentity,
     signed_founder: Option<Vec<u8>>,
 ) -> Result<()> {
     use novovm_protocol::native_economics::{
@@ -30,12 +31,20 @@ pub(in super::super::super) fn run_founder(
     let parent = nodes[0].node.controller.parent();
     assert_eq!(parent.height, 0);
     let context = nodes[0].node.controller.context();
+    let v14 = context.protocol_commitment == config::phone_recovery_genesis_protocol_commitment();
     let crypto = owner.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
     let raw = if let Some(raw) = signed_founder {
         raw
     } else {
         let founder_root = &keys[4];
-        let device = crypto.generate_keypair()?;
+        let device = if v14 {
+            let key = purpose_keys::read_mldsa_material(
+                &configs[0].transport_key_file, PurposeV1::Transport, context.chain_id,
+            )?;
+            MldsaKeyPair { public_key: key.public_key, expanded_secret_key: key.expanded_secret_key }
+        } else {
+            crypto.generate_keypair()?
+        };
         let key_ref = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &founder_root.0);
         let identity = UcaIdentityIdV1::new(
             &novovm_exec::uca_registration::registration_identity_from_key_ref(&key_ref),
@@ -164,6 +173,58 @@ pub(in super::super::super) fn run_founder(
         receiving.record.asset_key_ref,
         spend_key_ref_v1(&keys[0].0)?
     );
+    let mut serving_configs = configs.to_vec();
+    if v14 {
+        use crate::native_pipeline::service::network::{Config, Driver};
+        let private_query = Query::NovBalance { account: receiving.record.account };
+        assert_eq!(
+            query(&mut nodes, &mut clients[0], private_query)?,
+            Answer::Error(novovm_protocol::native_query::QueryError::Unavailable),
+        );
+        let directory_cfg = Config::load(
+            configs[1].novonet_config_file.as_deref().context("fixture bootstrap config")?,
+        )?;
+        let seed = directory_cfg.public_record_file.clone();
+        let mut directory = Driver::new(directory_cfg, &mut nodes[1].node)?;
+        let deadline = Instant::now() + TIMEOUT;
+        while !seed.is_file() {
+            ensure!(Instant::now() < deadline, "V14 bootstrap locator publication timeout");
+            directory.step_product(&mut nodes[1], Instant::now())?;
+            tick(&mut nodes)?;
+        }
+        directory.close()?;
+
+        let formal_config = |source: &ResidentConfig| -> Result<ResidentConfig> {
+            let bootstrap = source.novonet_config_file.as_deref().context("fixture bootstrap path")?;
+            let path = bootstrap.with_extension("formal.json");
+            let mut network: serde_json::Value = serde_json::from_slice(&fs::read(bootstrap)?)?;
+            network["uca_bootstrap_only"] = false.into();
+            network["uca_number"] = enrollment.number.clone().into();
+            network["discovery_seeds"] = serde_json::to_value([&seed])?;
+            fs::write(&path, serde_json::to_vec(&network)?)?;
+            let mut formal = source.clone();
+            formal.novonet_config_file = Some(path);
+            Ok(formal)
+        };
+        let wrong_device = formal_config(&configs[2])?;
+        serving_configs[0] = formal_config(&configs[0])?;
+        shutdown(nodes)?;
+        let reason = ResidentNode::start(wrong_device, StartMode::Existing)
+            .err().context("different genesis-approved device acquired founder UCA service")?;
+        ensure!(format!("{reason:#}").contains("no active finalized NOVONET grant"), "{reason:#}");
+        nodes = super::super::super::start(&serving_configs, StartMode::Existing)?;
+        let validators = nodes[0].node.validators.clone();
+        clients = serving_configs.iter().map(|cfg| {
+            super::super::super::connect(cfg, validators.clone(), client_identity.clone())
+        }).collect::<Result<Vec<_>>>()?;
+        let deadline = Instant::now() + TIMEOUT;
+        while nodes[0].node.bootstrap_limited() {
+            ensure!(Instant::now() < deadline, "formal resident could not restore its finalized grant");
+            tick(&mut nodes)?;
+        }
+        assert!(nodes[1].node.bootstrap_limited());
+        println!("V14 restored its authorized founder device and refused a different genesis-approved device at the same H1 root");
+    }
     for account in [
         AccountId::Bytes20(ADDRESSES[0]),
         AccountId::Bytes20([0xfe; 20]),
@@ -190,7 +251,9 @@ pub(in super::super::super) fn run_founder(
     assert!(verifier.verify_founder_receiving(&raw, &corrupted).is_err());
     assert_eq!(heads(&mut nodes, &mut clients, 1, 0)?, finalized);
     println!("Founder block finalized on four validators with independent UCA and receiving proofs, two numbers, unchanged founder and treasury balances");
-    run_first_paid_enrollment(owner, &crypto, configs, &mut nodes, &mut clients, _offline_dir.path())?;
+    run_first_paid_enrollment(
+        owner, &crypto, &serving_configs, &mut nodes, &mut clients, _offline_dir.path(),
+    )?;
     shutdown(nodes)
 }
 
@@ -306,8 +369,20 @@ fn run_first_paid_enrollment(
     assert!(nodes
         .iter()
         .all(|node| node.node.controller.parent().height == 1));
+    if nodes[1].node.bootstrap_limited() {
+        let rejected = nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default();
+        submit(nodes, &mut clients[1], &raw)?;
+        let deadline = Instant::now() + TIMEOUT;
+        while nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default() == rejected {
+            ensure!(Instant::now() < deadline, "bootstrap did not reject ordinary enrollment after genesis");
+            tick(nodes)?;
+        }
+        assert_eq!(nodes[1].node.controller.parent().height, 1);
+        println!("V14 bootstrap refused ordinary enrollment after founder activation at H1");
+    } else {
+        submit(nodes, &mut clients[1], &raw)?;
+    }
     submit(nodes, &mut clients[0], &raw)?;
-    submit(nodes, &mut clients[1], &raw)?;
     let paid_heads = heads(nodes, clients, 2, 0)?;
     assert!(paid_heads.iter().all(|head| head == &paid_heads[0]));
     let state = authority_proof::read_certified_state(
@@ -501,6 +576,17 @@ fn run_first_paid_enrollment(
         &wallet_key.public_key,
         &wallet_key.expanded_secret_key,
     )?;
+    if nodes[1].node.bootstrap_limited() {
+        let rejected = nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default();
+        super::super::super::send(nodes, &mut clients[1], &funded, 0, 0)?;
+        let deadline = Instant::now() + TIMEOUT;
+        while nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default() == rejected {
+            ensure!(Instant::now() < deadline, "bootstrap admitted or dropped the asset input silently");
+            tick(nodes)?;
+        }
+        assert_eq!(nodes[1].node.controller.parent().height, 2);
+        println!("V14 bootstrap refused a genuine client asset transfer before application admission");
+    }
     super::super::super::send(nodes, &mut clients[0], &funded, 0, 0)?;
     let finalized = heads(nodes, clients, 3, 0)?;
     assert!(finalized.iter().all(|head| *head == finalized[0]));

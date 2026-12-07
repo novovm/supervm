@@ -974,7 +974,8 @@ fn run_native_uca_service_fixture_with_versioned(
     #[cfg(feature = "iroh-transport")]
     if founder_enrollment {
         return application::run_founder(
-            &runtime, &configs, &keys, nodes, clients, operator_material.map(|(_, signed)| signed),
+            &runtime, &configs, &keys, nodes, clients, client_identity,
+            operator_material.map(|(_, signed)| signed),
         );
     }
     if application_mode {
