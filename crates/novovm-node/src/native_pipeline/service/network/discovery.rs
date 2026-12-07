@@ -1013,7 +1013,7 @@ pub(super) fn followed_locator_authority(
     }))
 }
 
-async fn authorize_locator_device(
+pub(super) async fn authorize_locator_device(
     reader: query_carrier::Ingress,
     (chain_id, genesis, _): Pins,
     address: novovm_protocol::uca_number::ProofPositionV2,
@@ -1109,6 +1109,7 @@ mod tests {
                                     publish_native_query_address: false,
                                     publish_public_read_provider: false,
                                     uca_number: None,
+                                    uca_bootstrap_only: false,
                                     relay_forwarding: false,
                                     fallback_after_ms: 1000,
                                     retry_ms: 1000,

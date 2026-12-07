@@ -192,7 +192,7 @@ pub(in crate::native_pipeline::service) fn assert_resident_uca_publication(
     let seed_path = dir.path().join("directory.json");
     let signed_path = dir.path().join("resident.json");
     let old_path = dir.path().join("revoked.json");
-    let config = |path, seeds, uca_number| -> Result<Config> {
+    let config = |path, seeds, uca_number: Option<String>| -> Result<Config> {
         Ok(Config {
             probe_control_file: None,
             relays: Vec::new(),
@@ -203,6 +203,7 @@ pub(in crate::native_pipeline::service) fn assert_resident_uca_publication(
             peer_records: Vec::new(),
             discovery: true,
             discovery_seeds: seeds,
+            uca_bootstrap_only: uca_number.is_none(),
             uca_number,
             publish_native_query_address: false,
             publish_public_read_provider: false,
@@ -213,7 +214,22 @@ pub(in crate::native_pipeline::service) fn assert_resident_uca_publication(
         })
     };
     let directory_identity = nodes[0].node.transport_identity();
-    let mut directory = Driver::new(config(seed_path.clone(), Vec::new(), None)?, &mut nodes[0].node)?;
+    let bootstrap = config(seed_path.clone(), Vec::new(), None)?;
+    let mut missing_identity = bootstrap.clone();
+    missing_identity.uca_bootstrap_only = false;
+    assert!(missing_identity.validate_node_identity(pins.2).is_err());
+    for historical in [
+        super::super::super::config::economic_genesis_protocol_commitment(),
+        super::super::super::config::phone_replacement_genesis_protocol_commitment(),
+    ] {
+        assert!(missing_identity.validate_node_identity(historical).is_ok());
+        assert!(bootstrap.validate_node_identity(historical).is_err());
+    }
+    let mut bootstrap_relay = bootstrap.clone();
+    bootstrap_relay.relay_forwarding = true;
+    assert!(bootstrap_relay.validate_node_identity(pins.2).is_err());
+    assert!(bootstrap.validate_node_identity(pins.2).is_ok());
+    let mut directory = Driver::new(bootstrap, &mut nodes[0].node)?;
     let keys = (0..nodes[1].node.controller.peer_count())
         .map(|peer| nodes[1].node.controller.peer_transport_key(peer))
         .collect::<Result<Vec<_>>>()?;

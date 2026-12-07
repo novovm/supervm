@@ -138,6 +138,9 @@ pub struct Config {
     /// Permanent owner enrollment for publication through this carrier.
     #[serde(default)]
     pub uca_number: Option<String>,
+    /// Restricted UCA V2 startup before the owner has a finalized enrollment.
+    #[serde(default)]
+    pub uca_bootstrap_only: bool,
     /// Publish the original native query socket's concrete bound address.
     #[serde(default)]
     pub publish_native_query_address: bool,
@@ -212,18 +215,36 @@ impl Config {
         );
         Ok(config)
     }
+    pub fn validate_node_identity(&self, protocol: [u8; 32]) -> Result<()> {
+        self.publication_uca(protocol).map(|_| ())
+    }
+
     fn publication_uca(
         &self,
         protocol: [u8; 32],
     ) -> Result<Option<novovm_protocol::uca_number::ProofPositionV2>> {
         use novovm_protocol::uca_number::ProofPositionV2;
+        let economic = super::config::is_economic_genesis_protocol(protocol);
+        let requires_uca = protocol == super::config::phone_recovery_genesis_protocol_commitment();
+        if self.uca_bootstrap_only {
+            ensure!(
+                requires_uca && self.uca_number.is_none() && !self.relay_forwarding
+                    && self.probe_control_file.is_none(),
+                "UCA bootstrap cannot mix with a node identity, relay forwarding or diagnostic service"
+            );
+            return Ok(None);
+        }
         let Some(number) = &self.uca_number else {
+            ensure!(
+                !requires_uca,
+                "a V14 UCA node needs its UCA number or explicit bootstrap-only configuration"
+            );
             return Ok(None);
         };
         let position: ProofPositionV2 = number.parse()?;
         ensure!(
             self.discovery && !self.discovery_seeds.is_empty()
-                && super::config::is_economic_genesis_protocol(protocol)
+                && economic
                 && position.proof_index == ProofPositionV2::IDENTITY
                 && position.block_height != 0,
             "UCA locator requires the economic genesis, an identity number and discovery sources"
@@ -343,6 +364,8 @@ pub struct Driver {
     closed: bool,
     finished: bool,
     activated: bool,
+    allow_transport_scoped_reads: bool,
+    uca_finality: tokio::sync::watch::Sender<Option<(u64, [u8; 32])>>,
     failures: Arc<NetworkFailures>,
     resources: Arc<ServiceConcurrencyV1>,
 }
@@ -443,6 +466,7 @@ impl Driver {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        let (uca_finality, uca_finality_reader) = tokio::sync::watch::channel(None);
         let work = Box::pin(run(
             config.clone(),
             identity,
@@ -462,6 +486,7 @@ impl Driver {
             diagnostic.clone(),
             resources.clone(),
             query_address,
+            uca_finality_reader,
         ));
         let next_udp_probe = vec![
             started;
@@ -485,6 +510,8 @@ impl Driver {
             closed: false,
             finished: false,
             activated: false,
+            allow_transport_scoped_reads: pins.2 != super::config::phone_recovery_genesis_protocol_commitment(),
+            uca_finality,
             failures,
             resources,
         })
@@ -500,7 +527,10 @@ impl Driver {
                 let answer = if read.locator_authority {
                     product.answer_locator_authority_query(&read.request.query, now)?
                 } else {
-                    product.answer_carrier_query(&read.request.query, read.peer_id.as_deref(), now)?
+                    // V2 transport-only streams support discovery and public synchronization.
+                    // A transport key alone cannot turn them into a scoped service session.
+                    let scoped_peer = read.peer_id.as_deref().filter(|_| self.allow_transport_scoped_reads);
+                    product.answer_carrier_query(&read.request.query, scoped_peer, now)?
                 };
                 let _ = read.answer.send(answer);
             }
@@ -508,6 +538,17 @@ impl Driver {
         Ok(())
     }
     pub fn step(&mut self, node: &mut NativeLifecycle, now: Instant) -> Result<()> {
+        let certified = (!node.is_recovering()).then(|| {
+            let parent = node.parent();
+            (parent.height, parent.state_root)
+        });
+        self.uca_finality.send_if_modified(|known| {
+            if *known == certified {
+                return false;
+            }
+            *known = certified;
+            true
+        });
         if let Some(control) = &mut self.probe_control {
             node.enable_network_probe(now);
             if let Some(command) = self
@@ -699,6 +740,7 @@ async fn run(
     diagnostic: diagnostic::Shared,
     resources: Arc<ServiceConcurrencyV1>,
     query_address: Option<SocketAddr>,
+    uca_finality: tokio::sync::watch::Receiver<Option<(u64, [u8; 32])>>,
 ) -> Result<()> {
     let check_stop = stop.clone();
     let mut carrier = config
@@ -740,7 +782,22 @@ async fn run(
             },
             move |scope| {
                 Box::pin(async move {
-                    serve(
+                    let address = config.publication_uca(pins.2)?.filter(|_| {
+                        config.relay_forwarding
+                            && pins.2 == super::config::phone_recovery_genesis_protocol_commitment()
+                    });
+                    let (verdict, relay_checked) = tokio::sync::watch::channel(None);
+                    let authorization = relay::watch_local_uca(
+                        address,
+                        pins,
+                        identity.public_key().to_vec(),
+                        queries.clone(),
+                        uca_finality.clone(),
+                        verdict,
+                    );
+                    tokio::select! {
+                        result = authorization => result,
+                        result = serve(
                         scope,
                         &config,
                         &identity,
@@ -754,8 +811,10 @@ async fn run(
                         observer,
                         diagnostic,
                         query_address,
-                    )
-                    .await
+                        uca_finality,
+                        relay_checked,
+                        ) => result,
+                    }
                 })
             },
         )
@@ -808,6 +867,8 @@ async fn serve<'a>(
     observer: Option<Arc<NativeTransferDiagnosticsV1>>,
     diagnostic: diagnostic::Shared,
     query_address: Option<SocketAddr>,
+    uca_finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+    relay_checked: tokio::sync::watch::Receiver<Option<relay::LocalUcaVerdict>>,
 ) -> Result<()> {
     // An isolated acceptance copy may serve an unregistered device while
     // keeping the test data restricted to that device's direct LAN path.
@@ -818,6 +879,8 @@ async fn serve<'a>(
     let resources = scope
         .service_concurrency()
         .context("native Carrier resource owner missing")?;
+    let local_uca = config.publication_uca(pins.2)?
+        .filter(|_| pins.2 == super::config::phone_recovery_genesis_protocol_commitment());
     let mut books = (0..keys.len())
         .map(|_| None)
         .collect::<Vec<Option<ServiceLeaseBookV1>>>();
@@ -1210,6 +1273,10 @@ async fn serve<'a>(
                                 budget: hop_budget.clone(),
                                 observer: observer.clone(),
                                 diagnostic: diagnostic.clone(),
+                                local_uca: local_uca.map(|_| relay::LocalUcaAdmission {
+                                    finality: uca_finality.clone(),
+                                    checked: relay_checked.clone(),
+                                }),
                             }),
                         )));
                     }
