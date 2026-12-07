@@ -1528,8 +1528,9 @@ impl RpcLifecycle {
             TransactionSource::Raw { message, origin } => {
                 ensure!(self.incoming.is_none(), "original input handoff occupied");
                 self.incoming_from_client = origin == TransactionOrigin::Client;
-                if self.incoming_from_client
-                    && self.node.bootstrap_limited()
+                // The validator carrier still receives proposals, exact bodies,
+                // and votes. Its unconfirmed transaction hints are pool input.
+                if self.node.bootstrap_limited()
                     && !super::super::node_admission::bootstrap_intake(
                         self.node.controller.parent(), &message,
                     )

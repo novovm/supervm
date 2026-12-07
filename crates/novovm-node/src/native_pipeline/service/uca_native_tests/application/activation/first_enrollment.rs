@@ -637,6 +637,40 @@ fn run_first_paid_enrollment(
         }
         assert_eq!(nodes[1].node.controller.parent().height, 2);
         println!("V14 bootstrap refused a genuine client asset transfer before application admission");
+
+        use novovm_protocol::uca_spend_batch::{AssetSpendBatchLimitsV3, AssetSpendBatchV3};
+        let signed = funded.encode()?;
+        let batch = Arc::new(AssetSpendBatchV3::from_raw(
+            std::slice::from_ref(&signed),
+            AssetSpendBatchLimitsV3 {
+                transactions: 1,
+                transaction_bytes: signed.len(),
+                body_bytes: signed.len() + MAX_SIGNED_SPEND_BYTES,
+            },
+        )?);
+        let target = nodes[1].node.transport_identity();
+        let requested = (0..nodes[2].node.controller.peer_count())
+            .map(|peer| {
+                Ok(nodes[2].node.controller.peer_transport_key(peer)? == target.public_key())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(requested.iter().filter(|selected| **selected).count(), 1);
+        let message = nodes[2].node.controller.uca_transactions_message(batch)?;
+        let rejected = nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default();
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if nodes[2].node.controller.try_submit_transactions_to(&message, &requested)?.is_some() {
+                break;
+            }
+            ensure!(Instant::now() < deadline, "validator peer could not reserve the fixture submission");
+            tick(nodes)?;
+        }
+        while nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default() == rejected {
+            ensure!(Instant::now() < deadline, "bootstrap did not reject an ordinary validator pool input");
+            tick(nodes)?;
+        }
+        assert_eq!(nodes[1].node.controller.parent().height, 2);
+        println!("V14 bootstrap also refused the signed asset transfer on the authenticated validator transaction pool lane");
     }
     super::super::super::send(nodes, &mut clients[0], &funded, 0, 0)?;
     let finalized = heads(nodes, clients, 3, 0)?;
