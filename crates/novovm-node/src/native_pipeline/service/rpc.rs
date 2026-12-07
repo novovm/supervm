@@ -104,6 +104,7 @@ mod registration;
 pub use pending_recovery::{NilPrecommitRecovery, PendingAssetRecovery};
 mod history;
 mod native_query;
+pub(super) use native_query::{AuthorityAccessV1, AuthorityReadV1};
 mod nonce_cache;
 #[cfg(all(test, windows, feature = "iroh-transport"))]
 mod query_slot_snapshot;

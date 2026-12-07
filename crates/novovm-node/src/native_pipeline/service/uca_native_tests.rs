@@ -918,6 +918,33 @@ fn run_native_uca_service_fixture_with_versioned(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    #[cfg(feature = "iroh-transport")]
+    if genesis.protocol_commitment == config::phone_recovery_genesis_protocol_commitment() {
+        let missing = configs[0].clone();
+        let expected = "V14 requires NOVONET identity or bootstrap configuration";
+        let original_database = missing.database.clone();
+        let error = ResidentNode::start(missing.clone(), StartMode::CreateNew)
+            .err().context("unguarded V14 resident startup")?;
+        ensure!(format!("{error:#}").contains(expected), "{error:#}");
+        let transport = UdpTransport::bind_for_chain(
+            NodeId(0), "127.0.0.1:0", missing.genesis.chain_id,
+        )?;
+        let error = ResidentNode::start_on_transport(missing, StartMode::CreateNew, transport)
+            .err().context("unguarded V14 supplied-transport startup")?;
+        ensure!(format!("{error:#}").contains(expected), "{error:#}");
+        ensure!(!original_database.exists(), "missing V14 config opened the database");
+
+        for (index, cfg) in configs.iter_mut().enumerate() {
+            let bootstrap = directory.join(format!("node-{index}-novonet.json"));
+            std::fs::write(&bootstrap, serde_json::to_vec(&serde_json::json!({
+                "relays": [], "nameserver": "127.0.0.1", "bind_address": "127.0.0.1:0",
+                "public_record_file": directory.join(format!("node-{index}-discovery.json")),
+                "peer_records": [], "discovery": true, "uca_bootstrap_only": true,
+                "fallback_after_ms": 1000, "retry_ms": 500, "udp_recovery_ms": 2000
+            }))?)?;
+            cfg.novonet_config_file = Some(bootstrap);
+        }
+    }
     // Model the public node's stale/private peer candidates using distinct
     // reserved sockets which never respond. Other nodes still dial its real
     // address. Only the configured ML-DSA peer's actual authenticated source

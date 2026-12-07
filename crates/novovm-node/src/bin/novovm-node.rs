@@ -34132,17 +34132,6 @@ impl NativeExecutionPipelineUdpDriveV1 {
                 .as_ref()
                 .map(|path| novovm_node::native_pipeline::service::network::Config::load(path))
                 .transpose()?;
-            if config.genesis.protocol_commitment
-                == novovm_node::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment()
-            {
-                #[cfg(feature = "iroh-transport")]
-                network_config
-                    .as_ref()
-                    .context("UCA V2 resident requires NOVONET identity or bootstrap configuration")?
-                    .validate_node_identity(config.genesis.protocol_commitment)?;
-                #[cfg(not(feature = "iroh-transport"))]
-                bail!("UCA V2 resident requires the NOVONET transport feature");
-            }
             let node = ResidentNode::start_on_transport(config, mode, transport)?;
             if pending_recovery.is_some() && node.controller.is_recovering() {
                 println!("native_pending_recovery_wait: cold consensus replay");

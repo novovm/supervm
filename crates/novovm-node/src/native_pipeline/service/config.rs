@@ -53,9 +53,9 @@ pub struct ResidentConfig {
     /// changed source; omission retains strict configured-address pinning.
     #[serde(default)]
     pub learn_authenticated_peer_routes: bool,
-    /// Optional local NOVONET routing settings, shared by console and SCM.
-    /// Absent keeps the original native UDP owner unchanged. Not a chain pin
-    /// override or authority to add validators.
+    /// Local NOVONET routing settings, shared by console and SCM.
+    /// Required for V14 runtime startup. Offline initialization and historical
+    /// protocols do not need a NOVONET configuration.
     #[serde(default)]
     pub novonet_config_file: Option<PathBuf>,
     /// Explicit bounded key-possession admission, never a client allowlist.
@@ -293,6 +293,33 @@ impl ResidentConfig {
         if let Some(network) = &mut self.novonet_config_file {
             *network = native_path(network);
         }
+    }
+
+    /// The original startup check for all resident and managed node entry points.
+    /// An offline initializer continues to use the ordinary config validation.
+    pub fn validate_node_startup(&self) -> Result<()> {
+        self.v14_node_startup().map(|_| ())
+    }
+
+    pub(super) fn v14_node_startup(&self) -> Result<Option<super::node_admission::V14NodeStartup>> {
+        if self.genesis.protocol_commitment != phone_recovery_genesis_protocol_commitment() {
+            return Ok(None);
+        }
+        ensure!(
+            self.profile == ORIGINAL_PROFILE && self.rpc_addr.is_none(),
+            "V14 requires the original native tick without the historical HTTP adapter"
+        );
+        #[cfg(feature = "iroh-transport")]
+        {
+            use super::node_admission::V14NodeStartup;
+            let network = self.novonet_config_file.as_deref()
+                .context("V14 requires NOVONET identity or bootstrap configuration")?;
+            let network = super::network::Config::load(network)?;
+            let address = network.publication_uca(self.genesis.protocol_commitment)?;
+            Ok(Some(address.map_or(V14NodeStartup::Bootstrap, V14NodeStartup::Authorized)))
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("V14 requires the NOVONET transport feature");
     }
 
     pub fn validate(&self) -> Result<()> {

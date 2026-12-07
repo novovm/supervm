@@ -12,7 +12,7 @@ use novovm_protocol::native_query::{
     UcaOriginSelectorV1, UcaOriginStateV1,
 };
 
-pub(super) enum AuthorityAccessV1 {
+pub(in crate::native_pipeline::service) enum AuthorityAccessV1 {
     Identity(IdentityAccessV1),
     Application {
         access: Box<ApplicationGrantAccessV1>,
@@ -46,7 +46,7 @@ impl AuthorityAccessV1 {
     }
 }
 
-pub(super) struct AuthorityReadV1 {
+pub(in crate::native_pipeline::service) struct AuthorityReadV1 {
     access: AuthorityAccessV1,
     capture: Option<BulkCapture>,
     ticket: Option<IoTicket<NodeReadReply>>,
@@ -55,7 +55,7 @@ pub(super) struct AuthorityReadV1 {
 }
 
 impl AuthorityReadV1 {
-    pub(super) fn new(
+    pub(in crate::native_pipeline::service) fn new(
         access: AuthorityAccessV1,
         root: Hash,
         height: u64,
@@ -72,7 +72,7 @@ impl AuthorityReadV1 {
         })
     }
 
-    pub(super) fn poll(&mut self, pipeline: &CandidatePipeline) -> Result<Option<Answer>> {
+    pub(in crate::native_pipeline::service) fn poll(&mut self, pipeline: &CandidatePipeline) -> Result<Option<Answer>> {
         let capture = self.capture.as_mut().context("identity read consumed")?;
         if let Some(ticket) = self.ticket.as_mut() {
             let Some(nodes) = ticket.try_take()? else {

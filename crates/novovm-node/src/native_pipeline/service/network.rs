@@ -219,7 +219,7 @@ impl Config {
         self.publication_uca(protocol).map(|_| ())
     }
 
-    fn publication_uca(
+    pub(super) fn publication_uca(
         &self,
         protocol: [u8; 32],
     ) -> Result<Option<novovm_protocol::uca_number::ProofPositionV2>> {
@@ -399,6 +399,12 @@ impl Driver {
             node.template.genesis_config_commitment,
             node.template.protocol_commitment,
         );
+        if let Some(mode) = node.v14_node_startup {
+            ensure!(
+                config.publication_uca(pins.2)? == mode.address(),
+                "V14 NOVONET configuration differs from the validated resident startup identity"
+            );
+        }
         if config.probe_control_file.is_some() {
             node.controller.enable_network_probe(Instant::now());
         }

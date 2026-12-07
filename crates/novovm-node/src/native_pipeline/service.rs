@@ -5,6 +5,7 @@ pub mod client;
 pub mod config;
 #[cfg(feature = "iroh-transport")]
 pub mod network;
+mod node_admission;
 pub mod rpc;
 #[cfg(test)]
 mod tests;
@@ -67,6 +68,7 @@ pub enum StartMode {
 
 pub struct ResidentNode {
     pub profile: String,
+    v14_node_startup: Option<node_admission::V14NodeStartup>,
     public_asset_receipt_proofs: bool,
     public_finalized_bodies: bool,
     scoped_finalized_body_reads: std::collections::BTreeMap<u64, config::ScopedFinalizedBodyRead>,
@@ -138,6 +140,7 @@ impl ResidentNode {
     pub fn start(mut config: ResidentConfig, mode: StartMode) -> Result<Self> {
         config.normalize_native_paths();
         config.validate()?;
+        let v14_node_startup = node_admission::start_mode(&config, mode)?;
         let prepared = prepare_startup(&config)?;
         let public = prepared.identities.transport.public_key();
         let local_route = NodeId(u64::from_le_bytes(public[..8].try_into()?));
@@ -146,7 +149,7 @@ impl ResidentNode {
             &config.udp_addr.to_string(),
             config.genesis.chain_id,
         )?;
-        Self::start_prepared(config, mode, transport, prepared)
+        Self::start_prepared(config, mode, transport, prepared, v14_node_startup)
     }
 
     /// Blocking startup only. Existing mode verifies the complete pinned genesis
@@ -159,8 +162,9 @@ impl ResidentNode {
     ) -> Result<Self> {
         config.normalize_native_paths();
         config.validate()?;
+        let v14_node_startup = node_admission::start_mode(&config, mode)?;
         let prepared = prepare_startup(&config)?;
-        Self::start_prepared(config, mode, transport, prepared)
+        Self::start_prepared(config, mode, transport, prepared, v14_node_startup)
     }
 
     fn start_prepared(
@@ -168,6 +172,7 @@ impl ResidentNode {
         mode: StartMode,
         transport: UdpTransport,
         prepared: StartupPreparation,
+        v14_node_startup: Option<node_admission::V14NodeStartup>,
     ) -> Result<Self> {
         let StartupPreparation {
             validators,
@@ -201,10 +206,12 @@ impl ResidentNode {
             validators.clone(),
             identities,
             transport,
+            v14_node_startup,
         );
         match result {
             Ok(controller) => Ok(Self {
                 profile: config.profile.clone(),
+                v14_node_startup,
                 public_asset_receipt_proofs: config.public_asset_receipt_proofs,
                 public_finalized_bodies: config.public_finalized_bodies,
                 scoped_finalized_body_reads: config.scoped_finalized_body_reads.clone(),
@@ -831,6 +838,7 @@ fn start_native(
     validators: Arc<ValidatorSet>,
     identities: NodeIdentities,
     transport: UdpTransport,
+    v14_node_startup: Option<node_admission::V14NodeStartup>,
 ) -> Result<NativeLifecycle> {
     let progress = open_native_progress(
         config,
@@ -839,6 +847,15 @@ fn start_native(
         validators.clone(),
         identities.validator,
     )?;
+    if let Some(node_admission::V14NodeStartup::Authorized(address)) = v14_node_startup {
+        node_admission::require_device(
+            pipeline,
+            progress.parent(),
+            (template.chain_id, template.genesis_config_commitment),
+            address,
+            identities.transport.public_key(),
+        )?;
+    }
     let codec = native_decode_limits(config.batch_size, config.uca_initialization.is_some());
     let bodies = CandidateBodies::new(
         pipeline,

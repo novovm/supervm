@@ -809,6 +809,19 @@ fn check_native_uca_locator(
     let second = ordinary(&authorized, routes[1].clone(), 2)?;
     let revoked_source = ordinary(&revoked, routes[1].clone(), 2)?;
     let first_uca = validated_uca_node_locator(authority, &authorized, pins, position, &first, None)?;
+    let resident = &nodes[0].node;
+    let parent = resident.controller.parent();
+    crate::native_pipeline::service::node_admission::require_device(
+        &resident.pipeline, parent, (pins.0, pins.1), position, authorized.public_key(),
+    )?;
+    assert!(crate::native_pipeline::service::node_admission::require_device(
+        &resident.pipeline, parent, (pins.0, pins.1), position, revoked.public_key(),
+    ).is_err());
+    let mut wrong_genesis = pins.1;
+    wrong_genesis[0] ^= 1;
+    assert!(crate::native_pipeline::service::node_admission::require_device(
+        &resident.pipeline, parent, (pins.0, wrong_genesis), position, authorized.public_key(),
+    ).is_err());
 
     let scratch = tempfile::tempdir()?;
     let checkpoint = scratch.path().join("uca-locator.json");

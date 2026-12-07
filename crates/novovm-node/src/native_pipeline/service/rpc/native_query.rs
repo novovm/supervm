@@ -5,6 +5,7 @@ use novovm_protocol::native_query::{
     Answer, ConsensusProposalStatus, ProposalObservation, Query, QueryError, Response, Status,
 };
 mod identity;
+pub(in crate::native_pipeline::service) use identity::{AuthorityAccessV1, AuthorityReadV1};
 mod receipt_proofs;
 mod state_nodes;
 mod uca;
