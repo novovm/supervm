@@ -146,6 +146,20 @@ Export uses a synced local state snapshot. Verification checks the selected
 height and its certified root independently, offline. The reported quote and
 totals are for that height. Atomic monetary amounts are decimal strings.
 
+For the treasury's actual NOV balance at the same certified height, export and
+verify the balance-inclusive witness:
+
+```text
+novovm-native-client <installed-profile.json> prove-native-treasury <profile-sha256> <finalized-height> <proof-file>
+novovm-native-client <installed-profile.json> verify-native-treasury <profile-sha256> <finalized-height> <proof-file>
+```
+
+The balance uses the treasury address authenticated by the native ledger in the
+same state root. The client reports it separately as `treasury_balance_atoms`.
+`InstalledUcaAuthority::verify_native_treasury` returns the same ledger and balance
+for Rust SDK consumers. Older ledger-only proofs retain their original format
+and verifier.
+
 The crypto SDK's `EnrollmentVoucherV1` generates the bearer QR, derives
 its unique funding target, parses the scanned payload against the installed
 chain, and signs the exact paid enrollment. Use the public funding target's

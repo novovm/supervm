@@ -409,6 +409,41 @@ fn run_first_paid_enrollment(
     );
     assert_eq!(ledger.novochat_monthly_atoms, 10 * NOV_ATOMS_PER_NOV);
 
+    // Cumulative identity fees and the native treasury account's live balance
+    // are distinct. Both must be verified against this certified H2 root.
+    let treasury_proof = economics_dir.path().join("treasury.nvec");
+    let (exported_treasury, exported_balance) =
+        producer.export_native_treasury_proof(height, &treasury_proof)?;
+    let (verified_treasury, treasury_balance) =
+        verifier.verify_native_treasury_file(height, &treasury_proof)?;
+    assert_eq!(exported_treasury.state_root, ledger.state_root);
+    assert_eq!(verified_treasury.block_hash, ledger.block_hash);
+    assert_eq!(verified_treasury.ledger, ledger.ledger);
+    assert_eq!(verified_treasury.state_root, identity.state_root);
+    assert_eq!(
+        treasury_balance,
+        GENESIS_ALLOCATION_ATOMS + NOV_ATOMS_PER_NOV
+    );
+    assert_eq!(exported_balance, treasury_balance);
+    assert!(producer
+        .export_native_treasury_proof(height, &treasury_proof)
+        .is_err());
+    assert!(verifier
+        .verify_native_treasury_file(std::num::NonZeroU64::new(1).unwrap(), &treasury_proof)
+        .is_err());
+    let archive = std::fs::read(&treasury_proof)?;
+    assert!(verifier.verify_native_economics(&archive).is_err());
+    assert!(verifier
+        .verify_native_treasury(&producer.prove_native_economics(height)?)
+        .is_err());
+    let mut altered_selector = archive.clone();
+    let account_selector = 8 + 4 + 12 + 1;
+    altered_selector[account_selector] ^= 1;
+    assert!(verifier.verify_native_treasury(&altered_selector).is_err());
+    let mut altered_witness = archive;
+    *altered_witness.last_mut().context("empty treasury proof")? ^= 1;
+    assert!(verifier.verify_native_treasury(&altered_witness).is_err());
+
     for (account, expected) in [
         (wallet.account, 49 * NOV_ATOMS_PER_NOV),
         (treasury, GENESIS_ALLOCATION_ATOMS + NOV_ATOMS_PER_NOV),
