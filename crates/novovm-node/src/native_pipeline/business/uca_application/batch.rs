@@ -116,7 +116,7 @@ impl ApplicationGrantBodyV1 {
         })
     }
 
-    pub fn bind(self, context: BatchContext) -> Result<ApplicationGrantPlanV1> {
+    pub fn bind(mut self, context: BatchContext) -> Result<ApplicationGrantPlanV1> {
         ensure!(
             if uca_registration::is_profile(&context) {
                 uca_registration::matches_profile(&context, &self.policy)?
@@ -153,6 +153,16 @@ impl ApplicationGrantBodyV1 {
             }),
             "application body domain mismatch"
         );
+        if uca_registration::supports_phone_recovery(&context) {
+            let mut additions = BTreeMap::new();
+            for checked in &self.checked {
+                if checked.intent().action.is_phone_replacement() {
+                    let declaration = phone_recovery::replacement_declaration(checked.intent())?;
+                    additions.insert(declaration.key.clone(), declaration);
+                }
+            }
+            self.declarations.extend(additions.into_values());
+        }
         Ok(ApplicationGrantPlanV1 {
             plan: BatchPlan::new(context, self.raw, self.declarations, self.budget)?,
             checked: self.checked,
@@ -307,6 +317,9 @@ impl ApplicationGrantInputV1 {
                 changes.extend(record_pages::record_changes(
                     &access.prefix, &postcard::to_allocvec(&successor)?, GRANT_BYTES,
                 )?);
+            }
+            if uca_registration::supports_phone_recovery(&context) {
+                changes.extend(phone_recovery::stage_replacement(self.input.state_input(), checked.intent())?);
             }
             let receipt = ApplicationGrantReceiptV1 {
                 command_id: application_command_id(checked.intent())?,

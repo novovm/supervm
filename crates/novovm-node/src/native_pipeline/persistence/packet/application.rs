@@ -114,6 +114,12 @@ pub(super) fn validate_receipts(
                 );
             }
         }
+        if intent.action.is_phone_replacement()
+            && crate::native_pipeline::business::uca_registration::supports_phone_recovery(context)
+        {
+            let declaration = crate::native_pipeline::business::uca_application::phone_recovery::replacement_declaration(intent)?;
+            expected.insert(declaration.key.clone(), declaration);
+        }
         for effect in intent.state_effects() {
             let access = ApplicationGrantAccessV1::new(effect.selector.clone())?;
             ensure!(

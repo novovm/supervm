@@ -733,7 +733,11 @@ fn native_business_template(
     if config::is_economic_genesis_protocol(config.genesis.protocol_commitment) {
         use super::business::uca_registration as enrollment;
         let phone = config.genesis.protocol_commitment == config::phone_replacement_genesis_protocol_commitment();
-        if phone {
+        if config.genesis.protocol_commitment == config::phone_recovery_genesis_protocol_commitment() {
+            template.business_program = enrollment::phone_recovery_program_id();
+            template.semantic_version = enrollment::PHONE_RECOVERY_SEMANTIC_VERSION;
+            template.effect_contract = enrollment::phone_recovery_effect_contract(&config.genesis.policy)?;
+        } else if phone {
             template.business_program = enrollment::phone_replacement_program_id();
             template.semantic_version = enrollment::PHONE_REPLACEMENT_SEMANTIC_VERSION;
             template.effect_contract = enrollment::phone_replacement_effect_contract(&config.genesis.policy)?;

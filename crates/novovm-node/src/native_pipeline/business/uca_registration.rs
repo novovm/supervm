@@ -132,6 +132,7 @@ pub fn persistent_device_grant_program_id() -> NodeHash {
 pub const FIRST_ENROLLMENT_SEMANTIC_VERSION: u32 = 11;
 pub const FOUNDER_ENROLLMENT_SEMANTIC_VERSION: u32 = 12;
 pub const PHONE_REPLACEMENT_SEMANTIC_VERSION: u32 = 13;
+pub const PHONE_RECOVERY_SEMANTIC_VERSION: u32 = 14;
 
 pub fn founder_enrollment_program_id() -> NodeHash {
     Sha256::digest(b"novovm/uca/first-enrollment/founder/v12").into()
@@ -169,12 +170,36 @@ pub(crate) fn phone_replacement_effect_contract(
     Ok(hash.finalize().into())
 }
 
-pub(crate) fn supports_phone_replacement(context: &BatchContext) -> bool {
+pub(crate) fn phone_recovery_program_id() -> NodeHash {
+    Sha256::digest(b"novovm/uca/economic-phone-recovery/v14").into()
+}
+
+pub(crate) fn phone_recovery_effect_contract(
+    policy: &super::direct_nov_fee::DirectNovFeePolicy,
+) -> Result<NodeHash> {
+    let mut hash = Sha256::new();
+    hash.update(b"novovm/uca/economic-phone-recovery/effects/v14\0");
+    hash.update(phone_replacement_effect_contract(policy)?);
+    hash.update(phone_recovery_program_id());
+    hash.update(b"dual-scope-enrollment-records-phone-key-ref;atomic-replacement-updates-matching-ref;same-parent;node-only-no-ref\0");
+    Ok(hash.finalize().into())
+}
+
+pub(crate) fn supports_phone_recovery(context: &BatchContext) -> bool {
     context.protocol_commitment
+        == crate::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment()
+        && context.business_program == phone_recovery_program_id()
+        && context.semantic_version == PHONE_RECOVERY_SEMANTIC_VERSION
+        && context.receipt_codec == founder_enrollment_receipt_codec()
+}
+
+pub(crate) fn supports_phone_replacement(context: &BatchContext) -> bool {
+    supports_phone_recovery(context)
+        || (context.protocol_commitment
         == crate::native_pipeline::service::config::phone_replacement_genesis_protocol_commitment()
         && context.business_program == phone_replacement_program_id()
         && context.semantic_version == PHONE_REPLACEMENT_SEMANTIC_VERSION
-        && context.receipt_codec == founder_enrollment_receipt_codec()
+        && context.receipt_codec == founder_enrollment_receipt_codec())
 }
 
 pub(crate) fn supports_founder_enrollment(context: &BatchContext) -> bool {
@@ -285,7 +310,9 @@ pub(crate) fn matches_profile(
 ) -> Result<bool> {
     Ok(is_profile(context)
         && context.effect_contract
-            == if supports_phone_replacement(context) {
+            == if supports_phone_recovery(context) {
+                phone_recovery_effect_contract(policy)?
+            } else if supports_phone_replacement(context) {
                 phone_replacement_effect_contract(policy)?
             } else if is_economic_enrollment_profile(context) {
                 founder_enrollment_effect_contract(policy)?

@@ -296,6 +296,7 @@ impl RpcLifecycle {
         } else {
             uca_registration::ORIGIN_REGISTRATION_ROW_KEYS
         };
+        let row_keys = row_keys + usize::from(uca_registration::supports_phone_recovery(&context));
         self.batch_size
             .min(self.node.pipeline.capture_budget().keys / row_keys)
     }

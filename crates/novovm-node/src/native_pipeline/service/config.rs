@@ -223,9 +223,17 @@ pub fn phone_replacement_genesis_protocol_commitment() -> Hash {
     hash.finalize().into()
 }
 
+pub fn phone_recovery_genesis_protocol_commitment() -> Hash {
+    let mut hash = Sha256::new();
+    hash.update(b"novovm/native-resident/economic-genesis-phone-recovery/v1\0");
+    hash.update(phone_replacement_genesis_protocol_commitment());
+    hash.finalize().into()
+}
+
 pub fn is_economic_genesis_protocol(protocol: Hash) -> bool {
     protocol == economic_genesis_protocol_commitment()
         || protocol == phone_replacement_genesis_protocol_commitment()
+        || protocol == phone_recovery_genesis_protocol_commitment()
 }
 
 impl ResidentConfig {

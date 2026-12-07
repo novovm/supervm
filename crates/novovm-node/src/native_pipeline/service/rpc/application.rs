@@ -278,7 +278,8 @@ fn selection_window(
         let Some(row_bytes) = entry.selection_input_bytes() else {
             continue;
         };
-        let row_keys = ACCESS_KEYS_PER_ROW * position.grant_ids().count();
+        let grants = position.grant_ids().count();
+        let row_keys = ACCESS_KEYS_PER_ROW * grants + usize::from(grants == 4);
         if hashes.len() == batch_size.min(MAX_ROWS)
             || row_bytes > super::super::uca_body_byte_limit(batch_size).saturating_sub(bytes)
             || row_keys > key_limit.saturating_sub(access_keys)

@@ -62,6 +62,7 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
                     "protocol_commitment": hex(&novovm_node::native_pipeline::service::config::protocol_commitment()),
                     "economic_protocol_commitment": hex(&novovm_node::native_pipeline::service::config::economic_genesis_protocol_commitment()),
                     "phone_replacement_economic_protocol_commitment": hex(&novovm_node::native_pipeline::service::config::phone_replacement_genesis_protocol_commitment()),
+                    "phone_recovery_economic_protocol_commitment": hex(&novovm_node::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment()),
                     "observed_only": true, "database_created": false,
                 "state_published": false, "node_started": false, "network_opened": false,
                 "consensus_vote_signed": false

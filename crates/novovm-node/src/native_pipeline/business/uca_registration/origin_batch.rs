@@ -2,7 +2,7 @@
 use super::*;
 use super::paid_enrollment::{self, LedgerOverlay, PaidEnrollment};
 use crate::native_pipeline::business::{
-    uca_application::ApplicationGrantAccessV1,
+    uca_application::{phone_recovery, ApplicationGrantAccessV1},
     uca_identity::IdentityAccessV1,
     uca_number::{identity_number_key, identity_origin_key, origin_identity_key},
     uca_registration_origin::{verify_origin_claim, RegistrationOriginTrust, VerifiedOriginClaim},
@@ -178,6 +178,7 @@ impl OriginPlan {
                 unique.insert(&proof.intent().registration, origin)?;
                 access.extend(first_enrollment_declarations(
                     proof.intent(), proof.device_public_key(), origin, payment.is_some(), founder,
+                    supports_phone_recovery(&context),
                 )?);
                 let paid = if let Some((signed, binding)) = payment {
                     if paid {
@@ -347,13 +348,37 @@ pub(crate) fn first_enrollment_declarations(
     origin: UcaOriginV1,
     economic: bool,
     founder: bool,
+    phone_recovery: bool,
 ) -> Result<Vec<DeclaredAccess>> {
-    let mut access = row_declarations(&intent.registration, RegistrationCommand::Register, origin)?;
-    for intent in initial_device_grants(intent, device_public_key, economic, founder)? {
+    let registration = &intent.registration;
+    let mut access = row_declarations(registration, RegistrationCommand::Register, origin)?;
+    let grants = initial_device_grants(intent, device_public_key, economic, founder)?;
+    if phone_recovery {
+        access.extend(enrollment_phone_reference(&grants, intent, device_public_key)?
+            .map(|(key, _)| phone_recovery::declaration(key)));
+    }
+    for intent in grants {
         let grant = ApplicationGrantAccessV1::new(intent.selector)?;
         access.extend_from_slice(grant.first_enrollment_declarations());
     }
     Ok(access)
+}
+
+fn enrollment_phone_reference(
+    grants: &[novovm_protocol::uca_application::ApplicationGrantIntentV1],
+    intent: &UcaFirstEnrollmentIntentV1,
+    device_public_key: &[u8],
+) -> Result<Option<(Vec<u8>, NodeHash)>> {
+    let registration = &intent.registration;
+    let chat = ApplicationGrantSelectorV1::novochat_self_device(
+        registration.chain_id, registration.genesis, registration.identity.clone(),
+        device_public_key,
+    );
+    if grants.iter().any(|grant| grant.selector == chat) {
+        let key = phone_recovery::key(chat.chain_id, &chat.genesis, &chat.identity)?;
+        return Ok(Some((key, chat.device)));
+    }
+    Ok(None)
 }
 
 pub(crate) fn initial_device_grants(
@@ -547,10 +572,19 @@ impl OriginInput {
                         self.input.state_input(),
                         context,
                     )?);
-                    for intent in initial_device_grants(
+                    let grants = initial_device_grants(
                         proof.intent(), proof.device_public_key(), paid.is_some(),
                         supports_founder_enrollment(context),
-                    )? {
+                    )?;
+                    if supports_phone_recovery(context) {
+                        if let Some((key, device)) = enrollment_phone_reference(
+                            &grants, proof.intent(), proof.device_public_key(),
+                        )? {
+                            ensure!(self.input.read(&key)?.is_none(), "phone recovery reference already assigned");
+                            changes.push(StateChange::Put { key, value: device.to_vec() });
+                        }
+                    }
+                    for intent in grants {
                         let grant = ApplicationGrantAccessV1::new(intent.selector.clone())?;
                         changes.extend(
                             grant.stage_first_enrollment_grant(self.input.state_input(), &intent)?,

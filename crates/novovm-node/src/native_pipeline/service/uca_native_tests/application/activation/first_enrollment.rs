@@ -486,10 +486,24 @@ fn run_first_paid_enrollment(
     );
     let parent = nodes[0].node.controller.parent();
     let replacement_height = parent.height + 1;
-    let phone_replacement = context.protocol_commitment
-        == crate::native_pipeline::service::config::phone_replacement_genesis_protocol_commitment()
-        && !used_node_operator;
-    let replacement_intent = if phone_replacement {
+    let rules = nodes[0].node.business_context(replacement_height);
+    let phone_recovery =
+        crate::native_pipeline::business::uca_registration::supports_phone_recovery(&rules)
+            && !used_node_operator;
+    let phone_replacement =
+        crate::native_pipeline::business::uca_registration::supports_phone_replacement(&rules)
+            && !used_node_operator;
+    let replacement_intent = if phone_recovery {
+        let intent = funded_authority.prepare_recovered_phone_replacement(
+            &identity.number, &replacement_key.public_key, replacement_height + 8,
+        )?;
+        assert_eq!(intent.selector, network);
+        assert!(funded_authority.verify_phone_replacement_state(&identity.number, &intent).is_err());
+        intent
+    } else if phone_replacement {
+        assert!(funded_authority.prepare_recovered_phone_replacement(
+            &identity.number, &replacement_key.public_key, replacement_height + 8,
+        ).is_err());
         let intent = funded_authority.prepare_phone_replacement(
             &identity.number, &device.public_key, &replacement_key.public_key,
             replacement_height + 8,
@@ -579,6 +593,36 @@ fn run_first_paid_enrollment(
         device,
         nodes,
     )?;
+    if phone_recovery {
+        let third = crypto.generate_keypair()?;
+        let parent = nodes[0].node.controller.parent();
+        let height = parent.height + 1;
+        let second = current.prepare_recovered_phone_replacement(
+            &identity.number, &third.public_key, height + 8,
+        )?;
+        assert_eq!(second.selector, replacement_selector);
+        let signed = owner.application_grant_signer_v1()?.sign(
+            second, &root.public_key, &root.expanded_secret_key,
+        )?;
+        send_application(nodes, &mut clients[0], &signed)?;
+        let heads = heads(nodes, clients, height, 0)?;
+        assert!(heads.iter().all(|head| *head == heads[0]));
+        let header = header_at(nodes, &mut clients[0], height)?;
+        let state = authority_proof::read_certified_state(
+            nodes, heads[0].state_root, Instant::now() + TIMEOUT,
+        )?;
+        let (_dir, next, _) = offline_authorities(
+            &configs[0], nodes[0].node.validators.hash(), parent, height, &header, &state,
+        )?;
+        let checked = next.verify_phone_replacement_state(&identity.number, &signed.intent)?;
+        assert_eq!(checked.state_root, heads[0].state_root);
+        let receiving = next.verify_node_enrollment(
+            &identity.number, &third.public_key, &wallet.receiving_number,
+        )?;
+        assert_eq!(receiving.number, wallet.receiving_number);
+        assert_eq!(receiving.account, wallet.account);
+        println!("Four validators finalized both successive recovery replacements; cold client resolved the prior phone from certified state without any old key");
+    }
     Ok(())
 }
 

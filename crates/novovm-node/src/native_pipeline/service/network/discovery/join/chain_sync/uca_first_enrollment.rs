@@ -5,7 +5,7 @@ use crate::native_pipeline::{
         nov_transfer_batch::{balance_key, nonce_key},
         quoted_transfer::Account,
         record_pages,
-        uca_application::{ApplicationGrantAccessV1, ApplicationGrantObservationV1},
+        uca_application::{phone_recovery, ApplicationGrantAccessV1, ApplicationGrantObservationV1},
         uca_identity::IdentityAccessV1,
         uca_number::{identity_origin_key, origin_identity_key},
         uca_registration::{origin_batch::initial_device_grants, paid_enrollment},
@@ -144,30 +144,62 @@ impl InstalledUcaAuthority {
         new_device_public_key: &[u8],
         valid_until_height: u64,
     ) -> Result<ApplicationGrantIntentV1> {
+        ensure!(
+            previous_device_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES,
+            "invalid previous ML-DSA-65 device key"
+        );
+        self.prepare_phone_replacement_inner(
+            number, Some(Sha256::digest(previous_device_public_key).into()),
+            new_device_public_key, valid_until_height,
+        )
+    }
+
+    /// Recover the currently tracked phone from certified state without
+    /// relying on the old phone, a locator, or a copy of the enrollment row.
+    pub fn prepare_recovered_phone_replacement(
+        &self,
+        number: &str,
+        new_device_public_key: &[u8],
+        valid_until_height: u64,
+    ) -> Result<ApplicationGrantIntentV1> {
+        self.prepare_phone_replacement_inner(number, None, new_device_public_key, valid_until_height)
+    }
+
+    fn prepare_phone_replacement_inner(
+        &self,
+        number: &str,
+        previous_device: Option<[u8; 32]>,
+        new_device_public_key: &[u8],
+        valid_until_height: u64,
+    ) -> Result<ApplicationGrantIntentV1> {
         let position: ProofPositionV2 = number.parse()?;
         ensure!(position.proof_index == ProofPositionV2::IDENTITY, "expected a UCA identity number");
         ensure!(
-            previous_device_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES
-                && new_device_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES
-                && previous_device_public_key != new_device_public_key,
-            "phone replacement requires two distinct ML-DSA-65 device keys"
+            new_device_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES,
+            "invalid new ML-DSA-65 device key"
         );
         let (head, nodes) = self.current_economic_state()?;
         ensure!(head.phone_replacement, "the certified chain has no atomic phone replacement rules");
         let address = self.read_uca_position(&head, &nodes, position)?;
         let (chain, genesis) = self.domain;
-        let network_old = ApplicationGrantSelectorV1::novonet_self_device(
-            chain, genesis, address.identity.clone(), previous_device_public_key,
-        );
+        let previous_device = match previous_device {
+            Some(reference) => reference,
+            None => {
+                ensure!(head.phone_recovery, "the certified chain has no phone recovery record rules");
+                let key = phone_recovery::key(chain, &genesis, &address.identity)?;
+                phone_recovery::decode(read_state_value(&nodes, address.state_root, &key)?)?
+                    .context("this UCA has no phone registered for recovery")?
+            }
+        };
         let network_new = ApplicationGrantSelectorV1::novonet_self_device(
             chain, genesis, address.identity.clone(), new_device_public_key,
-        );
-        let chat_old = ApplicationGrantSelectorV1::novochat_self_device(
-            chain, genesis, address.identity.clone(), previous_device_public_key,
         );
         let chat_new = ApplicationGrantSelectorV1::novochat_self_device(
             chain, genesis, address.identity, new_device_public_key,
         );
+        ensure!(network_new.device != previous_device, "phone replacement requires distinct devices");
+        let network_old = ApplicationGrantSelectorV1 { device: previous_device, ..network_new.clone() };
+        let chat_old = ApplicationGrantSelectorV1 { device: previous_device, ..chat_new.clone() };
         let height = head.point.height;
         let root = head.point.state_root;
         let old = phone_grant_observation(&nodes, &head, network_old.clone())?;

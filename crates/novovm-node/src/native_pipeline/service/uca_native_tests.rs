@@ -573,6 +573,8 @@ enum FixtureFlow {
     FounderEnrollment,
     #[cfg(feature = "iroh-transport")]
     PhoneReplacement,
+    #[cfg(feature = "iroh-transport")]
+    PhoneRecovery,
     Pressure,
 }
 
@@ -596,6 +598,15 @@ fn actual_economic_founder_first_block_and_receiving_proof() -> Result<()> {
 fn actual_economic_phone_replacement_finalizes_both_scopes() -> Result<()> {
     run_native_uca_service_fixture_with_versioned(
         false, None, None, false, false, FixtureFlow::PhoneReplacement,
+    )
+}
+
+#[cfg(feature = "iroh-transport")]
+#[test]
+#[ignore = "requires qualified AOEM and four loopback native validators"]
+fn actual_economic_phone_recovery_tracks_successive_finalized_replacements() -> Result<()> {
+    run_native_uca_service_fixture_with_versioned(
+        false, None, None, false, false, FixtureFlow::PhoneRecovery,
     )
 }
 
@@ -634,13 +645,19 @@ fn run_native_uca_service_fixture_with_versioned(
 ) -> Result<()> {
     let application_mode = flow == FixtureFlow::ApplicationV3;
     #[cfg(feature = "iroh-transport")]
-    let founder_enrollment = matches!(flow, FixtureFlow::FounderEnrollment | FixtureFlow::PhoneReplacement);
+    let founder_enrollment = matches!(
+        flow, FixtureFlow::FounderEnrollment | FixtureFlow::PhoneReplacement | FixtureFlow::PhoneRecovery
+    );
     #[cfg(not(feature = "iroh-transport"))]
     let founder_enrollment = false;
     #[cfg(feature = "iroh-transport")]
     let phone_replacement = flow == FixtureFlow::PhoneReplacement;
     #[cfg(not(feature = "iroh-transport"))]
     let phone_replacement = false;
+    #[cfg(feature = "iroh-transport")]
+    let phone_recovery = flow == FixtureFlow::PhoneRecovery;
+    #[cfg(not(feature = "iroh-transport"))]
+    let phone_recovery = false;
     let library = PathBuf::from(
         std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY")
             .context("explicit trusted library required")?,
@@ -772,7 +789,9 @@ fn run_native_uca_service_fixture_with_versioned(
             manifest.identities[0].identity_public_key = keys[4].0.clone();
         }
         use novovm_protocol::native_economics::GENESIS_ALLOCATION_ATOMS;
-        manifest.genesis.protocol_commitment = if phone_replacement {
+        manifest.genesis.protocol_commitment = if phone_recovery {
+            config::phone_recovery_genesis_protocol_commitment()
+        } else if phone_replacement {
             config::phone_replacement_genesis_protocol_commitment()
         } else {
             config::economic_genesis_protocol_commitment()

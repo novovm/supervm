@@ -109,6 +109,7 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
             );
             expected.extend(business::origin_batch::first_enrollment_declarations(
                 &signed.intent, &signed.device_public_key, origin, paid || founder, founder,
+                business::supports_phone_recovery(context),
             )?);
             if founder {
                 expected.extend(business::origin_batch::founder_declarations(context));

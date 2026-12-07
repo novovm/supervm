@@ -68,6 +68,21 @@ pub mod native_client {
         super::prepare_device_command(intent, owner_public_key)
     }
 
+    /// Prepare a recovery signature for the last certified phone. The
+    /// owner still signs using the locally recovered UCA root.
+    pub fn prepare_recovered_phone_replacement(
+        authority: &InstalledUcaAuthority,
+        number: &str,
+        owner_public_key: &[u8],
+        new_device_public_key: &[u8],
+        valid_until_height: u64,
+    ) -> anyhow::Result<(super::SignedApplicationGrantV1, super::SigningRequest)> {
+        let intent = authority.prepare_recovered_phone_replacement(
+            number, new_device_public_key, valid_until_height,
+        )?;
+        super::prepare_device_command(intent, owner_public_key)
+    }
+
     pub fn verify_paid_credentials(
         authority: &InstalledUcaAuthority,
         signed_enrollment: &[u8],
