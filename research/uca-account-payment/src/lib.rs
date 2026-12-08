@@ -9,3 +9,6 @@ pub mod recovery;
 mod open_selection;
 #[cfg(test)]
 mod hidden_asset_gate_tests;
+
+#[cfg(test)]
+mod device_evidence;
