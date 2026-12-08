@@ -38,6 +38,18 @@ Linux 研究登记程序由参与主机本地从系统随机源生成 ML-DSA-65 
 
 [节点登记代码](../../research/uca-account-payment/examples/enroll_rep4_party.rs)
 
+### 节点本地算术资格验证
+
+隔离命令 `qualify_rep4_party qualify <rep4-party-N> <会话标识>` 在本地核对签名钥、父根、链域、委员会和固定 Rep4 运行包。每台只加载本地旧状态份额和本次输入份额，启动一个 Rep4 参与进程。工作进程通过固定超时退出，且旧会话尝试在本地持久化。只有本进程返回与同一摘要绑定的成功结果，才产生 `qualified.sig`。登记名单、公用 TLS 证书、目的地址和程序摘要一起进入签名上下文。
+
+资格验证使用独立签名域。回执聚合命令验证四把不同公钥的同一摘要，输出只表示算术试验通过。当前旧余额由隔离目录事先放置。本入口没有交易提交权限，后续需要接入共同验证的私下状态查询、真实授权、Nullifier 和恢复关系。
+
+节点目录须为 0700。保存本机签名种子、`roster.bin`（按 0–3 排列的四把公钥）、`chain.bin`（链号 8 B、创世 32 B、协议 4 B、委员会代次 8 B，大端）、`parent.bin`（64 B）、`peers.txt`（MP-SPDZ 四行地址）、`Player-Data`（四个公开 PEM、证书哈希索引和仅本方的私钥）、`old-balance.shares`（四个有符号环元素）。运行包路径须匹配摘要清单。每个 0700 会话目录含 `statement.bin`（链配置、父根、32 B 会话标识、64 B 交易摘要、32 B Nullifier、三个 32 B 有序输出承诺）及 `payment.shares`（五组各四个环元素）。私有文件模式为 0600。实验用文件仅放在受控节点目录内，运行输入文件用后移除。系统异常下遗留文件仍需要主机清理及静态数据保护。
+
+Linux 构建 `cargo build --release --locked --example qualify_rep4_party --example enroll_rep4_party`。在同一隔离主机执行 `python3 mpc/test_party_qualification.py <固定的 MP-SPDZ 目录> <Cargo release/examples 目录>` 可复现四方回环资格测试。测试分别生成四把本地回执钥和四套 TLS 私钥，每个测试进程的目录仅安装本方私钥。回环仍共享物理主机与管理权限。
+
+[节点运行与验签](../../research/uca-account-payment/examples/linux/mod.rs) · [回环验收](../../research/uca-account-payment/mpc/test_party_qualification.py)
+
 ## 本轮证据与四机验收
 
 | 项目 | 本轮证据 | 四机验收 |

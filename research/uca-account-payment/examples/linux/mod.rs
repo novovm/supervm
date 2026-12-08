@@ -1,0 +1,294 @@
+//! A host-local qualification signer for the pinned arithmetic program.
+//! Its signature context is deliberately separate from asset admission.
+
+use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
+use sha2::{Digest, Sha256, Sha512};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use zeroize::Zeroizing;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Digest64 = [u8; 64];
+type PublicKey = [u8; ml_dsa_65::PK_LEN];
+const PARTIES: usize = 4;
+const STATEMENT_SIZE: usize = 340;
+const MANIFEST: &str = include_str!("../../mpc/hidden_joint.sha256");
+const CONTEXT: &[u8] = b"NOVOVM/research/rep4-arithmetic-qualification/v1";
+
+struct Statement {
+    digest: Digest64,
+    roster: [PublicKey; PARTIES],
+}
+
+fn decode_id(value: &str) -> Result<[u8; 32]> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("session identifier must be 64 lowercase hexadecimal digits".into());
+    }
+    let mut decoded = [0; 32];
+    for (index, byte) in decoded.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[2 * index..2 * index + 2], 16)?;
+    }
+    Ok(decoded)
+}
+
+fn private_dir(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o777 != 0o700 {
+        return Err("expected a node-owned 0700 directory".into());
+    }
+    Ok(())
+}
+
+fn read_private(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 || meta.len() > limit {
+        return Err("expected a bounded 0600 regular file in the private node directory".into());
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > limit {
+        return Err("node input exceeds its size limit".into());
+    }
+    Ok(bytes)
+}
+
+fn exact<const N: usize>(path: &Path) -> Result<[u8; N]> {
+    Ok(read_private(path, N as u64)?.as_slice().try_into()?)
+}
+
+fn read_statement(node: &Path, session: &Path, id: [u8; 32]) -> Result<Statement> {
+    let bytes = exact::<STATEMENT_SIZE>(&session.join("statement.bin"))?;
+    let configuration = exact::<52>(&node.join("chain.bin"))?;
+    let parent = exact::<64>(&node.join("parent.bin"))?;
+    if bytes[..52] != configuration || bytes[52..116] != parent || bytes[116..148] != id {
+        return Err("statement does not match this node's chain, epoch, parent, or session".into());
+    }
+
+    let bytes_roster = exact::<{ PARTIES * ml_dsa_65::PK_LEN }>(&node.join("roster.bin"))?;
+    let roster: [PublicKey; PARTIES] = std::array::from_fn(|index| {
+        let offset = index * ml_dsa_65::PK_LEN;
+        bytes_roster[offset..offset + ml_dsa_65::PK_LEN]
+            .try_into()
+            .unwrap()
+    });
+    for (index, key) in roster.iter().enumerate() {
+        if roster[..index].contains(key) {
+            return Err("committee roster repeats a public key".into());
+        }
+        ml_dsa_65::PublicKey::try_from_bytes(*key)
+            .map_err(|_| "invalid committee verification key")?;
+    }
+    let peers = read_private(&node.join("peers.txt"), 1024)?;
+    let mut hash = Sha512::new();
+    hash.update(CONTEXT);
+    hash.update(Sha256::digest(MANIFEST.as_bytes()));
+    hash.update(bytes);
+    hash.update(bytes_roster);
+    hash.update(Sha256::digest(&*peers));
+    for index in 0..PARTIES {
+        let pem = read_private(&node.join(format!("Player-Data/P{index}.pem")), 8192)?;
+        hash.update(Sha256::digest(&*pem));
+    }
+    Ok(Statement {
+        digest: hash.finalize().into(),
+        roster,
+    })
+}
+
+fn release_verified(session: &Path, statement: &Statement) -> Result<()> {
+    let receipts = session.join("receipts");
+    private_dir(&receipts)?;
+    for (index, key) in statement.roster.iter().enumerate() {
+        let signature = exact::<{ ml_dsa_65::SIG_LEN }>(&receipts.join(format!("P{index}.sig")))?;
+        let key = ml_dsa_65::PublicKey::try_from_bytes(*key)
+            .map_err(|_| "invalid committee verification key")?;
+        if !key.verify(&statement.digest, &signature, CONTEXT) {
+            return Err("participant signature does not authenticate this statement".into());
+        }
+    }
+    // A set of arithmetic qualification signatures has no asset admission authority.
+    println!("verified_arithmetic_only_participants={PARTIES}");
+    Ok(())
+}
+
+fn verify_package(node: &Path) -> Result<()> {
+    for line in MANIFEST.lines() {
+        let (expected, name) = line.split_once(' ').ok_or("invalid artifact manifest")?;
+        let mut artifact = File::open(node.join(name))?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut artifact, &mut hash)?;
+        if format!("{:x}", hash.finalize()) != expected {
+            return Err("pinned Rep4 artifact digest mismatch".into());
+        }
+    }
+    Ok(())
+}
+
+struct RuntimeInput(PathBuf);
+
+impl Drop for RuntimeInput {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn stage_input(
+    session: &Path,
+    party: usize,
+    digest: &Digest64,
+    old: &[u8],
+    proposal: &[u8],
+) -> Result<RuntimeInput> {
+    let words = |input: &[u8], count: usize| -> Result<Zeroizing<Vec<i64>>> {
+        let values = Zeroizing::new(
+            std::str::from_utf8(input)?
+                .split_ascii_whitespace()
+                .map(str::parse::<i64>)
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+        );
+        if values.len() != count {
+            return Err("unexpected private share count".into());
+        }
+        Ok(values)
+    };
+    let old = words(old, 4)?;
+    let proposal = words(proposal, 20)?;
+    let path = session.join(format!("runtime-P{party}-0"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    let scratch = RuntimeInput(path);
+    for word in digest.chunks_exact(4) {
+        write!(file, "{} ", u32::from_be_bytes(word.try_into().unwrap()))?;
+    }
+    for word in old.iter().chain(proposal.iter()) {
+        write!(file, "{word} ")?;
+    }
+    writeln!(file)?;
+    Ok(scratch)
+}
+
+fn run_and_sign(node: &Path, session: &Path, party: usize, statement: &Statement) -> Result<()> {
+    verify_package(node)?;
+    let seed = read_private(&node.join("receipt.seed"), 32)?;
+    let seed: &[u8; 32] = seed.as_slice().try_into()?;
+    let (public, secret) = ml_dsa_65::KG::keygen_from_seed(seed);
+    if public.into_bytes() != statement.roster[party] {
+        return Err("local signing key does not match the enrolled participant".into());
+    }
+    let transport_key = read_private(&node.join(format!("Player-Data/P{party}.key")), 8192)?;
+    drop(transport_key);
+    for peer in (0..PARTIES).filter(|peer| *peer != party) {
+        if node
+            .join(format!("Player-Data/P{peer}.key"))
+            .symlink_metadata()
+            .is_ok()
+        {
+            return Err("another participant's transport key is present on this node".into());
+        }
+    }
+
+    let old = read_private(&node.join("old-balance.shares"), 128)?;
+    let proposal = read_private(&session.join("payment.shares"), 512)?;
+    let scratch = stage_input(session, party, &statement.digest, &old, &proposal)?;
+    // Consumed attempts are retained across process or host restarts.
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(session.join("attempted"))?
+        .sync_all()?;
+    File::open(session)?.sync_all()?;
+    let output = Command::new("/usr/bin/timeout")
+        .env_clear()
+        .current_dir(node)
+        .args(["--kill-after=1s", "12s", "bin/Linux-adx/rep4-ring-party.x"])
+        .arg(party.to_string())
+        .args(["hidden_joint", "-ip", "peers.txt", "-IF"])
+        .arg(session.join("runtime"))
+        .args(["-OF", "."])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    drop(scratch);
+    if !output.status.success() {
+        return Err("local Rep4 participant failed or timed out".into());
+    }
+    let output = std::str::from_utf8(&output.stdout)?;
+    let mut lines = output.lines().filter(|line| line.starts_with("joint "));
+    let result = lines
+        .next()
+        .ok_or("the local Rep4 runtime did not open a result")?;
+    if lines.next().is_some() {
+        return Err("multiple local Rep4 results".into());
+    }
+    let header = statement
+        .digest
+        .chunks_exact(4)
+        .map(|word| Ok(u32::from_be_bytes(word.try_into().unwrap())));
+    let words = result
+        .strip_prefix("joint 1 ")
+        .ok_or("Rep4 rejected this statement")?
+        .split_ascii_whitespace()
+        .map(str::parse::<u32>);
+    if !words.eq(header) {
+        return Err("local Rep4 result does not match this statement".into());
+    }
+
+    let mut randomness = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut randomness[..]).map_err(|_| "node RNG unavailable")?;
+    let signature = secret
+        .try_sign_with_seed(&randomness, &statement.digest, CONTEXT)
+        .map_err(|_| "node receipt signing failed")?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(session.join("qualified.sig"))?;
+    file.write_all(&signature)?;
+    file.sync_all()?;
+    File::open(session)?.sync_all()?;
+    println!("party={party} arithmetic_qualification_signed");
+    Ok(())
+}
+
+pub fn run() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next().ok_or("missing qualify or verify mode")?;
+    let node = PathBuf::from(args.next().ok_or("missing private node directory")?);
+    let id = args.next().ok_or("missing session identifier")?;
+    let id = id.to_str().ok_or("invalid session identifier")?;
+    if args.next().is_some() {
+        return Err("unexpected commands or arguments".into());
+    }
+    private_dir(&node)?;
+    let node = node.canonicalize()?;
+    let party = match node.file_name().and_then(|name| name.to_str()) {
+        Some("rep4-party-0") => 0,
+        Some("rep4-party-1") => 1,
+        Some("rep4-party-2") => 2,
+        Some("rep4-party-3") => 3,
+        _ => return Err("the enrolled node directory must identify one of parties 0–3".into()),
+    };
+    let session_id = decode_id(id)?;
+    let sessions = node.join("sessions");
+    private_dir(&sessions)?;
+    let session = sessions.join(id);
+    private_dir(&session)?;
+    let statement = read_statement(&node, &session, session_id)?;
+    match mode.to_str() {
+        Some("qualify") => run_and_sign(&node, &session, party, &statement),
+        Some("verify") => release_verified(&session, &statement),
+        _ => Err("expected qualify or verify mode".into()),
+    }
+}
