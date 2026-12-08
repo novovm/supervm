@@ -13,6 +13,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+#[path = "hidden_asset_joint_tests.rs"]
+mod joint;
+
 const PAY: &[u8] = b"NOVOVM/research/hidden-continuity/spend/v1";
 const AUTHORIZE: &[u8] = b"NOVOVM/research/hidden-continuity/delegation/v1";
 const ROOT: &[u8] = b"NOVOVM/research/hidden-continuity/root/v1";
@@ -99,7 +102,10 @@ fn initialize(connection: &Connection) -> Result<()> {
             blinding BLOB NOT NULL, recovery BLOB NOT NULL, note_key BLOB NOT NULL,
             spent INTEGER NOT NULL CHECK (spent IN (0, 1))
          ) STRICT;
-         CREATE TABLE effects (digest BLOB PRIMARY KEY, nullifier BLOB UNIQUE NOT NULL) STRICT;",
+         CREATE TABLE effects (digest BLOB PRIMARY KEY, nullifier BLOB UNIQUE NOT NULL) STRICT;
+         CREATE TABLE share_anchors (note BLOB PRIMARY KEY, digest BLOB NOT NULL) STRICT;
+         CREATE TABLE share_origins (note BLOB PRIMARY KEY, effect BLOB, role INTEGER,
+            CHECK ((effect IS NULL) = (role IS NULL))) STRICT;",
     )?;
     Ok(())
 }
@@ -164,13 +170,32 @@ fn root(db: &Connection, f: &Fixture) -> Result<Commitment> {
         hash.update(party.controller);
         hash.update(party.receiver.owner());
     }
-    let mut statement = db.prepare("SELECT commitment,spent FROM notes ORDER BY commitment")?;
+    let mut statement = db.prepare(
+        "SELECT commitment, spent, share_anchors.digest, share_origins.note,
+                share_origins.effect, share_origins.role FROM notes
+         LEFT JOIN share_anchors ON notes.commitment=share_anchors.note
+         LEFT JOIN share_origins ON notes.commitment=share_origins.note ORDER BY commitment",
+    )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let commitment: Vec<u8> = row.get(0)?;
         let spent: bool = row.get(1)?;
         hash.update(commitment);
         hash.update([u8::from(spent)]);
+        let shares: Option<Vec<u8>> = row.get(2)?;
+        if let Some(shares) = shares {
+            hash.update([1]);
+            hash.update(<[u8; 64]>::try_from(shares.as_slice())?);
+        } else {
+            hash.update([0]);
+        }
+        let origin: Option<Vec<u8>> = row.get(3)?;
+        let effect: Option<Vec<u8>> = row.get(4)?;
+        hash.update([u8::from(origin.is_some()), u8::from(effect.is_some())]);
+        if let Some(effect) = effect {
+            hash.update(<[u8; 64]>::try_from(effect.as_slice())?);
+            hash.update([row.get::<_, u8>(5)?]);
+        }
     }
     Ok(hash.finalize().into())
 }
@@ -185,11 +210,56 @@ fn apply(
     payment: &PublicPayment,
     request: &SecretRequest,
 ) -> Result<()> {
+    apply_with(db, f, proof_accepted, payment, request, |context| {
+        if !independent_check_available {
+            return Err("independent check unavailable".into());
+        }
+        let old = context.old.amount;
+        if request.claimed_old_amount != old {
+            return Err("claimed old amount differs from gate ledger".into());
+        }
+        let change = old
+            .checked_sub(request.send)
+            .and_then(|left| left.checked_sub(FEE))
+            .ok_or("insufficient authenticated balance")?;
+        let expected = [request.send, change, FEE];
+        if context
+            .outputs
+            .iter()
+            .zip(expected)
+            .any(|(output, amount)| output.note.amount != amount)
+        {
+            return Err("encrypted output amount differs from computed value".into());
+        }
+        Ok(())
+    })
+}
+
+struct RecoveredOutput {
+    commitment: Hash,
+    owner: usize,
+    note: Note,
+}
+
+struct IndependentInput<'a> {
+    db: &'a Connection,
+    fixture: &'a Fixture,
+    old: &'a Note,
+    payment: &'a PublicPayment,
+    request: &'a SecretRequest,
+    outputs: &'a [RecoveredOutput; 3],
+}
+
+fn apply_with(
+    db: &mut Connection,
+    f: &Fixture,
+    proof_accepted: bool,
+    payment: &PublicPayment,
+    request: &SecretRequest,
+    verify_independent: impl FnOnce(IndependentInput<'_>) -> Result<()>,
+) -> Result<()> {
     if !proof_accepted {
         return Err("proof rejected".into());
-    }
-    if !independent_check_available {
-        return Err("independent check unavailable".into());
     }
 
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -221,9 +291,6 @@ fn apply(
     )? {
         return Err("unauthorized one-time key".into());
     }
-    if request.claimed_old_amount != old.amount {
-        return Err("claimed old amount differs from gate ledger".into());
-    }
     let mut permutation = request.slots;
     permutation.sort_unstable();
     if permutation != [0, 1, 2] || request.send == 0 {
@@ -233,26 +300,31 @@ fn apply(
         .parties
         .get(request.recipient)
         .ok_or("unregistered recipient")?;
-    let change = old
-        .amount
-        .checked_sub(request.send)
-        .and_then(|n| n.checked_sub(FEE))
-        .ok_or("insufficient authenticated balance")?;
     let checked = [
-        (request.recipient, recipient, request.send),
-        (owner, party, change),
-        (FEE_OWNER, &f.parties[FEE_OWNER], FEE),
+        (request.recipient, recipient),
+        (owner, party),
+        (FEE_OWNER, &f.parties[FEE_OWNER]),
     ];
     let mut created = Vec::new();
-    for (role, (owner, party, amount)) in checked.into_iter().enumerate() {
+    for (role, (owner, party)) in checked.into_iter().enumerate() {
         let slot = request.slots[role];
         let output = &payment.outputs[slot];
         let note = party.receiver.recover(&f.domain, slot as u8, output)?;
-        if note.amount != amount {
-            return Err("encrypted output amount differs from computed value".into());
-        }
-        created.push((output.commitment, owner, note));
+        created.push(RecoveredOutput {
+            commitment: output.commitment,
+            owner,
+            note,
+        });
     }
+    let created: [RecoveredOutput; 3] = created.try_into().map_err(|_| "wrong output count")?;
+    verify_independent(IndependentInput {
+        db: &tx,
+        fixture: f,
+        old: &old,
+        payment,
+        request,
+        outputs: &created,
+    })?;
 
     tx.execute(
         "INSERT INTO effects VALUES (?1,?2)",
@@ -265,8 +337,8 @@ fn apply(
     if updated != 1 {
         return Err("old state changed before commit".into());
     }
-    for (commitment, owner, note) in created {
-        add_note(&tx, commitment, owner, &note)?;
+    for output in created {
+        add_note(&tx, output.commitment, output.owner, &output.note)?;
     }
     tx.commit()?;
     Ok(())
