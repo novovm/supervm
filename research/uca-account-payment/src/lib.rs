@@ -6,4 +6,6 @@ pub mod ledger;
 pub mod recovery;
 
 #[cfg(test)]
+mod open_selection;
+#[cfg(test)]
 mod hidden_asset_gate_tests;
