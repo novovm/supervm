@@ -51,6 +51,23 @@ impl Receiver {
         hash(OWNER, &[&[32], &self.address])
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_nullifier(
+        &self,
+        state: &State,
+        note: &Hash,
+    ) -> crate::account::Commitment {
+        crate::account::digest(
+            b"NOVOVM/research/hidden-continuity/nullifier/v1",
+            &[
+                &state.chain.to_be_bytes(),
+                &state.genesis,
+                note,
+                &*self.note_seed,
+            ],
+        )
+    }
+
     fn note_key(&self) -> Hash {
         hash(KEY_COMMIT, &[&*self.note_seed])
     }

@@ -4,3 +4,6 @@ include!(concat!(env!("OUT_DIR"), "/basefold/lib.rs"));
 pub mod account;
 pub mod ledger;
 pub mod recovery;
+
+#[cfg(test)]
+mod hidden_asset_gate_tests;

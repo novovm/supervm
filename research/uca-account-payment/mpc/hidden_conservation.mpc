@@ -1,0 +1,42 @@
+# Rep4 arithmetic qualification only. No state lookup or public digest is proved.
+from Compiler.library import print_ln
+from Compiler.types import sint
+
+PARTIES = 4
+LIMBS = 4
+LIMB_BITS = 32
+NATIVE_FEE = 1000000000
+
+def private_amount():
+    return [sum(sint.get_input_from(party) for party in range(PARTIES))
+            for _ in range(LIMBS)]
+
+def check(old, claimed, sent, change, fee):
+    accepted = sint(1)
+    carry = sint(0)
+    for i in range(LIMBS):
+        for quantity in (old, claimed, sent, change, fee):
+            for high in quantity[i].bit_decompose(64)[LIMB_BITS:]:
+                accepted *= 1 - high
+        accepted *= old[i] == claimed[i]
+        accepted *= fee[i] == (NATIVE_FEE if i == 0 else 0)
+        total = sent[i] + change[i] + fee[i] + carry
+        bits = total.bit_decompose(34)
+        accepted *= old[i] == sum(bits[j] * 2**j for j in range(LIMB_BITS))
+        carry = bits[32] + 2 * bits[33]
+    return accepted * (carry == 0) * (sum(sent) != 0)
+
+def next_payment(label, old):
+    claimed, sent, change, fee = [private_amount() for _ in range(4)]
+    accepted = check(old, claimed, sent, change, fee)
+    print_ln('%s accepted=%%s' % label, accepted.reveal())
+    return [accepted.if_else(change[i], old[i]) for i in range(LIMBS)]
+
+initial = private_amount()
+after_first = next_payment('100_to_39', initial)
+after_second = next_payment('39_to_18', after_first)
+next_payment('false_old_1000', initial)
+next_payment('overspend', initial)
+next_payment('wrong_remainder', after_first)
+next_payment('limb_out_of_range', initial)
+next_payment('u128_wrap', private_amount())
