@@ -1,0 +1,80 @@
+# Fixed-size private state lookup and arithmetic qualification.
+# Each stored cell has four additive components. Node i holds components i and i+1.
+from operator import mul
+
+from Compiler.library import print_ln, tree_reduce
+from Compiler.types import sint
+
+PARTIES = 4
+ROWS = 8
+KEY_WORDS = 8
+LIMBS = 4
+ROW_WORDS = 1 + KEY_WORDS + LIMBS
+FEE = 1000000000
+
+
+def all_true(bits):
+    return tree_reduce(mul, bits)
+
+
+def additive_words(width):
+    return [sum(sint.get_input_from(p) for p in range(PARTIES)) for _ in range(width)]
+
+
+def ring_equality(left, right):
+    return all_true(1 - bit for bit in (left - right).bit_decompose(64))
+
+
+def u32_range(value):
+    return all_true(1 - bit for bit in value.bit_decompose(64)[32:])
+
+
+def state_row():
+    primary = [[sint.get_input_from(p) for _ in range(ROW_WORDS)] for p in range(PARTIES)]
+    mirror = [[sint.get_input_from(p) for _ in range(ROW_WORDS)] for p in range(PARTIES)]
+    consistent = all_true(
+        ring_equality(primary[party][word], mirror[(party - 1) % PARTIES][word])
+        for word in range(ROW_WORDS)
+        for party in range(PARTIES)
+    )
+    row = [sum(values) for values in zip(*primary)]
+    occupied, key, balance = row[0], row[1:1 + KEY_WORDS], row[-LIMBS:]
+    return occupied, key, balance, consistent
+
+
+header = [[sint.get_input_from(p) for _ in range(16)] for p in range(PARTIES)]
+checks = [
+    ring_equality(expected, received)
+    for party in header[1:]
+    for expected, received in zip(header[0], party)
+]
+state = [state_row() for _ in range(ROWS)]
+lookup = additive_words(KEY_WORDS)
+checks.extend(u32_range(word) for word in lookup)
+matches = []
+old = [sint(0)] * LIMBS
+for occupied, key, balance, consistent in state:
+    checks.extend((consistent, ring_equality(occupied, 0) + ring_equality(occupied, 1)))
+    checks.extend(u32_range(word) for word in key + balance)
+    selected = occupied * all_true(ring_equality(a, b) for a, b in zip(lookup, key))
+    matches.append(selected)
+    old = [total + selected * share for total, share in zip(old, balance)]
+checks.append(ring_equality(sum(matches), 1))
+
+claimed, requested, sent, change, fee = [additive_words(LIMBS) for _ in range(5)]
+carry = sint(0)
+for i in range(LIMBS):
+    checks.extend(u32_range(value[i]) for value in (old, claimed, requested, sent, change, fee))
+    checks.extend((
+        ring_equality(old[i], claimed[i]),
+        ring_equality(requested[i], sent[i]),
+        ring_equality(fee[i], FEE if i == 0 else 0),
+    ))
+    total = (sent[i] + change[i] + fee[i] + carry).bit_decompose(34)
+    checks.append(ring_equality(old[i], sum(total[j] * 2**j for j in range(32))))
+    carry = total[32] + 2 * total[33]
+checks.extend((ring_equality(carry, 0), 1 - ring_equality(sum(sent), 0)))
+valid = all_true(checks)
+
+print_ln('joint ' + ' '.join(['%s'] * 17),
+         *([valid.reveal()] + [word.reveal() for word in header[0]]))

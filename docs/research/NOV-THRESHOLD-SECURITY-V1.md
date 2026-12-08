@@ -40,15 +40,23 @@ Linux 研究登记程序由参与主机本地从系统随机源生成 ML-DSA-65 
 
 ### 节点本地算术资格验证
 
-隔离命令 `qualify_rep4_party qualify <rep4-party-N> <会话标识>` 在本地核对签名钥、父根、链域、委员会和固定 Rep4 运行包。每台只加载本地旧状态份额和本次输入份额，启动一个 Rep4 参与进程。工作进程通过固定超时退出，且旧会话尝试在本地持久化。只有本进程返回与同一摘要绑定的成功结果，才产生 `qualified.sig`。登记名单、公用 TLS 证书、目的地址和程序摘要一起进入签名上下文。
+隔离命令 `qualify_rep4_party qualify <rep4-party-N> <会话标识>` 在本地核对签名钥、父根、链域、委员会和固定 Rep4 运行包。每台只加载本地旧状态份额和本次输入份额，启动一个 Rep4 参与进程。工作进程通过固定超时退出，且旧会话尝试在本地持久化。只有本进程返回与同一摘要绑定的成功结果，才会排他写入公开 Nullifier 对应的本地签发记录，再产生 `qualified.sig`。本地记录在进程重启后仍阻止同一公开 Nullifier 的另一个会话获得资格签名。它依赖完整方案进一步重算 Nullifier，并用共识确认提交或释放保留。登记名单、公用 TLS 证书、目的地址和程序摘要一起进入签名上下文。
 
-资格验证使用独立签名域。回执聚合命令验证四把不同公钥的同一摘要，输出只表示算术试验通过。当前旧余额由隔离目录事先放置。本入口没有交易提交权限，后续需要接入共同验证的私下状态查询、真实授权、Nullifier 和恢复关系。
+资格验证使用独立签名域。回执聚合命令验证四把不同公钥的同一摘要，输出只表示算术试验通过。私有查找版本扫描固定八行。每个单元分成四个环加法份额，节点 i 持有份额 i 和 i+1。Rep4 比较每个原份额和另一主机保留的副本，之后按秘密的 256 位定位标识选择唯一有效行，再执行金额检查。整个程序只开放通过位和公共会话摘要。单台机器持有的两个加法份额不足以恢复该单元，前提是初始化时正确分片并保密。
 
-节点目录须为 0700。保存本机签名种子、`roster.bin`（按 0–3 排列的四把公钥）、`chain.bin`（链号 8 B、创世 32 B、协议 4 B、委员会代次 8 B，大端）、`parent.bin`（64 B）、`peers.txt`（MP-SPDZ 四行地址）、`Player-Data`（四个公开 PEM、证书哈希索引和仅本方的私钥）、`old-balance.shares`（四个有符号环元素）。运行包路径须匹配摘要清单。每个 0700 会话目录含 `statement.bin`（链配置、父根、32 B 会话标识、64 B 交易摘要、32 B Nullifier、三个 32 B 有序输出承诺）及 `payment.shares`（五组各四个环元素）。私有文件模式为 0600。实验用文件仅放在受控节点目录内，运行输入文件用后移除。系统异常下遗留文件仍需要主机清理及静态数据保护。
+当前八行数据由隔离测试事先加载。副本比较约束一方无法单独改写已共享的数据。状态表如何从已终局创建、自动刷新及与真实 NOV 父根逐项绑定仍待接线。对真实授权、Nullifier 派生和恢复密文的共同验证未纳入该程序。该入口没有资产准入权限。
 
-Linux 构建 `cargo build --release --locked --example qualify_rep4_party --example enroll_rep4_party`。在同一隔离主机执行 `python3 mpc/test_party_qualification.py <固定的 MP-SPDZ 目录> <Cargo release/examples 目录>` 可复现四方回环资格测试。测试分别生成四把本地回执钥和四套 TLS 私钥，每个测试进程的目录仅安装本方私钥。回环仍共享物理主机与管理权限。
+节点目录须为 0700。保存本机签名种子、`roster.bin`（按 0–3 排列的四把公钥）、`chain.bin`（链号 8 B、创世 32 B、协议 4 B、委员会代次 8 B，大端）、`parent.bin`（64 B）、`peers.txt`（MP-SPDZ 四行地址）、`Player-Data`（四个公开 PEM、证书哈希索引和仅本方的私钥）、`state.shares`（每行先 13 个本方环份额，再 13 个相邻节点份额。13 个单元包含占用位、八个定位字和四个余额字）及 0700 的 `reservations`。运行包路径须匹配摘要清单。每个 0700 会话目录含 `statement.bin`（链配置、父根、32 B 会话标识、64 B 交易摘要、32 B Nullifier、三个 32 B 有序输出承诺）及 `payment.shares`（八个私有定位份额及五组各四个金额份额）。环份额以有符号十进制环元素编码。私有文件模式为 0600。实验用文件仅放在受控节点目录内，运行输入文件用后移除。系统异常下遗留文件仍需要主机清理及静态数据保护。
 
-[节点运行与验签](../../research/uca-account-payment/examples/linux/mod.rs) · [回环验收](../../research/uca-account-payment/mpc/test_party_qualification.py)
+将 `hidden_query_joint.mpc` 放入 MP-SPDZ v0.4.4 的 `Programs/Source`，运行 `python3 compile.py -E rep4-ring -R 64 hidden_query_joint`，按清单复核产物。Linux 构建 `cargo build --release --locked --example qualify_rep4_party --example enroll_rep4_party`。在同一隔离主机执行 `python3 mpc/test_party_qualification.py <固定的 MP-SPDZ 目录> <Cargo release/examples 目录>` 可复现四方回环资格测试。测试分别生成四把本地回执钥和四套 TLS 私钥，每个测试进程的目录仅安装本方私钥。回环仍共享物理主机与管理权限。
+
+[节点运行与验签](../../research/uca-account-payment/examples/linux/mod.rs) · [私有查找程序](../../research/uca-account-payment/mpc/hidden_query_joint.mpc) · [回环验收](../../research/uca-account-payment/mpc/test_party_qualification.py)
+
+### 收款恢复边界
+
+收款设备持有 ML-KEM 解封装私钥并独立恢复。门禁可通过受保护的发送方见证验证加密方向的关系：以相同收款卡、封装随机数、域与输出槽、金额和票据盲化值复算 ML-KEM 封装、HKDF-SHA256、ChaCha20-Poly1305 与票据承诺。把完整的 1,193 B 密文摘要和输出承诺与同一规范交易关联。各 MPC 参与方只接收该关系的输入份额。控制器的私有授权同时绑定收款人及同一交易；MPC 验证授权、币值、产物和签名时共享这些关系中的同一份变量。交易提交的发送方计算和收款端解封装可沿用现有代码中的字节级对照。
+
+[B2 恢复编解码参考](../../research/uca-account-payment/src/recovery.rs) · [B2 恢复关系](../../research/uca-account-payment/src/relation.rs)
 
 ## 本轮证据与四机验收
 
@@ -67,3 +75,5 @@ Linux 构建 `cargo build --release --locked --example qualify_rep4_party --exam
 ## 128 位和后量子资格
 
 目前 Rep4 运行使用默认统计参数 40。TLS 试验通道使用现有 RSA 证书。ML-DSA-65 用于交易和试验回执签名，其选型不能为信道、份额认证、隐私或结算提供整体量子安全界。整体论证需以实际 MPC 构造及其公开攻击预算计入多场次组合、会话失败及重试、随机性生成和份额刷新，分析加密信道、状态承诺、哈希、Nullifier、签名、恢复及本地侧信道。BaseFold 的联合零知识与 QROM 资格独立评估。将统计参数单独调至 128 无法代替整笔协议的安全分析。
+
+量化时先固定每代和跨代的最大会话数 N，统计成功、失败及重新发起；再对实际流水给出各项攻击优势界。若已有适用的单会话统计失效上界 2⁻ᵏ，且满足会话组合假设，则 N 次的统计项可按 N·2⁻ᵏ 预算。例如给统计项分配 2⁻¹³⁰，则 k 至少为 130 + ⌈log₂ N⌉，其余预算分配给其他机制。这里的 k 来自协议分析；不能直接代入运行时参数，尤其要检查预处理、份额认证、广播及参数失配路径适用的界。资产健全性和对外隐私分别做安全组合。

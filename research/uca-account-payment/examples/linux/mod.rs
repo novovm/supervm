@@ -4,6 +4,7 @@
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use sha2::{Digest, Sha256, Sha512};
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -15,12 +16,23 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Digest64 = [u8; 64];
 type PublicKey = [u8; ml_dsa_65::PK_LEN];
 const PARTIES: usize = 4;
-const STATEMENT_SIZE: usize = 340;
-const MANIFEST: &str = include_str!("../../mpc/hidden_joint.sha256");
-const CONTEXT: &[u8] = b"NOVOVM/research/rep4-arithmetic-qualification/v1";
+const CHAIN_BYTES: usize = 8 + 32 + 4 + 8;
+const PARENT_END: usize = CHAIN_BYTES + 64;
+const SESSION_END: usize = PARENT_END + 32;
+const EFFECT_END: usize = SESSION_END + 64;
+const NULLIFIER_END: usize = EFFECT_END + 32;
+const STATEMENT_SIZE: usize = NULLIFIER_END + 3 * 32;
+const QUERY_WORDS: usize = 8;
+const AMOUNT_WORDS: usize = 4;
+const STATE_ROWS: usize = 8;
+const STATE_WORDS: usize = 2 * STATE_ROWS * (1 + QUERY_WORDS + AMOUNT_WORDS);
+const PAYMENT_WORDS: usize = QUERY_WORDS + 5 * AMOUNT_WORDS;
+const MANIFEST: &str = include_str!("../../mpc/hidden_query_joint.sha256");
+const CONTEXT: &[u8] = b"NOVOVM/research/rep4-arithmetic-qualification/v2";
 
 struct Statement {
     digest: Digest64,
+    nullifier: [u8; 32],
     roster: [PublicKey; PARTIES],
 }
 
@@ -66,9 +78,12 @@ fn exact<const N: usize>(path: &Path) -> Result<[u8; N]> {
 
 fn read_statement(node: &Path, session: &Path, id: [u8; 32]) -> Result<Statement> {
     let bytes = exact::<STATEMENT_SIZE>(&session.join("statement.bin"))?;
-    let configuration = exact::<52>(&node.join("chain.bin"))?;
+    let configuration = exact::<CHAIN_BYTES>(&node.join("chain.bin"))?;
     let parent = exact::<64>(&node.join("parent.bin"))?;
-    if bytes[..52] != configuration || bytes[52..116] != parent || bytes[116..148] != id {
+    if bytes[..CHAIN_BYTES] != configuration
+        || bytes[CHAIN_BYTES..PARENT_END] != parent
+        || bytes[PARENT_END..SESSION_END] != id
+    {
         return Err("statement does not match this node's chain, epoch, parent, or session".into());
     }
 
@@ -87,9 +102,14 @@ fn read_statement(node: &Path, session: &Path, id: [u8; 32]) -> Result<Statement
             .map_err(|_| "invalid committee verification key")?;
     }
     let peers = read_private(&node.join("peers.txt"), 1024)?;
+    let mut program = Sha256::new();
+    for line in MANIFEST.lines() {
+        program.update(line.as_bytes());
+        program.update(b"\n");
+    }
     let mut hash = Sha512::new();
     hash.update(CONTEXT);
-    hash.update(Sha256::digest(MANIFEST.as_bytes()));
+    hash.update(program.finalize());
     hash.update(bytes);
     hash.update(bytes_roster);
     hash.update(Sha256::digest(&*peers));
@@ -99,6 +119,7 @@ fn read_statement(node: &Path, session: &Path, id: [u8; 32]) -> Result<Statement
     }
     Ok(Statement {
         digest: hash.finalize().into(),
+        nullifier: bytes[EFFECT_END..NULLIFIER_END].try_into()?,
         roster,
     })
 }
@@ -144,7 +165,7 @@ fn stage_input(
     session: &Path,
     party: usize,
     digest: &Digest64,
-    old: &[u8],
+    state: &[u8],
     proposal: &[u8],
 ) -> Result<RuntimeInput> {
     let words = |input: &[u8], count: usize| -> Result<Zeroizing<Vec<i64>>> {
@@ -159,8 +180,8 @@ fn stage_input(
         }
         Ok(values)
     };
-    let old = words(old, 4)?;
-    let proposal = words(proposal, 20)?;
+    let state = words(state, STATE_WORDS)?;
+    let proposal = words(proposal, PAYMENT_WORDS)?;
     let path = session.join(format!("runtime-P{party}-0"));
     let mut file = OpenOptions::new()
         .write(true)
@@ -171,7 +192,7 @@ fn stage_input(
     for word in digest.chunks_exact(4) {
         write!(file, "{} ", u32::from_be_bytes(word.try_into().unwrap()))?;
     }
-    for word in old.iter().chain(proposal.iter()) {
+    for word in state.iter().chain(proposal.iter()) {
         write!(file, "{word} ")?;
     }
     writeln!(file)?;
@@ -181,8 +202,8 @@ fn stage_input(
 fn run_and_sign(node: &Path, session: &Path, party: usize, statement: &Statement) -> Result<()> {
     verify_package(node)?;
     let seed = read_private(&node.join("receipt.seed"), 32)?;
-    let seed: &[u8; 32] = seed.as_slice().try_into()?;
-    let (public, secret) = ml_dsa_65::KG::keygen_from_seed(seed);
+    let (public, secret) = ml_dsa_65::KG::keygen_from_seed(seed.as_slice().try_into()?);
+    drop(seed);
     if public.into_bytes() != statement.roster[party] {
         return Err("local signing key does not match the enrolled participant".into());
     }
@@ -198,9 +219,11 @@ fn run_and_sign(node: &Path, session: &Path, party: usize, statement: &Statement
         }
     }
 
-    let old = read_private(&node.join("old-balance.shares"), 128)?;
-    let proposal = read_private(&session.join("payment.shares"), 512)?;
-    let scratch = stage_input(session, party, &statement.digest, &old, &proposal)?;
+    let state = read_private(&node.join("state.shares"), (STATE_WORDS * 22) as u64)?;
+    let proposal = read_private(&session.join("payment.shares"), (PAYMENT_WORDS * 22) as u64)?;
+    let scratch = stage_input(session, party, &statement.digest, &state, &proposal)?;
+    drop(state);
+    drop(proposal);
     // Consumed attempts are retained across process or host restarts.
     OpenOptions::new()
         .write(true)
@@ -214,7 +237,7 @@ fn run_and_sign(node: &Path, session: &Path, party: usize, statement: &Statement
         .current_dir(node)
         .args(["--kill-after=1s", "12s", "bin/Linux-adx/rep4-ring-party.x"])
         .arg(party.to_string())
-        .args(["hidden_joint", "-ip", "peers.txt", "-IF"])
+        .args(["hidden_query_joint", "-ip", "peers.txt", "-IF"])
         .arg(session.join("runtime"))
         .args(["-OF", "."])
         .stdin(Stdio::null())
@@ -244,6 +267,25 @@ fn run_and_sign(node: &Path, session: &Path, party: usize, statement: &Statement
     if !words.eq(header) {
         return Err("local Rep4 result does not match this statement".into());
     }
+
+    let reservations = node.join("reservations");
+    private_dir(&reservations)?;
+    let mut nullifier = String::with_capacity(64);
+    for byte in statement.nullifier {
+        write!(nullifier, "{byte:02x}")?;
+    }
+    let mut record = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(reservations.join(nullifier))
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => "this public nullifier is already reserved".into(),
+            _ => Box::<dyn std::error::Error>::from(error),
+        })?;
+    record.write_all(&statement.digest)?;
+    record.sync_all()?;
+    File::open(&reservations)?.sync_all()?;
 
     let mut randomness = Zeroizing::new([0u8; 32]);
     getrandom::getrandom(&mut randomness[..]).map_err(|_| "node RNG unavailable")?;
