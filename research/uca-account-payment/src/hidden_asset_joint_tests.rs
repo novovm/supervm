@@ -525,6 +525,59 @@ fn authenticated_two_payments_with_real_rep4() -> Result<()> {
         39 * NOV,
         [1, 2, 0],
     )?;
+    // Proofless shadow review must neither consume the input nor publish
+    // the generated receipt and authenticated output shares. A subsequent
+    // real commit uses the regular joint gate.
+    let before_shadow = snapshot(&db, &f)?;
+    let without_proof = apply_with(&mut db, &f, false, &first, &first_private, |_| {
+        panic!("proof-gated submission reached independent review")
+    });
+    assert_eq!(
+        without_proof
+            .expect_err("proof-gated submission accepted")
+            .to_string(),
+        "proof rejected"
+    );
+    assert_eq!(snapshot(&db, &f)?, before_shadow);
+    for (payment, request, expected) in [
+        (&first, &first_private, Ok(())),
+        (&inflated, &inflated_private, Err("Rep4 rejected")),
+    ] {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let started = Instant::now();
+        let result = review_independent(&tx, &f, payment, request, |input| {
+            committee.approve(input, Fault::None).map(drop)
+        });
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        match expected {
+            Ok(()) => {
+                let (nullifier, outputs) = result?;
+                assert_eq!(nullifier, payment.nullifier);
+                for (role, output) in outputs.iter().enumerate() {
+                    assert_eq!(
+                        output.commitment,
+                        payment.outputs[request.slots[role]].commitment
+                    );
+                }
+                let staged = snapshot(&tx, &f)?;
+                assert_eq!(staged.0, before_shadow.0);
+                assert_eq!(staged.1, before_shadow.1 + 3 * COUNT as u64);
+                assert_eq!(staged.2, before_shadow.2 + 1);
+            }
+            Err(reason) => {
+                let error = result.err().ok_or("proofless shadow accepted inflation")?;
+                assert!(error.to_string().contains(reason), "{error}");
+                assert_eq!(snapshot(&tx, &f)?, before_shadow);
+            }
+        }
+        tx.rollback()?;
+        assert_eq!(snapshot(&db, &f)?, before_shadow);
+        println!(
+            "proofless_shadow_accepted={} review_ms={elapsed_ms:.3} committed=false",
+            expected.is_ok()
+        );
+    }
+
     reject_joint(
         &mut db,
         &f,

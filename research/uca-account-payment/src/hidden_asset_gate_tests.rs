@@ -323,11 +323,40 @@ fn apply_with(
     }
 
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (owner, old, spent) = read_note(&tx, f, &request.old)?;
+    let (expected_nullifier, created) =
+        review_independent(&tx, f, payment, request, verify_independent)?;
+    tx.execute(
+        "INSERT INTO effects VALUES (?1,?2)",
+        params![&payment.signed_message(f)[..], &expected_nullifier[..]],
+    )?;
+    let updated = tx.execute(
+        "UPDATE notes SET spent=1 WHERE commitment=?1 AND spent=0",
+        [&request.old[..]],
+    )?;
+    if updated != 1 {
+        return Err("old state changed before commit".into());
+    }
+    for output in created {
+        add_note(&tx, output.commitment, output.owner, &output.note)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+// The review takes neither a proof nor a verifier result. Its caller owns
+// the transaction and decides whether any writes may persist.
+fn review_independent(
+    db: &Connection,
+    f: &Fixture,
+    payment: &PublicPayment,
+    request: &SecretRequest,
+    verify_independent: impl FnOnce(IndependentInput<'_>) -> Result<()>,
+) -> Result<(Commitment, [RecoveredOutput; 3])> {
+    let (owner, old, spent) = read_note(db, f, &request.old)?;
     if spent {
         return Err("old state spent".into());
     }
-    if root(&tx, f)? != payment.root {
+    if root(db, f)? != payment.root {
         return Err("wrong parent state".into());
     }
     let party = &f.parties[owner];
@@ -343,7 +372,7 @@ fn apply_with(
     )? {
         return Err("invalid payment signature".into());
     }
-    let (epoch, active) = controller_epoch(&tx, owner)?;
+    let (epoch, active) = controller_epoch(db, owner)?;
     if !active || request.epoch != epoch {
         return Err("private controller authorization revoked or stale".into());
     }
@@ -355,7 +384,7 @@ fn apply_with(
     )? {
         return Err("unauthorized one-time key or transaction intent".into());
     }
-    let height = parent_height(&tx)?
+    let height = parent_height(db)?
         .checked_add(1)
         .ok_or("authorization height exhausted")?;
     if request.not_before > height
@@ -394,7 +423,7 @@ fn apply_with(
     }
     let created: [RecoveredOutput; 3] = created.try_into().map_err(|_| "wrong output count")?;
     verify_independent(IndependentInput {
-        db: &tx,
+        db,
         fixture: f,
         old: &old,
         payment,
@@ -402,22 +431,7 @@ fn apply_with(
         outputs: &created,
     })?;
 
-    tx.execute(
-        "INSERT INTO effects VALUES (?1,?2)",
-        params![&payment.signed_message(f)[..], &expected_nullifier[..]],
-    )?;
-    let updated = tx.execute(
-        "UPDATE notes SET spent=1 WHERE commitment=?1 AND spent=0",
-        [&request.old[..]],
-    )?;
-    if updated != 1 {
-        return Err("old state changed before commit".into());
-    }
-    for output in created {
-        add_note(&tx, output.commitment, output.owner, &output.note)?;
-    }
-    tx.commit()?;
-    Ok(())
+    Ok((expected_nullifier, created))
 }
 
 fn key_pair() -> Result<(Key, ml_dsa_65::PrivateKey)> {
