@@ -17,8 +17,8 @@ use zeroize::Zeroizing;
 mod joint;
 
 const PAY: &[u8] = b"NOVOVM/research/hidden-continuity/spend/v1";
-const AUTHORIZE: &[u8] = b"NOVOVM/research/hidden-continuity/delegation/v1";
-const ROOT: &[u8] = b"NOVOVM/research/hidden-continuity/root/v1";
+const AUTHORIZE: &[u8] = b"NOVOVM/research/hidden-continuity/controller-intent/v2";
+const ROOT: &[u8] = b"NOVOVM/research/hidden-continuity/root/v2";
 const NOV: u128 = 1_000_000_000;
 const FEE: u128 = NOV;
 const FEE_OWNER: usize = 2;
@@ -33,15 +33,17 @@ struct Party {
 
 struct Fixture {
     domain: State, // Only chain and genesis go into the reused note codec.
-    parties: [Party; 3],
+    parties: [Party; 4],
 }
 
+#[derive(Clone)]
 struct SecretRequest {
     old: Hash,
     claimed_old_amount: u128,
     send: u128,
     recipient: usize,
     slots: [usize; 3], // recipient, change, fee
+    epoch: u64,
     delegation: Signature,
 }
 
@@ -73,11 +75,41 @@ impl PublicPayment {
     }
 }
 
-fn delegation_message(f: &Fixture, old: &Hash, key: &Key) -> Commitment {
-    digest(
+fn delegation_message(
+    f: &Fixture,
+    payment: &PublicPayment,
+    request: &SecretRequest,
+) -> Result<Commitment> {
+    let recipient = f
+        .parties
+        .get(request.recipient)
+        .ok_or("unregistered recipient")?;
+    let slots = request
+        .slots
+        .map(u8::try_from)
+        .into_iter()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(digest(
         AUTHORIZE,
-        &[&f.domain.chain.to_be_bytes(), &f.domain.genesis, old, key],
-    )
+        &[
+            &request.old,
+            &request.epoch.to_be_bytes(),
+            &request.send.to_be_bytes(),
+            &recipient.receiver.owner(),
+            &slots,
+            &payment.signed_message(f),
+        ],
+    ))
+}
+
+fn authorize(f: &Fixture, payment: &PublicPayment, request: &mut SecretRequest) -> Result<()> {
+    // Test wallet controls owner 0. The verifier independently resolves owner.
+    request.delegation = sign(
+        &f.parties[0].signing,
+        &delegation_message(f, payment, request)?,
+        AUTHORIZE,
+    )?;
+    Ok(())
 }
 
 fn sign(key: &ml_dsa_65::PrivateKey, message: &Commitment, domain: &[u8]) -> Result<Signature> {
@@ -95,7 +127,7 @@ fn open(path: &Path) -> Result<Connection> {
     Ok(connection)
 }
 
-fn initialize(connection: &Connection) -> Result<()> {
+fn initialize(connection: &Connection, f: &Fixture) -> Result<()> {
     connection.execute_batch(
         "CREATE TABLE notes (
             commitment BLOB PRIMARY KEY, owner INTEGER NOT NULL, amount BLOB NOT NULL,
@@ -105,9 +137,22 @@ fn initialize(connection: &Connection) -> Result<()> {
          CREATE TABLE effects (digest BLOB PRIMARY KEY, nullifier BLOB UNIQUE NOT NULL) STRICT;
          CREATE TABLE share_anchors (note BLOB PRIMARY KEY, digest BLOB NOT NULL) STRICT;
          CREATE TABLE share_origins (note BLOB PRIMARY KEY, effect BLOB, role INTEGER,
-            CHECK ((effect IS NULL) = (role IS NULL))) STRICT;",
+            CHECK ((effect IS NULL) = (role IS NULL))) STRICT;
+         CREATE TABLE controller_epochs (owner INTEGER PRIMARY KEY, epoch INTEGER NOT NULL,
+            active INTEGER NOT NULL CHECK(active IN (0,1))) STRICT;",
     )?;
+    for owner in 0..f.parties.len() {
+        connection.execute("INSERT INTO controller_epochs VALUES (?1,1,1)", [owner])?;
+    }
     Ok(())
+}
+
+fn controller_epoch(connection: &Connection, owner: usize) -> Result<(u64, bool)> {
+    Ok(connection.query_row(
+        "SELECT epoch, active FROM controller_epochs WHERE owner=?1",
+        [owner],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
 }
 
 fn add_note(db: &Connection, commitment: Hash, owner: usize, note: &Note) -> Result<()> {
@@ -166,9 +211,12 @@ fn root(db: &Connection, f: &Fixture) -> Result<Commitment> {
     hash.update(ROOT);
     hash.update(f.domain.chain.to_be_bytes());
     hash.update(f.domain.genesis);
-    for party in &f.parties {
+    for (owner, party) in f.parties.iter().enumerate() {
+        let (epoch, active) = controller_epoch(db, owner)?;
         hash.update(party.controller);
         hash.update(party.receiver.owner());
+        hash.update(epoch.to_be_bytes());
+        hash.update([u8::from(active)]);
     }
     let mut statement = db.prepare(
         "SELECT commitment, spent, share_anchors.digest, share_origins.note,
@@ -283,13 +331,17 @@ fn apply_with(
     )? {
         return Err("invalid payment signature".into());
     }
+    let (epoch, active) = controller_epoch(&tx, owner)?;
+    if !active || request.epoch != epoch {
+        return Err("private controller authorization revoked or stale".into());
+    }
     if !verify(
         party.controller,
-        &delegation_message(f, &request.old, &payment.delegated),
+        &delegation_message(f, payment, request)?,
         &request.delegation,
         AUTHORIZE,
     )? {
-        return Err("unauthorized one-time key".into());
+        return Err("unauthorized one-time key or transaction intent".into());
     }
     let mut permutation = request.slots;
     permutation.sort_unstable();
@@ -352,7 +404,7 @@ fn key_pair() -> Result<(Key, ml_dsa_65::PrivateKey)> {
 
 fn fixture() -> Result<Fixture> {
     let mut parties = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         let receiver = Receiver::new(1)?;
         let (controller, signing) = key_pair()?;
         parties.push(Party {
@@ -421,23 +473,17 @@ fn build(
         signature: [0; ml_dsa_65::SIG_LEN],
     };
     payment.signature = sign(&signing, &payment.signed_message(f), PAY)?;
-    let delegation = sign(
-        &f.parties[0].signing,
-        &delegation_message(f, &old, &delegated),
-        AUTHORIZE,
-    )?;
-    Ok((
-        payment,
-        SecretRequest {
-            old,
-            claimed_old_amount: old_amount,
-            send,
-            recipient: 1,
-            slots,
-            delegation,
-        },
-        signing,
-    ))
+    let mut request = SecretRequest {
+        old,
+        claimed_old_amount: old_amount,
+        send,
+        recipient: 1,
+        slots,
+        epoch: controller_epoch(db, 0)?.0,
+        delegation: [0; ml_dsa_65::SIG_LEN],
+    };
+    authorize(f, &payment, &mut request)?;
+    Ok((payment, request, signing))
 }
 
 fn public_counts(db: &Connection, f: &Fixture) -> Result<(Commitment, u64, u64)> {
@@ -487,7 +533,7 @@ fn two_payments_and_proof_verdict_fault_injection() -> Result<()> {
         .open(&path.0)?;
     let mut db = open(&path.0)?;
     let f = fixture()?;
-    initialize(&db)?;
+    initialize(&db, &f)?;
     let (initial, opening, _) = f.parties[0]
         .receiver
         .card()
@@ -606,11 +652,13 @@ fn two_payments_and_proof_verdict_fault_injection() -> Result<()> {
     let mut corrupt = first.clone();
     *corrupt.outputs[0].envelope.last_mut().unwrap() ^= 1;
     corrupt.signature = sign(&first_key, &corrupt.signed_message(&f), PAY)?;
+    let mut corrupt_private = first_secret.clone();
+    authorize(&f, &corrupt, &mut corrupt_private)?;
     expect_reject(
         &mut db,
         &f,
         &corrupt,
-        &first_secret,
+        &corrupt_private,
         true,
         "recovery authentication failed",
     )?;

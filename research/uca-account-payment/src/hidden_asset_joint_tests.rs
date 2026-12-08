@@ -10,7 +10,7 @@ use std::{
 const COUNT: usize = 4;
 const SHARE: &[u8] = b"NOVOVM/research/hidden-continuity/rep4-share/v1";
 const BUNDLE: &[u8] = b"NOVOVM/research/hidden-continuity/rep4-share-bundle/v1";
-const EXCHANGE: &[u8] = b"NOVOVM/research/hidden-continuity/rep4-session/v1";
+const EXCHANGE: &[u8] = b"NOVOVM/research/hidden-continuity/rep4-session/v2";
 const RECEIPT: &[u8] = b"NOVOVM/research/hidden-continuity/rep4-admission/v1";
 const EPOCH: u64 = 1;
 type Words = [u64; 4];
@@ -21,6 +21,7 @@ struct Committee {
     script: String,
 }
 
+#[derive(Clone)]
 struct Receipt {
     effect: Commitment,
     anchor: Commitment,
@@ -288,7 +289,11 @@ impl Committee {
         if receipt.transcript != self.transcript(receipt) {
             return Err("MPC receipt transcript differs".into());
         }
-        for ((key, _), signature) in self.keys.iter().zip(&receipt.signatures) {
+        for (index, ((key, _), signature)) in self.keys.iter().zip(&receipt.signatures).enumerate()
+        {
+            if self.keys[..index].iter().any(|(earlier, _)| earlier == key) {
+                return Err("MPC receipt roster repeats a participant key".into());
+            }
             if !verify(*key, &receipt.transcript, signature, RECEIPT)? {
                 return Err("MPC receipt has a missing or invalid participant signature".into());
             }
@@ -308,7 +313,15 @@ impl Committee {
             effect: input.payment.signed_message(input.fixture),
             anchor: input.payment.root,
             session: random()?,
-            input_binding: digest(EXCHANGE, &[&salt[..], &input.request.old, &bundle]),
+            input_binding: digest(
+                EXCHANGE,
+                &[
+                    &salt[..],
+                    &input.request.old,
+                    &bundle,
+                    &input.request.epoch.to_be_bytes(),
+                ],
+            ),
             new_bundles: std::array::from_fn(|role| new_shares[role].anchor()),
             transcript: [0; 64],
             signatures: [[0; ml_dsa_65::SIG_LEN]; COUNT],
@@ -479,7 +492,7 @@ fn authenticated_two_payments_with_real_rep4() -> Result<()> {
     let mut db = open(&path.0)?;
     let f = fixture()?;
     let committee = Committee::new()?;
-    initialize(&db)?;
+    initialize(&db, &f)?;
     committee.initialize(&db)?;
 
     let (initial, opening, _) = f.parties[0]
@@ -531,18 +544,117 @@ fn authenticated_two_payments_with_real_rep4() -> Result<()> {
     let mut rewritten = first.clone();
     rewritten.outputs[0].envelope[1192] ^= 1;
     rewritten.signature = sign(&signer, &rewritten.signed_message(&f), PAY)?;
+    let mut rewritten_private = first_private.clone();
+    authorize(&f, &rewritten, &mut rewritten_private)?;
     reject_joint(
         &mut db,
         &f,
         &rewritten,
-        &first_private,
+        &rewritten_private,
         "recovery authentication failed",
-        |input| committee.approve(input, Fault::None).map(drop),
+        |_| panic!("invalid recovery reached Rep4"),
     )?;
+
+    let mut diverted = first.clone();
+    let mut diverted_private = first_private.clone();
+    let recipient_slot = first_private.slots[0];
+    diverted_private.recipient = 3;
+    diverted.outputs[recipient_slot] = f.parties[3]
+        .receiver
+        .card()
+        .create(&f.domain, recipient_slot as u8, first_private.send)?
+        .0;
+    diverted.signature = sign(&signer, &diverted.signed_message(&f), PAY)?;
+    assert!(verify(
+        diverted.delegated,
+        &diverted.signed_message(&f),
+        &diverted.signature,
+        PAY
+    )?);
+    reject_joint(
+        &mut db,
+        &f,
+        &diverted,
+        &diverted_private,
+        "transaction intent",
+        |_| panic!("unapproved recipient reached Rep4"),
+    )?;
+
+    let mut wrong_nullifier = first.clone();
+    wrong_nullifier.nullifier[0] ^= 1;
+    wrong_nullifier.signature = sign(&signer, &wrong_nullifier.signed_message(&f), PAY)?;
+    let mut wrong_nullifier_private = first_private.clone();
+    authorize(&f, &wrong_nullifier, &mut wrong_nullifier_private)?;
+    reject_joint(
+        &mut db,
+        &f,
+        &wrong_nullifier,
+        &wrong_nullifier_private,
+        "wrong nullifier for old state",
+        |_| panic!("incorrect nullifier reached Rep4"),
+    )?;
+
+    assert_eq!(
+        db.execute(
+            "UPDATE controller_epochs SET epoch=2, active=0 WHERE owner=0",
+            []
+        )?,
+        1
+    );
+    reject_joint(
+        &mut db,
+        &f,
+        &first,
+        &first_private,
+        "wrong parent state",
+        |_| panic!("stale parent reached Rep4"),
+    )?;
+    let mut revoked = first.clone();
+    revoked.root = root(&db, &f)?;
+    revoked.signature = sign(&signer, &revoked.signed_message(&f), PAY)?;
+    let mut revoked_private = first_private.clone();
+    revoked_private.epoch = 2;
+    authorize(&f, &revoked, &mut revoked_private)?;
+    reject_joint(
+        &mut db,
+        &f,
+        &revoked,
+        &revoked_private,
+        "authorization revoked or stale",
+        |_| panic!("revoked controller reached Rep4"),
+    )?;
+    assert_eq!(
+        db.execute(
+            "UPDATE controller_epochs SET epoch=2, active=1 WHERE owner=0",
+            []
+        )?,
+        1
+    );
+    let mut stale_authorization = first.clone();
+    stale_authorization.root = root(&db, &f)?;
+    stale_authorization.signature = sign(&signer, &stale_authorization.signed_message(&f), PAY)?;
+    let mut stale_private = first_private.clone();
+    authorize(&f, &stale_authorization, &mut stale_private)?;
+    reject_joint(
+        &mut db,
+        &f,
+        &stale_authorization,
+        &stale_private,
+        "authorization revoked or stale",
+        |_| panic!("superseded authorization reached Rep4"),
+    )?;
+    assert_eq!(
+        db.execute(
+            "UPDATE controller_epochs SET epoch=1, active=1 WHERE owner=0",
+            []
+        )?,
+        1
+    );
+
     let mut unowned = first.clone();
-    let (key, signer) = key_pair()?;
+    let (key, other_signer) = key_pair()?;
     unowned.delegated = key;
-    unowned.signature = sign(&signer, &unowned.signed_message(&f), PAY)?;
+    unowned.signature = sign(&other_signer, &unowned.signed_message(&f), PAY)?;
     reject_joint(
         &mut db,
         &f,
@@ -615,6 +727,28 @@ fn authenticated_two_payments_with_real_rep4() -> Result<()> {
         &second_private,
         "receipt belongs to a different effect",
         |input| committee.verify_receipt(input.fixture, input.payment, &first_receipt),
+    )?;
+    let mut equivocating_receipt = first_receipt.clone();
+    equivocating_receipt.effect = second.signed_message(&f);
+    equivocating_receipt.anchor = second.root;
+    equivocating_receipt.session = random()?;
+    equivocating_receipt.transcript = committee.transcript(&equivocating_receipt);
+    let (public_key, private_key) = &committee.keys[0];
+    equivocating_receipt.signatures[0] =
+        sign(private_key, &equivocating_receipt.transcript, RECEIPT)?;
+    assert!(verify(
+        *public_key,
+        &equivocating_receipt.transcript,
+        &equivocating_receipt.signatures[0],
+        RECEIPT,
+    )?);
+    reject_joint(
+        &mut db,
+        &f,
+        &second,
+        &second_private,
+        "missing or invalid participant signature",
+        |input| committee.verify_receipt(input.fixture, input.payment, &equivocating_receipt),
     )?;
 
     let archived: Vec<u8> = db.query_row(
