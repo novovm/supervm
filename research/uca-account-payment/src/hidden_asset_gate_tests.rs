@@ -17,8 +17,8 @@ use zeroize::Zeroizing;
 mod joint;
 
 const PAY: &[u8] = b"NOVOVM/research/hidden-continuity/spend/v1";
-const AUTHORIZE: &[u8] = b"NOVOVM/research/hidden-continuity/controller-intent/v2";
-const ROOT: &[u8] = b"NOVOVM/research/hidden-continuity/root/v2";
+const AUTHORIZE: &[u8] = b"NOVOVM/research/hidden-continuity/controller-intent/v3";
+const ROOT: &[u8] = b"NOVOVM/research/hidden-continuity/root/v3";
 const NOV: u128 = 1_000_000_000;
 const FEE: u128 = NOV;
 const FEE_OWNER: usize = 2;
@@ -44,6 +44,9 @@ struct SecretRequest {
     recipient: usize,
     slots: [usize; 3], // recipient, change, fee
     epoch: u64,
+    not_before: u64,
+    expires: u64,
+    max_fee: u128,
     delegation: Signature,
 }
 
@@ -94,6 +97,9 @@ fn delegation_message(
         &[
             &request.old,
             &request.epoch.to_be_bytes(),
+            &request.not_before.to_be_bytes(),
+            &request.expires.to_be_bytes(),
+            &request.max_fee.to_be_bytes(),
             &request.send.to_be_bytes(),
             &recipient.receiver.owner(),
             &slots,
@@ -155,6 +161,11 @@ fn controller_epoch(connection: &Connection, owner: usize) -> Result<(u64, bool)
     )?)
 }
 
+fn parent_height(connection: &Connection) -> Result<u64> {
+    // The isolated ledger advances one height per committed payment.
+    Ok(connection.query_row("SELECT count(*) FROM effects", [], |row| row.get(0))?)
+}
+
 fn add_note(db: &Connection, commitment: Hash, owner: usize, note: &Note) -> Result<()> {
     db.execute(
         "INSERT INTO notes VALUES (?1,?2,?3,?4,?5,?6,0)",
@@ -211,6 +222,7 @@ fn root(db: &Connection, f: &Fixture) -> Result<Commitment> {
     hash.update(ROOT);
     hash.update(f.domain.chain.to_be_bytes());
     hash.update(f.domain.genesis);
+    hash.update(parent_height(db)?.to_be_bytes());
     for (owner, party) in f.parties.iter().enumerate() {
         let (epoch, active) = controller_epoch(db, owner)?;
         hash.update(party.controller);
@@ -342,6 +354,18 @@ fn apply_with(
         AUTHORIZE,
     )? {
         return Err("unauthorized one-time key or transaction intent".into());
+    }
+    let height = parent_height(&tx)?
+        .checked_add(1)
+        .ok_or("authorization height exhausted")?;
+    if request.not_before > height
+        || request.expires <= height
+        || request.expires > request.not_before.saturating_add(256)
+    {
+        return Err("authorization outside the canonical spend window".into());
+    }
+    if FEE > request.max_fee {
+        return Err("fee exceeds controller authorization".into());
     }
     let mut permutation = request.slots;
     permutation.sort_unstable();
@@ -480,6 +504,13 @@ fn build(
         recipient: 1,
         slots,
         epoch: controller_epoch(db, 0)?.0,
+        not_before: parent_height(db)?
+            .checked_add(1)
+            .ok_or("authorization height exhausted")?,
+        expires: parent_height(db)?
+            .checked_add(2)
+            .ok_or("authorization height exhausted")?,
+        max_fee: FEE,
         delegation: [0; ml_dsa_65::SIG_LEN],
     };
     authorize(f, &payment, &mut request)?;

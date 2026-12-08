@@ -46,6 +46,8 @@ Linux 研究登记程序由参与主机本地从系统随机源生成 ML-DSA-65 
 
 当前八行数据由隔离测试事先加载。副本比较约束一方无法单独改写已共享的数据。状态表如何从已终局创建、自动刷新及与真实 NOV 父根逐项绑定仍待接线。对真实授权、Nullifier 派生和恢复密文的共同验证未纳入该程序。该入口没有资产准入权限。
 
+单机联合门禁以实验账本已提交状态数确定父高度，将高度纳入父根。控制器签名覆盖授权有效区间和费用上限，并以父高度加一验证生效、未到期及最大 256 高度跨度。联合回执的旧输入绑定额外覆盖完整控制器付款意图摘要。强制主证明通过时，已签名的未生效、过期、超长授权和费用越权均被拒绝且无账本写入。四机替代 Halo2 控制器与委托路径仍需从实际共识父根认证控制器页及委托记录，或采用由协议正式规定的等价授权数据。
+
 节点目录须为 0700。保存本机签名种子、`roster.bin`（按 0–3 排列的四把公钥）、`chain.bin`（链号 8 B、创世 32 B、协议 4 B、委员会代次 8 B，大端）、`parent.bin`（64 B）、`peers.txt`（MP-SPDZ 四行地址）、`Player-Data`（四个公开 PEM、证书哈希索引和仅本方的私钥）、`state.shares`（每行先 13 个本方环份额，再 13 个相邻节点份额。13 个单元包含占用位、八个定位字和四个余额字）及 0700 的 `reservations`。运行包路径须匹配摘要清单。每个 0700 会话目录含 `statement.bin`（链配置、父根、32 B 会话标识、64 B 交易摘要、32 B Nullifier、三个 32 B 有序输出承诺）及 `payment.shares`（八个私有定位份额及五组各四个金额份额）。环份额以有符号十进制环元素编码。私有文件模式为 0600。实验用文件仅放在受控节点目录内，运行输入文件用后移除。系统异常下遗留文件仍需要主机清理及静态数据保护。
 
 将 `hidden_query_joint.mpc` 放入 MP-SPDZ v0.4.4 的 `Programs/Source`，运行 `python3 compile.py -E rep4-ring -R 64 hidden_query_joint`，按清单复核产物。Linux 构建 `cargo build --release --locked --example qualify_rep4_party --example enroll_rep4_party`。在同一隔离主机执行 `python3 mpc/test_party_qualification.py <固定的 MP-SPDZ 目录> <Cargo release/examples 目录>` 可复现四方回环资格测试。测试分别生成四把本地回执钥和四套 TLS 私钥，每个测试进程的目录仅安装本方私钥。回环仍共享物理主机与管理权限。

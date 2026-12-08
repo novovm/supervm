@@ -10,7 +10,7 @@ use std::{
 const COUNT: usize = 4;
 const SHARE: &[u8] = b"NOVOVM/research/hidden-continuity/rep4-share/v1";
 const BUNDLE: &[u8] = b"NOVOVM/research/hidden-continuity/rep4-share-bundle/v1";
-const EXCHANGE: &[u8] = b"NOVOVM/research/hidden-continuity/rep4-session/v2";
+const EXCHANGE: &[u8] = b"NOVOVM/research/hidden-continuity/rep4-session/v3";
 const RECEIPT: &[u8] = b"NOVOVM/research/hidden-continuity/rep4-admission/v1";
 const EPOCH: u64 = 1;
 type Words = [u64; 4];
@@ -320,6 +320,7 @@ impl Committee {
                     &input.request.old,
                     &bundle,
                     &input.request.epoch.to_be_bytes(),
+                    &delegation_message(input.fixture, input.payment, input.request)?,
                 ],
             ),
             new_bundles: std::array::from_fn(|role| new_shares[role].anchor()),
@@ -540,6 +541,32 @@ fn authenticated_two_payments_with_real_rep4() -> Result<()> {
             committee.approve(input, fault).map(drop)
         })?;
     }
+
+    for (not_before, expires) in [(2, 3), (0, 1), (0, 257)] {
+        let mut outside_window = first_private.clone();
+        outside_window.not_before = not_before;
+        outside_window.expires = expires;
+        authorize(&f, &first, &mut outside_window)?;
+        reject_joint(
+            &mut db,
+            &f,
+            &first,
+            &outside_window,
+            "authorization outside the canonical spend window",
+            |_| panic!("out-of-window authorization reached Rep4"),
+        )?;
+    }
+    let mut over_fee = first_private.clone();
+    over_fee.max_fee = FEE - 1;
+    authorize(&f, &first, &mut over_fee)?;
+    reject_joint(
+        &mut db,
+        &f,
+        &first,
+        &over_fee,
+        "fee exceeds controller authorization",
+        |_| panic!("fee above controller authorization reached Rep4"),
+    )?;
 
     let mut rewritten = first.clone();
     rewritten.outputs[0].envelope[1192] ^= 1;
