@@ -16,6 +16,48 @@ def binomial_tail(seats, limit, p):
                for k in range(limit+1, seats+1))
 
 
+def ticket_tail(total, bad, seats, limit):
+    """Sample distinct resource tickets, where one identity can own many."""
+    denominator = comb(total, seats)
+    return Fraction(
+        sum(comb(bad, k) * comb(total - bad, seats - k)
+            for k in range(limit + 1, seats + 1)),
+        denominator,
+    )
+
+
+def resource_seats(weights, seats, rng):
+    """Model only. Return owners of distinct tickets without materializing them."""
+    boundaries = list(accumulate(weights))
+    return [bisect_right(boundaries, ticket)
+            for ticket in rng.sample(range(boundaries[-1]), seats)]
+
+
+def check_resource_split(trials, seed):
+    # Keep the frozen ticket ranges identical while partitioning the same
+    # adversarial interval into one, four, or sixteen adjacent identity ranges.
+    total, bad = 1600, 160
+    for seats, limit in [(4, 1), (7, 2), (10, 3), (13, 4)]:
+        observed = {}
+        for identities in (1, 4, 16):
+            rng = Random(seed)
+            weights = [bad // identities] * identities + [15] * 96
+            counts = [
+                sum(owner < identities for owner in resource_seats(weights, seats, rng))
+                for _ in range(trials)
+            ]
+            if observed:
+                assert counts == observed["reference"]
+            else:
+                observed["reference"] = counts
+        exact = float(ticket_tail(total, bad, seats, limit))
+        sampled = sum(count > limit for count in observed["reference"]) / trials
+        deviation = (exact * (1 - exact) / trials)**0.5
+        assert abs(exact - sampled) <= 6 * deviation + 6 / trials
+        print(f"seats={seats} tolerates={limit} splits=1/4/16 exact={exact:.10g} "
+              f"simulated={sampled:.10g} iid_million={cumulative_risk(exact, 1000000):.10g}")
+
+
 def distinct_outcomes(buckets, without_replacement, seats=SEATS, limit=LIMIT):
     """Each bucket is (is_malicious, per_identity_weight, identity_count)."""
     original = sum(weight * count for _, weight, count in buckets)
@@ -57,8 +99,10 @@ def simulate(buckets, rule, draws, rng):
             malicious, weight = weighted[index]
             bad += malicious
             if without_replacement:
-                for index_after in range(index, len(cumulative)):
-                    cumulative[index_after] -= weight
+                cumulative = [
+                    end - weight if position >= index else end
+                    for position, end in enumerate(cumulative)
+                ]
         else:
             accepted += 1
             unsafe += bad > LIMIT
@@ -74,9 +118,13 @@ def main():
     parser.add_argument("--trials", type=int, default=20000)
     parser.add_argument("--seed", type=int, default=4672617)
     parser.add_argument("--attempts", type=int, nargs="+", default=[100, 10000])
+    parser.add_argument("--resource-seats", action="store_true")
     args = parser.parse_args()
     if args.trials <= 0 or min(args.attempts) <= 0:
         parser.error("trials and attempts must be positive")
+    if args.resource_seats:
+        check_resource_split(args.trials, args.seed)
+        return
     rng = Random(args.seed)
     print("p,bad_nodes,rule,abort,unsafe_unconditional,unsafe_given_accepted,"
           + ",".join(f"iid_{m},union_bound_{m}" for m in args.attempts)
