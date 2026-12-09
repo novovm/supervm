@@ -136,11 +136,16 @@ impl Challenges {
             return Err("invalid challenge deadline".into());
         }
         getrandom::getrandom(&mut claim.challenge).map_err(|_| "challenge RNG unavailable")?;
+        self.record_issued(claim, expires)?;
+        Ok(claim)
+    }
+
+    fn record_issued(&self, claim: Claim, expires: i64) -> rusqlite::Result<()> {
         self.0.execute(
             "INSERT INTO device_challenges(nonce, claim, expires) VALUES (?1, ?2, ?3)",
             rusqlite::params![claim.challenge, claim.digest(), expires],
         )?;
-        Ok(claim)
+        Ok(())
     }
 
     fn consume(
@@ -191,6 +196,21 @@ fn challenge_survives_restart_and_accepts_one_concurrent_submission() {
             .unwrap()
     };
     let sig = sign(claim);
+    let collision = Claim {
+        credential: [42; 32],
+        ..claim
+    };
+    assert!(db.record_issued(collision, 99).is_err());
+    assert!(
+        !db.consume(collision, 11, Some(&key), &sign(collision))
+            .unwrap()
+    );
+    let foreign = Claim {
+        chain: [99; 32],
+        ..claim
+    };
+    assert_ne!(consumption_id(foreign), consumption_id(claim));
+    assert!(!db.consume(foreign, 11, Some(&key), &sign(foreign)).unwrap());
     let other_task = Claim {
         task: [8; 32],
         ..claim
