@@ -247,7 +247,7 @@ mod multi_account {
         zero: &Opening,
         owner_sig: &[u8; ml_dsa_65::SIG_LEN],
         asset_sig: &[u8; ml_dsa_65::SIG_LEN],
-    ) -> Result<()> {
+    ) -> Result<[u8; 32]> {
         candidate.validate()?;
         if candidate.chain != default.chain
             || candidate.genesis != default.genesis
@@ -267,6 +267,16 @@ mod multi_account {
         }
         let tx =
             db.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(account) = tx
+            .query_row(
+                "SELECT account FROM account_opening_receipts WHERE intent = ?1",
+                [message.as_slice()],
+                |row| row.get::<_, [u8; 32]>(0),
+            )
+            .optional()?
+        {
+            return Ok(account);
+        }
         tx.execute(
             "INSERT INTO accounts VALUES (?1, ?2, ?3)",
             params![
@@ -275,8 +285,12 @@ mod multi_account {
                 candidate.encode()
             ],
         )?;
+        tx.execute(
+            "INSERT INTO account_opening_receipts VALUES (?1, ?2)",
+            params![message.as_slice(), candidate.account.as_slice()],
+        )?;
         tx.commit()?;
-        Ok(())
+        Ok(candidate.account)
     }
 
     #[test]
@@ -308,6 +322,12 @@ mod multi_account {
         let path = std::env::temp_dir().join(format!("nov-multi-{suffix:032x}.sqlite"));
         Ledger::initialize(&path, &default)?;
         let mut db = Ledger::open(&path)?;
+        db.0.execute_batch(
+            "CREATE TABLE account_opening_receipts (
+                intent BLOB PRIMARY KEY,
+                account BLOB NOT NULL UNIQUE REFERENCES accounts(account)
+            ) STRICT;",
+        )?;
         for index in [2u8, 3] {
             let (asset, asset_sk) = ml_dsa_65::KG::keygen_from_seed(&[index + 2; 32]);
             let mut candidate = State {
@@ -328,15 +348,30 @@ mod multi_account {
                 .is_err()
             );
             assert!(db.state(&candidate.alias).is_err());
-            open_account(
-                &mut db, &default, &owner, &candidate, &zero, &uca_sig, &asset_sig,
-            )?;
-            assert!(
-                open_account(
-                    &mut db, &default, &owner, &candidate, &zero, &uca_sig, &asset_sig
-                )
-                .is_err()
-            );
+            {
+                let barrier = std::sync::Barrier::new(2);
+                // Both entry points submit the same canonical signed intent.
+                let submit = || {
+                    let mut connection = Ledger::open(&path).unwrap();
+                    barrier.wait();
+                    open_account(
+                        &mut connection,
+                        &default,
+                        &owner,
+                        &candidate,
+                        &zero,
+                        &uca_sig,
+                        &asset_sig,
+                    )
+                    .unwrap()
+                };
+                std::thread::scope(|inner| {
+                    let one = inner.spawn(&submit);
+                    let two = inner.spawn(&submit);
+                    assert_eq!(one.join().unwrap(), candidate.account);
+                    assert_eq!(two.join().unwrap(), candidate.account);
+                });
+            }
             // Exercise the real signature check ahead of proof verification.
             let mut payment = Payment {
                 alias: candidate.alias,
@@ -380,6 +415,13 @@ mod multi_account {
             assert!(
                 db.update_key(&candidate.alias, Some(candidate.key), &authorized)
                     .is_err()
+            );
+            db = Ledger::open(&path)?;
+            assert_eq!(
+                open_account(
+                    &mut db, &default, &owner, &candidate, &zero, &uca_sig, &asset_sig
+                )?,
+                candidate.account,
             );
             let after = db.state(&candidate.alias)?;
             assert_eq!(
