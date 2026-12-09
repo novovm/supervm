@@ -375,6 +375,7 @@ struct FinalizedDevice<'a> {
     height: u64,
     credential: [u8; 32],
     epoch: u64,
+    purpose: u32,
     key: Option<&'a ml_dsa_65::PublicKey>,
 }
 
@@ -391,6 +392,7 @@ impl FinalizedDevice<'_> {
             && claim.parent == self.root
             && claim.credential == self.credential
             && claim.epoch == self.epoch
+            && claim.purpose == self.purpose
             && self.height < expires
             && verify_claim(claim, self.key, signature)
     }
@@ -418,14 +420,45 @@ fn finalized_authorization_model_rejects_revocation_rotation_and_expiry() {
         height: 10,
         credential: initial.credential,
         epoch: 1,
+        purpose: initial.purpose,
         key: Some(&old_key),
     };
     let initial_sig = old_secret
         .try_sign_with_seed(&[9; 32], &initial.digest(), DOMAIN)
         .unwrap();
     assert!(state.verify(initial, initial, 12, &initial_sig));
-    state.key = None;
-    assert!(!state.verify(initial, initial, 12, &initial_sig));
+    let chat = Claim {
+        purpose: 3,
+        challenge: [55; 32],
+        ..initial
+    };
+    let (chat_key, chat_secret) = ml_dsa_65::KG::keygen_from_seed(&[12; 32]);
+    let chat_signature = chat_secret
+        .try_sign_with_seed(&[9; 32], &chat.digest(), DOMAIN)
+        .unwrap();
+    let chat_state = FinalizedDevice {
+        purpose: chat.purpose,
+        key: Some(&chat_key),
+        ..state
+    };
+    assert!(!state.verify(chat, chat, 12, &chat_signature));
+    let mut consumed = std::collections::HashSet::new();
+    // One candidate block, two orders. Only the execution overlay is
+    // modified here. The durable finality index is a separate test.
+    for revoke_first in [false, true] {
+        consumed.clear();
+        state.key = Some(&old_key);
+        if revoke_first {
+            state.key = None;
+        }
+        if state.verify(initial, initial, 12, &initial_sig) {
+            assert!(consumed.insert(consumption_id(initial)));
+        }
+        state.key = None;
+        assert_eq!(consumed.contains(&consumption_id(initial)), !revoke_first);
+        assert!(!state.verify(initial, initial, 12, &initial_sig));
+        assert!(chat_state.verify(chat, chat, 12, &chat_signature));
+    }
     state.root = [12; 32];
     state.epoch = 2;
     state.key = Some(&new_key);
