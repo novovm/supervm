@@ -229,3 +229,174 @@ mod tests {
         result
     }
 }
+
+#[cfg(test)]
+mod multi_account {
+    use super::*;
+    use crate::account::Opening;
+    use fips204::traits::{KeyGen, Signer};
+
+    const OPEN: &[u8] = b"NOV/research/uca-additional-account/v1";
+
+    // Offline only. The owner key comes from the installed test UCA record.
+    fn open_account(
+        db: &mut Ledger,
+        default: &State,
+        owner: &ml_dsa_65::PublicKey,
+        candidate: &State,
+        zero: &Opening,
+        owner_sig: &[u8; ml_dsa_65::SIG_LEN],
+        asset_sig: &[u8; ml_dsa_65::SIG_LEN],
+    ) -> Result<()> {
+        candidate.validate()?;
+        if candidate.chain != default.chain
+            || candidate.genesis != default.genesis
+            || candidate.version != 0
+            || candidate.nonce != 0
+            || candidate.epoch != 1
+            || !candidate.active
+            || zero.amount != 0
+            || candidate.balance != candidate.opening_commitment(0, zero)
+        {
+            return Err("invalid additional account opening".into());
+        }
+        let message = digest(OPEN, &[&default.account, &candidate.parent()]);
+        let asset = ml_dsa_65::PublicKey::try_from_bytes(candidate.key)?;
+        if !owner.verify(&message, owner_sig, OPEN) || !asset.verify(&message, asset_sig, OPEN) {
+            return Err("opening requires both signatures".into());
+        }
+        let tx =
+            db.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO accounts VALUES (?1, ?2, ?3)",
+            params![
+                &candidate.alias[..],
+                &candidate.account[..],
+                candidate.encode()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn independently_signed_additional_accounts_and_rotation() -> Result<()> {
+        let (owner, owner_sk) = ml_dsa_65::KG::keygen_from_seed(&[1; 32]);
+        let (first, first_sk) = ml_dsa_65::KG::keygen_from_seed(&[2; 32]);
+        let mut default = State {
+            chain: 9,
+            genesis: [1; 32],
+            account: [2; 32],
+            alias: [b'1'; 20],
+            balance: [0; 64],
+            version: 0,
+            nonce: 0,
+            epoch: 1,
+            active: true,
+            key: first.into_bytes(),
+            change_owner: [3; 32],
+            vault_owner: [4; 32],
+            fee_policy: crate::nov_b2_relation::FeePolicy {
+                rate_bps: 20,
+                round_up: true,
+                minimum: 0,
+                maximum: 50,
+            },
+        };
+        default.balance = default.opening_commitment(0, &Opening::new(100)?);
+        let suffix = u128::from_be_bytes(crate::account::random()?);
+        let path = std::env::temp_dir().join(format!("nov-multi-{suffix:032x}.sqlite"));
+        Ledger::initialize(&path, &default)?;
+        let mut db = Ledger::open(&path)?;
+        for index in [2u8, 3] {
+            let (asset, asset_sk) = ml_dsa_65::KG::keygen_from_seed(&[index + 2; 32]);
+            let mut candidate = State {
+                account: [index + 20; 32],
+                alias: [b'0' + index; 20],
+                key: asset.into_bytes(),
+                ..default.clone()
+            };
+            let zero = Opening::new(0)?;
+            candidate.balance = candidate.opening_commitment(0, &zero);
+            let message = digest(OPEN, &[&default.account, &candidate.parent()]);
+            let uca_sig = owner_sk.try_sign_with_seed(&[6; 32], &message, OPEN)?;
+            let asset_sig = asset_sk.try_sign_with_seed(&[7; 32], &message, OPEN)?;
+            assert!(
+                open_account(
+                    &mut db, &default, &owner, &candidate, &zero, &uca_sig, &uca_sig
+                )
+                .is_err()
+            );
+            assert!(db.state(&candidate.alias).is_err());
+            open_account(
+                &mut db, &default, &owner, &candidate, &zero, &uca_sig, &asset_sig,
+            )?;
+            assert!(
+                open_account(
+                    &mut db, &default, &owner, &candidate, &zero, &uca_sig, &asset_sig
+                )
+                .is_err()
+            );
+            // Exercise the real signature check ahead of proof verification.
+            let mut payment = Payment {
+                alias: candidate.alias,
+                parent: candidate.parent(),
+                version: 0,
+                nonce: 0,
+                epoch: 1,
+                old: candidate.balance,
+                new: [42; 64],
+                outputs: std::array::from_fn(|index| {
+                    let mut envelope: crate::recovery::Envelope =
+                        [0; std::mem::size_of::<crate::recovery::Envelope>()];
+                    envelope[..crate::recovery::HEADER.len()]
+                        .copy_from_slice(crate::recovery::HEADER);
+                    crate::account::Output {
+                        commitment: [index as u8 + 1; 32],
+                        envelope,
+                    }
+                }),
+                signature: [0; ml_dsa_65::SIG_LEN],
+                proof: Vec::new(),
+            };
+            for wrong in [&first_sk, &owner_sk] {
+                payment.sign(wrong)?;
+                let result = db.submit(&payment);
+                assert!(
+                    matches!(result, Err(error) if error.to_string() == "invalid account signature")
+                );
+            }
+            assert_eq!(db.state(&candidate.alias)?.parent(), candidate.parent());
+            let (next, _) = ml_dsa_65::KG::keygen_from_seed(&[index + 8; 32]);
+            let next = next.into_bytes();
+            let control = control_message(&candidate, Some(&next));
+            let unauthorized = owner_sk.try_sign_with_seed(&[8; 32], &control, CONTROL_DOMAIN)?;
+            assert!(
+                db.update_key(&candidate.alias, Some(next), &unauthorized)
+                    .is_err()
+            );
+            let authorized = asset_sk.try_sign_with_seed(&[9; 32], &control, CONTROL_DOMAIN)?;
+            db.update_key(&candidate.alias, Some(next), &authorized)?;
+            assert!(
+                db.update_key(&candidate.alias, Some(candidate.key), &authorized)
+                    .is_err()
+            );
+            let after = db.state(&candidate.alias)?;
+            assert_eq!(
+                (after.account, after.balance, after.nonce, after.epoch),
+                (candidate.account, candidate.balance, candidate.nonce, 2)
+            );
+            assert_eq!(db.state(&default.alias)?.parent(), default.parent());
+        }
+        drop(db);
+        let db = Ledger::open(&path)?;
+        assert_eq!(
+            db.0.query_row("SELECT count(*) FROM accounts", [], |row| row
+                .get::<_, u64>(0))?,
+            3
+        );
+        drop(db);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+}
