@@ -217,3 +217,111 @@ fn challenge_survives_restart_and_accepts_one_concurrent_submission() {
     drop(db);
     std::fs::remove_file(path).unwrap();
 }
+
+/// Publish only this identifier. A verifier-generated random challenge is
+/// required; the credential and task are kept inside the hash preimage.
+fn consumption_id(claim: Claim) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"NOV/research/device-consumption/v1");
+    hash.update(claim.chain);
+    hash.update(claim.audience);
+    hash.update(claim.challenge);
+    hash.update(claim.credential);
+    hash.update(claim.task);
+    hash.finalize().into()
+}
+
+/// Test model for ordered, already authenticated finality input.
+struct FinalizedConsumption(rusqlite::Connection);
+
+impl FinalizedConsumption {
+    fn open(path: &std::path::Path) -> rusqlite::Result<Self> {
+        let db = rusqlite::Connection::open(path)?;
+        db.execute_batch(
+            "PRAGMA synchronous=FULL;
+            CREATE TABLE IF NOT EXISTS finalized_tip (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=0),
+                height INTEGER NOT NULL, root BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS finalized_consumption (id BLOB PRIMARY KEY)",
+        )?;
+        Ok(Self(db))
+    }
+
+    fn apply(
+        &mut self,
+        height: i64,
+        parent: [u8; 32],
+        root: [u8; 32],
+        ids: &[[u8; 32]],
+    ) -> rusqlite::Result<bool> {
+        let tx = self
+            .0
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "UPDATE finalized_tip SET height=?1, root=?2
+            WHERE singleton=0 AND height=?1-1 AND root=?3",
+            rusqlite::params![height, root, parent],
+        )? != 1
+        {
+            return Ok(false);
+        }
+        for id in ids {
+            if tx.execute(
+                "INSERT INTO finalized_consumption VALUES (?1)
+                ON CONFLICT(id) DO NOTHING",
+                [id],
+            )? != 1
+            {
+                return Ok(false);
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+}
+
+#[test]
+fn separate_replicas_reject_finalized_replay_and_conflicting_parent() {
+    let mut suffix = [0u8; 16];
+    getrandom::getrandom(&mut suffix).unwrap();
+    let prefix = format!("nov-finality-{:032x}", u128::from_be_bytes(suffix));
+    let paths = ["a", "b"].map(|name| std::env::temp_dir().join(format!("{prefix}-{name}.sqlite")));
+    let claim = Claim {
+        chain: [1; 32],
+        parent: [2; 32],
+        credential: [3; 32],
+        audience: [4; 32],
+        challenge: [5; 32],
+        manifest: [6; 32],
+        task: [7; 32],
+        epoch: 1,
+        purpose: 2,
+        protocol: 3,
+    };
+    let id = consumption_id(claim);
+    let fresh = consumption_id(Claim {
+        challenge: [8; 32],
+        ..claim
+    });
+    assert_ne!(id, fresh);
+    let mut a = FinalizedConsumption::open(&paths[0]).unwrap();
+    let mut b = FinalizedConsumption::open(&paths[1]).unwrap();
+    for replica in [&mut a, &mut b] {
+        replica
+            .0
+            .execute("INSERT INTO finalized_tip VALUES (0, 1, ?1)", [[2u8; 32]])
+            .unwrap();
+        assert!(replica.apply(2, [2; 32], [3; 32], &[id]).unwrap());
+    }
+    drop(b);
+    let mut b = FinalizedConsumption::open(&paths[1]).unwrap();
+    for replica in [&mut a, &mut b] {
+        assert!(!replica.apply(3, [2; 32], [4; 32], &[fresh]).unwrap());
+        assert!(!replica.apply(3, [3; 32], [4; 32], &[fresh, id]).unwrap());
+        assert!(replica.apply(3, [3; 32], [5; 32], &[fresh]).unwrap());
+    }
+    drop((a, b));
+    for path in paths {
+        std::fs::remove_file(path).unwrap();
+    }
+}
