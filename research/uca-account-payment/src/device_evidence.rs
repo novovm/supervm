@@ -219,15 +219,15 @@ fn challenge_survives_restart_and_accepts_one_concurrent_submission() {
 }
 
 /// Publish only this identifier. A verifier-generated random challenge is
-/// required; the credential and task are kept inside the hash preimage.
+/// required. Task and credential are bound by the signed claim.
 fn consumption_id(claim: Claim) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"NOV/research/device-consumption/v1");
+    hash.update(b"NOV/research/device-consumption/v2");
     hash.update(claim.chain);
     hash.update(claim.audience);
     hash.update(claim.challenge);
-    hash.update(claim.credential);
-    hash.update(claim.task);
+    hash.update(claim.purpose.to_be_bytes());
+    hash.update(claim.protocol.to_be_bytes());
     hash.finalize().into()
 }
 
@@ -299,6 +299,28 @@ fn separate_replicas_reject_finalized_replay_and_conflicting_parent() {
         protocol: 3,
     };
     let id = consumption_id(claim);
+    assert_eq!(
+        id,
+        consumption_id(Claim {
+            credential: [42; 32],
+            task: [43; 32],
+            ..claim
+        })
+    );
+    assert_ne!(
+        id,
+        consumption_id(Claim {
+            audience: [42; 32],
+            ..claim
+        })
+    );
+    assert_ne!(
+        id,
+        consumption_id(Claim {
+            protocol: 42,
+            ..claim
+        })
+    );
     let fresh = consumption_id(Claim {
         challenge: [8; 32],
         ..claim
@@ -324,4 +346,81 @@ fn separate_replicas_reject_finalized_replay_and_conflicting_parent() {
     for path in paths {
         std::fs::remove_file(path).unwrap();
     }
+}
+
+// Test snapshot resolved independently of the submitted claim.
+struct FinalizedDevice<'a> {
+    chain: [u8; 32],
+    root: [u8; 32],
+    height: u64,
+    credential: [u8; 32],
+    epoch: u64,
+    key: Option<&'a ml_dsa_65::PublicKey>,
+}
+
+impl FinalizedDevice<'_> {
+    fn verify(
+        &self,
+        claim: Claim,
+        issued: Claim,
+        expires: u64,
+        signature: &[u8; ml_dsa_65::SIG_LEN],
+    ) -> bool {
+        claim.digest() == issued.digest()
+            && claim.chain == self.chain
+            && claim.parent == self.root
+            && claim.credential == self.credential
+            && claim.epoch == self.epoch
+            && self.height < expires
+            && verify_claim(claim, self.key, signature)
+    }
+}
+
+#[test]
+fn finalized_authorization_model_rejects_revocation_rotation_and_expiry() {
+    let (old_key, old_secret) = ml_dsa_65::KG::keygen_from_seed(&[10; 32]);
+    let (new_key, new_secret) = ml_dsa_65::KG::keygen_from_seed(&[11; 32]);
+    let initial = Claim {
+        chain: [1; 32],
+        parent: [2; 32],
+        credential: [3; 32],
+        audience: [4; 32],
+        challenge: [5; 32],
+        manifest: [6; 32],
+        task: [7; 32],
+        epoch: 1,
+        purpose: 2,
+        protocol: 3,
+    };
+    let mut state = FinalizedDevice {
+        chain: initial.chain,
+        root: initial.parent,
+        height: 10,
+        credential: initial.credential,
+        epoch: 1,
+        key: Some(&old_key),
+    };
+    let initial_sig = old_secret
+        .try_sign_with_seed(&[9; 32], &initial.digest(), DOMAIN)
+        .unwrap();
+    assert!(state.verify(initial, initial, 12, &initial_sig));
+    state.key = None;
+    assert!(!state.verify(initial, initial, 12, &initial_sig));
+    state.root = [12; 32];
+    state.epoch = 2;
+    state.key = Some(&new_key);
+    let refreshed = Claim {
+        parent: state.root,
+        epoch: state.epoch,
+        challenge: [13; 32],
+        ..initial
+    };
+    let refreshed_sig = new_secret
+        .try_sign_with_seed(&[9; 32], &refreshed.digest(), DOMAIN)
+        .unwrap();
+    assert!(!state.verify(initial, initial, 12, &initial_sig));
+    assert!(!state.verify(refreshed, initial, 12, &refreshed_sig));
+    assert!(state.verify(refreshed, refreshed, 12, &refreshed_sig));
+    state.height = 12;
+    assert!(!state.verify(refreshed, refreshed, 12, &refreshed_sig));
 }
