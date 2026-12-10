@@ -16,6 +16,8 @@ use anyhow::{ensure, Context, Result};
 use novovm_exec::uca_spend::{AssetSpendVerifierV3, SignatureCheckedAssetSpendV3};
 use novovm_protocol::native_query::AccountId;
 pub use novovm_protocol::private_nov::{PrivateNovNoteOpeningV2, PrivateNovOutputV1};
+use novovm_protocol::uca_number::ProofPositionV2;
+use novovm_protocol::uca_receiving_number::{UcaAssetAccountNumberV1, UcaReceivingNumberV2};
 use novovm_protocol::uca_spend::{spend_key_ref_v1, NATIVE_NOV_ASSET};
 pub use novovm_protocol::uca_spend::{
     AssetSpendAuthorityV3, AssetSpendIntentV3, SignedAssetSpendV3,
@@ -25,6 +27,41 @@ pub use novovm_protocol::uca_spend::{
 pub mod native;
 
 const BASE_UNITS_PER_NOV: u128 = 1_000_000_000;
+
+/// Locally decoded positions. Callers must authenticate the corresponding records separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetAccountLocator {
+    Default(UcaReceivingNumberV2),
+    Additional(UcaAssetAccountNumberV1),
+}
+
+impl std::str::FromStr for AssetAccountLocator {
+    type Err = anyhow::Error;
+
+    fn from_str(number: &str) -> Result<Self> {
+        if number.starts_with('4') {
+            Ok(Self::Additional(number.parse()?))
+        } else {
+            Ok(Self::Default(number.parse()?))
+        }
+    }
+}
+
+impl AssetAccountLocator {
+    pub fn identity_position(self) -> ProofPositionV2 {
+        match self {
+            Self::Default(number) => number.identity(),
+            Self::Additional(number) => number.identity(),
+        }
+    }
+
+    pub fn opening_position(self) -> ProofPositionV2 {
+        match self {
+            Self::Default(number) => number.receiving(),
+            Self::Additional(number) => number.opening(),
+        }
+    }
+}
 
 /// Exact parsing without binary floats, exponents, signs or locale separators.
 pub fn parse_nov_decimal(value: &str) -> Result<u128> {

@@ -1,5 +1,4 @@
-use crate::{parse_nov_decimal, AssetSpendAuthorityV3, TransferRequest};
-use novovm_protocol::uca_receiving_number::{UcaAssetAccountNumberV1, UcaReceivingNumberV2};
+use crate::{parse_nov_decimal, AssetAccountLocator, AssetSpendAuthorityV3, TransferRequest};
 use novovm_sdk_mobile_ffi::Buffer;
 use serde::Deserialize;
 use serde_json::json;
@@ -41,17 +40,11 @@ fn execute(bytes: &[u8]) -> Option<Vec<u8>> {
             json!({"result":"amount", "base_units":parse_nov_decimal(&nov).ok()?.to_string()})
         }
         Request::ParseAssetAccount { number } => {
-            let (identity, opening) = if let Ok(account) = number.parse::<UcaAssetAccountNumberV1>()
-            {
-                (account.identity(), account.opening())
-            } else {
-                let account = number.parse::<UcaReceivingNumberV2>().ok()?;
-                (account.identity(), account.receiving())
-            };
+            let locator: AssetAccountLocator = number.parse().ok()?;
             json!({
                 "result": "asset_account_locator",
-                "identity_position": identity.to_string(),
-                "opening_position": opening.to_string()
+                "identity_position": locator.identity_position().to_string(),
+                "opening_position": locator.opening_position().to_string()
             })
         }
         Request::PrepareTransfer {
