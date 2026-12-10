@@ -1,4 +1,5 @@
 use crate::{parse_nov_decimal, AssetSpendAuthorityV3, TransferRequest};
+use novovm_protocol::uca_receiving_number::{UcaAssetAccountNumberV1, UcaReceivingNumberV2};
 use novovm_sdk_mobile_ffi::Buffer;
 use serde::Deserialize;
 use serde_json::json;
@@ -25,6 +26,9 @@ enum Request {
     ParseAmount {
         nov: String,
     },
+    ParseAssetAccount {
+        number: String,
+    },
     PrepareTransfer {
         payment: RequestTransfer,
         public_key: Vec<u8>,
@@ -35,6 +39,20 @@ fn execute(bytes: &[u8]) -> Option<Vec<u8>> {
     let reply = match serde_json::from_slice(bytes).ok()? {
         Request::ParseAmount { nov } => {
             json!({"result":"amount", "base_units":parse_nov_decimal(&nov).ok()?.to_string()})
+        }
+        Request::ParseAssetAccount { number } => {
+            let (identity, opening) = if let Ok(account) = number.parse::<UcaAssetAccountNumberV1>()
+            {
+                (account.identity(), account.opening())
+            } else {
+                let account = number.parse::<UcaReceivingNumberV2>().ok()?;
+                (account.identity(), account.receiving())
+            };
+            json!({
+                "result": "asset_account_locator",
+                "identity_position": identity.to_string(),
+                "opening_position": opening.to_string()
+            })
         }
         Request::PrepareTransfer {
             payment,
@@ -59,6 +77,30 @@ fn execute(bytes: &[u8]) -> Option<Vec<u8>> {
         }
     };
     serde_json::to_vec(&reply).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_default_and_additional_asset_account_locators() {
+        for (number, position) in [("301100301101", "301101"), ("406301100301121", "301121")] {
+            let request = json!({"operation": "parse_asset_account", "number": number});
+            let reply = execute(&serde_json::to_vec(&request).unwrap()).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&reply).unwrap(),
+                json!({
+                    "result": "asset_account_locator",
+                    "identity_position": "301100",
+                    "opening_position": position
+                })
+            );
+        }
+        assert!(
+            execute(br#"{"operation":"parse_asset_account","number":"301100301121"}"#).is_none()
+        );
+    }
 }
 
 #[no_mangle]
