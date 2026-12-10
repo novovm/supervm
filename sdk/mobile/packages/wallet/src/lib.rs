@@ -8,8 +8,9 @@ pub use private_payment::{
     PrivateNovProofPaths,
 };
 pub use private_recovery::{
-    prepare_private_note, recover_private_note, ExpectedNovRecipientAuthority, NovNoteViewingKeyV1,
-    NovViewingKeyClaimV2, PreparedPrivateNote, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V2,
+    prepare_private_note, recover_private_note, verify_receiving_viewing_key,
+    ExpectedNovRecipientAuthority, NovNoteViewingKeyV1, NovViewingKeyClaimV2, PreparedPrivateNote,
+    SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V2,
 };
 
 use anyhow::{ensure, Context, Result};

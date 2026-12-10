@@ -192,14 +192,13 @@ pub struct SignedNovViewingKey<'a> {
     pub signature: &'a [u8],
 }
 
-/// Authenticate the receiving account's viewing key before encrypting. The
-/// wallet generates a fresh secret blinding value for every output.
-pub fn prepare_private_note(
+/// Verify a recipient's viewing key under the current certified controller.
+/// This check can be used independently of amount selection and note creation.
+pub fn verify_receiving_viewing_key(
     verifier: &MldsaRuntime,
     expected: &ExpectedNovRecipientAuthority<'_>,
     recipient: &SignedNovViewingKey<'_>,
-    amount: u128,
-) -> Result<PreparedPrivateNote> {
+) -> Result<[u8; 32]> {
     let claim = recipient.claim;
     ensure!(
         verifier.parameters() == AoemMldsaParameterSet::MlDsa65
@@ -217,6 +216,19 @@ pub fn prepare_private_note(
         NOV_VIEWING_KEY_CONTEXT_V2,
         recipient.signature,
     )?;
+    Ok(claim.viewing_public_key)
+}
+
+/// Authenticate the receiving account's viewing key before encrypting. The
+/// wallet generates a fresh secret blinding value for every output.
+pub fn prepare_private_note(
+    verifier: &MldsaRuntime,
+    expected: &ExpectedNovRecipientAuthority<'_>,
+    recipient: &SignedNovViewingKey<'_>,
+    amount: u128,
+) -> Result<PreparedPrivateNote> {
+    let viewing_key = verify_receiving_viewing_key(verifier, expected, recipient)?;
+    let claim = recipient.claim;
     let aad = recovery_scope(claim.chain_id, &claim.genesis)?;
     let mut blind = Zeroizing::new([0; 32]);
     OsRng.try_fill_bytes(blind.as_mut())?;
@@ -227,7 +239,7 @@ pub fn prepare_private_note(
     plaintext[33..49].copy_from_slice(&amount.to_be_bytes());
     plaintext[49..].copy_from_slice(blind.as_ref());
 
-    let recovery_ciphertext = seal_note(claim.viewing_public_key, &plaintext, &aad)?;
+    let recovery_ciphertext = seal_note(viewing_key, &plaintext, &aad)?;
     let opening = PrivateNovNoteOpeningV2 {
         owner: claim.account.clone(),
         amount,

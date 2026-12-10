@@ -128,6 +128,28 @@ pub mod native_client {
 
 pub const ABI_VERSION: u32 = 1;
 
+/// Compute the default account locator for a canonical UCA identity number.
+/// Use the installed authority to verify that the account was finalized.
+pub fn default_asset_account_locator(identity_number: &str) -> Result<UcaReceivingNumberV2> {
+    let identity: ProofPositionV2 = identity_number.parse()?;
+    let number = UcaReceivingNumberV2::for_enrollment(identity.transaction());
+    ensure!(
+        number.identity() == identity,
+        "expected a UCA identity position"
+    );
+    Ok(number)
+}
+
+#[cfg(test)]
+#[test]
+fn default_asset_locator_requires_an_identity_position() {
+    assert_eq!(
+        default_asset_account_locator("301100").unwrap().to_string(),
+        "301100301101"
+    );
+    assert!(default_asset_account_locator("301101").is_err());
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrationRequest {
