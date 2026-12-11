@@ -275,7 +275,11 @@ impl ProductRelayPipelineV1 {
                         progressed |= self.read_plaintext()?;
                         frame = self.take_frame()?;
                         if count == 0 && frame.is_none() {
-                            bail!("relay TLS stream closed");
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "relay TLS stream closed",
+                            )
+                            .into());
                         }
                     }
                     Err(error)
@@ -420,7 +424,11 @@ impl ProductRelayPipelineV1 {
             RelayClientFrameV1::Close => {
                 self.closed = true;
                 if !self.pending.is_empty() {
-                    bail!("relay closed with unresolved forward obligations");
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "relay closed with unresolved forward obligations",
+                    )
+                    .into());
                 }
                 Ok(Some(PipelineProgress::Event(Box::new(
                     ProductRelayClientEventV1::Closed,

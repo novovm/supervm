@@ -657,16 +657,29 @@ async fn real_relay_disconnect_is_error_not_authenticated_eof() {
         Arc::new(AtomicBool::new(false)),
     )
     .await;
-    fixture.stop();
-    let mut a = [0];
-    let mut b = [0];
+    let payload = vec![0x5a; 32 * RELAY_BYTE_STREAM_QUEUE_BYTES_V1];
+    let send_progress = left.completion();
+    let mut prefix = [0; 64];
     let (left_result, right_result) = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::join!(left.read(&mut a), right.read(&mut b))
+        tokio::join!(left.write_all(&payload), async {
+            right.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(prefix, payload[..prefix.len()]);
+            assert!(send_progress.shared.state().written < payload.len() as u64);
+            fixture.stop();
+            let mut remainder = Vec::new();
+            right.read_to_end(&mut remainder).await
+        })
     })
     .await
-    .expect("relay disconnect remained pending");
-    assert!(left_result.is_err());
-    assert!(right_result.is_err());
+    .expect("relay disconnect left an in-flight transfer pending");
+    assert_eq!(
+        left_result.unwrap_err().kind(),
+        io::ErrorKind::ConnectionReset
+    );
+    assert_eq!(
+        right_result.unwrap_err().kind(),
+        io::ErrorKind::ConnectionReset
+    );
     drop((left, right));
     workers.failed().await;
 }

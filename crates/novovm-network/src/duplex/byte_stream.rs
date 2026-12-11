@@ -105,6 +105,25 @@ impl Failure {
             reason: "relay byte stream cancelled",
         }
     }
+    fn disconnected() -> Self {
+        Self {
+            kind: io::ErrorKind::ConnectionReset,
+            reason: "relay disconnected before authenticated stream completion",
+        }
+    }
+    fn from_pipeline(error: anyhow::Error) -> Self {
+        if error.downcast_ref::<io::Error>().is_some_and(|cause| {
+            matches!(
+                cause.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+            )
+        }) {
+            return Self::disconnected();
+        }
+        Self::protocol("relay byte-stream transport failed")
+    }
     fn deadline() -> Self {
         Self {
             kind: io::ErrorKind::TimedOut,
@@ -734,7 +753,7 @@ fn run_worker(
         let mut progressed =
             match relay
                 .poll()
-                .map_err(|_| Failure::protocol("relay byte-stream transport failed"))?
+                .map_err(Failure::from_pipeline)?
             {
                 PipelineProgress::Event(event) => {
                     match *event {
@@ -815,9 +834,7 @@ fn run_worker(
                         }
                         ProductRelayClientEventV1::HeartbeatAck => {}
                         ProductRelayClientEventV1::Closed => {
-                            return Err(Failure::protocol(
-                                "relay byte-stream unauthenticated relay EOF",
-                            ))
+                            return Err(Failure::disconnected());
                         }
                     }
                     true
