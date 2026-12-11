@@ -1,4 +1,4 @@
-import { AcodeAllowance } from './quota';
+import { AcodeAllowance, allowanceDevices } from './quota';
 import { z } from 'zod';
 import path from 'node:path';
 import { CodexProfile } from './codex/process';
@@ -28,7 +28,8 @@ export function enginesFor(config: z.infer<typeof Configuration>): Engines {
       controls: cachedControls(() => discoverCodexMetadata(config.directory, profile)) };
   }
   const claude = config.claude || (!config.codex ? { models: config.models, executable: config.executable } : undefined);
-  if (config.acodeAllowance && !config.peers.some(peer => peer.id === config.acodeAllowance!.peerId)) throw Error('Acode allowance requires an existing authenticated peer');
+  if (config.acodeAllowance && allowanceDevices(config.acodeAllowance).some(device =>
+    !config.peers.some(peer => peer.id === device.peerId))) throw Error('Acode allowance requires an existing authenticated peer');
   if (claude) {
     const controls = cachedControls(() => discoverClaudeControls(config.directory, claude.models, claude.executable));
     engines.claude = { allowance: config.acodeAllowance, models: claude.models ?? [], run: claudeEngine(config.directory, claude.executable), controls,

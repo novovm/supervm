@@ -6,12 +6,18 @@ import { saveJson } from './storage';
 import { NodeId, OwnQuota, TokenCounts, id } from './protocol';
 
 const count = z.number().int().nonnegative().safe();
-const entitlement = z.object({ planTokens: count.positive(), resetAnchor: z.string().datetime() }).strict();
-export const AcodeAllowance = z.object({
+const entitlement = z.object({ planTokens: count.positive(), resetAnchor: z.string().datetime().optional() }).strict();
+const device = z.object({
   peerId: z.string().min(1).max(200), nodeId: NodeId,
-  windows: z.object({ session: entitlement, week: entitlement }).strict().optional(),
 }).strict();
+const windows = z.object({ session: entitlement, week: entitlement }).strict().optional();
+export const AcodeAllowance = z.union([
+  device.extend({ windows }),
+  z.object({ devices: z.array(device).min(1).max(3).refine(rows =>
+    new Set(rows.map(row => row.nodeId)).size === rows.length, 'Duplicate Acode device'), windows }).strict(),
+]);
 export type AcodeAllowance = z.infer<typeof AcodeAllowance>;
+export const allowanceDevices = (policy: AcodeAllowance) => 'devices' in policy ? policy.devices : [policy];
 const periods = { session: 5 * 3600000, week: 7 * 24 * 3600000 };
 const Identity = z.object({ peerId: z.string().min(1).max(200), nodeId: NodeId.nullable() }).strict();
 type Identity = z.infer<typeof Identity>;
@@ -43,9 +49,13 @@ export class QuotaStore {
   private queue: Promise<unknown> = Promise.resolve();
   private failed = false;
   constructor(private directory: string, private allowance?: AcodeAllowance, private now = Date.now) {}
+  private hasDevice(peerId: string, nodeId?: string) {
+    return this.allowance && allowanceDevices(this.allowance).some(row => row.peerId === peerId && row.nodeId === nodeId);
+  }
   private window(key: keyof typeof periods, now: number, entries: z.infer<typeof Entry>[]) {
     const config = this.allowance!.windows![key];
-    const period = periods[key], anchor = this.state.resets?.[key]?.resetsAt ?? Date.parse(config.resetAnchor);
+    const period = periods[key], anchor = this.state.resets?.[key]?.resetsAt ?? (config.resetAnchor && Date.parse(config.resetAnchor));
+    if (typeof anchor !== 'number') return;
     const start = anchor + Math.floor((now - anchor) / period) * period;
     const end = start + period;
     const limit = Math.floor(config.planTokens / 3);
@@ -62,9 +72,10 @@ export class QuotaStore {
     } };
   }
   private shareState(peerId: string, nodeId?: string) {
-    if (this.allowance?.peerId !== peerId || this.allowance.nodeId !== nodeId || !this.allowance.windows) return;
+    if (!this.hasDevice(peerId, nodeId) || !this.allowance?.windows) return;
     const entries = this.state.entries.filter(entry => entry.peerId === peerId && entry.nodeId === nodeId);
     const now = this.now(), session = this.window('session', now, entries), week = this.window('week', now, entries);
+    if (!session || !week) return;
     return { session, week, active: entries.some(entry => entry.active), observedAt: new Date(now).toISOString() };
   }
   share(peerId: string, nodeId?: string) {
@@ -73,7 +84,7 @@ export class QuotaStore {
     return { session: state.session.receipt, week: state.week.receipt, observedAt: state.observedAt };
   }
   assertShare(peerId: string, nodeId?: string, admitting = false) {
-    if (this.allowance?.peerId !== peerId || this.allowance.nodeId !== nodeId) return;
+    if (!this.hasDevice(peerId, nodeId)) return;
     const state = this.shareState(peerId, nodeId);
     if (!state || state.week.unsettled || state.session.unsettled) throw Error('503 Acode plan allowance unconfirmed');
     if (state.week.exhausted || state.session.exhausted) throw Error('429 Acode plan allowance exhausted');

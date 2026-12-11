@@ -4,7 +4,7 @@ import { mkdtemp, rm, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { QuotaStore } from '../quota';
+import { AcodeAllowance, QuotaStore } from '../quota';
 import { quotaAdminRequest } from '../quota-admin';
 import { Application } from '../application';
 import { ClaudeUsage, readClaudePlan, modelTokenCounts } from '../claude-usage';
@@ -13,6 +13,29 @@ import { OwnUsage, type TaskInput } from '../protocol';
 const node = (letter: string) => 'novovm-mldsa65:' + letter.repeat(64);
 const b = node('b'), c = node('c'), projectId = 'a'.repeat(64);
 const counts = { input: 20, output: 5, cacheRead: 30, cacheWrite: 10 };
+test('one service can allocate three distinct Acode devices independently', async t => {
+  const devices = [b, c, node('d')].map(nodeId => ({peerId: 'shared', nodeId}));
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-three-devices-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const window = {planTokens: 30};
+  const policy = AcodeAllowance.parse({devices, windows: {session: window, week: window}});
+  assert.equal(AcodeAllowance.safeParse({devices: [...devices, {peerId:'shared', nodeId:node('e')}]}).success, false);
+  assert.equal(AcodeAllowance.safeParse({devices: [devices[0], devices[0]]}).success, false);
+  const meter = new QuotaStore(root, policy);
+  await meter.load();
+  assert.equal(meter.share('shared',b), undefined);
+  const reset = new Date(Date.now()+3600000).toISOString();
+  await meter.plan({source:'claude-sdk/get_usage', available:true, observedAt:new Date().toISOString(),
+    windows:['five_hour','seven_day'].map(name => ({name,usedPercent:85,resetsAt:reset}))});
+  assert.equal(meter.share('shared',b)?.session.resetsAt, reset);
+  for (const [i, device] of devices.entries()) {
+    const taskId = randomUUID();
+    await meter.admit(device.peerId, device.nodeId, taskId);
+    await meter.observe(taskId, {input: i+1, output:0, cacheRead:0, cacheWrite:0}, true);
+    await meter.finish(taskId);
+  }
+  assert.deepEqual(devices.map(device => meter.share(device.peerId,device.nodeId)?.week.usedPercent), [10,20,30]);
+});
 const owner = { peerId: 'shared', nodeId: b };
 const task = (): TaskInput => ({ id: randomUUID(), sessionId: randomUUID(), projectId, engine: 'claude', prompt: 'Usage protocol fixture, not inference', model: 'fixture', mode: 'develop', workerNodeId: b });
 
