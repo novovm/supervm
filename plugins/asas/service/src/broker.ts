@@ -25,7 +25,7 @@ export type EngineContext = { input: TaskInput; session: Session; signal: AbortS
   usage?: (counts: TokenCounts, final: boolean, cumulative?: TokenCounts) => Promise<void>; plan?: (snapshot: PlanSnapshot) => Promise<void> };
 export type Engine = (context: EngineContext) => Promise<void>;
 export type Engines = Partial<Record<EngineName, {
-  models: string[]; run: Engine; controls?: ControlProvider; admissionControls?: () => Promise<EngineControls>;
+  models: string[]; offered?: () => Promise<string[]>; confirm?: (model: string, effort?: 'low'|'medium'|'high'|'xhigh'|'max') => Promise<{ model: string; resolvedModel: string; effort: string | null }>; run: Engine; controls?: ControlProvider; admissionControls?: () => Promise<EngineControls>;
 }>>;
 const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const EVENT_PAGE_MAX_BYTES = 900_000;
@@ -87,7 +87,9 @@ export class Broker extends EventEmitter {
       const input = attachments ? { ...body, attachmentSha256: fingerprint(attachments) } : body;
       if (input.workerNodeId !== peer.nodeId || (input.toolContract?.tools.some(name => name.startsWith('skills_')) && !peer.nodeId)) throw Error('403 authenticated worker identity required; body cannot select another B node');
       const engine = this.engines[input.engine];
-      if (!peer.projects.includes(input.projectId) || !engine?.models.includes(input.model)) throw Error('403 project, engine or model not authorized');
+      if (!peer.projects.includes(input.projectId) || !engine) throw Error('403 project or engine not authorized');
+      const offered = engine.offered ? await engine.offered() : engine.models;
+      if (!offered.includes(input.model)) throw Error('403 project, engine or model not authorized');
       const prior = this.tasks.get(input.id);
       if (prior) {
         this.get(peer, input.id);
@@ -95,7 +97,7 @@ export class Broker extends EventEmitter {
         if (fingerprint(original) !== fingerprint(input)) throw Error('409 task identity reused with different input');
         return prior;
       }
-      if (input.claudeAgents?.some(agent => agent.model && agent.model !== 'inherit' && !engine.models.includes(agent.model)))
+      if (input.claudeAgents?.some(agent => agent.model && agent.model !== 'inherit' && !offered.includes(agent.model)))
         throw Error('403 requested Claude subagent model not authorized');
       if (input.reasoningEffort || input.enginePermissionMode === 'auto') {
         const controls = EngineControls.parse(await (engine.admissionControls ?? engine.controls)?.()).models[input.model];

@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { readFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { Query, Options } from '@anthropic-ai/claude-agent-sdk' with { 'resolution-mode': 'import' };
@@ -32,10 +33,10 @@ export const isolatedClaudeOptions = (cwd: string, executable?: string): Options
 });
 
 export async function readClaudeControls(stream: Pick<Query, 'supportedModels' | 'setModel' | 'setPermissionMode'>,
-  models: string[]): Promise<EngineControls> {
+  models: string[] | undefined): Promise<EngineControls> {
   const native = await stream.supportedModels(), result: EngineControls = { version: 1, models: {} };
   const catalog: NonNullable<EngineControls['catalog']> = [];
-  for (const model of models) {
+  for (const model of models ?? [...new Set(native.map(item => item.value))]) {
     const row = native.find(row => row.value === model || row.resolvedModel === model);
     if (!row) continue;
     catalog.push({ id: model, label: row.displayName?.trim().slice(0, 200) || row.resolvedModel?.slice(0, 200) || model,
@@ -55,7 +56,7 @@ export async function readClaudeControls(stream: Pick<Query, 'supportedModels' |
   return EngineControls.parse({ ...result, catalog });
 }
 
-export async function discoverClaudeControls(directory: string, models: string[], executable?: string): Promise<EngineControls> {
+export async function discoverClaudeControls(directory: string, models: string[] | undefined, executable?: string): Promise<EngineControls> {
   const { query } = await import('@anthropic-ai/claude-agent-sdk');
   const cwd = path.join(directory, 'isolated', 'capabilities'); await mkdir(cwd, { recursive: true, mode: 0o700 });
   const controller = new AbortController();
@@ -68,9 +69,62 @@ export async function discoverClaudeControls(directory: string, models: string[]
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([readClaudeControls(stream, models), new Promise<never>((_, reject) => {
-      timer = setTimeout(() => { controller.abort(); stream.close(); reject(Error('Claude control discovery timed out')); }, 8000);
+      timer = setTimeout(() => { controller.abort(); stream.close(); reject(Error('Claude control discovery timed out')); }, 18000);
     })]);
   } finally { clearTimeout(timer); controller.abort(); stream.close(); }
+}
+
+// The SDK exposes getContextUsage but not get_settings. Read the official CLI
+// control response so organization caps and model-specific defaults are honored.
+export async function confirmClaudeSelection(directory: string, executable: string | undefined, model: string,
+  effort?: NonNullable<Options['effort']>) {
+  const cwd = path.join(directory, 'isolated', 'capabilities'); await mkdir(cwd, { recursive: true, mode: 0o700 });
+  const binary = process.platform === 'win32' ? 'claude.exe' : 'claude';
+  const prefix = `@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}`;
+  const sdkPath = require.resolve('@anthropic-ai/claude-agent-sdk');
+  const resolveBinary = () => {
+    try { return require.resolve(prefix + '/' + binary, { paths: [path.dirname(sdkPath)] }); }
+    catch (error) {
+      if (process.platform !== 'linux') throw error;
+      return require.resolve(prefix + '-musl/' + binary, { paths: [path.dirname(sdkPath)] });
+    }
+  };
+  const child = spawn(executable || resolveBinary(), ['-p','--input-format','stream-json','--output-format','stream-json',
+    '--verbose','--no-session-persistence','--strict-mcp-config','--tools','','--setting-sources','',
+    '--settings',JSON.stringify({disableAllHooks:true}), '--model',model, ...(effort ? ['--effort',effort] : [])],
+    { cwd, windowsHide:true, stdio:['pipe','pipe','ignore'] });
+  try {
+    return await new Promise<{ model:string; resolvedModel:string; effort:string|null }>((resolve,reject) => {
+      const fail = () => reject(Error('Claude did not confirm effective session settings'));
+      const send = (request_id:string, subtype:string) => child.stdin.write(JSON.stringify({type:'control_request',request_id,request:{subtype}})+'\n');
+      child.on('error',fail); child.stdin.on('error',fail); child.on('close',fail);
+      const timer = setTimeout(() => { fail(); child.kill(); },8000);
+      child.once('close',() => clearTimeout(timer));
+      let buffer = '', initialized = false;
+      child.stdout.setEncoding('utf8').on('data',(chunk:string) => {
+        buffer += chunk;
+        if (buffer.length > 4*1024*1024) { fail(); return; }
+        let end;
+        while ((end = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0,end); buffer = buffer.slice(end+1);
+          if (!line.trim()) continue;
+          try {
+            const frame = JSON.parse(line); if (frame.type !== 'control_response') continue;
+            const r = frame.response;
+            if (r.subtype !== 'success') { fail(); return; }
+            if (!initialized && r.request_id === 'init') { initialized=true; send('settings','get_settings'); continue; }
+            if (!initialized || r.request_id !== 'settings') continue;
+            const applied = r.response?.applied;
+            if (!applied || typeof applied.model !== 'string' || !applied.model.trim() || applied.model.length>200 ||
+              (applied.effort !== null && !ReasoningEffort.safeParse(applied.effort).success) ||
+              (effort && applied.effort !== effort)) { fail(); return; }
+            resolve({model,resolvedModel:applied.model,effort:applied.effort});
+          } catch { fail(); return; }
+        }
+      });
+      send('init','initialize');
+    });
+  } finally { child.stdin.end(); child.kill(); }
 }
 
 export async function readCodexControls(catalog: string, models: string[], configuredEffort?: ModelControls['defaultEffort']): Promise<EngineControls> {

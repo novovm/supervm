@@ -12,7 +12,7 @@ export class Application {
     if (!peers.length || new Set(peers.map(peer => peer.id)).size !== peers.length || peers.some(peer =>
       !peer.id || !peer.projects.length || peer.projects.some(project => !/^[a-f0-9]{64}$/.test(project)))) throw Error('Invalid peer grants');
     if (!Object.keys(engines).length || Object.entries(engines).some(([name, engine]) => !['codex', 'claude'].includes(name)
-      || !engine?.models.length || engine.models.some(model => !model.trim() || model.length > 200))) throw Error('Explicit engine/model allowlists required');
+      || !engine || !engine.offered && !engine.models.length || engine.models.some(model => !model.trim() || model.length > 200))) throw Error('Explicit engine/model allowlists required');
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const lockPath = path.join(directory, 'owner.lock');
     const lock = await open(lockPath, 'wx', 0o600).catch(() => { throw Error('ASAS directory locked; inspect the owning process before recovery'); });
@@ -43,7 +43,8 @@ export class Application {
       for (const [name, engine] of Object.entries(this.engines)) {
         if (!engine?.controls) continue;
         try {
-          const metadata = engine.controls.snapshot ? engine.controls.snapshot() : await engine.controls();
+          if (engine.offered) health.engines[name]!.models = await engine.offered();
+          const metadata = !engine.offered && engine.controls.snapshot ? engine.controls.snapshot() : await engine.controls();
           // The provider catalog used for actual turns owns the control list.
           // Enrichment from app-server is optional and can refresh independently.
           const admission = await engine.admissionControls?.();
@@ -52,7 +53,17 @@ export class Application {
         }
         catch { /* Unknown controls must not prevent ordinary shared programming. */ }
       }
-      return { ...health, peerId: peer.id, projects: peer.projects, ownUsage: ownUsage(), ...(peer.nodeId ? { workerNodeId: peer.nodeId } : {}) };
+      const engine = this.engines.claude;
+      let selection;
+      if (input?.claudeSelection !== undefined) {
+        const { projectId, sessionId, model, effort } = input.claudeSelection;
+        if (!engine?.confirm || !peer.projects.includes(projectId) || !id.safeParse(sessionId).success ||
+            !health.engines.claude?.models.includes(model)) throw Error('403 unauthorized selection');
+        const allowed = (await engine.controls?.())?.models[model]?.efforts;
+        if (effort != null && !allowed?.includes(effort)) throw Error('403 unsupported effort');
+        selection = { projectId, sessionId, ...await engine.confirm(model, effort ?? undefined) };
+      }
+      return { ...health, ...(engine?.confirm ? { claudeSelectionVersion: 1 } : {}), ...(selection ? { claudeSelection: selection } : {}), peerId: peer.id, projects: peer.projects, ownUsage: ownUsage(), ...(peer.nodeId ? { workerNodeId: peer.nodeId } : {}) };
     }
     if (operation === 'submit') { const task = await this.broker.submit(peer, input); return { id: task.id, status: task.status }; }
     const taskId = id.parse(input?.taskId);

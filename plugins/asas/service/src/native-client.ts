@@ -58,7 +58,7 @@ export class NativeClient {
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(Error('ASAS IPC closed; inspect original task')); }
     this.pending.clear();
   }
-  async health(signal?: AbortSignal) { const value = await this.request('health', undefined, signal); if (value.version !== VERSION) throw Error('ASAS protocol version mismatch');
+  async health(signal?: AbortSignal, selection?: { projectId: string; sessionId: string; model: string; effort?: string }) { const value = await this.request('health', selection && { claudeSelection: selection }, signal); if (value.version !== VERSION) throw Error('ASAS protocol version mismatch');
     this.ownUsage = value.ownUsage === undefined ? undefined : OwnUsage.parse(value.ownUsage); return value; }
   async submit(input: TaskInput, signal?: AbortSignal) { return this.request('submit', TaskInput.parse(input), signal); }
   async events(taskId: string, after: number, signal?: AbortSignal): Promise<{ status: TaskStatus; events: AgentEvent[]; activeCallIds: string[] }> {
@@ -78,8 +78,8 @@ export class NativeClient {
 /** B-only process interface. No application principal is supplied by B. */
 export class NetworkClient extends NativeClient {
   constructor(input: Readable, output: Writable) { super(input, output, '', true); }
-  override async health(signal?: AbortSignal) {
-    const value = await super.health(signal);
+  override async health(signal?: AbortSignal, selection?: { projectId: string; sessionId: string; model: string; effort?: string }) {
+    const value = await super.health(signal, selection);
     if (value.remoteRouteReady !== true || !Array.isArray(value.projects) || !value.projects.every((id: unknown) => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id))
       || value.projects.length > 256 || typeof value.peerId !== 'string' || !value.peerId || value.peerId.length > 200
       || typeof value.serverNodeId !== 'string' || !/^novovm-mldsa65:[a-f0-9]{64}$/.test(value.serverNodeId)

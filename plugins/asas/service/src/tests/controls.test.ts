@@ -747,3 +747,25 @@ test('admission persists per-turn settings without replacing sessions, rejects u
     assert.equal(seen.length, 2); assert.equal(seen[0].sessionId, seen[1].sessionId);
   } finally { await app.close(); await rm(root, { recursive: true, force: true }); }
 });
+
+test('Claude catalog discovery and selection respect provider models and project grants', async () => {
+  const native = { supportedModels: async () => ['one','two'].map(value => ({value, displayName: value, description: '', supportsEffort: true, supportedEffortLevels: ['high'] as ['high']})),
+    setModel: async () => {}, setPermissionMode: async () => undefined };
+  const controls = await readClaudeControls(native, undefined);
+  assert.deepEqual(controls.catalog?.map(row => row.id), ['one','two']);
+  assert.deepEqual(Object.keys((await readClaudeControls(native, ['two','missing'])).models), ['two']);
+  const dir = await mkdtemp(path.join(tmpdir(), 'asas-selection-'));
+  let calls = 0;
+  const projectId = 'a'.repeat(64), sessionId = randomUUID();
+  const app = await Application.open(dir, [{id:'test', projects:[projectId], tokenSha256:'0'.repeat(64)}], {
+    claude: {models: [], offered: async () => Object.keys(controls.models), controls: async () => controls, run: async () => {throw Error('unexpected inference')},
+      confirm: async (model, effort) => {calls++; return {model, resolvedModel:model, effort:effort ?? null};} } });
+  try {
+    const select = (extra: object) => app.dispatch('test','capabilities',{claudeSelection:{projectId,sessionId,model:'one',effort:'high',...extra}});
+    for (const bad of [{projectId:'b'.repeat(64)},{model:'absent'},{effort:'low'}]) await assert.rejects(select(bad));
+    assert.equal(calls,0);
+    const result = await select({}) as any;
+    assert.deepEqual(result.claudeSelection,{projectId,sessionId,model:'one',resolvedModel:'one',effort:'high'});
+    assert.equal(calls,1);
+  } finally { await app.close(); await rm(dir,{recursive:true,force:true}); }
+});
