@@ -68,6 +68,30 @@ impl NativeObjectReceiver {
             .with_completion_history(),
         })
     }
+    pub(crate) fn checkpoint_pending(
+        &self,
+        peer: &str,
+        id: [u8; 32],
+        scope: [u8; 32],
+        now: Instant,
+        unix_ms: u64,
+    ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        self.objects
+            .checkpoint_pending(peer, id, scope, now, unix_ms)
+    }
+
+    pub(crate) fn restore_pending(
+        &mut self,
+        peer: &str,
+        scope: [u8; 32],
+        saved: &[u8],
+        now: Instant,
+        unix_ms: u64,
+    ) -> Result<Option<[u8; 32]>> {
+        self.objects
+            .restore_pending(peer, scope, saved, now, unix_ms)
+    }
+
     pub fn accept_datagram(
         &mut self,
         session: &mut NativeUdpSession,

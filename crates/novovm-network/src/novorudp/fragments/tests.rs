@@ -1070,3 +1070,114 @@ fn native_profile_partial_source_does_not_block_same_object_complete_source() ->
     assert_eq!(receiver.reserved_bytes(), 0);
     Ok(())
 }
+
+#[test]
+fn receive_checkpoint_preserves_missing_window_without_resetting_expiry() -> Result<()> {
+    let now = Instant::now();
+    let body = message(CHUNK_BYTES * 2 + 1, 43);
+    let mut before = receiver();
+    before.push(PEERS[0], &body.frame(0)?, now)?;
+    before.push(PEERS[0], &body.frame(2)?, now)?;
+    let saved = before
+        .checkpoint_pending(PEERS[0], body.id(), DOMAIN, now, 10_000)?
+        .unwrap();
+    let elapsed = Duration::from_secs(2);
+    let mut after = receiver();
+    assert!(after
+        .restore_pending(PEERS[0], [0; 32], &saved, now, 10_000)
+        .is_err());
+    assert!(after
+        .restore_pending(PEERS[0], DOMAIN, &saved, now, 9_999)
+        .is_err());
+    assert!(after
+        .restore_pending(PEERS[0], DOMAIN, &saved[..saved.len() - 1], now, 10_000)
+        .is_err());
+    assert_eq!(after.reserved_bytes(), 0);
+    assert_eq!(
+        after.restore_pending(PEERS[0], DOMAIN, &saved, now + elapsed, 12_000)?,
+        Some(body.id())
+    );
+    assert_eq!(
+        before.missing_ranges(PEERS[0], body.id()),
+        after.missing_ranges(PEERS[0], body.id())
+    );
+    assert!(after
+        .restore_pending(PEERS[0], DOMAIN, &saved, now + elapsed, 12_000)
+        .is_err());
+    assert_eq!(after.expire(now + limits().ttl), 1);
+    assert_eq!(after.reserved_bytes(), 0);
+    assert_eq!(
+        after.restore_pending(
+            PEERS[0],
+            DOMAIN,
+            &saved,
+            now + limits().ttl,
+            10_000 + limits().ttl.as_millis() as u64
+        )?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn receive_checkpoint_reopens_after_writer_process_is_killed() -> Result<()> {
+    use crate::product_service_file::ServiceLeaseFileV1;
+    use std::{env, path::PathBuf, process::Command, thread};
+    use zeroize::Zeroizing;
+
+    const CHILD_DIR: &str = "NOVOVM_RECEIVE_CHECKPOINT_TEST_CHILD";
+    let body = message(CHUNK_BYTES + 17, 47);
+    // This key is only for the temporary test journal.
+    let material = || Zeroizing::new([0xd1; 32]);
+    let now = Instant::now();
+    if let Some(path) = env::var_os(CHILD_DIR) {
+        let directory = PathBuf::from(path);
+        let mut receiver = receiver();
+        receiver.push(PEERS[0], &body.frame(0)?, now)?;
+        let checkpoint = receiver
+            .checkpoint_pending(PEERS[0], body.id(), DOMAIN, now, 10_000)?
+            .unwrap();
+        let _journal =
+            ServiceLeaseFileV1::create(&directory.join("journal"), material(), &checkpoint)?;
+        std::fs::write(directory.join("flushed"), [])?;
+        loop {
+            thread::park();
+        }
+    }
+    let directory = tempfile::tempdir()?;
+    let mut child = Command::new(env::current_exe()?)
+        .args([
+            "--exact",
+            "novorudp::fragments::tests::receive_checkpoint_reopens_after_writer_process_is_killed",
+        ])
+        .env(CHILD_DIR, directory.path())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !directory.path().join("flushed").is_file() {
+        if child.try_wait()?.is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("checkpoint writer failed before durable commit");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    child.kill()?;
+    assert!(!child.wait()?.success());
+    let (_journal, saved) =
+        ServiceLeaseFileV1::open(&directory.path().join("journal"), material())?;
+    let mut restored = receiver();
+    assert_eq!(
+        restored.restore_pending(PEERS[0], DOMAIN, &saved, now, 10_000)?,
+        Some(body.id())
+    );
+    assert_eq!(
+        restored.missing_ranges(PEERS[0], body.id()).unwrap().1,
+        vec![super::super::NovoRudpRange::new(1, 1)]
+    );
+    restored.push(PEERS[0], &body.frame(1)?, now)?;
+    let completed = restored.poll_complete(now, 2)?.unwrap();
+    assert_eq!(completed.id, body.id());
+    assert_eq!(completed.chunks.concat(), bytes(body.byte_len(), 47));
+    assert!(restored.poll_complete(now, 2)?.is_none());
+    Ok(())
+}

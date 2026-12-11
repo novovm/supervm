@@ -1,6 +1,7 @@
 //! Bounded opaque message transport above the encrypted worker. A digest binds
 //! bytes, not their business validity or the sender's voting authority. Frame
-//! payloads never exceed the existing carrier limit. No persistence or signer.
+//! payloads never exceed the existing carrier limit. Checkpoints contain only
+//! reassembly state, with persistence owned by the application.
 //!
 //! Encoding/hashing an outgoing whole body belongs to an assembly owner, not
 //! the consensus poll loop. Receive hashing is incremental with a caller-given
@@ -14,6 +15,8 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
+
+mod checkpoint;
 
 const MAGIC: &[u8; 8] = b"NVFRAG01";
 const UDP_MAGIC: &[u8; 8] = b"NVFRAG02";
@@ -472,18 +475,7 @@ impl Reassembler {
                 return Ok(FragmentAdmission::Duplicate);
             }
         } else {
-            let (peer_count, peer_bytes) = self
-                .entries
-                .iter()
-                .filter(|((p, _), _)| p == peer)
-                .fold((0usize, 0usize), |(n, bytes), (_, entry)| {
-                    (n + 1, bytes + entry.length)
-                });
-            if self.entries.len() >= self.limits.messages
-                || peer_count >= self.limits.peer_messages
-                || length > self.limits.bytes.saturating_sub(self.reserved)
-                || length > self.limits.peer_bytes.saturating_sub(peer_bytes)
-            {
+            if !self.can_reserve(peer, length) {
                 return Ok(FragmentAdmission::Backpressure);
             }
             self.entries.insert(
@@ -519,6 +511,20 @@ impl Reassembler {
             total: entry.chunks.len(),
         });
         Ok(FragmentAdmission::Accepted)
+    }
+
+    fn can_reserve(&self, peer: &str, length: usize) -> bool {
+        let (peer_count, peer_bytes) = self
+            .entries
+            .iter()
+            .filter(|((owner, _), _)| owner == peer)
+            .fold((0usize, 0usize), |(n, bytes), (_, entry)| {
+                (n + 1, bytes + entry.length)
+            });
+        self.entries.len() < self.limits.messages
+            && peer_count < self.limits.peer_messages
+            && length <= self.limits.bytes.saturating_sub(self.reserved)
+            && length <= self.limits.peer_bytes.saturating_sub(peer_bytes)
     }
 
     pub fn expire(&mut self, now: Instant) -> usize {

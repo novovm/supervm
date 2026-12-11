@@ -220,6 +220,77 @@ async fn acknowledged_object_resumes_across_real_relays_without_duplicate_delive
 }
 
 #[tokio::test]
+async fn receive_checkpoint_requires_live_authorization_on_fresh_native_relay() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let relay = RelayFixture::start();
+    let routes = [relay.config.clone()];
+    let deadline = Instant::now() + OBJECT_TTL;
+    let a = TlsScopeV1::new(TlsControlV1::new(deadline, || Ok(()))?)?;
+    let b = TlsScopeV1::new(TlsControlV1::new(deadline, || Ok(()))?)?;
+    let identities = [
+        TransportIdentity::from_bytes(&[31; 32]),
+        TransportIdentity::from_bytes(&[32; 32]),
+    ];
+    let bytes = vec![0x9b; MAX_OBJECT / 2];
+    let body = Arc::new(OutgoingMessage::with_profile(
+        [1; 32],
+        bytes.clone(),
+        MAX_OBJECT,
+        FragmentProfile::NativeUdpV2,
+    )?);
+    let id = body.id();
+
+    let (saved, prior_session) = {
+        let ([(mut tx, tx_channel), (mut rx, rx_channel)], _) =
+            relay_pair([&a, &b], &identities, &routes, deadline).await?;
+        let (tx_endpoint, mut tx_pump) = NativeCarrierPump::attach(&mut tx, tx_channel, vec![1])?;
+        let (rx_endpoint, mut rx_pump) = NativeCarrierPump::attach(&mut rx, rx_channel, vec![1])?;
+        let (mut sender, mut receiver) = (link(tx_endpoint)?, link(rx_endpoint)?);
+        let prior_session = receiver.session_id(0).unwrap();
+        assert!(sender.try_send(0, 1, &body, Instant::now())?);
+        let saved = tokio::time::timeout_at(deadline.into(), async {
+            loop {
+                let now = Instant::now();
+                sender.poll(now_ms().map_err(Failure::error)?, now, 1)?;
+                receiver.poll(now_ms().map_err(Failure::error)?, now, 1)?;
+                if let Some(saved) = receiver.checkpoint_pending_receive_v1(0, 1, id)? {
+                    break Ok::<_, anyhow::Error>(saved);
+                }
+                tokio::select! {
+                    result = tx_pump.progress() => result?,
+                    result = rx_pump.progress() => result?,
+                    _ = tokio::time::sleep(POLL_INTERVAL) => {},
+                }
+            }
+        })
+        .await??;
+        (saved, prior_session)
+    };
+
+    let ([(mut tx, tx_channel), (mut rx, rx_channel)], _) =
+        relay_pair([&a, &b], &identities, &routes, deadline).await?;
+    let (tx_endpoint, _tx_pump) = NativeCarrierPump::attach(&mut tx, tx_channel, vec![1])?;
+    let (rx_endpoint, _rx_pump) = NativeCarrierPump::attach(&mut rx, rx_channel, vec![1])?;
+    let (mut other_device, mut receiver) = (link(tx_endpoint)?, link(rx_endpoint)?);
+    assert_ne!(receiver.session_id(0), Some(prior_session));
+    assert!(other_device
+        .restore_pending_receive_v1(0, 1, &saved, || Ok(()))
+        .is_err());
+    assert!(receiver
+        .restore_pending_receive_v1(0, 1, &saved, || anyhow::bail!("device grant revoked"))
+        .is_err());
+    assert_eq!(receiver.pending_messages(1)?, 0);
+    assert_eq!(
+        receiver.restore_pending_receive_v1(0, 1, &saved, || Ok(()))?,
+        Some(id)
+    );
+    assert_eq!(receiver.pending_messages(1)?, 1);
+    assert_eq!(receiver.reserved_bytes(1)?, bytes.len());
+    assert!(receiver.poll_complete(1, Instant::now(), 64)?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn resident_driver_resumes_after_primary_relay_loss() -> Result<()> {
     exercise_resident_driver(Cut::AfterAck).await
 }

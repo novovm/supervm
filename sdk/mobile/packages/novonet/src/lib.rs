@@ -5,6 +5,11 @@
 //! durable application-level delivery and channel selection. For resident
 //! relay objects, use [TlsScopeV1::run_native_relay_objects_with_renewal] with
 //! the application's verified route provider and live device authorization.
+//! [NativeObjectLink::checkpoint_pending_receive_v1] and
+//! [NativeObjectLink::restore_pending_receive_v1] exchange partial receiver
+//! state with the application's encrypted custody. Restore requires a fresh
+//! authenticated peer and current authorization. Application commit and DONE
+//! history are separate from this checkpoint.
 use anyhow::Result;
 use novovm_network::product_service_lease::request_mailbox_multiplex_v6;
 

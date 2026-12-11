@@ -20,6 +20,7 @@ use super::{
     NovoRudpTransportFrameV0, NovoRudpWindowConfig,
 };
 use anyhow::{ensure, Context, Result};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     net::SocketAddr,
@@ -27,7 +28,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone)]
@@ -1286,6 +1287,71 @@ impl NativeObjectLink {
         }
         Ok(())
     }
+    /// Export a pending object's received fragments for encrypted persistence
+    /// by the application owner. Take the snapshot off the consensus hot path.
+    /// The checkpoint contains plaintext application bytes until encrypted.
+    pub fn checkpoint_pending_receive_v1(
+        &self,
+        peer: usize,
+        stream: u64,
+        object: [u8; 32],
+    ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        let scope = self.receive_checkpoint_scope(peer, stream)?;
+        let lane = self.lanes.get(&stream).context("unknown native lane")?;
+        lane.receiver.checkpoint_pending(
+            self.endpoint.peer_id(peer)?,
+            object,
+            scope,
+            Instant::now(),
+            checkpoint_wall_ms()?,
+        )
+    }
+
+    /// Restore an authenticated, integrity-checked checkpoint from encrypted
+    /// local custody. The owner must revalidate current device authorization
+    /// before importing it. This schedules only current-generation feedback.
+    pub fn restore_pending_receive_v1(
+        &mut self,
+        peer: usize,
+        stream: u64,
+        saved: &[u8],
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<[u8; 32]>> {
+        let scope = self.receive_checkpoint_scope(peer, stream)?;
+        let peer_id = self.endpoint.peer_id(peer)?;
+        let lane = self.lanes.get_mut(&stream).context("unknown native lane")?;
+        authorize()?;
+        let restored = lane.receiver.restore_pending(
+            peer_id,
+            scope,
+            saved,
+            Instant::now(),
+            checkpoint_wall_ms()?,
+        )?;
+        if let Some(id) = restored {
+            lane.requeue_feedback(peer, id);
+        }
+        Ok(restored)
+    }
+
+    fn receive_checkpoint_scope(&self, peer: usize, stream: u64) -> Result<[u8; 32]> {
+        let lane = self.lanes.get(&stream).context("unknown native lane")?;
+        ensure!(
+            self.endpoint.session_id(peer).is_some(),
+            "receive checkpoint requires authenticated peer"
+        );
+        let peer_id = self.endpoint.peer_id(peer)?.as_bytes();
+        let local = self.endpoint.local_identity();
+        let mut hash = Sha256::new();
+        hash.update(b"novovm.native.receive-checkpoint.v1\0");
+        hash.update(lane.config.domain);
+        hash.update(lane.config.receive.ttl.as_nanos().to_be_bytes());
+        hash.update(stream.to_be_bytes());
+        hash.update(Sha256::digest(local));
+        hash.update(peer_id);
+        Ok(hash.finalize().into())
+    }
+
     /// Separate assembly-owner call. A free caller output slot is REQUIRED;
     /// completion custody leaves the reassembly budget, not the process budget.
     pub fn poll_complete(
@@ -1349,6 +1415,12 @@ impl NativeObjectLink {
         }
         Ok((item, progress))
     }
+}
+
+fn checkpoint_wall_ms() -> Result<u64> {
+    Ok(u64::try_from(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+    )?)
 }
 
 impl Drop for NativeObjectLink {
