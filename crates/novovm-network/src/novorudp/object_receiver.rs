@@ -115,15 +115,16 @@ impl NativeObjectReceiver {
         frame: &NovoRudpTransportFrameV0,
         now: Instant,
     ) -> Result<FragmentAdmission> {
-        self.accept_open_frame_observed(peer, frame, now, |_| {})
+        self.accept_open_frame_observed(peer, frame, now, |_| {}, |_| Ok(None))
     }
     pub(crate) fn accept_received_observed(
         &mut self,
         received: &NativeReceivedFrame,
         now: Instant,
         observe: impl FnOnce(FragmentObservation),
+        lookup: impl FnOnce([u8; 32]) -> Result<Option<usize>>,
     ) -> Result<FragmentAdmission> {
-        self.accept_open_frame_observed(received.peer_id(), received.frame(), now, observe)
+        self.accept_open_frame_observed(received.peer_id(), received.frame(), now, observe, lookup)
     }
     fn accept_open_frame_observed(
         &mut self,
@@ -131,6 +132,7 @@ impl NativeObjectReceiver {
         frame: &NovoRudpTransportFrameV0,
         now: Instant,
         observe: impl FnOnce(FragmentObservation),
+        lookup: impl FnOnce([u8; 32]) -> Result<Option<usize>>,
     ) -> Result<FragmentAdmission> {
         ensure!(
             frame.stream_id == self.stream
@@ -148,8 +150,13 @@ impl NativeObjectReceiver {
             "object/index binding mismatch"
         );
         let _cost = super::diagnostics::io_span(super::diagnostics::IoPhase::FragmentAccept);
-        self.objects
-            .push_observed(peer, &frame.payload, now, observe)
+        self.objects.push_observed_with_completion_lookup(
+            peer,
+            &frame.payload,
+            now,
+            observe,
+            lookup,
+        )
     }
     /// Caller reserves an output slot before taking custody of the owned chunks.
     pub fn poll_complete(

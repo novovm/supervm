@@ -1189,3 +1189,59 @@ fn receive_checkpoint_reopens_after_writer_process_is_killed() -> Result<()> {
     assert!(ServiceLeaseFileV1::open_existing(&path, material()).is_err());
     Ok(())
 }
+
+#[test]
+fn durable_completion_lookup_requires_canonical_matching_fragment_shape() -> Result<()> {
+    let now = Instant::now();
+    let body = message(17, 18);
+    let mut receiver = receiver().with_completion_history();
+    let valid = body.frame(0)?;
+    let mut malformed = valid.clone();
+    malformed.pop();
+    assert!(receiver
+        .push_observed_with_completion_lookup(
+            PEERS[0],
+            &malformed,
+            now,
+            |_| {},
+            |_| panic!("looked up malformed fragment"),
+        )
+        .is_err());
+    assert!(receiver
+        .push_observed_with_completion_lookup(
+            PEERS[0],
+            &valid,
+            now,
+            |_| {},
+            |_| Ok(Some(body.byte_len() + 1)),
+        )
+        .is_err());
+    assert!(receiver
+        .push_observed_with_completion_lookup(
+            PEERS[0],
+            &valid,
+            now,
+            |_| {},
+            |_| anyhow::bail!("custody unavailable"),
+        )
+        .is_err());
+    assert_eq!(receiver.reserved_bytes(), 0);
+    assert_eq!(receiver.completed_total(PEERS[0], body.id(), now), None);
+    assert_eq!(
+        receiver.push_observed_with_completion_lookup(
+            PEERS[0],
+            &valid,
+            now,
+            |_| {},
+            |id| {
+                assert_eq!(id, body.id());
+                Ok(Some(body.byte_len()))
+            },
+        )?,
+        FragmentAdmission::Duplicate
+    );
+    assert_eq!(receiver.completed_total(PEERS[0], body.id(), now), Some(1));
+    assert_eq!(receiver.pending_messages(), 0);
+    assert_eq!(receiver.reserved_bytes(), 0);
+    Ok(())
+}

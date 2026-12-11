@@ -432,6 +432,17 @@ impl Reassembler {
         now: Instant,
         observe: impl FnOnce(FragmentObservation),
     ) -> Result<FragmentAdmission> {
+        self.push_observed_with_completion_lookup(peer, frame, now, observe, |_| Ok(None))
+    }
+
+    pub(crate) fn push_observed_with_completion_lookup(
+        &mut self,
+        peer: &str,
+        frame: &[u8],
+        now: Instant,
+        observe: impl FnOnce(FragmentObservation),
+        lookup: impl FnOnce(Hash) -> Result<Option<usize>>,
+    ) -> Result<FragmentAdmission> {
         ensure!(self.peers.contains(peer), "fragment from unconfigured peer");
         ensure!(
             frame.len() > HEADER && frame.len() <= HEADER + self.profile.chunk_bytes(),
@@ -475,6 +486,15 @@ impl Reassembler {
                 return Ok(FragmentAdmission::Duplicate);
             }
         } else {
+            if let Some(committed_length) = lookup(id)? {
+                ensure!(
+                    committed_length == length,
+                    "durable completed object shape mismatch"
+                );
+                self.remember_completion(key, length, now);
+                observe(FragmentObservation::Duplicate { completed: true });
+                return Ok(FragmentAdmission::Duplicate);
+            }
             if !self.can_reserve(peer, length) {
                 return Ok(FragmentAdmission::Backpressure);
             }

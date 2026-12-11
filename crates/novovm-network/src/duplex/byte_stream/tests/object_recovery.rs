@@ -112,46 +112,82 @@ struct DurableReceiveFixture {
     allow_delivery: Arc<AtomicBool>,
 }
 
-impl NativeReceiveDurabilityV1 for DurableReceiveFixture {
-    fn restore_checkpoints(
-        &mut self,
-        _: [u8; 32],
-        restore: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        use crate::product_service_file::ServiceLeaseFileV1;
+const FIXTURE_DONE_MAGIC: &[u8; 8] = b"NVDONE01";
 
-        let path = self.directory.join("fragments");
-        if path.try_exists()? {
-            let (journal, saved) =
-                ServiceLeaseFileV1::open_existing(&path, zeroize::Zeroizing::new([91; 32]))?;
-            let saved = zeroize::Zeroizing::new(saved);
-            restore(&saved)?;
-            self.checkpoint = Some((journal, saved));
-        }
-        Ok(())
-    }
-
-    fn commit_checkpoint(&mut self, _: [u8; 32], _: [u8; 32], data: &[u8]) -> Result<()> {
+impl DurableReceiveFixture {
+    /// A one-object encrypted inbox for this regression. One journal record
+    /// is authoritative for both the pending checkpoint and the committed
+    /// payload. CAS directly replaces the pending state with completion.
+    fn commit_record(&mut self, data: &[u8]) -> Result<()> {
         use crate::product_service_file::{ServiceLeaseFileV1, ServiceLeasePersistenceV1};
 
-        ensure!(
-            self.allow_checkpoint.load(Ordering::Acquire),
-            "fixture checkpoint fault"
-        );
         if let Some((journal, last)) = &mut self.checkpoint {
             if last.as_slice() != data {
+                ensure!(
+                    !last.starts_with(FIXTURE_DONE_MAGIC),
+                    "fixture completion is immutable"
+                );
                 journal.commit(last, data)?;
                 *last = zeroize::Zeroizing::new(data.to_vec());
             }
         } else {
             let journal = ServiceLeaseFileV1::create(
-                &self.directory.join("fragments"),
+                &self.directory.join("custody"),
                 zeroize::Zeroizing::new([91; 32]),
                 data,
             )?;
             self.checkpoint = Some((journal, zeroize::Zeroizing::new(data.to_vec())));
         }
         Ok(())
+    }
+}
+
+impl NativeReceiveDurabilityV1 for DurableReceiveFixture {
+    fn restore_checkpoints(
+        &mut self,
+        scope: [u8; 32],
+        restore: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        use crate::product_service_file::ServiceLeaseFileV1;
+
+        let path = self.directory.join("custody");
+        if path.try_exists()? {
+            let (journal, saved) =
+                ServiceLeaseFileV1::open_existing(&path, zeroize::Zeroizing::new([91; 32]))?;
+            let saved = zeroize::Zeroizing::new(saved);
+            if saved.starts_with(FIXTURE_DONE_MAGIC) {
+                ensure!(
+                    saved.len() > 72 && saved[8..40] == scope,
+                    "invalid fixture completion"
+                );
+            } else {
+                restore(&saved)?;
+            }
+            self.checkpoint = Some((journal, saved));
+        }
+        Ok(())
+    }
+
+    fn commit_checkpoint(&mut self, _: [u8; 32], _: [u8; 32], data: &[u8]) -> Result<()> {
+        ensure!(
+            self.allow_checkpoint.load(Ordering::Acquire),
+            "fixture checkpoint fault"
+        );
+        self.commit_record(data)
+    }
+
+    fn completed_length(&mut self, scope: [u8; 32], id: [u8; 32]) -> Result<Option<usize>> {
+        let Some((_, record)) = &self.checkpoint else {
+            return Ok(None);
+        };
+        if !record.starts_with(FIXTURE_DONE_MAGIC) {
+            return Ok(None);
+        }
+        ensure!(
+            record.len() > 72 && record[8..40] == scope,
+            "invalid fixture completion"
+        );
+        Ok((record[40..72] == id).then_some(record.len() - 72))
     }
 
     fn commit_delivery(
@@ -160,27 +196,17 @@ impl NativeReceiveDurabilityV1 for DurableReceiveFixture {
         id: [u8; 32],
         chunks: &mut dyn Iterator<Item = &[u8]>,
     ) -> Result<()> {
-        use crate::product_service_file::ServiceLeaseFileV1;
-
         ensure!(
             self.allow_delivery.load(Ordering::Acquire),
             "fixture delivery fault"
         );
-        // This isolated fixture's entire business effect is an encrypted inbox
-        // record, keyed by the authenticated scope and verified object ID.
-        let mut record = zeroize::Zeroizing::new([scope, id].concat());
+        let mut record = zeroize::Zeroizing::new(FIXTURE_DONE_MAGIC.to_vec());
+        record.extend_from_slice(&scope);
+        record.extend_from_slice(&id);
         for chunk in chunks {
             record.extend_from_slice(chunk);
         }
-        let path = self.directory.join("inbox");
-        let material = || zeroize::Zeroizing::new([92; 32]);
-        if path.is_file() {
-            let (_journal, existing) = ServiceLeaseFileV1::open_existing(&path, material())?;
-            ensure!(existing == *record, "conflicting durable fixture delivery");
-        } else {
-            ServiceLeaseFileV1::create(&path, material(), &record)?;
-        }
-        Ok(())
+        self.commit_record(&record)
     }
 }
 
@@ -229,27 +255,17 @@ async fn durable_receive_withholds_ack_and_done_until_storage_commits() -> Resul
     let mut observed_ack = false;
     tokio::time::timeout_at(deadline.into(), async {
         loop {
-            use crate::product_service_file::ServiceLeaseFileV1;
-
             let now = Instant::now();
             let wall = now_ms().map_err(Failure::error)?;
             let sent = sender.poll(wall, now, 4)?;
             if sent.ack_progress > 0 {
-                assert!(checkpoint_failed && directory.path().join("fragments").is_file());
+                assert!(checkpoint_failed && directory.path().join("custody").is_file());
                 observed_ack = true;
             }
-            if let Some(done) = sent.completed.first() {
-                assert!(checkpoint_failed && observed_ack && delivery_failed);
-                assert_eq!(done.state, ObjectSendState::Delivered);
-                assert_eq!(done.body.id(), body.id());
-                let (_journal, record) = ServiceLeaseFileV1::open_existing(
-                    &directory.path().join("inbox"),
-                    zeroize::Zeroizing::new([92; 32]),
-                )?;
-                assert_eq!(&record[32..64], &body.id());
-                assert_eq!(&record[64..], &bytes);
-                break Ok::<_, anyhow::Error>(());
-            }
+            assert!(
+                sent.completed.is_empty(),
+                "sender observed DONE before simulated loss"
+            );
             match receiver.poll(wall, now, 4) {
                 Ok(_) => {}
                 Err(error) if format!("{error:#}").contains("fixture checkpoint fault") => {
@@ -260,9 +276,17 @@ async fn durable_receive_withholds_ack_and_done_until_storage_commits() -> Resul
                 Err(error) => return Err(error),
             }
             match receiver.poll_complete_with_progress(1, now, 64) {
-                Ok((item, _)) => assert!(item.is_none(), "durable lane exposed a second delivery"),
+                Ok((item, _)) => {
+                    assert!(item.is_none(), "durable lane exposed a second delivery");
+                    if delivery_failed && receiver.pending_messages(1)? == 0 {
+                        assert!(checkpoint_failed && observed_ack);
+                        // Commit is durable. Do not poll the receiver again to
+                        // emit its queued DONE on this physical connection.
+                        break Ok::<_, anyhow::Error>(());
+                    }
+                }
                 Err(error) if format!("{error:#}").contains("fixture delivery fault") => {
-                    assert!(!delivery_failed && !directory.path().join("inbox").exists());
+                    assert!(!delivery_failed);
                     delivery_failed = true;
                     assert!(receiver.pending_messages(1)? > 0);
                     allow_delivery.store(true, Ordering::Release);
@@ -281,6 +305,17 @@ async fn durable_receive_withholds_ack_and_done_until_storage_commits() -> Resul
     drop(sender);
     drop((tx_pump, rx_pump));
     drop((tx, rx));
+    let path = directory.path().join("custody");
+    let committed = std::fs::read(&path)?;
+    let (journal, record) = crate::product_service_file::ServiceLeaseFileV1::open_existing(
+        &path,
+        zeroize::Zeroizing::new([91; 32]),
+    )?;
+    assert_eq!(&record[..8], FIXTURE_DONE_MAGIC);
+    assert_eq!(&record[40..72], &body.id());
+    assert_eq!(&record[72..], &bytes);
+    drop(journal);
+    allow_delivery.store(false, Ordering::Release);
     let ([(mut tx, tx_channel), (mut rx, rx_channel)], _) =
         relay_pair([&a, &b], &identities, &[relay.config.clone()], deadline).await?;
     let (tx_endpoint, mut tx_pump) = NativeCarrierPump::attach(&mut tx, tx_channel, vec![1])?;
@@ -298,10 +333,8 @@ async fn durable_receive_withholds_ack_and_done_until_storage_commits() -> Resul
             allow_delivery,
         },
     )?;
-    assert_eq!(reopened.pending_messages(1)?, 1);
-    assert_eq!(reopened.reserved_bytes(1)?, bytes.len());
-    let inbox = directory.path().join("inbox");
-    let original_record = std::fs::read(&inbox)?;
+    assert_eq!(reopened.pending_messages(1)?, 0);
+    assert_eq!(reopened.reserved_bytes(1)?, 0);
     let mut sender = link(tx_endpoint)?;
     assert!(sender.try_send(0, 1, &body, Instant::now())?);
     tokio::time::timeout_at(deadline.into(), async {
@@ -312,7 +345,8 @@ async fn durable_receive_withholds_ack_and_done_until_storage_commits() -> Resul
                 assert_eq!(done.state, ObjectSendState::Delivered);
                 break Ok::<_, anyhow::Error>(());
             }
-            let _ = reopened.poll(wall, now, 4)?;
+            assert_eq!(reopened.poll(wall, now, 4)?.accepted_fragments, 0);
+            assert_eq!(reopened.pending_messages(1)?, 0);
             assert!(reopened.poll_complete(1, now, 64)?.is_none());
             tokio::select! {
                 result = tx_pump.progress() => result?,
@@ -322,7 +356,8 @@ async fn durable_receive_withholds_ack_and_done_until_storage_commits() -> Resul
         }
     })
     .await??;
-    assert_eq!(std::fs::read(&inbox)?, original_record);
+    drop(reopened);
+    assert_eq!(std::fs::read(&path)?, committed);
     Ok(())
 }
 

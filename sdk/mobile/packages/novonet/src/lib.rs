@@ -12,7 +12,8 @@
 //! history are separate from this checkpoint.
 //! [NativeObjectLink::new_with_receive_durability_v1] uses the same receive
 //! owner and gates ACK and DONE on the supplied [NativeReceiveDurabilityV1].
-//! The adapter owns authoritative application commit and encrypted storage.
+//! The adapter owns the atomic business commit, pending-checkpoint retirement
+//! and committed receipt lookup across restarts, using encrypted storage.
 use anyhow::Result;
 use novovm_network::product_service_lease::request_mailbox_multiplex_v6;
 

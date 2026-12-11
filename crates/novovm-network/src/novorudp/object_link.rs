@@ -147,7 +147,9 @@ struct PendingFeedback {
 /// commit must survive a process or power failure.
 pub trait NativeReceiveDurabilityV1: Send {
     /// Verify current authorization and enumerate unfinished checkpoints from
-    /// encrypted custody, one at a time. A corrupt log must fail the open.
+    /// encrypted custody, one at a time. A committed object's checkpoint
+    /// must be excluded even if its physical journal still exists.
+    /// A corrupt log must fail the open.
     fn restore_checkpoints(
         &mut self,
         scope: [u8; 32],
@@ -162,8 +164,13 @@ pub trait NativeReceiveDurabilityV1: Send {
         checkpoint: &[u8],
     ) -> Result<()>;
 
+    /// Read the committed plaintext length for an authenticated object.
+    /// Consult the durable completion record, including after a restart.
+    fn completed_length(&mut self, scope: [u8; 32], object: [u8; 32]) -> Result<Option<usize>>;
+
     /// Atomically publish the business effect and its deduplication record
-    /// under (scope, object). Replaying an already committed object succeeds
+    /// under (scope, object), and retire the corresponding pending checkpoint
+    /// as part of the same commit. Replaying a committed object succeeds
     /// without repeating its effect. Return an error on ambiguous commit.
     fn commit_delivery(
         &mut self,
@@ -993,42 +1000,65 @@ impl NativeObjectLink {
                     }
                 }
             } else {
-                let admission =
-                    lane.receiver
-                        .accept_received_observed(&received, now, |observation| {
-                            use super::diagnostics::{frame_traffic, Traffic};
-                            use super::fragments::FragmentObservation;
-                            let event = match observation {
-                                FragmentObservation::Accepted { .. } => Traffic::FragmentAccepted,
-                                FragmentObservation::Duplicate { completed: false } => {
-                                    Traffic::FragmentDuplicate
-                                }
-                                FragmentObservation::Duplicate { completed: true } => {
-                                    Traffic::FragmentHistory
-                                }
-                            };
-                            frame_traffic(event, frame, received.wire_bytes);
-                            if let Some(d) = self
-                                .diagnostics
-                                .as_ref()
-                                .filter(|d| d.tracks_stream(stream))
-                            {
-                                // The callback only runs after the original binding/shape checks.
-                                d.fragment(
-                                    transfer_tag_v1(
-                                        frame.session_id,
-                                        stream,
-                                        frame.payload[40..72]
-                                            .try_into()
-                                            .expect("validated fragment"),
-                                    ),
-                                    observation,
-                                    frame.sequence,
-                                    frame.kind == NovoRudpTransportFrameKindV0::Repair,
-                                    Instant::now(),
-                                );
+                let mut custody_error = None;
+                let admission = lane.receiver.accept_received_observed(
+                    &received,
+                    now,
+                    |observation| {
+                        use super::diagnostics::{frame_traffic, Traffic};
+                        use super::fragments::FragmentObservation;
+                        let event = match observation {
+                            FragmentObservation::Accepted { .. } => Traffic::FragmentAccepted,
+                            FragmentObservation::Duplicate { completed: false } => {
+                                Traffic::FragmentDuplicate
                             }
-                        });
+                            FragmentObservation::Duplicate { completed: true } => {
+                                Traffic::FragmentHistory
+                            }
+                        };
+                        frame_traffic(event, frame, received.wire_bytes);
+                        if let Some(d) = self
+                            .diagnostics
+                            .as_ref()
+                            .filter(|d| d.tracks_stream(stream))
+                        {
+                            // The callback only runs after the original binding/shape checks.
+                            d.fragment(
+                                transfer_tag_v1(
+                                    frame.session_id,
+                                    stream,
+                                    frame.payload[40..72]
+                                        .try_into()
+                                        .expect("validated fragment"),
+                                ),
+                                observation,
+                                frame.sequence,
+                                frame.kind == NovoRudpTransportFrameKindV0::Repair,
+                                Instant::now(),
+                            );
+                        }
+                    },
+                    |id| {
+                        let Some(durability) = lane.durability.as_mut() else {
+                            return Ok(None);
+                        };
+                        let result =
+                            receive_checkpoint_scope(&self.endpoint, &lane.config, received.peer())
+                                .and_then(|scope| durability.completed_length(scope, id));
+                        match result {
+                            Ok(length) => Ok(length),
+                            Err(error) => {
+                                custody_error = Some(error);
+                                anyhow::bail!("durable receive completion lookup failed");
+                            }
+                        }
+                    },
+                );
+                if let Some(error) = custody_error {
+                    return Err(
+                        error.context("read durable receive completion before admitting object")
+                    );
+                }
                 match admission {
                     Ok(FragmentAdmission::Backpressure) => {
                         report.backpressured += 1;
@@ -1417,6 +1447,10 @@ impl NativeObjectLink {
     ) -> Result<Option<[u8; 32]>> {
         let peer_id = self.endpoint.peer_id(peer)?;
         let lane = self.lanes.get_mut(&stream).context("unknown native lane")?;
+        ensure!(
+            lane.durability.is_none(),
+            "durable checkpoints are restored by the authorized custody owner"
+        );
         let scope = receive_checkpoint_scope(&self.endpoint, &lane.config, peer)?;
         authorize()?;
         let restored = lane.receiver.restore_pending(
