@@ -30,6 +30,7 @@ export const PlanSnapshot = z.object({ source: z.literal('claude-sdk/get_usage')
 export type PlanSnapshot = z.infer<typeof PlanSnapshot>;
 const resetObservation = z.object({ observedAt: count, resetsAt: count }).strict();
 const State = z.object({ version: z.literal(1), cycles: z.array(Cycle), entries: z.array(Entry), plan: PlanSnapshot.nullable(),
+  workerNodes: z.array(NodeId).max(3).optional(),
   resets: z.object({session: resetObservation.optional(), week: resetObservation.optional()}).optional() }).strict();
 export const QuotaCommand = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('report') }).strict(),
@@ -51,6 +52,16 @@ export class QuotaStore {
   constructor(private directory: string, private allowance?: AcodeAllowance, private now = Date.now) {}
   private hasDevice(peerId: string, nodeId?: string) {
     return this.allowance && allowanceDevices(this.allowance).some(row => row.peerId === peerId && row.nodeId === nodeId);
+  }
+  private bindWorker(state: z.infer<typeof State>, nodeId?: string) {
+    if (!nodeId) return;
+    const configured = this.allowance ? allowanceDevices(this.allowance).map(device => device.nodeId) : [];
+    const nodes = [...new Set([...configured, ...(state.workerNodes ?? [])])].slice(0, 3);
+    if (!nodes.includes(nodeId)) {
+      if (nodes.length >= 3) throw Error('403 ASAS already has three Acode devices');
+      nodes.push(nodeId);
+    }
+    state.workerNodes = nodes;
   }
   private window(key: keyof typeof periods, now: number, entries: z.infer<typeof Entry>[]) {
     const config = this.allowance!.windows![key];
@@ -75,20 +86,18 @@ export class QuotaStore {
     if (!this.hasDevice(peerId, nodeId) || !this.allowance?.windows) return;
     const entries = this.state.entries.filter(entry => entry.peerId === peerId && entry.nodeId === nodeId);
     const now = this.now(), session = this.window('session', now, entries), week = this.window('week', now, entries);
-    if (!session || !week) return;
     return { session, week, active: entries.some(entry => entry.active), observedAt: new Date(now).toISOString() };
   }
   share(peerId: string, nodeId?: string) {
     const state = this.shareState(peerId, nodeId);
-    if (!state || state.session.unsettled || state.week.unsettled) return;
+    if (!state?.session || !state.week || state.session.unsettled || state.week.unsettled) return;
     return { session: state.session.receipt, week: state.week.receipt, observedAt: state.observedAt };
   }
   assertShare(peerId: string, nodeId?: string, admitting = false) {
     if (!this.hasDevice(peerId, nodeId)) return;
     const state = this.shareState(peerId, nodeId);
-    if (!state || state.week.unsettled || state.session.unsettled) throw Error('503 Acode plan allowance unconfirmed');
-    if (state.week.exhausted || state.session.exhausted) throw Error('429 Acode plan allowance exhausted');
-    if (admitting && state.active) throw Error('429 Acode allocation has an active task');
+    if (state?.week?.exhausted || state?.session?.exhausted) throw Error('429 Acode plan allowance exhausted');
+    if (admitting && state?.active) throw Error('429 Acode allocation has an active task');
   }
   private get file() { return path.join(this.directory, 'usage-v1.json'); }
   async load() {
@@ -116,6 +125,7 @@ export class QuotaStore {
   }
   async touch(peerId: string, nodeId?: string) {
     await this.mutate(state => {
+      this.bindWorker(state, nodeId);
       const owner = { peerId, nodeId: nodeId ?? null }, cycle = this.current(owner, state), now = new Date().toISOString();
       if (cycle) cycle.lastSeenAt = now;
       else state.cycles.push({ ...owner, id: randomUUID(), limit: null, createdAt: now, updatedAt: now, lastSeenAt: now });
@@ -135,6 +145,7 @@ export class QuotaStore {
   }
   async admit(peerId: string, nodeId: string | undefined, taskId: string) {
     await this.mutate(state => {
+      this.bindWorker(state, nodeId);
       if (state.entries.some(entry => entry.taskId === taskId)) throw Error('409 usage task already admitted; no replay');
       this.assertShare(peerId, nodeId, true);
       const view = this.view(peerId, nodeId);

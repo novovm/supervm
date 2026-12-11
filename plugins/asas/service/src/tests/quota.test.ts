@@ -197,12 +197,26 @@ test('Acode debits only its signed peer and node, counts cumulative receipts onc
   assert.equal(meter.share('acode',b)?.week.usedPercent, 5);
 });
 
-test('a missing entitlement blocks the bound Acode device and cannot debit another source', async t => {
+test('unknown plan capacity permits three authenticated workers, keeps usage separate and preserves slots across restart', async t => {
   const root = await mkdtemp(path.join(tmpdir(),'asas-share-missing-'));
   t.after(() => rm(root,{recursive:true,force:true}));
-  const meter = new QuotaStore(root,{peerId:'acode',nodeId:b});
+  const meter = new QuotaStore(root);
   await meter.load();
   assert.equal(meter.share('acode',b), undefined);
-  await assert.rejects(meter.admit('acode',b,randomUUID()),/unconfirmed/);
-  await meter.admit('other',c,randomUUID());
+  await Promise.all([b,c,node('d')].map(id => meter.touch('acode',id)));
+  for (const [index, id] of [b,c,node('d')].entries()) {
+    const task = randomUUID();
+    await meter.admit('acode',id,task);
+    await meter.observe(task,{input:index+1,output:0,cacheRead:0,cacheWrite:0},true);
+    await meter.finish(task);
+  }
+  await meter.close();
+  const reopened = new QuotaStore(root,{peerId:'acode',nodeId:b});
+  await reopened.load();
+  assert.deepEqual([b,c,node('d')].map(id => reopened.view('acode',id).usedTokens),[1,2,3]);
+  assert.equal(reopened.share('acode',b),undefined);
+  await reopened.touch('acode',b);
+  await reopened.admit('acode',b,randomUUID());
+  await assert.rejects(reopened.touch('acode',node('e')), /three Acode devices/);
+  await assert.rejects(reopened.admit('acode',node('e'),randomUUID()), /three Acode devices/);
 });
