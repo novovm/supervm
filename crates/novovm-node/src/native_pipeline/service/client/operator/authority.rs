@@ -56,6 +56,11 @@ struct AuthorityConfig {
     #[cfg(feature = "iroh-transport")]
     #[serde(default)]
     local_state: Option<LocalStatePolicy>,
+    /// A transport key from the original validator set. Use its signed
+    /// NOVONET query carrier when the validator does not publish a UDP lane.
+    #[cfg(feature = "iroh-transport")]
+    #[serde(default)]
+    signed_query_validator: Option<Vec<u8>>,
 }
 
 #[cfg(feature = "iroh-transport")]
@@ -261,6 +266,8 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         discovery,
         #[cfg(feature = "iroh-transport")]
         local_state,
+        #[cfg(feature = "iroh-transport")]
+        signed_query_validator,
     } = match serde_json::from_slice::<ClientConfig>(&bytes) {
         Ok(native) => AuthorityConfig {
             native,
@@ -269,9 +276,23 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
             discovery: None,
             #[cfg(feature = "iroh-transport")]
             local_state: None,
+            #[cfg(feature = "iroh-transport")]
+            signed_query_validator: None,
         },
         Err(_) => serde_json::from_slice(&bytes)?,
     };
+    #[cfg(feature = "iroh-transport")]
+    if let Some(key) = &signed_query_validator {
+        ensure!(
+            discovery.is_some()
+                && local_state.is_some()
+                && config
+                    .validators
+                    .iter()
+                    .any(|validator| validator.transport_public_key == *key),
+            "signed query authority requires certified local state, matching discovery and a pinned original validator"
+        );
+    }
     #[cfg(feature = "iroh-transport")]
     let runtime = discovery
         .as_ref()
@@ -324,6 +345,22 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
     #[cfg(feature = "iroh-transport")]
     let authority_carriers = std::rc::Rc::new(authority_local::AuthorityCarriers::default());
     let (identity, domain) = config.identity(path.parent().context("authority directory")?)?;
+    #[cfg(feature = "iroh-transport")]
+    let read_signed_carrier = |selector, local, trace: &dyn Fn(&'static str)| {
+        trace("start_signed_validator_carrier");
+        authority_carriers.read_published(
+            runtime.as_ref().context("signed query runtime missing")?,
+            discovery.as_ref().context("signed query discovery missing")?,
+            signed_query_validator.as_deref().context("signed query validator missing")?,
+            &identity,
+            &domain,
+            local,
+            selector,
+            // Leave time for the parent pipe's 16-second response deadline
+            // after discovery, transport authentication and the grant read.
+            Duration::from_millis(config.timeout_ms.min(14_000)),
+        )
+    };
     // The pipe may sit idle before ASAS sees its first login. Start the
     // bounded native handshake only once there is a verified read to serve.
     let mut client = None;
@@ -372,6 +409,9 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
 
             #[cfg(feature = "iroh-transport")]
             let local = match (&local_authority, &runtime, &discovery) {
+                (Some(local), Some(_), Some(_)) if signed_query_validator.is_some() => {
+                    Some(read_signed_carrier(request.selector.clone(), local.clone(), &trace)?.0)
+                }
                 (Some(local), Some(runtime), Some(discovery)) => {
                     trace("read_certified_local_grant_with_live_head");
                     Some(observe_certified_local(
@@ -445,6 +485,9 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                 let selector = request.selector.clone();
                 let proof = policy.verify(&mut verifier, request.selector, &view, number)?;
                 let head = match (&local_authority, &runtime, &discovery) {
+                    (Some(local), Some(_), Some(_)) if signed_query_validator.is_some() => {
+                        read_signed_carrier(selector, local.clone(), &trace)?.1
+                    }
                     (Some(local), Some(runtime), Some(discovery)) => {
                         authority_local::certified_local_with_head(
                             runtime,

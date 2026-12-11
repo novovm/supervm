@@ -326,10 +326,33 @@ impl NativeLocatorDiscoveryV1 {
         identity: &TransportIdentity,
         target: &[u8],
     ) -> Result<PeerSignedRelayRecordV1> {
-        self.lookup_matching(scope, identity, target, |record| {
-            Ok(crate::product_service_lease::IrohServiceEndpointV1::from_record(record).is_ok())
-        })
-        .await
+        use futures_util::{stream::FuturesUnordered, StreamExt};
+        self.validate()?;
+        ensure!(
+            target.len() == MLDSA65_PUBLIC_KEY_BYTES,
+            "pinned validator transport key required"
+        );
+        let mut readers = self
+            .seeds
+            .iter()
+            .map(|seed| {
+                tokio::time::timeout(
+                    Duration::from_secs(8),
+                    self.exchange(scope, identity, seed, Some(target), None, None),
+                )
+            })
+            .collect::<FuturesUnordered<_>>();
+        while let Some(reply) = readers.next().await {
+            if let Ok(Ok(Some(record))) = reply {
+                if record.expires_at_ms > now_ms()?
+                    && crate::product_service_lease::IrohServiceEndpointV1::from_record(&record)
+                        .is_ok()
+                {
+                    return Ok(record);
+                }
+            }
+        }
+        anyhow::bail!("pinned validator has no current signed query carrier")
     }
     async fn lookup_matching(
         &self,

@@ -60,12 +60,31 @@ pub async fn sync_installed_chain_with_identity(
         state_dir,
         Some((owner, identity)),
         false,
+        None,
     )
     .await
 }
 
 pub fn sync_installed_state(path: &Path) -> Result<serde_json::Value> {
     sync_installed(path, None, true)
+}
+
+pub fn sync_installed_state_from_validator(
+    path: &Path,
+    profile_sha256: &str,
+    validator_fingerprint: &str,
+) -> Result<serde_json::Value> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(sync_installed_in(
+            path,
+            Some(profile_sha256),
+            &installed_state_base()?,
+            None,
+            true,
+            Some(validator_fingerprint),
+        ))
 }
 
 /// Read certified state via the application's retained endpoint when the
@@ -84,6 +103,7 @@ pub async fn sync_installed_state_with_identity(
         state_dir,
         Some((owner, identity)),
         true,
+        None,
     )
     .await
 }
@@ -244,6 +264,7 @@ fn sync_installed(
             &installed_state_base()?,
             None,
             with_state,
+            None,
         ))
 }
 
@@ -253,8 +274,25 @@ async fn sync_installed_in(
     state_dir: &Path,
     app_owner: Option<(&IrohEndpointOwnerV1, TransportIdentity)>,
     with_state: bool,
+    validator_fingerprint: Option<&str>,
 ) -> Result<serde_json::Value> {
     let profile = read_installed_profile(path, profile_sha256)?;
+    let pinned_source = validator_fingerprint
+        .map(|source| {
+            profile
+                .verification
+                .as_ref()
+                .context("missing original validator pins")?
+                .validators
+                .iter()
+                .find(|validator| {
+                    fingerprint(&validator.transport_public_key) == source
+                        && profile.lookup_transport_keys.contains(&validator.transport_public_key)
+                })
+                .map(|validator| validator.transport_public_key.clone())
+                .context("state source is not a pinned original validator")
+        })
+        .transpose()?;
     let (domain, anchor) = profile.verification_domain()?;
     validate_parent(&anchor)?;
     let base = profile_base(path)?;
@@ -308,11 +346,15 @@ async fn sync_installed_in(
                         let mut best_advertised = None;
                         let candidates =
                             order_installed_candidates(report.records.into_values(), &profile);
-                        for candidate in candidates {
+                        for candidate in candidates.into_iter().filter(|candidate| {
+                            pinned_source
+                                .as_ref()
+                                .is_none_or(|key| candidate.relay_public_key == *key)
+                        }) {
                             if candidate.expires_at_ms <= wall_ms()? || Instant::now() >= deadline {
                                 continue;
                             }
-                            let budget = Duration::from_secs(12)
+                            let budget = Duration::from_secs(if pinned_source.is_some() { 30 } else { 12 })
                                 .min(deadline.saturating_duration_since(Instant::now()));
                             let route = match ReadRoute::new(&candidate, &profile) {
                                 Ok(route) => route,
