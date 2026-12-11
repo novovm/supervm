@@ -225,7 +225,7 @@ test('unavailable project authorization denies native injected skill commands', 
     assert.match(notices.join(''), /SubagentStart/);
   }
 });
-test('native model controls preserve allowlists and require successful Auto activation, not a model-name guess', async () => {
+test('native model controls preserve allowlists and expose only confirmed Accept edits and supported Auto', async () => {
   const requests: string[] = [];
   const controls = await readClaudeControls({ supportedModels: async () => [
     { value: 'alias', resolvedModel: 'fixture', displayName: 'Fixture', description: 'Official model name', supportsEffort: true,
@@ -234,12 +234,12 @@ test('native model controls preserve allowlists and require successful Auto acti
     { value: 'downgraded', displayName: '', description: '', supportsAutoMode: true },
     { value: 'not-granted', displayName: '', description: '', supportsEffort: true, supportedEffortLevels: ['max'] },
   ], setModel: async model => { requests.push(model!); }, setPermissionMode: async mode => {
-    if (mode === 'auto' && requests.at(-1) === 'blocked') throw Error('Native account restriction');
-    if (mode === 'auto' && requests.at(-1) === 'downgraded') return { mode: 'default' };
+    if (mode !== 'default' && requests.at(-1) === 'blocked') throw Error('Native account restriction');
+    if (mode !== 'default' && requests.at(-1) === 'downgraded') return { mode: 'default' };
     requests.push(mode);
     return { mode };
   } }, ['fixture', 'blocked', 'downgraded', 'unknown']);
-  assert.deepEqual(controls.models.fixture, { efforts: ['low', 'xhigh'], permissionModes: ['default', 'auto'] });
+  assert.deepEqual(controls.models.fixture, { efforts: ['low', 'xhigh'], permissionModes: ['default', 'acceptEdits', 'auto'] });
   assert.deepEqual(controls.models.blocked, { efforts: [], permissionModes: ['default'] });
   assert.deepEqual(controls.models.downgraded, { efforts: [], permissionModes: ['default'] });
   assert.equal(controls.models.unknown, undefined); assert.equal(controls.models['not-granted'], undefined);
@@ -298,6 +298,7 @@ test('Codex high stays available when app-server metadata refresh fails', async 
     assert.deepEqual(reply.engines.codex.controls?.models.fixture.efforts, ['high']);
     await assert.rejects(app.broker.submit(peer, { ...request, reasoningEffort: 'ultra' }), /unavailable/);
     await assert.rejects(app.broker.submit(peer, { ...request, enginePermissionMode: 'auto' }), /unavailable/);
+    await assert.rejects(app.broker.submit(peer, { ...request, enginePermissionMode: 'acceptEdits' }), /unavailable/);
     const accepted = await app.broker.submit(peer, request);
     assert.equal(accepted.reasoningEffort, 'high');
     let cursor = 0;
@@ -424,14 +425,15 @@ test('Codex controls read only the pinned native catalog, not another model or p
     assert.equal((await readCodexControls(file, ['fixture'], 'low')).models.fixture.defaultEffort, 'low');
   } finally { await rm(root, { recursive: true, force: true }); }
 });
-test('Claude configures actual native controls before releasing the prompt and rejects unsupported Auto without sending it', async () => {
+test('Claude confirms Auto or Accept edits before releasing the prompt and rejects a downgraded mode', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-gate-'));
   try {
-    for (const [available, promptText, resumeDefault] of [[true, 'Review the project', false], [true, '  /practice-status', false],
-      [false, 'Review the project', false], [true, 'Review the project', true]] as const) {
+    for (const [available, promptText, resumeDefault, mode] of [[true, 'Review the project', false, 'auto'], [true, '  /practice-status', false, 'auto'],
+      [false, 'Review the project', false, 'auto'], [true, 'Review the project', true, 'auto'],
+      [true, 'Edit the project', true, 'acceptEdits'], [false, 'Edit the project', true, 'acceptEdits']] as const) {
       const order: string[] = []; let closed = false;
       const task = { ...input(), prompt: promptText, model: resumeDefault ? 'default' : 'fixture',
-        reasoningEffort: 'high' as const, enginePermissionMode: 'auto' as const };
+        reasoningEffort: 'high' as const, enginePermissionMode: mode };
       const nativeSessionId = resumeDefault ? 'original-native-session' : undefined;
       const run = claudeEngine(root, undefined, ({ prompt, options }) => {
         assert.equal(options.effort, 'high'); assert.deepEqual(options.tools, ['Agent']);
@@ -448,14 +450,17 @@ test('Claude configures actual native controls before releasing the prompt and r
           initializationResult: async () => { order.push('initialize'); return {}; },
           mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
           supportedModels: async () => [{ value: task.model, supportsEffort: true, supportedEffortLevels: ['high'] }],
-          setPermissionMode: async (mode: string) => { assert.equal(mode, 'auto'); order.push('auto'); if (!available) throw Error('Auto unavailable'); },
+          setPermissionMode: async (requested: string) => {
+            assert.equal(requested, mode); order.push(mode);
+            return { mode: available ? requested : 'default' };
+          },
           close: () => { closed = true; },
         }) as any;
       });
       const work = run({ input: task, session: { id: task.sessionId, peerId: 'B', projectId: task.projectId, engine: 'claude', model: 'fixture', nativeSessionId },
         signal: new AbortController().signal, text: async () => {}, checkpoint: async () => {}, call: async () => { throw Error('No tool in SDK fixture'); } });
-      if (available) { await work; assert.deepEqual(order, ['initialize', 'auto', 'prompt']); }
-      else { await assert.rejects(work, /Auto unavailable/); assert.deepEqual(order, ['initialize', 'auto']); }
+      if (available) { await work; assert.deepEqual(order, ['initialize', mode, 'prompt']); }
+      else { await assert.rejects(work, /did not confirm/); assert.deepEqual(order, ['initialize', mode]); }
       assert.equal(closed, true);
     }
   } finally { await rm(root, { recursive: true, force: true }); }
@@ -722,7 +727,7 @@ test('admission persists per-turn settings without replacing sessions, rejects u
   const root = await mkdtemp(path.join(tmpdir(), 'asas-control-task-'));
   const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: ['a'.repeat(64)] }, seen: TaskInput[] = [];
   const app = await Application.open(root, [peer], { claude: { models: ['fixture'], controls: async () => ({ version: 1,
-    models: { fixture: { efforts: ['low', 'high'], permissionModes: ['default', 'auto'] } } }), run: async c => { seen.push(c.input); } } });
+    models: { fixture: { efforts: ['low', 'high'], permissionModes: ['default', 'auto', 'acceptEdits'] } } }), run: async c => { seen.push(c.input); } } });
   const completed = async (id: string) => {
     let cursor = 0;
     while (true) {
@@ -734,6 +739,9 @@ test('admission persists per-turn settings without replacing sessions, rejects u
   };
   try {
     const caps: any = await app.dispatch('B', 'capabilities', {}); assert.equal(caps.engines.claude.controls.version, 1);
+    assert.deepEqual(caps.engines.claude.controls.models.fixture.permissionModes, ['default', 'auto']);
+    const current: any = await app.dispatch('B', 'capabilities', { acceptEditsCapability: 1 });
+    assert.deepEqual(current.engines.claude.controls.models.fixture.permissionModes, ['default', 'auto', 'acceptEdits']);
     const first = { ...input(), reasoningEffort: 'high' as const, enginePermissionMode: 'auto' as const };
     await app.broker.submit(peer, first);
     await completed(first.id);
@@ -741,10 +749,15 @@ test('admission persists per-turn settings without replacing sessions, rejects u
     await assert.rejects(app.broker.submit(peer, { ...first, reasoningEffort: 'low' }), /409/);
     await assert.rejects(app.broker.submit(peer, { ...input(), reasoningEffort: 'max' }), /unavailable/);
     await assert.rejects(app.broker.submit(peer, { ...input(), mode: 'plan', enginePermissionMode: 'auto' }), /unavailable/);
-    const next = { ...input(), sessionId: first.sessionId, reasoningEffort: 'low' as const };
+    await assert.rejects(app.broker.submit(peer, { ...input(), mode: 'plan', enginePermissionMode: 'acceptEdits' }), /unavailable/);
+    const next = { ...input(), sessionId: first.sessionId, reasoningEffort: 'low' as const, enginePermissionMode: 'acceptEdits' as const };
     await app.broker.submit(peer, next);
     await completed(next.id);
     assert.equal(seen.length, 2); assert.equal(seen[0].sessionId, seen[1].sessionId);
+    assert.equal(seen[1].enginePermissionMode, 'acceptEdits');
+    const manual = { ...input(), sessionId: first.sessionId, enginePermissionMode: 'default' as const };
+    await app.broker.submit(peer, manual); await completed(manual.id);
+    assert.equal(seen[2].enginePermissionMode, 'default');
   } finally { await app.close(); await rm(root, { recursive: true, force: true }); }
 });
 

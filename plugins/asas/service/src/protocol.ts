@@ -91,10 +91,10 @@ export const ToolCapability = z.object({ version: z.literal(1), tools: z.array(T
 export type ToolCapability = z.infer<typeof ToolCapability>;
 export const TOOL_CAPABILITY: ToolCapability = { version: 1, tools: ToolName.options.filter(name => name !== 'user_question') };
 export const ReasoningEffort = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-export const EnginePermissionMode = z.enum(['default', 'auto']);
+export const EnginePermissionMode = z.enum(['default', 'auto', 'acceptEdits']);
 export const ModelControls = z.object({
   efforts: z.array(ReasoningEffort).max(8), defaultEffort: ReasoningEffort.optional(),
-  permissionModes: z.array(EnginePermissionMode).max(2),
+  permissionModes: z.array(EnginePermissionMode).max(3),
 }).strict().refine(value => !value.defaultEffort || value.efforts.includes(value.defaultEffort), 'Invalid default effort');
 export type ModelControls = z.infer<typeof ModelControls>;
 export const ProviderRateLimits = z.object({ status: z.enum(['available', 'unknown', 'not_shared']),

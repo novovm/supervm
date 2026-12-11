@@ -61,7 +61,9 @@ export class NativeClient {
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(Error('ASAS IPC closed; inspect original task')); }
     this.pending.clear();
   }
-  async health(signal?: AbortSignal, selection?: { projectId: string; sessionId: string; model: string; effort?: string }) { const value = await this.request('health', selection && { claudeSelection: selection }, signal); if (value.version !== VERSION) throw Error('ASAS protocol version mismatch');
+  async health(signal?: AbortSignal, selection?: { projectId: string; sessionId: string; model: string; effort?: string }) { const value = await this.request('health', {
+    acceptEditsCapability: 1, ...(selection ? { claudeSelection: selection } : {}),
+  }, signal); if (value.version !== VERSION) throw Error('ASAS protocol version mismatch');
     this.ultraBudget = value.ultraBudget === undefined ? undefined : UltraBudget.parse(value.ultraBudget);
     this.acodeActivity = value.acodeActivity === undefined ? undefined : AcodeActivity.parse(value.acodeActivity);
     this.acodeShare = value.acodeShare === undefined ? undefined : AcodeShare.parse(value.acodeShare);

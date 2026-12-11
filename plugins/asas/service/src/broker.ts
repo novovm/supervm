@@ -99,10 +99,11 @@ export class Broker extends EventEmitter {
       }
       if (input.claudeAgents?.some(agent => agent.model && agent.model !== 'inherit' && !offered.includes(agent.model)))
         throw Error('403 requested Claude subagent model not authorized');
-      if (input.reasoningEffort || input.enginePermissionMode === 'auto') {
+      const requestedMode = input.enginePermissionMode ?? 'default';
+      if (input.reasoningEffort || requestedMode !== 'default') {
         const controls = EngineControls.parse(await (engine.admissionControls ?? engine.controls)?.()).models[input.model];
         if (input.reasoningEffort && !controls?.efforts.includes(input.reasoningEffort)
-          || input.enginePermissionMode === 'auto' && (input.mode === 'plan' || !controls?.permissionModes.includes('auto')))
+          || requestedMode !== 'default' && (input.engine !== 'claude' || input.mode === 'plan' || !controls?.permissionModes.includes(requestedMode)))
           throw Error('400 requested engine control is unavailable');
       }
       if (this.controllers.size >= 8) throw Error('429 active task limit');

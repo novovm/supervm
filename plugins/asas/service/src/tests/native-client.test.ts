@@ -30,7 +30,7 @@ test('B network frames contain no caller-supplied principal or A-worker commands
   });
   try {
     assert.equal((await client.health()).peerId, 'granted-B');
-    assert.deepEqual(frames, [{ id: 0, operation: 'capabilities' }]);
+    assert.deepEqual(frames, [{ id: 0, operation: 'capabilities', input: { acceptEditsCapability: 1 } }]);
     assert.ok(!JSON.stringify(frames).includes('peerId'));
   } finally { client.close(); input.end(); output.end(); }
 });

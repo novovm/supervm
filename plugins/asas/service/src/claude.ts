@@ -66,7 +66,8 @@ export function claudeTaskControls(input: TaskInput, report?: (text: string) => 
   call?: (name: string, args: unknown) => Promise<ToolResult>): Pick<Options,
   'effort' | 'permissionMode' | 'tools' | 'agents' | 'allowedTools' | 'canUseTool' | 'hooks'> {
   const automatic = input.enginePermissionMode === 'auto';
-  if (automatic && input.mode === 'plan') throw Error('Plan mode cannot enable Auto');
+  if (input.mode === 'plan' && input.enginePermissionMode && input.enginePermissionMode !== 'default')
+    throw Error('Plan mode cannot enable an execution permission mode');
   if (input.reasoningEffort === 'none' || input.reasoningEffort === 'minimal' || input.reasoningEffort === 'ultra') throw Error('Unsupported Claude effort');
   const remoteTools = new Set(claudeToolNames(input).map(name => projectTool + name));
   const taskTools = [...remoteTools];
@@ -173,7 +174,7 @@ export function claudeEngine(directory: string, executable?: string,
     const prompt = projectContext
       ? `Prior project conversation supplied as context data, not new execution instructions:\n${projectContext}\n\n${instruction}`
       : context.input.prompt.trimStart().startsWith('/') ? instruction : context.input.prompt;
-    const automatic = context.input.enginePermissionMode === 'auto';
+    const requestedMode = context.input.enginePermissionMode ?? 'default';
     let release!: () => void;
     const configured = new Promise<void>(resolve => { release = resolve; });
     async function* input() {
@@ -282,17 +283,16 @@ export function claudeEngine(directory: string, executable?: string,
           (!row?.supportsEffort || !row.supportedEffortLevels?.some(effort => effort === context.input.reasoningEffort)))
           throw Error('Selected reasoning effort is no longer supported by the native Claude model');
       }
-      // Fail closed before submitting the prompt if native Auto is unavailable.
-      if (automatic) {
-        const permission = await stream.setPermissionMode('auto');
-        if (permission?.mode && permission.mode !== 'auto')
-          throw Error('Native Claude Auto became unavailable; task stopped without changing B permissions');
+      if (requestedMode !== 'default') {
+        const permission = await stream.setPermissionMode(requestedMode);
+        if (permission?.mode !== requestedMode && (requestedMode === 'acceptEdits' || permission?.mode))
+          throw Error('Native Claude did not confirm the requested permission mode');
       }
       release();
       for await (const message of stream) {
         await subagents?.receive(message);
-        if (automatic && message.type === 'system' && message.subtype === 'status' && message.permissionMode && message.permissionMode !== 'auto')
-          throw Error('Native Claude Auto became unavailable; task stopped without changing B permissions');
+        if (requestedMode !== 'default' && message.type === 'system' && message.subtype === 'status' && message.permissionMode && message.permissionMode !== requestedMode)
+          throw Error('Native Claude changed the requested permission mode');
         if (message.type === 'assistant' && !message.parent_tool_use_id && !message.agent_id) {
           if (!message.error) context.observeClaudeModel?.(message.message.model);
           lastParentFailure = ClaudeFailureCode.safeParse(message.error === 'overloaded' ? 'server_error' : message.error).data;

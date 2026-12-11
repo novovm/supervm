@@ -49,7 +49,13 @@ export class Application {
           // Enrichment from app-server is optional and can refresh independently.
           const admission = await engine.admissionControls?.();
           const controls = admission ? { ...metadata, ...admission } : metadata;
-          if (controls) Object.assign(health.engines[name]!, { controls: EngineControls.parse(controls) });
+          if (controls) {
+            const verified = EngineControls.parse(controls);
+            // Earlier clients strictly validate the original two-value enum.
+            if (input?.acceptEditsCapability !== 1) for (const model of Object.values(verified.models))
+              model.permissionModes = model.permissionModes.filter(mode => mode !== 'acceptEdits');
+            Object.assign(health.engines[name]!, { controls: verified });
+          }
         }
         catch { /* Unknown controls must not prevent ordinary shared programming. */ }
       }

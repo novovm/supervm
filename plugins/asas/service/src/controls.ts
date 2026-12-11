@@ -43,11 +43,12 @@ export async function readClaudeControls(stream: Pick<Query, 'supportedModels' |
       description: row.description?.slice(0, 2000) || '' });
     const efforts = row.supportsEffort === true ? [...new Set(row.supportedEffortLevels || [])] : [];
     const controls: ModelControls = { efforts, permissionModes: ['default'] };
-    if (row.supportsAutoMode === true) {
+    for (const mode of ['acceptEdits', 'auto'] as const) {
+      if (mode === 'auto' && row.supportsAutoMode !== true) continue;
       try {
         await stream.setModel(model);
-        const selected = await stream.setPermissionMode('auto');
-        if (!selected?.mode || selected.mode === 'auto') controls.permissionModes.push('auto');
+        const selected = await stream.setPermissionMode(mode);
+        if (selected?.mode === mode || (mode === 'auto' && !selected?.mode)) controls.permissionModes.push(mode);
       } catch { /* Account/model restrictions take precedence over catalog hints. */ }
       finally { await stream.setPermissionMode('default'); }
     }
