@@ -78,6 +78,15 @@ NOVOVM 节点和服务、NOVONET，以及 AOEM 的 CPU、CUDA 和 Vulkan 后端�
 
 A 统一负责 NOVOVM Linux 节点与 Client 的编译和打包，包括正式候选及定向回归用的二进制。A 复用同一套 Cargo 构建缓存，交付提交号、包和校验摘要。C 使用 A 交付的对应版本做包核验、配置签发和隔离运行验收。等待包期间，C 继续推进源码和可用现有包完成的验收。
 
+## 2026-12-12 NOVONET 核心、SDK 与消费者同步交付
+
+NOVONET 核心、Rust 共享 SDK、Windows/Linux 制品、Android ARM64 JNI/FFI、iOS XCFramework/C Header/Swift Bridge，以及实际消费者，按同一升级单元验收。本条适用于 `bac25ad4` 及后续网络改动。
+
+- 使用可追溯的同一源码基线，记录核心、SDK、各平台制品和消费者接入版本的对应关系，发布逐件 SHA-256 清单。
+- 复用正式 UCA、设备授权、身份认证、选路和自动恢复所有者。SDK 与平台桥接提供统一入口。UCA SDK 与 Wallet SDK 保持独立。
+- 核对 Rust API 与平台 ABI，实际运行 Android JNI 和 iOS 原生桥接。至少验收 Android 真机通信，并验证 NOVOCHAT 实际使用新版 Direct 和 Relay。逐项记录 NOVOCHAT、ASAS、Acode、NOVOVM 控制台及其他实际消费者的接入或兼容验证结果。
+- SDK、平台桥接、制品或消费者验收未齐时，整轮状态最多标记为核心候选。核心回归、桥接编译、真机和正式部署分别取证。
+
 ## 2026-11-24 最高法条：唯一 Git 主线、唯一通信架构
 
 NOVONET 和 NOVOCHAT 只在各自原 `main` 开发，禁止 Git 分叉和架构分叉。产品执行同一套隐私规则。私密保护接入原自适应通信执行链，发现、寻址、认证、选路、续签、重连、投递和设备回执均复用同一网络所有者。私密 APFL 的签验与逐跳保护作为统一调度的能力，完成迁接验证后清除独立入口与执行器。传输候选可以动态替换，所有候选共用同一隐私授权。

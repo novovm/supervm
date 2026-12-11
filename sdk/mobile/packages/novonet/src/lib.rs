@@ -8,6 +8,10 @@ use novovm_network::product_service_lease::request_mailbox_multiplex_v6;
 
 pub use novovm_network::{
     carrier_stream::{CarrierMultiplexV1, CarrierStreamV1},
+    duplex::{
+        byte_stream::{RelayByteStreamCompletionV1, RelayByteStreamControlV1, RelayByteStreamV1},
+        product_relay_client::{ProductRelayClientConfigV1, ProductRelayTlsTrustV1},
+    },
     iroh_transport::{IrohAddressV1, IrohControlV1, IrohEndpointOwnerV1},
     mailbox_rpc::{MailboxClientSessionV2, MailboxReplyV1, MailboxRequestV1},
     mailbox_structured,

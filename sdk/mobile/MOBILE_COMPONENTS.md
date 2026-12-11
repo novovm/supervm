@@ -30,6 +30,15 @@ requests can attach to an existing authenticated native object link via
 `NativeApplicationClientV1`. A new session authenticates again. The caller
 maintains its original message/object identifier during retries.
 
+Rust hosts can open a native relay stream through
+`RelayByteStreamV1::connect_authorized` with `ProductRelayClientConfigV1`
+and `ProductRelayTlsTrustV1` from `novovm-novonet`. This uses the network
+core's authenticated relay selection. The selection runs when opening the
+stream. Resident session recovery and in-flight object continuation require
+their own end-to-end evidence. The Rust API is available to native Rust
+hosts. The Android JNI and iOS C/Swift entry points require integration
+through the existing application network owner.
+
 On a UCA V2 chain, the Rust NOVONET component resolves a numeric destination
 with `uca::resolve_uca_application_route`. This uses the retained Iroh scope
 and the application's independently verified checkpoint, then returns a route
