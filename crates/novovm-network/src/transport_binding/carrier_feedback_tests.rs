@@ -931,3 +931,98 @@ fn reliable_carrier_corrupt_complete_object_never_emits_done() -> Result<()> {
     assert!(pair.tx.incoming.lock().unwrap().is_empty());
     Ok(())
 }
+
+#[test]
+fn configured_recovery_uses_current_locator_and_preserves_carrier_on_withdrawal() -> Result<()> {
+    use crate::novorudp::endpoint::NativeRecoveryLocatorV1;
+    let now = Instant::now();
+    let a_socket = Arc::new(UdpSocket::bind("127.0.0.1:0")?);
+    let b_socket = Arc::new(UdpSocket::bind("127.0.0.1:0")?);
+    let old_b = UdpSocket::bind("127.0.0.1:0")?;
+    let a_addr = a_socket.local_addr()?;
+    let b_addr = b_socket.local_addr()?;
+    let lease = |address| NativeRecoveryLocatorV1 {
+        address,
+        sequence: 5,
+        grant_revision: 2,
+        expires_at_ms: NOW + 8000,
+    };
+    let a_lease = Arc::new(Mutex::new(Some(lease(b_addr))));
+    let b_lease = Arc::new(Mutex::new(Some(lease(a_addr))));
+    let mut a = configured_udp(a_socket.clone(), 1, vec![udp_peer(2, old_b.local_addr()?)], now)?;
+    let mut b = configured_udp(b_socket.clone(), 2, vec![udp_peer(1, a_addr)], now)?;
+    for (endpoint, key, state) in [(&mut a, super::public(2), a_lease.clone()), (&mut b, super::public(1), b_lease.clone())] {
+        endpoint.set_recovery_authority_v1(
+            [key].into_iter().collect(),
+            Arc::new(move |_, _| *state.lock().unwrap()),
+        )?;
+    }
+    let mut a = link(a)?;
+    let mut b = link(b)?;
+    let (ab, ba) = bound_pair_to(2)?;
+    let _ = a.replace_bound_carrier_v1(0, ab, now)?;
+    let _ = b.replace_bound_carrier_v1(0, ba, now)?;
+    let original = a.session_id(0);
+    a.request_udp_recovery_v1(0, NOW, now)?;
+    b.request_udp_recovery_v1(0, NOW, now)?;
+    let _ = owned_poll(&mut a, &a_socket, now)?;
+    let _ = owned_poll(&mut b, &b_socket, now)?;
+    assert_eq!(a.session_id(0), original);
+    assert_eq!(b.session_id(0), original);
+    *a_lease.lock().unwrap() = None;
+    *b_lease.lock().unwrap() = None;
+    for _ in 0..64 {
+        let _ = owned_poll(&mut a, &a_socket, now)?;
+        let _ = owned_poll(&mut b, &b_socket, now)?;
+    }
+    assert_eq!(a.session_id(0), original);
+    assert_eq!(b.session_id(0), original);
+    let renewed = |address| NativeRecoveryLocatorV1 { sequence: 6, ..lease(address) };
+    *a_lease.lock().unwrap() = Some(renewed(b_addr));
+    *b_lease.lock().unwrap() = Some(renewed(a_addr));
+    let body = body(1, 88)?;
+    let reverse = self::body(1, 89)?;
+    let mut reverse_submitted = false;
+    let mut submitted = false;
+    let mut delivered = false;
+    let mut acked = false;
+    for step in 1..=700 {
+        let tick = now + Duration::from_millis(step);
+        if matches!(a.peer_route(0)?, NativeRoute::Carrier(_)) {
+            a.request_udp_recovery_v1(0, NOW, tick)?;
+        }
+        if matches!(b.peer_route(0)?, NativeRoute::Carrier(_)) {
+            b.request_udp_recovery_v1(0, NOW, tick)?;
+        }
+        let a_report = owned_poll(&mut a, &a_socket, tick)?;
+        let _ = owned_poll(&mut b, &b_socket, tick)?;
+        if matches!(a.peer_route(0)?, NativeRoute::Udp(addr) if addr == b_addr) && !submitted {
+            submitted = a.try_send(0, STREAM, &body, tick)?;
+        }
+        if matches!(b.peer_route(0)?, NativeRoute::Udp(addr) if addr == a_addr) && !reverse_submitted {
+            reverse_submitted = b.try_send(0, STREAM, &reverse, tick)?;
+        }
+        if let Some(received) = b.poll_complete(STREAM, tick, 64)? {
+            assert!(!delivered, "duplicate delivery on recovered route");
+            assert_eq!(received.id, body.id());
+            delivered = true;
+        }
+        for receipt in a_report.completed.iter().filter(|item| item.body.id() == body.id()) {
+            assert!(!acked, "duplicate ACK on recovered route");
+            assert_eq!(receipt.state, ObjectSendState::Delivered);
+            acked = true;
+        }
+        if acked && delivered {
+            assert_eq!(a.local_addr()?, a_addr);
+            assert_eq!(a.peer_route(0)?, NativeRoute::Udp(b_addr));
+            assert_eq!(b.peer_route(0)?, NativeRoute::Udp(a_addr));
+            assert_ne!(a.session_id(0), original);
+            assert_eq!(a.session_id(0), b.session_id(0));
+            let mut unread = [0; 65536];
+            old_b.set_nonblocking(true)?;
+            assert!(old_b.recv_from(&mut unread).is_err(), "stale route was dialed");
+            return Ok(());
+        }
+    }
+    anyhow::bail!("recovery with a new verified address did not converge")
+}

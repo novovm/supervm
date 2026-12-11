@@ -24,6 +24,8 @@ mod dial_tests;
 #[cfg(test)]
 pub(in crate::native_pipeline::service) use dial_tests::assert_resident_uca_publication;
 mod join;
+mod recovery;
+pub(super) use recovery::RecoveryDirectory;
 pub(super) use join::chain_sync::uca_network_admission::{AdmissionEvidence, NetworkUcaAdmission};
 #[cfg(test)]
 pub(in crate::native_pipeline::service) use join::validated_uca_node_locator;
@@ -159,6 +161,7 @@ enum Exchange {
         publication: PublicReadPublication,
     },
     UcaReader { address: ProofPositionV2, after: [u8; 32] },
+    RecoveryReader(Vec<(ProofPositionV2, Vec<u8>)>),
     Reader { sample_until: Option<Instant> },
 }
 
@@ -178,6 +181,7 @@ pub(super) struct Discovery<'a> {
     lookup_turn: usize,
     cache_path: PathBuf,
     cached: Vec<PeerSignedRelayRecordV1>,
+    recovery: Option<recovery::RecoveryPoll<'a>>,
 }
 impl<'a> Discovery<'a> {
     pub(super) fn new(
@@ -250,6 +254,7 @@ impl<'a> Discovery<'a> {
             lookup_turn: 0,
             cache_path,
             cached,
+            recovery: None,
         })
     }
     pub(super) fn instance(&self) -> Result<[u8; 32]> {
@@ -443,11 +448,26 @@ impl<'a> Discovery<'a> {
         }
         Ok(())
     }
+    pub(super) fn enable_recovery(
+        &mut self,
+        directory: RecoveryDirectory,
+        reader: query_carrier::Ingress,
+        finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+        interval: Duration,
+    ) {
+        self.recovery = Some(recovery::RecoveryPoll::new(directory, reader, finality, interval));
+    }
+
     pub(super) fn maintain(
         &mut self,
         now: Instant,
         wall: u64,
     ) -> Result<Vec<PeerSignedRelayRecordV1>> {
+        if let Some(recovery) = &mut self.recovery {
+            recovery.maintain(
+                &mut self.seeds, self.scope, &self.identity, self.pins, &self.failures, now, wall,
+            );
+        }
         let Some(local) = self.local.clone() else {
             return Ok(Vec::new());
         };
@@ -609,6 +629,9 @@ impl<'a> Discovery<'a> {
     }
     pub(super) fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Vec<PeerSignedRelayRecordV1> {
         let mut records = Vec::new();
+        if let Some(recovery) = &mut self.recovery {
+            recovery.poll(cx);
+        }
         if let Some(uca) = &mut self.uca {
             if let Some(pending) = &mut uca.pending {
                 if let Poll::Ready(result) = pending.as_mut().poll(cx) {
@@ -794,6 +817,21 @@ async fn query(
                 client.put_uca_locator_v2(
                     address, publication.sequence, ttl.try_into()?, publication.bytes,
                 ).await?;
+            }
+            Exchange::RecoveryReader(targets) => {
+                observation.stage("UCA recovery lookup");
+                for (address, key) in targets {
+                    if !client.can_read_uca_locator_v2() {
+                        break;
+                    }
+                    if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
+                        let record = decode_uca_node_locator_v2(
+                            &wire.ciphertext, &key, pins, address, wall_ms()?, &identity,
+                        )?;
+                        ensure!(wire.revision == record.sequence, "UCA directory sequence differs");
+                        found.records.push(record);
+                    }
+                }
             }
             Exchange::UcaReader { address, mut after } => {
                 observation.stage("UCA lookup");
@@ -1015,10 +1053,19 @@ pub(super) fn followed_locator_authority(
 
 pub(super) async fn authorize_locator_device(
     reader: query_carrier::Ingress,
-    (chain_id, genesis, _): Pins,
-    address: novovm_protocol::uca_number::ProofPositionV2,
+    pins: Pins,
+    address: ProofPositionV2,
     key: Vec<u8>,
 ) -> Result<()> {
+    locator_device_grant(reader, pins, address, key).await.map(|_| ())
+}
+
+async fn locator_device_grant(
+    reader: query_carrier::Ingress,
+    (chain_id, genesis, _): Pins,
+    address: ProofPositionV2,
+    key: Vec<u8>,
+) -> Result<novovm_protocol::native_query::ApplicationGrantViewV1> {
     use novovm_protocol::{
         native_query::{Answer, ApplicationGrantStateV1, Query, UcaOriginSelectorV1, UcaOriginStateV1},
         uca_application::ApplicationGrantSelectorV1,
@@ -1046,7 +1093,7 @@ pub(super) async fn authorize_locator_device(
             && grant.permits_device_at_observed_height(&selector, grant.revision),
         "UCA locator publisher grant is inactive or finalized state advanced"
     );
-    Ok(())
+    Ok(grant)
 }
 
 async fn select(

@@ -206,6 +206,15 @@ impl AuthenticatedUdpIngressV1 {
     pub fn enable_configured_reconnect_v1(&mut self) -> Result<()> {
         self.link.enable_configured_reconnect_v1()
     }
+    #[cfg(feature = "iroh-transport")]
+    pub fn set_recovery_authority_v1(
+        &mut self,
+        keys: BTreeSet<Vec<u8>>,
+        authority: crate::novorudp::endpoint::NativeRecoveryAuthorityV1,
+    ) -> Result<()> {
+        self.link.set_recovery_authority_v1(keys, authority)
+    }
+
     /// Learn a configured identity's actual UDP source only after the original
     /// fresh-secret confirmation. Open clients never inherit validator routes.
     pub fn enable_configured_route_learning_v1(&mut self) -> Result<()> {
@@ -221,6 +230,21 @@ impl AuthenticatedUdpIngressV1 {
         now: Instant,
     ) -> Result<NativeLinkPoll> {
         self.link.replace_bound_carrier_v1(peer, replacement, now)
+    }
+    #[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
+    pub fn application_session_id(&self, peer: usize) -> Option<[u8; 16]> {
+        self.link.application_session_id(peer)
+    }
+
+    #[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
+    pub fn resume_bound_carrier_v1(
+        &mut self,
+        peer: usize,
+        proof: crate::bound_session::AuthenticatedObjectContinuityV1,
+        replacement: NativeEndpoint,
+        now: Instant,
+    ) -> Result<()> {
+        self.link.resume_bound_carrier_v1(peer, proof, replacement, now, || Ok(()))
     }
     #[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
     pub fn request_udp_recovery_v1(

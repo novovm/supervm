@@ -383,7 +383,7 @@ fn route_learning_pending_is_bounded_and_expired_confirmation_cannot_install_rou
         .as_mut()
         .unwrap()
         .encode(&proof(session))?;
-    assert!(node.confirm_reconnect(source, &wire, deadline).is_none());
+    assert!(node.confirm_reconnect(source, &wire, 1012, deadline).is_none());
     assert!(node.session_id(0).is_none());
     node.expire_reconnects(deadline);
     assert!(node.peers[&0].reconnect.is_none());

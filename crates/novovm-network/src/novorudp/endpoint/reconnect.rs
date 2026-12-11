@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct PendingReconnect {
     pub(super) source: NativeRoute,
     pub(super) handshake: NativeHandshake,
+    pub(super) recovery_locator: Option<NativeRecoveryLocatorV1>,
     pub(super) session: Option<NativeUdpSession>,
     pub(super) deadline: Instant,
 }
@@ -178,6 +179,13 @@ impl NativeEndpoint {
             }
             return Ok(());
         }
+        if let Some(index) = self.recovery_attempt_owner(source) {
+            if let Some(handshake) = self.peers.get_mut(&index).and_then(|peer| peer.handshake.as_mut()) {
+                if handshake.receive_route(source, wire, wall_ms, now, &mut self.replay).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
         if let Some(&index) = self.sources.get(&source) {
             let peer = self.peers.get_mut(&index).context("unknown native peer")?;
             // Old transcript retries keep their original replay semantics.
@@ -206,7 +214,7 @@ impl NativeEndpoint {
             && self
                 .configured
                 .as_ref()
-                .is_some_and(|policy| policy.route_learning_v1)
+                .is_some_and(|policy| policy.route_learning_v1 || self.recovery_authority.is_some())
         {
             use crate::product_overlay::handshake_wire::{decode, HandshakeMessage};
             if let HandshakeMessage::Offer(offer) = decode(wire)? {
@@ -214,6 +222,9 @@ impl NativeEndpoint {
                     (peer.configured_key.as_deref()
                         == Some(offer.initiator_identity_public_key.as_slice()))
                     .then_some(index)
+                }).filter(|&index| {
+                    self.requires_recovery_locator(index)
+                        || self.configured.as_ref().is_some_and(|p| p.route_learning_v1)
                 }) {
                     // A NAT-only initiator may be either side of the key-order
                     // election. Its unknown source cannot receive our original
@@ -285,6 +296,15 @@ impl NativeEndpoint {
         use crate::product_overlay::handshake_wire::{decode, HandshakeMessage};
         self.expire_reconnects(now);
         let peer = &self.peers[&index];
+        let recovery_locator = if self.requires_recovery_locator(index)
+            && (peer.session.is_some() || self.sources.get(&source) != Some(&index))
+        {
+            Some(self.current_recovery_locator(index, wall_ms)
+                .filter(|lease| NativeRoute::Udp(lease.address) == source)
+                .context("reconnect source has no current recovery locator")?)
+        } else {
+            None
+        };
         ensure!(!peer.observation_only, "observation peer cannot accept inbound work");
         let (identity, budget) = if peer.configured_key.is_some() {
             let policy = self
@@ -297,7 +317,8 @@ impl NativeEndpoint {
             );
             ensure!(
                 self.sources.get(&source) == Some(&index)
-                    || (policy.route_learning_v1 && matches!(source, NativeRoute::Udp(_))),
+                    || ((policy.route_learning_v1 || self.requires_recovery_locator(index))
+                        && matches!(source, NativeRoute::Udp(_))),
                 "configured reconnect source changed"
             );
             (policy.identity.clone(), policy.budget.clone())
@@ -370,6 +391,9 @@ impl NativeEndpoint {
             Some(false),
         )?;
         handshake.receive_route(source, wire, wall_ms, now, &mut self.replay)?;
+        if let Some(lease) = recovery_locator {
+            self.recovery_highest.insert(index, lease);
+        }
         let session = handshake.take_session();
         self.peers
             .get_mut(&index)
@@ -377,6 +401,7 @@ impl NativeEndpoint {
             .reconnect = Some(PendingReconnect {
             source,
             handshake,
+            recovery_locator,
             session,
             deadline: now
                 .checked_add(budget.lifetime)
@@ -392,6 +417,7 @@ impl NativeEndpoint {
         &mut self,
         source: NativeRoute,
         wire: &[u8],
+        wall_ms: u64,
         now: Instant,
     ) -> Option<(NativeReceivedFrame, Option<NativeSessionChange>)> {
         let index = self.peers.iter().find_map(|(&i, p)| {
@@ -405,6 +431,13 @@ impl NativeEndpoint {
             .get(&source)
             .is_some_and(|bound| *bound != index)
         {
+            return None;
+        }
+        let pending = self.peers.get(&index)?.reconnect.as_ref()?;
+        if pending.recovery_locator.is_some_and(|lease| {
+            self.current_recovery_locator(index, wall_ms) != Some(lease)
+        }) {
+            self.peers.get_mut(&index)?.reconnect = None;
             return None;
         }
         let peer = self.peers.get_mut(&index)?;
@@ -444,6 +477,7 @@ impl NativeEndpoint {
         peer.handshake = Some(pending.handshake);
         self.sources.retain(|_, i| *i != index);
         self.sources.insert(source, index);
+        self.recovery_attempts.remove(&index);
         if recovered_carrier {
             if let Some(observer) = &self.recovery_diagnostics {
                 observer.udp_recovery(

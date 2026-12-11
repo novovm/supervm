@@ -72,6 +72,23 @@ fn validate_relay(config: &ProductRelayClientConfigV1) -> Result<()> {
 }
 
 impl Config {
+    pub(super) fn recovery_targets(&self) -> Result<Vec<(ProofPositionV2, Vec<u8>)>> {
+        self.peers
+            .iter()
+            .map(|pin| {
+                let uca: ProofPositionV2 = pin.uca_number.parse()?;
+                ensure!(
+                    uca.block_height != 0 && uca.proof_index == ProofPositionV2::IDENTITY,
+                    "native TLS peer pin requires a permanent UCA number"
+                );
+                Ok((
+                    uca,
+                    super::super::config::decode_hex(&pin.transport_key_hex)?,
+                ))
+            })
+            .collect()
+    }
+
     pub(super) fn resolve(&mut self, base: &Path) -> Result<()> {
         self.identity_file = base.join(&self.identity_file);
         ensure!(

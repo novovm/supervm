@@ -181,6 +181,7 @@ impl NativeEndpoint {
         if let Some(old_route) = old_route {
             self.sources.remove(&old_route);
         }
+        self.recovery_attempts.remove(&index);
         // Keep at most the original configured UDP source as a pinned alias.
         // It grants no old session: AEAD still checks the active carrier route.
         self.sources.insert(route, index);
@@ -216,13 +217,29 @@ impl NativeEndpoint {
             policy.reconnect_v1 && self.peer_uses_reliable_carrier(index),
             "UDP recovery requires an active configured carrier"
         );
-        let route = self
-            .sources
-            .iter()
-            .find_map(|(route, peer)| {
+        let desired = self.current_recovery_locator(index, wall_ms);
+        let prior = self.recovery_attempts.get(&index).copied();
+        if prior != desired || (self.requires_recovery_locator(index) && desired.is_none()) {
+            self.recovery_attempts.remove(&index);
+            if let Some(peer) = self.peers.get_mut(&index) {
+                peer.handshake = None;
+            }
+        }
+        let route = if self.requires_recovery_locator(index) {
+            let Some(lease) = desired else { return Ok(()) };
+            let candidate = NativeRoute::Udp(lease.address);
+            if self.sources.get(&candidate).is_some_and(|owner| *owner != index)
+                || self.recovery_attempt_owner(candidate).is_some_and(|owner| owner != index)
+                || (prior != desired && self.reconnect_source_in_use(candidate))
+            {
+                return Ok(());
+            }
+            candidate
+        } else {
+            self.sources.iter().find_map(|(route, peer)| {
                 (*peer == index && matches!(route, NativeRoute::Udp(_))).then_some(*route)
-            })
-            .context("configured UDP route missing")?;
+            }).context("configured UDP route missing")?
+        };
         let peer = self.peers.get_mut(&index).context("unknown native peer")?;
         // An existing bounded attempt retains its original deadline. Repeated
         // owner maintenance requests neither restart it nor kill the fallback.
@@ -253,6 +270,10 @@ impl NativeEndpoint {
             policy.budget.retry,
             Some(true),
         )?);
+        if let Some(lease) = desired {
+            self.recovery_attempts.insert(index, lease);
+            self.recovery_highest.insert(index, lease);
+        }
         note(UdpRecoveryEvent::AttemptStarted);
         Ok(())
     }
@@ -260,6 +281,7 @@ impl NativeEndpoint {
     pub(super) fn promote_udp_recoveries(
         &mut self,
         result: &mut NativePoll,
+        wall_ms: u64,
         now: Instant,
     ) -> Result<()> {
         if self.configured.is_none() || self.bound_carriers.is_none() {
@@ -283,13 +305,21 @@ impl NativeEndpoint {
             }
         }
         for (index, fresh) in fresh_sessions {
-            let route = self
-                .sources
-                .iter()
-                .find_map(|(route, bound)| {
+            let route = if self.requires_recovery_locator(index) {
+                let attempted = self.recovery_attempts.remove(&index);
+                let Some(lease) = attempted.filter(|lease| {
+                    self.current_recovery_locator(index, wall_ms) == Some(*lease)
+                }) else { continue };
+                let route = NativeRoute::Udp(lease.address);
+                if self.sources.get(&route).is_some_and(|owner| *owner != index) {
+                    continue;
+                }
+                route
+            } else {
+                self.sources.iter().find_map(|(route, bound)| {
                     (*bound == index && matches!(route, NativeRoute::Udp(_))).then_some(*route)
-                })
-                .context("authenticated UDP recovery lost configured route")?;
+                }).context("authenticated UDP recovery lost configured route")?
+            };
             let previous = self.session_id(index).context("active carrier missing")?;
             let current = fresh.session_id();
             ensure!(previous != current, "UDP recovery reused session");

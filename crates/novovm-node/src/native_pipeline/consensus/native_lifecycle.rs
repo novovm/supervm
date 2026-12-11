@@ -443,12 +443,27 @@ impl NativeLifecycle {
     /// A NOVONET route change keeps the same lifecycle, journal and immutable
     /// delivery obligations. Authentication failure leaves the old route intact.
     #[cfg(feature = "iroh-transport")]
+    pub(crate) fn peer_application_session_id(&self, peer: usize) -> Option<[u8; 16]> {
+        self.channel.application_session_id(peer)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn set_recovery_authority_v1(
+        &mut self,
+        keys: std::collections::BTreeSet<Vec<u8>>,
+        authority: novovm_network::novorudp::endpoint::NativeRecoveryAuthorityV1,
+    ) -> Result<()> {
+        self.channel.set_recovery_authority_v1(keys, authority)
+    }
+
+    #[cfg(feature = "iroh-transport")]
     pub(crate) fn adopt_bound_carrier_if_needed(
         &mut self,
         peer: usize,
         replacement: novovm_network::novorudp::endpoint::NativeEndpoint,
         now: Instant,
         fallback_after: std::time::Duration,
+        continuity: Option<novovm_network::bound_session::AuthenticatedObjectContinuityV1>,
     ) -> Result<bool> {
         ensure!(!self.is_frozen(), "native lifecycle frozen");
         let session = self.peer_session_id(peer);
@@ -464,6 +479,10 @@ impl NativeLifecycle {
         }
         // Both transports advance through this exclusive owner. There is no
         // reactor poll between the health check and the session mutation.
+        if let Some(proof) = continuity {
+            self.channel.resume_bound_carrier_v1(peer, proof, replacement, now)?;
+            return Ok(true);
+        }
         let report = self
             .channel
             .replace_bound_carrier_v1(peer, replacement, now)?;

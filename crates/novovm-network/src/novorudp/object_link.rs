@@ -612,6 +612,15 @@ impl NativeObjectLink {
     pub fn enable_configured_reconnect_v1(&mut self) -> Result<()> {
         self.endpoint.enable_configured_reconnect_v1()
     }
+    #[cfg(feature = "iroh-transport")]
+    pub fn set_recovery_authority_v1(
+        &mut self,
+        keys: BTreeSet<Vec<u8>>,
+        authority: crate::novorudp::endpoint::NativeRecoveryAuthorityV1,
+    ) -> Result<()> {
+        self.endpoint.set_recovery_authority_v1(keys, authority)
+    }
+
     /// Opt into authenticated UDP route learning before this owner's first I/O.
     /// Does not change pinned identities, lane budgets or object completion.
     pub fn enable_configured_route_learning_v1(&mut self) -> Result<()> {

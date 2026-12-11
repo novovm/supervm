@@ -752,6 +752,44 @@ impl NativeChannel {
         self.io_progress.observe(&report);
         self.poll_query_deliveries(report, now)
     }
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn application_session_id(&self, peer: usize) -> Option<[u8; 16]> {
+        match &self.link {
+            ChannelLink::Original(link) => link.application_session_id(peer),
+            #[cfg(test)]
+            ChannelLink::Objects(link) => link.application_session_id(peer),
+        }
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn set_recovery_authority_v1(
+        &mut self,
+        keys: BTreeSet<Vec<u8>>,
+        authority: novovm_network::novorudp::endpoint::NativeRecoveryAuthorityV1,
+    ) -> Result<()> {
+        match &mut self.link {
+            ChannelLink::Original(link) => link.set_recovery_authority_v1(keys, authority),
+            #[cfg(test)]
+            ChannelLink::Objects(link) => link.set_recovery_authority_v1(keys, authority),
+        }
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn resume_bound_carrier_v1(
+        &mut self,
+        peer: usize,
+        proof: novovm_network::bound_session::AuthenticatedObjectContinuityV1,
+        replacement: NativeEndpoint,
+        now: Instant,
+    ) -> Result<()> {
+        match &mut self.link {
+            ChannelLink::Original(link) => link.resume_bound_carrier_v1(peer, proof, replacement, now),
+            #[cfg(test)]
+            ChannelLink::Objects(link) => {
+                link.resume_bound_carrier_v1(peer, proof, replacement, now, || Ok(()))
+            }
+        }
+    }
     /// A bounded probe does not interrupt a healthy fallback. Only the original
     /// authenticated UDP handshake can activate the preferred native route.
     #[cfg(feature = "iroh-transport")]

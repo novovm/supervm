@@ -94,6 +94,7 @@ use tokio::sync::oneshot;
 
 const MAX_CONFIG: usize = 1024 * 1024;
 const SELECTOR: &[u8; 8] = b"NVCHAIN1";
+const TLS_CONTINUITY_SELECTOR: &[u8; 8] = b"NVTLS002";
 const OBJECT_ENTRY: &[u8; 8] = b"NVNETOB1";
 const DISCOVERY_ENTRY: &[u8; 8] = novovm_network::discovery_control::NATIVE_DISCOVERY_ENTRY;
 const RELAY_BYTES_PER_MINUTE: u64 =
@@ -293,13 +294,19 @@ fn wall_ms() -> Result<u64> {
 struct PeerView {
     fallback: bool,
     session: Option<[u8; 16]>,
+    logical_session: Option<[u8; 16]>,
     bound: bool,
+}
+struct TlsHandoff {
+    authorization: native_tls::HandoffAuthorization,
+    previous: Option<([u8; 16], [u8; 16])>,
+    continuity: Option<novovm_network::bound_session::AuthenticatedObjectContinuityV1>,
 }
 struct Connected {
     peer: usize,
     endpoint: NativeEndpoint,
     accepted: oneshot::Sender<bool>,
-    tls_authorization: Option<native_tls::HandoffAuthorization>,
+    tls: Option<TlsHandoff>,
 }
 type Job<'a> = Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 struct CarrierAttempt<'a> {
@@ -382,6 +389,7 @@ pub struct Driver {
     config: Config,
     next_udp_probe: Vec<Instant>,
     native_tls_peers: Vec<bool>,
+    recovery: Option<discovery::RecoveryDirectory>,
     closed: bool,
     finished: bool,
     activated: bool,
@@ -448,6 +456,12 @@ impl Driver {
             node.native_client_limit > 0,
             query_peers,
         )?;
+        if let Some(directory) = &driver.recovery {
+            node.controller.set_recovery_authority_v1(
+                directory.keys(),
+                directory.authority(driver.uca_finality.subscribe()),
+            )?;
+        }
         if enabled {
             driver
                 .diagnostic
@@ -485,11 +499,15 @@ impl Driver {
         } else {
             vec![false; keys.len()]
         };
+        let recovery = config.native_tls_relay.as_ref()
+            .map(|tls| tls.recovery_targets().map(discovery::RecoveryDirectory::new))
+            .transpose()?;
         let started = Instant::now();
         let views = Arc::new(Mutex::new(vec![
             PeerView {
                 fallback: false,
                 session: None,
+                logical_session: None,
                 bound: false
             };
             keys.len()
@@ -529,6 +547,7 @@ impl Driver {
             resources.clone(),
             query_address,
             uca_finality_reader,
+            recovery.clone(),
         ));
         let next_udp_probe = vec![
             started;
@@ -551,6 +570,7 @@ impl Driver {
             config,
             next_udp_probe,
             native_tls_peers,
+            recovery,
             closed: false,
             finished: false,
             activated: false,
@@ -628,6 +648,9 @@ impl Driver {
                 let stale = node.peer_last_authenticated(peer).unwrap_or(self.started);
                 *view = PeerView {
                     session,
+                    logical_session: self.native_tls_peers[peer]
+                        .then(|| node.peer_application_session_id(peer))
+                        .flatten(),
                     bound,
                     fallback: !bound
                         && (self.native_tls_peers[peer] || node.peer_pending_deliveries(peer)? > 0)
@@ -646,20 +669,27 @@ impl Driver {
             let Ok(connection) = self.connected.try_recv() else {
                 break;
             };
-            if self.native_tls_peers[connection.peer]
-                && !connection
-                    .tls_authorization
-                    .as_ref()
-                    .is_some_and(|guard| guard.permits(*self.uca_finality.borrow()))
-            {
-                let _ = connection.accepted.send(false);
-                continue;
-            }
+            let continuity = if self.native_tls_peers[connection.peer] {
+                let current = node
+                    .peer_application_session_id(connection.peer)
+                    .zip(node.peer_session_id(connection.peer));
+                let Some(tls) = connection.tls.filter(|tls| {
+                    tls.previous == current
+                        && tls.authorization.permits(*self.uca_finality.borrow())
+                }) else {
+                    let _ = connection.accepted.send(false);
+                    continue;
+                };
+                tls.continuity
+            } else {
+                None
+            };
             let result = node.adopt_bound_carrier_if_needed(
                 connection.peer,
                 connection.endpoint,
                 now,
                 Duration::from_millis(self.config.fallback_after_ms),
+                continuity,
             );
             let accepted = matches!(&result, Ok(true));
             if accepted {
@@ -668,6 +698,7 @@ impl Driver {
                     .map_err(|_| anyhow::anyhow!("NOVONET views poisoned"))?[connection.peer] =
                     PeerView {
                         session: node.peer_session_id(connection.peer),
+                        logical_session: node.peer_application_session_id(connection.peer),
                         bound: true,
                         fallback: false,
                     };
@@ -815,6 +846,7 @@ async fn run(
     resources: Arc<ServiceConcurrencyV1>,
     query_address: Option<SocketAddr>,
     uca_finality: tokio::sync::watch::Receiver<Option<(u64, [u8; 32])>>,
+    recovery: Option<discovery::RecoveryDirectory>,
 ) -> Result<()> {
     let check_stop = stop.clone();
     let mut carrier = config
@@ -887,6 +919,7 @@ async fn run(
                         query_address,
                         uca_finality,
                         relay_checked,
+                        recovery,
                         ) => result,
                     }
                 })
@@ -943,6 +976,7 @@ async fn serve<'a>(
     query_address: Option<SocketAddr>,
     uca_finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
     relay_checked: tokio::sync::watch::Receiver<Option<relay::LocalUcaVerdict>>,
+    recovery: Option<discovery::RecoveryDirectory>,
 ) -> Result<()> {
     // An isolated acceptance copy may serve an unregistered device while
     // keeping the test data restricted to that device's direct LAN path.
@@ -1003,6 +1037,14 @@ async fn serve<'a>(
         .discovery
         .then(|| Discovery::new(scope, config, identity, keys, pins, failures.clone()))
         .transpose()?;
+    if let (Some(discovery), Some(recovery)) = (&mut discovery, recovery) {
+        discovery.enable_recovery(
+            recovery,
+            queries.clone(),
+            uca_finality.clone(),
+            Duration::from_millis(config.udp_recovery_ms),
+        );
+    }
     let mut instance = discovery
         .as_ref()
         .map(Discovery::instance)
@@ -1530,13 +1572,42 @@ async fn object_connection(
     adopted: Arc<AtomicBool>,
     tls_authorization: Option<native_tls::HandoffAuthorization>,
 ) -> Result<()> {
-    select_chain_service(&mut stream, &mut channel, SELECTOR, pins, initiator).await?;
+    let selector = if tls_authorization.is_some() {
+        TLS_CONTINUITY_SELECTOR
+    } else {
+        SELECTOR
+    };
+    select_chain_service(&mut stream, &mut channel, selector, pins, initiator).await?;
+    let tls = if let Some(authorization) = tls_authorization {
+        let previous = {
+            let view = views.lock()
+                .map_err(|_| anyhow::anyhow!("NOVONET views poisoned"))?[peer];
+            view.logical_session.zip(view.session)
+        };
+        // Both peers must agree that this is a cold start, or prove continuity
+        // on this exact Finished channel. A mismatch must not erase progress.
+        let (logical, physical) = previous.unwrap_or(([0; 16], [0; 16]));
+        let proof = novovm_network::bound_session::confirm_object_continuity_v1(
+            &mut stream,
+            &channel,
+            logical,
+            physical,
+        )
+        .await?;
+        Some(TlsHandoff {
+            authorization,
+            previous,
+            continuity: previous.map(|_| proof),
+        })
+    } else {
+        None
+    };
     let (endpoint, pump) = NativeCarrierPump::attach_continuous_v7(
         &mut stream,
         channel,
         NativeChannel::carrier_streams(),
     )?;
-    run_native_pump(endpoint, pump, peer, views, connected, adopted, tls_authorization).await
+    run_native_pump(endpoint, pump, peer, views, connected, adopted, tls).await
 }
 
 async fn select_chain_service(
@@ -1592,7 +1663,7 @@ async fn run_native_pump(
     views: Arc<Mutex<Vec<PeerView>>>,
     connected: mpsc::SyncSender<Connected>,
     adopted: Arc<AtomicBool>,
-    tls_authorization: Option<native_tls::HandoffAuthorization>,
+    tls: Option<TlsHandoff>,
 ) -> Result<()> {
     let session = endpoint
         .session_id(0)
@@ -1603,7 +1674,7 @@ async fn run_native_pump(
             peer,
             endpoint,
             accepted,
-            tls_authorization,
+            tls,
         })
         .map_err(|_| anyhow::anyhow!("NOVONET connection handoff full or closed"))?;
     ensure!(wait.await?, "NOVONET connection not adopted");

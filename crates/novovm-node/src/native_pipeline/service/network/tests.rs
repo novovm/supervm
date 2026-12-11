@@ -339,6 +339,7 @@ impl Pair {
                 }
                 driver.views.lock().unwrap()[connection.peer] = PeerView {
                     session: channel.session_id(connection.peer),
+                    logical_session: channel.application_session_id(connection.peer),
                     bound: true,
                     fallback: false,
                 };
@@ -895,6 +896,7 @@ fn retained_tick_reactor_reauthenticates_after_peer_owner_restart_without_reopen
         fallback: false,
         bound: true,
         session: pair.channels[1].session_id(0),
+        logical_session: pair.channels[1].application_session_id(0),
     };
     while pair
         .channels
