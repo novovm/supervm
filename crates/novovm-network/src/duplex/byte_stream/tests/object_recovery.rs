@@ -244,21 +244,28 @@ async fn unavailable_relay_is_distinct_from_an_authorization_error() -> Result<(
     let _serial = SERIAL.lock().await;
     let mut primary = RelayFixture::start();
     primary.stop();
+    let mut path = primary.config.clone();
+    // Use the exact stopped listener address. Windows may otherwise spend
+    // the whole budget probing an unrelated IPv6 localhost address first.
+    path.endpoint = path.endpoint.replace("localhost", "127.0.0.1");
     let result = RelayByteStreamV1::connect_authorized(
         TransportIdentity::from_bytes(&[31; 32]),
-        vec![primary.config.clone()],
+        vec![path],
         TransportIdentity::from_bytes(&[32; 32])
             .public_key()
             .to_vec(),
         true,
         control(
-            Instant::now() + Duration::from_secs(3),
+            Instant::now() + Duration::from_secs(8),
             Arc::new(AtomicBool::new(false)),
         ),
     )
     .await;
     let error = result.err().expect("unavailable relay connected");
-    assert!(relay_paths_unavailable(&error));
+    assert!(
+        relay_paths_unavailable(&error),
+        "unexpected dial result: {error:#}"
+    );
     assert!(!relay_paths_unavailable(
         &io::Error::from(io::ErrorKind::ConnectionRefused).into()
     ));
