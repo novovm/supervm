@@ -1,6 +1,7 @@
 //! Prepare the initial identity effect from the original captured state.
 mod allocation;
 pub(crate) mod origin_batch;
+pub(crate) mod paid_enrollment;
 use super::{
     record_pages, uca_identity::identity_prefix, uca_spend_state::identity_record_changes,
 };
@@ -128,6 +129,136 @@ pub fn persistent_device_grant_program_id() -> NodeHash {
     Sha256::digest(b"novovm/uca/native-persistent-device-grant/v9").into()
 }
 
+pub const FIRST_ENROLLMENT_SEMANTIC_VERSION: u32 = 11;
+pub const FOUNDER_ENROLLMENT_SEMANTIC_VERSION: u32 = 12;
+pub const PHONE_REPLACEMENT_SEMANTIC_VERSION: u32 = 13;
+pub const PHONE_RECOVERY_SEMANTIC_VERSION: u32 = 14;
+
+pub fn founder_enrollment_program_id() -> NodeHash {
+    Sha256::digest(b"novovm/uca/first-enrollment/founder/v12").into()
+}
+
+pub fn founder_enrollment_receipt_codec() -> NodeHash {
+    Sha256::digest(b"novovm/uca/first-enrollment/economic-two-proof-receipt/v2").into()
+}
+
+pub fn founder_enrollment_effect_contract(
+    policy: &super::direct_nov_fee::DirectNovFeePolicy,
+) -> Result<NodeHash> {
+    let mut hash = Sha256::new();
+    hash.update(b"novovm/uca/first-enrollment/founder/effects/v12\0");
+    hash.update(first_enrollment_effect_contract(policy)?);
+    hash.update(founder_enrollment_program_id());
+    hash.update(founder_enrollment_receipt_codec());
+    hash.update(b"height1:genesis-founder,novonet-and-local-novochat-device,signed-founder-wallet,same-transaction-identity-proof-index-0,receiving-proof-index-1,no-fee,no-mint,no-airdrop-index;later:NUIR06,owner-network-device,local-novochat-device-when-selected,asset-key,sponsor-current-nonce,one-treasury-fee,ordered-mint,unique-receiving-origin\0");
+    hash.update((novovm_protocol::native_economics::MAX_ECONOMIC_ENROLLMENT_BYTES as u64).to_be_bytes());
+    Ok(hash.finalize().into())
+}
+
+pub(crate) fn phone_replacement_program_id() -> NodeHash {
+    Sha256::digest(b"novovm/uca/economic-phone-replacement/v13").into()
+}
+
+pub(crate) fn phone_replacement_effect_contract(
+    policy: &super::direct_nov_fee::DirectNovFeePolicy,
+) -> Result<NodeHash> {
+    let mut hash = Sha256::new();
+    hash.update(b"novovm/uca/economic-phone-replacement/effects/v13\0");
+    hash.update(founder_enrollment_effect_contract(policy)?);
+    hash.update(phone_replacement_program_id());
+    hash.update(b"NUAP1-ReplacePhoneDevice;novonet-self-and-novochat-self;one-root-signature;four-revision-cas;same-parent;atomic-revoke-both-and-authorize-both;primary-receipt\0");
+    Ok(hash.finalize().into())
+}
+
+pub(crate) fn phone_recovery_program_id() -> NodeHash {
+    Sha256::digest(b"novovm/uca/economic-phone-recovery/v14").into()
+}
+
+pub(crate) fn phone_recovery_effect_contract(
+    policy: &super::direct_nov_fee::DirectNovFeePolicy,
+) -> Result<NodeHash> {
+    let mut hash = Sha256::new();
+    hash.update(b"novovm/uca/economic-phone-recovery/effects/v14\0");
+    hash.update(phone_replacement_effect_contract(policy)?);
+    hash.update(phone_recovery_program_id());
+    hash.update(b"h1-device-matches-approved-genesis-founder-transport;dual-scope-enrollment-records-phone-key-ref;atomic-replacement-updates-matching-ref;same-parent;node-only-no-ref\0");
+    Ok(hash.finalize().into())
+}
+
+pub(crate) fn supports_phone_recovery(context: &BatchContext) -> bool {
+    context.protocol_commitment
+        == crate::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment()
+        && context.business_program == phone_recovery_program_id()
+        && context.semantic_version == PHONE_RECOVERY_SEMANTIC_VERSION
+        && context.receipt_codec == founder_enrollment_receipt_codec()
+}
+
+pub(crate) fn supports_phone_replacement(context: &BatchContext) -> bool {
+    supports_phone_recovery(context)
+        || (context.protocol_commitment
+        == crate::native_pipeline::service::config::phone_replacement_genesis_protocol_commitment()
+        && context.business_program == phone_replacement_program_id()
+        && context.semantic_version == PHONE_REPLACEMENT_SEMANTIC_VERSION
+        && context.receipt_codec == founder_enrollment_receipt_codec())
+}
+
+pub(crate) fn supports_founder_enrollment(context: &BatchContext) -> bool {
+    context.height == 1 && is_economic_enrollment_profile(context)
+}
+
+pub(crate) fn supports_paid_enrollment(context: &BatchContext) -> bool {
+    context.height > 1 && is_economic_enrollment_profile(context)
+}
+
+pub(crate) fn is_economic_enrollment_profile(context: &BatchContext) -> bool {
+    supports_phone_replacement(context)
+        || (context.protocol_commitment
+            == crate::native_pipeline::service::config::economic_genesis_protocol_commitment()
+            && context.business_program == founder_enrollment_program_id()
+            && context.semantic_version == FOUNDER_ENROLLMENT_SEMANTIC_VERSION
+            && context.receipt_codec == founder_enrollment_receipt_codec())
+}
+
+pub fn first_enrollment_program_id() -> NodeHash {
+    Sha256::digest(b"novovm/uca/first-enrollment/v11").into()
+}
+
+pub fn first_enrollment_receipt_codec() -> NodeHash {
+    Sha256::digest(b"novovm/uca/first-enrollment/receipt/v11").into()
+}
+
+pub fn first_enrollment_effect_contract(
+    policy: &super::direct_nov_fee::DirectNovFeePolicy,
+) -> Result<NodeHash> {
+    let mut hash = Sha256::new();
+    hash.update(b"novovm/uca/first-enrollment/effects/v11\0");
+    hash.update(persistent_device_grant_effect_contract(policy)?);
+    hash.update(first_enrollment_program_id());
+    hash.update(first_enrollment_receipt_codec());
+    hash.update(b"NUIR4:NUIE4:raw-sha256,intent-sha256,grant-id,origin;original-identity-and-origin-mappings;empty-grant-pages:authorize-revision-1;single-commit\0");
+    hash.update((novovm_protocol::uca_enrollment::MAX_FIRST_ENROLLMENT_BYTES as u64).to_be_bytes());
+    Ok(hash.finalize().into())
+}
+
+pub(crate) fn supports_first_enrollment(context: &BatchContext) -> bool {
+    is_economic_enrollment_profile(context)
+        || (context.business_program == first_enrollment_program_id()
+            && context.semantic_version == FIRST_ENROLLMENT_SEMANTIC_VERSION
+            && context.receipt_codec == first_enrollment_receipt_codec())
+}
+
+pub(crate) fn permits_expanded_registration_row(context: &BatchContext, row: &[u8]) -> bool {
+    (is_economic_enrollment_profile(context)
+        && novovm_protocol::native_economics::is_economic_enrollment(row)
+        && row.len() <= novovm_protocol::native_economics::MAX_ECONOMIC_ENROLLMENT_BYTES)
+        || (supports_origin_registration(context)
+        && novovm_protocol::uca_registration::is_origin_claim(row)
+        && row.len() <= novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES)
+        || (supports_first_enrollment(context)
+            && novovm_protocol::uca_enrollment::is_first_enrollment(row)
+            && row.len() <= novovm_protocol::uca_enrollment::MAX_FIRST_ENROLLMENT_BYTES)
+}
+
 pub fn persistent_device_grant_effect_contract(
     policy: &super::direct_nov_fee::DirectNovFeePolicy,
 ) -> Result<NodeHash> {
@@ -140,9 +271,10 @@ pub fn persistent_device_grant_effect_contract(
 }
 
 pub(crate) fn supports_persistent_device_grants(context: &BatchContext) -> bool {
-    context.business_program == persistent_device_grant_program_id()
-        && context.semantic_version == PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION
-        && context.receipt_codec == origin_receipt_codec()
+    supports_first_enrollment(context)
+        || (context.business_program == persistent_device_grant_program_id()
+            && context.semantic_version == PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION
+            && context.receipt_codec == origin_receipt_codec())
 }
 
 pub(crate) fn supports_origin_registration(context: &BatchContext) -> bool {
@@ -178,7 +310,15 @@ pub(crate) fn matches_profile(
 ) -> Result<bool> {
     Ok(is_profile(context)
         && context.effect_contract
-            == if supports_persistent_device_grants(context) {
+            == if supports_phone_recovery(context) {
+                phone_recovery_effect_contract(policy)?
+            } else if supports_phone_replacement(context) {
+                phone_replacement_effect_contract(policy)?
+            } else if is_economic_enrollment_profile(context) {
+                founder_enrollment_effect_contract(policy)?
+            } else if supports_first_enrollment(context) {
+                first_enrollment_effect_contract(policy)?
+            } else if supports_persistent_device_grants(context) {
                 persistent_device_grant_effect_contract(policy)?
             } else if supports_origin_registration(context) {
                 origin_effect_contract(policy)?
@@ -351,14 +491,33 @@ pub fn register_identity(
         proof.command() == RegistrationCommand::Register,
         "a number claim cannot create an identity"
     );
-    let intent = proof.intent();
+    stage_new_identity(
+        proof.intent(),
+        proof.height(),
+        proof.public_key(),
+        proof.proof_id(),
+        UcaKeyProofType::NativeRegistrationV1,
+        input,
+        context,
+    )
+}
+
+fn stage_new_identity(
+    intent: &UcaRegistrationIntentV1,
+    height: u64,
+    public_key: &[u8],
+    proof_digest: NodeHash,
+    proof_type: UcaKeyProofType,
+    input: &OwnedStateInput,
+    context: &BatchContext,
+) -> Result<Vec<StateChange>> {
     ensure!(
         context.parent_state_root != [0; 32]
             && context.parent_state_root == input.parent_root()
             && context.parent_height.checked_add(1) == Some(context.height)
             && intent.chain_id == context.chain_id
             && intent.genesis == context.genesis_config_commitment
-            && proof.height() == context.height,
+            && height == context.height,
         "registration capture or consensus domain mismatch"
     );
     if supports_numbered_registration(context) || supports_origin_registration(context) {
@@ -387,9 +546,9 @@ pub fn register_identity(
         primary_key_ref: intent.primary_key_ref.to_vec(),
         primary_key_binding: Some(UcaPrimaryKeyBinding {
             key_algo: UcaKeyAlgo::Mldsa65,
-            public_key: proof.public_key().to_vec(),
-            proof_type: UcaKeyProofType::NativeRegistrationV1,
-            proof_payload: proof.proof_id().to_vec(),
+            public_key: public_key.to_vec(),
+            proof_type,
+            proof_payload: proof_digest.to_vec(),
             verified_at: timestamp,
         }),
         status: UcaStatus::Active,

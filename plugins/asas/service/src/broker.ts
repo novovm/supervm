@@ -5,22 +5,35 @@ import { z } from 'zod';
 import path from 'node:path';
 import { saveJson } from './storage';
 import { QuotaStore, type PlanSnapshot } from './quota';
-import { ClaudeAccountOnHold } from './claude';
+import { ClaudeTaskFailure } from './claude';
 import type { ControlProvider } from './controls';
-import { TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, type AgentEvent, type TaskState } from './protocol';
+import { TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, SubagentUpdate, ClaudeReportedModel, CLAUDE_MODEL_RECEIPT_LIMIT, type AgentEvent, type TaskState, type ClaudeAttachment } from './protocol';
+import { ClaudeQuestionResponse, ClaudeQuestions, claudeQuestionAnswers } from './protocol';
 
 export type Peer = { id: string; tokenSha256: string; projects: string[]; nodeId?: string };
+const hookIdentity = z.string().regex(/^[a-f0-9]{64}$/);
 const SessionSchema = z.object({ id, peerId: z.string().min(1).max(200), projectId: z.string().regex(/^[a-f0-9]{64}$/),
-  engine: EngineName, model: z.string().min(1).max(200), workerNodeId: NodeId.optional(), nativeSessionId: z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/).optional(), claudeUsageTotal: TokenCounts.optional(), active: id.optional(), recovery: z.boolean().optional() }).strict();
+  engine: EngineName, model: z.string().min(1).max(200), workerNodeId: NodeId.optional(), nativeSessionId: z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/).optional(),
+  claudeUsageTotal: TokenCounts.optional(), claudeModelHooks: z.object({ activation: id, completed: z.array(hookIdentity) }).strict().optional(),
+  active: id.optional(), recovery: z.boolean().optional() }).strict();
 export type Session = z.infer<typeof SessionSchema>;
 export type EngineContext = { input: TaskInput; session: Session; signal: AbortSignal;
   text: (text: string) => Promise<void>; call: (name: string, args: unknown) => Promise<ToolResult>; checkpoint: (id: string) => Promise<void>;
+  completeModelHook?: (activation: string, key: string) => Promise<void>;
+  subagent?: (update: SubagentUpdate) => Promise<void>;
+  observeClaudeModel?: (model: string) => void;
   usage?: (counts: TokenCounts, final: boolean, cumulative?: TokenCounts) => Promise<void>; plan?: (snapshot: PlanSnapshot) => Promise<void> };
 export type Engine = (context: EngineContext) => Promise<void>;
 export type Engines = Partial<Record<EngineName, {
-  models: string[]; run: Engine; controls?: ControlProvider; admissionControls?: () => Promise<EngineControls>;
+  allowance?: import('./quota').AcodeAllowance; models: string[]; offered?: () => Promise<string[]>; confirm?: (model: string, effort?: 'low'|'medium'|'high'|'xhigh'|'max') => Promise<{ model: string; resolvedModel: string; effort: string | null }>; run: Engine; controls?: ControlProvider; admissionControls?: () => Promise<EngineControls>;
 }>>;
 const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const EVENT_PAGE_MAX_BYTES = 900_000;
+
+function matchesSession(session: Session, peerId: string, task: Pick<TaskInput, 'workerNodeId' | 'projectId' | 'engine' | 'model'>) {
+  return session.peerId === peerId && session.workerNodeId === task.workerNodeId && session.projectId === task.projectId &&
+    session.engine === task.engine && (session.engine === 'claude' || session.model === task.model);
+}
 
 export class Broker extends EventEmitter {
   private tasks = new Map<string, TaskState>();
@@ -33,7 +46,7 @@ export class Broker extends EventEmitter {
   private results: Promise<unknown> = Promise.resolve();
   private storageFailed = false;
   readonly meter: QuotaStore;
-  constructor(private directory: string, private engines: Engines) { super(); this.meter = new QuotaStore(directory); }
+  constructor(private directory: string, private engines: Engines) { super(); this.meter = new QuotaStore(directory, engines.claude?.allowance); }
   private file(kind: string, id: string) { return path.join(this.directory, kind, id + '.json'); }
   private save(kind: string, id: string, value: unknown): Promise<void> {
     const snapshot = structuredClone(value);
@@ -57,7 +70,7 @@ export class Broker extends EventEmitter {
     }
     for (const task of this.tasks.values()) {
       const session = this.sessions.get(task.sessionId);
-      if (!session || session.peerId !== task.peerId || session.workerNodeId !== task.workerNodeId || session.projectId !== task.projectId || session.engine !== task.engine || session.model !== task.model)
+      if (!session || !matchesSession(session, task.peerId, task))
         throw Error('Persisted task/session binding mismatch');
       if (task.status === 'needs_recovery') { session.recovery = true; await this.save('sessions', session.id, session); }
     }
@@ -70,10 +83,13 @@ export class Broker extends EventEmitter {
   submit(peer: Peer, value: unknown): Promise<TaskState> {
     const work = this.admissions.then(async () => {
       if (this.storageFailed) throw Error('503 storage requires operator recovery');
-      const input = TaskInput.parse(value);
+      const { attachments, ...body } = TaskInput.parse(value);
+      const input = attachments ? { ...body, attachmentSha256: fingerprint(attachments) } : body;
       if (input.workerNodeId !== peer.nodeId || (input.toolContract?.tools.some(name => name.startsWith('skills_')) && !peer.nodeId)) throw Error('403 authenticated worker identity required; body cannot select another B node');
       const engine = this.engines[input.engine];
-      if (!peer.projects.includes(input.projectId) || !engine?.models.includes(input.model)) throw Error('403 project, engine or model not authorized');
+      if (!peer.projects.includes(input.projectId) || !engine) throw Error('403 project or engine not authorized');
+      const offered = engine.offered ? await engine.offered() : engine.models;
+      if (!offered.includes(input.model)) throw Error('403 project, engine or model not authorized');
       const prior = this.tasks.get(input.id);
       if (prior) {
         this.get(peer, input.id);
@@ -81,15 +97,18 @@ export class Broker extends EventEmitter {
         if (fingerprint(original) !== fingerprint(input)) throw Error('409 task identity reused with different input');
         return prior;
       }
-      if (input.reasoningEffort || input.enginePermissionMode === 'auto') {
+      if (input.claudeAgents?.some(agent => agent.model && agent.model !== 'inherit' && !offered.includes(agent.model)))
+        throw Error('403 requested Claude subagent model not authorized');
+      const requestedMode = input.enginePermissionMode ?? 'default';
+      if (input.reasoningEffort || requestedMode !== 'default') {
         const controls = EngineControls.parse(await (engine.admissionControls ?? engine.controls)?.()).models[input.model];
         if (input.reasoningEffort && !controls?.efforts.includes(input.reasoningEffort)
-          || input.enginePermissionMode === 'auto' && (input.mode === 'plan' || !controls?.permissionModes.includes('auto')))
+          || requestedMode !== 'default' && (input.engine !== 'claude' || input.mode === 'plan' || !controls?.permissionModes.includes(requestedMode)))
           throw Error('400 requested engine control is unavailable');
       }
       if (this.controllers.size >= 8) throw Error('429 active task limit');
       let session = this.sessions.get(input.sessionId);
-      if (session && (session.peerId !== peer.id || session.workerNodeId !== peer.nodeId || session.projectId !== input.projectId || session.model !== input.model || session.engine !== input.engine)) throw Error('403 session binding mismatch');
+      if (session && !matchesSession(session, peer.id, input)) throw Error('403 session binding mismatch');
       if (session?.active || session?.recovery) throw Error('409 session busy or needs operator recovery');
       if (input.engine === 'claude') await this.meter.admit(peer.id, peer.nodeId, input.id);
       session ??= { id: input.sessionId, peerId: peer.id, projectId: input.projectId, model: input.model, engine: input.engine, ...(peer.nodeId ? { workerNodeId: peer.nodeId } : {}) };
@@ -99,7 +118,7 @@ export class Broker extends EventEmitter {
       try { await this.save('sessions', session.id, session); await this.save('tasks', task.id, task); }
       catch (error) { session.recovery = true; task.status = 'needs_recovery'; throw error; }
       const controller = new AbortController(); this.controllers.set(task.id, controller);
-      void this.run(task, session, controller); return task;
+      void this.run(task, session, controller, attachments); return task;
     });
     this.admissions = work.catch(() => undefined); return work;
   }
@@ -114,14 +133,43 @@ export class Broker extends EventEmitter {
     });
     this.mutations = work.catch(() => undefined); return work;
   }
-  private async run(task: TaskState, session: Session, controller: AbortController): Promise<void> {
+  private async run(task: TaskState, session: Session, controller: AbortController, attachments?: ClaudeAttachment[]): Promise<void> {
+    const models = new Set<string>();
+    // Use the existing event payload field so older clients and workers can still read the same task ledger.
+    const modelReceipt = () => models.size ? { arguments: { claudeModels: [...models] } } : {};
     try {
       await this.append(task, { type: 'started' });
-      await this.engines[task.engine]!.run({ input: task, session, signal: controller.signal,
+      await this.engines[task.engine]!.run({ input: attachments ? { ...task, attachments } : task, session, signal: controller.signal,
+        completeModelHook: async (activation, key) => {
+          controller.signal.throwIfAborted();
+          if (task.engine !== 'claude' || session.active !== task.id) throw Error('Model hook is outside its active Claude session');
+          const completed = session.claudeModelHooks?.activation === activation ? session.claudeModelHooks.completed : [];
+          if (completed.includes(key)) return;
+          session.claudeModelHooks = { activation: id.parse(activation), completed: [...completed, hookIdentity.parse(key)] };
+          await this.save('sessions', session.id, session);
+        },
+        ...(task.engine === 'claude' && task.claudeSubagents ? { subagent: async (update: SubagentUpdate) => {
+          controller.signal.throwIfAborted();
+          const { models, progressSummary, completionSummary, message, transcript, ...subagent } = SubagentUpdate.parse(update);
+          const metadata = { ...(models && { claudeSubagentModels: models }),
+            ...(progressSummary && { claudeSubagentProgressSummary: progressSummary }),
+            ...(completionSummary && { claudeSubagentCompletionSummary: completionSummary }),
+            ...(message && { claudeSubagentMessage: message }), ...(transcript && { claudeSubagentTranscript: transcript }) };
+          await this.append(task, { type: 'subagent', subagent, ...(Object.keys(metadata).length && { arguments: metadata }) });
+        } } : {}),
+        ...(task.engine === 'claude' ? { observeClaudeModel: (model: string) => {
+          if (models.size >= CLAUDE_MODEL_RECEIPT_LIMIT) return;
+          const observed = ClaudeReportedModel.safeParse(model);
+          if (observed.success) models.add(observed.data);
+        } } : {}),
         usage: async (counts, final, cumulative) => {
           if (task.engine !== 'claude') return;
           await this.meter.observe(task.id, counts, final);
-          if (final && cumulative) { session.claudeUsageTotal = TokenCounts.parse(cumulative); await this.save('sessions', session.id, session); }
+          if (cumulative) { session.claudeUsageTotal = TokenCounts.parse(cumulative); await this.save('sessions', session.id, session); }
+          if (!final) {
+            try { this.meter.assertShare(task.peerId, task.workerNodeId); }
+            catch (error) { controller.abort(error); }
+          }
           if (!final && this.meter.view(task.peerId, task.workerNodeId).status === 'exhausted') controller.abort(Error('Claude allocation reached its token limit'));
         },
         plan: snapshot => this.meter.plan(snapshot),
@@ -129,10 +177,15 @@ export class Broker extends EventEmitter {
         checkpoint: async value => { session.nativeSessionId = SessionSchema.shape.nativeSessionId.unwrap().parse(value); await this.save('sessions', session.id, session); },
         call: async (name, args) => {
           controller.signal.throwIfAborted(); const key = ToolName.parse(name), parsed = parseTool(key, args), policy = TOOL_POLICIES[key];
+          if (task.engine === 'claude') this.meter.assertShare(task.peerId, task.workerNodeId);
           if (task.engine === 'claude' && this.meter.view(task.peerId, task.workerNodeId).status === 'exhausted') {
             controller.abort(Error('Claude allocation exhausted')); controller.signal.throwIfAborted();
           }
           if (!toolNamesFor(task).includes(key)) return { callId: randomUUID(), ok: false, output: 'B did not advertise this tool capability' };
+          if (key === 'file_read' && parsed.hashOnly && (task.engine !== 'claude' || task.mode !== 'develop' || !task.toolContract?.tools.includes('file_delete')))
+            return { callId: randomUUID(), ok: false, output: 'B did not negotiate hash-only file reads for this task' };
+          if (key === 'user_question' && task.engine !== 'claude') return { callId: randomUUID(), ok: false, output: 'This question belongs to a Claude session' };
+          if (key === 'file_delete' && task.engine !== 'claude') return { callId: randomUUID(), ok: false, output: 'File deletion requires an authorized Claude session' };
           if (key === 'skills_list' || key === 'skills_read') {
             const owner = parsed.owner as { nodeId: string; projectId: string };
             if (owner.nodeId !== task.workerNodeId || owner.projectId !== task.projectId) return { callId: randomUUID(), ok: false, output: 'Skill owner does not match the authenticated task worker' };
@@ -152,14 +205,17 @@ export class Broker extends EventEmitter {
         } });
       controller.signal.throwIfAborted();
       if ([...this.pending.values()].some(value => value.taskId === task.id)) throw Error('Engine returned with unresolved tool calls');
-      await this.append(task, { type: 'completed' }, 'completed');
+      await this.append(task, { type: 'completed', ...modelReceipt() }, 'completed');
     } catch (error) {
       const unresolved = session.recovery || [...this.pending.values()].some(value => value.taskId === task.id);
       const status = unresolved ? 'needs_recovery' : controller.signal.aborted ? 'cancelled' : 'failed';
       if (unresolved) session.recovery = true;
-      const text = status === 'failed' && error instanceof ClaudeAccountOnHold ? 'Claude Code account is on hold'
+      const claudeFailure = status === 'failed' && task.engine === 'claude' && error instanceof ClaudeTaskFailure ? error.code : undefined;
+      const text = claudeFailure === 'account_on_hold' ? 'Claude Code account is on hold'
         : 'Engine stopped; inspect private diagnostics or recover the original task';
-      try { await this.append(task, { type: status, text }, status); }
+      const receipt = modelReceipt();
+      try { await this.append(task, { type: status, text, ...receipt,
+        ...(claudeFailure ? { arguments: { ...receipt.arguments, claudeFailure } } : {}) }, status); }
       catch { task.status = 'needs_recovery'; session.recovery = true; await this.save('tasks', task.id, task).catch(() => undefined); }
     } finally {
       if (task.engine === 'claude') await this.meter.finish(task.id).catch(() => { session.recovery = true; this.storageFailed = true; });
@@ -182,6 +238,8 @@ export class Broker extends EventEmitter {
     const pending = this.pending.get(result.callId);
     if (task.status !== 'running' || !pending || pending.taskId !== task.id) throw Error('409 tool call is no longer active');
     const call = task.events.find(event => event.type === 'tool' && event.callId === result.callId);
+    if (result.ok && call?.tool === 'user_question')
+      claudeQuestionAnswers(ClaudeQuestions.parse(call.arguments?.questions), ClaudeQuestionResponse.parse(JSON.parse(result.output)));
     if (result.ok && (call?.tool === 'skills_list' || call?.tool === 'skills_read')) {
       const receipt = (call.tool === 'skills_list' ? SkillListResult : SkillReadResult).parse(JSON.parse(result.output));
       if (receipt.owner.nodeId !== task.workerNodeId || receipt.owner.projectId !== task.projectId) throw Error('403 skill receipt belongs to another worker');
@@ -204,9 +262,13 @@ export class Broker extends EventEmitter {
       const timer = setTimeout(done, waitMs); this.once(id, done);
     });
     const events: AgentEvent[] = [];
-    for (const event of task.events.slice(after, after + 4)) {
-      if (events.length && Buffer.byteLength(JSON.stringify([...events, event])) > 900000) break;
+    let bytes = 2; // JSON array brackets
+    for (let index = after; index < task.events.length; index++) {
+      const event = task.events[index];
+      const size = Buffer.byteLength(JSON.stringify(event)) + (events.length ? 1 : 0);
+      if (events.length && bytes + size > EVENT_PAGE_MAX_BYTES) break;
       events.push(event);
+      bytes += size;
     }
     return { status: after + events.length < task.events.length || this.controllers.has(task.id) ? 'running' : task.status, events,
       activeCallIds: [...this.pending].filter(([, value]) => value.taskId === id).map(([callId]) => callId) };

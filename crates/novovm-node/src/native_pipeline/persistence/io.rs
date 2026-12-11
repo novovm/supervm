@@ -97,9 +97,16 @@ impl<T> IoTicket<T> {
     }
 }
 
+pub(crate) enum RecoveryProfile {
+    Consensus,
+    #[cfg(feature = "iroh-transport")]
+    PrivatePayment,
+}
+
 enum Operation {
     Recover {
         candidate: NodeHash,
+        profile: RecoveryProfile,
         reply: mpsc::Sender<Result<Option<StoredCandidate>>>,
     },
     MetadataRead {
@@ -170,11 +177,16 @@ impl IoMetadataClient {
     pub(crate) fn try_recover(
         &self,
         candidate: NodeHash,
+        profile: RecoveryProfile,
     ) -> Result<Option<IoTicket<Option<StoredCandidate>>>> {
         enqueue(
             &self.sender,
             reserve(&self.usage, self.budget, self.recovery_bytes)?,
-            |reply| Operation::Recover { candidate, reply },
+            |reply| Operation::Recover {
+                candidate,
+                profile,
+                reply,
+            },
         )
     }
     pub(crate) fn try_read(
@@ -503,11 +515,22 @@ fn run_owner(
         };
         if let Some(command) = command {
             match command.operation {
-                Operation::Recover { candidate, reply } => {
+                Operation::Recover {
+                    candidate,
+                    profile,
+                    reply,
+                } => {
                     let _span = crate::native_pipeline::profile::span(
                         crate::native_pipeline::profile::Phase::IoRecover,
                     );
-                    let _ = reply.send(store.recover(candidate));
+                    let recovered = match profile {
+                        RecoveryProfile::Consensus => store.recover(candidate),
+                        #[cfg(feature = "iroh-transport")]
+                        RecoveryProfile::PrivatePayment => store
+                            .recover_private_payment_archive(candidate)
+                            .map(|archive| archive.map(|archive| archive.into_stored())),
+                    };
+                    let _ = reply.send(recovered);
                     completed = true;
                 }
                 Operation::MetadataRead { keys, reply } => {

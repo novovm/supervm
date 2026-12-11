@@ -1,0 +1,16 @@
+[package]
+name = "novovm-wallet-cold"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+novovm-sdk-mobile-ffi = { path = "../mobile-ffi" }
+serde_json = "1"
+novovm-protocol = { path = "../../../../crates/novovm-protocol" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "1"

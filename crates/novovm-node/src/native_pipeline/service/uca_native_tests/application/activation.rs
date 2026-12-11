@@ -15,6 +15,10 @@ mod authority_proof;
 mod concurrent;
 #[cfg(feature = "iroh-transport")]
 mod external_registration;
+#[cfg(feature = "iroh-transport")]
+mod first_enrollment;
+#[cfg(feature = "iroh-transport")]
+pub(in super::super) use first_enrollment::run_founder;
 mod numbered;
 mod origin;
 mod pressure;
@@ -143,7 +147,7 @@ pub(super) fn run(
     flow: FixtureFlow,
     genesis_owner: (&[u8], &[u8]),
 ) -> Result<()> {
-    let numbered = matches!(flow, FixtureFlow::Numbered | FixtureFlow::Origin);
+    let numbered = flow == FixtureFlow::Numbered || flow.uses_origin();
     use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
 
     let parent = nodes[0].node.controller.parent();
@@ -246,7 +250,7 @@ pub(super) fn run(
     assert!(contests.contains(&Answer::UcaRegistration(
         RegistrationStatusV1::IdentityAlreadyRegistered
     )));
-    let birth_claim = if flow == FixtureFlow::Origin {
+    let birth_claim = if flow.uses_origin() {
         use novovm_protocol::native_query::UcaOriginMaterialV1 as Material;
         use novovm_protocol::uca_registration::{NativeRegistrationOriginV1, UcaOriginClaimV1};
         let intents = [&proof.intent, &competing.intent];
@@ -399,7 +403,7 @@ pub(super) fn run(
     send_application(&mut nodes, &mut clients[ingress], &application)?;
     let published = heads(&mut nodes, &mut clients, grant_height, 0)?;
     assert_ne!(published[0].state_root, registered[0].state_root);
-    if flow == FixtureFlow::Origin {
+    if flow.uses_origin() {
         assert_eq!(
             origin::material(
                 &mut nodes,
@@ -439,7 +443,7 @@ pub(super) fn run(
     }
     let mut number = None;
     if numbered {
-        let version = if flow == FixtureFlow::Origin { 8 } else { 7 };
+        let version = if flow.uses_origin() { 8 } else { 7 };
         configs = approved_configs(runtime, &configs, &mut nodes, &mut clients, version)?;
         drop(clients);
         for service in nodes {
@@ -621,6 +625,18 @@ pub(super) fn run(
         }
     }
     assert_eq!(heads(&mut nodes, &mut clients, revoke_height, 0)?, revoked);
+    #[cfg(feature = "iroh-transport")]
+    if flow == FixtureFlow::FirstEnrollment {
+        return first_enrollment::run(
+            runtime,
+            configs,
+            nodes,
+            clients,
+            client_identity,
+            &selector.identity,
+            number.context("legacy number missing")?,
+        );
+    }
     let (request, expected, final_height, registration) =
         concurrent::run(runtime, &configs, &mut nodes, &mut clients, flow)?;
     #[cfg(feature = "iroh-transport")]
@@ -679,7 +695,7 @@ pub(super) fn run(
         assert!(grant.revoked);
         assert_eq!(grant.state_root, before_reopen[0].state_root);
     }
-    if flow == FixtureFlow::Origin {
+    if flow.uses_origin() {
         origin::claim_genesis(runtime, &mut nodes, &mut clients, genesis_owner)?;
     }
     #[cfg(feature = "iroh-transport")]

@@ -6,7 +6,9 @@ use novovm_exec::{AoemExecFacade, AoemExecOpenOptions};
 use novovm_node::native_pipeline::{
     consensus::{
         business_activation::{
-            review_activation_for, BusinessActivationConfig, MAX_ACTIVATION_HEADER_BYTES,
+            review_activation_for, review_private_payment_activation, BusinessActivationConfig,
+            PrivateNovPaymentActivationProfileV1, MAX_ACTIVATION_HEADER_BYTES,
+            PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION,
         },
         statement::ParentPoint,
         wire::activation::ActivationApproval,
@@ -40,32 +42,75 @@ pub struct Args {
     #[arg(long)]
     finalized_anchor: PathBuf,
     /// V6 enables device replacement, V7 sequential numbers and certified time,
-    /// V8 first-authorization position numbers, V9 device grants without expiry.
-    #[arg(long, default_value_t = 6)]
-    target_semantic_version: u32,
+    /// V8 first-authorization position numbers, V9 device grants without expiry,
+    /// and V11 atomic UCA first enrollment after the approved V9 rules.
+    /// UCA commands default to V6. The private payment review uses its own version.
+    #[arg(long)]
+    target_semantic_version: Option<u32>,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Debug, ClapArgs)]
+struct PrivatePaymentProfileArgs {
+    /// Reviewed private payment profile that identifies the fee vault and circuit geometry.
+    #[arg(long)]
+    profile: PathBuf,
+    #[arg(long)]
+    profile_sha256: String,
+}
+
+impl PrivatePaymentProfileArgs {
+    fn read(&self) -> Result<PrivateNovPaymentActivationProfileV1, CtlError> {
+        let bytes = bounded(&self.profile, 4096)?;
+        if <[u8; 32]>::from(Sha256::digest(&bytes)) != parse_digest(&self.profile_sha256)? {
+            return Err(invalid("private NOV payment profile SHA-256 mismatch"));
+        }
+        serde_json::from_slice(&bytes).map_err(invalid)
+    }
+}
+
+#[derive(Debug, ClapArgs)]
+struct ApprovalArgs {
+    #[arg(long)]
+    subject_sha256: String,
+    #[arg(long)]
+    output: PathBuf,
+}
+
+#[derive(Debug, ClapArgs)]
+struct AssemblyArgs {
+    #[arg(long)]
+    subject_sha256: String,
+    #[arg(long = "approval", required = true, num_args = 1)]
+    approvals: Vec<PathBuf>,
+    #[arg(long)]
+    output: PathBuf,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Verify finality and render the exact subject for operator review.
     Prepare,
+    /// Render the unsigned private NOV activation subject and policy commitments.
+    PreparePrivatePayment(PrivatePaymentProfileArgs),
     /// Approve the reviewed subject with this node's existing validator key.
-    Approve {
-        #[arg(long)]
-        subject_sha256: String,
-        #[arg(long)]
-        output: PathBuf,
+    Approve(ApprovalArgs),
+    /// Approve the reviewed private payment rules with this node's existing validator key.
+    ApprovePrivatePayment {
+        #[command(flatten)]
+        profile: PrivatePaymentProfileArgs,
+        #[command(flatten)]
+        approval: ApprovalArgs,
     },
     /// Verify distinct signatures and the original weighted quorum.
-    Assemble {
-        #[arg(long)]
-        subject_sha256: String,
-        #[arg(long = "approval", required = true, num_args = 1)]
-        approvals: Vec<PathBuf>,
-        #[arg(long)]
-        output: PathBuf,
+    Assemble(AssemblyArgs),
+    /// Verify the original weighted quorum and embed its reviewed private payment profile.
+    AssemblePrivatePayment {
+        #[command(flatten)]
+        profile: PrivatePaymentProfileArgs,
+        #[command(flatten)]
+        assembly: AssemblyArgs,
     },
     /// Recover a detached existing database and journal without keys or networking.
     ReviewExisting {
@@ -103,13 +148,39 @@ fn execute(args: Args) -> Result<Value, CtlError> {
     check_library(&config.library, library_sha256)?;
     let runtime =
         AoemExecFacade::open(&config.library, AoemExecOpenOptions::default()).map_err(invalid)?;
-    let reviewed = review_activation_for(
-        &config,
-        &runtime,
-        &preceding,
-        &anchor,
-        args.target_semantic_version,
-    )
+    let private_profile_args = match &args.command {
+        Command::PreparePrivatePayment(profile)
+        | Command::ApprovePrivatePayment { profile, .. }
+        | Command::AssemblePrivatePayment { profile, .. } => Some(profile),
+        _ => None,
+    };
+    let private_profile = private_profile_args
+        .map(|profile| {
+            if args
+                .target_semantic_version
+                .is_some_and(|version| version != PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION)
+            {
+                return Err(invalid("unexpected private NOV payment activation version"));
+            }
+            profile.read()
+        })
+        .transpose()?;
+    let reviewed = match &private_profile {
+        Some(profile) => review_private_payment_activation(
+            &config,
+            &runtime,
+            &preceding,
+            &anchor,
+            profile.clone(),
+        ),
+        None => review_activation_for(
+            &config,
+            &runtime,
+            &preceding,
+            &anchor,
+            args.target_semantic_version.unwrap_or(6),
+        ),
+    }
     .map_err(invalid)?;
     let subject = reviewed.subject();
     let transcript = subject.signing_bytes().map_err(invalid)?;
@@ -120,21 +191,39 @@ fn execute(args: Args) -> Result<Value, CtlError> {
         Command::Prepare => {
             json!({"action":"prepare", "subject_sha256":subject_sha256, "activation":subject})
         }
-        Command::Approve {
-            subject_sha256: expected,
-            output,
-        } => {
+        Command::PreparePrivatePayment(profile) => {
+            check_library(&config.library, library_sha256)?;
+            json!({
+                "action":"prepare-private-payment",
+                "subject_sha256":subject_sha256,
+                "profile_sha256":profile.profile_sha256.to_ascii_lowercase(),
+                "activation":subject,
+                "profile":private_profile,
+                "proportional_fee":config.genesis.policy.amount_fee_v3,
+            })
+        }
+        Command::Approve(approval) | Command::ApprovePrivatePayment { approval, .. } => {
+            let ApprovalArgs {
+                subject_sha256: expected,
+                output,
+            } = approval;
             check_subject(&expected, digest)?;
             let approval = reviewed.approve(&runtime).map_err(invalid)?;
             check_library(&config.library, library_sha256)?;
             write_new(&output, &approval)?;
-            json!({"action":"approve", "subject_sha256":subject_sha256, "signer":approval.signer})
+            let action = if private_profile.is_some() {
+                "approve-private-payment"
+            } else {
+                "approve"
+            };
+            json!({"action":action, "subject_sha256":subject_sha256, "signer":approval.signer})
         }
-        Command::Assemble {
-            subject_sha256: expected,
-            approvals,
-            output,
-        } => {
+        Command::Assemble(assembly) | Command::AssemblePrivatePayment { assembly, .. } => {
+            let AssemblyArgs {
+                subject_sha256: expected,
+                approvals,
+                output,
+            } = assembly;
             check_subject(&expected, digest)?;
             if approvals.len() > config.genesis.validators.len() {
                 return Err(CtlError::InvalidArgument(
@@ -151,7 +240,12 @@ fn execute(args: Args) -> Result<Value, CtlError> {
             let bundle = reviewed.assemble(approvals).map_err(invalid)?;
             check_library(&config.library, library_sha256)?;
             write_new(&output, &bundle)?;
-            json!({"action":"assemble", "subject_sha256":subject_sha256, "approval_count":bundle.approvals.len()})
+            let action = if private_profile.is_some() {
+                "assemble-private-payment"
+            } else {
+                "assemble"
+            };
+            json!({"action":action, "subject_sha256":subject_sha256, "approval_count":bundle.approvals.len()})
         }
         Command::ReviewExisting {
             subject_sha256: expected,

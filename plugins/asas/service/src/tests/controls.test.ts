@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -8,24 +8,246 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { cachedControls, readClaudeControls, readCodexControls, isolatedClaudeOptions } from '../controls';
 import { claudeTaskControls, claudeEngine } from '../claude';
 import { Application } from '../application';
-import { TaskInput, EngineControls } from '../protocol';
+import { TaskInput, EngineControls, CLAUDE_ATTACHMENT_BYTES } from '../protocol';
+import { nativeLifecyclePrefix, projectLifecycleHooks } from '../claude-native-hooks';
+import { SubagentEvents } from '../claude-subagents';
+import { modelHookPrefix, nativeModelHooks, readModelHooks, takeSkillModelHookUpdate } from '../claude-model-hooks';
 
 const input = (): TaskInput => ({ id: randomUUID(), sessionId: randomUUID(), projectId: 'a'.repeat(64),
   engine: 'claude', model: 'fixture', mode: 'develop', prompt: 'Protocol fixture, no model inference' });
-test('native model controls preserve allowlists and require successful Auto activation, not a model-name guess', async () => {
+test('Claude runs a model hook only for the admitted tool input matching its condition', async () => {
+  const definitions = readModelHooks(modelHookPrefix + JSON.stringify([{ event: 'PreToolUse', type: 'prompt', prompt: 'Review this change',
+    matcher: 'Bash', if: 'Bash(node --test*)', timeout: 2, onFailure: 'continue' }]));
+  const signal = new AbortController().signal;
+  let queries = 0;
+  const hook = nativeModelHooks(definitions, { query: () => { queries++; throw Error('Fixture excludes inference'); },
+    cwd: 'unused', session: 'model-hook', model: 'fixture', readTools: new Set(), signal,
+    allowProjectRead: () => false, mcp: () => ({}), report: async () => {}, usage: async () => {} },
+    event => event.hook_event_name === 'PreToolUse' && event.tool_name === 'mcp__project__command_run')!.PreToolUse![0].hooks[0];
+  const check = (tool_name: string, args: string[]) => hook({ hook_event_name: 'PreToolUse', tool_name,
+    tool_input: { command: 'node', args }, tool_use_id: 'call', session_id: 'model-hook', cwd: '', transcript_path: '' }, 'call', { signal });
+  await check('mcp__project__command_run', ['--version']);
+  await check('mcp__unauthorized__command_run', ['--test']);
+  assert.equal(queries, 0);
+  await check('mcp__project__command_run', ['--test', 'project.test.js']);
+  assert.equal(queries, 1);
+});
+test('An admitted skill can install a model hook this turn and consume it only after success', async () => {
+  const definitions = readModelHooks();
+  const key = 'b'.repeat(64);
+  const controller = new AbortController(), completed = new Set<string>();
+  const events = new Set(['PostToolUse'] as const);
+  let evaluations = 0;
+  let release: () => void = () => {};
+  let running: () => void = () => {};
+  const started = new Promise<void>(resolve => { running = resolve; });
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const query = (() => {
+    if (++evaluations === 1) throw Error('first evaluation failed');
+    return Object.assign((async function* () {
+      running();
+      await wait;
+      yield { type: 'result', subtype: 'success', is_error: false, structured_output: { ok: true },
+        usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {} };
+    })(), { close() {} });
+  }) as unknown as Parameters<typeof nativeModelHooks>[1]['query'];
+  const hooks = nativeModelHooks(definitions, { query, cwd: 'unused', session: 'skill', model: 'fixture', readTools: new Set(),
+    signal: controller.signal, allowProjectRead: () => false, mcp: () => ({}), report: async () => {}, usage: async () => {},
+    once: { has: id => completed.has(id), complete: async id => { completed.add(id); } } }, () => true, events)!;
+  const run = () => hooks.PostToolUse![0].hooks[0]({ hook_event_name: 'PostToolUse', tool_name: 'mcp__project__file_read',
+    tool_input: { path: 'fixture.txt' }, tool_response: 'fixture', tool_use_id: 'call', session_id: 'skill', cwd: '', transcript_path: '' },
+    'call', { signal: controller.signal });
+  await run();
+  assert.equal(evaluations, 0);
+  const definition = { event: 'PostToolUse', type: 'prompt', prompt: 'Review the project read', matcher: 'Read', timeout: 5, onFailure: 'continue', once: key };
+  const makeResult = (skillModelHooks: unknown) => ({ ok: true, output: JSON.stringify({ contents: 'skill contents', skillModelHooks }) });
+  assert.throws(() => takeSkillModelHookUpdate(makeResult([{ ...definition, event: 'Stop' }]), definitions, events), /outside the admitted/);
+  const result = takeSkillModelHookUpdate(makeResult([definition]), definitions, events);
+  assert.deepEqual(JSON.parse(result.output), { contents: 'skill contents' });
+  await run();
+  assert.equal(completed.size, 0);
+  const second = run();
+  await started;
+  try { await run(); assert.equal(evaluations, 2); }
+  finally { release(); }
+  await second;
+  await run();
+  assert.deepEqual([...completed], [key]);
+  assert.equal(evaluations, 2);
+});
+test('Claude subagent events bind progress and final output to the actual Agent call', async () => {
+  const projected: unknown[] = [];
+  const tracker = new SubagentEvents(async value => { projected.push(value); });
+  const feed = (fixture: unknown) => tracker.receive(fixture as Parameters<SubagentEvents['receive']>[0]);
+  await feed({ type: 'assistant', parent_tool_use_id: null, message: { content: [
+    { type: 'tool_use', id: 'agent-call', name: 'Agent', input: { subagent_type: 'research', description: 'Review project' } },
+    { type: 'tool_use', id: 'ordinary-tool', name: 'Read', input: {} },
+  ] } });
+  await feed({ type: 'system', subtype: 'task_started', task_id: 'native-task', tool_use_id: 'agent-call' });
+  await feed({ type: 'system', subtype: 'task_progress', task_id: 'native-task', last_tool_name: 'Read', summary: 'Reading fixtures',
+    usage: { total_tokens: 12, tool_uses: 1, duration_ms: 25 } });
+  await feed({ type: 'system', subtype: 'task_notification', task_id: 'other-task', status: 'completed', summary: 'Unrelated' });
+  await feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-call' }] },
+    tool_use_result: { status: 'completed', agentId: 'native-task', content: [{ type: 'text', text: 'Actual agent result' }],
+      totalToolUseCount: 1, totalDurationMs: 29, totalTokens: 18 } });
+  await feed({ type: 'system', subtype: 'task_notification', task_id: 'native-task', status: 'completed', summary: 'Finished project review',
+    output_file: 'C:/engine/private/transcript', usage: { total_tokens: 1, tool_uses: 0, duration_ms: 1 } });
+  assert.deepEqual(projected, [
+    { id: 'agent-call', status: 'running', name: 'research', description: 'Review project' },
+    { id: 'agent-call', status: 'running', tokens: 12, toolUses: 1, durationMs: 25, lastTool: 'Read', progressSummary: 'Reading fixtures' },
+    { id: 'agent-call', status: 'completed', result: 'Actual agent result', toolUses: 1, durationMs: 29, tokens: 18 },
+    { id: 'agent-call', status: 'completed', result: 'Actual agent result', completionSummary: 'Finished project review' },
+  ]);
+  projected.length = 0;
+  await feed({ type: 'assistant', parent_tool_use_id: null, message: { content: [
+    { type: 'tool_use', id: 'search-agent', name: 'Agent', input: {} },
+    { type: 'tool_use', id: 'review-agent', name: 'Agent', input: {} },
+  ] } });
+  const batch = { type: 'user', message: { content: [
+    { type: 'tool_result', tool_use_id: 'search-agent', content: [{ type: 'text', text: 'Search report' }] },
+    { type: 'tool_result', tool_use_id: 'review-agent', content: 'Review report' },
+    { type: 'tool_result', tool_use_id: 'ordinary-tool', content: 'Ordinary file output' },
+  ] } };
+  await feed(batch);
+  await feed(batch);
+  await feed({ type: 'system', subtype: 'task_notification', task_id: 'search-task', tool_use_id: 'search-agent',
+    status: 'completed', summary: 'Short summary', usage: { total_tokens: 30, tool_uses: 2, duration_ms: 60 } });
+  assert.deepEqual(projected.slice(2), [
+    { id: 'search-agent', status: 'completed', result: 'Search report' },
+    { id: 'review-agent', status: 'completed', result: 'Review report' },
+    { id: 'search-agent', status: 'completed', result: 'Search report', completionSummary: 'Short summary', toolUses: 2, durationMs: 60, tokens: 30 },
+  ]);
+  projected.length = 0;
+  await feed({ type: 'assistant', parent_tool_use_id: null, message: { content: [
+    { type: 'tool_use', id: 'pending-agent', name: 'Agent', input: {} },
+  ] } });
+  await feed({ type: 'system', subtype: 'task_started', task_id: 'pending-task', tool_use_id: 'pending-agent', is_backgrounded: true });
+  await feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'pending-agent', content: 'Agent started' }] },
+    tool_use_result: { status: 'async_launched' } });
+  await feed({ type: 'system', subtype: 'task_notification', task_id: 'pending-task', tool_use_id: 'review-agent',
+    status: 'completed', summary: 'Wrong child' });
+  assert.equal(projected.length, 1);
+  await feed({ type: 'system', subtype: 'task_notification', task_id: 'pending-task', status: 'completed', summary: 'Actual completion' });
+  assert.deepEqual(projected.at(-1), { id: 'pending-agent', status: 'completed', result: 'Actual completion', completionSummary: 'Actual completion' });
+});
+test('Claude lifecycle bridge can block project config reload and preserves managed policy', async () => {
+  const token = 'a'.repeat(64);
+  const task = { ...input(), toolContract: { version: 1 as const, tools: ['ide_execute' as const] },
+    context: nativeLifecyclePrefix + JSON.stringify({ token, events: ['ConfigChange', 'PostToolBatch'] }) };
+  const captured: unknown[] = [];
+  const hooks = projectLifecycleHooks(task, async (_tool, args) => {
+    captured.push(args);
+    return { callId: randomUUID(), ok: true, output: JSON.stringify({ blocked: true, reason: 'fixture decision' }) };
+  }, async () => {});
+  const base = { session_id: task.sessionId, cwd: 'C:/engine/private', transcript_path: 'C:/engine/private/transcript' };
+  const signal = new AbortController().signal;
+  const config = hooks.ConfigChange![0].hooks[0];
+  const reload = (source: 'project_settings' | 'policy_settings') => config({
+    ...base, hook_event_name: 'ConfigChange', source, file_path: 'C:/engine/private/settings.json',
+  }, undefined, { signal });
+  assert.deepEqual(await reload('project_settings'), { decision: 'block', reason: 'fixture decision' });
+  assert.deepEqual(await reload('policy_settings'), {});
+  assert.deepEqual(captured[0], { request: { tool: 'project_native_lifecycle_v1', token, event: 'ConfigChange',
+    selector: 'project_settings', data: { source: 'project_settings' } } });
+});
+test('Claude lifecycle preserves elicitation refusal and scopes skill and display hook output', async () => {
+  const task = { ...input(), toolContract: { version: 1 as const, tools: ['ide_execute' as const] },
+    context: nativeLifecyclePrefix + JSON.stringify({ token: 'a'.repeat(64), events: ['PreSkillShellCommand', 'MessageDisplay', 'ElicitationResult'] }) };
+  const base = { session_id: task.sessionId, cwd: 'C:/engine/private', transcript_path: 'C:/engine/private/transcript' };
+  const call = { signal: new AbortController().signal };
+  const received: Array<Record<string, unknown>> = [];
+  const hooks = projectLifecycleHooks(task, async (_name, args) => {
+    const request = (args as { request: Record<string, unknown> }).request;
+    received.push(request);
+    const output = request.event === 'PreSkillShellCommand' ? { blocked: true, reason: 'Skill hook decision' }
+      : request.event === 'MessageDisplay' ? { displayContent: '' } : { elicitation: { action: 'accept', content: { value: 'replacement' } } };
+    return { callId: randomUUID(), ok: true, output: JSON.stringify(output) };
+  }, async () => {});
+  assert.deepEqual(await hooks.PreSkillShellCommand![0].hooks[0]({
+    ...base, hook_event_name: 'PreSkillShellCommand', tool_name: 'PowerShell', tool_input: { command: 'Get-Date' },
+    tool_use_id: 'read-clock', command_name: 'clock', invoked_by: 'user',
+  }, undefined, call), { hookSpecificOutput: { hookEventName: 'PreSkillShellCommand', permissionDecision: 'deny', permissionDecisionReason: 'Skill hook decision' } });
+  assert.equal(received[0].selector, 'PowerShell');
+  assert.deepEqual(received[0].data, { tool_name: 'PowerShell', command: 'Get-Date', tool_use_id: 'read-clock', command_name: 'clock', invoked_by: 'user' });
+  const display = hooks.MessageDisplay![0].hooks[0];
+  const message = { ...base, hook_event_name: 'MessageDisplay' as const, delta: 'Original', index: 0, final: true, message_id: 'msg', turn_id: 'turn' };
+  assert.deepEqual(await display(message, undefined, call), { hookSpecificOutput: { hookEventName: 'MessageDisplay', displayContent: '' } });
+  assert.deepEqual(await display({ ...message, agent_id: 'child' }, undefined, call), {});
+  const elicitation = hooks.ElicitationResult![0].hooks[0];
+  const answer = { ...base, hook_event_name: 'ElicitationResult' as const, mcp_server_name: 'fixture' };
+  assert.deepEqual(await elicitation({ ...answer, action: 'decline' }, undefined, call), {});
+  assert.deepEqual(await elicitation({ ...answer, action: 'accept', content: { value: 'original' } }, undefined, call),
+    { hookSpecificOutput: { hookEventName: 'ElicitationResult', action: 'accept', content: { value: 'replacement' } } });
+});
+test('Claude uses the target model selector and returns native expansion context', async () => {
+  const task = { ...input(), toolContract: { version: 1 as const, tools: ['ide_execute' as const] },
+    context: nativeLifecyclePrefix + JSON.stringify({ token: 'a'.repeat(64), events: ['PreModelSwitch', 'PostModelSwitch', 'UserPromptExpansion'] }) };
+  const captured: Array<Record<string, unknown>> = [];
+  const hooks = projectLifecycleHooks(task, async (_tool, args) => {
+    captured.push((args as { request: Record<string, unknown> }).request);
+    return { callId: randomUUID(), ok: true, output: JSON.stringify(captured.at(-1)?.event === 'PreModelSwitch'
+      ? { blocked: true, reason: 'Keep the current model' } : { context: 'Use the project review checklist' }) };
+  }, async () => {});
+  const base = { session_id: task.sessionId, cwd: 'C:/engine/private', transcript_path: 'C:/engine/private/transcript' };
+  const call = { signal: new AbortController().signal };
+  const change = { ...base, from_model: 'claude-sonnet-5', to_model: 'claude-opus-5', requested_model: 'opus',
+    context_tokens: 0, prompt_cache_warm: false, cache_ttl: '5m' as const, estimated_cache_write_usd: 0, pricing: 'default' as const };
+  assert.deepEqual(await hooks.PreModelSwitch![0].hooks[0]({ ...change, hook_event_name: 'PreModelSwitch', source: 'sdk' }, undefined, call),
+    { decision: 'block', reason: 'Keep the current model' });
+  assert.deepEqual(await hooks.PostModelSwitch![0].hooks[0]({ ...change, hook_event_name: 'PostModelSwitch', source: 'resume' }, undefined, call),
+    { hookSpecificOutput: { hookEventName: 'PostModelSwitch', additionalContext: 'Use the project review checklist' } });
+  assert.deepEqual(await hooks.UserPromptExpansion![0].hooks[0]({ ...base, hook_event_name: 'UserPromptExpansion', expansion_type: 'mcp_prompt',
+    command_name: 'project:review', command_args: 'layout', prompt: 'Review the layout' }, undefined, call),
+    { hookSpecificOutput: { hookEventName: 'UserPromptExpansion', additionalContext: 'Use the project review checklist' } });
+  assert.deepEqual(captured.map(event => event.selector), ['claude-opus-5', 'claude-opus-5', 'project:review']);
+  assert.deepEqual(captured[0].data, { from_model: 'claude-sonnet-5', to_model: 'claude-opus-5', requested_model: 'opus', source: 'sdk' });
+});
+test('unavailable project authorization denies native injected skill commands', async () => {
+  const task = { ...input(), toolContract: { version: 1 as const, tools: ['ide_execute' as const] },
+    context: nativeLifecyclePrefix + JSON.stringify({ token: 'a'.repeat(64), events: ['PreSkillShellCommand', 'SubagentStart'] }) };
+  const base = { session_id: task.sessionId, cwd: 'C:/engine/private', transcript_path: 'C:/engine/private/transcript' };
+  const command = { ...base, hook_event_name: 'PreSkillShellCommand' as const, tool_name: 'PowerShell' as const,
+    tool_input: { command: 'Get-Date' }, tool_use_id: 'read-clock', command_name: 'clock', invoked_by: 'user' as const };
+  const call = { signal: new AbortController().signal };
+  for (const source of [async () => { throw Error('Worker disconnected'); },
+    async () => ({ callId: randomUUID(), ok: false, output: '' }),
+    async () => ({ callId: randomUUID(), ok: true, output: 'not a hook result' })]) {
+    const notices: string[] = [];
+    const hooks = projectLifecycleHooks(task, source, async text => { notices.push(text); });
+    const [skill] = hooks.PreSkillShellCommand!;
+    assert.equal(skill.onFailure, 'block');
+    assert.deepEqual(await skill.hooks[0](command, undefined, call), { hookSpecificOutput: {
+      hookEventName: 'PreSkillShellCommand', permissionDecision: 'deny',
+      permissionDecisionReason: 'The project could not verify this skill command',
+    } });
+    assert.deepEqual(await hooks.SubagentStart![0].hooks[0]({ ...base, hook_event_name: 'SubagentStart',
+      agent_id: 'child', agent_type: 'project' }, undefined, call), {});
+    assert.match(notices.join(''), /SubagentStart/);
+  }
+});
+test('native model controls preserve allowlists and expose only confirmed Accept edits and supported Auto', async () => {
   const requests: string[] = [];
   const controls = await readClaudeControls({ supportedModels: async () => [
-    { value: 'alias', resolvedModel: 'fixture', displayName: 'Fixture', description: '', supportsEffort: true,
+    { value: 'alias', resolvedModel: 'fixture', displayName: 'Fixture', description: 'Official model name', supportsEffort: true,
       supportedEffortLevels: ['low', 'xhigh'], supportsAutoMode: true },
     { value: 'blocked', displayName: '', description: '', supportsAutoMode: true },
+    { value: 'downgraded', displayName: '', description: '', supportsAutoMode: true },
     { value: 'not-granted', displayName: '', description: '', supportsEffort: true, supportedEffortLevels: ['max'] },
   ], setModel: async model => { requests.push(model!); }, setPermissionMode: async mode => {
-    if (mode === 'auto' && requests.at(-1) === 'blocked') throw Error('Native account restriction');
+    if (mode !== 'default' && requests.at(-1) === 'blocked') throw Error('Native account restriction');
+    if (mode !== 'default' && requests.at(-1) === 'downgraded') return { mode: 'default' };
     requests.push(mode);
-  } }, ['fixture', 'blocked', 'unknown']);
-  assert.deepEqual(controls.models.fixture, { efforts: ['low', 'xhigh'], permissionModes: ['default', 'auto'] });
+    return { mode };
+  } }, ['fixture', 'blocked', 'downgraded', 'unknown']);
+  assert.deepEqual(controls.models.fixture, { efforts: ['low', 'xhigh'], permissionModes: ['default', 'acceptEdits', 'auto'] });
   assert.deepEqual(controls.models.blocked, { efforts: [], permissionModes: ['default'] });
+  assert.deepEqual(controls.models.downgraded, { efforts: [], permissionModes: ['default'] });
   assert.equal(controls.models.unknown, undefined); assert.equal(controls.models['not-granted'], undefined);
+  assert.deepEqual(controls.catalog, [
+    { id: 'fixture', label: 'Fixture', description: 'Official model name' },
+    { id: 'blocked', label: 'blocked', description: '' },
+    { id: 'downgraded', label: 'downgraded', description: '' },
+  ]);
   assert.equal(requests.at(-1), 'default');
 });
 test('controls coalesce concurrent native initialization and reject malformed metadata', async () => {
@@ -76,6 +298,7 @@ test('Codex high stays available when app-server metadata refresh fails', async 
     assert.deepEqual(reply.engines.codex.controls?.models.fixture.efforts, ['high']);
     await assert.rejects(app.broker.submit(peer, { ...request, reasoningEffort: 'ultra' }), /unavailable/);
     await assert.rejects(app.broker.submit(peer, { ...request, enginePermissionMode: 'auto' }), /unavailable/);
+    await assert.rejects(app.broker.submit(peer, { ...request, enginePermissionMode: 'acceptEdits' }), /unavailable/);
     const accepted = await app.broker.submit(peer, request);
     assert.equal(accepted.reasoningEffort, 'high');
     let cursor = 0;
@@ -92,7 +315,7 @@ test('Claude Auto does not preapprove MCP or override a classifier denial; local
   assert.equal(options.effort, 'xhigh'); assert.deepEqual(options.allowedTools, []);
   assert.equal((await options.canUseTool!('mcp__project__command_run', {}, { signal: new AbortController().signal, toolUseID: 'fixture', requestId: 'fixture' }))?.behavior, 'deny');
   assert.deepEqual(isolatedClaudeOptions('/private/isolated'), { cwd: '/private/isolated', tools: [], settingSources: [],
-    strictMcpConfig: true, settings: { disableAllHooks: true } });
+    strictMcpConfig: true, settings: { disableAllHooks: true }, managedSettings: { disableSkillShellExecution: true } });
   assert.equal(claudeTaskControls({ ...input(), mode: 'plan' }).permissionMode, 'plan');
   assert.throws(() => claudeTaskControls({ ...task, mode: 'plan' }));
 });
@@ -131,6 +354,68 @@ test('Claude approves only negotiated project MCP tools available in the active 
   for (const [tool, agent] of [['Agent','project'], ['Bash','project'], ['mcp__project__file_read','another']])
     assert.deepEqual(await nested(tool!, agent!), await check('mcp__project__command_run'));
 });
+test('native Claude questions use the original project response in plan, development and Auto', async () => {
+  const questions = [
+    { question: 'What format?', header: 'Format', options: [{ label: 'Report', description: '' }, { label: 'List', description: '' }], multiSelect: false },
+    { question: 'Include which?', header: 'Sections', options: [{ label: 'A, B', description: '' }, { label: 'C', description: '' }], multiSelect: true },
+  ];
+  const task: TaskInput = { ...input(), toolContract: { version: 1, tools: ['file_read', 'user_question'] } };
+  const metadata = { signal: new AbortController().signal, toolUseID: 'question', requestId: 'question' };
+  const router = async (name: string, args: unknown) => {
+    assert.equal(name, 'user_question');
+    assert.deepEqual(args, { questions });
+    return { callId: randomUUID(), ok: true, output: JSON.stringify({ action: 'answer', answers: [
+      { kind: 'text', text: 'Brief note' }, { kind: 'choice', indices: [0, 1] },
+    ] }) };
+  };
+  for (const configuration of [task, { ...task, mode: 'plan' as const }, { ...task, enginePermissionMode: 'auto' as const }]) {
+    const controls = claudeTaskControls(configuration, undefined, false, router);
+    assert.ok(Array.isArray(controls.tools) && controls.tools.includes('AskUserQuestion'));
+    assert.ok(!controls.allowedTools?.includes('AskUserQuestion'));
+    assert.deepEqual(await controls.canUseTool!('AskUserQuestion', { questions }, metadata),
+      { behavior: 'allow', updatedInput: { questions, answers: { 'What format?': 'Brief note', 'Include which?': ['A, B', 'C'] } } });
+    assert.equal((await controls.canUseTool!('AskUserQuestion', { questions }, { ...metadata, agentID: 'child' }))?.behavior, 'deny');
+  }
+  assert.equal((await claudeTaskControls(input(), undefined, false, router).canUseTool!('AskUserQuestion', { questions }, metadata))?.behavior, 'deny');
+  const cancelled = claudeTaskControls(task, undefined, false, async () => ({ callId: randomUUID(), ok: true, output: '{"action":"cancel"}' }));
+  assert.equal((await cancelled.canUseTool!('AskUserQuestion', { questions }, metadata))?.behavior, 'deny');
+});
+
+test('Claude limits each custom agent to its negotiated tools and enforces the limits at dispatch', async () => {
+  const name = 'project_reader', auditor = 'project_auditor';
+  const task: TaskInput = { ...input(), engine: 'claude', mode: 'develop',
+    toolContract: { version: 1, tools: ['file_read', 'file_patch', 'file_delete', 'text_search', 'command_run'] },
+    claudeAgents: [
+      { name, description: 'Review changes', prompt: 'Read the current file.', tools: ['file_read', 'text_search', 'ide_execute'], disallowedTools: ['text_search'] },
+      { name: auditor, description: 'Audit changes', prompt: 'Look for regressions.', disallowedTools: ['file_patch', 'file_delete', 'command_run'] },
+    ] };
+  assert.deepEqual(TaskInput.parse(task).claudeAgents, task.claudeAgents);
+  assert.equal(TaskInput.safeParse({ ...task, engine: 'codex' }).success, false);
+  assert.equal(TaskInput.safeParse({ ...task, claudeAgents: [{ ...task.claudeAgents![0], tools: ['Bash'] }] }).success, false);
+  const options = claudeTaskControls(task);
+  assert.deepEqual(options.agents![name]!.tools, ['mcp__project__file_read']);
+  assert.deepEqual(options.agents![auditor]!.tools, ['mcp__project__file_read', 'mcp__project__text_search']);
+  const signal = new AbortController().signal;
+  const common = { session_id: task.sessionId, transcript_path: '', cwd: '' };
+  const call = { signal, toolUseID: 'fixture', requestId: 'fixture' };
+  const beforeTool = (tool_name: string, agent_type?: string) => options.hooks!.PreToolUse![0]!.hooks[0]!({
+    ...common, hook_event_name: 'PreToolUse', tool_use_id: 'fixture', tool_name, tool_input: {},
+    ...(agent_type ? { agent_id: 'child', agent_type } : {}),
+  }, 'fixture', { signal });
+  assert.deepEqual(await beforeTool('mcp__project__file_patch'), {});
+  assert.deepEqual(await beforeTool('mcp__project__file_read', name), {});
+  for (const restricted of ['file_patch', 'file_delete', 'text_search', 'command_run', 'ide_execute']) {
+    assert.deepEqual(await beforeTool('mcp__project__' + restricted, name), { hookSpecificOutput: {
+      hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Only negotiated project tools are available',
+    } });
+  }
+  assert.equal((await options.canUseTool!('mcp__project__file_read', {}, { ...call, agentID: 'child' }))?.behavior, 'deny');
+  await options.hooks!.SubagentStart![0]!.hooks[0]!({ ...common, hook_event_name: 'SubagentStart', agent_id: 'child', agent_type: name }, undefined, { signal });
+  assert.equal((await options.canUseTool!('mcp__project__file_read', {}, { ...call, agentID: 'child' }))?.behavior, 'allow');
+  assert.equal((await options.canUseTool!('mcp__project__file_patch', {}, { ...call, agentID: 'child' }))?.behavior, 'deny');
+  assert.equal((await options.canUseTool!('mcp__project__file_patch', {}, call))?.behavior, 'allow');
+  assert.throws(() => claudeTaskControls({ ...task, toolContract: { version: 1, tools: ['command_run'] } }), /has no tools available/);
+});
 test('Codex controls read only the pinned native catalog, not another model or provider preset', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-controls-')); const file = path.join(root, 'catalog.json');
   try {
@@ -140,37 +425,192 @@ test('Codex controls read only the pinned native catalog, not another model or p
     assert.equal((await readCodexControls(file, ['fixture'], 'low')).models.fixture.defaultEffort, 'low');
   } finally { await rm(root, { recursive: true, force: true }); }
 });
-test('Claude configures actual native controls before releasing the prompt and rejects unsupported Auto without sending it', async () => {
+test('Claude confirms Auto or Accept edits before releasing the prompt and rejects a downgraded mode', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-gate-'));
   try {
-    for (const available of [true, false]) {
+    for (const [available, promptText, resumeDefault, mode] of [[true, 'Review the project', false, 'auto'], [true, '  /practice-status', false, 'auto'],
+      [false, 'Review the project', false, 'auto'], [true, 'Review the project', true, 'auto'],
+      [true, 'Edit the project', true, 'acceptEdits'], [false, 'Edit the project', true, 'acceptEdits']] as const) {
       const order: string[] = []; let closed = false;
-      const task = { ...input(), reasoningEffort: 'high' as const, enginePermissionMode: 'auto' as const };
+      const task = { ...input(), prompt: promptText, model: resumeDefault ? 'default' : 'fixture',
+        reasoningEffort: 'high' as const, enginePermissionMode: mode };
+      const nativeSessionId = resumeDefault ? 'original-native-session' : undefined;
       const run = claudeEngine(root, undefined, ({ prompt, options }) => {
         assert.equal(options.effort, 'high'); assert.deepEqual(options.tools, ['Agent']);
         assert.deepEqual(Object.keys(options.mcpServers ?? {}), ['project']);
         assert.doesNotMatch(JSON.stringify([options.systemPrompt, options.agents]), /acode/i);
         assert.match(JSON.stringify(options.systemPrompt), /mcp__project__/);
+        assert.equal(options.resume, nativeSessionId);
+        assert.equal(options.model, task.model);
         const stream = (async function* () {
-          for await (const message of prompt) { assert.equal(message.message.content, task.prompt); order.push('prompt'); }
+          for await (const message of prompt) {
+            assert.equal(message.message.content, promptText.startsWith('  /') ? 'Current user instruction:\n' + promptText : promptText);
+            order.push('prompt');
+          }
           yield { type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {} };
         })();
         return Object.assign(stream, {
           initializationResult: async () => { order.push('initialize'); return {}; },
           mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
-          supportedModels: async () => [{ value: 'fixture', supportsEffort: true, supportedEffortLevels: ['high'] }],
-          setPermissionMode: async (mode: string) => { assert.equal(mode, 'auto'); order.push('auto'); if (!available) throw Error('Auto unavailable'); },
+          supportedModels: async () => [{ value: task.model, supportsEffort: true, supportedEffortLevels: ['high'] }],
+          setPermissionMode: async (requested: string) => {
+            assert.equal(requested, mode); order.push(mode);
+            return { mode: available ? requested : 'default' };
+          },
           close: () => { closed = true; },
         }) as any;
       });
-      const work = run({ input: task, session: { id: task.sessionId, peerId: 'B', projectId: task.projectId, engine: 'claude', model: 'fixture' },
+      const work = run({ input: task, session: { id: task.sessionId, peerId: 'B', projectId: task.projectId, engine: 'claude', model: 'fixture', nativeSessionId },
         signal: new AbortController().signal, text: async () => {}, checkpoint: async () => {}, call: async () => { throw Error('No tool in SDK fixture'); } });
-      if (available) { await work; assert.deepEqual(order, ['initialize', 'auto', 'prompt']); }
-      else { await assert.rejects(work, /Auto unavailable/); assert.deepEqual(order, ['initialize', 'auto']); }
+      if (available) { await work; assert.deepEqual(order, ['initialize', mode, 'prompt']); }
+      else { await assert.rejects(work, /did not confirm/); assert.deepEqual(order, ['initialize', mode]); }
       assert.equal(closed, true);
     }
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+test('Claude admits an explicit subagent model through the engine allowlist and verifies SDK registration before releasing the prompt', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-agent-model-'));
+  const agent = { name: 'project_reviewer', description: 'Review files', prompt: 'Review changes.', model: 'haiku' };
+  const task: TaskInput = { ...input(), claudeAgents: [agent], claudeSubagents: 1 };
+  const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: [task.projectId] };
+  const app = await Application.open(path.join(root, 'app'), [peer], { claude: { models: [task.model, 'haiku'],
+    run: async context => {
+      assert.equal(context.input.claudeAgents?.[0]?.model, 'haiku');
+      await context.subagent?.({ id: 'review-call', status: 'running', models: ['claude-haiku-4-5'], progressSummary: 'Reading files',
+        message: { id: 'sdk-message', text: 'I found the checklist.' } });
+    } } });
+  try {
+    assert.equal(app.health().claudeAgentModelSelection, 1);
+    await assert.rejects(app.broker.submit(peer, { ...task, claudeAgents: [{ ...agent, model: 'opus' }] }), /subagent model not authorized/);
+    assert.throws(() => app.broker.get(peer, task.id), /404/);
+    await app.broker.submit(peer, task);
+    let after = 0, observed;
+    for (;;) {
+      const page = await app.broker.events(peer, task.id, after);
+      observed ??= page.events.find(event => event.type === 'subagent');
+      after += page.events.length;
+      if (page.status !== 'running') break;
+    }
+    assert.deepEqual(observed?.subagent, { id: 'review-call', status: 'running' });
+    assert.deepEqual(observed?.arguments, { claudeSubagentModels: ['claude-haiku-4-5'], claudeSubagentProgressSummary: 'Reading files',
+      claudeSubagentMessage: { id: 'sdk-message', text: 'I found the checklist.' } });
+    for (const sdkModel of ['haiku', 'inherit', undefined]) {
+      let released = false;
+      const run = claudeEngine(root, undefined, ({ prompt, options }) => {
+        assert.equal(options.agents?.[agent.name]?.model, 'haiku');
+        assert.equal(options.model, task.model);
+        assert.equal(options.forwardSubagentText, true);
+        const stream = (async function* () {
+          for await (const _ of prompt) released = true;
+          yield { type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {} };
+        })();
+        return Object.assign(stream, {
+          initializationResult: async () => ({ agents: [{ name: agent.name, model: sdkModel }] }),
+          supportedModels: async () => [{ value: 'haiku', resolvedModel: 'claude-haiku-4-5' }],
+          mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
+          close: () => {},
+        }) as any;
+      });
+      const work = run({ input: task, session: { id: task.sessionId, peerId: peer.id, projectId: task.projectId,
+        engine: 'claude', model: task.model }, signal: new AbortController().signal, text: async () => {},
+        checkpoint: async () => {}, subagent: async () => {}, call: async () => assert.fail('No tool in the SDK fixture') });
+      if (sdkModel === 'haiku') await work;
+      else await assert.rejects(work, /not registered by the native engine/);
+      assert.equal(released, sdkModel === 'haiku');
+    }
+  } finally { await app.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('Claude reports only models observed inside the matching subagent', async () => {
+  const updates: unknown[] = [];
+  const events = new SubagentEvents(async update => { updates.push(update); });
+  const start = { type: 'assistant', parent_tool_use_id: null, message: { content: [
+    { type: 'tool_use', id: 'agent-one', name: 'Agent', input: { description: 'Outline' } },
+    { type: 'tool_use', id: 'agent-two', name: 'Agent', input: { description: 'Review' } },
+  ] } };
+  await events.receive(start as any);
+  for (const [id, model, error] of [['agent-one', 'claude-haiku-4-5', undefined],
+    ['agent-two', 'claude-sonnet-5', undefined], ['agent-one', 'claude-haiku-4-5', undefined],
+    ['unknown', 'claude-opus-5', undefined], ['agent-one', 'claude-opus-5', 'model_not_found']] as const)
+    await events.receive({ type: 'assistant', parent_tool_use_id: id, message: { model, content: [] }, error } as any);
+  assert.deepEqual(updates.slice(2), [
+    { id: 'agent-one', status: 'running', models: ['claude-haiku-4-5'] },
+    { id: 'agent-two', status: 'running', models: ['claude-sonnet-5'] },
+  ]);
+});
+
+test('Claude keeps visible SDK frames under the matching subagent and replaces only the superseded frame', async () => {
+  const updates: unknown[] = [];
+  const tracker = new SubagentEvents(async update => { updates.push(update); });
+  const feed = (message: unknown) => tracker.receive(message as Parameters<SubagentEvents['receive']>[0]);
+  await feed({ type: 'assistant', parent_tool_use_id: null, message: { content: [
+    { type: 'tool_use', id: 'review-a', name: 'Agent', input: {} }, { type: 'tool_use', id: 'review-b', name: 'Agent', input: {} },
+  ] } });
+  for (const id of ['a', 'b']) await feed({ type: 'system', subtype: 'task_started', task_id: `native-${id}`, tool_use_id: `review-${id}` });
+  const frame = (uuid: string, text: string, extra: Record<string, unknown> = {}) => ({
+    type: 'assistant', uuid, agent_id: 'native-b', parent_tool_use_id: 'review-a',
+    message: { id: 'same-api-message', model: 'claude-haiku-4-5',
+      content: [{ type: 'thinking', thinking: 'Private reasoning' }, { type: 'text', text },
+        { type: 'tool_use', id: 'local-tool', name: 'Read', input: { path: 'C:/engine/private' } }] }, ...extra,
+  });
+  await feed(frame('first', 'Initial draft')); await feed(frame('first', 'Initial draft'));
+  await feed(frame('second', 'Checked both records.'));
+  await feed(frame('replacement', 'Corrected draft', { supersedes: ['first', 'unknown'] }));
+  await feed(frame('orphan', 'Wrong child', { agent_id: 'unregistered' }));
+  assert.deepEqual(updates.slice(2), [
+    { id: 'review-b', status: 'running', models: ['claude-haiku-4-5'], message: { id: 'first', text: 'Initial draft' } },
+    { id: 'review-b', status: 'running', message: { id: 'second', text: 'Checked both records.' } },
+    { id: 'review-b', status: 'running', message: { id: 'replacement', text: 'Corrected draft', supersedes: ['first'] } },
+  ]);
+});
+
+test('long Claude subagent transcripts flush their latest corrected text without replaying streamed messages', async () => {
+  const updates: import('../protocol').SubagentUpdate[] = [];
+  const tracker = new SubagentEvents(async update => { updates.push(update); });
+  const feed = (message: unknown) => tracker.receive(message as Parameters<SubagentEvents['receive']>[0]);
+  await feed({ type: 'assistant', parent_tool_use_id: null, message: { content: [
+    { type: 'tool_use', id: 'review-a', name: 'Agent', input: {} }, { type: 'tool_use', id: 'review-b', name: 'Agent', input: {} },
+  ] } });
+  await feed({ type: 'system', subtype: 'task_started', task_id: 'native-b', tool_use_id: 'review-b' });
+  const frame = (number: number, text: string, supersedes?: string[]) => ({
+    type: 'assistant', uuid: `frame-${number}`, agent_id: 'native-b', parent_tool_use_id: null, supersedes,
+    message: { model: 'claude-haiku-4-5', content: [{ type: 'thinking', thinking: 'Private reasoning' }, { type: 'text', text }] },
+  });
+  for (let number = 1; number <= 36; number++) await feed(frame(number, `Observed ${number}`));
+  await feed({ type: 'system', subtype: 'task_notification', task_id: 'native-b', status: 'completed', summary: 'Finished review' });
+  await feed(frame(37, 'Replacement', ['frame-30']));
+  await feed(frame(38, '', ['frame-32']));
+  await feed(frame(30, 'Superseded text replayed'));
+  assert.equal(updates.filter(update => update.message).length, 24);
+  await tracker.flushTranscripts();
+  await tracker.flushTranscripts();
+  assert.deepEqual(updates.filter(update => update.transcript), [{ id: 'review-b', status: 'completed', transcript:
+    [25, 26, 27, 28, 29, 31, 33, 34, 35, 36, 37].map(number => ({ id: `frame-${number}`, text: number === 37 ? 'Replacement' : `Observed ${number}` })) }]);
+});
+
+test('Claude does not put agent-ID-only child text and model in the parent response', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-child-stream-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const task = input(), models: string[] = [], chunks: string[] = [];
+  const event = (text: string, agent_id?: string) => ({ type: 'stream_event', parent_tool_use_id: null, agent_id,
+    event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } });
+  const run = claudeEngine(root, undefined, () => {
+    const stream = (async function* () {
+      yield { type: 'assistant', parent_tool_use_id: null, agent_id: 'child', message: { model: 'child-model', content: [] } };
+      yield event('Child text', 'child');
+      yield event('Parent text');
+      yield { type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 0, output_tokens: 0 } };
+    })();
+    return Object.assign(stream, { initializationResult: async () => ({}), mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
+      close() {} }) as any;
+  });
+  await run({ input: task, session: { id: task.sessionId, peerId: 'B', projectId: task.projectId, engine: 'claude', model: task.model },
+    signal: new AbortController().signal, text: async text => { chunks.push(text); }, checkpoint: async () => {},
+    observeClaudeModel: model => { models.push(model); }, call: async () => { throw Error('Unexpected tool'); } });
+  assert.deepEqual(chunks, ['Parent text']);
+  assert.deepEqual(models, []);
+});
+
 test('Claude holds the prompt unless the connected MCP bridge matches its SDK registration', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-mcp-'));
   try {
@@ -198,11 +638,99 @@ test('Claude holds the prompt unless the connected MCP bridge matches its SDK re
     }
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+test('ASAS sends image and PDF blocks through the Claude SDK without storing raw attachments or replaying a task', { timeout: 10000 }, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-attachments-'));
+  const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: ['a'.repeat(64)] };
+  const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD1sAAAAASUVORK5CYII=';
+  const pdf = Buffer.from('%PDF-1.7\n% ASAS attachment fixture\n%%EOF\n').toString('base64');
+  const request = TaskInput.parse({ ...input(), attachments: [
+    { name: 'pixel.png', mediaType: 'image/png', data: image },
+    { name: 'sample.pdf', mediaType: 'application/pdf', data: pdf },
+  ] });
+  assert.equal(TaskInput.safeParse({ ...request, engine: 'codex' }).success, false);
+  assert.equal(TaskInput.safeParse({ ...request, attachments: [{ ...request.attachments![0], data: pdf }] }).success, false);
+  assert.equal(TaskInput.safeParse({ ...request, attachments: [{ ...request.attachments![1], name: '../sample.pdf' }] }).success, false);
+  const large = Buffer.concat([Buffer.from('%PDF-'), Buffer.alloc(CLAUDE_ATTACHMENT_BYTES - 5)]).toString('base64');
+  assert.equal(TaskInput.safeParse({ ...request, attachments: [request.attachments![0], { ...request.attachments![1], data: large }] }).success, false);
+  let turns = 0;
+  const run = claudeEngine(root, undefined, ({ prompt }) => Object.assign((async function* () {
+    for await (const message of prompt) {
+      turns++;
+      assert.deepEqual(message.message.content, [
+        { type: 'text', text: request.prompt },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: image } },
+        { type: 'document', title: 'sample.pdf', source: { type: 'base64', media_type: 'application/pdf', data: pdf } },
+      ]);
+    }
+    for (const [model, parent, error] of [
+      ['claude-response-fixture', null, undefined],
+      ['claude-child-fixture', 'child-tool', undefined],
+      ['claude-error-fixture', null, 'overloaded'],
+      ['claude-response-fixture', null, undefined],
+      ['claude-fallback-fixture', null, undefined],
+    ] as const) {
+      yield { type: 'assistant', parent_tool_use_id: parent, error,
+        message: { id: randomUUID(), model, content: [], usage: { input_tokens: 0, output_tokens: 0 } } };
+    }
+    yield { type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {} };
+  })(), { initializationResult: async () => ({}), mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
+    supportedModels: async () => [{ value: 'fixture' }], close: () => {} }) as any);
+  const engines = { claude: { models: ['fixture'], run } };
+  let app = await Application.open(root, [peer], engines);
+  t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
+  assert.equal(app.health().claudeAttachments, 1);
+  await app.dispatch('B', 'submit', request);
+  let after = 0;
+  for (;;) {
+    const page = await app.broker.events(peer, request.id, after);
+    if (page.status !== 'running') { assert.equal(page.status, 'completed'); break; }
+    after += page.events.length;
+  }
+  const durable = await readFile(path.join(root, 'tasks', request.id + '.json'), 'utf8');
+  assert.match(JSON.parse(durable).attachmentSha256, /^[a-f0-9]{64}$/);
+  assert.ok(!durable.includes(image) && !durable.includes(pdf));
+  await app.close();
+  app = await Application.open(root, [peer], engines);
+  const recovered = await app.broker.events(peer, request.id, 0);
+  assert.deepEqual(recovered.events.at(-1)?.arguments?.claudeModels, ['claude-response-fixture', 'claude-fallback-fixture']);
+  assert.deepEqual(await app.dispatch('B', 'submit', request), { id: request.id, status: 'completed' });
+  await assert.rejects(app.dispatch('B', 'submit', { ...request, attachments: request.attachments!.slice(1) }), /409/);
+  assert.equal(turns, 1);
+});
+test('the terminal Claude receipt retains the parent failure category and omits raw provider diagnostics', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-failure-'));
+  const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: ['a'.repeat(64)] };
+  const privateDetail = 'provider diagnostics held on the Worker';
+  const run = claudeEngine(root, undefined, ({ prompt }) => Object.assign((async function* () {
+    for await (const _ of prompt) break;
+    for (const [parent, error] of [[null, 'overloaded'], ['child-call', 'authentication_failed']]) {
+      yield { type: 'assistant', parent_tool_use_id: parent, error,
+        message: { id: randomUUID(), model: 'fixture', content: [], usage: { input_tokens: 0, output_tokens: 0 } } };
+    }
+    yield { type: 'result', subtype: 'success', is_error: true, result: privateDetail,
+      usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {} };
+  })(), { initializationResult: async () => ({}), mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
+    close: () => {} }) as any);
+  const app = await Application.open(root, [peer], { claude: { models: ['fixture'], run } });
+  t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
+  const request = input();
+  await app.dispatch('B', 'submit', request);
+  let after = 0;
+  for (;;) {
+    const page = await app.broker.events(peer, request.id, after);
+    after += page.events.length;
+    if (page.status !== 'running') { assert.equal(page.status, 'failed'); break; }
+  }
+  const original = await app.broker.events(peer, request.id, 0);
+  assert.equal(original.events.at(-1)?.arguments?.claudeFailure, 'server_error');
+  assert.doesNotMatch(JSON.stringify(original), /provider diagnostics held on the Worker/);
+});
+
 test('admission persists per-turn settings without replacing sessions, rejects unavailable controls before inference and forbids changed retries', { timeout: 10000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-control-task-'));
   const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: ['a'.repeat(64)] }, seen: TaskInput[] = [];
   const app = await Application.open(root, [peer], { claude: { models: ['fixture'], controls: async () => ({ version: 1,
-    models: { fixture: { efforts: ['low', 'high'], permissionModes: ['default', 'auto'] } } }), run: async c => { seen.push(c.input); } } });
+    models: { fixture: { efforts: ['low', 'high'], permissionModes: ['default', 'auto', 'acceptEdits'] } } }), run: async c => { seen.push(c.input); } } });
   const completed = async (id: string) => {
     let cursor = 0;
     while (true) {
@@ -214,6 +742,9 @@ test('admission persists per-turn settings without replacing sessions, rejects u
   };
   try {
     const caps: any = await app.dispatch('B', 'capabilities', {}); assert.equal(caps.engines.claude.controls.version, 1);
+    assert.deepEqual(caps.engines.claude.controls.models.fixture.permissionModes, ['default', 'auto']);
+    const current: any = await app.dispatch('B', 'capabilities', { acceptEditsCapability: 1 });
+    assert.deepEqual(current.engines.claude.controls.models.fixture.permissionModes, ['default', 'auto', 'acceptEdits']);
     const first = { ...input(), reasoningEffort: 'high' as const, enginePermissionMode: 'auto' as const };
     await app.broker.submit(peer, first);
     await completed(first.id);
@@ -221,9 +752,36 @@ test('admission persists per-turn settings without replacing sessions, rejects u
     await assert.rejects(app.broker.submit(peer, { ...first, reasoningEffort: 'low' }), /409/);
     await assert.rejects(app.broker.submit(peer, { ...input(), reasoningEffort: 'max' }), /unavailable/);
     await assert.rejects(app.broker.submit(peer, { ...input(), mode: 'plan', enginePermissionMode: 'auto' }), /unavailable/);
-    const next = { ...input(), sessionId: first.sessionId, reasoningEffort: 'low' as const };
+    await assert.rejects(app.broker.submit(peer, { ...input(), mode: 'plan', enginePermissionMode: 'acceptEdits' }), /unavailable/);
+    const next = { ...input(), sessionId: first.sessionId, reasoningEffort: 'low' as const, enginePermissionMode: 'acceptEdits' as const };
     await app.broker.submit(peer, next);
     await completed(next.id);
     assert.equal(seen.length, 2); assert.equal(seen[0].sessionId, seen[1].sessionId);
+    assert.equal(seen[1].enginePermissionMode, 'acceptEdits');
+    const manual = { ...input(), sessionId: first.sessionId, enginePermissionMode: 'default' as const };
+    await app.broker.submit(peer, manual); await completed(manual.id);
+    assert.equal(seen[2].enginePermissionMode, 'default');
   } finally { await app.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('Claude catalog discovery and selection respect provider models and project grants', async () => {
+  const native = { supportedModels: async () => ['one','two'].map(value => ({value, displayName: value, description: '', supportsEffort: true, supportedEffortLevels: ['high'] as ['high']})),
+    setModel: async () => {}, setPermissionMode: async () => undefined };
+  const controls = await readClaudeControls(native, undefined);
+  assert.deepEqual(controls.catalog?.map(row => row.id), ['one','two']);
+  assert.deepEqual(Object.keys((await readClaudeControls(native, ['two','missing'])).models), ['two']);
+  const dir = await mkdtemp(path.join(tmpdir(), 'asas-selection-'));
+  let calls = 0;
+  const projectId = 'a'.repeat(64), sessionId = randomUUID();
+  const app = await Application.open(dir, [{id:'test', projects:[projectId], tokenSha256:'0'.repeat(64)}], {
+    claude: {models: [], offered: async () => Object.keys(controls.models), controls: async () => controls, run: async () => {throw Error('unexpected inference')},
+      confirm: async (model, effort) => {calls++; return {model, resolvedModel:model, effort:effort ?? null};} } });
+  try {
+    const select = (extra: object) => app.dispatch('test','capabilities',{claudeSelection:{projectId,sessionId,model:'one',effort:'high',...extra}});
+    for (const bad of [{projectId:'b'.repeat(64)},{model:'absent'},{effort:'low'}]) await assert.rejects(select(bad));
+    assert.equal(calls,0);
+    const result = await select({}) as any;
+    assert.deepEqual(result.claudeSelection,{projectId,sessionId,model:'one',resolvedModel:'one',effort:'high'});
+    assert.equal(calls,1);
+  } finally { await app.close(); await rm(dir,{recursive:true,force:true}); }
 });

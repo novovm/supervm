@@ -30,7 +30,7 @@ test('B network frames contain no caller-supplied principal or A-worker commands
   });
   try {
     assert.equal((await client.health()).peerId, 'granted-B');
-    assert.deepEqual(frames, [{ id: 0, operation: 'capabilities' }]);
+    assert.deepEqual(frames, [{ id: 0, operation: 'capabilities', input: { acceptEditsCapability: 1 } }]);
     assert.ok(!JSON.stringify(frames).includes('peerId'));
   } finally { client.close(); input.end(); output.end(); }
 });
@@ -39,6 +39,24 @@ test('B network health rejects a private-pipe health response', async () => {
   output.on('data', bytes => input.write(JSON.stringify({ id: JSON.parse(bytes.toString()).id, result: { version: 2, remoteRouteReady: false } }) + '\n'));
   try { await assert.rejects(client.health(), /authenticated/); }
   finally { client.close(); input.end(); output.end(); }
+});
+
+test('cold network capabilities can finish after the task IPC deadline without retrying', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const input = new PassThrough(), output = new PassThrough(), client = new NetworkClient(input, output);
+  const frames: string[] = [];
+  output.on('data', bytes => frames.push(JSON.parse(bytes.toString()).operation));
+  try {
+    const capabilities = client.health();
+    t.mock.timers.tick(38_000);
+    input.write(JSON.stringify({ id: 0, result: { version: 2, peerId: 'granted-B', projects: ['a'.repeat(64)], remoteRouteReady: true,
+      serverNodeId: 'novovm-mldsa65:' + 'b'.repeat(64), engines: { claude: { models: ['fixture'] } } } }) + '\n');
+    assert.equal((await capabilities).peerId, 'granted-B');
+    const events = assert.rejects(client.events(randomUUID(), 0), /timed out; do not replay/);
+    t.mock.timers.tick(35_000);
+    await events;
+    assert.deepEqual(frames, ['capabilities', 'events']);
+  } finally { client.close(); input.end(); output.end(); }
 });
 
 test('native private pipe enforces peer, returns UTF-8 tools and never replays terminal calls', { timeout: 10000 }, async () => {

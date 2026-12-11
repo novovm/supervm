@@ -17,6 +17,7 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use novovm_protocol::uca_number::ProofPositionV2;
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 
@@ -44,6 +45,45 @@ pub fn native_locator_id_v1(pins: Pins) -> String {
 /// A transport owner signs this domain when volunteering a discoverable read service.
 pub fn public_read_locator_id_v1(pins: Pins) -> String {
     locator_id(b"NOVONET/public-read-locator/v1\0", pins)
+}
+
+/// The permanent UCA number and chain are part of the existing locator signature.
+pub fn uca_node_locator_id_v2(pins: Pins, address: ProofPositionV2) -> Result<String> {
+    ensure!(
+        address.proof_index == ProofPositionV2::IDENTITY && address.block_height != 0,
+        "UCA node locator requires a finalized identity position"
+    );
+    let mut domain = b"NOVONET/uca-node-locator/v2\0".to_vec();
+    domain.extend_from_slice(&address.to_bytes());
+    Ok(locator_id(&domain, pins))
+}
+
+pub fn encode_uca_node_locator_v2(
+    record: &PeerSignedRelayRecordV1,
+    pins: Pins,
+    address: ProofPositionV2,
+) -> Result<Vec<u8>> {
+    uca_node_locator_id_v2(pins, address)?;
+    encode_locator(record, pins, LocatorPurpose::Uca(address))
+}
+
+pub fn decode_uca_node_locator_v2(
+    wire: &[u8],
+    expected_key: &[u8],
+    pins: Pins,
+    address: ProofPositionV2,
+    now: u64,
+    verifier: &dyn TransportVerifier,
+) -> Result<PeerSignedRelayRecordV1> {
+    uca_node_locator_id_v2(pins, address)?;
+    decode_locator(
+        wire,
+        expected_key,
+        pins,
+        now,
+        verifier,
+        LocatorPurpose::Uca(address),
+    )
 }
 
 fn locator_id(purpose: &[u8], pins: Pins) -> String {
@@ -96,20 +136,22 @@ pub fn encode_public_read_locator_v1(
 enum LocatorPurpose {
     Node,
     PublicRead,
+    Uca(ProofPositionV2),
 }
 
 impl LocatorPurpose {
     fn max_body(self) -> usize {
         match self {
             Self::Node => super::MAX_BODY,
-            Self::PublicRead => super::MAX_PUBLIC_READ_BODY,
+            Self::PublicRead | Self::Uca(_) => super::MAX_PUBLIC_READ_BODY,
         }
     }
 
-    fn record_id(self, pins: Pins) -> String {
+    fn record_id(self, pins: Pins) -> Result<String> {
         match self {
-            Self::Node => native_locator_id_v1(pins),
-            Self::PublicRead => public_read_locator_id_v1(pins),
+            Self::Node => Ok(native_locator_id_v1(pins)),
+            Self::PublicRead => Ok(public_read_locator_id_v1(pins)),
+            Self::Uca(address) => uca_node_locator_id_v2(pins, address),
         }
     }
 }
@@ -125,10 +167,10 @@ fn encode_locator(
             && record.relay_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES
             && record.signature.len() == MLDSA65_SIGNATURE_BYTES
             && record.relay_peer_id == peer_id_from_mldsa65_public_key_v1(&record.relay_public_key)
-            && record.record_id == purpose.record_id(pins),
+            && record.record_id == purpose.record_id(pins)?,
         "native locator profile or fixed domain differs"
     );
-    if matches!(purpose, LocatorPurpose::Node)
+    if matches!(purpose, LocatorPurpose::Node | LocatorPurpose::Uca(_))
         && record.endpoints.iter().any(|endpoint| {
             endpoint.transport == RelayTransportV1::Udp
                 || endpoint.uri.ends_with("/novonet-mailbox/v8")
@@ -143,9 +185,19 @@ fn encode_locator(
     };
     let address = native_chain_query_address(record)?;
     let magic = match (purpose, signed_endpoint.max_bytes_per_minute, address) {
-        (LocatorPurpose::Node, V1_RELAY_BYTES_PER_MINUTE, None) => MAGIC_V1,
-        (LocatorPurpose::Node, NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE, None) => MAGIC_V2,
-        (LocatorPurpose::Node, NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE, Some(_)) => MAGIC_V3,
+        (LocatorPurpose::Node | LocatorPurpose::Uca(_), V1_RELAY_BYTES_PER_MINUTE, None) => {
+            MAGIC_V1
+        }
+        (
+            LocatorPurpose::Node | LocatorPurpose::Uca(_),
+            NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE,
+            None,
+        ) => MAGIC_V2,
+        (
+            LocatorPurpose::Node | LocatorPurpose::Uca(_),
+            NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE,
+            Some(_),
+        ) => MAGIC_V3,
         (LocatorPurpose::PublicRead, NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE, None) => {
             ensure!(
                 record.sequence != 0
@@ -160,6 +212,16 @@ fn encode_locator(
         _ => anyhow::bail!("native locator allowance has no compact profile"),
     };
     let carrier = IrohServiceEndpointV1::from_record(record)?;
+    if matches!(purpose, LocatorPurpose::Uca(_)) {
+        ensure!(
+            record.sequence != 0
+                && record
+                    .expires_at_ms
+                    .checked_sub(record.issued_at_ms)
+                    .is_some_and(|lease| (1..=MAX_SERVICE_LEASE_MS).contains(&lease)),
+            "bounded signed UCA locator lease and sequence required"
+        );
+    }
     if let LocatorPurpose::PublicRead = purpose {
         ensure!(
             carrier.address.direct.is_empty() && !carrier.address.relays.is_empty(),
@@ -283,11 +345,16 @@ fn decode_locator(
     );
     // The original signature authenticates the reconstructed allowance too.
     // A changed profile marker cannot promote or downgrade a signed record.
-    let application = matches!(purpose, LocatorPurpose::Node) && &wire[..8] == MAGIC_V4;
+    let application =
+        matches!(purpose, LocatorPurpose::Node | LocatorPurpose::Uca(_)) && &wire[..8] == MAGIC_V4;
     let max_bytes_per_minute = match (purpose, &wire[..8]) {
-        (LocatorPurpose::Node, magic) if magic == MAGIC_V4 => 0,
-        (LocatorPurpose::Node, magic) if magic == MAGIC_V1 => V1_RELAY_BYTES_PER_MINUTE,
-        (LocatorPurpose::Node, magic) if magic == MAGIC_V2 || magic == MAGIC_V3 => {
+        (LocatorPurpose::Node | LocatorPurpose::Uca(_), magic) if magic == MAGIC_V4 => 0,
+        (LocatorPurpose::Node | LocatorPurpose::Uca(_), magic) if magic == MAGIC_V1 => {
+            V1_RELAY_BYTES_PER_MINUTE
+        }
+        (LocatorPurpose::Node | LocatorPurpose::Uca(_), magic)
+            if magic == MAGIC_V2 || magic == MAGIC_V3 =>
+        {
             NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE
         }
         (LocatorPurpose::PublicRead, magic) if magic == PUBLIC_READ_V1 => {
@@ -303,7 +370,7 @@ fn decode_locator(
     let record = PeerSignedRelayRecordV1 {
         version: PRODUCT_DIRECTORY_VERSION_V1,
         suite: MLDSA65_SUITE,
-        record_id: purpose.record_id(pins),
+        record_id: purpose.record_id(pins)?,
         relay_peer_id: peer_id_from_mldsa65_public_key_v1(expected_key),
         relay_public_key: expected_key.to_vec(),
         endpoints: if application {
@@ -377,7 +444,10 @@ mod tests {
                 NativeMailboxEndpointV7::from_record(&decoded)?,
                 NativeMailboxEndpointV7::from_record(&record)?
             );
-            assert!(native_chain_query_address(&decoded).ok().flatten().is_none());
+            assert!(native_chain_query_address(&decoded)
+                .ok()
+                .flatten()
+                .is_none());
             assert!(decode_node_locator_v1(
                 &wire,
                 key.public_key(),

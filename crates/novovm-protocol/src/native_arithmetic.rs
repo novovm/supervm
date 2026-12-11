@@ -57,6 +57,32 @@ pub fn amm_reserves_after_swap_v1(
     }
 }
 
+/// Floor of amount * rate / 10,000 and the exact remainder. All rates in the
+/// protocol are at most 10,000. A larger caller-supplied rate can saturate
+/// the quotient only when its mathematical value exceeds u128::MAX.
+pub fn basis_point_parts(amount: u128, rate: u32) -> (u128, u128) {
+    let rate = u128::from(rate);
+    let residual = (amount % 10_000) * rate;
+    let whole = (amount / 10_000)
+        .saturating_mul(rate)
+        .saturating_add(residual / 10_000);
+    (whole, residual % 10_000)
+}
+
+pub fn bounded_proportional_fee(
+    amount: u128,
+    rate_bps: u32,
+    round_up: bool,
+    minimum: u128,
+    maximum: u128,
+) -> u128 {
+    let (whole, remainder) = basis_point_parts(amount, rate_bps);
+    whole
+        .saturating_add(u128::from(round_up && remainder != 0))
+        .max(minimum)
+        .min(maximum)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

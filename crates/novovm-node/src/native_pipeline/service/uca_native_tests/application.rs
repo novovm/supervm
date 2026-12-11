@@ -1,6 +1,8 @@
 //! Real native input and published queries only; no pool, vote or tree injection.
 use super::*;
 mod activation;
+#[cfg(feature = "iroh-transport")]
+pub(super) use activation::run_founder;
 use novovm_protocol::{
     native_query::{
         ApplicationGrantStateV1, ApplicationGrantViewV1, IdentityStatusV1, UcaIdentityIdV1,

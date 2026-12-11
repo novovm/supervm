@@ -318,14 +318,18 @@ impl AssetSpendIntentV3 {
     /// Rotation or recovery therefore cannot create a fresh nonce bucket.
     pub fn nonce_identity(&self) -> Result<[u8; 32]> {
         self.validate()?;
-        let mut h = Sha256::new();
-        h.update(b"novovm-asset-spend-nonce/v2\0");
-        h.update(self.chain_id.to_be_bytes());
-        h.update(self.genesis);
-        h.update([self.payer.len() as u8]);
-        h.update(&self.payer);
-        Ok(h.finalize().into())
+        Ok(asset_spend_nonce_identity(self.chain_id, &self.genesis, &self.payer))
     }
+}
+
+pub fn asset_spend_nonce_identity(chain: u64, genesis: &[u8; 32], payer: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"novovm-asset-spend-nonce/v2\0");
+    h.update(chain.to_be_bytes());
+    h.update(genesis);
+    h.update([payer.len() as u8]);
+    h.update(payer);
+    h.finalize().into()
 }
 
 impl SignedAssetSpendV3 {

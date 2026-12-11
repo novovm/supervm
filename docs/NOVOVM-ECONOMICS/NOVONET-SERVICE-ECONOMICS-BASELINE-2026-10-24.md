@@ -1,6 +1,15 @@
 # NOVONET service economics: synchronized baseline
 
-Latest direct decision, 2026-11-06: proceed with the single chain's first team-operated
+## Current transfer policy for the 200 million NOV genesis
+
+On 2026-12-07 the owner confirmed 20 bps, a minimum of 0.002 NOV, and a cap of
+50 NOV for ordinary transfers on the new genesis. Round upward to the smallest
+unit before applying the bounds. The existing 90% service and 10% network budget
+allocation continues. See the [UCA V2 rules](../NOVOVM_UCA_V2.md#普通转账与国库预算)
+for execution evidence and activation status. The November entries below retain
+their original scope.
+
+Historical decision of 2026-11-06: proceed with the single chain's first team-operated
 run, using the seven amounts and fees below. For this run only, the user explicitly
 waives S1 locks/multiparty control and personally controls the seven independent keys.
 Public-operation governance remains separate; historical S1 activation blockers below

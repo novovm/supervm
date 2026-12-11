@@ -206,6 +206,10 @@ impl RpcLifecycle {
 
     fn restore_pending_assets(&mut self, recovery: PendingAssetRecovery) -> Result<Value> {
         ensure!(
+            !self.node.bootstrap_limited(),
+            "pending asset recovery requires a formally authorized V14 device"
+        );
+        ensure!(
             self.incoming.is_none()
                 && self.pending.is_empty()
                 && !self.admission.has_pending_native_admission()

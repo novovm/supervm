@@ -8,6 +8,106 @@ pub(super) struct Ingress<'a> {
     pub budget: HopBudget,
     pub observer: Option<Arc<NativeTransferDiagnosticsV1>>,
     pub diagnostic: diagnostic::Shared,
+    pub local_uca: Option<LocalUcaAdmission>,
+}
+
+pub(super) type CertifiedHead = (u64, [u8; 32]);
+pub(super) type LocalUcaVerdict = (CertifiedHead, bool);
+
+pub(super) struct LocalUcaAdmission {
+    pub finality: tokio::sync::watch::Receiver<Option<CertifiedHead>>,
+    pub checked: tokio::sync::watch::Receiver<Option<LocalUcaVerdict>>,
+}
+
+pub(super) async fn watch_local_uca(
+    address: Option<novovm_protocol::uca_number::ProofPositionV2>,
+    pins: (u64, [u8; 32], [u8; 32]),
+    device: Vec<u8>,
+    authority: query_carrier::Ingress,
+    mut finality: tokio::sync::watch::Receiver<Option<CertifiedHead>>,
+    checked: tokio::sync::watch::Sender<Option<LocalUcaVerdict>>,
+) -> Result<()> {
+    let Some(address) = address else {
+        return std::future::pending().await;
+    };
+    loop {
+        let head = *finality.borrow_and_update();
+        if let Some(head) = head {
+            let proof = tokio::time::timeout(
+                Duration::from_secs(8),
+                discovery::authorize_locator_device(
+                    authority.clone(), pins, address, device.clone(),
+                ),
+            );
+            tokio::select! {
+                biased;
+                changed = finality.changed() => {
+                    changed?;
+                    continue;
+                }
+                checked_proof = proof => {
+                    checked.send_replace(Some((head, matches!(checked_proof, Ok(Ok(()))))));
+                }
+            }
+        } else {
+            checked.send_replace(None);
+        }
+        finality.changed().await?;
+    }
+}
+
+impl LocalUcaAdmission {
+    async fn serve(mut self, relay: impl Future<Output = Result<()>>) -> Result<()> {
+        tokio::pin!(relay);
+        loop {
+            let current = (*self.finality.borrow_and_update())
+                .context("local relay finalized state is unavailable")?;
+            let decision = *self.checked.borrow_and_update();
+            if let Some((head, authorized)) = decision.filter(|(head, _)| *head == current) {
+                ensure!(authorized, "local relay UCA device is unauthorized at height {}", head.0);
+                tokio::select! {
+                    biased;
+                    changed = self.finality.changed() => changed?,
+                    result = &mut relay => return result,
+                }
+            } else {
+                // Keep the existing connection paused until this head is checked.
+                tokio::select! {
+                    changed = self.finality.changed() => changed?,
+                    checked = self.checked.changed() => checked?,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn relay_pauses_on_successor_and_closes_after_revocation() {
+    let first = (10, [1; 32]);
+    let next = (11, [2; 32]);
+    let (heads, finality) = tokio::sync::watch::channel(Some(first));
+    let (verdicts, checked) = tokio::sync::watch::channel(Some((first, true)));
+    let polls = std::cell::Cell::new(0);
+    let relay = poll_fn(|_| {
+        polls.set(polls.get() + 1);
+        Poll::<Result<()>>::Pending
+    });
+    let operation = LocalUcaAdmission { finality, checked }.serve(relay);
+    tokio::pin!(operation);
+    async fn sample<T>(mut operation: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
+        poll_fn(|cx| Poll::Ready(operation.as_mut().poll(cx))).await
+    }
+    assert!(sample(operation.as_mut()).await.is_pending());
+    assert_eq!(polls.get(), 1);
+
+    heads.send_replace(Some(next));
+    assert!(sample(operation.as_mut()).await.is_pending());
+    assert_eq!(polls.get(), 1, "previous head must not authorize a new relay poll");
+
+    verdicts.send_replace(Some((next, false)));
+    assert!(matches!(sample(operation.as_mut()).await, Poll::Ready(Err(_))));
+    assert_eq!(polls.get(), 1);
 }
 
 pub(super) fn context(pins: (u64, [u8; 32], [u8; 32])) -> [u8; 32] {
@@ -104,7 +204,7 @@ pub(super) async fn incoming(
     pins: (u64, [u8; 32], [u8; 32]),
     views: Arc<Mutex<Vec<PeerView>>>,
     connected: mpsc::SyncSender<Connected>,
-    ingress: Ingress<'_>,
+    mut ingress: Ingress<'_>,
 ) -> Result<()> {
     let mut contexts = vec![context(pins)];
     if ingress
@@ -115,11 +215,32 @@ pub(super) async fn incoming(
     {
         contexts.push(diagnostic::context(pins));
     }
-    let mut hop = tokio::time::timeout(
+    let hop = tokio::time::timeout(
         Duration::from_secs(8),
         HopStream::accept_contexts(stream, &identity, &contexts, ingress.budget.clone()),
     )
     .await??;
+    let admission = ingress.local_uca.take();
+    let run = forward_authenticated(
+        hop, identity, keys, pins, views, connected, ingress,
+    );
+    if let Some(admission) = admission {
+        admission.serve(run).await
+    } else {
+        run.await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_authenticated(
+    mut hop: HopStream<'_>,
+    identity: TransportIdentity,
+    keys: Vec<Vec<u8>>,
+    pins: (u64, [u8; 32], [u8; 32]),
+    views: Arc<Mutex<Vec<PeerView>>>,
+    connected: mpsc::SyncSender<Connected>,
+    ingress: Ingress<'_>,
+) -> Result<()> {
     let is_diagnostic = hop.route().context() == diagnostic::context(pins);
     let _diagnostic_occupancy = if is_diagnostic {
         ensure!(

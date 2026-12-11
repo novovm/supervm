@@ -22,6 +22,7 @@ pub use crate::{
     AoemIntegerResourceV7, AoemRuntimeConfig,
 };
 use anyhow::{ensure, Context, Result};
+pub use aoem_bindings::classic_privacy;
 pub use aoem_bindings::resident::{
     ComputeReport, ComputeSession, ComputeTask, ReceiptBackendUnavailable, ReceiptLimits,
     ReceiptSession, StorageConfig, StorageLimits, StorageSession, StorageWrite,

@@ -12,18 +12,21 @@ Codex、Claude、AOEM-SGM 及未来 Agent 面向同一工具语义与结果标�
 `taskId/callId` 是操作身份，不能换 ID 规避未知副作用；`file_patch.expectedSha256` 是补丁前置条件。
 身份来自 NOVONET 认证主体及明确项目授权，不信任模型自报的设备/项目/角色。
 
-当前八项工具：
+项目操作工具
 
 | 工具 | 执行与结果 | 权限 / 独占 |
 | --- | --- | --- |
 | workspace_list | 有界目录条目 | project.read / 否 |
 | file_read | SHA-256、offset、text、truncated | project.read / 否 |
 | file_patch | 精确替换；path、sha256、changed | project.write / 是 |
+| file_delete | 单个项目文件；工作端按会话权限核验 path 和 expectedSha256，持写锁删除 | project.write / 是 |
 | text_search | matches、scannedFiles、bounded | project.read / 否 |
 | ide_execute | 既有 VS Code 宿主 Schema 与真实结果 | host.ide / 是 |
 | command_run | command+args，无隐式 shell；exitCode、signal、stdout、stderr、truncated、durationMs、cwd | host.execute / 是 |
 | skills_list | 按 owner 列出 B 明确共享的当前项目技能，含包摘要 | project.read / 否 |
 | skills_read | 按 owner、skillId、包摘要和资源路径读取有界文本 | project.read / 否 |
+
+Claude 客户端读到 `claudeFileDelete: 1` 后，可在开发任务的 `toolContract.tools` 中显式加入 `file_delete`。同一任务可用 `file_read({path, hashOnly:true})` 读取项目文件的摘要和大小，文件内容留在设备上。历史客户端保留原工具目录。Plan 模式只读。文件删除使用 Edit hook，回执绑定原 taskId/callId。
 
 结果统一为 `{callId, ok, output}`；output 为有界 JSON 文本，命令非零退出时 ok=false 且保留真实退出码/输出。
 输出因凭据检查被扣留时是失败回执，不代表操作未执行。不得因此自动重试有副作用的命令。

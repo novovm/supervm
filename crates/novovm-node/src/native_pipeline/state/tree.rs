@@ -591,6 +591,43 @@ pub fn read_state_value(
     root: NodeHash,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>> {
+    walk_state_value(reader, root, key, |_| {})
+}
+
+/// One branch along an authenticated path, in root-to-leaf order. The key
+/// determines the branch prefix and child direction. A wallet keeps paths
+/// for selected inputs local.
+pub struct StateMembershipBranchV1 {
+    pub bit: u16,
+    pub sibling: NodeHash,
+}
+
+pub(crate) fn read_state_membership_v1(
+    reader: &dyn StateNodeReader,
+    root: NodeHash,
+    key: &[u8],
+    expected: &[u8],
+) -> Result<Option<Vec<StateMembershipBranchV1>>> {
+    let (value, path) = read_state_value_with_path(reader, root, key)?;
+    Ok((value.as_deref() == Some(expected)).then_some(path))
+}
+
+pub(crate) fn read_state_value_with_path(
+    reader: &dyn StateNodeReader,
+    root: NodeHash,
+    key: &[u8],
+) -> Result<(Option<Vec<u8>>, Vec<StateMembershipBranchV1>)> {
+    let mut path = Vec::new();
+    let value = walk_state_value(reader, root, key, |branch| path.push(branch))?;
+    Ok((value, path))
+}
+
+fn walk_state_value(
+    reader: &dyn StateNodeReader,
+    root: NodeHash,
+    key: &[u8],
+    mut on_branch: impl FnMut(StateMembershipBranchV1),
+) -> Result<Option<Vec<u8>>> {
     let key = digest_key(key)?;
     let mut planner = Planner::new(reader);
     let mut current = root;
@@ -609,7 +646,12 @@ pub fn read_state_value(
                 if common_prefix(&key, &prefix) < bit {
                     return Ok(None);
                 }
-                current = if bit_at(&key, bit) { right } else { left };
+                let goes_right = bit_at(&key, bit);
+                current = if goes_right { right } else { left };
+                on_branch(StateMembershipBranchV1 {
+                    bit,
+                    sibling: if goes_right { left } else { right },
+                });
                 minimum_bit = bit + 1;
             }
         }

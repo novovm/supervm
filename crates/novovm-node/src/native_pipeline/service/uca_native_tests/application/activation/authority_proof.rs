@@ -9,7 +9,7 @@ use crate::native_pipeline::{
 use std::collections::BTreeMap;
 mod installed;
 
-struct StateNodes(BTreeMap<NodeHash, Vec<u8>>);
+pub(super) struct StateNodes(pub(super) BTreeMap<NodeHash, Vec<u8>>);
 impl StateNodeReader for StateNodes {
     fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
         Ok(self.0.get(hash).cloned())
@@ -102,43 +102,7 @@ pub(super) fn check_certified(
             .is_some_and(|age| age < 60_000));
         println!("UCA login consensus clock height={} genesis_ms={genesis_ms} certified_ms={certified_ms} client_ms={now} age_ms={} state_root={}", point.height, now-certified_ms, rpc::hex(&point.state_root));
     }
-    let mut pending = vec![point.state_root];
-    let mut state = StateNodes(BTreeMap::new());
-    while !pending.is_empty() {
-        let hashes: Vec<_> = pending.drain(..pending.len().min(64)).collect();
-        let mut ticket = loop {
-            ensure!(
-                Instant::now() < deadline,
-                "UCA test state read submission deadline"
-            );
-            if let Some(ticket) = nodes[0]
-                .node
-                .pipeline
-                .try_read_state_nodes(hashes.clone())?
-            {
-                break ticket;
-            }
-            std::thread::yield_now();
-        };
-        let values = loop {
-            ensure!(Instant::now() < deadline, "UCA test state read deadline");
-            if let Some(values) = ticket.try_take()? {
-                break values;
-            }
-            std::thread::yield_now();
-        };
-        for (hash, bytes) in hashes.into_iter().zip(values) {
-            let bytes = bytes.context("certified state node missing")?;
-            if let Some([left, right]) = state_node_children(&hash, &bytes)? {
-                pending.extend([left, right]);
-            }
-            assert!(state.0.insert(hash, bytes).is_none());
-            ensure!(
-                state.0.len() < 4096,
-                "UCA isolated fixture state exceeded bound"
-            );
-        }
-    }
+    let state = read_certified_state(nodes, point.state_root, deadline)?;
     let mut statement = UcaAuthorityStatementV1 {
         protocol,
         height: point.height,
@@ -198,4 +162,49 @@ pub(super) fn check_certified(
         crate::native_pipeline::service::rpc::hex(&point.state_root)
     );
     Ok(())
+}
+
+pub(super) fn read_certified_state(
+    nodes: &mut [rpc::RpcLifecycle],
+    root: NodeHash,
+    deadline: Instant,
+) -> Result<StateNodes> {
+    let mut pending = vec![root];
+    let mut state = StateNodes(BTreeMap::new());
+    while !pending.is_empty() {
+        let hashes: Vec<_> = pending.drain(..pending.len().min(64)).collect();
+        let mut ticket = loop {
+            ensure!(
+                Instant::now() < deadline,
+                "UCA test state read submission deadline"
+            );
+            if let Some(ticket) = nodes[0]
+                .node
+                .pipeline
+                .try_read_state_nodes(hashes.clone())?
+            {
+                break ticket;
+            }
+            std::thread::yield_now();
+        };
+        let values = loop {
+            ensure!(Instant::now() < deadline, "UCA test state read deadline");
+            if let Some(values) = ticket.try_take()? {
+                break values;
+            }
+            std::thread::yield_now();
+        };
+        for (hash, bytes) in hashes.into_iter().zip(values) {
+            let bytes = bytes.context("certified state node missing")?;
+            if let Some([left, right]) = state_node_children(&hash, &bytes)? {
+                pending.extend([left, right]);
+            }
+            assert!(state.0.insert(hash, bytes).is_none());
+            ensure!(
+                state.0.len() < 4096,
+                "UCA isolated fixture state exceeded bound"
+            );
+        }
+    }
+    Ok(state)
 }

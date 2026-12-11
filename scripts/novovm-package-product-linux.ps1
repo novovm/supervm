@@ -9,6 +9,9 @@ param(
   [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$LinuxClientProfileSha256,
   [string]$VerifiedBasePackageRoot,
   [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$VerifiedBaseManifestSha256,
+  [ValidatePattern('^[a-f0-9]{40}$')][string]$ReleaseCommit,
+  [ValidatePattern('^[a-f0-9]{40}$')][string]$ReleaseAoemCommit,
+  [switch]$WindowsAcodeClientOnly,
   [switch]$Force
 )
 
@@ -354,6 +357,10 @@ try {
   }
   $issuedProfile = if ($windowsPackage) { $WindowsClientProfile } else { $LinuxClientProfile }
   $issuedProfilePin = if ($windowsPackage) { $WindowsClientProfileSha256 } else { $LinuxClientProfileSha256 }
+  if ($WindowsAcodeClientOnly -and (!$windowsPackage -or !$issuedProfile -or
+      $VerifiedBasePackageRoot -or $VerifiedBaseManifestSha256 -or !$PSBoundParameters.ContainsKey('PackageDir'))) {
+    throw 'Acode client packaging requires Windows x64, an explicit package destination, and an issued discovery profile.'
+  }
   $platform = if ($windowsPackage) { 'windows' } else { 'linux' }
   $platformId = "$platform-x86_64"
   $coreName = if ($windowsPackage) { 'aoem_ffi.dll' } else { 'libaoem_ffi.so' }
@@ -365,7 +372,11 @@ try {
   if ($dirty.Count -ne 0) {
     throw "Release packaging requires a clean Git worktree so binaries and git_commit describe the same source. Commit or remove local changes first."
   }
+  if ([bool]$ReleaseCommit -ne [bool]$ReleaseAoemCommit) {
+    throw 'Release builds require both the NOVOVM and AOEM source commits.'
+  }
   if ($VerifiedBasePackageRoot -or $VerifiedBaseManifestSha256) {
+    if ($ReleaseCommit) { throw 'Release source pins apply to the base build, before profile issuance.' }
     if (!$issuedProfile -or !$VerifiedBasePackageRoot -or
         !$VerifiedBaseManifestSha256 -or $AoemPackageRoot -or $AoemCoreSha256) {
       throw 'Verified-base issuance requires a target Client profile and a base package with its pinned manifest. AOEM comes from that base.'
@@ -377,6 +388,9 @@ try {
   $commit = (git rev-parse HEAD).Trim()
   if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($commit)) {
     throw "Unable to identify the package source commit."
+  }
+  if ($ReleaseCommit -and $commit -cne $ReleaseCommit) {
+    throw 'NOVOVM source differs from the pinned release commit.'
   }
   $aoemRoot = if ([string]::IsNullOrWhiteSpace($AoemPackageRoot)) {
     if ($AoemCoreSha256) { throw 'AoemCoreSha256 requires AoemPackageRoot.' }
@@ -401,6 +415,27 @@ try {
     }
   }
   $aoemInventorySha256 = Get-VerifiedAoemInventorySha256 $aoemPlatform "core/bin/$coreName"
+  $releaseSource = $null
+  if ($ReleaseCommit) {
+    $source = Get-Content -LiteralPath (Join-Path $aoemPlatform 'manifest.json') -Raw | ConvertFrom-Json -AsHashtable
+    if ($source.profile -cne 'fullmax' -or $source.platform -cne $platform -or
+        $source.source_commit -cne $ReleaseAoemCommit -or $source.source.commit -cne $ReleaseAoemCommit -or
+        $source.source.dirty -isnot [bool] -or $source.source.dirty -or
+        $source.cargo_lock_sha256 -cnotmatch '^[a-f0-9]{64}$') {
+      throw 'AOEM FULLMAX must match the pinned release commit and record a clean source and lockfile.'
+    }
+    if ($source.proof_scope -cne 'native-uca-v1' -or
+        $source.sample_signing_providers_included -isnot [bool] -or $source.sample_signing_providers_included) {
+      throw 'AOEM FULLMAX must declare the production native UCA proof and signing scope.'
+    }
+    $releaseSource = [ordered]@{
+      novovm_commit = $commit
+      novovm_cargo_lock_sha256 = (Get-FileHash -LiteralPath (Join-Path $repo 'Cargo.lock')).Hash.ToLowerInvariant()
+      aoem_commit = $source.source_commit
+      aoem_cargo_lock_sha256 = $source.cargo_lock_sha256
+      aoem_platform_inventory_sha256 = $aoemInventorySha256
+    }
+  }
 
   $installedTargets = @(rustup target list --installed)
   if ($LASTEXITCODE -ne 0) {
@@ -435,6 +470,9 @@ try {
   )
   if ($windowsPackage) {
     $buildContracts += [PSCustomObject]@{ package = 'novovm-exec'; binary = 'novovm-uca-signer'; features = @(); default_features = $true }
+  }
+  if ($WindowsAcodeClientOnly) {
+    $buildContracts = @($buildContracts | Where-Object binary -in @('novovm-native-client', 'novovmctl', 'novovm-uca-signer'))
   }
   $bins = @($buildContracts | ForEach-Object binary)
   $metadataOutput = @(cargo metadata --locked --no-deps --format-version 1)
@@ -535,6 +573,61 @@ try {
       throw "Native identity runtime qualification report exceeds its read-only scope: $field"
     }
   }
+  if ($WindowsAcodeClientOnly) {
+    $stage = Resolve-PackageDestination $repo ($destination + '.staging.' + [Guid]::NewGuid().ToString('N'))
+    foreach ($directory in @('bin', 'aoem/windows/core/bin', 'resources/scripts/windows', 'reports')) {
+      New-Item -ItemType Directory -Path (Join-Path $stage $directory) -Force | Out-Null
+    }
+    $binary = Join-Path $stage 'bin/novovm-native-client.exe'
+    Copy-Item -LiteralPath $executables['novovm-native-client'] -Destination $binary
+    if ((Get-FileHash -LiteralPath $binary).Hash -ne $executableHashes['novovm-native-client']) {
+      throw 'Native Client changed during packaging.'
+    }
+    $signer = Join-Path $stage 'bin/novovm-uca-signer.exe'
+    Copy-Item -LiteralPath $executables['novovm-uca-signer'] -Destination $signer
+    if ((Get-FileHash -LiteralPath $signer).Hash -ne $executableHashes['novovm-uca-signer']) {
+      throw 'Isolated UCA signer changed during packaging.'
+    }
+    $coreBin = Join-Path $aoemPlatform 'core/bin'
+    $stagedCore = Join-Path $stage 'aoem/windows/core/bin'
+    foreach ($file in Get-ChildItem -LiteralPath $coreBin -Force -File) {
+      Assert-PlainPackagePath $file.FullName
+      $pin = (Get-FileHash -LiteralPath $file.FullName).Hash
+      Copy-Item -LiteralPath $file.FullName -Destination $stagedCore
+      if ((Get-FileHash -LiteralPath (Join-Path $stagedCore $file.Name)).Hash -ne $pin) {
+        throw "AOEM runtime changed during packaging: $($file.Name)"
+      }
+    }
+    if ((Get-FileHash -LiteralPath (Join-Path $stagedCore $coreName)).Hash -ne $actualAoemSha -or
+        (Get-VerifiedAoemInventorySha256 $aoemPlatform "core/bin/$coreName") -cne $aoemInventorySha256) {
+      throw 'AOEM runtime inventory changed during packaging.'
+    }
+    $qualification = 'reports/native-identity-runtime-qualification.json'
+    $runtimeQualificationOutput -join "`n" | Set-Content -Encoding utf8 -LiteralPath (Join-Path $stage $qualification)
+    Copy-Item -LiteralPath (Join-Path $repo 'scripts/windows/install-novovm-client.ps1') `
+      -Destination (Join-Path $stage 'resources/scripts/windows/install-novovm-client.ps1')
+    Set-ClientJoinInputs $stage $clientJoinInputs $executables['novovm-native-client'] $issuedProfilePin
+    $entries = @(Get-ChildItem -LiteralPath $stage -Force -File -Recurse | Sort-Object FullName | ForEach-Object {
+      [ordered]@{
+        path = [IO.Path]::GetRelativePath($stage, $_.FullName).Replace('\', '/')
+        bytes = $_.Length
+        sha256 = (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+      }
+    })
+    $manifest = [ordered]@{
+      scope = 'novovm_windows_acode_client_v1'; target = $Target; git_commit = $commit
+      release_source = $releaseSource; generated_at_utc = [DateTime]::UtcNow.ToString('o')
+      build_contracts = $buildContracts
+      aoem_runtime = [ordered]@{path = "aoem/windows/core/bin/$coreName"; sha256 = $actualAoemSha;
+        verification_qualified = $true; qualification_report = $qualification}
+      artifacts = $entries
+    }
+    Write-PackageInventory $stage $entries
+    $manifest | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 -LiteralPath (Join-Path $stage 'release-manifest.json')
+    Publish-LinuxPackage $repo $stage $destination -Replace:$Force
+    Write-Host "Packaged Windows Acode Client: $destination"
+    return
+  }
   $nativeNodeServiceContract = $null
   if ($windowsPackage) {
     $serviceContractOutput = @(& $executables['novovm-node'] --service-contract)
@@ -560,6 +653,7 @@ try {
   )
   $packageDocs = @(
     "NOVOVM_NATIVE_OPERATOR_CLIENT.md",
+    "NOVOVM_UCA_V2.md",
     "NOVOVM_MULTI_HOST_NUAS_HANDOFF.md",
     "NOVOVM_PURPOSE_IDENTITY_PREPARATION.md",
     "NOVOVM_DELIVERY_ALIGNMENT.md",
@@ -1233,6 +1327,7 @@ key, database, or read-query service. No listener is installed by default.
     scope = $packageScope
     target = $Target
     git_commit = $commit
+    release_source = $releaseSource
     generated_at_utc = [DateTime]::UtcNow.ToString("o")
     node_entry = "native_execution_tick/NOVOVM_NATIVE_EXECUTION_CONFIG"
     native_release_http_listener = $false

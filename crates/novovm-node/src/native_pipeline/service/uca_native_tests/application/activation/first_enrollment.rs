@@ -1,0 +1,1503 @@
+use super::*;
+use crate::native_pipeline::{
+    business::uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION,
+    consensus::statement::ParentPoint, service::network::InstalledUcaAuthority,
+};
+use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
+use novovm_exec::pq_signature::{MldsaKeyPair, MldsaRuntime};
+use novovm_network::product_overlay::TransportIdentity;
+use novovm_protocol::{
+    uca_enrollment::{
+        SignedUcaFirstEnrollmentV1, UcaFirstEnrollmentIntentV1, FIRST_ENROLLMENT_DEVICE_CONTEXT,
+        FIRST_ENROLLMENT_ROOT_CONTEXT,
+    },
+    uca_number::{ProofPositionV2, UcaOriginV1},
+};
+use std::fs;
+
+pub(in super::super::super) fn run_founder(
+    owner: &AoemExecFacade,
+    configs: &[ResidentConfig],
+    keys: &[(Vec<u8>, zeroize::Zeroizing<Vec<u8>>)],
+    mut nodes: Vec<rpc::RpcLifecycle>,
+    mut clients: Vec<client::NativeApplicationClient>,
+    client_identity: TransportIdentity,
+    signed_founder: Option<Vec<u8>>,
+) -> Result<()> {
+    use novovm_protocol::native_economics::{
+        SignedEconomicEnrollmentV1, ENROLLMENT_RECEIVING_CONTEXT, GENESIS_ALLOCATION_ATOMS,
+    };
+    use novovm_protocol::native_query::AccountId;
+    let parent = nodes[0].node.controller.parent();
+    assert_eq!(parent.height, 0);
+    let context = nodes[0].node.controller.context();
+    let v14 = context.protocol_commitment == config::phone_recovery_genesis_protocol_commitment();
+    let crypto = owner.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+    let sign_founder = |device: &MldsaKeyPair| -> Result<Vec<u8>> {
+        let founder_root = &keys[4];
+        let key_ref = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &founder_root.0);
+        let identity = UcaIdentityIdV1::new(
+            &novovm_exec::uca_registration::registration_identity_from_key_ref(&key_ref),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let scope = ApplicationGrantSelectorV1::novonet_self_device(
+            context.chain_id,
+            context.genesis_config_commitment,
+            identity.clone(),
+            &device.public_key,
+        );
+        let intent = UcaFirstEnrollmentIntentV1 {
+            registration: UcaRegistrationIntentV1 {
+                chain_id: context.chain_id,
+                genesis: context.genesis_config_commitment,
+                identity,
+                primary_key_ref: key_ref.as_slice().try_into()?,
+                valid_from_height: 1,
+                valid_until_height: 2,
+            },
+            device_scope: scope,
+            expires_at_height: 0,
+        };
+        let asset = &keys[0];
+        let treasury = AccountId::Bytes20([0xfe; 20]);
+        let founder_asset_account = Some(AccountId::Bytes20(ADDRESSES[0]));
+        let mut first = SignedUcaFirstEnrollmentV1 {
+            root_signature: Vec::new(),
+            device_signature: Vec::new(),
+            root_public_key: founder_root.0.clone(),
+            device_public_key: device.public_key.clone(),
+            intent,
+        };
+        let binding = SignedEconomicEnrollmentV1::binding(&first, &asset.0, founder_asset_account)?;
+        let message = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)?;
+        first.root_signature = crypto.sign(
+            &founder_root.0,
+            &founder_root.1,
+            &message,
+            FIRST_ENROLLMENT_ROOT_CONTEXT,
+        )?;
+        first.device_signature = sign(&crypto, device, &message, FIRST_ENROLLMENT_DEVICE_CONTEXT)?;
+        Ok(SignedEconomicEnrollmentV1 {
+            first_enrollment: first.encode()?,
+            treasury_account: treasury,
+            founder_asset_account,
+            receiving_public_key: asset.0.clone(),
+            receiving_signature: crypto.sign(
+                &asset.0,
+                &asset.1,
+                &binding.signing_bytes()?,
+                ENROLLMENT_RECEIVING_CONTEXT,
+            )?,
+            sponsor: None,
+        }
+        .encode()?)
+    };
+    let raw = if let Some(raw) = signed_founder {
+        raw
+    } else if v14 {
+        use crate::native_pipeline::{
+            business::uca_registration::origin_batch::OriginPlan,
+            state::frontier::CaptureStep,
+            state::tree::StateNodeReader,
+        };
+        let capture_budget = nodes[0].node.pipeline.capture_budget();
+        let state = authority_proof::read_certified_state(
+            &mut nodes, parent.state_root, Instant::now() + TIMEOUT,
+        )?;
+        // Run signed inputs through the same native candidate preparation,
+        // authenticated capture and execution used by proposers and validators.
+        for wrong_device in [
+            crypto.generate_keypair()?,
+            read_founder_fixture_device(&configs[1], context.chain_id)?,
+        ] {
+            let plan = OriginPlan::prepare(
+                vec![sign_founder(&wrong_device)?],
+                nodes[0].node.template,
+                &configs[0].genesis.policy,
+                crate::native_pipeline::execution::plan::PlanBudget {
+                    transactions: 1,
+                    transaction_bytes: 8192,
+                    body_bytes: 128 * 1024,
+                    access_keys: capture_budget.keys,
+                },
+                owner,
+                None,
+            )?;
+            let (mut capture, rows) = plan.begin_capture(capture_budget)?;
+            loop {
+                match capture.advance(256)? {
+                    CaptureStep::Complete => break,
+                    CaptureStep::More => (),
+                    CaptureStep::NeedRead => {
+                        let keys = capture.next_request()?.context("missing H1 fixture reads")?;
+                        capture.accept(keys.iter().map(|key| state.read_node(key)).collect::<Result<_>>()?)?;
+                    }
+                }
+            }
+            let error = rows.finish(capture.finish()?).execute().err()
+                .context("H1 candidate executed with the wrong approved transport binding")?;
+            ensure!(error.to_string().contains("H1 device does not match the approved genesis"), "{error:#}");
+            assert!(nodes.iter().all(|node| node.node.controller.parent() == parent));
+        }
+        println!("The native H1 executor rejected valid signatures by both an unrelated device and another genesis validator device at the certified H0 root");
+        sign_founder(&read_founder_fixture_device(&configs[0], context.chain_id)?)?
+    } else {
+        sign_founder(&crypto.generate_keypair()?)?
+    };
+    let (first, _) = SignedEconomicEnrollmentV1::decode(&raw)?.check_shape()?;
+    let device_public_key = first.device_public_key;
+    submit(&mut nodes, &mut clients[0], &raw)?;
+    submit(&mut nodes, &mut clients[1], &raw)?;
+    let finalized = heads(&mut nodes, &mut clients, 1, 0)?;
+    assert!(finalized.iter().all(|head| *head == finalized[0]));
+    let state = authority_proof::read_certified_state(
+        &mut nodes,
+        finalized[0].state_root,
+        Instant::now() + TIMEOUT,
+    )?;
+    let header = header_at(&mut nodes, &mut clients[0], 1)?;
+    let (_offline_dir, producer, verifier) = offline_authorities(
+        &configs[0],
+        nodes[0].node.validators.hash(),
+        parent,
+        1,
+        &header,
+        &state,
+    )?;
+    let [enrollment_proof, receiving_proof] = producer
+        .prove_economic_enrollment(&raw)?
+        .context("founder origin missing from synchronized state")?;
+    let enrollment = verifier.verify_first_enrollment(&raw, &enrollment_proof)?;
+    let (_issued, issued_authority) = verify_issued_genesis_profile(owner, &configs[0], &nodes)?;
+    assert_eq!(
+        issued_authority.verify_first_enrollment(&raw, &enrollment_proof)?.number,
+        enrollment.number,
+    );
+    let chat = ApplicationGrantSelectorV1::novochat_self_device(
+        context.chain_id,
+        context.genesis_config_commitment,
+        enrollment.device_scope.identity.clone(),
+        &device_public_key,
+    );
+    assert_eq!(enrollment.initial_device_scopes.len(), 2);
+    assert!(enrollment.initial_device_scopes.contains(&chat));
+    let receiving = verifier.verify_founder_receiving(&raw, &receiving_proof)?;
+    assert_eq!(
+        issued_authority.verify_founder_receiving(&raw, &receiving_proof)?.receiving_number,
+        receiving.receiving_number,
+    );
+    println!("Issued H0 discovery profile from approved genesis and independently verified both H1 proofs");
+    assert_eq!(receiving.owner_number, enrollment.number);
+    let identity_position = enrollment
+        .position
+        .context("missing founder identity proof position")?;
+    assert_eq!(
+        identity_position.transaction(),
+        receiving.position.transaction()
+    );
+    assert_eq!(identity_position.proof_index, 0);
+    assert_eq!(receiving.position.proof_index, 1);
+    assert_eq!(receiving.enrollment_id, enrollment.enrollment_id);
+
+    assert_ne!(receiving.receiving_number, enrollment.number);
+    assert_eq!(receiving.block_hash, enrollment.block_hash);
+    assert_eq!(receiving.state_root, enrollment.state_root);
+    assert_eq!(receiving.record.account, AccountId::Bytes20(ADDRESSES[0]));
+    assert_eq!(receiving.asset_public_key, keys[0].0);
+    let node_receiving = producer.verify_node_enrollment(
+        &enrollment.number,
+        &device_public_key,
+        &receiving.receiving_number,
+    )?;
+    assert_eq!(node_receiving.account, receiving.record.account);
+    assert_eq!(node_receiving.state_root, receiving.state_root);
+    assert_eq!(
+        receiving.record.asset_key_ref,
+        spend_key_ref_v1(&keys[0].0)?
+    );
+    let mut serving_configs = configs.to_vec();
+    if v14 {
+        use crate::native_pipeline::service::network::{Config, Driver};
+        let private_query = Query::NovBalance { account: receiving.record.account };
+        assert_eq!(
+            query(&mut nodes, &mut clients[0], private_query)?,
+            Answer::Error(novovm_protocol::native_query::QueryError::Unavailable),
+        );
+        let directory_cfg = Config::load(
+            configs[1].novonet_config_file.as_deref().context("fixture bootstrap config")?,
+        )?;
+        let seed = directory_cfg.public_record_file.clone();
+        let mut directory = Driver::new(directory_cfg, &mut nodes[1].node)?;
+        let deadline = Instant::now() + TIMEOUT;
+        while !seed.is_file() {
+            ensure!(Instant::now() < deadline, "V14 bootstrap locator publication timeout");
+            directory.step_product(&mut nodes[1], Instant::now())?;
+            tick(&mut nodes)?;
+        }
+        directory.close()?;
+
+        let formal_config = |source: &ResidentConfig| -> Result<ResidentConfig> {
+            let bootstrap = source.novonet_config_file.as_deref().context("fixture bootstrap path")?;
+            let path = bootstrap.with_extension("formal.json");
+            let mut network: serde_json::Value = serde_json::from_slice(&fs::read(bootstrap)?)?;
+            network["uca_bootstrap_only"] = false.into();
+            network["uca_number"] = enrollment.number.clone().into();
+            network["discovery_seeds"] = serde_json::to_value([&seed])?;
+            fs::write(&path, serde_json::to_vec(&network)?)?;
+            let mut formal = source.clone();
+            formal.novonet_config_file = Some(path);
+            Ok(formal)
+        };
+        let wrong_device = formal_config(&configs[2])?;
+        serving_configs[0] = formal_config(&configs[0])?;
+        shutdown(nodes)?;
+        let reason = ResidentNode::start(wrong_device, StartMode::Existing)
+            .err().context("different genesis-approved device acquired founder UCA service")?;
+        ensure!(format!("{reason:#}").contains("no active finalized NOVONET grant"), "{reason:#}");
+        nodes = super::super::super::start(&serving_configs, StartMode::Existing)?;
+        let validators = nodes[0].node.validators.clone();
+        clients = serving_configs.iter().map(|cfg| {
+            super::super::super::connect(cfg, validators.clone(), client_identity.clone())
+        }).collect::<Result<Vec<_>>>()?;
+        let deadline = Instant::now() + TIMEOUT;
+        while nodes[0].node.bootstrap_limited() {
+            ensure!(Instant::now() < deadline, "formal resident could not restore its finalized grant");
+            tick(&mut nodes)?;
+        }
+        assert!(nodes[1].node.bootstrap_limited());
+        println!("V14 restored its authorized founder device and refused a different genesis-approved device at the same H1 root");
+    }
+    for account in [
+        AccountId::Bytes20(ADDRESSES[0]),
+        AccountId::Bytes20([0xfe; 20]),
+    ] {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            ensure!(
+                Instant::now() < deadline,
+                "founder balance observation timed out"
+            );
+            match query(&mut nodes, &mut clients[0], Query::NovBalance { account })? {
+                Answer::NovBalance(None) => (),
+                Answer::NovBalance(Some(balance)) => {
+                    assert_eq!(balance.amount, GENESIS_ALLOCATION_ATOMS);
+                    assert_eq!(balance.state_root, receiving.state_root);
+                    break;
+                }
+                other => anyhow::bail!("unexpected founder balance observation {other:?}"),
+            }
+        }
+    }
+    let mut corrupted = receiving_proof;
+    *corrupted.last_mut().context("empty receiving proof")? ^= 1;
+    assert!(verifier.verify_founder_receiving(&raw, &corrupted).is_err());
+    assert_eq!(heads(&mut nodes, &mut clients, 1, 0)?, finalized);
+    println!("Founder block finalized on four validators with independent UCA and receiving proofs, two numbers, unchanged founder and treasury balances");
+    run_first_paid_enrollment(
+        owner, &crypto, &serving_configs, &mut nodes, &mut clients, _offline_dir.path(),
+    )?;
+    shutdown(nodes)
+}
+
+fn read_founder_fixture_device(config: &ResidentConfig, chain_id: u64) -> Result<MldsaKeyPair> {
+    let key = purpose_keys::read_mldsa_material(
+        &config.transport_key_file,
+        PurposeV1::Transport,
+        chain_id,
+    )?;
+    Ok(MldsaKeyPair { public_key: key.public_key, expanded_secret_key: key.expanded_secret_key })
+}
+
+fn run_first_paid_enrollment(
+    owner: &AoemExecFacade,
+    crypto: &MldsaRuntime,
+    configs: &[ResidentConfig],
+    nodes: &mut [rpc::RpcLifecycle],
+    clients: &mut [client::NativeApplicationClient],
+    enrollment_state: &std::path::Path,
+) -> Result<()> {
+    use novovm_protocol::{
+        native_economics::{
+            SignedEconomicEnrollmentV1, ENROLLMENT_RECEIVING_CONTEXT, GENESIS_ALLOCATION_ATOMS,
+            NOV_ATOMS_PER_NOV,
+        },
+        native_query::AccountId,
+    };
+    let parent = nodes[0].node.controller.parent();
+    assert_eq!(parent.height, 1);
+    let context = nodes[0].node.controller.context();
+    let root = crypto.generate_keypair()?;
+    let device = crypto.generate_keypair()?;
+    let wallet_key = crypto.generate_keypair()?;
+    let key_ref = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &root.public_key);
+    let identity = UcaIdentityIdV1::new(
+        &novovm_exec::uca_registration::registration_identity_from_key_ref(&key_ref),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let treasury = AccountId::Bytes20([0xfe; 20]);
+    let operator = std::env::var_os("NOVOVM_UCA_TEST_NODE_ENROLLMENT_CTL");
+    let used_node_operator = operator.is_some();
+    let signed = if let Some(ctl) = operator {
+        sign_ordinary_node_operator(
+            &ctl, enrollment_state, context.chain_id, crypto, [&root, &device, &wallet_key],
+        )?
+    } else {
+        let intent = UcaFirstEnrollmentIntentV1 {
+            registration: UcaRegistrationIntentV1 {
+                chain_id: context.chain_id,
+                genesis: context.genesis_config_commitment,
+                identity: identity.clone(),
+                primary_key_ref: key_ref.as_slice().try_into()?,
+                valid_from_height: 2,
+                valid_until_height: 12,
+            },
+            device_scope: ApplicationGrantSelectorV1::novochat_self_device(
+                context.chain_id,
+                context.genesis_config_commitment,
+                identity,
+                &device.public_key,
+            ),
+            expires_at_height: 0,
+        };
+        let mut first = SignedUcaFirstEnrollmentV1 {
+            root_signature: Vec::new(),
+            device_signature: Vec::new(),
+            root_public_key: root.public_key.clone(),
+            device_public_key: device.public_key.clone(),
+            intent,
+        };
+        let binding = SignedEconomicEnrollmentV1::binding(&first, &wallet_key.public_key, None)?;
+        let message = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)?;
+        first.root_signature = sign(crypto, &root, &message, FIRST_ENROLLMENT_ROOT_CONTEXT)?;
+        first.device_signature = sign(crypto, &device, &message, FIRST_ENROLLMENT_DEVICE_CONTEXT)?;
+        SignedEconomicEnrollmentV1 {
+            first_enrollment: first.encode()?,
+            treasury_account: treasury,
+            receiving_signature: sign(
+                crypto,
+                &wallet_key,
+                &binding.signing_bytes()?,
+                ENROLLMENT_RECEIVING_CONTEXT,
+            )?,
+            receiving_public_key: wallet_key.public_key.clone(),
+            founder_asset_account: None,
+            sponsor: None,
+        }
+    };
+    let (first, _) = signed.check_shape()?;
+    let raw = signed.encode()?;
+    let mut corrupted = signed.clone();
+    corrupted.receiving_signature[0] ^= 1;
+    let replacement = crypto.generate_keypair()?;
+    let replacement_binding =
+        SignedEconomicEnrollmentV1::binding(&first, &replacement.public_key, None)?;
+    let mut redirected = signed.clone();
+    redirected.receiving_signature = sign(
+        crypto,
+        &replacement,
+        &replacement_binding.signing_bytes()?,
+        ENROLLMENT_RECEIVING_CONTEXT,
+    )?;
+    redirected.receiving_public_key = replacement.public_key;
+    for rejected in [corrupted.encode()?, redirected.encode()?] {
+        submit(nodes, &mut clients[0], &rejected)?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            ensure!(
+                Instant::now() < deadline,
+                "modified receiving authorization was not rejected"
+            );
+            let state = query(
+                nodes,
+                &mut clients[0],
+                client::uca_registration_status_query(&rejected)?,
+            )?;
+            if state == Answer::UcaRegistration(RegistrationStatusV1::RetryVerification) {
+                break;
+            }
+        }
+    }
+    assert!(nodes
+        .iter()
+        .all(|node| node.node.controller.parent().height == 1));
+    if nodes[1].node.bootstrap_limited() {
+        let rejected = nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default();
+        submit(nodes, &mut clients[1], &raw)?;
+        let deadline = Instant::now() + TIMEOUT;
+        while nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default() == rejected {
+            ensure!(Instant::now() < deadline, "bootstrap did not reject ordinary enrollment after genesis");
+            tick(nodes)?;
+        }
+        assert_eq!(nodes[1].node.controller.parent().height, 1);
+        println!("V14 bootstrap refused ordinary enrollment after founder activation at H1");
+    } else {
+        submit(nodes, &mut clients[1], &raw)?;
+    }
+    submit(nodes, &mut clients[0], &raw)?;
+    let paid_heads = heads(nodes, clients, 2, 0)?;
+    assert!(paid_heads.iter().all(|head| head == &paid_heads[0]));
+    let state = authority_proof::read_certified_state(
+        nodes,
+        paid_heads[0].state_root,
+        Instant::now() + TIMEOUT,
+    )?;
+    let header = header_at(nodes, &mut clients[0], 2)?;
+    let (_offline_dir, producer, verifier) = offline_authorities(
+        &configs[0],
+        nodes[0].node.validators.hash(),
+        parent,
+        2,
+        &header,
+        &state,
+    )?;
+    let [enrollment, receiving] = producer
+        .prove_economic_enrollment(&raw)?
+        .context("paid enrollment origin missing from synchronized state")?;
+    let identity = verifier.verify_first_enrollment(&raw, &enrollment)?;
+    let network = ApplicationGrantSelectorV1::novonet_self_device(
+        context.chain_id,
+        context.genesis_config_commitment,
+        identity.device_scope.identity.clone(),
+        &device.public_key,
+    );
+    assert_eq!(identity.initial_device_scopes.len(), if used_node_operator { 1 } else { 2 });
+    assert!(identity.initial_device_scopes.contains(&network));
+    let wallet = verifier.verify_paid_receiving(&raw, &receiving)?;
+    assert_eq!(wallet.asset_public_key, signed.receiving_public_key);
+    assert_eq!(wallet.owner_number, identity.number);
+    let identity_position = identity
+        .position
+        .context("missing identity proof position")?;
+    assert_eq!(
+        identity_position.transaction(),
+        wallet.position.transaction()
+    );
+    assert_eq!(identity_position.proof_index, 0);
+    assert_eq!(wallet.position.proof_index, 1);
+    assert_eq!(wallet.enrollment_id, identity.enrollment_id);
+    let address = producer.resolve_uca_address(&identity.number)?;
+    assert_eq!(address.identity, first.intent.registration.identity);
+    let by_number = producer.resolve_receiving_number(&wallet.receiving_number)?;
+    let by_key = producer.resolve_receiving_public_key(&wallet.asset_public_key)?;
+    assert_eq!(by_number.account, by_key.account);
+    assert_eq!(by_number.position, by_key.position);
+    assert_eq!(by_number.account, wallet.account);
+    let node_receiving = producer.verify_node_enrollment(
+        &identity.number,
+        &device.public_key,
+        &wallet.receiving_number,
+    )?;
+    assert_eq!(node_receiving.account, wallet.account);
+    assert_eq!(node_receiving.state_root, wallet.state_root);
+    let unrelated_receiving =
+        novovm_protocol::uca_receiving_number::UcaReceivingNumberV2::for_enrollment(
+            novovm_protocol::native_economics::FOUNDER_UCA_ORIGIN,
+        )
+        .to_string();
+    assert!(producer
+        .verify_node_enrollment(&identity.number, &device.public_key, &unrelated_receiving)
+        .is_err());
+    assert!(producer
+        .verify_node_enrollment(&identity.number, &wallet_key.public_key, &wallet.receiving_number)
+        .is_err());
+    let mut wrong_proof_index = receiving.clone();
+    wrong_proof_index[24] = 0;
+    assert!(verifier
+        .verify_paid_receiving(&raw, &wrong_proof_index)
+        .is_err());
+    let mut wrong_transaction = receiving.clone();
+    wrong_transaction[23] ^= 1;
+    assert!(verifier
+        .verify_paid_receiving(&raw, &wrong_transaction)
+        .is_err());
+
+    assert_eq!(wallet.state_root, identity.state_root);
+    let height = std::num::NonZeroU64::new(2).unwrap();
+    let economics_dir = tempfile::tempdir()?;
+    let economics = economics_dir.path().join("economics.nvec");
+    let exported = producer.export_native_economics_proof(height, &economics)?;
+    assert!(producer.export_native_economics_proof(height, &economics).is_err());
+    let ledger = verifier.verify_native_economics_file(height, &economics)?;
+    assert_eq!(ledger.block_hash, exported.block_hash);
+    assert!(verifier
+        .verify_native_economics_file(std::num::NonZeroU64::new(1).unwrap(), &economics)
+        .is_err());
+    let mut tampered = std::fs::read(&economics)?;
+    *tampered.last_mut().context("empty economic proof")? ^= 1;
+    std::fs::write(&economics, tampered)?;
+    assert!(verifier.verify_native_economics_file(height, &economics).is_err());
+    assert_eq!(ledger.state_root, identity.state_root);
+    assert_eq!(ledger.ledger.nonfounder_count, 1);
+    assert_eq!(ledger.ledger.identity_fees_atoms, NOV_ATOMS_PER_NOV);
+    assert_eq!(
+        ledger.ledger.issued_atoms,
+        2 * GENESIS_ALLOCATION_ATOMS + 50 * NOV_ATOMS_PER_NOV
+    );
+    assert_eq!(ledger.novochat_monthly_atoms, 10 * NOV_ATOMS_PER_NOV);
+
+    // Cumulative identity fees and the native treasury account's live balance
+    // are distinct. Both must be verified against this certified H2 root.
+    let treasury_proof = economics_dir.path().join("treasury.nvec");
+    let (exported_treasury, exported_balance) =
+        producer.export_native_treasury_proof(height, &treasury_proof)?;
+    let (verified_treasury, treasury_balance) =
+        verifier.verify_native_treasury_file(height, &treasury_proof)?;
+    assert_eq!(exported_treasury.state_root, ledger.state_root);
+    assert_eq!(verified_treasury.block_hash, ledger.block_hash);
+    assert_eq!(verified_treasury.ledger, ledger.ledger);
+    assert_eq!(verified_treasury.state_root, identity.state_root);
+    assert_eq!(
+        treasury_balance,
+        GENESIS_ALLOCATION_ATOMS + NOV_ATOMS_PER_NOV
+    );
+    assert_eq!(exported_balance, treasury_balance);
+    assert!(producer
+        .export_native_treasury_proof(height, &treasury_proof)
+        .is_err());
+    assert!(verifier
+        .verify_native_treasury_file(std::num::NonZeroU64::new(1).unwrap(), &treasury_proof)
+        .is_err());
+    let archive = std::fs::read(&treasury_proof)?;
+    assert!(verifier.verify_native_economics(&archive).is_err());
+    assert!(verifier
+        .verify_native_treasury(&producer.prove_native_economics(height)?)
+        .is_err());
+    let mut altered_selector = archive.clone();
+    let account_selector = 8 + 4 + 12 + 1;
+    altered_selector[account_selector] ^= 1;
+    assert!(verifier.verify_native_treasury(&altered_selector).is_err());
+    let mut altered_witness = archive;
+    *altered_witness.last_mut().context("empty treasury proof")? ^= 1;
+    assert!(verifier.verify_native_treasury(&altered_witness).is_err());
+
+    for (account, expected) in [
+        (wallet.account, 49 * NOV_ATOMS_PER_NOV),
+        (treasury, GENESIS_ALLOCATION_ATOMS + NOV_ATOMS_PER_NOV),
+    ] {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            ensure!(Instant::now() < deadline, "paid enrollment balance missing");
+            match query(nodes, &mut clients[0], Query::NovBalance { account })? {
+                Answer::NovBalance(None) => (),
+                Answer::NovBalance(Some(balance)) => {
+                    assert_eq!(balance.amount, expected);
+                    assert_eq!(balance.state_root, identity.state_root);
+                    break;
+                }
+                other => anyhow::bail!("unexpected paid enrollment balance {other:?}"),
+            }
+        }
+    }
+    println!(
+        "Ordinary H2 finalized both proofs, 49 NOV to the receiving account and 1 NOV to treasury"
+    );
+    let key = crypto.generate_keypair()?;
+    assert!(producer.verify_enrollment_voucher(&key.public_key).is_err());
+    let voucher_key_ref = spend_key_ref_v1(&key.public_key)?;
+    let voucher = novovm_protocol::native_economics::EnrollmentSponsorIntent::for_voucher(
+        context.chain_id,
+        &context.genesis_config_commitment,
+        voucher_key_ref,
+    )?;
+    let third_parent = nodes[0].node.controller.parent();
+    assert_eq!(third_parent.height, 2);
+    let intent = novovm_protocol::uca_spend::AssetSpendIntentV3 {
+        authority: novovm_protocol::uca_spend::AssetSpendAuthorityV3::Controller,
+        chain_id: context.chain_id,
+        genesis: context.genesis_config_commitment,
+        payer: wallet.account.as_bytes().to_vec(),
+        authorization_epoch: 1,
+        spend_key_ref: spend_key_ref_v1(&wallet.asset_public_key)?,
+        recipient: voucher.payer.as_bytes().to_vec(),
+        asset: novovm_protocol::uca_spend::NATIVE_NOV_ASSET,
+        amount: NOV_ATOMS_PER_NOV,
+        max_fee: NOV_ATOMS_PER_NOV,
+        nonce: 0,
+        not_before_height: 3,
+        expires_at_height: 12,
+        authority_update: None,
+        recipient_creation: Some(
+            novovm_protocol::native_economics::EnrollmentSponsorIntent::voucher_account_creation(
+                voucher_key_ref,
+            ),
+        ),
+    };
+    let funded = owner.asset_spend_signer_v3()?.sign(
+        intent,
+        &wallet_key.public_key,
+        &wallet_key.expanded_secret_key,
+    )?;
+    if nodes[1].node.bootstrap_limited() {
+        let rejected = nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default();
+        super::super::super::send(nodes, &mut clients[1], &funded, 0, 0)?;
+        let deadline = Instant::now() + TIMEOUT;
+        while nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default() == rejected {
+            ensure!(Instant::now() < deadline, "bootstrap admitted or dropped the asset input silently");
+            tick(nodes)?;
+        }
+        assert_eq!(nodes[1].node.controller.parent().height, 2);
+        println!("V14 bootstrap refused a genuine client asset transfer before application admission");
+
+        use novovm_protocol::uca_spend_batch::{AssetSpendBatchLimitsV3, AssetSpendBatchV3};
+        let signed = funded.encode()?;
+        let batch = Arc::new(AssetSpendBatchV3::from_raw(
+            std::slice::from_ref(&signed),
+            AssetSpendBatchLimitsV3 {
+                transactions: 1,
+                transaction_bytes: signed.len(),
+                body_bytes: signed.len() + MAX_SIGNED_SPEND_BYTES,
+            },
+        )?);
+        let recovery_dir = tempfile::tempdir()?;
+        let recovery_path = recovery_dir.path().join("pending.nuas");
+        let bytes = batch.encode()?;
+        fs::write(&recovery_path, &bytes)?;
+        let mut recovery = Some(rpc::PendingAssetRecovery::load(
+            StartMode::Existing, &recovery_path, Sha256::digest(&bytes).into(),
+        )?);
+        let error = nodes[1]
+            .poll_pending_asset_recovery(&mut recovery, Instant::now())
+            .err()
+            .context("bootstrap admitted a local pending asset recovery")?;
+        ensure!(error.to_string().contains("requires a formally authorized V14 device"), "{error:#}");
+        assert_eq!(nodes[1].node.controller.parent().height, 2);
+        println!("V14 bootstrap refused the signed pending asset recovery input");
+
+        let target = nodes[1].node.transport_identity();
+        let requested = (0..nodes[2].node.controller.peer_count())
+            .map(|peer| {
+                Ok(nodes[2].node.controller.peer_transport_key(peer)? == target.public_key())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(requested.iter().filter(|selected| **selected).count(), 1);
+        let message = nodes[2].node.controller.uca_transactions_message(batch)?;
+        let rejected = nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default();
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if nodes[2].node.controller.try_submit_transactions_to(&message, &requested)?.is_some() {
+                break;
+            }
+            ensure!(Instant::now() < deadline, "validator peer could not reserve the fixture submission");
+            tick(nodes)?;
+        }
+        while nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default() == rejected {
+            ensure!(Instant::now() < deadline, "bootstrap did not reject an ordinary validator pool input");
+            tick(nodes)?;
+        }
+        assert_eq!(nodes[1].node.controller.parent().height, 2);
+        println!("V14 bootstrap also refused the signed asset transfer on the authenticated validator transaction pool lane");
+    }
+    super::super::super::send(nodes, &mut clients[0], &funded, 0, 0)?;
+    let finalized = heads(nodes, clients, 3, 0)?;
+    assert!(finalized.iter().all(|head| *head == finalized[0]));
+    let header = header_at(nodes, &mut clients[0], 3)?;
+    let state = authority_proof::read_certified_state(
+        nodes,
+        finalized[0].state_root,
+        Instant::now() + TIMEOUT,
+    )?;
+    let (_voucher_dir, funded_authority, _) = offline_authorities(
+        &configs[0],
+        nodes[0].node.validators.hash(),
+        third_parent,
+        3,
+        &header,
+        &state,
+    )?;
+    let ready = funded_authority.verify_enrollment_voucher(&key.public_key)?;
+    assert_eq!(ready.account, voucher.payer);
+    assert_eq!(ready.certified_height, 3);
+    assert_eq!(ready.state_root, finalized[0].state_root);
+    println!("H3 finalized a one-NOV funding transfer to the dedicated voucher; client confirmed funding at the same state root");
+
+    let replacement_key = crypto.generate_keypair()?;
+    let replacement_selector = ApplicationGrantSelectorV1::novonet_self_device(
+        context.chain_id,
+        context.genesis_config_commitment,
+        identity.device_scope.identity.clone(),
+        &replacement_key.public_key,
+    );
+    let parent = nodes[0].node.controller.parent();
+    let replacement_height = parent.height + 1;
+    let rules = nodes[0].node.business_context(replacement_height);
+    let phone_recovery =
+        crate::native_pipeline::business::uca_registration::supports_phone_recovery(&rules)
+            && !used_node_operator;
+    let phone_replacement =
+        crate::native_pipeline::business::uca_registration::supports_phone_replacement(&rules)
+            && !used_node_operator;
+    let replacement_intent = if phone_recovery {
+        let intent = funded_authority.prepare_recovered_phone_replacement(
+            &identity.number, &replacement_key.public_key, replacement_height + 8,
+        )?;
+        assert_eq!(intent.selector, network);
+        assert!(funded_authority.verify_phone_replacement_state(&identity.number, &intent).is_err());
+        intent
+    } else if phone_replacement {
+        assert!(funded_authority.prepare_recovered_phone_replacement(
+            &identity.number, &replacement_key.public_key, replacement_height + 8,
+        ).is_err());
+        let intent = funded_authority.prepare_phone_replacement(
+            &identity.number, &device.public_key, &replacement_key.public_key,
+            replacement_height + 8,
+        )?;
+        assert!(funded_authority.verify_phone_replacement_state(&identity.number, &intent).is_err());
+        intent
+    } else {
+        ApplicationGrantIntentV1 {
+        selector: network.clone(),
+        issuer_key_ref: key_ref.as_slice().try_into()?,
+        expected_revision: 1,
+        valid_from_height: replacement_height,
+        valid_until_height: replacement_height + 8,
+        action: ApplicationGrantActionV1::Authorize {
+            not_before_height: replacement_height,
+            expires_at_height: novovm_protocol::uca_application::APPLICATION_GRANT_NO_EXPIRY,
+        },
+    }
+        .into_device_replacement(replacement_selector.device, 0)?
+    };
+    let replacement = owner.application_grant_signer_v1()?.sign(
+        replacement_intent,
+        &root.public_key,
+        &root.expanded_secret_key,
+    )?;
+    send_application(nodes, &mut clients[0], &replacement)?;
+    let replaced = heads(nodes, clients, replacement_height, 0)?;
+    assert!(replaced.iter().all(|head| *head == replaced[0]));
+    let old_grants = grant_views(nodes, clients, &network, replacement_height)?;
+    let new_grants = grant_views(nodes, clients, &replacement_selector, replacement_height)?;
+    assert!(old_grants.iter().all(|grant| grant.revoked && grant.revision == 2));
+    assert!(new_grants.iter().all(|grant| !grant.revoked
+        && grant.revision == 1
+        && grant.state_root == replaced[0].state_root));
+    let header = header_at(nodes, &mut clients[0], replacement_height)?;
+    let state = authority_proof::read_certified_state(
+        nodes,
+        replaced[0].state_root,
+        Instant::now() + TIMEOUT,
+    )?;
+    let (_dir, mut current, _) = offline_authorities(
+        &configs[0],
+        nodes[0].node.validators.hash(),
+        parent,
+        replacement_height,
+        &header,
+        &state,
+    )?;
+    assert!(current
+        .verify_node_enrollment(&identity.number, &device.public_key, &wallet.receiving_number)
+        .is_err());
+    let recovered = current.verify_node_enrollment(
+        &identity.number,
+        &replacement_key.public_key,
+        &wallet.receiving_number,
+    )?;
+    assert_eq!(recovered.number, wallet.receiving_number);
+    assert_eq!(recovered.account, wallet.account);
+    assert_eq!(recovered.certified_height, replacement_height);
+    assert_eq!(recovered.state_root, replaced[0].state_root);
+    if phone_replacement {
+        let checked = current.verify_phone_replacement_state(&identity.number, &replacement.intent)?;
+        assert_eq!(checked.certified_height, replacement_height);
+        assert_eq!(checked.state_root, replaced[0].state_root);
+        let old_chat = ApplicationGrantSelectorV1::novochat_self_device(
+            context.chain_id, context.genesis_config_commitment,
+            identity.device_scope.identity.clone(), &device.public_key,
+        );
+        let new_chat = ApplicationGrantSelectorV1::novochat_self_device(
+            context.chain_id, context.genesis_config_commitment,
+            identity.device_scope.identity.clone(), &replacement_key.public_key,
+        );
+        assert!(current.read_current_device_grant(old_chat).is_err());
+        let new = current.read_current_device_grant(new_chat)?;
+        assert_eq!(new.state_root, checked.state_root);
+        assert_eq!(new.revision, 1);
+        println!("Four validators finalized H4; offline client certified both revoked and both active grants at one root");
+    }
+    println!("H4 finalized atomic NOVONET device replacement; node enrollment rejects the old device and preserves the UCA and receiving account");
+
+    check_native_uca_locator(
+        owner,
+        &current,
+        (context.chain_id, context.genesis_config_commitment, context.protocol_commitment),
+        identity_position,
+        replacement_key,
+        device,
+        nodes,
+    )?;
+    if phone_recovery {
+        let third = crypto.generate_keypair()?;
+        let parent = nodes[0].node.controller.parent();
+        let height = parent.height + 1;
+        let second = current.prepare_recovered_phone_replacement(
+            &identity.number, &third.public_key, height + 8,
+        )?;
+        assert_eq!(second.selector, replacement_selector);
+        let signed = owner.application_grant_signer_v1()?.sign(
+            second, &root.public_key, &root.expanded_secret_key,
+        )?;
+        send_application(nodes, &mut clients[0], &signed)?;
+        let heads = heads(nodes, clients, height, 0)?;
+        assert!(heads.iter().all(|head| *head == heads[0]));
+        let header = header_at(nodes, &mut clients[0], height)?;
+        let state = authority_proof::read_certified_state(
+            nodes, heads[0].state_root, Instant::now() + TIMEOUT,
+        )?;
+        let (_dir, next, _) = offline_authorities(
+            &configs[0], nodes[0].node.validators.hash(), parent, height, &header, &state,
+        )?;
+        let checked = next.verify_phone_replacement_state(&identity.number, &signed.intent)?;
+        assert_eq!(checked.state_root, heads[0].state_root);
+        let receiving = next.verify_node_enrollment(
+            &identity.number, &third.public_key, &wallet.receiving_number,
+        )?;
+        assert_eq!(receiving.number, wallet.receiving_number);
+        assert_eq!(receiving.account, wallet.account);
+        println!("Four validators finalized both successive recovery replacements; cold client resolved the prior phone from certified state without any old key");
+    }
+    Ok(())
+}
+
+fn sign_ordinary_node_operator(
+    ctl: &std::ffi::OsStr,
+    state: &std::path::Path,
+    chain: u64,
+    crypto: &MldsaRuntime,
+    keys: [&MldsaKeyPair; 3],
+) -> Result<novovm_protocol::native_economics::SignedEconomicEnrollmentV1> {
+    use novovm_relay::purpose_keys::{generate_mldsa, PurposeKeyMaterialV3, PurposeV1};
+    use std::process::Command;
+
+    let profile = state.join("profile.json");
+    let pin = format!("{:x}", Sha256::digest(fs::read(&profile)?));
+    let roles = [
+        (PurposeV1::Identity, "--identity-key-file"),
+        (PurposeV1::Transport, "--device-key-file"),
+        (PurposeV1::AssetManagement, "--receiving-key-file"),
+    ];
+    let custody = state.join("node-enrollment-custody");
+    let mut directory = fs::DirBuilder::new();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory.create(&custody)?;
+    let mut paths = Vec::new();
+    for ((purpose, flag), key) in roles.into_iter().zip(keys) {
+        let path = custody.join(format!("{purpose:?}.sealed"));
+        generate_mldsa(
+            &path, purpose, chain,
+            || PurposeKeyMaterialV3::new(key.public_key.clone(), key.expanded_secret_key.clone()),
+            |public, secret, message| {
+                crypto.sign(public, secret, message, purpose.pair_context())?;
+                Ok(())
+            },
+        )?;
+        paths.push((flag, path));
+    }
+    let command = || {
+        let mut cmd = Command::new(ctl);
+        cmd.args(["native-genesis", "node-enrollment", "--profile"])
+            .arg(&profile).arg("--profile-sha256").arg(&pin)
+            .arg("--state-dir").arg(state.join("producer"));
+        for (flag, path) in &paths {
+            cmd.arg(flag).arg(path);
+        }
+        cmd
+    };
+    let planned = command().output()?;
+    ensure!(planned.status.success(), "node enrollment review failed: {}", String::from_utf8_lossy(&planned.stderr));
+    let review: serde_json::Value = serde_json::from_slice(&planned.stdout)?;
+    assert_eq!(review["data"]["enrollment"]["verified_height"], 1);
+    assert_eq!(review["data"]["enrollment"]["reward_covers_fee"], true);
+    assert!(review["data"]["signed_enrollment_sha256"].is_null());
+    let output = state.join("signed-ordinary-node-enrollment.nuir");
+    let produced = command().arg("--output").arg(&output).output()?;
+    ensure!(produced.status.success(), "node enrollment signing failed: {}", String::from_utf8_lossy(&produced.stderr));
+    let raw = fs::read(&output)?;
+    assert!(!command().arg("--output").arg(&output).output()?.status.success());
+    assert_eq!(fs::read(&output)?, raw);
+    let signed = novovm_protocol::native_economics::SignedEconomicEnrollmentV1::decode(&raw)?;
+    let (_, binding) = signed.check_shape()?;
+    assert_eq!(review["data"]["enrollment"]["binding"], serde_json::to_value(binding)?);
+    println!("Native operator signed the ordinary node request from a certified H1 cache and refused to replace the original");
+    Ok(signed)
+}
+
+fn check_native_uca_locator(
+    owner: &AoemExecFacade,
+    authority: &InstalledUcaAuthority,
+    pins: (u64, [u8; 32], [u8; 32]),
+    position: ProofPositionV2,
+    authorized: MldsaKeyPair,
+    revoked: MldsaKeyPair,
+    nodes: &mut [rpc::RpcLifecycle],
+) -> Result<()> {
+    use crate::native_pipeline::service::network::validated_uca_node_locator;
+    use novovm_network::{
+        discovery_control::{
+            decode_uca_node_locator_v2, encode_uca_node_locator_v2, native_locator_id_v1,
+            NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE,
+        },
+        iroh_transport::{IrohConfigV1, IrohControlV1, IrohEndpointOwnerV1},
+        product_directory::sign_relay_record_v1,
+        product_service_lease::IrohServiceEndpointV1,
+    };
+    use novovm_relay::{purpose_keys::PurposeKeyMaterialV3, transport_identity::from_mldsa};
+
+    let transport = |key: MldsaKeyPair| {
+        from_mldsa(
+            owner.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?,
+            PurposeKeyMaterialV3::new(key.public_key, key.expanded_secret_key)?,
+        )
+    };
+    let authorized = transport(authorized)?;
+    let revoked = transport(revoked)?;
+    let routes = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut routes = Vec::with_capacity(2);
+            for _ in 0..2 {
+                let config = IrohConfigV1::new(&[], "127.0.0.1".parse()?)?
+                    .with_bind_address("127.0.0.1:0".parse()?)?;
+                let owner = IrohEndpointOwnerV1::bind(config, || Ok(())).await?;
+                let control = IrohControlV1::new(Instant::now() + TIMEOUT, || Ok(()))?;
+                let route = owner.with_operation(control, |scope| Box::pin(async move {
+                    Ok(IrohServiceEndpointV1 {
+                        instance: rand::random(),
+                        address: scope.address()?,
+                    })
+                })).await?;
+                owner.close().await?;
+                routes.push(route);
+            }
+            Ok::<_, anyhow::Error>(routes)
+        })?;
+    assert_ne!(routes[0].address, routes[1].address);
+
+    let wall = wall_ms()?;
+    let ordinary = |transport: &TransportIdentity, route: IrohServiceEndpointV1, sequence| {
+        let mut endpoint = route.endpoint()?;
+        endpoint.max_bytes_per_minute = NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE;
+        sign_relay_record_v1(
+            transport,
+            native_locator_id_v1(pins),
+            vec![endpoint],
+            wall,
+            wall + 60_000,
+            sequence,
+        ).map_err(anyhow::Error::from)
+    };
+    let first = ordinary(&authorized, routes[0].clone(), 1)?;
+    let second = ordinary(&authorized, routes[1].clone(), 2)?;
+    let revoked_source = ordinary(&revoked, routes[1].clone(), 2)?;
+    let first_uca = validated_uca_node_locator(authority, &authorized, pins, position, &first, None)?;
+    let resident = &nodes[0].node;
+    let parent = resident.controller.parent();
+    crate::native_pipeline::service::node_admission::require_device(
+        &resident.pipeline, parent, (pins.0, pins.1), position, authorized.public_key(),
+    )?;
+    assert!(crate::native_pipeline::service::node_admission::require_device(
+        &resident.pipeline, parent, (pins.0, pins.1), position, revoked.public_key(),
+    ).is_err());
+    let mut wrong_genesis = pins.1;
+    wrong_genesis[0] ^= 1;
+    assert!(crate::native_pipeline::service::node_admission::require_device(
+        &resident.pipeline, parent, (pins.0, wrong_genesis), position, authorized.public_key(),
+    ).is_err());
+
+    let scratch = tempfile::tempdir()?;
+    let checkpoint = scratch.path().join("uca-locator.json");
+    fs::write(&checkpoint, serde_json::to_vec(&first_uca)?)?;
+    let restarted = serde_json::from_slice(&fs::read(&checkpoint)?)?;
+    let unchanged = validated_uca_node_locator(
+        authority, &authorized, pins, position, &first, Some(&restarted),
+    )?;
+    assert_eq!(unchanged, first_uca, "restart changed an already published sequence");
+    let rebound = validated_uca_node_locator(
+        authority, &authorized, pins, position, &second, Some(&restarted),
+    )?;
+    assert_eq!(rebound.record_id, first_uca.record_id);
+    assert_ne!(rebound.endpoints, first_uca.endpoints);
+    assert_eq!(rebound.sequence, 2);
+    let wire = encode_uca_node_locator_v2(&rebound, pins, position)?;
+    let decoded = decode_uca_node_locator_v2(
+        &wire, authorized.public_key(), pins, position, wall, &authorized,
+    )?;
+    assert_eq!(decoded, rebound);
+
+    assert!(validated_uca_node_locator(
+        authority, &revoked, pins, position, &revoked_source, None,
+    ).is_err());
+    assert!(validated_uca_node_locator(
+        authority, &authorized, pins, position, &first, Some(&rebound),
+    ).is_err());
+    println!("Native UCA locator resumed identical signed bytes after restart, rebound real local Iroh coordinates, and refused the revoked publisher");
+    crate::native_pipeline::service::network::assert_resident_uca_publication(
+        nodes, pins, position, authorized, revoked,
+    )
+}
+
+pub(super) fn run(
+    owner: &AoemExecFacade,
+    configs: Vec<ResidentConfig>,
+    mut nodes: Vec<rpc::RpcLifecycle>,
+    mut clients: Vec<client::NativeApplicationClient>,
+    client_identity: TransportIdentity,
+    prior_identity: &UcaIdentityIdV1,
+    prior_number: numbered::Number,
+) -> Result<()> {
+    let v9 = approved_configs(owner, &configs, &mut nodes, &mut clients, 9)?;
+    shutdown(nodes)?;
+    (nodes, clients) = reopen(&v9, &client_identity)?;
+    let crypto = owner.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+    let old = crypto.generate_keypair()?;
+    let legacy = intent(nodes[0].node.controller.context(), &old)?;
+    let legacy_wire = owner
+        .sign_uca_registration_v1(
+            legacy.clone(),
+            &old.public_key,
+            &old.expanded_secret_key,
+            legacy.chain_id,
+            legacy.genesis,
+            legacy.valid_from_height,
+        )?
+        .encode()?;
+    submit(&mut nodes, &mut clients[0], &legacy_wire)?;
+    let legacy_status = client::uca_registration_status_query(&legacy_wire)?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "V9 enrollment candidate did not complete"
+        );
+        match query(&mut nodes, &mut clients[0], legacy_status.clone())? {
+            Answer::UcaRegistration(RegistrationStatusV1::Finalized { .. }) => break,
+            Answer::UcaRegistration(
+                RegistrationStatusV1::NotRecent
+                | RegistrationStatusV1::Received
+                | RegistrationStatusV1::Verified,
+            ) => (),
+            other => anyhow::bail!(
+                "V9 registration failed before first enrollment activation: {other:?}"
+            ),
+        }
+    }
+    heads(&mut nodes, &mut clients, legacy.valid_from_height, 0)?;
+    let v11 = approved_configs(
+        owner,
+        &v9,
+        &mut nodes,
+        &mut clients,
+        FIRST_ENROLLMENT_SEMANTIC_VERSION,
+    )?;
+    shutdown(nodes)?;
+    (nodes, clients) = reopen(&v11, &client_identity)?;
+    let parent = nodes[0].node.controller.parent();
+    let root = crypto.generate_keypair()?;
+    let device = crypto.generate_keypair()?;
+    let registration = intent(nodes[0].node.controller.context(), &root)?;
+    let scope = ApplicationGrantSelectorV1::novonet_self_device(
+        registration.chain_id,
+        registration.genesis,
+        registration.identity.clone(),
+        &device.public_key,
+    );
+    let intent = UcaFirstEnrollmentIntentV1 {
+        registration,
+        device_scope: scope.clone(),
+        expires_at_height: 0,
+    };
+    let message = intent.signing_bytes()?;
+    let signed = SignedUcaFirstEnrollmentV1 {
+        root_signature: sign(&crypto, &root, &message, FIRST_ENROLLMENT_ROOT_CONTEXT)?,
+        device_signature: sign(&crypto, &device, &message, FIRST_ENROLLMENT_DEVICE_CONTEXT)?,
+        root_public_key: root.public_key,
+        device_public_key: device.public_key,
+        intent,
+    };
+    let raw = signed.encode()?;
+    let mut rejected = signed.clone();
+    rejected.device_signature[0] ^= 1;
+    let rejected = rejected.encode()?;
+    submit(&mut nodes, &mut clients[0], &rejected)?;
+    let rejection = client::uca_registration_status_query(&rejected)?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "invalid enrollment rejection deadline"
+        );
+        if query(&mut nodes, &mut clients[0], rejection.clone())?
+            == Answer::UcaRegistration(RegistrationStatusV1::RetryVerification)
+        {
+            break;
+        }
+    }
+    assert_eq!(nodes[0].node.controller.parent(), parent);
+    submit(&mut nodes, &mut clients[0], &raw)?;
+    submit(&mut nodes, &mut clients[1], &raw)?;
+    let height = parent.height + 1;
+    let finalized = heads(&mut nodes, &mut clients, height, 0)?;
+    let origin = UcaOriginV1 { height, index: 0 };
+    origin::check_all(
+        &mut nodes,
+        &mut clients,
+        &scope.identity,
+        origin,
+        &finalized[0],
+    )?;
+    prior_number.check_all(&mut nodes, &mut clients, prior_identity, &finalized[0])?;
+    let claim = client::uca_registration_status_query(&raw)?;
+    let final_status = Answer::UcaRegistration(RegistrationStatusV1::Finalized {
+        height,
+        block_hash: finalized[0].block_hash,
+    });
+    assert_eq!(
+        query(&mut nodes, &mut clients[0], claim.clone())?,
+        final_status
+    );
+    let state = authority_proof::read_certified_state(
+        &mut nodes,
+        finalized[0].state_root,
+        Instant::now() + TIMEOUT,
+    )?;
+    let header = header_at(&mut nodes, &mut clients[0], height)?;
+    verify_offline(
+        &v11[0],
+        nodes[0].node.validators.hash(),
+        parent,
+        origin,
+        &header,
+        &state,
+        &raw,
+    )?;
+
+    shutdown(nodes)?;
+    (nodes, clients) = reopen(&v11, &client_identity)?;
+    assert_eq!(heads(&mut nodes, &mut clients, height, 0)?, finalized);
+    submit(&mut nodes, &mut clients[1], &raw)?;
+    assert_eq!(query(&mut nodes, &mut clients[1], claim)?, final_status);
+    assert_eq!(nodes[1].node.controller.parent().height, height);
+    origin::check_all(
+        &mut nodes,
+        &mut clients,
+        &scope.identity,
+        origin,
+        &finalized[0],
+    )?;
+    prior_number.check_all(&mut nodes, &mut clients, prior_identity, &finalized[0])?;
+    println!("V11 finalized exactly once, recovery preserved the original number and prior UCA, origin {origin}");
+    shutdown(nodes)
+}
+
+fn intent(
+    context: crate::native_pipeline::consensus::wire::Context,
+    key: &MldsaKeyPair,
+) -> Result<UcaRegistrationIntentV1> {
+    let reference = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &key.public_key);
+    let reference_hex = rpc::hex(&reference);
+    let name = format!("uca:{}", reference_hex.trim_start_matches("0x"));
+    Ok(UcaRegistrationIntentV1 {
+        chain_id: context.chain_id,
+        genesis: context.genesis_config_commitment,
+        identity: UcaIdentityIdV1::new(&name).map_err(anyhow::Error::msg)?,
+        primary_key_ref: reference.as_slice().try_into()?,
+        valid_from_height: context.height,
+        valid_until_height: context.height + 20,
+    })
+}
+
+fn sign(
+    crypto: &MldsaRuntime,
+    key: &MldsaKeyPair,
+    message: &[u8],
+    context: &[u8],
+) -> Result<Vec<u8>> {
+    Ok(crypto.sign(&key.public_key, &key.expanded_secret_key, message, context)?)
+}
+
+fn submit(
+    nodes: &mut [rpc::RpcLifecycle],
+    peer: &mut client::NativeApplicationClient,
+    raw: &[u8],
+) -> Result<()> {
+    let input = peer.prepare_uca_registration(raw.to_vec())?;
+    send_input(nodes, peer, &input)
+}
+
+fn shutdown(nodes: Vec<rpc::RpcLifecycle>) -> Result<()> {
+    for node in nodes {
+        node.node.shutdown()?;
+    }
+    Ok(())
+}
+
+fn verify_offline(
+    config: &ResidentConfig,
+    validator_set_hash: [u8; 32],
+    parent: ParentPoint,
+    origin: UcaOriginV1,
+    header: &[u8],
+    state: &authority_proof::StateNodes,
+    raw: &[u8],
+) -> Result<()> {
+    let (_dir, producer, verifier) = offline_authorities(
+        config,
+        validator_set_hash,
+        parent,
+        origin.height,
+        header,
+        state,
+    )?;
+    assert_eq!(producer.first_enrollment_origin(raw)?, Some(origin));
+    let proof = producer.prove_first_enrollment(raw, origin)?;
+    let checked = verifier.verify_first_enrollment(raw, &proof)?;
+    assert_eq!(checked.origin, origin);
+    assert_eq!(checked.number, origin.to_string());
+    assert_eq!(
+        checked.request_hash.as_slice(),
+        Sha256::digest(raw).as_slice()
+    );
+    let mut corrupted = proof.clone();
+    *corrupted.last_mut().context("empty proof")? ^= 1;
+    assert!(verifier.verify_first_enrollment(raw, &corrupted).is_err());
+    let mut corrupted = proof;
+    corrupted[23] ^= 1;
+    assert!(verifier.verify_first_enrollment(raw, &corrupted).is_err());
+    println!("Independent verifier checked finality, permanent UCA and first device scope at one certified root");
+    Ok(())
+}
+
+fn verify_issued_genesis_profile(
+    runtime: &AoemExecFacade,
+    config: &ResidentConfig,
+    nodes: &[rpc::RpcLifecycle],
+) -> Result<(tempfile::TempDir, InstalledUcaAuthority)> {
+    use crate::native_pipeline::service::network::{
+        check_installed_profile, write_economic_genesis_discovery_profile,
+    };
+    use novovm_network::{
+        discovery_control::{native_locator_id_v1, NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE},
+        iroh_transport::{IrohConfigV1, IrohControlV1, IrohEndpointOwnerV1},
+        product_directory::sign_relay_record_v1,
+        product_service_lease::IrohServiceEndpointV1,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let base = dir.path();
+    let input = base.join("mobile-routes.json");
+    let output = base.join("installed-discovery.json");
+    let library_relative = "runtime/libaoem_ffi.so";
+    fs::create_dir(base.join("runtime"))?;
+    let library = base.join(library_relative);
+    if fs::hard_link(&config.library, &library).is_err() {
+        fs::copy(&config.library, &library)?;
+    }
+    let library_sha = format!("{:x}", Sha256::digest(fs::read(library)?));
+    let initialization = config.uca_initialization.as_ref().context("approved initialization")?;
+    let manifest = initialization.validate_manifest(&config.genesis)?;
+    let verified = initialization.verify(&config.genesis, runtime)?;
+    let pins = (
+        config.genesis.chain_id,
+        config.genesis.genesis_config_commitment,
+        config.genesis.protocol_commitment,
+    );
+    let seeds = tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let mut seeds = Vec::new();
+        for (index, node) in nodes.iter().take(2).enumerate() {
+            let owner = IrohEndpointOwnerV1::bind(
+                IrohConfigV1::new(&[], "127.0.0.1".parse()?)?
+                    .with_bind_address("127.0.0.1:0".parse()?)?,
+                || Ok(()),
+            ).await?;
+            let address = owner.with_operation(
+                IrohControlV1::new(Instant::now() + TIMEOUT, || Ok(()))?,
+                |scope| Box::pin(async move { scope.address() }),
+            ).await?;
+            owner.close().await?;
+            let contact = address.clone();
+            let mut endpoint = IrohServiceEndpointV1 { instance: rand::random(), address }.endpoint()?;
+            endpoint.max_bytes_per_minute = NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE;
+            let device = node.node.transport_identity();
+            let now = wall_ms()?;
+            let record = sign_relay_record_v1(
+                &device, native_locator_id_v1(pins), vec![endpoint], now, now + 60_000, 1,
+            )?;
+            let locator = format!("bootstrap-{index}.json");
+            fs::write(base.join(&locator), serde_json::to_vec(&record)?)?;
+            seeds.push(serde_json::json!({
+                "locator": locator, "contact": contact, "transport_key": device.public_key()
+            }));
+        }
+        Ok::<_, anyhow::Error>(seeds)
+    })?;
+    let routes = serde_json::json!({
+        "library": library_relative, "library_sha256": library_sha,
+        "nameserver": "127.0.0.1", "relays": [], "seeds": seeds,
+        "lookup_transport_keys": [&config.genesis.validators[0].transport_public_key]
+    });
+    fs::write(&input, serde_json::to_vec(&routes)?)?;
+    let pin = write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &output)?;
+    let output_bytes = fs::read(&output)?;
+    let digest = Sha256::digest(&output_bytes);
+    let pin_hex = format!("{digest:x}");
+    assert_eq!(pin, <[u8; 32]>::from(digest));
+    let rendered: serde_json::Value = serde_json::from_slice(&output_bytes)?;
+    assert_eq!(rendered["genesis"], serde_json::to_value(pins.1)?);
+    assert_eq!(rendered["verification"]["trusted_parent"]["state_root"], serde_json::to_value(verified.state().root())?);
+    assert!(rendered["verification"].get("minimum_finalized_checkpoint").is_none());
+    assert_eq!(check_installed_profile(&output, &pin_hex)?["trusted_height"], 0);
+    if let Some(ctl) = std::env::var_os("NOVOVM_UCA_TEST_CTL") {
+        let manifest_path = base.join("genesis-manifest.json");
+        let approvals_path = base.join("genesis-approvals.json");
+        let cli_profile = base.join("installed-via-cli.json");
+        fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        fs::write(&approvals_path, serde_json::to_vec(&initialization.approvals)?)?;
+        let domain = rpc::hex(&verified.signing_domain());
+        let issue = |input: &std::path::Path, output: &std::path::Path| {
+            std::process::Command::new(&ctl)
+                .args(["native-genesis", "verify-approvals", "--manifest"])
+                .arg(&manifest_path)
+                .arg("--approvals")
+                .arg(&approvals_path)
+                .arg("--expected-domain")
+                .arg(&domain[2..])
+                .arg("--library")
+                .arg(&config.library)
+                .arg("--library-sha256")
+                .arg(&library_sha)
+                .arg("--discovery-input")
+                .arg(input)
+                .arg("--discovery-output")
+                .arg(output)
+                .output()
+        };
+        let result = issue(&input, &cli_profile)?;
+        assert!(result.status.success(), "novovmctl failed: {}", String::from_utf8_lossy(&result.stdout));
+        assert_eq!(fs::read(cli_profile)?, output_bytes);
+        println!("Released novovmctl and native profile issuer produced identical bytes");
+
+        if let Some(arm64_library) = std::env::var_os("NOVOVM_UCA_TEST_ANDROID_AOEM") {
+            let expected = std::env::var("NOVOVM_UCA_TEST_ANDROID_AOEM_SHA256")?;
+            let android_profile_dir = base.join("android/config/discovery");
+            fs::create_dir_all(android_profile_dir.join("runtime"))?;
+            let target = android_profile_dir.join(library_relative);
+            fs::copy(arm64_library, &target)?;
+            let bytes = fs::read(&target)?;
+            assert_eq!(bytes.get(..6), Some(b"\x7fELF\x02\x01".as_slice()));
+            assert_eq!(bytes.get(18..20), Some([0xb7, 0x00].as_slice()));
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected);
+            for index in 0..2 {
+                let locator = format!("bootstrap-{index}.json");
+                fs::copy(base.join(&locator), android_profile_dir.join(locator))?;
+            }
+            let android_input = android_profile_dir.join("mobile-routes.json");
+            let android_output = android_profile_dir.join("installed-discovery.json");
+            let mut android_routes = routes.clone();
+            android_routes["library_sha256"] = serde_json::json!(expected);
+            fs::write(&android_input, serde_json::to_vec(&android_routes)?)?;
+            let embedded = issue(&android_input, &android_output)?;
+            assert!(
+                embedded.status.success(),
+                "Android profile issuance failed: {} {}",
+                String::from_utf8_lossy(&embedded.stdout),
+                String::from_utf8_lossy(&embedded.stderr),
+            );
+            let android_bytes = fs::read(&android_output)?;
+            let android_report: serde_json::Value = serde_json::from_slice(&embedded.stdout)?;
+            let android_digest = format!("{:x}", Sha256::digest(&android_bytes));
+            assert_eq!(
+                android_report["data"]["installed_discovery"]["sha256"],
+                android_digest
+            );
+            let mut android: serde_json::Value = serde_json::from_slice(&android_bytes)?;
+            assert_eq!(android["library_sha256"], expected);
+            android["library_sha256"] = rendered["library_sha256"].clone();
+            assert_eq!(android, rendered);
+            println!("Released novovmctl issued the same certified H0 and signed contacts for Android ARM64 AOEM {expected}; profile SHA-256 {android_digest}");
+        }
+    }
+
+    assert!(write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &output).is_err());
+    let bad = base.join("rejected.json");
+    let mut without_contact = routes.clone();
+    without_contact["seeds"][0].as_object_mut().context("bootstrap seed object")?.remove("contact");
+    fs::write(&input, serde_json::to_vec(&without_contact)?)?;
+    let error = write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &bad).unwrap_err();
+    assert!(error.to_string().contains("two pinned contacts"));
+    assert!(!bad.exists());
+
+    let mut tampered = routes;
+    tampered["library_sha256"] = serde_json::json!("00".repeat(32));
+    fs::write(&input, serde_json::to_vec(&tampered)?)?;
+    let error = write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &bad).unwrap_err();
+    assert!(error.to_string().contains("bundled AOEM SHA-256"));
+    assert!(!bad.exists());
+
+    tampered["library_sha256"] = serde_json::json!(library_sha);
+    fs::write(&input, serde_json::to_vec(&tampered)?)?;
+    let path = base.join("bootstrap-1.json");
+    let mut record: novovm_network::product_directory::PeerSignedRelayRecordV1 =
+        serde_json::from_slice(&fs::read(&path)?)?;
+    record.signature[0] ^= 1;
+    fs::write(path, serde_json::to_vec(&record)?)?;
+    let error = write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &bad).unwrap_err();
+    assert!(error.to_string().contains("bootstrap locator signature"));
+    assert!(!bad.exists());
+    record.signature[0] ^= 1;
+    fs::write(base.join("bootstrap-1.json"), serde_json::to_vec(&record)?)?;
+
+    let authority = InstalledUcaAuthority::open_with_state_dir(
+        &output, &pin_hex, &base.join("fresh-mobile-state"),
+    )?;
+    Ok((dir, authority))
+}
+
+fn offline_authorities(
+    config: &ResidentConfig,
+    validator_set_hash: [u8; 32],
+    parent: ParentPoint,
+    height: u64,
+    header: &[u8],
+    state: &authority_proof::StateNodes,
+) -> Result<(
+    tempfile::TempDir,
+    InstalledUcaAuthority,
+    InstalledUcaAuthority,
+)> {
+    let dir = tempfile::tempdir()?;
+    let library = config.library.canonicalize()?;
+    let genesis = &config.genesis;
+    let pin = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let path = dir.path().join("profile.json");
+    let profile = serde_json::to_vec(&serde_json::json!({
+        "chain_id": genesis.chain_id, "genesis": genesis.genesis_config_commitment, "protocol": genesis.protocol_commitment,
+        "library": library, "library_sha256": pin(&fs::read(&library)?), "nameserver": "127.0.0.1", "relays": [],
+        "seeds": genesis.validators.iter().take(2).enumerate().map(|(i, v)| serde_json::json!({"locator":format!("fixture-{i}.locator"),"transport_key":v.transport_public_key})).collect::<Vec<_>>(),
+        "lookup_transport_keys": [&genesis.validators[0].transport_public_key],
+        "verification": {"validator_epoch": genesis.validator_epoch, "validator_set_hash": validator_set_hash, "validators": genesis.validators, "trusted_parent": parent}
+    }))?;
+    fs::write(&path, &profile)?;
+    let producer = InstalledUcaAuthority::open_with_state_dir(
+        &path,
+        &pin(&profile),
+        &dir.path().join("producer"),
+    )?;
+    let cache = producer.test_cache_path();
+    let nodes = cache.join("state-nodes");
+    fs::create_dir_all(&nodes)?;
+    fs::write(cache.join(format!("{height:020}.proof")), header)?;
+    for (hash, bytes) in &state.0 {
+        fs::write(nodes.join(format!("{}.node", rpc::hex(hash))), bytes)?;
+    }
+    let verifier = InstalledUcaAuthority::open_with_state_dir(
+        &path,
+        &pin(&profile),
+        &dir.path().join("cold-reader"),
+    )?;
+    Ok((dir, producer, verifier))
+}

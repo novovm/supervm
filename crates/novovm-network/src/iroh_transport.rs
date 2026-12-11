@@ -1464,6 +1464,11 @@ where
 }
 
 impl IrohScopeV1 {
+    /// Whether the retained carrier is configured without direct IP transports.
+    pub fn is_relay_only(&self) -> bool {
+        self.relay_only
+    }
+
     /// Current admission target, not free permits or application authority.
     /// Existing leases survive a resource-pressure reduction.
     pub fn connection_capacity(&self) -> usize {

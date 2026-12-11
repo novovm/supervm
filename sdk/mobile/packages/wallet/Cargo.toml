@@ -1,0 +1,30 @@
+[package]
+name = "novovm-wallet"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[features]
+native-client = ["dep:novovm-node", "dep:novovm-wallet-cold"]
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+novovm-sdk-mobile-ffi = { path = "../mobile-ffi" }
+serde_json = "1"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+novovm-exec = { path = "../../../../crates/novovm-exec" }
+novovm-node = { path = "../../../../crates/novovm-node", features = ["iroh-transport"], optional = true }
+novovm-protocol = { path = "../../../../crates/novovm-protocol" }
+novovm-wallet-cold = { path = "../wallet-cold", optional = true }
+hpke = { version = "=0.13.0", default-features = false, features = ["std", "x25519"] }
+rand = "=0.9.3"
+zeroize = "1"
+
+[dev-dependencies]
+novovm-wallet-cold = { path = "../wallet-cold" }
+
+novovm-aoem-crypto = { path = "../crypto" }

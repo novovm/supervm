@@ -269,6 +269,12 @@ fn advance(
         Stage::Preparing(mut ticket) => {
             if let Some(plan) = ticket.try_take()? {
                 *id = plan.known_commitment();
+                if let (Some(header), Some(id)) = (certified_replay, *id) {
+                    ensure!(
+                        header.candidate_id() == id,
+                        "prepared block body differs from the certified candidate"
+                    );
+                }
                 Ok(pending(
                     Stage::Capture(Box::new(plan.begin_capture(config.capture)?)),
                     true,

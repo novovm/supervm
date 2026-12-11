@@ -3,11 +3,19 @@
 //! per-transaction sync, intent catalog, implicit repair, or head promotion.
 
 use super::packet::{marker_key, node_key, PacketBudget, PreparedCandidate, StoredCandidate};
-use crate::native_pipeline::execution::plan::BatchContext;
-use crate::native_pipeline::state::tree::{
-    empty_root, validate_state_node_bytes, NodeHash, StagedStateUpdate, StateNodeReader,
+use super::packet::{RecoveredPrivatePaymentArchive, StagedPrivatePaymentArchive};
+use crate::native_pipeline::{
+    business::nov_privacy::note_state::{PrivateNovBatchStatePlan, PrivateNovPaymentRules},
+    execution::plan::BatchContext,
+    state::{
+        frontier::CaptureBudget,
+        tree::{
+            empty_root, validate_state_node_bytes, NodeHash, StagedStateUpdate, StateNodeReader,
+        },
+    },
 };
 use anyhow::{ensure, Context, Result};
+use novovm_exec::nov_payment_proof::NovPaymentProofSession;
 use novovm_exec::resident::{StorageConfig, StorageSession, StorageWrite};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -270,17 +278,45 @@ impl DetachedCandidateArchive {
         })
     }
 
-    pub(crate) fn read(&self, id: NodeHash) -> Result<Option<StoredCandidate>> {
-        StoredCandidate::load(id, PacketBudget::default(), |keys| {
-            self.database
-                .multi_get(
-                    keys.iter()
-                        .map(|key| [self.prefix.as_slice(), key.as_slice()].concat()),
-                )
-                .into_iter()
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(Into::into)
+    pub(crate) fn read_finalized_body(
+        &self,
+        id: NodeHash,
+        context: &BatchContext,
+    ) -> Result<Option<StoredCandidate>> {
+        StoredCandidate::load_finalized_body(id, context, PacketBudget::default(), |keys| {
+            self.read_relative(keys)
         })
+    }
+
+    pub(crate) fn read_private_payment(
+        &self,
+        id: NodeHash,
+        budget: PacketBudget,
+    ) -> Result<Option<RecoveredPrivatePaymentArchive>> {
+        RecoveredPrivatePaymentArchive::load(id, budget, |keys| self.read_relative(keys))
+    }
+
+    fn read_relative(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+        self.database
+            .multi_get(
+                keys.iter()
+                    .map(|key| [self.prefix.as_slice(), key.as_slice()].concat()),
+            )
+            .into_iter()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+}
+
+#[cfg(feature = "iroh-transport")]
+impl StateNodeReader for DetachedCandidateArchive {
+    fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
+        let key = [self.prefix.as_slice(), node_key(*hash).as_slice()].concat();
+        let value = self.database.get(key)?;
+        if let Some(bytes) = &value {
+            validate_state_node_bytes(hash, bytes)?;
+        }
+        Ok(value)
     }
 }
 
@@ -393,6 +429,57 @@ impl CandidateStore {
                 return Ok(done);
             }
         }
+    }
+
+    /// Writes the complete private payment archive in the existing atomic
+    /// candidate transaction. Archive persistence never issues a vote handle.
+    pub fn persist_private_payment_archive(
+        &self,
+        archive: &StagedPrivatePaymentArchive,
+    ) -> Result<()> {
+        self.persist(archive.packet()).map(|_| ())
+    }
+
+    /// Verify payments against the parent authorized by the caller, then
+    /// commit the ordered candidate and its complete write set atomically.
+    /// This local archive operation does not advance the chain head or vote.
+    pub fn verify_and_persist_private_payment_archive(
+        &self,
+        context: BatchContext,
+        transactions: Vec<Vec<u8>>,
+        verifier: &mut NovPaymentProofSession,
+        rules: &PrivateNovPaymentRules<'_>,
+        capture_budget: CaptureBudget,
+    ) -> Result<PersistedCandidate> {
+        self.writable()?;
+        ensure!(
+            self.domain.matches(&context),
+            "private payment belongs to a different archive domain"
+        );
+        let (payments, plan) =
+            PrivateNovBatchStatePlan::new(context, transactions, self.budget.plan())?;
+        let input = plan.capture(self, capture_budget)?;
+        let executed = payments.verify_and_stage(input, verifier, rules)?;
+        let archive = StagedPrivatePaymentArchive::from_executed(&executed, self.budget)?;
+        self.persist(archive.packet())
+    }
+
+    pub fn recover_private_payment_archive(
+        &self,
+        id: NodeHash,
+    ) -> Result<Option<RecoveredPrivatePaymentArchive>> {
+        let archive =
+            RecoveredPrivatePaymentArchive::load(id, self.budget, |keys| self.read_relative(keys))?;
+        if let Some(archive) = &archive {
+            ensure!(
+                self.domain.matches(archive.context()),
+                "recovered private payment domain mismatch"
+            );
+            self.check_root(archive.context().parent_state_root)?;
+            self.check_root(archive.state_root())?;
+            archive.verify_persisted_writes(self, self.budget)?;
+        }
+        Ok(archive)
     }
 
     /// Install a content-only empty-parent state during local initialization.

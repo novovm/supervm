@@ -1,18 +1,22 @@
 //! Non-voting replay of the original finalized prefix.
 use super::*;
 use crate::native_pipeline::{
+    business::{
+        native_business::PrivatePaymentVerification, nov_privacy::note_state::is_payment_profile,
+    },
     consensus::{
-        business_activation::BusinessSchedule, proposal_time,
-        statement::finalized_header::VerifiedHeader, transport,
+        business_activation::{BusinessSchedule, PrivateNovPaymentActivationProfileV1},
+        proposal_time,
+        statement::finalized_header::VerifiedHeader,
+        transport,
     },
     execution::plan::BatchContext,
     persistence::OpenMode,
-    pipeline::{CandidatePipeline, Submission},
+    pipeline::{BatchRequest, CandidatePipeline, Submission},
     service::{
         config::{self, ResidentConfig},
-        native_business_schedule, native_business_template, native_decode_limits,
-        native_genesis_anchor, pipeline_config, registration_origin_trust, AoemConsensusCrypto,
-        StartMode,
+        native_business_template, native_decode_limits, native_genesis_anchor, pipeline_config,
+        registration_origin_trust, AoemConsensusCrypto,
     },
 };
 use novovm_protocol::native_query::QueryError;
@@ -22,13 +26,22 @@ pub(super) struct ExecutionFollower {
     policy: crate::native_pipeline::business::direct_nov_fee::DirectNovFeePolicy,
     limits: transport::DecodeLimits,
     template: BatchContext,
-    schedule: Option<Arc<BusinessSchedule>>,
+    schedule: Option<BusinessSchedule>,
+    private_payment_profile: Option<PrivateNovPaymentActivationProfileV1>,
+    runtime: Arc<novovm_exec::AoemExecFacade>,
+    library_sha256: String,
     timestamp: u64,
     cache_root: PathBuf,
+    local_rows: Option<PathBuf>,
+    pending_body: Option<(u64, Download)>,
     pub(super) tip: ParentPoint,
 }
 
 impl ExecutionFollower {
+    pub(super) fn has_local_rows(&self) -> bool {
+        self.local_rows.is_some()
+    }
+
     pub(super) fn open(
         config_path: &Path,
         profile_path: &Path,
@@ -51,9 +64,9 @@ impl ExecutionFollower {
             .canonicalize()?;
         config.database = chain.root.join("executed-candidates");
         config.workers = u32::try_from(std::thread::available_parallelism()?.get())?;
-        let runtime = novovm_exec::AoemExecFacade::open(
+        let (runtime, _) = novovm_relay::transport_identity::load_qualified_facade_and_verifier(
             &config.library,
-            novovm_exec::AoemExecOpenOptions::default(),
+            &profile.library_sha256,
         )?;
         let initial = initialization
             .verify(&config.genesis, &runtime)?
@@ -80,8 +93,22 @@ impl ExecutionFollower {
         } else {
             OpenMode::CreateNew
         };
-        let schedule =
-            native_business_schedule(&config, StartMode::Existing, &template, &validators)?;
+        let schedule = config
+            .business_activation
+            .as_ref()
+            .map(|activation| {
+                BusinessSchedule::verify_for_execution_follower(
+                    activation,
+                    &template,
+                    &config.genesis.policy,
+                    &validators,
+                )
+            })
+            .transpose()?;
+        let private_payment_profile = config
+            .business_activation
+            .as_ref()
+            .and_then(|activation| activation.private_payment_profile.clone());
         let cache_root = chain.root.join("state-nodes");
         let cache = StateCache::open(cache_root.clone())?;
         for (hash, bytes) in initial.nodes() {
@@ -90,14 +117,31 @@ impl ExecutionFollower {
         let mut pipeline =
             CandidatePipeline::start_with_initial_state(pipeline_config(&config), mode, initial)?;
         pipeline.origin_trust = registration_origin_trust(&config, &template, &validators);
+        let local_rows = std::env::var_os("NOVOVM_LOCAL_FINALIZED_ROW_ARCHIVE")
+            .map(PathBuf::from)
+            .map(|directory| {
+                ensure!(
+                    directory.is_absolute() && directory.is_dir(),
+                    "local finalized row archive must be an absolute directory"
+                );
+                directory
+                    .canonicalize()
+                    .context("resolve local finalized row archive")
+            })
+            .transpose()?;
         Ok(Self {
             pipeline: Arc::new(pipeline),
             policy: config.genesis.policy,
             limits: native_decode_limits(config.batch_size, true),
             template,
             schedule,
+            private_payment_profile,
+            runtime: Arc::new(runtime),
+            library_sha256: profile.library_sha256.to_ascii_lowercase(),
             timestamp: config.genesis.timestamp_unix_ms,
             cache_root,
+            local_rows,
+            pending_body: None,
             tip: anchor,
         })
     }
@@ -107,7 +151,7 @@ impl ExecutionFollower {
     pub(super) async fn next(
         &mut self,
         chain: &VerifiedHeaders,
-        session: &mut QuerySession<'_>,
+        session: Option<&mut QuerySession<'_>>,
     ) -> Result<Option<(ParentPoint, bool)>> {
         if self.tip == chain.tip {
             return Ok(None);
@@ -144,15 +188,20 @@ impl ExecutionFollower {
         );
         let timestamp = context.timestamp_unix_ms;
         let point = header.point();
-        let candidate_id = header.candidate_id();
-        let pipeline = self.pipeline.clone();
-        let stored = tokio::task::spawn_blocking(move || {
-            pipeline
-                .try_recover_consensus_candidate(candidate_id)?
-                .context("execution archive reader is busy")?
-                .wait()
-        })
-        .await??;
+        let private_payment = is_payment_profile(context);
+        let (header, stored) = {
+            let pipeline = self.pipeline.clone();
+            tokio::task::spawn_blocking(move || {
+                let ticket = if private_payment {
+                    pipeline.try_recover_finalized_private_payment(&header)?
+                } else {
+                    pipeline.try_recover_consensus_candidate(header.candidate_id())?
+                };
+                let stored = ticket.context("execution archive reader is busy")?.wait()?;
+                Ok::<_, anyhow::Error>((header, stored))
+            })
+            .await??
+        };
         let recovered = stored.is_some();
         let cache_root = self.cache_root.clone();
         if let Some(stored) = stored {
@@ -166,49 +215,207 @@ impl ExecutionFollower {
             })
             .await??;
         } else {
-            let body = fetch_body(session, height, self.limits.message_bytes).await?;
+            let (limits, verification) = if private_payment {
+                let profile = self
+                    .private_payment_profile
+                    .as_ref()
+                    .context("certified private payment has no approved replay profile")?;
+                let rules = profile
+                    .payment_rules(&self.policy)?
+                    .bind_execution(*header.execution_context())?;
+                (
+                    finalized_header::private_payment_body_limits(),
+                    Some(PrivatePaymentVerification {
+                        rules,
+                        facade: self.runtime.clone(),
+                        library_sha256: self.library_sha256.clone(),
+                    }),
+                )
+            } else {
+                (self.limits, None)
+            };
+            let local = if verification.is_none() && header.transaction_count() == 1 {
+                self.local_row(height)?
+            } else {
+                None
+            };
+            let local_row = local.is_some();
+            let body = match (local, session) {
+                (Some(bytes), _) => bytes,
+                (None, Some(session)) => {
+                    self.fetch_body(session, height, limits.message_bytes)
+                        .await?
+                }
+                (None, None) => return Ok(None),
+            };
             let pipeline = self.pipeline.clone();
             let policy = self.policy.clone();
-            let limits = self.limits;
             tokio::task::spawn_blocking(move || {
-                execute_body(&pipeline, header, &body, limits, &policy, cache_root)
+                let request = match verification {
+                    Some(verification) => {
+                        let rows = finalized_header::decode_private_payment_body(&header, &body)?;
+                        BatchRequest::from_certified_private_payment(
+                            rows,
+                            policy,
+                            verification,
+                            header,
+                        )?
+                    }
+                    None if local_row => {
+                        let message = transport::Message::Body {
+                            context: *header.execution_context(),
+                            raw_transactions: vec![body],
+                        };
+                        transport::candidate_request(&message, &policy)?
+                            .require_certified_replay(header)?
+                    }
+                    None => ordinary_replay_request(header, &body, limits, &policy)?,
+                };
+                execute_request(&pipeline, request, cache_root)
             })
             .await??;
         }
         self.tip = point;
         self.timestamp = timestamp;
+        self.pending_body = None;
         Ok(Some((point, recovered)))
     }
-}
 
-async fn fetch_body(
-    session: &mut QuerySession<'_>,
-    height: u64,
-    maximum: usize,
-) -> Result<Vec<u8>> {
-    let mut deadline = query_deadline();
-    let mut download = Download::body(height, maximum);
-    loop {
-        let answer = session.query_until(download.selector()?, deadline).await?;
-        if matches!(answer, Answer::Error(QueryError::Busy)) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        } else {
-            deadline = query_deadline();
+    fn local_row(&self, height: u64) -> Result<Option<Vec<u8>>> {
+        let Some(directory) = &self.local_rows else {
+            return Ok(None);
+        };
+        let path = directory.join(format!("{height:020}.row"));
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("inspect local finalized row"),
+        };
+        let limit = u64::try_from(self.limits.transaction_bytes)?;
+        ensure!(
+            metadata.is_file() && metadata.len() > 0 && metadata.len() <= limit,
+            "invalid local finalized row"
+        );
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(limit + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            u64::try_from(bytes.len())? == metadata.len(),
+            "local finalized row changed while reading"
+        );
+        Ok(Some(bytes))
+    }
+
+    async fn fetch_body(
+        &mut self,
+        session: &mut QuerySession<'_>,
+        height: u64,
+        maximum: usize,
+    ) -> Result<Vec<u8>> {
+        if self
+            .pending_body
+            .as_ref()
+            .is_none_or(|(pending, _)| *pending != height)
+        {
+            self.pending_body = Some((height, Download::body(height, maximum)));
         }
-        if let Some(bytes) = download.accept(answer)? {
-            return Ok(bytes);
+        let (_, download) = self
+            .pending_body
+            .as_mut()
+            .context("missing body download")?;
+        let mut deadline = query_deadline();
+        loop {
+            let answer = session
+                .query_until(download.selector()?, deadline)
+                .await
+                .map_err(|source| BodySourceUnavailable {
+                    height,
+                    offset: download.offset(),
+                    source,
+                })?;
+            if matches!(answer, Answer::Error(QueryError::Busy)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            let answer = if matches!(answer, Answer::Error(QueryError::Unavailable))
+                && download.offset() > 0
+            {
+                // An authenticated source may serve a different canonical transport encoding.
+                // Keep the partial body unless this source actually returns a fresh first chunk.
+                let empty = Download::body(height, maximum);
+                let first = session
+                    .query_until(empty.selector()?, deadline)
+                    .await
+                    .map_err(|source| BodySourceUnavailable {
+                        height,
+                        offset: download.offset(),
+                        source,
+                    })?;
+                if matches!(first, Answer::FinalizedBody(_)) {
+                    *download = empty;
+                }
+                first
+            } else {
+                answer
+            };
+            if matches!(answer, Answer::Error(_)) {
+                return Err(BodySourceUnavailable {
+                    height,
+                    offset: download.offset(),
+                    source: anyhow::anyhow!(
+                        "authenticated peer did not provide the finalized body"
+                    ),
+                }
+                .into());
+            }
+            deadline = query_deadline();
+            match download.accept(answer) {
+                Ok(Some(bytes)) => {
+                    self.pending_body = None;
+                    return Ok(bytes);
+                }
+                Ok(None) => {}
+                Err(source) => {
+                    let offset = download.offset();
+                    *download = Download::body(height, maximum);
+                    return Err(BodySourceUnavailable {
+                        height,
+                        offset,
+                        source,
+                    }
+                    .into());
+                }
+            }
         }
     }
 }
 
-fn execute_body(
-    pipeline: &CandidatePipeline,
+#[derive(Debug)]
+pub(super) struct BodySourceUnavailable {
+    pub(super) height: u64,
+    pub(super) offset: usize,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for BodySourceUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "finalized body unavailable at height {} offset {}: {}",
+            self.height, self.offset, self.source
+        )
+    }
+}
+
+impl std::error::Error for BodySourceUnavailable {}
+
+fn ordinary_replay_request(
     header: VerifiedHeader,
     bytes: &[u8],
     limits: transport::DecodeLimits,
     policy: &crate::native_pipeline::business::direct_nov_fee::DirectNovFeePolicy,
-    cache_root: PathBuf,
-) -> Result<()> {
+) -> Result<BatchRequest> {
     let message = transport::decode(bytes, limits)?;
     let (context, count) = match &message {
         transport::Message::Body {
@@ -224,8 +431,14 @@ fn execute_body(
             && u64::try_from(count)? == header.transaction_count(),
         "downloaded body context or transaction count differs from the certified block"
     );
-    let request =
-        transport::candidate_request(&message, policy)?.require_certified_replay(header)?;
+    transport::candidate_request(&message, policy)?.require_certified_replay(header)
+}
+
+fn execute_request(
+    pipeline: &CandidatePipeline,
+    request: BatchRequest,
+    cache_root: PathBuf,
+) -> Result<()> {
     let Submission::Accepted(ticket) = pipeline.try_submit(request)? else {
         anyhow::bail!("local execution owner is busy");
     };

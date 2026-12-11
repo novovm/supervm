@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 $windowsPackage = $Target -eq 'x86_64-pc-windows-msvc'
 $platform = if ($windowsPackage) { 'windows' } else { 'linux' }
 $platformId = "$platform-x86_64"
+$expectedBinaryCount = if ($windowsPackage) { 11 } else { 10 }
 $coreName = if ($windowsPackage) { 'aoem_ffi.dll' } else { 'libaoem_ffi.so' }
 $binarySuffix = if ($windowsPackage) { '.exe' } else { '' }
 $source = (Resolve-Path (Join-Path $PSScriptRoot '../novovm-package-product-linux.ps1')).Path
@@ -56,7 +57,15 @@ $artifactBytes = if ($windowsPackage) {
 $coreSha = (Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash.ToLowerInvariant()
 $aoemPlatformRoot = Join-Path $fixture "aoem/$platform"
 $aoemPlatformManifest = Join-Path $aoemPlatformRoot 'manifest.json'
-[IO.File]::WriteAllText($aoemPlatformManifest, (@{profile='fullmax';platform=$platform} | ConvertTo-Json))
+$aoemSourceCommit = 'abcdef0123456789abcdef0123456789abcdef01'
+$aoemLockSha256 = 'd' * 64
+[IO.File]::WriteAllText($aoemPlatformManifest, (@{
+  profile='fullmax'; platform=$platform; source_commit=$aoemSourceCommit
+  source=@{commit=$aoemSourceCommit;dirty=$false}; cargo_lock_sha256=$aoemLockSha256
+  proof_scope='native-uca-v1'; sample_signing_providers_included=$false
+} | ConvertTo-Json))
+$novovmLock = Join-Path $fixture 'Cargo.lock'
+[IO.File]::WriteAllText($novovmLock, 'version = 4')
 $aoemPlatformManifestSha = (Get-FileHash -LiteralPath $aoemPlatformManifest).Hash.ToLowerInvariant()
 [IO.File]::WriteAllLines((Join-Path $aoemPlatformRoot 'CHECKSUMS.sha256'),
   [string[]]@("$coreSha  core/bin/$coreName", "$aoemPlatformManifestSha  manifest.json"))
@@ -83,7 +92,7 @@ function rustup {
 function cargo {
   $global:LASTEXITCODE = 0
   if ($args[0] -eq 'metadata') {
-    @{packages=@(@('novovm-node', 'novovm-relay', 'novovmctl') | ForEach-Object {
+    @{packages=@(@('novovm-node', 'novovm-relay', 'novovmctl', 'novovm-exec') | ForEach-Object {
       @{name=$_;id="path+file://fixture#$_@0.1.0"}
     })} | ConvertTo-Json -Depth 4 -Compress
     return
@@ -210,16 +219,76 @@ finally { [IO.File]::WriteAllBytes($core, $artifactBytes) }
 if ($fixtureState.buildCalls -ne 0) { throw 'Invalid AOEM inventory must stop packaging before Cargo' }
 $unlistedShared = 'aoem/config/private-fixture.key'
 [IO.File]::WriteAllText((Join-Path $fixture $unlistedShared), 'unlisted synthetic configuration fixture')
-& $packager -Target $Target
+$beforeReleaseBuild = $fixtureState.buildCalls
+foreach ($pins in @(
+    @{ReleaseCommit = ('f' * 40); ReleaseAoemCommit = $aoemSourceCommit},
+    @{ReleaseCommit = $fixtureState.commit; ReleaseAoemCommit = ('f' * 40)}
+)) {
+  $rejected = $false
+  try { & $packager -Target $Target @pins } catch {
+    if ($_.Exception.Message -notlike '*pinned release commit*') { throw }
+    $rejected = $true
+  }
+  if (!$rejected -or $fixtureState.buildCalls -ne $beforeReleaseBuild) {
+    throw 'A cross-source release must be rejected before Cargo runs.'
+  }
+}
+$inventoryPath = Join-Path $aoemPlatformRoot 'CHECKSUMS.sha256'
+$cleanManifest = [IO.File]::ReadAllBytes($aoemPlatformManifest)
+$cleanInventory = [IO.File]::ReadAllBytes($inventoryPath)
+$dirtySource = [Text.Encoding]::UTF8.GetString($cleanManifest) | ConvertFrom-Json -AsHashtable
+$dirtySource.source.dirty = $true
+$rejected = $false
+try {
+  [IO.File]::WriteAllText($aoemPlatformManifest, ($dirtySource | ConvertTo-Json))
+  $dirtyPin = (Get-FileHash $aoemPlatformManifest).Hash.ToLowerInvariant()
+  [IO.File]::WriteAllLines($inventoryPath, [string[]]@("$coreSha  core/bin/$coreName", "$dirtyPin  manifest.json"))
+  & $packager -Target $Target -ReleaseCommit $fixtureState.commit -ReleaseAoemCommit $aoemSourceCommit
+} catch {
+  if ($_.Exception.Message -notlike '*record a clean source and lockfile*') { throw }
+  $rejected = $true
+} finally {
+  [IO.File]::WriteAllBytes($aoemPlatformManifest, $cleanManifest)
+  [IO.File]::WriteAllBytes($inventoryPath, $cleanInventory)
+}
+if (!$rejected -or $fixtureState.buildCalls -ne $beforeReleaseBuild) {
+  throw 'A dirty AOEM release source must be rejected even if the inventory matches.'
+}
+$oldScope = [Text.Encoding]::UTF8.GetString($cleanManifest) | ConvertFrom-Json -AsHashtable
+$oldScope.Remove('proof_scope')
+$rejected = $false
+try {
+  [IO.File]::WriteAllText($aoemPlatformManifest, ($oldScope | ConvertTo-Json))
+  $oldPin = (Get-FileHash $aoemPlatformManifest).Hash.ToLowerInvariant()
+  [IO.File]::WriteAllLines($inventoryPath, [string[]]@("$coreSha  core/bin/$coreName", "$oldPin  manifest.json"))
+  & $packager -Target $Target -ReleaseCommit $fixtureState.commit -ReleaseAoemCommit $aoemSourceCommit
+} catch {
+  if ($_.Exception.Message -notlike '*production native UCA proof and signing scope*') { throw }
+  $rejected = $true
+} finally {
+  [IO.File]::WriteAllBytes($aoemPlatformManifest, $cleanManifest)
+  [IO.File]::WriteAllBytes($inventoryPath, $cleanInventory)
+}
+if (!$rejected -or $fixtureState.buildCalls -ne $beforeReleaseBuild) {
+  throw 'The old AOEM scope must be rejected even if the inventory and source pins match.'
+}
+& $packager -Target $Target -ReleaseCommit $fixtureState.commit -ReleaseAoemCommit $aoemSourceCommit
 $output = Join-Path $fixture "artifacts/product-overlay/$platform-x86_64"
 if (Test-Path -LiteralPath (Join-Path $output $unlistedShared)) {
   throw 'Packaging included a file outside the approved shared AOEM configuration'
 }
 Write-Output "PASS: $Target rejects unlisted platform files and edited AOEM bytes and copies only approved shared configuration"
 $manifest = Get-Content -LiteralPath (Join-Path $output 'release-manifest.json') -Raw | ConvertFrom-Json
-if ($manifest.git_commit -ne $fixtureState.commit -or $fixtureState.buildCalls -ne 10 -or
+if ($manifest.git_commit -ne $fixtureState.commit -or $fixtureState.buildCalls -ne $expectedBinaryCount -or
     $manifest.aoem_runtime.sha256 -ne $coreSha -or $manifest.native_release_http_listener -ne $false) {
   throw 'Package manifest, build count or native boundary differs from inputs'
+}
+if ($manifest.release_source.novovm_commit -cne $fixtureState.commit -or
+    $manifest.release_source.aoem_commit -cne $aoemSourceCommit -or
+    $manifest.release_source.novovm_cargo_lock_sha256 -ne (Get-FileHash $novovmLock).Hash -or
+    $manifest.release_source.aoem_cargo_lock_sha256 -cne $aoemLockSha256 -or
+    $manifest.release_source.aoem_platform_inventory_sha256 -ne (Get-FileHash (Join-Path $aoemPlatformRoot 'CHECKSUMS.sha256')).Hash) {
+  throw 'Strict release manifest must bind both source commits, lockfiles and the validated AOEM inventory.'
 }
 if ($fixtureState.qualificationCalls -ne 1 -or !$manifest.aoem_runtime.verification_qualified -or
     $manifest.aoem_runtime.verification_qualification_scope -ne 'ml-dsa-65-native-verification-owner' -or
@@ -238,7 +307,7 @@ if ($windowsPackage -and [IO.Path]::DirectorySeparatorChar -eq '\' -and
   throw 'Windows assembly must exercise the real Rust extended canonical path report'
 }
 $expectedScope = if ($windowsPackage) { 'novovm_unified_windows_release_v1' } else { 'novovm_unified_linux_release_v3' }
-if ($manifest.scope -ne $expectedScope -or $manifest.target -ne $Target -or $manifest.build_contracts.Count -ne 10 -or
+if ($manifest.scope -ne $expectedScope -or $manifest.target -ne $Target -or $manifest.build_contracts.Count -ne $expectedBinaryCount -or
     $manifest.deployment.auto_start -ne $false -or $manifest.deployment.new_chain_created -ne $false -or
     $manifest.deployment.existing_services_modified -ne $false -or $manifest.deployment.services_configured -ne $false -or
     $manifest.capabilities.service_settlement_to_provider_uca -ne 'unavailable' -or
@@ -296,6 +365,7 @@ foreach ($file in @(Get-ChildItem (Join-Path $output 'config') -File -Recurse) +
   if ([IO.File]::ReadAllText($file.FullName).Contains("`r")) { throw 'Linux template contains CR' }
 }
 if (!(Test-Path (Join-Path $output "bin/novovm-native-client$binarySuffix"))) { throw 'Native client missing' }
+if ($windowsPackage -and !(Test-Path (Join-Path $output 'bin/novovm-uca-signer.exe'))) { throw 'Windows isolated UCA signer missing' }
 $managerConfig = Get-Content -LiteralPath (Join-Path $output 'config/unified-node.json.example') -Raw | ConvertFrom-Json
 if ($managerConfig.schema_version -ne 1 -or $managerConfig.services.Count -ne 0 -or
     $managerConfig.expected_release_manifest_sha256 -notlike 'REVIEW_*') {
@@ -540,6 +610,16 @@ if ($windowsPackage) {
   [IO.File]::WriteAllText($profileFile, ($discoveryConfig | ConvertTo-Json -Depth 6))
   $profilePin = (Get-FileHash -LiteralPath $profileFile).Hash.ToLowerInvariant()
   $bundledName = 'artifacts/product-overlay/windows-client-bundled'
+  $acodeName = 'artifacts/product-overlay/windows-acode-client'
+  & $packager -Target $Target -PackageDir $acodeName -WindowsClientProfile $profileFile `
+    -WindowsClientProfileSha256 $profilePin -WindowsAcodeClientOnly
+  $acodeRoot = Join-Path $fixture $acodeName
+  $acodeManifest = Get-Content -LiteralPath (Join-Path $acodeRoot 'release-manifest.json') -Raw | ConvertFrom-Json
+  $acodeSigner = @($acodeManifest.artifacts | Where-Object path -ceq 'bin/novovm-uca-signer.exe')
+  if ($acodeManifest.scope -ne 'novovm_windows_acode_client_v1' -or $acodeSigner.Count -ne 1 -or
+      $acodeSigner[0].sha256 -ne (Get-FileHash (Join-Path $acodeRoot 'bin/novovm-uca-signer.exe')).Hash) {
+    throw 'The Windows Acode Client package must carry a pinned isolated UCA signer'
+  }
   try {
     & $packager -Target $Target -PackageDir $bundledName -WindowsClientProfile $profileFile -WindowsClientProfileSha256 ('0' * 64)
     throw 'Assembly accepted a wrong issuer profile digest'
@@ -767,4 +847,4 @@ if ($fixtureState.buildCalls -ne $buildCallsBefore -or (Test-Path -LiteralPath (
   throw 'Invalid base issuance invoked Cargo or published a release'
 }
 Write-Output "PASS: $Target base issuance rejects altered manifest, wrong target and edited payload before build or publication"
-Write-Output "PASS: original unified assembly (10 binary contracts), verification-only runtime preflight plus 7 failure propagation cases, manifest, checksums, original resources, unconfigured management, explicit duplex default, WSS-mainchain retirement and changed-hardlink rejection. Synthetic artifacts only; retained: $fixture"
+Write-Output "PASS: original unified assembly ($expectedBinaryCount binary contracts), verification-only runtime preflight plus 7 failure propagation cases, manifest, checksums, original resources, unconfigured management, explicit duplex default, WSS-mainchain retirement and changed-hardlink rejection. Synthetic artifacts only; retained: $fixture"

@@ -25,7 +25,7 @@ pub struct TimingV1 {
 }
 
 fn add(value: &AtomicU64, amount: u64) {
-    let _ = value.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+    let _ = value.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
         Some(old.saturating_add(amount))
     });
 }

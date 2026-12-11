@@ -65,7 +65,7 @@ pub(crate) fn declarations(
     Ok(access)
 }
 
-pub(super) fn read_with(
+pub(crate) fn read_with(
     mut read_value: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
     prefix: &[u8],
     max_bytes: usize,

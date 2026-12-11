@@ -49,13 +49,19 @@ fn application_input(message: &transport::Message) -> bool {
         transport::Message::Transactions {
             raw_transactions, ..
         } => {
+            // The live application owner does not admit private spends until
+            // the certified private payment rules are connected to proposal intake.
+            if raw_transactions.first().is_some_and(|raw| {
+                novovm_protocol::private_nov::PrivateNovTransactionV1::has_wire_tag(raw)
+            }) {
+                return false;
+            }
             if raw_transactions
                 .first()
                 .is_some_and(|raw| raw.starts_with(b"NUIR"))
             {
                 return raw_transactions.iter().all(|raw| {
-                    novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(raw)
-                        .is_ok()
+                    novovm_protocol::uca_enrollment::decode_registration_intake(raw).is_ok()
                 });
             }
             !raw_transactions.is_empty()

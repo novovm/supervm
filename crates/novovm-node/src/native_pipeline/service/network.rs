@@ -17,6 +17,7 @@ use novovm_network::{
         endpoint::NativeEndpoint, NovoRudpTransportFrameKindV0 as Kind,
         NovoRudpTransportFrameV0 as Frame,
     },
+    opaque_rendezvous::RENDEZVOUS_MAX_TTL_V1,
     product_directory::{
         sign_relay_record_v1, validate_relay_record_v1, PeerSignedRelayRecordV1,
         RelayCandidatePoolConfigV1, RelayCandidatePoolV1, RelayEndpointV1,
@@ -31,27 +32,47 @@ mod discovery;
 mod discovery_bootstrap;
 #[cfg(test)]
 pub(in crate::native_pipeline::service) use discovery::test_slow_cached_receipt;
+#[cfg(test)]
+pub(in crate::native_pipeline::service) use discovery::validated_uca_node_locator;
+pub(crate) use discovery::ReadRoute;
 pub use discovery::{
+    write_economic_genesis_discovery_profile,
     check_installed_profile, discover_existing_verified_receipt_at, discover_installed,
-    discover_installed_from_profile, discover_verified_receipt, discover_verified_receipt_at,
-    discover_verified_receipt_from_profile, export_activation_parent,
+    discover_installed_from_profile, discover_uca_command_routes, discover_verified_receipt,
+    discover_verified_receipt_at, discover_verified_receipt_from_profile, export_activation_parent,
     export_discovered_receipt_proof, follow_and_serve_installed_state, follow_installed_execution,
     follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
-    run_installed_public_read_archive, run_installed_public_read_snapshot,
-    serve_installed_public_read_snapshot, serve_installed_read_snapshot, sync_installed_chain,
-    sync_installed_chain_with_identity, sync_installed_state, uca_number_proof,
-    verify_installed_receipt_proof, verify_installed_uca_authority, verify_installed_uca_execution,
+    run_installed_native_locator_publisher, run_installed_native_uca_locator_publisher,
+    run_installed_public_read_archive,
+    run_installed_public_read_snapshot, run_installed_uca_application,
+    run_installed_uca_registration, serve_installed_public_read_snapshot,
+    serve_installed_read_snapshot, sync_installed_chain, sync_installed_chain_with_identity,
+    sync_installed_state, sync_installed_state_with_identity, uca_number_proof,
+    verify_installed_receipt_proof, verify_installed_registration_evidence,
+    verify_installed_uca_authority, verify_installed_uca_execution,
     verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
-    ReceiptLocation, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
+    ReceiptLocation, UcaAuthorityReviewV1, VerifiedEnrollmentVoucher, VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics, NativeNodeEnrollment, NativeNodeEnrollmentCustody, NativeNodeEnrollmentMode, ResolvedReceivingV2, ResolvedUcaAddressV2, VerifiedPaidReceiving,
+    MAX_UCA_AUTHORITY_PROOF_BYTES,
+};
+pub use discovery::{
+    replay_discovered_private_payment_body, replay_installed_private_payment_body,
+    verify_installed_private_payment_archive, CertifiedNovRecipientAuthority,
+    CertifiedNovSpendPaths, InstalledNovRecipientState, PreparedPrivatePaymentProposal,
 };
 #[cfg(any(windows, target_os = "linux"))]
 pub use discovery_bootstrap::run_discovery_bootstrap;
 mod observation;
 mod probe;
 mod query_carrier;
+mod uca_write;
+pub(crate) use uca_write::{Command as UcaCarrierCommand, Outcome as UcaCarrierOutcome, may_submit as uca_carrier_may_submit};
 #[cfg(test)]
 pub(super) use query_carrier::test_same_identity_reconnect;
+#[cfg(feature = "iroh-transport")]
+pub(crate) use query_carrier::{connect_route, connect_route_observed, QuerySession};
 mod relay;
+#[cfg(test)]
+pub(in crate::native_pipeline::service) use discovery::assert_resident_uca_publication;
 use discovery::Discovery;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -77,6 +98,21 @@ const DISCOVERY_ENTRY: &[u8; 8] = novovm_network::discovery_control::NATIVE_DISC
 const RELAY_BYTES_PER_MINUTE: u64 =
     novovm_network::discovery_control::NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE;
 
+// Sign and retry well inside the directory lease. An identical revision
+// cannot extend the lease, even while its signed record is still valid.
+const LOCATOR_PUBLICATION_INTERVAL: Duration =
+    Duration::from_secs(RENDEZVOUS_MAX_TTL_V1.as_secs() / 3);
+
+fn native_locator_renewal(protocol: [u8; 32], publishes_public_read: bool) -> Duration {
+    if super::config::is_economic_genesis_protocol(protocol) {
+        LOCATOR_PUBLICATION_INTERVAL
+    } else if publishes_public_read {
+        RENDEZVOUS_MAX_TTL_V1 / 2
+    } else {
+        Duration::from_secs(40)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -101,6 +137,12 @@ pub struct Config {
     /// Locally selected bootstrap coordinates; they grant no consensus rights.
     #[serde(default)]
     pub discovery_seeds: Vec<PathBuf>,
+    /// Permanent owner enrollment for publication through this carrier.
+    #[serde(default)]
+    pub uca_number: Option<String>,
+    /// Restricted UCA V2 startup before the owner has a finalized enrollment.
+    #[serde(default)]
+    pub uca_bootstrap_only: bool,
     /// Publish the original native query socket's concrete bound address.
     #[serde(default)]
     pub publish_native_query_address: bool,
@@ -175,6 +217,43 @@ impl Config {
         );
         Ok(config)
     }
+    pub fn validate_node_identity(&self, protocol: [u8; 32]) -> Result<()> {
+        self.publication_uca(protocol).map(|_| ())
+    }
+
+    pub(super) fn publication_uca(
+        &self,
+        protocol: [u8; 32],
+    ) -> Result<Option<novovm_protocol::uca_number::ProofPositionV2>> {
+        use novovm_protocol::uca_number::ProofPositionV2;
+        let economic = super::config::is_economic_genesis_protocol(protocol);
+        let requires_uca = protocol == super::config::phone_recovery_genesis_protocol_commitment();
+        if self.uca_bootstrap_only {
+            ensure!(
+                requires_uca && self.uca_number.is_none() && !self.relay_forwarding
+                    && self.probe_control_file.is_none(),
+                "UCA bootstrap cannot mix with a node identity, relay forwarding or diagnostic service"
+            );
+            return Ok(None);
+        }
+        let Some(number) = &self.uca_number else {
+            ensure!(
+                !requires_uca,
+                "a V14 UCA node needs its UCA number or explicit bootstrap-only configuration"
+            );
+            return Ok(None);
+        };
+        let position: ProofPositionV2 = number.parse()?;
+        ensure!(
+            self.discovery && !self.discovery_seeds.is_empty()
+                && economic
+                && position.proof_index == ProofPositionV2::IDENTITY
+                && position.block_height != 0,
+            "UCA locator requires the economic genesis, an identity number and discovery sources"
+        );
+        Ok(Some(position))
+    }
+
     fn carrier(&self) -> Result<IrohConfigV1> {
         IrohConfigV1::new(&self.relays, self.nameserver)?.with_bind_address(self.bind_address)
     }
@@ -280,6 +359,7 @@ pub struct Driver {
     views: Arc<Mutex<Vec<PeerView>>>,
     connected: mpsc::Receiver<Connected>,
     queries: mpsc::Receiver<query_carrier::Read>,
+    uca_writes: mpsc::Receiver<uca_write::Command>,
     stop: Arc<AtomicBool>,
     started: Instant,
     config: Config,
@@ -287,6 +367,8 @@ pub struct Driver {
     closed: bool,
     finished: bool,
     activated: bool,
+    allow_transport_scoped_reads: bool,
+    uca_finality: tokio::sync::watch::Sender<Option<(u64, [u8; 32])>>,
     failures: Arc<NetworkFailures>,
     resources: Arc<ServiceConcurrencyV1>,
 }
@@ -320,6 +402,12 @@ impl Driver {
             node.template.genesis_config_commitment,
             node.template.protocol_commitment,
         );
+        if let Some(mode) = node.v14_node_startup {
+            ensure!(
+                config.publication_uca(pins.2)? == mode.address(),
+                "V14 NOVONET configuration differs from the validated resident startup identity"
+            );
+        }
         if config.probe_control_file.is_some() {
             node.controller.enable_network_probe(Instant::now());
         }
@@ -367,6 +455,7 @@ impl Driver {
                     || keys.len() == config.peer_records.len()),
             "NOVONET peer inventory"
         );
+        config.publication_uca(pins.2)?;
         let started = Instant::now();
         let views = Arc::new(Mutex::new(vec![
             PeerView {
@@ -383,9 +472,13 @@ impl Driver {
         // One result per configured connection, not a business/data send queue.
         let (sender, connected) = mpsc::sync_channel(keys.len());
         let (requests, queries) = mpsc::sync_channel(1);
+        let (uca_write_tx, uca_writes) = mpsc::sync_channel(resources.snapshot().inbound_connections());
+        let uca_writer = (queries_enabled && super::config::is_economic_genesis_protocol(pins.2))
+            .then(|| uca_write::Ingress { writes: uca_write_tx, resources: resources.clone() });
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        let (uca_finality, uca_finality_reader) = tokio::sync::watch::channel(None);
         let work = Box::pin(run(
             config.clone(),
             identity,
@@ -398,6 +491,7 @@ impl Driver {
                 slot: queries_enabled.then(|| Arc::new(query_carrier::QuerySlot::default())),
                 peers: query_peers,
                 uca_admission: None,
+                uca_writer,
             },
             stop.clone(),
             failures.clone(),
@@ -405,6 +499,7 @@ impl Driver {
             diagnostic.clone(),
             resources.clone(),
             query_address,
+            uca_finality_reader,
         ));
         let next_udp_probe = vec![
             started;
@@ -421,6 +516,7 @@ impl Driver {
             views,
             connected,
             queries,
+            uca_writes,
             stop,
             started,
             config,
@@ -428,6 +524,8 @@ impl Driver {
             closed: false,
             finished: false,
             activated: false,
+            allow_transport_scoped_reads: pins.2 != super::config::phone_recovery_genesis_protocol_commitment(),
+            uca_finality,
             failures,
             resources,
         })
@@ -438,15 +536,36 @@ impl Driver {
         now: Instant,
     ) -> Result<()> {
         self.step(&mut product.node.controller, now)?;
+        if let Ok(command) = self.uca_writes.try_recv() {
+            product.handle_uca_carrier_command(command, now)?;
+        }
         if let Ok(read) = self.queries.try_recv() {
             if !read.answer.is_closed() {
-                let answer = product.answer_carrier_query(&read.request.query, now)?;
+                let answer = if read.locator_authority {
+                    product.answer_locator_authority_query(&read.request.query, now)?
+                } else {
+                    // V2 transport-only streams support discovery and public synchronization.
+                    // A transport key alone cannot turn them into a scoped service session.
+                    let scoped_peer = read.peer_id.as_deref().filter(|_| self.allow_transport_scoped_reads);
+                    product.answer_carrier_query(&read.request.query, scoped_peer, now)?
+                };
                 let _ = read.answer.send(answer);
             }
         }
         Ok(())
     }
     pub fn step(&mut self, node: &mut NativeLifecycle, now: Instant) -> Result<()> {
+        let certified = (!node.is_recovering()).then(|| {
+            let parent = node.parent();
+            (parent.height, parent.state_root)
+        });
+        self.uca_finality.send_if_modified(|known| {
+            if *known == certified {
+                return false;
+            }
+            *known = certified;
+            true
+        });
         if let Some(control) = &mut self.probe_control {
             node.enable_network_probe(now);
             if let Some(command) = self
@@ -638,6 +757,7 @@ async fn run(
     diagnostic: diagnostic::Shared,
     resources: Arc<ServiceConcurrencyV1>,
     query_address: Option<SocketAddr>,
+    uca_finality: tokio::sync::watch::Receiver<Option<(u64, [u8; 32])>>,
 ) -> Result<()> {
     let check_stop = stop.clone();
     let mut carrier = config
@@ -679,7 +799,22 @@ async fn run(
             },
             move |scope| {
                 Box::pin(async move {
-                    serve(
+                    let address = config.publication_uca(pins.2)?.filter(|_| {
+                        config.relay_forwarding
+                            && pins.2 == super::config::phone_recovery_genesis_protocol_commitment()
+                    });
+                    let (verdict, relay_checked) = tokio::sync::watch::channel(None);
+                    let authorization = relay::watch_local_uca(
+                        address,
+                        pins,
+                        identity.public_key().to_vec(),
+                        queries.clone(),
+                        uca_finality.clone(),
+                        verdict,
+                    );
+                    tokio::select! {
+                        result = authorization => result,
+                        result = serve(
                         scope,
                         &config,
                         &identity,
@@ -693,8 +828,10 @@ async fn run(
                         observer,
                         diagnostic,
                         query_address,
-                    )
-                    .await
+                        uca_finality,
+                        relay_checked,
+                        ) => result,
+                    }
                 })
             },
         )
@@ -747,6 +884,8 @@ async fn serve<'a>(
     observer: Option<Arc<NativeTransferDiagnosticsV1>>,
     diagnostic: diagnostic::Shared,
     query_address: Option<SocketAddr>,
+    uca_finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+    relay_checked: tokio::sync::watch::Receiver<Option<relay::LocalUcaVerdict>>,
 ) -> Result<()> {
     // An isolated acceptance copy may serve an unregistered device while
     // keeping the test data restricted to that device's direct LAN path.
@@ -757,6 +896,8 @@ async fn serve<'a>(
     let resources = scope
         .service_concurrency()
         .context("native Carrier resource owner missing")?;
+    let local_uca = config.publication_uca(pins.2)?
+        .filter(|_| pins.2 == super::config::phone_recovery_genesis_protocol_commitment());
     let mut books = (0..keys.len())
         .map(|_| None)
         .collect::<Vec<Option<ServiceLeaseBookV1>>>();
@@ -791,10 +932,7 @@ async fn serve<'a>(
     let public_read_kind = config
         .publish_public_read_provider
         .then(|| novovm_network::discovery_control::public_read_locator_id_v1(pins));
-    // The rendezvous store grants each distinct publication up to 30 seconds.
-    // Identical revisions retain their original expiry; issue a fresh sequence
-    // in time for the next ten-second remote publication tick.
-    let renewal = Duration::from_secs(if public_read_kind.is_some() { 15 } else { 40 });
+    let renewal = native_locator_renewal(pins.2, public_read_kind.is_some());
     let mut discovery = config
         .discovery
         .then(|| Discovery::new(scope, config, identity, keys, pins, failures.clone()))
@@ -817,6 +955,8 @@ async fn serve<'a>(
     };
     let mut refresh = Instant::now();
     let mut publish_at = refresh;
+    let mut local_address = scope.service_address()?;
+    let mut address_changed = Box::pin(scope.service_address_changed(&local_address));
     let mut accepting = Box::pin(scope.accept_inbound());
     let mut incoming: Vec<Job<'a>> = Vec::new();
     let mut diagnostic_job: Option<Job<'a>> = None;
@@ -874,6 +1014,7 @@ async fn serve<'a>(
                     if let Some(discovery) = &mut discovery {
                         let public_read = public_read_kind.as_deref().map(sign).transpose()?;
                         discovery.set_local(&record, public_read.as_ref(), now)?;
+                        discovery.authorize_local_uca(&record, queries);
                     }
                     publish_at = now + renewal;
                 } else {
@@ -1149,6 +1290,10 @@ async fn serve<'a>(
                                 budget: hop_budget.clone(),
                                 observer: observer.clone(),
                                 diagnostic: diagnostic.clone(),
+                                local_uca: local_uca.map(|_| relay::LocalUcaAdmission {
+                                    finality: uca_finality.clone(),
+                                    checked: relay_checked.clone(),
+                                }),
                             }),
                         )));
                     }
@@ -1163,7 +1308,19 @@ async fn serve<'a>(
             Poll::Ready(())
         })
         .await;
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        let changed = tokio::select! {
+            update = &mut address_changed => Some(update?),
+            _ = tokio::time::sleep(Duration::from_millis(1)) => None,
+        };
+        if let Some(update) = changed {
+            drop(address_changed);
+            local_address = update;
+            address_changed = Box::pin(scope.service_address_changed(&local_address));
+            // The same owner renews signed coordinates without leaving active
+            // streams or waiting for its normal lease refresh.
+            refresh = Instant::now();
+            publish_at = refresh;
+        }
     }
 }
 
@@ -1224,13 +1381,18 @@ async fn incoming_connection(
         .await;
     }
     if entry == DISCOVERY_ENTRY {
-        return discovery::serve(
+        let authority = discovery::resident_locator_authority(queries, pins);
+        return discovery::serve_with_uca(
             stream,
             identity,
             pins,
             store.context("node discovery disabled")?,
+            authority.as_deref(),
         )
         .await;
+    }
+    if entry == uca_write::ENTRY {
+        return uca_write::accept(stream, identity, pins, queries.uca_writer.context("UCA command carrier disabled")?).await;
     }
     if entry == query_carrier::ENTRY {
         return query_carrier::accept(stream, identity, pins, queries).await;

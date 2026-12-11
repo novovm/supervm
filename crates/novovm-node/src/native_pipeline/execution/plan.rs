@@ -251,6 +251,14 @@ impl BatchPlan {
         }
     }
 
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn into_raw_transactions(self) -> Result<Vec<Vec<u8>>> {
+        let BatchSource::Raw(rows) = self.source else {
+            bail!("batch plan does not own raw transaction rows");
+        };
+        Ok(rows)
+    }
+
     #[cfg(test)]
     pub(crate) fn canonical_transactions_for_test(&self) -> Vec<Vec<u8>> {
         (0..self.transaction_count())
@@ -306,6 +314,15 @@ impl BatchPlan {
             &self.declared_access,
             budget,
         )?;
+        Ok(BoundBatchCapture {
+            plan: self,
+            capture,
+        })
+    }
+
+    pub(crate) fn continue_capture(self, prefix: BulkCapture) -> Result<BoundBatchCapture> {
+        let capture =
+            prefix.extend_completed(self.context.parent_state_root, &self.declared_access)?;
         Ok(BoundBatchCapture {
             plan: self,
             capture,

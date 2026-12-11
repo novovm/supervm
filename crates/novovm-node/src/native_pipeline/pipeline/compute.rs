@@ -6,7 +6,9 @@
 use crate::native_pipeline::business::direct_nov_fee::DirectNovFeePolicy;
 use crate::native_pipeline::business::native_business::{
     Body as NovTransferBody, Captured as NovCapturedInput, Plan as NovTransferPlan,
+    PreparedPrivatePayment, PrivatePaymentVerification,
 };
+use crate::native_pipeline::business::nov_privacy::note_state::PrivateNovBatchStatePlan;
 use crate::native_pipeline::business::nov_transfer_batch::{
     ExecutionObservation, ResidentTransferResources,
 };
@@ -50,9 +52,17 @@ pub(crate) struct ComputeConfig {
 pub(crate) enum CandidateInput {
     Unverified(BatchSource),
     Admitted(super::AdmittedBatch),
-    Uca { source: BatchSource },
-    Application { source: BatchSource },
+    Uca {
+        source: BatchSource,
+    },
+    Application {
+        source: BatchSource,
+    },
     Registration(BatchSource),
+    PrivatePayment {
+        source: BatchSource,
+        verification: Box<PrivatePaymentVerification>,
+    },
 }
 
 impl CandidateInput {
@@ -62,7 +72,8 @@ impl CandidateInput {
             Self::Admitted(batch) => batch.source(),
             Self::Uca { source, .. }
             | Self::Application { source }
-            | Self::Registration(source) => source,
+            | Self::Registration(source)
+            | Self::PrivatePayment { source, .. } => source,
         }
     }
     pub(super) fn ensure_owner(&self, owner: &Arc<()>) -> Result<()> {
@@ -70,7 +81,8 @@ impl CandidateInput {
             Self::Unverified(_)
             | Self::Uca { .. }
             | Self::Application { .. }
-            | Self::Registration(_) => Ok(()),
+            | Self::Registration(_)
+            | Self::PrivatePayment { .. } => Ok(()),
             Self::Admitted(batch) => batch.ensure_owner(owner),
         }
     }
@@ -82,6 +94,7 @@ impl CandidateInput {
             Self::Uca { .. } => anyhow::bail!("raw-only allocation fixture"),
             Self::Application { .. } => anyhow::bail!("typed application input"),
             Self::Registration(_) => anyhow::bail!("typed registration input"),
+            Self::PrivatePayment { .. } => anyhow::bail!("typed private NOV payment input"),
         }
     }
 }
@@ -109,6 +122,7 @@ impl std::ops::DerefMut for CandidateInput {
             Self::Uca { .. } => panic!("typed UCA input is immutable"),
             Self::Application { .. } => panic!("typed application input is immutable"),
             Self::Registration(_) => panic!("typed registration input is immutable"),
+            Self::PrivatePayment { .. } => panic!("typed private NOV payment input is immutable"),
         }
     }
 }
@@ -514,6 +528,27 @@ fn prepare(
     registration_facade: &mut Option<novovm_exec::AoemExecFacade>,
 ) -> Result<NovTransferPlan> {
     domain_matches(config.domain, &request.context)?;
+    if let CandidateInput::PrivatePayment {
+        source,
+        verification,
+    } = request.raw_transactions
+    {
+        let BatchSource::Raw(rows) = source else {
+            anyhow::bail!("private NOV payment requires canonical transaction rows");
+        };
+        let (payments, plan) = PrivateNovBatchStatePlan::new(
+            request.context,
+            rows,
+            config.packet.private_payment_plan(config.plan),
+        )?;
+        return Ok(NovTransferPlan::PrivatePayment(
+            plan,
+            Box::new(PreparedPrivatePayment {
+                payments,
+                verification: *verification,
+            }),
+        ));
+    }
     if let CandidateInput::Registration(BatchSource::Raw(raw)) = request.raw_transactions {
         if registration_facade.is_none() {
             let library = novovm_exec::resident::AoemLibrarySelection::new(
@@ -560,6 +595,9 @@ fn authenticate(
     );
     let batch = match request.raw_transactions {
         CandidateInput::Registration(_) => anyhow::bail!("registration requires a bound context"),
+        CandidateInput::PrivatePayment { .. } => {
+            anyhow::bail!("private NOV payment requires a certified context")
+        }
         CandidateInput::Application { source } => {
             let BatchSource::Raw(raw) = source else {
                 anyhow::bail!("application body requires its own raw command contract");
@@ -939,14 +977,52 @@ fn registration_result(
     })
 }
 
+type PrivatePaymentVerifier = (
+    String,
+    novovm_exec::nov_payment_proof::NovPaymentProofSession,
+);
+
 fn execute(
     session: &mut ComputeSession,
     config: &ComputeConfig,
     input: NovCapturedInput,
+    private_verifier: &mut Option<PrivatePaymentVerifier>,
 ) -> Result<ComputedCandidate> {
     domain_matches(config.domain, input.plan().context())?;
     let rows = input.plan().transaction_count();
     let input = match input {
+        NovCapturedInput::PrivatePayment(input, prepared) => {
+            let PreparedPrivatePayment {
+                payments,
+                verification,
+            } = *prepared;
+            if private_verifier
+                .as_ref()
+                .is_none_or(|(digest, _)| digest != &verification.library_sha256)
+            {
+                let verifier = novovm_exec::nov_payment_proof::NovPaymentProofSession::new(
+                    &verification.facade,
+                )?;
+                *private_verifier = Some((verification.library_sha256, verifier));
+            }
+            let (_, verifier) = private_verifier
+                .as_mut()
+                .context("private NOV verifier unavailable")?;
+            let executed = payments.verify_and_stage_bound(input, verifier, &verification.rules)?;
+            return Ok(ComputedCandidate {
+                packet: PreparedCandidate::from_private_payment_executed(&executed, config.packet)?,
+                observation: ExecutionObservation {
+                    apfl_view_transactions: 0,
+                    components: 1,
+                    credit_only_accounts: 0,
+                    recomputed_transactions: rows,
+                    gpu_rows: 0,
+                    gpu_waves: 0,
+                    peak_callbacks: 1,
+                },
+                seed: None,
+            });
+        }
         NovCapturedInput::Registration(row) => {
             return registration_result(row.execute()?, config, rows)
         }
@@ -1008,6 +1084,7 @@ fn run_owner(
 ) {
     let mut application_facade = None;
     let mut registration_facade = None;
+    let mut private_verifier = None;
     // The required verifier was qualified on this same owner before ready.
     // Reference-only pipelines retain lazy qualification if a test submits UCA.
     while let Ok(queued) = receiver.recv() {
@@ -1112,7 +1189,9 @@ fn run_owner(
                 reply,
             } => {
                 profile::elapsed(profile::Phase::QueueCandidate, queued);
-                let result = lanes::checked(failed, || execute(session, config, *input));
+                let result = lanes::checked(failed, || {
+                    execute(session, config, *input, &mut private_verifier)
+                });
                 let _ = reply.send(result);
             }
             #[cfg(test)]

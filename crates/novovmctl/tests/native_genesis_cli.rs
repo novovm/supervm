@@ -9,7 +9,8 @@ use novovm_node::native_pipeline::service::config::uca_genesis::{
     MAX_INITIAL_GRANTS_PER_ACCOUNT,
 };
 use novovm_node::native_pipeline::service::config::{
-    protocol_commitment, GenesisAllocation, GenesisConfig, GenesisValidator, NativePeerConfig,
+    economic_genesis_protocol_commitment, protocol_commitment, GenesisAllocation, GenesisConfig,
+    GenesisValidator, NativePeerConfig,
     NodeKeyStorage, ResidentConfig, MAX_STARTUP_DOCUMENT_BYTES,
 };
 use novovm_protocol::uca_spend::{spend_key_ref_v1, MLDSA65_PUBLIC_KEY_BYTES};
@@ -237,6 +238,7 @@ fn manifest() -> Result<UcaGenesisManifestV2, Box<dyn Error>> {
             .map(|index| UcaGenesisIdentityV2 {
                 uca_id: format!("uca:isolated-cli-test-{index}"),
                 identity_public_key: vec![index + 41; MLDSA65_PUBLIC_KEY_BYTES],
+                founder_transport_public_key: None,
             })
             .collect(),
         accounts,
@@ -361,6 +363,7 @@ fn maximum_shape_pretty_manifest_uses_text_budget_and_preserves_canonical_bound(
         .map(|(index, account)| UcaGenesisIdentityV2 {
             uca_id: account.uca_id.clone(),
             identity_public_key: metadata_key(5, index),
+            founder_transport_public_key: None,
         })
         .collect();
     let canonical = input.canonical_bytes()?;
@@ -421,6 +424,7 @@ fn maximum_shape_pretty_manifest_uses_text_budget_and_preserves_canonical_bound(
         native_client_limit: 1,
         public_asset_receipt_proofs: false,
         public_finalized_bodies: false,
+        scoped_finalized_body_reads: Default::default(),
         public_state_sync: false,
         learn_authenticated_peer_routes: false,
         novonet_config_file: None,
@@ -1224,6 +1228,11 @@ fn native_protocol_commitment_uses_original_owner_without_runtime_or_state() -> 
     let fixture = Fixture::new("native-protocol-commitment")?;
     let report = data(&fixture.invoke("protocol", &["protocol-commitment".into()])?)?;
     assert_eq!(report["protocol_commitment"], hex(&protocol_commitment()));
+    assert_eq!(
+        report["economic_protocol_commitment"],
+        hex(&economic_genesis_protocol_commitment())
+    );
+    assert_ne!(report["protocol_commitment"], report["economic_protocol_commitment"]);
     assert_eq!(report["observed_only"], true);
     assert_eq!(report["database_created"], false);
     assert_eq!(report["network_opened"], false);

@@ -1,6 +1,11 @@
 //! Read-only private pipe over the original pinned-node native query client.
 use super::*;
+#[cfg(feature = "iroh-transport")]
+#[path = "authority_local.rs"]
+mod authority_local;
 use crate::native_pipeline::consensus::native::NATIVE_QUERY_IDLE_TIMEOUT;
+#[cfg(feature = "iroh-transport")]
+use authority_local::{observe_certified_local, LocalStatePolicy};
 use novovm_protocol::{
     native_query::{ApplicationGrantStateV1, ApplicationGrantViewV1, Status},
     uca_application::ApplicationGrantSelectorV1,
@@ -34,14 +39,72 @@ struct NumberPolicy {
     profile: PathBuf,
     profile_sha256: String,
     proof_directory: PathBuf,
-    max_age_ms: std::num::NonZeroU64,
+    // Accept the old field so existing pinned profiles remain readable.
+    #[serde(default, rename = "max_age_ms")]
+    _legacy_max_age_ms: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NumberedConfig {
+struct AuthorityConfig {
     native: ClientConfig,
-    v8: NumberPolicy,
+    #[serde(default)]
+    v8: Option<NumberPolicy>,
+    #[cfg(feature = "iroh-transport")]
+    #[serde(default)]
+    discovery: Option<novovm_network::discovery_control::NativeLocatorDiscoveryV1>,
+    #[cfg(feature = "iroh-transport")]
+    #[serde(default)]
+    local_state: Option<LocalStatePolicy>,
+}
+
+#[cfg(feature = "iroh-transport")]
+fn resolve_query_peer(
+    runtime: &tokio::runtime::Runtime,
+    discovery: &novovm_network::discovery_control::NativeLocatorDiscoveryV1,
+    config: &ClientConfig,
+    identity: &TransportIdentity,
+) -> Result<NativePeerConfig> {
+    use novovm_network::iroh_transport::{IrohControlV1, IrohEndpointOwnerV1};
+    let validators = config.validators.clone();
+    let lookup = discovery.clone();
+    let identity = identity.clone();
+    let budget = Duration::from_millis(config.timeout_ms.min(8000));
+    runtime.block_on(async {
+        tokio::time::timeout(budget, async {
+            let owner = IrohEndpointOwnerV1::bind(discovery.carrier_config()?, || Ok(())).await?;
+            let result = owner
+                .with_operation(
+                    IrohControlV1::new(Instant::now() + budget, || Ok(()))?,
+                    |scope| {
+                        Box::pin(async move {
+                            for validator in validators {
+                                if let Ok(address) = lookup
+                                    .lookup_chain_query(
+                                        scope,
+                                        &identity,
+                                        &validator.transport_public_key,
+                                    )
+                                    .await
+                                {
+                                    return Ok(NativePeerConfig {
+                                        public_key: validator.public_key,
+                                        address,
+                                    });
+                                }
+                            }
+                            anyhow::bail!("no signed original validator query route")
+                        })
+                    },
+                )
+                .await;
+            let closed = owner.close().await;
+            let peer = result?;
+            closed?;
+            Ok::<_, anyhow::Error>(peer)
+        })
+        .await?
+    })
 }
 
 #[cfg(feature = "iroh-transport")]
@@ -57,8 +120,8 @@ impl NumberPolicy {
         number: &str,
     ) -> Result<crate::native_pipeline::proof::uca_authority::UcaAuthorityStatementV1> {
         use crate::native_pipeline::proof::uca_authority::UcaAuthorityClaimV1;
-        use novovm_protocol::uca_number::UcaOriginV1;
-        let origin = number.parse::<UcaOriginV1>()?;
+        use novovm_protocol::uca_number::parse_identity_number;
+        let origin = parse_identity_number(number)?;
         let proof = read_bounded(
             &self.proof_directory.join(format!("{origin}.proof")),
             1024 * 1024,
@@ -70,9 +133,13 @@ impl NumberPolicy {
                 &self.profile_sha256,
             )?),
         };
+        ensure!(
+            authority.uses_uca_proof_positions() == number.starts_with('3'),
+            "UCA number format differs from the installed chain protocol"
+        );
         let review = UcaAuthorityReviewV1 {
             height: view.height.try_into()?,
-            max_age_ms: Some(self.max_age_ms),
+            max_age_ms: None,
             claim: UcaAuthorityClaimV1::DeviceGrant {
                 selector,
                 revision: view.revision,
@@ -187,23 +254,75 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         format!("{:x}", Sha256::digest(&bytes)) == expected_sha256,
         "authority profile digest mismatch"
     );
-    let (config, number_policy) = match serde_json::from_slice::<ClientConfig>(&bytes) {
-        Ok(config) => (config, None),
-        Err(_) => {
-            let NumberedConfig { native, v8 } = serde_json::from_slice(&bytes)?;
-            ensure!(
-                cfg!(feature = "iroh-transport"),
-                "numbered UCA requires native proof verification"
-            );
-            ensure!(
-                v8.profile.is_absolute() && v8.proof_directory.is_absolute(),
-                "explicit V8 authority paths required"
-            );
-            (native, Some(v8))
-        }
+    let AuthorityConfig {
+        native: config,
+        v8: number_policy,
+        #[cfg(feature = "iroh-transport")]
+        discovery,
+        #[cfg(feature = "iroh-transport")]
+        local_state,
+    } = match serde_json::from_slice::<ClientConfig>(&bytes) {
+        Ok(native) => AuthorityConfig {
+            native,
+            v8: None,
+            #[cfg(feature = "iroh-transport")]
+            discovery: None,
+            #[cfg(feature = "iroh-transport")]
+            local_state: None,
+        },
+        Err(_) => serde_json::from_slice(&bytes)?,
     };
     #[cfg(feature = "iroh-transport")]
+    let runtime = discovery
+        .as_ref()
+        .map(|discovery| {
+            ensure!(
+                config.node.is_none()
+                    && discovery.pins() == (config.chain_id, config.genesis, config.protocol),
+                "authority discovery requires matching chain pins and no fixed query endpoint"
+            );
+            discovery.validate()?;
+            let mut runtime = if local_state.is_some() {
+                // The pipe reads stdin synchronously. Keep the retained
+                // carrier's I/O driver running between serial requests.
+                let mut runtime = tokio::runtime::Builder::new_multi_thread();
+                runtime.worker_threads(1);
+                runtime
+            } else {
+                tokio::runtime::Builder::new_current_thread()
+            };
+            Ok::<_, anyhow::Error>(runtime.enable_all().build()?)
+        })
+        .transpose()?;
+    #[cfg(feature = "iroh-transport")]
+    let needs_fixed_node = discovery.is_none();
+    #[cfg(not(feature = "iroh-transport"))]
+    let needs_fixed_node = true;
+    ensure!(
+        !needs_fixed_node || config.node.is_some(),
+        "fixed authority requires a pinned query endpoint"
+    );
+    if let Some(v8) = &number_policy {
+        ensure!(
+            cfg!(feature = "iroh-transport"),
+            "numbered UCA requires native proof verification"
+        );
+        ensure!(
+            v8.profile.is_absolute() && v8.proof_directory.is_absolute(),
+            "explicit V8 authority paths required"
+        );
+    }
+    #[cfg(feature = "iroh-transport")]
     let mut verifier = None;
+    #[cfg(feature = "iroh-transport")]
+    let local_authority = local_state.map(|state| {
+        ensure!(runtime.is_some() && state.profile.is_absolute() && state.state_dir.is_absolute(),
+            "local authority requires signed live status discovery and absolute installed state paths");
+        InstalledUcaAuthority::open_with_state_dir(&state.profile, &state.profile_sha256, &state.state_dir)
+            .map(|authority| std::rc::Rc::new(std::cell::RefCell::new(authority)))
+    }).transpose()?;
+    #[cfg(feature = "iroh-transport")]
+    let authority_carriers = std::rc::Rc::new(authority_local::AuthorityCarriers::default());
     let (identity, domain) = config.identity(path.parent().context("authority directory")?)?;
     // The pipe may sit idle before ASAS sees its first login. Start the
     // bounded native handshake only once there is a verified read to serve.
@@ -222,6 +341,10 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         let mut bytes = Vec::new();
         let n = (&mut input).take(4097).read_until(b'\n', &mut bytes)?;
         if n == 0 {
+            #[cfg(feature = "iroh-transport")]
+            if let Some(runtime) = runtime.as_ref() {
+                authority_carriers.close(runtime)?;
+            }
             return Ok(());
         }
         ensure!(
@@ -246,35 +369,72 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                 number_policy.is_some() == request.uca_number.is_some(),
                 "V8 account proof is required by the configured authority"
             );
-            // The resident can reclaim an idle query peer under admission pressure.
-            // Redial before the first read so it does not wait on a retired session.
-            if client
-                .as_ref()
-                .is_some_and(|native: &NativeApplicationClient| {
-                    native
-                        .link
-                        .peer_last_authenticated(0)
-                        .is_none_or(|last| last.elapsed() >= NATIVE_QUERY_IDLE_TIMEOUT)
-                })
-            {
-                client = None;
-                trace("retire_idle_query_session");
-            }
-            let native = match client.as_mut() {
-                Some(native) => {
-                    trace("reuse_query_session");
-                    native
+
+            #[cfg(feature = "iroh-transport")]
+            let local = match (&local_authority, &runtime, &discovery) {
+                (Some(local), Some(runtime), Some(discovery)) => {
+                    trace("read_certified_local_grant_with_live_head");
+                    Some(observe_certified_local(
+                        runtime,
+                        discovery,
+                        &config,
+                        &identity,
+                        &domain,
+                        local.clone(),
+                        authority_carriers.clone(),
+                        request.selector.clone(),
+                    )?)
                 }
-                None => {
-                    trace("start_query_handshake");
-                    client.insert(config.connect(identity.clone(), domain.clone())?)
-                }
+                _ => None,
             };
-            let view = observe(
-                native,
-                request.selector.clone(),
-                Instant::now() + Duration::from_millis(config.timeout_ms.min(8000)),
-            )?;
+            #[cfg(not(feature = "iroh-transport"))]
+            let local: Option<ApplicationGrantViewV1> = None;
+            let view = if let Some(view) = local {
+                view
+            } else {
+                // The resident can reclaim an idle query peer under admission pressure.
+                // Redial before the first read so it does not wait on a retired session.
+                if client
+                    .as_ref()
+                    .is_some_and(|native: &NativeApplicationClient| {
+                        native
+                            .link
+                            .peer_last_authenticated(0)
+                            .is_none_or(|last| last.elapsed() >= NATIVE_QUERY_IDLE_TIMEOUT)
+                    })
+                {
+                    client = None;
+                    trace("retire_idle_query_session");
+                }
+                let native = match client.as_mut() {
+                    Some(native) => {
+                        trace("reuse_query_session");
+                        native
+                    }
+                    None => {
+                        trace("start_query_handshake");
+                        let open = || {
+                            #[cfg(feature = "iroh-transport")]
+                            if let (Some(runtime), Some(discovery)) = (&runtime, &discovery) {
+                                trace("start_signed_query_discovery");
+                                let mut selected = config.clone();
+                                selected.node = Some(resolve_query_peer(
+                                    runtime, discovery, &config, &identity,
+                                )?);
+                                trace("signed_query_peer_resolved");
+                                return selected.connect(identity.clone(), domain.clone());
+                            }
+                            config.connect(identity.clone(), domain.clone())
+                        };
+                        client.insert(open()?)
+                    }
+                };
+                observe(
+                    native,
+                    request.selector.clone(),
+                    Instant::now() + Duration::from_millis(config.timeout_ms.min(8000)),
+                )?
+            };
             trace("observed_current_grant");
             #[cfg(feature = "iroh-transport")]
             if let (Some(policy), Some(number)) = (&number_policy, &request.uca_number) {
@@ -282,11 +442,27 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                     view.permits_device_at_observed_height(&request.selector, view.revision),
                     "current V8 device grant unavailable"
                 );
+                let selector = request.selector.clone();
                 let proof = policy.verify(&mut verifier, request.selector, &view, number)?;
-                let head = status(
-                    native,
-                    Instant::now() + Duration::from_millis(config.timeout_ms.min(8000)),
-                )?;
+                let head = match (&local_authority, &runtime, &discovery) {
+                    (Some(local), Some(runtime), Some(discovery)) => {
+                        authority_local::certified_local_with_head(
+                            runtime,
+                            discovery,
+                            &config,
+                            &identity,
+                            &domain,
+                            local.clone(),
+                            authority_carriers.clone(),
+                            selector,
+                        )?
+                        .1
+                    }
+                    _ => status(
+                        client.as_mut().context("authority query session missing")?,
+                        Instant::now() + Duration::from_millis(config.timeout_ms.min(8000)),
+                    )?,
+                };
                 ensure!(
                     proof.height == view.height
                         && proof.state_root == view.state_root
@@ -309,13 +485,8 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                 trace("success");
                 json!({"id":request.id,"result":view})
             }
-            Err(error) => {
+            Err(_) => {
                 trace("rejected");
-                if config.chain_id == 781
-                    && std::env::var_os("NOVOVM_ASAS_ISOLATED_TRACE").is_some()
-                {
-                    eprintln!("ASAS isolated published authority: {error:#}");
-                }
                 client = None;
                 json!({"id":request.id,"error":"published authority unavailable"})
             }

@@ -9,7 +9,13 @@ use super::{
     },
 };
 use crate::native_pipeline::{
-    business::{direct_nov_fee::DirectNovFeePolicy, uca_registration},
+    business::{
+        direct_nov_fee::DirectNovFeePolicy,
+        nov_privacy::note_state::{
+            payment_program_id, payment_receipt_codec, PrivateNovPaymentRules,
+        },
+        uca_registration,
+    },
     execution::plan::BatchContext,
 };
 use anyhow::{ensure, Result};
@@ -24,15 +30,53 @@ pub struct BusinessActivationConfig {
     /// file has no predecessor and still verifies against the genesis rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predecessor: Option<Box<BusinessActivationConfig>>,
+    /// Reproduce the payment effect contract approved by this certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_payment_profile: Option<PrivateNovPaymentActivationProfileV1>,
 }
 
 pub const MAX_ACTIVATION_HEADER_BYTES: usize = super::statement::finalized_header::MAX_BYTES;
+pub const PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION: u32 =
+    uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION + 1;
+
+/// Fee custody and the circuit dimensions must be explicitly reviewed.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateNovPaymentActivationProfileV1 {
+    pub fee_vault: novovm_protocol::native_query::AccountId,
+    pub payer_bytes: u8,
+    pub recipient_bytes: u8,
+    pub input_path_depths: Vec<u16>,
+    pub outputs: u8,
+    pub controller_depths: [u16; 2],
+}
+
+impl PrivateNovPaymentActivationProfileV1 {
+    pub fn payment_rules(&self, policy: &DirectNovFeePolicy) -> Result<PrivateNovPaymentRules<'_>> {
+        ensure!(
+            self.fee_vault.as_bytes().iter().any(|byte| *byte != 0),
+            "private NOV fee vault must identify an explicit account"
+        );
+        PrivateNovPaymentRules::new(
+            policy,
+            &self.fee_vault,
+            novovm_exec::nov_payment_proof::NovPaymentVerificationGeometry {
+                payer_bytes: self.payer_bytes,
+                recipient_bytes: self.recipient_bytes,
+                input_path_depths: &self.input_path_depths,
+                outputs: self.outputs,
+                controller_depths: self.controller_depths,
+            },
+        )
+    }
+}
 
 pub struct ReviewedBusinessActivation {
     subject: BusinessActivation,
     validators: ValidatorSet,
     signing_key_file: std::path::PathBuf,
     predecessor: Option<Box<BusinessActivationConfig>>,
+    private_payment_profile: Option<PrivateNovPaymentActivationProfileV1>,
 }
 
 impl ReviewedBusinessActivation {
@@ -72,6 +116,7 @@ impl ReviewedBusinessActivation {
             activation: self.subject,
             approvals,
             predecessor: self.predecessor.clone(),
+            private_payment_profile: self.private_payment_profile.clone(),
         })
     }
 }
@@ -99,6 +144,53 @@ pub fn review_activation_for(
     preceding: &ParentPoint,
     header: &[u8],
     target_version: u32,
+) -> Result<ReviewedBusinessActivation> {
+    let policy = &config.genesis.policy;
+    let next = match target_version {
+        uca_registration::DEVICE_REPLACEMENT_SEMANTIC_VERSION => replacement_rules(policy)?,
+        uca_registration::NUMBERED_REGISTRATION_SEMANTIC_VERSION => numbered_rules(policy)?,
+        uca_registration::ORIGIN_REGISTRATION_SEMANTIC_VERSION => origin_rules(policy)?,
+        uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION => {
+            persistent_device_grant_rules(policy)?
+        }
+        uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION => first_enrollment_rules(policy)?,
+        _ => anyhow::bail!("unsupported target business version"),
+    };
+    review_activation_subject(config, runtime, preceding, header, next, None)
+}
+
+/// Review a private payment activation against the original finalized prefix.
+/// The same reviewed subject is used for preparation, approval and assembly.
+pub fn review_private_payment_activation(
+    config: &crate::native_pipeline::service::config::ResidentConfig,
+    runtime: &novovm_exec::AoemExecFacade,
+    preceding: &ParentPoint,
+    header: &[u8],
+    profile: PrivateNovPaymentActivationProfileV1,
+) -> Result<ReviewedBusinessActivation> {
+    let payment = profile.payment_rules(&config.genesis.policy)?;
+    let next = private_payment_business_rules(&payment);
+    review_activation_subject(config, runtime, preceding, header, next, Some(profile))
+}
+
+pub(crate) fn private_payment_business_rules(
+    payment: &PrivateNovPaymentRules<'_>,
+) -> BusinessRules {
+    BusinessRules {
+        program: payment_program_id(),
+        semantic_version: PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION,
+        effects: payment.effect_contract(),
+        receipts: payment_receipt_codec(),
+    }
+}
+
+fn review_activation_subject(
+    config: &crate::native_pipeline::service::config::ResidentConfig,
+    runtime: &novovm_exec::AoemExecFacade,
+    preceding: &ParentPoint,
+    header: &[u8],
+    next: BusinessRules,
+    private_payment_profile: Option<PrivateNovPaymentActivationProfileV1>,
 ) -> Result<ReviewedBusinessActivation> {
     use super::{crypto::AoemConsensusCrypto, statement::finalized_header, wire::Validator};
     use crate::native_pipeline::business::{nov_transfer_batch as asset, uca_application as app};
@@ -150,19 +242,11 @@ pub fn review_activation_for(
         }
     };
     let previous = rules(anchor.execution_context());
-    let next = match target_version {
-        uca_registration::DEVICE_REPLACEMENT_SEMANTIC_VERSION => {
-            replacement_rules(&genesis.policy)?
-        }
-        uca_registration::NUMBERED_REGISTRATION_SEMANTIC_VERSION => {
-            numbered_rules(&genesis.policy)?
-        }
-        uca_registration::ORIGIN_REGISTRATION_SEMANTIC_VERSION => origin_rules(&genesis.policy)?,
-        uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION => {
-            persistent_device_grant_rules(&genesis.policy)?
-        }
-        _ => anyhow::bail!("unsupported target business version"),
-    };
+    ensure!(
+        next.semantic_version != uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION
+            || previous == persistent_device_grant_rules(&genesis.policy)?,
+        "first enrollment requires the approved V9 predecessor"
+    );
     ensure!(
         next.semantic_version > previous.semantic_version,
         "activation must advance business rules"
@@ -186,12 +270,17 @@ pub fn review_activation_for(
     let predecessor = if let Some(history) = &config.business_activation {
         let mut original_domain = *anchor.execution_context();
         original_domain.timestamp_unix_ms = genesis.timestamp_unix_ms;
+        let private_rules = (private_payment_profile.is_some()
+            && history.activation == activation
+            && history.private_payment_profile == private_payment_profile)
+            .then_some(next);
         let schedule = BusinessSchedule::verify_history(
             history,
             &original_domain,
             genesis_rules,
             &genesis.policy,
             &validators,
+            private_rules,
         )?;
         ensure!(
             schedule.matches(anchor.execution_context(), context, *preceding),
@@ -219,6 +308,7 @@ pub fn review_activation_for(
         validators,
         signing_key_file: config.signing_key_file.clone(),
         predecessor,
+        private_payment_profile,
     })
 }
 
@@ -267,13 +357,22 @@ fn persistent_device_grant_rules(policy: &DirectNovFeePolicy) -> Result<Business
     })
 }
 
+fn first_enrollment_rules(policy: &DirectNovFeePolicy) -> Result<BusinessRules> {
+    Ok(BusinessRules {
+        program: uca_registration::first_enrollment_program_id(),
+        semantic_version: uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION,
+        effects: uca_registration::first_enrollment_effect_contract(policy)?,
+        receipts: uca_registration::first_enrollment_receipt_codec(),
+    })
+}
+
 pub(crate) struct BusinessSchedule {
-    pub(super) genesis_timestamp_ms: u64,
+    pub(in crate::native_pipeline) genesis_timestamp_ms: u64,
     genesis_rules: BusinessRules,
     boundaries: Vec<VerifiedBusinessActivation>,
 }
 
-fn rules(context: &BatchContext) -> BusinessRules {
+pub(crate) fn rules(context: &BatchContext) -> BusinessRules {
     BusinessRules {
         program: context.business_program,
         semantic_version: context.semantic_version,
@@ -303,8 +402,11 @@ impl BusinessSchedule {
 
     pub(crate) fn supports_persistent_device_grants_at(&self, height: u64) -> bool {
         self.active_boundary(height).is_some_and(|boundary| {
-            boundary.next.semantic_version
-                == uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION
+            matches!(
+                boundary.next.semantic_version,
+                uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION
+                    | uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION
+            )
         })
     }
 
@@ -324,7 +426,33 @@ impl BusinessSchedule {
         policy: &DirectNovFeePolicy,
         validators: &ValidatorSet,
     ) -> Result<Self> {
-        Self::verify_history(config, genesis, rules(genesis), policy, validators)
+        Self::verify_history(config, genesis, rules(genesis), policy, validators, None)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn verify_for_execution_follower(
+        config: &BusinessActivationConfig,
+        genesis: &BatchContext,
+        policy: &DirectNovFeePolicy,
+        validators: &ValidatorSet,
+    ) -> Result<Self> {
+        let private_rules = config
+            .private_payment_profile
+            .as_ref()
+            .map(|profile| -> Result<_> {
+                Ok(private_payment_business_rules(
+                    &profile.payment_rules(policy)?,
+                ))
+            })
+            .transpose()?;
+        Self::verify_history(
+            config,
+            genesis,
+            rules(genesis),
+            policy,
+            validators,
+            private_rules,
+        )
     }
 
     fn verify_history(
@@ -333,6 +461,7 @@ impl BusinessSchedule {
         genesis_rules: BusinessRules,
         policy: &DirectNovFeePolicy,
         validators: &ValidatorSet,
+        private_rules: Option<BusinessRules>,
     ) -> Result<Self> {
         let supported = [
             registration_rules(policy)?,
@@ -340,13 +469,19 @@ impl BusinessSchedule {
             numbered_rules(policy)?,
             origin_rules(policy)?,
             persistent_device_grant_rules(policy)?,
+            first_enrollment_rules(policy)?,
         ];
         let mut history = Vec::new();
         let mut cursor = Some(config);
         while let Some(entry) = cursor {
             ensure!(
-                history.len() < supported.len(),
+                history.len() < supported.len() + usize::from(private_rules.is_some()),
                 "too many business activation boundaries"
+            );
+            ensure!(
+                entry.private_payment_profile.is_none()
+                    || (history.is_empty() && private_rules.is_some()),
+                "private payment profile must describe the latest approved replay boundary"
             );
             history.push(entry);
             cursor = entry.predecessor.as_deref();
@@ -356,6 +491,11 @@ impl BusinessSchedule {
         let mut boundaries = Vec::with_capacity(history.len());
         for entry in history.into_iter().rev() {
             let activation = entry.activation;
+            let supported_next = if entry.private_payment_profile.is_some() {
+                private_rules == Some(activation.next)
+            } else {
+                supported.contains(&activation.next)
+            };
             ensure!(
                 activation.context.chain_id == domain.chain_id
                     && activation.context.genesis_config_commitment
@@ -364,7 +504,10 @@ impl BusinessSchedule {
                     && activation.context.height > last_height
                     && activation.previous == previous
                     && activation.next.semantic_version > previous.semantic_version
-                    && supported.contains(&activation.next),
+                    && (activation.next.semantic_version
+                        != uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION
+                        || previous == persistent_device_grant_rules(policy)?)
+                    && supported_next,
                 "business activation does not extend the approved rules and height"
             );
             boundaries.push(VerifiedBusinessActivation::verify(
@@ -415,7 +558,16 @@ pub(crate) fn matches_configured(
     parent: ParentPoint,
 ) -> bool {
     schedule.map_or_else(
-        || !uca_registration::is_profile(candidate),
+        || {
+            if uca_registration::is_economic_enrollment_profile(candidate) {
+                return candidate.height == context.height
+                    && parent.height.checked_add(1) == Some(candidate.height);
+            }
+            !uca_registration::is_profile(candidate)
+                && !crate::native_pipeline::business::nov_privacy::note_state::is_payment_profile(
+                    candidate,
+                )
+        },
         |schedule| schedule.matches(candidate, context, parent),
     )
 }
@@ -488,6 +640,7 @@ mod tests {
             activation,
             approvals: vec![],
             predecessor: None,
+            private_payment_profile: None,
         };
         assert!(BusinessSchedule::verify(&config, &original, &policy, &set).is_err());
         config.approvals.push(ActivationApproval {
@@ -534,6 +687,19 @@ mod tests {
             }
         ));
         assert!(!matches_configured(None, &upgraded, boundary, parent));
+        let private = BatchContext {
+            business_program: payment_program_id(),
+            semantic_version: PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION,
+            receipt_codec: payment_receipt_codec(),
+            ..original
+        };
+        assert!(!matches_configured(None, &private, boundary, parent));
+        assert!(!matches_configured(
+            Some(&schedule),
+            &private,
+            boundary,
+            parent
+        ));
         let next = replacement_rules(&policy)?;
         let replacement = BatchContext {
             business_program: next.program,

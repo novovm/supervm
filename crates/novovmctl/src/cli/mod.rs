@@ -32,6 +32,7 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum TopCommand {
     Up(UpArgs),
+    Uca(crate::commands::uca_device::UcaArgs),
     EvmBlockAccessList(EvmBlockAccessListArgs),
     EvmBlockAccessListScan(EvmBlockAccessListScanArgs),
     GovernanceStats(GovernanceStatsArgs),

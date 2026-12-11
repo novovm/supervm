@@ -156,6 +156,35 @@ impl BatchRequest {
         )
     }
 
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn from_certified_private_payment(
+        raw_transactions: Vec<Vec<u8>>,
+        policy: DirectNovFeePolicy,
+        verification: super::business::native_business::PrivatePaymentVerification,
+        header: super::consensus::statement::finalized_header::VerifiedHeader,
+    ) -> Result<Self> {
+        let context = *header.execution_context();
+        Self::from_private_payment(raw_transactions, context, policy, verification)?
+            .require_certified_replay(header)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn from_private_payment(
+        raw_transactions: Vec<Vec<u8>>,
+        context: BatchContext,
+        policy: DirectNovFeePolicy,
+        verification: super::business::native_business::PrivatePaymentVerification,
+    ) -> Result<Self> {
+        Self::from_input(
+            compute::CandidateInput::PrivatePayment {
+                source: BatchSource::Raw(raw_transactions),
+                verification: Box::new(verification),
+            },
+            context,
+            policy,
+        )
+    }
+
     pub fn from_application(
         raw_transactions: Vec<Vec<u8>>,
         context: BatchContext,
@@ -239,6 +268,13 @@ impl BatchRequest {
         context: BatchContext,
         policy: DirectNovFeePolicy,
     ) -> Result<Self> {
+        if super::business::uca_registration::supports_founder_enrollment(&context) {
+            ensure!(
+                context.height == 1
+                    && matches!(&raw_transactions, compute::CandidateInput::Registration(_)),
+                "economic genesis can only execute its founder registration at height one"
+            );
+        }
         ensure!(
             !raw_transactions.source().is_empty(),
             "empty pipeline request"
@@ -283,24 +319,32 @@ impl BatchRequest {
                 && c.protocol_commitment == domain.protocol_commitment,
             "pipeline request/store domain mismatch"
         );
-        let row_limit = config
-            .authentication
-            .transaction_bytes
-            .min(config.plan.transaction_bytes);
-        let origin_rows_fit = self.max_transaction_bytes > row_limit
+        let private_payment = matches!(
+            &self.request.raw_transactions,
+            compute::CandidateInput::PrivatePayment { .. }
+        );
+        let plan = if private_payment {
+            config.store.packet_budget.private_payment_plan(config.plan)
+        } else {
+            config.plan
+        };
+        let row_limit = if private_payment {
+            plan.transaction_bytes
+        } else {
+            config
+                .authentication
+                .transaction_bytes
+                .min(plan.transaction_bytes)
+        };
+        let expanded_rows_fit = self.max_transaction_bytes > row_limit
             && super::business::uca_registration::supports_origin_registration(c)
             && matches!(&self.request.raw_transactions, compute::CandidateInput::Registration(BatchSource::Raw(rows))
                 if rows.iter().all(|row| row.len() <= row_limit ||
-                    novovm_protocol::uca_registration::is_origin_claim(row) &&
-                    row.len() <= novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES));
+                    super::business::uca_registration::permits_expanded_registration_row(c, row)));
         ensure!(
-            self.transaction_count
-                <= config
-                    .authentication
-                    .transactions
-                    .min(config.plan.transactions)
-                && (self.max_transaction_bytes <= row_limit || origin_rows_fit)
-                && self.body_bytes <= config.authentication.body_bytes.min(config.plan.body_bytes),
+            self.transaction_count <= config.authentication.transactions.min(plan.transactions)
+                && (self.max_transaction_bytes <= row_limit || expanded_rows_fit)
+                && self.body_bytes <= config.authentication.body_bytes.min(plan.body_bytes),
             "pipeline request exceeds input budget"
         );
         // Reserve the maximum retained logical batch content through all stages,
@@ -612,6 +656,7 @@ pub struct CandidatePipeline {
     config: PipelineConfig,
     pub(crate) business_schedule:
         Option<Arc<super::consensus::business_activation::BusinessSchedule>>,
+    pub(super) native_genesis_timestamp_ms: Option<u64>,
     sender: Option<mpsc::SyncSender<DriverMessage>>,
     worker: Option<JoinHandle<Result<()>>>,
     io: Option<Arc<IoService>>,
@@ -624,6 +669,13 @@ pub struct CandidatePipeline {
 }
 
 impl CandidatePipeline {
+    pub(super) fn genesis_parent_timestamp_ms(&self) -> Option<u64> {
+        self.business_schedule
+            .as_ref()
+            .map(|schedule| schedule.genesis_timestamp_ms)
+            .or(self.native_genesis_timestamp_ms)
+    }
+
     /// Process-local observations only, never part of any signed commitment.
     /// Counts successful strict row checks and actual candidate-row reuse.
     pub fn signature_counts(&self) -> (u64, u64) {
@@ -710,6 +762,7 @@ impl CandidatePipeline {
         Ok(Self {
             config,
             business_schedule: None,
+            native_genesis_timestamp_ms: None,
             origin_trust: None,
             sender: Some(sender),
             worker: Some(worker),
@@ -926,7 +979,31 @@ impl CandidatePipeline {
         self.metadata
             .as_ref()
             .context("pipeline metadata closed")?
-            .try_recover(candidate)
+            .try_recover(
+                candidate,
+                super::persistence::io::RecoveryProfile::Consensus,
+            )
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn try_recover_finalized_private_payment(
+        &self,
+        header: &super::consensus::statement::finalized_header::VerifiedHeader,
+    ) -> Result<Option<IoTicket<Option<crate::native_pipeline::persistence::StoredCandidate>>>>
+    {
+        ensure!(
+            super::business::nov_privacy::note_state::is_payment_profile(
+                header.execution_context()
+            ),
+            "private archive recovery requires a certified private payment"
+        );
+        self.metadata
+            .as_ref()
+            .context("pipeline metadata closed")?
+            .try_recover(
+                header.candidate_id(),
+                super::persistence::io::RecoveryProfile::PrivatePayment,
+            )
     }
 
     pub(crate) fn storage_domain(&self) -> crate::native_pipeline::persistence::StorageDomain {

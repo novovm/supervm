@@ -17,7 +17,7 @@ use novovm_network::{
     product_overlay::TransportIdentity,
     transport_binding::BoundSecureChannelV1,
 };
-use novovm_protocol::native_query::UcaIdentityIdV1;
+use novovm_protocol::{native_query::UcaIdentityIdV1, uca_number::ProofPositionV2};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
@@ -67,6 +67,7 @@ impl DeviceCredential {
         stream: &mut CarrierStreamV1<'_>,
         channel: &mut BoundSecureChannelV1,
         domain: &MessageDomain,
+        expected_uca: Option<ProofPositionV2>,
     ) -> Result<()> {
         let (own, peer) = prove_novonet_device_pair(stream, channel, &self.identity)
             .await
@@ -89,13 +90,41 @@ impl DeviceCredential {
                 sync_installed_chain_pinned(&profile, &profile_pin)
                     .context("synchronizing the original chain for NOVONET device proofs")?;
             }
+            if authority.uses_uca_proof_positions()
+                && authority.resolve_uca_identity(&own.identity).is_err()
+            {
+                super::super::super::sync_installed(&profile, Some(&profile_pin), true)
+                    .context("synchronizing certified NOVONET UCA address state")?;
+            }
             let own_statement = authority.verify(&own_review, &own.proof)?;
             let peer_statement = authority.verify(&peer_review, &peer.proof)?;
+            ensure!(
+                expected_uca.is_none() || authority.uses_uca_proof_positions(),
+                "a UCA V2 route requires the UCA V2 genesis domain"
+            );
             ensure!(
                 own_statement.block_hash == peer_statement.block_hash
                     && own_statement.state_root == peer_statement.state_root,
                 "NOVONET device proofs disagree on the finalized state"
             );
+            if authority.uses_uca_proof_positions() {
+                if let Some(expected) = expected_uca {
+                    ensure!(
+                        authority.resolve_uca_identity(&peer.identity)?.position == expected,
+                        "authenticated worker does not own the addressed UCA"
+                    );
+                }
+                for (identity, statement) in [
+                    (&own.identity, &own_statement),
+                    (&peer.identity, &peer_statement),
+                ] {
+                    let address = authority.resolve_uca_identity(identity)?;
+                    ensure!(
+                        address.state_root == statement.state_root,
+                        "NOVONET device and logical address use different certified states"
+                    );
+                }
+            }
             Ok::<(), anyhow::Error>(())
         })
         .await?
@@ -107,9 +136,32 @@ impl DeviceCredential {
 struct WorkerPin {
     #[serde(default)]
     locator: Option<PathBuf>,
+    #[serde(default)]
     transport_sha256: String,
     #[serde(default)]
     discovery_transport_key: Option<Vec<u8>>,
+    #[serde(default)]
+    uca_number: Option<String>,
+}
+
+impl WorkerPin {
+    fn identity(&self) -> &str {
+        self.uca_number.as_deref().unwrap_or(&self.transport_sha256)
+    }
+
+    fn position(&self) -> Result<Option<ProofPositionV2>> {
+        self.uca_number
+            .as_deref()
+            .map(|number| {
+                let position: ProofPositionV2 = number.parse()?;
+                ensure!(
+                    position.proof_index == ProofPositionV2::IDENTITY && position.block_height > 0,
+                    "worker number must name a UCA identity proof"
+                );
+                Ok(position)
+            })
+            .transpose()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -186,6 +238,7 @@ pub fn dispatch_uca_proofs(
     let _writer = local_locator::lock(&state.join("dispatch.json"))?;
     let profile = Rc::new(read_installed_profile(profile_path, Some(profile_sha256))?);
     let (domain, _) = profile.verification_domain()?;
+    validate_directory_domain(&config, &domain)?;
     let identity = client_identity(
         &installed_state_base()?,
         profile_base(profile_path)?,
@@ -314,6 +367,19 @@ pub fn dispatch_uca_proofs(
     }))
 }
 
+fn validate_directory_domain(config: &DispatchConfig, domain: &MessageDomain) -> Result<()> {
+    let uses_uca = crate::native_pipeline::service::config::is_economic_genesis_protocol(domain.protocol);
+    ensure!(
+        config
+            .workers
+            .iter()
+            .all(|worker| worker.uca_number.is_some() == uses_uca)
+            && (!uses_uca || config.network_identity.is_some()),
+        "UCA V2 dispatch requires local UCA authorization and addresses workers by UCA number"
+    );
+    Ok(())
+}
+
 fn validate_worker_pins(workers: &[WorkerPin]) -> Result<BTreeSet<String>> {
     ensure!(
         !workers.is_empty(),
@@ -321,6 +387,16 @@ fn validate_worker_pins(workers: &[WorkerPin]) -> Result<BTreeSet<String>> {
     );
     let mut pins = BTreeSet::new();
     for worker in workers {
+        if worker.position()?.is_some() {
+            ensure!(
+                worker.transport_sha256.is_empty()
+                    && worker.locator.is_none()
+                    && worker.discovery_transport_key.is_none()
+                    && pins.insert(worker.identity().to_owned()),
+                "UCA-addressed worker requires one unique UCA number"
+            );
+            continue;
+        }
         ensure!(
             worker
                 .locator
@@ -376,6 +452,47 @@ impl<'scope> WorkerRouteContext<'scope, '_> {
         deadline: Instant,
         trace: &HandshakeTrace,
     ) -> Result<(CarrierStreamV1<'scope>, BoundSecureChannelV1)> {
+        if let Some(position) = pin.position()? {
+            let credentials = self
+                .device_credential
+                .context("UCA worker lookup requires local device authorization")?;
+            trace.record("uca_directory_lookup_started");
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let routes = routes::lookup_uca_worker_routes(
+                self.scope,
+                self.profile,
+                self.base,
+                self.identity,
+                position,
+                remaining / 2,
+            )
+            .await?;
+            let mut last = None;
+            let total = routes.len();
+            for (index, record) in routes.into_iter().enumerate() {
+                let address = IrohServiceEndpointV1::from_record(&record)?.address;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                trace.record("uca_directory_locator_verified");
+                let result = observed_worker_connect(
+                    self.scope,
+                    &address,
+                    &record.relay_public_key,
+                    self.identity.clone(),
+                    self.domain,
+                    Some(credentials),
+                    Some(position),
+                    remaining / u32::try_from(total - index)?,
+                    trace,
+                )
+                .await;
+                match result {
+                    Ok(connected) => return Ok(connected),
+                    Err(error) => last = Some(error),
+                }
+            }
+            return Err(last.context("no current UCA device route")?)
+                .context("connecting to the authenticated UCA proof worker");
+        }
         let discovery_error = if let Some(key) = pin.discovery_transport_key.as_deref() {
             trace.record("directory_lookup_started");
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -404,6 +521,7 @@ impl<'scope> WorkerRouteContext<'scope, '_> {
                     self.identity.clone(),
                     self.domain,
                     self.device_credential,
+                    None,
                     budget,
                     trace,
                 )
@@ -436,6 +554,7 @@ impl<'scope> WorkerRouteContext<'scope, '_> {
                 self.identity.clone(),
                 self.domain,
                 self.device_credential,
+                None,
                 deadline.saturating_duration_since(Instant::now()),
                 trace,
             )
@@ -490,6 +609,7 @@ async fn observed_worker_connect<'a>(
     identity: TransportIdentity,
     domain: &MessageDomain,
     device_credential: Option<&DeviceCredential>,
+    expected_uca: Option<ProofPositionV2>,
     budget: Duration,
     trace: &HandshakeTrace,
 ) -> Result<(CarrierStreamV1<'a>, BoundSecureChannelV1)> {
@@ -508,7 +628,7 @@ async fn observed_worker_connect<'a>(
             .await?;
             trace.record("uca_self_authorization_started");
             credential
-                .present(&mut stream, &mut channel, domain)
+                .present(&mut stream, &mut channel, domain, expected_uca)
                 .await?;
             trace.record("uca_device_grant_verified");
             Ok((stream, channel))
@@ -538,6 +658,7 @@ pub fn probe_uca_proof_workers(
     );
     let profile = Rc::new(read_installed_profile(profile_path, Some(profile_sha256))?);
     let (domain, _) = profile.verification_domain()?;
+    validate_directory_domain(&config, &domain)?;
     let identity = client_identity(
         &installed_state_base()?,
         profile_base(profile_path)?,
@@ -652,7 +773,8 @@ async fn probe_one_worker(
     })
     .await;
     serde_json::json!({
-        "worker_transport_sha256": pin.transport_sha256,
+        "worker_uca_number": pin.uca_number,
+        "worker_transport_sha256": (!pin.transport_sha256.is_empty()).then_some(&pin.transport_sha256),
         "handshake_stages_ms": trace.snapshot(),
         "capacity": result.as_ref().ok(),
         "error": result.err().map(|error| format!("{error:#}")),
@@ -679,7 +801,7 @@ fn result_path(state: &Path, id: &[u8; 32]) -> PathBuf {
 }
 
 async fn drive_worker(owner: Rc<IrohEndpointOwnerV1>, coord: Rc<Coordinator>, pin: WorkerPin) {
-    let key = &pin.transport_sha256;
+    let key = pin.identity().to_owned();
     while Instant::now() < coord.deadline && coord.batch.borrow().completed.len() < coord.total {
         let outcome = super::super::super::boxed_read(|| async {
             let worker = pin.clone();
@@ -706,11 +828,15 @@ async fn drive_worker(owner: Rc<IrohEndpointOwnerV1>, coord: Rc<Coordinator>, pi
                             let (mut stream, channel) = context
                                 .connect(&worker, attempt, &HandshakeTrace::default())
                                 .await?;
+                            let fingerprint = format!(
+                                "{:x}",
+                                Sha256::digest(channel.remote_identity_public_key())
+                            );
                             let mut session =
                                 QuerySession::attach(&mut stream, channel, coord.domain.clone())?;
                             let mut running = BTreeMap::new();
                             let outcome = super::super::super::boxed_read(|| {
-                                serve_work(&coord, &key, &mut running, &mut session)
+                                serve_work(&coord, &key, &fingerprint, &mut running, &mut session)
                             })
                             .await;
                             let mut batch = coord.batch.borrow_mut();
@@ -739,6 +865,7 @@ async fn drive_worker(owner: Rc<IrohEndpointOwnerV1>, coord: Rc<Coordinator>, pi
 async fn serve_work(
     coord: &Coordinator,
     key: &str,
+    transport_sha256: &str,
     running: &mut BTreeMap<[u8; 32], (Queued, Instant)>,
     session: &mut QuerySession<'_>,
 ) -> Result<()> {
@@ -790,7 +917,10 @@ async fn serve_work(
                     report["end_to_end_ms"] =
                         (job.enqueued.elapsed().as_secs_f64() * 1000.0).into();
                     report["attempts"] = job.attempts.into();
-                    report["worker_transport_sha256"] = key.into();
+                    report["worker_transport_sha256"] = transport_sha256.into();
+                    if key != transport_sha256 {
+                        report["worker_uca_number"] = key.into();
+                    }
                     coord.batch.borrow_mut().completed.insert(id, report);
                     running.remove(&id);
                 }

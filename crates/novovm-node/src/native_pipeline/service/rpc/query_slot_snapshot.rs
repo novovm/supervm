@@ -2,7 +2,7 @@
 use super::{ResidentConfig, ResidentNode, RpcLifecycle, StartMode};
 use crate::native_pipeline::consensus::{statement::ReceiptFinalityProof, wire, ArchiveRead};
 use anyhow::{ensure, Context, Result};
-use novovm_protocol::native_query::{self, Frame, Query};
+use novovm_protocol::native_query::{self, Answer, Frame, Query};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -224,6 +224,90 @@ fn open_snapshot(proofs_enabled: bool) -> Result<QueryOwner> {
 }
 
 #[test]
+#[ignore = "requires the detached original query RocksDB copy"]
+fn scoped_body_requires_peer_and_certified_block_even_on_cache_hit() -> Result<()> {
+    use novovm_protocol::native_query::{ArchiveSelector, QueryError};
+
+    let mut owner = open_snapshot(false)?;
+    let head = owner.rpc.node.controller.parent();
+    let reader = format!("novovm-mldsa65:{}", "a".repeat(64));
+    let wrong_reader = format!("novovm-mldsa65:{}", "b".repeat(64));
+    let query = Query::FinalizedBody(ArchiveSelector {
+        height: head.height,
+        offset: 0,
+        digest: [0; 32],
+    });
+    owner.rpc.node.public_finalized_bodies = false;
+    owner.rpc.node.scoped_finalized_body_reads.insert(
+        head.height,
+        super::super::config::ScopedFinalizedBodyRead {
+            block_hash: head.block_hash,
+            readers: [reader.clone()].into_iter().collect(),
+        },
+    );
+    assert!(matches!(
+        owner
+            .rpc
+            .answer_carrier_query(&query, None, Instant::now())?,
+        Answer::Error(QueryError::Unavailable)
+    ));
+    assert!(matches!(
+        owner
+            .rpc
+            .answer_carrier_query(&query, Some(&reader), Instant::now())?,
+        Answer::Error(QueryError::Busy)
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        owner.poll()?;
+        let now = Instant::now();
+        if matches!(
+            owner.rpc.answer_carrier_query(&query, Some(&reader), now)?,
+            Answer::FinalizedBody(_)
+        ) {
+            break;
+        }
+        ensure!(
+            now < deadline,
+            "authorized finalized body did not become available"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(
+        owner
+            .rpc
+            .answer_carrier_query(&query, Some(&wrong_reader), Instant::now())?,
+        Answer::Error(QueryError::Unavailable)
+    ));
+    owner
+        .rpc
+        .node
+        .scoped_finalized_body_reads
+        .get_mut(&head.height)
+        .unwrap()
+        .block_hash[0] ^= 1;
+    assert!(matches!(
+        owner
+            .rpc
+            .answer_carrier_query(&query, Some(&reader), Instant::now())?,
+        Answer::Error(QueryError::Busy)
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        owner.poll()?;
+        let now = Instant::now();
+        match owner.rpc.answer_carrier_query(&query, Some(&reader), now)? {
+            Answer::Error(QueryError::Unavailable) => break,
+            Answer::Error(QueryError::Busy) => {}
+            _ => anyhow::bail!("body disclosed for the wrong certified block hash"),
+        }
+        ensure!(now < deadline, "wrong-block read did not resolve");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    owner.rpc.node.shutdown()
+}
+
+#[test]
 #[ignore = "requires a detached original RocksDB copy and the proof-capable native Client"]
 fn detached_archive_serves_original_receipt_to_independent_client_verifier() -> Result<()> {
     use std::io::Write;
@@ -404,6 +488,9 @@ fn clean_device_discovers_and_verifies_original_receipt_over_same_carrier() -> R
         discovery: true,
         discovery_seeds: Vec::new(),
         publish_public_read_provider: false,
+        uca_number: None,
+        uca_bootstrap_only: owner.config.genesis.protocol_commitment
+            == crate::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment(),
         publish_native_query_address: lan.is_none()
             && std::env::var("NOVOVM_QUERY_COPY_FOLLOW").as_deref() == Ok("2"),
         relay_forwarding: false,
@@ -827,7 +914,9 @@ fn clean_device_discovers_and_verifies_original_receipt_over_same_carrier() -> R
         ancestry: original.clone(),
     });
     ensure!(
-        owner.rpc.answer_carrier_query(&unrelated, Instant::now())?
+        owner
+            .rpc
+            .answer_carrier_query(&unrelated, None, Instant::now())?
             == Answer::Error(QueryError::Unavailable),
         "requested hash outside the finalized tree was not rejected"
     );

@@ -51,6 +51,38 @@ impl IdentityAccessV1 {
         Ok(binding.proof_payload.as_slice().try_into()?)
     }
 
+    pub(crate) fn verify_registration_binding(
+        &self,
+        input: &OwnedStateInput,
+        public_key: &[u8],
+        intent_digest: NodeHash,
+    ) -> Result<()> {
+        let binding = self.original_binding(input, true)?;
+        ensure!(
+            binding.proof_type == UcaKeyProofType::NativeRegistrationV1
+                && binding.public_key == public_key
+                && binding.proof_payload.as_slice() == intent_digest,
+            "certified identity does not match the signed registration intent"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify_first_enrollment_binding(
+        &self,
+        input: &OwnedStateInput,
+        public_key: &[u8],
+        request_hash: NodeHash,
+    ) -> Result<()> {
+        let binding = self.original_binding(input, true)?;
+        ensure!(
+            binding.proof_type == UcaKeyProofType::NativeFirstEnrollmentV1
+                && binding.public_key == public_key
+                && binding.proof_payload.as_slice() == request_hash,
+            "certified identity does not bind the exact first enrollment request"
+        );
+        Ok(())
+    }
+
     pub(super) fn original_binding(
         &self,
         input: &OwnedStateInput,
@@ -63,7 +95,9 @@ impl IdentityAccessV1 {
             .context("identity binding missing")?;
         let original = match binding.proof_type {
             UcaKeyProofType::GenesisInitializationV1 => true,
-            UcaKeyProofType::NativeRegistrationV1 if native_registration => {
+            UcaKeyProofType::NativeRegistrationV1 | UcaKeyProofType::NativeFirstEnrollmentV1
+                if native_registration =>
+            {
                 use std::fmt::Write;
                 let mut name = String::from("uca:");
                 for byte in &record.primary_key_ref {

@@ -5,6 +5,7 @@ use novovm_protocol::native_query::{
     Answer, ConsensusProposalStatus, ProposalObservation, Query, QueryError, Response, Status,
 };
 mod identity;
+pub(in crate::native_pipeline::service) use identity::{AuthorityAccessV1, AuthorityReadV1};
 mod receipt_proofs;
 mod state_nodes;
 mod uca;
@@ -135,14 +136,27 @@ impl RpcLifecycle {
         let Some((peer, request)) = self.node.controller.take_client_query(now) else {
             return Ok(());
         };
-        let answer = self.answer_native_query(&request.query, now)?;
+        let identity = if matches!(&request.query, Query::FinalizedBody(_)) {
+            self.node
+                .controller
+                .client_query_peer_id(peer)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let answer = self.answer_authenticated_query(&request.query, identity.as_deref(), now)?;
         self.node
             .controller
             .reply_client_query(peer, Response { request, answer }, now)
     }
 
     #[cfg(feature = "iroh-transport")]
-    pub(crate) fn answer_carrier_query(&mut self, query: &Query, now: Instant) -> Result<Answer> {
+    pub(crate) fn answer_carrier_query(
+        &mut self,
+        query: &Query,
+        peer_id: Option<&str>,
+        now: Instant,
+    ) -> Result<Answer> {
         match query {
             Query::Status
             | Query::ReceiptProof(_)
@@ -150,7 +164,7 @@ impl RpcLifecycle {
             | Query::FinalizedBody(_)
             | Query::UcaOriginMaterial { .. }
             | Query::UcaOriginMaterialAuto { .. }
-            | Query::StateNode(_) => self.answer_native_query(query, now),
+            | Query::StateNode(_) => self.answer_authenticated_query(query, peer_id, now),
             Query::Receipt { .. } => {
                 // Expose the location of a durable receipt, never the admission or mempool state.
                 match self.answer_native_query(query, now)? {
@@ -163,6 +177,85 @@ impl RpcLifecycle {
             }
             _ => Ok(Answer::Error(QueryError::Unavailable)),
         }
+    }
+
+    pub(crate) fn answer_locator_authority_query(
+        &mut self,
+        query: &Query,
+        now: Instant,
+    ) -> Result<Answer> {
+        match query {
+            Query::UcaOrigin { .. } | Query::UcaApplicationGrant { .. } => {
+                self.answer_native_query(query, now)
+            }
+            _ => Ok(Answer::Error(QueryError::Unavailable)),
+        }
+    }
+
+    fn answer_authenticated_query(
+        &mut self,
+        query: &Query,
+        peer_id: Option<&str>,
+        now: Instant,
+    ) -> Result<Answer> {
+        if self.node.bootstrap_limited() {
+            if !super::super::node_admission::bootstrap_read(query) {
+                return Ok(Answer::Error(QueryError::Unavailable));
+            }
+            if matches!(query, Query::Receipt { .. }) {
+                return match self.answer_native_query(query, now)? {
+                    finalized @ Answer::Receipt { state: ReceiptState::Finalized { .. }, .. } => Ok(finalized),
+                    _ => Ok(Answer::Error(QueryError::Unavailable)),
+                };
+            }
+        }
+        let peer_id = peer_id.filter(|_| self.node.v14_node_startup.is_none());
+        if let Query::FinalizedBody(selector) = query {
+            let access = self.node.scoped_finalized_body_reads.get(&selector.height);
+            if let Some(access) = access.filter(|access| {
+                !self.node.public_finalized_bodies
+                    && !self.node.controller.is_recovering()
+                    && self.projection_error.is_none()
+                    && peer_id.is_some_and(|peer| access.readers.contains(peer))
+            }) {
+                return Ok(self.archive_queries.answer(
+                    &self.node,
+                    *selector,
+                    ProofKind::ScopedFinalizedBody(access.block_hash),
+                ));
+            }
+        }
+        self.answer_native_query(query, now)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn handle_uca_carrier_command(
+        &mut self,
+        request: crate::native_pipeline::service::network::UcaCarrierCommand,
+        now: Instant,
+    ) -> Result<()> {
+        use crate::native_pipeline::service::network::{uca_carrier_may_submit, UcaCarrierOutcome};
+        if request.reply.is_closed() {
+            return Ok(());
+        }
+        let outcome = if self.node.bootstrap_limited() || self.node.controller.is_recovering()
+            || self.projection_error.is_some()
+        {
+            UcaCarrierOutcome::Unavailable
+        } else {
+            let status = self.answer_native_query(&request.query, now)?;
+            if request.submit && uca_carrier_may_submit(&status) {
+                if self.node.controller.try_queue_uca_carrier_input(request.signed)? {
+                    UcaCarrierOutcome::DeliveryOnly
+                } else {
+                    UcaCarrierOutcome::Busy
+                }
+            } else {
+                UcaCarrierOutcome::Status(Box::new(status))
+            }
+        };
+        let _ = request.reply.send(outcome);
+        Ok(())
     }
 
     fn answer_native_query(&mut self, query: &Query, now: Instant) -> Result<Answer> {
@@ -319,12 +412,19 @@ impl RpcLifecycle {
                         Answer::Error(QueryError::Unavailable)
                     } else {
                         let parent = self.node.controller.parent();
+                        let context = self.node.business_context(parent.height);
+                        let native_registration =
+                            crate::native_pipeline::business::uca_registration::is_economic_enrollment_profile(&context)
+                                || self.node.pipeline.business_schedule.as_ref().is_some_and(|schedule| {
+                                    schedule.is_active_at(parent.height)
+                                });
                         self.uca_queries.read_application(
                             query.clone(),
                             parent.state_root,
                             parent.height,
                             now,
                             self.node.pipeline.capture_budget(),
+                            native_registration,
                         )
                     }
                 }

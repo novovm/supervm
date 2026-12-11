@@ -13,7 +13,7 @@ mod tests;
 pub(in super::super::super) use tests::check_locator_role_transition;
 
 const MAX_PUBLIC_READERS: usize = 8;
-const MAX_FIXED_READERS: usize = 28;
+pub(super) const MAX_FIXED_READERS: usize = 28;
 
 type Records = BTreeMap<Vec<u8>, PeerSignedRelayRecordV1>;
 
@@ -126,6 +126,23 @@ impl Locators {
             .lookup_transport_keys
             .iter()
             .filter_map(|key| self.fixed.get(key))
+    }
+
+    pub(super) fn signed_query_candidates<'a>(
+        &'a self,
+        profile: &'a Profile,
+        client_key: &[u8],
+        now: u64,
+    ) -> Vec<&'a PeerSignedRelayRecordV1> {
+        let lookups = InstalledLookups::new(profile);
+        self.fixed(profile)
+            .chain(
+                self.public
+                    .values()
+                    .filter(|record| lookups.accepts_public_reader(record, client_key)),
+            )
+            .filter(|record| record.expires_at_ms > now)
+            .collect()
     }
 
     pub(super) fn candidates<'a>(

@@ -5,6 +5,7 @@ pub mod client;
 pub mod config;
 #[cfg(feature = "iroh-transport")]
 pub mod network;
+mod node_admission;
 pub mod rpc;
 #[cfg(test)]
 mod tests;
@@ -67,8 +68,11 @@ pub enum StartMode {
 
 pub struct ResidentNode {
     pub profile: String,
+    v14_node_startup: Option<node_admission::V14NodeStartup>,
+    v14_device_authority: Option<node_admission::V14DeviceAuthority>,
     public_asset_receipt_proofs: bool,
     public_finalized_bodies: bool,
+    scoped_finalized_body_reads: std::collections::BTreeMap<u64, config::ScopedFinalizedBodyRead>,
     public_state_sync: bool,
     #[cfg(feature = "iroh-transport")]
     native_client_limit: usize,
@@ -137,6 +141,7 @@ impl ResidentNode {
     pub fn start(mut config: ResidentConfig, mode: StartMode) -> Result<Self> {
         config.normalize_native_paths();
         config.validate()?;
+        let v14_node_startup = node_admission::start_mode(&config, mode)?;
         let prepared = prepare_startup(&config)?;
         let public = prepared.identities.transport.public_key();
         let local_route = NodeId(u64::from_le_bytes(public[..8].try_into()?));
@@ -145,7 +150,7 @@ impl ResidentNode {
             &config.udp_addr.to_string(),
             config.genesis.chain_id,
         )?;
-        Self::start_prepared(config, mode, transport, prepared)
+        Self::start_prepared(config, mode, transport, prepared, v14_node_startup)
     }
 
     /// Blocking startup only. Existing mode verifies the complete pinned genesis
@@ -158,8 +163,9 @@ impl ResidentNode {
     ) -> Result<Self> {
         config.normalize_native_paths();
         config.validate()?;
+        let v14_node_startup = node_admission::start_mode(&config, mode)?;
         let prepared = prepare_startup(&config)?;
-        Self::start_prepared(config, mode, transport, prepared)
+        Self::start_prepared(config, mode, transport, prepared, v14_node_startup)
     }
 
     fn start_prepared(
@@ -167,6 +173,7 @@ impl ResidentNode {
         mode: StartMode,
         transport: UdpTransport,
         prepared: StartupPreparation,
+        v14_node_startup: Option<node_admission::V14NodeStartup>,
     ) -> Result<Self> {
         let StartupPreparation {
             validators,
@@ -187,6 +194,9 @@ impl ResidentNode {
             initial,
         )?;
         pipeline.business_schedule = schedule;
+        if super::business::uca_registration::supports_founder_enrollment(&template) {
+            pipeline.native_genesis_timestamp_ms = Some(config.genesis.timestamp_unix_ms);
+        }
         pipeline.origin_trust = registration_origin_trust(&config, &template, &validators);
         #[cfg(feature = "iroh-transport")]
         let transport_identity = identities.transport.clone();
@@ -197,12 +207,16 @@ impl ResidentNode {
             validators.clone(),
             identities,
             transport,
+            v14_node_startup,
         );
         match result {
-            Ok(controller) => Ok(Self {
+            Ok((controller, v14_device_authority)) => Ok(Self {
                 profile: config.profile.clone(),
+                v14_node_startup,
+                v14_device_authority,
                 public_asset_receipt_proofs: config.public_asset_receipt_proofs,
                 public_finalized_bodies: config.public_finalized_bodies,
+                scoped_finalized_body_reads: config.scoped_finalized_body_reads.clone(),
                 public_state_sync: config.public_state_sync,
                 #[cfg(feature = "iroh-transport")]
                 native_client_limit: config.native_client_limit,
@@ -235,7 +249,20 @@ impl ResidentNode {
         let _span = crate::native_pipeline::profile::span(
             crate::native_pipeline::profile::Phase::NativeAssembly,
         );
-        self.controller.poll(&self.pipeline, now)
+        self.controller.poll(&self.pipeline, now)?;
+        if let Some(authority) = &mut self.v14_device_authority {
+            if !self.controller.is_recovering() {
+                authority.poll(&self.pipeline, self.controller.parent())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn bootstrap_limited(&self) -> bool {
+        self.v14_node_startup.is_some()
+            && (self.controller.is_recovering()
+                || !self.v14_device_authority.as_ref()
+                    .is_some_and(|authority| authority.is_current(self.controller.parent())))
     }
 
     /// Share the already qualified purpose signer with NOVONET. No private
@@ -437,30 +464,29 @@ fn native_body_retention_limit(codec: DecodeLimits) -> usize {
     (16 * codec.message_bytes).max(64 * 1024 * 1024)
 }
 
+pub(crate) fn native_asset_plan_budget() -> PlanBudget {
+    // Ordinary account management fits 31 keys; policy and fees add 42 per
+    // batch. Richer rows share this key budget and charge their actual access.
+    PlanBudget {
+        transactions: NATIVE_ASSET_MAX_ROWS,
+        transaction_bytes: NATIVE_ASSET_ROW_BYTES,
+        body_bytes: uca_body_byte_limit(NATIVE_ASSET_MAX_ROWS),
+        access_keys: rpc::ASSET_PLAN_ACCESS_KEYS,
+    }
+}
+
 fn pipeline_config(config: &ResidentConfig) -> PipelineConfig {
-    // Arbitrary RPC transfers may have three distinct keys each (payer,
-    // recipient and signer nonce), not the load fixture's shared recipient.
     let uca = config.uca_initialization.is_some();
-    let size = if uca {
-        NATIVE_ASSET_MAX_ROWS
+    let plan = if uca {
+        native_asset_plan_budget()
     } else {
-        config.batch_size
-    };
-    let row_bytes = if uca { NATIVE_ASSET_ROW_BYTES } else { 1024 };
-    let body_bytes = if uca {
-        uca_body_byte_limit(size)
-    } else {
-        size * 1024
-    };
-    // Asset transactions do not read UCA identity mappings. The largest
-    // Ordinary account-management fits 31 keys; policy/fee adds 42 per batch.
-    // Rich opening rows select fewer rows within this SAME common key budget.
-    // Charge actual supported access, not 128 old identity pages per row: the
-    // latter would unnecessarily consume the second candidate's reservation.
-    let keys = if uca {
-        rpc::ASSET_PLAN_ACCESS_KEYS
-    } else {
-        3 * size + 128
+        // Payer, recipient and signer nonce can be distinct in the legacy plan.
+        PlanBudget {
+            transactions: config.batch_size,
+            transaction_bytes: 1024,
+            body_bytes: config.batch_size * 1024,
+            access_keys: 3 * config.batch_size + 128,
+        }
     };
     PipelineConfig {
         store: StoreConfig {
@@ -481,18 +507,13 @@ fn pipeline_config(config: &ResidentConfig) -> PipelineConfig {
         max_batches: 2,
         max_retained_bytes: 256 * 1024 * 1024,
         authentication: AuthenticationBudget {
-            transactions: size,
-            transaction_bytes: row_bytes,
-            body_bytes,
+            transactions: plan.transactions,
+            transaction_bytes: plan.transaction_bytes,
+            body_bytes: plan.body_bytes,
         },
-        plan: PlanBudget {
-            transactions: size,
-            transaction_bytes: row_bytes,
-            body_bytes,
-            access_keys: keys,
-        },
+        plan,
         capture: CaptureBudget {
-            keys,
+            keys: plan.access_keys,
             nodes: 65_536,
             bytes: 16 * 1024 * 1024,
         },
@@ -552,15 +573,18 @@ fn native_genesis_anchor(
         parent_block_hash: [0; 32],
         parent_decision_hash: [0; 32],
     };
-    let parent = ParentPoint {
+    (context, native_genesis_parent(template.parent_state_root))
+}
+
+fn native_genesis_parent(state_root: [u8; 32]) -> ParentPoint {
+    ParentPoint {
         height: 0,
         block_hash: [0; 32],
-        state_root: template.parent_state_root,
+        state_root,
         receipt_batch_commitment: empty_root(),
         state_version: 0,
         decision_hash: [0; 32],
-    };
-    (context, parent)
+    }
 }
 
 /// Exercise existing recovery on a detached database without constructing
@@ -692,7 +716,7 @@ fn native_business_template(
         .uca_initialization
         .as_ref()
         .is_some_and(config::uca_genesis::UcaInitializationConfigV2::application_authority_enabled);
-    Ok(BatchContext {
+    let mut template = BatchContext {
         chain_id: config.genesis.chain_id,
         genesis_config_commitment: config.genesis.genesis_config_commitment,
         protocol_commitment: config.genesis.protocol_commitment,
@@ -730,7 +754,26 @@ fn native_business_template(
         height: 1,
         slot: 0,
         timestamp_unix_ms: config.genesis.timestamp_unix_ms,
-    })
+    };
+    if config::is_economic_genesis_protocol(config.genesis.protocol_commitment) {
+        use super::business::uca_registration as enrollment;
+        let phone = config.genesis.protocol_commitment == config::phone_replacement_genesis_protocol_commitment();
+        if config.genesis.protocol_commitment == config::phone_recovery_genesis_protocol_commitment() {
+            template.business_program = enrollment::phone_recovery_program_id();
+            template.semantic_version = enrollment::PHONE_RECOVERY_SEMANTIC_VERSION;
+            template.effect_contract = enrollment::phone_recovery_effect_contract(&config.genesis.policy)?;
+        } else if phone {
+            template.business_program = enrollment::phone_replacement_program_id();
+            template.semantic_version = enrollment::PHONE_REPLACEMENT_SEMANTIC_VERSION;
+            template.effect_contract = enrollment::phone_replacement_effect_contract(&config.genesis.policy)?;
+        } else {
+            template.business_program = enrollment::founder_enrollment_program_id();
+            template.semantic_version = enrollment::FOUNDER_ENROLLMENT_SEMANTIC_VERSION;
+            template.effect_contract = enrollment::founder_enrollment_effect_contract(&config.genesis.policy)?;
+        }
+        template.receipt_codec = enrollment::founder_enrollment_receipt_codec();
+    }
+    Ok(template)
 }
 
 fn native_business_schedule(
@@ -810,7 +853,8 @@ fn start_native(
     validators: Arc<ValidatorSet>,
     identities: NodeIdentities,
     transport: UdpTransport,
-) -> Result<NativeLifecycle> {
+    v14_node_startup: Option<node_admission::V14NodeStartup>,
+) -> Result<(NativeLifecycle, Option<node_admission::V14DeviceAuthority>)> {
     let progress = open_native_progress(
         config,
         pipeline,
@@ -818,6 +862,17 @@ fn start_native(
         validators.clone(),
         identities.validator,
     )?;
+    let v14_device_authority = if let Some(node_admission::V14NodeStartup::Authorized(address)) = v14_node_startup {
+        Some(node_admission::require_device(
+            pipeline,
+            progress.parent(),
+            (template.chain_id, template.genesis_config_commitment),
+            address,
+            identities.transport.public_key(),
+        )?)
+    } else {
+        None
+    };
     let codec = native_decode_limits(config.batch_size, config.uca_initialization.is_some());
     let bodies = CandidateBodies::new(
         pipeline,
@@ -888,7 +943,7 @@ fn start_native(
     if config.learn_authenticated_peer_routes {
         channel.enable_configured_route_learning_v1()?;
     }
-    NativeLifecycle::new(
+    let lifecycle = NativeLifecycle::new(
         progress,
         bodies,
         channel,
@@ -899,5 +954,6 @@ fn start_native(
         },
         config.genesis.policy.clone(),
         codec,
-    )
+    )?;
+    Ok((lifecycle, v14_device_authority))
 }

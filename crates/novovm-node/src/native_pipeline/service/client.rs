@@ -20,8 +20,9 @@ use novovm_network::novorudp::{
 use novovm_network::product_overlay::TransportIdentity;
 use novovm_protocol::{
     native_query::{self as query, Frame, Query, Request, Response},
-    uca_application::{ApplicationGrantActionV1, SignedApplicationGrantV1},
-    uca_registration::SignedUcaRegistrationV1,
+    private_nov::PrivateNovTransactionV1,
+    uca_application::{SignedApplicationGrantV1},
+    uca_enrollment::decode_registration_intake,
     uca_spend_batch::AssetSpendBatchV3,
 };
 use sha2::{Digest, Sha256};
@@ -42,7 +43,7 @@ pub struct PreparedQuery {
 /// The original signed command identifies the request after a delivery timeout.
 /// The reply is a node observation until separately verified against finality.
 pub fn uca_registration_status_query(signed_command: &[u8]) -> Result<Query> {
-    SignedUcaRegistrationV1::decode_command(signed_command)?;
+    decode_registration_intake(signed_command)?;
     Ok(Query::UcaRegistration {
         request_hash: Sha256::digest(signed_command).into(),
     })
@@ -160,6 +161,34 @@ impl NativeApplicationClient {
         wall_ms: u64,
         now: Instant,
     ) -> Result<Self> {
+        socket.set_nonblocking(true)?;
+        Self::connect_with_io(
+            Arc::new(socket),
+            identity,
+            node,
+            domain,
+            codec,
+            limits,
+            policy,
+            wall_ms,
+            now,
+        )
+    }
+
+    /// Use the caller's existing native datagram lane. The owner continues to
+    /// drive the IO and must reserve its receive lane for this authenticated peer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_io(
+        io: Arc<dyn novovm_network::novorudp::carrier::NativeDatagramIo>,
+        identity: TransportIdentity,
+        node: NativePeer,
+        domain: MessageDomain,
+        codec: DecodeLimits,
+        limits: LaneLimits,
+        policy: NativeSendPolicy,
+        wall_ms: u64,
+        now: Instant,
+    ) -> Result<Self> {
         ensure!(
             domain.chain_id == domain.validators.chain_id()
                 && domain.genesis != [0; 32]
@@ -170,10 +199,10 @@ impl NativeApplicationClient {
             limits.receive.max_message_bytes <= codec.message_bytes,
             "application decoder budget mismatch"
         );
-        let endpoint = NativeEndpoint::connect_client(
-            socket,
+        let endpoint = NativeEndpoint::connect_clients_with_io(
+            io,
             identity,
-            node,
+            vec![node.into()],
             NativeHandshakeBudget {
                 lifetime: INITIAL_HANDSHAKE_LIFETIME,
                 retry: Duration::from_millis(50),
@@ -237,6 +266,19 @@ impl NativeApplicationClient {
         self.prepare_input(|scope| Message::AssetTransactions { scope, batch })
     }
 
+    /// Keep the canonical proof-bearing bytes on the original authenticated
+    /// application stream. Preparing an object has no transport side effect.
+    pub fn prepare_private_payment(&mut self, raw: Vec<u8>) -> Result<PreparedApplicationInput> {
+        ensure!(
+            PrivateNovTransactionV1::has_wire_tag(&raw),
+            "expected a canonical private NOV payment"
+        );
+        self.prepare_input(|scope| Message::Transactions {
+            scope,
+            raw_transactions: vec![raw],
+        })
+    }
+
     /// Purpose-bound application commands over the existing authenticated input
     /// channel. Delivery acknowledges custody only, never grant publication.
     pub fn prepare_application_grants(
@@ -268,10 +310,7 @@ impl NativeApplicationClient {
             "replacement input does not match the client's pinned chain"
         );
         ensure!(
-            matches!(
-                signed.intent.action,
-                ApplicationGrantActionV1::ReplaceDevice { .. }
-            ),
+            signed.intent.action.is_device_replacement(),
             "expected one atomic UCA device replacement command"
         );
         self.prepare_input(|scope| Message::Transactions {
@@ -292,10 +331,9 @@ impl NativeApplicationClient {
     ) -> Result<PreparedApplicationInput> {
         ensure!(!raw_transactions.is_empty(), "empty registration input");
         for raw in &raw_transactions {
-            let (signed, _) = SignedUcaRegistrationV1::decode_command(raw)?;
+            let (intent, _) = decode_registration_intake(raw)?;
             ensure!(
-                signed.intent.chain_id == self.domain.chain_id
-                    && signed.intent.genesis == self.domain.genesis,
+                intent.chain_id == self.domain.chain_id && intent.genesis == self.domain.genesis,
                 "registration input does not match the client's pinned chain"
             );
         }

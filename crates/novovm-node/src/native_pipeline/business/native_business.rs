@@ -5,11 +5,12 @@
     reason = "Preserve the bounded asset lifecycle's inline layout without per-phase allocations"
 )]
 use super::{
-    direct_nov_fee::DirectNovFeePolicy, nov_transfer_batch as asset, uca_application as app,
-    uca_registration as registration,
+    direct_nov_fee::DirectNovFeePolicy,
+    nov_privacy::note_state::{BoundPrivateNovPaymentRules, PrivateNovBatchStatePlan},
+    nov_transfer_batch as asset, uca_application as app, uca_registration as registration,
 };
 use crate::native_pipeline::{
-    execution::plan::{BatchContext, BatchPlan, BoundBatchCapture, PlanBudget},
+    execution::plan::{BatchContext, BatchPlan, BoundBatchCapture, OwnedBatchInput, PlanBudget},
     ingress::batch::SignatureCheckedBatch,
     state::{
         frontier::{CaptureBudget, CaptureStep, StateReadSeed},
@@ -55,7 +56,19 @@ impl Body {
     }
 }
 
+pub(crate) struct PrivatePaymentVerification {
+    pub rules: BoundPrivateNovPaymentRules,
+    pub facade: Arc<novovm_exec::AoemExecFacade>,
+    pub library_sha256: String,
+}
+
+pub(crate) struct PreparedPrivatePayment {
+    pub payments: PrivateNovBatchStatePlan,
+    pub verification: PrivatePaymentVerification,
+}
+
 pub(crate) enum Plan {
+    PrivatePayment(BatchPlan, Box<PreparedPrivatePayment>),
     Asset(asset::NovTransferPlan),
     Application(app::ApplicationGrantPlanV1),
     Registration(registration::RegistrationPlan),
@@ -68,6 +81,7 @@ impl Plan {
             Self::Application(value) => value.plan(),
             Self::Registration(value) => value.plan(),
             Self::OriginRegistration(value) => value.plan(),
+            Self::PrivatePayment(plan, _) => plan,
         }
     }
     pub fn known_commitment(&self) -> Option<NodeHash> {
@@ -93,11 +107,16 @@ impl Plan {
                 let (capture, rows) = value.begin_capture(budget)?;
                 Ok(Capture::OriginRegistration(capture, rows))
             }
+            Self::PrivatePayment(plan, payments) => Ok(Capture::PrivatePayment(
+                plan.begin_capture(budget)?,
+                payments,
+            )),
         }
     }
 }
 
 pub(crate) enum Capture {
+    PrivatePayment(BoundBatchCapture, Box<PreparedPrivatePayment>),
     Asset(asset::NovTransferCapture),
     Application(app::ApplicationGrantCaptureV1),
     Registration(registration::RegistrationCapture),
@@ -109,7 +128,9 @@ impl Capture {
             Self::Asset(value) => value.context(),
             Self::Application(value) => value.context(),
             Self::Registration(capture) => capture.context(),
-            Self::OriginRegistration(capture, _) => capture.context(),
+            Self::OriginRegistration(capture, _) | Self::PrivatePayment(capture, _) => {
+                capture.context()
+            }
         }
     }
     pub fn seed_hits(&self) -> usize {
@@ -117,7 +138,9 @@ impl Capture {
             Self::Asset(value) => value.seed_hits(),
             Self::Application(value) => value.seed_hits(),
             Self::Registration(capture) => capture.seed_hits(),
-            Self::OriginRegistration(capture, _) => capture.seed_hits(),
+            Self::OriginRegistration(capture, _) | Self::PrivatePayment(capture, _) => {
+                capture.seed_hits()
+            }
         }
     }
     pub fn advance_with_seed(
@@ -129,7 +152,9 @@ impl Capture {
             Self::Asset(value) => value.advance_with_seed(steps, seed),
             Self::Application(value) => value.advance_with_seed(steps, seed),
             Self::Registration(capture) => capture.advance_with_seed(steps, seed),
-            Self::OriginRegistration(capture, _) => capture.advance_with_seed(steps, seed),
+            Self::OriginRegistration(capture, _) | Self::PrivatePayment(capture, _) => {
+                capture.advance_with_seed(steps, seed)
+            }
         }
     }
     pub fn next_request(&mut self) -> Result<Option<Vec<NodeHash>>> {
@@ -137,7 +162,9 @@ impl Capture {
             Self::Asset(value) => value.next_request(),
             Self::Application(value) => value.next_request(),
             Self::Registration(capture) => capture.next_request(),
-            Self::OriginRegistration(capture, _) => capture.next_request(),
+            Self::OriginRegistration(capture, _) | Self::PrivatePayment(capture, _) => {
+                capture.next_request()
+            }
         }
     }
     pub fn accept(&mut self, values: Vec<Option<Vec<u8>>>) -> Result<()> {
@@ -145,7 +172,9 @@ impl Capture {
             Self::Asset(value) => value.accept(values),
             Self::Application(value) => value.accept(values),
             Self::Registration(capture) => capture.accept(values),
-            Self::OriginRegistration(capture, _) => capture.accept(values),
+            Self::OriginRegistration(capture, _) | Self::PrivatePayment(capture, _) => {
+                capture.accept(values)
+            }
         }
     }
     pub fn finish(self) -> Result<Captured> {
@@ -156,6 +185,9 @@ impl Capture {
             Self::OriginRegistration(capture, rows) => {
                 Ok(Captured::OriginRegistration(rows.finish(capture.finish()?)))
             }
+            Self::PrivatePayment(capture, payments) => {
+                Ok(Captured::PrivatePayment(capture.finish()?, payments))
+            }
         }
     }
     #[cfg(test)]
@@ -165,6 +197,7 @@ impl Capture {
 }
 
 pub(crate) enum Captured {
+    PrivatePayment(OwnedBatchInput, Box<PreparedPrivatePayment>),
     Asset(asset::NovCapturedInput),
     Application(app::ApplicationGrantInputV1),
     Registration(registration::RegistrationInput),
@@ -177,6 +210,7 @@ impl Captured {
             Self::Application(value) => value.plan(),
             Self::Registration(value) => value.plan(),
             Self::OriginRegistration(value) => value.plan(),
+            Self::PrivatePayment(input, _) => input.plan(),
         }
     }
     pub fn is_asset(&self) -> bool {
@@ -185,7 +219,10 @@ impl Captured {
     pub fn finalize_capture(self) -> Result<asset::NovTransferInput> {
         match self {
             Self::Asset(value) => value.finalize_capture(),
-            Self::Application(_) | Self::Registration(_) | Self::OriginRegistration(_) => {
+            Self::Application(_)
+            | Self::Registration(_)
+            | Self::OriginRegistration(_)
+            | Self::PrivatePayment(..) => {
                 anyhow::bail!("candidate is not an asset execution input")
             }
         }

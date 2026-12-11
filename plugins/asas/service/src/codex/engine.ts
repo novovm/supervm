@@ -14,7 +14,7 @@ export const remoteOnlyConfig = (catalog: string) => ({ model_catalog_json: cata
     image_generation: false, request_permissions_tool: false, send_message_to_user_async: false,
     unbounded_connection_retries: false, shell_snapshot: false } });
 
-export const dynamicTools = (capability: ToolCapability = TOOL_CAPABILITY) => capability.tools.map(name => ({ name: 'acode_' + name,
+export const dynamicTools = (capability: ToolCapability = TOOL_CAPABILITY) => capability.tools.filter(name => name !== 'user_question' && name !== 'file_delete').map(name => ({ name: 'acode_' + name,
   description: toolDescription(name), inputSchema: z.toJSONSchema(z.object(ToolShapes[name]).strict(), { target: 'draft-7' }) }));
 
 export function codexEngine(directory: string, profile: CodexProfile): Engine {

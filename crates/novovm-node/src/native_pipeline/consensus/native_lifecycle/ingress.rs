@@ -12,6 +12,8 @@ use crate::native_pipeline::pipeline::{
 };
 use novovm_protocol::uca_spend_batch::AssetSpendBatchV3;
 
+pub(super) const CLIENT_SOURCE_SLOTS: usize = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TransactionOrigin {
     Client,
@@ -69,6 +71,10 @@ impl NativeLifecycle {
             }
         }
     }
+    pub(crate) fn client_query_peer_id(&self, peer: usize) -> Option<&str> {
+        self.channel.peer_id(peer).ok()
+    }
+
     pub fn reply_client_query(
         &mut self,
         peer: usize,
@@ -83,6 +89,22 @@ impl NativeLifecycle {
     pub(crate) fn take_client_transactions(&mut self) -> Option<TransactionSource> {
         self.client_transactions.pop_front()
     }
+
+    /// Reuse the native client's ordinary bounded source handoff. The input
+    /// still needs independent signature/state admission by the product owner.
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn try_queue_uca_carrier_input(&mut self, signed: Vec<u8>) -> Result<bool> {
+        if self.client_transactions.len() >= CLIENT_SOURCE_SLOTS {
+            return Ok(false);
+        }
+        let message = self.transactions_message(vec![signed])?;
+        self.client_transactions.push_back(TransactionSource::Raw {
+            message,
+            origin: TransactionOrigin::Client,
+        });
+        Ok(true)
+    }
+
 
     /// Return to the SAME two-slot source queue. A full queue exchanges its
     /// oldest source into the caller's existing incoming/authority handoff.

@@ -35,6 +35,7 @@ pub(super) enum ProofKind {
     AssetReceipt,
     FinalizedHeader,
     FinalizedBody,
+    ScopedFinalizedBody(Hash),
     OriginMaterial,
 }
 
@@ -64,12 +65,16 @@ impl ArchiveQueries {
             None
         };
         let proof = block.and_then(|block| {
+            if matches!(kind, ProofKind::ScopedFinalizedBody(hash) if *hash != block.point().block_hash)
+            {
+                return None;
+            }
             let bytes = match kind {
                 ProofKind::AssetReceipt => {
                     ReceiptFinalityProof::from_archive(&block).and_then(|proof| proof.encode())
                 }
                 ProofKind::FinalizedHeader => finalized_header::encode(&block),
-                ProofKind::FinalizedBody => {
+                ProofKind::FinalizedBody | ProofKind::ScopedFinalizedBody(_) => {
                     let limits = super::super::super::native_decode_limits(1, true);
                     transport::stored_body(block.stored(), limits)
                         .and_then(|body| transport::encode(&body, limits))
@@ -128,7 +133,9 @@ impl ArchiveQueries {
             return match kind {
                 ProofKind::AssetReceipt => Answer::ReceiptProof(chunk),
                 ProofKind::FinalizedHeader => Answer::FinalizedHeader(chunk),
-                ProofKind::FinalizedBody => Answer::FinalizedBody(chunk),
+                ProofKind::FinalizedBody | ProofKind::ScopedFinalizedBody(_) => {
+                    Answer::FinalizedBody(chunk)
+                }
                 ProofKind::OriginMaterial => return unavailable,
             };
         }

@@ -1,17 +1,36 @@
 //! One captured parent and ordered receipts for a batch of registration origins.
 use super::*;
+use super::paid_enrollment::{self, LedgerOverlay, PaidEnrollment};
 use crate::native_pipeline::business::{
+    uca_application::{phone_recovery, ApplicationGrantAccessV1},
     uca_identity::IdentityAccessV1,
     uca_number::{identity_number_key, identity_origin_key, origin_identity_key},
     uca_registration_origin::{verify_origin_claim, RegistrationOriginTrust, VerifiedOriginClaim},
 };
+use crate::native_pipeline::service::config::uca_genesis::{
+    GenesisFounderAuthorityV1, GenesisFounderAuthorityV14,
+};
 use anyhow::Context;
-use novovm_protocol::uca_registration::{is_origin_claim, MAX_ORIGIN_CLAIM_BYTES};
-use novovm_protocol::{native_query::IdentityStatusV1, uca_number::UcaOriginV1};
+use novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1;
+use novovm_protocol::uca_enrollment::{
+    is_first_enrollment, SignedUcaFirstEnrollmentV1, UcaFirstEnrollmentIntentV1,
+};
+use novovm_protocol::{
+    native_economics::{
+        founder_genesis_enrollment_amounts, is_economic_enrollment, FounderReceivingRecordV1,
+        NativeEconomicStateV1, SignedEconomicEnrollmentV1, FOUNDER_UCA_ORIGIN,
+    },
+    native_query::{AccountId, IdentityStatusV1},
+    uca_application::{ApplicationGrantSelectorV1, APPLICATION_GRANT_NO_EXPIRY},
+    uca_number::{ProofPositionV2, UcaOriginV1},
+};
 use std::collections::BTreeSet;
 
 /// 33 original identity pages, one old-number guard and two origin keys.
 pub(crate) const ORIGIN_REGISTRATION_ROW_KEYS: usize = 36;
+pub(crate) const FIRST_ENROLLMENT_ROW_KEYS: usize = ORIGIN_REGISTRATION_ROW_KEYS + 2;
+pub(crate) const FOUNDER_ENROLLMENT_ROW_KEYS: usize = FIRST_ENROLLMENT_ROW_KEYS + 2 + 3;
+pub(crate) const ECONOMIC_ENROLLMENT_ROW_KEYS: usize = FIRST_ENROLLMENT_ROW_KEYS + 4;
 
 pub(crate) struct OriginPlan {
     plan: BatchPlan,
@@ -19,9 +38,18 @@ pub(crate) struct OriginPlan {
 }
 pub(crate) struct OriginRows(Vec<AuthorizedRow>);
 struct AuthorizedRow {
-    proof: VerifiedUcaRegistrationV1,
+    proof: RegistrationProof,
     origin: UcaOriginV1,
     claim: Option<VerifiedOriginClaim>,
+}
+
+enum RegistrationProof {
+    Legacy(VerifiedUcaRegistrationV1),
+    FirstEnrollment {
+        proof: VerifiedUcaFirstEnrollmentV1,
+        request_hash: NodeHash,
+        paid: Option<PaidEnrollment>,
+    },
 }
 pub(crate) struct OriginInput {
     input: OwnedBatchInput,
@@ -41,10 +69,32 @@ impl OriginPlan {
             supports_origin_registration(&context) && matches_profile(&context, policy)?,
             "origin registration business contract mismatch"
         );
+        let atomic = supports_first_enrollment(&context);
+        let founder = supports_founder_enrollment(&context);
+        let paid = supports_paid_enrollment(&context);
+        let row_keys = if founder {
+            ensure!(
+                context.height == 1
+                    && raws.len() == 1
+                    && raws.first().is_some_and(|raw| is_economic_enrollment(raw)),
+                "founder initialization requires exactly one signed first enrollment at height one"
+            );
+            FOUNDER_ENROLLMENT_ROW_KEYS
+        } else if paid {
+            ensure!(
+                raws.iter().all(|raw| is_economic_enrollment(raw)),
+                "ordinary economic registration requires both credentials and the applicable fee source"
+            );
+            paid_enrollment::ROW_KEYS
+        } else if atomic {
+            FIRST_ENROLLMENT_ROW_KEYS
+        } else {
+            ORIGIN_REGISTRATION_ROW_KEYS
+        };
         ensure!(
             !raws.is_empty()
                 && raws.len() <= budget.transactions
-                && raws.len() <= budget.access_keys / ORIGIN_REGISTRATION_ROW_KEYS,
+                && raws.len() <= budget.access_keys / row_keys,
             "registration row count exceeds plan resources"
         );
         let mut size = 0usize;
@@ -55,33 +105,105 @@ impl OriginPlan {
                 .context("registration body overflow")?;
             ensure!(
                 (raw.len() <= budget.transaction_bytes
-                    || (is_origin_claim(raw) && raw.len() <= MAX_ORIGIN_CLAIM_BYTES))
+                    || permits_expanded_registration_row(&context, raw))
                     && size <= budget.body_bytes,
                 "registration body exceeds budget"
             );
             approved_max_bytes = approved_max_bytes.max(raw.len());
         }
         let mut rows = Vec::with_capacity(raws.len());
-        let mut access = Vec::with_capacity(raws.len() * ORIGIN_REGISTRATION_ROW_KEYS);
+        let mut access = Vec::with_capacity(raws.len() * row_keys);
         let mut unique = UniqueOrigins::default();
         let commands = raws
             .iter()
+            .filter(|raw| !is_first_enrollment(raw) && !is_economic_enrollment(raw))
             .map(|raw| {
                 let (signed, command) = SignedUcaRegistrationV1::decode_command(raw)?;
                 ensure!(
-                    command != RegistrationCommand::ClaimNumber,
-                    "sequential number claims are not active under V8"
+                    command == RegistrationCommand::ClaimOrigin
+                        || (!atomic && command == RegistrationCommand::Register),
+                    "registration command is not active under these rules"
                 );
                 Ok((signed, command))
             })
             .collect::<Result<Vec<_>>>()?;
-        let authorized = owner.verify_registration_batch(
-            commands,
-            context.chain_id,
-            context.genesis_config_commitment,
-            context.height,
-        )?;
-        for (index, proof) in authorized.into_iter().enumerate() {
+        let mut authorized = if commands.is_empty() {
+            Vec::new()
+        } else {
+            owner.verify_registration_batch(
+                commands,
+                context.chain_id,
+                context.genesis_config_commitment,
+                context.height,
+            )?
+        }
+        .into_iter();
+        for (index, raw) in raws.iter().enumerate() {
+            if is_first_enrollment(raw) || is_economic_enrollment(raw) {
+                ensure!(atomic, "first enrollment rules are not active");
+                let (signed, payment) = if is_economic_enrollment(raw) {
+                    ensure!(paid || founder, "economic enrollment is unavailable under these rules");
+                    let economic = SignedEconomicEnrollmentV1::decode(raw)?;
+                    ensure!(economic.founder_asset_account.is_some() == founder,
+                        "founder receiving account mode differs from the active height");
+                    let (first, binding) = economic.check_shape()?;
+                    (first, Some((economic, binding)))
+                } else {
+                    (SignedUcaFirstEnrollmentV1::decode(raw)?, None)
+                };
+                if founder {
+                    ensure!(
+                        signed.intent.device_scope
+                            == ApplicationGrantSelectorV1::novonet_self_device(
+                                context.chain_id,
+                                context.genesis_config_commitment,
+                                signed.intent.registration.identity.clone(),
+                                &signed.device_public_key,
+                            ) && signed.intent.expires_at_height == APPLICATION_GRANT_NO_EXPIRY,
+                        "founder initialization requires a perpetual self-authorized NOVONET device"
+                    );
+                    access.extend(founder_declarations(&context));
+                }
+                let proof = if let Some((envelope, _)) = &payment {
+                    owner.verify_paid_first_enrollment(
+                        envelope, context.chain_id, context.genesis_config_commitment, context.height,
+                    )?
+                } else {
+                    owner.verify_first_enrollment(
+                        signed, context.chain_id, context.genesis_config_commitment, context.height,
+                    )?
+                };
+                let origin = UcaOriginV1 {
+                    height: context.height,
+                    index: u32::try_from(index)?,
+                };
+                unique.insert(&proof.intent().registration, origin)?;
+                access.extend(first_enrollment_declarations(
+                    proof.intent(), proof.device_public_key(), origin, payment.is_some(), founder,
+                    supports_phone_recovery(&context),
+                )?);
+                let paid = if let Some((signed, binding)) = payment {
+                    if paid {
+                        access.extend(paid_enrollment::declarations(&context, &signed, &binding, origin)?);
+                    }
+                    Some(PaidEnrollment::verify(owner, signed, &proof, binding)?)
+                } else {
+                    None
+                };
+                rows.push(AuthorizedRow {
+                    proof: RegistrationProof::FirstEnrollment {
+                        proof,
+                        request_hash: Sha256::digest(raw).into(),
+                        paid,
+                    },
+                    origin,
+                    claim: None,
+                });
+                continue;
+            }
+            let proof = authorized
+                .next()
+                .context("missing verified registration row")?;
             let command = proof.command();
             let claim = match command {
                 RegistrationCommand::Register => None,
@@ -105,10 +227,13 @@ impl OriginPlan {
             unique.insert(proof.intent(), origin)?;
             access.extend(row_declarations(proof.intent(), command, origin)?);
             rows.push(AuthorizedRow {
-                proof,
+                proof: RegistrationProof::Legacy(proof),
                 origin,
                 claim,
             });
+        }
+        if paid {
+            paid_enrollment::merge_access(&mut access);
         }
         let plan = BatchPlan::new(
             context,
@@ -133,6 +258,188 @@ impl OriginPlan {
     ) -> Result<(BoundBatchCapture, OriginRows)> {
         Ok((self.plan.begin_capture(budget)?, self.rows))
     }
+}
+
+pub(crate) fn founder_declarations(context: &BatchContext) -> [DeclaredAccess; 3] {
+    [
+        DeclaredAccess {
+            key: GenesisFounderAuthorityV1::STATE_KEY.to_vec(),
+            may_put: false,
+            may_delete: false,
+        },
+        DeclaredAccess {
+            key: FounderReceivingRecordV1::state_key(
+                context.chain_id,
+                &context.genesis_config_commitment,
+            ),
+            may_put: true,
+            may_delete: false,
+        },
+        DeclaredAccess {
+            key: NativeEconomicStateV1::STATE_KEY.to_vec(),
+            may_put: false,
+            may_delete: false,
+        },
+    ]
+}
+
+fn stage_founder_receiving(
+    input: &OwnedBatchInput,
+    context: &BatchContext,
+    proof: &VerifiedUcaFirstEnrollmentV1,
+    payment: &PaidEnrollment,
+    origin: UcaOriginV1,
+    request_hash: NodeHash,
+) -> Result<StateChange> {
+    let [authority, receiving, treasury] = founder_declarations(context);
+    ensure!(
+        origin == FOUNDER_UCA_ORIGIN,
+        "unexpected founder credential position"
+    );
+    let authority = input
+        .read(&authority.key)?
+        .context("missing genesis founder approval")?;
+    let founder = if supports_phone_recovery(context) {
+        let approved: GenesisFounderAuthorityV14 = postcard::from_bytes(&authority)?;
+        let submitted: NodeHash = Sha256::digest(proof.device_public_key()).into();
+        ensure!(
+            approved.transport_key_sha256 == submitted,
+            "V14 H1 device does not match the approved genesis founder transport"
+        );
+        approved.founder
+    } else {
+        postcard::from_bytes(&authority)?
+    };
+    let intent = &proof.intent().registration;
+    ensure!(
+        founder.identity == intent.identity.as_str()
+            && founder.identity_key_ref == intent.primary_key_ref
+            && input.read(&receiving.key)?.is_none(),
+        "founder identity or receiving slot differs from the approved genesis"
+    );
+    let amounts = founder_genesis_enrollment_amounts(context.height, 0)?;
+    ensure!(
+        amounts.total_issuance_atoms == 0
+            && amounts.treasury_atoms == 0
+            && amounts.next_nonfounder_count == 0,
+        "founder genesis cannot change supply, treasury, or airdrop order"
+    );
+    let account = match founder.asset_account.len() {
+        20 => AccountId::Bytes20(founder.asset_account.as_slice().try_into()?),
+        32 => AccountId::Bytes32(founder.asset_account.as_slice().try_into()?),
+        _ => anyhow::bail!("invalid genesis founder asset account"),
+    };
+    ensure!(
+        payment.binding.founder_asset_account == Some(account)
+            && payment.binding.receiving_key_ref == founder.asset_key_ref,
+        "signed founder receiving proof differs from the genesis asset approval"
+    );
+    let ledger: NativeEconomicStateV1 = postcard::from_bytes(
+        &input.read(&treasury.key)?.context("missing genesis treasury")?,
+    )?;
+    ensure!(ledger.treasury == payment.treasury, "signed founder treasury differs from genesis");
+    let record = FounderReceivingRecordV1 {
+        account,
+        asset_key_ref: founder.asset_key_ref,
+        enrollment_request_hash: request_hash,
+    };
+    let value = postcard::to_allocvec(&record)?;
+    ensure!(
+        FounderReceivingRecordV1::from_state(&value)? == record,
+        "invalid founder receiving record"
+    );
+    Ok(StateChange::Put {
+        key: receiving.key,
+        value,
+    })
+}
+
+pub(crate) fn first_enrollment_declarations(
+    intent: &UcaFirstEnrollmentIntentV1,
+    device_public_key: &[u8],
+    origin: UcaOriginV1,
+    economic: bool,
+    founder: bool,
+    phone_recovery: bool,
+) -> Result<Vec<DeclaredAccess>> {
+    let registration = &intent.registration;
+    let mut access = row_declarations(registration, RegistrationCommand::Register, origin)?;
+    let grants = initial_device_grants(intent, device_public_key, economic, founder)?;
+    if phone_recovery {
+        access.extend(enrollment_phone_reference(&grants, intent, device_public_key)?
+            .map(|(key, _)| phone_recovery::declaration(key)));
+    }
+    for intent in grants {
+        let grant = ApplicationGrantAccessV1::new(intent.selector)?;
+        access.extend_from_slice(grant.first_enrollment_declarations());
+    }
+    Ok(access)
+}
+
+fn enrollment_phone_reference(
+    grants: &[novovm_protocol::uca_application::ApplicationGrantIntentV1],
+    intent: &UcaFirstEnrollmentIntentV1,
+    device_public_key: &[u8],
+) -> Result<Option<(Vec<u8>, NodeHash)>> {
+    let registration = &intent.registration;
+    let chat = ApplicationGrantSelectorV1::novochat_self_device(
+        registration.chain_id, registration.genesis, registration.identity.clone(),
+        device_public_key,
+    );
+    if grants.iter().any(|grant| grant.selector == chat) {
+        let key = phone_recovery::key(chat.chain_id, &chat.genesis, &chat.identity)?;
+        return Ok(Some((key, chat.device)));
+    }
+    Ok(None)
+}
+
+pub(crate) fn initial_device_grants(
+    intent: &UcaFirstEnrollmentIntentV1,
+    device_public_key: &[u8],
+    economic: bool,
+    founder: bool,
+) -> Result<Vec<novovm_protocol::uca_application::ApplicationGrantIntentV1>> {
+    if economic {
+        Ok(intent.economic_device_grants(device_public_key, founder)?)
+    } else {
+        Ok(vec![intent.first_grant()?])
+    }
+}
+
+pub(crate) fn first_enrollment_receipt(
+    request_hash: NodeHash,
+    intent_digest: NodeHash,
+    grant_id: NodeHash,
+    origin: UcaOriginV1,
+) -> Vec<u8> {
+    [
+        b"NUIE\x04".as_slice(),
+        &request_hash,
+        &intent_digest,
+        &grant_id,
+        &origin.to_bytes(),
+    ]
+    .concat()
+}
+
+pub(crate) fn enrollment_receipt(
+    context: &BatchContext,
+    enrollment_id: NodeHash,
+    intent_digest: NodeHash,
+    grant_id: NodeHash,
+    transaction: UcaOriginV1,
+) -> Vec<u8> {
+    if !is_economic_enrollment_profile(context) {
+        return first_enrollment_receipt(enrollment_id, intent_digest, grant_id, transaction);
+    }
+    [
+        b"NUIE\x05".as_slice(),
+        &enrollment_id,
+        &intent_digest,
+        &grant_id,
+        &ProofPositionV2::identity(transaction).to_bytes(),
+        &ProofPositionV2::receiving(transaction).to_bytes(),
+    ].concat()
 }
 
 impl OriginRows {
@@ -215,13 +522,17 @@ impl OriginInput {
         );
         let mut changes = Vec::new();
         let mut receipts = Vec::with_capacity(self.rows.0.len());
+        let mut ledger = LedgerOverlay::default();
         for row in self.rows.0 {
-            let intent = row.proof.intent();
+            let intent = match &row.proof {
+                RegistrationProof::Legacy(proof) => proof.intent(),
+                RegistrationProof::FirstEnrollment { proof, .. } => &proof.intent().registration,
+            };
             let id = intent.identity.as_str();
             let forward = identity_origin_key(intent.chain_id, &intent.genesis, id)?;
             let reverse = origin_identity_key(intent.chain_id, &intent.genesis, row.origin)?;
-            if let Some(claim) = &row.claim {
-                verify_original_binding(&self.input, &row.proof, claim)?;
+            if let (RegistrationProof::Legacy(proof), Some(claim)) = (&row.proof, &row.claim) {
+                verify_original_binding(&self.input, proof, claim)?;
             }
             if self
                 .input
@@ -235,13 +546,71 @@ impl OriginInput {
                 self.input.read(&reverse)?.is_none(),
                 "UCA origin already assigned to an identity"
             );
-            if row.claim.is_none() {
-                changes.extend(register_identity(
-                    &row.proof,
-                    self.input.state_input(),
-                    context,
-                )?);
-            }
+            receipts.push(match &row.proof {
+                RegistrationProof::Legacy(proof) => {
+                    if row.claim.is_none() {
+                        changes.extend(register_identity(
+                            proof,
+                            self.input.state_input(),
+                            context,
+                        )?);
+                    }
+                    receipt(proof.proof_id(), row.origin)
+                }
+                RegistrationProof::FirstEnrollment {
+                    proof,
+                    request_hash,
+                    paid,
+                } => {
+                    if supports_founder_enrollment(context) {
+                        changes.push(stage_founder_receiving(
+                            &self.input,
+                            context,
+                            proof,
+                            paid.as_ref().context("missing signed founder receiving proof")?,
+                            row.origin,
+                            *request_hash,
+                        )?);
+                    } else if let Some(paid) = paid {
+                        let (_, economic_changes) = ledger.stage(&self.input, paid, id, *request_hash, row.origin)?;
+                        changes.extend(economic_changes);
+                    }
+                    changes.extend(stage_new_identity(
+                        intent,
+                        proof.height(),
+                        proof.root_public_key(),
+                        *request_hash,
+                        UcaKeyProofType::NativeFirstEnrollmentV1,
+                        self.input.state_input(),
+                        context,
+                    )?);
+                    let grants = initial_device_grants(
+                        proof.intent(), proof.device_public_key(), paid.is_some(),
+                        supports_founder_enrollment(context),
+                    )?;
+                    if supports_phone_recovery(context) {
+                        if let Some((key, device)) = enrollment_phone_reference(
+                            &grants, proof.intent(), proof.device_public_key(),
+                        )? {
+                            ensure!(self.input.read(&key)?.is_none(), "phone recovery reference already assigned");
+                            changes.push(StateChange::Put { key, value: device.to_vec() });
+                        }
+                    }
+                    for intent in grants {
+                        let grant = ApplicationGrantAccessV1::new(intent.selector.clone())?;
+                        changes.extend(
+                            grant.stage_first_enrollment_grant(self.input.state_input(), &intent)?,
+                        );
+                    }
+                    enrollment_receipt(
+                        context,
+                        *request_hash,
+                        proof.intent_digest(),
+                        proof.intent().device_scope.grant_id()?,
+                        row.origin,
+                    )
+                }
+            });
             changes.push(StateChange::Put {
                 key: forward,
                 value: row.origin.to_bytes().to_vec(),
@@ -250,8 +619,8 @@ impl OriginInput {
                 key: reverse,
                 value: id.as_bytes().to_vec(),
             });
-            receipts.push(receipt(row.proof.proof_id(), row.origin));
         }
+        changes.extend(ledger.changes());
         Ok(ExecutedRegistration {
             effects: self.input.stage(&changes)?,
             receipts,

@@ -12,9 +12,12 @@ use novovm_protocol::native_query::{
     UcaOriginSelectorV1, UcaOriginStateV1,
 };
 
-pub(super) enum AuthorityAccessV1 {
+pub(in crate::native_pipeline::service) enum AuthorityAccessV1 {
     Identity(IdentityAccessV1),
-    Application(Box<ApplicationGrantAccessV1>),
+    Application {
+        access: Box<ApplicationGrantAccessV1>,
+        native_registration: bool,
+    },
     Origin {
         selector: UcaOriginSelectorV1,
         read: DeclaredAccess,
@@ -28,7 +31,7 @@ impl AuthorityAccessV1 {
     fn declarations(&self) -> Vec<DeclaredAccess> {
         let declarations = match self {
             Self::Identity(access) => access.declarations(),
-            Self::Application(access) => access.declarations(),
+            Self::Application { access, .. } => access.declarations(),
             Self::Number { read, .. } | Self::Origin { read, .. } => std::slice::from_ref(read),
         };
         // A query never obtains the transition compiler's write declarations.
@@ -43,7 +46,7 @@ impl AuthorityAccessV1 {
     }
 }
 
-pub(super) struct AuthorityReadV1 {
+pub(in crate::native_pipeline::service) struct AuthorityReadV1 {
     access: AuthorityAccessV1,
     capture: Option<BulkCapture>,
     ticket: Option<IoTicket<NodeReadReply>>,
@@ -52,7 +55,7 @@ pub(super) struct AuthorityReadV1 {
 }
 
 impl AuthorityReadV1 {
-    pub(super) fn new(
+    pub(in crate::native_pipeline::service) fn new(
         access: AuthorityAccessV1,
         root: Hash,
         height: u64,
@@ -69,7 +72,7 @@ impl AuthorityReadV1 {
         })
     }
 
-    pub(super) fn poll(&mut self, pipeline: &CandidatePipeline) -> Result<Option<Answer>> {
+    pub(in crate::native_pipeline::service) fn poll(&mut self, pipeline: &CandidatePipeline) -> Result<Option<Answer>> {
         let capture = self.capture.as_mut().context("identity read consumed")?;
         if let Some(ticket) = self.ticket.as_mut() {
             let Some(nodes) = ticket.try_take()? else {
@@ -157,16 +160,16 @@ impl AuthorityReadV1 {
                         };
                         Answer::UcaNumber(state)
                     }
-                    AuthorityAccessV1::Application(access) => Answer::UcaApplicationGrant(
+                    AuthorityAccessV1::Application {
+                        access,
+                        native_registration,
+                    } => Answer::UcaApplicationGrant(
                         access
                             .read_under_rules(
                                 &input,
                                 self.root,
                                 self.height,
-                                pipeline
-                                    .business_schedule
-                                    .as_ref()
-                                    .is_some_and(|schedule| schedule.is_active_at(self.height)),
+                                *native_registration,
                             )?
                             .query_state(self.height)?,
                     ),
@@ -195,7 +198,10 @@ mod tests {
         })
         .unwrap();
         assert!(access.declarations().iter().any(|d| d.may_put));
-        let access = AuthorityAccessV1::Application(Box::new(access));
+        let access = AuthorityAccessV1::Application {
+            access: Box::new(access),
+            native_registration: false,
+        };
         let declarations = access.declarations();
         assert_eq!(declarations.len(), 35);
         assert!(declarations.iter().all(|d| !d.may_put && !d.may_delete));

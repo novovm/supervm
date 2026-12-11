@@ -219,10 +219,10 @@ impl Worker {
                     .context("ASAS IPC result missing")
             }
             _ => {
-                // A timeout may follow a real tool effect. Poison the pipe and
-                // stop this worker; never reuse it for a new request/replay.
-                self.input.take();
-                let _ = self.child.kill().await;
+                // A timeout may follow a tool effect. Permanently close this
+                // pipe and let the Worker drain and release its ledger lock.
+                // The bounded shutdown still kills an unresponsive Worker.
+                let _ = self.shutdown().await;
                 anyhow::bail!(
                     "ASAS IPC failed; execution state may be unknown; recover original task"
                 )

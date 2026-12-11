@@ -1028,6 +1028,18 @@ impl RpcLifecycle {
             raw_transactions, ..
         } = message.as_ref()
         {
+            // A peer cannot route proof-bearing input through legacy signature
+            // admission while the private payment program has no proposal intake.
+            if raw_transactions.first().is_some_and(|raw| {
+                novovm_protocol::private_nov::PrivateNovTransactionV1::has_wire_tag(raw)
+            }) {
+                self.gossip_rejected = self
+                    .gossip_rejected
+                    .saturating_add(raw_transactions.len() as u64);
+                self.admission.incoming_origin = None;
+                self.admission.made_progress = true;
+                return Ok(None);
+            }
             let height = self.node.controller.context().height;
             let batched =
                 crate::native_pipeline::business::uca_registration::supports_origin_registration(
@@ -1516,6 +1528,17 @@ impl RpcLifecycle {
             TransactionSource::Raw { message, origin } => {
                 ensure!(self.incoming.is_none(), "original input handoff occupied");
                 self.incoming_from_client = origin == TransactionOrigin::Client;
+                // The validator carrier still receives proposals, exact bodies,
+                // and votes. Its unconfirmed transaction hints are pool input.
+                if self.node.bootstrap_limited()
+                    && !super::super::node_admission::bootstrap_intake(
+                        self.node.controller.parent(), &message,
+                    )
+                {
+                    self.gossip_rejected = self.gossip_rejected.saturating_add(1);
+                    self.admission.made_progress = true;
+                    return Ok(false);
+                }
                 self.admission.incoming_origin = Some(origin);
                 self.incoming = Some((message, 0));
                 Ok(true)

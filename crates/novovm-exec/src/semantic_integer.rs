@@ -441,7 +441,7 @@ impl AoemExecSession {
         validate_prefix(prefix)?;
         let (payload, shape) = encode(request)?;
         let sequence = REQUEST_SEQUENCE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| anyhow::anyhow!("integer request sequence exhausted"))?;
@@ -559,7 +559,7 @@ impl AoemExecFacade {
             bail!("integer resource execution requires unset or empty AOEM_PERSISTENCE_PATH");
         }
         let owner = REQUEST_SEQUENCE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| anyhow::anyhow!("integer resource owner sequence exhausted"))?;
@@ -887,7 +887,7 @@ impl<T: ResourceTransport> ResourceOwner<T> {
         }
         shape.rows = rows.len();
         let sequence = REQUEST_SEQUENCE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| anyhow::anyhow!("integer request sequence exhausted"))?
             + 1;
         let mut payload = resource_header(2, resource.id, rows.len(), 0, body.len());
@@ -910,7 +910,7 @@ impl<T: ResourceTransport> ResourceOwner<T> {
         let shape = self.shape(resource)?;
         validate_rows(rows, &shape)?;
         let sequence = REQUEST_SEQUENCE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| anyhow::anyhow!("integer request sequence exhausted"))?
             + 1;
         let mut payload = resource_header(

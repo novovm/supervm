@@ -5196,7 +5196,7 @@ fn verify_primary_key_binding_proof_v1(
         UcaKeyProofType::GenesisInitializationV1 => {
             bail!("genesis initialization approval is not a legacy management proof");
         }
-        UcaKeyProofType::NativeRegistrationV1 => {
+        UcaKeyProofType::NativeRegistrationV1 | UcaKeyProofType::NativeFirstEnrollmentV1 => {
             bail!("native registration approval requires the original consensus path");
         }
     }

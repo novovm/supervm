@@ -2,11 +2,13 @@
 use super::*;
 use crate::native_pipeline::{
     business::uca_registration,
+    consensus::business_activation::matches_configured,
     pipeline::{PipelineTicket, Submission},
 };
 use novovm_protocol::{
     native_query::{RegistrationStatusV1, UcaIdentityIdV1},
-    uca_registration::SignedUcaRegistrationV1,
+    uca_enrollment::decode_registration_intake,
+    uca_registration::RegistrationCommand,
 };
 use sha2::{Digest, Sha256};
 
@@ -162,9 +164,9 @@ impl RegistrationQueue {
         let mut winners = BTreeMap::new();
         let mut ordered = Vec::with_capacity(raws.len());
         for raw in raws {
-            let (signed, _) = SignedUcaRegistrationV1::decode_command(raw)?;
+            let (intent, _) = decode_registration_intake(raw)?;
             let hash: Hash = Sha256::digest(raw).into();
-            winners.insert(signed.intent.identity.as_str().to_owned(), hash);
+            winners.insert(intent.identity.as_str().to_owned(), hash);
             ordered.push(hash);
         }
         self.observed_batch_size = self.observed_batch_size.max(ordered.len());
@@ -204,10 +206,14 @@ impl RpcLifecycle {
             uca_registration::is_profile(&context),
             "native registration rules are not active"
         );
-        let (signed, command) = SignedUcaRegistrationV1::decode_command(raw)?;
+        let (intent, command) = decode_registration_intake(raw)?;
         ensure!(
-            signed.intent.chain_id == vote.chain_id
-                && signed.intent.genesis == vote.genesis_config_commitment,
+            uca_registration::is_economic_enrollment_profile(&context)
+                == novovm_protocol::native_economics::is_economic_enrollment(raw),
+            "paid enrollment requires the economic command under the active rules"
+        );
+        ensure!(
+            intent.chain_id == vote.chain_id && intent.genesis == vote.genesis_config_commitment,
             "registration command not valid for the current chain"
         );
         let hash = Sha256::digest(raw).into();
@@ -221,17 +227,17 @@ impl RpcLifecycle {
         }
         ensure!(
             match command {
-                novovm_protocol::uca_registration::RegistrationCommand::Register => true,
-                novovm_protocol::uca_registration::RegistrationCommand::ClaimNumber =>
+                None => uca_registration::supports_first_enrollment(&context),
+                Some(RegistrationCommand::Register) =>
+                    !uca_registration::supports_first_enrollment(&context),
+                Some(RegistrationCommand::ClaimNumber) =>
                     uca_registration::supports_numbered_registration(&context),
-                novovm_protocol::uca_registration::RegistrationCommand::ClaimOrigin =>
+                Some(RegistrationCommand::ClaimOrigin) =>
                     uca_registration::supports_origin_registration(&context),
             },
-            "number claims are not active"
+            "registration command is not active under these rules"
         );
-        if !(signed.intent.valid_from_height..signed.intent.valid_until_height)
-            .contains(&vote.height)
-        {
+        if !(intent.valid_from_height..intent.valid_until_height).contains(&vote.height) {
             queue.record(hash, RegistrationStatusV1::OutsideValidityWindow);
             anyhow::bail!("registration command not valid for the current height");
         }
@@ -264,13 +270,10 @@ impl RpcLifecycle {
         }
         queue.push(RegistrationIntake {
             hash,
-            identity: signed.intent.identity,
+            identity: intent.identity,
             raw: raw.to_vec(),
-            valid_until_height: signed.intent.valid_until_height,
-            group_eligible: matches!(
-                command,
-                novovm_protocol::uca_registration::RegistrationCommand::Register
-            ),
+            valid_until_height: intent.valid_until_height,
+            group_eligible: matches!(command, None | Some(RegistrationCommand::Register)),
             broadcast,
             fanout_remaining: None,
             last_fanout: None,
@@ -282,10 +285,20 @@ impl RpcLifecycle {
     }
 
     fn registration_batch_rows(&self) -> usize {
-        self.batch_size.min(
-            self.node.pipeline.capture_budget().keys
-                / uca_registration::ORIGIN_REGISTRATION_ROW_KEYS,
-        )
+        let height = self.node.controller.context().height;
+        let context = self.node.business_context(height);
+        let row_keys = if uca_registration::supports_founder_enrollment(&context) {
+            uca_registration::origin_batch::FOUNDER_ENROLLMENT_ROW_KEYS
+        } else if uca_registration::supports_paid_enrollment(&context) {
+            uca_registration::paid_enrollment::ROW_KEYS
+        } else if uca_registration::supports_first_enrollment(&context) {
+            uca_registration::origin_batch::FIRST_ENROLLMENT_ROW_KEYS
+        } else {
+            uca_registration::ORIGIN_REGISTRATION_ROW_KEYS
+        };
+        let row_keys = row_keys + usize::from(uca_registration::supports_phone_recovery(&context));
+        self.batch_size
+            .min(self.node.pipeline.capture_budget().keys / row_keys)
     }
 
     pub(super) fn poll_registration(&mut self, now: Instant) -> Result<bool> {
@@ -306,7 +319,8 @@ impl RpcLifecycle {
             source: None,
         };
         let may_offer = self.offered != Some(position) && self.node.controller.is_local_leader()?;
-        let batch = uca_registration::supports_origin_registration(&context);
+        let batch = uca_registration::supports_origin_registration(&context)
+            && !uca_registration::supports_founder_enrollment(&context);
         if batch {
             self.poll_registration_group(context, vote, parent, now)?;
         }
@@ -458,12 +472,12 @@ impl RpcLifecycle {
             entry.ticket.is_some()
                 || (!(entry.group_eligible || verified_at_parent)
                     && entry.valid_until_height > vote.height)
-        }) || !self
-            .node
-            .pipeline
-            .business_schedule
-            .as_ref()
-            .is_some_and(|schedule| schedule.matches(&context, vote, parent))
+        }) || !matches_configured(
+            self.node.pipeline.business_schedule.as_deref(),
+            &context,
+            vote,
+            parent,
+        )
         {
             return Ok(());
         }
@@ -534,6 +548,13 @@ impl RpcLifecycle {
             work.ticket = None;
             if work.parent == Some(parent) {
                 if let Err(error) = result {
+                    #[cfg(test)]
+                    if std::env::var_os("NOVOVM_TEST_REGISTRATION_DIAGNOSTIC").is_some() {
+                        eprintln!(
+                            "registration candidate rejected at {}: {error:#}",
+                            vote.height
+                        );
+                    }
                     self.gossip_rejected += 1;
                     let outcome = if error.is::<uca_registration::IdentityAlreadyRegistered>() {
                         RegistrationStatusV1::IdentityAlreadyRegistered
@@ -559,12 +580,12 @@ impl RpcLifecycle {
             return Ok(true);
         }
         if !*may_verify
-            || !self
-                .node
-                .pipeline
-                .business_schedule
-                .as_ref()
-                .is_some_and(|schedule| schedule.matches(&context, vote, parent))
+            || !matches_configured(
+                self.node.pipeline.business_schedule.as_deref(),
+                &context,
+                vote,
+                parent,
+            )
         {
             return Ok(false);
         }
@@ -583,7 +604,14 @@ impl RpcLifecycle {
                     .mark(1, vote.height, self.node.controller.round());
             }
             Ok(Submission::Backpressured(_)) => (),
-            Err(_) => {
+            Err(_rejected) => {
+                #[cfg(test)]
+                if std::env::var_os("NOVOVM_TEST_REGISTRATION_DIAGNOSTIC").is_some() {
+                    eprintln!(
+                        "registration admission rejected at {}: {:#}",
+                        vote.height, _rejected.error
+                    );
+                }
                 self.gossip_rejected += 1;
                 self.registrations
                     .record(work.hash, RegistrationStatusV1::RetryVerification);

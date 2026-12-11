@@ -1,0 +1,185 @@
+{
+  "direct_signature": {
+    "scope": "Published isolated controller vector, no payment broadcast or full proving benchmark",
+    "fixture_sha256": "4194b261a4cf2dbb38ee7951b11a82446ef0046ea1461cd8e67be18c22b659c2",
+    "verifier": "OpenSSL 3.5.4 30 Sep 2025 (Library: OpenSSL 3.5.4 30 Sep 2025)",
+    "signature_verification": {
+      "parent_epoch_original": true,
+      "parent_epoch_external_mu": true,
+      "other_epoch_original": true,
+      "other_epoch_external_mu": true,
+      "substituted_message": false,
+      "substituted_mu": false,
+      "payment_digest_alone": false
+    },
+    "controller_at_same_parent": {
+      "parent_epoch": true,
+      "other_epoch": false
+    },
+    "input_note_at_same_parent": {
+      "signed_payer_owns_input": true,
+      "input_at_controller_parent": true,
+      "key_matches_input_commitment": true,
+      "derived_identifier_matches_signed_input": true,
+      "substituted_owner_at_same_parent": false
+    },
+    "same_public_payment_digest": true,
+    "same_spend_public_key": true,
+    "raw_message_bytes": 232,
+    "representative_bytes": 64
+  },
+  "phone_signature": {
+    "scope": "Original signature verification only, full payment proving and finality excluded",
+    "model": "PKL110",
+    "aoem": "994377caf3d10657fdf910466c3d76ed1d770c912b6f5c3b752e9a09eb925481",
+    "caller_sha256": "8fc2865e0a4fbd9efe80d0730d0c37123fd6c806cdc1b9d8fbbd604ec9727c7e",
+    "log": [
+      "open_us 6910389",
+      "message=0 signature=0 valid=true us=183",
+      "message=1 signature=1 valid=true us=179",
+      "message=0 signature=1 valid=false us=179",
+      "message=1 signature=0 valid=false us=177",
+      "message=0 signature=0 valid=true us=177"
+    ]
+  },
+  "node_verifier": {
+    "scope": "Two alternating signed statements, single node verifier, 60 seconds per backend. Includes binding and verifier, excludes wallet, network and finality.",
+    "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU, 591.44",
+    "source": "0e6dc91a8251578e736352616a9ca20c46aa34bb",
+    "dll_sha256": "6e09c0c5ab24a34a4c3f26cc917bd34719ff3bdac8cc38918fad65f4a0c81a0b",
+    "results": {
+      "cuda": {
+        "exit": 0,
+        "accepted": true,
+        "logged_batches": 441,
+        "stdout_sha256": "ed055454dca65b60ba8a8cd8867a80dfaa7835c271cb15d14c8612dfb3bfe58f",
+        "stderr_sha256": "a1aa4a52fd9485a5208c64fd0bcf56f20bb24abe6ce0f544faeafa9200e55d4f",
+        "proofs": 872,
+        "seconds": 60.015688,
+        "per_second": 14.52953434442008,
+        "p50_pair_ms": 115.833,
+        "p95_pair_ms": 238.696
+      },
+      "vulkan": {
+        "exit": 0,
+        "accepted": true,
+        "logged_batches": 212,
+        "stdout_sha256": "bd52e3338f37e354af25d5b1048367e5d98dbf9d0503160a6a39288b10a524da",
+        "stderr_sha256": "91362c4774302711646d93b860378fe5f5e97c224bb8ad097f001b30e0e99802",
+        "proofs": 414,
+        "seconds": 60.089597,
+        "per_second": 6.889711708334473,
+        "p50_pair_ms": 287.479,
+        "p95_pair_ms": 352.288
+      }
+    }
+  },
+  "production_activation": false,
+  "phone_backend_and_payment": {
+    "model": "OPPO PKL110",
+    "forced_vulkan_verifier": {
+      "device": "Mali-G57 MC2",
+      "shaderInt64": false,
+      "maxStorageBufferRange": 268435456,
+      "maxPerStageDescriptorStorageBuffers": 500000,
+      "lib_sha256": "994377caf3d10657fdf910466c3d76ed1d770c912b6f5c3b752e9a09eb925481",
+      "forced_vulkan_rc": 1,
+      "log": "RUNTIME_OPEN_US 6981758\n[uca-halo2] stage=nov_verify_backend k=19 elapsed_ms=73\nError: aoem_execute_ops_wire_v1 failed: rc=-4, err=NOV verification accelerator or profile unavailable",
+      "elapsed_s": 7.194,
+      "previous_wallet_sample_peaks_kib": {
+        "rss_kib": 1459352,
+        "peak_kib": 1474592,
+        "swap_kib": 306040
+      }
+    },
+    "prior_auto_prover": {
+      "source": "a5c9e59f12fbb3a3ea819d08feca2a237869539e",
+      "library_sha256": "1d2f2d23ed376f4772382485f7a54b70ceb432a8be21aa201fb75371812e9bd1",
+      "rlimit_data_kib": 2207220,
+      "elapsed_s": 516.609,
+      "exit": 134,
+      "wallet_proved_and_checked": false,
+      "log": [
+        "data_limit_kib=2207220",
+        "LOCAL_SIGNED|runtime_ms=6843|sign_ms=0|prepared_ms=6864",
+        "[uca-halo2] backend=cpu preparation=no eligible discrete GPU",
+        "memory allocation of 16777216 bytes failed",
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+      ],
+      "symbolicated_crash": {
+        "device_local_time": "2026-12-04 23:31:15 +08:00",
+        "source": "Android SYSTEM_TOMBSTONE, first aborting thread",
+        "library_sha256": "1d2f2d23ed376f4772382485f7a54b70ceb432a8be21aa201fb75371812e9bd1",
+        "symbolizer": "Android NDK 28.2.13676358 llvm-addr2line -Cf; packaged ELF symbol table",
+        "wallet_allocation_request_bytes": 16777216,
+        "rows_at_k19": 524288,
+        "bytes_per_fp": 32,
+        "frames": [
+          {
+            "frame": 9,
+            "relative_pc": "0x000000000417620c",
+            "function": "<alloc::vec::Vec<pasta_curves::fields::fp::Fp> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<pasta_curves::fields::fp::Fp, core::iter::adapters::map::Map<core::iter::adapters::map::Map<core::ops::range::Range<usize>, <halo2_proofs::plonk::permutation::MappedColumn>::cells::{closure#0}>, <halo2_proofs::plonk::permutation::keygen::Assembly>::build_pk<pasta_curves::curves::EqAffine, halo2_proofs::plonk::keygen::keygen_pk_with_evaluation_budget<pasta_curves::curves::EqAffine, zkvm_executor::native_uca::mldsa65_signature::ChallengeTranscript>::{closure#0}>::{closure#2}>>>::from_iter"
+          },
+          {
+            "frame": 10,
+            "relative_pc": "0x0000000003f56bb8",
+            "function": "<halo2_proofs::plonk::permutation::keygen::Assembly>::build_pk::<pasta_curves::curves::EqAffine, halo2_proofs::plonk::keygen::keygen_pk_with_evaluation_budget<pasta_curves::curves::EqAffine, zkvm_executor::native_uca::mldsa65_signature::ChallengeTranscript>::{closure#0}>"
+          },
+          {
+            "frame": 11,
+            "relative_pc": "0x0000000003fd8eb0",
+            "function": "halo2_proofs::plonk::keygen::prepare_pk::<pasta_curves::curves::EqAffine, zkvm_executor::native_uca::mldsa65_signature::ChallengeTranscript, halo2_proofs::plonk::keygen::keygen_pk_with_evaluation_budget<pasta_curves::curves::EqAffine, zkvm_executor::native_uca::mldsa65_signature::ChallengeTranscript>::{closure#0}>"
+          },
+          {
+            "frame": 12,
+            "relative_pc": "0x0000000003ff8a04",
+            "function": "std::sys::backtrace::__rust_begin_short_backtrace::<<zkvm_executor::native_uca::mldsa65_signature::NovPaymentProver>::prepare::{closure#0}, core::result::Result<zkvm_executor::native_uca::mldsa65_signature::NovPaymentProver, anyhow::Error>>"
+          },
+          {
+            "frame": 13,
+            "relative_pc": "0x00000000040c2728",
+            "function": "<std::thread::lifecycle::spawn_unchecked<<zkvm_executor::native_uca::mldsa65_signature::NovPaymentProver>::prepare::{closure#0}, core::result::Result<zkvm_executor::native_uca::mldsa65_signature::NovPaymentProver, anyhow::Error>>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}"
+          }
+        ],
+        "attribution": "Collecting the mapped permutation basis column into a dense Fp vector in Assembly::build_pk during wallet proving-key preparation. The tombstone does not identify the basis-column index or its allocation history."
+      }
+    },
+    "prior_cpu_verifier": {
+      "source": "0e6dc91a8251578e736352616a9ca20c46aa34bb",
+      "library_sha256": "994377caf3d10657fdf910466c3d76ed1d770c912b6f5c3b752e9a09eb925481",
+      "stages_ms": [
+        [
+          "nov_verify_backend",
+          "19",
+          "76"
+        ],
+        [
+          "nov_verify_params",
+          "19",
+          "4134"
+        ],
+        [
+          "nov_verify_key",
+          "19",
+          "464423"
+        ],
+        [
+          "nov_verify_transcript",
+          "19",
+          "2884"
+        ],
+        [
+          "nov_verify_transcript",
+          "19",
+          "2947"
+        ],
+        [
+          "nov_verify_transcript",
+          "19",
+          "2980"
+        ]
+      ]
+    },
+    "scope": "Forced Vulkan requested on the installed handset using the pinned packaged Android library and an archived proof. Device capabilities came from cmd gpu vkjson. Prior CPU wallet and verifier figures are from separate executions. The allocator call site is unknown. No payment was submitted."
+  }
+}

@@ -1417,7 +1417,7 @@ struct ResolverPermitV1(&'static AtomicUsize);
 impl ResolverPermitV1 {
     fn acquire(slots: &'static AtomicUsize) -> io::Result<Self> {
         slots
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 (used < PRODUCT_RELAY_MAX_RESOLVERS_V1).then_some(used + 1)
             })
             .map_err(|_| {

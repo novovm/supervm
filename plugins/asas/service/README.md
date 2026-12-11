@@ -26,8 +26,21 @@ wraps Claude. B does not need Claude Code or A's model credentials.
 [Development and acceptance](docs/DEVELOPMENT.md) · [Operations](docs/OPERATIONS.md).
 [Platform AOEM Tool Contract and accepted ADRs](docs/AOEM-TOOL-CONTRACT.md) define
 the shared execution standard and prioritize real official Codex/Claude sharing.
+[Claude Code and ACODE interface matrix](docs/CLAUDE-ACODE-MATRIX.md) lists the
+protocol, negotiated project tools, approvals, and desktop mappings.
 These are development contracts, not a claim of completed cross-device delivery.
 Native host and synchronization instructions: [ASAS plugin](../README.md).
+
+Claude's SDK `AskUserQuestion` can reach the project user when the client admits
+`user_question` and the worker advertises `claudeUserQuestions: 1`. The same task
+and call IDs bind the question and answer in plan and development modes. The
+broker validates the answer against the recorded choices before saving it. Older
+clients can continue using the original tool list.
+
+Long Claude subagent runs retain their latest twelve observed text frames after
+the live reporting allowance. When the SDK reports a result or closes its
+stream, the worker saves any remaining transcript for the original child.
+The parent stream excludes messages identified as child output.
 Codex and Claude have separate engine identities and native sessions. The real
 Codex adapter and same-device native pipe have passed actual inference and ACODE
 file-tool checks in same-device isolation: [Codex setup](docs/CODEX.md). The spawning
@@ -78,10 +91,11 @@ Create a private `config.json` on A:
   "directory": "/absolute/private/asas-data",
   "host": "127.0.0.1",
   "port": 7843,
-  "models": ["default"],
   "peers": [{"id":"B","tokenSha256":"REPLACE_WITH_64_HEX_HASH","projects":["REPLACE_WITH_B_PROJECT_HASH"]}]
 }
 ```
+
+Omit the optional Claude `models` list to discover the signed-in CLI catalog. An explicit list limits discovery and admission to those IDs. Model and effort selection uses the authenticated capabilities request and does not submit a conversation turn.
 
 Configure A's own authorized Anthropic API/cloud credentials using the official
 SDK setup. No credentials are copied from another application. `executable` may
@@ -129,6 +143,11 @@ the state is NEEDS_RECOVERY. There is no automatic rerun. The operator must insp
 A's task and B's tool journal before creating a new session. Do not delete these
 records to pretend an uncertain write never happened.
 
+A Claude task can carry `arguments.claudeModels` on its terminal event. The worker
+records the unique model IDs reported by the SDK for the task's top-level assistant
+messages. The receipt is available to the authorized peer through the original task
+cursor and uses the existing event format.
+
 Initial scope: bounded workspace listing, text reads/search, hash-checked exact
 patches, the existing ACODE IDE host and approved bounded argv commands for B
 terminal/build/test/Git. Commands have ordinary B user authority, not a filesystem
@@ -142,6 +161,25 @@ Sources: [Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview),
 [MCP](https://code.claude.com/docs/en/agent-sdk/mcp),
 [authentication and branding](https://code.claude.com/docs/en/legal-and-compliance).
 # Codex model and quota projection (2026-11-29)
+
+For Claude, `claudeAgentToolPolicy: 1` in the authenticated capabilities response
+enables typed `claudeAgents` definitions in a task. Their allowlists and denylists
+use AOEM Tool Contract names. The Worker intersects those lists with the current
+task's approved tools, gives the result to the Claude SDK, and checks subagent tool
+events again before dispatch. Main-session tools retain the original policy.
+Clients without this capability can still use version 1 agent definitions that
+inherit the parent project's toolset.
+
+`claudeAgentModelSelection: 1` allows an agent definition to name a model in
+the authenticated Claude engine allowlist. The native SDK must confirm the
+model and the agent registration before receiving the prompt. The agent's
+observed model IDs are attached to its own subagent event arguments, separate
+from the parent model receipt and the requested model.
+
+Claude failed task receipts can carry a `claudeFailure` code in the event arguments.
+This code comes from the parent SDK response and excludes child-agent failures.
+The Worker maps SDK overload to `server_error` and keeps provider diagnostics local.
+Clients can use the saved code to select the matching `StopFailure` hook.
 
 The authenticated capabilities response can carry `engines.codex.controls.catalog`
 and `rateLimits`. Discovery uses the pinned official App Server's `model/list`

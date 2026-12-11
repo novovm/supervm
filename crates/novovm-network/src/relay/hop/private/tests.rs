@@ -18,9 +18,16 @@ use crate::{
     mailbox_rpc::{MailboxReplyV1, MailboxRequestV1, MailboxServiceV1},
     mailbox_store::MailboxStore,
     mailbox_structured::{native_requests::NativeMailboxDriver, STREAM},
+    native_application::{
+        ApplicationFutureV1, AuthenticatedApplicationPeerV1, NativeApplicationClientV1,
+        NativeApplicationHandlerV1, NativeApplicationRouteV1,
+    },
     novorudp::carrier_io::NativeCarrierPump,
     product_directory::{sign_relay_record_v1, validate_relay_record_v1},
-    product_rendezvous_owned::{mailbox_link_with_resources, serve_private_apfl_v8},
+    product_rendezvous_owned::{
+        mailbox_link_with_application, mailbox_link_with_resources,
+        serve_private_apfl_with_application_v8,
+    },
     product_service_lease::{IrohServiceEndpointV1, NativeCarrierMailboxEndpointV8},
     service_concurrency::ServiceConcurrencyV1,
 };
@@ -28,6 +35,29 @@ use futures_util::FutureExt;
 use sha2::Digest;
 
 const SCOPE: [u8; 32] = [9; 32];
+const APP_STREAM: u64 = u64::from_be_bytes(*b"NVTEST01");
+const APP_DOMAIN: [u8; 32] = [104; 32];
+
+struct TerminalApplication(Vec<u8>);
+
+impl NativeApplicationHandlerV1 for TerminalApplication {
+    fn request(&self, peer: AuthenticatedApplicationPeerV1, input: Vec<u8>) -> ApplicationFutureV1 {
+        let mut reply = self.0.clone();
+        Box::pin(async move {
+            anyhow::ensure!(input == b"terminal service key");
+            reply.extend_from_slice(&peer.channel_binding()?);
+            Ok(reply)
+        })
+    }
+}
+
+fn terminal_application(key: Vec<u8>) -> NativeApplicationRouteV1 {
+    NativeApplicationRouteV1 {
+        stream: APP_STREAM,
+        domain: APP_DOMAIN,
+        handler: Arc::new(TerminalApplication(key)),
+    }
+}
 
 struct Circuit {
     identity: [TransportIdentity; 4],
@@ -503,7 +533,7 @@ async fn original_owner_with_renewal(run: OwnerRun) -> Result<()> {
                         .await
                         .context("normal circuit establishment after renewal")?;
                         let bytes = if matches!(run, OwnerRun::RenewSmall | OwnerRun::Autonomous) { 1024 } else { 40 * 1024 };
-                        let delivery = apfl_roundtrip(circuit, &client, terminal.public_key().to_vec(), bytes, autonomous).await;
+                        let delivery = apfl_roundtrip(circuit, &client, terminal.public_key().to_vec(), bytes, autonomous, autonomous).await;
                         if matches!(run, OwnerRun::RenewBulk) && delivery.is_err() {
                             // A remote transport close alone is not evidence of a rate limit.
                             let usage: Vec<_> = budgets.lock().unwrap().iter().map(|b: &HopBudget|
@@ -548,6 +578,7 @@ async fn real_private_owner(
     autonomous: bool,
 ) -> Result<()> {
     use crate::product_rendezvous_owned::{
+        run_self_owned_mailbox_on_endpoint_with_private_apfl_v8,
         run_self_owned_node_with_native_tls_v8, NativeMailboxListenerV7, PrivateApflIngress,
         PrivateMailboxAdmission, PrivateMailboxAdmissionConfig,
     };
@@ -592,14 +623,26 @@ async fn real_private_owner(
     budgets.lock().unwrap().push(ingress.observed_wire_budget());
     let resources = ServiceConcurrencyV1::from_host();
     let listen = "127.0.0.1:0".parse()?;
-    let native = NativeMailboxListenerV7::bind_adaptive(
-        listen,
-        listen,
-        identity.clone(),
-        stop.clone(),
-        2 * 1024 * 1024,
-        resources.clone(),
-    )?;
+    let native = if autonomous && !origin {
+        NativeMailboxListenerV7::bind_adaptive_observed_with_application_v2(
+            listen,
+            identity.clone(),
+            stop.clone(),
+            2 * 1024 * 1024,
+            resources.clone(),
+            Arc::new(Vec::new),
+            terminal_application(identity.public_key().to_vec()),
+        )?
+    } else {
+        NativeMailboxListenerV7::bind_adaptive(
+            listen,
+            listen,
+            identity.clone(),
+            stop.clone(),
+            2 * 1024 * 1024,
+            resources.clone(),
+        )?
+    };
     let store = Arc::new(MailboxServiceV1::new(mailbox_store, identity.clone()));
     let _device = store.register_endpoint_delivery_v1(
         [71; 32],
@@ -617,39 +660,56 @@ async fn real_private_owner(
     let signer = identity.clone();
     let id = format!("private-owner-{}", identity.public_key()[0]);
     let journal = dir.path().join("authority.bin");
-    Box::pin(run_self_owned_node_with_native_tls_v8(
-        config()?
-            .with_owned_service_identity(Zeroizing::new(
-                Sha256::digest(identity.public_key()).into(),
-            ))?
-            .with_service_concurrency(resources),
-        identity,
-        [client].into(),
-        stop,
-        store,
-        native,
-        None,
-        Some(ingress),
-        move |endpoint, expiry| {
-            let now = wall()?;
-            let record =
-                sign_relay_record_v1(&signer, &id, vec![endpoint.endpoint()?], now, expiry, 1)?;
-            let trust = SelfOwnedTrustV1 {
-                version: 2,
-                node_pins: [signer.public_key().to_vec()].into(),
-            };
-            let mut book =
-                ServiceLeaseBookV1::new_self_owned(trust, vec![record], now, signer.clone())?;
-            let checkpoint = book.checkpoint()?;
-            let file = ServiceLeaseFileV1::create(&journal, Zeroizing::new([91; 32]), &checkpoint)?;
-            book.attach_persistence(file, &checkpoint)?;
-            let host = Arc::new(ServiceLeaseHostV1::new(signer, book)?);
-            host.rotate_native_carrier_mailbox_bulk_v1(true, now, expiry)?;
-            Ok(host)
-        },
-        |_| Ok(()),
-    ))
-    .await
+    let carrier = config()?
+        .with_owned_service_identity(Zeroizing::new(Sha256::digest(identity.public_key()).into()))?
+        .with_service_concurrency(resources);
+    let activate = move |endpoint: &IrohServiceEndpointV1, expiry| {
+        let now = wall()?;
+        let record =
+            sign_relay_record_v1(&signer, &id, vec![endpoint.endpoint()?], now, expiry, 1)?;
+        let trust = SelfOwnedTrustV1 {
+            version: 2,
+            node_pins: [signer.public_key().to_vec()].into(),
+        };
+        let mut book =
+            ServiceLeaseBookV1::new_self_owned(trust, vec![record], now, signer.clone())?;
+        let checkpoint = book.checkpoint()?;
+        let file = ServiceLeaseFileV1::create(&journal, Zeroizing::new([91; 32]), &checkpoint)?;
+        book.attach_persistence(file, &checkpoint)?;
+        let host = Arc::new(ServiceLeaseHostV1::new(signer, book)?);
+        host.rotate_native_carrier_mailbox_bulk_v1(true, now, expiry)?;
+        Ok(host)
+    };
+    if autonomous && !origin {
+        let endpoint = IrohEndpointOwnerV1::bind(carrier, || Ok(())).await?;
+        let result = Box::pin(run_self_owned_mailbox_on_endpoint_with_private_apfl_v8(
+            &endpoint,
+            identity,
+            stop,
+            store,
+            native,
+            ingress.with_terminal_clients([client].into())?,
+            activate,
+            |_| Ok(()),
+        ))
+        .await;
+        let closed = endpoint.close().await;
+        result.and(closed)
+    } else {
+        Box::pin(run_self_owned_node_with_native_tls_v8(
+            carrier,
+            identity,
+            [client].into(),
+            stop,
+            store,
+            native,
+            None,
+            Some(ingress),
+            activate,
+            |_| Ok(()),
+        ))
+        .await
+    }
 }
 
 async fn roundtrip(apfl: bool, autonomous_terminal: bool) -> Result<()> {
@@ -767,7 +827,7 @@ async fn roundtrip(apfl: bool, autonomous_terminal: bool) -> Result<()> {
                     } else {
                         terminal_client
                     }];
-                    let result = serve_private_apfl_v8(
+                    let result = serve_private_apfl_with_application_v8(
                         circuit,
                         &terminal,
                         &clients,
@@ -778,6 +838,8 @@ async fn roundtrip(apfl: bool, autonomous_terminal: bool) -> Result<()> {
                         ServiceConcurrencyV1::from_host(),
                         || anyhow::bail!("V8 mailbox fixture is not a discovery request"),
                         || Ok(()),
+                        autonomous_terminal
+                            .then(|| terminal_application(terminal.public_key().to_vec())),
                     );
                     return tokio::select! {
                         biased;
@@ -808,7 +870,15 @@ async fn roundtrip(apfl: bool, autonomous_terminal: bool) -> Result<()> {
                 )
                 .await?;
                 if apfl {
-                    apfl_roundtrip(circuit, &client, node, 40 * 1024, autonomous_terminal).await?;
+                    apfl_roundtrip(
+                        circuit,
+                        &client,
+                        node,
+                        40 * 1024,
+                        autonomous_terminal,
+                        autonomous_terminal,
+                    )
+                    .await?;
                 } else {
                     circuit.write_frame(b"original request").await?;
                     assert_eq!(circuit.read_frame().await?, b"original response");
@@ -837,6 +907,7 @@ async fn apfl_roundtrip(
     node: Vec<u8>,
     object_bytes: usize,
     check_wrong_capability: bool,
+    application: bool,
 ) -> Result<()> {
     let mut stream = CarrierStreamV1::from(circuit);
     let (channel, _) = authenticate_mailbox_native_v8(
@@ -848,15 +919,29 @@ async fn apfl_roundtrip(
         &mut |_, _| Ok(()),
     )
     .await?;
+    let mut streams = vec![STREAM];
+    streams.extend(application.then_some(APP_STREAM));
     let (endpoint, mut pump) =
-        NativeCarrierPump::attach_continuous_v7(&mut stream, channel, vec![STREAM])?;
+        NativeCarrierPump::attach_continuous_v7(&mut stream, channel, streams)?;
     let resources = ServiceConcurrencyV1::from_host();
     let permit = resources
         .try_reserve_transport()
         .context("fixture transport admission")?;
-    let mut link = mailbox_link_with_resources(endpoint, true, Some(&resources), Some(&permit))?;
+    let application = application.then(|| terminal_application(Vec::new()));
+    let mut link = if let Some(route) = &application {
+        mailbox_link_with_application(endpoint, true, Some(&resources), Some(&permit), Some(route))?
+    } else {
+        mailbox_link_with_resources(endpoint, true, Some(&resources), Some(&permit))?
+    };
     let (mut driver, mailbox) =
         NativeMailboxDriver::attach_adaptive(&mut link, 0, node.clone(), resources)?;
+    let mut app = if application.is_some() {
+        let mut app = NativeApplicationClientV1::attach(&mut link, 0, APP_STREAM, APP_DOMAIN)?;
+        app.begin(b"terminal service key", Instant::now())?;
+        Some(app)
+    } else {
+        None
+    };
     let expires = i64::try_from(wall()? / 1000)? + 300;
     let (box_id, write, read, object) = ([71; 32], [72; 32], [73; 32], [74; 32]);
     let bytes: Vec<u8> = (0..object_bytes).map(|index| (index % 251) as u8).collect();
@@ -983,6 +1068,7 @@ async fn apfl_roundtrip(
         Ok(())
     };
     tokio::pin!(work);
+    let mut mailbox_done = false;
     loop {
         if let Some(progress) = pump.progress().now_or_never() {
             progress?;
@@ -995,9 +1081,25 @@ async fn apfl_roundtrip(
         while let Some(body) = link.poll_complete(STREAM, Instant::now(), 64)? {
             driver.receive(&link, body, Instant::now())?;
         }
+        if let Some(client) = &mut app {
+            if let Some(reply) = client.poll(&mut link, Instant::now())? {
+                let (key, binding) = reply.split_at(node.len());
+                let peer = client.authenticated_peer()?;
+                assert_eq!(key, node);
+                assert!(peer.authenticates_mldsa65_key(key));
+                assert_eq!(binding, peer.channel_binding()?);
+                app = None;
+            }
+        }
+        if mailbox_done && app.is_none() {
+            return Ok(());
+        }
         tokio::select! {
             biased;
-            result = &mut work => return result,
+            result = &mut work, if !mailbox_done => {
+                result?;
+                mailbox_done = true;
+            }
             progress = pump.progress() => progress?,
             _ = tokio::time::sleep(Duration::from_millis(5)) => {}
         }

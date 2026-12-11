@@ -91,6 +91,58 @@ impl BulkCapture {
         self.advance_with_seed(max_edge_steps, None)
     }
 
+    pub(crate) fn read_completed(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        ensure!(self.is_complete(), "input capture incomplete or failed");
+        self.state.read(key)
+    }
+
+    /// Continue a finished prefix with the complete declarations for the same
+    /// parent. Previously captured nodes and their budget charges are retained.
+    pub(crate) fn extend_completed(
+        mut self,
+        root: NodeHash,
+        declarations: &[DeclaredAccess],
+    ) -> Result<Self> {
+        ensure!(
+            self.is_complete() && self.state.root == root,
+            "input capture prefix is incomplete or uses another parent"
+        );
+        ensure!(
+            declarations.len() <= self.budget.keys,
+            "input capture declaration budget exceeded"
+        );
+        let mut prefix = std::mem::take(&mut self.state.access);
+        for declaration in declarations {
+            let permissions = (declaration.may_put, declaration.may_delete);
+            ensure!(
+                self.state
+                    .access
+                    .insert(declaration.key.clone(), permissions)
+                    .is_none(),
+                "input capture declarations must have unique keys"
+            );
+            if let Some(existing) = prefix.remove(&declaration.key) {
+                ensure!(
+                    existing == permissions,
+                    "input capture prefix permissions changed"
+                );
+                continue;
+            }
+            let cursor = CaptureCursor::new(root, &declaration.key, declaration.may_delete)?;
+            if cursor.needed_hash().is_some() {
+                self.ready.push_back(self.cursors.len());
+            } else {
+                self.complete += 1;
+            }
+            self.cursors.push(cursor);
+        }
+        ensure!(
+            prefix.is_empty(),
+            "full input declarations differ from the captured prefix"
+        );
+        Ok(self)
+    }
+
     /// Newly retained node values, not visits, reused edges or authority checks.
     pub(crate) fn seed_hits(&self) -> usize {
         self.seed_hits
@@ -276,15 +328,16 @@ impl BulkCapture {
         Ok(())
     }
 
+    fn is_complete(&self) -> bool {
+        !self.failed
+            && self.complete == self.cursors.len()
+            && self.ready.is_empty()
+            && self.waiting.is_empty()
+            && self.request.is_none()
+    }
+
     pub fn finish(self) -> Result<OwnedStateInput> {
-        ensure!(
-            !self.failed
-                && self.complete == self.cursors.len()
-                && self.ready.is_empty()
-                && self.waiting.is_empty()
-                && self.request.is_none(),
-            "input capture incomplete or failed"
-        );
+        ensure!(self.is_complete(), "input capture incomplete or failed");
         Ok(self.state)
     }
 }

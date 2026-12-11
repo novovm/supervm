@@ -22,6 +22,12 @@ $configPath = Join-Path $directory 'config.json'
 $manifestPath = Join-Path $directory 'install.json'
 $arguments = '--foreground "' + $configPath + '"'
 
+function Test-FullyQualifiedWindowsPath([string]$Path) {
+    # Windows PowerShell 5.1 lacks Path.IsPathFullyQualified. A rooted path
+    # can still depend on the current drive or its working directory.
+    return $Path -match '\A(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|\z))'
+}
+
 function Assert-Plain([string]$Path) {
     $cursor = [IO.Path]::GetFullPath($Path)
     while ($cursor) {
@@ -124,8 +130,8 @@ $raw = Get-Content -LiteralPath $Configuration -Raw
 $config = $raw | ConvertFrom-Json
 if ($config.version -ne 3 -or -not [IO.Path]::IsPathRooted($config.root)) { throw 'Existing protected ML-DSA-65 self-owned v3 configuration required; old policy is not migrated by installation.' }
 if ($config.chain_id -le 0 -or $config.library_sha256 -notmatch '^[a-fA-F0-9]{64}$' -or
-    -not [IO.Path]::IsPathFullyQualified($config.library) -or
-    -not [IO.Path]::IsPathFullyQualified($config.transport_identity_path)) {
+    -not (Test-FullyQualifiedWindowsPath $config.library) -or
+    -not (Test-FullyQualifiedWindowsPath $config.transport_identity_path)) {
     throw 'Explicit chain, qualified library pin and absolute protected transport identity are required.'
 }
 Assert-Plain $config.root

@@ -50,6 +50,7 @@ ureq = { version = "=3.4.2", default-features = false, features = ["rustls", "gz
 url = "2"
 
 [dev-dependencies]
+novovm-aoem-crypto = { path = "../../sdk/mobile/packages/crypto" }
 novovm-consensus = { path = "../novovm-consensus", features = ["test-vectors"] }
 
 [target.'cfg(windows)'.dependencies]

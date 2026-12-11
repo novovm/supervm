@@ -8,7 +8,8 @@ use crate::native_pipeline::{
 };
 use anyhow::{ensure, Context, Result};
 use novovm_protocol::{
-    native_query::IdentityStatusV1, uca_application::ApplicationGrantSelectorV1,
+    native_query::{ApplicationGrantStateV1, ApplicationGrantViewV1, IdentityStatusV1},
+    uca_application::ApplicationGrantSelectorV1,
     uca_registration::UcaRegistrationIntentV1,
 };
 use serde::{Deserialize, Serialize};
@@ -121,19 +122,21 @@ impl Access {
     }
 }
 
-/// Read the owner's current authorized device revision from a certified state root.
-pub(crate) fn current_device_revision(
+/// Read the owner's active device grant from a certified state root.
+pub(crate) fn current_device_grant(
     source: &dyn StateNodeReader,
     root: NodeHash,
     height: u64,
     selector: ApplicationGrantSelectorV1,
-) -> Result<u64> {
+) -> Result<ApplicationGrantViewV1> {
     let access = ApplicationGrantAccessV1::new(selector)?;
     let input = OwnedStateInput::capture(source, root, access.declarations(), CAPTURE_BUDGET)?;
     let observation = access.read_under_rules(&input, root, height, true)?;
-    let revision = observation.revision();
-    observation.check_at_root(root, height, revision)?;
-    Ok(revision)
+    observation.check_at_root(root, height, observation.revision())?;
+    let ApplicationGrantStateV1::Present(grant) = observation.query_state(height)? else {
+        anyhow::bail!("verified application grant projection is missing");
+    };
+    Ok(grant)
 }
 
 impl UcaAuthorityStatementV1 {

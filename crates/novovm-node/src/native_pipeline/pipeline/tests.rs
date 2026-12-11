@@ -61,6 +61,7 @@ pub(super) fn inert_pipeline(
         CandidatePipeline {
             config,
             business_schedule: None,
+            native_genesis_timestamp_ms: None,
             origin_trust: None,
             sender: Some(sender),
             worker: Some(thread::spawn(|| Ok(()))),
@@ -524,6 +525,7 @@ fn real_paused_compute_does_not_block_control_or_aoem_storage_queries() -> Resul
     let metadata = io.metadata_client()?;
     let pipeline = CandidatePipeline {
         business_schedule: None,
+        native_genesis_timestamp_ms: None,
         origin_trust: None,
         config: cfg,
         sender: Some(sender),

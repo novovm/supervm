@@ -41,7 +41,8 @@ async function main() {
     await serveStdio(app, process.stdin, process.stdout, config.admissionDiagnostics); return;
   }
   const tls = config.tlsFiles ? { cert: await readFile(config.tlsFiles.cert, 'utf8'), key: await readFile(config.tlsFiles.key, 'utf8') } : undefined;
-  const service = await startService({ ...config, tls }, engines);
+  const models = config.models ?? (engines.claude?.offered ? await engines.claude.offered() : engines.codex?.models) ?? [];
+  const service = await startService({ ...config, models, tls }, engines);
   console.log(`ASAS listening on ${config.host}:${service.port}; no task or model inference started`);
   let stopping = false; const close = () => { if (!stopping) { stopping = true; void service.close().then(() => process.exit(0), () => process.exit(1)); } };
   process.once('SIGINT', close); process.once('SIGTERM', close);

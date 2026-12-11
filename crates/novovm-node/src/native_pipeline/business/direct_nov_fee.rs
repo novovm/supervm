@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 mod prepared;
 mod proportional;
 pub(super) use prepared::{FeeQuotationContext, PreparedTransferFee};
-pub use proportional::{FeeRoundingV2, ProportionalFeeV3, SplitRemainderV2};
+pub use proportional::{ConfidentialFeeWitness, FeeRoundingV2, ProportionalFeeV3, SplitRemainderV2};
 
 pub const JOURNAL_RETAIN_LAST: usize = 512;
 const BPS: u128 = 10_000;

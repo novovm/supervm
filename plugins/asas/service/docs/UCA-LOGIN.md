@@ -1,10 +1,23 @@
 # ASAS UCA Login
 
+## 原链签名查询定位
+
+`novovm-native-client --asas-authority` 的配置可使用外层 `native`、`discovery` 和可选的 `v8`。在发现模式中省略 `native.node`，保留原链域、验证者集合、受保护的查询身份、运行库摘要和本地绑定。`discovery` 使用 NOVONET 现有引导配置，与 `native` 的链 ID、创世和协议摘要一致。
+
+建立新查询会话时，客户端只查询原验证者传输公钥对应的签名节点记录，核对链域、签名和时效，并读取其中的原生查询地址。缺少可用定位时鉴权不可用。固定地址配置仍可独立使用，发现模式不会回退到它。
+
+签名发布沿用验证者自己的节点记录。验证者须配置可验证的发现种子和可发布的实际查询地址。当前 `publish_native_query_address` 需要查询通道及具体绑定地址，通配绑定本身不足以证明公网地址可达。普通读取载体目前不提供应用授权查询。
+
+## 已认证的本机原链状态
+
+当验证者载体只开放公共查询时，Windows ASAS 可在验签发现配置中增加 `local_state`。配置填写 `profile`、`profile_sha256` 和 `state_dir`。两个路径均为绝对路径，`state_dir` 指向使用该安装配置持续同步原链的本机状态目录。
+
+ASAS 通过原验证者的签名定位和原链认证读取两次在线链头，中间从本机状态树读取同一设备授权。两次查询的高度、区块哈希和状态根必须一致，并与授权使用的认证状态匹配。追赶、缓存落后、回滚或授权无效时拒绝。公开快照提供者不能作为在线链头，公开载体不接收私有授权查询。数字 UCA 继续执行既有证明校验。
 ## V8 数字号
 
 ACODE 的 B 端配置可在 `uca` 下添加十进制字符串 `uca_number`，同时固定原根 `identity` 和 `genesis`。原生客户端以 `ucaOriginLogin=1` 声明支持，规范格式由 `UcaOriginV1` 验证。只有完成持钥挑战后，ACODE 才显示回执中的数字号，并核对该号码与连接配置一致。
 
-数字号宿主的 `--asas-authority` 配置包含 `native`（原来的固定查询配置）与 `v8`。`v8` 指定绝对路径 `profile`、其 `profile_sha256`、绝对路径 `proof_directory` 和正整数 `max_age_ms`。操作者使用原生 `prove-uca-origin` 为该服务和设备生成 `NVUCAN02`，将其放到私有目录中的 `<uca_number>.proof`，公开号使用原生规范编码。原生查询仍需确认经认证的当前链头与同一终局证明的高度、区块和根一致。每次鉴权都会核对有效授权及证据新鲜度。当前根变化时应生成并交付同根的新证明。缺证明、错号、过期和撤销均拒绝；已启用数字号的宿主也拒绝省略号码的请求。
+数字号宿主的 `--asas-authority` 配置包含 `native` 与 `v8`。`v8` 指定绝对路径 `profile`、其 `profile_sha256` 和绝对路径 `proof_directory`。旧配置中的 `max_age_ms` 仍可读取，设备授权有效性由终局状态决定。使用原生 `prove-uca-origin` 为当前已验证的终局头生成 `NVUCAN02` 并写入私有目录中的 `<uca_number>.proof`。验证器的原链同步缓存和认证查询都须与该证明的高度、区块和状态根一致。用途、设备、代次、撤销和每次登录的持钥挑战均需验证。终局头推进时更新同一授权的状态证明。已启用数字号的宿主也拒绝省略号码的请求。
 
 隔离 C/F 验收可在原有 `actual_uca_origin_batch_registration_and_login` 测试中设置 `NOVOVM_ASAS_V8_ISOLATED_LAB` 为 C 的私有绝对目录，只适用于链域 `781`。目录中 `peers.json` 的 `service`、`device` 是 C/F 已独立生成的 1952 字节公钥数组。测试发布真实授权和终局、导出 `.ready.json` 与官方证明 CLI 输入，并轮询原节点等候 `revoke.go`、`rearm.go`、`expire.go`、`done.go`。操作员只在相应阶段检查 C/F 结果后推进。出入参不含 F 私钥。
 

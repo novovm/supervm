@@ -12,8 +12,11 @@ use crate::{
     transport_binding::BoundSecureChannelV1,
 };
 use anyhow::{ensure, Context, Result};
+use novovm_protocol::uca_number::ProofPositionV2;
 use sha2::{Digest, Sha256};
 use std::{
+    future::Future,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -46,6 +49,45 @@ const NOT_ACKED: u8 = 15;
 const CLOSED: u8 = 16;
 const REJECTED: u8 = 17;
 const PUBLIC_READ_KEY: u8 = 18;
+const UCA_LOCATOR_PUT: u8 = 19;
+const UCA_LOCATOR_KEY: u8 = 20;
+const UCA_LOCATOR_GET: u8 = 21;
+const UCA_LOCATOR_KEY_RESPONSE: u8 = 22;
+
+pub type UcaLocatorAuthorityV2 = dyn Fn(ProofPositionV2, Vec<u8>) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>
+    + Send
+    + Sync;
+
+fn uca_locator_slot(address: ProofPositionV2) -> Result<[u8; 32]> {
+    ensure!(
+        address.block_height > 0 && address.proof_index == ProofPositionV2::IDENTITY,
+        "expected a finalized UCA identity position"
+    );
+    let mut slot = [0; 32];
+    slot[..13].copy_from_slice(&address.to_bytes());
+    Ok(slot)
+}
+
+fn parse_uca_locator_slot(slot: [u8; 32]) -> Result<ProofPositionV2> {
+    let address = ProofPositionV2::from_bytes(&slot[..13])?;
+    ensure!(
+        uca_locator_slot(address)? == slot,
+        "noncanonical UCA locator slot"
+    );
+    Ok(address)
+}
+
+fn bounded_locator_rpc(kind: u8) -> bool {
+    matches!(
+        kind,
+        PUBLIC_READ_PUT
+            | PUBLIC_READ_GET
+            | PUBLIC_READ_SAMPLE
+            | UCA_LOCATOR_PUT
+            | UCA_LOCATOR_KEY
+            | UCA_LOCATOR_GET
+    )
+}
 
 /// A node that explicitly rejects the canonical optional sample RPC. The
 /// rejecting node has closed this stream; only earlier verified reads survive.
@@ -77,9 +119,10 @@ pub use native_client::{
     NativeLocatorSelectionMismatch, NATIVE_DISCOVERY_ENTRY,
 };
 pub use node_locator::{
-    decode_node_locator_v1, decode_public_read_locator_v1, encode_node_locator_v1,
-    encode_public_read_locator_v1, native_chain_query_address, native_chain_query_endpoint,
-    native_locator_id_v1, public_read_locator_id_v1, NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE,
+    decode_node_locator_v1, decode_public_read_locator_v1, decode_uca_node_locator_v2,
+    encode_node_locator_v1, encode_public_read_locator_v1, encode_uca_node_locator_v2,
+    native_chain_query_address, native_chain_query_endpoint, native_locator_id_v1,
+    public_read_locator_id_v1, uca_node_locator_id_v2, NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE,
 };
 
 /// A typed transport IO error from a carrier operation. The private constructor
@@ -386,6 +429,9 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
                         | PUBLIC_READ_PUT
                         | PUBLIC_READ_SAMPLE
                         | PUBLIC_READ_GET
+                        | UCA_LOCATOR_PUT
+                        | UCA_LOCATOR_KEY
+                        | UCA_LOCATOR_GET
                         | CLOSE
                 )
             } else {
@@ -422,7 +468,7 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
             reply.instance == self.instance && reply.request == request,
             "discovery reply binding differs"
         );
-        if matches!(kind, PUBLIC_READ_PUT | PUBLIC_READ_GET | PUBLIC_READ_SAMPLE) {
+        if bounded_locator_rpc(kind) {
             ensure!(
                 reply.body.len() <= MAX_PUBLIC_READ_BODY,
                 "public read response exceeds limit"
@@ -508,6 +554,82 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
             .await
     }
 
+    /// Publish a route signed for a permanent UCA. The directory independently
+    /// checks the current grant of the device that authenticated this session.
+    pub async fn put_uca_locator_v2(
+        &mut self,
+        address: ProofPositionV2,
+        signed_sequence: u64,
+        ttl_ms: u32,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        ensure!(
+            bytes.len() <= MAX_PUBLIC_READ_BODY,
+            "UCA locator exceeds limit"
+        );
+        self.put_inner(
+            UCA_LOCATOR_PUT,
+            uca_locator_slot(address)?,
+            signed_sequence,
+            ttl_ms,
+            bytes,
+        )
+        .await
+    }
+
+    /// Continue an exact-UCA lookup using the digest of the preceding device key.
+    pub async fn next_uca_locator_key_v2(
+        &mut self,
+        address: ProofPositionV2,
+        after: [u8; 32],
+    ) -> Result<Option<Vec<u8>>> {
+        let reply = self
+            .request(
+                UCA_LOCATOR_KEY,
+                uca_locator_slot(address)?,
+                0,
+                0,
+                after.to_vec(),
+            )
+            .await?;
+        let key = if reply.kind == MISSING {
+            ensure!(reply.is_empty(), "nonempty missing UCA locator key");
+            None
+        } else {
+            ensure!(
+                reply.kind == UCA_LOCATOR_KEY_RESPONSE
+                    && reply.revision == 0
+                    && reply.ttl_ms == 0
+                    && reply.slot > after
+                    && reply.slot == node_owner_id_v1(&reply.body)?,
+                "invalid UCA locator key response"
+            );
+            Some(reply.body)
+        };
+        self.failed = false;
+        Ok(key)
+    }
+
+    /// Leave enough of the negotiated RPC budget to read a key, then its
+    /// locator, and close. Continue on a new instance using the last digest.
+    pub fn can_read_uca_locator_v2(&self) -> bool {
+        self.node_locators && !self.failed && self.sequence + 3 <= MAX_REQUESTS + 1
+    }
+
+    pub async fn get_uca_locator_v2(
+        &mut self,
+        address: ProofPositionV2,
+        publisher: &[u8],
+    ) -> Result<Option<RendezvousRecordV1>> {
+        node_owner_id_v1(publisher)?;
+        self.get_record(
+            UCA_LOCATOR_GET,
+            uca_locator_slot(address)?,
+            publisher.to_vec(),
+        )
+        .await
+    }
+
     async fn put_inner(
         &mut self,
         kind: u8,
@@ -550,7 +672,16 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
         self.get_inner(NODE_GET, node_owner_id_v1(publisher)?).await
     }
     async fn get_inner(&mut self, kind: u8, slot: [u8; 32]) -> Result<Option<RendezvousRecordV1>> {
-        let reply = self.request(kind, slot, 0, 0, Vec::new()).await?;
+        self.get_record(kind, slot, Vec::new()).await
+    }
+
+    async fn get_record(
+        &mut self,
+        kind: u8,
+        slot: [u8; 32],
+        body: Vec<u8>,
+    ) -> Result<Option<RendezvousRecordV1>> {
+        let reply = self.request(kind, slot, 0, 0, body).await?;
         let record = if reply.kind == MISSING {
             ensure!(reply.is_empty(), "nonempty missing reply");
             None
@@ -695,6 +826,7 @@ where
         owner,
         store,
         None,
+        None,
         lookup_delay,
         delay_observer,
     )
@@ -711,6 +843,18 @@ pub async fn serve_authenticated_node_locators_v1(
     domain: (u64, [u8; 32], [u8; 32]),
     verifier: &dyn crate::product_overlay::TransportVerifier,
 ) -> Result<Vec<u8>> {
+    serve_authenticated_node_locators_with_uca_v2(stream, channel, store, domain, verifier, None)
+        .await
+}
+
+pub async fn serve_authenticated_node_locators_with_uca_v2(
+    stream: &mut CarrierStreamV1<'_>,
+    channel: BoundSecureChannelV1,
+    store: Arc<Mutex<RendezvousStoreV1>>,
+    domain: (u64, [u8; 32], [u8; 32]),
+    verifier: &dyn crate::product_overlay::TransportVerifier,
+    uca_authority: Option<&UcaLocatorAuthorityV2>,
+) -> Result<Vec<u8>> {
     channel.verify_transport_binding(&stream.binding()?)?;
     let owner = channel.remote_identity_public_key().to_vec();
     serve_finished_rpc(
@@ -719,6 +863,7 @@ pub async fn serve_authenticated_node_locators_v1(
         owner,
         store,
         Some((domain, verifier)),
+        uca_authority,
         None,
         &mut |_| Ok(()),
     )
@@ -739,6 +884,7 @@ async fn serve_finished_rpc<D>(
         (u64, [u8; 32], [u8; 32]),
         &dyn crate::product_overlay::TransportVerifier,
     )>,
+    uca_authority: Option<&UcaLocatorAuthorityV2>,
     mut lookup_delay: Option<Duration>,
     delay_observer: &mut D,
 ) -> Result<Vec<u8>>
@@ -754,7 +900,42 @@ where
     for sequence in (1 + offset)..=(MAX_REQUESTS + offset) {
         let request = receive(stream, &mut channel, sequence, REQUEST).await?;
         let mut locator = None;
+        let uca_address = matches!(
+            request.kind,
+            UCA_LOCATOR_PUT | UCA_LOCATOR_KEY | UCA_LOCATOR_GET
+        )
+        .then(|| parse_uca_locator_slot(request.slot).ok())
+        .flatten();
         if let Some((domain, verifier)) = locator_authority {
+            if let (UCA_LOCATOR_PUT, Some(address), Some(authorize)) =
+                (request.kind, uca_address, uca_authority)
+            {
+                if request.body.len() <= MAX_PUBLIC_READ_BODY
+                    && request.revision > 0
+                    && (1..=30_000).contains(&request.ttl_ms)
+                {
+                    let observed = Instant::now();
+                    let wall = SystemTime::now().duration_since(UNIX_EPOCH)?;
+                    let decoded = node_locator::decode_uca_node_locator_v2(
+                        &request.body,
+                        &owner,
+                        domain,
+                        address,
+                        wall.as_millis().try_into()?,
+                        verifier,
+                    );
+                    if let Ok(record) = decoded {
+                        if record.sequence == request.revision {
+                            let ttl = Duration::from_millis(record.expires_at_ms)
+                                .saturating_sub(wall)
+                                .min(Duration::from_millis(u64::from(request.ttl_ms)));
+                            if authorize(address, owner.clone()).await.is_ok() {
+                                locator = Some((record.sequence, observed + ttl));
+                            }
+                        }
+                    }
+                }
+            }
             if matches!(request.kind, NODE_PUT | PUBLIC_READ_PUT)
                 && (request.kind != PUBLIC_READ_PUT || request.body.len() <= MAX_PUBLIC_READ_BODY)
                 && request.slot == [0; 32]
@@ -839,6 +1020,38 @@ where
                 .filter(|(_, remaining)| remaining.as_millis() > 0);
             let mut reply = request.empty(REJECTED);
             match request.kind {
+                UCA_LOCATOR_PUT if node_locators => {
+                    if let (Some(address), Some((sequence, remaining))) = (uca_address, locator) {
+                        if let Ok(receipt) = store.put_uca_locator_v2(
+                            &owner,
+                            address,
+                            sequence,
+                            remaining,
+                            request.body,
+                            now,
+                        ) {
+                            reply.kind = RECEIPT;
+                            reply.revision = receipt.revision;
+                            reply.slot = receipt.digest;
+                            reply.ttl_ms = receipt.remaining_ttl_ms.try_into()?;
+                        }
+                    }
+                }
+                UCA_LOCATOR_KEY
+                    if node_locators && request.revision == 0 && request.ttl_ms == 0 =>
+                {
+                    if let (Some(address), Ok(after)) =
+                        (uca_address, request.body.as_slice().try_into())
+                    {
+                        if let Some(key) = store.next_uca_locator_key_v2(address, after, now)? {
+                            reply.kind = UCA_LOCATOR_KEY_RESPONSE;
+                            reply.slot = node_owner_id_v1(&key)?;
+                            reply.body = key;
+                        } else {
+                            reply.kind = MISSING;
+                        }
+                    }
+                }
                 PUT | NODE_PUT | PUBLIC_READ_PUT
                     if (request.kind != PUT) == node_locators
                         && (!node_locators || request.slot == [0; 32])
@@ -915,13 +1128,22 @@ where
                         reply.kind = MISSING;
                     }
                 }
-                GET | NODE_GET | PUBLIC_READ_GET
+                GET | NODE_GET | PUBLIC_READ_GET | UCA_LOCATOR_GET
                     if (request.kind != GET) == node_locators
                         && request.revision == 0
                         && request.ttl_ms == 0
-                        && request.body.is_empty() =>
+                        && (if request.kind == UCA_LOCATOR_GET {
+                            uca_address.is_some() && node_owner_id_v1(&request.body).is_ok()
+                        } else {
+                            request.body.is_empty()
+                        }) =>
                 {
                     let found = match request.kind {
+                        UCA_LOCATOR_GET => store.uca_locator_v2(
+                            &request.body,
+                            uca_address.context("missing UCA locator address")?,
+                            now,
+                        )?,
                         PUBLIC_READ_GET => store.public_read_locator_v1(request.slot, now)?,
                         NODE_GET => store.node_locator_v1(request.slot, now)?,
                         _ => store.get(request.slot, now)?,
@@ -962,10 +1184,7 @@ where
         // Preserve an already established protocol rejection even if the peer
         // disconnects before receiving it. An IO failure sending REJECTED must
         // not turn a malformed request into a diagnostic aborted session.
-        if matches!(
-            request.kind,
-            PUBLIC_READ_PUT | PUBLIC_READ_GET | PUBLIC_READ_SAMPLE
-        ) {
+        if bounded_locator_rpc(request.kind) {
             ensure!(
                 response.body.len() <= MAX_PUBLIC_READ_BODY,
                 "public read response exceeds limit"
@@ -1000,15 +1219,30 @@ mod tests {
 
     #[tokio::test]
     async fn real_public_rpc_binds_publisher_and_cannot_read_or_ack_private_slots() -> Result<()> {
-        public_rpc_fixture(PublicRpcFixture::Current).await
+        public_rpc_fixture(PublicRpcFixture::Current).await?;
+        public_rpc_fixture(PublicRpcFixture::CurrentWrongUca).await
+    }
+
+    fn uca_position() -> ProofPositionV2 {
+        ProofPositionV2::identity(novovm_protocol::uca_number::UcaOriginV1 {
+            height: 14,
+            index: 2,
+        })
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum PublicRpcFixture {
         Current,
+        CurrentWrongUca,
         Legacy,
         MalformedRejection,
         LegacyImmediateClose,
+    }
+
+    impl PublicRpcFixture {
+        fn is_current(self) -> bool {
+            matches!(self, Self::Current | Self::CurrentWrongUca)
+        }
     }
 
     #[tokio::test]
@@ -1023,11 +1257,16 @@ mod tests {
         let client_identity = TransportIdentity::from_bytes(&[111; 32]);
         let node_identity = TransportIdentity::from_bytes(&[112; 32]);
         let client_pin = client_identity.public_key().to_vec();
+        let serving_client_pin = client_pin.clone();
         let node_pin = node_identity.public_key().to_vec();
         let instance = [113; 32];
         let domain = (7, [8; 32], [9; 32]);
         let deadline = Instant::now() + Duration::from_secs(10);
-        let store = Arc::new(Mutex::new(RendezvousStoreV1::new(instance, deadline)?));
+        let store = Arc::new(Mutex::new(RendezvousStoreV1::with_service_resources(
+            instance,
+            deadline,
+            crate::service_concurrency::ServiceConcurrencyV1::from_host(),
+        )?));
         let owner = node_owner_id_v1(&client_pin)?;
         let private = store.lock().unwrap().put(
             owner,
@@ -1038,6 +1277,8 @@ mod tests {
             Instant::now(),
         )?;
         let check = store.clone();
+        let wrong_address_checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observe_wrong_address = wrong_address_checked.clone();
         let (node_tx, node_rx) = oneshot::channel();
         let (client_tx, client_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
@@ -1071,7 +1312,7 @@ mod tests {
                             &channel.seal_novorudp_frame(&frame)?,
                         )?)
                         .await?;
-                    if fixture != PublicRpcFixture::Current {
+                    if !fixture.is_current() {
                         // The deployed fixed-key protocol serves NODE_GET, then answers an
                         // unknown request with its canonical empty REJECTED and drops the stream.
                         let get = receive(&mut stream, &mut channel, 2, REQUEST).await?;
@@ -1120,16 +1361,31 @@ mod tests {
                         }
                         return Ok(());
                     }
-                    let result = serve_authenticated_node_locators_v1(
+                    let authority = move |address, owner| {
+                        let trusted = serving_client_pin.clone();
+                        let observe_wrong_address = observe_wrong_address.clone();
+                        Box::pin(async move {
+                            ensure!(owner == trusted);
+                            if address != uca_position() {
+                                observe_wrong_address
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                                anyhow::bail!("authenticated device has no grant for this UCA");
+                            }
+                            Ok(())
+                        })
+                            as Pin<Box<dyn Future<Output = Result<()>> + Send>>
+                    };
+                    let result = serve_authenticated_node_locators_with_uca_v2(
                         &mut stream,
                         channel,
                         store,
                         domain,
                         &node_identity,
+                        Some(&authority),
                     )
                     .await;
-                    // The final request is a signed sequence rollback. The
-                    // rejected request must not replace the original locator.
+                    // A signed sequence rollback or an unauthorized UCA
+                    // publication must leave all previously accepted leases intact.
                     ensure!(result.is_err());
                     Ok(())
                 })
@@ -1177,7 +1433,7 @@ mod tests {
                         channel,
                         instance,
                     )?;
-                    if fixture != PublicRpcFixture::Current {
+                    if !fixture.is_current() {
                         let fixed = client
                             .get_node_locator_v1(&node_pin)
                             .await?
@@ -1208,7 +1464,9 @@ mod tests {
                                 canonical_rejection || is_service_transport_failure(&error),
                                 "{error:#}"
                             ),
-                            PublicRpcFixture::Current => unreachable!(),
+                            PublicRpcFixture::Current | PublicRpcFixture::CurrentWrongUca => {
+                                unreachable!()
+                            }
                         }
                         ensure!(
                             client.failed
@@ -1258,6 +1516,84 @@ mod tests {
                         .get_public_read_locator_v1(client_identity.public_key())
                         .await?
                         .is_none());
+                    let position = uca_position();
+                    let other = ProofPositionV2 {
+                        transaction_index: 3,
+                        ..position
+                    };
+                    let publisher = client_identity.public_key();
+                    ensure!(client
+                        .next_uca_locator_key_v2(position, [0; 32])
+                        .await?
+                        .is_none());
+                    let mut latest = None;
+                    let mut replacement = route.address.clone();
+                    replacement.direct = vec!["127.0.0.1:45001".parse()?];
+                    for (sequence, address) in [(21, route.address.clone()), (22, replacement)] {
+                        let endpoint = crate::product_service_lease::IrohServiceEndpointV1 {
+                            instance,
+                            address,
+                        }
+                        .endpoint()?;
+                        let signed = crate::product_directory::sign_relay_record_v1(
+                            &client_identity,
+                            uca_node_locator_id_v2(domain, position)?,
+                            vec![endpoint],
+                            now,
+                            now + 5000,
+                            sequence,
+                        )?;
+                        let raw = encode_uca_node_locator_v2(&signed, domain, position)?;
+                        client
+                            .put_uca_locator_v2(position, sequence, 5000, raw)
+                            .await?;
+                        latest = Some(signed);
+                    }
+                    let device = client
+                        .next_uca_locator_key_v2(position, [0; 32])
+                        .await?
+                        .context("no UCA device after publication")?;
+                    ensure!(device == publisher);
+                    ensure!(client
+                        .next_uca_locator_key_v2(position, owner)
+                        .await?
+                        .is_none());
+                    ensure!(client
+                        .next_uca_locator_key_v2(other, [0; 32])
+                        .await?
+                        .is_none());
+                    let stored = client
+                        .get_uca_locator_v2(position, &device)
+                        .await?
+                        .context("UCA locator disappeared")?;
+                    let decoded = decode_uca_node_locator_v2(
+                        &stored.ciphertext,
+                        &device,
+                        domain,
+                        position,
+                        now,
+                        &client_identity,
+                    )?;
+                    ensure!(stored.revision == 22 && Some(decoded) == latest);
+                    ensure!(decode_uca_node_locator_v2(
+                        &stored.ciphertext,
+                        &device,
+                        domain,
+                        other,
+                        now,
+                        &client_identity,
+                    )
+                    .is_err());
+                    ensure!(decode_uca_node_locator_v2(
+                        &stored.ciphertext,
+                        &node_pin,
+                        domain,
+                        position,
+                        now,
+                        &client_identity,
+                    )
+                    .is_err());
+
                     let mut read_route = route;
                     read_route.address.direct.clear();
                     read_route.address.relays = vec!["https://relay.example/".into()];
@@ -1296,6 +1632,29 @@ mod tests {
                             &client_identity
                         )? == public_read
                     );
+                    if fixture == PublicRpcFixture::CurrentWrongUca {
+                        let unauthorized = crate::product_directory::sign_relay_record_v1(
+                            &client_identity,
+                            uca_node_locator_id_v2(domain, other)?,
+                            vec![endpoint],
+                            now,
+                            now + 5000,
+                            23,
+                        )?;
+                        let wire = encode_uca_node_locator_v2(&unauthorized, domain, other)?;
+                        let rejected = client
+                            .put_uca_locator_v2(other, 23, 5000, wire)
+                            .await
+                            .expect_err("valid signature must not authorize another UCA");
+                        // QUIC may deliver the close before the written rejection.
+                        ensure!(
+                            client.failed
+                                && (rejected.to_string() == "discovery node rejected request"
+                                    || is_service_transport_failure(&rejected)),
+                            "{rejected:#}"
+                        );
+                        return Ok(());
+                    }
                     let stale = crate::product_directory::sign_relay_record_v1(
                         &client_identity,
                         native_locator_id_v1(domain),
@@ -1316,7 +1675,7 @@ mod tests {
         let (server, client) = tokio::join!(node, client);
         client.context("public RPC fixture client")?;
         server.context("public RPC fixture server")?;
-        if fixture != PublicRpcFixture::Current {
+        if !fixture.is_current() {
             return Ok(());
         }
         let mut store = check.lock().unwrap();
@@ -1334,7 +1693,17 @@ mod tests {
                 .revision
                 == 1
         );
-        ensure!(store.stats(Instant::now())?.live_records == 3);
+        ensure!(store.stats(Instant::now())?.live_records == 4);
+        if fixture == PublicRpcFixture::CurrentWrongUca {
+            ensure!(wrong_address_checked.load(std::sync::atomic::Ordering::Relaxed));
+            let other = ProofPositionV2 {
+                transaction_index: 3,
+                ..uca_position()
+            };
+            ensure!(store
+                .next_uca_locator_key_v2(other, [0; 32], Instant::now())?
+                .is_none());
+        }
         Ok(())
     }
 

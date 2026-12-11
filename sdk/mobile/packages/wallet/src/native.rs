@@ -1,0 +1,264 @@
+//! Uses the application's retained, already authenticated native client.
+//! This module never dials a peer or owns a second endpoint.
+use crate::{
+    prove_local_private_payment, AssetSpendIntentV3, LocalPrivateNovWitness, PrivateNovProofPaths,
+};
+use anyhow::{anyhow, Context, Result};
+use novovm_exec::nov_payment_proof::NovPaymentProofSession;
+use novovm_exec::uca_spend::SignatureCheckedAssetSpendV3;
+use novovm_node::native_pipeline::{
+    business::nov_privacy::note_state::PrivateNovPaymentRules,
+    consensus::business_activation::BusinessActivationConfig, persistence::PacketBudget,
+};
+use novovm_protocol::native_query::{AccountId, AssetReadIntentV2, Query};
+use novovm_protocol::private_nov::{PrivateNovPublicInputsV1, PrivateNovTransactionV1};
+use novovm_protocol::uca_spend::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
+use novovm_protocol::uca_spend_batch::{AssetSpendBatchLimitsV3, AssetSpendBatchV3};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+pub use crate::PrivateNovPaymentApproval;
+pub use novovm_wallet_cold::ApprovedPayment;
+
+pub use novovm_node::native_pipeline::service::client::{
+    NativeApplicationClient, PreparedApplicationInput, PreparedQuery,
+};
+pub use novovm_node::native_pipeline::service::network::{
+    verify_installed_private_payment_archive, verify_installed_receipt_proof,
+    InstalledNovRecipientState,
+};
+pub use novovm_protocol::native_query::{Answer, AssetState, Balance, ReceiptState, Response};
+
+pub fn prepare_balance(
+    client: &mut NativeApplicationClient,
+    account: AccountId,
+) -> Result<PreparedQuery> {
+    client.prepare_query(Query::NovBalance { account })
+}
+
+pub fn prepare_spend_state(
+    client: &mut NativeApplicationClient,
+    intent: &AssetSpendIntentV3,
+) -> Result<PreparedQuery> {
+    let intent = AssetReadIntentV2::new(intent).map_err(|err| anyhow!(err))?;
+    client.prepare_query(Query::AssetSpendState { intent })
+}
+
+pub fn prepare_receipt_observation(
+    client: &mut NativeApplicationClient,
+    transaction: [u8; 32],
+) -> Result<PreparedQuery> {
+    client.prepare_query(Query::Receipt { hash: transaction })
+}
+
+/// Prepare immutable input. Calling try_send on the retained client transfers
+/// transport custody only. A retry must use this same prepared object.
+pub fn prepare_submission(
+    client: &mut NativeApplicationClient,
+    verified: &SignatureCheckedAssetSpendV3,
+    limits: AssetSpendBatchLimitsV3,
+) -> Result<PreparedApplicationInput> {
+    let batch = AssetSpendBatchV3::from_raw(&[verified.signed().encode()?], limits)?;
+    client.prepare_asset_spend(Arc::new(batch))
+}
+
+/// An immutable submission plus its public receipt identity. A transport
+/// acknowledgement does not establish admission or finality.
+pub struct PreparedPrivatePayment {
+    pub input: PreparedApplicationInput,
+    pub payment_digest: [u8; 32],
+}
+
+pub fn prepare_private_payment_submission(
+    client: &mut NativeApplicationClient,
+    resolver: &mut InstalledNovRecipientState,
+    raw: Vec<u8>,
+    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+) -> Result<PreparedPrivatePayment> {
+    let payment =
+        PrivateNovTransactionV1::decode(&raw, PacketBudget::default().max_transaction_bytes)?;
+    let (rules, activation) = profile;
+    resolver.verify_private_spend_profile(&payment.public, rules, activation)?;
+    let payment_digest = payment.public.digest()?;
+    let input = client.prepare_private_payment(raw)?;
+    Ok(PreparedPrivatePayment {
+        input,
+        payment_digest,
+    })
+}
+
+/// Prepare encrypted recovery data using the controller record authenticated by
+/// the existing installed chain follower. This lookup stays local.
+pub fn prepare_private_note_from_installed_state(
+    resolver: &mut InstalledNovRecipientState,
+    verifier: &novovm_exec::pq_signature::MldsaRuntime,
+    selected_account: &AccountId,
+    recipient: &crate::SignedNovViewingKey<'_>,
+    amount: u128,
+) -> Result<crate::PreparedPrivateNote> {
+    anyhow::ensure!(
+        &recipient.claim.account == selected_account,
+        "NOV viewing claim is for a different receiving account"
+    );
+    let authority = resolver.read_account(selected_account)?;
+    let expected = crate::ExpectedNovRecipientAuthority {
+        chain_id: authority.chain_id,
+        genesis: &authority.genesis,
+        account: &authority.account,
+        active: authority.active,
+        authorization_epoch: authority.authorization_epoch,
+        management_key_ref: authority.management_key_ref,
+    };
+    crate::prepare_private_note(verifier, &expected, recipient, amount)
+}
+
+/// Keep separate proving and verifying sessions on the wallet's qualified runtime.
+pub struct PrivatePaymentProofSessions<'a> {
+    pub prover: &'a mut NovPaymentProofSession,
+    pub verifier: &'a mut NovPaymentProofSession,
+    pub column_bytes: NonZeroUsize,
+}
+
+/// Only the canonical encrypted wire transaction and its receipt identity.
+pub struct VerifiedWalletPrivatePayment {
+    transaction: Vec<u8>,
+    payment_digest: [u8; 32],
+}
+
+impl VerifiedWalletPrivatePayment {
+    pub fn into_parts(self) -> (Vec<u8>, [u8; 32]) {
+        (self.transaction, self.payment_digest)
+    }
+}
+
+/// Resolve the approved spend against the local verified chain, call the
+/// wallet's protected signer, prove, and verify the resulting public wire in a
+/// separate AOEM session. The signer retains custody of its key.
+pub fn finish_approved_private_payment(
+    resolver: &mut InstalledNovRecipientState,
+    sessions: PrivatePaymentProofSessions<'_>,
+    public: PrivateNovPublicInputsV1,
+    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    approved: ApprovedPayment,
+    witness: &LocalPrivateNovWitness<'_>,
+    sign: impl FnOnce(
+        &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        &'static [u8],
+        &[u8],
+    ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
+) -> Result<VerifiedWalletPrivatePayment> {
+    let (rules, activation) = profile;
+    sessions.prover.require_wallet_prover()?;
+    let (intent, public_key) = approved.spend_identity();
+    let public_key = <&[u8; MLDSA65_PUBLIC_KEY_BYTES]>::try_from(public_key)
+        .context("approved NOV spend does not use an ML-DSA-65 public key")?;
+    let paths = resolver.read_private_spend_proof_paths(
+        &public,
+        intent,
+        witness.payment.consumed,
+        rules,
+        activation,
+    )?;
+    let (geometry, fee) = rules.wallet_parameters(&public)?;
+    fee.check_allocations(intent.amount, witness.payment.fee_outputs)?;
+    let (context, transcript) = approved.private_signing_request(&public, witness.payment)?;
+    let transcript = Zeroizing::new(transcript);
+    let signature = Zeroizing::new(sign(public_key, context, &transcript)?);
+    drop(transcript);
+    let proof = prove_local_private_payment(
+        sessions.prover,
+        &public,
+        (geometry, fee),
+        &PrivateNovPaymentApproval {
+            intent,
+            public_key,
+            signature: &signature,
+        },
+        witness,
+        &PrivateNovProofPaths {
+            notes: &paths.notes,
+            controller_recovery: paths.controller_recovery,
+            controller_length: &paths.controller_length,
+            controller_page: &paths.controller_page,
+        },
+        sessions.column_bytes,
+    )?;
+    drop(signature);
+
+    let maximum = PacketBudget::default().max_transaction_bytes;
+    let transaction =
+        approved.assemble_private_payment(public, witness.payment, &proof, maximum)?;
+    let encoded = PrivateNovTransactionV1::decode(&transaction, maximum)?;
+    let payment_digest = encoded.public.digest()?;
+    let policy_digest = fee.digest(
+        encoded.public.chain_id,
+        &encoded.public.genesis,
+        &encoded.public.effect_contract,
+    )?;
+    sessions
+        .verifier
+        .verify(geometry, payment_digest, policy_digest, encoded.proof)?;
+    Ok(VerifiedWalletPrivatePayment {
+        transaction,
+        payment_digest,
+    })
+}
+
+/// Check the signed note transition on this wallet's installed finalized state.
+/// Returns no broadcastable artifact. The openings and the payer stay local.
+pub fn verify_local_private_spend_from_installed_state(
+    resolver: &mut InstalledNovRecipientState,
+    verifier: &novovm_exec::pq_signature::MldsaRuntime,
+    public: &PrivateNovPublicInputsV1,
+    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    approval: &PrivateNovPaymentApproval<'_>,
+    witness: &novovm_protocol::private_nov::PrivateNovPaymentWitnessV1<'_>,
+) -> Result<()> {
+    let (rules, activation) = profile;
+    resolver.read_private_spend_proof_paths(
+        public,
+        approval.intent,
+        witness.consumed,
+        rules,
+        activation,
+    )?;
+    let (_, fee) = rules.wallet_parameters(public)?;
+    approval.verify_local(verifier, public, fee, witness)
+}
+
+/// Generate the wallet proof using only the local verified follower cache.
+/// This returns proof bytes with no transport or submission side effect.
+pub fn prove_private_payment_from_installed_state(
+    resolver: &mut InstalledNovRecipientState,
+    prover: &mut NovPaymentProofSession,
+    public: &PrivateNovPublicInputsV1,
+    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    approval: &PrivateNovPaymentApproval<'_>,
+    witness: &LocalPrivateNovWitness<'_>,
+    column_bytes: NonZeroUsize,
+) -> Result<Vec<u8>> {
+    let (rules, activation) = profile;
+    let paths = resolver.read_private_spend_proof_paths(
+        public,
+        approval.intent,
+        witness.payment.consumed,
+        rules,
+        activation,
+    )?;
+    let (geometry, fee) = rules.wallet_parameters(public)?;
+    prove_local_private_payment(
+        prover,
+        public,
+        (geometry, fee),
+        approval,
+        witness,
+        &PrivateNovProofPaths {
+            notes: &paths.notes,
+            controller_recovery: paths.controller_recovery,
+            controller_length: &paths.controller_length,
+            controller_page: &paths.controller_page,
+        },
+        column_bytes,
+    )
+}

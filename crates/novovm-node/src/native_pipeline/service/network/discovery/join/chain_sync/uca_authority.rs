@@ -1,7 +1,7 @@
 //! Produce and independently verify a portable UCA authority receipt.
 use super::{
     cached_header_paths, checkpoint_root, checkpoint_root_in, installed_state_base,
-    minimum_checkpoint, profile_base, read_installed_profile, state_tip_readiness, validate_parent,
+    minimum_checkpoint, profile_base, read_installed_profile, validate_parent,
     verify_cached_header, wall_ms, FinalityVerifier, ParentPoint,
 };
 use crate::native_pipeline::{
@@ -11,6 +11,7 @@ use crate::native_pipeline::{
 };
 use anyhow::{ensure, Context, Result};
 use novovm_exec::uca_authority::{UcaProofSession, MAX_RECEIPT_BYTES, RECEIPT_MAGIC};
+use novovm_network::native_application::AuthenticatedApplicationPeerV1;
 use novovm_network::novorudp::fragments::{CompletedMessage, FragmentProfile, OutgoingMessage};
 use novovm_relay::transport_identity::load_qualified_facade_and_verifier;
 use serde::{Deserialize, Serialize};
@@ -23,8 +24,11 @@ use std::{
 
 use super::read_snapshot::{read_cache_file, SnapshotNodes};
 
+#[path = "uca_first_enrollment.rs"]
+mod uca_first_enrollment;
 #[path = "uca_number_proof.rs"]
 pub mod uca_number_proof;
+pub use uca_first_enrollment::{VerifiedEnrollmentVoucher, VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics, NativeNodeEnrollment, NativeNodeEnrollmentCustody, NativeNodeEnrollmentMode, ResolvedReceivingV2, ResolvedUcaAddressV2, VerifiedPaidReceiving};
 use uca_number_proof::PublicNumber;
 #[path = "uca_published.rs"]
 pub(in super::super) mod published;
@@ -84,12 +88,18 @@ struct AcceptedHead {
     point: ParentPoint,
     timestamp_ms: u64,
     persistent_device_grants: bool,
+    phone_replacement: bool,
+    phone_recovery: bool,
+    first_enrollment: bool,
+    transaction_count: u64,
 }
 
 /// Context for one independently pinned installation. Keep it across application
 /// requests to reuse Halo2 verification keys. Every request rechecks the header,
-/// local high-water mark, wall clock and exact relying-party claim.
+/// local high-water mark and exact relying-party claim. A review may explicitly
+/// opt into an additional maximum age.
 pub struct InstalledUcaAuthority {
+    profile: super::Profile,
     cache: PathBuf,
     verifier: FinalityVerifier,
     anchor: ParentPoint,
@@ -97,6 +107,7 @@ pub struct InstalledUcaAuthority {
     domain: (u64, [u8; 32]),
     protocol: [u8; 32],
     session: UcaProofSession,
+    facade: novovm_exec::AoemExecFacade,
     last_accepted: Option<AcceptedHead>,
     verified_proof: Option<([u8; 32], UcaAuthorityStatementV1)>,
 }
@@ -124,6 +135,7 @@ impl InstalledUcaAuthority {
         let (facade, signatures) =
             load_qualified_facade_and_verifier(&library, &profile.library_sha256)?;
         Ok(Self {
+            profile,
             cache,
             verifier: FinalityVerifier::new(&domain, signatures),
             anchor,
@@ -131,6 +143,7 @@ impl InstalledUcaAuthority {
             domain: (domain.chain_id, domain.genesis),
             protocol: domain.protocol,
             session: UcaProofSession::new(&facade)?,
+            facade,
             last_accepted: None,
             verified_proof: None,
         })
@@ -255,6 +268,10 @@ impl InstalledUcaAuthority {
             persistent_device_grants: crate::native_pipeline::business::uca_registration::supports_persistent_device_grants(
                 certified.execution_context(),
             ),
+            phone_replacement: crate::native_pipeline::business::uca_registration::supports_phone_replacement(certified.execution_context()),
+            phone_recovery: crate::native_pipeline::business::uca_registration::supports_phone_recovery(certified.execution_context()),
+            first_enrollment: crate::native_pipeline::business::uca_registration::supports_first_enrollment(certified.execution_context()),
+            transaction_count: certified.transaction_count(),
         };
         if !policy.current() {
             super::verify_through_minimum(
@@ -265,20 +282,15 @@ impl InstalledUcaAuthority {
                 "UCA registration proof",
             )?;
         }
-        self.check_freshness(accepted, policy)?;
+        Self::check_review_age(accepted, policy)?;
         Ok(accepted)
     }
 
-    // Historical evidence is authenticated through the installed pin in certified_head.
-    fn check_freshness(&self, accepted: AcceptedHead, policy: EvidencePolicy) -> Result<()> {
-        let EvidencePolicy::Current(max_age_ms) = policy else {
-            return Ok(());
-        };
-        let now = wall_ms()?;
-        state_tip_readiness(self.minimum, accepted.point.height, now)?;
-        if let Some(max_age_ms) = max_age_ms {
+    fn check_review_age(accepted: AcceptedHead, policy: EvidencePolicy) -> Result<()> {
+        if let EvidencePolicy::Current(Some(max_age_ms)) = policy {
             ensure!(
-                now.checked_sub(accepted.timestamp_ms)
+                wall_ms()?
+                    .checked_sub(accepted.timestamp_ms)
                     .is_some_and(|age| age <= max_age_ms.get()),
                 "UCA finalized header is outside the local freshness window"
             );
@@ -318,7 +330,12 @@ impl InstalledUcaAuthority {
                 );
             }
         }
-        self.check_freshness(accepted, policy)
+        Self::check_review_age(accepted, policy)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_cache_path(&self) -> &Path {
+        &self.cache
     }
 
     fn local_header(&self, height: NonZeroU64) -> Result<Vec<u8>> {
@@ -374,36 +391,90 @@ impl InstalledUcaAuthority {
         self.verify_selected(review, None::<u64>, bytes)
     }
 
+    /// Verify a portable, owner-issued NOVONET device proof on an already
+    /// authenticated application lane. The proof applies to the device across
+    /// services. Application requests still enforce their own session challenge
+    /// and resource policy.
+    pub fn verify_novonet_application_peer(
+        &mut self,
+        peer: &AuthenticatedApplicationPeerV1,
+        device_public_key: &[u8],
+        review: &UcaAuthorityReviewV1,
+        proof: &[u8],
+    ) -> Result<UcaAuthorityStatementV1> {
+        ensure!(
+            peer.authenticates_mldsa65_key(device_public_key),
+            "NOVONET device key differs from the authenticated application peer"
+        );
+        check_novonet_device_review(self.domain, device_public_key, review)?;
+        let statement = self.verify(review, proof)?;
+        ensure!(peer.is_current(), "NOVONET application session retired");
+        Ok(statement)
+    }
+
     pub(crate) fn knows_finalized_height(&self, height: NonZeroU64) -> Result<bool> {
         Ok(cached_header_paths(&self.cache)?.contains_key(&height.get()))
     }
 
-    pub(crate) fn prove_current_device(
+    pub fn prove_current_device(
         &mut self,
         selector: novovm_protocol::uca_application::ApplicationGrantSelectorV1,
     ) -> Result<(UcaAuthorityReviewV1, Vec<u8>)> {
-        let height = self.latest_cached_height()?;
-        let header = self.local_header(height)?;
-        let certified = self.certified_head(
-            (selector.chain_id, selector.genesis),
-            height,
-            EvidencePolicy::Current(None),
-            &header,
-        )?;
-        let source = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
-        let revision = crate::native_pipeline::proof::uca_authority::current_device_revision(
-            &source,
-            certified.point.state_root,
-            height.get(),
-            selector.clone(),
-        )?;
+        let grant = self.read_current_device_grant(selector.clone())?;
         let review = UcaAuthorityReviewV1 {
-            height,
+            height: grant.height.try_into()?,
             max_age_ms: None,
-            claim: UcaAuthorityClaimV1::DeviceGrant { selector, revision },
+            claim: UcaAuthorityClaimV1::DeviceGrant {
+                selector,
+                revision: grant.revision,
+            },
         };
         let proof = self.prove(&review)?;
         Ok((review, proof))
+    }
+
+    /// Read a device owner's grant at the highest independently certified local
+    /// header. A relying service must keep its original-chain sync current and
+    /// verify its own session-bound device challenge before accepting access.
+    pub fn read_current_device_grant(
+        &mut self,
+        selector: novovm_protocol::uca_application::ApplicationGrantSelectorV1,
+    ) -> Result<novovm_protocol::native_query::ApplicationGrantViewV1> {
+        let height = self.latest_cached_height()?;
+        let header = self.local_header(height)?;
+        let policy = EvidencePolicy::Current(None);
+        let certified = self.certified_head(
+            (selector.chain_id, selector.genesis),
+            height,
+            policy,
+            &header,
+        )?;
+        let source = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
+        let grant = crate::native_pipeline::proof::uca_authority::current_device_grant(
+            &source,
+            certified.point.state_root,
+            height.get(),
+            selector,
+        )?;
+        self.confirm_fresh_head(certified, policy, &header)?;
+        self.last_accepted = Some(certified);
+        Ok(grant)
+    }
+
+    pub(crate) fn followed_query_locators(
+        &self,
+        identity: &novovm_network::product_overlay::TransportIdentity,
+    ) -> Result<
+        Vec<(
+            novovm_network::product_directory::PeerSignedRelayRecordV1,
+            super::ReadRoute,
+        )>,
+    > {
+        super::follow::signed_followed_query_locators(&self.cache, &self.profile, identity)
+    }
+
+    pub(crate) fn authenticated_grant_block_hash(&self) -> Option<[u8; 32]> {
+        self.last_accepted.map(|head| head.point.block_hash)
     }
 
     pub(crate) fn latest_cached_height(&self) -> Result<NonZeroU64> {
@@ -453,6 +524,28 @@ impl InstalledUcaAuthority {
         self.verified_proof = Some((digest, statement.clone()));
         Ok(statement)
     }
+}
+
+fn check_novonet_device_review(
+    domain: (u64, [u8; 32]),
+    device_public_key: &[u8],
+    review: &UcaAuthorityReviewV1,
+) -> Result<()> {
+    let UcaAuthorityClaimV1::DeviceGrant { selector, .. } = &review.claim else {
+        anyhow::bail!("NOVONET application admission requires a device grant");
+    };
+    ensure!(
+        *selector
+            == super::uca_network_admission::self_device_selector(
+                domain.0,
+                domain.1,
+                selector.identity.clone(),
+                device_public_key,
+            )
+            && review.max_age_ms.is_none(),
+        "NOVONET application admission requires owner-issued device authority"
+    );
+    Ok(())
 }
 
 struct SelectedProof<'a, N> {
@@ -644,6 +737,40 @@ mod tests {
     use super::*;
     use novovm_network::novorudp::fragments::{Reassembler, ReassemblyLimits};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn novonet_application_admission_uses_the_owner_scope_and_bound_device() -> Result<()> {
+        let domain = (9, [5; 32]);
+        let identity = novovm_protocol::native_query::UcaIdentityIdV1::new("fixture")
+            .map_err(anyhow::Error::msg)?;
+        let device = [7; 32];
+        let selector = super::super::uca_network_admission::self_device_selector(
+            domain.0, domain.1, identity, &device,
+        );
+        let mut review = UcaAuthorityReviewV1 {
+            height: NonZeroU64::new(8).unwrap(),
+            max_age_ms: None,
+            claim: UcaAuthorityClaimV1::DeviceGrant {
+                selector: selector.clone(),
+                revision: 1,
+            },
+        };
+        check_novonet_device_review(domain, &device, &review)?;
+        assert!(check_novonet_device_review(domain, &[8; 32], &review).is_err());
+        assert!(check_novonet_device_review((10, domain.1), &device, &review).is_err());
+        review.max_age_ms = NonZeroU64::new(1);
+        assert!(check_novonet_device_review(domain, &device, &review).is_err());
+        review.max_age_ms = None;
+        review.claim = UcaAuthorityClaimV1::DeviceGrant {
+            selector: novovm_protocol::uca_application::ApplicationGrantSelectorV1 {
+                service: [9; 32],
+                ..selector
+            },
+            revision: 1,
+        };
+        assert!(check_novonet_device_review(domain, &device, &review).is_err());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires archived original-chain proof and already synchronized signed headers"]

@@ -5,9 +5,17 @@ use std::{env, path::Path};
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    const USAGE: &str = "usage: novovm-native-client <client-config.json> status | origin-material <identity> <height|auto> | query <request.nvquery> | submit <signed-batch.nuapfl> | submit-registration <signed.nuir> | registration-status <signed.nuir> | submit-application <signed.nuap> | application-status <signed.nuap> | consensus-proposal <height> <round> <tx-hash> [--legacy] | activation-anchor <height> <output> | verified-receipt <trusted-parent.json> <tx-hash>\n       novovm-native-client <installed-discovery-profile.json> discover [profile-sha256] | discover-verified-receipt <tx-hash> [profile-sha256 [--existing-identity]] [--height N | --lookup-height] [--export-proof FILE] | verify-receipt-proof <profile-sha256> <tx-hash> <height> <proof> | check-installed-profile <profile-sha256> | sync-chain | sync-state | follow-state [profile-sha256] | follow-state <profile-sha256> --public-read-max-state-nodes <limit> [absolute-stop-file] | activation-parent <height> <profile-sha256> <output> | verify-uca-execution <profile-sha256> <archive.bin> | prove-uca-authority <profile-sha256> <review.json> <review-sha256> <output> | verify-uca-authority <profile-sha256> <review.json> <review-sha256> <proof> | prove-uca-number or verify-uca-number <profile-sha256> <review.json> <review-sha256> <expected-decimal-number> <proof-file> | prove-uca-number-mapping or verify-uca-number-mapping <profile-sha256> <mapping-review.json> <review-sha256> <proof-file> | export-uca-origin-claim <profile-sha256> <owner-input.json> <input-sha256> <material.json> <output.json> [--genesis-manifest <version> <manifest.json>] | prove-uca-origin or verify-uca-origin <profile-sha256> <review.json> <review-sha256> <position-number> <proof-file> | uca-proof-peer-identity <profile-sha256> | uca-network-device-selector <profile-sha256> <uca-identity> | run-uca-proof-worker or dispatch-uca-proofs or probe-uca-proof-workers <profile-sha256> <work-config.json> <config-sha256> | publish-uca-origin-proof <profile-sha256> <review.json> <review-sha256> <position-number> <proof-file> | fetch-uca-origin-proof <profile-sha256> <review.json> <review-sha256> <position-number> <proof-sha256> <output> | prove-uca-origin-mapping or verify-uca-origin-mapping <profile-sha256> <mapping-review.json> <review-sha256> <proof-file> | serve-read-snapshot or serve-public-read-snapshot <profile-sha256> <height> <max-state-nodes> <serve-seconds> [verify-seconds=300] | run-public-read-snapshot <profile-sha256> <height> <max-state-nodes> [absolute-stop-file]\n       novovm-native-client <bootstrap-config.json> run-discovery-bootstrap <config-sha256>";
+    const USAGE: &str = "usage: novovm-native-client <client-config.json> status | origin-material <identity> <height|auto> | query <request.nvquery> | submit <signed-batch.nuapfl> | submit-registration <signed.nuir> | registration-status <signed.nuir> | submit-application <signed.nuap> | application-status <signed.nuap> | consensus-proposal <height> <round> <tx-hash> [--legacy] | activation-anchor <height> <output> | verified-receipt <trusted-parent.json> <tx-hash>\n       novovm-native-client <installed-discovery-profile.json> discover [profile-sha256] | discover-verified-receipt <tx-hash> [profile-sha256 [--existing-identity]] [--height N | --lookup-height] [--export-proof FILE] | verify-receipt-proof <profile-sha256> <tx-hash> <height> <proof> | check-installed-profile <profile-sha256> | submit-installed-registration <profile-sha256> <signed.nuir> | installed-registration-status <profile-sha256> <signed.nuir> | sync-chain | sync-state | follow-state [profile-sha256] | follow-state <profile-sha256> --public-read-max-state-nodes <limit> [absolute-stop-file] | activation-parent <height> <profile-sha256> <output> | verify-uca-execution <profile-sha256> <archive.bin> | prove-uca-authority <profile-sha256> <review.json> <review-sha256> <output> | verify-uca-authority <profile-sha256> <review.json> <review-sha256> <proof> | prove-uca-number or verify-uca-number <profile-sha256> <review.json> <review-sha256> <expected-decimal-number> <proof-file> | prove-uca-number-mapping or verify-uca-number-mapping <profile-sha256> <mapping-review.json> <review-sha256> <proof-file> | export-uca-origin-claim <profile-sha256> <owner-input.json> <input-sha256> <material.json> <output.json> [--genesis-manifest <version> <manifest.json>] | prove-uca-origin or verify-uca-origin <profile-sha256> <review.json> <review-sha256> <position-number> <proof-file> | uca-proof-peer-identity <profile-sha256> | uca-network-device-selector <profile-sha256> <uca-identity> | run-uca-proof-worker or dispatch-uca-proofs or probe-uca-proof-workers <profile-sha256> <work-config.json> <config-sha256> | publish-uca-origin-proof <profile-sha256> <review.json> <review-sha256> <position-number> <proof-file> | fetch-uca-origin-proof <profile-sha256> <review.json> <review-sha256> <position-number> <proof-sha256> <output> | prove-uca-origin-mapping or verify-uca-origin-mapping <profile-sha256> <mapping-review.json> <review-sha256> <proof-file> | serve-read-snapshot or serve-public-read-snapshot <profile-sha256> <height> <max-state-nodes> <serve-seconds> [verify-seconds=300] | run-public-read-snapshot <profile-sha256> <height> <max-state-nodes> [absolute-stop-file]\n       novovm-native-client <bootstrap-config.json> run-discovery-bootstrap <config-sha256>";
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        println!("{USAGE}");
+        println!("{USAGE}\n       novovm-native-client <installed-discovery-profile.json> verify-installed-registration <profile-sha256> <height> <signed.nuir>");
+        println!("       novovm-native-client <installed-discovery-profile.json> submit-installed-application | installed-application-status <profile-sha256> <signed.nuap>");
+        println!("       novovm-native-client <installed-discovery-profile.json> persistent-uca-device-grants <profile-sha256>");
+        println!("       novovm-native-client <installed-discovery-profile.json> check-uca-network-device <profile-sha256> <uca-identity> <raw-transport-public-key>");
+        println!("       novovm-native-client <installed-discovery-profile.json> prove-native-economics or verify-native-economics <profile-sha256> <height> <proof-file>");
+        println!("       novovm-native-client <installed-discovery-profile.json> prove-native-treasury or verify-native-treasury <profile-sha256> <height> <proof-file>");
+        println!("       novovm-native-client <installed-discovery-profile.json> verify-enrollment-voucher <profile-sha256> <raw-voucher-public-key>");
+        println!("       novovm-native-client <installed-discovery-profile.json> verify-node-enrollment <profile-sha256> <uca-number> <raw-device-public-key> <receiving-number>");
+        println!("       novovm-native-client <installed-discovery-profile.json> run-native-uca-locator-publisher <profile-sha256> <signed-node-locator.json> <transport-custody-file> <uca-number>");
         return Ok(());
     }
     ensure!(args.len() >= 2, "{USAGE}");
@@ -22,6 +30,118 @@ fn main() -> Result<()> {
         );
     }
     let config = Path::new(&args[0]);
+    if action == "persistent-uca-device-grants" {
+        ensure!(args.len() == 3, "installed profile SHA-256 required");
+        #[cfg(feature = "iroh-transport")]
+        {
+            let authority =
+                novovm_node::native_pipeline::service::network::InstalledUcaAuthority::open(
+                    config,
+                    args[2].to_str().context("profile SHA-256")?,
+                )?;
+            let enabled = authority.supports_persistent_device_grants_at_latest_finalized()?;
+            println!("{}", serde_json::json!({"enabled": enabled}));
+            return Ok(());
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("persistent UCA device grants require NOVONET signed discovery");
+    }
+    if matches!(
+        action,
+        "submit-installed-application" | "installed-application-status"
+    ) {
+        ensure!(
+            args.len() == 4,
+            "installed application requires profile SHA-256 and signed NUAP"
+        );
+        #[cfg(feature = "iroh-transport")]
+        {
+            let result =
+                novovm_node::native_pipeline::service::network::run_installed_uca_application(
+                    config,
+                    args[2].to_str().context("profile SHA-256")?,
+                    Path::new(&args[3]),
+                    action == "submit-installed-application",
+                )?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            return Ok(());
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("installed application requires NOVONET signed discovery");
+    }
+    if action == "verify-installed-registration" {
+        ensure!(
+            args.len() == 5,
+            "registration verification requires profile SHA-256, height and signed NUIR"
+        );
+        #[cfg(feature = "iroh-transport")]
+        {
+            let evidence = novovm_node::native_pipeline::service::network::verify_installed_registration_evidence(
+                config,
+                args[2].to_str().context("profile SHA-256")?,
+                args[3].to_str().context("registration height")?.parse()?,
+                Path::new(&args[4]),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&evidence)?);
+            return Ok(());
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("installed registration verification requires NOVONET signed discovery");
+    }
+    if matches!(
+        action,
+        "submit-installed-registration" | "installed-registration-status"
+    ) {
+        ensure!(
+            args.len() == 4,
+            "installed registration requires profile SHA-256 and signed NUIR"
+        );
+        #[cfg(feature = "iroh-transport")]
+        {
+            let result =
+                novovm_node::native_pipeline::service::network::run_installed_uca_registration(
+                    config,
+                    args[2].to_str().context("profile SHA-256")?,
+                    Path::new(&args[3]),
+                    action == "submit-installed-registration",
+                )?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            return Ok(());
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("installed registration requires NOVONET signed discovery");
+    }
+    if action == "run-native-locator-publisher" {
+        ensure!(
+            args.len() == 5,
+            "usage: novovm-native-client <installed-discovery-profile.json> run-native-locator-publisher <profile-sha256> <signed-node-locator.json> <transport-custody-file>"
+        );
+        #[cfg(feature = "iroh-transport")]
+        return novovm_node::native_pipeline::service::network::run_installed_native_locator_publisher(
+            config,
+            args[2].to_str().context("profile SHA-256")?,
+            Path::new(&args[3]),
+            Path::new(&args[4]),
+        );
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("native locator publication requires the NOVONET carrier feature");
+    }
+    if action == "run-native-uca-locator-publisher" {
+        ensure!(
+            args.len() == 6,
+            "usage: novovm-native-client <installed-discovery-profile.json> run-native-uca-locator-publisher <profile-sha256> <signed-node-locator.json> <transport-custody-file> <uca-number>"
+        );
+        #[cfg(feature = "iroh-transport")]
+        return novovm_node::native_pipeline::service::network::run_installed_native_uca_locator_publisher(
+            config,
+            args[2].to_str().context("profile SHA-256")?,
+            Path::new(&args[3]),
+            Path::new(&args[4]),
+            args[5].to_str().context("UCA number")?,
+        );
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("native UCA locator publication requires the NOVONET carrier feature");
+    }
     if action == "run-discovery-bootstrap" {
         ensure!(args.len() == 3, "bootstrap config and SHA-256 required");
         #[cfg(all(any(windows, target_os = "linux"), feature = "iroh-transport"))]
@@ -196,6 +316,113 @@ fn main() -> Result<()> {
     } else if matches!(action, "sync-chain" | "sync-state") {
         ensure!(args.len() == 2, "{USAGE}");
         sync_chain(config, action == "sync-state")?
+    } else if action == "verify-node-enrollment" {
+        ensure!(args.len() == 6, "{USAGE}");
+        #[cfg(feature = "iroh-transport")]
+        {
+            use novovm_node::native_pipeline::service::network::InstalledUcaAuthority;
+
+            let authority = InstalledUcaAuthority::open(
+                config,
+                args[2].to_str().context("profile SHA-256")?,
+            )?;
+            let receiving = authority.verify_node_enrollment(
+                args[3].to_str().context("UCA number")?,
+                &read_mldsa_public_key(Path::new(&args[4]))?,
+                args[5].to_str().context("receiving number")?,
+            )?;
+            serde_json::to_value(receiving)?
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("node enrollment checks require installed chain verification");
+    } else if matches!(
+        action,
+        "prove-native-economics"
+            | "verify-native-economics"
+            | "prove-native-treasury"
+            | "verify-native-treasury"
+    ) {
+        ensure!(
+            args.len() == 5,
+            "economic proof requires profile SHA-256, height and proof file"
+        );
+        #[cfg(feature = "iroh-transport")]
+        {
+            use novovm_node::native_pipeline::service::{
+                network::InstalledUcaAuthority, rpc::hex,
+            };
+
+            let authority = InstalledUcaAuthority::open(
+                config,
+                args[2].to_str().context("profile SHA-256")?,
+            )?;
+            let height = args[3].to_str().context("finalized height")?.parse()?;
+            let file = Path::new(&args[4]);
+            let (verified, treasury_balance) = match action {
+                "prove-native-economics" => {
+                    (authority.export_native_economics_proof(height, file)?, None)
+                }
+                "verify-native-economics" => {
+                    (authority.verify_native_economics_file(height, file)?, None)
+                }
+                "prove-native-treasury" => {
+                    let (economics, balance) =
+                        authority.export_native_treasury_proof(height, file)?;
+                    (economics, Some(balance))
+                }
+                _ => {
+                    let (economics, balance) =
+                        authority.verify_native_treasury_file(height, file)?;
+                    (economics, Some(balance))
+                }
+            };
+            let mut response = serde_json::json!({
+                "height": verified.height,
+                "block_hash": hex(&verified.block_hash),
+                "state_root": hex(&verified.state_root),
+                "treasury_account": hex(verified.ledger.treasury.as_bytes()),
+                "nonfounder_count": verified.ledger.nonfounder_count,
+                "issued_atoms": verified.ledger.issued_atoms.to_string(),
+                "identity_fees_atoms": verified.ledger.identity_fees_atoms.to_string(),
+                "reference_price_effective_month": verified.ledger.reference_price.effective_month(),
+                "novochat_monthly_atoms": verified.novochat_monthly_atoms.to_string(),
+            });
+            if let Some(balance) = treasury_balance {
+                response["treasury_balance_atoms"] = serde_json::Value::String(balance.to_string());
+            }
+            response
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("native economics proofs require installed chain verification");
+    } else if action == "verify-enrollment-voucher" {
+        ensure!(args.len() == 4, "{USAGE}");
+        #[cfg(feature = "iroh-transport")]
+        {
+            use novovm_node::native_pipeline::service::network::InstalledUcaAuthority;
+            let key = read_mldsa_public_key(Path::new(&args[3]))?;
+            let authority = InstalledUcaAuthority::open(
+                config,
+                args[2].to_str().context("profile SHA-256")?,
+            )?;
+            let verified = authority.verify_enrollment_voucher(&key)?;
+            serde_json::to_value(verified)?
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("voucher funding checks require installed chain verification");
+    } else if action == "check-uca-network-device" {
+        ensure!(args.len() == 5,
+            "usage: novovm-native-client <installed-profile.json> check-uca-network-device <profile-sha256> <uca-identity> <raw-transport-public-key>");
+        #[cfg(feature = "iroh-transport")]
+        {
+            novovm_node::native_pipeline::service::network::uca_number_proof::check_uca_network_device(
+                config,
+                args[2].to_str().context("profile SHA-256")?,
+                args[3].to_str().context("UCA identity")?,
+                Path::new(&args[4]),
+            )?
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("NOVONET device grant checks require installed chain verification");
     } else if action == "uca-network-device-selector" {
         ensure!(args.len() == 4, "{USAGE}");
         #[cfg(feature = "iroh-transport")]
@@ -547,4 +774,20 @@ fn sync_chain(config: &Path, with_state: bool) -> Result<serde_json::Value> {
 #[cfg(not(feature = "iroh-transport"))]
 fn sync_chain(_config: &Path, _with_state: bool) -> Result<serde_json::Value> {
     anyhow::bail!("installed discovery requires the NOVONET carrier feature")
+}
+
+#[cfg(feature = "iroh-transport")]
+fn read_mldsa_public_key(path: &Path) -> Result<Vec<u8>> {
+    use novovm_protocol::uca_spend::MLDSA65_PUBLIC_KEY_BYTES;
+    use std::{fs::File, io::Read};
+
+    let mut key = Vec::with_capacity(MLDSA65_PUBLIC_KEY_BYTES);
+    File::open(path)?
+        .take((MLDSA65_PUBLIC_KEY_BYTES + 1) as u64)
+        .read_to_end(&mut key)?;
+    ensure!(
+        key.len() == MLDSA65_PUBLIC_KEY_BYTES,
+        "expected a raw ML-DSA-65 public key"
+    );
+    Ok(key)
 }

@@ -41,6 +41,8 @@ pub(super) fn query_deadline() -> Instant {
 pub(super) struct Read {
     pub(super) request: Request,
     pub(super) answer: oneshot::Sender<Answer>,
+    pub(super) peer_id: Option<String>,
+    pub(super) locator_authority: bool,
 }
 
 #[derive(Clone)]
@@ -49,6 +51,39 @@ pub(super) struct Ingress {
     pub(super) slot: Option<Arc<QuerySlot>>,
     pub(super) peers: Option<Arc<[Vec<u8>]>>,
     pub(super) uca_admission: Option<Arc<NetworkUcaAdmission>>,
+    pub(super) uca_writer: Option<super::uca_write::Ingress>,
+}
+
+impl Ingress {
+    /// Use the resident node's finalized-state owner without expanding the
+    /// externally accessible original-chain query profile.
+    pub(super) async fn locator_authority_read(&self, query: wire::Query) -> Result<Answer> {
+        let mut backoff = Duration::from_millis(15);
+        loop {
+            let (answer, waiting) = oneshot::channel();
+            let response = match self.requests.try_send(Read {
+                request: Request { session: [0; 32], sequence: 0, query: query.clone() },
+                answer,
+                peer_id: None,
+                locator_authority: true,
+            }) {
+                Ok(()) => waiting.await?,
+                Err(mpsc::TrySendError::Full(_)) => Answer::Error(wire::QueryError::Busy),
+                Err(mpsc::TrySendError::Disconnected(_)) => anyhow::bail!("node state owner stopped"),
+            };
+            if !matches!(
+                response,
+                Answer::Error(wire::QueryError::Busy)
+                    | Answer::UcaOrigin(wire::UcaOriginStateV1::Pending)
+                    | Answer::UcaApplicationGrant(wire::ApplicationGrantStateV1::Pending)
+            ) {
+                return Ok(response);
+            }
+            // The already bounded discovery session cancels this read on timeout.
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_millis(200));
+        }
+    }
 }
 
 /// Each authenticated identity may resume its read stream even when its
@@ -250,6 +285,7 @@ pub(super) async fn accept(
         NativeCarrierPump::attach_continuous_v7(&mut stream, channel, vec![wire::STREAM])?;
     let domain = fragment_domain(pins.0, pins.1, pins.2);
     let mut link = NativeObjectLink::new(endpoint, vec![query_lane(domain)], policy())?;
+    let peer_id = novovm_network::product_overlay::peer_id_from_mldsa65_public_key_v1(&remote);
     let mut admission = slot.enter(remote)?;
     // Observe revocation even during an outstanding read and release the old
     // receiver before serving more of that stream. The RPC queue stays bounded.
@@ -263,7 +299,7 @@ pub(super) async fn accept(
                 std::future::pending::<()>().await;
             }
         } => Ok(()),
-        result = serve(&mut link, &mut pump, domain, &ingress.requests) => result,
+        result = serve(&mut link, &mut pump, domain, &peer_id, &ingress.requests) => result,
     }
 }
 
@@ -271,6 +307,7 @@ async fn serve(
     link: &mut NativeObjectLink,
     pump: &mut NativeCarrierPump<'_>,
     domain: [u8; 32],
+    peer_id: &str,
     requests: &mpsc::SyncSender<Read>,
 ) -> Result<()> {
     let mut expires = Instant::now() + IDLE;
@@ -301,8 +338,11 @@ async fn serve(
             expires = now + IDLE;
             let (answer, waiting) = oneshot::channel();
             let answer = match requests.try_send(Read {
+                peer_id: matches!(&request.query, wire::Query::FinalizedBody(_))
+                    .then(|| peer_id.to_owned()),
                 request: request.clone(),
                 answer,
+                locator_authority: false,
             }) {
                 Ok(()) => tokio::time::timeout(Duration::from_secs(2), waiting).await??,
                 Err(mpsc::TrySendError::Full(_)) => Answer::Error(wire::QueryError::Busy),
@@ -345,7 +385,7 @@ pub(super) async fn connect<'a>(
     connect_route(scope, &route, &locator.relay_public_key, identity, domain).await
 }
 
-pub(super) async fn connect_route<'a>(
+pub(crate) async fn connect_route<'a>(
     scope: &'a IrohScopeV1,
     route: &IrohAddressV1,
     peer: &[u8],
@@ -355,7 +395,7 @@ pub(super) async fn connect_route<'a>(
     connect_route_observed(scope, route, peer, identity, domain, |_| {}).await
 }
 
-pub(super) async fn connect_route_observed<'a>(
+pub(crate) async fn connect_route_observed<'a>(
     scope: &'a IrohScopeV1,
     route: &IrohAddressV1,
     peer: &[u8],
@@ -425,13 +465,13 @@ pub(super) async fn prove_novonet_device_pair(
     query_admission_exchange::exchange(stream, channel, identity).await
 }
 
-pub(super) struct QuerySession<'a> {
+pub(crate) struct QuerySession<'a> {
     client: NativeApplicationClient,
     pump: Option<NativeCarrierPump<'a>>,
 }
 
 impl QuerySession<'static> {
-    pub(super) fn connect_native(
+    pub(crate) fn connect_native(
         identity: TransportIdentity,
         node: novovm_network::novorudp::endpoint::NativePeer,
         domain: MessageDomain,
@@ -448,7 +488,7 @@ impl QuerySession<'static> {
 }
 
 impl<'a> QuerySession<'a> {
-    pub(super) fn attach(
+    pub(crate) fn attach(
         stream: &'a mut CarrierStreamV1<'_>,
         channel: novovm_network::transport_binding::BoundSecureChannelV1,
         domain: MessageDomain,
@@ -462,7 +502,7 @@ impl<'a> QuerySession<'a> {
         })
     }
 
-    pub(super) async fn query(&mut self, selector: wire::Query) -> Result<Answer> {
+    pub(crate) async fn query(&mut self, selector: wire::Query) -> Result<Answer> {
         self.query_until(selector, query_deadline()).await
     }
 

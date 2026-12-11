@@ -84,10 +84,10 @@ fn operator_submit(
         protocol: node.genesis.protocol_commitment,
         validator_epoch: node.genesis.validator_epoch,
         validators: node.genesis.validators.clone(),
-        node: crate::native_pipeline::service::NativePeerConfig {
+        node: Some(crate::native_pipeline::service::NativePeerConfig {
             public_key: validator_key(index).public_key().to_vec(),
             address: node.udp_addr,
-        },
+        }),
         bind_addr: "127.0.0.1:0".parse()?,
         transport_key_file,
         library: node.library.clone(),
@@ -320,6 +320,7 @@ fn native_uca_process_late_validator_interrupted_catchup_respend_and_cold_recove
         identities: vec![UcaGenesisIdentityV2 {
             uca_id: ID.into(),
             identity_public_key: keys[2].0.clone(),
+            founder_transport_public_key: None,
         }],
         accounts: (0..2)
             .map(|i| {

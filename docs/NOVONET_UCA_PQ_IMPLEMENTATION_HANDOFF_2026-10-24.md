@@ -537,6 +537,8 @@ U2/U3 可按文件归属并行；手机只消费同一协议，不用本地余�
 
 ## 8. 用户纠正：禁止双机重复开发（当前执行边界）
 
+2026-12-05 用户指定 NOVOCHAT 集成会话修改共享 NOVONET SDK 的手机 UCA 接入边界。已 fetch 并快进至 `6616cd79`。本轮负责 `native_pipeline/service/client`、`native_pipeline/service/network/discovery` 与 `sdk/mobile/packages/novonet` 中既有登记入口和只读证明入口的借用适配，以及 NOVOCHAT 消费端。沿用原链域、签名请求、路由和验真。不修改协议、授权规则、现役服务或链状态。保留移动构建脚本的独立改动。
+
 2026-11-09 A在main从112e9cca接续原NOVONET认领，固定源码883c6183：仅原
 NativeLifecycle/NativeChannel同一观察器及Driver/relay::hop的有界逐跳证据；未改
 协议、算法、选路或NOVOCHAT消费者。两平台定向验证及固定候选已收口，未部署。

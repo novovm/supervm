@@ -523,7 +523,7 @@ impl UcaQueries {
         now: Instant,
         budget: CaptureBudget,
     ) -> Answer {
-        self.read_authority(query, root, height, now, budget)
+        self.read_authority(query, root, height, now, budget, false)
     }
 
     pub(super) fn read_application(
@@ -533,8 +533,9 @@ impl UcaQueries {
         height: u64,
         now: Instant,
         budget: CaptureBudget,
+        native_registration: bool,
     ) -> Answer {
-        self.read_authority(query, root, height, now, budget)
+        self.read_authority(query, root, height, now, budget, native_registration)
     }
 
     fn read_authority(
@@ -544,6 +545,7 @@ impl UcaQueries {
         height: u64,
         now: Instant,
         budget: CaptureBudget,
+        native_registration: bool,
     ) -> Answer {
         use super::identity::{AuthorityAccessV1, AuthorityReadV1};
         use novovm_protocol::native_query::{ApplicationGrantStateV1, IdentityStateV1};
@@ -646,7 +648,10 @@ impl UcaQueries {
                 crate::native_pipeline::business::uca_application::ApplicationGrantAccessV1::new(
                     selector.clone(),
                 )
-                .map(|access| AuthorityAccessV1::Application(Box::new(access)))
+                .map(|access| AuthorityAccessV1::Application {
+                    access: Box::new(access),
+                    native_registration,
+                })
             }
             _ => return Answer::Error(QueryError::Unavailable),
         };

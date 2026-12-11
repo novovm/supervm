@@ -199,7 +199,7 @@ pub(crate) fn mailbox_link_with_resources(
 ) -> Result<NativeObjectLink> {
     mailbox_link_with_application(endpoint, reliable_carrier, concurrency, transport, None)
 }
-fn mailbox_link_with_application(
+pub(crate) fn mailbox_link_with_application(
     endpoint: NativeEndpoint,
     reliable_carrier: bool,
     concurrency: Option<&Arc<ServiceConcurrencyV1>>,
@@ -288,7 +288,7 @@ pub(super) enum NativeCarrierHandshake {
 /// UDP listener's signed wire budget is not a global cross-carrier rate limit.
 // One common owner/pump for both explicit handshake versions.
 #[allow(clippy::too_many_arguments)]
-#[cfg(any(feature = "tls-transport", feature = "mailbox-seal"))]
+#[cfg(feature = "tls-transport")]
 pub(super) async fn serve_carrier(
     stream: &mut CarrierStreamV1<'_>,
     key: &TransportIdentity,
@@ -425,7 +425,10 @@ pub struct NativeMailboxListenerV7 {
     wire_ceiling: Option<u64>,
     transport: Option<ServiceTransportPermitV1>,
     application: Option<NativeApplicationDispatcherV1>,
-    discovery: Option<crate::discovery_control::NativeLocatorDiscoveryV1>,
+    discovery: Option<(
+        crate::discovery_control::NativeLocatorDiscoveryV1,
+        Option<novovm_protocol::uca_number::ProofPositionV2>,
+    )>,
 }
 impl NativeMailboxListenerV7 {
     /// The caller advertises its actually reachable address. Binding does not
@@ -478,7 +481,27 @@ impl NativeMailboxListenerV7 {
         max_bytes_per_minute: u64,
         concurrency: Arc<ServiceConcurrencyV1>,
     ) -> Result<Self> {
-        let mut listener = Self::bind_with_resources(
+        Self::bind_adaptive_route(
+            listen,
+            advertised,
+            key,
+            stop,
+            max_bytes_per_minute,
+            concurrency,
+            None,
+        )
+    }
+
+    fn bind_adaptive_route(
+        listen: SocketAddr,
+        advertised: SocketAddr,
+        key: TransportIdentity,
+        stop: Arc<AtomicBool>,
+        max_bytes_per_minute: u64,
+        concurrency: Arc<ServiceConcurrencyV1>,
+        application: Option<NativeApplicationRouteV1>,
+    ) -> Result<Self> {
+        let mut listener = Self::bind_with_application(
             listen,
             advertised,
             key,
@@ -486,6 +509,7 @@ impl NativeMailboxListenerV7 {
             u16::MAX,
             max_bytes_per_minute,
             Some(concurrency),
+            application,
         )?;
         listener.wire_ceiling = None;
         Ok(listener)
@@ -500,10 +524,36 @@ impl NativeMailboxListenerV7 {
         concurrency: Arc<ServiceConcurrencyV1>,
         peers: ObservationSourcesV2,
     ) -> Result<Self> {
-        let mut listener =
-            Self::bind_adaptive(listen, listen, key, stop, max_bytes_per_minute, concurrency)?;
-        listener.observation = Some(listener.link.observe_listener_mapping(peers)?);
-        Ok(listener)
+        Self::bind_adaptive(listen, listen, key, stop, max_bytes_per_minute, concurrency)?
+            .with_listener_observation(peers)
+    }
+
+    /// Attach an opt-in application route without losing the mailbox owner's
+    /// adaptive admission, address observation or shared carrier.
+    pub fn bind_adaptive_observed_with_application_v2(
+        listen: SocketAddr,
+        key: TransportIdentity,
+        stop: Arc<AtomicBool>,
+        max_bytes_per_minute: u64,
+        concurrency: Arc<ServiceConcurrencyV1>,
+        peers: ObservationSourcesV2,
+        application: NativeApplicationRouteV1,
+    ) -> Result<Self> {
+        Self::bind_adaptive_route(
+            listen,
+            listen,
+            key,
+            stop,
+            max_bytes_per_minute,
+            concurrency,
+            Some(application),
+        )?
+        .with_listener_observation(peers)
+    }
+
+    fn with_listener_observation(mut self, peers: ObservationSourcesV2) -> Result<Self> {
+        self.observation = Some(self.link.observe_listener_mapping(peers)?);
+        Ok(self)
     }
 
     /// Explicit local ceilings constrain the same adaptive owner. Omitted
@@ -684,15 +734,36 @@ impl NativeMailboxListenerV7 {
             "discovery requires the owner's application route"
         );
         config.validate()?;
-        self.discovery = Some(config);
+        self.discovery = Some((config, None));
         Ok(self)
     }
+
+    /// Give the existing application listener a certified logical address. The
+    /// directory checks this very device's current grant before indexing it.
+    pub fn with_uca_application_discovery(
+        self,
+        config: crate::discovery_control::NativeLocatorDiscoveryV1,
+        address: novovm_protocol::uca_number::ProofPositionV2,
+    ) -> Result<Self> {
+        crate::discovery_control::uca_node_locator_id_v2(config.pins(), address)?;
+        let mut listener = self.with_application_discovery(config)?;
+        if let Some((_, position)) = &mut listener.discovery {
+            *position = Some(address);
+        }
+        Ok(listener)
+    }
+
     pub(super) fn application_route(&mut self) -> Option<NativeApplicationRouteV1> {
         self.application
             .as_mut()
             .map(NativeApplicationDispatcherV1::share_route)
     }
-    pub(super) fn discovery(&self) -> Option<crate::discovery_control::NativeLocatorDiscoveryV1> {
+    pub(super) fn discovery(
+        &self,
+    ) -> Option<(
+        crate::discovery_control::NativeLocatorDiscoveryV1,
+        Option<novovm_protocol::uca_number::ProofPositionV2>,
+    )> {
         self.discovery.clone()
     }
 
@@ -942,8 +1013,15 @@ async fn serve_link_with_application(
         // No-progress/pacing/blocked writes still use the bounded wait below.
         let mut progress = report.data_sent > 0 || report.feedback_sent > 0;
         if let Some(route) = &mut application {
-            match route.poll(&mut link, now, concurrency.as_ref()) {
+            match route.poll_with_admission(&mut link, now, concurrency.as_ref(), || {
+                grant
+                    .map_or(Ok(()), |grant| grant.charge_at(1, now))
+                    .context(PrivateApplicationAdmissionDenied)
+            }) {
                 Ok(advanced) => progress |= advanced,
+                Err(error) if error.is::<PrivateApplicationAdmissionDenied>() => {
+                    return Err(error);
+                }
                 // Application failure is isolated; the original mailbox and
                 // authenticated node transport keep their own lifecycle.
                 Err(_) => application = None,
@@ -1195,6 +1273,10 @@ async fn serve_link_with_application(
         }
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("private APFL application request denied")]
+struct PrivateApplicationAdmissionDenied;
 
 #[cfg(test)]
 #[path = "product_rendezvous_native_failure_tests.rs"]

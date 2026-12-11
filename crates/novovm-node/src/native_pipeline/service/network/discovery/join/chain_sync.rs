@@ -9,25 +9,35 @@ use novovm_protocol::native_query::{Answer, Query};
 mod follow;
 #[cfg(test)]
 pub(super) use follow::check_locator_role_transition;
+mod nov_recipient;
 mod read_route;
 mod receipt;
 pub(super) use novovm_network::iroh_transport::approved_read_relay;
+use read_route::boxed_read;
 pub(super) use read_route::order_installed_candidates;
-use read_route::{boxed_read, ReadRoute};
+pub(crate) use read_route::ReadRoute;
 pub(super) use receipt::ReceiptSearch;
 pub(crate) mod read_snapshot;
 mod state;
 mod uca_authority;
 pub(crate) mod uca_network_admission;
+mod uca_registration_evidence;
 pub use follow::{
     follow_and_serve_installed_state, follow_installed_execution, follow_installed_state,
+};
+pub use nov_recipient::{
+    replay_discovered_private_payment_body, replay_installed_private_payment_body,
+    verify_installed_private_payment_archive, CertifiedNovRecipientAuthority,
+    CertifiedNovSpendPaths, InstalledNovRecipientState, PreparedPrivatePaymentProposal,
 };
 use state::{StateCache, StateProgress};
 pub use uca_authority::{
     prepare_uca_authority_transfer, prove_installed_uca_authority, uca_number_proof,
     verify_installed_uca_authority, verify_transferred_uca_authority, verify_uca_authority_object,
-    InstalledUcaAuthority, UcaAuthorityReviewV1, MAX_UCA_AUTHORITY_PROOF_BYTES,
+    InstalledUcaAuthority, UcaAuthorityReviewV1, VerifiedEnrollmentVoucher, VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics, NativeNodeEnrollment, NativeNodeEnrollmentCustody, NativeNodeEnrollmentMode, ResolvedReceivingV2, ResolvedUcaAddressV2, VerifiedPaidReceiving,
+    MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
+pub use uca_registration_evidence::verify_installed_registration_evidence;
 
 const MAX_HEADERS_PER_PASS: u64 = 128;
 
@@ -56,6 +66,26 @@ pub async fn sync_installed_chain_with_identity(
 
 pub fn sync_installed_state(path: &Path) -> Result<serde_json::Value> {
     sync_installed(path, None, true)
+}
+
+/// Read certified state via the application's retained endpoint when the
+/// installed read service already offers the consensus snapshot. A caller can
+/// then derive the scoped device proof in its approved private cache.
+pub async fn sync_installed_state_with_identity(
+    path: &Path,
+    profile_sha256: &str,
+    state_dir: &Path,
+    owner: &IrohEndpointOwnerV1,
+    identity: TransportIdentity,
+) -> Result<serde_json::Value> {
+    sync_installed_in(
+        path,
+        Some(profile_sha256),
+        state_dir,
+        Some((owner, identity)),
+        true,
+    )
+    .await
 }
 
 fn sync_installed_chain_pinned(path: &Path, profile_sha256: &str) -> Result<serde_json::Value> {
@@ -264,6 +294,7 @@ async fn sync_installed_in(
     let owner = existing_owner
         .or(local_owner.as_ref())
         .context("missing NOVONET endpoint owner")?;
+    let borrow_only = existing_owner.is_some();
     let result = async {
         let report = collect(owner, identity.clone(), &profile, seeds).await?;
         owner
@@ -290,21 +321,24 @@ async fn sync_installed_in(
                                     continue;
                                 }
                             };
-                            let attempt = route
-                                .run(scope, Some(budget), async |scope, address| {
-                                    sync_peer(
-                                        scope,
-                                        &address,
-                                        &candidate,
-                                        identity.clone(),
-                                        domain.clone(),
-                                        &mut chain,
-                                        cap,
-                                        cache.as_mut(),
-                                    )
-                                    .await
-                                })
-                                .await;
+                            let operation = async |scope: &IrohScopeV1, address: IrohAddressV1| {
+                                sync_peer(
+                                    scope,
+                                    &address,
+                                    &candidate,
+                                    identity.clone(),
+                                    domain.clone(),
+                                    &mut chain,
+                                    cap,
+                                    cache.as_mut(),
+                                )
+                                .await
+                            };
+                            let attempt = if borrow_only {
+                                route.run_borrowed(scope, budget, operation).await
+                            } else {
+                                route.run(scope, Some(budget), operation).await
+                            };
                             match attempt {
                                 Ok((peer, Some(state))) => {
                                     return Ok((chain.tip, Some(peer), Some(state)));
@@ -419,14 +453,12 @@ async fn sync_peer(
     let advertised = peer_status(&mut session, chain.tip).await?;
     sync_headers(&mut session, chain, cap, &advertised).await?;
     let state = if let Some(cache) = cache {
-        chain.state_readiness(wall_ms()?)?;
+        minimum_finality_readiness(chain.minimum, chain.tip.height)?;
         ensure!(
             chain.tip.height == advertised.height,
             "pass verified headers only; rerun to continue state synchronization"
         );
-        let progress = cache.sync(&mut session, chain.tip).await?;
-        chain.state_readiness(wall_ms()?)?;
-        Some(progress)
+        Some(cache.sync(&mut session, chain.tip).await?)
     } else {
         None
     };
@@ -578,15 +610,25 @@ fn state_tip_readiness(
     verified_height: u64,
     now: u64,
 ) -> std::result::Result<(), PendingFinality> {
+    minimum_finality_readiness(minimum, verified_height)?;
+    if minimum.is_some_and(|pin| verified_height == pin.height) {
+        checkpoint_validity(minimum, now)?;
+    }
+    Ok(())
+}
+
+/// The installed reader admits certified state through the pinned block hash.
+/// Header verification enforces the hash before checking this height floor.
+fn minimum_finality_readiness(
+    minimum: Option<MinimumFinalizedCheckpoint>,
+    verified_height: u64,
+) -> std::result::Result<(), PendingFinality> {
     let Some(pin) = minimum else { return Ok(()) };
     if verified_height < pin.height {
         return Err(PendingFinality::Checkpoint {
             required_height: pin.height,
             verified_height,
         });
-    }
-    if verified_height == pin.height {
-        checkpoint_validity(minimum, now)?;
     }
     Ok(())
 }
@@ -691,8 +733,10 @@ mod checkpoint_tests {
                 valid_until_unix_ms: 100
             })
         );
+        assert_eq!(minimum_finality_readiness(minimum, 2), Ok(()));
+        assert_eq!(minimum_finality_readiness(minimum, 3), Ok(()));
         assert_eq!(
-            state_tip_readiness(minimum, 1, 100),
+            minimum_finality_readiness(minimum, 1),
             Err(PendingFinality::Checkpoint {
                 required_height: 2,
                 verified_height: 1

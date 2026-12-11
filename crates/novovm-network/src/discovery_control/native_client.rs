@@ -14,7 +14,7 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 pub const NATIVE_DISCOVERY_ENTRY: &[u8; 8] = b"NVNETDS1";
 const TAG: &[u8; 8] = b"NVDISC01";
@@ -171,29 +171,28 @@ impl NativeLocatorDiscoveryV1 {
         }
         Ok((routes, expires))
     }
-    async fn exchange(
+    async fn open_directory<'scope>(
         &self,
-        scope: &IrohScopeV1,
+        scope: &'scope IrohScopeV1,
         identity: &TransportIdentity,
         seed: &NativeLocatorSeedV1,
-        target: Option<&[u8]>,
-        publication: Option<&PeerSignedRelayRecordV1>,
-    ) -> Result<Option<PeerSignedRelayRecordV1>> {
+        sequence: Option<u64>,
+    ) -> Result<(CarrierStreamV1<'scope>, BoundSecureChannelV1, [u8; 32])> {
         let phase = |stage| {
-            if let Some(record) = publication {
+            if let Some(sequence) = sequence {
                 crate::native_application::timing::record(
                     "locator",
-                    format_args!("publish sequence={} phase={stage}", record.sequence),
+                    format_args!("publish sequence={sequence} phase={stage}"),
                 );
             }
         };
         phase("dial");
         let mut stream: CarrierStreamV1<'_> = scope
             .connect_observed(&seed.contact, |progress| {
-                if let Some(record) = publication {
+                if let Some(sequence) = sequence {
                     crate::native_application::timing::record(
                         "locator",
-                        format_args!("publish sequence={} dial={progress:?}", record.sequence),
+                        format_args!("publish sequence={sequence} dial={progress:?}"),
                     );
                 }
             })
@@ -214,17 +213,56 @@ impl NativeLocatorDiscoveryV1 {
         phase("domain");
         let instance =
             select_native_locator_domain_v1(&mut stream, &mut channel, self.pins(), None).await?;
+        Ok((stream, channel, instance))
+    }
+
+    async fn exchange(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        seed: &NativeLocatorSeedV1,
+        target: Option<&[u8]>,
+        publication: Option<&PeerSignedRelayRecordV1>,
+        address: Option<ProofPositionV2>,
+    ) -> Result<Option<PeerSignedRelayRecordV1>> {
+        let (mut stream, channel, instance) = self
+            .open_directory(
+                scope,
+                identity,
+                seed,
+                publication.map(|record| record.sequence),
+            )
+            .await?;
         let mut client =
             DiscoveryClient::from_authenticated_node_locators_v1(&mut stream, channel, instance)?;
         if let Some(record) = publication {
-            phase("put");
-            client
-                .put_node_locator_v1(
-                    record.sequence,
-                    30_000,
-                    encode_node_locator_v1(record, self.pins())?,
-                )
-                .await?;
+            crate::native_application::timing::record(
+                "locator",
+                format_args!("publish sequence={} phase=put", record.sequence),
+            );
+            if let Some(address) = address {
+                let ttl = record.expires_at_ms.saturating_sub(now_ms()?).min(30_000);
+                ensure!(
+                    ttl > 0,
+                    "UCA locator expired during discovery authentication"
+                );
+                client
+                    .put_uca_locator_v2(
+                        address,
+                        record.sequence,
+                        ttl.try_into()?,
+                        encode_uca_node_locator_v2(record, self.pins(), address)?,
+                    )
+                    .await?;
+            } else {
+                client
+                    .put_node_locator_v1(
+                        record.sequence,
+                        30_000,
+                        encode_node_locator_v1(record, self.pins())?,
+                    )
+                    .await?;
+            }
         }
         let found = if let Some(key) = target {
             client
@@ -243,7 +281,11 @@ impl NativeLocatorDiscoveryV1 {
         } else {
             None
         };
-        client.close().await?;
+        if found.is_some() {
+            finish_verified_locator_lookup(client.close()).await?;
+        } else {
+            client.close().await?;
+        }
         Ok(found)
     }
     /// Re-run for each new connection; cached IPs never replace the target key.
@@ -253,6 +295,49 @@ impl NativeLocatorDiscoveryV1 {
         identity: &TransportIdentity,
         target: &[u8],
     ) -> Result<PeerSignedRelayRecordV1> {
+        self.lookup_matching(scope, identity, target, |record| {
+            self.validate_service_routes(record).map(|()| true)
+        })
+        .await
+    }
+
+    /// Resolve a signed node-query route for an already trusted validator key.
+    pub async fn lookup_chain_query(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        target: &[u8],
+    ) -> Result<SocketAddr> {
+        let record = self
+            .lookup_matching(scope, identity, target, |record| {
+                Ok(
+                    super::native_chain_query_address(record)
+                        .is_ok_and(|address| address.is_some()),
+                )
+            })
+            .await?;
+        super::native_chain_query_address(&record)?.context("signed native query address missing")
+    }
+
+    /// A pinned validator uses the chain-query carrier, not the ASAS mailbox.
+    pub async fn lookup_original_chain_carrier(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        target: &[u8],
+    ) -> Result<PeerSignedRelayRecordV1> {
+        self.lookup_matching(scope, identity, target, |record| {
+            Ok(crate::product_service_lease::IrohServiceEndpointV1::from_record(record).is_ok())
+        })
+        .await
+    }
+    async fn lookup_matching(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        target: &[u8],
+        accepts: impl Fn(&PeerSignedRelayRecordV1) -> Result<bool>,
+    ) -> Result<PeerSignedRelayRecordV1> {
         self.validate()?;
         ensure!(
             target.len() == MLDSA65_PUBLIC_KEY_BYTES,
@@ -261,23 +346,116 @@ impl NativeLocatorDiscoveryV1 {
         for seed in &self.seeds {
             if let Ok(Ok(Some(record))) = tokio::time::timeout(
                 Duration::from_secs(8),
-                self.exchange(scope, identity, seed, Some(target), None),
+                self.exchange(scope, identity, seed, Some(target), None, None),
             )
             .await
             {
-                self.validate_service_routes(&record)?;
-                return Ok(record);
+                if accepts(&record)? {
+                    return Ok(record);
+                }
             }
         }
         anyhow::bail!("pinned service has no current authenticated discovery locator")
     }
+    /// Resolve an application route by UCA using the original directory seeds.
+    /// The caller must independently authorize each device against a certified
+    /// root. The returned key is the expected peer for the normal handshake.
+    pub async fn lookup_uca_device(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        address: ProofPositionV2,
+        authorized: impl Fn(&[u8]) -> Result<bool>,
+    ) -> Result<PeerSignedRelayRecordV1> {
+        use futures_util::{stream::FuturesUnordered, StreamExt};
+        self.validate()?;
+        uca_locator_slot(address)?;
+        let readers = self.seeds.iter().map(|seed| async {
+            let mut after = [0; 32];
+            loop {
+                let (mut stream, channel, instance) =
+                    self.open_directory(scope, identity, seed, None).await?;
+                let mut client = DiscoveryClient::from_authenticated_node_locators_v1(
+                    &mut stream,
+                    channel,
+                    instance,
+                )?;
+                while client.can_read_uca_locator_v2() {
+                    let Some(key) = client.next_uca_locator_key_v2(address, after).await? else {
+                        finish_verified_locator_lookup(client.close()).await?;
+                        return Ok::<_, anyhow::Error>(None);
+                    };
+                    after = node_owner_id_v1(&key)?;
+                    let Some(wire) = client.get_uca_locator_v2(address, &key).await? else {
+                        continue;
+                    };
+                    if let Ok(record) = decode_uca_node_locator_v2(
+                        &wire.ciphertext,
+                        &key,
+                        self.pins(),
+                        address,
+                        now_ms()?,
+                        identity,
+                    ) {
+                        if record.sequence == wire.revision
+                            && self.validate_service_routes(&record).is_ok()
+                            && authorized(&record.relay_public_key)?
+                        {
+                            finish_verified_locator_lookup(client.close()).await?;
+                            return Ok(Some(record));
+                        }
+                    }
+                }
+                finish_verified_locator_lookup(client.close()).await?;
+            }
+        });
+        let mut readers = readers
+            .map(|read| tokio::time::timeout(Duration::from_secs(8), read))
+            .collect::<FuturesUnordered<_>>();
+        while let Some(outcome) = readers.next().await {
+            if let Ok(Ok(Some(record))) = outcome {
+                if record.expires_at_ms > now_ms()? {
+                    return Ok(record);
+                }
+            }
+        }
+        anyhow::bail!("UCA has no current, authorized application route")
+    }
+
     /// Borrow the existing endpoint. No socket, credentials or task owner is added.
     pub async fn maintain(
         &self,
         scope: &IrohScopeV1,
         identity: &TransportIdentity,
         stop: &std::sync::atomic::AtomicBool,
+        native: tokio::sync::watch::Receiver<Option<(NativeMailboxEndpointV7, u64)>>,
+    ) -> Result<()> {
+        self.maintain_application(scope, identity, stop, native, None)
+            .await
+    }
+
+    /// Re-publish the owner's current address for a previously certified UCA
+    /// whenever the underlying carrier observes an address change.
+    pub async fn maintain_uca(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        stop: &std::sync::atomic::AtomicBool,
+        native: tokio::sync::watch::Receiver<Option<(NativeMailboxEndpointV7, u64)>>,
+        address: ProofPositionV2,
+    ) -> Result<()> {
+        uca_locator_slot(address)?;
+        self.maintain_application(scope, identity, stop, native, Some(address))
+            .await
+    }
+
+    async fn maintain_application(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        stop: &std::sync::atomic::AtomicBool,
         mut native: tokio::sync::watch::Receiver<Option<(NativeMailboxEndpointV7, u64)>>,
+        address: Option<ProofPositionV2>,
     ) -> Result<()> {
         self.validate()?;
         let instance = rand::random();
@@ -300,18 +478,16 @@ impl NativeLocatorDiscoveryV1 {
                         .checked_add(1)
                         .context("discovery sequence overflow")?,
                 );
-                let record = sign_relay_record_v1(
-                    identity,
-                    native_locator_id_v1(self.pins()),
-                    routes,
-                    now,
-                    expires,
-                    sequence,
-                )?;
+                let record_id = match address {
+                    Some(address) => uca_node_locator_id_v2(self.pins(), address)?,
+                    None => native_locator_id_v1(self.pins()),
+                };
+                let record =
+                    sign_relay_record_v1(identity, record_id, routes, now, expires, sequence)?;
                 for (index, seed) in self.seeds.iter().enumerate() {
                     let outcome = match tokio::time::timeout(
                         Duration::from_secs(8),
-                        self.exchange(scope, identity, seed, None, Some(&record)),
+                        self.exchange(scope, identity, seed, None, Some(&record), address),
                     )
                     .await
                     {
@@ -362,9 +538,182 @@ impl NativeLocatorDiscoveryV1 {
     }
 }
 
+// The signed record is complete before the directory's closing handshake.
+async fn finish_verified_locator_lookup(
+    close: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    match tokio::time::timeout(Duration::from_millis(100), close).await {
+        Ok(Err(error)) if !is_service_transport_failure(&error) => Err(error),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shared_application_directory_resolves_authorized_uca_after_endpoint_change(
+    ) -> Result<()> {
+        use crate::iroh_transport::{with_iroh_scope_v1, IrohControlV1};
+        use tokio::sync::oneshot;
+        let _guard = crate::SERVICE_TEST_SERIAL.acquire().await?;
+        let config = || -> Result<IrohConfigV1> {
+            IrohConfigV1::new(&[], "127.0.0.1".parse()?)?.with_bind_address("127.0.0.1:0".parse()?)
+        };
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let server = TransportIdentity::from_bytes(&[146; 32]);
+        let device = TransportIdentity::from_bytes(&[147; 32]);
+        let server_key = server.public_key().to_vec();
+        let device_key = device.public_key().to_vec();
+        let pins = (25, [21; 32], [22; 32]);
+        let position = ProofPositionV2 {
+            block_height: 14,
+            transaction_index: 2,
+            proof_index: 0,
+        };
+        let instance = [24; 32];
+        let store = Arc::new(Mutex::new(RendezvousStoreV1::with_service_resources(
+            instance,
+            deadline,
+            crate::service_concurrency::ServiceConcurrencyV1::from_host(),
+        )?));
+        let (server_tx, server_rx) = oneshot::channel();
+        let (device_tx, device_rx) = oneshot::channel();
+        let discovery = with_iroh_scope_v1(
+            config()?,
+            IrohControlV1::new(deadline, || Ok(()))?,
+            move |scope| {
+                Box::pin(async move {
+                    server_tx
+                        .send(scope.address()?)
+                        .map_err(|_| anyhow::anyhow!("client ended"))?;
+                    let peer: IrohAddressV1 = device_rx.await?;
+                    let verify: Box<UcaLocatorAuthorityV2> =
+                        Box::new(move |address, claimed_key| {
+                            let device_key = device_key.clone();
+                            Box::pin(async move {
+                                ensure!(address == position && claimed_key == device_key);
+                                Ok(())
+                            })
+                        });
+                    for _ in 0..3 {
+                        let mut stream: CarrierStreamV1<'_> =
+                            scope.accept(peer.endpoint_key).await?.into();
+                        ensure!(stream.read_frame().await? == NATIVE_DISCOVERY_ENTRY);
+                        let (mut channel, _) =
+                            crate::bound_session::authenticate_structured_service_client_observed(
+                                &mut stream,
+                                &server,
+                                crate::bound_session::ServicePeerPolicyV1::AnyAuthenticated,
+                                &mut HandshakeReplayCacheV1::new(8),
+                                &mut |_, _| Ok(()),
+                            )
+                            .await?;
+                        select_native_locator_domain_v1(
+                            &mut stream,
+                            &mut channel,
+                            pins,
+                            Some(instance),
+                        )
+                        .await?;
+                        serve_authenticated_node_locators_with_uca_v2(
+                            &mut stream,
+                            channel,
+                            store.clone(),
+                            pins,
+                            &server,
+                            Some(&*verify),
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                })
+            },
+        );
+        let application = with_iroh_scope_v1(
+            config()?,
+            IrohControlV1::new(deadline, || Ok(()))?,
+            move |scope| {
+                Box::pin(async move {
+                    device_tx
+                        .send(scope.address()?)
+                        .map_err(|_| anyhow::anyhow!("directory ended"))?;
+                    let seed = NativeLocatorSeedV1 {
+                        transport_key: server_key,
+                        contact: server_rx.await?,
+                    };
+                    let discovery = NativeLocatorDiscoveryV1 {
+                        chain_id: pins.0,
+                        genesis: pins.1,
+                        protocol: pins.2,
+                        nameserver: "127.0.0.1".parse()?,
+                        secondary_nameserver: None,
+                        https_nameservers: Vec::new(),
+                        seeds: vec![seed.clone()],
+                        relays: vec!["https://relay.example.com/".to_owned()],
+                    };
+                    let mut last = None;
+                    for sequence in [1, 2] {
+                        let endpoint_key = ed25519_dalek::SigningKey::from_bytes(&[sequence; 32])
+                            .verifying_key()
+                            .to_bytes();
+                        let route = NativeCarrierMailboxEndpointV8 {
+                            iroh: IrohServiceEndpointV1 {
+                                instance,
+                                address: IrohAddressV1 {
+                                    endpoint_key,
+                                    direct: Vec::new(),
+                                    relays: discovery.relays.clone(),
+                                },
+                            },
+                        }
+                        .endpoint()?;
+                        let now = now_ms()?;
+                        let record = sign_relay_record_v1(
+                            &device,
+                            uca_node_locator_id_v2(pins, position)?,
+                            vec![route],
+                            now,
+                            now + 10_000,
+                            u64::from(sequence),
+                        )?;
+                        discovery
+                            .exchange(scope, &device, &seed, None, Some(&record), Some(position))
+                            .await?;
+                        last = Some(record);
+                    }
+                    let found = discovery
+                        .lookup_uca_device(scope, &device, position, |key| {
+                            Ok(key == device.public_key())
+                        })
+                        .await?;
+                    ensure!(Some(found) == last);
+                    Ok(())
+                })
+            },
+        );
+        let (discovery, application) = tokio::join!(discovery, application);
+        application?;
+        discovery
+    }
+
+    #[tokio::test]
+    async fn verified_locator_lookup_survives_slow_or_interrupted_close() -> Result<()> {
+        finish_verified_locator_lookup(std::future::pending()).await?;
+        finish_verified_locator_lookup(async {
+            Err(DiscoveryServiceTransportFailure(anyhow::anyhow!("transport closed")).into())
+        })
+        .await?;
+
+        let error = finish_verified_locator_lookup(async {
+            Err(anyhow::anyhow!("invalid discovery close"))
+        })
+        .await
+        .expect_err("unexpected authenticated reply must still fail");
+        assert_eq!(error.to_string(), "invalid discovery close");
+        Ok(())
+    }
     #[test]
     fn discovery_requires_approved_bootstrap_and_does_not_infer_target_trust() -> Result<()> {
         let config = NativeLocatorDiscoveryV1 {

@@ -2,12 +2,13 @@
 //! Explicit initialize creates initial content only; no journal, service or network.
 use super::native_nonce_migration::read_bounded_document_v1;
 use crate::cli::native_genesis::{
-    ApproveArgs, InitializeArgs, NativeGenesisArgs, NativeGenesisCommand, VerifyArgs,
+    ApproveArgs, AssembleEconomicArgs, InitializeArgs, NativeGenesisArgs, NativeGenesisCommand,
+    VerifyArgs,
 };
 use crate::{error::CtlError, output};
 use novovm_exec::{pq_signature::AoemMldsaParameterSet, AoemExecFacade, AoemExecOpenOptions};
 use novovm_node::native_pipeline::service::config::uca_genesis::{
-    UcaGenesisApprovalSubjectV2, UcaGenesisApprovalV2, UcaGenesisManifestV2,
+    EconomicGenesisInputsV1, UcaGenesisApprovalSubjectV2, UcaGenesisApprovalV2, UcaGenesisManifestV2,
     UcaInitializationConfigV2, INITIALIZATION_CONTEXT_V2,
 };
 use novovm_node::native_pipeline::service::config::MAX_STARTUP_DOCUMENT_BYTES;
@@ -15,6 +16,9 @@ use novovm_relay::purpose_keys::{self, PurposeV1};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+mod founder;
+#[cfg(feature = "iroh-transport")]
+mod node_enrollment;
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -56,6 +60,9 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
                     "action": "protocol-commitment",
                     "source": "novovm-node/native_pipeline/service/config::protocol_commitment",
                     "protocol_commitment": hex(&novovm_node::native_pipeline::service::config::protocol_commitment()),
+                    "economic_protocol_commitment": hex(&novovm_node::native_pipeline::service::config::economic_genesis_protocol_commitment()),
+                    "phone_replacement_economic_protocol_commitment": hex(&novovm_node::native_pipeline::service::config::phone_replacement_genesis_protocol_commitment()),
+                    "phone_recovery_economic_protocol_commitment": hex(&novovm_node::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment()),
                     "observed_only": true, "database_created": false,
                 "state_published": false, "node_started": false, "network_opened": false,
                 "consensus_vote_signed": false
@@ -63,8 +70,20 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
                 review_only_startup_fragment: None,
             })
         }
+        NativeGenesisCommand::AssembleEconomic(args) => return assemble_economic(args),
         NativeGenesisCommand::Prepare(args) => args,
         NativeGenesisCommand::Approve(args) => return approve(args),
+        NativeGenesisCommand::FounderCreate(args) => return founder::create(args),
+        NativeGenesisCommand::FounderPublic(args) => return founder::public(args),
+        NativeGenesisCommand::FounderEnrollment(args) => return founder::sign_enrollment(args),
+        #[cfg(feature = "iroh-transport")]
+        NativeGenesisCommand::NodeEnrollment(args) => return node_enrollment::run(args),
+        #[cfg(not(feature = "iroh-transport"))]
+        NativeGenesisCommand::NodeEnrollment(_) => {
+            return Err(CtlError::InvalidArgument(
+                "node enrollment requires the NOVONET carrier feature".into(),
+            ))
+        }
         NativeGenesisCommand::VerifyApprovals(args) => &args.input,
         NativeGenesisCommand::Initialize(args) => return initialize(args),
     };
@@ -152,6 +171,44 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
     Ok(report)
 }
 
+fn assemble_economic(args: &AssembleEconomicArgs) -> Result<Review, CtlError> {
+    use novovm_protocol::native_economics::{GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS};
+    check_new_output(&args.output, "economic genesis manifest")?;
+    let input = read_bounded_document_v1(&args.input, MAX_DOCUMENT_BYTES, "economic genesis inputs")?;
+    let settings: EconomicGenesisInputsV1 = serde_json::from_slice(&input)
+        .map_err(|error| CtlError::InvalidArgument(format!("economic genesis inputs: {error}")))?;
+    let manifest = settings.assemble()
+        .map_err(|error| CtlError::InvalidArgument(format!("economic genesis inputs: {error:#}")))?;
+    let plan = manifest.prepare_approvals()
+        .map_err(|error| CtlError::InvalidArgument(format!("original signing domain: {error:#}")))?;
+    let bytes = serde_json::to_vec(&manifest)
+        .map_err(|error| CtlError::FileWriteFailed(format!("economic genesis manifest: {error}")))?;
+    write_new_output(&args.output, &bytes, "economic genesis manifest")?;
+    Ok(Review {
+        metadata: json!({
+            "action": "assemble-economic",
+            "output": args.output,
+            "public_input_sha256": hex(&Sha256::digest(&input)),
+            "manifest_sha256": hex(&Sha256::digest(&bytes)),
+            "chain_id": manifest.genesis.chain_id,
+            "validator_epoch": manifest.genesis.validator_epoch,
+            "validator_count": manifest.genesis.validators.len(),
+            "protocol_commitment": hex(&manifest.genesis.protocol_commitment),
+            "observed_signing_domain": hex(&plan.domain()),
+            "founder_atoms": GENESIS_ALLOCATION_ATOMS.to_string(),
+            "treasury_atoms": GENESIS_ALLOCATION_ATOMS.to_string(),
+            "total_atoms": INITIAL_SUPPLY_ATOMS.to_string(),
+            "required_approvals_total": plan.subjects().count(),
+            "approval_written": false,
+            "database_created": false,
+            "node_started": false,
+            "network_opened": false,
+            "private_material_exported": false
+        }),
+        review_only_startup_fragment: None,
+    })
+}
+
 fn initialize(args: &InitializeArgs) -> Result<Review, CtlError> {
     use novovm_node::native_pipeline::service::{initialize_persistent_state, ResidentConfig};
     let config = ResidentConfig::load(&args.config).map_err(|error| {
@@ -226,60 +283,48 @@ fn approve(args: &ApproveArgs) -> Result<Review, CtlError> {
             ));
         }
     };
-    // Fail before custody/signing if the caller selected an existing artifact.
-    // create_new below also closes the concurrent-creation overwrite window.
-    match std::fs::symlink_metadata(&args.output) {
-        Ok(_) => {
-            return Err(CtlError::InvalidArgument(
-                "approval output already exists; refusing overwrite".into(),
-            ))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(CtlError::FileReadFailed(format!(
-                "public approval output: {error}"
-            )))
-        }
+    if (args.recovery_stdin || args.recovery_file.is_some())
+        && (purpose != PurposeV1::Identity || !founder::is_economic_genesis(&manifest))
+    {
+        return Err(CtlError::InvalidArgument(
+            "recovery input is available only for the economic founder identity approval".into(),
+        ));
     }
+    // Fail before custody/signing if the caller selected an existing artifact.
+    check_new_output(&args.output, "approval")?;
     let expected_library = parse_digest(&args.library_sha256)?;
-    let library = args
-        .library
-        .canonicalize()
+    let library = args.library.canonicalize()
         .map_err(|error| CtlError::FileReadFailed(format!("explicit AOEM library: {error}")))?;
     if file_digest(&library)? != expected_library {
-        return Err(CtlError::InvalidArgument(
-            "AOEM library SHA-256 mismatch before load".into(),
-        ));
-    }
-    let key = purpose_keys::read_mldsa_material(&args.key_file, purpose, manifest.genesis.chain_id)
-        .map_err(|error| {
-            CtlError::IntegrationFailed(format!("protected approval purpose key: {error:#}"))
-        })?;
-    if key.public_key != public_key {
-        return Err(CtlError::InvalidArgument(
-            "protected key does not match the selected manifest approval subject".into(),
-        ));
+        return Err(CtlError::InvalidArgument("AOEM library SHA-256 mismatch before load".into()));
     }
     let message = plan.signing_bytes(subject).map_err(|error| {
         CtlError::InvalidArgument(format!("original approval transcript: {error:#}"))
     })?;
-    let runtime = AoemExecFacade::open(&library, AoemExecOpenOptions::default())
-        .map_err(|error| CtlError::IntegrationFailed(format!("original AOEM loader: {error:#}")))?;
-    let signer = runtime
-        .mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)
-        .map_err(|error| CtlError::IntegrationFailed(format!("AOEM ML-DSA-65 signer: {error}")))?;
-    // Original signer returns only after verification against this exact public
-    // key, subject/whole-manifest transcript and initialization context.
-    let signature = signer
-        .sign(
-            &key.public_key,
-            &key.expanded_secret_key,
+    let signature = if let Some(path) = &args.key_file {
+        let key = purpose_keys::read_mldsa_material(path, purpose, manifest.genesis.chain_id)
+            .map_err(|error| CtlError::IntegrationFailed(format!("protected approval purpose key: {error:#}")))?;
+        if key.public_key != public_key {
+            return Err(CtlError::InvalidArgument(
+                "protected key does not match the selected manifest approval subject".into(),
+            ));
+        }
+        let runtime = AoemExecFacade::open(&library, AoemExecOpenOptions::default())
+            .map_err(|error| CtlError::IntegrationFailed(format!("original AOEM loader: {error:#}")))?;
+        runtime.mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)
+            .and_then(|signer| signer.sign(
+                &key.public_key, &key.expanded_secret_key, &message, plan.signing_context(),
+            ))
+            .map_err(|error| CtlError::IntegrationFailed(format!("original approval signing: {error}")))?
+    } else {
+        founder::sign_recovered_identity(
+            &library,
+            args.recovery_file.as_deref(),
+            public_key,
             &message,
-            INITIALIZATION_CONTEXT_V2,
-        )
-        .map_err(|error| {
-            CtlError::IntegrationFailed(format!("original approval signing: {error}"))
-        })?;
+            plan.signing_context(),
+        )?
+    };
     if file_digest(&library)? != expected_library {
         return Err(CtlError::IntegrationFailed(
             "AOEM library changed during approval signing".into(),
@@ -291,17 +336,7 @@ fn approve(args: &ApproveArgs) -> Result<Review, CtlError> {
     }];
     let bytes = serde_json::to_vec(&approvals)
         .map_err(|error| CtlError::FileWriteFailed(format!("public approval encoding: {error}")))?;
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&args.output)
-        .map_err(|error| {
-            CtlError::FileWriteFailed(format!("exclusive public approval output: {error}"))
-        })?;
-    output
-        .write_all(&bytes)
-        .and_then(|()| output.sync_all())
-        .map_err(|error| CtlError::FileWriteFailed(format!("public approval output: {error}")))?;
+    write_new_output(&args.output, &bytes, "approval")?;
     Ok(Review {
         metadata: json!({
             "schema_version": 3, "action": "approve",
@@ -321,6 +356,26 @@ fn approve(args: &ApproveArgs) -> Result<Review, CtlError> {
     })
 }
 
+fn check_new_output(path: &Path, kind: &str) -> Result<(), CtlError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(CtlError::InvalidArgument(format!(
+            "{kind} output already exists; refusing overwrite"
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CtlError::FileReadFailed(format!("public {kind} output: {error}"))),
+    }
+}
+
+fn write_new_output(path: &Path, bytes: &[u8], kind: &str) -> Result<(), CtlError> {
+    let directory = path.parent().filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let failure = |error| CtlError::FileWriteFailed(format!("public {kind} output: {error}"));
+    let mut output = tempfile::NamedTempFile::new_in(directory).map_err(failure)?;
+    output.write_all(bytes).and_then(|()| output.as_file().sync_all()).map_err(failure)?;
+    output.persist_noclobber(path).map_err(|error| failure(error.error))?;
+    Ok(())
+}
+
 fn verify(
     args: &VerifyArgs,
     manifest: &UcaGenesisManifestV2,
@@ -330,6 +385,12 @@ fn verify(
     if parse_digest(&args.expected_domain)? != domain {
         return Err(CtlError::InvalidArgument(
             "manifest differs from independently reviewed signing domain; no auto-repin".into(),
+        ));
+    }
+    #[cfg(not(feature = "iroh-transport"))]
+    if args.discovery_input.is_some() || args.discovery_output.is_some() {
+        return Err(CtlError::InvalidArgument(
+            "discovery profile output requires the NOVONET carrier feature".into(),
         ));
     }
     let expected_library = parse_digest(&args.library_sha256)?;
@@ -393,6 +454,19 @@ fn verify(
     } else {
         material
     };
+    #[cfg(feature = "iroh-transport")]
+    if let (Some(input), Some(output)) = (&args.discovery_input, &args.discovery_output) {
+        use novovm_node::native_pipeline::service::network::write_economic_genesis_discovery_profile;
+        let sha256 = write_economic_genesis_discovery_profile(
+            manifest, &verified, &runtime, input, output,
+        )
+        .map_err(|error| CtlError::IntegrationFailed(format!("installed discovery: {error:#}")))?;
+        report.metadata["installed_discovery"] = json!({
+            "path": output,
+            "sha256": hex(&sha256),
+            "trusted_height": 0
+        });
+    }
     report.review_only_startup_fragment = Some(StartupFragment {
         genesis,
         uca_initialization: material,

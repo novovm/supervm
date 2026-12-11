@@ -121,7 +121,7 @@ struct Permit;
 impl Permit {
     fn acquire() -> Result<Self> {
         OWNERS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < RELAY_BYTE_STREAM_MAX_OWNERS_V1).then_some(count + 1)
             })
             .map_err(|_| anyhow::anyhow!("relay byte-stream owner capacity exhausted"))?;

@@ -44,7 +44,7 @@ pub struct KeyArgs {
     /// Independent key purpose; creating a key does not register identity or asset authority.
     #[arg(long, value_parser = parse_purpose)]
     pub purpose: PurposeV1,
-    /// Explicit independent test-chain domain; this is not genesis activation.
+    /// Chain ID bound to the protected key. Creation keeps genesis offline.
     #[arg(long)]
     pub chain_id: u64,
     /// Explicit trusted AOEM library. Required for either ML-DSA-65 purpose.

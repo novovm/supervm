@@ -9,7 +9,9 @@ assertions, cancel an existing run, or authorize deployment.
 
 | Event | Selected scope and meaning |
 | --- | --- |
-| Ordinary main push with a verified change range | `sync`: selector/runtime-pin regression tests, Git diff whitespace, changed scripts Python syntax, Cargo/toolchain/deny TOML syntax, audit JSON parsing and ZIP CRC; no product compilation |
+| Main push changing current workspace Rust or Cargo/toolchain inputs | \`rust-source\`: compile libraries, node and ctl on Linux and Windows and run the exact V14 relay revocation test. The full candidate gate remains independent. |
+| Main push changing standalone runtime, proof or mobile Rust | Existing \`full\` qualification |
+| Other ordinary main push with a verified change range | `sync`: selector/runtime-pin regression tests, Git diff whitespace, changed scripts Python syntax, Cargo/toolchain/deny TOML syntax, audit JSON parsing and ZIP CRC; no product compilation |
 | PR with only explicitly reviewed prose | `docs`; lightweight checks, not candidate acceptance |
 | Other PR | Original `full` checks |
 | Fixed candidate after local qualification | Existing manual `profile=full`, once for the frozen source; verify returned headSha |

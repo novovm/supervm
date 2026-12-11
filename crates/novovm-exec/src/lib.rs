@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+pub mod economic_enrollment;
 mod ingress_codec;
 pub mod pq_signature;
 #[cfg(windows)]
@@ -19,6 +20,9 @@ mod semantic_graph_v3;
 mod semantic_integer;
 pub mod uca_application;
 pub mod uca_authority;
+pub mod uca_enrollment;
+pub mod uca_receiving;
+pub mod nov_payment_proof;
 pub mod uca_registration;
 pub mod uca_spend;
 
@@ -2060,6 +2064,39 @@ impl AoemCapabilityContract {
 }
 
 impl AoemExecFacade {
+    /// Extract bounded locations from the canonical wallet bytes for parent capture.
+    pub fn inspect_classic_spend_locations(
+        &self,
+        transactions: &[Vec<u8>],
+        expected_domain: [u8; 32],
+    ) -> Result<Vec<resident::classic_privacy::SpendLocations>> {
+        self.dynlib.inspect_classic_spend_locations(transactions, expected_domain)
+    }
+
+    pub fn inspect_fee_sealed_spend_locations(
+        &self,
+        transactions: &[resident::classic_privacy::FeeSealedTransaction<'_>],
+        expected_domain: [u8; 32],
+    ) -> Result<Vec<resident::classic_privacy::SpendLocations>> {
+        self.dynlib.inspect_fee_sealed_spend_locations(transactions, expected_domain)
+    }
+
+    /// Retain a context for the formal fee-sealed verifier on the selected AOEM library.
+    pub fn classic_fee_sealed_verifier(
+        &self,
+    ) -> Result<resident::classic_privacy::ClassicFeeSealedVerifier<'_>> {
+        self.dynlib.classic_fee_sealed_verifier()
+    }
+
+    /// Verify the canonical privacy batch with AOEM's automatic hardware selection.
+    /// The state owner supplies authenticated context and handles settlement.
+    pub fn verify_classic_privacy(
+        &self,
+        transactions: &[resident::classic_privacy::PublicTransaction<'_>],
+    ) -> Result<Vec<resident::classic_privacy::VerifiedTransaction>> {
+        self.dynlib.verify_classic_privacy(transactions)
+    }
+
     /// Symbol presence only; backend availability is checked by the actual call.
     pub fn has_risc0_portable_exports_v1(&self) -> bool {
         self.dynlib.has_risc0_portable_exports_v1()

@@ -1,0 +1,19 @@
+[package]
+name = "nov-private-payment-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+[dependencies]
+nov-private-statement = { path = ".." }
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std"] }
+
+[patch.crates-io]
+# The RISC Zero SHA-256 precompile preserves the existing proof statement.
+sha2 = { git = "https://github.com/risc0/RustCrypto-hashes.git", rev = "8631fabdea7bdffa97b11868e04e73491d8e5bcf" }
+
+
+[features]
+compare-inside = []
+compare-outside = []

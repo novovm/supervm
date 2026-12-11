@@ -104,6 +104,7 @@ mod registration;
 pub use pending_recovery::{NilPrecommitRecovery, PendingAssetRecovery};
 mod history;
 mod native_query;
+pub(super) use native_query::{AuthorityAccessV1, AuthorityReadV1};
 mod nonce_cache;
 #[cfg(all(test, windows, feature = "iroh-transport"))]
 mod query_slot_snapshot;
@@ -1007,7 +1008,6 @@ impl RpcLifecycle {
                                     || {
                                         json!({"source_ref": Arc::as_ptr(batch) as usize,
                                         "index": index, "tx": hex(hash),
-                                        "position": format!("{:?}", entry.position),
                                         "parent_state_root": hex(&parent.state_root)})
                                     },
                                 );
@@ -1111,10 +1111,10 @@ impl RpcLifecycle {
                 self.nonce_window.as_ref().and_then(|(_, window)| {
                     window.iter().find_map(|hash| {
                         let entry = self.pending.get(hash)?;
-                        let (signer, nonce) = entry.asset_position()?;
+                        let (signer, _) = entry.asset_position()?;
                         (!self.nonces.values.contains_key(&signer)
                             && !nonce_after.is_some_and(|next| next.contains_key(&signer)))
-                        .then_some((*hash, nonce, signer))
+                        .then_some(*hash)
                     })
                 })
             })
@@ -1132,9 +1132,7 @@ impl RpcLifecycle {
                 "nonce_scan": self.nonce_scan, "selected": selected,
                 "budget_full": budget_full, "boundary": state.boundary,
                 "awaiting_admission": state.awaiting_admission, "pending": state.pending,
-                "first_unknown_nonce": first_unknown.map(|(hash, nonce, signer)|
-                    json!({"tx": hex(&hash), "actual": nonce, "expected": null,
-                        "signer": hex(&signer)}))})
+                "first_unknown_nonce_tx": first_unknown.as_ref().map(|hash| hex(hash))})
         });
     }
 
@@ -2666,7 +2664,7 @@ mod tests {
                 admitted: None,
                 canonical_len: 7,
                 position: PendingPosition::Application(application::ApplicationPosition {
-                    replacement_grant_id: None,
+                    additional_grant_ids: [None; 3],
                     grant_id: application,
                     expected_revision: 1,
                 }),
@@ -2732,7 +2730,7 @@ mod tests {
             admitted: None,
             canonical_len: 64,
             position: PendingPosition::Application(application::ApplicationPosition {
-                replacement_grant_id: None,
+                additional_grant_ids: [None; 3],
                 grant_id: [1; 32],
                 expected_revision: 0,
             }),

@@ -52,15 +52,17 @@ async fn shared_application_survives_two_authenticated_carrier_connections() -> 
         domain: APP_DOMAIN,
         handler: Arc::new(Echo(calls.clone())),
     };
-    let listener = NativeMailboxListenerV7::bind_adaptive_with_application(
-        "127.0.0.1:0".parse()?,
+    let listener = NativeMailboxListenerV7::bind_adaptive_observed_with_application_v2(
         "127.0.0.1:0".parse()?,
         key.clone(),
         stop.clone(),
-        (Some(4), Some(64 * 1024 * 1024)),
+        64 * 1024 * 1024,
         resources.clone(),
+        Arc::new(Vec::new),
         route,
     )?;
+    assert!(listener.observation().is_some());
+    assert_eq!(listener.wire_ceiling(), None);
     let mailbox = Arc::new(MailboxServiceV1::new(
         MailboxStore::open_contributor(
             directory.path().join("mailbox.db"),

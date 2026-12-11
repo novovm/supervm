@@ -4,7 +4,7 @@ import { mkdtemp, rm, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { QuotaStore } from '../quota';
+import { AcodeAllowance, QuotaStore } from '../quota';
 import { quotaAdminRequest } from '../quota-admin';
 import { Application } from '../application';
 import { ClaudeUsage, readClaudePlan, modelTokenCounts } from '../claude-usage';
@@ -13,7 +13,83 @@ import { OwnUsage, type TaskInput } from '../protocol';
 const node = (letter: string) => 'novovm-mldsa65:' + letter.repeat(64);
 const b = node('b'), c = node('c'), projectId = 'a'.repeat(64);
 const counts = { input: 20, output: 5, cacheRead: 30, cacheWrite: 10 };
+test('one service can allocate three distinct Acode devices independently', async t => {
+  const devices = [b, c, node('d')].map(nodeId => ({peerId: 'shared', nodeId}));
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-three-devices-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const window = {planTokens: 30};
+  const policy = AcodeAllowance.parse({devices, windows: {session: window, week: window}});
+  assert.equal(AcodeAllowance.safeParse({devices: [...devices, {peerId:'shared', nodeId:node('e')}]}).success, false);
+  assert.equal(AcodeAllowance.safeParse({devices: [devices[0], devices[0]]}).success, false);
+  const meter = new QuotaStore(root, policy);
+  await meter.load();
+  assert.equal(meter.share('shared',b), undefined);
+  const reset = new Date(Date.now()+3600000).toISOString();
+  await meter.plan({source:'claude-sdk/get_usage', available:true, observedAt:new Date().toISOString(),
+    windows:['five_hour','seven_day'].map(name => ({name,usedPercent:85,resetsAt:reset}))});
+  assert.equal(meter.share('shared',b)?.session.resetsAt, reset);
+  for (const [i, device] of devices.entries()) {
+    const taskId = randomUUID();
+    await meter.admit(device.peerId, device.nodeId, taskId);
+    await meter.observe(taskId, {input: i+1, output:0, cacheRead:0, cacheWrite:0}, true);
+    await meter.finish(taskId);
+  }
+  assert.deepEqual(devices.map(device => meter.share(device.peerId,device.nodeId)?.week.usedPercent), [10,20,30]);
+});
 const owner = { peerId: 'shared', nodeId: b };
+test('Ultra divides both local weekly budgets into thirds and charges each authorized device independently', async t => {
+  const root = await mkdtemp(path.join(tmpdir(),'asas-ultra-budget-'));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  let now = Date.UTC(2026,11,7);
+  const devices = [b,c,node('d')].map(nodeId => ({peerId:'shared',nodeId}));
+  const meter = new QuotaStore(root,{devices,verifiedUltra:true},()=>now);
+  await meter.load();
+  assert.equal(meter.ultraBudget('shared',b)?.outputUsed,null);
+  await meter.plan({source:'claude-sdk/get_usage',available:true,observedAt:new Date(now).toISOString(),
+    windows:[{name:'seven_day',usedPercent:57,resetsAt:new Date(now+3600000).toISOString()}]});
+  for(const [id,input,output] of [[b,0,3666666],[c,633333332,1]] as const){
+    const task = randomUUID();
+    await meter.admit('shared',id,task);
+    await meter.observe(task,{input,output,cacheRead:0,cacheWrite:0},true);
+    await meter.finish(task);
+    assert.deepEqual(meter.ultraBudget('shared',id),{totalLimit:633333333,outputLimit:3666666,outputUsed:output});
+    await assert.rejects(meter.admit('shared',id,randomUUID()),/exhausted/);
+  }
+  assert.equal(meter.activity('shared',node('d')).week?.usedPercent,0);
+  assert.equal(meter.activity('shared',b).session,null);
+  now += 3600000;
+  await meter.admit('shared',b,randomUUID());
+  assert.equal(meter.ultraBudget('shared',b)?.outputUsed,0);
+});
+test('device period receipts keep token counts without a denominator and verified Ultra has only a weekly cap', async t => {
+  const root = await mkdtemp(path.join(tmpdir(),'asas-activity-'));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  const hour = 3600000, start = Date.UTC(2026,11,7);
+  let clock = start;
+  const meter = new QuotaStore(root,undefined,()=>clock);
+  await meter.load();
+  const stamp = (ms:number) => new Date(ms).toISOString();
+  const sample = (name:string,end:number) => ({name,usedPercent:80,resetsAt:stamp(end)});
+  await meter.plan({source:'claude-sdk/get_usage',available:true,observedAt:stamp(clock),
+    windows:[sample('five_hour',clock+hour),sample('seven_day',clock+4*24*hour)]});
+  const task = randomUUID();
+  await meter.admit('shared',b,task);
+  await meter.observe(task,{input:7,output:0,cacheRead:0,cacheWrite:0},false);
+  clock += 2*hour;
+  await meter.plan({source:'claude-sdk/get_usage',available:true,observedAt:stamp(clock),
+    windows:[sample('five_hour',start+6*hour)]});
+  await meter.observe(task,{input:10,output:0,cacheRead:0,cacheWrite:0},true);
+  await meter.finish(task);
+  const activity = meter.activity('shared',b);
+  assert.equal(activity.session?.tokens,3);
+  assert.equal(activity.week?.tokens,10);
+  assert.equal(activity.week?.usedPercent,null);
+  assert.equal(meter.activity('shared',c).week?.tokens,0);
+  const ultra = new QuotaStore(root,{...owner,verifiedUltra:true,windows:{week:{planTokens:300}}},()=>clock);
+  await ultra.load();
+  assert.equal(ultra.activity('shared',b).session,null);
+  assert.equal(ultra.activity('shared',b).week?.usedPercent,10);
+});
 const task = (): TaskInput => ({ id: randomUUID(), sessionId: randomUUID(), projectId, engine: 'claude', prompt: 'Usage protocol fixture, not inference', model: 'fixture', mode: 'develop', workerNodeId: b });
 
 test('three allocations are independent; reset retains history and uses a cycle precondition', async t => {
@@ -119,4 +195,81 @@ test('whole-pipeline totals include compaction, subtract prior session usage, an
   assert.equal(meter.complete(usage, models, undefined).final, false, 'legacy resume without a baseline is not silently charged the entire prior session');
   assert.equal(meter.complete(usage, {}, previous).final, false, 'a counter reset is not treated as negative spend or new credit');
   assert.equal(modelTokenCounts({ malformed: { inputTokens: -1 } }), undefined);
+});
+
+test('Acode debits only its signed peer and node, counts cumulative receipts once and resets each window independently', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-share-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const hour = 3600000, start = Date.UTC(2026, 0, 5);
+  let clock = start;
+  const allowance = { peerId: 'acode', nodeId: b, windows: {
+    session: { planTokens: 31, resetAnchor: new Date(start + hour).toISOString() },
+    week: { planTokens: 60, resetAnchor: new Date(start + 2 * hour).toISOString() },
+  }};
+  let meter = new QuotaStore(root, allowance, () => clock);
+  await meter.load();
+  const consume = async (peer: string, nodeId: string, amount: number) => {
+    const taskId = randomUUID();
+    await meter.admit(peer, nodeId, taskId);
+    const usage = {input:amount, output:0, cacheRead:0, cacheWrite:0};
+    await meter.observe(taskId, usage, false);
+    await meter.observe(taskId, usage, true);
+    await meter.finish(taskId);
+  };
+  await consume('acode', c, 900);
+  await consume('other', b, 900);
+  await meter.plan({source:'claude-sdk/get_usage',available:true,observedAt:new Date(clock).toISOString(),
+    windows:[{name:'seven_day',usedPercent:99,resetsAt:new Date(start+2*hour).toISOString()}]});
+  assert.equal(meter.share('acode', b)?.week.usedPercent, 0);
+  assert.equal(meter.share('acode', c), undefined);
+  await consume('acode', b, 10);
+  assert.equal(meter.share('acode', b)?.session.usedPercent, 100);
+  assert.equal(meter.share('acode', b)?.week.usedPercent, 50);
+  await assert.rejects(meter.admit('acode',b,randomUUID()),/exhausted/);
+  await meter.close();
+  meter = new QuotaStore(root, allowance, () => clock);
+  await meter.load();
+  clock += hour;
+  assert.equal(meter.share('acode',b)?.session.usedPercent, 0);
+  assert.equal(meter.share('acode',b)?.week.usedPercent, 50);
+  await consume('acode',b,10);
+  clock += hour;
+  assert.equal(meter.share('acode',b)?.week.usedPercent, 0);
+  await assert.rejects(meter.admit('acode',b,randomUUID()),/exhausted/);
+  clock += 4*hour;
+  await consume('acode',b,9);
+  clock += 5*hour;
+  await consume('acode',b,8);
+  clock += 5*hour;
+  await consume('acode',b,3);
+  assert.equal(meter.share('acode',b)?.week.usedPercent, 100);
+  assert.equal(meter.share('acode',b)?.session.usedPercent, 30);
+  await assert.rejects(meter.admit('acode',b,randomUUID()),/exhausted/);
+  clock = start + 7*24*hour + 2*hour;
+  await consume('acode',b,1);
+  assert.equal(meter.share('acode',b)?.week.usedPercent, 5);
+});
+
+test('unknown plan capacity permits three authenticated workers, keeps usage separate and preserves slots across restart', async t => {
+  const root = await mkdtemp(path.join(tmpdir(),'asas-share-missing-'));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  const meter = new QuotaStore(root);
+  await meter.load();
+  assert.equal(meter.share('acode',b), undefined);
+  await Promise.all([b,c,node('d')].map(id => meter.touch('acode',id)));
+  for (const [index, id] of [b,c,node('d')].entries()) {
+    const task = randomUUID();
+    await meter.admit('acode',id,task);
+    await meter.observe(task,{input:index+1,output:0,cacheRead:0,cacheWrite:0},true);
+    await meter.finish(task);
+  }
+  await meter.close();
+  const reopened = new QuotaStore(root,{peerId:'acode',nodeId:b});
+  await reopened.load();
+  assert.deepEqual([b,c,node('d')].map(id => reopened.view('acode',id).usedTokens),[1,2,3]);
+  assert.equal(reopened.share('acode',b),undefined);
+  await reopened.touch('acode',b);
+  await reopened.admit('acode',b,randomUUID());
+  await assert.rejects(reopened.touch('acode',node('e')), /three Acode devices/);
+  await assert.rejects(reopened.admit('acode',node('e'),randomUUID()), /three Acode devices/);
 });

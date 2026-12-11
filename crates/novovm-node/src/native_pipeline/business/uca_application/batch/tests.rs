@@ -976,3 +976,114 @@ fn real_application_body_rejects_duplicate_fact_signature_domain_pins_and_budget
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the qualified AOEM runtime and real temporary ML-DSA keys"]
+fn phone_device_replacement_changes_four_authorizations_under_one_root() -> Result<()> {
+    use crate::native_pipeline::service::config::{
+        economic_genesis_protocol_commitment, phone_replacement_genesis_protocol_commitment,
+    };
+    use novovm_protocol::uca_application::APPLICATION_GRANT_NO_EXPIRY;
+
+    let fixture = Fixture::new()?;
+    let initial = context(fixture.initial.root())?;
+    let legacy = BatchContext {
+        protocol_commitment: economic_genesis_protocol_commitment(),
+        business_program: uca_registration::founder_enrollment_program_id(),
+        semantic_version: uca_registration::FOUNDER_ENROLLMENT_SEMANTIC_VERSION,
+        effect_contract: uca_registration::founder_enrollment_effect_contract(&policy())?,
+        receipt_codec: uca_registration::founder_enrollment_receipt_codec(),
+        ..initial
+    };
+    let active = BatchContext {
+        protocol_commitment: phone_replacement_genesis_protocol_commitment(),
+        business_program: uca_registration::phone_replacement_program_id(),
+        semantic_version: uca_registration::PHONE_REPLACEMENT_SEMANTIC_VERSION,
+        effect_contract: uca_registration::phone_replacement_effect_contract(&policy())?,
+        ..legacy
+    };
+
+    let crypto = fixture.facade.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+    let old = crypto.generate_keypair()?;
+    let new = crypto.generate_keypair()?;
+    let mut network = fixture.intent(2)?;
+    network.selector = ApplicationGrantSelectorV1::novonet_self_device(
+        active.chain_id, active.genesis_config_commitment,
+        network.selector.identity.clone(), &old.public_key,
+    );
+    network.action = ApplicationGrantActionV1::Authorize {
+        not_before_height: 1,
+        expires_at_height: APPLICATION_GRANT_NO_EXPIRY,
+    };
+    let mut chat = network.clone();
+    chat.selector = ApplicationGrantSelectorV1::novochat_self_device(
+        active.chain_id, active.genesis_config_commitment,
+        network.selector.identity.clone(), &old.public_key,
+    );
+    let initial_grants = [fixture.sign(network.clone())?, fixture.sign(chat)?];
+    let mut session = ComputeSession::open(&fixture.library, 4)?;
+    let issued = fixture.plan(&initial_grants, active)?
+        .capture(&fixture.memory, capture_budget())?.execute(&mut session, TIMEOUT)?;
+    let first_root = issued.effects().update().root();
+    let mut memory = fixture.memory.clone();
+    memory.0.extend(issued.effects().update().nodes().clone());
+    let locked_parent = memory.0.clone();
+    let next = BatchContext {
+        parent_block_hash: [7; 32],
+        parent_height: 1,
+        parent_state_root: first_root,
+        parent_state_version: 1,
+        height: 2,
+        slot: 2,
+        timestamp_unix_ms: 2,
+        ..active
+    };
+    network.expected_revision = 1;
+    let next_device = ApplicationGrantSelectorV1::novonet_self_device(
+        active.chain_id, active.genesis_config_commitment,
+        network.selector.identity.clone(), &new.public_key,
+    ).device;
+    let stale = [fixture.sign(network.clone().into_phone_replacement(next_device, 0, 2, 0)?)?];
+    assert!(fixture.plan(&stale, next)?.capture(&memory, capture_budget())?
+        .execute(&mut session, TIMEOUT).is_err());
+    assert_eq!(memory.0, locked_parent);
+
+    let command = network.into_phone_replacement(next_device, 0, 1, 0)?;
+    let row = [fixture.sign(command.clone())?];
+    let legacy_next = BatchContext {
+        parent_block_hash: next.parent_block_hash,
+        parent_height: next.parent_height,
+        parent_state_root: next.parent_state_root,
+        parent_state_version: next.parent_state_version,
+        height: next.height,
+        slot: next.slot,
+        timestamp_unix_ms: next.timestamp_unix_ms,
+        ..legacy
+    };
+    assert!(fixture.plan(&row, legacy_next).is_err());
+    let replaced = fixture.plan(&row, next)?.capture(&memory, capture_budget())?
+        .execute(&mut session, TIMEOUT)?;
+    assert_eq!(replaced.receipts().len(), 1);
+    assert_eq!(replaced.receipts()[0].command_id, command.command_id()?);
+    assert_eq!(memory.0, locked_parent);
+    let root = replaced.effects().update().root();
+    memory.0.extend(replaced.effects().update().nodes().clone());
+    for (index, effect) in command.state_effects().enumerate() {
+        let access = ApplicationGrantAccessV1::new(effect.selector.clone())?;
+        let observed = observe(&memory, root, 2, &access)?;
+        let ApplicationGrantStateV1::Present(view) = observed.query_state(2)? else {
+            anyhow::bail!("replacement must leave four authenticated records");
+        };
+        let revoked = index % 2 == 0;
+        let revision = if revoked { 2 } else { 1 };
+        assert_eq!((view.state_root, view.revision, view.revoked), (root, revision, revoked));
+        assert_eq!(observed.check_at_root(root, 2, revision).is_err(), revoked);
+    }
+    let replay = BatchContext {
+        parent_block_hash: [8; 32], parent_height: 2, parent_state_root: root,
+        parent_state_version: 2, height: 3, slot: 3, timestamp_unix_ms: 3, ..next
+    };
+    assert!(fixture.plan(&row, replay)?.capture(&memory, capture_budget())?
+        .execute(&mut session, TIMEOUT).is_err());
+    Ok(())
+}

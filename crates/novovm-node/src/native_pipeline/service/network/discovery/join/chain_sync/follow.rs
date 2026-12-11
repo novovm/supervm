@@ -10,7 +10,7 @@ use tokio::sync::watch;
 mod execution;
 mod locators;
 mod native_round;
-use execution::ExecutionFollower;
+use execution::{BodySourceUnavailable, ExecutionFollower};
 #[cfg(test)]
 mod successor_tests;
 #[cfg(test)]
@@ -21,6 +21,19 @@ use native_round::NativeRound;
 const POLL: Duration = Duration::from_secs(2);
 const RECOVER_NATIVE: Duration = Duration::from_secs(6);
 const IROH_SUCCESSOR_BUDGET: Duration = Duration::from_secs(10);
+pub(super) fn signed_followed_query_locators(
+    cache: &Path,
+    profile: &Profile,
+    identity: &TransportIdentity,
+) -> Result<Vec<(PeerSignedRelayRecordV1, ReadRoute)>> {
+    let locators = Locators::open(cache.join("peer-locators.json"), profile, identity)?;
+    locators
+        .signed_query_candidates(profile, identity.public_key(), wall_ms()?)
+        .into_iter()
+        .map(|record| Ok((record.clone(), ReadRoute::new(record, profile)?)))
+        .collect()
+}
+
 const FOLLOW_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 pub fn follow_installed_state(path: &Path, profile_sha256: Option<&str>) -> Result<()> {
@@ -93,7 +106,27 @@ fn follow_on_worker(
     public: Option<FollowedRead<'_>>,
     original_config: Option<&Path>,
 ) -> Result<()> {
-    let (profile, domain, anchor) = installed_chain_profile(path, profile_sha256)?;
+    let (mut profile, domain, anchor) = installed_chain_profile(path, profile_sha256)?;
+    if original_config.is_some() {
+        let approved = profile
+            .verification
+            .as_ref()
+            .context("installed validator pins")?;
+        for member in &approved.validators {
+            if profile.lookup_transport_keys.len() == locators::MAX_FIXED_READERS {
+                break;
+            }
+            if !profile
+                .lookup_transport_keys
+                .contains(&member.transport_public_key)
+            {
+                profile
+                    .lookup_transport_keys
+                    .push(member.transport_public_key.clone());
+            }
+        }
+        profile.validate()?;
+    }
     if let Some(public) = &public {
         if public.stopped_before_start(&profile)? {
             return Ok(());
@@ -193,6 +226,14 @@ impl Follower {
         self.emit(
             serde_json::json!({"event":"starting", "reopened_height":self.chain.tip.height}),
         )?;
+        if self
+            .execution
+            .as_ref()
+            .is_some_and(ExecutionFollower::has_local_rows)
+            && self.chain.state_readiness(wall_ms()?).is_ok()
+        {
+            self.advance_execution(None).await?;
+        }
         let mut owner = None;
         let mut backoff = Duration::from_secs(1);
         let mut native_round = NativeRound::default();
@@ -473,7 +514,20 @@ impl Follower {
         let mut observed_path = None;
         let mut route_checked = false;
         loop {
-            let progress = self.sync(session).await?;
+            let progress = match self.sync(session).await {
+                Ok(progress) => progress,
+                Err(error) => {
+                    if let Some(body) = error.downcast_ref::<BodySourceUnavailable>() {
+                        self.emit(serde_json::json!({
+                            "event": "finalized_body_source_unavailable",
+                            "height": body.height,
+                            "resume_offset": body.offset,
+                            "peer_transport_sha256": route.peer,
+                        }))?;
+                    }
+                    return Err(error);
+                }
+            };
             if let Some(state) = progress {
                 let tip = self.chain.tip;
                 let selected = path.as_ref().and_then(IrohPathObserverV1::sample);
@@ -634,20 +688,7 @@ impl Follower {
             return Err(reason.into());
         }
         self.waiting_finality = None;
-        if let Some(execution) = &mut self.execution {
-            while let Some((point, recovered)) = execution.next(&self.chain, session).await? {
-                use super::super::super::super::super::rpc::hex;
-                let event = serde_json::json!({
-                    "event": if recovered { "reopened_executed_block" } else { "independently_executed_block" },
-                    "height": point.height,
-                    "block_hash": hex(&point.block_hash),
-                    "state_root": hex(&point.state_root),
-                    "receipt_batch_commitment": hex(&point.receipt_batch_commitment),
-                });
-                let identity = &self.identity;
-                emit(identity, event)?;
-            }
-        }
+        self.advance_execution(Some(session)).await?;
         if let Some((verified, state)) = self.snapshot.filter(|(verified, _)| *verified == tip) {
             debug_assert_eq!(verified, tip);
             return Ok(Some(state));
@@ -659,6 +700,29 @@ impl Follower {
             height.send_replace(Some(tip.height));
         }
         Ok(Some(state))
+    }
+
+    async fn advance_execution(
+        &mut self,
+        mut session: Option<&mut QuerySession<'_>>,
+    ) -> Result<()> {
+        let Some(execution) = &mut self.execution else {
+            return Ok(());
+        };
+        while let Some((point, recovered)) =
+            execution.next(&self.chain, session.as_deref_mut()).await?
+        {
+            use super::super::super::super::super::rpc::hex;
+            let event = serde_json::json!({
+                "event": if recovered { "reopened_executed_block" } else { "independently_executed_block" },
+                "height": point.height,
+                "block_hash": hex(&point.block_hash),
+                "state_root": hex(&point.state_root),
+                "receipt_batch_commitment": hex(&point.receipt_batch_commitment),
+            });
+            emit(&self.identity, event)?;
+        }
+        Ok(())
     }
 
     fn observe_locators(&mut self, mut report: DiscoveryReport) -> Result<()> {

@@ -5,6 +5,7 @@ use super::{uca_application_status_query, uca_registration_status_query, NativeA
 use crate::native_pipeline::{
     consensus::{
         native::{LaneLimits, MessageDomain, ValidatorTransportBindings},
+        transport::DecodeLimits,
         wire::{Validator, ValidatorSet},
     },
     service::{native_decode_limits, GenesisValidator, NativePeerConfig},
@@ -54,7 +55,8 @@ pub struct ClientConfig {
     pub protocol: [u8; 32],
     pub validator_epoch: u64,
     pub validators: Vec<GenesisValidator>,
-    pub node: NativePeerConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<NativePeerConfig>,
     pub bind_addr: SocketAddr,
     /// Existing protected nonvalidator transport-purpose key. Raw keys are rejected.
     /// Never supply a validator signer, UCA management or ML-DSA spend key.
@@ -78,6 +80,29 @@ impl ClientConfig {
         self.connect_with_policy(identity, domain, limits, policy)
     }
 
+    /// Attach the existing client protocol to the application's reserved UDP
+    /// lane. The SDK does not bind a socket or load another transport key.
+    pub fn connect_with_owned_io(
+        &self,
+        io: Arc<dyn novovm_network::novorudp::carrier::NativeDatagramIo>,
+        identity: TransportIdentity,
+        limits: LaneLimits,
+        policy: NativeSendPolicy,
+    ) -> Result<NativeApplicationClient> {
+        let domain = self.domain(identity.public_key())?;
+        NativeApplicationClient::connect_with_io(
+            io,
+            identity,
+            self.pinned_peer()?,
+            domain,
+            native_decode_limits(MAX_ROWS, true),
+            limits,
+            policy,
+            wall_ms()?,
+            Instant::now(),
+        )
+    }
+
     fn domain(&self, public_key: &[u8]) -> Result<MessageDomain> {
         ensure!(
             public_key.len() == 1952,
@@ -95,18 +120,20 @@ impl ClientConfig {
             self.genesis != [0; 32] && self.protocol != [0; 32],
             "missing pinned chain domain"
         );
-        ensure!(
-            self.node.address.port() != 0
-                && !self.node.address.ip().is_unspecified()
-                && !self.node.address.ip().is_multicast(),
-            "invalid pinned node endpoint"
-        );
-        ensure!(
-            self.validators
-                .iter()
-                .any(|v| v.public_key == self.node.public_key),
-            "target node absent from pinned validator set"
-        );
+        if let Some(node) = &self.node {
+            ensure!(
+                node.address.port() != 0
+                    && !node.address.ip().is_unspecified()
+                    && !node.address.ip().is_multicast(),
+                "invalid pinned node endpoint"
+            );
+            ensure!(
+                self.validators
+                    .iter()
+                    .any(|v| v.public_key == node.public_key),
+                "target node absent from pinned validator set"
+            );
+        }
         ensure!(
             self.validators
                 .iter()
@@ -202,18 +229,11 @@ impl ClientConfig {
         limits: LaneLimits,
         policy: NativeSendPolicy,
     ) -> Result<NativeApplicationClient> {
-        let validator = self
-            .validators
-            .iter()
-            .find(|validator| validator.public_key == self.node.public_key)
-            .context("target node lacks approved transport binding")?;
+        let peer = self.pinned_peer()?;
         NativeApplicationClient::connect(
             UdpSocket::bind(self.bind_addr)?,
             key,
-            NativePeer {
-                key: validator.transport_public_key.clone(),
-                address: self.node.address,
-            },
+            peer,
             domain,
             native_decode_limits(MAX_ROWS, true),
             limits,
@@ -221,6 +241,22 @@ impl ClientConfig {
             wall_ms()?,
             Instant::now(),
         )
+    }
+
+    fn pinned_peer(&self) -> Result<NativePeer> {
+        let node = self
+            .node
+            .as_ref()
+            .context("pinned node endpoint required")?;
+        let validator = self
+            .validators
+            .iter()
+            .find(|validator| validator.public_key == node.public_key)
+            .context("target node lacks approved transport binding")?;
+        Ok(NativePeer {
+            key: validator.transport_public_key.clone(),
+            address: node.address,
+        })
     }
 }
 
@@ -325,7 +361,7 @@ fn proposal_view(
 }
 
 // Local presentation only. Never round or narrow monetary u128s through f64/u64.
-fn answer_view(answer: Answer) -> Value {
+fn answer_view(answer: Answer, proof_positions: bool) -> Value {
     use native_query::AssetState;
     match answer {
         Answer::Status(status) => json!({"Status":status}),
@@ -340,7 +376,12 @@ fn answer_view(answer: Answer) -> Value {
             identity,
             origin,
         }) => {
-            json!({"UcaOrigin":{"Present":{"state_root":state_root,"height":height,"identity":identity,"origin":origin,"uca_number":origin.to_string()}}})
+            let number = if proof_positions {
+                novovm_protocol::uca_number::ProofPositionV2::identity(origin).to_string()
+            } else {
+                origin.to_string()
+            };
+            json!({"UcaOrigin":{"Present":{"state_root":state_root,"height":height,"identity":identity,"origin":origin,"uca_number":number}}})
         }
         Answer::UcaOriginMaterial(material) => json!({"UcaOriginMaterial":material}),
         Answer::UcaOrigin(state) => json!({"UcaOrigin": state}),
@@ -423,14 +464,11 @@ fn operation(action: &str, input: Option<&Path>) -> Result<Operation> {
             },
         )?)))),
         ("submit-registration", Some(path)) => {
-            let raw = read_bounded(path, codec.body_bytes.min(novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES))?;
-            ensure!(raw.len() <= codec.transaction_bytes || novovm_protocol::uca_registration::is_origin_claim(&raw), "registration exceeds original row limit");
-            novovm_protocol::uca_registration::SignedUcaRegistrationV1::decode_command(&raw)?;
+            let raw = read_registration_command(path, codec)?;
             Ok(Operation::Submit(SignedInput::Registration(raw)))
         }
         ("registration-status", Some(path)) => {
-            let raw = read_bounded(path, codec.body_bytes.min(novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES))?;
-            ensure!(raw.len() <= codec.transaction_bytes || novovm_protocol::uca_registration::is_origin_claim(&raw), "registration exceeds original row limit");
+            let raw = read_registration_command(path, codec)?;
             Ok(Operation::Query(uca_registration_status_query(&raw)?))
         }
         ("submit-application", Some(path)) => {
@@ -446,6 +484,26 @@ fn operation(action: &str, input: Option<&Path>) -> Result<Operation> {
             "expected status, query <request.nvquery>, submit <signed-batch.nuapfl>, submit-registration <signed.nuir>, registration-status <signed.nuir>, submit-application <signed.nuap>, or application-status <signed.nuap>"
         ),
     }
+}
+
+fn read_registration_command(path: &Path, codec: DecodeLimits) -> Result<Vec<u8>> {
+    use novovm_protocol::{uca_enrollment as enrollment, uca_registration as legacy};
+    use novovm_protocol::native_economics;
+    let maximum = legacy::MAX_ORIGIN_CLAIM_BYTES
+        .max(enrollment::MAX_FIRST_ENROLLMENT_BYTES)
+        .max(native_economics::MAX_ECONOMIC_ENROLLMENT_BYTES);
+    let raw = read_bounded(path, codec.body_bytes.min(maximum))?;
+    ensure!(
+        raw.len() <= codec.transaction_bytes
+            || legacy::is_origin_claim(&raw) && raw.len() <= legacy::MAX_ORIGIN_CLAIM_BYTES
+            || enrollment::is_first_enrollment(&raw)
+                && raw.len() <= enrollment::MAX_FIRST_ENROLLMENT_BYTES
+            || native_economics::is_economic_enrollment(&raw)
+                && raw.len() <= native_economics::MAX_ECONOMIC_ENROLLMENT_BYTES,
+        "registration exceeds its command row limit"
+    );
+    enrollment::decode_registration_intake(&raw)?;
+    Ok(raw)
 }
 
 /// Read-only local files; submit is an explicit network write of already-signed
@@ -559,6 +617,37 @@ fn run_configured(
     let config = read_client_config(&config_path)?;
     let operation = select(&config);
     let (identity, domain) = config.identity(config_path.parent().context("config directory")?)?;
+    run_connected(&config, identity, domain, operation)
+}
+
+#[cfg(feature = "iroh-transport")]
+pub(crate) fn run_discovered_uca_command(
+    config: &ClientConfig,
+    identity: TransportIdentity,
+    action: &str,
+    input: Option<&Path>,
+) -> Result<Value> {
+    ensure!(
+        matches!(
+            action,
+            "submit-registration"
+                | "registration-status"
+                | "submit-application"
+                | "application-status"
+        ),
+        "unexpected discovered UCA command action"
+    );
+    let operation = operation(action, input)?;
+    let domain = config.domain(identity.public_key())?;
+    run_connected(config, identity, domain, operation)
+}
+
+fn run_connected(
+    config: &ClientConfig,
+    identity: TransportIdentity,
+    domain: MessageDomain,
+    operation: Operation,
+) -> Result<Value> {
     let mut client = config.connect(identity, domain)?;
     let started = Instant::now();
     let deadline = started + Duration::from_millis(config.timeout_ms);
@@ -573,7 +662,7 @@ fn run_configured(
             } else {
                 authority::query(&mut client, selector, deadline)?
             };
-            let mut view = json!({"kind":"node_observation", "answer":answer_view(answer),
+            let mut view = json!({"kind":"node_observation", "answer":answer_view(answer, crate::native_pipeline::service::config::is_economic_genesis_protocol(config.protocol)),
                 "independently_verified_finality":false});
             if let Some((height, round, hash)) = coordinates {
                 view["selector"] = json!({"height":height,"round":round,
@@ -647,10 +736,10 @@ mod tests {
             genesis: [1; 32],
             protocol: [2; 32],
             validator_epoch: 1,
-            node: NativePeerConfig {
+            node: Some(NativePeerConfig {
                 public_key: validators[0].public_key.clone(),
                 address: "127.0.0.1:9000".parse().unwrap(),
-            },
+            }),
             validators,
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             transport_key_file: "client.key".into(),
@@ -704,7 +793,7 @@ mod tests {
             amount: u128::MAX,
             state_root: [1; 32],
             height: 1,
-        })));
+        })), false);
         assert_eq!(balance["NovBalance"]["amount"], text);
         let receipt = receipt_view(native_query::ReceiptState::Finalized {
             success: true,
@@ -735,7 +824,7 @@ mod tests {
                 payer_balance: u128::MAX,
                 recipient_balance: u128::MAX,
             }),
-        )));
+        )), false);
         for field in [
             "max_debit_per_intent",
             "remaining_debit_budget",
@@ -787,10 +876,10 @@ mod tests {
                 transport_public_key: transport.clone(),
                 weight: 1,
             }],
-            node: NativePeerConfig {
+            node: Some(NativePeerConfig {
                 public_key: public_key.clone(),
                 address: "127.0.0.1:9000".parse().unwrap(),
-            },
+            }),
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             transport_key_file: "client.key".into(),
             library: "qualified-aoem-not-loaded.dll".into(),
@@ -802,9 +891,9 @@ mod tests {
         config.timeout_ms = 30_001;
         assert!(config.domain(&client).is_err());
         config.timeout_ms = 5000;
-        config.node.public_key = client.clone();
+        config.node.as_mut().unwrap().public_key = client.clone();
         assert!(config.domain(&client).is_err());
-        config.node.public_key = public_key;
+        config.node.as_mut().unwrap().public_key = public_key;
         config.genesis = [0; 32];
         assert!(config.domain(&client).is_err());
     }

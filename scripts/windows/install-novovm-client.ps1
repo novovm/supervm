@@ -3,7 +3,7 @@ param(
     [string]$ProfilePath,
     [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ProfileSha256,
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ReleaseManifestSha256,
-    [ValidateSet('Install','Plan','StopPublicRead')][string]$Action = 'Install',
+    [ValidateSet('Install','Plan','StopPublicRead','RegisterAcode')][string]$Action = 'Install',
     [string]$PackageRoot = (Join-Path $PSScriptRoot '..\..\..'),
     [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$RenewProfileFromManifestSha256,
     [UInt64]$PublicReadSnapshotHeight,
@@ -206,6 +206,78 @@ $plan = [ordered]@{ task = $taskName; startup = 'current-user-logon'; program = 
     installed_release = $installedRelease }
 if ($publicRead) { $plan.public_read_stop_marker = $stopMarker }
 if ($Action -eq 'Plan') { $plan | ConvertTo-Json; return }
+
+if ($Action -eq 'RegisterAcode') {
+    if (!$installedRelease -or $RenewProfileFromManifestSha256 -or $publicRead -or $fixedStart) {
+        throw 'Acode registration requires a release with a bundled issued discovery profile.'
+    }
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Run Acode registration provisioning as a Windows administrator.'
+    }
+    $native = Join-Path $root $entryPoint
+    $help = (& $native --help 2>&1 | Out-String)
+    if ($help -notmatch '(?<![\w-])submit-installed-registration(?![\w-])' -or
+        $help -notmatch '(?<![\w-])installed-registration-status(?![\w-])') {
+        throw 'This release does not support authenticated automatic UCA registration.'
+    }
+    $checked = & $native (Join-Path $root $profileEntry) check-installed-profile $profilePin
+    if ($LASTEXITCODE -ne 0) { throw 'Native Client rejected the issued discovery profile.' }
+    $checked = ($checked -join "`n") | ConvertFrom-Json
+    if ($checked.kind -cne 'validated-installed-discovery-profile' -or $checked.chain_id -ne $document.chain_id) {
+        throw 'Native Client returned an unexpected chain.'
+    }
+
+    $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { [Environment]::GetFolderPath('ProgramFiles') }
+    $target = Join-Path $programFiles 'NOVOVM/Acode'
+    New-Item -ItemType Directory -Path $target -Force | Out-Null
+    foreach ($path in @($target, (Split-Path -Parent $target))) {
+        if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Acode trust directory must not be redirected.'
+        }
+    }
+    $signer = 'bin/novovm-uca-signer.exe'
+    $hasSigner = @($manifest.artifacts | Where-Object { $_.path -ceq $signer }).Count -gt 0
+    if ($hasSigner) {
+        $files[$signer] = Get-ArtifactPin $manifest $signer
+        Assert-ClientFile $root $signer $files[$signer]
+    }
+    $release = Join-Path $target $manifestHash.ToLowerInvariant()
+    Install-ClientFiles $root $release $files
+    $descriptor = [ordered]@{
+        version = 1
+        chain_id = $document.chain_id
+        genesis = -join @($document.genesis | ForEach-Object { ([byte]$_).ToString('x2') })
+        client = @{ path = (Join-Path $release $entryPoint); sha256 = $files[$entryPoint] }
+        discovery_profile = @{ path = (Join-Path $release $profileEntry); sha256 = $profilePin }
+    }
+    $descriptors = [ordered]@{ 'uca-registration.json' = $descriptor }
+    if ($hasSigner) {
+        $descriptors['uca-signer.json'] = @{
+            version = 1
+            signer = @{ path = (Join-Path $release $signer); sha256 = $files[$signer].ToLowerInvariant() }
+            runtime = @{ path = (Join-Path $release $runtime); sha256 = $files[$runtime].ToLowerInvariant() }
+        }
+    }
+    foreach ($entry in $descriptors.GetEnumerator()) {
+        $file = Join-Path $target $entry.Key
+        if ((Test-Path -LiteralPath $file) -and
+            ((Get-Item -LiteralPath $file -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Acode trust descriptor must not be redirected.'
+        }
+        $tempDescriptor = $file + '.pending.' + [guid]::NewGuid().ToString('N')
+        try {
+            $entry.Value | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $tempDescriptor -Encoding utf8NoBOM
+            [IO.File]::Move($tempDescriptor, $file, $true)
+        } finally {
+            if (Test-Path -LiteralPath $tempDescriptor) { Remove-Item -LiteralPath $tempDescriptor }
+        }
+    }
+    [pscustomobject]@{ action = 'register_acode'; chain_id = $descriptor.chain_id;
+        descriptor = (Join-Path $target 'uca-registration.json'); signer_registered = $hasSigner;
+        release_manifest_sha256 = $manifestHash.ToLowerInvariant() } | ConvertTo-Json
+    return
+}
 
 if ($Action -eq 'Install') {
     $sourceProfile = if ($installedRelease) { Join-Path $root $profileEntry } else { $profile }

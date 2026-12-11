@@ -239,6 +239,15 @@ impl AoemExecFacade {
 }
 
 /// Scope and key binding only. Callers cannot use this to grant signature authority.
+pub fn registration_identity_from_key_ref(reference: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut name = String::from("uca:");
+    for byte in reference {
+        write!(&mut name, "{byte:02x}").expect("String write");
+    }
+    name
+}
+
 pub fn registration_transcript_v1(
     signed: &SignedUcaRegistrationV1,
     chain_id: u64,
@@ -289,13 +298,8 @@ pub fn registration_command_transcript(
         return Ok(intent.signing_bytes_for(command)?);
     }
     // Legacy assigned names continue to live under their original binding.
-    let mut name = String::from("uca:");
-    for byte in reference {
-        use std::fmt::Write;
-        write!(&mut name, "{byte:02x}")?;
-    }
     ensure!(
-        intent.identity.as_str() == name,
+        intent.identity.as_str() == registration_identity_from_key_ref(&reference),
         "registration identity is not derived from the root key"
     );
     Ok(intent.signing_bytes()?)

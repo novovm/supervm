@@ -32,6 +32,8 @@ use sha2::{Digest, Sha256};
 use std::{net::UdpSocket, path::PathBuf};
 
 mod application;
+#[cfg(feature = "iroh-transport")]
+mod founder_operator;
 
 const IDS: [&str; 2] = ["uca:native-alice", "uca:native-bob"];
 const ADDRESSES: [[u8; 20]; 2] = [[11; 20], [12; 20]];
@@ -118,6 +120,7 @@ fn connect(
             .business_activation
             .as_ref()
             .is_some_and(|bundle| bundle.activation.next.semantic_version == 8)
+            || config::is_economic_genesis_protocol(config.genesis.protocol_commitment)
         {
             native_decode_limits(config.batch_size, true)
         } else {
@@ -564,7 +567,72 @@ enum FixtureFlow {
     ActivationV2,
     Numbered,
     Origin,
+    #[cfg(feature = "iroh-transport")]
+    FirstEnrollment,
+    #[cfg(feature = "iroh-transport")]
+    FounderEnrollment,
+    #[cfg(feature = "iroh-transport")]
+    PhoneReplacement,
+    #[cfg(feature = "iroh-transport")]
+    PhoneRecovery,
     Pressure,
+}
+
+#[cfg(feature = "iroh-transport")]
+#[test]
+#[ignore = "requires qualified AOEM and four loopback native validators"]
+fn actual_economic_founder_first_block_and_receiving_proof() -> Result<()> {
+    run_native_uca_service_fixture_with_versioned(
+        false,
+        None,
+        None,
+        false,
+        false,
+        FixtureFlow::FounderEnrollment,
+    )
+}
+
+#[cfg(feature = "iroh-transport")]
+#[test]
+#[ignore = "requires qualified AOEM and four loopback native validators"]
+fn actual_economic_phone_replacement_finalizes_both_scopes() -> Result<()> {
+    run_native_uca_service_fixture_with_versioned(
+        false, None, None, false, false, FixtureFlow::PhoneReplacement,
+    )
+}
+
+#[cfg(feature = "iroh-transport")]
+#[test]
+#[ignore = "requires qualified AOEM and four loopback native validators"]
+fn actual_economic_phone_recovery_tracks_successive_finalized_replacements() -> Result<()> {
+    run_native_uca_service_fixture_with_versioned(
+        false, None, None, false, false, FixtureFlow::PhoneRecovery,
+    )
+}
+
+impl FixtureFlow {
+    fn uses_origin(self) -> bool {
+        match self {
+            Self::Origin => true,
+            #[cfg(feature = "iroh-transport")]
+            Self::FirstEnrollment => true,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(feature = "iroh-transport")]
+#[test]
+#[ignore = "requires qualified AOEM and four local resident nodes"]
+fn actual_native_atomic_first_enrollment_finalizes_once_and_verifies_offline() -> Result<()> {
+    run_native_uca_service_fixture_with_versioned(
+        false,
+        None,
+        None,
+        false,
+        false,
+        FixtureFlow::FirstEnrollment,
+    )
 }
 
 fn run_native_uca_service_fixture_with_versioned(
@@ -576,6 +644,20 @@ fn run_native_uca_service_fixture_with_versioned(
     flow: FixtureFlow,
 ) -> Result<()> {
     let application_mode = flow == FixtureFlow::ApplicationV3;
+    #[cfg(feature = "iroh-transport")]
+    let founder_enrollment = matches!(
+        flow, FixtureFlow::FounderEnrollment | FixtureFlow::PhoneReplacement | FixtureFlow::PhoneRecovery
+    );
+    #[cfg(not(feature = "iroh-transport"))]
+    let founder_enrollment = false;
+    #[cfg(feature = "iroh-transport")]
+    let phone_replacement = flow == FixtureFlow::PhoneReplacement;
+    #[cfg(not(feature = "iroh-transport"))]
+    let phone_replacement = false;
+    #[cfg(feature = "iroh-transport")]
+    let phone_recovery = flow == FixtureFlow::PhoneRecovery;
+    #[cfg(not(feature = "iroh-transport"))]
+    let phone_recovery = false;
     let library = PathBuf::from(
         std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY")
             .context("explicit trusted library required")?,
@@ -619,13 +701,13 @@ fn run_native_uca_service_fixture_with_versioned(
     let keygen = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
     // Independent: two managers, two spending keys, one shared identity, two
     // recovery keys, two replacement spending keys and a replacement manager.
-    let keys = (0..10)
+    let mut keys = (0..10)
         .map(|_| {
             let pair = keygen.generate_keypair()?;
             Ok((pair.public_key, pair.expanded_secret_key))
         })
         .collect::<Result<Vec<_>>>()?;
-    let manifest = UcaGenesisManifestV2 {
+    let mut manifest = UcaGenesisManifestV2 {
         genesis: GenesisConfig {
             chain_id: 781,
             validator_epoch: 1,
@@ -633,7 +715,7 @@ fn run_native_uca_service_fixture_with_versioned(
             genesis_config_commitment: [0; 32],
             // The opt-in offline client checks the wall-clock freshness of a
             // newly initialized isolated chain. Keep the historical fixture clock otherwise.
-            timestamp_unix_ms: if matches!(flow, FixtureFlow::Numbered | FixtureFlow::Origin) {
+            timestamp_unix_ms: if flow == FixtureFlow::Numbered || flow.uses_origin() {
                 // A real restart with a checkpoint already older than the app's one-hour login policy.
                 wall_ms()?
                     .checked_sub(7_200_000)
@@ -667,6 +749,7 @@ fn run_native_uca_service_fixture_with_versioned(
         identities: vec![UcaGenesisIdentityV2 {
             uca_id: IDS[0].into(),
             identity_public_key: keys[4].0.clone(),
+            founder_transport_public_key: None,
         }],
         accounts: (0..2)
             .map(|i| {
@@ -694,13 +777,63 @@ fn run_native_uca_service_fixture_with_versioned(
             })
             .collect::<Result<Vec<_>>>()?,
     };
+    #[cfg(feature = "iroh-transport")]
+    let founder_operator = if founder_enrollment {
+        founder_operator::FounderOperator::from_environment(&library, &directory)?
+    } else {
+        None
+    };
+    if founder_enrollment {
+        #[cfg(feature = "iroh-transport")]
+        if let Some(operator) = &founder_operator {
+            keys[4] = (operator.public_key()?, zeroize::Zeroizing::new(Vec::new()));
+            manifest.identities[0].identity_public_key = keys[4].0.clone();
+        }
+        use novovm_protocol::native_economics::GENESIS_ALLOCATION_ATOMS;
+        manifest.genesis.protocol_commitment = if phone_recovery {
+            config::phone_recovery_genesis_protocol_commitment()
+        } else if phone_replacement {
+            config::phone_replacement_genesis_protocol_commitment()
+        } else {
+            config::economic_genesis_protocol_commitment()
+        };
+        if phone_recovery {
+            manifest.identities[0].founder_transport_public_key =
+                Some(manifest.genesis.validators[0].transport_public_key.clone());
+        }
+        manifest.genesis.timestamp_unix_ms = wall_ms()?;
+        for allocation in &mut manifest.genesis.allocations {
+            allocation.amount = GENESIS_ALLOCATION_ATOMS.to_string();
+        }
+        let key_ref = novovm_adapter_api::uca_key_binding::derive_primary_key_ref_from_binding_v1(
+            novovm_adapter_api::UcaKeyAlgo::Mldsa65,
+            &keys[4].0,
+        );
+        manifest.identities[0].uca_id =
+            novovm_exec::uca_registration::registration_identity_from_key_ref(&key_ref);
+        manifest.accounts.truncate(1);
+        manifest.accounts[0].uca_id = manifest.identities[0].uca_id.clone();
+        manifest.accounts[0].grants.clear();
+    }
     let version = if application_mode { 3 } else { 2 };
     let domain = manifest.signing_domain_for_version(version)?;
     let approval_keys = keys
         .iter()
         .map(|(p, s)| (p.as_slice(), s.as_slice()))
         .collect::<Vec<_>>();
-    let approvals = if application_mode {
+    #[cfg(feature = "iroh-transport")]
+    let operator_material = founder_operator.as_ref().map(|operator| {
+        operator.approve_and_sign(
+            &directory, &runtime, &manifest, &keys, &node_keys[0].transport_path,
+        )
+    }).transpose()?;
+    #[cfg(feature = "iroh-transport")]
+    let operator_approvals = operator_material.as_ref().map(|(approvals, _)| approvals.clone());
+    #[cfg(not(feature = "iroh-transport"))]
+    let operator_approvals: Option<Vec<_>> = None;
+    let approvals = if let Some(approvals) = operator_approvals {
+        approvals
+    } else if application_mode {
         let plan = manifest.prepare_approvals_for_version(version)?;
         let signer = runtime.mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)?;
         plan.subjects()
@@ -772,6 +905,7 @@ fn run_native_uca_service_fixture_with_versioned(
                 native_client_limit: 2,
                 public_asset_receipt_proofs: false,
                 public_finalized_bodies: false,
+                scoped_finalized_body_reads: Default::default(),
                 public_state_sync: false,
                 learn_authenticated_peer_routes: false,
                 novonet_config_file: None,
@@ -789,6 +923,33 @@ fn run_native_uca_service_fixture_with_versioned(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    #[cfg(feature = "iroh-transport")]
+    if genesis.protocol_commitment == config::phone_recovery_genesis_protocol_commitment() {
+        let missing = configs[0].clone();
+        let expected = "V14 requires NOVONET identity or bootstrap configuration";
+        let original_database = missing.database.clone();
+        let error = ResidentNode::start(missing.clone(), StartMode::CreateNew)
+            .err().context("unguarded V14 resident startup")?;
+        ensure!(format!("{error:#}").contains(expected), "{error:#}");
+        let transport = UdpTransport::bind_for_chain(
+            NodeId(0), "127.0.0.1:0", missing.genesis.chain_id,
+        )?;
+        let error = ResidentNode::start_on_transport(missing, StartMode::CreateNew, transport)
+            .err().context("unguarded V14 supplied-transport startup")?;
+        ensure!(format!("{error:#}").contains(expected), "{error:#}");
+        ensure!(!original_database.exists(), "missing V14 config opened the database");
+
+        for (index, cfg) in configs.iter_mut().enumerate() {
+            let bootstrap = directory.join(format!("node-{index}-novonet.json"));
+            std::fs::write(&bootstrap, serde_json::to_vec(&serde_json::json!({
+                "relays": [], "nameserver": "127.0.0.1", "bind_address": "127.0.0.1:0",
+                "public_record_file": directory.join(format!("node-{index}-discovery.json")),
+                "peer_records": [], "discovery": true, "uca_bootstrap_only": true,
+                "fallback_after_ms": 1000, "retry_ms": 500, "udp_recovery_ms": 2000
+            }))?)?;
+            cfg.novonet_config_file = Some(bootstrap);
+        }
+    }
     // Model the public node's stale/private peer candidates using distinct
     // reserved sockets which never respond. Other nodes still dial its real
     // address. Only the configured ML-DSA peer's actual authenticated source
@@ -815,6 +976,13 @@ fn run_native_uca_service_fixture_with_versioned(
         .iter()
         .map(|config| connect(config, validators.clone(), client_identity.clone()))
         .collect::<Result<Vec<_>>>()?;
+    #[cfg(feature = "iroh-transport")]
+    if founder_enrollment {
+        return application::run_founder(
+            &runtime, &configs, &keys, nodes, clients, client_identity,
+            operator_material.map(|(_, signed)| signed),
+        );
+    }
     if application_mode {
         return application::run(
             &runtime,
@@ -956,11 +1124,9 @@ fn run_native_uca_service_fixture_with_versioned(
     let transfer = signer.sign(intent(0, 1, 100, 1)?, &keys[2].0, &keys[2].1)?;
     if matches!(
         flow,
-        FixtureFlow::ActivationV2
-            | FixtureFlow::Numbered
-            | FixtureFlow::Origin
-            | FixtureFlow::Pressure
-    ) {
+        FixtureFlow::ActivationV2 | FixtureFlow::Numbered | FixtureFlow::Pressure
+    ) || flow.uses_origin()
+    {
         assert_eq!(configs[0].uca_initialization.as_ref().unwrap().version, 2);
         assert!(!nodes[0].supports_application());
         send(&mut nodes, &mut clients[ingress], &transfer, 0, 1)?;

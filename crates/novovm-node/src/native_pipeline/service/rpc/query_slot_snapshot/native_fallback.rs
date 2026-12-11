@@ -88,14 +88,14 @@ impl StatusPeer {
             let answer = match &request.query {
                 Query::Status => {
                     self.statuses += 1;
-                    owner.rpc.answer_carrier_query(&request.query, now)?
+                    owner.rpc.answer_carrier_query(&request.query, None, now)?
                 }
                 Query::FinalizedHeader(_) => {
                     self.rejected_headers += 1;
                     Answer::Error(QueryError::Unavailable)
                 }
                 Query::StateNode(_) if self.serve_state => {
-                    let answer = owner.rpc.answer_carrier_query(&request.query, now)?;
+                    let answer = owner.rpc.answer_carrier_query(&request.query, None, now)?;
                     if matches!(answer, Answer::StateNode(_)) {
                         self.served_state += 1;
                     }

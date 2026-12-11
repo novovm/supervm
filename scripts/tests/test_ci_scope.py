@@ -43,7 +43,12 @@ class ScopeTests(unittest.TestCase):
                      "scripts/ci_scope.py", ".github/workflows/ci.yml", "new/file", "crates/a/lib.rs"):
             with self.subTest(name=name):
                 self.assertEqual(ci.select_scope("pull_request", {}, ["AGENTS.md", name]), "full")
-                self.assertEqual(ci.select_scope("push", {"ref": "refs/heads/main"}, ["AGENTS.md", name]), "sync")
+                scope = {
+                    "Cargo.lock": "rust-source",
+                    "crates/a/lib.rs": "rust-source",
+                    "runtime/Cargo.toml": "full",
+                }.get(name, "sync")
+                self.assertEqual(ci.select_scope("push", {"ref": "refs/heads/main"}, ["AGENTS.md", name]), scope)
         for name in ("docs/NOVORUDP_SHARED_CLIENT_HANDOFF.md",
                      "artifacts/audit/run/candidate-manifest.json", "artifacts/audit/run/evidence.zip"):
             self.assertEqual(ci.select_scope("push", {"ref": "refs/heads/main"}, [name]), "sync")
@@ -60,19 +65,33 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(ci.select_scope("workflow_dispatch", {"inputs": {"profile": "unknown"}}), "full")
         self.assertEqual(ci.select_scope("workflow_dispatch", {"inputs": {"profile": "security"}}), "security")
         self.assertEqual(ci.select_scope("workflow_dispatch", {"inputs": {"profile": "recovery"}}), "recovery")
-        self.assertEqual(ci.select_scope("push", {"ref": "refs/heads/main", "inputs": {"profile": "full"}}, ["crates/a/lib.rs"]), "sync")
+        self.assertEqual(ci.select_scope("push", {"ref": "refs/heads/main", "inputs": {"profile": "full"}}, ["crates/a/lib.rs"]), "rust-source")
         self.assertEqual(ci.select_scope("schedule", {"schedule": ci.DAILY_SECURITY}), "security")
         self.assertEqual(ci.select_scope("schedule", {"schedule": "47 3 * * 0"}), "full")
         self.assertEqual(ci.select_scope("schedule", {}), "full")
 
     def test_outputs_never_claim_unrun_product_tests(self):
         tracked = ["Cargo.toml", "runtime/Cargo.toml", "scripts/a.py", "package.json"]
-        for scope in ("sync", "docs", "security", "recovery", "full"):
+        for scope in ("sync", "docs", "security", "recovery", "full", "rust-source"):
             out = ci.outputs_for(scope, tracked)
             for name in ("has_rust", "has_python", "has_node", "full"):
                 self.assertEqual(out[name], str(scope == "full").lower())
             self.assertEqual(out["security"], str(scope in ("security", "full")).lower())
             self.assertEqual(out["recovery"], str(scope in ("recovery", "full")).lower())
+            self.assertEqual(out["rust_source"], str(scope == "rust-source").lower())
+
+    def test_rust_source_gate_compiles_real_node_and_ctl_on_both_platforms(self):
+        workflow = (Path(__file__).parents[2] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        jobs = dict(re.findall(r"^  (\w+):\n(.*?)(?=^  \w+:\n|\Z)", workflow, re.M | re.S))
+        gate = jobs["rust_source"]
+        self.assertIn("if: needs.detect.outputs.rust_source == 'true'", gate)
+        self.assertIn("os: [ubuntu-24.04, windows-latest]", gate)
+        self.assertIn("cargo check --locked --workspace --lib", gate)
+        self.assertIn("--bin novovm-node --bin novovmctl --features iroh-transport", gate)
+        self.assertIn('if ($listed -notcontains "\${test}: test")'.replace("\\$", "$"), gate)
+        self.assertIn("-- --exact", gate)
+        required = re.search(r"^    needs: \[([^\]]+)\]$", jobs["result"], re.M).group(1).split(", ")
+        self.assertIn("rust_source", required)
 
     def test_zero_or_invalid_base_rejected(self):
         for base in (None, "0" * 40, "--help"):
@@ -84,7 +103,7 @@ class ScopeTests(unittest.TestCase):
             ci.outputs_for("full", ["runtime/Cargo.toml"])
 
     def test_summary_rejects_skipped_cancelled_failed_selected_jobs(self):
-        for scope in ("sync", "docs", "security", "recovery", "full"):
+        for scope in ("sync", "docs", "security", "recovery", "full", "rust-source"):
             out = ci.outputs_for(scope, ["Cargo.toml", "scripts/a.py", "package.json"])
             needs = {"detect": {"result": "success", "outputs": out}}
             for job, key in {"lan_script_launch": "full", "runtime_modules": "full",
@@ -92,7 +111,7 @@ class ScopeTests(unittest.TestCase):
                              "native_transport_qualification": "full",
                              "native_auth_relation": "full",
                              "native_recovery": "recovery",
-                             "rust": "has_rust", "rust_security": "security",
+                             "rust": "has_rust", "rust_source": "rust_source", "rust_security": "security",
                              "python": "has_python", "node": "has_node"}.items():
                 needs[job] = {"result": "success" if out[key] == "true" else "skipped"}
             self.assertEqual(ci.validate_results(needs), scope)
@@ -399,7 +418,7 @@ class ScopeTests(unittest.TestCase):
             with patch.object(ci, "git", side_effect=git):
                 paths = ci.changed_paths("push", {"before": base, "after": head})
                 self.assertCountEqual(paths, ["logic.rs", "AGENTS.md"])
-                self.assertEqual(ci.select_scope("push", {"ref": "refs/heads/main"}, paths), "sync")
+                self.assertEqual(ci.select_scope("push", {"ref": "refs/heads/main"}, paths), "rust-source")
                 self.assertEqual(ci.select_scope("pull_request", {}, paths), "full")
                 pr = {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
                 self.assertCountEqual(ci.changed_paths("pull_request", pr), paths)
@@ -410,7 +429,7 @@ class ScopeTests(unittest.TestCase):
                 git("commit", "-m", "prose")
                 final = git("rev-parse", "HEAD").decode().strip()
                 whole = ci.changed_paths("push", {"before": base, "after": final})
-                self.assertEqual(ci.select_scope("push", {"ref": "refs/heads/main"}, whole), "sync")
+                self.assertEqual(ci.select_scope("push", {"ref": "refs/heads/main"}, whole), "rust-source")
                 self.assertEqual(ci.select_scope("pull_request", {}, whole), "full")
                 prose = ci.changed_paths("push", {"before": head, "after": final})
                 self.assertEqual(ci.select_scope("pull_request", {}, prose), "docs")
@@ -489,7 +508,7 @@ class ScopeTests(unittest.TestCase):
             event.write_text(json.dumps({"ref": "refs/heads/main"}), encoding="utf-8")
             env = {"GITHUB_EVENT_NAME": "push", "GITHUB_EVENT_PATH": str(event),
                    "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}
-            with patch.dict(os.environ, env), patch.object(ci, "changed_paths", return_value=["Cargo.lock"]), patch.object(ci, "git", return_value=b"Cargo.toml\0"), patch.object(ci, "check_sync") as check:
+            with patch.dict(os.environ, env), patch.object(ci, "changed_paths", return_value=["deny.toml"]), patch.object(ci, "git", return_value=b"Cargo.toml\0"), patch.object(ci, "check_sync") as check:
                 check.side_effect = ValueError("bad evidence")
                 with self.assertRaisesRegex(ValueError, "bad evidence"):
                     ci.main()

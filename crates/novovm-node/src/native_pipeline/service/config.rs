@@ -10,7 +10,7 @@ use crate::native_pipeline::state::tree::{InitialStateBuilder, StagedStateUpdate
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -53,9 +53,9 @@ pub struct ResidentConfig {
     /// changed source; omission retains strict configured-address pinning.
     #[serde(default)]
     pub learn_authenticated_peer_routes: bool,
-    /// Optional local NOVONET routing settings, shared by console and SCM.
-    /// Absent keeps the original native UDP owner unchanged. Not a chain pin
-    /// override or authority to add validators.
+    /// Local NOVONET routing settings, shared by console and SCM.
+    /// Required for V14 runtime startup. Offline initialization and historical
+    /// protocols do not need a NOVONET configuration.
     #[serde(default)]
     pub novonet_config_file: Option<PathBuf>,
     /// Explicit bounded key-possession admission, never a client allowlist.
@@ -68,6 +68,10 @@ pub struct ResidentConfig {
     /// Publish ordered signed bodies from the durable original-chain archive.
     #[serde(default)]
     pub public_finalized_bodies: bool,
+    /// Local disclosure authority for exact finalized bodies. These recipients
+    /// never affect NOVONET admission, discovery, voting or ordinary reads.
+    #[serde(default)]
+    pub scoped_finalized_body_reads: BTreeMap<u64, ScopedFinalizedBodyRead>,
     /// Enables export of raw native tree data reachable from the published state root.
     #[serde(default)]
     pub public_state_sync: bool,
@@ -92,6 +96,34 @@ pub struct ResidentConfig {
     #[serde(default)]
     pub signature_backend: novovm_exec::pq_signature::MldsaVerificationBackendV1,
     pub batch_size: usize,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedFinalizedBodyRead {
+    pub block_hash: Hash,
+    pub readers: BTreeSet<String>,
+}
+
+impl ScopedFinalizedBodyRead {
+    fn validate(&self, height: u64) -> Result<()> {
+        ensure!(
+            height > 0 && self.block_hash != [0; 32] && !self.readers.is_empty(),
+            "scoped body disclosure requires an exact finalized block and recipients"
+        );
+        ensure!(
+            self.readers
+                .iter()
+                .all(|peer| peer
+                    .strip_prefix("novovm-mldsa65:")
+                    .is_some_and(|id| id.len() == 64
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))),
+            "scoped body disclosure requires canonical ML-DSA-65 transport peer IDs"
+        );
+        Ok(())
+    }
 }
 
 /// Test-driver input only; the running node reads the typed configuration,
@@ -167,6 +199,43 @@ pub fn protocol_commitment() -> Hash {
     hash.finalize().into()
 }
 
+/// Domain of the approved two-allocation genesis. The legacy domain remains
+/// available for independent verification of certificates already produced.
+pub fn economic_genesis_protocol_commitment() -> Hash {
+    use novovm_protocol::native_economics::{GENESIS_ALLOCATION_ATOMS, USD_MICROS_PER_DOLLAR};
+
+    let mut hash = Sha256::new();
+    hash.update(b"novovm/native-resident/economic-genesis-uca-proof-position-v2\0");
+    hash.update(b"economic-enrollment-owner-device-grants-v1\0");
+    hash.update(b"economic-enrollment-canonical-voucher-v1\0");
+    hash.update(protocol_commitment());
+    hash.update(GENESIS_ALLOCATION_ATOMS.to_be_bytes());
+    hash.update(USD_MICROS_PER_DOLLAR.to_be_bytes());
+    hash.finalize().into()
+}
+
+/// New economic genesis profile. Past V12 chains keep their original protocol
+/// and application effects, even when read by a newer binary.
+pub fn phone_replacement_genesis_protocol_commitment() -> Hash {
+    let mut hash = Sha256::new();
+    hash.update(b"novovm/native-resident/economic-genesis-phone-replacement/v1\0");
+    hash.update(economic_genesis_protocol_commitment());
+    hash.finalize().into()
+}
+
+pub fn phone_recovery_genesis_protocol_commitment() -> Hash {
+    let mut hash = Sha256::new();
+    hash.update(b"novovm/native-resident/economic-genesis-phone-recovery/v1\0");
+    hash.update(phone_replacement_genesis_protocol_commitment());
+    hash.finalize().into()
+}
+
+pub fn is_economic_genesis_protocol(protocol: Hash) -> bool {
+    protocol == economic_genesis_protocol_commitment()
+        || protocol == phone_replacement_genesis_protocol_commitment()
+        || protocol == phone_recovery_genesis_protocol_commitment()
+}
+
 impl ResidentConfig {
     pub(crate) fn historical_http_addr(&self) -> Result<Option<SocketAddr>> {
         ensure!(self.rpc_addr.is_none() || cfg!(feature = "historical-http"),
@@ -226,7 +295,37 @@ impl ResidentConfig {
         }
     }
 
+    /// The original startup check for all resident and managed node entry points.
+    /// An offline initializer continues to use the ordinary config validation.
+    pub fn validate_node_startup(&self) -> Result<()> {
+        self.v14_node_startup().map(|_| ())
+    }
+
+    pub(super) fn v14_node_startup(&self) -> Result<Option<super::node_admission::V14NodeStartup>> {
+        if self.genesis.protocol_commitment != phone_recovery_genesis_protocol_commitment() {
+            return Ok(None);
+        }
+        ensure!(
+            self.profile == ORIGINAL_PROFILE && self.rpc_addr.is_none(),
+            "V14 requires the original native tick without the historical HTTP adapter"
+        );
+        #[cfg(feature = "iroh-transport")]
+        {
+            use super::node_admission::V14NodeStartup;
+            let network = self.novonet_config_file.as_deref()
+                .context("V14 requires NOVONET identity or bootstrap configuration")?;
+            let network = super::network::Config::load(network)?;
+            let address = network.publication_uca(self.genesis.protocol_commitment)?;
+            Ok(Some(address.map_or(V14NodeStartup::Bootstrap, V14NodeStartup::Authorized)))
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("V14 requires the NOVONET transport feature");
+    }
+
     pub fn validate(&self) -> Result<()> {
+        for (&height, access) in &self.scoped_finalized_body_reads {
+            access.validate(height)?;
+        }
         if let Some(network) = &self.novonet_config_file {
             ensure!(
                 cfg!(feature = "iroh-transport"),
@@ -306,6 +405,11 @@ impl ResidentConfig {
                 "unconfigured native peer key"
             );
         }
+        ensure!(
+            !is_economic_genesis_protocol(self.genesis.protocol_commitment)
+                || (self.uca_initialization.is_some() && self.business_activation.is_none()),
+            "economic genesis requires approved founder initialization and its native first-block rules"
+        );
         if let Some(initialization) = &self.uca_initialization {
             initialization.validate_manifest(&self.genesis)?;
         } else {
@@ -399,6 +503,8 @@ impl GenesisConfig {
         let (set, allocations) = self.validated_allocations()?;
         let mut initial = InitialStateBuilder::new();
         initial.extend(fee_record_changes(&self.policy, &FeeState::default())?)?;
+        initial.extend(self.economic_genesis_state()?)?;
+        initial.extend(self.economic_ledger_state()?)?;
         for (account, amount) in allocations {
             initial.extend([StateChange::Put {
                 key: balance_key(&account),
@@ -408,12 +514,66 @@ impl GenesisConfig {
         Ok((set, initial.finish()?))
     }
 
+    pub(super) fn economic_genesis_state(&self) -> Result<Option<StateChange>> {
+        use novovm_protocol::native_economics::{INITIAL_SUPPLY_ATOMS, USD_MICROS_PER_DOLLAR};
+
+        if !is_economic_genesis_protocol(self.protocol_commitment) {
+            return Ok(None);
+        }
+        // For this protocol domain the manifest orders the founder first and
+        // the native treasury second. Both positions are signed below.
+        let [founder, treasury] = self.allocations.as_slice() else {
+            anyhow::bail!("economic genesis requires exactly two allocations");
+        };
+        let value = postcard::to_allocvec(&(
+            decode_hex(&founder.account_hex)?,
+            decode_hex(&treasury.account_hex)?,
+            INITIAL_SUPPLY_ATOMS,
+            USD_MICROS_PER_DOLLAR,
+        ))?;
+        Ok(Some(StateChange::Put {
+            key: b"novovm/native-economics/genesis/v1".to_vec(),
+            value,
+        }))
+    }
+
+    pub fn economic_treasury_account(&self) -> Result<Option<novovm_protocol::native_query::AccountId>> {
+        use novovm_protocol::native_query::AccountId;
+
+        if !is_economic_genesis_protocol(self.protocol_commitment) {
+            return Ok(None);
+        }
+        let [_, treasury] = self.allocations.as_slice() else {
+            anyhow::bail!("economic genesis requires exactly two allocations");
+        };
+        let bytes = decode_hex(&treasury.account_hex)?;
+        let treasury = match bytes.len() {
+            20 => AccountId::Bytes20(bytes.as_slice().try_into()?),
+            32 => AccountId::Bytes32(bytes.as_slice().try_into()?),
+            _ => anyhow::bail!("invalid native treasury account"),
+        };
+        Ok(Some(treasury))
+    }
+
+    pub(super) fn economic_ledger_state(&self) -> Result<Option<StateChange>> {
+        use novovm_protocol::native_economics::NativeEconomicStateV1;
+
+        let Some(treasury) = self.economic_treasury_account()? else {
+            return Ok(None);
+        };
+        Ok(Some(StateChange::Put {
+            key: NativeEconomicStateV1::STATE_KEY.to_vec(),
+            value: postcard::to_allocvec(&NativeEconomicStateV1::genesis(treasury, 0))?,
+        }))
+    }
+
     /// Shared pure validation for manifest commitments and actual staging.
     /// Reviewing a manifest must not construct the entire allocation tree.
     pub(super) fn validated_allocations(
         &self,
     ) -> Result<(Arc<ValidatorSet>, ValidatedGenesisAllocations)> {
-        ensure!(self.protocol_commitment == protocol_commitment(), "resident protocol pin mismatch; old V3 and arbitrary protocol domains are not accepted");
+        let economic_genesis = is_economic_genesis_protocol(self.protocol_commitment);
+        ensure!(economic_genesis || self.protocol_commitment == protocol_commitment(), "resident protocol pin mismatch; old V3 and arbitrary protocol domains are not accepted");
         ensure!(
             self.chain_id != 0 && self.validator_epoch != 0 && self.timestamp_unix_ms > 0,
             "invalid resident genesis domain/time"
@@ -460,7 +620,22 @@ impl GenesisConfig {
                 .context("genesis allocation supply overflow")?;
             allocations.push((account, amount));
         }
-        crate::native_pipeline::business::fixed_supply::validate_genesis_supply([supply])?;
+        if economic_genesis {
+            use novovm_protocol::native_economics::{
+                GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS,
+            };
+
+            ensure!(
+                allocations.len() == 2
+                    && supply == INITIAL_SUPPLY_ATOMS
+                    && allocations
+                        .iter()
+                        .all(|(_, amount)| *amount == GENESIS_ALLOCATION_ATOMS),
+                "economic genesis requires 100000000 NOV each for founder and treasury"
+            );
+        } else {
+            crate::native_pipeline::business::fixed_supply::validate_genesis_supply([supply])?;
+        }
         Ok((set, allocations))
     }
 }
@@ -652,6 +827,41 @@ mod tests {
         let mut old_protocol = base;
         old_protocol.protocol_commitment = [7; 32];
         assert!(old_protocol.derive_commitment().is_err());
+    }
+
+    #[test]
+    fn economic_genesis_requires_two_equal_allocations_and_binds_their_roles() {
+        use novovm_protocol::native_economics::{GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS};
+
+        let mut config = genesis();
+        config.protocol_commitment = economic_genesis_protocol_commitment();
+        config.allocations.truncate(2);
+        for allocation in &mut config.allocations {
+            allocation.amount = GENESIS_ALLOCATION_ATOMS.to_string();
+        }
+        config.genesis_config_commitment = config.derive_commitment().unwrap();
+        config.validate().unwrap();
+
+        let mut swapped = config.clone();
+        swapped.allocations.swap(0, 1);
+        assert_ne!(
+            swapped.derive_commitment().unwrap(),
+            config.genesis_config_commitment
+        );
+        assert!(swapped.validate().is_err());
+
+        let mut unequal = config.clone();
+        unequal.allocations[0].amount = (GENESIS_ALLOCATION_ATOMS - 1).to_string();
+        unequal.allocations[1].amount = (GENESIS_ALLOCATION_ATOMS + 1).to_string();
+        assert!(unequal.derive_commitment().is_err());
+
+        let mut lump_sum = config.clone();
+        lump_sum.allocations.truncate(1);
+        lump_sum.allocations[0].amount = INITIAL_SUPPLY_ATOMS.to_string();
+        assert!(lump_sum.derive_commitment().is_err());
+
+        config.protocol_commitment = protocol_commitment();
+        assert!(config.derive_commitment().is_err());
     }
 
     #[test]
@@ -887,6 +1097,7 @@ mod tests {
             native_client_limit: 0,
             public_asset_receipt_proofs: false,
             public_finalized_bodies: false,
+            scoped_finalized_body_reads: Default::default(),
             public_state_sync: false,
             learn_authenticated_peer_routes: false,
             novonet_config_file: None,

@@ -28,7 +28,7 @@ fn application_queries_share_capacity_and_recapture_when_published_head_changes(
     let pending = Answer::UcaApplicationGrant(ApplicationGrantStateV1::Pending);
     for n in 1..=7 {
         assert_eq!(
-            queries.read_application(query(n), [9; 32], 10, now, capture_budget()),
+            queries.read_application(query(n), [9; 32], 10, now, capture_budget(), false),
             pending
         );
     }
@@ -44,7 +44,7 @@ fn application_queries_share_capacity_and_recapture_when_published_head_changes(
         Answer::AssetSpendState(AssetState::Pending)
     );
     assert_eq!(
-        queries.read_application(query(8), [9; 32], 10, now, capture_budget()),
+        queries.read_application(query(8), [9; 32], 10, now, capture_budget(), false),
         Answer::Error(QueryError::Busy)
     );
     queries.0[0].answer = Some(Answer::UcaApplicationGrant(
@@ -54,7 +54,7 @@ fn application_queries_share_capacity_and_recapture_when_published_head_changes(
         },
     ));
     assert_eq!(
-        queries.read_application(query(1), [8; 32], 11, now, capture_budget()),
+        queries.read_application(query(1), [8; 32], 11, now, capture_budget(), false),
         pending
     );
     assert_eq!(queries.0.len(), 8);
@@ -70,19 +70,19 @@ fn application_queries_share_capacity_and_recapture_when_published_head_changes(
     });
     queries.0[index].answer = Some(current.clone());
     assert_eq!(
-        queries.read_application(query(1), [8; 32], 11, now, capture_budget()),
+        queries.read_application(query(1), [8; 32], 11, now, capture_budget(), false),
         current
     );
     assert_eq!(queries.0.len(), 7);
     assert_eq!(
-        queries.read_application(query(8), [8; 32], 11, now, capture_budget()),
+        queries.read_application(query(8), [8; 32], 11, now, capture_budget(), false),
         pending
     );
     for completed in [false, true] {
         for (root, height) in [([8; 32], 10), ([9; 32], 11)] {
             let mut queries = UcaQueries::default();
             assert_eq!(
-                queries.read_application(query(1), [9; 32], 10, now, capture_budget()),
+                queries.read_application(query(1), [9; 32], 10, now, capture_budget(), false),
                 pending
             );
             if completed {
@@ -94,7 +94,7 @@ fn application_queries_share_capacity_and_recapture_when_published_head_changes(
                 ));
             }
             assert_eq!(
-                queries.read_application(query(1), root, height, now, capture_budget()),
+                queries.read_application(query(1), root, height, now, capture_budget(), false),
                 pending
             );
             assert_eq!(queries.0.len(), 1);

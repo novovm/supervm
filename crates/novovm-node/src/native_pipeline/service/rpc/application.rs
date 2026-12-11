@@ -2,7 +2,8 @@
 //! No application executor, grant database, asset nonce or fee lives here.
 use super::*;
 use crate::native_pipeline::{
-    business::uca_application::{self, ApplicationGrantAccessV1},
+    business::{uca_application::{self, ApplicationGrantAccessV1}, uca_registration},
+    execution::plan::BatchContext,
     persistence::io::NodeReadReply,
     pipeline::{CandidatePipeline, SignatureAdmissionOutput},
     state::frontier::{BulkCapture, CaptureStep, DeclaredAccess},
@@ -15,13 +16,13 @@ const ACCESS_KEYS_PER_ROW: usize = 35;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ApplicationPosition {
     pub(super) grant_id: Hash,
-    pub(super) replacement_grant_id: Option<Hash>,
+    pub(super) additional_grant_ids: [Option<Hash>; 3],
     pub(super) expected_revision: u64,
 }
 
 impl ApplicationPosition {
     fn grant_ids(self) -> impl Iterator<Item = Hash> {
-        std::iter::once(self.grant_id).chain(self.replacement_grant_id)
+        std::iter::once(self.grant_id).chain(self.additional_grant_ids.into_iter().flatten())
     }
 }
 
@@ -48,12 +49,14 @@ pub(super) fn position(admitted: &AdmittedTransfer) -> Result<ApplicationPositio
         .checked_application()
         .context("application fact missing")?
         .intent();
+    let mut additional_grant_ids = [None; 3];
+    for (index, effect) in intent.state_effects().skip(1).enumerate() {
+        *additional_grant_ids.get_mut(index).context("invalid number of application effects")? =
+            Some(effect.selector.grant_id()?);
+    }
     Ok(ApplicationPosition {
         grant_id: intent.selector.grant_id()?,
-        replacement_grant_id: intent
-            .replacement_effects()
-            .map(|[_, next]| next.selector.grant_id())
-            .transpose()?,
+        additional_grant_ids,
         expected_revision: intent.expected_revision,
     })
 }
@@ -95,12 +98,14 @@ pub(super) struct ApplicationRead {
     capture: Option<BulkCapture>,
     ticket: Option<IoTicket<NodeReadReply>>,
     parent: ParentPoint,
+    native_registration: bool,
 }
 
 impl ApplicationRead {
     pub(super) fn new(
         pipeline: &CandidatePipeline,
         parent: ParentPoint,
+        candidate: &BatchContext,
         input: &AdmissionInput,
         admitted: &AdmittedTransfer,
     ) -> Result<Self> {
@@ -110,30 +115,34 @@ impl ApplicationRead {
         );
         let checked = reattach(input, admitted)?;
         let access = ApplicationGrantAccessV1::new(checked.intent().selector.clone())?;
-        let replacement = checked
-            .intent()
-            .replacement_effects()
-            .map(|[_, next]| ApplicationGrantAccessV1::new(next.selector))
-            .transpose()?;
+        let economic_genesis = uca_registration::is_economic_enrollment_profile(candidate);
         ensure!(
-            replacement.is_none()
+            economic_genesis
+                || !checked.intent().action.is_device_replacement()
                 || pipeline.business_schedule.as_ref().is_some_and(|schedule| {
                     schedule.supports_device_replacement_at(parent.height.saturating_add(1))
                 }),
             "application device replacement is outside its activated business contract"
         );
         ensure!(
-            !checked.intent().action.creates_grant_without_expiry()
+            !checked.intent().action.is_phone_replacement()
+                || uca_registration::supports_phone_replacement(candidate),
+            "phone replacement is outside its activated business contract"
+        );
+        ensure!(
+            economic_genesis
+                || !checked.intent().action.creates_grant_without_expiry()
                 || pipeline.business_schedule.as_ref().is_some_and(|schedule| {
                     schedule.supports_persistent_device_grants_at(parent.height.saturating_add(1))
                 }),
             "persistent application device grant is outside its activated business contract"
         );
-        let declarations: Vec<_> = std::iter::once(&access)
-            .chain(replacement.iter())
-            .flat_map(|access| access.declarations())
-            .map(|d| d.key.clone())
-            .collect::<std::collections::BTreeSet<_>>()
+        let mut keys = std::collections::BTreeSet::new();
+        for effect in checked.intent().state_effects() {
+            let target = ApplicationGrantAccessV1::new(effect.selector.clone())?;
+            keys.extend(target.declarations().iter().map(|d| d.key.clone()));
+        }
+        let declarations: Vec<_> = keys
             .into_iter()
             .map(|key| DeclaredAccess {
                 key,
@@ -152,6 +161,10 @@ impl ApplicationRead {
             capture: Some(capture),
             ticket: None,
             parent,
+            native_registration: economic_genesis
+                || pipeline.business_schedule.as_ref().is_some_and(|schedule| {
+                    schedule.is_active_at(parent.height)
+                }),
         })
     }
 
@@ -184,17 +197,13 @@ impl ApplicationRead {
             }
             CaptureStep::Complete => {
                 let input_state = self.capture.take().expect("application capture").finish()?;
-                let native_registration = pipeline
-                    .business_schedule
-                    .as_ref()
-                    .is_some_and(|schedule| schedule.is_active_at(self.parent.height));
                 let checked = reattach(input, admitted)?;
                 self.access.preflight(
                     &input_state,
                     &checked,
                     self.parent.state_root,
                     self.parent.height,
-                    native_registration,
+                    self.native_registration,
                 )?;
                 Ok(Some(()))
             }
@@ -269,8 +278,8 @@ fn selection_window(
         let Some(row_bytes) = entry.selection_input_bytes() else {
             continue;
         };
-        let row_keys = ACCESS_KEYS_PER_ROW
-            + usize::from(position.replacement_grant_id.is_some()) * ACCESS_KEYS_PER_ROW;
+        let grants = position.grant_ids().count();
+        let row_keys = ACCESS_KEYS_PER_ROW * grants + usize::from(grants == 4);
         if hashes.len() == batch_size.min(MAX_ROWS)
             || row_bytes > super::super::uca_body_byte_limit(batch_size).saturating_sub(bytes)
             || row_keys > key_limit.saturating_sub(access_keys)
@@ -363,6 +372,7 @@ impl RpcLifecycle {
                         work.read = Some(ApplicationRead::new(
                             &self.node.pipeline,
                             parent,
+                            &self.node.business_context(parent.height.saturating_add(1)),
                             input,
                             admitted,
                         )?);
@@ -579,6 +589,7 @@ impl RpcLifecycle {
                     selection.read = Some(ApplicationRead::new(
                         &self.node.pipeline,
                         parent,
+                        &self.node.business_context(parent.height.saturating_add(1)),
                         &entry.input,
                         admitted,
                     )?);

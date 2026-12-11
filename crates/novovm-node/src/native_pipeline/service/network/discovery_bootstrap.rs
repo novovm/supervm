@@ -1,12 +1,14 @@
 //! A non-voting role of the native discovery service.
-use super::discovery::{serve, Pins};
+use super::discovery::{followed_locator_authority, serve_with_uca, Pins};
 use super::{
     publication_endpoint, wall_ms, CarrierStreamV1, IrohConfigV1, IrohEndpointOwnerV1, IrohScopeV1,
     ServiceConcurrencyV1, DISCOVERY_ENTRY,
 };
 use anyhow::{ensure, Context, Result};
 use novovm_network::{
-    discovery_control::{encode_node_locator_v1, native_locator_id_v1, node_owner_id_v1},
+    discovery_control::{
+        encode_node_locator_v1, native_locator_id_v1, node_owner_id_v1, UcaLocatorAuthorityV2,
+    },
     iroh_transport::{HttpsNameserverV1, IrohAddressV1},
     opaque_rendezvous::RendezvousStoreV1,
     product_directory::{sign_relay_record_v1, validate_relay_record_v1, PeerSignedRelayRecordV1},
@@ -53,6 +55,15 @@ struct Config {
     relays: Vec<String>,
     bind: Option<SocketAddr>,
     advertised_direct: Option<SocketAddr>,
+    #[serde(default)]
+    uca_state: Option<UcaStateProfile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UcaStateProfile {
+    profile: PathBuf,
+    profile_sha256: String,
 }
 
 fn bootstrap_bind(
@@ -162,14 +173,25 @@ pub fn run_discovery_bootstrap(path: &Path, sha256: &str) -> Result<()> {
     if !seed.try_exists()? {
         carrier::create(&seed, config.chain_id, identity.public_key())?;
     }
+    let resources = ServiceConcurrencyV1::from_host();
     let carrier = carrier_config
-        .with_service_concurrency(ServiceConcurrencyV1::from_host())
+        .with_service_concurrency(resources.clone())
         .with_owned_service_identity(carrier::read(
             &seed,
             config.chain_id,
             identity.public_key(),
         )?)?;
     let pins = (config.chain_id, config.genesis, config.protocol);
+    let authority = config
+        .uca_state
+        .map(|state| {
+            ensure!(
+                state.profile.is_absolute(),
+                "bootstrap UCA state profile must be absolute"
+            );
+            followed_locator_authority(state.profile, state.profile_sha256, pins, resources)
+        })
+        .transpose()?;
     let previous = if prior {
         let old: PeerSignedRelayRecordV1 =
             serde_json::from_slice(&owner_files::read_bounded(&locator, 64 * 1024)?)?;
@@ -205,7 +227,11 @@ pub fn run_discovery_bootstrap(path: &Path, sha256: &str) -> Result<()> {
             .await??;
             let service = owner.with_continuous_service_v4(
                 || Ok(()),
-                |scope| Box::pin(run(scope, identity, pins, advertised, locator, previous)),
+                |scope| {
+                    Box::pin(run(
+                        scope, identity, pins, advertised, locator, previous, authority,
+                    ))
+                },
             );
             let result = tokio::select! {
                 result = service => result,
@@ -224,6 +250,7 @@ async fn run(
     advertised: Option<SocketAddr>,
     locator: PathBuf,
     previous: Option<(u64, [u8; 32])>,
+    authority: Option<Arc<UcaLocatorAuthorityV2>>,
 ) -> Result<()> {
     let bound_udp_port = scope
         .bound_udp_addresses()?
@@ -235,7 +262,10 @@ async fn run(
     type Session<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
     let mut sessions: Vec<Session<'_>> = Vec::new();
     let now = Instant::now();
-    let mut store = new_store(now)?;
+    let resources = scope
+        .service_concurrency()
+        .unwrap_or_else(ServiceConcurrencyV1::from_host);
+    let mut store = new_store(now, &resources)?;
     let mut rotate_at = now + STORE_ROTATE;
     let mut next = now;
     let mut ready = false;
@@ -244,7 +274,7 @@ async fn run(
     loop {
         let now = Instant::now();
         if now >= rotate_at {
-            store = new_store(now)?;
+            store = new_store(now, &resources)?;
             rotate_at = now + STORE_ROTATE;
             next = now;
         }
@@ -338,13 +368,14 @@ async fn run(
                 };
                 let identity = identity.clone();
                 let store = Arc::clone(&store);
+                let authority = authority.clone();
                 sessions.push(Box::pin(async move {
                     let mut stream: CarrierStreamV1<'_> = stream.into();
                     if matches!(
                         tokio::time::timeout(Duration::from_secs(3), stream.read_frame()).await,
                         Ok(Ok(entry)) if entry == DISCOVERY_ENTRY
                     ) {
-                        let _ = serve(stream, identity, pins, store).await;
+                        let _ = serve_with_uca(stream, identity, pins, store, authority.as_deref()).await;
                     }
                 }));
             }
@@ -352,11 +383,17 @@ async fn run(
     }
 }
 
-fn new_store(now: Instant) -> Result<Arc<Mutex<RendezvousStoreV1>>> {
-    Ok(Arc::new(Mutex::new(RendezvousStoreV1::new(
-        rand::random(),
-        now + STORE_TTL,
-    )?)))
+fn new_store(
+    now: Instant,
+    resources: &Arc<ServiceConcurrencyV1>,
+) -> Result<Arc<Mutex<RendezvousStoreV1>>> {
+    Ok(Arc::new(Mutex::new(
+        RendezvousStoreV1::with_service_resources(
+            rand::random(),
+            now + STORE_TTL,
+            resources.clone(),
+        )?,
+    )))
 }
 
 #[cfg(test)]

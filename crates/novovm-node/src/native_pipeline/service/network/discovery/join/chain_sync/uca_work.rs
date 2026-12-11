@@ -280,6 +280,46 @@ pub fn uca_network_device_selector(
     }))
 }
 
+/// Inspect an explicitly supplied public transport key against the installed
+/// client's certified state. This does not load a device identity or sign.
+pub fn check_uca_network_device(
+    profile_path: &Path,
+    profile_sha256: &str,
+    owner: &str,
+    public_key_path: &Path,
+) -> Result<serde_json::Value> {
+    use novovm_protocol::native_query::UcaIdentityIdV1;
+
+    let public_key = read_cache_file(public_key_path, MLDSA65_PUBLIC_KEY_BYTES)?;
+    ensure!(
+        public_key.len() == MLDSA65_PUBLIC_KEY_BYTES && public_key.iter().any(|byte| *byte != 0),
+        "expected a raw ML-DSA-65 transport public key"
+    );
+    let mut authority = InstalledUcaAuthority::open(profile_path, profile_sha256)?;
+    let selector = super::super::uca_network_admission::self_device_selector(
+        authority.domain.0,
+        authority.domain.1,
+        UcaIdentityIdV1::new(owner).map_err(anyhow::Error::msg)?,
+        &public_key,
+    );
+    let grant = authority.read_current_device_grant(selector.clone())?;
+    let block_hash = authority
+        .authenticated_grant_block_hash()
+        .context("verified NOVONET device grant has no finalized block hash")?;
+    Ok(serde_json::json!({
+        "kind": "certified_novonet_device_grant",
+        "chain_id": selector.chain_id,
+        "identity": selector.identity,
+        "transport_key_sha256": hex(&selector.device),
+        "grant_id": hex(&selector.grant_id()?),
+        "height": grant.height,
+        "block_hash": hex(&block_hash),
+        "state_root": hex(&grant.state_root),
+        "revision": grant.revision,
+        "expires_at_height": grant.expires_at_height,
+    }))
+}
+
 pub fn run_uca_proof_worker(
     profile_path: &Path,
     profile_sha256: &str,
@@ -319,6 +359,11 @@ pub fn run_uca_proof_worker(
         "automatic worker rendezvous requires a release-approved relay"
     );
     let pins = profile.pins();
+    ensure!(
+        !crate::native_pipeline::service::config::is_economic_genesis_protocol(pins.2)
+            || config.uca_admission.is_some(),
+        "UCA V2 workers must use their own UCA device authorization"
+    );
     let identity = client_identity(
         &installed_state_base()?,
         profile_base(profile_path)?,
@@ -378,6 +423,7 @@ pub fn run_uca_proof_worker(
                 slot: Some(Arc::new(QuerySlot::with_controller(resources))),
                 peers: pinned_dispatchers.then(|| config.dispatchers.into()),
                 uca_admission,
+                uca_writer: None,
             };
             let result = owner.with_continuous_service_v4(|| Ok(()), |scope| {
                 super::super::boxed_read(|| async move {
@@ -386,7 +432,7 @@ pub fn run_uca_proof_worker(
                         let mut current = scope.service_address()?;
                         let mut published = None;
                         let mut renew_at = Instant::now();
-                        let mut previous = previous_worker_sequence(&locator_path, &identity, pins)?;
+                        let mut previous = previous_worker_sequence(&locator_path, &identity, &native_locator_id_v1(pins))?;
                         loop {
                             let mut address = current.clone();
                             if let Some(ip) = ip {
@@ -427,13 +473,14 @@ pub fn run_uca_proof_worker(
                         if config.publish_to_discovery {
                             routes::publish_worker_routes(
                                 scope, &identity, &profile, &discovery_base, &directory_locator, instance, lease_ms,
+                                observer.clone().context("worker discovery requires own UCA")?,
                             ).await
                         } else {
                             std::future::pending().await
                         }
                     };
                     let observe = async {
-                        if let Some(policy) = observer {
+                        if let Some(policy) = &observer {
                             policy.observe().await
                         } else {
                             std::future::pending().await
@@ -459,7 +506,7 @@ pub fn run_uca_proof_worker(
 fn previous_worker_sequence(
     path: &Path,
     identity: &novovm_network::product_overlay::TransportIdentity,
-    pins: (u64, [u8; 32], [u8; 32]),
+    expected_record_id: &str,
 ) -> Result<u64> {
     use novovm_network::product_directory::{validate_relay_record_v1, PeerSignedRelayRecordV1};
     let bytes = match read_cache_file(path, CONTROL_BYTES) {
@@ -470,7 +517,7 @@ fn previous_worker_sequence(
     let record: PeerSignedRelayRecordV1 = serde_json::from_slice(&bytes)?;
     ensure!(
         record.relay_public_key == identity.public_key()
-            && record.record_id == native_locator_id_v1(pins),
+            && record.record_id == expected_record_id,
         "previous worker locator differs from installed identity or chain"
     );
     validate_relay_record_v1(&record, record.issued_at_ms, identity)?;

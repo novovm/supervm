@@ -199,7 +199,7 @@ impl ComputeSession {
         }
         validate_task_batch(&tasks, timeout)?;
         let graph_id = NEXT_GRAPH_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| anyhow::anyhow!("AOEM compute graph identifiers exhausted"))?;
         let (sender, receiver) = mpsc::channel();
         let context = Arc::new(ComputeContext::new(graph_id, tasks, sender));
@@ -402,7 +402,7 @@ unsafe extern "C-unwind" fn execute_task(
         };
         if context
             .result_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |total| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |total| {
                 total
                     .checked_add(result.len())
                     .filter(|bytes| *bytes <= MAX_RESULT_BYTES)

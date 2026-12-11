@@ -64,7 +64,7 @@ mod admission;
 mod native;
 pub use admission::{PrivateMailboxAdmission, PrivateMailboxAdmissionConfig};
 #[cfg(all(test, feature = "mailbox-seal"))]
-pub(crate) use native::mailbox_link_with_resources;
+pub(crate) use native::{mailbox_link_with_application, mailbox_link_with_resources};
 pub use native::{NativeMailboxListenerV7, NativeMailboxResourcesUnavailableV1};
 #[cfg(feature = "mailbox-seal")]
 #[path = "product_rendezvous_private.rs"]
@@ -93,6 +93,40 @@ pub async fn serve_private_apfl_v8(
         Arc<Mutex<RendezvousStoreV1>>,
     )>,
     authority: impl Fn() -> Result<()> + Copy + Sync,
+) -> Result<()> {
+    serve_private_apfl_with_application_v8(
+        circuit,
+        identity,
+        clients,
+        admission,
+        service,
+        stop,
+        permit,
+        concurrency,
+        offer,
+        authority,
+        None,
+    )
+    .await
+}
+
+#[cfg(all(feature = "mailbox-seal", any(test, feature = "private-apfl-listener")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_private_apfl_with_application_v8(
+    circuit: crate::relay::hop::private::PrivateCircuit<'_>,
+    identity: &TransportIdentity,
+    clients: &[Vec<u8>],
+    admission: Option<&PrivateMailboxAdmission>,
+    service: &crate::mailbox_rpc::MailboxServiceV1,
+    stop: Arc<AtomicBool>,
+    permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+    concurrency: Arc<crate::service_concurrency::ServiceConcurrencyV1>,
+    offer: impl FnOnce() -> Result<(
+        crate::product_service_lease::ServiceLeaseOfferV2,
+        Arc<Mutex<RendezvousStoreV1>>,
+    )>,
+    authority: impl Fn() -> Result<()> + Copy + Sync,
+    application: Option<crate::native_application::NativeApplicationRouteV1>,
 ) -> Result<()> {
     use crate::product_service_lease::serve_self_owned_node_selected_v8;
     ensure!(
@@ -124,7 +158,7 @@ pub async fn serve_private_apfl_v8(
     .await??;
     match kind {
         NodeServiceV1::MailboxNativeV8 => {
-            native::serve_carrier(
+            native::serve_carrier_with_application(
                 &mut stream,
                 identity,
                 if admission.is_some() {
@@ -142,6 +176,7 @@ pub async fn serve_private_apfl_v8(
                     deadline: start + Duration::from_secs(30),
                 },
                 admission,
+                application,
             )
             .await
         }
@@ -297,6 +332,43 @@ pub async fn run_self_owned_mailbox_on_endpoint_with_native_v7(
     activate: impl FnOnce(&IrohServiceEndpointV1, u64) -> Result<Arc<ServiceLeaseHostV1>> + 'static,
     publish: impl Fn(&PeerSignedRelayRecordV1) -> Result<()> + 'static,
 ) -> Result<()> {
+    retained_mailbox_node(endpoint, key, stop, mailbox, native)?
+        .on_endpoint(endpoint, activate, publish)
+        .await
+}
+
+/// Opt a protected private APFL terminal into the existing retained endpoint.
+/// Its terminal client policy is separate from ordinary mailbox admission.
+#[cfg(feature = "private-apfl-listener")]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_self_owned_mailbox_on_endpoint_with_private_apfl_v8(
+    endpoint: &IrohEndpointOwnerV1,
+    key: TransportIdentity,
+    stop: Arc<AtomicBool>,
+    mailbox: Arc<crate::mailbox_rpc::MailboxServiceV1>,
+    native: NativeMailboxListenerV7,
+    private: PrivateApflIngress,
+    activate: impl FnOnce(&IrohServiceEndpointV1, u64) -> Result<Arc<ServiceLeaseHostV1>> + 'static,
+    publish: impl Fn(&PeerSignedRelayRecordV1) -> Result<()> + 'static,
+) -> Result<()> {
+    ensure!(
+        private
+            .terminal_clients()
+            .is_some_and(|clients| !clients.iter().any(|pin| pin == key.public_key())),
+        "retained private APFL requires an owner-selected terminal client policy"
+    );
+    let mut node = retained_mailbox_node(endpoint, key, stop, mailbox, Some(native))?;
+    node.private = Some(private);
+    node.on_endpoint(endpoint, activate, publish).await
+}
+
+fn retained_mailbox_node(
+    endpoint: &IrohEndpointOwnerV1,
+    key: TransportIdentity,
+    stop: Arc<AtomicBool>,
+    mailbox: Arc<crate::mailbox_rpc::MailboxServiceV1>,
+    native: Option<NativeMailboxListenerV7>,
+) -> Result<Node> {
     ensure!(
         mailbox.identity_public_key() == key.public_key(),
         "mailbox node signer mismatch"
@@ -317,7 +389,7 @@ pub async fn run_self_owned_mailbox_on_endpoint_with_native_v7(
         );
         max_connections = max_connections.min(listener.admission_ceiling());
     }
-    Node {
+    Ok(Node {
         key,
         clients: None,
         stop,
@@ -328,9 +400,7 @@ pub async fn run_self_owned_mailbox_on_endpoint_with_native_v7(
         private: None,
         #[cfg(feature = "tls-transport")]
         tls: None,
-    }
-    .on_endpoint(endpoint, activate, publish)
-    .await
+    })
 }
 
 /// Original self-owned node dispatcher with an explicitly bound native mailbox.
@@ -551,7 +621,7 @@ impl Node {
             move |scope| Box::pin(self.serve(scope, activate, publish, route)),
         );
         let publishing = async {
-            let Some(discovery) = discovery else {
+            let Some((discovery, position)) = discovery else {
                 return std::future::pending::<Result<()>>().await;
             };
             // Publish only after the listener records its first serving state.
@@ -565,9 +635,29 @@ impl Node {
                     || Ok(()),
                     move |scope| {
                         Box::pin(async move {
-                            discovery
-                                .maintain(scope, &publisher_key, &publisher_stop, published_route)
-                                .await
+                            match position {
+                                Some(address) => {
+                                    discovery
+                                        .maintain_uca(
+                                            scope,
+                                            &publisher_key,
+                                            &publisher_stop,
+                                            published_route,
+                                            address,
+                                        )
+                                        .await
+                                }
+                                None => {
+                                    discovery
+                                        .maintain(
+                                            scope,
+                                            &publisher_key,
+                                            &publisher_stop,
+                                            published_route,
+                                        )
+                                        .await
+                                }
+                            }
                         })
                     },
                 )
@@ -1067,10 +1157,11 @@ impl Node {
                                         OpenedPrivateHop::Terminal(_) => {
                                             let circuit = tokio::time::timeout_at(deadline,
                                                 PrivateCircuit::accept(hop, opened)).await??;
-                                            return Box::pin(serve_private_apfl_v8(
+                                            return Box::pin(serve_private_apfl_with_application_v8(
                                                 circuit,
                                                 key,
-                                                clients.as_deref().ok_or_else(|| anyhow::anyhow!("private APFL requires pinned clients"))?,
+                                                private.terminal_clients().or(clients.as_deref())
+                                                    .ok_or_else(|| anyhow::anyhow!("private APFL requires pinned clients"))?,
                                                 private.mailbox_admission(),
                                                 mailbox.as_deref().ok_or_else(|| anyhow::anyhow!("private APFL requires the original mailbox"))?,
                                                 native_stop.clone(),
@@ -1081,6 +1172,7 @@ impl Node {
                                                     Ok((host.offer_until(now_ms()?, current.expires_ms)?, current.store.clone()))
                                                 },
                                                 authority,
+                                                application,
                                             )).await;
                                         }
                                     }

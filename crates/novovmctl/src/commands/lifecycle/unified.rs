@@ -861,6 +861,8 @@ fn validate_native_config(
     // loads no signer/AOEM context and performs no initialization.
     let parsed = novovm_node::native_pipeline::service::ResidentConfig::load(path)
         .map_err(|e| bad(format!("original native configuration rejected: {e}")))?;
+    parsed.validate_node_startup()
+        .map_err(|error| bad(format!("managed native startup configuration rejected: {error}")))?;
     same_library_binding(&parsed.library, env_library)?;
     if parsed.key_storage != novovm_node::native_pipeline::service::NodeKeyStorage::ProtectedV1 {
         return Err(bad(
