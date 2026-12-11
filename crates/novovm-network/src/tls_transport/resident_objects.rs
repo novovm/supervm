@@ -15,9 +15,9 @@ use crate::{
     product_overlay::TransportIdentity,
     transport_binding::BoundSecureChannelV1,
 };
-use anyhow::{Context, Result};
+use anyhow::{anyhow, ensure, Result};
 use std::{
-    future::poll_fn,
+    future::{poll_fn, Future},
     io,
     sync::Arc,
     task::{Context as TaskContext, Poll},
@@ -32,6 +32,20 @@ pub struct NativeRelayObjectRouteV1 {
     pub initiator: bool,
     pub streams: Vec<u64>,
     pub deadline: Instant,
+}
+
+struct RetainedObjects {
+    link: Option<NativeObjectLink>,
+    replay: HandshakeReplayCacheV1,
+}
+
+impl RetainedObjects {
+    fn new() -> Self {
+        Self {
+            link: None,
+            replay: HandshakeReplayCacheV1::new(8),
+        }
+    }
 }
 
 impl TlsScopeV1 {
@@ -50,26 +64,108 @@ impl TlsScopeV1 {
             &mut TaskContext<'_>,
         ) -> Poll<Result<T>>,
     ) -> Result<T> {
+        let mut retained = RetainedObjects::new();
+        self.run_native_relay_object_lease(
+            &mut retained,
+            route,
+            &Arc::new(authorize),
+            &mut authorize_adoption,
+            &mut Some(make_link),
+            &mut poll_application,
+        )
+        .await?
+        .ok_or_else(|| anyhow!("resident native relay object deadline expired"))
+    }
+
+    /// Drive one logical object owner while its residence is authorized. The
+    /// provider supplies a fresh verified route for each lease. Returning
+    /// `None` stops the owner. A failed authorization is terminal.
+    ///
+    /// Use an owner-controlled TLS scope whose key lifetime covers all leases.
+    /// Every lease still closes its carrier at its own deadline.
+    pub async fn run_native_relay_objects_with_renewal<T, RouteFuture>(
+        &self,
+        mut next_route: impl FnMut() -> RouteFuture,
+        authorize: impl Fn() -> Result<()> + Send + Sync + 'static,
+        mut authorize_adoption: impl FnMut(&BoundSecureChannelV1) -> Result<()>,
+        make_link: impl FnOnce(NativeEndpoint) -> Result<NativeObjectLink>,
+        mut poll_application: impl FnMut(
+            &mut NativeObjectLink,
+            &str,
+            &mut TaskContext<'_>,
+        ) -> Poll<Result<T>>,
+    ) -> Result<Option<T>>
+    where
+        RouteFuture: Future<Output = Result<Option<NativeRelayObjectRouteV1>>>,
+    {
+        let mut retained = RetainedObjects::new();
         let authorize = Arc::new(authorize);
-        tokio::time::timeout_at(route.deadline.into(), async {
-            let mut make_link = Some(make_link);
-            let mut link = None;
-            let mut replay = HandshakeReplayCacheV1::new(8);
+        let mut make_link = Some(make_link);
+        while let Some(route) = next_route().await? {
+            if let Some(result) = self
+                .run_native_relay_object_lease(
+                    &mut retained,
+                    route,
+                    &authorize,
+                    &mut authorize_adoption,
+                    &mut make_link,
+                    &mut poll_application,
+                )
+                .await?
+            {
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn run_native_relay_object_lease<T, A>(
+        &self,
+        retained: &mut RetainedObjects,
+        route: NativeRelayObjectRouteV1,
+        authorize: &Arc<A>,
+        authorize_adoption: &mut impl FnMut(&BoundSecureChannelV1) -> Result<()>,
+        make_link: &mut Option<impl FnOnce(NativeEndpoint) -> Result<NativeObjectLink>>,
+        poll_application: &mut impl FnMut(
+            &mut NativeObjectLink,
+            &str,
+            &mut TaskContext<'_>,
+        ) -> Poll<Result<T>>,
+    ) -> Result<Option<T>>
+    where
+        A: Fn() -> Result<()> + Send + Sync + 'static,
+    {
+        ensure!(
+            route.deadline > Instant::now(),
+            "resident native relay route already expired"
+        );
+        let run = async {
+            let RetainedObjects { link, replay } = retained;
             let mut backoff = Duration::from_millis(20);
             loop {
                 authorize()?;
                 let live_grant = authorize.clone();
                 let control = RelayByteStreamControlV1::new(route.deadline, move || {
-                    live_grant().map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))
+                    live_grant()
+                        .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))
                 })?;
-                let opened = self.open_native_relay(
-                    route.identity.clone(), route.candidates.clone(), route.remote_device_key.clone(),
-                    route.remote_endpoint_key, route.initiator, control,
-                ).await;
+                let opened = self
+                    .open_native_relay(
+                        route.identity.clone(),
+                        route.candidates.clone(),
+                        route.remote_device_key.clone(),
+                        route.remote_endpoint_key,
+                        route.initiator,
+                        control,
+                    )
+                    .await;
                 let (stream, relay, _) = match opened {
                     Ok(opened) => opened,
-                    Err(error) if link.is_some() && (is_carrier_io_failure(&error)
-                        || relay_paths_unavailable(&error)) => {
+                    Err(error)
+                        if link.is_some()
+                            && (is_carrier_io_failure(&error)
+                                || relay_paths_unavailable(&error)) =>
+                    {
                         pause(&mut backoff).await;
                         continue;
                     }
@@ -77,11 +173,19 @@ impl TlsScopeV1 {
                 };
                 let mut stream = CarrierStreamV1::from(stream);
                 let channel = match authenticate_bound_session_observed(
-                    &mut stream, &route.identity, route.remote_device_key.clone(), route.initiator,
-                    &mut replay, &mut |_, _| authorize(),
-                ).await {
+                    &mut stream,
+                    &route.identity,
+                    route.remote_device_key.clone(),
+                    route.initiator,
+                    replay,
+                    &mut |_, _| authorize(),
+                )
+                .await
+                {
                     Ok(channel) => channel,
-                    Err(BoundSessionError::Transport(error)) if link.is_some() && is_carrier_io_failure(&error) => {
+                    Err(BoundSessionError::Transport(error))
+                        if link.is_some() && is_carrier_io_failure(&error) =>
+                    {
                         pause(&mut backoff).await;
                         continue;
                     }
@@ -89,11 +193,27 @@ impl TlsScopeV1 {
                 };
                 let mut pump = if let Some(retained) = link.as_mut() {
                     match NativeCarrierPump::resume_authorized(
-                        &mut stream, channel, route.streams.clone(), retained, 0, |channel| {
+                        &mut stream,
+                        channel,
+                        route.streams.clone(),
+                        retained,
+                        0,
+                        |channel| {
                             authorize()?;
-                            authorize_adoption(channel)
+                            ensure!(
+                                Instant::now() < route.deadline,
+                                "route expired before carrier adoption"
+                            );
+                            authorize_adoption(channel)?;
+                            ensure!(
+                                Instant::now() < route.deadline,
+                                "route expired before carrier adoption"
+                            );
+                            Ok(())
                         },
-                    ).await {
+                    )
+                    .await
+                    {
                         Ok(pump) => pump,
                         Err(error) if is_carrier_io_failure(&error) => {
                             pause(&mut backoff).await;
@@ -104,8 +224,17 @@ impl TlsScopeV1 {
                 } else {
                     authorize()?;
                     authorize_adoption(&channel)?;
-                    let (endpoint, pump) = NativeCarrierPump::attach(&mut stream, channel, route.streams.clone())?;
-                    link = Some(make_link.take().expect("initial object owner is built once")(endpoint)?);
+                    ensure!(
+                        Instant::now() < route.deadline,
+                        "route expired before carrier adoption"
+                    );
+                    let (endpoint, pump) =
+                        NativeCarrierPump::attach(&mut stream, channel, route.streams.clone())?;
+                    *link = Some(make_link
+                        .take()
+                        .expect("initial object owner is built once")(
+                        endpoint
+                    )?);
                     pump
                 };
                 let retained = link.as_mut().expect("resident object owner");
@@ -124,7 +253,12 @@ impl TlsScopeV1 {
                 drop(stream);
                 pause(&mut backoff).await;
             }
-        }).await.context("resident native relay object deadline expired")?
+        };
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(route.deadline.into()) => Ok(None),
+            result = run => result.map(Some),
+        }
     }
 }
 

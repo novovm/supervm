@@ -240,6 +240,11 @@ async fn resident_driver_recovers_lost_completion_without_presenting_again() -> 
 }
 
 #[tokio::test]
+async fn resident_driver_retains_partial_object_across_route_lease_expiry() -> Result<()> {
+    exercise_resident_driver(Cut::LeaseExpiry).await
+}
+
+#[tokio::test]
 async fn unavailable_relay_is_distinct_from_an_authorization_error() -> Result<()> {
     let _serial = SERIAL.lock().await;
     let mut primary = RelayFixture::start();
@@ -276,6 +281,7 @@ async fn unavailable_relay_is_distinct_from_an_authorization_error() -> Result<(
 enum Cut {
     AfterAck,
     AfterAckWithRevocation,
+    LeaseExpiry,
     BeforeSend,
     AtPresentation,
 }
@@ -288,27 +294,47 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
     let secondary = RelayFixture::start_with_identity(0x48);
     let candidates = vec![primary.config.clone(), secondary.config.clone()];
     let deadline = Instant::now() + OBJECT_TTL;
-    let a = TlsScopeV1::new(TlsControlV1::new(deadline, || Ok(()))?)?;
-    let b = TlsScopeV1::new(TlsControlV1::new(deadline, || Ok(()))?)?;
+    let first_deadline = if cut_at == Cut::LeaseExpiry {
+        Instant::now() + Duration::from_secs(4)
+    } else {
+        deadline
+    };
+    let a = TlsScopeV1::new_continuous_v4(|| Ok(()))?;
+    let b = TlsScopeV1::new_continuous_v4(|| Ok(()))?;
     let a_identity = TransportIdentity::from_bytes(&[31; 32]);
     let b_identity = TransportIdentity::from_bytes(&[32; 32]);
-    let route =
-        |identity, remote_device_key, remote_endpoint_key, initiator| NativeRelayObjectRouteV1 {
+    let routes = |identity: TransportIdentity,
+                  remote_device_key: Vec<u8>,
+                  remote_endpoint_key,
+                  initiator| {
+        let first = NativeRelayObjectRouteV1 {
+            identity: identity.clone(),
+            remote_device_key: remote_device_key.clone(),
+            remote_endpoint_key,
+            initiator,
+            deadline: first_deadline,
+            candidates: candidates.clone(),
+            streams: vec![1],
+        };
+        let second = (cut_at == Cut::LeaseExpiry).then(|| NativeRelayObjectRouteV1 {
             identity,
             remote_device_key,
             remote_endpoint_key,
             initiator,
             deadline,
-            candidates: candidates.clone(),
+            candidates: vec![secondary.config.clone()],
             streams: vec![1],
-        };
-    let a_route = route(
+        });
+        let mut routes = std::iter::once(first).chain(second);
+        move || std::future::ready(Ok(routes.next()))
+    };
+    let a_routes = routes(
         a_identity.clone(),
         b_identity.public_key().to_vec(),
         b.endpoint_key(),
         true,
     );
-    let b_route = route(
+    let b_routes = routes(
         b_identity,
         a_identity.public_key().to_vec(),
         a.endpoint_key(),
@@ -337,8 +363,9 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
     let initial_sender_waker = std::sync::Mutex::new(None::<Waker>);
     let mut authenticated_generations = Vec::new();
     let revoked = AtomicBool::new(false);
-    let a_run = a.run_native_relay_objects(
-        a_route,
+    let lease_ack = AtomicBool::new(false);
+    let a_run = a.run_native_relay_objects_with_renewal(
+        a_routes,
         || Ok(()),
         |channel| {
             assert!(!authenticated_generations.contains(&channel.session_id()));
@@ -368,11 +395,18 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
                 }
                 return Poll::Pending;
             }
+            if relay == primary_id && lease_ack.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
             let report = link.poll(now_ms().map_err(Failure::error)?, now, 1)?;
             if report.ack_progress > 0
                 && relay == primary_id
-                && matches!(cut_at, Cut::AfterAck | Cut::AfterAckWithRevocation)
+                && matches!(
+                    cut_at,
+                    Cut::AfterAck | Cut::AfterAckWithRevocation | Cut::LeaseExpiry
+                )
             {
+                lease_ack.store(cut_at == Cut::LeaseExpiry, Ordering::Release);
                 signal_cut();
             }
             if let Some(completion) = report.completed.into_iter().next() {
@@ -389,8 +423,8 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
     );
     let mut fragments = [0; 2];
     let mut objects = 0;
-    let b_run = b.run_native_relay_objects(
-        b_route,
+    let b_run = b.run_native_relay_objects_with_renewal(
+        b_routes,
         || Ok(()),
         |_| Ok(()),
         link,
@@ -400,7 +434,10 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
                     waker.wake();
                 }
             }
-            if relay == primary_id && objects > 0 && cut_at == Cut::AtPresentation {
+            if relay == primary_id
+                && ((objects > 0 && cut_at == Cut::AtPresentation)
+                    || lease_ack.load(Ordering::Acquire))
+            {
                 return Poll::Pending;
             }
             let now = Instant::now();
@@ -441,7 +478,9 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
     let fail_primary = async {
         observed.await?;
         revoked.store(cut_at == Cut::AfterAckWithRevocation, Ordering::Release);
-        primary.stop();
+        if cut_at != Cut::LeaseExpiry {
+            primary.stop();
+        }
         Ok::<_, anyhow::Error>(())
     };
     let result = tokio::try_join!(a_run, b_run, fail_primary);
@@ -455,7 +494,8 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
         assert_eq!(objects, 0);
         return Ok(());
     }
-    result?;
+    let (sent, received, ()) = result?;
+    assert_eq!((sent, received), (Some(()), Some(())));
     match cut_at {
         Cut::BeforeSend => assert_eq!(fragments[0], 0),
         Cut::AtPresentation => assert_eq!(fragments[1], 0),

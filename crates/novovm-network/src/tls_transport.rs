@@ -476,7 +476,6 @@ impl TlsScopeV1 {
     /// Owner-controlled transport lifetime for the existing continuous service
     /// protocol. Setup and each request remain bounded. This does not grant any
     /// mailbox capability or authenticate an application identity.
-    #[cfg(feature = "iroh-transport")]
     pub fn new_continuous_v4(
         authority: impl Fn() -> Result<()> + Send + Sync + 'static,
     ) -> Result<Self> {
@@ -495,7 +494,6 @@ impl TlsScopeV1 {
 
     /// A platform-owned service transport key, separate from wallet spending
     /// and node signing keys. The platform supplies protected persistence.
-    #[cfg(feature = "iroh-transport")]
     pub fn new_owned_continuous_v1(
         seed: Zeroizing<[u8; 32]>,
         authority: impl Fn() -> Result<()> + Send + Sync + 'static,

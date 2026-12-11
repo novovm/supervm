@@ -2,7 +2,9 @@
 //!
 //! The mailbox protocol, discovery, privacy and device receipts are defined by
 //! the existing transport. The app continues to own its contact authorization,
-//! durable application-level delivery and channel selection.
+//! durable application-level delivery and channel selection. For resident
+//! relay objects, use [TlsScopeV1::run_native_relay_objects_with_renewal] with
+//! the application's verified route provider and live device authorization.
 use anyhow::Result;
 use novovm_network::product_service_lease::request_mailbox_multiplex_v6;
 
