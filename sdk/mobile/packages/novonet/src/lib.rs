@@ -2,21 +2,15 @@
 //!
 //! The mailbox protocol, discovery, privacy and device receipts are defined by
 //! the existing transport. The app continues to own its contact authorization,
-//! durable application-level delivery and channel selection. For resident
-//! relay objects, use [TlsScopeV1::run_native_relay_objects_with_renewal] with
-//! the application's verified route provider and live device authorization.
-//! [NativeObjectLink::checkpoint_pending_receive_v1] and
-//! [NativeObjectLink::restore_pending_receive_v1] exchange partial receiver
-//! state with the application's encrypted custody. Restore requires a fresh
-//! authenticated peer and current authorization. Application commit and DONE
-//! history are separate from this checkpoint.
-//! [NativeObjectLink::new_with_receive_durability_v1] uses the same receive
-//! owner and gates ACK and DONE on the supplied [NativeReceiveDurabilityV1].
-//! The adapter owns the atomic business commit, pending-checkpoint retirement
-//! and committed receipt lookup across restarts, using encrypted storage.
-//! [NativeObjectLink::with_send_durability_v1] attaches the protected outbox
-//! to an authenticated dedicated link. [NativeSendDurabilityV1] implementations
-//! atomically retire delivered work and retain the object across restarts.
+//! application-level delivery and channel selection. The native relay object
+//! driver is a candidate API for verified routes and live device authorization.
+//! Node and product adoption is verified separately.
+//!
+//! Durable object APIs opt in to application-owned encrypted custody. They
+//! are independent of relay dialing and firewall traversal. Their adapters
+//! own progress storage, the atomic business commit, pending-checkpoint
+//! retirement, and completed receipt lookup. An authenticated link using
+//! the existing constructor uses the original transport feedback path.
 use anyhow::Result;
 use novovm_network::product_service_lease::request_mailbox_multiplex_v6;
 

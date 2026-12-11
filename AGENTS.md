@@ -78,6 +78,14 @@ NOVOVM 节点和服务、NOVONET，以及 AOEM 的 CPU、CUDA 和 Vulkan 后端�
 
 A 统一负责 NOVOVM Linux 节点与 Client 的编译和打包，包括正式候选及定向回归用的二进制。A 复用同一套 Cargo 构建缓存，交付提交号、包和校验摘要。C 使用 A 交付的对应版本做包核验、配置签发和隔离运行验收。等待包期间，C 继续推进源码和可用现有包完成的验收。
 
+## 2026-12-12 NOVONET 防火墙穿透范围
+
+本阶段只补现有网络在 NAT、防火墙和受限出站条件下的连通与恢复。沿用 UCA 寻址、原有 NovoRUDP、四层节点调度、Relay、ACK、Repair 及对象交付所有者。优先原生 UDP 直连和打洞；受限时使用站点明确允许的出站 TCP/TLS 443 与 NOVONET 自有 Relay；支持中继故障自动替换和直连恢复后回切。沿用现有平台接口和 SDK，并将同一能力接入产品。隧道网卡、独立 VPN 和虚拟 IP 不属于本阶段。
+
+本阶段的连通性不依赖额外的持久化。已有 Outbox、Checkpoint 和持久 ACK/DONE 代码保留供独立审查，继续以业务所有者主动启用为边界。节点、交易和共识热路径不得改用这些候选入口。应用确需持久化时复用其现有业务存储；不得为 NOVONET 新建数据库或 WAL。
+
+验收使用 B、C 两台不同受限网络的隔离实例，分别验证获准的出站 443、原身份和会话经自有 Relay 连通、主 Relay 故障自动换路、NovoRUDP 恢复后回切。测量有效吞吐、P50/P95/P99、CPU、内存和恢复时间，分别记录实际载体和基线。单机回环只能作为定向回归。现役节点、防火墙策略、账本和 AOEM 的变更各按原授权执行。
+
 ## 2026-12-12 NOVONET 核心、SDK 与消费者同步交付
 
 NOVONET 核心、Rust 共享 SDK、Windows/Linux 制品、Android ARM64 JNI/FFI、iOS XCFramework/C Header/Swift Bridge，以及实际消费者，按同一升级单元验收。本条适用于 `bac25ad4` 及后续网络改动。
