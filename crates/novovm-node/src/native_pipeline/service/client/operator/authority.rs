@@ -44,6 +44,10 @@ struct NumberPolicy {
     _legacy_max_age_ms: Option<std::num::NonZeroU64>,
 }
 
+// Leave time to reply before the ASAS authority pipe's 16-second deadline.
+#[cfg(feature = "iroh-transport")]
+const PUBLISHED_AUTHORITY_QUERY_TIMEOUT_MS: u64 = 14_000;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuthorityConfig {
@@ -358,7 +362,7 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
             selector,
             // Leave time for the parent pipe's 16-second response deadline
             // after discovery, transport authentication and the grant read.
-            Duration::from_millis(config.timeout_ms.min(14_000)),
+            Duration::from_millis(config.timeout_ms.min(PUBLISHED_AUTHORITY_QUERY_TIMEOUT_MS)),
         )
     };
     // The pipe may sit idle before ASAS sees its first login. Start the

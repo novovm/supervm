@@ -355,7 +355,7 @@ pub(super) fn certified_local_with_head(
     let domain = domain.clone();
     let validators = config.validators.clone();
     // Leave time for the pipe reply after the two authenticated status reads.
-    let budget = Duration::from_millis(config.timeout_ms.min(9000));
+    let budget = Duration::from_millis(config.timeout_ms.min(PUBLISHED_AUTHORITY_QUERY_TIMEOUT_MS));
     let retained = carriers.clone();
     carriers.tasks.block_on(runtime, async move {
         let read = tokio::time::timeout(budget, Box::pin(async move {
