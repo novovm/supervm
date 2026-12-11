@@ -51,6 +51,47 @@ test('A policy denies unadvertised commands and plan execution for both engines 
   assert.deepEqual(app.health().toolContract, TOOL_CAPABILITY);
 });
 
+test('deletion is digest-bound and routed only for a negotiated Claude development turn', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'asas-delete-')), projectId = 'a'.repeat(64);
+  const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: [projectId] };
+  const args = { path: 'sample.txt', expectedSha256: 'a'.repeat(64) };
+  const readOnly = claudeToolDefinitions({toolContract: { version: 1, tools: ['file_read'] }});
+  assert.equal('hashOnly' in readOnly[0].schema, false);
+  const negotiatesDelete = claudeToolDefinitions({mode: 'develop', toolContract: {version: 1, tools: ['file_read', 'file_delete']}});
+  assert.equal('hashOnly' in negotiatesDelete[0].schema, true);
+  assert.equal(parseTool('file_read', { path: args.path, hashOnly: true }).hashOnly, true);
+  assert.throws(() => parseTool('file_delete', { path: args.path }));
+  assert.throws(() => parseTool('file_delete', { ...args, expectedSha256: 'invalid' }));
+  assert.throws(() => parseTool('file_delete', { ...args, recursive: true }));
+  const run = async (context: Parameters<import('../broker').Engine>[0]) => {
+    const reply = await context.call('file_delete', args);
+    assert.equal(reply.ok, context.input.mode === 'develop' && context.input.engine === 'claude'
+      && context.input.toolContract?.tools.includes('file_delete') === true);
+  };
+  const app = await Application.open(directory, [peer], { claude: { models: ['fixture'], run }, codex: { models: ['fixture'], run } });
+  t.after(async () => { await app.close(); await rm(directory, { recursive: true, force: true }); });
+  assert.equal(app.health().claudeFileDelete, 1);
+  assert.ok(!app.health().toolContract.tools.includes('file_delete'));
+  for (const [engine, mode, negotiated] of [['claude', 'develop', false], ['claude', 'plan', true],
+    ['codex', 'develop', true], ['claude', 'develop', true]] as const) {
+    const task: TaskInput = { id: randomUUID(), sessionId: randomUUID(), projectId, engine, mode, prompt: 'Offline contract', model: 'fixture',
+      ...(negotiated ? { toolContract: { version: 1, tools: ['file_delete'] } } : {}) };
+    await app.broker.submit(peer, task);
+    let after = 0, status = 'running', calls = 0;
+    while (status === 'running') {
+      const page = await app.broker.events(peer, task.id, after); after += page.events.length; status = page.status;
+      for (const event of page.events) if (event.type === 'tool') {
+        calls++;
+        assert.deepEqual(event.arguments, args);
+        assert.equal(event.tool, 'file_delete');
+        await app.broker.result(peer, task.id, { callId: event.callId, ok: true, output: 'offline contract receipt' });
+      }
+    }
+    assert.equal(calls, Number(engine === 'claude' && mode === 'develop' && negotiated));
+    assert.equal(status, 'completed');
+  }
+});
+
 test('the broker binds a Claude question and valid response to the negotiated original plan', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'asas-claude-question-'));
   const projectId = 'a'.repeat(64);

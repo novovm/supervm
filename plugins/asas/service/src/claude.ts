@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { mkdir } from 'node:fs/promises';
-import { ClaudeAgentDefinition, ClaudeFailureCode, ClaudeQuestions, ClaudeQuestionResponse, claudeQuestionAnswers, TOOL_POLICIES, ToolShapes,
+import { ClaudeAgentDefinition, ClaudeFailureCode, ClaudeQuestions, ClaudeQuestionResponse, claudeQuestionAnswers, TOOL_POLICIES, ToolShapes, HashableFileRead,
   toolNamesFor, toolDescription, workerInstructions, type ToolResult } from './protocol';
 import { isolatedClaudeOptions } from './controls';
 import type { Engine } from './broker';
@@ -18,8 +18,12 @@ type ClaudeToolSelection = Pick<TaskInput, 'toolContract'> & Partial<Pick<TaskIn
 const claudeToolNames = (input: ClaudeToolSelection) =>
   toolNamesFor(input).filter(name => name !== 'user_question' && (input.mode !== 'plan' || TOOL_POLICIES[name].planAllowed));
 
-export const claudeToolDefinitions = (input: ClaudeToolSelection) => claudeToolNames(input).map(name =>
-  ({ name, description: toolDescription(name), schema: ToolShapes[name] }));
+export const claudeToolDefinitions = (input: ClaudeToolSelection) => {
+  const names = claudeToolNames(input);
+  return names.map(name => name === 'file_read' && names.includes('file_delete')
+    ? { name, description: toolDescription(name) + ' Use hashOnly:true to obtain the SHA-256 of a regular file without reading text into the conversation.', schema: HashableFileRead }
+    : { name, description: toolDescription(name), schema: ToolShapes[name] });
+};
 
 export class ClaudeTaskFailure extends Error {
   constructor(readonly code: ClaudeFailureCode) { super(`Claude Code failed (${code})`); }

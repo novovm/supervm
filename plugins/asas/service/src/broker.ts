@@ -182,7 +182,10 @@ export class Broker extends EventEmitter {
             controller.abort(Error('Claude allocation exhausted')); controller.signal.throwIfAborted();
           }
           if (!toolNamesFor(task).includes(key)) return { callId: randomUUID(), ok: false, output: 'B did not advertise this tool capability' };
+          if (key === 'file_read' && parsed.hashOnly && (task.engine !== 'claude' || task.mode !== 'develop' || !task.toolContract?.tools.includes('file_delete')))
+            return { callId: randomUUID(), ok: false, output: 'B did not negotiate hash-only file reads for this task' };
           if (key === 'user_question' && task.engine !== 'claude') return { callId: randomUUID(), ok: false, output: 'This question belongs to a Claude session' };
+          if (key === 'file_delete' && task.engine !== 'claude') return { callId: randomUUID(), ok: false, output: 'File deletion requires an authorized Claude session' };
           if (key === 'skills_list' || key === 'skills_read') {
             const owner = parsed.owner as { nodeId: string; projectId: string };
             if (owner.nodeId !== task.workerNodeId || owner.projectId !== task.projectId) return { callId: randomUUID(), ok: false, output: 'Skill owner does not match the authenticated task worker' };

@@ -384,10 +384,10 @@ test('native Claude questions use the original project response in plan, develop
 test('Claude limits each custom agent to its negotiated tools and enforces the limits at dispatch', async () => {
   const name = 'project_reader', auditor = 'project_auditor';
   const task: TaskInput = { ...input(), engine: 'claude', mode: 'develop',
-    toolContract: { version: 1, tools: ['file_read', 'file_patch', 'text_search', 'command_run'] },
+    toolContract: { version: 1, tools: ['file_read', 'file_patch', 'file_delete', 'text_search', 'command_run'] },
     claudeAgents: [
       { name, description: 'Review changes', prompt: 'Read the current file.', tools: ['file_read', 'text_search', 'ide_execute'], disallowedTools: ['text_search'] },
-      { name: auditor, description: 'Audit changes', prompt: 'Look for regressions.', disallowedTools: ['file_patch', 'command_run'] },
+      { name: auditor, description: 'Audit changes', prompt: 'Look for regressions.', disallowedTools: ['file_patch', 'file_delete', 'command_run'] },
     ] };
   assert.deepEqual(TaskInput.parse(task).claudeAgents, task.claudeAgents);
   assert.equal(TaskInput.safeParse({ ...task, engine: 'codex' }).success, false);
@@ -404,7 +404,7 @@ test('Claude limits each custom agent to its negotiated tools and enforces the l
   }, 'fixture', { signal });
   assert.deepEqual(await beforeTool('mcp__project__file_patch'), {});
   assert.deepEqual(await beforeTool('mcp__project__file_read', name), {});
-  for (const restricted of ['file_patch', 'text_search', 'command_run', 'ide_execute']) {
+  for (const restricted of ['file_patch', 'file_delete', 'text_search', 'command_run', 'ide_execute']) {
     assert.deepEqual(await beforeTool('mcp__project__' + restricted, name), { hookSpecificOutput: {
       hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Only negotiated project tools are available',
     } });

@@ -60,7 +60,7 @@ export function takeSkillModelHookUpdate<T extends { output: string }>(result: T
   return { ...result, output: JSON.stringify(content) };
 }
 
-const aliases: Record<string, string> = { file_read: 'Read', file_patch: 'Edit', command_run: 'Bash', text_search: 'Grep', workspace_list: 'Glob' };
+const aliases: Record<string, string> = { file_read: 'Read', file_patch: 'Edit', file_delete: 'Edit', command_run: 'Bash', text_search: 'Grep', workspace_list: 'Glob' };
 function matches(matcher: string, input: HookInput) {
   if (!matcher || matcher === '*' || ['TaskCreated', 'TaskCompleted', 'TeammateIdle'].includes(input.hook_event_name)) return true;
   const tool = 'tool_name' in input ? input.tool_name : '';
