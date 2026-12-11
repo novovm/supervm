@@ -736,27 +736,15 @@ impl ProductRelayClientV1 {
         let tls_config = build_tls_config_v1(&config.tls_trust, addresses[0].ip())?;
         check_connect_control_v1(control.as_ref(), handshake_deadline)?;
         let read_timeout = Duration::from_millis(config.read_timeout_ms.max(1));
-        let mut connected = None;
-        let mut last_error = None;
-        for address in addresses {
-            check_connect_control_v1(control.as_ref(), handshake_deadline)?;
-            validate_tls_trust_endpoint_v1(&config.tls_trust, address.ip())?;
-            match connect_tcp_controlled_v1(address, control.as_ref(), handshake_deadline) {
-                Ok(tcp) => {
-                    connected = Some(tcp);
-                    break;
-                }
-                Err(error) => last_error = Some(error),
-            }
-        }
+        let tcp = connect_resolved_relay_v1(
+            &addresses,
+            &config.tls_trust,
+            control.as_ref(),
+            handshake_deadline,
+            connect_tcp_controlled_v1,
+        )
+        .with_context(|| format!("connect relay endpoint: {}", config.endpoint))?;
         check_connect_control_v1(control.as_ref(), handshake_deadline)?;
-        let tcp = connected
-            .ok_or_else(|| {
-                last_error.unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::AddrNotAvailable, "no relay address")
-                })
-            })
-            .with_context(|| format!("connect relay endpoint: {}", config.endpoint))?;
         // The post-authentication idle poll interval must not shorten TLS, HTTP
         // upgrade or the signed node handshake. The wrapper caps every I/O at
         // the same absolute connect deadline.
@@ -1494,6 +1482,37 @@ fn resolve_controlled_v1(
     }
 }
 
+fn connect_resolved_relay_v1(
+    addresses: &[SocketAddr],
+    trust: &ProductRelayTlsTrustV1,
+    control: Option<&ProductRelayClientControlV1>,
+    deadline: Instant,
+    mut connect: impl FnMut(
+        SocketAddr,
+        Option<&ProductRelayClientControlV1>,
+        Instant,
+    ) -> io::Result<TcpStream>,
+) -> Result<TcpStream> {
+    let mut last_error = None;
+    for (i, &address) in addresses.iter().enumerate() {
+        check_connect_control_v1(control, deadline)?;
+        validate_tls_trust_endpoint_v1(trust, address.ip())?;
+        let now = Instant::now();
+        // A silent address must leave time for the other DNS results. The
+        // original deadline still bounds the whole TCP/TLS/authentication path.
+        let remaining_addresses = (addresses.len() - i) as u32;
+        let attempt_deadline = now + deadline.saturating_duration_since(now) / remaining_addresses;
+        match connect(address, control, attempt_deadline) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    check_connect_control_v1(control, deadline)?;
+    Err(last_error
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no relay address"))
+        .into())
+}
+
 fn connect_tcp_controlled_v1(
     address: SocketAddr,
     control: Option<&ProductRelayClientControlV1>,
@@ -2085,6 +2104,34 @@ mod tests {
             listener.accept().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn silent_tcp_address_leaves_time_for_a_reachable_relay_address() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let reachable = listener.local_addr()?;
+        let silent = SocketAddr::from(([127, 0, 0, 2], reachable.port()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut attempts = Vec::new();
+        let stream = connect_resolved_relay_v1(
+            &[silent, reachable],
+            &ProductRelayTlsTrustV1::NativeWebPki,
+            None,
+            deadline,
+            |address, control, attempt_deadline| {
+                attempts.push(address);
+                if address == silent {
+                    assert!(attempt_deadline < deadline);
+                    thread::sleep(attempt_deadline.saturating_duration_since(Instant::now()));
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                assert_eq!(attempt_deadline, deadline);
+                connect_tcp_controlled_v1(address, control, attempt_deadline)
+            },
+        )?;
+        assert_eq!(attempts, [silent, reachable]);
+        assert_eq!(stream.peer_addr()?, reachable);
+        Ok(())
     }
 
     #[test]

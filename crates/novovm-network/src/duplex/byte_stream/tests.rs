@@ -178,6 +178,10 @@ struct RelayFixture {
 }
 impl RelayFixture {
     fn start() -> Self {
+        Self::start_with_identity(0x47)
+    }
+
+    fn start_with_identity(seed: u8) -> Self {
         let root = std::env::temp_dir().join(format!(
             "novovm-byte-fixture-{}-{}-{}",
             std::process::id(),
@@ -195,7 +199,7 @@ impl RelayFixture {
         let report_path = root.join("report.json");
         fs::write(&certificate_path, certificate.serialize_pem().unwrap()).unwrap();
         fs::write(&key_path, certificate.serialize_private_key_pem()).unwrap();
-        fs::write(&identity_path, "47".repeat(32)).unwrap();
+        fs::write(&identity_path, format!("{seed:02x}").repeat(32)).unwrap();
         let config: ProductRelayDaemonConfigV1 = serde_json::from_value(serde_json::json!({
             "bind_addr": "127.0.0.1:0",
             "tls_cert_path": certificate_path,
@@ -219,7 +223,7 @@ impl RelayFixture {
             config: ProductRelayClientConfigV1 {
                 endpoint: String::new(),
                 expected_relay_peer_id: peer_id_from_mldsa65_public_key_v1(
-                    TransportIdentity::from_bytes(&[0x47; 32]).public_key(),
+                    TransportIdentity::from_bytes(&[seed; 32]).public_key(),
                 ),
                 connect_timeout_ms: 4_000,
                 read_timeout_ms: 4_000,
@@ -665,6 +669,43 @@ async fn real_relay_disconnect_is_error_not_authenticated_eof() {
     assert!(right_result.is_err());
     drop((left, right));
     workers.failed().await;
+}
+
+#[tokio::test]
+async fn outbound_peers_can_reconnect_through_an_independent_tls_relay() {
+    let _serial = SERIAL.lock().await;
+    let mut primary = RelayFixture::start();
+    let secondary = RelayFixture::start_with_identity(0x48);
+    assert_ne!(
+        primary.config.expected_relay_peer_id,
+        secondary.config.expected_relay_peer_id,
+    );
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let revoked = Arc::new(AtomicBool::new(false));
+    let (mut left, mut right, first_workers) = pair(&primary, deadline, revoked.clone()).await;
+    left.write_all(b"primary").await.unwrap();
+    let mut first = [0; 7];
+    right.read_exact(&mut first).await.unwrap();
+    assert_eq!(&first, b"primary");
+
+    primary.stop();
+    let mut closed = [0];
+    assert!(left.read(&mut closed).await.is_err());
+    assert!(right.read(&mut closed).await.is_err());
+    drop((left, right));
+    first_workers.failed().await;
+
+    // Both caller-owned endpoints reconnect through a separately pinned relay
+    // while retaining their original end-to-end identities and deadline.
+    let (mut left, mut right, _workers) = pair(&secondary, deadline, revoked).await;
+    left.write_all(b"forward").await.unwrap();
+    right.write_all(b"reverse").await.unwrap();
+    let mut forward = [0; 7];
+    let mut reverse = [0; 7];
+    right.read_exact(&mut forward).await.unwrap();
+    left.read_exact(&mut reverse).await.unwrap();
+    assert_eq!(&forward, b"forward");
+    assert_eq!(&reverse, b"reverse");
 }
 
 #[tokio::test]
