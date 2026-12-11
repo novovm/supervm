@@ -37,6 +37,35 @@ test('one service can allocate three distinct Acode devices independently', asyn
   assert.deepEqual(devices.map(device => meter.share(device.peerId,device.nodeId)?.week.usedPercent), [10,20,30]);
 });
 const owner = { peerId: 'shared', nodeId: b };
+test('device period receipts keep token counts without a denominator and verified Ultra has only a weekly cap', async t => {
+  const root = await mkdtemp(path.join(tmpdir(),'asas-activity-'));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  const hour = 3600000, start = Date.UTC(2026,11,7);
+  let clock = start;
+  const meter = new QuotaStore(root,undefined,()=>clock);
+  await meter.load();
+  const stamp = (ms:number) => new Date(ms).toISOString();
+  const sample = (name:string,end:number) => ({name,usedPercent:80,resetsAt:stamp(end)});
+  await meter.plan({source:'claude-sdk/get_usage',available:true,observedAt:stamp(clock),
+    windows:[sample('five_hour',clock+hour),sample('seven_day',clock+4*24*hour)]});
+  const task = randomUUID();
+  await meter.admit('shared',b,task);
+  await meter.observe(task,{input:7,output:0,cacheRead:0,cacheWrite:0},false);
+  clock += 2*hour;
+  await meter.plan({source:'claude-sdk/get_usage',available:true,observedAt:stamp(clock),
+    windows:[sample('five_hour',start+6*hour)]});
+  await meter.observe(task,{input:10,output:0,cacheRead:0,cacheWrite:0},true);
+  await meter.finish(task);
+  const activity = meter.activity('shared',b);
+  assert.equal(activity.session?.tokens,3);
+  assert.equal(activity.week?.tokens,10);
+  assert.equal(activity.week?.usedPercent,null);
+  assert.equal(meter.activity('shared',c).week?.tokens,0);
+  const ultra = new QuotaStore(root,{...owner,verifiedUltra:true,windows:{week:{planTokens:300}}},()=>clock);
+  await ultra.load();
+  assert.equal(ultra.activity('shared',b).session,null);
+  assert.equal(ultra.activity('shared',b).week?.usedPercent,10);
+});
 const task = (): TaskInput => ({ id: randomUUID(), sessionId: randomUUID(), projectId, engine: 'claude', prompt: 'Usage protocol fixture, not inference', model: 'fixture', mode: 'develop', workerNodeId: b });
 
 test('three allocations are independent; reset retains history and uses a cycle precondition', async t => {

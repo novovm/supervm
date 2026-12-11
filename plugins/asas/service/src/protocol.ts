@@ -22,6 +22,10 @@ const ShareWindow = z.object({
 export const AcodeShare = z.object({
   observedAt: z.string().datetime(), session: ShareWindow, week: ShareWindow,
 }).strict();
+const periodActivity = z.object({tokens: z.number().int().nonnegative().safe(), resetsAt: z.string().datetime(),
+  usedPercent: z.number().min(0).max(100).nullable()}).strict().nullable();
+export const AcodeActivity = z.object({session: periodActivity, week: periodActivity, verifiedUltra: z.boolean()}).strict();
+export type AcodeActivity = z.infer<typeof AcodeActivity>;
 export type AcodeShare = z.infer<typeof AcodeShare>;
 export const OwnQuota = z.object({ engine: z.literal('claude'), unit: z.literal('tokens'), cycleId: z.string().uuid().nullable(),
   limitTokens: z.number().int().nonnegative().safe().nullable(), usedTokens: z.number().int().nonnegative().safe(),

@@ -10,10 +10,10 @@ const entitlement = z.object({ planTokens: count.positive(), resetAnchor: z.stri
 const device = z.object({
   peerId: z.string().min(1).max(200), nodeId: NodeId,
 }).strict();
-const windows = z.object({ session: entitlement, week: entitlement }).strict().optional();
+const windows = z.object({ session: entitlement.optional(), week: entitlement }).strict().optional();
 export const AcodeAllowance = z.union([
-  device.extend({ windows }),
-  z.object({ devices: z.array(device).min(1).max(3).refine(rows =>
+  device.extend({ windows, verifiedUltra: z.literal(true).optional() }),
+  z.object({ verifiedUltra: z.literal(true).optional(), devices: z.array(device).min(1).max(3).refine(rows =>
     new Set(rows.map(row => row.nodeId)).size === rows.length, 'Duplicate Acode device'), windows }).strict(),
 ]);
 export type AcodeAllowance = z.infer<typeof AcodeAllowance>;
@@ -63,13 +63,14 @@ export class QuotaStore {
     }
     state.workerNodes = nodes;
   }
-  private window(key: keyof typeof periods, now: number, entries: z.infer<typeof Entry>[]) {
-    const config = this.allowance!.windows![key];
-    const period = periods[key], anchor = this.state.resets?.[key]?.resetsAt ?? (config.resetAnchor && Date.parse(config.resetAnchor));
+  private window(key: keyof typeof periods, now: number, entries: z.infer<typeof Entry>[], usePolicy = true) {
+    if (key === 'session' && this.allowance?.verifiedUltra) return;
+    const config = usePolicy ? this.allowance?.windows?.[key] : undefined;
+    const period = periods[key], anchor = this.state.resets?.[key]?.resetsAt ?? (config?.resetAnchor && Date.parse(config.resetAnchor));
     if (typeof anchor !== 'number') return;
     const start = anchor + Math.floor((now - anchor) / period) * period;
     const end = start + period;
-    const limit = Math.floor(config.planTokens / 3);
+    const limit = config && Math.floor(config.planTokens / 3);
     let used = 0, unsettled = false;
     for (const entry of entries) {
       // Older archives only identify the last observation. Charge that receipt once.
@@ -78,8 +79,8 @@ export class QuotaStore {
       for (const charge of charges) if (charge.at >= start && charge.at < end) used += charge.tokens;
       if (!entry.active && !entry.final && updated >= start && updated < end) unsettled = true;
     }
-    return { exhausted: used >= limit, unsettled, receipt: {
-      usedPercent: limit === 0 ? 100 : Math.min(100, 100 * used / limit), resetsAt: new Date(end).toISOString(),
+    return { used, exhausted: limit !== undefined && used >= limit, unsettled, receipt: {
+      usedPercent: limit === undefined ? null : limit === 0 ? 100 : Math.min(100, 100 * used / limit), resetsAt: new Date(end).toISOString(),
     } };
   }
   private shareState(peerId: string, nodeId?: string) {
@@ -90,8 +91,20 @@ export class QuotaStore {
   }
   share(peerId: string, nodeId?: string) {
     const state = this.shareState(peerId, nodeId);
-    if (!state?.session || !state.week || state.session.unsettled || state.week.unsettled) return;
+    if (!state?.session || !state.week || state.session.unsettled || state.week.unsettled ||
+        state.session.receipt.usedPercent === null || state.week.receipt.usedPercent === null) return;
     return { session: state.session.receipt, week: state.week.receipt, observedAt: state.observedAt };
+  }
+  activity(peerId: string, nodeId?: string) {
+    const entries = this.state.entries.filter(entry => entry.peerId === peerId && entry.nodeId === (nodeId ?? null));
+    const now = this.now();
+    const read = (key: keyof typeof periods) => {
+      const value = this.window(key, now, entries, !!this.hasDevice(peerId,nodeId));
+      if (!value) return null;
+      return {tokens: value.used, resetsAt: value.receipt.resetsAt,
+        usedPercent: this.hasDevice(peerId,nodeId) && !value.unsettled ? value.receipt.usedPercent : null};
+    };
+    return {session: read('session'), week: read('week'), verifiedUltra: this.allowance?.verifiedUltra === true};
   }
   assertShare(peerId: string, nodeId?: string, admitting = false) {
     if (!this.hasDevice(peerId, nodeId)) return;
