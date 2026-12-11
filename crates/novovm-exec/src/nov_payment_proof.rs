@@ -4,7 +4,9 @@ use anyhow::{ensure, Context, Result};
 use novovm_protocol::native_query::MAX_ARCHIVE_PROOF_BYTES;
 use sha2::{Digest, Sha256};
 
+mod k13;
 mod wallet;
+pub use k13::NovK13WalletApproval;
 pub use wallet::{NovWalletInputPath, NovWalletPathBranch, NovWalletProofWitness};
 
 const SEMANTIC: &[u8] = b"compute.zk.nov_payment_verify_v1";
@@ -37,16 +39,24 @@ pub struct NovPaymentProofSession {
     runtime: AoemExecSession,
     sequence: u64,
     batch_verification: bool,
+    k13_available: bool,
+    k13_prover: bool,
+    k13_runtime: std::sync::Arc<crate::AoemDyn>,
+    k13_signature: Option<crate::pq_signature::OwnedMldsaVerifier>,
 }
 
 impl NovPaymentProofSession {
     pub fn new(facade: &AoemExecFacade) -> Result<Self> {
+        let capabilities = facade.capabilities_json().unwrap_or_default();
         Ok(Self {
             runtime: facade.create_session()?,
             sequence: 0,
-            batch_verification: facade.capabilities_json().is_ok_and(|capabilities| {
-                capabilities["compute_zk_nov_payment_verify_v1_batch"].as_bool() == Some(true)
-            }),
+            batch_verification: capabilities["compute_zk_nov_payment_verify_v1_batch"].as_bool() == Some(true),
+            k13_available: capabilities["compute_zk_nov_payment_k13_offline_v1"].as_bool() == Some(true),
+            k13_prover: capabilities["compute_zk_nov_payment_b2_wallet_release_status"].as_str()
+                == Some("aoem-nov-b2-k13-offline-v1"),
+            k13_runtime: std::sync::Arc::clone(&facade.dynlib),
+            k13_signature: None,
         })
     }
 

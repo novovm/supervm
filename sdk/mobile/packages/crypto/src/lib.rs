@@ -75,4 +75,11 @@ impl AoemCrypto {
         session.require_wallet_prover()?;
         Ok(session)
     }
+
+    /// Open the isolated k=13 wallet suite on the explicitly pinned AOEM library.
+    pub fn open_offline_k13_wallet_proof(&self) -> Result<NovPaymentProofSession> {
+        let session = NovPaymentProofSession::new(&self.facade)?;
+        session.require_k13_prover()?;
+        Ok(session)
+    }
 }
