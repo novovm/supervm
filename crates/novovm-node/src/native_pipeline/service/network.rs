@@ -616,8 +616,13 @@ impl Driver {
             let Ok(connection) = self.connected.try_recv() else {
                 break;
             };
-            let result = node.replace_bound_carrier_v1(connection.peer, connection.endpoint, now);
-            let accepted = result.is_ok();
+            let result = node.adopt_bound_carrier_if_needed(
+                connection.peer,
+                connection.endpoint,
+                now,
+                Duration::from_millis(self.config.fallback_after_ms),
+            );
+            let accepted = matches!(&result, Ok(true));
             if accepted {
                 self.views
                     .lock()
