@@ -706,18 +706,31 @@ impl Driver {
     pub fn report_snapshot(&self) -> impl Serialize + Send + use<> {
         use crate::native_pipeline::report::record;
         let resources = self.resources.snapshot();
-        let bound = self
+        let carrier_counts = self
             .views
             .try_lock()
             .map(|views| {
                 if self.closed || self.finished {
-                    0
+                    (0, 0)
                 } else {
-                    views.iter().filter(|view| view.bound).count()
+                    let mut bound = 0;
+                    let mut tls = 0;
+                    for (view, use_tls) in views.iter().zip(&self.native_tls_peers) {
+                        bound += usize::from(view.bound);
+                        tls += usize::from(view.bound && *use_tls);
+                    }
+                    (bound, tls)
                 }
             })
             .ok();
-        record! { default: "native_novorudp", fallback: "iroh", installed_bound_peer_routes: bound,
+        let fallback = if self.config.native_tls_relay.is_some() {
+            "native_tls_relay_for_pinned_peers"
+        } else {
+            "iroh"
+        };
+        record! { default: "native_novorudp", fallback: fallback,
+            installed_bound_peer_routes: carrier_counts.map(|(bound, _)| bound),
+            installed_native_tls_relay_peer_routes: carrier_counts.map(|(_, tls)| tls),
             carrier_resources: record! {
                 effective_connection_limit: resources.connection_limit,
                 admission_rejections: resources.connection_admission_rejections,

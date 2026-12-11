@@ -62,7 +62,10 @@ fn validate_relay(config: &ProductRelayClientConfigV1) -> Result<()> {
             && endpoint.password().is_none()
             && endpoint.fragment().is_none()
             && !config.expected_relay_peer_id.is_empty()
-            && !matches!(config.tls_trust, ProductRelayTlsTrustV1::NodeKeyBoundEncrypted),
+            && !matches!(
+                config.tls_trust,
+                ProductRelayTlsTrustV1::NodeKeyBoundEncrypted
+            ),
         "native relay requires approved WSS port 443, a pinned relay identity and production TLS trust"
     );
     Ok(())
