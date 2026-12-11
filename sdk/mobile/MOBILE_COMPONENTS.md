@@ -42,6 +42,15 @@ their own end-to-end evidence. The Rust API is available to native Rust
 hosts. The Android JNI and iOS C/Swift entry points require integration
 through the existing application network owner.
 
+The retained object owner can call `NativeCarrierPump::resume` after a
+new native bound handshake. Both peers confirm the existing logical session
+and previous transport generation over the fresh authenticated carrier.
+The owner rechecks device and application authorization before installation.
+Live object jobs, receiver fragments, and bounded completion history remain
+with `NativeObjectLink`. ACKs from the old carrier are replaced with fresh
+snapshots of the receiver state. Durable business deduplication remains the
+responsibility of the existing application owner.
+
 On a UCA V2 chain, the Rust NOVONET component resolves a numeric destination
 with `uca::resolve_uca_application_route`. This uses the retained Iroh scope
 and the application's independently verified checkpoint, then returns a route

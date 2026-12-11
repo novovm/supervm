@@ -18,6 +18,10 @@ pub struct NativeObjectReceiver {
     objects: Reassembler,
 }
 impl NativeObjectReceiver {
+    pub(crate) fn feedback_objects(&self, peer: &str) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.objects.feedback_objects(peer)
+    }
+
     pub(crate) fn has_pending_peer(&self, peer: &str) -> bool {
         self.objects.has_pending_peer(peer)
     }

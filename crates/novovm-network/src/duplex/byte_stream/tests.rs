@@ -8,6 +8,10 @@ use crate::duplex::product_relay_daemon::{
 use std::{fs, path::PathBuf, sync::atomic::AtomicU64};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(feature = "tls-transport")]
+#[path = "tests/object_recovery.rs"]
+mod object_recovery;
+
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
 

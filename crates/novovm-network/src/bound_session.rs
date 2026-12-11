@@ -146,6 +146,37 @@ pub async fn authenticate_bound_session(
     .await
 }
 
+/// Agreement by both device owners to continue one retained object session
+/// over this exact, freshly authenticated carrier.
+pub struct AuthenticatedObjectContinuityV1 {
+    pub(crate) logical_session: [u8; 16],
+    pub(crate) previous_physical_session: [u8; 16],
+    pub(crate) physical_session: [u8; 16],
+}
+
+pub async fn confirm_object_continuity_v1(
+    stream: &mut CarrierStreamV1<'_>,
+    channel: &BoundSecureChannelV1,
+    logical_session: [u8; 16],
+    previous_physical_session: [u8; 16],
+) -> anyhow::Result<AuthenticatedObjectContinuityV1> {
+    channel.verify_transport_binding(&stream.binding()?)?;
+    let mut message = [0; 40];
+    message[..8].copy_from_slice(b"NVORES01");
+    message[8..24].copy_from_slice(&logical_session);
+    message[24..].copy_from_slice(&previous_physical_session);
+    stream.write_frame(&message).await?;
+    anyhow::ensure!(
+        stream.read_frame().await? == message,
+        "peer did not confirm the retained object session"
+    );
+    Ok(AuthenticatedObjectContinuityV1 {
+        logical_session,
+        previous_physical_session,
+        physical_session: channel.session_id(),
+    })
+}
+
 /// Observe completed steps without inspecting plaintext, pins, addresses,
 /// digests or keys. The synchronous observer must be fast and nonblocking; use
 /// a bounded try-send if forwarding events. Its error is terminal, including at

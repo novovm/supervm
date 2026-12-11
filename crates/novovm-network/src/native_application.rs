@@ -501,7 +501,7 @@ impl NativeApplicationClientV1 {
         ensure!(
             !self.failed
                 && self.binding.peer.is_current()
-                && link.session_id(self.peer) == Some(self.binding.session)
+                && link.application_session_id(self.peer) == Some(self.binding.session)
                 && link.peer_id(self.peer)? == self.binding.peer.id,
             "application response session retired"
         );

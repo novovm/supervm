@@ -192,6 +192,15 @@ pub struct Reassembler {
 }
 
 impl Reassembler {
+    pub(crate) fn feedback_objects(&self, peer: &str) -> impl Iterator<Item = Hash> + '_ {
+        let start = (peer.to_owned(), [0; 32]);
+        let end = (peer.to_owned(), [u8::MAX; 32]);
+        self.entries
+            .range(start.clone()..=end.clone())
+            .map(|((_, id), _)| *id)
+            .chain(self.completed.range(start..=end).map(|((_, id), _)| *id))
+    }
+
     pub(crate) fn has_pending_peer(&self, peer: &str) -> bool {
         self.entries.keys().any(|(id, _)| id == peer)
     }

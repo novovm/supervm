@@ -220,6 +220,7 @@ pub struct NativeObjectLink {
     // One application sequence owner per authenticated peer/stream. Bounded by
     // the existing peer and lane counts; not an admission/entitlement registry.
     application_owners: BTreeMap<(usize, u64, NativeApplicationRole), [u8; 16]>,
+    retained_sessions: BTreeMap<usize, [u8; 16]>,
     session_validity: BTreeMap<usize, ([u8; 16], NativeSessionValidity)>,
     diagnostics: Option<Arc<NativeTransferDiagnosticsV1>>,
 }
@@ -295,6 +296,7 @@ impl NativeObjectLink {
             epoch: 0,
             policy,
             application_owners: BTreeMap::new(),
+            retained_sessions: BTreeMap::new(),
             session_validity: BTreeMap::new(),
             diagnostics: None,
         })
@@ -338,6 +340,50 @@ impl NativeObjectLink {
             now,
             64,
         )
+    }
+
+    /// Continue an existing logical session across a fresh, independently
+    /// authenticated carrier. Both owners must opt in for the same retained
+    /// logical session. The caller must validate the current identity, grant,
+    /// application scope and continuity before the old carrier is replaced.
+    #[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
+    pub fn resume_bound_carrier_v1(
+        &mut self,
+        peer: usize,
+        continuity: crate::bound_session::AuthenticatedObjectContinuityV1,
+        replacement: NativeEndpoint,
+        now: Instant,
+        authorize_continuity: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            self.application_session_id(peer) == Some(continuity.logical_session)
+                && self.session_id(peer) == Some(continuity.previous_physical_session)
+                && replacement.session_id(0) == Some(continuity.physical_session),
+            "recovering carrier does not match the live logical session and generation"
+        );
+        replacement.validate_bound_carriers_v1(&self.streams)?;
+        authorize_continuity()?;
+        let identity = self.endpoint.peer_id(peer)?.to_owned();
+        let change = self
+            .endpoint
+            .replace_bound_carrier_v1(peer, replacement, now)?
+            .context("carrier recovery requires a previous authenticated session")?;
+        self.retained_sessions.insert(peer, continuity.logical_session);
+        for lane in self.lanes.values_mut() {
+            lane.feedback.retain(|(index, _)| *index != peer);
+            lane.queued.retain(|(index, _)| *index != peer);
+            lane.pending_feedback.retain(|(index, _), _| *index != peer);
+            let objects = lane.receiver.feedback_objects(&identity).collect::<Vec<_>>();
+            for id in objects {
+                lane.requeue_feedback(peer, id);
+            }
+        }
+        for ((index, _, _), sender) in &mut self.jobs {
+            if *index == peer {
+                sender.rebind_carrier(change.current, now);
+            }
+        }
+        Ok(())
     }
     /// Probe the retained, configured UDP route without retiring the carrier.
     /// Only the original fresh UDP handshake can activate the recovered route.
@@ -409,6 +455,10 @@ impl NativeObjectLink {
     pub fn session_id(&self, peer: usize) -> Option<[u8; 16]> {
         self.endpoint.session_id(peer)
     }
+    pub fn application_session_id(&self, peer: usize) -> Option<[u8; 16]> {
+        self.session_id(peer)
+            .map(|session| self.retained_sessions.get(&peer).copied().unwrap_or(session))
+    }
     /// Actual active route only, not a claimed advertised address.
     pub fn peer_route(&self, peer: usize) -> Result<super::carrier::NativeRoute> {
         self.endpoint.peer_route(peer)
@@ -475,6 +525,7 @@ impl NativeObjectLink {
                 validity.invalidate();
             }
             self.application_owners.retain(|(p, _, _), _| *p != peer);
+            self.retained_sessions.remove(&peer);
             for lane in self.lanes.values_mut() {
                 lane.receiver.retire_authenticated_peer(&identity);
                 lane.peers.remove(&peer);
@@ -485,7 +536,7 @@ impl NativeObjectLink {
         Ok(retired)
     }
     pub fn session_validity(&mut self, peer: usize) -> Result<NativeSessionValidity> {
-        let session = self.session_id(peer).context("peer not authenticated")?;
+        let session = self.application_session_id(peer).context("peer not authenticated")?;
         let entry = self
             .session_validity
             .entry(peer)
@@ -513,7 +564,7 @@ impl NativeObjectLink {
             "application lane/domain mismatch"
         );
         let session = self
-            .session_id(peer)
+            .application_session_id(peer)
             .context("application peer not authenticated")?;
         ensure!(
             self.application_owners.get(&(peer, stream, role)) != Some(&session),
@@ -760,6 +811,7 @@ impl NativeObjectLink {
             ..Default::default()
         };
         for change in &report.session_changes {
+            self.retained_sessions.remove(&change.peer);
             if let Some((_, validity)) = self.session_validity.remove(&change.peer) {
                 validity.invalidate();
             }

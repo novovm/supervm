@@ -4,12 +4,14 @@ use super::{
     carrier::{NativeCarrierIoFailure, NativeDatagramIo, NativeRoute, VerifiedCarrierRoute},
     datagram::MAX_DATAGRAM_BYTES,
     endpoint::NativeEndpoint,
+    object_link::NativeObjectLink,
 };
 use crate::{
+    bound_session::confirm_object_continuity_v1,
     carrier_stream::{CarrierReadHalfV1, CarrierStreamV1, CarrierWriteHalfV1},
     transport_binding::BoundSecureChannelV1,
 };
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use std::{
     future::{poll_fn, Future},
     io,
@@ -222,6 +224,25 @@ impl<'a> NativeCarrierPump<'a> {
         streams: Vec<u64>,
     ) -> Result<(NativeEndpoint, Self)> {
         Self::attach_mode(stream, channel, streams, false)
+    }
+
+    /// Complete the authenticated handoff using the existing object owner.
+    /// The transport driver can call this after a physical path failure;
+    /// application adapters and object jobs remain attached to that owner.
+    pub async fn resume(
+        stream: &'a mut CarrierStreamV1<'_>,
+        channel: BoundSecureChannelV1,
+        streams: Vec<u64>,
+        link: &mut NativeObjectLink,
+        peer: usize,
+        authorize_continuity: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
+        let logical = link.application_session_id(peer).context("missing logical session")?;
+        let physical = link.session_id(peer).context("missing physical session")?;
+        let proof = confirm_object_continuity_v1(stream, &channel, logical, physical).await?;
+        let (endpoint, pump) = Self::attach(stream, channel, streams)?;
+        link.resume_bound_carrier_v1(peer, proof, endpoint, std::time::Instant::now(), authorize_continuity)?;
+        Ok(pump)
     }
 
     /// Called after explicit native service selection. The channel must prove

@@ -7,6 +7,7 @@ use anyhow::Result;
 use novovm_network::product_service_lease::request_mailbox_multiplex_v6;
 
 pub use novovm_network::{
+    bound_session::{confirm_object_continuity_v1, AuthenticatedObjectContinuityV1},
     carrier_stream::{CarrierMultiplexV1, CarrierStreamV1},
     duplex::{
         byte_stream::{RelayByteStreamCompletionV1, RelayByteStreamControlV1, RelayByteStreamV1},
@@ -19,6 +20,7 @@ pub use novovm_network::{
         ApplicationFutureV1, AuthenticatedApplicationPeerV1, NativeApplicationClientV1,
         NativeApplicationDispatcherV1, NativeApplicationHandlerV1, NativeApplicationRouteV1,
     },
+    novorudp::{carrier_io::NativeCarrierPump, object_link::NativeObjectLink},
     product_overlay::TransportIdentity,
     tls_transport::{TlsControlV1, TlsScopeV1, TlsStreamV1},
 };

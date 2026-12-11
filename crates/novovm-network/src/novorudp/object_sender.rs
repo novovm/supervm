@@ -71,6 +71,7 @@ pub struct NativeObjectSender {
     retry_tail_end: Option<u64>,
     repair_turn: bool,
     pending: Option<PendingSend>,
+    awaiting_resume_snapshot: bool,
     last_plan: Option<NovoRudpRepairPlan>,
     last_missing: Option<u64>,
     retry_pending: bool,
@@ -131,6 +132,7 @@ impl NativeObjectSender {
             retry_tail_end: None,
             repair_turn: false,
             pending: None,
+            awaiting_resume_snapshot: false,
             last_plan: None,
             last_missing: None,
             retry_pending: false,
@@ -184,6 +186,33 @@ impl NativeObjectSender {
             self.last_plan = None;
         }
     }
+    pub(crate) fn rebind_carrier(&mut self, session: [u8; 16], now: Instant) {
+        if self.terminal != ObjectSendState::Sending {
+            return;
+        }
+        self.session = session;
+        self.pending = None;
+        self.repair = None;
+        self.last_plan = None;
+        self.repair_floor = 0;
+        self.retry_tail_end = None;
+        self.retry_pending = false;
+        self.repair_feedback_deadline = None;
+        self.copy = 0;
+        self.attempts = 0;
+        self.deferred_batch_sent = 0;
+        self.next_send = now;
+        self.feedback_deadline = now;
+        self.awaiting_resume_snapshot = self.last_missing.is_some();
+        // Use fresh authenticated feedback to drive every gap, including the
+        // unsent tail. Without any recorded ACK, keep the original initial
+        // prefix semantics because the receiver may never have seen this ID.
+        self.initial = if self.awaiting_resume_snapshot {
+            self.body.frame_count()
+        } else {
+            0
+        };
+    }
     pub(crate) fn cancel(&mut self) {
         if self.terminal == ObjectSendState::Sending {
             self.terminal = ObjectSendState::Cancelled;
@@ -217,11 +246,20 @@ impl NativeObjectSender {
             self.body.id(),
             self.body.frame_count() as u64,
         )?;
+        if self.awaiting_resume_snapshot {
+            ensure!(
+                self.last_missing.is_some_and(|missing| ack.missing_count <= missing),
+                "recovered receiver snapshot regressed confirmed progress"
+            );
+        }
         let progress = self
             .last_missing
             .is_none_or(|previous| ack.missing_count < previous);
         let decision =
             sender_repair_decision_from_ack(&mut self.state, &ack, &self.config, &self.pacing);
+        if !matches!(decision, NovoRudpSenderRepairDecision::StaleAck { .. }) {
+            self.awaiting_resume_snapshot = false;
+        }
         match &decision {
             NovoRudpSenderRepairDecision::StaleAck { .. } => return Ok(decision),
             NovoRudpSenderRepairDecision::ReceiverDone => {
@@ -338,6 +376,9 @@ impl NativeObjectSender {
         }
         if now >= self.deadline {
             self.terminal = ObjectSendState::Expired;
+            return Ok(0);
+        }
+        if self.awaiting_resume_snapshot {
             return Ok(0);
         }
         if now < self.next_send {
