@@ -56,6 +56,8 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use zeroize::Zeroizing;
 
+pub mod resident_objects;
+
 pub const TLS_MAX_FRAME_V1: usize = 16 * 1024;
 pub const TLS_MAX_CONNECTIONS_V1: usize = 4;
 const CHECK_INTERVAL: Duration = Duration::from_millis(20);

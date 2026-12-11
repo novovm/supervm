@@ -92,6 +92,17 @@ struct Failure {
     kind: io::ErrorKind,
     reason: &'static str,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("authorized relay paths unavailable")]
+struct RelayPathsUnavailableV1;
+
+#[cfg(feature = "tls-transport")]
+pub(crate) fn relay_paths_unavailable(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|cause| {
+        cause.get_ref().is_some_and(|source| source.is::<RelayPathsUnavailableV1>())
+    })
+}
 impl Failure {
     fn protocol(reason: &'static str) -> Self {
         Self {
@@ -109,6 +120,12 @@ impl Failure {
         Self {
             kind: io::ErrorKind::ConnectionReset,
             reason: "relay disconnected before authenticated stream completion",
+        }
+    }
+    fn endpoints_unavailable() -> Self {
+        Self {
+            kind: io::ErrorKind::ConnectionRefused,
+            reason: "authorized relay paths unavailable",
         }
     }
     fn from_pipeline(error: anyhow::Error) -> Self {
@@ -131,6 +148,9 @@ impl Failure {
         }
     }
     fn error(self) -> io::Error {
+        if self.kind == io::ErrorKind::ConnectionRefused {
+            return io::Error::new(self.kind, RelayPathsUnavailableV1);
+        }
         io::Error::new(self.kind, self.reason)
     }
 }
@@ -684,8 +704,7 @@ fn run_worker(
             Err(_) => return Err(Failure::protocol("relay byte-stream connection failed")),
         }
     }
-    let (client, relay_id) =
-        selected.ok_or(Failure::protocol("authorized relay paths unavailable"))?;
+    let (client, relay_id) = selected.ok_or_else(Failure::endpoints_unavailable)?;
     shared.check_worker()?;
     let mut relay = client
         .into_pipeline()

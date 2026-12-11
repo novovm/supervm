@@ -1,4 +1,5 @@
 use super::*;
+use crate::tls_transport::resident_objects::NativeRelayObjectRouteV1;
 use crate::{
     bound_session::authenticate_bound_session,
     carrier_stream::CarrierStreamV1,
@@ -215,5 +216,245 @@ async fn acknowledged_object_resumes_across_real_relays_without_duplicate_delive
     assert_eq!(before + after, body.frame_count());
     assert!(receiver.poll_complete(1, Instant::now(), 1)?.is_none());
     eprintln!("native relay object recovery: bytes={}, primary_fragments={before}, repair_fragments={after}, presentations=1", bytes.len());
+    Ok(())
+}
+
+#[tokio::test]
+async fn resident_driver_resumes_after_primary_relay_loss() -> Result<()> {
+    exercise_resident_driver(Cut::AfterAck).await
+}
+
+#[tokio::test]
+async fn resident_driver_rejects_revoked_grant_at_replacement_adoption() -> Result<()> {
+    exercise_resident_driver(Cut::AfterAckWithRevocation).await
+}
+
+#[tokio::test]
+async fn resident_driver_recovers_object_without_an_ack() -> Result<()> {
+    exercise_resident_driver(Cut::BeforeSend).await
+}
+
+#[tokio::test]
+async fn resident_driver_recovers_lost_completion_without_presenting_again() -> Result<()> {
+    exercise_resident_driver(Cut::AtPresentation).await
+}
+
+#[tokio::test]
+async fn unavailable_relay_is_distinct_from_an_authorization_error() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let mut primary = RelayFixture::start();
+    primary.stop();
+    let result = RelayByteStreamV1::connect_authorized(
+        TransportIdentity::from_bytes(&[31; 32]),
+        vec![primary.config.clone()],
+        TransportIdentity::from_bytes(&[32; 32])
+            .public_key()
+            .to_vec(),
+        true,
+        control(
+            Instant::now() + Duration::from_secs(3),
+            Arc::new(AtomicBool::new(false)),
+        ),
+    )
+    .await;
+    let error = result.err().expect("unavailable relay connected");
+    assert!(relay_paths_unavailable(&error));
+    assert!(!relay_paths_unavailable(
+        &io::Error::from(io::ErrorKind::ConnectionRefused).into()
+    ));
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    AfterAck,
+    AfterAckWithRevocation,
+    BeforeSend,
+    AtPresentation,
+}
+
+async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
+    use std::task::{Poll, Waker};
+
+    let _serial = SERIAL.lock().await;
+    let mut primary = RelayFixture::start();
+    let secondary = RelayFixture::start_with_identity(0x48);
+    let candidates = vec![primary.config.clone(), secondary.config.clone()];
+    let deadline = Instant::now() + OBJECT_TTL;
+    let a = TlsScopeV1::new(TlsControlV1::new(deadline, || Ok(()))?)?;
+    let b = TlsScopeV1::new(TlsControlV1::new(deadline, || Ok(()))?)?;
+    let a_identity = TransportIdentity::from_bytes(&[31; 32]);
+    let b_identity = TransportIdentity::from_bytes(&[32; 32]);
+    let route =
+        |identity, remote_device_key, remote_endpoint_key, initiator| NativeRelayObjectRouteV1 {
+            identity,
+            remote_device_key,
+            remote_endpoint_key,
+            initiator,
+            deadline,
+            candidates: candidates.clone(),
+            streams: vec![1],
+        };
+    let a_route = route(
+        a_identity.clone(),
+        b_identity.public_key().to_vec(),
+        b.endpoint_key(),
+        true,
+    );
+    let b_route = route(
+        b_identity,
+        a_identity.public_key().to_vec(),
+        a.endpoint_key(),
+        false,
+    );
+    let primary_id = primary.config.expected_relay_peer_id.clone();
+    let secondary_id = secondary.config.expected_relay_peer_id.clone();
+    let bytes = vec![0xa4; MAX_OBJECT / 2];
+    let body = Arc::new(OutgoingMessage::with_profile(
+        [1; 32],
+        bytes.clone(),
+        MAX_OBJECT,
+        FragmentProfile::NativeUdpV2,
+    )?);
+    let id = body.id();
+    let (cut, observed) = oneshot::channel();
+    let cut = std::sync::Mutex::new(Some(cut));
+    let signal_cut = || {
+        if let Some(cut) = cut.lock().unwrap().take() {
+            cut.send(()).unwrap();
+        }
+    };
+    let mut sent_on = None;
+    let completed = std::sync::Mutex::new(None::<Option<Waker>>);
+    let initial_receiver = AtomicBool::new(false);
+    let initial_sender_waker = std::sync::Mutex::new(None::<Waker>);
+    let mut authenticated_generations = Vec::new();
+    let revoked = AtomicBool::new(false);
+    let a_run = a.run_native_relay_objects(
+        a_route,
+        || Ok(()),
+        |channel| {
+            assert!(!authenticated_generations.contains(&channel.session_id()));
+            authenticated_generations.push(channel.session_id());
+            ensure!(
+                !revoked.load(Ordering::Acquire),
+                "device grant revoked before carrier adoption"
+            );
+            Ok(())
+        },
+        link,
+        |link, relay, cx| {
+            let now = Instant::now();
+            let logical = link.application_session_id(0);
+            if let Some(initial) = sent_on {
+                assert_eq!(logical, Some(initial));
+            } else {
+                assert_eq!(relay, primary_id);
+                assert!(link.try_send(0, 1, &body, now)?);
+                sent_on = logical;
+            }
+            if relay == primary_id && cut_at == Cut::BeforeSend {
+                if initial_receiver.load(Ordering::Acquire) {
+                    signal_cut();
+                } else {
+                    *initial_sender_waker.lock().unwrap() = Some(cx.waker().clone());
+                }
+                return Poll::Pending;
+            }
+            let report = link.poll(now_ms().map_err(Failure::error)?, now, 1)?;
+            if report.ack_progress > 0
+                && relay == primary_id
+                && matches!(cut_at, Cut::AfterAck | Cut::AfterAckWithRevocation)
+            {
+                signal_cut();
+            }
+            if let Some(completion) = report.completed.into_iter().next() {
+                assert_eq!(relay, secondary_id);
+                assert_eq!(completion.state, ObjectSendState::Delivered);
+                assert_eq!(completion.body.id(), id);
+                if let Some(waker) = completed.lock().unwrap().replace(None).flatten() {
+                    waker.wake();
+                }
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Pending
+        },
+    );
+    let mut fragments = [0; 2];
+    let mut objects = 0;
+    let b_run = b.run_native_relay_objects(
+        b_route,
+        || Ok(()),
+        |_| Ok(()),
+        link,
+        |link, relay, cx| {
+            if !initial_receiver.swap(true, Ordering::AcqRel) {
+                if let Some(waker) = initial_sender_waker.lock().unwrap().take() {
+                    waker.wake();
+                }
+            }
+            if relay == primary_id && objects > 0 && cut_at == Cut::AtPresentation {
+                return Poll::Pending;
+            }
+            let now = Instant::now();
+            let report = link.poll(now_ms().map_err(Failure::error)?, now, 4)?;
+            fragments[usize::from(relay == secondary_id)] += report.accepted_fragments;
+            if relay == secondary_id {
+                assert_eq!(report.duplicate_fragments, 0);
+            }
+            let (object, hashing) = link.poll_complete_with_progress(1, now, 32)?;
+            if hashing || object.is_some() {
+                cx.waker().wake_by_ref();
+            }
+            if let Some(object) = object {
+                assert_eq!(
+                    relay,
+                    if cut_at == Cut::AtPresentation {
+                        &primary_id
+                    } else {
+                        &secondary_id
+                    }
+                );
+                assert_eq!(object.id, id);
+                assert_eq!(object.chunks.concat(), bytes);
+                objects += 1;
+                if cut_at == Cut::AtPresentation {
+                    signal_cut();
+                }
+            }
+            let mut state = completed.lock().unwrap();
+            if matches!(*state, Some(None)) {
+                assert_eq!(objects, 1);
+                return Poll::Ready(Ok(()));
+            }
+            *state = Some(Some(cx.waker().clone()));
+            Poll::Pending
+        },
+    );
+    let fail_primary = async {
+        observed.await?;
+        revoked.store(cut_at == Cut::AfterAckWithRevocation, Ordering::Release);
+        primary.stop();
+        Ok::<_, anyhow::Error>(())
+    };
+    let result = tokio::try_join!(a_run, b_run, fail_primary);
+    assert_eq!(authenticated_generations.len(), 2);
+    if cut_at == Cut::AfterAckWithRevocation {
+        let error = result.expect_err("revoked grant installed a replacement carrier");
+        assert!(error
+            .to_string()
+            .contains("device grant revoked before carrier adoption"));
+        assert_eq!(fragments[1], 0);
+        assert_eq!(objects, 0);
+        return Ok(());
+    }
+    result?;
+    match cut_at {
+        Cut::BeforeSend => assert_eq!(fragments[0], 0),
+        Cut::AtPresentation => assert_eq!(fragments[1], 0),
+        _ => assert!(fragments[0] > 0 && fragments[1] > 0),
+    }
+    assert_eq!(fragments.iter().sum::<usize>(), body.frame_count());
+    assert_eq!(objects, 1);
     Ok(())
 }

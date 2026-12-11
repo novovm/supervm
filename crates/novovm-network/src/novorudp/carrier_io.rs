@@ -237,11 +237,23 @@ impl<'a> NativeCarrierPump<'a> {
         peer: usize,
         authorize_continuity: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
+        Self::resume_authorized(stream, channel, streams, link, peer, |_| authorize_continuity()).await
+    }
+
+    pub(crate) async fn resume_authorized(
+        stream: &'a mut CarrierStreamV1<'_>,
+        channel: BoundSecureChannelV1,
+        streams: Vec<u64>,
+        link: &mut NativeObjectLink,
+        peer: usize,
+        authorize_continuity: impl FnOnce(&BoundSecureChannelV1) -> Result<()>,
+    ) -> Result<Self> {
         let logical = link.application_session_id(peer).context("missing logical session")?;
         let physical = link.session_id(peer).context("missing physical session")?;
         let proof = confirm_object_continuity_v1(stream, &channel, logical, physical).await?;
+        authorize_continuity(&channel)?;
         let (endpoint, pump) = Self::attach(stream, channel, streams)?;
-        link.resume_bound_carrier_v1(peer, proof, endpoint, std::time::Instant::now(), authorize_continuity)?;
+        link.resume_bound_carrier_v1(peer, proof, endpoint, std::time::Instant::now(), || Ok(()))?;
         Ok(pump)
     }
 

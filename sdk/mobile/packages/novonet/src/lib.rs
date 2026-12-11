@@ -22,7 +22,9 @@ pub use novovm_network::{
     },
     novorudp::{carrier_io::NativeCarrierPump, object_link::NativeObjectLink},
     product_overlay::TransportIdentity,
-    tls_transport::{TlsControlV1, TlsScopeV1, TlsStreamV1},
+    tls_transport::{
+        resident_objects::NativeRelayObjectRouteV1, TlsControlV1, TlsScopeV1, TlsStreamV1,
+    },
 };
 
 #[cfg(feature = "private-apfl-listener")]
@@ -35,6 +37,8 @@ pub use novovm_network::product_rendezvous_owned::{
 #[cfg(feature = "uca")]
 pub mod uca {
     use std::cell::RefCell;
+
+    use novovm_network::transport_binding::BoundSecureChannelV1;
 
     pub use novovm_network::{
         discovery_control::NativeLocatorDiscoveryV1, iroh_transport::IrohScopeV1,
@@ -72,6 +76,44 @@ pub mod uca {
                 )
             })
             .await
+    }
+
+    /// Use the installed finalized-state verifier when the retained relay
+    /// driver adopts a fresh carrier. The application can also enforce its
+    /// own grant or contact policy in the same adoption callback.
+    pub fn authorize_uca_relay_object_adoption(
+        authority: &mut InstalledUcaAuthority,
+        pins: (u64, [u8; 32], [u8; 32]),
+        local_uca: &str,
+        remote_uca: &str,
+        channel: &BoundSecureChannelV1,
+    ) -> anyhow::Result<()> {
+        let local = authority.resolve_uca_address(local_uca)?;
+        let remote = authority.resolve_uca_address(remote_uca)?;
+        anyhow::ensure!(
+            local.certified_height == remote.certified_height
+                && local.state_root == remote.state_root,
+            "UCA device grants must use the same finalized state"
+        );
+        anyhow::ensure!(
+            authority.permits_uca_directory_device(
+                pins,
+                local.position,
+                channel.local_identity_public_key()
+            )? && authority.permits_uca_directory_device(
+                pins,
+                remote.position,
+                channel.remote_identity_public_key()
+            )?,
+            "NOVONET carrier adoption requires both current UCA device grants"
+        );
+        let latest = authority.resolve_uca_address(remote_uca)?;
+        anyhow::ensure!(
+            latest.certified_height == remote.certified_height
+                && latest.state_root == remote.state_root,
+            "finalized UCA state changed during carrier adoption"
+        );
+        Ok(())
     }
 }
 

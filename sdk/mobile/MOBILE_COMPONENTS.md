@@ -51,6 +51,17 @@ with `NativeObjectLink`. ACKs from the old carrier are replaced with fresh
 snapshots of the receiver state. Durable business deduplication remains the
 responsibility of the existing application owner.
 
+`TlsScopeV1::run_native_relay_objects` runs the retained object owner and the
+same application poller through native relay loss. Its authorized route
+contains the original device and endpoint pins, the relay candidates and
+an overall deadline. Hosts supply a live cancellation/authorization check
+and an adoption check on each fresh bound channel. UCA hosts can reuse
+`uca::authorize_uca_relay_object_adoption` to check the two device grants
+against the installed verifier's finalized state, alongside application
+authorization. During recovery the driver retries classified carrier I/O
+failures and unavailable relay paths. Authentication and authorization
+failures are returned to the owner.
+
 On a UCA V2 chain, the Rust NOVONET component resolves a numeric destination
 with `uca::resolve_uca_application_route`. This uses the retained Iroh scope
 and the application's independently verified checkpoint, then returns a route
