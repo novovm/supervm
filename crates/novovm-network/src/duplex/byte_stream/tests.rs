@@ -695,9 +695,23 @@ async fn outbound_peers_can_reconnect_through_an_independent_tls_relay() {
     drop((left, right));
     first_workers.failed().await;
 
-    // Both caller-owned endpoints reconnect through a separately pinned relay
-    // while retaining their original end-to-end identities and deadline.
-    let (mut left, mut right, _workers) = pair(&secondary, deadline, revoked).await;
+    // Both endpoints reopen with the same candidate order. The owner, not
+    // the test, skips the unavailable relay before authenticating the stream.
+    let candidates = vec![primary.config.clone(), secondary.config.clone()];
+    let a = TransportIdentity::from_bytes(&[31; 32]);
+    let b = TransportIdentity::from_bytes(&[32; 32]);
+    let (a_key, b_key) = (a.public_key().to_vec(), b.public_key().to_vec());
+    let ((mut left, left_relay), (mut right, right_relay)) = tokio::try_join!(
+        RelayByteStreamV1::connect_authorized(
+            a, candidates.clone(), b_key, true, control(deadline, revoked.clone()),
+        ),
+        RelayByteStreamV1::connect_authorized(
+            b, candidates, a_key, false, control(deadline, revoked),
+        ),
+    ).unwrap();
+    assert_eq!(left_relay, secondary.config.expected_relay_peer_id);
+    assert_eq!(right_relay, left_relay);
+    let _workers = Workers(vec![left.completion(), right.completion()]);
     left.write_all(b"forward").await.unwrap();
     right.write_all(b"reverse").await.unwrap();
     let mut forward = [0; 7];
@@ -706,6 +720,26 @@ async fn outbound_peers_can_reconnect_through_an_independent_tls_relay() {
     left.read_exact(&mut reverse).await.unwrap();
     assert_eq!(&forward, b"forward");
     assert_eq!(&reverse, b"reverse");
+}
+
+#[tokio::test]
+async fn authenticated_relay_pin_mismatch_does_not_try_an_alternate() {
+    let _serial = SERIAL.lock().await;
+    let primary = RelayFixture::start();
+    let secondary = RelayFixture::start_with_identity(0x48);
+    let mut wrong_pin = primary.config.clone();
+    wrong_pin.expected_relay_peer_id = secondary.config.expected_relay_peer_id.clone();
+    let failure = RelayByteStreamV1::connect_authorized(
+        TransportIdentity::from_bytes(&[31; 32]),
+        vec![wrong_pin, secondary.config.clone()],
+        TransportIdentity::from_bytes(&[32; 32]).public_key().to_vec(),
+        true,
+        control(Instant::now() + Duration::from_secs(4), Arc::new(AtomicBool::new(false))),
+    )
+    .await;
+    assert!(matches!(failure, Err(error) if error.to_string() == "relay byte-stream connection failed"));
+    let report = secondary.wait_report(|_| true).await;
+    assert_eq!(report.relay_runtime.registered_session_total, 0);
 }
 
 #[tokio::test]

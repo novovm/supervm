@@ -75,6 +75,31 @@ pub struct ProductRelayClientConfigV1 {
     pub tls_trust: ProductRelayTlsTrustV1,
 }
 
+/// Unreachable before TLS, websocket upgrade, or peer authentication began.
+#[derive(Debug, thiserror::Error)]
+#[error("relay endpoint unavailable before authentication")]
+pub(super) struct ProductRelayEndpointUnavailableV1;
+
+fn relay_endpoint_error_v1(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<io::Error>().is_some_and(|cause| {
+        matches!(
+            cause.kind(),
+            io::ErrorKind::TimedOut
+                | io::ErrorKind::NotFound
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::AddrNotAvailable
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NetworkDown
+        )
+    }) {
+        error.context(ProductRelayEndpointUnavailableV1)
+    } else {
+        error
+    }
+}
+
 /// Runtime authorization/cancellation supplied by the product using this
 /// transport. The hook must be fast, nonblocking, and safe on any caller thread.
 /// It is checked before/after connection work and every socket IO for the
@@ -732,7 +757,8 @@ impl ProductRelayClientV1 {
             handshake_deadline,
             resolver_slots,
             resolver,
-        )?;
+        )
+        .map_err(|error| relay_endpoint_error_v1(error.into()))?;
         let tls_config = build_tls_config_v1(&config.tls_trust, addresses[0].ip())?;
         check_connect_control_v1(control.as_ref(), handshake_deadline)?;
         let read_timeout = Duration::from_millis(config.read_timeout_ms.max(1));
@@ -743,6 +769,7 @@ impl ProductRelayClientV1 {
             handshake_deadline,
             connect_tcp_controlled_v1,
         )
+        .map_err(relay_endpoint_error_v1)
         .with_context(|| format!("connect relay endpoint: {}", config.endpoint))?;
         check_connect_control_v1(control.as_ref(), handshake_deadline)?;
         // The post-authentication idle poll interval must not shorten TLS, HTTP

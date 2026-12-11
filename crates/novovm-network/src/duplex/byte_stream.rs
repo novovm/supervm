@@ -1,6 +1,6 @@
 //! One bounded, non-reconnecting byte stream over the existing duplex relay.
 //!
-//! The caller selects/authorizes exactly one relay and pins the remote transport
+//! The caller supplies ordered, authorized relay candidates and pins the remote transport
 //! identity. This owner reuses the relay pipeline, signed peer handshake and
 //! encrypted NovoRUDP Data/Done frames. It does not select routes, qualify a
 //! privacy path, or acknowledge application delivery. A TLS owner may consume
@@ -15,7 +15,7 @@ use super::{
     product_relay_client::{
         pipeline::{PipelineProgress, ProductRelayPipelineV1},
         ProductRelayClientConfigV1, ProductRelayClientControlV1, ProductRelayClientEventV1,
-        ProductRelayClientV1, ProductRelayTlsTrustV1,
+        ProductRelayClientV1, ProductRelayEndpointUnavailableV1, ProductRelayTlsTrustV1,
     },
     E2eSecureChannelV1, HandshakeReplayCacheV1, NodeHandshakeInitiatorV1, NodeHandshakeResponderV1,
     NovoRudpTransportFrameKindV0, NovoRudpTransportFrameV0, RelayForwardDispositionV1,
@@ -295,25 +295,36 @@ pub struct RelayByteStreamV1 {
 impl RelayByteStreamV1 {
     pub async fn connect(
         identity: TransportIdentity,
-        mut config: ProductRelayClientConfigV1,
+        config: ProductRelayClientConfigV1,
         remote_peer_key: Vec<u8>,
         initiator: bool,
         control: RelayByteStreamControlV1,
     ) -> Result<Self> {
+        Self::connect_authorized(identity, vec![config], remote_peer_key, initiator, control)
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    /// Open a new authenticated stream using the caller's authorized order.
+    /// Keep the successful relay first on subsequent opens if it is still
+    /// authorized. A replaced stream has a new session and cannot replay bytes.
+    pub async fn connect_authorized(
+        identity: TransportIdentity,
+        configs: Vec<ProductRelayClientConfigV1>,
+        remote_peer_key: Vec<u8>,
+        initiator: bool,
+        control: RelayByteStreamControlV1,
+    ) -> Result<(Self, String)> {
         control.check()?;
+        ensure!(!configs.is_empty(), "no authorized relay candidates");
         ensure!(
-            !matches!(
-                config.tls_trust,
-                ProductRelayTlsTrustV1::NodeKeyBoundEncrypted
-            ),
+            configs.iter().all(|config| !matches!(
+                config.tls_trust, ProductRelayTlsTrustV1::NodeKeyBoundEncrypted
+            )),
             "relay byte stream requires certificate validation"
         );
         validate_remote(&remote_peer_key, identity.public_key())?;
         let permit = Permit::acquire()?;
-        // The pipeline's existing wait uses this timeout. Clamping the private
-        // config copy keeps idle revocation checks bounded without altering the
-        // shared pipeline or resetting its existing absolute frame deadlines.
-        config.read_timeout_ms = 20;
         let shared = Arc::new(Shared {
             control,
             state: Mutex::new(State::default()),
@@ -337,7 +348,7 @@ impl RelayByteStreamV1 {
                     run_worker(
                         &worker_shared,
                         identity,
-                        config,
+                        configs,
                         remote_peer_key,
                         initiator,
                         &mut ready,
@@ -358,17 +369,14 @@ impl RelayByteStreamV1 {
             .worker
             .lock()
             .map_err(|_| anyhow::anyhow!("relay worker lock poisoned"))? = Some(worker);
-        if received.await.is_err() {
-            return Err(shared
-                .state()
-                .failure
+        let selected = received.await.map_err(|_| {
+            shared.state().failure
                 .unwrap_or(Failure::protocol("relay byte-stream setup failed"))
                 .error()
-                .into());
-        }
+        })?;
         shared.check()?;
         connecting.armed = false;
-        Ok(Self { shared })
+        Ok((Self { shared }, selected))
     }
     pub fn completion(&self) -> RelayByteStreamCompletionV1 {
         RelayByteStreamCompletionV1 {
@@ -622,10 +630,10 @@ impl ReceiveOrder {
 fn run_worker(
     shared: &Arc<Shared>,
     identity: TransportIdentity,
-    config: ProductRelayClientConfigV1,
+    configs: Vec<ProductRelayClientConfigV1>,
     remote_key: Vec<u8>,
     initiator: bool,
-    ready: &mut Option<oneshot::Sender<()>>,
+    ready: &mut Option<oneshot::Sender<String>>,
 ) -> WorkResult<()> {
     shared.check_worker()?;
     let weak = Arc::downgrade(shared);
@@ -633,10 +641,32 @@ fn run_worker(
         weak.upgrade()
             .ok_or_else(|| Failure::cancelled().error())?
             .check()
-    })
-    .with_connect_deadline(shared.control.deadline);
-    let client = ProductRelayClientV1::connect_with_control(&identity, &config, control)
-        .map_err(|_| Failure::protocol("relay byte-stream connection failed"))?;
+    });
+    let total = configs.len();
+    let mut selected = None;
+    for (index, mut config) in configs.into_iter().enumerate() {
+        shared.check_worker()?;
+        // Only DNS or TCP unavailability advances the candidate list. TLS, WebSocket,
+        // identity and authority errors remain terminal.
+        let now = Instant::now();
+        let remaining = shared.control.deadline.saturating_duration_since(now);
+        let attempt_deadline = now + remaining / u32::try_from(total - index).unwrap_or(u32::MAX);
+        config.read_timeout_ms = 20;
+        match ProductRelayClientV1::connect_with_control(
+            &identity,
+            &config,
+            control.clone().with_connect_deadline(attempt_deadline),
+        ) {
+            Ok(client) => {
+                selected = Some((client, config.expected_relay_peer_id));
+                break;
+            }
+            Err(error) if error.is::<ProductRelayEndpointUnavailableV1>() => continue,
+            Err(_) => return Err(Failure::protocol("relay byte-stream connection failed")),
+        }
+    }
+    let (client, relay_id) =
+        selected.ok_or(Failure::protocol("authorized relay paths unavailable"))?;
     shared.check_worker()?;
     let mut relay = client
         .into_pipeline()
@@ -825,7 +855,7 @@ fn run_worker(
         shared.check_worker()?;
         if channel.is_some() && handshake_admitted {
             if let Some(ready) = ready.take() {
-                if ready.send(()).is_err() {
+                if ready.send(relay_id.clone()).is_err() {
                     return Err(Failure::cancelled());
                 }
             }
