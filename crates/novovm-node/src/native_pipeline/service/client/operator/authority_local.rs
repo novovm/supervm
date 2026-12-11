@@ -193,40 +193,51 @@ impl AuthorityCarriers {
         let domain = domain.clone();
         self.tasks.block_on(runtime, async {
             tokio::time::timeout(budget, async {
+                let now = wall_ms()?;
+                let retained = self.queries.take().filter(|query| {
+                    query.locator.relay_public_key == validator
+                        && now < query.locator.expires_at_ms
+                        && query.matches(&query.locator, budget)
+                });
+                if let Some(mut query) = retained {
+                    record("authority-followed", format_args!("reuse_signed_validator_query"));
+                    match query.read(selector.clone()).await {
+                        Ok(head) => {
+                            query.observed_at = Instant::now();
+                            self.queries.replace(Some(query));
+                            return Ok(head);
+                        }
+                        Err(error) if query_carrier_unavailable(&error) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 let owner = self.discovery(|| discovery.carrier_config()).await?;
-                owner
+                let lookup_identity = identity.clone();
+                let lookup_validator = validator.clone();
+                let locator = owner
                     .with_continuous_service_v4(
                         || Ok(()),
                         move |scope| {
                             Box::pin(async move {
-                                let locator = discovery
-                                    .lookup_original_chain_carrier(scope, &identity, &validator)
-                                    .await?;
-                                ensure!(
-                                    locator.relay_public_key == validator && wall_ms()? < locator.expires_at_ms,
-                                    "signed validator locator expired or changed identity"
-                                );
-                                record("authority-followed", format_args!("verified_validator_locator"));
-                                let route = IrohServiceEndpointV1::from_record(&locator)?.address;
-                                let result = match read_carrier_head(
-                                    scope, &route, identity, &domain, &locator, &authority, selector,
-                                ).await {
-                                    Ok(result) => result,
-                                    Err(error) => {
-                                        record("authority-followed", format_args!("certified_grant_read_failed {error:#}"));
-                                        return Err(error);
-                                    }
-                                };
-                                ensure!(
-                                    wall_ms()? < locator.expires_at_ms,
-                                    "signed validator locator expired during grant read"
-                                );
-                                record("authority-followed", format_args!("verified_certified_carrier_grant"));
-                                Ok(result)
+                                discovery
+                                    .lookup_original_chain_carrier(scope, &lookup_identity, &lookup_validator)
+                                    .await
                             })
                         },
                     )
-                    .await
+                    .await?;
+                ensure!(
+                    locator.relay_public_key == validator && wall_ms()? < locator.expires_at_ms,
+                    "signed validator locator expired or changed identity"
+                );
+                record("authority-followed", format_args!("verified_validator_locator"));
+                let route = ReadRoute::pinned_validator(&locator)?;
+                let mut query = self.start_query(route, locator, identity, domain, authority);
+                let head = query.read(selector).await?;
+                query.observed_at = Instant::now();
+                self.queries.replace(Some(query));
+                record("authority-followed", format_args!("verified_certified_carrier_grant"));
+                Ok(head)
             })
             .await?
         })
