@@ -12,11 +12,13 @@ use crate::{
             NativeSendLimits, NativeSendPolicy,
         },
         object_sender::ObjectSendState,
+        send_durability::{NativeSendCheckpointV1, NativeSendDurabilityV1, NativeSendProgressV1},
         NovoRudpPacingProfile, NovoRudpWindowConfig,
     },
     tls_transport::{TlsControlV1, TlsScopeV1},
     transport_binding::BoundSecureChannelV1,
 };
+use anyhow::Context;
 
 async fn relay_pair<'a>(
     scopes: [&'a TlsScopeV1; 2],
@@ -210,6 +212,217 @@ impl NativeReceiveDurabilityV1 for DurableReceiveFixture {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredSendFixture {
+    scope: [u8; 32],
+    object: [u8; 32],
+    pending: Option<NativeSendCheckpointV1>,
+    delivered: bool,
+}
+
+struct DurableSendFixture {
+    path: std::path::PathBuf,
+    allow_done: Arc<AtomicBool>,
+    journal: Option<Arc<crate::product_service_file::ServiceLeaseFileV1>>,
+    last: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl DurableSendFixture {
+    fn new(path: std::path::PathBuf, allow_done: Arc<AtomicBool>) -> Self {
+        Self {
+            path,
+            allow_done,
+            journal: None,
+            last: Default::default(),
+        }
+    }
+    fn open(&mut self) -> Result<StoredSendFixture> {
+        use crate::product_service_file::ServiceLeaseFileV1;
+        if self.journal.is_none() {
+            let (journal, bytes) =
+                ServiceLeaseFileV1::open_existing(&self.path, zeroize::Zeroizing::new([93; 32]))?;
+            self.journal = Some(journal);
+            self.last = zeroize::Zeroizing::new(bytes);
+        }
+        Ok(serde_json::from_slice(&self.last)?)
+    }
+    fn store(&mut self, record: &StoredSendFixture) -> Result<()> {
+        use crate::product_service_file::{ServiceLeaseFileV1, ServiceLeasePersistenceV1};
+        let next = zeroize::Zeroizing::new(serde_json::to_vec(record)?);
+        if let Some(journal) = &self.journal {
+            journal.commit(&self.last, &next)?;
+        } else {
+            self.journal = Some(ServiceLeaseFileV1::create(
+                &self.path,
+                zeroize::Zeroizing::new([93; 32]),
+                &next,
+            )?);
+        }
+        self.last = next;
+        Ok(())
+    }
+}
+
+impl NativeSendDurabilityV1 for DurableSendFixture {
+    fn restore_pending(
+        &mut self,
+        scope: [u8; 32],
+        restore: &mut dyn FnMut(NativeSendCheckpointV1) -> Result<()>,
+    ) -> Result<()> {
+        if self.path.try_exists()? {
+            let record = self.open()?;
+            ensure!(record.scope == scope, "outbox fixture scope changed");
+            if let Some(pending) = record.pending {
+                restore(pending)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_enqueue(&mut self, scope: [u8; 32], record: &NativeSendCheckpointV1) -> Result<()> {
+        ensure!(
+            !self.path.try_exists()?,
+            "fixture outbox object already recorded"
+        );
+        self.store(&StoredSendFixture {
+            scope,
+            object: record.object,
+            pending: Some(serde_json::from_value(serde_json::to_value(record)?)?),
+            delivered: false,
+        })
+    }
+
+    fn commit_feedback(
+        &mut self,
+        scope: [u8; 32],
+        object: [u8; 32],
+        next: &NativeSendProgressV1,
+    ) -> Result<()> {
+        ensure!(
+            !next.done || self.allow_done.load(Ordering::Acquire),
+            "fixture outbound DONE fault"
+        );
+        let mut record = self.open()?;
+        ensure!(
+            record.scope == scope && record.object == object,
+            "fixture outbound ACK scope"
+        );
+        if next.done {
+            record.pending = None;
+            record.delivered = true;
+        } else {
+            let pending = record
+                .pending
+                .as_mut()
+                .context("pending outbox record required")?;
+            ensure!(
+                pending
+                    .progress
+                    .as_ref()
+                    .is_none_or(|old| old.missing >= next.missing),
+                "fixture outbound ACK regression"
+            );
+            pending.progress = Some(next.clone());
+        }
+        self.store(&record)
+    }
+
+    fn commit_cancel(&mut self, scope: [u8; 32], object: [u8; 32]) -> Result<()> {
+        let mut record = self.open()?;
+        ensure!(
+            record.scope == scope && record.object == object,
+            "fixture outbound cancellation scope"
+        );
+        record.pending = None;
+        self.store(&record)
+    }
+}
+
+#[test]
+fn durable_outbox_survives_forced_exit_before_send_and_after_done() -> Result<()> {
+    use std::{env, path::PathBuf, process::Command, thread};
+
+    const CHILD: &str = "NOVOVM_DURABLE_OUTBOX_CRASH_FIXTURE";
+    let body = OutgoingMessage::with_profile(
+        [1; 32],
+        vec![47; 1024],
+        MAX_OBJECT,
+        FragmentProfile::NativeUdpV2,
+    )?;
+    let scope = [18; 32];
+    let allow_done = || Arc::new(AtomicBool::new(true));
+    if let Some(path) = env::var_os(CHILD) {
+        let directory = PathBuf::from(path);
+        let mut store = DurableSendFixture::new(directory.join("outbox"), allow_done());
+        let staged = NativeSendCheckpointV1 {
+            object: body.id(),
+            logical_session: [2; 16],
+            body: body.body_bytes().to_vec(),
+            enqueued_unix_ms: 1000,
+            expires_unix_ms: 2000,
+            progress: None,
+        };
+        store.commit_enqueue(scope, &staged)?;
+        if directory.join("finish").is_file() {
+            store.commit_feedback(
+                scope,
+                body.id(),
+                &NativeSendProgressV1 {
+                    missing: 0,
+                    window: None,
+                    repair_ranges: vec![],
+                    done: true,
+                },
+            )?;
+        }
+        std::fs::write(directory.join("committed"), [])?;
+        loop {
+            thread::park();
+        }
+    }
+
+    for finished in [false, true] {
+        let directory = tempfile::tempdir()?;
+        if finished {
+            std::fs::write(directory.path().join("finish"), [])?;
+        }
+        let mut child = Command::new(env::current_exe()?)
+            .args(["--exact", "duplex::byte_stream::tests::object_recovery::durable_outbox_survives_forced_exit_before_send_and_after_done"])
+            .env(CHILD, directory.path())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !directory.path().join("committed").is_file() {
+            if child.try_wait()?.is_some() || Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("outbox fixture writer failed before durable commit");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        child.kill()?;
+        assert!(!child.wait()?.success());
+        let mut store = DurableSendFixture::new(directory.path().join("outbox"), allow_done());
+        let mut count = 0;
+        store.restore_pending(scope, &mut |record| {
+            count += 1;
+            assert_eq!(record.object, body.id());
+            assert_eq!(record.logical_session, [2; 16]);
+            assert_eq!(record.body, body.body_bytes());
+            let now = Instant::now();
+            assert!(record.remaining(999, now, Duration::from_secs(1)).is_err());
+            assert_eq!(record.remaining(2000, now, Duration::from_secs(1))?, None);
+            assert_eq!(
+                record.remaining(1500, now, Duration::from_secs(1))?,
+                Some(now + Duration::from_millis(500))
+            );
+            Ok(())
+        })?;
+        assert_eq!(count, usize::from(!finished));
+        assert_eq!(store.open()?.delivered, finished);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn durable_receive_withholds_ack_and_done_until_storage_commits() -> Result<()> {
     let _serial = SERIAL.lock().await;
@@ -225,9 +438,14 @@ async fn durable_receive_withholds_ack_and_done_until_storage_commits() -> Resul
         relay_pair([&a, &b], &identities, &[relay.config.clone()], deadline).await?;
     let (tx_endpoint, mut tx_pump) = NativeCarrierPump::attach(&mut tx, tx_channel, vec![1])?;
     let (rx_endpoint, mut rx_pump) = NativeCarrierPump::attach(&mut rx, rx_channel, vec![1])?;
-    let mut sender = link(tx_endpoint)?;
-    let (lanes, policy) = link_config();
     let directory = tempfile::tempdir()?;
+    let outbox_path = directory.path().join("outbox");
+    let allow_done = Arc::new(AtomicBool::new(false));
+    let mut sender = link(tx_endpoint)?.with_send_durability_v1(
+        1,
+        DurableSendFixture::new(outbox_path.clone(), allow_done.clone()),
+    )?;
+    let (lanes, policy) = link_config();
     let allow_checkpoint = Arc::new(AtomicBool::new(false));
     let allow_delivery = Arc::new(AtomicBool::new(false));
     let mut receiver = NativeObjectLink::new_with_receive_durability_v1(
@@ -249,7 +467,9 @@ async fn durable_receive_withholds_ack_and_done_until_storage_commits() -> Resul
         MAX_OBJECT,
         FragmentProfile::NativeUdpV2,
     )?);
+    let original_logical = sender.application_session_id(0).unwrap();
     assert!(sender.try_send(0, 1, &body, Instant::now())?);
+    assert!(outbox_path.is_file());
     let mut checkpoint_failed = false;
     let mut delivery_failed = false;
     let mut observed_ack = false;
@@ -305,6 +525,17 @@ async fn durable_receive_withholds_ack_and_done_until_storage_commits() -> Resul
     drop(sender);
     drop((tx_pump, rx_pump));
     drop((tx, rx));
+    {
+        let mut journal = DurableSendFixture::new(outbox_path.clone(), allow_done.clone());
+        let queued = journal
+            .open()?
+            .pending
+            .context("outbox lost pending object")?;
+        assert_eq!(queued.object, body.id());
+        assert_eq!(queued.logical_session, original_logical);
+        assert_eq!(queued.body, bytes);
+        assert!(!queued.progress.context("outbox lost ACK")?.done);
+    }
     let path = directory.path().join("custody");
     let committed = std::fs::read(&path)?;
     let (journal, record) = crate::product_service_file::ServiceLeaseFileV1::open_existing(
@@ -335,15 +566,36 @@ async fn durable_receive_withholds_ack_and_done_until_storage_commits() -> Resul
     )?;
     assert_eq!(reopened.pending_messages(1)?, 0);
     assert_eq!(reopened.reserved_bytes(1)?, 0);
-    let mut sender = link(tx_endpoint)?;
-    assert!(sender.try_send(0, 1, &body, Instant::now())?);
+    let mut sender = link(tx_endpoint)?.with_send_durability_v1(
+        1,
+        DurableSendFixture::new(outbox_path.clone(), allow_done.clone()),
+    )?;
+    assert_eq!(sender.outbound_usage(1)?, (1, bytes.len()));
+    assert_eq!(
+        sender.durable_send_origin_v1(0, 1, body.id()),
+        Some(original_logical)
+    );
+    let mut done_failed = false;
     tokio::time::timeout_at(deadline.into(), async {
         loop {
             let now = Instant::now();
             let wall = now_ms().map_err(Failure::error)?;
-            if let Some(done) = sender.poll(wall, now, 4)?.completed.first() {
-                assert_eq!(done.state, ObjectSendState::Delivered);
-                break Ok::<_, anyhow::Error>(());
+            match sender.poll(wall, now, 4) {
+                Ok(report) => {
+                    if let Some(done) = report.completed.first() {
+                        assert!(done_failed);
+                        assert_eq!(done.body.id(), body.id());
+                        assert_eq!(done.state, ObjectSendState::Delivered);
+                        break Ok::<_, anyhow::Error>(());
+                    }
+                }
+                Err(error) if format!("{error:#}").contains("fixture outbound DONE fault") => {
+                    assert!(!done_failed);
+                    assert_eq!(sender.outbound_usage(1)?, (1, bytes.len()));
+                    done_failed = true;
+                    allow_done.store(true, Ordering::Release);
+                }
+                Err(error) => return Err(error),
             }
             assert_eq!(reopened.poll(wall, now, 4)?.accepted_fragments, 0);
             assert_eq!(reopened.pending_messages(1)?, 0);
@@ -358,6 +610,151 @@ async fn durable_receive_withholds_ack_and_done_until_storage_commits() -> Resul
     .await??;
     drop(reopened);
     assert_eq!(std::fs::read(&path)?, committed);
+    assert_eq!(sender.outbound_usage(1)?, (0, 0));
+    drop(sender);
+    let mut journal = DurableSendFixture::new(outbox_path, allow_done);
+    let send_record = journal.open()?;
+    assert_eq!(send_record.object, body.id());
+    assert!(send_record.delivered);
+    assert!(send_record.pending.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn authenticated_outbox_reopen_repairs_only_missing_fragments() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let relay = RelayFixture::start();
+    let a = TlsScopeV1::new_continuous_v4(|| Ok(()))?;
+    let b = TlsScopeV1::new_continuous_v4(|| Ok(()))?;
+    let identities = [
+        TransportIdentity::from_bytes(&[31; 32]),
+        TransportIdentity::from_bytes(&[32; 32]),
+    ];
+    let directory = tempfile::tempdir()?;
+    let outbox = directory.path().join("outbox");
+    let enabled = || Arc::new(AtomicBool::new(true));
+    let receiver_store = || DurableReceiveFixture {
+        directory: directory.path().to_owned(),
+        checkpoint: None,
+        allow_checkpoint: enabled(),
+        allow_delivery: enabled(),
+    };
+    let bytes = vec![0x6d; MAX_OBJECT / 2];
+    let body = Arc::new(OutgoingMessage::with_profile(
+        [1; 32],
+        bytes.clone(),
+        MAX_OBJECT,
+        FragmentProfile::NativeUdpV2,
+    )?);
+    let deadline = Instant::now() + OBJECT_TTL;
+    let begin = || {
+        relay_pair(
+            [&a, &b],
+            &identities,
+            std::slice::from_ref(&relay.config),
+            deadline,
+        )
+    };
+
+    let logical = {
+        let ([(mut tx, tx_channel), (mut rx, rx_channel)], _) = begin().await?;
+        let (tx_endpoint, mut tx_pump) = NativeCarrierPump::attach(&mut tx, tx_channel, vec![1])?;
+        let (rx_endpoint, mut rx_pump) = NativeCarrierPump::attach(&mut rx, rx_channel, vec![1])?;
+        let mut sender = link(tx_endpoint)?
+            .with_send_durability_v1(1, DurableSendFixture::new(outbox.clone(), enabled()))?;
+        let (lanes, policy) = link_config();
+        let mut receiver = NativeObjectLink::new_with_receive_durability_v1(
+            rx_endpoint,
+            lanes,
+            policy,
+            1,
+            receiver_store(),
+        )?;
+        assert!(sender.try_send(0, 1, &body, Instant::now())?);
+        tokio::time::timeout_at(deadline.into(), async {
+            loop {
+                let now = Instant::now();
+                let wall = now_ms().map_err(Failure::error)?;
+                if sender.poll(wall, now, 1)?.ack_progress > 0 {
+                    break Ok::<_, anyhow::Error>(
+                        sender.durable_send_origin_v1(0, 1, body.id()).unwrap(),
+                    );
+                }
+                let _ = receiver.poll(wall, now, 1)?;
+                tokio::select! {
+                    result = tx_pump.progress() => result?,
+                    result = rx_pump.progress() => result?,
+                    _ = tokio::time::sleep(POLL_INTERVAL) => {},
+                }
+            }
+        })
+        .await??
+    };
+    let missing = {
+        let mut store = DurableSendFixture::new(outbox.clone(), enabled());
+        store
+            .open()?
+            .pending
+            .context("outbox lost partial object")?
+            .progress
+            .context("outbox lost partial ACK")?
+            .missing
+    };
+    assert!(missing > 0 && missing < body.frame_count() as u64);
+
+    let ([(mut tx, tx_channel), (mut rx, rx_channel)], _) = begin().await?;
+    let (tx_endpoint, mut tx_pump) = NativeCarrierPump::attach(&mut tx, tx_channel, vec![1])?;
+    let (rx_endpoint, mut rx_pump) = NativeCarrierPump::attach(&mut rx, rx_channel, vec![1])?;
+    let mut sender = link(tx_endpoint)?
+        .with_send_durability_v1(1, DurableSendFixture::new(outbox, enabled()))?;
+    let (lanes, policy) = link_config();
+    let mut receiver = NativeObjectLink::new_with_receive_durability_v1(
+        rx_endpoint,
+        lanes,
+        policy,
+        1,
+        receiver_store(),
+    )?;
+    assert_eq!(
+        sender.durable_send_origin_v1(0, 1, body.id()),
+        Some(logical)
+    );
+    assert_eq!(receiver.pending_messages(1)?, 1);
+    let mut accepted = 0;
+    let mut duplicates = 0;
+    tokio::time::timeout_at(deadline.into(), async {
+        loop {
+            let now = Instant::now();
+            let wall = now_ms().map_err(Failure::error)?;
+            if let Some(done) = sender.poll(wall, now, 1)?.completed.first() {
+                assert_eq!(done.state, ObjectSendState::Delivered);
+                assert_eq!(done.body.id(), body.id());
+                break Ok::<_, anyhow::Error>(());
+            }
+            let report = receiver.poll(wall, now, 4)?;
+            accepted += report.accepted_fragments as u64;
+            duplicates += report.duplicate_fragments;
+            let _ = receiver.poll_complete_with_progress(1, now, 64)?;
+            tokio::select! {
+                result = tx_pump.progress() => result?,
+                result = rx_pump.progress() => result?,
+                _ = tokio::time::sleep(POLL_INTERVAL) => {},
+            }
+        }
+    })
+    .await??;
+    assert_eq!(accepted, missing);
+    assert!(
+        duplicates <= 1,
+        "restore duplicated previously confirmed fragments"
+    );
+    drop(receiver);
+    let (_journal, committed) = crate::product_service_file::ServiceLeaseFileV1::open_existing(
+        &directory.path().join("custody"),
+        zeroize::Zeroizing::new([91; 32]),
+    )?;
+    assert_eq!(&committed[40..72], &body.id());
+    assert_eq!(&committed[72..], &bytes);
     Ok(())
 }
 

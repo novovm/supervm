@@ -56,6 +56,7 @@ struct PendingSend {
 pub struct NativeObjectSender {
     body: Arc<OutgoingMessage>,
     session: [u8; 16],
+    durable_origin: Option<[u8; 16]>,
     stream: u64,
     config: NovoRudpWindowConfig,
     pacing: NovoRudpPacingProfile,
@@ -72,6 +73,7 @@ pub struct NativeObjectSender {
     repair_turn: bool,
     pending: Option<PendingSend>,
     awaiting_resume_snapshot: bool,
+    probe_restored_object: bool,
     last_plan: Option<NovoRudpRepairPlan>,
     last_missing: Option<u64>,
     retry_pending: bool,
@@ -119,6 +121,7 @@ impl NativeObjectSender {
         Ok(Self {
             body,
             session,
+            durable_origin: None,
             stream,
             config,
             pacing,
@@ -133,6 +136,7 @@ impl NativeObjectSender {
             repair_turn: false,
             pending: None,
             awaiting_resume_snapshot: false,
+            probe_restored_object: false,
             last_plan: None,
             last_missing: None,
             retry_pending: false,
@@ -235,6 +239,36 @@ impl NativeObjectSender {
         frame: &NovoRudpTransportFrameV0,
         now: Instant,
     ) -> Result<NovoRudpSenderRepairDecision> {
+        self.on_ack_committing(frame, now, |_| Ok(()))
+    }
+
+    pub(crate) fn set_durable_origin(&mut self, logical_session: [u8; 16]) {
+        self.durable_origin = Some(logical_session);
+    }
+
+    pub(crate) fn durable_origin(&self) -> Option<[u8; 16]> {
+        self.durable_origin
+    }
+
+    pub(crate) fn restore_durable_progress(&mut self, missing: u64) -> Result<()> {
+        ensure!(
+            missing <= self.body.frame_count() as u64,
+            "outbox ACK exceeds object shape"
+        );
+        self.last_missing = Some(missing);
+        self.acknowledged_best = self.body.frame_count() as u64 - missing;
+        self.awaiting_resume_snapshot = true;
+        self.probe_restored_object = true;
+        self.initial = self.body.frame_count();
+        Ok(())
+    }
+
+    pub(crate) fn on_ack_committing(
+        &mut self,
+        frame: &NovoRudpTransportFrameV0,
+        now: Instant,
+        commit: impl FnOnce(&super::NovoRudpAckFrame) -> Result<()>,
+    ) -> Result<NovoRudpSenderRepairDecision> {
         ensure!(
             self.terminal == ObjectSendState::Sending && now < self.deadline,
             "object sender is terminal/expired"
@@ -248,9 +282,13 @@ impl NativeObjectSender {
         )?;
         if self.awaiting_resume_snapshot {
             ensure!(
-                self.last_missing.is_some_and(|missing| ack.missing_count <= missing),
+                self.last_missing
+                    .is_some_and(|missing| ack.missing_count <= missing),
                 "recovered receiver snapshot regressed confirmed progress"
             );
+        }
+        if ack.header.epoch > self.state.latest_ack_epoch {
+            commit(&ack)?;
         }
         let progress = self
             .last_missing
@@ -259,6 +297,7 @@ impl NativeObjectSender {
             sender_repair_decision_from_ack(&mut self.state, &ack, &self.config, &self.pacing);
         if !matches!(decision, NovoRudpSenderRepairDecision::StaleAck { .. }) {
             self.awaiting_resume_snapshot = false;
+            self.probe_restored_object = false;
         }
         match &decision {
             NovoRudpSenderRepairDecision::StaleAck { .. } => return Ok(decision),
@@ -378,7 +417,7 @@ impl NativeObjectSender {
             self.terminal = ObjectSendState::Expired;
             return Ok(0);
         }
-        if self.awaiting_resume_snapshot {
+        if self.awaiting_resume_snapshot && !self.probe_restored_object {
             return Ok(0);
         }
         if now < self.next_send {

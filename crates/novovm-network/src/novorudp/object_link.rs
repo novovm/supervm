@@ -16,6 +16,7 @@ use super::{
     object_ack::{encode_object_ack, OBJECT_WINDOW},
     object_receiver::NativeObjectReceiver,
     object_sender::{NativeObjectSender, ObjectSendState},
+    send_durability::{NativeSendCheckpointV1, NativeSendDurabilityV1, NativeSendProgressV1},
     NovoRudpPacingProfile, NovoRudpSenderRepairDecision, NovoRudpTransportFrameKindV0,
     NovoRudpTransportFrameV0, NovoRudpWindowConfig,
 };
@@ -184,6 +185,7 @@ struct Lane {
     config: NativeLaneConfig,
     receiver: NativeObjectReceiver,
     durability: Option<Box<dyn NativeReceiveDurabilityV1>>,
+    send_durability: Option<Box<dyn NativeSendDurabilityV1>>,
     usage: Usage,
     peers: BTreeMap<usize, Usage>,
     feedback: VecDeque<Feedback>,
@@ -312,6 +314,7 @@ impl NativeObjectLink {
                     config,
                     receiver,
                     durability: None,
+                    send_durability: None,
                     usage: Usage::default(),
                     peers: endpoint
                         .peer_indices()
@@ -383,6 +386,88 @@ impl NativeObjectLink {
         })?;
         lane.durability = Some(Box::new(durability));
         Ok(link)
+    }
+
+    /// Open the protected outbox on a dedicated authenticated application
+    /// link before polling. Restored work shares the original scheduler and
+    /// its quotas. Persistence can block and belongs outside consensus IO.
+    pub fn with_send_durability_v1(
+        mut self,
+        stream: u64,
+        mut durability: impl NativeSendDurabilityV1 + 'static,
+    ) -> Result<Self> {
+        ensure!(
+            self.endpoint.peer_count() == 1
+                && !self.endpoint.accepts_clients()
+                && self.jobs.is_empty(),
+            "open durable outbox before polling a dedicated authenticated peer"
+        );
+        let peer = self
+            .endpoint
+            .peer_indices()
+            .next()
+            .context("durable peer missing")?;
+        let lane = self
+            .lanes
+            .get(&stream)
+            .context("unknown durable native lane")?;
+        ensure!(
+            lane.send_durability.is_none(),
+            "durable outbox already installed"
+        );
+        let scope = send_checkpoint_scope(&self.endpoint, &lane.config, peer)?;
+        let domain = lane.config.domain;
+        let maximum = lane.config.receive.max_message_bytes;
+        durability.restore_pending(scope, &mut |record| {
+            let now = Instant::now();
+            let Some(deadline) = record.remaining(checkpoint_wall_ms()?, now, self.policy.ttl)?
+            else {
+                return Ok(());
+            };
+            let body = Arc::new(OutgoingMessage::with_profile(
+                domain,
+                record.body,
+                maximum,
+                FragmentProfile::NativeUdpV2,
+            )?);
+            ensure!(body.id() == record.object, "outbox object hash mismatch");
+            let key = (peer, stream, record.object);
+            ensure!(
+                !self.jobs.contains_key(&key),
+                "duplicate outbox pending record"
+            );
+            ensure!(
+                self.try_send_until(peer, stream, &body, now, deadline)?,
+                "outbox exceeds send budget"
+            );
+            let missing = match record.progress {
+                Some(progress) => {
+                    ensure!(!progress.done, "completed object returned as outbox pending");
+                    progress.missing
+                }
+                None => body.frame_count() as u64,
+            };
+            let sender = self.jobs.get_mut(&key).context("restored outbox job missing")?;
+            sender.set_durable_origin(record.logical_session);
+            sender.restore_durable_progress(missing)?;
+            Ok(())
+        })?;
+        self.lanes
+            .get_mut(&stream)
+            .expect("validated lane")
+            .send_durability = Some(Box::new(durability));
+        Ok(self)
+    }
+
+    /// The original application session attached to this durable job,
+    /// independent of the current authenticated carrier generation.
+    pub fn durable_send_origin_v1(
+        &self,
+        peer: usize,
+        stream: u64,
+        object: [u8; 32],
+    ) -> Option<[u8; 16]> {
+        self.jobs.get(&(peer, stream, object))?.durable_origin()
     }
 
     pub(crate) fn observe_listener_mapping(
@@ -716,6 +801,7 @@ impl NativeObjectLink {
     ) -> Result<bool> {
         ensure!(now < deadline, "native send operation deadline");
         self.endpoint.peer_id(peer)?;
+        let logical_session = self.application_session_id(peer);
         let lane = self.lanes.get_mut(&stream).context("unknown native lane")?;
         ensure!(
             body.profile() == FragmentProfile::NativeUdpV2
@@ -752,6 +838,21 @@ impl NativeObjectLink {
             now,
             self.policy.ttl.min(deadline.duration_since(now)),
         )?;
+        if let Some(custody) = lane.send_durability.as_mut() {
+            let scope = send_checkpoint_scope(&self.endpoint, &lane.config, peer)?;
+            let now_wall = checkpoint_wall_ms()?;
+            let remaining = sender.deadline().saturating_duration_since(Instant::now());
+            let pending = NativeSendCheckpointV1::staged(
+                body,
+                logical_session.context("durable send requires an authenticated session")?,
+                now_wall,
+                remaining,
+            )?;
+            custody
+                .commit_enqueue(scope, &pending)
+                .context("persist outbound object before sending")?;
+            sender.set_durable_origin(pending.logical_session);
+        }
         if let Some(d) = self
             .diagnostics
             .as_ref()
@@ -946,11 +1047,35 @@ impl NativeObjectLink {
                     }
                     if sender.status() == ObjectSendState::Sending {
                         let before = sender.acknowledged_best_v1();
+                        let mut custody_error = None;
                         let decision = {
                             let _cost =
                                 super::diagnostics::io_span(super::diagnostics::IoPhase::AckAccept);
-                            sender.on_ack(frame, now)
+                            sender.on_ack_committing(frame, now, |ack| {
+                                let Some(custody) = lane.send_durability.as_mut() else {
+                                    return Ok(());
+                                };
+                                let result =
+                                    send_checkpoint_scope(&self.endpoint, &lane.config, key.0)
+                                        .and_then(|scope| {
+                                            custody.commit_feedback(
+                                                scope,
+                                                key.2,
+                                                &NativeSendProgressV1::from(ack),
+                                            )
+                                        });
+                                if let Err(error) = result {
+                                    custody_error = Some(error);
+                                    anyhow::bail!("durable send feedback commit failed");
+                                }
+                                Ok(())
+                            })
                         };
+                        if let Some(error) = custody_error {
+                            return Err(
+                                error.context("persist outbound ACK or DONE before advancing")
+                            );
+                        }
                         if let Some(d) = self
                             .diagnostics
                             .as_ref()
@@ -1194,6 +1319,22 @@ impl NativeObjectLink {
                     } else {
                         self.order.push_front(key);
                         return Err(error);
+                    }
+                }
+            }
+            if matches!(
+                sender.status(),
+                ObjectSendState::Cancelled | ObjectSendState::Expired
+            ) {
+                let lane = self.lanes.get_mut(&key.1).expect("configured lane");
+                if let Some(custody) = lane.send_durability.as_mut() {
+                    let result = send_checkpoint_scope(&self.endpoint, &lane.config, key.0)
+                        .and_then(|scope| custody.commit_cancel(scope, key.2));
+                    if let Err(error) = result {
+                        self.order.push_front(key);
+                        return Err(
+                            error.context("persist outbound retirement before releasing object")
+                        );
                     }
                 }
             }
@@ -1561,6 +1702,17 @@ fn receive_checkpoint_scope(
     hash.update(config.stream.to_be_bytes());
     hash.update(Sha256::digest(local));
     hash.update(peer_id);
+    Ok(hash.finalize().into())
+}
+
+fn send_checkpoint_scope(
+    endpoint: &NativeEndpoint,
+    config: &NativeLaneConfig,
+    peer: usize,
+) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    hash.update(b"novovm.native.send-checkpoint.v1\0");
+    hash.update(receive_checkpoint_scope(endpoint, config, peer)?);
     Ok(hash.finalize().into())
 }
 

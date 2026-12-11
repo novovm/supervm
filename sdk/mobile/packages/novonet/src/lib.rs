@@ -14,6 +14,9 @@
 //! owner and gates ACK and DONE on the supplied [NativeReceiveDurabilityV1].
 //! The adapter owns the atomic business commit, pending-checkpoint retirement
 //! and committed receipt lookup across restarts, using encrypted storage.
+//! [NativeObjectLink::with_send_durability_v1] attaches the protected outbox
+//! to an authenticated dedicated link. [NativeSendDurabilityV1] implementations
+//! atomically retire delivered work and retain the object across restarts.
 use anyhow::Result;
 use novovm_network::product_service_lease::request_mailbox_multiplex_v6;
 
@@ -34,6 +37,7 @@ pub use novovm_network::{
     novorudp::{
         carrier_io::NativeCarrierPump,
         object_link::{NativeObjectLink, NativeReceiveDurabilityV1},
+        send_durability::{NativeSendCheckpointV1, NativeSendDurabilityV1, NativeSendProgressV1},
     },
     product_overlay::TransportIdentity,
     tls_transport::{

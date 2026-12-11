@@ -104,6 +104,9 @@ impl OutgoingMessage {
     pub fn domain(&self) -> Hash {
         self.domain
     }
+    pub(crate) fn body_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
     pub fn byte_len(&self) -> usize {
         self.bytes.len()
     }
