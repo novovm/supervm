@@ -33,7 +33,10 @@ maintains its original message/object identifier during retries.
 Rust hosts can open a native relay stream through
 `RelayByteStreamV1::connect_authorized` with `ProductRelayClientConfigV1`
 and `ProductRelayTlsTrustV1` from `novovm-novonet`. This uses the network
-core's authenticated relay selection. The selection runs when opening the
+core's authenticated relay selection. For a new TLS carrier on the application's
+existing `TlsScopeV1`, use `open_native_relay` with the pinned remote device and
+TLS endpoint keys. Finish the native bound handshake and check the current
+device authorization before installing the carrier. Selection runs when opening the
 stream. Resident session recovery and in-flight object continuation require
 their own end-to-end evidence. The Rust API is available to native Rust
 hosts. The Android JNI and iOS C/Swift entry points require integration

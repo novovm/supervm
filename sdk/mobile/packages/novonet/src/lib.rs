@@ -20,6 +20,7 @@ pub use novovm_network::{
         NativeApplicationDispatcherV1, NativeApplicationHandlerV1, NativeApplicationRouteV1,
     },
     product_overlay::TransportIdentity,
+    tls_transport::{TlsControlV1, TlsScopeV1, TlsStreamV1},
 };
 
 #[cfg(feature = "private-apfl-listener")]

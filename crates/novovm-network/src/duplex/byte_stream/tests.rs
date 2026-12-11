@@ -882,18 +882,41 @@ async fn cancelling_pending_connect_releases_actual_workers_and_global_admission
 async fn actual_tls_finish_drops_io_then_both_workers_drain_done_before_success() {
     use crate::tls_transport::{TlsControlV1, TlsScopeV1};
     let _serial = SERIAL.lock().await;
-    let fixture = RelayFixture::start();
+    let mut unavailable = RelayFixture::start();
+    let fixture = RelayFixture::start_with_identity(0x48);
+    unavailable.stop();
+    let candidates = vec![unavailable.config.clone(), fixture.config.clone()];
     for _ in 0..3 {
         let deadline = Instant::now() + Duration::from_secs(8);
-        let (left, right, workers) =
-            pair(&fixture, deadline, Arc::new(AtomicBool::new(false))).await;
         let left_tls = TlsScopeV1::new(TlsControlV1::new(deadline, || Ok(())).unwrap()).unwrap();
         let right_tls = TlsScopeV1::new(TlsControlV1::new(deadline, || Ok(())).unwrap()).unwrap();
-        let (mut a, mut b) = tokio::try_join!(
-            left_tls.connect(left, right_tls.endpoint_key()),
-            right_tls.accept(right, Some(left_tls.endpoint_key())),
+        let left_identity = TransportIdentity::from_bytes(&[31; 32]);
+        let right_identity = TransportIdentity::from_bytes(&[32; 32]);
+        let left_key = left_identity.public_key().to_vec();
+        let right_key = right_identity.public_key().to_vec();
+        let revoked = Arc::new(AtomicBool::new(false));
+        let ((mut a, left_relay, left_completion), (mut b, right_relay, right_completion)) = tokio::try_join!(
+            left_tls.open_native_relay(
+                left_identity,
+                candidates.clone(),
+                right_key,
+                right_tls.endpoint_key(),
+                true,
+                control(deadline, revoked.clone()),
+            ),
+            right_tls.open_native_relay(
+                right_identity,
+                candidates.clone(),
+                left_key,
+                left_tls.endpoint_key(),
+                false,
+                control(deadline, revoked),
+            ),
         )
         .unwrap();
+        assert_eq!(left_relay, fixture.config.expected_relay_peer_id);
+        assert_eq!(right_relay, left_relay);
+        let workers = Workers(vec![left_completion, right_completion]);
         a.write_frame(b"real pinned TLS over actual duplex WSS")
             .await
             .unwrap();

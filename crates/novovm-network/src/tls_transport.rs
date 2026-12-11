@@ -12,6 +12,13 @@ use crate::transport_binding::{
     VerifiedTransportBinding, BOUND_TRANSPORT_ALPN_V1, BOUND_TRANSPORT_EXPORTER_CONTEXT_V1,
     BOUND_TRANSPORT_EXPORTER_LABEL_V1,
 };
+use crate::{
+    duplex::{
+        byte_stream::{RelayByteStreamCompletionV1, RelayByteStreamControlV1, RelayByteStreamV1},
+        product_relay_client::ProductRelayClientConfigV1,
+    },
+    product_overlay::TransportIdentity,
+};
 use anyhow::{ensure, Context, Result};
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
@@ -625,6 +632,36 @@ impl TlsScopeV1 {
         expected_endpoint: Option<[u8; 32]>,
     ) -> Result<TlsStreamV1<'_>> {
         self.establish(io, expected_endpoint, false).await
+    }
+
+    /// Open a fresh bound TLS carrier over an authorized native relay. The
+    /// caller still runs the native bound session handshake and rechecks the
+    /// current application/device authorization before installing the carrier.
+    pub async fn open_native_relay(
+        &self,
+        identity: TransportIdentity,
+        candidates: Vec<ProductRelayClientConfigV1>,
+        remote_device_key: Vec<u8>,
+        expected_endpoint: [u8; 32],
+        initiator: bool,
+        control: RelayByteStreamControlV1,
+    ) -> Result<(TlsStreamV1<'_>, String, RelayByteStreamCompletionV1)> {
+        self.control.check()?;
+        check_public_key(&expected_endpoint)?;
+        ensure!(expected_endpoint != self.endpoint, "invalid TLS peer key");
+        let (io, selected) = RelayByteStreamV1::connect_authorized(
+            identity,
+            candidates,
+            remote_device_key,
+            initiator,
+            control,
+        )
+        .await?;
+        let completion = io.completion();
+        let stream = self
+            .establish(io, Some(expected_endpoint), initiator)
+            .await?;
+        Ok((stream, selected, completion))
     }
     async fn establish<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         &self,
