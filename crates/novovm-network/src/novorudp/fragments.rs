@@ -589,6 +589,16 @@ impl Reassembler {
         chunk_quantum: usize,
         mut hashed: impl FnMut(&str, Hash),
     ) -> Result<(Option<CompletedMessage>, bool)> {
+        self.poll_complete_with_commit(now, chunk_quantum, &mut hashed, |_, _, _| Ok(()))
+    }
+
+    pub(crate) fn poll_complete_with_commit(
+        &mut self,
+        now: Instant,
+        chunk_quantum: usize,
+        mut hashed: impl FnMut(&str, Hash),
+        mut commit: impl FnMut(&str, Hash, &[Option<Vec<u8>>]) -> Result<()>,
+    ) -> Result<(Option<CompletedMessage>, bool)> {
         ensure!(
             (1..=64).contains(&chunk_quantum),
             "invalid reassembly quantum"
@@ -616,22 +626,31 @@ impl Reassembler {
                 .entries
                 .get_mut(&key)
                 .context("selected fragment disappeared")?;
-            entry.hash.update(
-                entry.chunks[entry.next_hash]
-                    .as_ref()
-                    .context("fragment missing")?,
-            );
-            entry.next_hash += 1;
-            hashed(&key.0, key.1);
-            progress = true;
-            if entry.next_hash == entry.chunks.len() {
+            let chunk = entry.chunks[entry.next_hash]
+                .as_ref()
+                .context("fragment missing")?;
+            let finished = entry.next_hash + 1 == entry.chunks.len();
+            if !finished {
+                entry.hash.update(chunk);
+                entry.next_hash += 1;
+                hashed(&key.0, key.1);
+                progress = true;
+            } else {
+                // Keep the last chunk pending while durable custody commits.
+                // A failed or ambiguous commit cannot advertise DONE.
+                let mut hash = entry.hash.clone();
+                hash.update(chunk);
+                let actual: Hash = hash.finalize().into();
+                if actual == key.1 {
+                    commit(&key.0, key.1, &entry.chunks)?;
+                }
                 let entry = self
                     .entries
                     .remove(&key)
                     .context("completed fragment disappeared")?;
                 self.reserved -= entry.length;
-                let actual: Hash = entry.hash.finalize().into();
                 ensure!(actual == key.1, "completed message hash mismatch");
+                hashed(&key.0, key.1);
                 let chunks = entry
                     .chunks
                     .into_iter()
@@ -644,7 +663,7 @@ impl Reassembler {
                         id: key.1,
                         chunks,
                     }),
-                    progress,
+                    true,
                 ));
             }
         }

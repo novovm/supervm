@@ -10,6 +10,9 @@
 //! state with the application's encrypted custody. Restore requires a fresh
 //! authenticated peer and current authorization. Application commit and DONE
 //! history are separate from this checkpoint.
+//! [NativeObjectLink::new_with_receive_durability_v1] uses the same receive
+//! owner and gates ACK and DONE on the supplied [NativeReceiveDurabilityV1].
+//! The adapter owns authoritative application commit and encrypted storage.
 use anyhow::Result;
 use novovm_network::product_service_lease::request_mailbox_multiplex_v6;
 
@@ -27,7 +30,10 @@ pub use novovm_network::{
         ApplicationFutureV1, AuthenticatedApplicationPeerV1, NativeApplicationClientV1,
         NativeApplicationDispatcherV1, NativeApplicationHandlerV1, NativeApplicationRouteV1,
     },
-    novorudp::{carrier_io::NativeCarrierPump, object_link::NativeObjectLink},
+    novorudp::{
+        carrier_io::NativeCarrierPump,
+        object_link::{NativeObjectLink, NativeReceiveDurabilityV1},
+    },
     product_overlay::TransportIdentity,
     tls_transport::{
         resident_objects::NativeRelayObjectRouteV1, TlsControlV1, TlsScopeV1, TlsStreamV1,

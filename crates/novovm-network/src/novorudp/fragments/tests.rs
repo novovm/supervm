@@ -1163,8 +1163,7 @@ fn receive_checkpoint_reopens_after_writer_process_is_killed() -> Result<()> {
     }
     child.kill()?;
     assert!(!child.wait()?.success());
-    let (_journal, saved) =
-        ServiceLeaseFileV1::open(&directory.path().join("journal"), material())?;
+    let (journal, saved) = ServiceLeaseFileV1::open(&directory.path().join("journal"), material())?;
     let mut restored = receiver();
     assert_eq!(
         restored.restore_pending(PEERS[0], DOMAIN, &saved, now, 10_000)?,
@@ -1179,5 +1178,14 @@ fn receive_checkpoint_reopens_after_writer_process_is_killed() -> Result<()> {
     assert_eq!(completed.id, body.id());
     assert_eq!(completed.chunks.concat(), bytes(body.byte_len(), 47));
     assert!(restored.poll_complete(now, 2)?.is_none());
+    // Truncate only the isolated journal, as a deterministic torn-write
+    // simulation. Never treat the unreadable checkpoint as an empty inbox.
+    drop(journal);
+    let path = directory.path().join("journal");
+    let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+    file.set_len(file.metadata()?.len() - 1)?;
+    file.sync_all()?;
+    drop(file);
+    assert!(ServiceLeaseFileV1::open_existing(&path, material()).is_err());
     Ok(())
 }

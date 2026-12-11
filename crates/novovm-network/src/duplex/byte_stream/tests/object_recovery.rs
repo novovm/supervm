@@ -8,8 +8,8 @@ use crate::{
         endpoint::NativeEndpoint,
         fragments::{FragmentProfile, OutgoingMessage, ReassemblyLimits},
         object_link::{
-            NativeApplicationRole, NativeLaneConfig, NativeObjectLink, NativeSendLimits,
-            NativeSendPolicy,
+            NativeApplicationRole, NativeLaneConfig, NativeObjectLink, NativeReceiveDurabilityV1,
+            NativeSendLimits, NativeSendPolicy,
         },
         object_sender::ObjectSendState,
         NovoRudpPacingProfile, NovoRudpWindowConfig,
@@ -56,8 +56,12 @@ const MAX_OBJECT: usize = 128 * 1024;
 const OBJECT_TTL: Duration = Duration::from_secs(10);
 
 fn link(endpoint: NativeEndpoint) -> Result<NativeObjectLink> {
-    NativeObjectLink::new(
-        endpoint,
+    let (lanes, policy) = link_config();
+    NativeObjectLink::new(endpoint, lanes, policy)
+}
+
+fn link_config() -> (Vec<NativeLaneConfig>, NativeSendPolicy) {
+    (
         vec![NativeLaneConfig {
             stream: 1,
             domain: [1; 32],
@@ -96,6 +100,230 @@ fn link(endpoint: NativeEndpoint) -> Result<NativeObjectLink> {
             ttl: OBJECT_TTL,
         },
     )
+}
+
+struct DurableReceiveFixture {
+    directory: std::path::PathBuf,
+    checkpoint: Option<(
+        Arc<crate::product_service_file::ServiceLeaseFileV1>,
+        zeroize::Zeroizing<Vec<u8>>,
+    )>,
+    allow_checkpoint: Arc<AtomicBool>,
+    allow_delivery: Arc<AtomicBool>,
+}
+
+impl NativeReceiveDurabilityV1 for DurableReceiveFixture {
+    fn restore_checkpoints(
+        &mut self,
+        _: [u8; 32],
+        restore: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        use crate::product_service_file::ServiceLeaseFileV1;
+
+        let path = self.directory.join("fragments");
+        if path.try_exists()? {
+            let (journal, saved) =
+                ServiceLeaseFileV1::open_existing(&path, zeroize::Zeroizing::new([91; 32]))?;
+            let saved = zeroize::Zeroizing::new(saved);
+            restore(&saved)?;
+            self.checkpoint = Some((journal, saved));
+        }
+        Ok(())
+    }
+
+    fn commit_checkpoint(&mut self, _: [u8; 32], _: [u8; 32], data: &[u8]) -> Result<()> {
+        use crate::product_service_file::{ServiceLeaseFileV1, ServiceLeasePersistenceV1};
+
+        ensure!(
+            self.allow_checkpoint.load(Ordering::Acquire),
+            "fixture checkpoint fault"
+        );
+        if let Some((journal, last)) = &mut self.checkpoint {
+            if last.as_slice() != data {
+                journal.commit(last, data)?;
+                *last = zeroize::Zeroizing::new(data.to_vec());
+            }
+        } else {
+            let journal = ServiceLeaseFileV1::create(
+                &self.directory.join("fragments"),
+                zeroize::Zeroizing::new([91; 32]),
+                data,
+            )?;
+            self.checkpoint = Some((journal, zeroize::Zeroizing::new(data.to_vec())));
+        }
+        Ok(())
+    }
+
+    fn commit_delivery(
+        &mut self,
+        scope: [u8; 32],
+        id: [u8; 32],
+        chunks: &mut dyn Iterator<Item = &[u8]>,
+    ) -> Result<()> {
+        use crate::product_service_file::ServiceLeaseFileV1;
+
+        ensure!(
+            self.allow_delivery.load(Ordering::Acquire),
+            "fixture delivery fault"
+        );
+        // This isolated fixture's entire business effect is an encrypted inbox
+        // record, keyed by the authenticated scope and verified object ID.
+        let mut record = zeroize::Zeroizing::new([scope, id].concat());
+        for chunk in chunks {
+            record.extend_from_slice(chunk);
+        }
+        let path = self.directory.join("inbox");
+        let material = || zeroize::Zeroizing::new([92; 32]);
+        if path.is_file() {
+            let (_journal, existing) = ServiceLeaseFileV1::open_existing(&path, material())?;
+            ensure!(existing == *record, "conflicting durable fixture delivery");
+        } else {
+            ServiceLeaseFileV1::create(&path, material(), &record)?;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn durable_receive_withholds_ack_and_done_until_storage_commits() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let relay = RelayFixture::start();
+    let deadline = Instant::now() + OBJECT_TTL;
+    let a = TlsScopeV1::new(TlsControlV1::new(deadline, || Ok(()))?)?;
+    let b = TlsScopeV1::new(TlsControlV1::new(deadline, || Ok(()))?)?;
+    let identities = [
+        TransportIdentity::from_bytes(&[31; 32]),
+        TransportIdentity::from_bytes(&[32; 32]),
+    ];
+    let ([(mut tx, tx_channel), (mut rx, rx_channel)], _) =
+        relay_pair([&a, &b], &identities, &[relay.config.clone()], deadline).await?;
+    let (tx_endpoint, mut tx_pump) = NativeCarrierPump::attach(&mut tx, tx_channel, vec![1])?;
+    let (rx_endpoint, mut rx_pump) = NativeCarrierPump::attach(&mut rx, rx_channel, vec![1])?;
+    let mut sender = link(tx_endpoint)?;
+    let (lanes, policy) = link_config();
+    let directory = tempfile::tempdir()?;
+    let allow_checkpoint = Arc::new(AtomicBool::new(false));
+    let allow_delivery = Arc::new(AtomicBool::new(false));
+    let mut receiver = NativeObjectLink::new_with_receive_durability_v1(
+        rx_endpoint,
+        lanes,
+        policy,
+        1,
+        DurableReceiveFixture {
+            directory: directory.path().to_owned(),
+            checkpoint: None,
+            allow_checkpoint: allow_checkpoint.clone(),
+            allow_delivery: allow_delivery.clone(),
+        },
+    )?;
+    let bytes = vec![0xc5; MAX_OBJECT / 2];
+    let body = Arc::new(OutgoingMessage::with_profile(
+        [1; 32],
+        bytes.clone(),
+        MAX_OBJECT,
+        FragmentProfile::NativeUdpV2,
+    )?);
+    assert!(sender.try_send(0, 1, &body, Instant::now())?);
+    let mut checkpoint_failed = false;
+    let mut delivery_failed = false;
+    let mut observed_ack = false;
+    tokio::time::timeout_at(deadline.into(), async {
+        loop {
+            use crate::product_service_file::ServiceLeaseFileV1;
+
+            let now = Instant::now();
+            let wall = now_ms().map_err(Failure::error)?;
+            let sent = sender.poll(wall, now, 4)?;
+            if sent.ack_progress > 0 {
+                assert!(checkpoint_failed && directory.path().join("fragments").is_file());
+                observed_ack = true;
+            }
+            if let Some(done) = sent.completed.first() {
+                assert!(checkpoint_failed && observed_ack && delivery_failed);
+                assert_eq!(done.state, ObjectSendState::Delivered);
+                assert_eq!(done.body.id(), body.id());
+                let (_journal, record) = ServiceLeaseFileV1::open_existing(
+                    &directory.path().join("inbox"),
+                    zeroize::Zeroizing::new([92; 32]),
+                )?;
+                assert_eq!(&record[32..64], &body.id());
+                assert_eq!(&record[64..], &bytes);
+                break Ok::<_, anyhow::Error>(());
+            }
+            match receiver.poll(wall, now, 4) {
+                Ok(_) => {}
+                Err(error) if format!("{error:#}").contains("fixture checkpoint fault") => {
+                    assert!(!checkpoint_failed && !observed_ack);
+                    checkpoint_failed = true;
+                    allow_checkpoint.store(true, Ordering::Release);
+                }
+                Err(error) => return Err(error),
+            }
+            match receiver.poll_complete_with_progress(1, now, 64) {
+                Ok((item, _)) => assert!(item.is_none(), "durable lane exposed a second delivery"),
+                Err(error) if format!("{error:#}").contains("fixture delivery fault") => {
+                    assert!(!delivery_failed && !directory.path().join("inbox").exists());
+                    delivery_failed = true;
+                    assert!(receiver.pending_messages(1)? > 0);
+                    allow_delivery.store(true, Ordering::Release);
+                }
+                Err(error) => return Err(error),
+            }
+            tokio::select! {
+                result = tx_pump.progress() => result?,
+                result = rx_pump.progress() => result?,
+                _ = tokio::time::sleep(POLL_INTERVAL) => {},
+            }
+        }
+    })
+    .await??;
+    drop(receiver);
+    drop(sender);
+    drop((tx_pump, rx_pump));
+    drop((tx, rx));
+    let ([(mut tx, tx_channel), (mut rx, rx_channel)], _) =
+        relay_pair([&a, &b], &identities, &[relay.config.clone()], deadline).await?;
+    let (tx_endpoint, mut tx_pump) = NativeCarrierPump::attach(&mut tx, tx_channel, vec![1])?;
+    let (rx_endpoint, mut rx_pump) = NativeCarrierPump::attach(&mut rx, rx_channel, vec![1])?;
+    let (lanes, policy) = link_config();
+    let mut reopened = NativeObjectLink::new_with_receive_durability_v1(
+        rx_endpoint,
+        lanes,
+        policy,
+        1,
+        DurableReceiveFixture {
+            directory: directory.path().to_owned(),
+            checkpoint: None,
+            allow_checkpoint,
+            allow_delivery,
+        },
+    )?;
+    assert_eq!(reopened.pending_messages(1)?, 1);
+    assert_eq!(reopened.reserved_bytes(1)?, bytes.len());
+    let inbox = directory.path().join("inbox");
+    let original_record = std::fs::read(&inbox)?;
+    let mut sender = link(tx_endpoint)?;
+    assert!(sender.try_send(0, 1, &body, Instant::now())?);
+    tokio::time::timeout_at(deadline.into(), async {
+        loop {
+            let now = Instant::now();
+            let wall = now_ms().map_err(Failure::error)?;
+            if let Some(done) = sender.poll(wall, now, 4)?.completed.first() {
+                assert_eq!(done.state, ObjectSendState::Delivered);
+                break Ok::<_, anyhow::Error>(());
+            }
+            let _ = reopened.poll(wall, now, 4)?;
+            assert!(reopened.poll_complete(1, now, 64)?.is_none());
+            tokio::select! {
+                result = tx_pump.progress() => result?,
+                result = rx_pump.progress() => result?,
+                _ = tokio::time::sleep(POLL_INTERVAL) => {},
+            }
+        }
+    })
+    .await??;
+    assert_eq!(std::fs::read(&inbox)?, original_record);
+    Ok(())
 }
 
 #[tokio::test]

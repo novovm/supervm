@@ -142,9 +142,41 @@ struct PendingFeedback {
     dirty: bool,
     evidence: Option<(u64, u64, Option<u64>)>,
 }
+/// Durable custody for a dedicated application lane. Implementations use
+/// protected local storage and current device authorization. A successful
+/// commit must survive a process or power failure.
+pub trait NativeReceiveDurabilityV1: Send {
+    /// Verify current authorization and enumerate unfinished checkpoints from
+    /// encrypted custody, one at a time. A corrupt log must fail the open.
+    fn restore_checkpoints(
+        &mut self,
+        scope: [u8; 32],
+        restore: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()>;
+
+    /// Store the encrypted snapshot before this ACK generation may be sent.
+    fn commit_checkpoint(
+        &mut self,
+        scope: [u8; 32],
+        object: [u8; 32],
+        checkpoint: &[u8],
+    ) -> Result<()>;
+
+    /// Atomically publish the business effect and its deduplication record
+    /// under (scope, object). Replaying an already committed object succeeds
+    /// without repeating its effect. Return an error on ambiguous commit.
+    fn commit_delivery(
+        &mut self,
+        scope: [u8; 32],
+        object: [u8; 32],
+        chunks: &mut dyn Iterator<Item = &[u8]>,
+    ) -> Result<()>;
+}
+
 struct Lane {
     config: NativeLaneConfig,
     receiver: NativeObjectReceiver,
+    durability: Option<Box<dyn NativeReceiveDurabilityV1>>,
     usage: Usage,
     peers: BTreeMap<usize, Usage>,
     feedback: VecDeque<Feedback>,
@@ -272,6 +304,7 @@ impl NativeObjectLink {
                 Lane {
                     config,
                     receiver,
+                    durability: None,
                     usage: Usage::default(),
                     peers: endpoint
                         .peer_indices()
@@ -302,6 +335,49 @@ impl NativeObjectLink {
             diagnostics: None,
         })
     }
+    /// Enable durable ACK and application delivery on one dedicated lane.
+    /// The owner drives this link outside consensus polling so a storage
+    /// commit cannot block the consensus transport. Other lanes retain their
+    /// existing handoff behavior. The dedicated link must already have one
+    /// authenticated peer so startup custody is scoped before loading bytes.
+    pub fn new_with_receive_durability_v1(
+        endpoint: NativeEndpoint,
+        configs: Vec<NativeLaneConfig>,
+        policy: NativeSendPolicy,
+        stream: u64,
+        mut durability: impl NativeReceiveDurabilityV1 + 'static,
+    ) -> Result<Self> {
+        ensure!(
+            endpoint.peer_count() == 1 && !endpoint.accepts_clients(),
+            "durable receive requires a dedicated authenticated peer"
+        );
+        let mut link = Self::new(endpoint, configs, policy)?;
+        let peer = link
+            .endpoint
+            .peer_indices()
+            .next()
+            .context("durable peer missing")?;
+        let lane = link
+            .lanes
+            .get_mut(&stream)
+            .context("unknown durable native lane")?;
+        let scope = receive_checkpoint_scope(&link.endpoint, &lane.config, peer)?;
+        let peer_id = link.endpoint.peer_id(peer)?;
+        let now = Instant::now();
+        let wall = checkpoint_wall_ms()?;
+        durability.restore_checkpoints(scope, &mut |saved| {
+            if let Some(id) = lane
+                .receiver
+                .restore_pending(peer_id, scope, saved, now, wall)?
+            {
+                lane.requeue_feedback(peer, id);
+            }
+            Ok(())
+        })?;
+        lane.durability = Some(Box::new(durability));
+        Ok(link)
+    }
+
     pub(crate) fn observe_listener_mapping(
         &mut self,
         peers: crate::endpoint_observation::ObservationSourcesV2,
@@ -1220,6 +1296,28 @@ impl NativeObjectLink {
                 lane.pending_feedback.remove(&key);
                 continue;
             };
+            if !ack.receiver_done && !lane.pending_feedback.contains_key(&key) {
+                if let Some(durability) = lane.durability.as_mut() {
+                    let checkpoint = (|| {
+                        let scope = receive_checkpoint_scope(&self.endpoint, &lane.config, peer)?;
+                        let snapshot = lane
+                            .receiver
+                            .checkpoint_pending(
+                                self.endpoint.peer_id(peer)?,
+                                id,
+                                scope,
+                                Instant::now(),
+                                checkpoint_wall_ms()?,
+                            )?
+                            .context("pending ACK has no checkpoint")?;
+                        durability.commit_checkpoint(scope, id, &snapshot)
+                    })();
+                    if let Err(error) = checkpoint {
+                        lane.requeue_feedback(peer, id);
+                        return Err(error.context("persist receive progress before ACK"));
+                    }
+                }
+            }
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 lane.pending_feedback.entry(key)
             {
@@ -1296,8 +1394,8 @@ impl NativeObjectLink {
         stream: u64,
         object: [u8; 32],
     ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        let scope = self.receive_checkpoint_scope(peer, stream)?;
         let lane = self.lanes.get(&stream).context("unknown native lane")?;
+        let scope = receive_checkpoint_scope(&self.endpoint, &lane.config, peer)?;
         lane.receiver.checkpoint_pending(
             self.endpoint.peer_id(peer)?,
             object,
@@ -1317,9 +1415,9 @@ impl NativeObjectLink {
         saved: &[u8],
         authorize: impl FnOnce() -> Result<()>,
     ) -> Result<Option<[u8; 32]>> {
-        let scope = self.receive_checkpoint_scope(peer, stream)?;
         let peer_id = self.endpoint.peer_id(peer)?;
         let lane = self.lanes.get_mut(&stream).context("unknown native lane")?;
+        let scope = receive_checkpoint_scope(&self.endpoint, &lane.config, peer)?;
         authorize()?;
         let restored = lane.receiver.restore_pending(
             peer_id,
@@ -1332,24 +1430,6 @@ impl NativeObjectLink {
             lane.requeue_feedback(peer, id);
         }
         Ok(restored)
-    }
-
-    fn receive_checkpoint_scope(&self, peer: usize, stream: u64) -> Result<[u8; 32]> {
-        let lane = self.lanes.get(&stream).context("unknown native lane")?;
-        ensure!(
-            self.endpoint.session_id(peer).is_some(),
-            "receive checkpoint requires authenticated peer"
-        );
-        let peer_id = self.endpoint.peer_id(peer)?.as_bytes();
-        let local = self.endpoint.local_identity();
-        let mut hash = Sha256::new();
-        hash.update(b"novovm.native.receive-checkpoint.v1\0");
-        hash.update(lane.config.domain);
-        hash.update(lane.config.receive.ttl.as_nanos().to_be_bytes());
-        hash.update(stream.to_be_bytes());
-        hash.update(Sha256::digest(local));
-        hash.update(peer_id);
-        Ok(hash.finalize().into())
     }
 
     /// Separate assembly-owner call. A free caller output slot is REQUIRED;
@@ -1372,7 +1452,17 @@ impl NativeObjectLink {
         quantum: usize,
     ) -> Result<(Option<CompletedMessage>, bool)> {
         let lane = self.lanes.get_mut(&stream).context("unknown native lane")?;
-        let (item, progress) = if let Some(d) = self
+        let durable = lane.durability.is_some();
+        let (item, progress) = if let Some(durability) = lane.durability.as_mut() {
+            lane.receiver
+                .poll_complete_with_commit(now, quantum, |peer_id, id, chunks| {
+                    let peer = *self.peers.get(peer_id).context("completed unknown peer")?;
+                    let scope = receive_checkpoint_scope(&self.endpoint, &lane.config, peer)?;
+                    durability
+                        .commit_delivery(scope, id, &mut chunks.iter().flatten().map(Vec::as_slice))
+                        .context("commit application delivery and deduplication before DONE")
+                })?
+        } else if let Some(d) = self
             .diagnostics
             .as_ref()
             .filter(|d| d.tracks_stream(stream))
@@ -1413,8 +1503,31 @@ impl NativeObjectLink {
                 );
             }
         }
-        Ok((item, progress))
+        // The durable adapter owns delivery. Returning its payload would
+        // hand the same business effect to a second owner.
+        Ok((if durable { None } else { item }, progress))
     }
+}
+
+fn receive_checkpoint_scope(
+    endpoint: &NativeEndpoint,
+    config: &NativeLaneConfig,
+    peer: usize,
+) -> Result<[u8; 32]> {
+    ensure!(
+        endpoint.session_id(peer).is_some(),
+        "receive checkpoint requires authenticated peer"
+    );
+    let peer_id = endpoint.peer_id(peer)?.as_bytes();
+    let local = endpoint.local_identity();
+    let mut hash = Sha256::new();
+    hash.update(b"novovm.native.receive-checkpoint.v1\0");
+    hash.update(config.domain);
+    hash.update(config.receive.ttl.as_nanos().to_be_bytes());
+    hash.update(config.stream.to_be_bytes());
+    hash.update(Sha256::digest(local));
+    hash.update(peer_id);
+    Ok(hash.finalize().into())
 }
 
 fn checkpoint_wall_ms() -> Result<u64> {

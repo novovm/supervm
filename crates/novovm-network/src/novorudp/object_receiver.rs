@@ -174,6 +174,15 @@ impl NativeObjectReceiver {
     ) -> Result<(Option<CompletedMessage>, bool)> {
         self.objects.poll_complete_observed(now, quantum, hashed)
     }
+    pub(crate) fn poll_complete_with_commit(
+        &mut self,
+        now: Instant,
+        quantum: usize,
+        commit: impl FnMut(&str, [u8; 32], &[Option<Vec<u8>>]) -> Result<()>,
+    ) -> Result<(Option<CompletedMessage>, bool)> {
+        self.objects
+            .poll_complete_with_commit(now, quantum, |_, _| {}, commit)
+    }
     pub fn pending_messages(&self) -> usize {
         self.objects.pending_messages()
     }
