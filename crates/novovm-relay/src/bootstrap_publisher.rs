@@ -12,7 +12,7 @@ mod transport_identity {
     pub use novovm_relay::transport_identity::load_transport_identity;
 }
 #[cfg(windows)]
-mod windows_custody;
+use novovm_relay::windows_custody;
 #[cfg(windows)]
 mod windows_owner_files;
 

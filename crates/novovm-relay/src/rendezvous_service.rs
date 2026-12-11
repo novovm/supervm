@@ -11,6 +11,8 @@ mod transport_identity_fixture;
 mod transport_identity {
     pub(crate) use super::transport_identity_fixture::component_identity;
     pub use novovm_relay::transport_identity::load_transport_identity;
+    #[cfg(feature = "tls-transport")]
+    pub use novovm_relay::transport_identity::load_transport_verifier;
 }
 #[cfg(target_os = "linux")]
 mod linux_custody;
