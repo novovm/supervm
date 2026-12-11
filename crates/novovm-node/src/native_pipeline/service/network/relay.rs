@@ -57,7 +57,7 @@ pub(super) async fn watch_local_uca(
 }
 
 impl LocalUcaAdmission {
-    async fn serve(mut self, relay: impl Future<Output = Result<()>>) -> Result<()> {
+    pub(super) async fn serve(mut self, relay: impl Future<Output = Result<()>>) -> Result<()> {
         tokio::pin!(relay);
         loop {
             let current = (*self.finality.borrow_and_update())
@@ -193,7 +193,7 @@ pub(super) async fn outgoing(
     let proof = hop.authenticate_native(&identity, &key, true).await?;
     let (endpoint, pump) =
         NativeCarrierPump::attach_relayed_v1(&mut hop, proof, NativeChannel::carrier_streams())?;
-    run_native_pump(endpoint, pump, peer, views, connected, adopted).await
+    run_native_pump(endpoint, pump, peer, views, connected, adopted, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -339,6 +339,7 @@ async fn forward_authenticated(
         views,
         connected,
         Arc::new(AtomicBool::new(false)),
+        None,
     )
     .await
 }

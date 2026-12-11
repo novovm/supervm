@@ -247,6 +247,7 @@ impl Pair {
                 public_record_file: root.join(format!("{side}.json")),
                 carrier_identity_file: None,
                 relay_forwarding: false,
+                native_tls_relay: None,
                 peer_records: if discovery {
                     Vec::new()
                 } else {

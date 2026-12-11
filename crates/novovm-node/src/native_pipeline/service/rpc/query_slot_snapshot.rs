@@ -494,6 +494,7 @@ fn clean_device_discovers_and_verifies_original_receipt_over_same_carrier() -> R
         publish_native_query_address: lan.is_none()
             && std::env::var("NOVOVM_QUERY_COPY_FOLLOW").as_deref() == Ok("2"),
         relay_forwarding: false,
+        native_tls_relay: None,
         fallback_after_ms: 1000,
         retry_ms: 500,
         udp_recovery_ms: 2000,

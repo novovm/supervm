@@ -208,6 +208,7 @@ pub(in crate::native_pipeline::service) fn assert_resident_uca_publication(
             publish_native_query_address: false,
             publish_public_read_provider: false,
             relay_forwarding: false,
+            native_tls_relay: None,
             fallback_after_ms: 1_000,
             retry_ms: 500,
             udp_recovery_ms: 2_000,

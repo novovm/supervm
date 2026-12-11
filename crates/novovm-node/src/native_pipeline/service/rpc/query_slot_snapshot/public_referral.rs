@@ -80,6 +80,7 @@ fn cold_client_uses_published_provider_without_a_provider_pin() -> Result<()> {
         uca_bootstrap_only: owner.config.genesis.protocol_commitment
             == crate::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment(),
         relay_forwarding: false,
+        native_tls_relay: None,
         fallback_after_ms: 1000,
         retry_ms: 500,
         udp_recovery_ms: 2000,

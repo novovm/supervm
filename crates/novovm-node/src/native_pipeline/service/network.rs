@@ -30,6 +30,7 @@ mod diagnostic;
 mod discovery;
 #[cfg(any(windows, target_os = "linux"))]
 mod discovery_bootstrap;
+mod native_tls;
 #[cfg(test)]
 pub(in crate::native_pipeline::service) use discovery::test_slow_cached_receipt;
 #[cfg(test)]
@@ -152,6 +153,8 @@ pub struct Config {
     /// Opt-in resource provision/consumption under the original hop contract.
     #[serde(default)]
     pub relay_forwarding: bool,
+    #[serde(default)]
+    pub(super) native_tls_relay: Option<native_tls::Config>,
     pub fallback_after_ms: u64,
     pub retry_ms: u64,
     pub udp_recovery_ms: u64,
@@ -169,6 +172,19 @@ impl Config {
             if path.is_relative() {
                 *path = base.join(&*path);
             }
+        }
+        if let Some(native_tls) = &mut config.native_tls_relay {
+            native_tls.resolve(base)?;
+            let path = &native_tls.identity_file;
+            ensure!(
+                path != &config.public_record_file
+                    && path != &config.public_record_file.with_extension("discovery-cache.json")
+                    && config.carrier_identity_file.as_ref() != Some(path)
+                    && config.probe_control_file.as_ref() != Some(path)
+                    && !config.peer_records.contains(path)
+                    && !config.discovery_seeds.contains(path),
+                "private TLS carrier file cannot alias other network inputs or outputs"
+            );
         }
         ensure!(
             (100..=60_000).contains(&config.fallback_after_ms)
@@ -283,6 +299,7 @@ struct Connected {
     peer: usize,
     endpoint: NativeEndpoint,
     accepted: oneshot::Sender<bool>,
+    tls_authorization: Option<native_tls::HandoffAuthorization>,
 }
 type Job<'a> = Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 struct CarrierAttempt<'a> {
@@ -364,6 +381,7 @@ pub struct Driver {
     started: Instant,
     config: Config,
     next_udp_probe: Vec<Instant>,
+    native_tls_peers: Vec<bool>,
     closed: bool,
     finished: bool,
     activated: bool,
@@ -455,7 +473,18 @@ impl Driver {
                     || keys.len() == config.peer_records.len()),
             "NOVONET peer inventory"
         );
-        config.publication_uca(pins.2)?;
+        let uca = config.publication_uca(pins.2)?;
+        let native_tls_peers = if let Some(relay) = &config.native_tls_relay {
+            ensure!(
+                uca.is_some()
+                    && queries_enabled
+                    && pins.2 == super::config::phone_recovery_genesis_protocol_commitment(),
+                "native TLS relay requires formal V14 UCA authorization and local authority reads"
+            );
+            relay.configured_peers(&keys)?
+        } else {
+            vec![false; keys.len()]
+        };
         let started = Instant::now();
         let views = Arc::new(Mutex::new(vec![
             PeerView {
@@ -521,6 +550,7 @@ impl Driver {
             started,
             config,
             next_udp_probe,
+            native_tls_peers,
             closed: false,
             finished: false,
             activated: false,
@@ -600,7 +630,7 @@ impl Driver {
                     session,
                     bound,
                     fallback: !bound
-                        && node.peer_pending_deliveries(peer)? > 0
+                        && (self.native_tls_peers[peer] || node.peer_pending_deliveries(peer)? > 0)
                         && now.saturating_duration_since(stale)
                             >= Duration::from_millis(self.config.fallback_after_ms),
                 };
@@ -616,6 +646,15 @@ impl Driver {
             let Ok(connection) = self.connected.try_recv() else {
                 break;
             };
+            if self.native_tls_peers[connection.peer]
+                && !connection
+                    .tls_authorization
+                    .as_ref()
+                    .is_some_and(|guard| guard.permits(*self.uca_finality.borrow()))
+            {
+                let _ = connection.accepted.send(false);
+                continue;
+            }
             let result = node.adopt_bound_carrier_if_needed(
                 connection.peer,
                 connection.endpoint,
@@ -903,6 +942,14 @@ async fn serve<'a>(
         .context("native Carrier resource owner missing")?;
     let local_uca = config.publication_uca(pins.2)?
         .filter(|_| pins.2 == super::config::phone_recovery_genesis_protocol_commitment());
+    let tls = config
+        .native_tls_relay
+        .as_ref()
+        .map(|relay| {
+            let local = local_uca.context("native TLS relay requires a formal V14 UCA node")?;
+            relay.open(keys, identity.public_key(), pins.0, local, stop.clone())
+        })
+        .transpose()?;
     let mut books = (0..keys.len())
         .map(|_| None)
         .collect::<Vec<Option<ServiceLeaseBookV1>>>();
@@ -911,7 +958,7 @@ async fn serve<'a>(
         .collect::<Vec<Option<Candidate>>>();
     let mut jobs = (0..keys.len())
         .map(|_| None)
-        .collect::<Vec<Option<CarrierAttempt<'a>>>>();
+        .collect::<Vec<Option<CarrierAttempt<'_>>>>();
     let mut pools = (0..keys.len())
         .map(|_| {
             RelayCandidatePoolV1::new(RelayCandidatePoolConfigV1 {
@@ -921,6 +968,7 @@ async fn serve<'a>(
         })
         .collect::<Vec<_>>();
     let mut quarantined = vec![None; keys.len()];
+    let mut tls_due = vec![Instant::now(); keys.len()];
     let routes = Arc::new(Mutex::new(vec![None; keys.len()]));
     // SAME advertised IrohServiceEndpointV1 allowance, shared across circuits,
     // not multiplied by peers, directions, retries or intermediate hops.
@@ -1130,6 +1178,27 @@ async fn serve<'a>(
             .map_err(|_| anyhow::anyhow!("NOVONET views poisoned"))?
             .clone();
         for peer in 0..keys.len() {
+            if let Some(tls) = tls.as_ref().filter(|tls| tls.has_peer(peer)) {
+                if jobs[peer].is_none()
+                    && (snapshot[peer].fallback || snapshot[peer].bound)
+                    && uca_finality.borrow().is_some()
+                    && tls_due[peer] <= now
+                {
+                    tls_due[peer] = now + Duration::from_millis(config.retry_ms);
+                    jobs[peer] = tls.attempt(
+                        peer,
+                        identity.clone(),
+                        keys[peer].clone(),
+                        pins,
+                        queries.clone(),
+                        uca_finality.clone(),
+                        views.clone(),
+                        connected.clone(),
+                        stop.clone(),
+                    );
+                }
+                continue;
+            }
             if jobs[peer].is_none()
                 && (snapshot[peer].fallback || snapshot[peer].bound)
                 && pools[peer].select(wall_ms()?).is_some()
@@ -1234,7 +1303,7 @@ async fn serve<'a>(
                             ),
                             poll_wall,
                         );
-                        if terminal_session_rejection(&error) {
+                        if !job.coordinates.is_empty() && terminal_session_rejection(&error) {
                             quarantined[peer] = candidates[peer]
                                 .as_ref()
                                 .map(|candidate| candidate.sequence);
@@ -1353,7 +1422,7 @@ async fn connection(
     )
     .await?;
     object_connection(
-        stream, channel, peer, initiator, pins, views, connected, adopted,
+        stream, channel, peer, initiator, pins, views, connected, adopted, None,
     )
     .await
 }
@@ -1431,6 +1500,7 @@ async fn incoming_connection(
         views,
         connected,
         Arc::new(AtomicBool::new(false)),
+        None,
     )
     .await
 }
@@ -1445,6 +1515,7 @@ async fn object_connection(
     views: Arc<Mutex<Vec<PeerView>>>,
     connected: mpsc::SyncSender<Connected>,
     adopted: Arc<AtomicBool>,
+    tls_authorization: Option<native_tls::HandoffAuthorization>,
 ) -> Result<()> {
     select_chain_service(&mut stream, &mut channel, SELECTOR, pins, initiator).await?;
     let (endpoint, pump) = NativeCarrierPump::attach_continuous_v7(
@@ -1452,7 +1523,7 @@ async fn object_connection(
         channel,
         NativeChannel::carrier_streams(),
     )?;
-    run_native_pump(endpoint, pump, peer, views, connected, adopted).await
+    run_native_pump(endpoint, pump, peer, views, connected, adopted, tls_authorization).await
 }
 
 async fn select_chain_service(
@@ -1508,6 +1579,7 @@ async fn run_native_pump(
     views: Arc<Mutex<Vec<PeerView>>>,
     connected: mpsc::SyncSender<Connected>,
     adopted: Arc<AtomicBool>,
+    tls_authorization: Option<native_tls::HandoffAuthorization>,
 ) -> Result<()> {
     let session = endpoint
         .session_id(0)
@@ -1518,6 +1590,7 @@ async fn run_native_pump(
             peer,
             endpoint,
             accepted,
+            tls_authorization,
         })
         .map_err(|_| anyhow::anyhow!("NOVONET connection handoff full or closed"))?;
     ensure!(wait.await?, "NOVONET connection not adopted");

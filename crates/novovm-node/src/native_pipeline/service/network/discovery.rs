@@ -1111,6 +1111,7 @@ mod tests {
                                     uca_number: None,
                                     uca_bootstrap_only: false,
                                     relay_forwarding: false,
+                                    native_tls_relay: None,
                                     fallback_after_ms: 1000,
                                     retry_ms: 1000,
                                     udp_recovery_ms: 5000,

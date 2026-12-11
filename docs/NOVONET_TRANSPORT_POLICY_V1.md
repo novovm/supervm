@@ -1017,3 +1017,16 @@ APFL信箱语义及Message ID/回执/TTL；传输适配可以多种，不发展�
 
 这是一致的产品策略约束；当前新增原生签名入口属于候选发现接线，尚未证明手机
 已完成原生/备用智能切换，也没有新增另一套调度器或机器学习服务。
+
+### 正式节点的自有 TLS Relay 候选
+
+隔离节点可在现有网络配置中选填 `native_tls_relay`。`identity_file` 指向独立、已预置的
+受保护载体密钥文件。`relays` 使用现有 `ProductRelayClientConfigV1`，按优先顺序配置
+获准的 WSS 443 入口、`expected_relay_peer_id` 和证书信任（`native_web_pki` 或
+`explicit_ca`）。`peers` 以 `transport_key_hex`、`uca_number` 和 `tls_endpoint_key_hex`
+固定允许通过自有 Relay 到达的验证者身份。两端使用相同顺序的 Relay，分别配置对端身份。
+
+这些固定身份允许原 Driver 在缺少对端地址缓存时尝试 Relay 拨号。接管同时要求两端
+设备通过本地终局 UCA 校验，原 NovoRUDP 恢复探测由同一 Driver 调度。正式节点仍需
+既有 V14 配置和可查询的本地终局状态。目录驱动的换址恢复、443-only 真机和移动端
+产品验收需要独立证据。共享 SDK 继续使用已有 TLS 和原生认证接口。
