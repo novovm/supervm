@@ -49,3 +49,9 @@ A 在准入时拒绝已用尽或用量待核对的受限额度。同一受限 B 
 原 NOVONET 流量统计、Codex token 采集、多 A 额度池去重及安全交接仍待接入；本轮不新增账号轮换、收费或 NOV 换算。
 
 官方依据：[SDK 用量口径](https://code.claude.com/docs/en/agent-sdk/cost-tracking)、[官方额度窗口](https://code.claude.com/docs/en/statusline)；实验性控制接口以固定 `@anthropic-ai/claude-agent-sdk@0.3.325` 类型为准。
+
+## Acode 专属套餐份额
+
+服务配置的 acodeAllowance 使用已认证的 peerId 和 nodeId 绑定 Acode。windows.session 和 windows.week 分别配置完整套餐在该周期的 planTokens 及 UTC resetAnchor。两者的计量单位必须与服务回执一致。只有可信的完整周期容量可作为分母，账户整体使用百分比不能换算出该容量。缺少容量时，Acode 显示待确认并暂停新任务。
+
+每个窗口给 Acode 分配完整容量的三分之一，向下取整。ASAS 按该主体任务的累计回执差额登记，跨项目、会话共享。其他入口的使用量不扣此份额。当前时段为五小时，本周为七天。官方五小时和七天窗口提供有效重置时间时，服务保存各自的时间锚点。任一额度用尽即停止准入。两个窗口都恢复可用后才接收下一项任务。执行中按收到用量的时点判断，最后一条模型回执可能跨过限额。

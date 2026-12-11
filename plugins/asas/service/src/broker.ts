@@ -25,7 +25,7 @@ export type EngineContext = { input: TaskInput; session: Session; signal: AbortS
   usage?: (counts: TokenCounts, final: boolean, cumulative?: TokenCounts) => Promise<void>; plan?: (snapshot: PlanSnapshot) => Promise<void> };
 export type Engine = (context: EngineContext) => Promise<void>;
 export type Engines = Partial<Record<EngineName, {
-  models: string[]; offered?: () => Promise<string[]>; confirm?: (model: string, effort?: 'low'|'medium'|'high'|'xhigh'|'max') => Promise<{ model: string; resolvedModel: string; effort: string | null }>; run: Engine; controls?: ControlProvider; admissionControls?: () => Promise<EngineControls>;
+  allowance?: import('./quota').AcodeAllowance; models: string[]; offered?: () => Promise<string[]>; confirm?: (model: string, effort?: 'low'|'medium'|'high'|'xhigh'|'max') => Promise<{ model: string; resolvedModel: string; effort: string | null }>; run: Engine; controls?: ControlProvider; admissionControls?: () => Promise<EngineControls>;
 }>>;
 const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const EVENT_PAGE_MAX_BYTES = 900_000;
@@ -46,7 +46,7 @@ export class Broker extends EventEmitter {
   private results: Promise<unknown> = Promise.resolve();
   private storageFailed = false;
   readonly meter: QuotaStore;
-  constructor(private directory: string, private engines: Engines) { super(); this.meter = new QuotaStore(directory); }
+  constructor(private directory: string, private engines: Engines) { super(); this.meter = new QuotaStore(directory, engines.claude?.allowance); }
   private file(kind: string, id: string) { return path.join(this.directory, kind, id + '.json'); }
   private save(kind: string, id: string, value: unknown): Promise<void> {
     const snapshot = structuredClone(value);
@@ -165,6 +165,10 @@ export class Broker extends EventEmitter {
           if (task.engine !== 'claude') return;
           await this.meter.observe(task.id, counts, final);
           if (cumulative) { session.claudeUsageTotal = TokenCounts.parse(cumulative); await this.save('sessions', session.id, session); }
+          if (!final) {
+            try { this.meter.assertShare(task.peerId, task.workerNodeId); }
+            catch (error) { controller.abort(error); }
+          }
           if (!final && this.meter.view(task.peerId, task.workerNodeId).status === 'exhausted') controller.abort(Error('Claude allocation reached its token limit'));
         },
         plan: snapshot => this.meter.plan(snapshot),
@@ -172,6 +176,7 @@ export class Broker extends EventEmitter {
         checkpoint: async value => { session.nativeSessionId = SessionSchema.shape.nativeSessionId.unwrap().parse(value); await this.save('sessions', session.id, session); },
         call: async (name, args) => {
           controller.signal.throwIfAborted(); const key = ToolName.parse(name), parsed = parseTool(key, args), policy = TOOL_POLICIES[key];
+          if (task.engine === 'claude') this.meter.assertShare(task.peerId, task.workerNodeId);
           if (task.engine === 'claude' && this.meter.view(task.peerId, task.workerNodeId).status === 'exhausted') {
             controller.abort(Error('Claude allocation exhausted')); controller.signal.throwIfAborted();
           }

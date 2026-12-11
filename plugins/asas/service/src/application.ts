@@ -63,11 +63,11 @@ export class Application {
         if (effort != null && !allowed?.includes(effort)) throw Error('403 unsupported effort');
         selection = { projectId, sessionId, ...await engine.confirm(model, effort ?? undefined) };
       }
-      return { ...health, ...(engine?.confirm ? { claudeSelectionVersion: 1 } : {}), ...(selection ? { claudeSelection: selection } : {}), peerId: peer.id, projects: peer.projects, ownUsage: ownUsage(), ...(peer.nodeId ? { workerNodeId: peer.nodeId } : {}) };
+      return { ...health, ...(engine?.confirm ? { claudeSelectionVersion: 1 } : {}), ...(selection ? { claudeSelection: selection } : {}), peerId: peer.id, projects: peer.projects, ownUsage: ownUsage(), acodeShare: this.broker.meter.share(peer.id, peer.nodeId), ...(peer.nodeId ? { workerNodeId: peer.nodeId } : {}) };
     }
     if (operation === 'submit') { const task = await this.broker.submit(peer, input); return { id: task.id, status: task.status }; }
     const taskId = id.parse(input?.taskId);
-    if (operation === 'events') return { ...await this.broker.events(peer, taskId, input.after, input.waitMs), ownUsage: ownUsage() };
+    if (operation === 'events') return { ...await this.broker.events(peer, taskId, input.after, input.waitMs), ownUsage: ownUsage(), acodeShare: this.broker.meter.share(peer.id, peer.nodeId) };
     if (operation === 'result') { await this.broker.result(peer, taskId, input.result); return { accepted: true }; }
     if (operation === 'cancel') { await this.broker.cancel(peer, taskId); return { cancelRequested: true }; }
     throw Error('400 unknown application operation');

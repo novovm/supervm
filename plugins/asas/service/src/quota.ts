@@ -6,15 +6,25 @@ import { saveJson } from './storage';
 import { NodeId, OwnQuota, TokenCounts, id } from './protocol';
 
 const count = z.number().int().nonnegative().safe();
+const entitlement = z.object({ planTokens: count.positive(), resetAnchor: z.string().datetime() }).strict();
+export const AcodeAllowance = z.object({
+  peerId: z.string().min(1).max(200), nodeId: NodeId,
+  windows: z.object({ session: entitlement, week: entitlement }).strict().optional(),
+}).strict();
+export type AcodeAllowance = z.infer<typeof AcodeAllowance>;
+const periods = { session: 5 * 3600000, week: 7 * 24 * 3600000 };
 const Identity = z.object({ peerId: z.string().min(1).max(200), nodeId: NodeId.nullable() }).strict();
 type Identity = z.infer<typeof Identity>;
 const Cycle = Identity.extend({ id, limit: count.nullable(), createdAt: z.string().datetime(), updatedAt: z.string().datetime(), lastSeenAt: z.string().datetime().nullable().default(null) }).strict();
-const Entry = Identity.extend({ taskId: id, cycleId: id, counts: TokenCounts, final: z.boolean(), active: z.boolean(), updatedAt: z.string().datetime() }).strict();
+const Entry = Identity.extend({ taskId: id, cycleId: id,
+  charges: z.array(z.object({ at: count, tokens: count })).optional(), counts: TokenCounts, final: z.boolean(), active: z.boolean(), updatedAt: z.string().datetime() }).strict();
 const Window = z.object({ name: z.string().min(1).max(200), usedPercent: z.number().min(0).max(100).nullable(), resetsAt: z.string().nullable() }).strict();
 export const PlanSnapshot = z.object({ source: z.literal('claude-sdk/get_usage'), observedAt: z.string().datetime(),
   available: z.boolean(), windows: z.array(Window).max(32) }).strict();
 export type PlanSnapshot = z.infer<typeof PlanSnapshot>;
-const State = z.object({ version: z.literal(1), cycles: z.array(Cycle), entries: z.array(Entry), plan: PlanSnapshot.nullable() }).strict();
+const resetObservation = z.object({ observedAt: count, resetsAt: count }).strict();
+const State = z.object({ version: z.literal(1), cycles: z.array(Cycle), entries: z.array(Entry), plan: PlanSnapshot.nullable(),
+  resets: z.object({session: resetObservation.optional(), week: resetObservation.optional()}).optional() }).strict();
 export const QuotaCommand = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('report') }).strict(),
   Identity.extend({ operation: z.literal('set'), limitTokens: count.nullable() }).strict(),
@@ -32,7 +42,43 @@ export class QuotaStore {
   private state: z.infer<typeof State> = { version: 1, cycles: [], entries: [], plan: null };
   private queue: Promise<unknown> = Promise.resolve();
   private failed = false;
-  constructor(private directory: string) {}
+  constructor(private directory: string, private allowance?: AcodeAllowance, private now = Date.now) {}
+  private window(key: keyof typeof periods, now: number, entries: z.infer<typeof Entry>[]) {
+    const config = this.allowance!.windows![key];
+    const period = periods[key], anchor = this.state.resets?.[key]?.resetsAt ?? Date.parse(config.resetAnchor);
+    const start = anchor + Math.floor((now - anchor) / period) * period;
+    const end = start + period;
+    const limit = Math.floor(config.planTokens / 3);
+    let used = 0, unsettled = false;
+    for (const entry of entries) {
+      // Older archives only identify the last observation. Charge that receipt once.
+      const updated = Date.parse(entry.updatedAt);
+      const charges = entry.charges ?? [{ at: updated, tokens: tokenTotal(entry.counts) }];
+      for (const charge of charges) if (charge.at >= start && charge.at < end) used += charge.tokens;
+      if (!entry.active && !entry.final && updated >= start && updated < end) unsettled = true;
+    }
+    return { exhausted: used >= limit, unsettled, receipt: {
+      usedPercent: limit === 0 ? 100 : Math.min(100, 100 * used / limit), resetsAt: new Date(end).toISOString(),
+    } };
+  }
+  private shareState(peerId: string, nodeId?: string) {
+    if (this.allowance?.peerId !== peerId || this.allowance.nodeId !== nodeId || !this.allowance.windows) return;
+    const entries = this.state.entries.filter(entry => entry.peerId === peerId && entry.nodeId === nodeId);
+    const now = this.now(), session = this.window('session', now, entries), week = this.window('week', now, entries);
+    return { session, week, active: entries.some(entry => entry.active), observedAt: new Date(now).toISOString() };
+  }
+  share(peerId: string, nodeId?: string) {
+    const state = this.shareState(peerId, nodeId);
+    if (!state || state.session.unsettled || state.week.unsettled) return;
+    return { session: state.session.receipt, week: state.week.receipt, observedAt: state.observedAt };
+  }
+  assertShare(peerId: string, nodeId?: string, admitting = false) {
+    if (this.allowance?.peerId !== peerId || this.allowance.nodeId !== nodeId) return;
+    const state = this.shareState(peerId, nodeId);
+    if (!state || state.week.unsettled || state.session.unsettled) throw Error('503 Acode plan allowance unconfirmed');
+    if (state.week.exhausted || state.session.exhausted) throw Error('429 Acode plan allowance exhausted');
+    if (admitting && state.active) throw Error('429 Acode allocation has an active task');
+  }
   private get file() { return path.join(this.directory, 'usage-v1.json'); }
   async load() {
     try { this.state = State.parse(JSON.parse(await readFile(this.file, 'utf8'))); }
@@ -79,13 +125,14 @@ export class QuotaStore {
   async admit(peerId: string, nodeId: string | undefined, taskId: string) {
     await this.mutate(state => {
       if (state.entries.some(entry => entry.taskId === taskId)) throw Error('409 usage task already admitted; no replay');
+      this.assertShare(peerId, nodeId, true);
       const view = this.view(peerId, nodeId);
       if (view.limitTokens !== null && (view.status === 'unknown' || view.status === 'exhausted' || view.activeTasks))
         throw Error('429 Claude allocation exhausted, unsettled or busy');
-      const owner = { peerId, nodeId: nodeId ?? null }, now = new Date().toISOString();
+      const owner = { peerId, nodeId: nodeId ?? null }, now = new Date(this.now()).toISOString();
       let cycle = this.current(owner, state);
       if (!cycle) { cycle = { ...owner, id: randomUUID(), limit: null, createdAt: now, updatedAt: now, lastSeenAt: null }; state.cycles.push(cycle); }
-      state.entries.push({ ...owner, taskId, cycleId: cycle.id, counts: zero(), final: false, active: true, updatedAt: now });
+      state.entries.push({ ...owner, taskId, cycleId: cycle.id, charges: [], counts: zero(), final: false, active: true, updatedAt: now });
     });
   }
   async observe(taskId: string, counts: TokenCounts, final: boolean) {
@@ -98,13 +145,31 @@ export class QuotaStore {
         return;
       }
       if (Object.keys(counts).some(key => counts[key as keyof TokenCounts] < entry.counts[key as keyof TokenCounts])) throw Error('409 non-monotonic task usage');
-      entry.counts = counts; entry.final = final; entry.updatedAt = new Date().toISOString();
+      const previous = tokenTotal(entry.counts), delta = tokenTotal(counts) - previous;
+      entry.charges ??= previous ? [{ at: Date.parse(entry.updatedAt), tokens: previous }] : [];
+      const at = this.now();
+      if (delta) entry.charges.push({ at, tokens: delta });
+      entry.counts = counts; entry.final = final; entry.updatedAt = new Date(at).toISOString();
     });
   }
   async finish(taskId: string) {
-    await this.mutate(state => { const entry = state.entries.find(entry => entry.taskId === taskId); if (entry) { entry.active = false; entry.updatedAt = new Date().toISOString(); } });
+    await this.mutate(state => { const entry = state.entries.find(entry => entry.taskId === taskId); if (entry) { entry.active = false; entry.updatedAt = new Date(this.now()).toISOString(); } });
   }
-  async plan(snapshot: PlanSnapshot) { await this.mutate(state => { state.plan = PlanSnapshot.parse(snapshot); }); }
+  async plan(snapshot: PlanSnapshot) {
+    await this.mutate(state => {
+      state.plan = PlanSnapshot.parse(snapshot);
+      if (!snapshot.available) return;
+      const observedAt = Date.parse(snapshot.observedAt);
+      for (const window of snapshot.windows) {
+        const key = window.name === 'five_hour' ? 'session' : window.name === 'seven_day' ? 'week' : undefined;
+        if (!key || !window.resetsAt) continue;
+        const resetsAt = Date.parse(window.resetsAt);
+        if (!Number.isFinite(resetsAt) || resetsAt <= observedAt || resetsAt - observedAt > periods[key]) continue;
+        state.resets ??= {};
+        if (observedAt >= (state.resets[key]?.observedAt ?? 0)) state.resets[key] = { observedAt, resetsAt };
+      }
+    });
+  }
   async command(value: unknown) {
     const input = QuotaCommand.parse(value);
     if (input.operation === 'report') {

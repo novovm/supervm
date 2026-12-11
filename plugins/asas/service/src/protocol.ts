@@ -16,6 +16,13 @@ export const TokenCounts = z.object({ input: z.number().int().nonnegative().safe
   cacheRead: z.number().int().nonnegative().safe(), cacheWrite: z.number().int().nonnegative().safe() }).strict();
 export type TokenCounts = z.infer<typeof TokenCounts>;
 // This is B's allocation, never the A account's plan or another B's usage.
+const ShareWindow = z.object({
+  usedPercent: z.number().min(0).max(100), resetsAt: z.string().datetime(),
+}).strict();
+export const AcodeShare = z.object({
+  observedAt: z.string().datetime(), session: ShareWindow, week: ShareWindow,
+}).strict();
+export type AcodeShare = z.infer<typeof AcodeShare>;
 export const OwnQuota = z.object({ engine: z.literal('claude'), unit: z.literal('tokens'), cycleId: z.string().uuid().nullable(),
   limitTokens: z.number().int().nonnegative().safe().nullable(), usedTokens: z.number().int().nonnegative().safe(),
   remainingTokens: z.number().int().nonnegative().safe().nullable(), activeTasks: z.number().int().nonnegative(),

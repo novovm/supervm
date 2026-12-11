@@ -1,5 +1,5 @@
 import type { Readable, Writable } from 'node:stream';
-import { Event, id, TaskInput, ToolResult, MAX_BYTES, VERSION, OwnUsage, EngineControls, type AgentEvent, type TaskStatus } from './protocol';
+import { AcodeShare, Event, id, TaskInput, ToolResult, MAX_BYTES, VERSION, OwnUsage, EngineControls, type AgentEvent, type TaskStatus } from './protocol';
 import { followTask } from './client';
 
 const IPC_TIMEOUT_MS = 35_000;
@@ -8,6 +8,7 @@ const NETWORK_STARTUP_TIMEOUT_MS = 60_000;
 
 export class NativeClient {
   ownUsage?: OwnUsage;
+  acodeShare?: AcodeShare;
   private nextId = 0;
   private buffer = Buffer.alloc(0);
   private closed = false;
@@ -59,10 +60,12 @@ export class NativeClient {
     this.pending.clear();
   }
   async health(signal?: AbortSignal, selection?: { projectId: string; sessionId: string; model: string; effort?: string }) { const value = await this.request('health', selection && { claudeSelection: selection }, signal); if (value.version !== VERSION) throw Error('ASAS protocol version mismatch');
+    this.acodeShare = value.acodeShare === undefined ? undefined : AcodeShare.parse(value.acodeShare);
     this.ownUsage = value.ownUsage === undefined ? undefined : OwnUsage.parse(value.ownUsage); return value; }
   async submit(input: TaskInput, signal?: AbortSignal) { return this.request('submit', TaskInput.parse(input), signal); }
   async events(taskId: string, after: number, signal?: AbortSignal): Promise<{ status: TaskStatus; events: AgentEvent[]; activeCallIds: string[] }> {
     const value = await this.request('events', { taskId: id.parse(taskId), after, waitMs: 1000 }, signal);
+    this.acodeShare = value.acodeShare === undefined ? undefined : AcodeShare.parse(value.acodeShare);
     this.ownUsage = value.ownUsage === undefined ? undefined : OwnUsage.parse(value.ownUsage);
     if (!['running', 'completed', 'failed', 'cancelled', 'needs_recovery'].includes(value.status) || !Array.isArray(value.events)
       || !Array.isArray(value.activeCallIds) || !value.activeCallIds.every((callId: unknown) => id.safeParse(callId).success)) throw Error('Invalid ASAS task page');

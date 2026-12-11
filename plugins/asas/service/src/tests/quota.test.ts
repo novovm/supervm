@@ -120,3 +120,66 @@ test('whole-pipeline totals include compaction, subtract prior session usage, an
   assert.equal(meter.complete(usage, {}, previous).final, false, 'a counter reset is not treated as negative spend or new credit');
   assert.equal(modelTokenCounts({ malformed: { inputTokens: -1 } }), undefined);
 });
+
+test('Acode debits only its signed peer and node, counts cumulative receipts once and resets each window independently', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-share-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const hour = 3600000, start = Date.UTC(2026, 0, 5);
+  let clock = start;
+  const allowance = { peerId: 'acode', nodeId: b, windows: {
+    session: { planTokens: 31, resetAnchor: new Date(start + hour).toISOString() },
+    week: { planTokens: 60, resetAnchor: new Date(start + 2 * hour).toISOString() },
+  }};
+  let meter = new QuotaStore(root, allowance, () => clock);
+  await meter.load();
+  const consume = async (peer: string, nodeId: string, amount: number) => {
+    const taskId = randomUUID();
+    await meter.admit(peer, nodeId, taskId);
+    const usage = {input:amount, output:0, cacheRead:0, cacheWrite:0};
+    await meter.observe(taskId, usage, false);
+    await meter.observe(taskId, usage, true);
+    await meter.finish(taskId);
+  };
+  await consume('acode', c, 900);
+  await consume('other', b, 900);
+  await meter.plan({source:'claude-sdk/get_usage',available:true,observedAt:new Date(clock).toISOString(),
+    windows:[{name:'seven_day',usedPercent:99,resetsAt:new Date(start+2*hour).toISOString()}]});
+  assert.equal(meter.share('acode', b)?.week.usedPercent, 0);
+  assert.equal(meter.share('acode', c), undefined);
+  await consume('acode', b, 10);
+  assert.equal(meter.share('acode', b)?.session.usedPercent, 100);
+  assert.equal(meter.share('acode', b)?.week.usedPercent, 50);
+  await assert.rejects(meter.admit('acode',b,randomUUID()),/exhausted/);
+  await meter.close();
+  meter = new QuotaStore(root, allowance, () => clock);
+  await meter.load();
+  clock += hour;
+  assert.equal(meter.share('acode',b)?.session.usedPercent, 0);
+  assert.equal(meter.share('acode',b)?.week.usedPercent, 50);
+  await consume('acode',b,10);
+  clock += hour;
+  assert.equal(meter.share('acode',b)?.week.usedPercent, 0);
+  await assert.rejects(meter.admit('acode',b,randomUUID()),/exhausted/);
+  clock += 4*hour;
+  await consume('acode',b,9);
+  clock += 5*hour;
+  await consume('acode',b,8);
+  clock += 5*hour;
+  await consume('acode',b,3);
+  assert.equal(meter.share('acode',b)?.week.usedPercent, 100);
+  assert.equal(meter.share('acode',b)?.session.usedPercent, 30);
+  await assert.rejects(meter.admit('acode',b,randomUUID()),/exhausted/);
+  clock = start + 7*24*hour + 2*hour;
+  await consume('acode',b,1);
+  assert.equal(meter.share('acode',b)?.week.usedPercent, 5);
+});
+
+test('a missing entitlement blocks the bound Acode device and cannot debit another source', async t => {
+  const root = await mkdtemp(path.join(tmpdir(),'asas-share-missing-'));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  const meter = new QuotaStore(root,{peerId:'acode',nodeId:b});
+  await meter.load();
+  assert.equal(meter.share('acode',b), undefined);
+  await assert.rejects(meter.admit('acode',b,randomUUID()),/unconfirmed/);
+  await meter.admit('other',c,randomUUID());
+});
