@@ -1245,3 +1245,39 @@ fn durable_completion_lookup_requires_canonical_matching_fragment_shape() -> Res
     assert_eq!(receiver.reserved_bytes(), 0);
     Ok(())
 }
+
+#[test]
+fn repeated_feedback_reuses_durable_receiver_checkpoint() -> Result<()> {
+    let now = Instant::now();
+    let body = message(CHUNK_BYTES * 2 + 1, 43);
+    let mut receiver = receiver();
+    receiver.push(PEERS[0], &body.frame(0)?, now)?;
+    let mut writes = 0;
+    for epoch in 1..=1000 {
+        receiver.commit_pending_checkpoint(
+            PEERS[0],
+            body.id(),
+            DOMAIN,
+            now,
+            10_000 + epoch,
+            |_| {
+                writes += 1;
+                Ok(())
+            },
+        )?;
+    }
+    assert_eq!(writes, 1);
+
+    receiver.push(PEERS[0], &body.frame(1)?, now)?;
+    assert!(receiver
+        .commit_pending_checkpoint(PEERS[0], body.id(), DOMAIN, now, 11_001, |_| anyhow::bail!(
+            "disk failure"
+        ),)
+        .is_err());
+    receiver.commit_pending_checkpoint(PEERS[0], body.id(), DOMAIN, now, 11_002, |_| {
+        writes += 1;
+        Ok(())
+    })?;
+    assert_eq!(writes, 2);
+    Ok(())
+}

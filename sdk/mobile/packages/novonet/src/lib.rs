@@ -37,7 +37,10 @@ pub use novovm_network::{
     novorudp::{
         carrier_io::NativeCarrierPump,
         object_link::{NativeObjectLink, NativeReceiveDurabilityV1},
-        send_durability::{NativeSendCheckpointV1, NativeSendDurabilityV1, NativeSendProgressV1},
+        send_durability::{
+            NativeSendCheckpointV1, NativeSendDurabilityV1, NativeSendEnqueueV1,
+            NativeSendProgressV1,
+        },
     },
     product_overlay::TransportIdentity,
     tls_transport::{

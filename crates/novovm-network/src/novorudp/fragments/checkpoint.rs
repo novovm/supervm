@@ -54,6 +54,40 @@ impl Reassembler {
         Ok(Some(out))
     }
 
+    /// A new authenticated ACK generation can report the same durable state.
+    /// Only new fragment bytes invalidate the committed checkpoint.
+    pub(crate) fn commit_pending_checkpoint(
+        &mut self,
+        peer: &str,
+        id: Hash,
+        scope: Hash,
+        now: Instant,
+        unix_ms: u64,
+        commit: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let key = (peer.to_owned(), id);
+        let entry = self
+            .entries
+            .get(&key)
+            .context("pending ACK has no checkpoint")?;
+        ensure!(
+            now.saturating_duration_since(entry.created) < self.limits.ttl,
+            "pending ACK checkpoint expired"
+        );
+        if entry.checkpoint_current {
+            return Ok(());
+        }
+        let snapshot = self
+            .checkpoint_pending(peer, id, scope, now, unix_ms)?
+            .context("pending ACK has no checkpoint")?;
+        commit(&snapshot)?;
+        self.entries
+            .get_mut(&key)
+            .context("pending checkpoint disappeared")?
+            .checkpoint_current = true;
+        Ok(())
+    }
+
     pub(crate) fn restore_pending(
         &mut self,
         peer: &str,
@@ -131,6 +165,7 @@ impl Reassembler {
                 chunks,
                 next_hash: 0,
                 received,
+                checkpoint_current: true,
                 first_missing,
                 hash: digest(self.domain, length),
             },

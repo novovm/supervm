@@ -167,6 +167,7 @@ struct Entry {
     chunks: Vec<Option<Vec<u8>>>,
     next_hash: usize,
     received: usize,
+    checkpoint_current: bool,
     first_missing: usize,
     hash: Sha256,
 }
@@ -509,6 +510,7 @@ impl Reassembler {
                     chunks: vec![None; count],
                     next_hash: 0,
                     received: 0,
+                    checkpoint_current: false,
                     first_missing: 0,
                     hash: digest(self.domain, length),
                 },
@@ -523,6 +525,7 @@ impl Reassembler {
             .context("admitted fragment disappeared")?;
         entry.chunks[index] = Some(frame[HEADER..].to_vec());
         entry.received += 1;
+        entry.checkpoint_current = false;
         while entry.first_missing < entry.chunks.len()
             && entry.chunks[entry.first_missing].is_some()
         {

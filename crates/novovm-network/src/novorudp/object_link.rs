@@ -16,7 +16,7 @@ use super::{
     object_ack::{encode_object_ack, OBJECT_WINDOW},
     object_receiver::NativeObjectReceiver,
     object_sender::{NativeObjectSender, ObjectSendState},
-    send_durability::{NativeSendCheckpointV1, NativeSendDurabilityV1, NativeSendProgressV1},
+    send_durability::{NativeSendDurabilityV1, NativeSendEnqueueV1, NativeSendProgressV1},
     NovoRudpPacingProfile, NovoRudpSenderRepairDecision, NovoRudpTransportFrameKindV0,
     NovoRudpTransportFrameV0, NovoRudpWindowConfig,
 };
@@ -440,16 +440,19 @@ impl NativeObjectLink {
                 self.try_send_until(peer, stream, &body, now, deadline)?,
                 "outbox exceeds send budget"
             );
-            let missing = match record.progress {
-                Some(progress) => {
-                    ensure!(!progress.done, "completed object returned as outbox pending");
-                    progress.missing
-                }
-                None => body.frame_count() as u64,
-            };
-            let sender = self.jobs.get_mut(&key).context("restored outbox job missing")?;
+            ensure!(
+                !record
+                    .progress
+                    .as_ref()
+                    .is_some_and(|progress| progress.done),
+                "completed object returned as outbox pending"
+            );
+            let sender = self
+                .jobs
+                .get_mut(&key)
+                .context("restored outbox job missing")?;
             sender.set_durable_origin(record.logical_session);
-            sender.restore_durable_progress(missing)?;
+            sender.restore_durable_progress(record.progress)?;
             Ok(())
         })?;
         self.lanes
@@ -842,7 +845,7 @@ impl NativeObjectLink {
             let scope = send_checkpoint_scope(&self.endpoint, &lane.config, peer)?;
             let now_wall = checkpoint_wall_ms()?;
             let remaining = sender.deadline().saturating_duration_since(Instant::now());
-            let pending = NativeSendCheckpointV1::staged(
+            let pending = NativeSendEnqueueV1::staged(
                 body,
                 logical_session.context("durable send requires an authenticated session")?,
                 now_wall,
@@ -1051,25 +1054,29 @@ impl NativeObjectLink {
                         let decision = {
                             let _cost =
                                 super::diagnostics::io_span(super::diagnostics::IoPhase::AckAccept);
-                            sender.on_ack_committing(frame, now, |ack| {
-                                let Some(custody) = lane.send_durability.as_mut() else {
-                                    return Ok(());
-                                };
-                                let result =
-                                    send_checkpoint_scope(&self.endpoint, &lane.config, key.0)
+                            if let Some(custody) = lane.send_durability.as_mut() {
+                                sender.on_ack_committing(
+                                    frame,
+                                    now,
+                                    Some(&mut |progress: &NativeSendProgressV1| {
+                                        let result = send_checkpoint_scope(
+                                            &self.endpoint,
+                                            &lane.config,
+                                            key.0,
+                                        )
                                         .and_then(|scope| {
-                                            custody.commit_feedback(
-                                                scope,
-                                                key.2,
-                                                &NativeSendProgressV1::from(ack),
-                                            )
+                                            custody.commit_feedback(scope, key.2, progress)
                                         });
-                                if let Err(error) = result {
-                                    custody_error = Some(error);
-                                    anyhow::bail!("durable send feedback commit failed");
-                                }
-                                Ok(())
-                            })
+                                        if let Err(error) = result {
+                                            custody_error = Some(error);
+                                            anyhow::bail!("durable send feedback commit failed");
+                                        }
+                                        Ok(())
+                                    }),
+                                )
+                            } else {
+                                sender.on_ack(frame, now)
+                            }
                         };
                         if let Some(error) = custody_error {
                             return Err(
@@ -1471,17 +1478,14 @@ impl NativeObjectLink {
                 if let Some(durability) = lane.durability.as_mut() {
                     let checkpoint = (|| {
                         let scope = receive_checkpoint_scope(&self.endpoint, &lane.config, peer)?;
-                        let snapshot = lane
-                            .receiver
-                            .checkpoint_pending(
-                                self.endpoint.peer_id(peer)?,
-                                id,
-                                scope,
-                                Instant::now(),
-                                checkpoint_wall_ms()?,
-                            )?
-                            .context("pending ACK has no checkpoint")?;
-                        durability.commit_checkpoint(scope, id, &snapshot)
+                        lane.receiver.commit_pending_checkpoint(
+                            self.endpoint.peer_id(peer)?,
+                            id,
+                            scope,
+                            Instant::now(),
+                            checkpoint_wall_ms()?,
+                            |snapshot| durability.commit_checkpoint(scope, id, snapshot),
+                        )
                     })();
                     if let Err(error) = checkpoint {
                         lane.requeue_feedback(peer, id);

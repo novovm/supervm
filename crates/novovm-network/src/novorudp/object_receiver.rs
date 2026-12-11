@@ -80,6 +80,19 @@ impl NativeObjectReceiver {
             .checkpoint_pending(peer, id, scope, now, unix_ms)
     }
 
+    pub(crate) fn commit_pending_checkpoint(
+        &mut self,
+        peer: &str,
+        id: [u8; 32],
+        scope: [u8; 32],
+        now: Instant,
+        unix_ms: u64,
+        commit: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.objects
+            .commit_pending_checkpoint(peer, id, scope, now, unix_ms, commit)
+    }
+
     pub(crate) fn restore_pending(
         &mut self,
         peer: &str,

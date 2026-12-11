@@ -12,7 +12,10 @@ use crate::{
             NativeSendLimits, NativeSendPolicy,
         },
         object_sender::ObjectSendState,
-        send_durability::{NativeSendCheckpointV1, NativeSendDurabilityV1, NativeSendProgressV1},
+        send_durability::{
+            NativeSendCheckpointV1, NativeSendDurabilityV1, NativeSendEnqueueV1,
+            NativeSendProgressV1,
+        },
         NovoRudpPacingProfile, NovoRudpWindowConfig,
     },
     tls_transport::{TlsControlV1, TlsScopeV1},
@@ -279,7 +282,7 @@ impl NativeSendDurabilityV1 for DurableSendFixture {
         Ok(())
     }
 
-    fn commit_enqueue(&mut self, scope: [u8; 32], record: &NativeSendCheckpointV1) -> Result<()> {
+    fn commit_enqueue(&mut self, scope: [u8; 32], record: &NativeSendEnqueueV1<'_>) -> Result<()> {
         ensure!(
             !self.path.try_exists()?,
             "fixture outbox object already recorded"
@@ -354,10 +357,10 @@ fn durable_outbox_survives_forced_exit_before_send_and_after_done() -> Result<()
     if let Some(path) = env::var_os(CHILD) {
         let directory = PathBuf::from(path);
         let mut store = DurableSendFixture::new(directory.join("outbox"), allow_done());
-        let staged = NativeSendCheckpointV1 {
+        let staged = NativeSendEnqueueV1 {
             object: body.id(),
             logical_session: [2; 16],
-            body: body.body_bytes().to_vec(),
+            body: body.body_bytes(),
             enqueued_unix_ms: 1000,
             expires_unix_ms: 2000,
             progress: None,

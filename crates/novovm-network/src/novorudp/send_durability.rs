@@ -15,6 +15,15 @@ pub struct NativeSendProgressV1 {
     pub done: bool,
 }
 
+impl NativeSendProgressV1 {
+    pub(crate) fn matches_ack(&self, ack: &NovoRudpAckFrame) -> bool {
+        self.missing == ack.missing_count
+            && self.window == ack.current_window
+            && self.repair_ranges == ack.current_window_missing_ranges
+            && self.done == ack.receiver_done
+    }
+}
+
 impl From<&NovoRudpAckFrame> for NativeSendProgressV1 {
     fn from(ack: &NovoRudpAckFrame) -> Self {
         Self {
@@ -29,14 +38,19 @@ impl From<&NovoRudpAckFrame> for NativeSendProgressV1 {
 /// Contains plaintext application bytes until encrypted by the custody owner.
 /// Keep only pending records in the startup enumeration.
 #[derive(Serialize, Deserialize)]
-pub struct NativeSendCheckpointV1 {
+pub struct NativeSendCheckpointV1<Body = Vec<u8>> {
     pub object: [u8; 32],
     pub logical_session: [u8; 16],
-    pub body: Vec<u8>,
+    pub body: Body,
     pub enqueued_unix_ms: u64,
     pub expires_unix_ms: u64,
     pub progress: Option<NativeSendProgressV1>,
 }
+
+/// Borrow the current object's bytes at admission. Storage owners can
+/// retain an existing durable reference indexed by the object ID. Restore
+/// supplies the resolved bytes through the owned checkpoint type.
+pub type NativeSendEnqueueV1<'a> = NativeSendCheckpointV1<&'a [u8]>;
 
 impl NativeSendCheckpointV1 {
     pub(crate) fn remaining(
@@ -61,9 +75,11 @@ impl NativeSendCheckpointV1 {
                 .context("outbox deadline overflow")?,
         ))
     }
+}
 
+impl<'a> NativeSendEnqueueV1<'a> {
     pub(crate) fn staged(
-        body: &OutgoingMessage,
+        body: &'a OutgoingMessage,
         logical_session: [u8; 16],
         wall_ms: u64,
         ttl: Duration,
@@ -75,7 +91,7 @@ impl NativeSendCheckpointV1 {
         Ok(Self {
             object: body.id(),
             logical_session,
-            body: body.body_bytes().to_vec(),
+            body: body.body_bytes(),
             enqueued_unix_ms: wall_ms,
             expires_unix_ms,
             progress: None,
@@ -95,9 +111,11 @@ pub trait NativeSendDurabilityV1: Send {
         restore: &mut dyn FnMut(NativeSendCheckpointV1) -> Result<()>,
     ) -> Result<()>;
 
-    /// Before packets are sent, commit the payload and its original deadline.
-    /// A known completed ID must not silently create a new queued object.
-    fn commit_enqueue(&mut self, scope: [u8; 32], pending: &NativeSendCheckpointV1) -> Result<()>;
+    /// Before packets are sent, commit a reference to the existing durable
+    /// payload and its original deadline, or admit a new payload through the
+    /// existing product storage owner. Return success only once the reference
+    /// resolves durably. A completed ID must not recreate pending work.
+    fn commit_enqueue(&mut self, scope: [u8; 32], pending: &NativeSendEnqueueV1<'_>) -> Result<()>;
 
     /// Before publishing ACK progress, persist the receiver's authenticated
     /// observation. DONE retires the pending object atomically. Payload may
@@ -111,4 +129,27 @@ pub trait NativeSendDurabilityV1: Send {
 
     /// Make an acknowledged local cancellation durable before releasing work.
     fn commit_cancel(&mut self, scope: [u8; 32], object: [u8; 32]) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::novorudp::fragments::FragmentProfile;
+
+    #[test]
+    fn enqueue_borrows_the_existing_object_buffer() -> Result<()> {
+        let size = 1024 * 1024;
+        let body = OutgoingMessage::with_profile(
+            [1; 32],
+            vec![7; size],
+            size,
+            FragmentProfile::NativeUdpV2,
+        )?;
+        let staged = NativeSendEnqueueV1::staged(&body, [2; 16], 1000, Duration::from_secs(1))?;
+        assert_eq!(staged.body.len(), size);
+        assert!(std::ptr::eq(staged.body, body.body_bytes()));
+        assert_eq!(staged.object, body.id());
+        assert_eq!(staged.expires_unix_ms, 2000);
+        Ok(())
+    }
 }

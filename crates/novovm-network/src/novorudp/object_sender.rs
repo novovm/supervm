@@ -7,6 +7,7 @@ use super::{
     datagram::NativeUdpSession,
     fragments::{FragmentProfile, OutgoingMessage},
     object_ack::*,
+    send_durability::NativeSendProgressV1,
     *,
 };
 use anyhow::{ensure, Context, Result};
@@ -57,6 +58,7 @@ pub struct NativeObjectSender {
     body: Arc<OutgoingMessage>,
     session: [u8; 16],
     durable_origin: Option<[u8; 16]>,
+    durable_progress: Option<NativeSendProgressV1>,
     stream: u64,
     config: NovoRudpWindowConfig,
     pacing: NovoRudpPacingProfile,
@@ -122,6 +124,7 @@ impl NativeObjectSender {
             body,
             session,
             durable_origin: None,
+            durable_progress: None,
             stream,
             config,
             pacing,
@@ -239,7 +242,7 @@ impl NativeObjectSender {
         frame: &NovoRudpTransportFrameV0,
         now: Instant,
     ) -> Result<NovoRudpSenderRepairDecision> {
-        self.on_ack_committing(frame, now, |_| Ok(()))
+        self.on_ack_committing(frame, now, None)
     }
 
     pub(crate) fn set_durable_origin(&mut self, logical_session: [u8; 16]) {
@@ -250,11 +253,18 @@ impl NativeObjectSender {
         self.durable_origin
     }
 
-    pub(crate) fn restore_durable_progress(&mut self, missing: u64) -> Result<()> {
+    pub(crate) fn restore_durable_progress(
+        &mut self,
+        progress: Option<NativeSendProgressV1>,
+    ) -> Result<()> {
+        let missing = progress
+            .as_ref()
+            .map_or(self.body.frame_count() as u64, |p| p.missing);
         ensure!(
             missing <= self.body.frame_count() as u64,
             "outbox ACK exceeds object shape"
         );
+        self.durable_progress = progress;
         self.last_missing = Some(missing);
         self.acknowledged_best = self.body.frame_count() as u64 - missing;
         self.awaiting_resume_snapshot = true;
@@ -267,7 +277,7 @@ impl NativeObjectSender {
         &mut self,
         frame: &NovoRudpTransportFrameV0,
         now: Instant,
-        commit: impl FnOnce(&super::NovoRudpAckFrame) -> Result<()>,
+        commit: Option<&mut dyn FnMut(&NativeSendProgressV1) -> Result<()>>,
     ) -> Result<NovoRudpSenderRepairDecision> {
         ensure!(
             self.terminal == ObjectSendState::Sending && now < self.deadline,
@@ -288,7 +298,17 @@ impl NativeObjectSender {
             );
         }
         if ack.header.epoch > self.state.latest_ack_epoch {
-            commit(&ack)?;
+            if let Some(commit) = commit {
+                if self
+                    .durable_progress
+                    .as_ref()
+                    .is_none_or(|saved| !saved.matches_ack(&ack))
+                {
+                    let next = NativeSendProgressV1::from(&ack);
+                    commit(&next)?;
+                    self.durable_progress = Some(next);
+                }
+            }
         }
         let progress = self
             .last_missing
