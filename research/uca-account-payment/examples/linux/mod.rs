@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256, Sha512};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use zeroize::Zeroizing;
@@ -47,6 +47,8 @@ struct Statement {
     nullifier: [u8; 32],
     commitments: [u8; 96],
     roster: [PublicKey; PARTIES],
+    transport: [[u8; 32]; PARTIES],
+    peer_hash: [u8; 32],
 }
 
 fn decode_id(value: &str) -> Result<[u8; 32]> {
@@ -66,19 +68,42 @@ fn decode_id(value: &str) -> Result<[u8; 32]> {
 
 fn private_dir(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
-    if !meta.is_dir() || meta.permissions().mode() & 0o777 != 0o700 {
+    if !meta.is_dir()
+        || meta.permissions().mode() & 0o7777 != 0o700
+        || meta.uid() != fs::metadata("/proc/self")?.uid()
+    {
         return Err("expected a node-owned 0700 directory".into());
     }
     Ok(())
 }
 
-fn read_private(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
+fn private_file(path: &Path, limit: u64) -> Result<File> {
     let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 || meta.len() > limit {
+    if !meta.is_file()
+        || meta.permissions().mode() & 0o7777 != 0o600
+        || meta.uid() != fs::metadata("/proc/self")?.uid()
+        || meta.nlink() != 1
+        || meta.len() > limit
+    {
         return Err("expected a bounded 0600 regular file in the private node directory".into());
     }
-    let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
-    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    let file = File::open(path)?;
+    let opened = file.metadata()?;
+    if opened.dev() != meta.dev()
+        || opened.ino() != meta.ino()
+        || opened.ctime() != meta.ctime()
+        || opened.ctime_nsec() != meta.ctime_nsec()
+    {
+        return Err("private file changed during open".into());
+    }
+    Ok(file)
+}
+
+fn read_private(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(limit as usize + 1));
+    private_file(path, limit)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
     if (bytes.len() as u64) > limit {
         return Err("node input exceeds its size limit".into());
     }
@@ -159,10 +184,13 @@ fn read_statement(node: &Path, session: &Path, id: [u8; 32], party: usize) -> Re
     hash.update(program.finalize());
     hash.update(bytes);
     hash.update(bytes_roster);
-    hash.update(Sha256::digest(&*peers));
-    for index in 0..PARTIES {
+    let peer_hash: [u8; 32] = Sha256::digest(&*peers).into();
+    hash.update(peer_hash);
+    let mut transport = [[0u8; 32]; PARTIES];
+    for (index, pin) in transport.iter_mut().enumerate() {
         let pem = read_private(&node.join(format!("Player-Data/P{index}.pem")), 8192)?;
-        hash.update(Sha256::digest(&*pem));
+        *pin = Sha256::digest(&*pem).into();
+        hash.update(*pin);
     }
     // U32Q pins come from independent review, never the session inbox.
     let pinned = if configuration[40..44] == rep4::PROFILE {
@@ -195,6 +223,8 @@ fn read_statement(node: &Path, session: &Path, id: [u8; 32], party: usize) -> Re
         nullifier: bytes[EFFECT_END..NULLIFIER_END].try_into()?,
         commitments: bytes[NULLIFIER_END..].try_into()?,
         roster,
+        transport,
+        peer_hash,
     })
 }
 
@@ -298,18 +328,6 @@ fn run_and_sign(node: &Path, session: &Path, party: usize, statement: &Statement
     if public.into_bytes() != statement.roster[party] {
         return Err("local signing key does not match the enrolled participant".into());
     }
-    let transport_key = read_private(&node.join(format!("Player-Data/P{party}.key")), 8192)?;
-    drop(transport_key);
-    for peer in (0..PARTIES).filter(|peer| *peer != party) {
-        if node
-            .join(format!("Player-Data/P{peer}.key"))
-            .symlink_metadata()
-            .is_ok()
-        {
-            return Err("another participant's transport key is present on this node".into());
-        }
-    }
-
     run_arithmetic(node, session, party, statement)?;
     reserve_nullifier(node, statement)?;
 
@@ -362,7 +380,115 @@ pub fn run() -> Result<()> {
     }
 }
 
+// Check the seat at the common arithmetic boundary, including unsigned runs.
+// Only public key material leaves OpenSSL. The private file travels by FD.
+fn transport_public(file: File, args: &[&str]) -> Result<Vec<u8>> {
+    let result = Command::new("/usr/bin/openssl")
+        .env_clear()
+        .args(args)
+        .stdin(file)
+        .stderr(Stdio::null())
+        .output()?;
+    if !result.status.success() || result.stdout.is_empty() {
+        return Err("invalid Rep4 transport credential".into());
+    }
+    Ok(result.stdout)
+}
+
+fn check_transport(node: &Path, party: usize, statement: &Statement) -> Result<()> {
+    if party >= PARTIES
+        || node.file_name() != Some(std::ffi::OsStr::new(&format!("rep4-party-{party}")))
+    {
+        return Err("transport seat does not match node".into());
+    }
+    if Sha256::digest(&*read_private(&node.join("peers.txt"), 1024)?)[..] != statement.peer_hash {
+        return Err("peer file changed after review".into());
+    }
+    let dir = node.join("Player-Data");
+    private_dir(&dir)?;
+    let mine = format!("P{party}.key");
+    let mut allowed = vec![mine.clone()];
+    let own = transport_public(
+        private_file(&dir.join(mine), 8192)?,
+        &["pkey", "-passin", "pass:", "-pubout"],
+    )?;
+    let own = own
+        .strip_suffix(b"-----END PUBLIC KEY-----\n")
+        .ok_or("malformed local transport public key")?;
+    let mut seen = Vec::new();
+    for (index, pin) in statement.transport.iter().enumerate() {
+        let path = dir.join(format!("P{index}.pem"));
+        let mut file = private_file(&path, 8192)?;
+        let mut digest = Sha256::new();
+        std::io::copy(&mut file, &mut digest)?;
+        if digest.finalize()[..] != *pin {
+            return Err("transport certificate changed after review".into());
+        }
+        std::io::Seek::rewind(&mut file)?;
+        let pem = transport_public(
+            file,
+            &[
+                "x509",
+                "-noout",
+                "-subject_hash",
+                "-subject_hash_old",
+                "-subject",
+                "-nameopt",
+                "RFC2253",
+                "-pubkey",
+                "-checkend",
+                "0",
+            ],
+        )?;
+        let mut info = std::str::from_utf8(&pem)?.splitn(3, '\n');
+        let cert = format!("P{index}.pem");
+        allowed.push(cert.clone());
+        for required in [true, false] {
+            let hash = info.next().ok_or("missing transport CA hash")?;
+            if hash.len() != 8 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("invalid transport CA hash".into());
+            }
+            let alias = format!("{hash}.0");
+            let link = dir.join(&alias);
+            if required || link.symlink_metadata().is_ok() {
+                if fs::read_link(link)? != Path::new(&cert) {
+                    return Err("transport trust link redirected".into());
+                }
+                allowed.push(alias);
+            }
+        }
+        let (subject, rest) = info
+            .next()
+            .ok_or("missing certificate identity")?
+            .split_once('\n')
+            .ok_or("missing transport subject")?;
+        let (key, _) = rest
+            .split_once("-----END PUBLIC KEY-----\n")
+            .ok_or("missing public key")?;
+        if subject != format!("subject=CN=P{index}")
+            || !key.starts_with("-----BEGIN PUBLIC KEY-----\n")
+            || (index == party && own != key.as_bytes())
+            || seen.contains(&Sha256::digest(key.as_bytes()))
+        {
+            return Err("invalid or repeated transport identity".into());
+        }
+        seen.push(Sha256::digest(key.as_bytes()));
+    }
+    for entry in fs::read_dir(&dir)? {
+        let name = entry?.file_name();
+        if !allowed.iter().any(|item| name == item.as_str()) {
+            return Err("unreviewed Rep4 transport file".into());
+        }
+    }
+    Ok(())
+}
+
 fn run_arithmetic(node: &Path, session: &Path, party: usize, statement: &Statement) -> Result<()> {
+    // Player-Data is shared across sessions of one seat. Serialize only
+    // that directory. Any stale memory file must fail preflight untouched.
+    let seat = File::open(node.join("Player-Data"))?;
+    seat.try_lock()?;
+    check_transport(node, party, statement)?;
     let state = read_private(&node.join("state.shares"), (STATE_WORDS * 22) as u64)?;
     let proposal = read_private(
         &session.join("payment.shares"),
@@ -394,13 +520,35 @@ fn run_arithmetic(node: &Path, session: &Path, party: usize, statement: &Stateme
         .current_dir(node)
         .args(["--kill-after=1s", "12s", "bin/Linux-adx/rep4-ring-party.x"])
         .arg(party.to_string())
-        .args(["hidden_query_joint", "-ip", "peers.txt", "-IF"])
+        .args([
+            "hidden_query_joint",
+            "-m",
+            "empty",
+            "-ip",
+            "peers.txt",
+            "-IF",
+        ])
         .arg(session.join("runtime"))
         .args(["-OF", "."])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()?;
+        .output();
     drop(scratch);
+    // This pinned runtime still writes both files in empty-memory mode.
+    // Only remove outputs absent at preflight, under the seat lock.
+    let data = node.join("Player-Data");
+    for kind in ["R4R", "B"] {
+        let path = data.join(format!("Memory-{kind}-P{party}"));
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() && m.nlink() == 1 && m.uid() == seat.metadata()?.uid() => {
+                fs::remove_file(path)?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err("unexpected Rep4 runtime memory file".into()),
+        }
+    }
+    seat.sync_all()?;
+    let output = output?;
     if !output.status.success() {
         return Err("local Rep4 participant failed or timed out".into());
     }

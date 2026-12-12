@@ -43,6 +43,75 @@ fn review_opens_native_effect_and_rejects_substitution() -> Result<()> {
     Ok(())
 }
 
+// Only disposable loopback TLS credentials. Never run this against a node.
+fn reject_transport_mutations(node: &Path, session: &Path, statement: &Statement) -> Result<()> {
+    let data = node.join("Player-Data");
+    let private = data.join("P0.key");
+    let alias = data.join("extra.key");
+    let cert = data.join("P0.pem");
+    let cert1 = data.join("P1.pem");
+    check_transport(node, 0, statement)?;
+    assert!(check_transport(node, 1, statement).is_err());
+    fs::hard_link(&private, &alias)?;
+    assert!(private_file(&private, 8192).is_err());
+    assert!(check_transport(node, 0, statement).is_err());
+    fs::remove_file(&alias)?;
+    std::os::unix::fs::symlink(&private, &alias)?;
+    assert!(check_transport(node, 0, statement).is_err());
+    fs::remove_file(&alias)?;
+    let unknown = data.join("additional.pem");
+    std::os::unix::fs::symlink(&cert1, &unknown)?;
+    assert!(check_transport(node, 0, statement).is_err());
+    fs::remove_file(&unknown)?;
+    let trust = fs::read_dir(&data)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|path| fs::read_link(path).ok().as_deref() == Some(Path::new("P0.pem")))
+        .ok_or("missing TLS trust link")?;
+    fs::remove_file(&trust)?;
+    std::os::unix::fs::symlink("P1.pem", &trust)?;
+    assert!(check_transport(node, 0, statement).is_err());
+    fs::remove_file(&trust)?;
+    std::os::unix::fs::symlink("P0.pem", &trust)?;
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o400))?;
+    assert!(check_transport(node, 0, statement).is_err());
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o600))?;
+    let mut wrong = statement.transport;
+    wrong.swap(0, 1);
+    let mut altered = Statement {
+        transport: wrong,
+        ..*statement
+    };
+    assert!(check_transport(node, 0, &altered).is_err());
+    fs::rename(&cert, &alias)?;
+    fs::rename(&cert1, &cert)?;
+    fs::rename(&alias, &cert1)?;
+    assert!(check_transport(node, 0, &altered).is_err());
+    fs::rename(&cert1, &alias)?;
+    fs::rename(&cert, &cert1)?;
+    fs::rename(&alias, &cert)?;
+    altered.transport = statement.transport;
+    altered.peer_hash[0] ^= 1;
+    assert!(check_transport(node, 0, &altered).is_err());
+    check_transport(node, 0, statement)?;
+    let held = File::open(&data)?;
+    held.try_lock()?;
+    assert!(run_arithmetic(node, session, 0, statement).is_err());
+    drop(held);
+    let stale = data.join("Memory-R4R-P0");
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&stale)?
+        .write_all(b"stale")?;
+    assert!(run_arithmetic(node, session, 0, statement).is_err());
+    assert_eq!(fs::read(&stale)?, b"stale");
+    assert!(!session.join("attempted").try_exists()?);
+    fs::remove_file(stale)?;
+    println!("transport_negative_cases=9 seat_lock_and_stale_memory=2 restored=true");
+    Ok(())
+}
+
 #[test]
 #[ignore = "run only via unsigned_loopback.py in a disposable test directory"]
 fn unsigned_launcher() -> Result<()> {
@@ -78,6 +147,9 @@ fn unsigned_launcher() -> Result<()> {
                         verify_package(&node)?;
                         let statement = read_statement(&node, &session, id, party)?;
                         assert!(statement.pinned.is_some());
+                        if party == 0 && !conflict && !replay {
+                            reject_transport_mutations(&node, &session, &statement)?;
+                        }
                         // The arithmetic vector is deliberately ineligible for signing.
                         assert!(check_packet_if_uca32(&node, &session, &statement).is_err());
                         let joint = |dir: &Path, tx: &Statement| -> Result<()> {
@@ -88,6 +160,13 @@ fn unsigned_launcher() -> Result<()> {
                             reserve_nullifier(&node, tx)
                         };
                         let result = joint(&session, &statement);
+                        for kind in ["R4R", "B"] {
+                            assert!(
+                                !node
+                                    .join(format!("Player-Data/Memory-{kind}-P{party}"))
+                                    .try_exists()?
+                            );
+                        }
                         if conflict {
                             assert_eq!(
                                 result.unwrap_err().to_string(),
