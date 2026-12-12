@@ -7,6 +7,7 @@ use crate::native_pipeline::state::tree::{
     StagedStateUpdate, StateChange, StateNodeReader,
 };
 use anyhow::{ensure, Context, Result};
+use novovm_protocol::native_economics::contribution::{Allocation, Day, Work};
 use novovm_protocol::{
     native_economics::{
         enrollment_amounts, founder_genesis_enrollment_amounts, EnrollmentFeeSource,
@@ -119,6 +120,132 @@ pub struct Preview {
 }
 
 impl Domain {
+    fn economic_domain(&self) -> Result<NodeHash> {
+        ensure!(
+            self.chain != 0
+                && self.signing_domain != [0; 32]
+                && self.founder_binding != [0; 32]
+                && self.treasury_binding != [0; 32]
+                && self.founder_binding != self.treasury_binding,
+            "invalid domain or roles"
+        );
+        let domain = Sha256::new()
+            .chain_update(b"NOV/private-economy/v1\0")
+            .chain_update(self.chain.to_be_bytes())
+            .chain_update(self.signing_domain)
+            .chain_update(self.founder_binding)
+            .chain_update(self.treasury_binding)
+            .finalize();
+        Ok(domain.into())
+    }
+    /// Read-only preview within one approved policy period. The policy,
+    /// measured work and amount openings still require independent verification.
+    /// No transition across policy years is authorized by this helper.
+    pub fn preview_day(
+        &self,
+        reader: &dyn StateNodeReader,
+        parent: NodeHash,
+        day: &Day,
+        work: &[Work],
+        outputs: &[Allocation],
+        bodies: &[&[u8]],
+    ) -> Result<Preview> {
+        Ok(self.plan_day(reader, parent, day, work, outputs, bodies)?.0)
+    }
+
+    fn plan_day(
+        &self,
+        reader: &dyn StateNodeReader,
+        parent: NodeHash,
+        day: &Day,
+        work: &[Work],
+        outputs: &[Allocation],
+        bodies: &[&[u8]],
+    ) -> Result<(Preview, StagedStateUpdate)> {
+        ensure!(
+            self.chain == day.chain
+                && self.signing_domain == day.genesis
+                && parent == day.parent_root
+                && outputs.len() == bodies.len(),
+            "wrong contribution context"
+        );
+        let domain = self.economic_domain()?;
+        let key = [SUPPLY, domain.as_slice()].concat();
+        let mut supply =
+            Supply::decode(&read_state_value(reader, parent, &key)?.context("missing supply")?)?;
+        ensure!(supply.founder_bound, "missing founder binding");
+        let cursor = [
+            b"novovm/private-economy/v1/settlement/".as_slice(),
+            domain.as_slice(),
+        ]
+        .concat();
+        if let Some(last) = read_state_value(reader, parent, &cursor)? {
+            ensure!(
+                last.len() == 72
+                    && last[..32] == day.policy
+                    && u64::from_be_bytes(last[32..40].try_into()?).checked_add(1) == Some(day.day)
+                    && u128::from_be_bytes(last[40..56].try_into()?) == day.prior_in_year
+                    && u128::from_be_bytes(last[56..].try_into()?) == day.annual_limit,
+                "inconsistent settlement cursor"
+            );
+        } else {
+            ensure!(day.prior_in_year == 0, "missing prior settlement");
+        }
+        let review = day.review(work, outputs, |root, k| -> Result<bool> {
+            Ok(read_state_value(reader, *root, k)?.is_some())
+        })?;
+        let mut writes = Vec::new();
+        for id in review.replay_keys {
+            writes.push(StateChange::Put {
+                key: id.to_vec(),
+                value: vec![1],
+            });
+        }
+        for (allocation, body) in outputs.iter().zip(bodies) {
+            let out = &allocation.output;
+            check_private_nov_recovery_v1(out, body)?;
+            writes.push(StateChange::Put {
+                key: private_note_state_key_v1(day.chain, &day.genesis, &out.note_commitment)?,
+                value: out.recovery_ciphertext_digest.to_vec(),
+            });
+        }
+        supply.issued = supply
+            .issued
+            .checked_add(day.actual)
+            .context("supply overflow")?;
+        writes.push(StateChange::Put {
+            key,
+            value: supply.encode(),
+        });
+        writes.push(StateChange::Put {
+            key: cursor,
+            value: [
+                day.policy.as_slice(),
+                &day.day.to_be_bytes(),
+                &review.cumulative_atoms.to_be_bytes(),
+                &day.annual_limit.to_be_bytes(),
+            ]
+            .concat(),
+        });
+        let stage = stage_state_update(reader, parent, &writes)?;
+        let statement = Sha256::new()
+            .chain_update(b"NOV/private-economy/day-preview/v1\0")
+            .chain_update(domain)
+            .chain_update(review.statement)
+            .chain_update(stage.root())
+            .finalize()
+            .into();
+        Ok((
+            Preview {
+                proposed_root: stage.root(),
+                statement,
+                issued_atoms: supply.issued,
+                identity_fees_atoms: supply.fees,
+            },
+            stage,
+        ))
+    }
+
     /// This is only the economic subroot. Both the authorization and
     /// independent opening/recovery checks must cover statement before
     /// integrating with the UCA batch. No StateChange escapes this API.
@@ -140,21 +267,7 @@ impl Domain {
         height: u64,
         op: Issue,
     ) -> Result<(Preview, StagedStateUpdate)> {
-        ensure!(
-            self.chain != 0
-                && self.signing_domain != [0; 32]
-                && self.founder_binding != [0; 32]
-                && self.treasury_binding != [0; 32]
-                && self.founder_binding != self.treasury_binding,
-            "invalid domain or roles"
-        );
-        let domain = Sha256::new()
-            .chain_update(b"NOV/private-economy/v1\0")
-            .chain_update(self.chain.to_be_bytes())
-            .chain_update(self.signing_domain)
-            .chain_update(self.founder_binding)
-            .chain_update(self.treasury_binding)
-            .finalize();
+        let domain = self.economic_domain()?;
         let key = [SUPPLY, domain.as_slice()].concat();
         let mut s = if matches!(op, Issue::Genesis(_)) {
             ensure!(
@@ -342,6 +455,81 @@ mod tests {
         }
     }
 
+    #[test]
+    fn contribution_replay_and_supply_share_one_root() -> Result<()> {
+        let d = domain();
+        let mut t = Tree::default();
+        let (_, st) = d.plan(&t, empty_root(), 0, Issue::Genesis([output(1), output(2)]))?;
+        let r0 = t.retain(st);
+        let (_, st) = d.plan(&t, r0, 1, h1())?;
+        let r1 = t.retain(st);
+        let mut day = Day {
+            chain: d.chain,
+            genesis: d.signing_domain,
+            parent_root: r1,
+            policy: [6; 32],
+            day: 1,
+            prior_in_year: 0,
+            annual_limit: 20,
+            cumulative_limit: 10,
+            daily_limit: 10,
+            actual: 10,
+        };
+        let rows = |id| {
+            [Work {
+                slice: [id; 32],
+                evidence: [id; 32],
+                beneficiary: [7; 32],
+                weight: 1,
+            }]
+        };
+        let alloc = |i| {
+            [Allocation {
+                beneficiary: [7; 32],
+                atoms: 10,
+                output: output(i).output,
+            }]
+        };
+        assert!(d
+            .preview_day(&t, r1, &day, &rows(8), &alloc(3), &[&[1, 4]])
+            .is_err());
+        let (p, st) = d.plan_day(&t, r1, &day, &rows(8), &alloc(3), &[&[1, 3]])?;
+        assert_eq!(p.issued_atoms, INITIAL_SUPPLY_ATOMS + 10);
+        let r2 = t.retain(st);
+        let k =
+            private_note_state_key_v1(day.chain, &day.genesis, &output(3).output.note_commitment)?;
+        assert!(read_state_value(&t, r1, &k)?.is_none());
+        assert_eq!(
+            read_state_value(&t, r2, &k)?,
+            Some(output(3).output.recovery_ciphertext_digest.to_vec())
+        );
+        day.parent_root = r2;
+        day.cumulative_limit = 20;
+        day.prior_in_year = 10;
+        assert!(d
+            .preview_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]])
+            .is_err());
+        day.day = 2;
+        assert!(d
+            .preview_day(&t, r2, &day, &rows(8), &alloc(4), &[&[1, 4]])
+            .is_err());
+        day.prior_in_year = 0;
+        assert!(d
+            .preview_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]])
+            .is_err());
+        day.prior_in_year = 10;
+        assert!(d
+            .preview_day(&t, r2, &day, &rows(9), &alloc(3), &[&[1, 3]])
+            .is_err());
+        day.cumulative_limit = 19;
+        assert!(d
+            .preview_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]])
+            .is_err());
+        day.cumulative_limit = 20;
+        let p = d.preview_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]])?;
+        assert_eq!(p.issued_atoms, INITIAL_SUPPLY_ATOMS + 20);
+        Ok(())
+    }
     #[test]
     fn issuance_boundaries_and_no_free_sponsor() -> Result<()> {
         let mut s = Supply {
