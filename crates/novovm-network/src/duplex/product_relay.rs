@@ -306,7 +306,41 @@ struct RelayRuntimeStateV1 {
     counters: RelayRuntimeCountersV1,
 }
 
+// Only the authenticated registration owns a strong generation token. Queue
+// lookahead, old inboxes and outstanding wire quota must not prolong its life.
+// A relay-routed offer binds one E2E id to these two registrations. An offline
+// offer may meet its first responder, never a second generation of that peer.
+struct LiveRoute {
+    initiator: std::sync::Weak<()>,
+    responder: std::sync::OnceLock<std::sync::Weak<()>>,
+    e2e: [u8; 16],
+    responder_id: String,
+    offer_expiry: u64,
+}
+
+impl LiveRoute {
+    fn current(&self) -> bool {
+        self.initiator.strong_count() != 0
+            && self
+                .responder
+                .get()
+                .is_none_or(|peer| peer.strong_count() != 0)
+    }
+
+    fn binds(&self, from: &Arc<()>, to: &Arc<()>) -> bool {
+        let Some(other) = self.responder.get() else {
+            return false;
+        };
+        let from = Arc::downgrade(from);
+        let to = Arc::downgrade(to);
+        (self.initiator.ptr_eq(&from) && other.ptr_eq(&to))
+            || (self.initiator.ptr_eq(&to) && other.ptr_eq(&from))
+    }
+}
+
 struct RelaySessionEntryV1 {
+    generation: Arc<()>,
+    routes: BTreeMap<[u8; 16], Arc<LiveRoute>>,
     session_id: [u8; 16],
     authenticated_at_ms: u64,
     last_seen_ms: u64,
@@ -375,6 +409,16 @@ struct RelayActiveQueueItemV1<T> {
 pub(crate) struct RelayEncodedDeliveryV1(RelayActiveQueueItemV1<EncodedDeliveryV1>);
 
 impl RelayEncodedDeliveryV1 {
+    pub(crate) fn current(&self) -> bool {
+        self.0
+            .item
+            .as_ref()
+            .expect("owned delivery")
+            .1
+            .as_ref()
+            .is_none_or(|r| r.current())
+    }
+
     pub(crate) fn wire_bytes(&self) -> &[u8] {
         self.0.item.as_ref().expect("owned delivery").wire_bytes()
     }
@@ -472,6 +516,27 @@ impl ProductRelaySessionManagerV1 {
         let (sender, receiver) = mpsc::channel(self.config.session_queue_capacity);
         let (control_sender, control_receiver) = mpsc::channel(self.config.session_queue_capacity);
         let session_accounting = Arc::new(RelayActiveQueueAccountingV1::default());
+        // Retire the old registration BEFORE examining its queued frames.
+        state.sessions.remove(&peer_id);
+        let generation = Arc::new(());
+        let mut routes = BTreeMap::new();
+        if let Some(queue) = state.offline_queues.get(&peer_id) {
+            for queued in queue {
+                if let RelayOfflineMessageV1::Control(frame) = &queued.message {
+                    if let Some(route) = &frame.1 {
+                        if route.current()
+                            && route.offer_expiry > now_ms
+                            && route.responder.get().is_none()
+                            && now_ms.saturating_sub(queued.received_at_ms)
+                                <= self.config.offline_queue_ttl_ms
+                        {
+                            route.responder.get_or_init(|| Arc::downgrade(&generation));
+                            routes.insert(route.e2e, route.clone());
+                        }
+                    }
+                }
+            }
+        }
         let queued_frames_drained = drain_offline_queue_into_session_v1(
             &mut state,
             &self.config,
@@ -484,6 +549,8 @@ impl ProductRelaySessionManagerV1 {
         state.sessions.insert(
             peer_id.clone(),
             RelaySessionEntryV1 {
+                generation,
+                routes,
                 session_id,
                 authenticated_at_ms: authenticated_peer.authenticated_at_ms(),
                 last_seen_ms: now_ms,
@@ -724,6 +791,35 @@ impl ProductRelaySessionManagerV1 {
             );
         };
         expire_session_if_stale_v1(&mut state, &self.config, &target_peer_id, now_ms);
+        let mut delivery = delivery;
+        let source = &state.sessions[&source_peer_id];
+        // Opaque deposits without a relay-mediated handshake retain their
+        // original mailbox lifetime. Never infer a stream from ciphertext.
+        // After a sender reconnects only the recipient still knows the old ID.
+        if let Some(route) = source.routes.get(&envelope_session_id).or_else(|| {
+            state
+                .sessions
+                .get(&target_peer_id)?
+                .routes
+                .get(&envelope_session_id)
+        }) {
+            if !state
+                .sessions
+                .get(&target_peer_id)
+                .is_some_and(|target| route.binds(&source.generation, &target.generation))
+            {
+                record_rejected_wire_v1(&mut state, wire_bytes);
+                return data_outcome_v1(
+                    RelayForwardDispositionV1::RejectedRouteMismatch,
+                    &source_peer_id,
+                    &target_peer_id,
+                    envelope_session_id,
+                    envelope_sequence,
+                    wire_bytes,
+                );
+            }
+            delivery.1 = Some(route.clone());
+        }
         let target_session = state
             .sessions
             .get(&target_peer_id)
@@ -889,6 +985,10 @@ impl ProductRelaySessionManagerV1 {
         let wire_bytes = admission.wire_bytes;
         let received_at_ms = now_ms;
         let started = std::time::Instant::now();
+        let (e2e, expires) = match &handshake {
+            RelayPeerHandshakeV1::Offer(h) => (h.session_id, h.expires_at_ms),
+            RelayPeerHandshakeV1::Response(h) => (h.session_id, h.expires_at_ms),
+        };
         let route_matches = !target_peer_id.is_empty()
             && match &handshake {
                 RelayPeerHandshakeV1::Offer(offer) => {
@@ -958,6 +1058,57 @@ impl ProductRelaySessionManagerV1 {
             );
         };
         expire_session_if_stale_v1(&mut state, &self.config, target_peer_id, now_ms);
+        let source = &state.sessions[&source_peer_id];
+        let target = state.sessions.get(target_peer_id);
+        // An independent response can be the first signalling frame seen by
+        // this relay. Repeated signalling must match the SAME registrations;
+        // the endpoints still verify signatures and reject replay.
+        let known = source
+            .routes
+            .get(&e2e)
+            .or_else(|| target.and_then(|t| t.routes.get(&e2e)));
+        let allowed = match known {
+            Some(route) => {
+                route.offer_expiry > now_ms
+                    && route.current()
+                    && match target {
+                        Some(t) => route.binds(&source.generation, &t.generation),
+                        None => {
+                            route.responder.get().is_none()
+                                && route.responder_id == target_peer_id
+                                && route.initiator.ptr_eq(&Arc::downgrade(&source.generation))
+                        }
+                    }
+            }
+            None => {
+                source.routes.len() < self.config.max_tracked_sources
+                    && target.is_none_or(|t| t.routes.len() < self.config.max_tracked_sources)
+            }
+        };
+        if !allowed || expires <= now_ms {
+            record_rejected_wire_v1(&mut state, wire_bytes);
+            return outcome_with_wire_v1(
+                RelayForwardDispositionV1::RejectedRouteMismatch,
+                &source_peer_id,
+                target_peer_id,
+                wire_bytes,
+            );
+        }
+        let route = known.cloned().unwrap_or_else(|| {
+            let responder = std::sync::OnceLock::new();
+            if let Some(peer) = target {
+                let _ = responder.set(Arc::downgrade(&peer.generation));
+            }
+            Arc::new(LiveRoute {
+                initiator: Arc::downgrade(&source.generation),
+                responder,
+                e2e,
+                responder_id: target_peer_id.to_owned(),
+                offer_expiry: expires,
+            })
+        });
+        let mut delivery = delivery;
+        delivery.1 = Some(route.clone());
         let target_session = state
             .sessions
             .get(target_peer_id)
@@ -970,7 +1121,7 @@ impl ProductRelaySessionManagerV1 {
                     Arc::clone(&target.active_queue_accounting),
                 )
             });
-        match target_session {
+        let outcome = match target_session {
             Some((sender, target_accounting))
                 if !state.offline_queues.contains_key(target_peer_id) =>
             {
@@ -1043,7 +1194,21 @@ impl ProductRelaySessionManagerV1 {
                 wire_bytes,
                 now_ms,
             ),
+        };
+        if matches!(
+            outcome.disposition,
+            RelayForwardDispositionV1::Forwarded
+                | RelayForwardDispositionV1::QueuedTargetOffline
+                | RelayForwardDispositionV1::QueuedBackpressure
+        ) {
+            if let Some(source) = state.sessions.get_mut(&source_peer_id) {
+                source.routes.insert(e2e, route.clone());
+            }
+            if let Some(target) = state.sessions.get_mut(target_peer_id) {
+                target.routes.insert(e2e, route);
+            }
         }
+        outcome
     }
 
     pub async fn heartbeat(&self, peer_id: &str, session_id: [u8; 16], now_ms: u64) -> bool {
@@ -1178,13 +1343,16 @@ impl RelaySessionInboxV1 {
     }
 
     pub async fn recv(&mut self) -> Option<OpaqueRelayDeliveryV1> {
-        if let Some(item) = self.ready_data.take() {
-            return Some(item.into_inner().into_data());
+        loop {
+            let item = match self.ready_data.take() {
+                Some(item) => item,
+                None => self.receiver.recv().await?,
+            };
+            let delivery = RelayEncodedDeliveryV1(item);
+            if delivery.current() {
+                return Some(delivery.0.into_inner().into_data());
+            }
         }
-        self.receiver
-            .recv()
-            .await
-            .map(|item| item.into_inner().into_data())
     }
 
     pub fn try_recv(&mut self) -> Result<OpaqueRelayDeliveryV1, mpsc::error::TryRecvError> {
@@ -1195,20 +1363,29 @@ impl RelaySessionInboxV1 {
     pub(crate) fn try_recv_encoded(
         &mut self,
     ) -> Result<RelayEncodedDeliveryV1, mpsc::error::TryRecvError> {
-        if let Some(item) = self.ready_data.take() {
-            return Ok(RelayEncodedDeliveryV1(item));
+        loop {
+            let item = match self.ready_data.take() {
+                Some(item) => item,
+                None => self.receiver.try_recv()?,
+            };
+            let delivery = RelayEncodedDeliveryV1(item);
+            if delivery.current() {
+                return Ok(delivery);
+            }
         }
-        self.receiver.try_recv().map(RelayEncodedDeliveryV1)
     }
 
     pub async fn recv_peer_handshake(&mut self) -> Option<RelayPeerHandshakeDeliveryV1> {
-        if let Some(item) = self.ready_control.take() {
-            return Some(item.into_inner().into_control());
+        loop {
+            let item = match self.ready_control.take() {
+                Some(item) => item,
+                None => self.control_receiver.recv().await?,
+            };
+            let delivery = RelayEncodedDeliveryV1(item);
+            if delivery.current() {
+                return Some(delivery.0.into_inner().into_control());
+            }
         }
-        self.control_receiver
-            .recv()
-            .await
-            .map(|item| item.into_inner().into_control())
     }
 
     pub fn try_recv_peer_handshake(
@@ -1221,10 +1398,16 @@ impl RelaySessionInboxV1 {
     pub(crate) fn try_recv_peer_handshake_encoded(
         &mut self,
     ) -> Result<RelayEncodedDeliveryV1, mpsc::error::TryRecvError> {
-        if let Some(item) = self.ready_control.take() {
-            return Ok(RelayEncodedDeliveryV1(item));
+        loop {
+            let item = match self.ready_control.take() {
+                Some(item) => item,
+                None => self.control_receiver.try_recv()?,
+            };
+            let delivery = RelayEncodedDeliveryV1(item);
+            if delivery.current() {
+                return Ok(delivery);
+            }
         }
-        self.control_receiver.try_recv().map(RelayEncodedDeliveryV1)
     }
 }
 
@@ -1941,7 +2124,14 @@ fn prune_expired_offline_peer_v1(
     };
     let mut retained = VecDeque::new();
     while let Some(item) = queue.pop_front() {
-        if now_ms.saturating_sub(item.received_at_ms) > config.offline_queue_ttl_ms {
+        let stale = match &item.message {
+            RelayOfflineMessageV1::Data(frame) => frame.1.as_ref().is_some_and(|r| !r.current()),
+            RelayOfflineMessageV1::Control(frame) => frame
+                .1
+                .as_ref()
+                .is_some_and(|r| !r.current() || now_ms >= r.offer_expiry),
+        };
+        if stale || now_ms.saturating_sub(item.received_at_ms) > config.offline_queue_ttl_ms {
             release_offline_usage_v1(
                 state,
                 &item.source_peer_id,
@@ -4050,5 +4240,211 @@ mod tests {
 
     fn node_b_auth_peer_id_v1(identity: &TransportIdentity) -> String {
         peer_id_from_mldsa65_public_key_v1(identity.public_key())
+    }
+    async fn live_pair(
+        manager: &ProductRelaySessionManagerV1,
+        a: &TransportIdentity,
+        b: &TransportIdentity,
+        ra: &RelaySessionRegistrationV1,
+        rb: &RelaySessionRegistrationV1,
+        ia: &mut RelaySessionInboxV1,
+        ib: &mut RelaySessionInboxV1,
+        now: u64,
+    ) -> (E2eSecureChannelV1, E2eSecureChannelV1) {
+        let sender = NodeHandshakeInitiatorV1::start(a, rb.peer_id.clone(), now, 5000).unwrap();
+        assert_eq!(
+            manager
+                .forward_peer_handshake(
+                    &ra.peer_id,
+                    ra.session_id,
+                    &rb.peer_id,
+                    RelayPeerHandshakeV1::Offer(sender.offer().clone()),
+                    now
+                )
+                .await
+                .disposition,
+            RelayForwardDispositionV1::Forwarded
+        );
+        let RelayPeerHandshakeV1::Offer(offer) = ib.try_recv_peer_handshake().unwrap().handshake
+        else {
+            panic!()
+        };
+        let receiver = NodeHandshakeResponderV1::respond(
+            &offer,
+            b,
+            now + 1,
+            5000,
+            &mut HandshakeReplayCacheV1::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            manager
+                .forward_peer_handshake(
+                    &rb.peer_id,
+                    rb.session_id,
+                    &ra.peer_id,
+                    RelayPeerHandshakeV1::Response(receiver.response().clone()),
+                    now + 1
+                )
+                .await
+                .disposition,
+            RelayForwardDispositionV1::Forwarded
+        );
+        let RelayPeerHandshakeV1::Response(reply) = ia.try_recv_peer_handshake().unwrap().handshake
+        else {
+            panic!()
+        };
+        (
+            sender
+                .complete(&reply, now + 2, &mut HandshakeReplayCacheV1::default())
+                .unwrap(),
+            receiver.into_channel(),
+        )
+    }
+
+    #[tokio::test]
+    async fn live_backlog_never_crosses_registration_but_an_offline_deposit_survives() {
+        let relay = TransportIdentity::from_bytes(&[66; 32]);
+        let a = TransportIdentity::from_bytes(&[67; 32]);
+        let b = TransportIdentity::from_bytes(&[68; 32]);
+        let manager = ProductRelaySessionManagerV1::new(ProductRelayRuntimeConfigV1 {
+            session_queue_capacity: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let (ra, mut ia) = manager
+            .register_authenticated_session(authenticate_to_relay(&a, &relay, 1000), 1000)
+            .await
+            .unwrap();
+        let (rb, mut ib) = manager
+            .register_authenticated_session(authenticate_to_relay(&b, &relay, 1000), 1000)
+            .await
+            .unwrap();
+        let (mut tx, _) = live_pair(&manager, &a, &b, &ra, &rb, &mut ia, &mut ib, 1010).await;
+        for i in 1..=2 {
+            let packet = tx.seal_novorudp_frame(&frame(i)).unwrap();
+            let result = manager
+                .forward_opaque(&ra.peer_id, ra.session_id, packet, 1020 + i)
+                .await;
+            assert_eq!(
+                result.disposition,
+                if i == 1 {
+                    RelayForwardDispositionV1::Forwarded
+                } else {
+                    RelayForwardDispositionV1::QueuedBackpressure
+                }
+            );
+        }
+        assert_eq!(manager.snapshot().await.offline_queued_frame_count, 1);
+        assert!(manager.disconnect(&rb.peer_id, rb.session_id).await);
+        assert!(ib.try_recv().is_err());
+        let late = tx.seal_novorudp_frame(&frame(3)).unwrap();
+        assert_eq!(
+            manager
+                .forward_opaque(&ra.peer_id, ra.session_id, late.clone(), 1030)
+                .await
+                .disposition,
+            RelayForwardDispositionV1::RejectedRouteMismatch
+        );
+        let (mut deposit, mut recipient) = peer_channels(&a, &b, 1031);
+        let packet = deposit.seal_novorudp_frame(&frame(7)).unwrap();
+        assert_eq!(
+            manager
+                .forward_opaque(&ra.peer_id, ra.session_id, packet, 1035)
+                .await
+                .disposition,
+            RelayForwardDispositionV1::QueuedTargetOffline
+        );
+        let (next, mut fresh) = manager
+            .register_authenticated_session(authenticate_to_relay(&b, &relay, 1040), 1040)
+            .await
+            .unwrap();
+        assert_eq!(next.queued_frames_drained, 1);
+        assert_eq!(
+            recipient
+                .open_novorudp_frame(&fresh.try_recv().unwrap().envelope)
+                .unwrap(),
+            frame(7)
+        );
+        assert!(fresh.try_recv().is_err());
+        assert_eq!(
+            manager
+                .forward_opaque(&ra.peer_id, ra.session_id, late, 1041)
+                .await
+                .disposition,
+            RelayForwardDispositionV1::RejectedRouteMismatch
+        );
+        let (mut tx, mut rx) =
+            live_pair(&manager, &a, &b, &ra, &next, &mut ia, &mut fresh, 1050).await;
+        let packet = tx.seal_novorudp_frame(&frame(1)).unwrap();
+        assert_eq!(
+            manager
+                .forward_opaque(&ra.peer_id, ra.session_id, packet, 1060)
+                .await
+                .disposition,
+            RelayForwardDispositionV1::Forwarded
+        );
+        assert_eq!(
+            rx.open_novorudp_frame(&fresh.try_recv().unwrap().envelope)
+                .unwrap(),
+            frame(1)
+        );
+        let late = tx.seal_novorudp_frame(&frame(2)).unwrap();
+        let (again, _inbox) = manager
+            .register_authenticated_session(authenticate_to_relay(&a, &relay, 1070), 1070)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .forward_opaque(&again.peer_id, again.session_id, late, 1071)
+                .await
+                .disposition,
+            RelayForwardDispositionV1::RejectedRouteMismatch
+        );
+        assert!(fresh.try_recv().is_err());
+        let s = manager.snapshot().await;
+        assert_eq!((s.queued_frame_count, s.queued_bytes), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn retired_offer_cannot_enter_first_registration_or_occupy_credit() {
+        let relay = TransportIdentity::from_bytes(&[70; 32]);
+        let a = TransportIdentity::from_bytes(&[71; 32]);
+        let b = TransportIdentity::from_bytes(&[72; 32]);
+        let manager = ProductRelaySessionManagerV1::new(Default::default()).unwrap();
+        let id = peer_id_from_mldsa65_public_key_v1(b.public_key());
+        for t in [1000, 1100] {
+            let (ra, _ia) = manager
+                .register_authenticated_session(authenticate_to_relay(&a, &relay, t), t)
+                .await
+                .unwrap();
+            let sender = NodeHandshakeInitiatorV1::start(&a, id.clone(), t + 1, 5000).unwrap();
+            assert_eq!(
+                manager
+                    .forward_peer_handshake(
+                        &ra.peer_id,
+                        ra.session_id,
+                        &id,
+                        RelayPeerHandshakeV1::Offer(sender.offer().clone()),
+                        t + 1
+                    )
+                    .await
+                    .disposition,
+                RelayForwardDispositionV1::QueuedTargetOffline
+            );
+            if t == 1100 {
+                let (rb, mut ib) = manager
+                    .register_authenticated_session(authenticate_to_relay(&b, &relay, t + 3), t + 3)
+                    .await
+                    .unwrap();
+                assert_eq!(rb.queued_frames_drained, 1);
+                assert_eq!(
+                    ib.try_recv_peer_handshake().unwrap().handshake,
+                    RelayPeerHandshakeV1::Offer(sender.offer().clone())
+                );
+                assert!(ib.try_recv_peer_handshake().is_err());
+                assert_eq!(manager.snapshot().await.queued_bytes, 0);
+            }
+        }
     }
 }

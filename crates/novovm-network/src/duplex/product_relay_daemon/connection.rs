@@ -182,6 +182,9 @@ pub(super) fn run(
                     )) {
                         bail!("product relay session was replaced before incremental delivery");
                     }
+                    if !delivery.current() {
+                        continue;
+                    }
                     pump.start_delivery(delivery)?;
                     prefer_reply = true;
                     started = true;
