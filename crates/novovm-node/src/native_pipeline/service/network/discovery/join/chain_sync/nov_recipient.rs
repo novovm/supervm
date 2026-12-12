@@ -340,6 +340,7 @@ fn private_payment_proposal_context(
     })
 }
 
+mod payment_archive;
 mod uca32_pins;
 
 /// A retained read-only state client. Candidate writes require an explicitly
@@ -351,6 +352,7 @@ pub struct InstalledNovRecipientState {
     minimum: Option<MinimumFinalizedCheckpoint>,
     chain_id: u64,
     genesis: [u8; 32],
+    protocol_commitment: [u8; 32],
     runtime: Arc<novovm_exec::AoemExecFacade>,
     library_sha256: String,
     anchor: ParentPoint,
@@ -405,6 +407,7 @@ impl InstalledNovRecipientState {
             minimum: minimum_checkpoint(&profile),
             chain_id: domain.chain_id,
             genesis: domain.genesis,
+            protocol_commitment: domain.protocol,
             runtime: Arc::new(runtime),
             library_sha256: profile.library_sha256.to_ascii_lowercase(),
             anchor,
