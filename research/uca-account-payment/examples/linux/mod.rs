@@ -18,6 +18,12 @@ use zeroize::Zeroizing;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Digest64 = [u8; 64];
 type PublicKey = [u8; ml_dsa_65::PK_LEN];
+// Reject feature unification selecting a different protocol in the dependency.
+const SIX: bool = cfg!(feature = "k13-uca32-six-research");
+const _: () = assert!(
+    novovm_protocol::private_nov_k13::UCA32
+        && SIX == novovm_protocol::private_nov_k13::SIX_RESEARCH
+);
 const PARTIES: usize = 4;
 const CHAIN_BYTES: usize = 8 + 32 + 4 + 8;
 const PARENT_END: usize = CHAIN_BYTES + 64;
@@ -141,6 +147,12 @@ fn read_statement(node: &Path, session: &Path, id: [u8; 32], party: usize) -> Re
     }
     let mut hash = Sha512::new();
     hash.update(CONTEXT);
+    // The transaction envelope tag is shared. Pin the exact suite in
+    // the arithmetic transcript as well as in one-time verification.
+    if configuration[40..44] == rep4::PROFILE {
+        hash.update(novovm_protocol::private_nov_k13::FRAME);
+        hash.update(novovm_protocol::private_nov_k13::SPEND_CONTEXT);
+    }
     hash.update(program.finalize());
     hash.update(bytes);
     hash.update(bytes_roster);
@@ -168,7 +180,7 @@ fn read_statement(node: &Path, session: &Path, id: [u8; 32], party: usize) -> Re
         )?;
         check_review(party, &pin, &neighbor, &review)?;
         Some((pin, neighbor, review))
-    } else if configuration[40..44] == 1u32.to_be_bytes() {
+    } else if !SIX && configuration[40..44] == 1u32.to_be_bytes() {
         None
     } else {
         return Err("unknown arithmetic qualification profile".into());

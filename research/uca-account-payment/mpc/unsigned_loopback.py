@@ -1,12 +1,12 @@
 """Launch the existing Rust Rep4 host only up to arithmetic and local reservation.
 Disposable loopback TLS identities, arithmetic vectors only. No signer seed.
 """
+import argparse
 import hashlib
 import os
 from pathlib import Path
 import secrets
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 
 from run_joint_local import loopback_port
@@ -18,7 +18,7 @@ def digest(party, state, words):
     return hashlib.sha256(b"NOV/uca32/rep4/words/v1\x00" + bytes([party, state]) + body).digest()
 
 
-def exercise(runtime):
+def exercise(runtime, six):
     with TemporaryDirectory(prefix="nov-unsigned-review-", dir="/tmp") as tmp:
         root = Path(tmp)
         nodes = [root / f"rep4-party-{i}" for i in range(4)]
@@ -69,10 +69,16 @@ def exercise(runtime):
             folder.mkdir(mode=0o700)
             private_write(folder / "statement.bin", frame)
             private_write(folder / "payment.shares", proposals[i])
-        subprocess.run(["cargo", "test", "--locked", "--offline", "--", "--include-ignored"],
+        features = ["--features", "k13-uca32-six-research"] if six else []
+        subprocess.run(["cargo", "test", "--locked", "--offline", *features,
+                        "--", "--include-ignored", "--nocapture"],
                        cwd=Path(__file__).parent / "host-review", check=True,
                        env={**os.environ, "NOV_REP4_UNSIGNED_TEST": tmp})
 
 
 if __name__ == "__main__":
-    exercise(Path(sys.argv[1]).resolve())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("runtime", type=Path)
+    parser.add_argument("--six", action="store_true", help="pin the UCA32 six-slot research suite")
+    args = parser.parse_args()
+    exercise(args.runtime.resolve(), args.six)

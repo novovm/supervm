@@ -215,3 +215,27 @@ fn native_transition_rejects_swapped_tail_and_stale_policy() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn host_uses_only_the_selected_uca32_signature_context() {
+    use novovm_protocol::private_nov_k13 as suite;
+    assert_eq!(suite::RECIPIENT_BYTES, 32);
+    let five = b"NOVOVM/asset/NOV-note-delegated-spend/k13-uca32-offline/v2".as_slice();
+    let six = b"NOVOVM/NOV/B2/HALO2-K13/WALLET-UCA32-RESEARCH-SIX-V1".as_slice();
+    if SIX {
+        assert_eq!(suite::FRAME, b"AONK1306");
+        assert_eq!(suite::MAX_PATH_DEPTH, 6);
+        assert_eq!(suite::SPEND_CONTEXT, six);
+        assert_ne!(suite::SPEND_CONTEXT, five);
+    } else {
+        assert_eq!(suite::FRAME, b"AONK1302");
+        assert_eq!(suite::MAX_PATH_DEPTH, 5);
+        assert_eq!(suite::SPEND_CONTEXT, five);
+        assert_ne!(suite::SPEND_CONTEXT, six);
+    }
+    println!(
+        "Rep4 UCA32 frame {} depth {}",
+        std::str::from_utf8(suite::FRAME).unwrap(),
+        suite::MAX_PATH_DEPTH
+    );
+}

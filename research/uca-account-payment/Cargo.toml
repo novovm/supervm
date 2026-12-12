@@ -6,6 +6,10 @@ publish = false
 
 [workspace]
 
+[features]
+default = []
+k13-uca32-six-research = ["novovm-protocol/k13-uca32-six-research"]
+
 [dependencies]
 novovm-protocol = { path = "../../crates/novovm-protocol", features = ["k13-uca32"] }
 fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"] }
