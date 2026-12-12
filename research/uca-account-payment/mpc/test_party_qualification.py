@@ -38,7 +38,8 @@ def signed_words(words):
 
 
 def payment(key, amounts):
-    return [signed_words(words) for words in split_words(key + sum(map(limbs, amounts), []))]
+    shares = split_words(key + sum(map(limbs, amounts), []))
+    return [signed_words(row + shares[(i + 1) % 4]) for i, row in enumerate(shares)]
 
 
 def install_table(nodes, rows):

@@ -34,7 +34,7 @@ const MANIFEST: &str = include_str!("../../mpc/hidden_query_joint.sha256");
 const CONTEXT: &[u8] = b"NOVOVM/research/rep4-arithmetic-qualification/v2";
 
 struct Statement {
-    pinned: Option<[u8; rep4::PIN_BYTES]>,
+    pinned: Option<([u8; rep4::PIN_BYTES], [u8; 32])>,
     digest: Digest64,
     nullifier: [u8; 32],
     roster: [PublicKey; PARTIES],
@@ -130,7 +130,11 @@ fn read_statement(node: &Path, session: &Path, id: [u8; 32]) -> Result<Statement
         if pin[..STATEMENT_SIZE] != bytes {
             return Err("UCA32 review disagrees with proposed packet".into());
         }
-        Some(pin)
+        let neighbor = exact::<32>(
+            &dir.join(session.file_name().ok_or("invalid session")?)
+                .with_extension("mirror"),
+        )?;
+        Some((pin, neighbor))
     } else if configuration[40..44] == 1u32.to_be_bytes() {
         None
     } else {
@@ -201,10 +205,13 @@ fn stage_input(
         Ok(values)
     };
     let state = words(state, STATE_WORDS)?;
-    let proposal = words(proposal, PAYMENT_WORDS)?;
-    if let Some(pin) = &statement.pinned {
+    let proposal = words(proposal, 2 * PAYMENT_WORDS)?;
+    if let Some((pin, neighbor)) = &statement.pinned {
         let frame: &[u8; rep4::SIZE] = pin[..rep4::SIZE].try_into()?;
-        if !rep4::matches(pin, frame, party, &state, &proposal) {
+        let (primary, mirror) = proposal.split_at(PAYMENT_WORDS);
+        if !rep4::matches(pin, frame, party, &state, primary)
+            || rep4::share_hash((party + 1) % PARTIES, false, mirror) != *neighbor
+        {
             return Err("local shares do not match independent UCA32 review".into());
         }
     }
@@ -246,7 +253,10 @@ fn run_and_sign(node: &Path, session: &Path, party: usize, statement: &Statement
     }
 
     let state = read_private(&node.join("state.shares"), (STATE_WORDS * 22) as u64)?;
-    let proposal = read_private(&session.join("payment.shares"), (PAYMENT_WORDS * 22) as u64)?;
+    let proposal = read_private(
+        &session.join("payment.shares"),
+        (2 * PAYMENT_WORDS * 22) as u64,
+    )?;
     let scratch = stage_input(session, party, statement, &state, &proposal)?;
     drop(state);
     drop(proposal);

@@ -17,10 +17,6 @@ def all_true(bits):
     return tree_reduce(mul, bits)
 
 
-def additive_words(width):
-    return [sum(sint.get_input_from(p) for p in range(PARTIES)) for _ in range(width)]
-
-
 def ring_equality(left, right):
     return all_true(1 - bit for bit in (left - right).bit_decompose(64))
 
@@ -29,15 +25,19 @@ def u32_range(value):
     return all_true(1 - bit for bit in value.bit_decompose(64)[32:])
 
 
-def state_row():
-    primary = [[sint.get_input_from(p) for _ in range(ROW_WORDS)] for p in range(PARTIES)]
-    mirror = [[sint.get_input_from(p) for _ in range(ROW_WORDS)] for p in range(PARTIES)]
+def replicated_words(width):
+    primary = [[sint.get_input_from(p) for _ in range(width)] for p in range(PARTIES)]
+    mirror = [[sint.get_input_from(p) for _ in range(width)] for p in range(PARTIES)]
     consistent = all_true(
         ring_equality(primary[party][word], mirror[(party - 1) % PARTIES][word])
-        for word in range(ROW_WORDS)
+        for word in range(width)
         for party in range(PARTIES)
     )
-    row = [sum(values) for values in zip(*primary)]
+    return [sum(values) for values in zip(*primary)], consistent
+
+
+def state_row():
+    row, consistent = replicated_words(ROW_WORDS)
     occupied, key, balance = row[0], row[1:1 + KEY_WORDS], row[-LIMBS:]
     return occupied, key, balance, consistent
 
@@ -49,7 +49,12 @@ checks = [
     for expected, received in zip(header[0], party)
 ]
 state = [state_row() for _ in range(ROWS)]
-lookup = additive_words(KEY_WORDS)
+# The query and all five amounts must be the same inputs independently
+# provisioned to both holders. Testing only the final reconstructed amounts
+# lets one party shift requested, sent and change while preserving the sum.
+proposal, consistent = replicated_words(KEY_WORDS + 5 * LIMBS)
+checks.append(consistent)
+lookup = proposal[:KEY_WORDS]
 checks.extend(u32_range(word) for word in lookup)
 matches = []
 old = [sint(0)] * LIMBS
@@ -61,7 +66,9 @@ for occupied, key, balance, consistent in state:
     old = [total + selected * share for total, share in zip(old, balance)]
 checks.append(ring_equality(sum(matches), 1))
 
-claimed, requested, sent, change, fee = [additive_words(LIMBS) for _ in range(5)]
+claimed, requested, sent, change, fee = [
+    proposal[i:i + LIMBS] for i in range(KEY_WORDS, len(proposal), LIMBS)
+]
 carry = sint(0)
 for i in range(LIMBS):
     checks.extend(u32_range(value[i]) for value in (old, claimed, requested, sent, change, fee))

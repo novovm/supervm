@@ -30,8 +30,10 @@ def loopback_port():
     raise RuntimeError("no loopback port group available")
 
 
-def run(home, inputs, drop_last):
-    for line in Path(__file__).with_name("hidden_joint.sha256").read_text().splitlines():
+def run(home, inputs, drop_last, program="hidden_joint"):
+    if program not in ("hidden_joint", "hidden_query_joint"):
+        raise ValueError("unknown arithmetic program")
+    for line in Path(__file__).with_name(program + ".sha256").read_text().splitlines():
         expected, name = line.split(maxsplit=1)
         with (home / name).open("rb") as artifact:
             measured = hashlib.file_digest(artifact, "sha256").hexdigest()
@@ -56,7 +58,7 @@ def run(home, inputs, drop_last):
         try:
             for index in range(3 if drop_last else 4):
                 processes.append(subprocess.Popen(
-                    [str(executable), str(index), "hidden_joint", "-pn", str(base),
+                    [str(executable), str(index), program, "-pn", str(base),
                      "-h", "127.0.0.1", "-OF", "."],
                     cwd=run_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                 ))
