@@ -67,10 +67,10 @@ pub fn from_mldsa(runtime: MldsaRuntime, key: PurposeKeyMaterialV3) -> Result<Tr
     }))
 }
 
-// Stream the entire pinned DLL on every open. CNG avoids hashing a large
+// Stream the entire pinned artifact on every open. CNG avoids hashing a large
 // library in unoptimized Rust on internal Windows desktop builds.
 #[cfg(windows)]
-fn library_digest(path: &Path) -> Result<String> {
+pub(crate) fn pinned_file_digest(path: &Path, max: u64) -> Result<String> {
     use windows_sys::Win32::Security::Cryptography::{
         BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
         BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE,
@@ -83,6 +83,7 @@ fn library_digest(path: &Path) -> Result<String> {
         }
     }
     let mut file = std::fs::File::open(path)?;
+    ensure!(file.metadata()?.len() <= max, "pinned file bound");
     let mut raw = std::ptr::null_mut();
     // SAFETY: the provider manages its object buffer. No key for SHA-256.
     let status = unsafe {
@@ -112,13 +113,15 @@ fn library_digest(path: &Path) -> Result<String> {
 fn pinned_digest_matches_portable_sha256() -> Result<()> {
     use sha2::{Digest, Sha256};
     let path = std::env::current_exe()?;
-    assert_eq!(library_digest(&path)?, format!("{:x}", Sha256::digest(std::fs::read(path)?)));
+    assert!(pinned_file_digest(&path, 1).is_err());
+    assert_eq!(pinned_file_digest(&path, u64::MAX)?, format!("{:x}", Sha256::digest(std::fs::read(path)?)));
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn library_digest(path: &Path) -> Result<String> {
+pub(crate) fn pinned_file_digest(path: &Path, max: u64) -> Result<String> {
     let mut file = std::fs::File::open(path)?;
+    ensure!(file.metadata()?.len() <= max, "pinned file bound");
     let mut hash = Sha256::new();
     let mut bytes = [0; 64 * 1024];
     loop {
@@ -150,13 +153,13 @@ pub(crate) fn load_qualified_runtime(
     );
     let library = library.canonicalize()?;
     ensure!(
-        library_digest(&library)? == sha256,
+        pinned_file_digest(&library, u64::MAX)? == sha256,
         "AOEM SHA-256 mismatch before load"
     );
     let facade = AoemExecFacade::open(&library, Default::default())?;
     let runtime = facade.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
     ensure!(
-        library_digest(&library)? == sha256,
+        pinned_file_digest(&library, u64::MAX)? == sha256,
         "AOEM changed during identity qualification"
     );
     Ok((facade, runtime))

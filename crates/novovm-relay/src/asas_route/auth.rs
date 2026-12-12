@@ -25,20 +25,8 @@ pub(crate) fn key_ref(public: &[u8]) -> Result<[u8; 32]> {
     .map_err(|_| anyhow::anyhow!("device reference length"))
 }
 fn pinned(path: &Path, digest: &str, max: u64) -> Result<()> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    ensure!(file.metadata()?.len() <= max, "authority file bound");
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 65536];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-    }
     ensure!(
-        format!("{:x}", hash.finalize()) == digest,
+        crate::transport_identity::pinned_file_digest(path, max)? == digest,
         "authority file changed"
     );
     Ok(())
