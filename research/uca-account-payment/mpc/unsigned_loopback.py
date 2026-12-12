@@ -18,7 +18,7 @@ def digest(party, state, words):
     return hashlib.sha256(b"NOV/uca32/rep4/words/v1\x00" + bytes([party, state]) + body).digest()
 
 
-def exercise(runtime, six):
+def exercise(runtime, six, conflict):
     with TemporaryDirectory(prefix="nov-unsigned-review-", dir="/tmp") as tmp:
         root = Path(tmp)
         nodes = [root / f"rep4-party-{i}" for i in range(4)]
@@ -40,7 +40,12 @@ def exercise(runtime, six):
         binding = hashlib.sha256(b"qualification-only").digest() + secrets.token_bytes(96) + b"".join(state + shares)
         header = head + parent + session
         effect = hashlib.sha512(b"NOV/uca32/rep4/effect/v1\x00" + header + binding).digest()
-        frame = header + effect + secrets.token_bytes(128)
+        tail = secrets.token_bytes(128)
+        if conflict:
+            # All hosts agree on the same public statement. Only the MPC
+            # scan over private old keys detects re-issuing the input.
+            tail = tail[:96] + b"".join(w.to_bytes(4, "big") for w in key)
+        frame = header + effect + tail
         # Public encoding vectors used by the roster parser only. No signing or admission.
         roster = b"".join(bytes([i+1]) * 1952 for i in range(4))
         for i, n in enumerate(nodes):
@@ -73,12 +78,14 @@ def exercise(runtime, six):
         subprocess.run(["cargo", "test", "--locked", "--offline", *features,
                         "--", "--include-ignored", "--nocapture"],
                        cwd=Path(__file__).parent / "host-review", check=True,
-                       env={**os.environ, "NOV_REP4_UNSIGNED_TEST": tmp})
+                       env={**os.environ, "NOV_REP4_UNSIGNED_TEST": tmp,
+                            "NOV_REP4_EXPECT_CONFLICT": str(int(conflict))})
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("runtime", type=Path)
     parser.add_argument("--six", action="store_true", help="pin the UCA32 six-slot research suite")
+    parser.add_argument("--conflict", action="store_true", help="require MPC to reject input re-issuance")
     args = parser.parse_args()
-    exercise(args.runtime.resolve(), args.six)
+    exercise(args.runtime.resolve(), args.six, args.conflict)

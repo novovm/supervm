@@ -58,6 +58,8 @@ fn unsigned_launcher() -> Result<()> {
     private_dir(&root)?;
     let session_id = "aa".repeat(32);
     let id = decode_id(&session_id)?;
+    let conflict = std::env::var("NOV_REP4_EXPECT_CONFLICT")? == "1";
+    println!("Input commitment conflict vector = {conflict}");
     let results = std::thread::scope(|scope| {
         let tasks: Vec<_> = (0..PARTIES)
             .map(|party| {
@@ -73,7 +75,18 @@ fn unsigned_launcher() -> Result<()> {
                         assert!(statement.pinned.is_some());
                         // The arithmetic vector is deliberately ineligible for signing.
                         assert!(check_packet_if_uca32(&node, &session, &statement).is_err());
-                        run_arithmetic(&node, &session, party, &statement)?;
+                        let result = run_arithmetic(&node, &session, party, &statement);
+                        if conflict {
+                            assert_eq!(
+                                result.unwrap_err().to_string(),
+                                "Rep4 rejected this statement"
+                            );
+                            assert_eq!(fs::read_dir(node.join("reservations"))?.count(), 0);
+                            assert!(!session.join(format!("runtime-P{party}-0")).exists());
+                            assert!(!session.join("qualified.sig").exists());
+                            return Ok(statement.digest);
+                        }
+                        result?;
                         reserve_nullifier(&node, &statement)?;
                         let reopened = read_statement(&node, &session, id, party)?;
                         assert_eq!(

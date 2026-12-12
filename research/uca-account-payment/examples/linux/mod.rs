@@ -43,6 +43,7 @@ struct Statement {
     pinned: Option<([u8; rep4::PIN_BYTES], [u8; 32], [u8; REVIEW_BYTES])>,
     digest: Digest64,
     nullifier: [u8; 32],
+    commitments: [u8; 96],
     roster: [PublicKey; PARTIES],
 }
 
@@ -189,6 +190,7 @@ fn read_statement(node: &Path, session: &Path, id: [u8; 32], party: usize) -> Re
         pinned,
         digest: hash.finalize().into(),
         nullifier: bytes[EFFECT_END..NULLIFIER_END].try_into()?,
+        commitments: bytes[NULLIFIER_END..].try_into()?,
         roster,
     })
 }
@@ -267,7 +269,11 @@ fn stage_input(
         .mode(0o600)
         .open(&path)?;
     let scratch = RuntimeInput(path);
-    for word in statement.digest.chunks_exact(4) {
+    for word in statement
+        .digest
+        .chunks_exact(4)
+        .chain(statement.commitments.chunks_exact(4))
+    {
         write!(file, "{} ", u32::from_be_bytes(word.try_into().unwrap()))?;
     }
     for word in state.iter().chain(proposal.iter()) {

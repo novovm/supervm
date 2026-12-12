@@ -42,12 +42,23 @@ def state_row():
     return occupied, key, balance, consistent
 
 
-header = [[sint.get_input_from(p) for _ in range(16)] for p in range(PARTIES)]
+def same_key(left, right):
+    return all_true(ring_equality(a, b) for a, b in zip(left, right))
+
+
+# Public commitments are in canonical transaction order; no owner or role
+# is revealed. Check peers supplied exactly the same ordered bytes.
+header = [[sint.get_input_from(p) for _ in range(16 + 3 * KEY_WORDS)] for p in range(PARTIES)]
 checks = [
     ring_equality(expected, received)
     for party in header[1:]
     for expected, received in zip(header[0], party)
 ]
+outputs = [header[0][i:i + KEY_WORDS] for i in range(16, len(header[0]), KEY_WORDS)]
+for index, output in enumerate(outputs):
+    checks.extend(u32_range(word) for word in output)
+    checks.append(1 - ring_equality(sum(output), 0))
+    checks.extend(1 - same_key(output, previous) for previous in outputs[:index])
 state = [state_row() for _ in range(ROWS)]
 # The query and all five amounts must be the same inputs independently
 # provisioned to both holders. Testing only the final reconstructed amounts
@@ -56,12 +67,16 @@ proposal, consistent = replicated_words(KEY_WORDS + 5 * LIMBS)
 checks.append(consistent)
 lookup = proposal[:KEY_WORDS]
 checks.extend(u32_range(word) for word in lookup)
+checks.append(1 - ring_equality(sum(lookup), 0))
 matches = []
 old = [sint(0)] * LIMBS
 for occupied, key, balance, consistent in state:
     checks.extend((consistent, ring_equality(occupied, 0) + ring_equality(occupied, 1)))
     checks.extend(u32_range(word) for word in key + balance)
-    selected = occupied * all_true(ring_equality(a, b) for a, b in zip(lookup, key))
+    # Reject both re-emission of the input and overwriting another note.
+    # Never reveal the matching row, its balance or the output role.
+    checks.extend(1 - occupied * same_key(output, key) for output in outputs)
+    selected = occupied * same_key(lookup, key)
     matches.append(selected)
     old = [total + selected * share for total, share in zip(old, balance)]
 checks.append(ring_equality(sum(matches), 1))
@@ -84,4 +99,4 @@ checks.extend((ring_equality(carry, 0), 1 - ring_equality(sum(sent), 0)))
 valid = all_true(checks)
 
 print_ln('joint ' + ' '.join(['%s'] * 17),
-         *([valid.reveal()] + [word.reveal() for word in header[0]]))
+         *([valid.reveal()] + [word.reveal() for word in header[0][:16]]))
