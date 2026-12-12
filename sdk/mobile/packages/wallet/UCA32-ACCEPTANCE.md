@@ -1,6 +1,6 @@
 # UCA32 隐私支付联合验收台账
 
-本轮基于 SUPERVM 隔离集成分支 research/nov-unified-sdk，钱包接线 22fc4559，AOEM 测量候选 b5c541b5。生产门禁关闭。UCA SDK 与 Wallet SDK 独立，手机宿主为 NOVOCHAT。
+早期基线基于 SUPERVM 隔离集成分支 research/nov-unified-sdk，钱包接线 22fc4559，AOEM 测量候选 b5c541b5。生产门禁关闭。UCA SDK 与 Wallet SDK 独立，手机宿主为 NOVOCHAT。
 
 ## 分阶段性能
 
@@ -25,7 +25,7 @@
 |压缩五槽|2976|7545|636|
 |压缩六槽|3572|8141|40|
 
-三者均为 107 个见证列、876544 个稠密承诺系数、8192 基础域及 32768 商扩展域。行数下降不能外推手机耗时。候选禁用真实见证。正式五槽限制不变，禁止截断。需验证真实证明、独立 VK、路径深度边界、错误根、重排及跨套件拒绝。
+三者均为 107 个见证列、876544 个稠密承诺系数、8192 基础域及 32768 商扩展域。行数下降不能外推手机耗时。以上空布局程序禁用真实见证。正式五槽限制不变，禁止截断。需验证真实证明、独立 VK、路径深度边界、错误根、重排及跨套件拒绝。
 原始日志位于 D:/nov-k13-uca32/ 下的 layout-profile-32-slots.log、layout-probe5.log、layout-probe6.log。
 
 ## 联合交付
@@ -36,3 +36,22 @@
 - PKL110 为 API 35。E 回报 R11st 为 API 27，低于受保护签名入口的 API 30 要求。既有 UCA32 AAR 仅验真，未包含本轮钱包接线。缺少同一已有账户的授权、当前认证状态、可消费票据及密文时停止，不以临时账户替代。
 
 本机测试日志在工作区上级目录。node-certified-close.log 对应日结改动，joint-protocol-32.log 对应协议复核，wallet-review-check.log 和 wallet-review-all.log 对应 Windows 主机钱包。三套测试范围不同，均不证明真实资产支付完成。
+
+## 后续联合验收 · 2026-12-13
+
+|研发线|版本|验收边界|
+|---|---|---|
+|原生月结|7a58c2e4|节点 6/6。通过父状态月结记录、两个历史根和认证成本复算。缺记录、错误根、政策切换、零成本、只有开户无贡献发行均拒绝。真实工作认证、成本来源、跨年度政策和发行尚未接通。|
+|Wallet|50ac72f9|Windows 主机 4/4。同头恢复路径统计及旧包拒绝。尚无真实账户收款或复花。|
+|MPC|f0aab066|UCA32 协议 130/130。Rep4 主机预检拒绝换会话、换席、平衡篡改。旧算术仅容纳 1 NOV 费用，不得改交易适配。未验证恶意主机绕过本地检查，未运行真实四方网络。|
+|AOEM|32bb6df8、49897e0f|六槽独立 VK 与 Transcript。拒绝空、错误套件和定长无效证明。Android ARM64 执行器 Release 检查通过。六槽整库链接与 FFI 分发未完成。|
+|独立验真|a45d4b19|Windows Release 验真器准备 VK 用时 354.718 ms。旧双机 V1 包拒于封装。无正例，不能记作验真耗时。|
+|NOVOCHAT|E 侧 40ca432c 隔离宿主回执|恢复及受保护签名回调完成 Android ARM64 锁定检查与 Kotlin 编译。未取得同一账户的当前认证头、查看钥和可消费密文。|
+
+七槽 8737 行，八槽 9333 行，均为空布局实测。按保留 11 行计算，k=13 分别缺 556 和 1152 行。两者 k=14 稠密系数 1753088，商扩展域 65536。未改生产参数。
+
+历史 H8 链 91129655606029 的 95 个叶中，深度 5 至 9 分别有 5、30、39、15、6 个。可达节点重新哈希，两份历史回读一致，未重验终局签名。值长 32 的候选叶为零。链 781 的 H4 不可合并。全树分布不能代替同头真实票据统计。
+
+独立六槽宿主专用二进制 verify-uca32-six。宿主 feature six-research-verifier 转发 zkvm-executor/k13-uca32-six-research，并显式启用 k13-uca32。沿用 V2 宽度，一次性签名上下文固定为 SIX_SUITE。五槽签名不兼容，禁止自动回退。真实错误路径和父根负例仍待六槽正例。
+
+工作区上级目录保留 node-certified-month.log、wallet-depth-test.log、joint-rep4-32.log、six-verifier-build.log、six-ready.log 与两份 six-reject 日志。AOEM 在 D:/nov-k13-uca32/ 保留 six-tag-checks.log、six-zk-android-check.log、layout-probe7.log 和 six-research-layout-8.log。
