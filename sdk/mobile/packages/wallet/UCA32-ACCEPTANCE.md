@@ -96,3 +96,14 @@ guard-five.log 和 guard-six.log 各 5/5。打包脚本双向传错运行库、�
 E 交付的 NOVOCHAT-Wallet-k13-Six-Slot-Diagnostic-QA.apk SHA-256 为 f4d285228cc094678758cf1d32bf9af2dfbafb631f8ffecaed733f8521500047。C 复核签名证书与 180 相同，包名 org.novochat.app.walletk13qa，无 INTERNET 权限，存在 existingSlotStatus。回读包内六槽库与参数和上文匹配，钱包库 e9f3241118864514fa8f9c651fab29d3c04fa58b85c498705433610b9345926a，Rust 宿主 cdb9e26a182b14eeea2011e070d3edb465f05db7883f8369ae529c55edcd924f。
 
 保留数据覆盖安装成功，设备 base.apk 哈希与交接一致。应用内点击检查本机资产槽，返回 QA_IDENTITY_MISSING 和 CHAIN_BINDING_MISSING。检查止于 QA 身份和链绑定，未判断密钥及票据是否存在。未访问现役应用数据。只读包未含 f9266c46，真实签名前必须另验该补丁。未执行签名、出证、独立交易验真、状态写入或联网广播。设备启动时间不计入支付成绩。
+
+## 已有身份与原生归档接线（4368b51a 之后）
+
+1. NOVOCHAT 保持原有本机受保护登录与挑战。f60ce72b 增加 UCA SDK native_client::review_existing_novochat，核对认证身份编号、已登录身份、原设备两种用途的授权及同一高度与根下的 32 字节默认账户。缺失或过期即返回错误。禁止自动开户、换机或签发。此读取不证明设备持钥。
+2. f0e4ac67 只读打开已安装域下的分离归档。read_included_private_payment_packet 在本地认证头范围内核对候选、原始有序交易、回执、父状态、消费记录及恢复摘要。交易包含性不授予支出权，不替代正式重放或独立密码学验证。
+3. 669c5d55 Wallet SDK native::funding::recover_existing_archive_slot 接收本机现有账户、同链同根、查看凭证与受保护查看材料，按 (区块高度, 从零起的交易序号, 从零起的输出序号) 恢复。检查当前资产控制钥和授权代次、查看公钥和 Nullifier 密钥承诺、真实成员路径及未花状态。头变化就拒绝。保留完整深度，超规格不得签名。调用前仍要求宿主已完成登录，输出索引不可推测收款角色。
+4. e49d89a8 C 验真器使用独立的六槽父状态摘要域 NOV/UCA32/PARENT/SIX-RESEARCH/V1。read_six_research_verifier_pins 只接受已授权的六槽规则，五槽接口不变。未获取认证父状态时不得自行生成 pin。Windows 二进制 A6709CB1B03CBBD37747611BB4A41199BEBC3F66A934ACBEB72C62A13A691710 仅执行 --prepare-only，payment_verified=false。
+5. 1a57146f 预演内保留有序加密恢复正文并校验上下文，未签发、未落账、不能为当前用户提供可花票据。398fa828 为 Rep4 主机侧增加原生摘要复算，单机四进程、无签发。
+6. AOEM 179d1b8a 静态检查 APK 181，宿主未检出六槽出证语义和结果标识。7ec30dd7 八槽空布局 8085 行、107 见证列、17 固定列、362 门多项式；未进入手机。E 已收到 existing.patch 与 guard.patch，实际使用须以新 APK 和设备回读为准。
+
+本地日志位于工作区上级目录。uca-existing.log 8/8，archive-wallet-six.log 5/5，existing-node-regression.log 9/9，existing-vk-ready.log 仅制钥准备。WSL 证据 D:/nov-k13-uca32/rep4-research/unsigned-host.log 3/3。以上均未使用真实用户密钥，未验收已登录账户恢复正例、三输出出证、交易验真或多机提交。
