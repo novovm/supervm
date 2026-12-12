@@ -322,6 +322,9 @@ pub(super) struct LocalStatePolicy {
     pub(super) profile: PathBuf,
     pub(super) profile_sha256: String,
     pub(super) state_dir: PathBuf,
+    /// The original NOVONET follower maintains this certified store independently.
+    #[serde(default)]
+    pub(super) background_follow: bool,
 }
 
 pub(super) fn observe_certified_local(

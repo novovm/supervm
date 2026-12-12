@@ -340,6 +340,11 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
     #[cfg(feature = "iroh-transport")]
     let mut verifier = None;
     #[cfg(feature = "iroh-transport")]
+    let background_follow = local_state.as_ref().is_some_and(|state| state.background_follow);
+    #[cfg(feature = "iroh-transport")]
+    ensure!(!background_follow || signed_query_validator.is_none(),
+        "background follow conflicts with a required live validator");
+    #[cfg(feature = "iroh-transport")]
     let local_authority = local_state.map(|state| {
         ensure!(runtime.is_some() && state.profile.is_absolute() && state.state_dir.is_absolute(),
             "local authority requires signed live status discovery and absolute installed state paths");
@@ -413,6 +418,12 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
 
             #[cfg(feature = "iroh-transport")]
             let local = match (&local_authority, &runtime, &discovery) {
+                (Some(local), _, _) if background_follow => {
+                    // Re-read on every challenge and protected operation. A newer
+                    // header with missing state must fail closed, never use an older grant.
+                    trace("read_latest_certified_device_grant");
+                    Some(local.borrow_mut().read_current_device_grant(request.selector.clone())?)
+                }
                 (Some(local), Some(_), Some(_)) if signed_query_validator.is_some() => {
                     Some(read_signed_carrier(request.selector.clone(), local.clone(), &trace)?.0)
                 }
@@ -488,36 +499,48 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                 );
                 let selector = request.selector.clone();
                 let proof = policy.verify(&mut verifier, request.selector, &view, number)?;
-                let head = match (&local_authority, &runtime, &discovery) {
-                    (Some(local), Some(_), Some(_)) if signed_query_validator.is_some() => {
-                        read_signed_carrier(selector, local.clone(), &trace)?.1
-                    }
-                    (Some(local), Some(runtime), Some(discovery)) => {
-                        authority_local::certified_local_with_head(
-                            runtime,
-                            discovery,
-                            &config,
-                            &identity,
-                            &domain,
-                            local.clone(),
-                            authority_carriers.clone(),
-                            selector,
-                        )?
-                        .1
-                    }
-                    _ => status(
-                        client.as_mut().context("authority query session missing")?,
-                        Instant::now() + Duration::from_millis(config.timeout_ms.min(8000)),
-                    )?,
-                };
-                ensure!(
-                    proof.height == view.height
-                        && proof.state_root == view.state_root
-                        && head.height == proof.height
-                        && head.block_hash == proof.block_hash
-                        && head.state_root == proof.state_root,
-                    "V8 proof does not match the current published authority head"
-                );
+                if background_follow {
+                    let local = local_authority.as_ref().context("missing followed authority")?;
+                    let mut local = local.borrow_mut();
+                    let latest = local.read_current_device_grant(selector)?;
+                    ensure!(
+                        proof.height == view.height && proof.state_root == view.state_root
+                            && latest.height == view.height && latest.state_root == view.state_root
+                            && local.authenticated_grant_block_hash() == Some(proof.block_hash),
+                        "V8 proof differs from the latest certified grant head"
+                    );
+                } else {
+                    let head = match (&local_authority, &runtime, &discovery) {
+                        (Some(local), Some(_), Some(_)) if signed_query_validator.is_some() => {
+                            read_signed_carrier(selector, local.clone(), &trace)?.1
+                        }
+                        (Some(local), Some(runtime), Some(discovery)) => {
+                            authority_local::certified_local_with_head(
+                                runtime,
+                                discovery,
+                                &config,
+                                &identity,
+                                &domain,
+                                local.clone(),
+                                authority_carriers.clone(),
+                                selector,
+                            )?
+                            .1
+                        }
+                        _ => status(
+                            client.as_mut().context("authority query session missing")?,
+                            Instant::now() + Duration::from_millis(config.timeout_ms.min(8000)),
+                        )?,
+                    };
+                    ensure!(
+                        proof.height == view.height
+                            && proof.state_root == view.state_root
+                            && head.height == proof.height
+                            && head.block_hash == proof.block_hash
+                            && head.state_root == proof.state_root,
+                        "V8 proof does not match the current published authority head"
+                    );
+                }
             }
             ensure!(
                 observed.is_none_or(|(height, root)| view.height > height
