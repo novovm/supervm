@@ -652,27 +652,6 @@ impl InstalledNovRecipientState {
         Ok(header)
     }
 
-    /// Local-only ordinary ledger read. Never interpret this balance as notes.
-    /// Missing state is a synchronization error, not a zero balance.
-    pub fn read_ordinary_funding(
-        &mut self,
-        account: &AccountId,
-    ) -> Result<(CertifiedNovRecipientAuthority, u128, u64)> {
-        use crate::native_pipeline::business::nov_transfer_batch::{balance_key, nonce_key};
-        use novovm_protocol::uca_spend::asset_spend_nonce_identity;
-        let current = self.read_account(account)?;
-        let address = Account::try_from(account.as_bytes()).map_err(anyhow::Error::msg)?;
-        let identity = asset_spend_nonce_identity(self.chain_id, &self.genesis, account.as_bytes());
-        let read = |key: &[u8]| read_state_value(&self.nodes, current.state_root, key);
-        let balance = read(&balance_key(&address))?.context("missing certified NOV balance")?;
-        let nonce = read(&nonce_key(&identity))?.context("missing certified NOV spend nonce")?;
-        Ok((
-            current,
-            u128::from_le_bytes(balance.as_slice().try_into().context("invalid NOV balance")?),
-            u64::from_le_bytes(nonce.as_slice().try_into().context("invalid NOV nonce")?),
-        ))
-    }
-
     /// Only for a locally recovered note. The wallet derives the nullifier.
     /// Re-read the tree, including the spent marker, on every call.
     pub fn read_unspent_note_path(

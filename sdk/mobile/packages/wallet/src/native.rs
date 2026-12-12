@@ -3,19 +3,16 @@
 use crate::{
     prove_local_private_payment, AssetSpendIntentV3, LocalPrivateNovWitness, PrivateNovProofPaths,
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use novovm_exec::nov_payment_proof::NovPaymentProofSession;
-use novovm_exec::uca_spend::SignatureCheckedAssetSpendV3;
 use novovm_node::native_pipeline::{
     business::nov_privacy::note_state::PrivateNovPaymentRules,
     consensus::business_activation::BusinessActivationConfig, persistence::PacketBudget,
 };
-use novovm_protocol::native_query::{AccountId, AssetReadIntentV2, Query};
+use novovm_protocol::native_query::{AccountId, Query};
 use novovm_protocol::private_nov::{PrivateNovPublicInputsV1, PrivateNovTransactionV1};
 use novovm_protocol::uca_spend::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
-use novovm_protocol::uca_spend_batch::{AssetSpendBatchLimitsV3, AssetSpendBatchV3};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use zeroize::Zeroizing;
 
 pub use crate::PrivateNovPaymentApproval;
@@ -30,6 +27,18 @@ pub use novovm_node::native_pipeline::service::network::{
 };
 pub use novovm_protocol::native_query::{Answer, AssetState, Balance, ReceiptState, Response};
 
+// The UCA32 wallet must not expose direct balance reads or a cleartext
+// submission fallback. Keep the pre-existing non-UCA32 ABI separate.
+#[cfg(not(feature = "k13-uca32"))]
+use {
+    anyhow::anyhow,
+    novovm_exec::uca_spend::SignatureCheckedAssetSpendV3,
+    novovm_protocol::native_query::AssetReadIntentV2,
+    novovm_protocol::uca_spend_batch::{AssetSpendBatchLimitsV3, AssetSpendBatchV3},
+    std::sync::Arc,
+};
+
+#[cfg(not(feature = "k13-uca32"))]
 pub fn prepare_balance(
     client: &mut NativeApplicationClient,
     account: AccountId,
@@ -37,6 +46,7 @@ pub fn prepare_balance(
     client.prepare_query(Query::NovBalance { account })
 }
 
+#[cfg(not(feature = "k13-uca32"))]
 pub fn prepare_spend_state(
     client: &mut NativeApplicationClient,
     intent: &AssetSpendIntentV3,
@@ -54,6 +64,7 @@ pub fn prepare_receipt_observation(
 
 /// Prepare immutable input. Calling try_send on the retained client transfers
 /// transport custody only. A retry must use this same prepared object.
+#[cfg(not(feature = "k13-uca32"))]
 pub fn prepare_submission(
     client: &mut NativeApplicationClient,
     verified: &SignatureCheckedAssetSpendV3,
