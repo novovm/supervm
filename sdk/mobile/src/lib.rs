@@ -44,7 +44,7 @@ pub mod native_client {
     pub use novovm_node::native_pipeline::service::{
         client::operator::ClientConfig,
         network::{
-            sync_installed_chain_with_identity, InstalledUcaAuthority, ResolvedReceivingV2,
+            sync_installed_chain_with_identity, sync_installed_chain_observed, InstalledUcaAuthority, ResolvedReceivingV2,
             ResolvedUcaAddressV2, UcaAuthorityReviewV1, VerifiedEnrollmentVoucher,
             VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics,
             VerifiedPaidReceiving,

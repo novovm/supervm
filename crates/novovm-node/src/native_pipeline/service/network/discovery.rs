@@ -43,7 +43,7 @@ pub use join::{
     run_installed_public_read_archive,
     run_installed_public_read_snapshot, run_installed_uca_application,
     run_installed_uca_registration, serve_installed_public_read_snapshot,
-    serve_installed_read_snapshot, sync_installed_chain, sync_installed_chain_with_identity,
+    serve_installed_read_snapshot, sync_installed_chain, sync_installed_chain_with_identity, sync_installed_chain_observed,
     sync_installed_state, sync_installed_state_from_validator, sync_installed_state_with_identity, uca_number_proof,
     verify_installed_receipt_proof, verify_installed_registration_evidence,
     verify_installed_uca_authority, verify_installed_uca_execution,
@@ -1093,13 +1093,17 @@ async fn begin_locator_exchange<'a, 'scope>(
             .await
             .context("discovery remote lookup")?
         {
-            found.records.push(decode_node_locator_v1(
+            let decoded = decode_node_locator_v1(
                 &record.ciphertext,
                 &key,
                 pins,
                 wall_ms()?,
                 identity,
-            )?);
+            )?;
+            if matches!(exchange, Exchange::Reader { .. }) {
+                join::chain_sync::recovery::offer(&decoded);
+            }
+            found.records.push(decoded);
         }
     }
     if let Exchange::RecoveryReader(targets) = exchange {
