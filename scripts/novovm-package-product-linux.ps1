@@ -343,6 +343,8 @@ function Publish-ProfileFromVerifiedBase(
 }
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$priorTarget=$env:CARGO_TARGET_DIR
+$priorBuild=$env:CARGO_BUILD_BUILD_DIR
 Push-Location $repo
 try {
   if ($Target -eq 'x86_64-pc-windows-msvc' -and !$PSBoundParameters.ContainsKey('PackageDir')) {
@@ -368,6 +370,11 @@ try {
     throw 'Acode client packaging requires Windows x64, an explicit package destination, and an issued discovery profile.'
   }
   $platform = if ($windowsPackage) { 'windows' } else { 'linux' }
+  if (!$priorTarget -and $env:OS -eq 'Windows_NT' -and (Test-Path 'D:/WEB3_AI/SUPERVM')) {
+    $variant = if ($WindowsAcodeClientOnly) { 'acode' } else { 'standard' }
+    $env:CARGO_TARGET_DIR="D:/novovm-build-cache/product-$Target-$variant"
+    $env:CARGO_BUILD_BUILD_DIR=$env:CARGO_TARGET_DIR
+  }
   $platformId = "$platform-x86_64"
   $coreName = if ($windowsPackage) { 'aoem_ffi.dll' } else { 'libaoem_ffi.so' }
   $packageScope = if ($windowsPackage) { 'novovm_unified_windows_release_v1' } else { 'novovm_unified_linux_release_v3' }
@@ -1385,5 +1392,7 @@ key, database, or read-query service. No listener is installed by default.
   Write-Host "Unified $platform artifacts assembled, not installed or started: $destination"
 }
 finally {
+  $env:CARGO_TARGET_DIR=$priorTarget
+  $env:CARGO_BUILD_BUILD_DIR=$priorBuild
   Pop-Location
 }
