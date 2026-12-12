@@ -5,7 +5,7 @@ $PSNativeCommandUseErrorActionPreference=$true
 $root=Split-Path $PSScriptRoot
 $feature='k13-android-offline'
 $pin='d76500ec128fd752837b2b6ab1866c4feac435c0567e36414f40f58441f206ce'
-if($ProfileK13){$feature='k13-android-profile';$pin='ee6cdf95f6a38d3ccd0108777e3458f6770ec789e2074c7d3d21d96cbeee2dce'}
+if($ProfileK13){$feature='k13-android-profile';$pin='d390f78f60708aa66cf46b7b359462af9ab7c12911e6692694bebdba3ae6645c'}
 if((Get-FileHash $Runtime).Hash -ne $pin -or
    (Get-FileHash $Params).Hash -ne '76ebe6b75b5281cb1dcc2eb04888968573758672b521522f62abedf6366bb876'){throw 'Unexpected K13 runtime or parameters'}
 $stage=Join-Path $OutDir ([guid]::NewGuid().ToString('N'))
@@ -19,7 +19,7 @@ Copy-Item $Runtime "$assets/libaoem_ffi.so"
 Copy-Item $Params "$assets/params/pasta-ipa-k13.params"
 $source=Get-Content "$root/packages/wallet/android/org/novovm/wallet/WalletSdk.java" -Raw
 $methods=Get-Content "$root/packages/wallet/android-k13/methods.java.inc" -Raw
-if($ProfileK13){$methods+="`n    public static native String lastK13Profile();`n"}
+if($ProfileK13){$methods+="`n    public static native String lastK13Profile();`n    public static native void releaseK13Profile();`n"}
 $source.Insert($source.LastIndexOf('}'),$methods) | Set-Content "$stage/WalletSdk.java" -Encoding utf8NoBOM
 javac --release 8 -Xlint:-options -d "$stage/classes" "$stage/WalletSdk.java"
 jar --create --file "$aar/classes.jar" -C "$stage/classes" .

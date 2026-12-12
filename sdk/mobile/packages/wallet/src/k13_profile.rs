@@ -2,11 +2,16 @@ use super::*;
 use std::{cell::RefCell, sync::mpsc, time::Instant};
 
 type Export = (Vec<u8>, Vec<u8>);
-type Job = (
+type ProveJob = (
     std::path::PathBuf,
     u128,
     mpsc::Sender<Result<(Export, String)>>,
 );
+type VerifyReply = (Result<()>, String);
+enum Job {
+    Prove(ProveJob),
+    Verify(String, Vec<u8>, Vec<u8>, mpsc::Sender<Result<VerifyReply>>),
+}
 thread_local! {
     static WORKER: RefCell<Option<mpsc::Sender<Job>>> = const { RefCell::new(None) };
     static LAST: RefCell<String> = const { RefCell::new(String::new()) };
@@ -68,6 +73,9 @@ fn measure(
     for (index, key) in keys.iter().enumerate() {
         metrics[*key] = serde_json::Value::from(unsafe { read(index as u32) });
     }
+    metrics["prefetch"] = unsafe { read(26) }.into();
+    metrics["parts"] = unsafe { read(27) }.into();
+    metrics["rows_per_part"] = unsafe { read(28) }.into();
     ensure!(
         metrics["pure_prove_us"].as_u64().unwrap_or_default() > 0,
         "missing AOEM counters"
@@ -89,38 +97,113 @@ fn measure(
     Ok((out, metrics.to_string()))
 }
 
-// Each Java caller thread owns its worker. Only the prover session survives
-// requests, no wallet keys, payment openings, signature or transaction buffers.
-pub(super) fn submit(dir: String, amount: i64) -> Result<Export> {
-    LAST.with_borrow_mut(String::clear);
-    WORKER.with_borrow_mut(|slot| -> Result<Export> {
+type Session = Option<(std::path::PathBuf, NovPaymentProofSession)>;
+
+fn verify_measured(
+    dir: &Path,
+    bytes: &[u8],
+    policy: &[u8],
+    session: &mut Session,
+) -> Result<VerifyReply> {
+    let start = Instant::now();
+    let (tx, fee) = decode_check(bytes, policy)?;
+    let decoded = start.elapsed().as_micros() as u64;
+    let dir = dir.canonicalize()?;
+    let open = Instant::now();
+    let crypto = runtime(&dir)?;
+    let library = unsafe { libloading::Library::new(dir.join("libaoem_ffi.so"))? };
+    let read =
+        unsafe { library.get::<unsafe extern "C" fn(u32) -> u64>(b"aoem_k13_profile_v1\0")? };
+    let reset = unsafe { library.get::<unsafe extern "C" fn()>(b"aoem_k13_profile_reset_v1\0")? };
+    let opened = open.elapsed().as_micros() as u64;
+    let init = Instant::now();
+    if session.is_none() {
+        *session = Some((dir.clone(), crypto.open_nov_payment_verifier()?));
+    }
+    let (bound, verifier) = session.as_mut().context("no verifier")?;
+    ensure!(bound == &dir, "changed runtime directory");
+    let initialized = init.elapsed().as_micros() as u64;
+    unsafe { reset() };
+    let result = verifier.verify_k13_offline(&tx, &fee);
+    let data = serde_json::json!({
+        "decode_us":decoded,"runtime_open_us":opened,"session_us":initialized,
+        "params_us":unsafe {read(0)}, "vk_us":unsafe {read(1)},
+        "pure_verify_us":unsafe {read(24)}, "verifier_reused":unsafe {read(25)},
+        "native_verify_us":start.elapsed().as_micros() as u64,
+    });
+    Ok((result, data.to_string()))
+}
+
+// Each caller owns one worker with independent prover and verifier sessions.
+// Neither payment inputs nor verification decisions are cached.
+fn dispatch(job: Job) -> Result<()> {
+    WORKER.with_borrow_mut(|slot| -> Result<()> {
         if slot.is_none() {
             let (send, rx) = mpsc::channel::<Job>();
             std::thread::Builder::new()
                 .stack_size(32 * 1024 * 1024)
                 .spawn(move || {
                     let mut session = None;
-                    for (dir, amount, reply) in rx {
-                        let result = measure(&dir, amount, &mut session);
-                        if result.is_err() {
-                            session = None
-                        }
-                        if reply.send(result).is_err() {
-                            break;
+                    let mut verifier = None;
+                    for job in rx {
+                        match job {
+                            Job::Prove((dir, amount, reply)) => {
+                                let result = measure(&dir, amount, &mut session);
+                                if result.is_err() {
+                                    session = None;
+                                }
+                                if reply.send(result).is_err() {
+                                    break;
+                                }
+                            }
+                            Job::Verify(dir, bytes, policy, reply) => {
+                                let result = verify_measured(
+                                    Path::new(&dir),
+                                    &bytes,
+                                    &policy,
+                                    &mut verifier,
+                                );
+                                if result.is_err() {
+                                    verifier = None;
+                                }
+                                if reply.send(result).is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 })?;
             *slot = Some(send);
         }
-        let (send, recv) = mpsc::channel();
         slot.as_ref()
             .context("worker")?
-            .send((dir.into(), amount.try_into()?, send))
-            .map_err(|_| anyhow::anyhow!("worker failed"))?;
-        let (out, data) = recv.recv()??;
-        LAST.with_borrow_mut(|v| *v = data);
-        Ok(out)
+            .send(job)
+            .map_err(|_| anyhow::anyhow!("worker failed"))
     })
+}
+pub(super) fn verify(dir: String, bytes: Vec<u8>, policy: Vec<u8>) -> Result<()> {
+    LAST.with_borrow_mut(String::clear);
+    let (send, recv) = mpsc::channel();
+    dispatch(Job::Verify(dir, bytes, policy, send))?;
+    let (result, data) = recv.recv()??;
+    LAST.with_borrow_mut(|v| *v = data);
+    result
+}
+#[no_mangle]
+pub extern "system" fn Java_org_novovm_wallet_WalletSdk_releaseK13Profile(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+) {
+    WORKER.with_borrow_mut(|slot| *slot = None);
+    LAST.with_borrow_mut(String::clear);
+}
+pub(super) fn submit(dir: String, amount: i64) -> Result<Export> {
+    LAST.with_borrow_mut(String::clear);
+    let (send, recv) = mpsc::channel();
+    dispatch(Job::Prove((dir.into(), amount.try_into()?, send)))?;
+    let (out, data) = recv.recv()??;
+    LAST.with_borrow_mut(|v| *v = data);
+    Ok(out)
 }
 
 #[no_mangle]

@@ -377,7 +377,7 @@ pub extern "system" fn Java_org_novovm_wallet_WalletSdk_exportK13OfflineCheck(
 fn runtime(dir: &Path) -> Result<AoemCrypto> {
     let library = dir.join("libaoem_ffi.so");
     #[cfg(feature="k13-android-profile")]
-    let checksum = bytes32(b"ee6cdf95f6a38d3ccd0108777e3458f6770ec789e2074c7d3d21d96cbeee2dce")?;
+    let checksum = bytes32(b"d390f78f60708aa66cf46b7b359462af9ab7c12911e6692694bebdba3ae6645c")?;
     #[cfg(not(feature="k13-android-profile"))]
     let checksum = bytes32(b"d76500ec128fd752837b2b6ab1866c4feac435c0567e36414f40f58441f206ce")?;
     let params = dir.join("params/pasta-ipa-k13.params");
@@ -408,27 +408,13 @@ pub extern "system" fn Java_org_novovm_wallet_WalletSdk_verifyK13OfflineProof(
         let dir: String = env.get_string(&directory)?.into();
         let bytes = env.convert_byte_array(&bytes)?;
         let policy = env.convert_byte_array(&policy)?;
+        #[cfg(feature = "k13-android-profile")]
+        { profile::verify(dir, bytes, policy) }
+        #[cfg(not(feature = "k13-android-profile"))]
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
             .spawn(move || -> Result<()> {
-                let tx = PrivateNovTransactionV1::decode(&bytes, 1048576)?;
-                ensure!(
-                    tx.public.outputs.len() == 3 && tx.encode(1048576)? == bytes,
-                    "noncanonical transaction"
-                );
-                let fields = postcard::from_bytes(&policy)?;
-                ensure!(
-                    postcard::to_allocvec(&fields)? == policy,
-                    "noncanonical fee"
-                );
-                let (vault, rate_bps, round_up, minimum, maximum) = fields;
-                let fee = PrivateNovFeePolicyV1 {
-                    vault,
-                    rate_bps,
-                    round_up,
-                    minimum,
-                    maximum,
-                };
+                let (tx, fee) = decode_check(&bytes, &policy)?;
                 let crypto = runtime(Path::new(&dir))?;
                 let mut session = crypto.open_nov_payment_verifier()?;
                 session.verify_k13_offline(&tx, &fee)?;
@@ -438,4 +424,26 @@ pub extern "system" fn Java_org_novovm_wallet_WalletSdk_verifyK13OfflineProof(
             .map_err(|_| anyhow::anyhow!("worker stopped"))?
     }));
     u8::from(matches!(result, Ok(Ok(()))))
+}
+
+fn decode_check<'a>(bytes: &'a [u8], policy: &[u8]) -> Result<(PrivateNovTransactionV1<'a>, PrivateNovFeePolicyV1)> {
+    let tx = PrivateNovTransactionV1::decode(bytes, 1048576)?;
+    ensure!(
+        tx.public.outputs.len() == 3 && tx.encode(1048576)? == bytes,
+        "noncanonical transaction"
+    );
+    let fields = postcard::from_bytes(policy)?;
+    ensure!(
+        postcard::to_allocvec(&fields)? == policy,
+        "noncanonical fee"
+    );
+    let (vault, rate_bps, round_up, minimum, maximum) = fields;
+    let fee = PrivateNovFeePolicyV1 {
+        vault,
+        rate_bps,
+        round_up,
+        minimum,
+        maximum,
+    };
+    Ok((tx, fee))
 }
