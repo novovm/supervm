@@ -237,7 +237,7 @@ impl<'a> NativeCarrierPump<'a> {
         peer: usize,
         authorize_continuity: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
-        Self::resume_authorized(stream, channel, streams, link, peer, |_| authorize_continuity()).await
+        Self::resume_authorized(stream, channel, streams, link, peer, false, |_| authorize_continuity()).await
     }
 
     pub(crate) async fn resume_authorized(
@@ -246,13 +246,14 @@ impl<'a> NativeCarrierPump<'a> {
         streams: Vec<u64>,
         link: &mut NativeObjectLink,
         peer: usize,
+        continuous: bool,
         authorize_continuity: impl FnOnce(&BoundSecureChannelV1) -> Result<()>,
     ) -> Result<Self> {
         let logical = link.application_session_id(peer).context("missing logical session")?;
         let physical = link.session_id(peer).context("missing physical session")?;
         let proof = confirm_object_continuity_v1(stream, &channel, logical, physical).await?;
         authorize_continuity(&channel)?;
-        let (endpoint, pump) = Self::attach(stream, channel, streams)?;
+        let (endpoint, pump) = Self::attach_mode(stream, channel, streams, continuous)?;
         link.resume_bound_carrier_v1(peer, proof, endpoint, std::time::Instant::now(), || Ok(()))?;
         Ok(pump)
     }
@@ -271,7 +272,7 @@ impl<'a> NativeCarrierPump<'a> {
         Self::attach_mode(stream, channel, streams, true)
     }
 
-    fn attach_mode(
+    pub(crate) fn attach_mode(
         stream: &'a mut CarrierStreamV1<'_>,
         channel: BoundSecureChannelV1,
         streams: Vec<u64>,
@@ -282,15 +283,9 @@ impl<'a> NativeCarrierPump<'a> {
             &binding,
         )));
         let endpoint = NativeEndpoint::from_bound_channel(io.clone(), channel, &binding, streams)?;
-        #[cfg(feature = "iroh-transport")]
         let (writer, reader) = if continuous {
             stream.split_native_continuous_v7()?
         } else {
-            stream.split_io()?
-        };
-        #[cfg(not(feature = "iroh-transport"))]
-        let (writer, reader) = {
-            anyhow::ensure!(!continuous, "continuous carrier unavailable");
             stream.split_io()?
         };
         Ok((

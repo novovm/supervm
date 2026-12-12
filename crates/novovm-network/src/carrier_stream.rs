@@ -330,7 +330,6 @@ impl CarrierStreamV1<'_> {
         }
     }
 
-    #[cfg(feature = "iroh-transport")]
     pub(crate) fn split_native_continuous_v7(
         &mut self,
     ) -> anyhow::Result<(CarrierWriteHalfV1<'_>, CarrierReadHalfV1<'_>)> {
@@ -347,6 +346,7 @@ impl CarrierStreamV1<'_> {
                     },
                 ))
             }
+            #[cfg(feature = "iroh-transport")]
             Stream::Iroh(stream) => {
                 let (write, read) = stream.split_native_continuous_v7()?;
                 Ok((

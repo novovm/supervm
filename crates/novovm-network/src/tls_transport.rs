@@ -228,7 +228,6 @@ impl ConnectionState {
             .map_err(|_| anyhow::anyhow!("TLS request state poisoned"))?
             .context("TLS service request is idle")
     }
-    #[cfg(feature = "iroh-transport")]
     fn transition(&self, control: &TlsControlV1, next: Option<Instant>) -> Result<()> {
         self.check(control)?;
         let mut deadline = self
@@ -795,7 +794,6 @@ impl TlsScopeV1 {
             remote,
             exporter,
             initiator,
-            #[cfg(feature = "iroh-transport")]
             continuous_service: false,
             native_continuous: false,
             supervisor,
@@ -811,7 +809,6 @@ pub struct TlsStreamV1<'scope> {
     remote: [u8; 32],
     exporter: Zeroizing<[u8; 32]>,
     initiator: bool,
-    #[cfg(feature = "iroh-transport")]
     continuous_service: bool,
     native_continuous: bool,
     supervisor: tokio::task::JoinHandle<()>,
@@ -1093,10 +1090,9 @@ impl TlsStreamV1<'_> {
         self.state.check(&self.scope.control)?;
         Ok("tls-unclassified")
     }
-    /// Only the explicit native service owner calls this after its structured
-    /// Finished handshake. Idle is unlimited while owner checks remain live;
+    /// Only the native service or resident object owner calls this after
+    /// Finished and authorization. Idle remains subject to owner and route checks;
     /// each frame has its own fixed budget, independent of mailbox request TTL.
-    #[cfg(feature = "iroh-transport")]
     pub(crate) fn split_native_continuous_v7(
         &mut self,
     ) -> Result<(TlsWriteHalfV1<'_>, TlsReadHalfV1<'_>)> {

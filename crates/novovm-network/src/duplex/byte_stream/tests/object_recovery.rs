@@ -984,6 +984,13 @@ async fn resident_driver_retains_one_object_across_two_natural_lease_expiries() 
 }
 
 #[tokio::test]
+#[ignore = "real elapsed time: two consecutive 120-second authenticated relay leases"]
+async fn resident_driver_retains_one_object_across_two_120s_leases() -> Result<()> {
+    assert_eq!(MAX_LIFETIME, Duration::from_secs(120));
+    exercise_with_lease(Cut::TwoLeaseExpiries, MAX_LIFETIME).await
+}
+
+#[tokio::test]
 async fn unavailable_relay_is_distinct_from_an_authorization_error() -> Result<()> {
     let _serial = SERIAL.lock().await;
     let mut primary = RelayFixture::start();
@@ -1027,23 +1034,43 @@ enum Cut {
 }
 
 async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
+    exercise_with_lease(cut_at, Duration::from_secs(3)).await
+}
+
+async fn exercise_with_lease(cut_at: Cut, lease: Duration) -> Result<()> {
     use std::task::{Poll, Waker};
 
     let _serial = SERIAL.lock().await;
-    let mut primary = RelayFixture::start();
-    let secondary = RelayFixture::start_with_identity(0x48);
-    let third = (cut_at == Cut::TwoLeaseExpiries).then(|| RelayFixture::start_with_identity(0x49));
+    // Set one send/receive TTL before enqueue. No renewal refreshes this TTL.
+    let object_ttl = if lease == MAX_LIFETIME {
+        lease * 2 + OBJECT_TTL
+    } else {
+        OBJECT_TTL
+    };
+    let link = |endpoint| {
+        let (mut lanes, mut policy) = link_config();
+        lanes[0].receive.ttl = object_ttl;
+        policy.ttl = object_ttl;
+        NativeObjectLink::new(endpoint, lanes, policy)
+    };
+    let run_ms = (object_ttl + Duration::from_secs(20))
+        .as_millis()
+        .try_into()?;
+    let mut primary = RelayFixture::start_with_lifetime(0x47, run_ms);
+    let secondary = RelayFixture::start_with_lifetime(0x48, run_ms);
+    let third =
+        (cut_at == Cut::TwoLeaseExpiries).then(|| RelayFixture::start_with_lifetime(0x49, run_ms));
     let leasing = matches!(cut_at, Cut::LeaseExpiry | Cut::TwoLeaseExpiries);
     let candidates = vec![primary.config.clone(), secondary.config.clone()];
     let started = Instant::now();
-    let deadline = started + OBJECT_TTL;
+    let deadline = started + object_ttl;
     let first_deadline = match cut_at {
-        Cut::TwoLeaseExpiries => started + Duration::from_secs(3),
+        Cut::TwoLeaseExpiries => started + lease,
         Cut::LeaseExpiry => started + Duration::from_secs(4),
         _ => deadline,
     };
     let second_deadline = if third.is_some() {
-        started + Duration::from_secs(6)
+        started + lease * 2
     } else {
         deadline
     };
@@ -1299,6 +1326,10 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
         Cut::AtPresentation => assert_eq!(fragments[1], 0),
         Cut::TwoLeaseExpiries => {
             assert!(Instant::now() >= second_deadline);
+            eprintln!(
+                "lease={lease:?} elapsed={:?} object_ttl={object_ttl:?}",
+                started.elapsed()
+            );
             assert!(lease_ack[..2].iter().all(|ack| ack.load(Ordering::Acquire)));
             assert!(fragments.iter().all(|count| *count > 0));
             eprintln!("logical object {id:?}: generations=3, fragments={fragments:?}, presentations={objects}");

@@ -191,6 +191,10 @@ impl TlsScopeV1 {
                     }
                     Err(error) => return Err(error.into()),
                 };
+                // The setup request is bounded even on an owner-controlled scope.
+                // Switch to per-frame deadlines only after Finished and adoption
+                // authorization. Finite scopes retain their absolute deadline.
+                let continuous = self.control.deadline.is_none();
                 let mut pump = if let Some(retained) = link.as_mut() {
                     match NativeCarrierPump::resume_authorized(
                         &mut stream,
@@ -198,6 +202,7 @@ impl TlsScopeV1 {
                         route.streams.clone(),
                         retained,
                         0,
+                        continuous,
                         |channel| {
                             authorize()?;
                             ensure!(
@@ -228,8 +233,12 @@ impl TlsScopeV1 {
                         Instant::now() < route.deadline,
                         "route expired before carrier adoption"
                     );
-                    let (endpoint, pump) =
-                        NativeCarrierPump::attach(&mut stream, channel, route.streams.clone())?;
+                    let (endpoint, pump) = NativeCarrierPump::attach_mode(
+                        &mut stream,
+                        channel,
+                        route.streams.clone(),
+                        continuous,
+                    )?;
                     *link = Some(make_link
                         .take()
                         .expect("initial object owner is built once")(

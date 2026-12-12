@@ -186,6 +186,10 @@ impl RelayFixture {
     }
 
     fn start_with_identity(seed: u8) -> Self {
+        Self::start_with_lifetime(seed, 30_000)
+    }
+
+    fn start_with_lifetime(seed: u8, run_for_ms: u64) -> Self {
         let root = std::env::temp_dir().join(format!(
             "novovm-byte-fixture-{}-{}-{}",
             std::process::id(),
@@ -211,7 +215,7 @@ impl RelayFixture {
             "relay_identity_key_path": identity_path,
             "report_path": report_path,
             "report_interval_ms": 10,
-            "run_for_ms": 30_000,
+            "run_for_ms": run_for_ms,
             "max_connections": 8,
             "max_sessions": 4,
             "handshake_timeout_ms": 5_000
