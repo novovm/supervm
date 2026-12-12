@@ -3,6 +3,7 @@
 //! Money is expressed in NOV base units and costs in millionths of a US dollar.
 //! Callers derive enrollment order and price inputs from authenticated chain state.
 
+pub mod contribution;
 mod enrollment;
 pub use enrollment::*;
 use crate::native_query::AccountId;
