@@ -27,6 +27,10 @@ pub mod timing;
 pub const MAX_WIRE_BYTES: usize = 1_100_000;
 pub const MAX_JOBS: usize = 4;
 pub const DEADLINE: Duration = Duration::from_secs(35);
+// Negotiated only for subscribed UDP clients. A pulse consumes a normal
+// authenticated sequence and its ACK, but never invalidates business state.
+pub const IDLE_PULSE: u8 = 0x80;
+pub const PULSE_INTERVAL: Duration = Duration::from_secs(3);
 const HEADER: usize = 32;
 const REQUEST: &[u8; 8] = b"NVAPP01Q";
 const CHANGED: &[u8; 8] = b"NVAPP01N";
@@ -38,6 +42,7 @@ pub struct AuthenticatedApplicationPeerV1 {
     id: String,
     session: [u8; 16],
     channel_binding: [u8; 32],
+    pulse: Arc<std::sync::atomic::AtomicBool>,
     changes: Arc<std::sync::atomic::AtomicU8>,
     validity: NativeSessionValidity,
 }
@@ -46,6 +51,9 @@ impl AuthenticatedApplicationPeerV1 {
     pub fn notify_change(&self, bits: u8) {
         self.changes
             .fetch_or(bits, std::sync::atomic::Ordering::Release);
+    }
+    pub fn enable_idle_pulse(&self) {
+        self.pulse.store(true, std::sync::atomic::Ordering::Release);
     }
     fn take_changes(&self) -> u8 {
         self.changes.swap(0, std::sync::atomic::Ordering::AcqRel)
@@ -155,6 +163,7 @@ fn decode(body: CompletedMessage, session: [u8; 16], sequence: u64) -> Result<([
 struct Binding {
     peer: AuthenticatedApplicationPeerV1,
     session: [u8; 16],
+    last_notice: Instant,
     change_sequence: u64,
     next: u64,
     busy: bool,
@@ -187,10 +196,12 @@ impl Binding {
                 id: remote,
                 session,
                 channel_binding: binding.finalize().into(),
+                pulse: Arc::default(),
                 changes: Arc::default(),
                 validity: link.session_validity(peer)?,
             },
             session,
+            last_notice: Instant::now(),
             change_sequence: 0,
             next: 0,
             busy: false,
@@ -312,7 +323,17 @@ impl NativeApplicationDispatcherV1 {
             if binding.busy || !binding.peer.is_current() {
                 continue;
             }
-            let bits = binding.peer.take_changes();
+            let mut bits = binding.peer.take_changes();
+            if bits == 0
+                && binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
+                && now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL
+                && link.peer_last_authenticated(index).is_some_and(|last| {
+                    let idle = now.saturating_duration_since(last);
+                    idle >= PULSE_INTERVAL && idle < DEADLINE
+                })
+            {
+                bits = IDLE_PULSE;
+            }
             if bits == 0 {
                 continue;
             }
@@ -324,6 +345,7 @@ impl NativeApplicationDispatcherV1 {
                 self.route.domain,
             )?;
             if link.try_send_until(index, self.route.stream, &notice, now, now + DEADLINE)? {
+                binding.last_notice = now;
                 binding.change_sequence = binding
                     .change_sequence
                     .checked_add(1)

@@ -162,6 +162,8 @@ pub struct NativePoll {
     pub rejected_datagrams: usize,
     pub rejection_reasons: NativeRejectCountsV1,
     pub receive_errors: usize,
+    /// Matching continuation challenge, not an authenticated session.
+    pub handshake_challenge_received: bool,
     pub handshake_send_failures: usize,
     /// Typed local network failures, never authentication or partial-write errors.
     pub handshake_transport_unavailable: usize,
@@ -1653,6 +1655,7 @@ impl NativeEndpoint {
                     .as_mut()
                     .context("no outgoing native handshake")?
                     .receive_continuation_challenge(source, wire, now)?;
+                result.handshake_challenge_received = true;
             }
             ContinuationReceived::Complete(transcript) => {
                 // A valid cookie and digest do NOT authenticate a peer. Keep

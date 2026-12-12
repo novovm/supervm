@@ -269,6 +269,7 @@ pub struct ClientOwnerV1<'a> {
     link: NativeObjectLink,
     application: NativeApplicationClientV1,
     readiness: Readiness<'a>,
+    pulse: bool,
     login: Option<Value>,
 }
 #[derive(Debug)]
@@ -665,6 +666,12 @@ impl ClientOwnerV1<'static> {
         .map_err(|error| native_io_error(error.into()))?;
         socket.set_nonblocking(true)?;
         let readiness = tokio::net::UdpSocket::from_std(socket.try_clone()?)?;
+        let first_offer = Instant::now();
+        let lifetime = if config.discovery.is_some() && config.carrier_fallback {
+            budget.max(Duration::from_secs(10))
+        } else {
+            budget
+        };
         let endpoint = NativeEndpoint::connect_clients(
             socket,
             key.clone(),
@@ -673,7 +680,7 @@ impl ClientOwnerV1<'static> {
                 address,
             }],
             NativeHandshakeBudget {
-                lifetime: budget,
+                lifetime,
                 retry: (budget / 5)
                     .min(Duration::from_millis(800))
                     .max(Duration::from_millis(1)),
@@ -690,11 +697,22 @@ impl ClientOwnerV1<'static> {
                 ttl: DEADLINE,
             },
         )?;
-        tokio::time::timeout(budget, async {
+        tokio::time::timeout(lifetime, async {
+            let mut challenged = false;
             while link.session_id(0).is_none() {
                 let report = link
                     .poll(wall_ms()?, Instant::now(), 64)
                     .map_err(native_io_error)?;
+                if !challenged && report.handshake_challenge_received {
+                    challenged = true;
+                    eprintln!("route-ms udp-challenge={}", first_offer.elapsed().as_millis());
+                }
+                if !challenged && first_offer.elapsed() >= budget && link.session_id(0).is_none() {
+                    return Err(anyhow::Error::new(NativePathUnavailable));
+                }
+                if report.rejected != 0 {
+                    eprintln!("native handshake reject: {:?}", report.rejection_reasons);
+                }
                 ensure!(report.rejected == 0, "native handshake rejected; no carrier downgrade");
                 if report.handshake_send_failures > 0 {
                     if report.handshake_transport_unavailable == report.handshake_send_failures {
@@ -702,7 +720,9 @@ impl ClientOwnerV1<'static> {
                     }
                     anyhow::bail!("native send failed without a network-unavailable classification; no carrier downgrade");
                 }
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                if report.handshakes_sent == 0 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
             }
             Ok::<_, anyhow::Error>(())
         })
@@ -712,11 +732,13 @@ impl ClientOwnerV1<'static> {
             link.peer_id(0)? == config.server_id(),
             "A node pin mismatch"
         );
+        eprintln!("route-ms udp-handshake={}", first_offer.elapsed().as_millis());
         let application = NativeApplicationClientV1::attach(&mut link, 0, STREAM, domain())?;
         let owner = Self {
             link,
             application,
             readiness: Readiness::Udp(readiness),
+            pulse: false,
             login: None,
         };
         Ok(owner)
@@ -754,6 +776,7 @@ impl<'a> ClientOwnerV1<'a> {
             link,
             application,
             readiness: Readiness::Carrier(pump),
+            pulse: false,
             login: None,
         })
     }
@@ -826,6 +849,13 @@ impl<'a> ClientOwnerV1<'a> {
             .contains(&operation),
             "unknown B operation"
         );
+        let mut input = input;
+        let subscribe = operation == "capabilities"
+            && matches!(self.readiness, Readiness::Udp(_))
+            && input["subscribeChanges"] == 1;
+        if subscribe {
+            input["nativeIdlePulse"] = 1.into();
+        }
         let payload = serde_json::to_vec(&json!({"operation":operation,"input":input}))?;
         ensure!(payload.len() < IPC_LIMIT, "B request bound");
         self.application.begin(&payload, Instant::now())?;
@@ -836,6 +866,11 @@ impl<'a> ClientOwnerV1<'a> {
             if let Some(bytes) = self.application.poll_subscribed(&mut self.link, now)? {
                 let mut value: Value = serde_json::from_slice(&bytes)?;
                 if operation == "capabilities" {
+                    if subscribe && value["nativeIdlePulse"] == 1 {
+                        self.pulse = true;
+                        value.as_object_mut().unwrap().remove("nativeIdlePulse");
+                        eprintln!("ASAS native idle pulse negotiated");
+                    }
                     value["serverNodeId"] = self.link.peer_id(0)?.into();
                     value["localNodeId"] =
                         peer_id_from_mldsa65_public_key_v1(self.link.local_identity()).into();
@@ -881,7 +916,15 @@ impl<'a> ClientOwnerV1<'a> {
                     .is_none(),
                 "unexpected ASAS reply"
             );
-            let changes = self.application.take_changes();
+            let mut changes = self.application.take_changes();
+            if self.pulse {
+                use novovm_network::native_application::{IDLE_PULSE, PULSE_INTERVAL};
+                changes &= !IDLE_PULSE;
+                ensure!(
+                    self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < PULSE_INTERVAL * 3),
+                    "native authenticated idle deadline; no replay"
+                );
+            }
             if changes != 0 {
                 output
                     .write_all(format!("{{\"changed\":{changes}}}\n").as_bytes())

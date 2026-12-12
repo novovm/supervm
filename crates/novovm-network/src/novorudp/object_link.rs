@@ -234,6 +234,9 @@ pub struct NativeLinkPoll {
     pub data_sent: usize,
     /// Exact object whose initial send finished during this poll, if requested.
     pub observed_initial_send: Option<[u8; 32]>,
+    /// Matching continuation challenge, not an authenticated session.
+    pub handshake_challenge_received: bool,
+    pub handshakes_sent: usize,
     pub handshake_send_failures: usize,
     pub handshake_transport_unavailable: usize,
     pub receive_errors: usize,
@@ -1008,6 +1011,8 @@ impl NativeObjectLink {
         }
         let mut report = NativeLinkPoll {
             rejected: rejected_datagrams,
+            handshakes_sent: received.handshakes_sent,
+            handshake_challenge_received: received.handshake_challenge_received,
             rejection_reasons,
             handshake_send_failures,
             handshake_transport_unavailable,

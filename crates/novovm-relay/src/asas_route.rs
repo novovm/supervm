@@ -199,12 +199,15 @@ impl RouteDriverV1 {
                 continue;
             }
             let operation = work.request.operation;
+            let mut input = work.request.input;
+            let pulse = operation == "capabilities"
+                && input.as_object_mut().and_then(|v| v.remove("nativeIdlePulse")) == Some(1.into());
             timing("start", &operation, "-");
             let mut stage = "authorization";
             let result = async {
                 if let Some(gate) = &mut self.login {
                     if let Some(mut response) = gate
-                        .request(&work.peer, &operation, &work.request.input)
+                        .request(&work.peer, &operation, &input)
                         .await?
                     {
                         ensure!(work.peer.is_current(), "login session retired");
@@ -222,7 +225,7 @@ impl RouteDriverV1 {
                     );
                 }
                 let subscribe =
-                    operation == "capabilities" && work.request.input["subscribeChanges"] == 1;
+                    operation == "capabilities" && input["subscribeChanges"] == 1;
                 stage = "worker";
                 let mut value = self
                     .worker
@@ -230,7 +233,7 @@ impl RouteDriverV1 {
                         &work.principal,
                         Some(work.peer.id()),
                         &operation,
-                        work.request.input,
+                        input,
                     )
                     .await?;
                 stage = "reply";
@@ -245,6 +248,10 @@ impl RouteDriverV1 {
                             (work.principal.clone(), work.peer.clone()),
                         );
                         value["changeStream"] = 1.into();
+                        if pulse {
+                            work.peer.enable_idle_pulse();
+                            value["nativeIdlePulse"] = 1.into();
+                        }
                     }
                     value["remoteRouteReady"] = true.into();
                     value["ucaLogin"] = self

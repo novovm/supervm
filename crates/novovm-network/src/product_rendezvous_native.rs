@@ -1025,7 +1025,7 @@ async fn serve_link_with_application(
         // Give the existing loop another turn to enqueue data/ACKs; otherwise
         // an inbound-only service sleeps its idle 200 ms after each frame.
         // No-progress/pacing/blocked writes still use the bounded wait below.
-        let mut progress = report.data_sent > 0 || report.feedback_sent > 0;
+        let mut progress = report.data_sent > 0 || report.feedback_sent > 0 || report.handshakes_sent > 0;
         if let Some(route) = &mut application {
             match route.poll_with_admission(&mut link, now, concurrency.as_ref(), || {
                 grant
