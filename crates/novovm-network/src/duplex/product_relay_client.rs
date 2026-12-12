@@ -1704,8 +1704,14 @@ fn websocket_upgrade_v1<S: Read + Write>(stream: &mut S, endpoint: &RelayEndpoin
     let response = read_http_headers_v1(stream)?;
     let mut lines = response.lines();
     let mut status = lines.next().unwrap_or_default().split_ascii_whitespace();
-    if status.next() != Some("HTTP/1.1") || status.next() != Some("101") {
-        bail!("relay rejected WebSocket upgrade");
+    match (status.next(), status.next()) {
+        (Some("HTTP/1.1"), Some("101")) => {}
+        // An authenticated gateway can remain up while its isolated relay is down.
+        // Advance only to another configured, independently authenticated endpoint.
+        (Some("HTTP/1.1"), Some("502" | "503" | "504")) => {
+            return Err(ProductRelayEndpointUnavailableV1.into());
+        }
+        _ => bail!("relay rejected WebSocket upgrade"),
     }
     let mut hasher = Sha1::new();
     hasher.update(key.as_bytes());
@@ -2346,6 +2352,18 @@ mod tests {
     }
 
     const TEST_UPGRADE_RESPONSE_V2: &str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: {protocol}\r\n\r\n";
+
+    #[test]
+    fn websocket_upgrade_only_gateway_outages_advance_the_relay_list() {
+        for status in ["502", "503", "504", "401", "403", "404", "429", "5020", "500"] {
+            let reply = format!("HTTP/1.1 {status} Error\r\nContent-Length: 0\r\n\r\n");
+            let err = check_test_upgrade_response_v2(&reply).unwrap_err();
+            assert_eq!(
+                err.is::<ProductRelayEndpointUnavailableV1>(),
+                matches!(status, "502" | "503" | "504")
+            );
+        }
+    }
 
     #[test]
     fn websocket_upgrade_rejects_status_prefix_accept_alias_suffix_duplicate_and_missing_tokens() {

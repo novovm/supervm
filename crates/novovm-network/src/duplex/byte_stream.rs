@@ -685,7 +685,7 @@ fn run_worker(
     let mut selected = None;
     for (index, mut config) in configs.into_iter().enumerate() {
         shared.check_worker()?;
-        // Only DNS or TCP unavailability advances the candidate list. TLS, WebSocket,
+        // DNS, TCP or explicit gateway outages can advance the list. TLS, upgrade integrity,
         // identity and authority errors remain terminal.
         let now = Instant::now();
         let remaining = shared.control.deadline.saturating_duration_since(now);
