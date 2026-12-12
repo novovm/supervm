@@ -30,7 +30,7 @@ pub const DEADLINE: Duration = Duration::from_secs(35);
 // Negotiated only for subscribed UDP clients. A pulse consumes a normal
 // authenticated sequence and its ACK, but never invalidates business state.
 pub const IDLE_PULSE: u8 = 0x80;
-pub const PULSE_INTERVAL: Duration = Duration::from_secs(3);
+pub const PULSE_INTERVAL: Duration = Duration::from_millis(1500);
 const HEADER: usize = 32;
 const REQUEST: &[u8; 8] = b"NVAPP01Q";
 const CHANGED: &[u8; 8] = b"NVAPP01N";

@@ -265,11 +265,22 @@ impl Readiness<'_> {
         Ok(())
     }
 }
+// Keep the original nine-second budget for peers without a known cadence.
+fn pulse_deadline(period: Option<u64>) -> Duration {
+    use novovm_network::native_application::PULSE_INTERVAL;
+    if period == Some(PULSE_INTERVAL.as_millis() as u64) {
+        // Leave room for ACK transit, scheduling jitter and missed pulses.
+        PULSE_INTERVAL * 4
+    } else {
+        Duration::from_secs(9)
+    }
+}
+
 pub struct ClientOwnerV1<'a> {
     link: NativeObjectLink,
     application: NativeApplicationClientV1,
     readiness: Readiness<'a>,
-    pulse: bool,
+    pulse_timeout: Option<Duration>,
     login: Option<Value>,
 }
 #[derive(Debug)]
@@ -796,7 +807,7 @@ impl ClientOwnerV1<'static> {
             link,
             application,
             readiness: Readiness::Udp(readiness),
-            pulse: false,
+            pulse_timeout: None,
             login: None,
         };
         Ok(owner)
@@ -834,7 +845,7 @@ impl<'a> ClientOwnerV1<'a> {
             link,
             application,
             readiness: Readiness::Carrier(pump),
-            pulse: false,
+            pulse_timeout: None,
             login: None,
         })
     }
@@ -925,7 +936,8 @@ impl<'a> ClientOwnerV1<'a> {
                 let mut value: Value = serde_json::from_slice(&bytes)?;
                 if operation == "capabilities" {
                     if subscribe && value["nativeIdlePulse"] == 1 {
-                        self.pulse = true;
+                        self.pulse_timeout = Some(pulse_deadline(value["nativeIdlePulseMs"].as_u64()));
+                        value.as_object_mut().unwrap().remove("nativeIdlePulseMs");
                         value.as_object_mut().unwrap().remove("nativeIdlePulse");
                         eprintln!("ASAS native idle pulse negotiated");
                     }
@@ -975,11 +987,11 @@ impl<'a> ClientOwnerV1<'a> {
                 "unexpected ASAS reply"
             );
             let mut changes = self.application.take_changes();
-            if self.pulse {
-                use novovm_network::native_application::{IDLE_PULSE, PULSE_INTERVAL};
+            if let Some(timeout) = self.pulse_timeout {
+                use novovm_network::native_application::IDLE_PULSE;
                 changes &= !IDLE_PULSE;
                 ensure!(
-                    self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < PULSE_INTERVAL * 3),
+                    self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < timeout),
                     "native authenticated idle deadline; no replay"
                 );
             }
@@ -1028,6 +1040,14 @@ impl<'a> ClientOwnerV1<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pulse_budget_requires_known_server_cadence() {
+        for unknown in [None, Some(0), Some(3000), Some(u64::MAX)] {
+            assert_eq!(pulse_deadline(unknown), Duration::from_secs(9));
+        }
+        assert_eq!(pulse_deadline(Some(1500)), Duration::from_secs(6));
+    }
+
     #[test]
     fn listener_refresh_keeps_host_and_requires_authenticated_new_port() {
         let previous = "127.0.0.1:5000".parse().unwrap();
