@@ -7,6 +7,7 @@ use crate::native_pipeline::{
 };
 use novovm_protocol::native_query::{Answer, Query};
 mod follow;
+pub(in crate::native_pipeline::service::network::discovery) mod recovery;
 #[cfg(test)]
 pub(super) use follow::check_locator_role_transition;
 mod nov_recipient;
@@ -54,13 +55,28 @@ pub async fn sync_installed_chain_with_identity(
     owner: &IrohEndpointOwnerV1,
     identity: TransportIdentity,
 ) -> Result<serde_json::Value> {
-    sync_installed_in(
-        path,
-        Some(profile_sha256),
-        state_dir,
-        Some((owner, identity)),
-        false,
-        None,
+    sync_installed_chain_observed(path, profile_sha256, state_dir, owner, identity, |_| {}).await
+}
+
+/// Monotonic, identifier-free offsets. Called once on success or failure.
+pub async fn sync_installed_chain_observed(
+    path: &Path,
+    profile_sha256: &str,
+    state_dir: &Path,
+    owner: &IrohEndpointOwnerV1,
+    identity: TransportIdentity,
+    observe: impl FnOnce(&serde_json::Value),
+) -> Result<serde_json::Value> {
+    recovery::measured(
+        sync_installed_in(
+            path,
+            Some(profile_sha256),
+            state_dir,
+            Some((owner, identity)),
+            false,
+            None,
+        ),
+        observe,
     )
     .await
 }
@@ -276,7 +292,7 @@ async fn sync_installed_in(
     with_state: bool,
     validator_fingerprint: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let profile = read_installed_profile(path, profile_sha256)?;
+    let profile = Arc::new(read_installed_profile(path, profile_sha256)?);
     let pinned_source = validator_fingerprint
         .map(|source| {
             profile
@@ -319,8 +335,33 @@ async fn sync_installed_in(
         let verifier = FinalityVerifier::new(&domain, identity.clone());
         (identity, verifier, None)
     };
+    recovery::mark("local_profile_ready");
     let seeds = read_seeds(base, &profile);
-    let mut chain = open_checkpoint_at(root, &profile, anchor, verifier)?;
+    let context = if existing_owner.is_some() && !with_state {
+        Some(
+            Sha256::new()
+                .chain_update(b"NOVONET/L4/recovery/v1")
+                .chain_update(profile_sha256.context("missing profile pin")?.as_bytes())
+                .chain_update(identity.public_key())
+                .chain_update(root.as_os_str().as_encoded_bytes())
+                .finalize()
+                .into(),
+        )
+    } else {
+        None
+    };
+    recovery::mark("checkpoint_start");
+    let mut chain = VerifiedHeaders::open_cached(
+        root,
+        anchor,
+        verifier,
+        profile
+            .verification
+            .as_ref()
+            .context("installed verification pins missing")?,
+        context,
+    )?;
+    recovery::mark("checkpoint_end");
     let mut cache = with_state
         .then(|| StateCache::open(chain.root.join("state-nodes")))
         .transpose()?;
@@ -334,7 +375,38 @@ async fn sync_installed_in(
         .context("missing NOVONET endpoint owner")?;
     let borrow_only = existing_owner.is_some();
     let result = async {
-        let report = collect(owner, identity.clone(), &profile, seeds).await?;
+        recovery::mark("discovery_start");
+        let (report, early) = if let Some(key) = context {
+            let probe_identity = identity.clone();
+            let probe_domain = domain.clone();
+            let probe_profile = profile.clone();
+            let tip = chain.tip;
+            owner
+                .with_operation(
+                    IrohControlV1::new(Instant::now() + Duration::from_secs(10), || Ok(()))?,
+                    |scope| {
+                        Box::pin(async move {
+                            recovery::discover_and_probe(
+                                scope,
+                                probe_identity,
+                                &probe_profile,
+                                seeds,
+                                &probe_domain,
+                                tip,
+                                key,
+                            )
+                            .await
+                        })
+                    },
+                )
+                .await?
+        } else {
+            (
+                collect(owner, identity.clone(), &profile, seeds).await?,
+                None,
+            )
+        };
+        recovery::mark("discovery_end");
         owner
             .with_continuous_service_v4(
                 || Ok(()),
@@ -346,6 +418,7 @@ async fn sync_installed_in(
                         let mut best_advertised = None;
                         let candidates =
                             order_installed_candidates(report.records.into_values(), &profile);
+                        recovery::mark("candidates_ready");
                         for candidate in candidates.into_iter().filter(|candidate| {
                             pinned_source
                                 .as_ref()
@@ -354,8 +427,19 @@ async fn sync_installed_in(
                             if candidate.expires_at_ms <= wall_ms()? || Instant::now() >= deadline {
                                 continue;
                             }
-                            let budget = Duration::from_secs(if pinned_source.is_some() { 30 } else { 12 })
-                                .min(deadline.saturating_duration_since(Instant::now()));
+                            let budget =
+                                Duration::from_secs(if pinned_source.is_some() { 30 } else { 12 })
+                                    .min(deadline.saturating_duration_since(Instant::now()));
+                            if early.as_ref() == Some(&candidate)
+                                && chain.tip.height == reopened_height
+                            {
+                                if let Some(key) = context {
+                                    recovery::remember(key, &candidate);
+                                }
+                                recovery::mark("matched_certified_tip");
+                                best_advertised = Some(reopened_height);
+                                continue;
+                            }
                             let route = match ReadRoute::new(&candidate, &profile) {
                                 Ok(route) => route,
                                 Err(error) => {
@@ -376,6 +460,7 @@ async fn sync_installed_in(
                                 )
                                 .await
                             };
+                            recovery::mark("candidate_start");
                             let attempt = if borrow_only {
                                 route.run_borrowed(scope, budget, operation).await
                             } else {
@@ -386,12 +471,18 @@ async fn sync_installed_in(
                                     return Ok((chain.tip, Some(peer), Some(state)));
                                 }
                                 Ok((peer, None)) => {
+                                    if let Some(key) = context {
+                                        recovery::remember(key, &candidate);
+                                    }
                                     best_advertised = best_advertised.max(Some(peer));
                                     if chain.tip.height == cap {
                                         break;
                                     }
                                 }
-                                Err(error) => last = Some(error),
+                                Err(error) => {
+                                    recovery::mark("candidate_failed");
+                                    last = Some(error)
+                                }
                             }
                         }
                         if !with_state
@@ -489,11 +580,20 @@ async fn sync_peer(
     cap: u64,
     cache: Option<&mut StateCache>,
 ) -> Result<(u64, Option<StateProgress>)> {
-    let (mut stream, channel) =
-        connect_route(scope, route, &candidate.relay_public_key, identity, &domain).await?;
+    let (mut stream, channel) = super::super::super::query_carrier::connect_route_observed(
+        scope,
+        route,
+        &candidate.relay_public_key,
+        identity,
+        &domain,
+        recovery::mark,
+    )
+    .await?;
     let mut session = QuerySession::attach(&mut stream, channel, domain)?;
     let advertised = peer_status(&mut session, chain.tip).await?;
+    recovery::mark("status_received");
     sync_headers(&mut session, chain, cap, &advertised).await?;
+    recovery::mark("finality_checked");
     let state = if let Some(cache) = cache {
         minimum_finality_readiness(chain.minimum, chain.tip.height)?;
         ensure!(
@@ -592,6 +692,16 @@ impl VerifiedHeaders {
         verifier: FinalityVerifier,
         pins: &VerificationPins,
     ) -> Result<Self> {
+        Self::open_cached(root, anchor, verifier, pins, None)
+    }
+
+    fn open_cached(
+        root: PathBuf,
+        anchor: ParentPoint,
+        verifier: FinalityVerifier,
+        pins: &VerificationPins,
+        context: Option<[u8; 32]>,
+    ) -> Result<Self> {
         fs::create_dir_all(&root)?;
         let lock = fs::OpenOptions::new()
             .read(true)
@@ -601,16 +711,27 @@ impl VerifiedHeaders {
             .open(root.join("writer.lock"))?;
         lock.try_lock()
             .context("another installed client owns the header checkpoint")?;
-        let mut tip = anchor;
-        for (height, path) in cached_header_paths(&root)? {
-            tip = verify_cached_header(
+        let tip = if let Some(key) = context {
+            recovery::reopen(
+                &root,
+                key,
+                anchor,
                 &verifier,
-                tip,
-                height,
-                &path,
                 pins.minimum_finalized_checkpoint,
-            )?;
-        }
+            )?
+        } else {
+            let mut tip = anchor;
+            for (height, path) in cached_header_paths(&root)? {
+                tip = verify_cached_header(
+                    &verifier,
+                    tip,
+                    height,
+                    &path,
+                    pins.minimum_finalized_checkpoint,
+                )?;
+            }
+            tip
+        };
         Ok(Self {
             root,
             _lock: lock,
