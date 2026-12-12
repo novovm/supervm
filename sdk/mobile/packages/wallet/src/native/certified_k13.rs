@@ -148,7 +148,10 @@ pub fn export_with_signers(
         rules,
         activation,
     )?;
-    let (_, fee) = rules.wallet_parameters(&public)?;
+    let (geometry, fee) = rules.wallet_parameters(&public)?;
+    // A short note can fit several suites. Select only the certified geometry
+    // before requesting either local signature, never by observed note depth.
+    require_uca32_geometry(geometry)?;
     sessions.prover.require_k13_prover()?;
     sessions.verifier.require_k13()?;
     ensure!(
@@ -239,4 +242,45 @@ pub fn export_with_signers(
     sessions.verifier.verify_k13_offline(&tx, fee)?;
     resolver.verify_private_spend_profile(&tx.public, rules, activation)?;
     Ok(bytes)
+}
+
+fn require_uca32_geometry(
+    geometry: &novovm_exec::nov_payment_proof::NovPaymentVerificationGeometry<'_>,
+) -> Result<()> {
+    use novovm_protocol::private_nov_k13::{MAX_PATH_DEPTH, UCA32};
+    if UCA32 {
+        ensure!(
+            geometry.payer_bytes == 32
+                && geometry.recipient_bytes == 32
+                && geometry.outputs == 3
+                && geometry.input_path_depths == [MAX_PATH_DEPTH],
+            "authenticated UCA32 profile does not match the compiled wallet suite"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "k13-uca32"))]
+#[test]
+fn certified_geometry_cannot_select_another_suite() {
+    use novovm_exec::nov_payment_proof::NovPaymentVerificationGeometry;
+    use novovm_protocol::private_nov_k13::MAX_PATH_DEPTH;
+    let mut shape = NovPaymentVerificationGeometry {
+        payer_bytes: 32,
+        recipient_bytes: 32,
+        outputs: 3,
+        input_path_depths: &[MAX_PATH_DEPTH],
+        controller_depths: [0, 0],
+    };
+    assert!(require_uca32_geometry(&shape).is_ok());
+    for depths in [&[][..], &[5], &[6], &[7], &[5, 6]] {
+        shape.input_path_depths = depths;
+        assert_eq!(require_uca32_geometry(&shape).is_ok(), depths == [MAX_PATH_DEPTH]);
+    }
+    shape.input_path_depths = &[MAX_PATH_DEPTH];
+    shape.recipient_bytes = 20;
+    assert!(require_uca32_geometry(&shape).is_err());
+    shape.recipient_bytes = 32;
+    shape.outputs = 2;
+    assert!(require_uca32_geometry(&shape).is_err());
 }
