@@ -282,13 +282,29 @@ async fn receive(
     sequence: u64,
     magic: &[u8; 8],
 ) -> Result<Message> {
+    let mut phase = "idle";
+    receive_traced(stream, channel, sequence, magic, &mut phase).await
+}
+
+async fn receive_traced(
+    stream: &mut CarrierStreamV1<'_>,
+    channel: &mut BoundSecureChannelV1,
+    sequence: u64,
+    magic: &[u8; 8],
+    phase: &mut &'static str,
+) -> Result<Message> {
+    *phase = "read";
     let wire = stream.read_frame().await.map_err(service_io_failure)?;
+    *phase = "envelope";
     let envelope = decode_iroh_envelope_v1(&wire)?;
+    *phase = "sequence";
     ensure!(
         envelope.sequence == sequence,
         "discovery receive sequence differs"
     );
+    *phase = "open-frame";
     let frame = channel.open_novorudp_frame(&envelope)?;
+    *phase = "frame-route";
     ensure!(
         frame
             == NovoRudpTransportFrameV0::new(
@@ -302,6 +318,7 @@ async fn receive(
             ),
         "discovery route differs"
     );
+    *phase = "decode";
     Message::decode(
         frame
             .payload
@@ -322,6 +339,8 @@ pub struct DiscoveryClient<'a, 'scope> {
     node_locators: bool,
     sampled_public_reader: bool,
     sampled_observer: bool,
+    // Fixed diagnostic labels only. Never consulted for trust or retry decisions.
+    rpc_phase: &'static str,
 }
 impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
     /// Compose the original RPC with the caller's completed native handshake
@@ -343,6 +362,7 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
             node_locators: true,
             sampled_public_reader: false,
             sampled_observer: false,
+            rpc_phase: "idle",
         })
     }
     pub async fn connect(
@@ -416,6 +436,7 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
             node_locators: false,
             sampled_public_reader: false,
             sampled_observer: false,
+            rpc_phase: "idle",
         })
     }
     async fn request(
@@ -426,10 +447,12 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
         ttl_ms: u32,
         body: Vec<u8>,
     ) -> Result<Message> {
+        self.rpc_phase = "session-check";
         ensure!(
             !self.failed && self.sequence < MAX_REQUESTS + u64::from(self.node_locators),
             "discovery session exhausted"
         );
+        self.rpc_phase = "profile";
         ensure!(
             if self.node_locators {
                 matches!(
@@ -455,6 +478,7 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
         // clears it, so cancellation cannot leave a reusable half-frame stream.
         self.failed = true;
         self.sequence += 1;
+        self.rpc_phase = "nonce";
         let mut request = [0u8; 16];
         rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut request)
             .map_err(|_| anyhow::anyhow!("OS entropy unavailable"))?;
@@ -467,6 +491,7 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
             ttl_ms,
             body,
         };
+        self.rpc_phase = "send";
         send(
             self.stream,
             &mut self.channel,
@@ -475,17 +500,27 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
             REQUEST,
         )
         .await?;
-        let reply = receive(self.stream, &mut self.channel, self.sequence, RESPONSE).await?;
+        let reply = receive_traced(
+            self.stream,
+            &mut self.channel,
+            self.sequence,
+            RESPONSE,
+            &mut self.rpc_phase,
+        )
+        .await?;
+        self.rpc_phase = "binding";
         ensure!(
             reply.instance == self.instance && reply.request == request,
             "discovery reply binding differs"
         );
+        self.rpc_phase = "size";
         if bounded_locator_rpc(kind) {
             ensure!(
                 reply.body.len() <= MAX_PUBLIC_READ_BODY,
                 "public read response exceeds limit"
             );
         }
+        self.rpc_phase = "rejection";
         if matches!(
             kind,
             PUBLIC_READ_SAMPLE | OBSERVATION_OPT_IN | OBSERVATION_SAMPLE
@@ -495,6 +530,7 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
             return Err(PublicReadReferralUnsupported(()).into());
         }
         ensure!(reply.kind != REJECTED, "discovery node rejected request");
+        self.rpc_phase = "reply";
         Ok(reply)
     }
     pub async fn put(
@@ -592,6 +628,7 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
     pub async fn sample_observation_provider_v1(
         &mut self,
     ) -> Result<Option<(ProofPositionV2, Vec<u8>)>> {
+        self.rpc_phase = "sample-once";
         ensure!(
             !self.sampled_observer,
             "observer already sampled in this session"
@@ -600,6 +637,7 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
         let reply = self
             .request(OBSERVATION_SAMPLE, [0; 32], 0, 0, Vec::new())
             .await?;
+        self.rpc_phase = "sample-shape";
         let provider = if reply.kind == MISSING {
             ensure!(reply.is_empty(), "nonempty missing observation provider");
             None
@@ -608,9 +646,12 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
                 reply.kind == OBSERVATION_PROVIDER && reply.revision == 0 && reply.ttl_ms == 0,
                 "invalid observation provider"
             );
+            self.rpc_phase = "sample-key";
             node_owner_id_v1(&reply.body)?;
+            self.rpc_phase = "sample-position";
             Some((parse_uca_locator_slot(reply.slot)?, reply.body))
         };
+        self.rpc_phase = "complete";
         self.failed = false;
         Ok(provider)
     }
@@ -1751,7 +1792,9 @@ mod tests {
                         client.sample_observation_provider_v1().await?
                             == Some((position, publisher.to_vec()))
                     );
+                    ensure!(client.rpc_phase == "complete");
                     ensure!(client.sample_observation_provider_v1().await.is_err());
+                    ensure!(client.rpc_phase == "sample-once");
                     let key = client
                         .sample_public_read_key_v1()
                         .await?

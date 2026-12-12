@@ -16,6 +16,31 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 
+// Diagnostics are a closed vocabulary. Do not print transport errors, remote
+// disconnect reasons, locator contents, transport keys or device identifiers.
+fn observer_cause(error: &anyhow::Error) -> &'static str {
+    use crate::iroh_transport::{iroh_stream_failure_kind_v1, IrohStreamFailureKindV1::*};
+    if error.is::<PublicReadReferralUnsupported>() {
+        return "unsupported";
+    }
+    let source = error
+        .downcast_ref::<DiscoveryServiceTransportFailure>()
+        .map_or(error, |failure| &failure.0);
+    if is_service_deadline_failure(source) {
+        return "carrier-deadline";
+    }
+    match iroh_stream_failure_kind_v1(source) {
+        Some(Connection(_)) => "connection-lost",
+        Some(FinishedEarly) => "early-fin",
+        Some(Reset) => "reset",
+        Some(Stopped) => "stopped",
+        Some(Closed) => "closed",
+        Some(ZeroRttRejected) => "zero-rtt-rejected",
+        None if is_service_transport_failure(error) => "carrier-io",
+        None => "unclassified",
+    }
+}
+
 pub const NATIVE_DISCOVERY_ENTRY: &[u8; 8] = b"NVNETDS1";
 const TAG: &[u8; 8] = b"NVDISC01";
 
@@ -427,13 +452,15 @@ impl NativeLocatorDiscoveryV1 {
                 pool.accept(locator, requested.saturating_add(wire.remaining_ttl_ms))
             };
             let result = tokio::time::timeout_at(deadline, read).await;
-            let outcome = match &result {
-                Ok(Ok(status)) => *status,
-                Ok(Err(_)) => "unavailable",
-                Err(_) => "timeout",
+            let (outcome, cause) = match &result {
+                Ok(Ok(status)) => (*status, "ok"),
+                Ok(Err(error)) => ("unavailable", observer_cause(error)),
+                Err(_) => ("timeout", "local-deadline"),
             };
+            let seed_index = self.seeds.iter().position(|s| std::ptr::eq(s, seed)).map_or(0, |i| i + 1);
             crate::native_application::timing::record("observer",
-                format_args!("publication={} source={outcome} eligible={}", record.sequence, pool.peers().len()));
+                format_args!("publication={} source={outcome} eligible={} seed={seed_index} rpc={} cause={cause} elapsed_ms={}",
+                    record.sequence, pool.peers().len(), client.rpc_phase, opened.elapsed().as_millis()));
             if matches!(result, Ok(Ok(_))) {
                 let diagnostics_until = std::env::var("NOVOVM_ASAS_TIMING_UNTIL")
                     .ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or_default();
@@ -463,14 +490,17 @@ impl NativeLocatorDiscoveryV1 {
                         stage = "admit";
                         pool.accept_referral(address, candidate, requested.saturating_add(wire.remaining_ttl_ms)).await
                     };
-                    let referral = match tokio::time::timeout_at(deadline, sample).await {
-                        Ok(Ok(status)) => status,
-                        Ok(Err(e)) if e.is::<PublicReadReferralUnsupported>() => "unsupported",
-                        Ok(Err(_)) => "unavailable",
-                        Err(_) => "timeout",
+                    let started = tokio::time::Instant::now();
+                    let budget_ms = deadline.saturating_duration_since(started).as_millis();
+                    let (referral, cause) = match tokio::time::timeout_at(deadline, sample).await {
+                        Ok(Ok(status)) => (status, "ok"),
+                        Ok(Err(e)) if e.is::<PublicReadReferralUnsupported>() => ("unsupported", "unsupported"),
+                        Ok(Err(e)) => ("unavailable", observer_cause(&e)),
+                        Err(_) => ("timeout", "local-deadline"),
                     };
                     crate::native_application::timing::record("observer",
-                        format_args!("publication={} referral={referral} stage={stage} eligible={}", record.sequence, pool.peers().len()));
+                        format_args!("publication={} referral={referral} stage={stage} eligible={} seed={seed_index} rpc={} cause={cause} budget_ms={budget_ms} elapsed_ms={}",
+                            record.sequence, pool.peers().len(), client.rpc_phase, started.elapsed().as_millis()));
                 }
                 let _ = tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + Duration::from_millis(250)), client.close()).await;
             }
@@ -799,6 +829,14 @@ async fn finish_verified_locator_lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_observers_redact_untyped_errors_and_keep_typed_rejection() {
+        let error = anyhow::anyhow!("carrier-deadline reset secret token");
+        assert_eq!(observer_cause(&error), "unclassified");
+        let rejection = anyhow::Error::new(PublicReadReferralUnsupported(())).context("secret");
+        assert_eq!(observer_cause(&rejection), "unsupported");
+    }
 
     #[test]
     fn listener_observers_require_distinct_signed_live_native_routes() -> Result<()> {
