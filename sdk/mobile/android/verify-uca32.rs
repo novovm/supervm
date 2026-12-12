@@ -134,8 +134,12 @@ fn verify() -> Result<()> {
         "chain"
     );
     let expected = env::var("NOV_LOCAL_K13_PARENT_SHA256")?;
+    #[cfg(feature = "six-research-verifier")]
+    let parent_domain = b"NOV/UCA32/PARENT/SIX-RESEARCH/V1";
+    #[cfg(not(feature = "six-research-verifier"))]
+    let parent_domain = b"NOV/UCA32/PARENT/V2";
     let binding = Sha256::new()
-        .chain_update(b"NOV/UCA32/PARENT/V2")
+        .chain_update(parent_domain)
         .chain_update(p.chain_id.to_be_bytes())
         .chain_update(p.genesis)
         .chain_update(p.anchor_height.to_be_bytes())

@@ -1,4 +1,4 @@
-//! Read-only pins for the isolated five-slot UCA32 verifier. No payment input,
+//! Read-only pins for the isolated UCA32 verifiers. No payment input,
 //! account lookup, activation write, key file, RPC, or authorization decision.
 use super::{
     state_tip_readiness, wall_ms, BusinessActivationConfig, DirectNovFeePolicy,
@@ -24,6 +24,25 @@ impl InstalledNovRecipientState {
         policy: &DirectNovFeePolicy,
         activation: &BusinessActivationConfig,
     ) -> Result<CertifiedUca32Pins> {
+        self.read_profile_pins(policy, activation, 5)
+    }
+
+    /// For the explicitly selected six-slot research verifier only. Do not
+    /// reuse a five-slot approval even when the actual note path is short.
+    pub fn read_six_research_verifier_pins(
+        &mut self,
+        policy: &DirectNovFeePolicy,
+        activation: &BusinessActivationConfig,
+    ) -> Result<CertifiedUca32Pins> {
+        self.read_profile_pins(policy, activation, 6)
+    }
+
+    fn read_profile_pins(
+        &mut self,
+        policy: &DirectNovFeePolicy,
+        activation: &BusinessActivationConfig,
+        slots: u16,
+    ) -> Result<CertifiedUca32Pins> {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
         let profile = activation
@@ -34,12 +53,13 @@ impl InstalledNovRecipientState {
             profile.payer_bytes == 32
                 && profile.recipient_bytes == 32
                 && profile.outputs == 3
-                && profile.input_path_depths.as_slice() == [5],
-            "expected UCA32 five-slot payment profile"
+                && profile.input_path_depths.as_slice() == [slots],
+            "UCA32 payment profile differs from requested verifier"
         );
         let rules = profile.payment_rules(policy)?;
         self.verify_private_payment_activation(&rules, activation)?;
-        pins(
+        profile_pins(
+            slots,
             self.chain_id,
             self.genesis,
             self.tip.height,
@@ -51,7 +71,8 @@ impl InstalledNovRecipientState {
     }
 }
 
-fn pins(
+fn profile_pins(
+    slots: u16,
     chain: u64,
     genesis: [u8; 32],
     height: u64,
@@ -73,8 +94,13 @@ fn pins(
         fee.minimum,
         fee.maximum,
     ))?;
+    let domain: &[u8] = match slots {
+        5 => b"NOV/UCA32/PARENT/V2",
+        6 => b"NOV/UCA32/PARENT/SIX-RESEARCH/V1",
+        _ => anyhow::bail!("unknown verifier profile"),
+    };
     let parent_sha256 = Sha256::new()
-        .chain_update(b"NOV/UCA32/PARENT/V2")
+        .chain_update(domain)
         .chain_update(chain.to_be_bytes())
         .chain_update(genesis)
         .chain_update(height.to_be_bytes())
@@ -104,7 +130,17 @@ mod tests {
             minimum: 0,
             maximum: 200,
         };
-        let p = pins(1, [2; 32], 3, [4; 32], [5; 32], [7; 32], &fee)?;
+        let p = profile_pins(5, 1, [2; 32], 3, [4; 32], [5; 32], [7; 32], &fee)?;
+        let six = profile_pins(6, 1, [2; 32], 3, [4; 32], [5; 32], [7; 32], &fee)?;
+        assert_eq!(
+            six.parent_sha256,
+            [
+                224, 40, 189, 107, 22, 10, 107, 144, 196, 119, 13, 13, 159, 52, 155, 75, 22, 162,
+                75, 88, 108, 203, 89, 203, 110, 32, 252, 184, 238, 164, 206, 232
+            ]
+        );
+        assert_ne!(six.parent_sha256, p.parent_sha256);
+        assert_eq!(six.policy_sha256, p.policy_sha256);
         assert_eq!(
             p.parent_sha256,
             [
@@ -123,10 +159,10 @@ mod tests {
             p.policy_bytes,
             [[6u8; 32].as_slice(), &[1, 1, 0, 200, 1]].concat()
         );
-        assert!(pins(1, [2; 32], 3, [4; 32], [0; 32], [7; 32], &fee).is_err());
+        assert!(profile_pins(5, 1, [2; 32], 3, [4; 32], [0; 32], [7; 32], &fee).is_err());
         assert_ne!(
             p.parent_sha256,
-            pins(1, [2; 32], 3, [4; 32], [8; 32], [7; 32], &fee)?.parent_sha256
+            profile_pins(5, 1, [2; 32], 3, [4; 32], [8; 32], [7; 32], &fee)?.parent_sha256
         );
         Ok(())
     }
