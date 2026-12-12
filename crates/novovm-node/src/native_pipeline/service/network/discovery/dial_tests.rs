@@ -316,7 +316,7 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                                 ready.set(true);
                                 resume.notified().await;
                                 phase().exchange(&mut inbound, channel, directory, pins, false,
-                                    ingress.clone(), finality.clone()).await?;
+                                    ingress.clone(), finality.clone(), |_| {}).await?;
                                 std::future::pending::<Result<()>>().await
                             };
                             tokio::pin!(request, response);

@@ -891,6 +891,8 @@ impl TlsPhase {
         finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
     ) -> Result<()> {
         let mut replay = HandshakeReplayCacheV1::new(8);
+        let role = if initiator { "query" } else { "serve" };
+        let trace = std::env::var_os("NOVOVM_TLS_DIRECTORY_TRACE").is_some();
         loop {
             if initiator {
                 updates.wait_for(|p| p.recovery.is_some()).await?;
@@ -899,9 +901,21 @@ impl TlsPhase {
                 &mut stream, identity, peer.to_vec(), initiator, &mut replay, &mut |_, _| Ok(()),
             ).await?;
             let phase = updates.borrow_and_update().clone();
+            let started = Instant::now();
+            let last = Mutex::new("authenticated");
+            let mark = |stage: &'static str| {
+                if let Ok(mut current) = last.lock() { *current = stage; }
+                if trace {
+                    eprintln!("tls_directory role={role} elapsed_ms={} stage={stage}", started.elapsed().as_millis());
+                }
+            };
             let (_, check) = tokio::time::timeout(Duration::from_secs(8),
-                phase.exchange(&mut stream, channel, identity, pins, initiator, reader.clone(), finality.clone())
-            ).await.context("TLS directory request expired")??;
+                phase.exchange(&mut stream, channel, identity, pins, initiator, reader.clone(), finality.clone(), mark)
+            ).await.with_context(|| {
+                let stage = last.lock().map(|v| *v).unwrap_or("unknown");
+                format!("TLS directory {role} expired during {stage}")
+            })??;
+            mark("closed");
             if let Some(check) = check { check.await?; }
             if initiator { tokio::time::sleep(LOCATOR_PUBLICATION_INTERVAL / 2).await; }
         }
@@ -916,13 +930,16 @@ impl TlsPhase {
         initiator: bool,
         reader: query_carrier::Ingress,
         finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+        mark: impl Fn(&'static str),
     ) -> Result<(BoundSecureChannelV1, Option<Job<'static>>)> {
         if !initiator {
             let authority = resident_locator_authority(reader, pins)
                 .context("TLS directory requires final UCA authority")?;
             let instance = self.store.lock()
                 .map_err(|_| anyhow::anyhow!("discovery store poisoned"))?.instance();
+            mark("select");
             select(stream, &mut channel, pins, Some(instance)).await?;
+            mark("serve RPC");
             let (_, channel) = novovm_network::discovery_control::serve_locator_phase_v1(
                 stream, channel, self.store, pins, identity, Some(authority.as_ref()),
             ).await?;
@@ -941,9 +958,10 @@ impl TlsPhase {
             ensure!(keys.len() == 1, "ambiguous TLS peer lookup");
         }
         let (mut rpc, records) = begin_locator_exchange(
-            stream, channel, identity, pins, &targets, Vec::new(), |_| {},
+            stream, channel, identity, pins, &targets, Vec::new(), &mark,
         ).await?;
         let hints = if recovery.observe_enabled() && rpc.can_read_uca_locator_v2() {
+            mark("observation sample");
             read_observation(&mut rpc, identity, pins).await?
         } else {
             LookupResult::default()
@@ -951,13 +969,17 @@ impl TlsPhase {
         if let Some((address, publication)) = self.publication.filter(|_| trusted_seed) {
             let ttl = publication.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
             if ttl > 0 && rpc.can_read_uca_locator_v2() {
+                mark("publish");
                 rpc.put_uca_locator_v2(address, publication.sequence, ttl as u32, publication.bytes).await?;
                 if self.share_udp {
                     rpc.share_udp_lease_v1(address, publication.sequence).await?;
                 }
             }
         }
+        mark("close");
         let channel = rpc.close_locator_phase_v1().await?;
+        if !records.records.is_empty() { mark("signed record"); }
+        if hints.provider.is_some() { mark("observer hint"); }
         let own = identity.public_key().to_vec();
         // Only proof rechecks run beside the pump. Never run two encrypted
         // readers on a single stream or delay delivery on a finality lookup.
