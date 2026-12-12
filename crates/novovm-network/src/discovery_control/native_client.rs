@@ -104,6 +104,62 @@ pub struct NativeLocatorDiscoveryV1 {
     pub seeds: Vec<NativeLocatorSeedV1>,
 }
 
+// Only existing domain pins are eligible. A directory's carrier contact is
+// never a UDP observation address. Keep evidence in this listener's lifetime.
+#[derive(Clone)]
+pub(crate) struct ListenerObservers {
+    local: SocketAddr,
+    entries: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<Vec<u8>, ObserverLease>>>,
+}
+
+struct ObserverLease {
+    address: SocketAddr,
+    sequence: u64,
+    expires: u64,
+    deadline: std::time::Instant,
+}
+
+impl ListenerObservers {
+    pub(crate) fn new(local: SocketAddr) -> Self {
+        Self { local, entries: Default::default() }
+    }
+
+    pub(crate) fn peers(&self) -> Vec<crate::novorudp::endpoint::NativePeer> {
+        let (Ok(now), Ok(entries)) = (now_ms(), self.entries.lock()) else { return vec![] };
+        let instant = std::time::Instant::now();
+        let mut ips = std::collections::BTreeSet::new();
+        entries.iter()
+            .filter(|(_, e)| e.expires > now && e.deadline > instant && ips.insert(e.address.ip()))
+            .take(2)
+            .map(|(key, e)| crate::novorudp::endpoint::NativePeer {
+                key: key.clone(), address: e.address,
+            }).collect()
+    }
+
+    fn accept(&self, record: PeerSignedRelayRecordV1, expires: u64) -> Result<&'static str> {
+        let now = now_ms()?;
+        let lifetime = expires.min(record.expires_at_ms).saturating_sub(now);
+        ensure!(lifetime > 0, "expired observer locator");
+        let mut entries = self.entries.lock().map_err(|_| anyhow::anyhow!("observer lock"))?;
+        let key = record.relay_public_key.clone();
+        if entries.get(&key).is_some_and(|old| old.sequence >= record.sequence && old.expires > now) {
+            return Ok("unchanged");
+        }
+        let address = super::native_chain_query_address(&record)?;
+        entries.remove(&key);
+        let Some(address) = address else { return Ok("no-native") };
+        if address.is_ipv4() != self.local.is_ipv4() { return Ok("family-mismatch"); }
+        if address.ip() == self.local.ip() || !crate::endpoint_observation::is_public_observed_endpoint_v2(address) {
+            return Ok("ineligible");
+        }
+        entries.insert(key, ObserverLease {
+            address, sequence: record.sequence, expires: now + lifetime,
+            deadline: std::time::Instant::now() + Duration::from_millis(lifetime),
+        });
+        Ok("eligible")
+    }
+}
+
 impl NativeLocatorDiscoveryV1 {
     pub fn pins(&self) -> (u64, [u8; 32], [u8; 32]) {
         (self.chain_id, self.genesis, self.protocol)
@@ -216,6 +272,7 @@ impl NativeLocatorDiscoveryV1 {
         Ok((stream, channel, instance))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn exchange(
         &self,
         scope: &IrohScopeV1,
@@ -223,8 +280,10 @@ impl NativeLocatorDiscoveryV1 {
         seed: &NativeLocatorSeedV1,
         target: Option<&[u8]>,
         publication: Option<&PeerSignedRelayRecordV1>,
+        observers: Option<&ListenerObservers>,
         address: Option<ProofPositionV2>,
     ) -> Result<Option<PeerSignedRelayRecordV1>> {
+        let opened = tokio::time::Instant::now();
         let (mut stream, channel, instance) = self
             .open_directory(
                 scope,
@@ -263,6 +322,71 @@ impl NativeLocatorDiscoveryV1 {
                     )
                     .await?;
             }
+        }
+        // Optional NODE_GET on the already authenticated publication stream.
+        // No new dial, timer loop or external source of transport keys. A
+        // failed/legacy read cannot undo an acknowledged publication.
+        if let (Some(pool), Some(record)) = (observers, publication) {
+            let deadline = opened + Duration::from_millis(7900);
+            let read = async {
+                let key = &seed.transport_key;
+                ensure!(key != identity.public_key(), "self observation");
+                let requested = now_ms()?;
+                let Some(wire) = client.get_node_locator_v1(key).await? else {
+                    return Ok("missing");
+                };
+                let locator = decode_node_locator_v1(&wire.ciphertext, key, self.pins(), now_ms()?, identity)?;
+                ensure!(locator.sequence == wire.revision, "observer revision differs");
+                pool.accept(locator, requested.saturating_add(wire.remaining_ttl_ms))
+            };
+            let result = tokio::time::timeout_at(deadline, read).await;
+            let outcome = match &result {
+                Ok(Ok(status)) => *status,
+                Ok(Err(_)) => "unavailable",
+                Err(_) => "timeout",
+            };
+            crate::native_application::timing::record("observer",
+                format_args!("publication={} source={outcome} eligible={}", record.sequence, pool.peers().len()));
+            if matches!(result, Ok(Ok(_))) {
+                let diagnostics_until = std::env::var("NOVOVM_ASAS_TIMING_UNTIL")
+                    .ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or_default();
+                if record.sequence < diagnostics_until && pool.peers().len() < 2 {
+                    // A directory referral cannot authorize a probe. Verify its
+                    // signed locator to distinguish a missing route from a
+                    // missing current grant. Never feed unverified keys to UDP.
+                    let sample = async {
+                        let Some((address, key)) = client.sample_observation_provider_v1().await? else {
+                            return Ok::<_, anyhow::Error>("none");
+                        };
+                        let requested = now_ms()?;
+                        let Some(wire) = client.get_uca_locator_v2(address, &key).await? else {
+                            return Ok("missing");
+                        };
+                        let candidate = decode_uca_node_locator_v2(
+                            &wire.ciphertext, &key, self.pins(), address, now_ms()?, identity,
+                        )?;
+                        ensure!(candidate.sequence == wire.revision && now_ms()? < requested.saturating_add(wire.remaining_ttl_ms),
+                            "observer referral expired or superseded");
+                        let Some(udp) = super::native_chain_query_address(&candidate)? else {
+                            return Ok("no-native");
+                        };
+                        if udp.is_ipv4() != pool.local.is_ipv4() {
+                            return Ok("family-mismatch");
+                        }
+                        Ok("requires-current-device-grant")
+                    };
+                    let referral = match tokio::time::timeout_at(deadline, sample).await {
+                        Ok(Ok(status)) => status,
+                        Ok(Err(e)) if e.is::<PublicReadReferralUnsupported>() => "unsupported",
+                        Ok(Err(_)) => "unavailable",
+                        Err(_) => "timeout",
+                    };
+                    crate::native_application::timing::record("observer",
+                        format_args!("publication={} referral={referral}", record.sequence));
+                }
+                let _ = tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + Duration::from_millis(250)), client.close()).await;
+            }
+            return Ok(None);
         }
         let found = if let Some(key) = target {
             client
@@ -338,7 +462,7 @@ impl NativeLocatorDiscoveryV1 {
             .map(|seed| {
                 tokio::time::timeout(
                     Duration::from_secs(8),
-                    self.exchange(scope, identity, seed, Some(target), None, None),
+                    self.exchange(scope, identity, seed, Some(target), None, None, None),
                 )
             })
             .collect::<FuturesUnordered<_>>();
@@ -370,7 +494,7 @@ impl NativeLocatorDiscoveryV1 {
         let mut readers = self.seeds.iter().map(|seed| {
             tokio::time::timeout(
                 Duration::from_secs(8),
-                self.exchange(scope, identity, seed, Some(target), None, None),
+                self.exchange(scope, identity, seed, Some(target), None, None, None),
             )
         }).collect::<FuturesUnordered<_>>();
         while let Some(reply) = readers.next().await {
@@ -455,7 +579,7 @@ impl NativeLocatorDiscoveryV1 {
         stop: &std::sync::atomic::AtomicBool,
         native: tokio::sync::watch::Receiver<Option<(NativeMailboxEndpointV7, u64)>>,
     ) -> Result<()> {
-        self.maintain_application(scope, identity, stop, native, None)
+        self.maintain_application(scope, identity, stop, native, None, None)
             .await
     }
 
@@ -470,18 +594,20 @@ impl NativeLocatorDiscoveryV1 {
         address: ProofPositionV2,
     ) -> Result<()> {
         uca_locator_slot(address)?;
-        self.maintain_application(scope, identity, stop, native, Some(address))
+        self.maintain_application(scope, identity, stop, native, Some(address), None)
             .await
     }
 
-    async fn maintain_application(
+    pub(crate) async fn maintain_application(
         &self,
         scope: &IrohScopeV1,
         identity: &TransportIdentity,
         stop: &std::sync::atomic::AtomicBool,
         mut native: tokio::sync::watch::Receiver<Option<(NativeMailboxEndpointV7, u64)>>,
         address: Option<ProofPositionV2>,
+        observers: Option<ListenerObservers>,
     ) -> Result<()> {
+        if let Some(address) = address { uca_locator_slot(address)?; }
         self.validate()?;
         let instance = rand::random();
         let mut sequence = 0u64;
@@ -512,10 +638,11 @@ impl NativeLocatorDiscoveryV1 {
                 use futures_util::{stream::FuturesUnordered, StreamExt};
                 let mut writes = self.seeds.iter().enumerate().map(|(index, seed)| {
                     let record = &record;
+                    let observers = &observers;
                     async move {
                     let outcome = match tokio::time::timeout(
                         Duration::from_secs(8),
-                        self.exchange(scope, identity, seed, None, Some(record), address),
+                        self.exchange(scope, identity, seed, None, Some(record), observers.as_ref(), address),
                     )
                     .await
                     {
@@ -581,6 +708,41 @@ async fn finish_verified_locator_lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_observers_require_distinct_signed_live_native_routes() -> Result<()> {
+        let pool = ListenerObservers::new("[::]:55497".parse()?);
+        let pins = (25, [21; 32], [22; 32]);
+        let now = now_ms()?;
+        let add = |index: u8, sequence: u64, addr: &str, until: u64| -> Result<&'static str> {
+            let device = TransportIdentity::from_bytes(&[index; 32]);
+            let endpoint = IrohServiceEndpointV1 {
+                instance: [24; 32],
+                address: IrohAddressV1 {
+                    endpoint_key: ed25519_dalek::SigningKey::from_bytes(&[index; 32]).verifying_key().to_bytes(),
+                    direct: Vec::new(),
+                    relays: vec!["https://relay.example.com/".to_owned()],
+                },
+            };
+            let route = native_chain_query_endpoint(&endpoint, addr.parse()?)?;
+            let record = sign_relay_record_v1(&device, native_locator_id_v1(pins), vec![route], now, now + 20_000, sequence)?;
+            let wire = encode_node_locator_v1(&record, pins)?;
+            let decoded = decode_node_locator_v1(&wire, device.public_key(), pins, now_ms()?, &device)?;
+            pool.accept(decoded, until)
+        };
+        let until = now + 10_000;
+        assert_eq!(add(1, 1, "8.8.8.8:3000", until)?, "family-mismatch");
+        let first = "[2606:4700::1]:3000";
+        let second = "[2606:4700::2]:3000";
+        assert!(add(2, 1, first, now).is_err());
+        assert_eq!(add(2, 1, first, until)?, "eligible");
+        assert_eq!(add(3, 1, first, until)?, "eligible");
+        assert_eq!(pool.peers().len(), 1);
+        assert_eq!(add(3, 2, second, until)?, "eligible");
+        assert_eq!(add(3, 1, first, until)?, "unchanged");
+        assert_eq!(pool.peers().len(), 2);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn shared_application_directory_resolves_authorized_uca_after_endpoint_change(
@@ -709,7 +871,7 @@ mod tests {
                             u64::from(sequence),
                         )?;
                         discovery
-                            .exchange(scope, &device, &seed, None, Some(&record), Some(position))
+                            .exchange(scope, &device, &seed, None, Some(&record), None, Some(position))
                             .await?;
                         last = Some(record);
                     }

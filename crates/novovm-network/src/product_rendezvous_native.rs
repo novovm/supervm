@@ -419,6 +419,7 @@ pub struct NativeMailboxListenerV7 {
     route: NativeMailboxEndpointV7,
     bound_address: SocketAddr,
     observation: Option<Observation>,
+    pub(super) observers: Option<crate::discovery_control::ListenerObservers>,
     stop: Arc<AtomicBool>,
     concurrency: Option<Arc<ServiceConcurrencyV1>>,
     connection_ceiling: u16,
@@ -733,6 +734,7 @@ impl NativeMailboxListenerV7 {
             route,
             bound_address,
             observation: None,
+            observers: None,
             stop,
             concurrency,
             connection_ceiling: max_connections,
@@ -756,6 +758,11 @@ impl NativeMailboxListenerV7 {
             "discovery requires the owner's application route"
         );
         config.validate()?;
+        if self.observation.is_none() && config.seeds.len() >= 2 {
+            let pool = crate::discovery_control::ListenerObservers::new(self.bound_address);
+            self.observers = Some(pool.clone());
+            self = self.with_listener_observation(Arc::new(move || pool.peers()))?;
+        }
         self.discovery = Some((config, None));
         Ok(self)
     }

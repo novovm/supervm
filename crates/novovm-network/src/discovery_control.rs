@@ -119,6 +119,7 @@ pub enum DiscoveryLookupDelayStage {
 const DIAGNOSTIC_LOOKUP_DELAY: Duration = Duration::from_secs(10);
 
 mod native_client;
+pub(crate) use native_client::ListenerObservers;
 mod node_locator;
 pub use native_client::{
     select_native_locator_domain_v1, NativeLocatorDiscoveryV1, NativeLocatorSeedV1,
