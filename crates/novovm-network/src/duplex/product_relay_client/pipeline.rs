@@ -5,7 +5,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const MAX_FORWARDS: usize = 8;
+pub(crate) const MAX_FORWARDS: usize = 8;
 const IO_QUANTUM: usize = 16 * 1024;
 const TLS_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_READ_BUFFER: usize = PRODUCT_RELAY_MAX_WIRE_MESSAGE_BYTES_V1 + 14 + IO_QUANTUM;
@@ -109,6 +109,11 @@ impl ProductRelayPipelineV1 {
     #[cfg(test)]
     pub(crate) fn read_wait_probe(&self) -> Arc<crate::duplex::product_relay_io::ReadWaitProbe> {
         self.client.read_wait_probe()
+    }
+
+    // A deadline is armed only once the complete frame leaves the TLS writer.
+    pub(crate) fn forward_flushed(&self, ticket: u64) -> bool {
+        self.pending.get(&ticket).is_some_and(|item| item.deadline.is_some())
     }
 
     pub(crate) fn can_submit(&self) -> bool {

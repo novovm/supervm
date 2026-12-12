@@ -659,7 +659,7 @@ impl TlsScopeV1 {
         .await?;
         let completion = io.completion();
         let stream = self
-            .establish(io, Some(expected_endpoint), initiator)
+            .establish(io.for_tls(), Some(expected_endpoint), initiator)
             .await?;
         Ok((stream, selected, completion))
     }
@@ -907,11 +907,12 @@ async fn write_native_frame<W: AsyncWrite + Unpin>(
     tokio::time::timeout_at(
         deadline.into(),
         control.during(state, async {
-            state.io_result(
-                control,
-                io.write_all(&(bytes.len() as u32).to_be_bytes()).await,
-            )?;
-            state.io_result(control, io.write_all(bytes).await)?;
+            // Submit the prefix and datagram together. Separate rustls writes can
+            // turn a four-byte prefix into its own authenticated relay forward.
+            let mut frame = [0u8; 4 + crate::novorudp::datagram::MAX_DATAGRAM_BYTES];
+            frame[..4].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+            frame[4..4 + bytes.len()].copy_from_slice(bytes);
+            state.io_result(control, io.write_all(&frame[..4 + bytes.len()]).await)?;
             state.io_result(control, io.flush().await)?;
             Ok(())
         }),
