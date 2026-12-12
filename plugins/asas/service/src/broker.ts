@@ -129,7 +129,7 @@ export class Broker extends EventEmitter {
       const events = [...task.events, next];
       if (events.length > 2048 || Buffer.byteLength(JSON.stringify(events)) > 8 * 1024 * 1024) throw Error('Task event budget exhausted');
       await this.save('tasks', task.id, { ...task, events, status });
-      task.events = events; task.status = status; this.emit(task.id);
+      task.events = events; task.status = status; this.emit(task.id); this.emit('change:task', task.peerId, task.workerNodeId);
     });
     this.mutations = work.catch(() => undefined); return work;
   }
@@ -222,7 +222,7 @@ export class Broker extends EventEmitter {
       session.active = undefined;
       for (const [id, value] of this.pending) if (value.taskId === task.id) { clearTimeout(value.timer); this.pending.delete(id); }
       await this.save('sessions', session.id, session).catch(() => { session.recovery = true; });
-      this.controllers.delete(task.id); this.emit(task.id);
+      this.controllers.delete(task.id); this.emit(task.id); this.emit('change:task', task.peerId, task.workerNodeId);
     }
   }
   result(peer: Peer, id: string, value: unknown): Promise<void> {
@@ -257,7 +257,7 @@ export class Broker extends EventEmitter {
   async events(peer: Peer, id: string, after: number, waitMs = 20000): Promise<{ status: string; events: AgentEvent[]; activeCallIds: string[] }> {
     const task = this.get(peer, id);
     if (!Number.isSafeInteger(after) || after < 0 || after > task.events.length || !Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 20000) throw Error('409 invalid event cursor or wait budget');
-    if (task.events.length === after && (task.status === 'running' || this.controllers.has(task.id))) await new Promise<void>(resolve => {
+    if (waitMs && task.events.length === after && (task.status === 'running' || this.controllers.has(task.id))) await new Promise<void>(resolve => {
       const done = () => { clearTimeout(timer); this.removeListener(id, done); resolve(); };
       const timer = setTimeout(done, waitMs); this.once(id, done);
     });

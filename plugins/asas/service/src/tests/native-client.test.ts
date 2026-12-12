@@ -30,7 +30,7 @@ test('B network frames contain no caller-supplied principal or A-worker commands
   });
   try {
     assert.equal((await client.health()).peerId, 'granted-B');
-    assert.deepEqual(frames, [{ id: 0, operation: 'capabilities', input: { acceptEditsCapability: 1 } }]);
+    assert.deepEqual(frames, [{ id: 0, operation: 'capabilities', input: { acceptEditsCapability: 1, subscribeChanges: 1 } }]);
     assert.ok(!JSON.stringify(frames).includes('peerId'));
   } finally { client.close(); input.end(); output.end(); }
 });
@@ -80,4 +80,34 @@ test('native private pipe enforces peer, returns UTF-8 tools and never replays t
     assert.equal(await client.follow(next, path.join(root, 'next.json'), async event => ({ callId: event.callId!, ok: true, output: 'second' }), () => {}, new AbortController().signal), 'completed');
     assert.equal(calls, 2);
   } finally { client.close(); input.end(); await running; await rm(root, { recursive: true, force: true }); }
+});
+
+test('subscribed task waits without polling, resumes from cursor and wakes on disconnect', async () => {
+  const input = new PassThrough(), output = new PassThrough(), client = new NetworkClient(input,output);
+  const frames: any[] = [];
+  output.on('data', chunk => {
+    const frame = JSON.parse(chunk.toString());
+    frames.push(frame);
+    const result = frame.operation === 'capabilities'
+      ? {version:2, peerId:'B', projects:[], remoteRouteReady:true, changeStream:1,
+        serverNodeId:'novovm-mldsa65:'+'b'.repeat(64), engines:{claude:{models:['offered']}}}
+      : {status:'running',events:[],activeCallIds:[]};
+    input.write(JSON.stringify({id:frame.id,result})+'\n');
+  });
+  await client.health();
+  const id = randomUUID();
+  const waiting = assert.rejects(client.events(id, 4), /closed/);
+  const turn = () => new Promise<void>(resolve=>setImmediate(resolve));
+  await turn();
+  assert.equal(frames.length,2);
+  input.write(JSON.stringify({changed:2})+'\n');
+  await turn();
+  assert.equal(frames.length,2);
+  input.write(JSON.stringify({changed:1})+'\n');
+  await turn();
+  assert.equal(frames.length,3);
+  assert.deepEqual(frames[2].input,{taskId:id,after:4,waitMs:0});
+  client.close();
+  await waiting;
+  input.end(); output.end();
 });

@@ -4,14 +4,18 @@ import path from 'node:path';
 import type { Query, Options } from '@anthropic-ai/claude-agent-sdk' with { 'resolution-mode': 'import' };
 import { EngineControls, ReasoningEffort, type ModelControls } from './protocol';
 
-export type ControlProvider = (() => Promise<EngineControls>) & { snapshot?: () => EngineControls | undefined };
+export type ControlProvider = (() => Promise<EngineControls>) & { onChange?: () => void; snapshot?: () => EngineControls | undefined };
 
 export function cachedControls(load: () => Promise<EngineControls>): ControlProvider {
   let cached: EngineControls | undefined, expires = 0, pending: Promise<EngineControls> | undefined;
-  const get = () => {
+  const get: ControlProvider = () => {
     if (cached && Date.now() < expires) return Promise.resolve(cached);
     return pending ??= new Promise<void>(resolve => setImmediate(resolve)).then(load).then(value => {
-      cached = EngineControls.parse(value); expires = Date.now() + 60000; return cached;
+      const next = EngineControls.parse(value);
+      const changed = JSON.stringify(cached) !== JSON.stringify(next);
+      cached = next; expires = Date.now() + 60000;
+      if (changed) get.onChange?.();
+      return cached;
     }).catch(() => {
       cached = { version: 1, models: {} }; expires = Date.now() + 15000; return cached;
     }).finally(() => { pending = undefined; });

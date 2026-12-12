@@ -383,9 +383,13 @@ fn remember_direct(config: &ClientConfigV1, device: &[u8], addr: SocketAddr) {
 // An authenticated service can also move between private overlay addresses.
 // Never derive an IP from a relay, nor accept an unauthenticated redirect.
 fn moved_listener(mut previous: SocketAddr, login: &Value) -> Option<SocketAddr> {
-    if login["status"] != "authenticated" { return None; }
+    if login["status"] != "authenticated" {
+        return None;
+    }
     let port = u16::try_from(login["nativePort"].as_u64()?).ok()?;
-    if port == 0 { return None; }
+    if port == 0 {
+        return None;
+    }
     if let Some(ip) = login.get("nativeOverlayIp") {
         let ip = ip.as_str()?.parse().ok()?;
         if !crate::asas_route::overlay_ip(previous.ip()) || !crate::asas_route::overlay_ip(ip) {
@@ -394,7 +398,9 @@ fn moved_listener(mut previous: SocketAddr, login: &Value) -> Option<SocketAddr>
         let addr = SocketAddr::new(ip, port);
         return (addr != previous).then_some(addr);
     }
-    if port == previous.port() { return None; }
+    if port == previous.port() {
+        return None;
+    }
     previous.set_port(port);
     Some(previous)
 }
@@ -787,7 +793,7 @@ impl<'a> ClientOwnerV1<'a> {
         loop {
             let now = Instant::now();
             let _ = self.link.poll(wall_ms()?, now, 64)?;
-            if let Some(bytes) = self.application.poll(&mut self.link, now)? {
+            if let Some(bytes) = self.application.poll_subscribed(&mut self.link, now)? {
                 let mut value: Value = serde_json::from_slice(&bytes)?;
                 if operation == "capabilities" {
                     value["serverNodeId"] = self.link.peer_id(0)?.into();
@@ -829,6 +835,19 @@ impl<'a> ClientOwnerV1<'a> {
                 _ = tokio::time::sleep(Duration::from_millis(25)) => None,
             };
             let _ = self.link.poll(wall_ms()?, Instant::now(), 64)?;
+            ensure!(
+                self.application
+                    .poll_subscribed(&mut self.link, Instant::now())?
+                    .is_none(),
+                "unexpected ASAS reply"
+            );
+            let changes = self.application.take_changes();
+            if changes != 0 {
+                output
+                    .write_all(format!("{{\"changed\":{changes}}}\n").as_bytes())
+                    .await?;
+                output.flush().await?;
+            }
             let Some(read) = read else {
                 continue;
             };
@@ -872,22 +891,48 @@ mod tests {
     fn listener_refresh_keeps_host_and_requires_authenticated_new_port() {
         let previous = "127.0.0.1:5000".parse().unwrap();
         for port in [0, 5000, 65536] {
-            assert_eq!(moved_listener(previous, &json!({"status":"authenticated","nativePort":port})), None);
+            assert_eq!(
+                moved_listener(
+                    previous,
+                    &json!({"status":"authenticated","nativePort":port})
+                ),
+                None
+            );
         }
         assert_eq!(moved_listener(previous, &json!({"nativePort":5001})), None);
-        assert_eq!(moved_listener(previous, &json!({"status":"authenticated","nativePort":5001,"ip":"192.0.2.1"})), Some("127.0.0.1:5001".parse().unwrap()));
+        assert_eq!(
+            moved_listener(
+                previous,
+                &json!({"status":"authenticated","nativePort":5001,"ip":"192.0.2.1"})
+            ),
+            Some("127.0.0.1:5001".parse().unwrap())
+        );
     }
 
     #[test]
     fn overlay_move_requires_authenticated_service_and_private_overlay_pair() {
         let old = "100.64.1.2:5000".parse().unwrap();
-        let mut login = json!({"status":"authenticated","nativePort":5000,"nativeOverlayIp":"fd00::9"});
-        assert_eq!(moved_listener(old, &login), Some("[fd00::9]:5000".parse().unwrap()));
-        assert_eq!(moved_listener("127.0.0.1:5000".parse().unwrap(), &login), None);
+        let mut login =
+            json!({"status":"authenticated","nativePort":5000,"nativeOverlayIp":"fd00::9"});
+        assert_eq!(
+            moved_listener(old, &login),
+            Some("[fd00::9]:5000".parse().unwrap())
+        );
+        assert_eq!(
+            moved_listener("127.0.0.1:5000".parse().unwrap(), &login),
+            None
+        );
         login["status"] = "denied".into();
         assert_eq!(moved_listener(old, &login), None);
         login["status"] = "authenticated".into();
-        for bad in ["127.0.0.1", "169.254.169.254", "::1", "fe80::1", "192.168.1.2", "224.1.1.1"] {
+        for bad in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "::1",
+            "fe80::1",
+            "192.168.1.2",
+            "224.1.1.1",
+        ] {
             login["nativeOverlayIp"] = bad.into();
             assert_eq!(moved_listener(old, &login), None);
         }

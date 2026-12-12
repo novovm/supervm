@@ -41,6 +41,49 @@ export async function serveStdio(app: Application, input: Readable, output: Writ
   };
   const onOutputError = (error: Error) => { writeFailure = error; input.destroy(error); };
   output.on('error', onOutputError);
+  // The host registers a device only after an authorized capabilities response.
+  const devices = new Map<string, string>();
+  const dirty = new Map<string, number>();
+  let flushing = false;
+  const invalidate = (nodeId: string, flags: number) => {
+    if (!devices.has(nodeId) || writeFailure) return;
+    dirty.set(nodeId, (dirty.get(nodeId) ?? 0) | flags);
+    if (flushing) return;
+    flushing = true;
+    const flush = (async () => {
+      while (dirty.size) {
+        const [nodeId, changed] = dirty.entries().next().value!;
+        dirty.delete(nodeId);
+        await reply({ nodeId, peerId: devices.get(nodeId), changed });
+      }
+      flushing = false;
+    })().catch(onOutputError);
+    jobs.add(flush); void flush.then(() => jobs.delete(flush));
+  };
+  const taskChanged = (peer: string, node: string) => {
+    if (node && devices.get(node) === peer) invalidate(node, 1);
+  };
+  const metadataChanged = () => { for (const node of devices.keys()) invalidate(node, 2); };
+  app.broker.on('change:task', taskChanged);
+  const snapshots = new Map<string, string>();
+  let reset: NodeJS.Timeout | undefined;
+  const quotaChanged = () => {
+    clearTimeout(reset);
+    const meter = app.broker.meter;
+    let next = Infinity;
+    for (const [node, peer] of devices) {
+      const activity = meter.activity(peer, node);
+      const usage = JSON.stringify([meter.view(peer, node), activity, meter.share(peer, node), meter.ultraBudget(peer, node)]);
+      if (snapshots.has(node) && snapshots.get(node) !== usage) invalidate(node, 2);
+      snapshots.set(node, usage);
+      for (const window of [activity?.session, activity?.week]) {
+        if (window?.resetsAt && Date.parse(window.resetsAt) > Date.now()) next = Math.min(next, Date.parse(window.resetsAt));
+      }
+    }
+    if (Number.isFinite(next)) reset = setTimeout(quotaChanged, Math.max(1,next-Date.now())).unref();
+  };
+  app.broker.meter.onChange = quotaChanged;
+  for (const engine of Object.values(app.engines)) if (engine?.controls) engine.controls.onChange = metadataChanged;
   try {
     for await (const chunk of input) {
       buffer = Buffer.concat([buffer, Buffer.from(chunk)]);
@@ -54,6 +97,12 @@ export async function serveStdio(app: Application, input: Readable, output: Writ
         const job = (async () => {
           try { const result = request.operation === 'health' ? app.health()
             : await app.dispatch(request.peerId || '', request.operation, request.input, request.nodeId);
+            if (request.operation === 'capabilities' && request.nodeId && request.peerId &&
+                (request.input as any)?.subscribeChanges === 1 && result && typeof result === 'object') {
+              devices.set(request.nodeId, request.peerId);
+              quotaChanged();
+              Object.assign(result, {workerChanges: 1});
+            }
             await reply({ id: request.id, result });
           } catch (error) {
             if (admissionDiagnostics && request.operation === 'submit') void recordAdmissionRejection(admissionDiagnostics, request.id, request.input, error);
@@ -66,5 +115,5 @@ export async function serveStdio(app: Application, input: Readable, output: Writ
     }
     if (buffer.length) throw Error('IPC closed mid-frame');
     if (writeFailure) throw writeFailure;
-  } finally { await app.close(); await Promise.allSettled(jobs); output.off('error', onOutputError); }
+  } finally { clearTimeout(reset); devices.clear(); app.broker.off('change:task', taskChanged); await app.close(); await Promise.allSettled(jobs); output.off('error', onOutputError); }
 }

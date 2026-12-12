@@ -105,6 +105,8 @@ pub struct Worker {
     child: Child,
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
+    partial: Vec<u8>,
+    changes: std::collections::BTreeMap<(String, String), u8>,
     next_id: u64,
     shutdown: Duration,
 }
@@ -154,6 +156,8 @@ impl Worker {
             child,
             input: Some(input),
             output,
+            partial: Vec::new(),
+            changes: Default::default(),
             next_id: 0,
             shutdown: Duration::from_millis(config.shutdown_ms),
         };
@@ -172,6 +176,45 @@ impl Worker {
         }
     }
 
+    async fn read_frame(&mut self) -> Result<Option<Value>> {
+        // read_until retains partial bytes across select! cancellation.
+        let left = MAX_FRAME_BYTES + 1 - self.partial.len();
+        (&mut self.output)
+            .take(left as u64)
+            .read_until(b'\n', &mut self.partial)
+            .await?;
+        ensure!(
+            self.partial.len() <= MAX_FRAME_BYTES && self.partial.last() == Some(&b'\n'),
+            "invalid ASAS worker frame"
+        );
+        let v: Value = serde_json::from_slice(&self.partial)?;
+        self.partial.clear();
+        if let Some(bits) = v["changed"].as_u64() {
+            let peer = v["peerId"].as_str().context("notification principal")?;
+            let node = v["nodeId"].as_str().context("notification device")?;
+            ensure!(
+                v.get("id").is_none()
+                    && (1..=3).contains(&bits)
+                    && peer.len() <= 200
+                    && node.len() <= 200,
+                "invalid ASAS change"
+            );
+            *self.changes.entry((peer.into(), node.into())).or_default() |= bits as u8;
+            return Ok(None);
+        }
+        Ok(Some(v))
+    }
+    pub async fn next_changes(
+        &mut self,
+    ) -> Result<std::collections::BTreeMap<(String, String), u8>> {
+        if self.changes.is_empty() {
+            ensure!(
+                self.read_frame().await?.is_none(),
+                "unsolicited worker reply"
+            );
+        }
+        Ok(std::mem::take(&mut self.changes))
+    }
     async fn exchange(&mut self, mut request: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id = self
@@ -186,16 +229,11 @@ impl Worker {
             let input = self.input.as_mut().context("ASAS worker stopped")?;
             input.write_all(&bytes).await?;
             input.flush().await?;
-            let mut frame = Vec::new();
-            (&mut self.output)
-                .take((MAX_FRAME_BYTES + 1) as u64)
-                .read_until(b'\n', &mut frame)
-                .await?;
-            ensure!(
-                frame.len() <= MAX_FRAME_BYTES && frame.last() == Some(&b'\n'),
-                "ASAS IPC frame budget or incomplete response"
-            );
-            let response: Value = serde_json::from_slice(&frame)?;
+            let response = loop {
+                if let Some(value) = self.read_frame().await? {
+                    break value;
+                }
+            };
             ensure!(
                 response["id"].as_u64() == Some(id),
                 "ASAS IPC response identity mismatch"

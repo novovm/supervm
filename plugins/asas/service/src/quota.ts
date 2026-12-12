@@ -47,6 +47,7 @@ const same = (a: Identity, b: Identity) => a.peerId === b.peerId && a.nodeId ===
 
 /** Local free-service budgets; not a wallet, vendor quota reset or billing ledger. */
 export class QuotaStore {
+  onChange?: () => void;
   private state: z.infer<typeof State> = { version: 1, cycles: [], entries: [], plan: null };
   private queue: Promise<unknown> = Promise.resolve();
   private failed = false;
@@ -141,12 +142,12 @@ export class QuotaStore {
     for (const entry of this.state.entries) entry.active = false;
     await saveJson(this.file, this.state);
   }
-  private mutate<T>(change: (state: z.infer<typeof State>) => T): Promise<T> {
+  private mutate<T>(change: (state: z.infer<typeof State>) => T, notify = true): Promise<T> {
     const work = this.queue.then(async () => {
       if (this.failed) throw Error('503 usage storage requires operator recovery');
       const next = structuredClone(this.state), result = change(next);
       try { await saveJson(this.file, next); } catch (error) { this.failed = true; throw error; }
-      this.state = next; return result;
+      this.state = next; if (notify) this.onChange?.(); return result;
     });
     this.queue = work.catch(() => undefined); return work;
   }
@@ -160,7 +161,7 @@ export class QuotaStore {
       const owner = { peerId, nodeId: nodeId ?? null }, cycle = this.current(owner, state), now = new Date().toISOString();
       if (cycle) cycle.lastSeenAt = now;
       else state.cycles.push({ ...owner, id: randomUUID(), limit: null, createdAt: now, updatedAt: now, lastSeenAt: now });
-    });
+    }, false);
   }
   view(peerId: string, nodeId?: string): OwnQuota {
     const owner = { peerId, nodeId: nodeId ?? null }, cycle = this.current(owner);
