@@ -36,13 +36,14 @@ const AMOUNT_WORDS: usize = 4;
 const STATE_ROWS: usize = 8;
 const STATE_WORDS: usize = 2 * STATE_ROWS * (1 + QUERY_WORDS + AMOUNT_WORDS);
 const PAYMENT_WORDS: usize = QUERY_WORDS + 5 * AMOUNT_WORDS;
-const APPROVAL_WORDS: usize = QUERY_WORDS + AMOUNT_WORDS + 4 * QUERY_WORDS;
+const APPROVAL_WORDS: usize = QUERY_WORDS + AMOUNT_WORDS + 4 * QUERY_WORDS + 64 / 4;
 const MANIFEST: &str = include_str!("../../mpc/hidden_query_joint.sha256");
 const CONTEXT: &[u8] = b"NOVOVM/research/rep4-arithmetic-qualification/v2";
 
 struct Statement {
     pinned: Option<([u8; rep4::PIN_BYTES], [u8; 32], [u8; REVIEW_BYTES])>,
     digest: Digest64,
+    effect: Digest64,
     nullifier: [u8; 32],
     commitments: [u8; 96],
     roster: [PublicKey; PARTIES],
@@ -190,6 +191,7 @@ fn read_statement(node: &Path, session: &Path, id: [u8; 32], party: usize) -> Re
     Ok(Statement {
         pinned,
         digest: hash.finalize().into(),
+        effect: bytes[SESSION_END..EFFECT_END].try_into()?,
         nullifier: bytes[EFFECT_END..NULLIFIER_END].try_into()?,
         commitments: bytes[NULLIFIER_END..].try_into()?,
         roster,
@@ -277,6 +279,7 @@ fn stage_input(
         .chunks_exact(4)
         .chain(statement.nullifier.chunks_exact(4))
         .chain(statement.commitments.chunks_exact(4))
+        .chain(statement.effect.chunks_exact(4))
     {
         write!(file, "{} ", u32::from_be_bytes(word.try_into().unwrap()))?;
     }

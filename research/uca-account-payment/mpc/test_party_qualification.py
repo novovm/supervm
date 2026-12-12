@@ -39,13 +39,15 @@ def signed_words(words):
 
 def approval(key, amount, identifiers):
     # Separate random mask from payment(), never derived from its shares.
+    assert len(key) == 8 and len(identifiers) == 48
     shares = split_words(key + limbs(amount) + identifiers)
     return [signed_words(row + shares[(i + 1) % 4]) for i, row in enumerate(shares)]
 
 
-def tail_words(tail):
-    assert len(tail) == 128
-    return [int.from_bytes(tail[i:i+4], "big") for i in range(0, 128, 4)]
+def tail_words(tail, effect):
+    assert len(tail) == 128 and len(effect) == 64
+    words = tail + effect
+    return [int.from_bytes(words[i:i+4], "big") for i in range(0, len(words), 4)]
 
 
 class ArithmeticVector(list):
@@ -116,7 +118,7 @@ def start_session(nodes, head, records, mismatch=None, nullifier=None):
     if nullifier is None:
         nullifier = secrets.token_bytes(32)
     statement = head + session_id + secrets.token_bytes(64) + nullifier + secrets.token_bytes(96)
-    reviews = approval(records.authorized_input, records.authorized_amount, tail_words(statement[-128:]))
+    reviews = approval(records.authorized_input, records.authorized_amount, tail_words(statement[-128:], statement[-192:-128]))
     for index, (node, proposal) in enumerate(zip(nodes, records, strict=True)):
         private_write(node / "reviewed" / (session_id.hex() + ".approval"), reviews[index])
         directory = node / "sessions" / session_id.hex()

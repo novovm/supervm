@@ -51,7 +51,23 @@ def exercise(runtime, six, scenario):
             # All hosts agree on the same public statement. Only the MPC
             # scan over private old keys detects re-issuing the input.
             tail = tail[:96] + b"".join(w.to_bytes(4, "big") for w in key)
-        reviews = approval(key, 60_000_000_000, tail_words(tail))
+        sessions = [session, bytes([187]) * 32] if scenario == "replay" else [session]
+        reviews = {}
+        for sid in sessions:
+            approved_context = bytearray(head + parent + sid + binding)
+            # Frame and all pins below remain internally consistent. Only
+            # the independent review belongs to a different context.
+            offsets = {
+                "stale_parent": len(head) + len(parent) - 1,
+                "stale_session": len(head) + len(parent) + len(sid) - 1,
+                "stale_packet": len(head) + len(parent) + len(sid) + 31,
+                "stale_statement": len(head) + len(parent) + len(sid) + 127,
+                "stale_state_pin": len(head) + len(parent) + len(sid) + 255,
+            }
+            if scenario in offsets:
+                approved_context[offsets[scenario]] ^= 1
+            approved_effect = hashlib.sha512(b"NOV/uca32/rep4/effect/v1\x00" + approved_context).digest()
+            reviews[sid] = approval(key, 60_000_000_000, tail_words(tail, approved_effect))
         if scenario == "changed_nullifier":
             tail = bytes([tail[0] ^ 1]) + tail[1:]
         if scenario == "changed_recipient":
@@ -76,7 +92,7 @@ def exercise(runtime, six, scenario):
             private_write(n / "chain.bin", head)
             private_write(n / "parent.bin", parent)
             private_write(n / "roster.bin", roster)
-            for sid in ([session, bytes([187]) * 32] if scenario == "replay" else [session]):
+            for sid in sessions:
                 current = head + parent + sid
                 effect = hashlib.sha512(b"NOV/uca32/rep4/effect/v1\x00" + current + binding).digest()
                 frame = current + effect + tail
@@ -84,7 +100,7 @@ def exercise(runtime, six, scenario):
                 private_write(pin, frame + state[i] + shares[i])
                 private_write(pin.with_suffix(".mirror"), shares[(i+1) % 4])
                 private_write(pin.with_suffix(".binding"), binding)
-                private_write(pin.with_suffix(".approval"), reviews[i])
+                private_write(pin.with_suffix(".approval"), reviews[sid][i])
                 folder = n / "sessions" / sid.hex()
                 folder.mkdir(mode=0o700)
                 private_write(folder / "statement.bin", frame)
@@ -106,7 +122,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.faults:
         for scenario in ("inflate", "stolen_input", "changed_amount", "changed_nullifier",
-                         "changed_recipient", "conflict", "replay"):
+                         "changed_recipient", "conflict", "stale_parent", "stale_session",
+                         "stale_packet", "stale_statement", "stale_state_pin", "replay"):
             exercise(args.runtime.resolve(), args.six, scenario)
     else:
         exercise(args.runtime.resolve(), args.six, "conflict" if args.conflict else "valid")

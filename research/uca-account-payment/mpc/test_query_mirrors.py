@@ -11,7 +11,7 @@ from test_party_qualification import approval, install_table, payment, signed_wo
 def check_one_bad_holder(home, nodes, key, proposals):
     """Touch only one holder's raw MPC input, after all host-side pin checks."""
     header = [secrets.randbits(32) for _ in range(16)]
-    tail = [secrets.randbits(32) for _ in range(32)]
+    tail = [secrets.randbits(32) for _ in range(48)]
     approvals = approval(key, 60_000_000_000, tail)
     # Every edit preserves reconstructed amounts and identifiers if only
     # primary components are used, or alters all corresponding amounts
@@ -20,9 +20,10 @@ def check_one_bad_holder(home, nodes, key, proposals):
         ("authorized_transfer_shift", [], [(12, 1), (16, 1), (20, -1)], [(8, 1)]),
         ("inflated_state_and_change", [(9, 1)], [(8, 1), (20, 1)], []),
         ("unused_state_high_bit", [(26 + 13 + 8, 1 << 63)], [], []),
-        ("approval_input_mirror", [], [], [(44 + 7, 1)]),
-        ("approval_nullifier_mirror", [], [], [(44 + 19, 1)]),
-        ("approval_last_output_mirror", [], [], [(44 + 43, 1 << 63)]),
+        ("approval_effect_pair", [], [], [(59, 1), (60 + 59, -1)]),
+        ("approval_input_mirror", [], [], [(60 + 7, 1)]),
+        ("approval_nullifier_mirror", [], [], [(60 + 19, 1)]),
+        ("approval_last_output_mirror", [], [], [(60 + 43, 1 << 63)]),
     ]:
         for bad in range(4):
             inputs = []
@@ -71,6 +72,8 @@ def check(home):
             ("empty_output", []),
             ("one_host_changes_last_word", []),
             ("upper_bit_injected", []),
+            ("same_tail_new_effect", []),
+            ("empty_effect", []),
         ]:
             header = [secrets.randbits(32) for _ in range(16)]
             outputs = [secrets.randbits(32) for _ in range(24)]
@@ -85,7 +88,12 @@ def check(home):
             elif label == "upper_bit_injected":
                 outputs[-1] |= 1 << 63
             nullifier = [secrets.randbits(32) for _ in range(8)]
-            reviews = approval(key, 60_000_000_000, nullifier + outputs)
+            effect = [secrets.randbits(32) for _ in range(16)]
+            if label == "empty_effect":
+                effect = [0] * 16
+            reviews = approval(key, 60_000_000_000, nullifier + outputs + effect)
+            if label == "same_tail_new_effect":
+                effect[-1] ^= 1
             inputs = []
             for i, node in enumerate(nodes):
                 values = list(map(int, proposals[i].split()))
@@ -95,7 +103,7 @@ def check(home):
                 supplied = outputs.copy()
                 if i == 0 and label == "one_host_changes_last_word":
                     supplied[-1] ^= 1
-                inputs.append(b" ".join((signed_words(header + nullifier + supplied), (node / "state.shares").read_bytes(),
+                inputs.append(b" ".join((signed_words(header + nullifier + supplied + effect), (node / "state.shares").read_bytes(),
                                           signed_words(values), reviews[i])).decode("ascii"))
             results = run(home, inputs, False, "hidden_query_joint")
             expected = [int(label == "consistent")] + header
