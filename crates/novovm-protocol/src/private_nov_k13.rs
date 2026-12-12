@@ -3,11 +3,17 @@ use crate::{
     private_nov::PrivateNovPublicInputsV1,
     uca_spend::{spend_key_ref_v1, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES},
 };
+pub const UCA32: bool = cfg!(feature = "k13-uca32");
+pub const RECIPIENT_BYTES: usize = if UCA32 { 32 } else { 20 };
+pub const FRAME: &[u8; 8] = if UCA32 { b"AONK1302" } else { b"AONK1301" };
+#[cfg(feature = "k13-uca32")]
+pub const SPEND_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-note-delegated-spend/k13-uca32-offline/v2";
+#[cfg(not(feature = "k13-uca32"))]
 pub const SPEND_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-note-delegated-spend/k13-offline/v1";
 pub const PROOF_BYTES: usize = 28_640;
 pub const PUBLIC_BYTES: usize = 368;
 pub const MAX_PATH_DEPTH: u16 = 5;
-const ENVELOPE: &[u8; 8] = b"NVK13A01";
+const ENVELOPE: &[u8; 8] = if UCA32 { b"NVK13A02" } else { b"NVK13A01" };
 type Result<T> = std::result::Result<T, NovB2Error>;
 
 #[derive(Debug, thiserror::Error)]
@@ -84,4 +90,16 @@ impl<'a> Authorization<'a> {
         ]
         .concat()
     }
+}
+
+#[cfg(all(test, feature = "k13-uca32"))]
+#[test]
+fn uca32_is_a_separate_signature_and_wire_suite() {
+    assert_eq!(RECIPIENT_BYTES, 32);
+    assert_eq!(FRAME, b"AONK1302");
+    assert_eq!(ENVELOPE, b"NVK13A02");
+    assert_ne!(
+        SPEND_CONTEXT,
+        b"NOVOVM/asset/NOV-note-delegated-spend/k13-offline/v1"
+    );
 }

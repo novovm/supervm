@@ -40,6 +40,10 @@ pub fn prepare_recipient(
     amount: u128,
 ) -> Result<CertifiedRecipientNote> {
     let opening = directory.resolve_receiving_at_parent(number, parent)?;
+    ensure!(
+        opening.account.as_bytes().len() == novovm_protocol::private_nov_k13::RECIPIENT_BYTES,
+        "NOV receiving account cannot be represented by the selected K13 suite"
+    );
     let current = resolver.read_account(&opening.account)?;
     ensure!(
         current.chain_id == parent.chain_id
@@ -82,6 +86,48 @@ pub fn export_from_installed_state(
         &[u8],
     ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
 ) -> Result<Vec<u8>> {
+    export_with_signers(
+        resolver,
+        sessions,
+        verifier,
+        public,
+        profile,
+        approval.intent,
+        approval.public_key,
+        recipient,
+        witness,
+        one_time_public_key,
+        |_, _, _| Ok(*approval.signature),
+        sign,
+    )
+}
+
+/// Native host callback for the protected controller. The host must review
+/// this intent, authenticate locally and refuse any other signing context.
+/// No caller-supplied byte string is forwarded to either key.
+#[allow(clippy::too_many_arguments)]
+pub fn export_with_signers(
+    resolver: &mut InstalledNovRecipientState,
+    sessions: PrivatePaymentProofSessions<'_>,
+    verifier: &MldsaRuntime,
+    public: PrivateNovPublicInputsV1,
+    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    intent: &AssetSpendIntentV3,
+    controller_public_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+    recipient: &CertifiedRecipientNote,
+    witness: &LocalPrivateNovWitness<'_>,
+    one_time_public_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+    authorize: impl FnOnce(
+        &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        &'static [u8],
+        &[u8],
+    ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
+    sign: impl FnOnce(
+        &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        &'static [u8],
+        &[u8],
+    ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
+) -> Result<Vec<u8>> {
     let (rules, activation) = profile;
     let payment = witness.payment;
     let selected = payment
@@ -96,13 +142,21 @@ pub fn export_from_installed_state(
     );
     let paths = resolver.read_private_spend_proof_paths(
         &public,
-        approval.intent,
+        intent,
         payment.consumed,
         rules,
         activation,
     )?;
     let (_, fee) = rules.wallet_parameters(&public)?;
-    approval.verify_local(verifier, &public, fee, payment)?;
+    sessions.prover.require_k13_prover()?;
+    sessions.verifier.require_k13()?;
+    ensure!(
+        novovm_protocol::uca_spend::spend_key_ref_v1(controller_public_key)?
+            == intent.spend_key_ref,
+        "wrong controller key"
+    );
+    fee.check_allocations(intent.amount, payment.fee_outputs)?;
+    let request = Zeroizing::new(public.checked_private_signing_bytes(intent, payment)?);
     let [path] = paths.notes.as_slice() else {
         anyhow::bail!("expected one certified input")
     };
@@ -111,12 +165,7 @@ pub fn export_from_installed_state(
         nullifier_seed: &seed,
         state_path: path,
     };
-    NovPaymentProofSession::check_k13_wallet_shape(
-        approval.intent,
-        one_time_public_key,
-        payment,
-        &input,
-    )?;
+    NovPaymentProofSession::check_k13_wallet_shape(intent, one_time_public_key, payment, &input)?;
     let spent = &payment.consumed[0];
     let key = witness.viewing_key.nullifier_key(
         public.chain_id,
@@ -143,13 +192,28 @@ pub fn export_from_installed_state(
     recovered.blinding.zeroize();
     recovered.nullifier_key_commitment.zeroize();
     ensure!(matches, "NOV recovered input differs from approved opening");
+    resolver.verify_private_spend_profile(&public, rules, activation)?;
+    let signature = Zeroizing::new(authorize(
+        controller_public_key,
+        novovm_protocol::private_nov::PRIVATE_NOV_SPEND_CONTEXT_V1,
+        &request,
+    )?);
+    drop(request);
+    PrivateNovPaymentApproval {
+        intent,
+        public_key: controller_public_key,
+        signature: &signature,
+    }
+    .verify_local(verifier, &public, fee, payment)?;
+    drop(signature);
+    resolver.verify_private_spend_profile(&public, rules, activation)?;
     let limit = PacketBudget::default().max_transaction_bytes;
     let digest = public.digest()?;
     let bytes = crate::export_k13_offline_payment(
         sessions.prover,
         crate::K13OfflinePayment {
             public,
-            intent: approval.intent,
+            intent,
             fee,
             witness: payment,
             input: &input,

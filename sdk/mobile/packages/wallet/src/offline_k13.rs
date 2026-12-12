@@ -112,7 +112,7 @@ fn check_export_binding(
     Ok(())
 }
 
-#[cfg(all(test, feature = "k13-android-offline"))]
+#[cfg(all(test, feature = "k13-android-offline", not(feature = "k13-uca32")))]
 #[test]
 #[ignore = "requires archived NOVOCHAT device exports"]
 fn check_device_export_binding() -> Result<()> {
@@ -165,6 +165,22 @@ fn check_device_export_binding() -> Result<()> {
             altered[offset] ^= 1;
             assert!(check(&altered).is_err());
         }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "k13-uca32"))]
+#[test]
+#[ignore = "requires the frozen pre-UCA32 NOVOCHAT archives"]
+fn reject_pre_uca32_packages() -> Result<()> {
+    use novovm_protocol::private_nov_k13::Authorization;
+    let root =
+        std::path::PathBuf::from(std::env::var_os("NOV_K13_EVIDENCE").expect("missing evidence"));
+    for device in ["PKL110-repeat", "R11st"] {
+        let bytes = std::fs::read(root.join(device).join("halo2-k13.nvnpay"))?;
+        let tx = PrivateNovTransactionV1::decode(&bytes, bytes.len())?;
+        assert!(tx.proof.starts_with(b"NVK13A01"));
+        assert!(Authorization::decode(tx.proof).is_err());
     }
     Ok(())
 }

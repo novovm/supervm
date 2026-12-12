@@ -13,3 +13,6 @@ thiserror = "1"
 sha3 = "0.10"
 sha2 = "0.10"
 
+
+[features]
+k13-uca32 = []

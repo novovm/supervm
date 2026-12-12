@@ -52,9 +52,9 @@ impl NovPaymentProofSession {
             runtime: facade.create_session()?,
             sequence: 0,
             batch_verification: capabilities["compute_zk_nov_payment_verify_v1_batch"].as_bool() == Some(true),
-            k13_available: capabilities["compute_zk_nov_payment_k13_offline_v1"].as_bool() == Some(true),
+            k13_available: capabilities[if novovm_protocol::private_nov_k13::UCA32 { "compute_zk_nov_payment_k13_uca32_v2" } else { "compute_zk_nov_payment_k13_offline_v1" }].as_bool() == Some(true),
             k13_prover: capabilities["compute_zk_nov_payment_b2_wallet_release_status"].as_str()
-                == Some("aoem-nov-b2-k13-offline-v1"),
+                == Some(if novovm_protocol::private_nov_k13::UCA32 { "aoem-nov-b2-k13-uca32-offline-v2" } else { "aoem-nov-b2-k13-offline-v1" }),
             k13_runtime: std::sync::Arc::clone(&facade.dynlib),
             k13_signature: None,
         })

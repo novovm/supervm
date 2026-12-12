@@ -4,6 +4,35 @@ AOEM 902b5d20 and Wallet b62221db remain the isolated NOVOCHAT phone reference.
 The archive manifest SHA-256 is E59B6B3FA9A0B735DA8BD814140D695442BB4A82943EF8A2BD6321CE402DDBD1
 (37 files). Keep the APK, AAR, traces, parameters and exports outside source control.
 
+## Opt-in UCA32 V2
+
+Build AOEM 8c6811b9 with k13-timing,mldsa,k13-uca32 and the same pinned IPA
+parameters. Build the existing wallet AAR with -Uca32. The embedded AOEM
+SHA-256 is e4e9642e681381da106f2ca12a3e048b1d7264a18ba639258efbf46dbacb6c20.
+The UCA32 AAR exposes public verification only for K13. It excludes the
+temporary account generator. Do not copy the old QA activity or reuse its
+parent, key material or fee policy.
+
+The NOVOCHAT Rust host needs novovm-wallet features native-client,
+k13-uca32,k13-android-offline. Use uca32::open on the app-owned immutable
+nov-k13-uca32 directory, separate prover and verifier sessions, and the
+existing installed native client. Both payer and recipient must be exactly
+32 bytes. Use native::certified_k13::prepare_recipient followed by
+export_with_signers. Require the local asset owner to authorize only the
+private spend context for the reviewed payment. The independent one-time
+signer signs the V2 statement. Do not substitute enrollment, chat, identity
+or ordinary transfer signatures. Do not send private witness data to C.
+
+Build android/verify-uca32.rs as a separate Windows binary with the same
+Wallet and protocol features plus zkvm-executor feature k13-uca32. Pass
+the pinned Windows AOEM DLL, pinned IPA parameters and either --prepare-only
+or the directory containing halo2-k13.nvnpay. Source NOV_LOCAL_K13_POLICY,
+NOV_LOCAL_K13_POLICY_SHA256 and NOV_LOCAL_K13_PARENT_SHA256 independently
+from the authorized local chain reader. The last digest covers the exact
+parent tuple encoded in verify-uca32.rs. Never derive these pins from the
+incoming transaction. This verifier checks pinned inputs, signature and
+proof only. No consensus state, MPC admission or ledger writes.
+
 ## Native client only
 
 Use the installed UCA directory with the same chain, genesis, height, block

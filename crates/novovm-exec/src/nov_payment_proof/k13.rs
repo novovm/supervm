@@ -114,7 +114,7 @@ impl NovPaymentProofSession {
         ensure!(
             intent.authority == AssetSpendAuthorityV3::Controller
                 && intent.payer.len() == 32
-                && intent.recipient.len() == 20
+                && intent.recipient.len() == private_nov_k13::RECIPIENT_BYTES
                 && novovm_protocol::uca_spend::spend_key_ref_v1(one_time_key)?
                     != intent.spend_key_ref,
             "unsupported NOV B2 wallet authority or address shape"
@@ -153,7 +153,7 @@ impl NovPaymentProofSession {
         self.verify_k13_signature(&statement, approval.public_key, approval.signature)?;
 
         // Reserve the largest legal frame before copying any private opening.
-        let mut witness = Zeroizing::new(Vec::with_capacity(1692));
+        let mut witness = Zeroizing::new(Vec::with_capacity(1672 + private_nov_k13::RECIPIENT_BYTES));
         witness.extend(&intent.payer);
         witness.extend(&intent.recipient);
         witness.extend(intent.authorization_epoch.to_be_bytes());
@@ -233,7 +233,7 @@ impl NovPaymentProofSession {
         let mut payload = Zeroizing::new(Vec::with_capacity(
             16 + statement.len() + private_nov_k13::PUBLIC_BYTES + 67 + body.len(),
         ));
-        payload.extend(b"AONK1301");
+        payload.extend(private_nov_k13::FRAME);
         payload.extend(self.sequence.to_le_bytes());
         payload.extend(statement);
         payload.extend(private_nov_k13::public_bytes(public)?);

@@ -163,8 +163,11 @@ pub fn check_recovered_note(
     Ok(opening.amount)
 }
 
-#[cfg(all(target_os = "android", feature = "k13-android-offline", not(test)))]
+#[cfg(all(target_os = "android", feature = "k13-android-offline", not(feature="k13-uca32"), not(test)))]
 #[allow(dead_code, unused_imports)]
 mod android_k13;
-#[cfg(all(target_os = "android", feature = "k13-android-offline", not(test)))]
+#[cfg(all(target_os = "android", feature = "k13-android-offline", not(feature="k13-uca32"), not(test)))]
 use android_k13::native_pipeline;
+
+#[cfg(all(feature = "k13-uca32", feature = "k13-android-offline"))]
+pub mod uca32;
