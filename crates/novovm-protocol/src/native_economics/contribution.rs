@@ -55,6 +55,9 @@ pub struct Day {
 }
 
 pub struct Review {
+    /// Private markers for one atomic state update with outputs and supply.
+    /// Never persist or publish a marker before the whole batch is authorized.
+    pub replay_keys: Vec<Hash>,
     pub statement: Hash,
     pub cumulative_atoms: u128,
     pub remaining_atoms: u128,
@@ -76,6 +79,26 @@ pub fn work_key(chain: u64, genesis: &Hash, slice: &Hash) -> Result<Hash, Review
 }
 
 impl Day {
+    // Changing a recipient, policy or reported slice cannot renew evidence.
+    fn marker(&self, domain: &[u8], id: &[u8]) -> Hash {
+        Sha256::new()
+            .chain_update(domain)
+            .chain_update(self.chain.to_be_bytes())
+            .chain_update(self.genesis)
+            .chain_update(id)
+            .finalize()
+            .into()
+    }
+
+    /// Day is an absolute protocol day, never a day-of-year.
+    pub fn settlement_key(&self) -> Hash {
+        self.marker(b"NOV/contribution/day/v1\0", &self.day.to_be_bytes())
+    }
+
+    pub fn evidence_key(&self, evidence: &Hash) -> Hash {
+        self.marker(b"NOV/contribution/evidence/v1\0", evidence)
+    }
+
     /// Inspect one proposed day against a single authenticated parent. Reads
     /// must distinguish absence from I/O failure. No state is written here.
     pub fn review<E>(
@@ -117,16 +140,22 @@ impl Day {
             hash.update(n.to_be_bytes());
         }
         let mut unique = BTreeMap::new();
-        let mut evidence = BTreeSet::new();
+        let mut markers = BTreeSet::from([self.settlement_key()]);
+        if exists(&self.parent_root, &self.settlement_key())? {
+            return Err(Replay.into());
+        }
         let mut weights = BTreeMap::<Hash, u128>::new();
         let mut total = 0u128;
         for row in work {
+            let evidence = self.evidence_key(&row.evidence);
             let key = work_key(self.chain, &self.genesis, &row.slice)?;
             if row.weight == 0
                 || row.evidence == [0; 32]
                 || row.beneficiary == [0; 32]
                 || unique.insert(key, row).is_some()
-                || !evidence.insert(row.evidence)
+                || !markers.insert(key)
+                || !markers.insert(evidence)
+                || exists(&self.parent_root, &evidence)?
                 || exists(&self.parent_root, &key)?
             {
                 return Err(Replay.into());
@@ -195,6 +224,7 @@ impl Day {
             return Err(Allocation.into());
         }
         Ok(Review {
+            replay_keys: markers.into_iter().collect(),
             statement: hash.finalize().into(),
             cumulative_atoms: cumulative,
             remaining_atoms: self.annual_limit - cumulative,
@@ -361,6 +391,30 @@ mod tests {
         assert!(d
             .review(&w, &o, |_, _| Err::<bool, _>(ReviewError::Period))
             .is_err());
+    }
+    #[test]
+    fn replay_across_days_and_second_settlement_fail_closed() {
+        let mut d = day();
+        let w = [work(1, 5, 1)];
+        let o = [out(5, 10)];
+        let keys = d.review(&w, &o, absent).unwrap().replay_keys;
+        assert_eq!(keys.len(), 3);
+        let prior =
+            |_: &Hash, k: &[u8]| Ok::<_, ReviewError>(keys.iter().any(|key| key.as_slice() == k));
+        d.policy = [88; 32];
+        d.parent_root = [89; 32];
+        assert!(matches!(
+            d.review(&[work(2, 5, 1)], &o, prior),
+            Err(ReviewError::Replay)
+        ));
+        d.day += 1;
+        let mut altered = work(2, 5, 1);
+        altered.evidence = w[0].evidence;
+        assert!(matches!(
+            d.review(&[altered], &o, prior),
+            Err(ReviewError::Replay)
+        ));
+        assert!(d.review(&[work(2, 5, 1)], &o, prior).is_ok());
     }
     #[test]
     fn no_unapproved_ties_no_overspend() {
