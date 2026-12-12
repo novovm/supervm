@@ -1,0 +1,44 @@
+{
+  "exe": {
+    "control": "b6fd5953b3c81bf3834a5b0df7ffaf2fd0439aaa45890f9dd065b7555e132057",
+    "packed": "ab7c172db5bf31a5aac874bf94b6498e3455a75ecfc2362f75ffc6802a1e2546"
+  },
+  "frame": "8dd41eb0f0f1772aed1c69522315b477fef28da0803f7eaff41f4ea2002557f5",
+  "params": "76ebe6b75b5281cb1dcc2eb04888968573758672b521522f62abedf6366bb876",
+  "offline_cpu_prepare_us": [
+    656094.0,
+    661640.5,
+    4133.0,
+    5
+  ],
+  "offline_cpu_prove_us": [
+    1462996.5,
+    1486903.5,
+    36032.5,
+    4
+  ],
+  "offline_export_us": [
+    2122820.0,
+    2167754.0,
+    22143.0,
+    3
+  ],
+  "verify_us": [
+    13281.5,
+    12872.5,
+    -230.5,
+    5
+  ],
+  "peak_bytes": [
+    275947520.0,
+    275171328.0,
+    -720896.0,
+    9
+  ],
+  "proof_bytes": [
+    28640.0,
+    29408.0,
+    768.0,
+    0
+  ]
+}
