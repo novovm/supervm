@@ -1,6 +1,8 @@
 //! Shared mobile UCA command interface. The host owns keys and transport.
 //! Command bytes only attest to a requested action until separately finalized.
 mod challenge;
+#[cfg(feature = "native-client")]
+mod existing;
 mod ffi;
 
 pub use challenge::{DeviceChallenge, LoginDomain};
@@ -51,6 +53,8 @@ pub mod native_client {
         },
     };
 
+
+    pub use super::existing::{review_existing_novochat, ExistingNovochat};
 
     /// Prepare one owner signature request for the previous and replacement
     /// phone's NOVONET and NOVOCHAT authorizations.
