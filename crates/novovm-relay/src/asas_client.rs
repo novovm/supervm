@@ -479,8 +479,42 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         eprintln!("route-ms signed-cache={}", started.elapsed().as_millis());
                         record
                     } else {
-                        let record = discovery.lookup(scope, &identity, &config.server_key)
-                            .await.context(ClientFailureStage::Discovery)?;
+                        let lookup = discovery.lookup(scope, &identity, &config.server_key);
+                        let record = if let Some(addr) = cached {
+                            // The owner may resume on its last address before a fresh
+                            // locator propagates. Race only transport work, never login
+                            // or application IPC. Stop a silent probe on fresh discovery.
+                            let found = std::sync::atomic::AtomicBool::new(false);
+                            let probe = ClientOwnerV1::probe_native_transport(
+                                &config, identity.clone(), addr, Duration::from_secs(10), Some(&found)
+                            );
+                            tokio::pin!(probe);
+                            let mut lookup = Box::pin(lookup);
+                            let (result, resolved) = tokio::select! {
+                                biased;
+                                result = &mut probe => (result, None),
+                                record = &mut lookup => {
+                                    found.store(record.is_ok(), std::sync::atomic::Ordering::Release);
+                                    (probe.await, Some(record))
+                                }
+                            };
+                            match result {
+                                Ok(mut client) => {
+                                    drop(lookup);
+                                    client.login(&config, config.uca.as_ref().context("cached route requires UCA")?, &identity).await?;
+                                    eprintln!("route-ms recovered-during-discovery={}", started.elapsed().as_millis());
+                                    eprintln!("ASAS B transport selected: native-udp (cached authenticated route)");
+                                    return client.serve_stdio().await;
+                                }
+                                Err(err) if err.is::<NativePathUnavailable>() => match resolved {
+                                    Some(record) => record,
+                                    None => lookup.await,
+                                },
+                                Err(err) => return Err(err.context(ClientFailureStage::Transport)),
+                            }
+                        } else {
+                            lookup.await
+                        }.context(ClientFailureStage::Discovery)?;
                         if let (Some(path), Ok(bytes)) = (hint, encode_node_locator_v1(&record, discovery.pins())) {
                             save_hint(path, &bytes);
                         }
@@ -639,6 +673,16 @@ impl ClientOwnerV1<'static> {
         address: SocketAddr,
         budget: Duration,
     ) -> Result<Self> {
+        Self::probe_native_transport(config, key, address, budget, None).await
+    }
+
+    async fn probe_native_transport(
+        config: &ClientConfigV1,
+        key: novovm_network::product_overlay::TransportIdentity,
+        address: SocketAddr,
+        budget: Duration,
+        discovered: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
         let mut bind = config.bind_address;
         if bind.ip().is_unspecified() && bind.is_ipv4() != address.is_ipv4() {
             bind = if address.is_ipv4() {
@@ -713,7 +757,8 @@ impl ClientOwnerV1<'static> {
                     challenged = true;
                     eprintln!("route-ms udp-challenge={}", first_offer.elapsed().as_millis());
                 }
-                if !challenged && first_offer.elapsed() >= budget && link.session_id(0).is_none() {
+                let superseded = discovered.is_some_and(|found| found.load(std::sync::atomic::Ordering::Acquire));
+                if !challenged && (superseded || first_offer.elapsed() >= budget) && link.session_id(0).is_none() {
                     return Err(anyhow::Error::new(NativePathUnavailable));
                 }
                 if report.handshake_send_failures > 0 {
