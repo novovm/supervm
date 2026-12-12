@@ -171,6 +171,8 @@ pub struct NativeCarrierPump<'a> {
     reading: Option<Reading<'a>>,
     writer: Option<FrameWrite<'a>>,
     writing: Option<Writing<'a>>,
+    #[cfg(feature = "tls-transport")]
+    locator_writing: Option<Writing<'a>>,
 }
 impl<'a> NativeCarrierPump<'a> {
     #[cfg(feature = "iroh-transport")]
@@ -193,6 +195,8 @@ impl<'a> NativeCarrierPump<'a> {
                 reading: Some(reading(FrameRead::Hop(reader))),
                 writer: Some(FrameWrite::Hop(writer)),
                 writing: None,
+                #[cfg(feature = "tls-transport")]
+                locator_writing: None,
             },
         ))
     }
@@ -237,7 +241,10 @@ impl<'a> NativeCarrierPump<'a> {
         peer: usize,
         authorize_continuity: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
-        Self::resume_authorized(stream, channel, streams, link, peer, false, |_| authorize_continuity()).await
+        Self::resume_authorized(stream, channel, streams, link, peer, false, |_| {
+            authorize_continuity()
+        })
+        .await
     }
 
     pub(crate) async fn resume_authorized(
@@ -249,7 +256,9 @@ impl<'a> NativeCarrierPump<'a> {
         continuous: bool,
         authorize_continuity: impl FnOnce(&BoundSecureChannelV1) -> Result<()>,
     ) -> Result<Self> {
-        let logical = link.application_session_id(peer).context("missing logical session")?;
+        let logical = link
+            .application_session_id(peer)
+            .context("missing logical session")?;
         let physical = link.session_id(peer).context("missing physical session")?;
         let proof = confirm_object_continuity_v1(stream, &channel, logical, physical).await?;
         authorize_continuity(&channel)?;
@@ -295,6 +304,8 @@ impl<'a> NativeCarrierPump<'a> {
                 reading: Some(reading(FrameRead::Carrier(reader))),
                 writer: Some(FrameWrite::Carrier(writer)),
                 writing: None,
+                #[cfg(feature = "tls-transport")]
+                locator_writing: None,
             },
         ))
     }
@@ -303,6 +314,32 @@ impl<'a> NativeCarrierPump<'a> {
     }
     fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         let mut progressed = false;
+        // Serialize whole frames on the existing writer. After a directory
+        // frame, give queued native data the next turn before polling again.
+        #[cfg(feature = "tls-transport")]
+        {
+            if let Some(FrameWrite::Carrier(w)) = self.writer.as_mut() {
+                if let Some(packet) = w.poll_locator(cx) {
+                    let Some(FrameWrite::Carrier(mut writer)) = self.writer.take() else {
+                        unreachable!()
+                    };
+                    self.locator_writing = Some(Box::pin(async move {
+                        let result = writer.write_locator(packet).await;
+                        (FrameWrite::Carrier(writer), result)
+                    }));
+                }
+            }
+            if let Some(write) = self.locator_writing.as_mut() {
+                if let Poll::Ready((writer, result)) = write.as_mut().poll(cx) {
+                    self.locator_writing = None;
+                    self.writer = Some(writer);
+                    if let Err(error) = result {
+                        return self.fail(error);
+                    }
+                    progressed = true;
+                }
+            }
+        }
         {
             let mut state = self.io.state();
             if state.failed {
@@ -320,7 +357,7 @@ impl<'a> NativeCarrierPump<'a> {
             // once so the same owner can fill it without an unrelated incoming
             // ACK or a fallback timer. Idle alone never counts as progress.
             progressed |= std::mem::take(&mut state.capacity_released);
-            if let WriteState::Queued(bytes) = &state.write {
+            if let (WriteState::Queued(bytes), true) = (&state.write, self.writer.is_some()) {
                 let Some(writer) = self.writer.take() else {
                     drop(state);
                     return self.fail(anyhow::anyhow!("native carrier writer missing"));
@@ -452,6 +489,8 @@ mod tests {
             reading: None,
             writer: None,
             writing: None,
+            #[cfg(feature = "tls-transport")]
+            locator_writing: None,
         };
         let mut cx = Context::from_waker(Waker::noop());
         assert!(pump.poll_progress(&mut cx).is_pending());

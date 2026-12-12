@@ -1221,6 +1221,26 @@ async fn serve<'a>(
                     publish_at = now;
                 }
             }
+            if scope.is_none() && now >= publish_at && config.publish_native_query_address {
+                if let Some(owner) = &mut discovery {
+                    if let Some(witness) = qualified.filter(|w|
+                        novovm_network::endpoint_observation::is_public_observed_endpoint_v2(w.address))
+                    {
+                        sequence = sequence.checked_add(1).context("NOVONET locator sequence exhausted")?;
+                        owner.authorize_native_only(
+                            queries, QualifiedNativeEndpoint {
+                                address: witness.address,
+                                expires_at_ms: witness.expires_at_ms,
+                            }, sequence, wall,
+                            query_address.as_ref().is_some_and(|p| p.observations.responder_available_v1()),
+                            config.public_record_file.clone(),
+                        );
+                    } else {
+                        owner.suspend_local();
+                    }
+                }
+                publish_at = now + renewal.min(LOCATOR_PUBLICATION_INTERVAL);
+            }
             if let Some(scope) = scope.filter(|_| now >= publish_at) {
                 let route = IrohServiceEndpointV1 {
                     instance,
@@ -1393,7 +1413,7 @@ async fn serve<'a>(
                         views.clone(),
                         connected.clone(),
                         stop.clone(),
-                        discovery.as_ref(),
+                        discovery.as_mut(),
                     );
                 }
                 continue;

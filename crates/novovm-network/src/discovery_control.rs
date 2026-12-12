@@ -128,9 +128,31 @@ pub use native_client::{
 pub use node_locator::{
     decode_node_locator_v1, decode_public_read_locator_v1, decode_uca_node_locator_v2,
     encode_node_locator_v1, encode_public_read_locator_v1, encode_uca_node_locator_v2,
-    native_chain_query_address, native_chain_query_endpoint, native_locator_id_v1,
+    native_chain_query_address, native_chain_query_endpoint, native_only_query_endpoint, native_locator_id_v1,
     public_read_locator_id_v1, uca_node_locator_id_v2, NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE,
 };
+
+impl RendezvousStoreV1 {
+    /// Install only this owner's already authorized, signed public UDP lease.
+    /// Remote readers still need their own finalized device check.
+    pub fn share_own_udp_locator(
+        &mut self,
+        owner: &crate::product_overlay::TransportIdentity,
+        pins: (u64, [u8; 32], [u8; 32]),
+        address: ProofPositionV2,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let wall = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        let record = decode_uca_node_locator_v2(bytes, owner.public_key(), pins, address, wall, owner)?;
+        let udp = native_chain_query_address(&record)?.context("missing native route")?;
+        ensure!(crate::endpoint_observation::is_public_observed_endpoint_v2(udp), "private UDP route");
+        let ttl = Duration::from_millis(record.expires_at_ms.saturating_sub(wall).min(30_000));
+        let now = Instant::now();
+        self.put_uca_locator_v2(owner.public_key(), address, record.sequence, ttl, bytes.to_vec(), now)?;
+        self.share_udp_lease(owner.public_key(), address, record.sequence, now)?;
+        Ok(())
+    }
+}
 
 /// A typed transport IO error from a carrier operation. The private constructor
 /// and upstream IO marker keep framing validation, RPC decoding, AEAD checks,

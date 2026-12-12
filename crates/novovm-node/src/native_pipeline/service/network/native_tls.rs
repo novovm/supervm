@@ -27,15 +27,14 @@ struct PeerConfig {
     transport_key_hex: String,
     uca_number: String,
     tls_endpoint_key_hex: String,
-    /// Both pins must opt in before sending the locator selector to an old peer.
-    #[serde(default)]
-    locator_phase: bool,
+    // Decode transitional configs. Only authenticated ALPN enables directory frames.
+    #[serde(default, rename = "locator_phase")]
+    _legacy_locator_phase: bool,
 }
 
 struct Peer {
     uca: ProofPositionV2,
     tls_key: [u8; 32],
-    locator_phase: bool,
 }
 
 pub(super) struct Carrier {
@@ -172,6 +171,9 @@ impl<'a> PinnedRoutes<'a> {
             }
             None => self.business.to_vec(),
         };
+        if self.directory.is_none() {
+            return self.scope.open_resident_relay(identity, candidates, key, tls_key, initiator, control).await;
+        }
         self.scope
             .open_native_relay(identity, candidates, key, tls_key, initiator, control)
             .await
@@ -257,7 +259,7 @@ impl Config {
                     && peers[index].is_none(),
                 "invalid or repeated native TLS peer pin"
             );
-            peers[index] = Some(Peer { uca, tls_key, locator_phase: pin.locator_phase });
+            peers[index] = Some(Peer { uca, tls_key });
         }
         Ok(Carrier {
             scope,
@@ -285,10 +287,10 @@ impl Carrier {
         views: Arc<Mutex<Vec<PeerView>>>,
         connected: mpsc::SyncSender<Connected>,
         stop: Arc<AtomicBool>,
-        directory: Option<&discovery::Discovery<'_>>,
+        directory: Option<&mut discovery::Discovery<'_>>,
     ) -> Option<CarrierAttempt<'_>> {
         let peer = self.peers.get(index)?.as_ref()?;
-        let phase = directory.filter(|_| peer.locator_phase).map(|d| d.tls_phase(&key));
+        let phase = directory.map(|d| d.subscribe_tls(&key));
         let adopted = Arc::new(AtomicBool::new(false));
         let flag = adopted.clone();
         Some(CarrierAttempt {
@@ -350,20 +352,13 @@ impl Carrier {
                     let channel = authenticate_structured_bound_session_observed(
                         &mut stream,
                         &identity,
-                        key,
+                        key.clone(),
                         initiator,
                         &mut HandshakeReplayCacheV1::new(8),
                         &mut |_, _| Ok(()),
                     )
                     .await?;
-                    let (channel, check) = if let Some(phase) = phase {
-                        tokio::time::timeout(
-                            Duration::from_secs(8),
-                            phase.exchange(&mut stream, channel, &identity, pins, initiator, queries, finality),
-                        ).await.context("TLS locator phase expired")??
-                    } else {
-                        (channel, None)
-                    };
+                    let lanes = stream.take_locator_lanes()?;
                     let business = object_connection(
                         stream,
                         channel,
@@ -376,10 +371,19 @@ impl Carrier {
                         Some(adoption),
                     );
                     tokio::pin!(business);
-                    if let Some(check) = check {
+                    if let (Some([outbound, inbound]), Some(updates)) = (lanes, phase) {
+                        let run = |lane, active| discovery::TlsPhase::run(
+                            lane, updates.clone(), &identity, &key, pins, active,
+                            queries.clone(), finality.clone(),
+                        );
+                        let serve = |task| async move {
+                            if let Err(error) = task.await {
+                                eprintln!("TLS directory lane stopped: {error}");
+                            }
+                        };
                         tokio::select! {
                             result = &mut business => return result,
-                            result = check => result?,
+                            _ = async { tokio::join!(serve(run(outbound, true)), serve(run(inbound, false))); } => {}
                         }
                     }
                     business.await

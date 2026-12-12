@@ -10,7 +10,7 @@
 use crate::service_concurrency::{AdaptiveAdmissionV1, AdmissionKind, ServiceConcurrencyV1};
 use crate::transport_binding::{
     VerifiedTransportBinding, BOUND_TRANSPORT_ALPN_V1, BOUND_TRANSPORT_EXPORTER_CONTEXT_V1,
-    BOUND_TRANSPORT_EXPORTER_LABEL_V1,
+    BOUND_TRANSPORT_EXPORTER_LABEL_V1, LOCATOR_ALPN,
 };
 use crate::{
     duplex::{
@@ -582,7 +582,7 @@ impl TlsScopeV1 {
     pub fn endpoint_key(&self) -> [u8; 32] {
         self.endpoint
     }
-    fn client_config(&self, expected: [u8; 32]) -> Result<Arc<ClientConfig>> {
+    fn client_config(&self, expected: [u8; 32], discovery: bool) -> Result<Arc<ClientConfig>> {
         let mut config = ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -595,12 +595,19 @@ impl TlsScopeV1 {
             self.identity.clone(),
         )));
         config.alpn_protocols = vec![BOUND_TRANSPORT_ALPN_V1.to_vec()];
+        if discovery {
+            config.alpn_protocols.insert(0, LOCATOR_ALPN.to_vec());
+        }
         config.resumption = Resumption::disabled();
         config.enable_early_data = false;
         config.enable_sni = false;
         Ok(Arc::new(config))
     }
-    fn server_config(&self, expected: Option<[u8; 32]>) -> Result<Arc<ServerConfig>> {
+    fn server_config(
+        &self,
+        expected: Option<[u8; 32]>,
+        discovery: bool,
+    ) -> Result<Arc<ServerConfig>> {
         let mut config = ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -610,6 +617,9 @@ impl TlsScopeV1 {
             self.identity.clone(),
         )));
         config.alpn_protocols = vec![BOUND_TRANSPORT_ALPN_V1.to_vec()];
+        if discovery {
+            config.alpn_protocols.insert(0, LOCATOR_ALPN.to_vec());
+        }
         config.session_storage = Arc::new(NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
         config.max_early_data_size = 0;
@@ -620,7 +630,8 @@ impl TlsScopeV1 {
         io: I,
         expected_endpoint: [u8; 32],
     ) -> Result<TlsStreamV1<'_>> {
-        self.establish(io, Some(expected_endpoint), true).await
+        self.establish(io, Some(expected_endpoint), true, false)
+            .await
     }
     /// `None` permits any VALID TLS transport key, not an application identity.
     /// The NOVOVM bound handshake must still enforce its independently pinned
@@ -630,7 +641,7 @@ impl TlsScopeV1 {
         io: I,
         expected_endpoint: Option<[u8; 32]>,
     ) -> Result<TlsStreamV1<'_>> {
-        self.establish(io, expected_endpoint, false).await
+        self.establish(io, expected_endpoint, false, false).await
     }
 
     /// Open a fresh bound TLS carrier over an authorized native relay. The
@@ -645,6 +656,51 @@ impl TlsScopeV1 {
         initiator: bool,
         control: RelayByteStreamControlV1,
     ) -> Result<(TlsStreamV1<'_>, String, RelayByteStreamCompletionV1)> {
+        self.open_relay_mode(
+            identity,
+            candidates,
+            remote_device_key,
+            expected_endpoint,
+            initiator,
+            control,
+            false,
+        )
+        .await
+    }
+
+    /// Only the resident owner offers parallel locator RPC. Old peers negotiate
+    /// the original ALPN and see byte-for-byte original business framing.
+    pub async fn open_resident_relay(
+        &self,
+        identity: TransportIdentity,
+        candidates: Vec<ProductRelayClientConfigV1>,
+        remote_device_key: Vec<u8>,
+        expected_endpoint: [u8; 32],
+        initiator: bool,
+        control: RelayByteStreamControlV1,
+    ) -> Result<(TlsStreamV1<'_>, String, RelayByteStreamCompletionV1)> {
+        self.open_relay_mode(
+            identity,
+            candidates,
+            remote_device_key,
+            expected_endpoint,
+            initiator,
+            control,
+            true,
+        )
+        .await
+    }
+
+    async fn open_relay_mode(
+        &self,
+        identity: TransportIdentity,
+        candidates: Vec<ProductRelayClientConfigV1>,
+        remote_device_key: Vec<u8>,
+        expected_endpoint: [u8; 32],
+        initiator: bool,
+        control: RelayByteStreamControlV1,
+        discovery: bool,
+    ) -> Result<(TlsStreamV1<'_>, String, RelayByteStreamCompletionV1)> {
         self.control.check()?;
         check_public_key(&expected_endpoint)?;
         ensure!(expected_endpoint != self.endpoint, "invalid TLS peer key");
@@ -658,7 +714,7 @@ impl TlsScopeV1 {
         .await?;
         let completion = io.completion();
         let stream = self
-            .establish(io.for_tls(), Some(expected_endpoint), initiator)
+            .establish(io.for_tls(), Some(expected_endpoint), initiator, discovery)
             .await?;
         Ok((stream, selected, completion))
     }
@@ -667,6 +723,7 @@ impl TlsScopeV1 {
         io: I,
         expected: Option<[u8; 32]>,
         initiator: bool,
+        discovery: bool,
     ) -> Result<TlsStreamV1<'_>> {
         let runtime = tokio::runtime::Handle::try_current()
             .context("TLS connection requires a Tokio runtime")?;
@@ -695,7 +752,7 @@ impl TlsScopeV1 {
             .during(&state, async {
                 if initiator {
                     let connector = TlsConnector::from(
-                        self.client_config(expected.context("TLS peer pin missing")?)?,
+                        self.client_config(expected.context("TLS peer pin missing")?, discovery)?,
                     );
                     let handshake = connector
                         .connect(
@@ -706,7 +763,7 @@ impl TlsScopeV1 {
                     let stream = state.io_result(&self.control, handshake)?;
                     Ok(tokio_rustls::TlsStream::Client(stream))
                 } else {
-                    let acceptor = TlsAcceptor::from(self.server_config(expected)?);
+                    let acceptor = TlsAcceptor::from(self.server_config(expected, discovery)?);
                     let stream = state.io_result(&self.control, acceptor.accept(io).await)?;
                     Ok(tokio_rustls::TlsStream::Server(stream))
                 }
@@ -720,10 +777,15 @@ impl TlsScopeV1 {
             })
             .await?;
         let (_, session) = tls.get_ref();
+        let alpn = if discovery && session.alpn_protocol() == Some(LOCATOR_ALPN) {
+            LOCATOR_ALPN
+        } else {
+            BOUND_TRANSPORT_ALPN_V1
+        };
         ensure!(
             !session.is_handshaking()
                 && session.protocol_version() == Some(ProtocolVersion::TLSv1_3)
-                && session.alpn_protocol() == Some(BOUND_TRANSPORT_ALPN_V1),
+                && session.alpn_protocol() == Some(alpn),
             "TLS carrier negotiation differs"
         );
         let certs = session
@@ -758,7 +820,7 @@ impl TlsScopeV1 {
             self.endpoint,
             remote,
             *exporter,
-            BOUND_TRANSPORT_ALPN_V1,
+            alpn,
             initiator,
         )?;
         state.check(&self.control)?;
@@ -789,6 +851,8 @@ impl TlsScopeV1 {
         });
         Ok(TlsStreamV1 {
             scope: self,
+            alpn,
+            locators: None,
             tls,
             state,
             remote,
@@ -805,6 +869,8 @@ impl TlsScopeV1 {
 pub struct TlsStreamV1<'scope> {
     scope: &'scope TlsScopeV1,
     tls: TlsIo,
+    alpn: &'static [u8],
+    locators: Option<LocatorIo>,
     state: Arc<ConnectionState>,
     remote: [u8; 32],
     exporter: Zeroizing<[u8; 32]>,
@@ -814,13 +880,123 @@ pub struct TlsStreamV1<'scope> {
     supervisor: tokio::task::JoinHandle<()>,
     _admission: OwnedSemaphorePermit,
 }
+// The high bits of the TLS length word are reserved only under LOCATOR_ALPN.
+// Tag zero is the unchanged native datagram. Each RPC direction has its own
+// TLS exporter context and bound-session replay space, never a consensus lane.
+pub(crate) struct LocatorWrite {
+    tag: u32,
+    bytes: Vec<u8>,
+    done: tokio::sync::oneshot::Sender<()>,
+}
+struct LocatorIo {
+    inbound: [tokio::sync::mpsc::Sender<Vec<u8>>; 2],
+    outbound: tokio::sync::mpsc::Receiver<LocatorWrite>,
+}
+pub(crate) struct LocatorLane {
+    inbound: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    outbound: tokio::sync::mpsc::Sender<LocatorWrite>,
+    tag: u32,
+    endpoints: ([u8; 32], [u8; 32]),
+    exporter: Zeroizing<[u8; 32]>,
+    initiator: bool,
+}
+
+impl LocatorLane {
+    pub(crate) fn binding(&self) -> Result<VerifiedTransportBinding> {
+        ensure!(!self.outbound.is_closed(), "locator owner closed");
+        Ok(VerifiedTransportBinding::from_authenticated_transport(
+            self.endpoints.0,
+            self.endpoints.1,
+            *self.exporter,
+            LOCATOR_ALPN,
+            self.initiator,
+        )?)
+    }
+    pub(crate) async fn read(&mut self) -> Result<Vec<u8>> {
+        self.inbound.recv().await.context("locator stream closed")
+    }
+    pub(crate) async fn write(&self, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= TLS_MAX_FRAME_V1,
+            "locator frame size"
+        );
+        let (done, wait) = tokio::sync::oneshot::channel();
+        self.outbound
+            .send(LocatorWrite {
+                tag: self.tag,
+                bytes: bytes.to_vec(),
+                done,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("locator owner closed"))?;
+        wait.await.context("locator write interrupted")
+    }
+}
+
+impl TlsStreamV1<'_> {
+    pub(crate) fn locator_lanes(&mut self) -> Result<Option<[LocatorLane; 2]>> {
+        if self.alpn != LOCATOR_ALPN {
+            return Ok(None);
+        }
+        self.state.check(&self.scope.control)?;
+        ensure!(
+            self.locators.is_none() && !self.native_continuous,
+            "duplicate locator attachment"
+        );
+        // One outstanding request per direction. No unbounded buffering.
+        let (tx, outbound) = tokio::sync::mpsc::channel(2);
+        let lane = |tag: u32| -> Result<_> {
+            let (send, inbound) = tokio::sync::mpsc::channel(4);
+            let mut exporter = Zeroizing::new([0; 32]);
+            let label = b"EXPORTER-novovm-locator-v1";
+            let context = tag.to_be_bytes();
+            match &self.tls {
+                tokio_rustls::TlsStream::Client(t) => {
+                    t.get_ref().1.export_keying_material(
+                        exporter.as_mut(),
+                        label,
+                        Some(&context),
+                    )?;
+                }
+                tokio_rustls::TlsStream::Server(t) => {
+                    t.get_ref().1.export_keying_material(
+                        exporter.as_mut(),
+                        label,
+                        Some(&context),
+                    )?;
+                }
+            }
+            Ok((
+                send,
+                LocatorLane {
+                    inbound,
+                    outbound: tx.clone(),
+                    tag,
+                    exporter,
+                    endpoints: (self.scope.endpoint, self.remote),
+                    initiator: (tag == 1) == self.initiator,
+                },
+            ))
+        };
+        let (first, a) = lane(1)?;
+        let (second, b) = lane(2)?;
+        self.locators = Some(LocatorIo {
+            inbound: [first, second],
+            outbound,
+        });
+        Ok(Some(if self.initiator { [a, b] } else { [b, a] }))
+    }
+}
+
 pub struct TlsWriteHalfV1<'a> {
+    outgoing: Option<tokio::sync::mpsc::Receiver<LocatorWrite>>,
     control: &'a TlsControlV1,
     state: &'a ConnectionState,
     io: WriteHalf<&'a mut TlsIo>,
     native: bool,
 }
 pub struct TlsReadHalfV1<'a> {
+    incoming: Option<[Option<tokio::sync::mpsc::Sender<Vec<u8>>>; 2]>,
     control: &'a TlsControlV1,
     state: &'a ConnectionState,
     io: ReadHalf<&'a mut TlsIo>,
@@ -929,7 +1105,8 @@ async fn read_native_frame<R: AsyncRead + Unpin>(
     control: &TlsControlV1,
     state: &ConnectionState,
     io: &mut R,
-) -> Result<Vec<u8>> {
+    negotiated: bool,
+) -> Result<(u32, Vec<u8>)> {
     state.check(control)?;
     let mut guard = FrameGuard {
         state,
@@ -948,14 +1125,26 @@ async fn read_native_frame<R: AsyncRead + Unpin>(
         deadline.into(),
         control.during(state, async {
             state.io_result(control, io.read_exact(&mut length[1..]).await)?;
-            let length = u32::from_be_bytes(length) as usize;
+            let word = u32::from_be_bytes(length);
+            let tag = word >> 30;
+            let length = (word & 0x3fff_ffff) as usize;
             ensure!(
-                length > 0 && length <= crate::novorudp::datagram::MAX_DATAGRAM_BYTES,
+                tag == 0 || (negotiated && tag <= 2),
+                "unknown native TLS stream"
+            );
+            ensure!(
+                length > 0
+                    && length
+                        <= if tag == 0 {
+                            crate::novorudp::datagram::MAX_DATAGRAM_BYTES
+                        } else {
+                            TLS_MAX_FRAME_V1
+                        },
                 "native TLS frame limit"
             );
             let mut bytes = vec![0; length];
             state.io_result(control, io.read_exact(&mut bytes).await)?;
-            Ok(bytes)
+            Ok((tag, bytes))
         }),
     )
     .await
@@ -966,6 +1155,39 @@ async fn read_native_frame<R: AsyncRead + Unpin>(
 }
 
 impl TlsWriteHalfV1<'_> {
+    pub(crate) fn poll_locator(&mut self, cx: &mut TaskContext<'_>) -> Option<LocatorWrite> {
+        match self.outgoing.as_mut()?.poll_recv(cx) {
+            Poll::Ready(packet) => packet,
+            Poll::Pending => None,
+        }
+    }
+    pub(crate) async fn write_locator(&mut self, packet: LocatorWrite) -> Result<()> {
+        ensure!(self.outgoing.is_some(), "unnegotiated directory stream");
+        if packet.done.is_closed() {
+            return Ok(());
+        }
+        let control = self.control;
+        let state = self.state;
+        let mut guard = FrameGuard {
+            state,
+            complete: false,
+        };
+        let header = ((packet.tag << 30) | packet.bytes.len() as u32).to_be_bytes();
+        tokio::time::timeout(
+            SERVICE_REQUEST_TIMEOUT,
+            control.during(state, async {
+                state.io_result(control, self.io.write_all(&header).await)?;
+                state.io_result(control, self.io.write_all(&packet.bytes).await)?;
+                state.io_result(control, self.io.flush().await)?;
+                Ok(())
+            }),
+        )
+        .await??;
+        guard.complete = true;
+        let _ = packet.done.send(());
+        Ok(())
+    }
+
     pub async fn write_frame(&mut self, bytes: &[u8]) -> Result<()> {
         if self.native {
             write_native_frame(self.control, self.state, &mut self.io, bytes).await
@@ -977,7 +1199,28 @@ impl TlsWriteHalfV1<'_> {
 impl TlsReadHalfV1<'_> {
     pub async fn read_frame(&mut self) -> Result<Vec<u8>> {
         if self.native {
-            read_native_frame(self.control, self.state, &mut self.io).await
+            loop {
+                let (tag, bytes) = read_native_frame(
+                    self.control,
+                    self.state,
+                    &mut self.io,
+                    self.incoming.is_some(),
+                )
+                .await?;
+                if tag == 0 {
+                    return Ok(bytes);
+                }
+                let slot = &mut self.incoming.as_mut().context("directory not negotiated")?
+                    [tag as usize - 1];
+                if slot
+                    .as_ref()
+                    .is_some_and(|lane| lane.try_send(bytes).is_err())
+                {
+                    // Retire only the overflowing direction. Never stall the native reader.
+                    *slot = None;
+                }
+                tokio::task::yield_now().await;
+            }
         } else {
             read_frame(self.control, self.state, &mut self.io).await
         }
@@ -1078,7 +1321,7 @@ impl TlsStreamV1<'_> {
             self.scope.endpoint,
             self.remote,
             *self.exporter,
-            BOUND_TRANSPORT_ALPN_V1,
+            self.alpn,
             self.initiator,
         )?)
     }
@@ -1105,15 +1348,21 @@ impl TlsStreamV1<'_> {
         );
         self.state.transition(&self.scope.control, None)?;
         self.native_continuous = true;
+        let (outgoing, incoming) = match self.locators.take() {
+            Some(io) => (Some(io.outbound), Some(io.inbound.map(Some))),
+            None => (None, None),
+        };
         let (read, write) = tokio::io::split(&mut self.tls);
         Ok((
             TlsWriteHalfV1 {
+                outgoing,
                 control: &self.scope.control,
                 state: &self.state,
                 io: write,
                 native: true,
             },
             TlsReadHalfV1 {
+                incoming,
                 control: &self.scope.control,
                 state: &self.state,
                 io: read,
@@ -1127,12 +1376,14 @@ impl TlsStreamV1<'_> {
         let (read, write) = tokio::io::split(&mut self.tls);
         Ok((
             TlsWriteHalfV1 {
+                outgoing: None,
                 control: &self.scope.control,
                 state: &self.state,
                 io: write,
                 native: false,
             },
             TlsReadHalfV1 {
+                incoming: None,
                 control: &self.scope.control,
                 state: &self.state,
                 io: read,

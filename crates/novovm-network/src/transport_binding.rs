@@ -25,6 +25,7 @@ use zeroize::Zeroize;
 pub mod session_clock;
 pub mod structured;
 
+pub(crate) const LOCATOR_ALPN: &[u8] = b"novovm/bound-carrier/3+locator/1";
 pub const BOUND_TRANSPORT_ALPN_V1: &[u8] = b"novovm/bound-carrier/3";
 pub const BOUND_TRANSPORT_EXPORTER_LABEL_V1: &[u8] = b"EXPORTER-NOVOVM-bound-carrier-v3";
 /// Legacy carriers use this exact context. Explicit NVMBOX05 Iroh streams append
@@ -174,7 +175,7 @@ impl VerifiedTransportBinding {
         initiator: bool,
     ) -> Result<Self> {
         let result = (|| {
-            if alpn != BOUND_TRANSPORT_ALPN_V1 || exporter == [0; 32] {
+            if (alpn != BOUND_TRANSPORT_ALPN_V1 && alpn != LOCATOR_ALPN) || exporter == [0; 32] {
                 return Err(TransportBindingErrorV1::BindingMismatch);
             }
             check_public_key(&local_endpoint)?;
@@ -190,7 +191,7 @@ impl VerifiedTransportBinding {
             let mut hash = domain_hash(b"novovm.bound-carrier.connection.v1");
             hash.update(BOUND_HANDSHAKE_VERSION_V1.to_be_bytes());
             hash.update(Sha256::digest(PURPOSE));
-            hash.update(Sha256::digest(BOUND_TRANSPORT_ALPN_V1));
+            hash.update(Sha256::digest(alpn));
             hash.update(initiator_endpoint);
             hash.update(responder_endpoint);
             hash.update(exporter);

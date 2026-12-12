@@ -147,20 +147,28 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                 (publisher, put, directory, "uca put"),
                 (reader, recover, directory, "continue"),
                 (reader, read(), directory, "driver"),
+                (reader, read(), directory, "peer"),
             ] {
                 let client = TlsScopeV1::new_continuous_v4(|| Ok(()))?;
                 let deadline = Instant::now() + Duration::from_secs(8);
+                let dial = async {
+                    let args = RelayByteStreamControlV1::new(deadline, || Ok(()))?;
+                    if matches!(expected, "peer" | "driver" | "continue") {
+                        client.open_resident_relay(owner.clone(), vec![route_config.clone()], directory.public_key().to_vec(), server.endpoint_key(), true, args).await
+                    } else {
+                        client.open_native_relay(owner.clone(), vec![route_config.clone()], directory.public_key().to_vec(), server.endpoint_key(), true, args).await
+                    }
+                };
+                let accept_relay = async {
+                    let args = RelayByteStreamControlV1::new(deadline, || Ok(()))?;
+                    if matches!(expected, "peer" | "driver" | "published") {
+                        server.open_resident_relay(directory.clone(), vec![route_config.clone()], owner.public_key().to_vec(), client.endpoint_key(), false, args).await
+                    } else {
+                        server.open_native_relay(directory.clone(), vec![route_config.clone()], owner.public_key().to_vec(), client.endpoint_key(), false, args).await
+                    }
+                };
                 let ((outgoing, outbound_relay, left), (incoming, inbound_relay, right)) =
-                    tokio::try_join!(
-                        client.open_native_relay(
-                            owner.clone(), vec![route_config.clone()], directory.public_key().to_vec(),
-                            server.endpoint_key(), true, RelayByteStreamControlV1::new(deadline, || Ok(()))?,
-                        ),
-                        server.open_native_relay(
-                            directory.clone(), vec![route_config.clone()], owner.public_key().to_vec(),
-                            client.endpoint_key(), false, RelayByteStreamControlV1::new(deadline, || Ok(()))?,
-                        )
-                    )?;
+                    tokio::try_join!(dial, accept_relay)?;
                 ensure!(outbound_relay == route_config.expected_relay_peer_id && inbound_relay == outbound_relay);
                 // While this exact identity owns a live stream, a directory
                 // redial to an alternate URL with the same relay pin must be
@@ -184,16 +192,29 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                 .err()
                 .context("directory displaced the active carrier")?;
                 ensure!(conflict.to_string().contains("reserved business carrier"));
-                if matches!(expected, "continue" | "driver") {
+                if matches!(expected, "continue" | "driver" | "peer") {
                     let (requests, pending) = mpsc::sync_channel(1);
                     let ingress = query_carrier::Ingress {
                         requests, slot: None, peers: None, uca_admission: None, uca_writer: None,
                     };
                     let (_head, finality) = tokio::sync::watch::channel(None);
-                    let recovery = RecoveryDirectory::new(vec![(position, publisher.public_key().to_vec())]);
+                    let target = if expected == "peer" {
+                        let timestamp = wall_ms()?;
+                        let direct = sign_relay_record_v1(directory, uca_node_locator_id_v2(pins, position)?,
+                            vec![novovm_network::discovery_control::native_only_query_endpoint("8.8.8.8:51011".parse()?)?],
+                            timestamp, timestamp + 30_000, 3)?;
+                        let bytes = encode_uca_node_locator_v2(&direct, pins, position)?;
+                        let mut state = store.lock().unwrap();
+                        ensure!(state.share_own_udp_locator(reader, pins, position, &bytes).is_err());
+                        state.share_own_udp_locator(directory, pins, position, &bytes)?;
+                        directory
+                    } else {
+                        publisher
+                    };
+                    let recovery = RecoveryDirectory::new(vec![(position, target.public_key().to_vec())]);
                     let phase = || TlsPhase {
                         store: store.clone(), recovery: Some(recovery.clone()),
-                        seed: Some(directory.public_key().to_vec()), publication: None,
+                        seed: (expected != "peer").then(|| directory.public_key().to_vec()), publication: None, share_udp: false,
                     };
                     tokio::time::timeout_at(deadline.into(), async {
                         let mut a = CarrierStreamV1::from(outgoing);
@@ -204,23 +225,7 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                                 &mut HandshakeReplayCacheV1::new(8), &mut |_, _| Ok(()),
                             ).await?;
                             let session = channel.session_id();
-                            if expected == "driver" {
-                                let (channel, check) = phase().exchange(
-                                    &mut a, channel, reader, pins, true, ingress.clone(), finality.clone(),
-                                ).await?;
-                                ensure!(channel.session_id() == session);
-                                // A real signed read must reach the finality owner.
-                                // Missing authority is never synthesized by this transport test.
-                                let mut check = check.context("no finality recheck")?;
-                                std::future::poll_fn(|cx| {
-                                    assert!(check.as_mut().poll(cx).is_pending());
-                                    Poll::Ready(())
-                                }).await;
-                                let read = pending.try_recv()?;
-                                ensure!(read.locator_authority);
-                                drop(read);
-                                check.await?;
-                                ensure!(recovery.authority(finality.clone())(publisher.public_key(), wall_ms()?).is_none());
+                            if expected != "continue" {
                                 return Ok::<_, anyhow::Error>(channel);
                             }
                             let (rpc, found) = begin_locator_exchange(
@@ -237,11 +242,7 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                                 &mut b, directory, reader.public_key().to_vec(), false,
                                 &mut HandshakeReplayCacheV1::new(8), &mut |_, _| Ok(()),
                             ).await?;
-                            if expected == "driver" {
-                                let (channel, check) = phase().exchange(
-                                    &mut b, channel, directory, pins, false, ingress.clone(), finality.clone(),
-                                ).await?;
-                                ensure!(check.is_none());
+                            if expected != "continue" {
                                 return Ok((channel.remote_identity_public_key().to_vec(), channel));
                             }
                             let instance = store.lock().unwrap().instance();
@@ -263,6 +264,8 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                             confirm_object_continuity_v1(&mut b, &bc, [0;16], [0;16])
                         )?;
                         let session = ac.session_id();
+                        let lanes = a.take_locator_lanes()?.zip(b.take_locator_lanes()?);
+                        ensure!(lanes.is_some() == (expected != "continue"));
                         let (mut ea, mut pa) = NativeCarrierPump::attach_continuous_v7(
                             &mut a, ac, NativeChannel::carrier_streams(),
                         )?;
@@ -291,6 +294,66 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                             }
                         };
                         tokio::try_join!(send, receive)?;
+                        if let Some(([outbound, _], [_, mut inbound])) = lanes {
+                            let (_tx, rx) = tokio::sync::watch::channel(phase());
+                            let peer = directory.public_key().to_vec();
+                            let caller_key = reader.public_key().to_vec();
+                            let request = TlsPhase::run(outbound, rx.clone(), reader, &peer,
+                                pins, true, ingress.clone(), finality.clone());
+                            let ready = std::cell::Cell::new(false);
+                            let resume = tokio::sync::Notify::new();
+                            let response = async {
+                                if expected == "peer" {
+                                    return TlsPhase::run(inbound, rx, directory, &caller_key,
+                                        pins, false, ingress.clone(), finality.clone()).await;
+                                }
+                                let channel = authenticate_structured_bound_session_observed(
+                                    &mut inbound, directory, caller_key, false,
+                                    &mut HandshakeReplayCacheV1::new(8), &mut |_, _| Ok(()),
+                                ).await?;
+                                // The client is waiting for the directory selector reply.
+                                // Do not allow that reply until native traffic gets through.
+                                ready.set(true);
+                                resume.notified().await;
+                                phase().exchange(&mut inbound, channel, directory, pins, false,
+                                    ingress.clone(), finality.clone()).await?;
+                                std::future::pending::<Result<()>>().await
+                            };
+                            tokio::pin!(request, response);
+                            let mut proof = None;
+                            let mut sent = false;
+                            let mut during_rpc = expected == "driver";
+                            let mut next = Frame::new(Kind::Data, session, lane, 2, 0, 0, vec![38; 512]);
+                            loop {
+                                if proof.is_none() {
+                                    proof = pending.try_recv().ok();
+                                }
+                                // Hold the actual finality lookup pending while the
+                                // same pumps transport a second native frame.
+                                if let Some(read) = &proof { ensure!(read.locator_authority); }
+                                if (during_rpc && ready.get()) || proof.is_some() {
+                                    if !sent { sent = ea.try_send(0, &next)?; }
+                                    let poll = eb.poll(wall_ms()?, Instant::now(), 1)?;
+                                    if let Some(data) = poll.frames.first() {
+                                        ensure!(data.frame() == &next);
+                                        if !during_rpc { break; }
+                                        ensure!(proof.is_none());
+                                        resume.notify_one();
+                                        during_rpc = false;
+                                        sent = false;
+                                        next = Frame::new(Kind::Data, session, lane, 3, 0, 0, vec![39; 512]);
+                                    }
+                                }
+                                tokio::select! {
+                                    r = &mut request => { r?; anyhow::bail!("locator client stopped"); }
+                                    r = &mut response => { r?; anyhow::bail!("locator service stopped"); }
+                                    r = pa.progress() => r?,
+                                    r = pb.progress() => r?,
+                                    _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                                }
+                            }
+                            ensure!(recovery.authority(finality.clone())(target.public_key(), wall_ms()?).is_none());
+                        }
                         Ok::<_, anyhow::Error>(())
                     }).await??;
                     left.cancel();
