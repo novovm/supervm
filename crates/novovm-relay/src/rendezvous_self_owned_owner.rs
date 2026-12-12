@@ -449,11 +449,15 @@ impl TlsListenerConfig {
 }
 
 // A cache hit can only send the existing empty path probe. It cannot admit a
-// session or replace a UCA check. Keep one actual source per configured peer.
+// session or replace a UCA check. Keep the current and preceding authenticated sources per peer.
+type ReturnSources = std::collections::BTreeMap<String, (String, SocketAddr, u64)>;
+
 #[derive(Serialize, Deserialize, Default)]
 struct AsasReturnHints {
     owner: String,
-    entries: std::collections::BTreeMap<String, (String, SocketAddr, u64)>,
+    entries: ReturnSources,
+    #[serde(default, skip_serializing_if = "ReturnSources::is_empty")]
+    previous: ReturnSources,
 }
 
 impl AsasReturnHints {
@@ -462,16 +466,60 @@ impl AsasReturnHints {
             && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(addr)
     }
 
+    fn persist(&self, path: &Path) -> Result<()> {
+        let bytes = serde_json::to_vec(self)?;
+        if path.try_exists()? {
+            save_custody(path, &bytes)
+        } else {
+            create_custody(path, &bytes)
+        }
+    }
+
+    fn restore_and_prune(
+        &mut self,
+        path: &Path,
+        owner: String,
+        peers: &std::collections::BTreeMap<String, String>,
+        now: u64,
+    ) -> Vec<SocketAddr> {
+        let before = self.entries.len() + self.previous.len();
+        let paths = self.restore(owner, peers, now);
+        if before != self.entries.len() + self.previous.len() && self.persist(path).is_err() {
+            eprintln!("ASAS stale return hints could not be removed from storage");
+        }
+        paths
+    }
+
+    fn remember(&mut self, id: &str, principal: &str, addr: SocketAddr, now: u64) -> bool {
+        if !Self::valid(addr) {
+            return false;
+        }
+        let current = (principal.to_owned(), addr, now);
+        if let Some(old) = self.entries.insert(id.to_owned(), current) {
+            if old.0 != principal {
+                self.previous.remove(id);
+            } else if old.1 != addr {
+                // Rotation must not refresh the old endpoint's observation time.
+                self.previous.insert(id.to_owned(), old);
+            }
+        }
+        true
+    }
+
     fn restore(&mut self, owner: String, peers: &std::collections::BTreeMap<String, String>, now: u64) -> Vec<SocketAddr> {
         if self.owner != owner {
             self.entries.clear();
+            self.previous.clear();
             self.owner = owner;
         }
-        self.entries.retain(|id, (principal, addr, seen)| {
-            peers.get(id) == Some(principal) && Self::valid(*addr)
-                && now.checked_sub(*seen).is_some_and(|age| age < 86_400_000)
-        });
-        let mut paths: Vec<_> = self.entries.values().map(|v| v.1).collect();
+        let mut paths = Vec::new();
+        for sources in [&mut self.entries, &mut self.previous] {
+            sources.retain(|id, (principal, addr, seen)| {
+                peers.get(id) == Some(principal) && Self::valid(*addr)
+                    && now.checked_sub(*seen).is_some_and(|age| age < 86_400_000)
+            });
+            paths.extend(sources.values().map(|v| v.1));
+        }
         paths.sort_unstable();
         paths.dedup();
         paths
@@ -991,16 +1039,11 @@ impl Owner {
             let mut hints: AsasReturnHints = read_custody(&path).ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
             let owner = novovm_network::product_overlay::peer_id_from_mldsa65_public_key_v1(self.key.public_key());
-            resume = hints.restore(owner, &allowed, now_ms()?);
+            resume = hints.restore_and_prune(&path, owner, &allowed, now_ms()?);
             driver.observe_udp_login(move |id, addr| {
                 let (Some(principal), Ok(now)) = (allowed.get(id), now_ms()) else { return };
-                if !AsasReturnHints::valid(addr) { return; }
-                hints.entries.insert(id.to_owned(), (principal.clone(), addr, now));
-                let persist = || -> Result<()> {
-                    let bytes = serde_json::to_vec(&hints)?;
-                    if path.try_exists()? { save_custody(&path, &bytes) } else { create_custody(&path, &bytes) }
-                };
-                if persist().is_err() {
+                if !hints.remember(id, principal, addr, now) { return; }
+                if hints.persist(&path).is_err() {
                     eprintln!("ASAS native route hint unavailable");
                 }
             });
@@ -1898,6 +1941,51 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0.root);
         }
     }
+    #[cfg(windows)]
+    #[test]
+    fn native_return_paths_prune_sealed_history_before_another_login() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let path = fixture.0.root.join("asas-udp-hints.sealed");
+        let mut hints = AsasReturnHints { owner: "server".into(), ..Default::default() };
+        let peers = std::collections::BTreeMap::from([("peer".into(), "user".into())]);
+        let old = "[2606:4700::1]:55497".parse()?;
+        let new = "[2606:4700::2]:55497".parse()?;
+        assert!(hints.remember("peer", "user", old, 1));
+        assert!(hints.remember("peer", "user", new, 2));
+        hints.persist(&path)?;
+        let reopen = || -> Result<AsasReturnHints> {
+            Ok(serde_json::from_slice(&read_custody(&path)?)?)
+        };
+        assert_eq!(reopen()?.restore_and_prune(&path, "server".into(), &peers, 86_400_001), [new]);
+        let mut pruned = reopen()?;
+        assert!(pruned.previous.is_empty());
+        assert_eq!(pruned.entries.len(), 1);
+        pruned.restore_and_prune(&path, "server".into(), &Default::default(), 86_400_001);
+        assert!(reopen()?.restore("server".into(), &peers, 86_400_001).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn native_return_paths_rotate_and_reopen_without_extending_old_observations() {
+        let mut hints: AsasReturnHints = serde_json::from_str(
+            r#"{"owner":"server","entries":{"peer":["user","[2606:4700::1]:55497",1]}}"#
+        ).unwrap();
+        let peers = std::collections::BTreeMap::from([("peer".into(), "user".into())]);
+        let old = "[2606:4700::1]:55497".parse().unwrap();
+        let new = "[2606:4700::2]:55497".parse().unwrap();
+        assert!(hints.remember("peer", "user", new, 100));
+        assert!(hints.remember("peer", "user", new, 101));
+        assert!(!hints.remember("peer", "user", "[fd00::1]:55497".parse().unwrap(), 102));
+        let bytes = serde_json::to_vec(&hints).unwrap();
+        let mut reopened: AsasReturnHints = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reopened.restore("server".into(), &peers, 102), [old, new]);
+        assert_eq!(reopened.restore("server".into(), &peers, 86_400_001), [new]);
+        assert!(hints.restore("server".into(), &Default::default(), 102).is_empty());
+        assert!(hints.restore("server".into(), &peers, 103).is_empty());
+        assert!(reopened.remember("peer", "user", old, 86_400_002));
+        assert!(reopened.restore("other".into(), &peers, 86_400_003).is_empty());
+    }
+
     #[test]
     fn native_return_paths_reject_retired_private_and_stale_sources() {
         let mut hints = AsasReturnHints { owner: "server".into(), ..Default::default() };

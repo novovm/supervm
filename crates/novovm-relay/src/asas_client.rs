@@ -392,6 +392,10 @@ fn direct_hint(path: &Path) -> Option<SocketAddr> {
     (addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()).then_some(addr)
 }
 
+fn preferred_direct_hint(path: &Path) -> Option<SocketAddr> {
+    direct_hint(path).or_else(|| direct_hint(&path.with_extension("previous")))
+}
+
 fn remember_direct(config: &ClientConfigV1, device: &[u8], addr: SocketAddr) {
     let Some(path) = direct_hint_path(config, device) else {
         return;
@@ -461,7 +465,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     };
     let identity = config.identity().context(ClientFailureStage::Identity)?;
     let started = Instant::now();
-    let cached = direct_hint_path(config, identity.public_key()).and_then(|p| direct_hint(&p));
+    let cached = direct_hint_path(config, identity.public_key()).and_then(|p| preferred_direct_hint(&p));
     if let Some(addr) = cached {
         match ClientOwnerV1::connect_native_transport(
             config,
@@ -481,6 +485,8 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         &identity,
                     )
                     .await?;
+                // Repair a missing primary only after the fallback passed login.
+                remember_direct(config, identity.public_key(), addr);
                 eprintln!("ASAS B transport selected: native-udp (cached authenticated route)");
                 return client.serve_stdio().await;
             }
@@ -1325,6 +1331,14 @@ mod tests {
         remember_direct(&config, &[1], old);
         assert_eq!(direct_hint(&path), Some(old));
         assert_eq!(direct_hint(&previous), Some(latest));
+        assert_eq!(preferred_direct_hint(&path), Some(old));
+        std::fs::remove_file(&path)?;
+        assert_eq!(preferred_direct_hint(&path), Some(latest));
+        std::fs::write(&path, "truncated")?;
+        assert_eq!(preferred_direct_hint(&path), Some(latest));
+        assert_eq!(direct_hint(&path), None);
+        remember_direct(&config, &[1], latest);
+        assert_eq!(direct_hint(&path), Some(latest));
         std::fs::remove_file(previous)?;
         std::fs::remove_file(path)?;
         std::fs::remove_dir(dir)?;
