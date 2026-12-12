@@ -1068,17 +1068,39 @@ pub(super) async fn serve(
 }
 
 pub(super) async fn serve_with_uca(
-    mut stream: CarrierStreamV1<'_>,
+    stream: CarrierStreamV1<'_>,
     identity: TransportIdentity,
     pins: Pins,
     store: Arc<Mutex<RendezvousStoreV1>>,
     authority: Option<&UcaLocatorAuthorityV2>,
 ) -> Result<()> {
+    serve_directory_stream(
+        stream,
+        identity,
+        pins,
+        store,
+        authority,
+        ServicePeerPolicyV1::AnyAuthenticated,
+    )
+    .await
+}
+
+/// A dedicated point-to-point carrier must pin the expected requesting
+/// device. This policy only restricts admission. Locator writes still pass
+/// through the same domain and current UCA authority checks.
+async fn serve_directory_stream(
+    mut stream: CarrierStreamV1<'_>,
+    identity: TransportIdentity,
+    pins: Pins,
+    store: Arc<Mutex<RendezvousStoreV1>>,
+    authority: Option<&UcaLocatorAuthorityV2>,
+    policy: ServicePeerPolicyV1<'_>,
+) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(8), async {
         let (mut channel, _) = authenticate_structured_service_client_observed(
             &mut stream,
             &identity,
-            ServicePeerPolicyV1::AnyAuthenticated,
+            policy,
             &mut HandshakeReplayCacheV1::new(8),
             &mut |_, _| Ok(()),
         )

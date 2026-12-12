@@ -102,7 +102,14 @@ fn transport_key(text: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-fn validate_relay(config: &ProductRelayClientConfigV1) -> Result<()> {
+/// A directory RPC consumes its TLS stream on CLOSE. It may only dial a
+/// separately trusted relay outside the *entire* business failover set.
+/// Check the relay pin even across different WSS aliases, before registration
+/// can replace the resident device connection at the daemon.
+pub(super) fn validate_relay(
+    config: &ProductRelayClientConfigV1,
+    reserved: &[ProductRelayClientConfigV1],
+) -> Result<()> {
     let endpoint = url::Url::parse(&config.endpoint).context("invalid native TLS relay URL")?;
     ensure!(
         endpoint.scheme() == "wss"
@@ -118,7 +125,50 @@ fn validate_relay(config: &ProductRelayClientConfigV1) -> Result<()> {
             ),
         "native relay requires approved WSS port 443, a pinned relay identity and production TLS trust"
     );
+    for owner in reserved {
+        let business = url::Url::parse(&owner.endpoint)?;
+        ensure!(
+            owner.expected_relay_peer_id != config.expected_relay_peer_id
+                && (endpoint.origin() != business.origin() || endpoint.path() != business.path()),
+            "directory relay conflicts with a reserved business carrier"
+        );
+    }
     Ok(())
+}
+
+/// Both roles use the same authorized opener. None is the resident object
+/// owner. A directory call needs its own pretrusted route and may never fall
+/// through to a business relay, even while that relay appears idle.
+pub(super) struct PinnedRoutes<'a> {
+    pub(super) scope: &'a TlsScopeV1,
+    pub(super) business: &'a [ProductRelayClientConfigV1],
+    pub(super) directory: Option<&'a ProductRelayClientConfigV1>,
+}
+
+impl<'a> PinnedRoutes<'a> {
+    pub(super) async fn open(
+        self,
+        identity: TransportIdentity,
+        key: Vec<u8>,
+        tls_key: [u8; 32],
+        initiator: bool,
+        control: RelayByteStreamControlV1,
+    ) -> Result<(
+        novovm_network::tls_transport::TlsStreamV1<'a>,
+        String,
+        novovm_network::duplex::byte_stream::RelayByteStreamCompletionV1,
+    )> {
+        let candidates = match self.directory {
+            Some(route) => {
+                validate_relay(route, self.business)?;
+                vec![route.clone()]
+            }
+            None => self.business.to_vec(),
+        };
+        self.scope
+            .open_native_relay(identity, candidates, key, tls_key, initiator, control)
+            .await
+    }
 }
 
 impl Config {
@@ -143,7 +193,7 @@ impl Config {
             "native TLS relay allowlist is empty"
         );
         for relay in &mut self.relays {
-            validate_relay(relay)?;
+            validate_relay(relay, &[])?;
             if let ProductRelayTlsTrustV1::ExplicitCa { certificate_path } = &mut relay.tls_trust {
                 *certificate_path = base.join(&*certificate_path);
             }
@@ -280,17 +330,13 @@ impl Carrier {
                             Ok(())
                         }
                     })?;
-                    let (stream, _, _) = self
-                        .scope
-                        .open_native_relay(
-                            identity.clone(),
-                            self.relays.clone(),
-                            key.clone(),
-                            peer.tls_key,
-                            initiator,
-                            control,
-                        )
-                        .await?;
+                    let (stream, _, _) = PinnedRoutes {
+                        scope: &self.scope,
+                        business: &self.relays,
+                        directory: None,
+                    }
+                    .open(identity.clone(), key.clone(), peer.tls_key, initiator, control)
+                    .await?;
                     let mut stream = CarrierStreamV1::from(stream);
                     let channel = authenticate_structured_bound_session_observed(
                         &mut stream,
@@ -399,17 +445,17 @@ mod tests {
             read_timeout_ms: 1000,
             tls_trust: ProductRelayTlsTrustV1::NativeWebPki,
         };
-        assert!(validate_relay(&relay).is_ok());
+        assert!(validate_relay(&relay, &[]).is_ok());
         for endpoint in [
             "ws://relay.example:443",
             "wss://relay.example:8443",
             "wss://user@relay.example",
         ] {
             relay.endpoint = endpoint.into();
-            assert!(validate_relay(&relay).is_err());
+            assert!(validate_relay(&relay, &[]).is_err());
         }
         relay.endpoint = "wss://relay.example".into();
         relay.tls_trust = ProductRelayTlsTrustV1::NodeKeyBoundEncrypted;
-        assert!(validate_relay(&relay).is_err());
+        assert!(validate_relay(&relay, &[]).is_err());
     }
 }

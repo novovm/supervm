@@ -110,6 +110,7 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
             for (owner, exchange, directory_pin, expected) in [
                 (publisher, publish, directory, "published"),
                 (reader, read(), publisher, "wrong pin"),
+                (reader, read(), directory, "wrong client"),
                 (reader, read(), directory, "read back"),
             ] {
                 let client = TlsScopeV1::new_continuous_v4(|| Ok(()))?;
@@ -126,6 +127,28 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                         )
                     )?;
                 ensure!(outbound_relay == route_config.expected_relay_peer_id && inbound_relay == outbound_relay);
+                // While this exact identity owns a live stream, a directory
+                // redial to an alternate URL with the same relay pin must be
+                // rejected locally, before it can evict the owner. The signed
+                // exchange below then proves the first stream still works.
+                let mut alias = route_config.clone();
+                alias.endpoint = "wss://alias.invalid:443/directory".to_owned();
+                let conflict = native_tls::PinnedRoutes {
+                    scope: &client,
+                    business: std::slice::from_ref(&route_config),
+                    directory: Some(&alias),
+                }
+                .open(
+                    owner.clone(),
+                    directory.public_key().to_vec(),
+                    server.endpoint_key(),
+                    true,
+                    RelayByteStreamControlV1::new(deadline, || Ok(()))?,
+                )
+                .await
+                .err()
+                .context("directory displaced the active carrier")?;
+                ensure!(conflict.to_string().contains("reserved business carrier"));
                 let send = async {
                     exchange_on_carrier(
                         outgoing.into(),
@@ -145,7 +168,16 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                 let receive = async {
                     let mut stream = CarrierStreamV1::from(incoming);
                     ensure!(stream.read_frame().await? == DISCOVERY_ENTRY);
-                    serve(stream, directory.clone(), pins, store.clone()).await
+                    let caller = if expected == "wrong client" { publisher } else { owner };
+                    serve_directory_stream(
+                        stream,
+                        directory.clone(),
+                        pins,
+                        store.clone(),
+                        None,
+                        ServicePeerPolicyV1::Pinned(&[caller.public_key().to_vec()]),
+                    )
+                    .await
                 };
                 // A rejected pin can leave the other side waiting for Finished.
                 // Cancel its RPC immediately, without relying on a relay EOF.
@@ -153,14 +185,17 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                     tokio::try_join!(send, receive)
                 })
                 .await?;
-                if expected == "wrong pin" {
+                if matches!(expected, "wrong pin" | "wrong client") {
                     let error = pair.expect_err("TLS trust cannot replace the directory key");
                     // Either endpoint may detect the mismatched transcript first.
+                    let reason = if expected == "wrong client" {
+                        "service client not permitted"
+                    } else {
+                        "bound transport context does not match the authenticated carrier and pinned identities"
+                    };
                     ensure!(
-                        error.chain().any(|cause| cause.to_string().contains(
-                            "bound transport context does not match the authenticated carrier and pinned identities"
-                        )),
-                        "wrong pin failure: {error:#}"
+                        error.chain().any(|cause| cause.to_string().contains(reason)),
+                        "{expected} failure: {error:#}"
                     );
                     left.cancel();
                     right.cancel();
@@ -183,6 +218,31 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("loopback relay panicked"))??;
     result
+}
+
+#[test]
+fn directory_tls_rejects_active_and_failover_relay_aliases_before_dial() -> Result<()> {
+    use novovm_network::duplex::product_relay_client::{
+        ProductRelayClientConfigV1, ProductRelayTlsTrustV1,
+    };
+    let route = |host: &str, pin: &str| ProductRelayClientConfigV1 {
+        endpoint: format!("wss://{host}:443/relay"),
+        expected_relay_peer_id: pin.into(),
+        tls_trust: ProductRelayTlsTrustV1::NativeWebPki,
+        connect_timeout_ms: 1000,
+        read_timeout_ms: 1000,
+    };
+    let business = [route("a.example", "primary"), route("b.example", "backup")];
+    for reserved in &business {
+        let alias = route("alias.example", &reserved.expected_relay_peer_id);
+        let mut same_entry = route("unused.example", "different-pin");
+        same_entry.endpoint = reserved.endpoint.replace(":443/", "/") + "?directory";
+        for candidate in [reserved, &alias, &same_entry] {
+            let error = native_tls::validate_relay(candidate, &business).unwrap_err();
+            ensure!(error.to_string().contains("reserved business carrier"));
+        }
+    }
+    native_tls::validate_relay(&route("directory.example", "independent"), &business)
 }
 
 #[test]
