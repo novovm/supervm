@@ -11,6 +11,19 @@ Source base 0fc6ecc3. This worktree must not be deployed or used to initialize a
 - This is a per-transition preview, not a multi-row registration executor. Registering two rows from one snapshot must never result in two separately accepted roots. The native ordered batch must serialize the counters and check all reservations against its overlay.
 - The private program refuses direct transfer binding, direct balance reads, direct spend queries and legacy UCA spend admission. The V14 program still requires historical semantics. The private transaction intake remains closed.
 
+## Recovery handoff
+
+For each ordered genesis or enrollment output, the preview takes an IssueOutput
+pair of PrivateNovOutputV1 and its exact recovery_ciphertext. The same recovery
+length and digest check as NVNPAY applies before staging. H1 carries no output.
+Pass each pair to local wallet recovery in the verified chain and signing domain.
+Never manufacture an NVNPAY transaction or synthetic input for issuance.
+
+Only the recovery digest is stored in the native note leaf. The caller must
+retain the original encrypted bodies for the authenticated archive. No archive
+is published by this preview. A matching digest alone does not verify encryption,
+UCA32 recipient ownership, amount openings, finality, or unspent status.
+
 ## Required before any genesis proposal
 
 1. Agree whether the replacement chain starts from scratch or carries forward existing rights. A fresh allocation does not preserve H17 assets, numbers or device authorizations automatically. Never run two redeemable supplies. Preserve all historical evidence and rollback material.

@@ -12,7 +12,7 @@ use novovm_protocol::{
         enrollment_amounts, founder_genesis_enrollment_amounts, EnrollmentFeeSource,
         GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS, UCA_FEE_ATOMS,
     },
-    private_nov::{private_note_state_key_v1, PrivateNovOutputV1},
+    private_nov::{check_private_nov_recovery_v1, private_note_state_key_v1, PrivateNovOutputV1},
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -87,9 +87,17 @@ pub struct Domain {
     pub treasury_binding: NodeHash,
 }
 
+/// Issuance does not have a payment input. Require the same detached recovery
+/// bytes that a private payment would supply, without inventing a spend.
+/// The authenticated archive must retain these bodies before publication.
+pub struct IssueOutput {
+    pub output: PrivateNovOutputV1,
+    pub recovery_ciphertext: Vec<u8>,
+}
+
 pub enum Issue {
     /// Ordered founder and treasury notes. Only against the empty tree.
-    Genesis([PrivateNovOutputV1; 2]),
+    Genesis([IssueOutput; 2]),
     /// Bind already issued founder note, never issue it again.
     Founder {
         request: NodeHash,
@@ -99,7 +107,7 @@ pub enum Issue {
     Reward {
         request: NodeHash,
         binding: NodeHash,
-        outputs: [PrivateNovOutputV1; 2],
+        outputs: [IssueOutput; 2],
     },
 }
 
@@ -230,10 +238,13 @@ impl Domain {
         }
         if let Some(pair) = outputs {
             ensure!(
-                pair[0].recovery_ciphertext_digest != pair[1].recovery_ciphertext_digest,
+                pair[0].output.recovery_ciphertext_digest
+                    != pair[1].output.recovery_ciphertext_digest,
                 "duplicate recovery envelope"
             );
-            for (out, amount) in pair.into_iter().zip(amounts) {
+            for (item, amount) in pair.into_iter().zip(amounts) {
+                let out = item.output;
+                check_private_nov_recovery_v1(&out, &item.recovery_ciphertext)?;
                 ensure!(
                     amount > 0 && out.recovery_ciphertext_digest != [0; 32],
                     "empty issuance"
@@ -295,10 +306,18 @@ mod tests {
             st.root()
         }
     }
-    fn output(i: u8) -> PrivateNovOutputV1 {
-        PrivateNovOutputV1 {
-            note_commitment: Sha256::digest([0, i]).into(),
-            recovery_ciphertext_digest: Sha256::digest([1, i]).into(),
+    fn output(i: u8) -> IssueOutput {
+        let recovery_ciphertext = vec![1, i];
+        IssueOutput {
+            output: PrivateNovOutputV1 {
+                note_commitment: Sha256::digest([0, i]).into(),
+                recovery_ciphertext_digest: Sha256::new()
+                    .chain_update(b"NOVOVM/private-recovery/v1\0")
+                    .chain_update(&recovery_ciphertext)
+                    .finalize()
+                    .into(),
+            },
+            recovery_ciphertext,
         }
     }
     fn domain() -> Domain {
@@ -353,7 +372,12 @@ mod tests {
         let d = domain();
         let genesis = || Issue::Genesis([output(1), output(2)]);
         assert!(d
-            .preview(&t, empty_root(), 0, Issue::Genesis([output(1); 2]))
+            .preview(&t, empty_root(), 0, Issue::Genesis([output(1), output(1)]))
+            .is_err());
+        let mut missing = output(2);
+        missing.recovery_ciphertext.clear();
+        assert!(d
+            .preview(&t, empty_root(), 0, Issue::Genesis([output(1), missing]))
             .is_err());
         let (g, st) = d.plan(&t, empty_root(), 0, genesis())?;
         assert_eq!(g.issued_atoms, INITIAL_SUPPLY_ATOMS);
@@ -373,13 +397,21 @@ mod tests {
             outputs[1] = output(1);
         }
         assert!(d.preview(&t, r1, 2, bad).is_err());
+        let mut swapped = reward(5, 6, 3);
+        if let Issue::Reward {
+            outputs: [a, b], ..
+        } = &mut swapped
+        {
+            std::mem::swap(&mut a.recovery_ciphertext, &mut b.recovery_ciphertext);
+        }
+        assert!(d.preview(&t, r1, 2, swapped).is_err());
         let (p, st) = d.plan(&t, r1, 2, reward(5, 6, 3))?;
         assert_eq!(p.issued_atoms, INITIAL_SUPPLY_ATOMS + 50 * UCA_FEE_ATOMS);
         assert_eq!(p.identity_fees_atoms, UCA_FEE_ATOMS);
         let parent = t.retain(st);
         let t = Tree(t.0.clone());
         for i in 1..=4 {
-            let out = output(i);
+            let out = output(i).output;
             let k = private_note_state_key_v1(d.chain, &d.signing_domain, &out.note_commitment)?;
             assert_eq!(
                 read_state_value(&t, parent, &k)?,

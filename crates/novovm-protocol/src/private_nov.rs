@@ -7,6 +7,7 @@ use thiserror::Error;
 use crate::{native_query::AccountId, uca_spend::AssetSpendIntentV3};
 
 mod transaction;
+pub use transaction::check_recovery as check_private_nov_recovery_v1;
 pub use transaction::PrivateNovTransactionV1;
 
 pub const NOV_VIEWING_KEY_CONTEXT_V2: &[u8] = b"NOVOVM/asset/NOV-viewing-key/v2";

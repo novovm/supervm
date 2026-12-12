@@ -611,6 +611,9 @@ mod tests {
                     (path[1].bit as u8, path[1].sibling),
                 ];
                 assert!(rootward.0 < leafward.0);
+                // An undersized profile must never silently truncate an authenticated branch.
+                let (_, short) = read_state_value_with_path(&nodes, root, &key)?;
+                assert!(pad_proof_path(short, 1).is_err());
                 let proof = pad_proof_path(path, 3)?;
                 let slots: Vec<_> = proof
                     .iter()
