@@ -6,7 +6,8 @@ import time
 from hashlib import sha256
 from pathlib import Path
 
-from preflight_isolated_peers import check as check_peers
+if __name__ != "_lab_embedded":
+    from preflight_isolated_peers import check as check_peers
 
 SUITES = {
     "AONK1302": (5, "NOVOVM/asset/NOV-note-delegated-spend/k13-uca32-offline/v2"),
@@ -47,7 +48,7 @@ def program_pin():
     return sha256(b"".join(line + b"\n" for line in raw.splitlines())).hexdigest()
 
 
-def review(raw_plan, external_pin, peers, exports, now):
+def review(raw_plan, external_pin, peers, exports, now, *, compiled_program=None):
     digest(external_pin)
     require(sha256(raw_plan).hexdigest() == external_pin)
     plan = parse(raw_plan)
@@ -63,7 +64,7 @@ def review(raw_plan, external_pin, peers, exports, now):
     require((common["depth"], common["context"]) == SUITES[common["frame"]])
     for name in SHARED:
         digest(common[name])
-    require(common["program"] == program_pin())
+    require(common["program"] == (compiled_program if compiled_program is not None else program_pin()))
     check_peers(peers, common["peers"], plan["lab_subnet"])
     seats = plan["seats"]
     require(type(seats) is list and len(seats) == len(exports) == 4)

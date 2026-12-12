@@ -172,7 +172,7 @@ fn read_statement(node: &Path, session: &Path, id: [u8; 32], party: usize) -> Re
             .map_err(|_| "invalid committee verification key")?;
     }
     let peers = read_private(&node.join("peers.txt"), 1024)?;
-    #[cfg(feature = "unsigned-review")]
+    #[cfg(all(feature = "unsigned-review", not(feature = "lab-review")))]
     local_only(&peers)?;
     let mut program = Sha256::new();
     for line in MANIFEST.lines() {
@@ -381,7 +381,7 @@ fn unsigned_scope(node: &Path, session: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "unsigned-review")]
+#[cfg(all(feature = "unsigned-review", not(feature = "lab-review")))]
 fn local_only(peers: &[u8]) -> Result<()> {
     let mut ports = std::collections::BTreeSet::new();
     for line in std::str::from_utf8(peers)?.split_terminator('\n') {
@@ -400,16 +400,66 @@ fn local_only(peers: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// Embed the same offline cross-inventory checker. No mutable script
+// search path and no run-time dependency on a Python package directory.
+#[cfg(feature = "lab-review")]
+fn lab_preflight(node: &Path, session: &Path, party: usize) -> Result<[u8; 32]> {
+    use novovm_protocol::private_nov_k13 as suite;
+    let id = session.file_name().ok_or("session name")?;
+    let supplied = std::env::args_os().nth(4).ok_or("missing lab pin")?;
+    decode_id(supplied.to_str().ok_or("invalid lab pin")?)?;
+    let mut exe = Sha256::new();
+    std::io::copy(&mut File::open("/proc/self/exe")?, &mut exe)?;
+    let mut program = Sha256::new();
+    for line in MANIFEST.lines() {
+        program.update(line.as_bytes());
+        program.update(b"\n");
+    }
+    let script = concat!(
+        "__name__='_lab_embedded'\n",
+        include_str!("../../mpc/preflight_isolated_peers.py"),
+        "\ncheck_peers=check\n",
+        include_str!("../../mpc/preflight_rep4_inventory.py"),
+        "\n",
+        include_str!("../../mpc/lab_scope.py")
+    );
+    let out = Command::new("/usr/bin/python3")
+        .env_clear()
+        .args(["-I", "-S", "-B", "-c", script])
+        .arg(node)
+        .arg(id)
+        .arg(supplied)
+        .arg(party.to_string())
+        .arg(std::str::from_utf8(suite::FRAME)?)
+        .arg(suite::MAX_PATH_DEPTH.to_string())
+        .arg(std::str::from_utf8(suite::SPEND_CONTEXT)?)
+        .arg(format!("{:x}", program.finalize()))
+        .arg(format!("{:x}", exe.finalize()))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Err("independent lab approval or inventory rejected".into());
+    }
+    decode_id(std::str::from_utf8(&out.stdout)?.trim_end())
+}
+
 pub fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().ok_or("missing qualify or verify mode")?;
-    #[cfg(feature = "unsigned-review")]
+    #[cfg(feature = "lab-review")]
+    if mode != "inspect-lab" && mode != "review-lab" {
+        return Err("lab-only unsigned inspection or review required".into());
+    }
+    #[cfg(all(feature = "unsigned-review", not(feature = "lab-review")))]
     if mode != "inspect-local" && mode != "review-local" {
         return Err("only unsigned local inspection or review allowed".into());
     }
     let node = PathBuf::from(args.next().ok_or("missing private node directory")?);
     let id = args.next().ok_or("missing session identifier")?;
     let id = id.to_str().ok_or("invalid session identifier")?;
+    #[cfg(feature = "lab-review")]
+    let _ = args.next().ok_or("missing approved plan digest")?;
     if args.next().is_some() {
         return Err("unexpected commands or arguments".into());
     }
@@ -429,6 +479,8 @@ pub fn run() -> Result<()> {
     private_dir(&session)?;
     #[cfg(feature = "unsigned-review")]
     unsigned_scope(&node, &session)?;
+    #[cfg(feature = "lab-review")]
+    lab_preflight(&node, &session, party)?;
     let statement = read_statement(&node, &session, session_id, party)?;
     #[cfg(feature = "unsigned-review")]
     {
@@ -436,7 +488,7 @@ pub fn run() -> Result<()> {
             return Err("unsigned review requires U32Q".into());
         }
         verify_package(&node)?;
-        if mode == "inspect-local" {
+        if mode == "inspect-local" || mode == "inspect-lab" {
             println!("review_pins_only=true packet_checked=false mpc=false admission=false");
             return Ok(());
         }
@@ -579,6 +631,25 @@ fn run_arithmetic(node: &Path, session: &Path, party: usize, statement: &Stateme
             .with_extension("approval"),
         (2 * APPROVAL_WORDS * 22) as u64,
     )?;
+    #[cfg(feature = "lab-review")]
+    {
+        let approved = lab_preflight(node, session, party)?;
+        if Sha256::digest(&*approval)[..] != approved {
+            return Err("unapproved lab witness".into());
+        }
+        let sid = decode_id(
+            session
+                .file_name()
+                .and_then(|v| v.to_str())
+                .ok_or("invalid session")?,
+        )?;
+        let fresh = read_statement(node, session, sid, party)?;
+        if fresh.digest != statement.digest || fresh.pinned != statement.pinned {
+            return Err("review changed during preflight".into());
+        }
+        check_packet_if_uca32(node, session, &fresh)?;
+        verify_package(node)?;
+    }
     let scratch = stage_input(session, party, statement, &state, &proposal, &approval)?;
     drop(approval);
     drop(state);

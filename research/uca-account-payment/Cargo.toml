@@ -9,6 +9,7 @@ publish = false
 [features]
 default = []
 unsigned-review = []
+lab-review = ["unsigned-review"]
 k13-uca32-six-research = ["novovm-protocol/k13-uca32-six-research"]
 
 [dependencies]
