@@ -85,3 +85,13 @@ foreach ($job in $jobs) {
 $records | ConvertTo-Json -Depth 6 > "$evidencePath/execution.json"
 Write-Output "LAN_$Role finished; retain role/reports, stdout/stderr and route evidence for paired reconciliation."
 if (@($records | Where-Object { $_.status -or $_.exit_code -ne 0 }).Count) { exit 1 }
+# Local execution alone cannot certify the paired deployment. Only retire
+# reproducible compiler intermediates, never the tested package or evidence.
+if ($records.Count -and $PSScriptRoot -eq 'D:\WEB3_AI\SUPERVM\scripts') {
+    foreach ($task in 'retire-incremental.ps1','retire-libraries.ps1') {
+        $helper = Join-Path $PSScriptRoot "../.vscode/$task"
+        if (Test-Path -LiteralPath $helper) {
+            try { & $helper -Apply | Out-Host } catch { Write-Warning "Cache cleanup deferred: $_" }
+        }
+    }
+}

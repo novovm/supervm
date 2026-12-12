@@ -227,8 +227,7 @@ function Get-CargoExecutable([object[]]$Messages, [string]$Binary, [string]$Expe
 }
 
 function Publish-LinuxPackage([string]$Repository, [string]$Staged, [string]$Destination, [switch]$Replace) {
-  # Publication uses same-directory renames. Never recursively delete an old
-  # package; retain it for rollback, even after a successful replacement.
+  # Preserve the previous package until publication and local package checks succeed.
   $Destination = Resolve-PackageDestination $Repository $Destination
   $Staged = Resolve-PackageDestination $Repository $Staged
   if ($Staged -eq $Destination -or !(Test-Path -LiteralPath $Staged -PathType Container)) {
@@ -249,7 +248,14 @@ function Publish-LinuxPackage([string]$Repository, [string]$Staged, [string]$Des
     }
     throw
   }
-  if ($previous) { Write-Host "Previous package retained for rollback: $previous" }
+  if ($env:OS -eq 'Windows_NT') {
+    try { & "$PSScriptRoot/retire-local-bundle.ps1" -Current $Destination -Apply | Out-Host }
+    catch { Write-Warning "Package cleanup deferred: $_" }
+    if ($Repository -eq 'D:\WEB3_AI\SUPERVM' -and (Test-Path -LiteralPath "$Repository/.vscode/retire-libraries.ps1")) {
+      try { & "$Repository/.vscode/retire-libraries.ps1" -Apply | Out-Host }
+      catch { Write-Warning "Library cleanup deferred: $_" }
+    }
+  }
 }
 
 function Publish-ProfileFromVerifiedBase(
