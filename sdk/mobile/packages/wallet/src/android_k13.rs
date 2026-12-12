@@ -173,13 +173,24 @@ fn bytes32(s: &[u8]) -> Result<[u8; 32]> {
 
 // No chain authority. Ephemeral keys and an isolated Patricia parent are
 // confined to this opt-in on-device interoperability check.
-fn export(dir: &Path, amount: u128) -> Result<(Vec<u8>, Vec<u8>)> {
+#[cfg(feature = "k13-android-profile")]
+#[path = "k13_profile.rs"]
+pub(crate) mod profile;
+fn export(
+    _dir: &Path,
+    amount: u128,
+    #[cfg(feature = "k13-android-profile")] crypto: &AoemCrypto,
+    #[cfg(feature = "k13-android-profile")] prover: &mut NovPaymentProofSession,
+) -> Result<(Vec<u8>, Vec<u8>)> {
     ensure!(
         (50..=50000).contains(&amount),
         "amount outside test fee range"
     );
     let charge = amount / 50;
-    let crypto = runtime(dir)?;
+    #[cfg(not(feature = "k13-android-profile"))]
+    let crypto = runtime(_dir)?;
+    #[cfg(feature = "k13-android-profile")]
+    let prep = std::time::Instant::now();
     let signer = crypto.mldsa(AoemMldsaParameterSet::MlDsa65)?;
     let payer = Wallet::generate(&signer, false)?;
     let recipient = Wallet::generate(&signer, true)?;
@@ -282,9 +293,15 @@ fn export(dir: &Path, amount: u128) -> Result<(Vec<u8>, Vec<u8>)> {
         nullifier_seed: &spent_seed,
         state_path: &input_path,
     };
+    #[cfg(not(feature = "k13-android-profile"))]
     let mut prover = crypto.open_offline_k13_wallet_proof()?;
+    #[cfg(feature = "k13-android-profile")]
+    profile::record("wallet_prep_us", prep);
     let tx = export_k13_offline_payment(
+        #[cfg(not(feature = "k13-android-profile"))]
         &mut prover,
+        #[cfg(feature = "k13-android-profile")]
+        prover,
         K13OfflinePayment {
             public,
             intent: &intent,
@@ -295,9 +312,13 @@ fn export(dir: &Path, amount: u128) -> Result<(Vec<u8>, Vec<u8>)> {
         },
         1024 * 1024,
         |key, domain, message| {
+            #[cfg(feature = "k13-android-profile")]
+            let start = std::time::Instant::now();
             let signature =
                 Zeroizing::new(signer.sign(key, &one_time.expanded_secret_key, message, domain)?);
 
+            #[cfg(feature = "k13-android-profile")]
+            profile::record("sign_us", start);
             Ok(signature.as_slice().try_into()?)
         },
     )?;
@@ -326,6 +347,9 @@ pub extern "system" fn Java_org_novovm_wallet_WalletSdk_exportK13OfflineCheck(
     let result =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<jobjectArray> {
             let dir: String = env.get_string(&directory)?.into();
+            #[cfg(feature = "k13-android-profile")]
+            let (tx, policy) = profile::submit(dir, amount)?;
+            #[cfg(not(feature = "k13-android-profile"))]
             let (tx, policy) = std::thread::Builder::new()
                 .stack_size(32 * 1024 * 1024)
                 .spawn(move || export(Path::new(&dir), amount.try_into()?))?
@@ -352,6 +376,9 @@ pub extern "system" fn Java_org_novovm_wallet_WalletSdk_exportK13OfflineCheck(
 
 fn runtime(dir: &Path) -> Result<AoemCrypto> {
     let library = dir.join("libaoem_ffi.so");
+    #[cfg(feature="k13-android-profile")]
+    let checksum = bytes32(b"ee6cdf95f6a38d3ccd0108777e3458f6770ec789e2074c7d3d21d96cbeee2dce")?;
+    #[cfg(not(feature="k13-android-profile"))]
     let checksum = bytes32(b"d76500ec128fd752837b2b6ab1866c4feac435c0567e36414f40f58441f206ce")?;
     let params = dir.join("params/pasta-ipa-k13.params");
     ensure!(

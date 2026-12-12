@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [features]
+k13-android-profile = ['k13-android-offline','dep:libloading']
 k13-android-offline = ['dep:novovm-aoem-crypto','dep:sha2','dep:postcard']
 native-client = ["dep:novovm-node", "dep:novovm-wallet-cold"]
 
@@ -13,6 +14,7 @@ native-client = ["dep:novovm-node", "dep:novovm-wallet-cold"]
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
+libloading = {version='0.8.9', optional=true}
 novovm-aoem-crypto = { path = '../crypto', optional = true }
 sha2 = { version = '0.10', optional = true }
 postcard = { version = '1', optional = true, features = ['alloc'] }

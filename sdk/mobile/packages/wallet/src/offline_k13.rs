@@ -57,6 +57,8 @@ pub fn export_k13_offline_payment(
         public_key: payment.one_time_public_key,
         signature: &signature,
     };
+    #[cfg(all(target_os = "android", feature = "k13-android-profile", not(test)))]
+    let t = std::time::Instant::now();
     let proof = prover.prove_k13_offline(
         &payment.public,
         payment.fee,
@@ -64,7 +66,11 @@ pub fn export_k13_offline_payment(
         payment.witness,
         payment.input,
     )?;
-    Ok(PrivateNovTransactionV1 {
+    #[cfg(all(target_os = "android", feature = "k13-android-profile", not(test)))]
+    crate::android_k13::profile::record("prover_call_us", t);
+    #[cfg(all(target_os = "android", feature = "k13-android-profile", not(test)))]
+    let enc = std::time::Instant::now();
+    let bytes = PrivateNovTransactionV1 {
         public: payment.public,
         recovery_ciphertexts: payment
             .witness
@@ -74,5 +80,8 @@ pub fn export_k13_offline_payment(
             .collect(),
         proof: &proof,
     }
-    .encode(max_bytes)?)
+    .encode(max_bytes)?;
+    #[cfg(all(target_os = "android", feature = "k13-android-profile", not(test)))]
+    crate::android_k13::profile::record("encode_us", enc);
+    Ok(bytes)
 }

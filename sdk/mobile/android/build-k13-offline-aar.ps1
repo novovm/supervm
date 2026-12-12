@@ -1,26 +1,31 @@
 # Isolated Wallet variant only. Never replace the UCA runtime or publish as release.
-param([Parameter(Mandatory)][string]$Runtime,[Parameter(Mandatory)][string]$Params,[Parameter(Mandatory)][string]$OutDir)
+param([Parameter(Mandatory)][string]$Runtime,[Parameter(Mandatory)][string]$Params,[Parameter(Mandatory)][string]$OutDir,[switch]$ProfileK13)
 $ErrorActionPreference="Stop"
 $PSNativeCommandUseErrorActionPreference=$true
 $root=Split-Path $PSScriptRoot
-if((Get-FileHash $Runtime).Hash -ne 'd76500ec128fd752837b2b6ab1866c4feac435c0567e36414f40f58441f206ce' -or
+$feature='k13-android-offline'
+$pin='d76500ec128fd752837b2b6ab1866c4feac435c0567e36414f40f58441f206ce'
+if($ProfileK13){$feature='k13-android-profile';$pin='ee6cdf95f6a38d3ccd0108777e3458f6770ec789e2074c7d3d21d96cbeee2dce'}
+if((Get-FileHash $Runtime).Hash -ne $pin -or
    (Get-FileHash $Params).Hash -ne '76ebe6b75b5281cb1dcc2eb04888968573758672b521522f62abedf6366bb876'){throw 'Unexpected K13 runtime or parameters'}
 $stage=Join-Path $OutDir ([guid]::NewGuid().ToString('N'))
 $aar="$stage/aar"
 $assets="$aar/assets/nov-k13-offline"
 foreach($dir in @("$assets/params","$aar/jni/arm64-v8a","$stage/classes")){[void][IO.Directory]::CreateDirectory($dir)}
 if(!$env:CARGO_TARGET_DIR){$env:CARGO_TARGET_DIR="$OutDir/target"}
-cargo +1.100.1 rustc --offline --locked --manifest-path "$root/Cargo.toml" --release --target aarch64-linux-android -p novovm-wallet --features k13-android-offline --lib --crate-type cdylib
+cargo +1.100.1 rustc --offline --locked --manifest-path "$root/Cargo.toml" --release --target aarch64-linux-android -p novovm-wallet --features $feature --lib --crate-type cdylib
 Copy-Item "$env:CARGO_TARGET_DIR/aarch64-linux-android/release/libnovovm_wallet.so" "$aar/jni/arm64-v8a/"
 Copy-Item $Runtime "$assets/libaoem_ffi.so"
 Copy-Item $Params "$assets/params/pasta-ipa-k13.params"
 $source=Get-Content "$root/packages/wallet/android/org/novovm/wallet/WalletSdk.java" -Raw
 $methods=Get-Content "$root/packages/wallet/android-k13/methods.java.inc" -Raw
+if($ProfileK13){$methods+="`n    public static native String lastK13Profile();`n"}
 $source.Insert($source.LastIndexOf('}'),$methods) | Set-Content "$stage/WalletSdk.java" -Encoding utf8NoBOM
 javac --release 8 -Xlint:-options -d "$stage/classes" "$stage/WalletSdk.java"
 jar --create --file "$aar/classes.jar" -C "$stage/classes" .
 '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.novovm.wallet"><uses-sdk android:minSdkVersion="24"/></manifest>' | Set-Content "$aar/AndroidManifest.xml"
 '-keep class org.novovm.wallet.WalletSdk { *; }' | Set-Content "$aar/proguard.txt"
 $dest="$OutDir/novovm-wallet-k13-offline-arm64.aar"
+if($ProfileK13){$dest="$OutDir/novovm-wallet-k13-profile-arm64.aar"}
 jar --create --no-manifest --file $dest -C $aar .
 Get-FileHash $dest
