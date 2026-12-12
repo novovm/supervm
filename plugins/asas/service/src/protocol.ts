@@ -16,6 +16,20 @@ export const TokenCounts = z.object({ input: z.number().int().nonnegative().safe
   cacheRead: z.number().int().nonnegative().safe(), cacheWrite: z.number().int().nonnegative().safe() }).strict();
 export type TokenCounts = z.infer<typeof TokenCounts>;
 // This is B's allocation, never the A account's plan or another B's usage.
+const ShareWindow = z.object({
+  usedPercent: z.number().min(0).max(100), resetsAt: z.string().datetime(),
+}).strict();
+export const AcodeShare = z.object({
+  observedAt: z.string().datetime(), session: ShareWindow, week: ShareWindow,
+}).strict();
+const periodActivity = z.object({tokens: z.number().int().nonnegative().safe(), resetsAt: z.string().datetime(),
+  usedPercent: z.number().min(0).max(100).nullable()}).strict().nullable();
+export const AcodeActivity = z.object({session: periodActivity, week: periodActivity, verifiedUltra: z.boolean()}).strict();
+const budgetCount = z.number().int().nonnegative().safe();
+export const UltraBudget = z.object({totalLimit:budgetCount,outputLimit:budgetCount,outputUsed:budgetCount.nullable()}).strict();
+export type UltraBudget = z.infer<typeof UltraBudget>;
+export type AcodeActivity = z.infer<typeof AcodeActivity>;
+export type AcodeShare = z.infer<typeof AcodeShare>;
 export const OwnQuota = z.object({ engine: z.literal('claude'), unit: z.literal('tokens'), cycleId: z.string().uuid().nullable(),
   limitTokens: z.number().int().nonnegative().safe().nullable(), usedTokens: z.number().int().nonnegative().safe(),
   remainingTokens: z.number().int().nonnegative().safe().nullable(), activeTasks: z.number().int().nonnegative(),
@@ -36,7 +50,7 @@ export const SkillEntry = z.object({ skillId: sha256, sha256, name: z.string().m
 export const SkillListResult = z.object({ owner: SkillOwner, skills: z.array(SkillEntry).max(16), offset: z.number().int().min(0).max(64), total: z.number().int().min(0).max(64), nextOffset: z.number().int().min(0).max(64).nullable() }).strict();
 export const SkillReadResult = z.object({ owner: SkillOwner, skill: SkillEntry, resource: z.string().min(1).max(2000), resourceSha256: sha256,
   text: z.string().max(65536), resources: z.array(z.object({ path: z.string().min(1).max(2000), sha256, bytes: z.number().int().min(0).max(65536) }).strict()).max(64) }).strict();
-export const ToolName = z.enum(['workspace_list', 'file_read', 'file_patch', 'text_search', 'ide_execute', 'command_run', 'skills_list', 'skills_read', 'user_question']);
+export const ToolName = z.enum(['workspace_list', 'file_read', 'file_patch', 'text_search', 'ide_execute', 'command_run', 'skills_list', 'skills_read', 'user_question', 'file_delete']);
 export const ClaudeQuestions = z.array(z.object({ question: z.string().min(1).max(4000), header: z.string().min(1).max(120),
   options: z.array(z.object({ label: z.string().min(1).max(500), description: z.string().max(2000) })).min(2).max(4),
   multiSelect: z.boolean(),
@@ -75,12 +89,12 @@ export type ClaudeAgentDefinition = z.infer<typeof ClaudeAgentDefinitions>[numbe
 export const ToolCapability = z.object({ version: z.literal(1), tools: z.array(ToolName).min(1).max(32)
   .refine(names => new Set(names).size === names.length, 'Duplicate tool capability') }).strict();
 export type ToolCapability = z.infer<typeof ToolCapability>;
-export const TOOL_CAPABILITY: ToolCapability = { version: 1, tools: ToolName.options.filter(name => name !== 'user_question') };
+export const TOOL_CAPABILITY: ToolCapability = { version: 1, tools: ToolName.options.filter(name => name !== 'user_question' && name !== 'file_delete') };
 export const ReasoningEffort = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-export const EnginePermissionMode = z.enum(['default', 'auto']);
+export const EnginePermissionMode = z.enum(['default', 'auto', 'acceptEdits']);
 export const ModelControls = z.object({
   efforts: z.array(ReasoningEffort).max(8), defaultEffort: ReasoningEffort.optional(),
-  permissionModes: z.array(EnginePermissionMode).max(2),
+  permissionModes: z.array(EnginePermissionMode).max(3),
 }).strict().refine(value => !value.defaultEffort || value.efforts.includes(value.defaultEffort), 'Invalid default effort');
 export type ModelControls = z.infer<typeof ModelControls>;
 export const ProviderRateLimits = z.object({ status: z.enum(['available', 'unknown', 'not_shared']),
@@ -127,11 +141,11 @@ const TaskBody = z.object({
   prompt: z.string().min(1).max(250000), model: z.string().min(1).max(200),
   mode: z.enum(['develop', 'plan']), context: z.string().max(250000).optional(), toolContract: ToolCapability.optional(), workerNodeId: NodeId.optional(),
   reasoningEffort: ReasoningEffort.optional(), enginePermissionMode: EnginePermissionMode.optional(),
-  claudeSubagents: z.literal(1).optional(),
+  ultracode: z.boolean().optional(), claudeSubagents: z.literal(1).optional(),
   claudeAgents: ClaudeAgentDefinitions.optional(),
 }).strict();
 export const TaskInput = TaskBody.extend({ attachments: ClaudeAttachments.optional() }).strict()
-  .refine(task => task.engine === 'claude' || !task.attachments && !task.claudeAgents, 'Attachments and agent definitions require Claude Code');
+  .refine(task => task.engine === 'claude' || task.ultracode === undefined && !task.attachments && !task.claudeAgents, 'Attachments and agent definitions require Claude Code');
 export type TaskInput = z.infer<typeof TaskInput>;
 export const ToolResult = z.object({ callId: id, ok: z.boolean(), output: z.string().max(240000) }).strict();
 export type ToolResult = z.infer<typeof ToolResult>;
@@ -166,6 +180,7 @@ export const ToolShapes = {
   workspace_list: { path: z.string().max(2000).default('.') },
   file_read: { path: z.string().min(1).max(2000), offset: z.number().int().min(0).max(2000000).default(0), limit: z.number().int().min(1).max(100000).default(20000) },
   file_patch: { path: z.string().min(1).max(2000), expectedSha256: z.string().regex(/^[a-f0-9]{64}$/), before: z.string().max(100000), after: z.string().max(100000) },
+  file_delete: { path: z.string().min(1).max(2000).refine(value => !value.includes('\0')), expectedSha256: sha256 },
   text_search: { text: z.string().min(1).max(1000), path: z.string().max(2000).default('.') },
   ide_execute: { request: z.record(z.string(), z.unknown()) },
   command_run: { command: z.string().min(1).max(2000).refine(value => !value.includes('\0')), args: z.array(z.string().max(16000).refine(value => !value.includes('\0'))).max(128).default([]),
@@ -174,11 +189,13 @@ export const ToolShapes = {
   skills_read: { owner: SkillOwner, skillId: sha256, sha256, resource: z.string().min(1).max(2000).default('SKILL.md') },
   user_question: { questions: ClaudeQuestions },
 };
+export const HashableFileRead = { ...ToolShapes.file_read, hashOnly: z.literal(true).optional() };
 type ToolPolicy = { description: string; permission: 'project.read' | 'project.write' | 'host.execute' | 'host.ide'; planAllowed: boolean; exclusive: boolean; responseTimeoutMs: number };
 export const TOOL_POLICIES = {
   workspace_list: { description: 'List bounded non-secret project entries.', permission: 'project.read', planAllowed: true, exclusive: false, responseTimeoutMs: 300000 },
   file_read: { description: 'Read bounded UTF-8 text with its SHA-256 for subsequent exact patches.', permission: 'project.read', planAllowed: true, exclusive: false, responseTimeoutMs: 300000 },
   file_patch: { description: 'Apply one exact patch only after B approval, unchanged expectedSha256 and project writer lock.', permission: 'project.write', planAllowed: false, exclusive: true, responseTimeoutMs: 300000 },
+  file_delete: { description: 'Delete one regular project file after verifying its current SHA-256 and the session edit permission on the project owner. Directories and recursive deletion are unsupported.', permission: 'project.write', planAllowed: false, exclusive: true, responseTimeoutMs: 300000 },
   text_search: { description: 'Search bounded project text without reading protected paths.', permission: 'project.read', planAllowed: true, exclusive: false, responseTimeoutMs: 300000 },
   ide_execute: { description: 'Invoke a B VS Code host schema; B approval and existing IDE permissions remain authoritative.', permission: 'host.ide', planAllowed: false, exclusive: true, responseTimeoutMs: 300000 },
   command_run: { description: 'Run an approved argv command on B for terminal, build, test or Git. No implicit shell, stdin or background session. Returns exitCode, signal, stdout, stderr and truncation. Ordinary B user authority, NOT a filesystem sandbox. Maximum 120 seconds; timeout/cancellation stops the owned process group and does not roll back effects.', permission: 'host.execute', planAllowed: false, exclusive: true, responseTimeoutMs: 300000 },
@@ -198,7 +215,7 @@ export function toolDescription(name: z.infer<typeof ToolName>): string {
 }
 export function parseTool(name: string, args: unknown): Record<string, unknown> {
   const key = ToolName.parse(name);
-  return z.object(ToolShapes[key]).strict().parse(args);
+  return z.object(key === 'file_read' ? HashableFileRead : ToolShapes[key]).strict().parse(args);
 }
 export function endpoint(value: string): URL {
   const url = new URL(value);

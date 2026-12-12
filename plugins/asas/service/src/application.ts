@@ -12,7 +12,7 @@ export class Application {
     if (!peers.length || new Set(peers.map(peer => peer.id)).size !== peers.length || peers.some(peer =>
       !peer.id || !peer.projects.length || peer.projects.some(project => !/^[a-f0-9]{64}$/.test(project)))) throw Error('Invalid peer grants');
     if (!Object.keys(engines).length || Object.entries(engines).some(([name, engine]) => !['codex', 'claude'].includes(name)
-      || !engine?.models.length || engine.models.some(model => !model.trim() || model.length > 200))) throw Error('Explicit engine/model allowlists required');
+      || !engine || !engine.offered && !engine.models.length || engine.models.some(model => !model.trim() || model.length > 200))) throw Error('Explicit engine/model allowlists required');
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const lockPath = path.join(directory, 'owner.lock');
     const lock = await open(lockPath, 'wx', 0o600).catch(() => { throw Error('ASAS directory locked; inspect the owning process before recovery'); });
@@ -29,7 +29,7 @@ export class Application {
   health() { return { version: VERSION, toolContract: TOOL_CAPABILITY, engines: Object.fromEntries(Object.entries(this.engines).map(([name, value]) =>
     [name, { models: value!.models, inferenceVerified: false }])), remoteRouteReady: false,
     ...(this.engines.claude ? { claudeLifecycleHooks: 1, claudeLifecycleEvents: 3, claudeModelHookConditions: 1, claudeUserQuestions: 1,
-      claudeSkillModelHooks: 1, claudeAttachments: 1, claudeSubagents: 1,
+      claudeSkillModelHooks: 1, claudeAttachments: 1, claudeSubagents: 1, claudeFileDelete: 1,
       claudeAgentToolPolicy: 1, claudeAgentModelSelection: 1, claudeSessionModelSelection: 1 } : {}) }; }
   // Only an authenticated transport owner may resolve this local principal.
   async dispatch(peerId: string, operation: string, input: any, nodeId?: string): Promise<unknown> {
@@ -43,20 +43,42 @@ export class Application {
       for (const [name, engine] of Object.entries(this.engines)) {
         if (!engine?.controls) continue;
         try {
-          const metadata = engine.controls.snapshot ? engine.controls.snapshot() : await engine.controls();
+          // A reconnect can display the previous catalog while the provider
+          // refreshes. Explicit selection and task admission still await live controls.
+          const display = name === 'claude' && engine.offered && input?.subscribeChanges === 1 &&
+            input.claudeSelection === undefined ? engine.controls.snapshot?.() : undefined;
+          if (engine.offered) health.engines[name]!.models = display ? Object.keys(display.models) : await engine.offered();
+          const metadata = display ?? (!engine.offered && engine.controls.snapshot ? engine.controls.snapshot() : await engine.controls());
           // The provider catalog used for actual turns owns the control list.
           // Enrichment from app-server is optional and can refresh independently.
           const admission = await engine.admissionControls?.();
           const controls = admission ? { ...metadata, ...admission } : metadata;
-          if (controls) Object.assign(health.engines[name]!, { controls: EngineControls.parse(controls) });
+          if (controls) {
+            const verified = EngineControls.parse(controls);
+            // Earlier clients strictly validate the original two-value enum.
+            if (input?.acceptEditsCapability !== 1) for (const model of Object.values(verified.models))
+              model.permissionModes = model.permissionModes.filter(mode => mode !== 'acceptEdits');
+            Object.assign(health.engines[name]!, { controls: verified });
+          }
         }
         catch { /* Unknown controls must not prevent ordinary shared programming. */ }
       }
-      return { ...health, peerId: peer.id, projects: peer.projects, ownUsage: ownUsage(), ...(peer.nodeId ? { workerNodeId: peer.nodeId } : {}) };
+      const engine = this.engines.claude;
+      let selection;
+      if (input?.claudeSelection !== undefined) {
+        const { projectId, sessionId, model, effort, ultracode } = input.claudeSelection;
+        if (ultracode !== undefined && typeof ultracode !== 'boolean') throw Error('Invalid ultracode setting');
+        if (!engine?.confirm || !peer.projects.includes(projectId) || !id.safeParse(sessionId).success ||
+            !health.engines.claude?.models.includes(model)) throw Error('403 unauthorized selection');
+        const allowed = (await engine.controls?.())?.models[model]?.efforts;
+        if (effort != null && !allowed?.includes(effort)) throw Error('403 unsupported effort');
+        selection = { projectId, sessionId, ...await engine.confirm(model, effort ?? undefined, ultracode) };
+      }
+      return { ...health, ...(engine?.confirm ? { claudeSelectionVersion: 1 } : {}), ...(selection ? { claudeSelection: selection } : {}), peerId: peer.id, projects: peer.projects, ownUsage: ownUsage(), ultraBudget: this.broker.meter.ultraBudget(peer.id, peer.nodeId), acodeActivity: this.broker.meter.activity(peer.id, peer.nodeId), acodeShare: this.broker.meter.share(peer.id, peer.nodeId), ...(peer.nodeId ? { workerNodeId: peer.nodeId } : {}) };
     }
     if (operation === 'submit') { const task = await this.broker.submit(peer, input); return { id: task.id, status: task.status }; }
     const taskId = id.parse(input?.taskId);
-    if (operation === 'events') return { ...await this.broker.events(peer, taskId, input.after, input.waitMs), ownUsage: ownUsage() };
+    if (operation === 'events') return { ...await this.broker.events(peer, taskId, input.after, input.waitMs), ownUsage: ownUsage(), ultraBudget: this.broker.meter.ultraBudget(peer.id, peer.nodeId), acodeActivity: this.broker.meter.activity(peer.id, peer.nodeId), acodeShare: this.broker.meter.share(peer.id, peer.nodeId) };
     if (operation === 'result') { await this.broker.result(peer, taskId, input.result); return { accepted: true }; }
     if (operation === 'cancel') { await this.broker.cancel(peer, taskId); return { cancelRequested: true }; }
     throw Error('400 unknown application operation');

@@ -9,6 +9,7 @@ use novovm_exec::{
 use novovm_network::product_overlay::{
     TransportIdentity, TransportSignatureProvider, TransportVerifier,
 };
+#[cfg(not(windows))]
 use sha2::{Digest, Sha256};
 use std::{io::Read, path::Path, sync::Arc};
 
@@ -66,8 +67,61 @@ pub fn from_mldsa(runtime: MldsaRuntime, key: PurposeKeyMaterialV3) -> Result<Tr
     }))
 }
 
-fn library_digest(path: &Path) -> Result<String> {
+// Stream the entire pinned artifact on every open. CNG avoids hashing a large
+// library in unoptimized Rust on internal Windows desktop builds.
+#[cfg(windows)]
+pub(crate) fn pinned_file_digest(path: &Path, max: u64) -> Result<String> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
+        BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE,
+    };
+    struct Hash(BCRYPT_HASH_HANDLE);
+    impl Drop for Hash {
+        fn drop(&mut self) {
+            // SAFETY: only a successfully created, uniquely owned CNG hash.
+            unsafe { BCryptDestroyHash(self.0) };
+        }
+    }
     let mut file = std::fs::File::open(path)?;
+    ensure!(file.metadata()?.len() <= max, "pinned file bound");
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: the provider manages its object buffer. No key for SHA-256.
+    let status = unsafe {
+        BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut raw, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0)
+    };
+    ensure!(status >= 0 && !raw.is_null(), "CNG SHA-256 unavailable");
+    let hash = Hash(raw);
+    let mut bytes = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut bytes)?;
+        if n == 0 {
+            break;
+        }
+        // SAFETY: n is bounded by the live 64 KiB buffer.
+        let status = unsafe { BCryptHashData(hash.0, bytes.as_ptr(), n as u32, 0) };
+        ensure!(status >= 0, "CNG SHA-256 update failed");
+    }
+    let mut digest = [0u8; 32];
+    // SAFETY: SHA-256 writes exactly 32 bytes to this exclusive buffer.
+    let status = unsafe { BCryptFinishHash(hash.0, digest.as_mut_ptr(), 32, 0) };
+    ensure!(status >= 0, "CNG SHA-256 finish failed");
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn pinned_digest_matches_portable_sha256() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let path = std::env::current_exe()?;
+    assert!(pinned_file_digest(&path, 1).is_err());
+    assert_eq!(pinned_file_digest(&path, u64::MAX)?, format!("{:x}", Sha256::digest(std::fs::read(path)?)));
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn pinned_file_digest(path: &Path, max: u64) -> Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    ensure!(file.metadata()?.len() <= max, "pinned file bound");
     let mut hash = Sha256::new();
     let mut bytes = [0; 64 * 1024];
     loop {
@@ -99,13 +153,13 @@ pub(crate) fn load_qualified_runtime(
     );
     let library = library.canonicalize()?;
     ensure!(
-        library_digest(&library)? == sha256,
+        pinned_file_digest(&library, u64::MAX)? == sha256,
         "AOEM SHA-256 mismatch before load"
     );
     let facade = AoemExecFacade::open(&library, Default::default())?;
     let runtime = facade.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
     ensure!(
-        library_digest(&library)? == sha256,
+        pinned_file_digest(&library, u64::MAX)? == sha256,
         "AOEM changed during identity qualification"
     );
     Ok((facade, runtime))

@@ -20,6 +20,14 @@ pub(crate) struct ReadRoute {
 }
 
 impl ReadRoute {
+    pub(crate) fn pinned_validator(record: &PeerSignedRelayRecordV1) -> Result<Self> {
+        Ok(Self {
+            address: IrohServiceEndpointV1::from_record(record)?.address,
+            relay_only: None,
+            expires_at_ms: record.expires_at_ms,
+        })
+    }
+
     pub(super) fn new(record: &PeerSignedRelayRecordV1, profile: &Profile) -> Result<Self> {
         let mut address = IrohServiceEndpointV1::from_record(record)?.address;
         let relay_only = if profile

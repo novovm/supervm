@@ -228,6 +228,36 @@ impl RpcLifecycle {
         self.answer_native_query(query, now)
     }
 
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn handle_uca_carrier_command(
+        &mut self,
+        request: crate::native_pipeline::service::network::UcaCarrierCommand,
+        now: Instant,
+    ) -> Result<()> {
+        use crate::native_pipeline::service::network::{uca_carrier_may_submit, UcaCarrierOutcome};
+        if request.reply.is_closed() {
+            return Ok(());
+        }
+        let outcome = if self.node.bootstrap_limited() || self.node.controller.is_recovering()
+            || self.projection_error.is_some()
+        {
+            UcaCarrierOutcome::Unavailable
+        } else {
+            let status = self.answer_native_query(&request.query, now)?;
+            if request.submit && uca_carrier_may_submit(&status) {
+                if self.node.controller.try_queue_uca_carrier_input(request.signed)? {
+                    UcaCarrierOutcome::DeliveryOnly
+                } else {
+                    UcaCarrierOutcome::Busy
+                }
+            } else {
+                UcaCarrierOutcome::Status(Box::new(status))
+            }
+        };
+        let _ = request.reply.send(outcome);
+        Ok(())
+    }
+
     fn answer_native_query(&mut self, query: &Query, now: Instant) -> Result<Answer> {
         Ok(if *query == Query::Status {
             Answer::Status(self.native_status())

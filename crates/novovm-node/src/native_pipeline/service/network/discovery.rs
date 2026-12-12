@@ -24,6 +24,8 @@ mod dial_tests;
 #[cfg(test)]
 pub(in crate::native_pipeline::service) use dial_tests::assert_resident_uca_publication;
 mod join;
+mod recovery;
+pub(super) use recovery::RecoveryDirectory;
 pub(super) use join::chain_sync::uca_network_admission::{AdmissionEvidence, NetworkUcaAdmission};
 #[cfg(test)]
 pub(in crate::native_pipeline::service) use join::validated_uca_node_locator;
@@ -42,7 +44,7 @@ pub use join::{
     run_installed_public_read_snapshot, run_installed_uca_application,
     run_installed_uca_registration, serve_installed_public_read_snapshot,
     serve_installed_read_snapshot, sync_installed_chain, sync_installed_chain_with_identity,
-    sync_installed_state, sync_installed_state_with_identity, uca_number_proof,
+    sync_installed_state, sync_installed_state_from_validator, sync_installed_state_with_identity, uca_number_proof,
     verify_installed_receipt_proof, verify_installed_registration_evidence,
     verify_installed_uca_authority, verify_installed_uca_execution,
     verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
@@ -140,11 +142,13 @@ struct PublicReadPublication {
 
 #[derive(Clone)]
 struct LocalLocators {
+    provider: Option<ProofPositionV2>,
     ordinary: Vec<u8>,
     read_service: Option<PublicReadPublication>,
 }
 
 struct LocalUcaLocator {
+    share_udp: bool,
     address: ProofPositionV2,
     pending: Option<Pin<Box<dyn Future<Output = Result<PublicReadPublication>>>>>,
     authorized: Option<PublicReadPublication>,
@@ -155,15 +159,20 @@ enum Exchange {
     Publisher(LocalLocators),
     PublicReader(PublicReadPublication),
     UcaPublisher {
+        share_udp: bool,
         address: ProofPositionV2,
         publication: PublicReadPublication,
     },
     UcaReader { address: ProofPositionV2, after: [u8; 32] },
+    ObservationReader,
+    RecoveryReader(Vec<(ProofPositionV2, Vec<u8>)>),
     Reader { sample_until: Option<Instant> },
 }
 
 pub(super) struct Discovery<'a> {
-    scope: &'a IrohScopeV1,
+    tls_updates: std::collections::BTreeMap<Vec<u8>, tokio::sync::watch::Sender<TlsPhase>>,
+    scope: Option<&'a IrohScopeV1>,
+    resources: Arc<ServiceConcurrencyV1>,
     identity: TransportIdentity,
     keys: Vec<Vec<u8>>,
     pins: Pins,
@@ -178,10 +187,25 @@ pub(super) struct Discovery<'a> {
     lookup_turn: usize,
     cache_path: PathBuf,
     cached: Vec<PeerSignedRelayRecordV1>,
+    recovery: Option<recovery::RecoveryPoll<'a>>,
 }
 impl<'a> Discovery<'a> {
+    #[cfg(test)]
     pub(super) fn new(
         scope: &'a IrohScopeV1,
+        config: &Config,
+        identity: &TransportIdentity,
+        keys: &[Vec<u8>],
+        pins: Pins,
+        failures: Arc<NetworkFailures>,
+    ) -> Result<Self> {
+        let resources = scope.service_concurrency().unwrap_or_else(ServiceConcurrencyV1::from_host);
+        Self::with_owner(Some(scope), resources, config, identity, keys, pins, failures)
+    }
+
+    pub(super) fn with_owner(
+        scope: Option<&'a IrohScopeV1>,
+        resources: Arc<ServiceConcurrencyV1>,
         config: &Config,
         identity: &TransportIdentity,
         keys: &[Vec<u8>],
@@ -207,8 +231,9 @@ impl<'a> Discovery<'a> {
                     == cached.len(),
             "bounded unique discovery bootstrap checkpoint"
         );
-        let resources = scope.service_concurrency().unwrap_or_else(ServiceConcurrencyV1::from_host);
         Ok(Self {
+            tls_updates: Default::default(),
+            resources: resources.clone(),
             scope,
             identity: identity.clone(),
             keys: keys.to_vec(),
@@ -222,6 +247,7 @@ impl<'a> Discovery<'a> {
             local: None,
             uca: config.publication_uca(pins.2)?.map(|address| -> Result<_> {
                 Ok(LocalUcaLocator {
+                    share_udp: false,
                     address,
                     pending: None,
                     authorized: None,
@@ -250,8 +276,28 @@ impl<'a> Discovery<'a> {
             lookup_turn: 0,
             cache_path,
             cached,
+            recovery: None,
         })
     }
+    pub(super) fn subscribe_tls(&mut self, key: &[u8]) -> tokio::sync::watch::Receiver<TlsPhase> {
+        let (tx, rx) = tokio::sync::watch::channel(self.tls_phase(key));
+        self.tls_updates.insert(key.to_vec(), tx);
+        rx
+    }
+
+    pub(super) fn tls_phase(&self, peer: &[u8]) -> TlsPhase {
+        TlsPhase {
+            store: self.store.clone(),
+            recovery: self.recovery.as_ref().map(recovery::RecoveryPoll::directory),
+            seed: self.seeds.iter().find(|seed| seed.key.as_deref() == Some(peer))
+                .and_then(|seed| seed.key.clone()),
+            share_udp: self.uca.as_ref().is_some_and(|u| u.share_udp),
+            publication: self.uca.as_ref().and_then(|u| {
+                u.authorized.clone().map(|record| (u.address, record))
+            }),
+        }
+    }
+
     pub(super) fn instance(&self) -> Result<[u8; 32]> {
         Ok(self
             .store
@@ -268,7 +314,7 @@ impl<'a> Discovery<'a> {
         self.store = Arc::new(Mutex::new(RendezvousStoreV1::with_service_resources(
             rand::random(),
             now + Duration::from_secs(120),
-            self.scope.service_concurrency().unwrap_or_else(ServiceConcurrencyV1::from_host),
+            self.resources.clone(),
         )?));
         self.rotate_at = now + Duration::from_secs(100);
         self.local = None;
@@ -291,10 +337,35 @@ impl<'a> Discovery<'a> {
         }
     }
 
+    // With Iroh disabled publish only fresh public evidence from the existing
+    // listener. Keep the ordinary sequence file and the same finality gate.
+    pub(super) fn authorize_native_only(
+        &mut self, queries: &query_carrier::Ingress, witness: QualifiedNativeEndpoint,
+        sequence: u64, issued: u64, share: bool, sequence_path: PathBuf,
+    ) {
+        let Some(uca) = &mut self.uca else { return };
+        uca.authorized = None;
+        uca.share_udp = share;
+        let (identity, pins, address, queries) =
+            (self.identity.clone(), self.pins, uca.address, queries.clone());
+        uca.pending = Some(Box::pin(async move {
+            authorize_locator_device(queries, pins, address, identity.public_key().to_vec()).await?;
+            let expiry = witness.expires_at_ms.min(issued.saturating_add(120_000));
+            ensure!(wall_ms()? < expiry, "native observation expired during authorization");
+            let endpoint = novovm_network::discovery_control::native_only_query_endpoint(witness.address)?;
+            let sign = |kind: &str| sign_relay_record_v1(&identity, kind, vec![endpoint.clone()], issued, expiry, sequence);
+            let record = sign(&uca_node_locator_id_v2(pins, address)?)?;
+            let bytes = encode_uca_node_locator_v2(&record, pins, address)?;
+            publish(&sequence_path, &sign(&native_locator_id_v1(pins))?)?;
+            Ok(PublicReadPublication { sequence, expires_at_ms: expiry, bytes })
+        }));
+    }
+
     pub(super) fn authorize_local_uca(
         &mut self,
         ordinary: &PeerSignedRelayRecordV1,
         queries: &query_carrier::Ingress,
+        qualified: Option<QualifiedNativeEndpoint>,
     ) {
         let Some(uca) = &mut self.uca else {
             return;
@@ -304,6 +375,7 @@ impl<'a> Discovery<'a> {
         }
         uca.authorized = None;
         let address = uca.address;
+        uca.share_udp = self.local.as_ref().is_some_and(|l| l.provider == Some(address));
         let ordinary = ordinary.clone();
         let pins = self.pins;
         let identity = self.identity.clone();
@@ -313,7 +385,7 @@ impl<'a> Discovery<'a> {
         uca.pending = Some(Box::pin(async move {
             authorize_locator_device(queries, pins, address, identity.public_key().to_vec()).await?;
             let record = join::sign_uca_node_coordinates(
-                &identity, uca_node_locator_id_v2(pins, address)?, &ordinary,
+                &identity, uca_node_locator_id_v2(pins, address)?, &ordinary, qualified, wall_ms()?,
             )?;
             Ok(PublicReadPublication {
                 sequence: record.sequence,
@@ -327,6 +399,7 @@ impl<'a> Discovery<'a> {
         &mut self,
         record: &PeerSignedRelayRecordV1,
         read_service: Option<&PeerSignedRelayRecordV1>,
+        provider: Option<ProofPositionV2>,
         now: Instant,
     ) -> Result<()> {
         let public = read_service
@@ -346,6 +419,7 @@ impl<'a> Discovery<'a> {
             })
             .transpose()?;
         self.local = Some(LocalLocators {
+            provider,
             ordinary: encode_node_locator_v1(record, self.pins)?,
             read_service: public,
         });
@@ -443,12 +517,57 @@ impl<'a> Discovery<'a> {
         }
         Ok(())
     }
+    pub(super) fn enable_recovery(
+        &mut self,
+        directory: RecoveryDirectory,
+        reader: query_carrier::Ingress,
+        finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+        interval: Duration,
+    ) {
+        self.recovery = Some(recovery::RecoveryPoll::new(directory, reader, finality, interval));
+    }
+
     pub(super) fn maintain(
         &mut self,
         now: Instant,
         wall: u64,
     ) -> Result<Vec<PeerSignedRelayRecordV1>> {
-        let Some(local) = self.local.clone() else {
+        self.tls_updates.retain(|_, tx| tx.receiver_count() > 0);
+        for (key, tx) in &self.tls_updates {
+            let old = tx.borrow();
+            let pinned = self.seeds.iter().any(|seed| seed.key.as_deref() == Some(key.as_slice()));
+            if !Arc::ptr_eq(&old.store, &self.store) || pinned != old.seed.is_some()
+                || old.publication.as_ref().map(|(_, p)| p.sequence)
+                    != self.uca.as_ref().and_then(|u| u.authorized.as_ref()).map(|p| p.sequence)
+            {
+                drop(old);
+                tx.send_replace(self.tls_phase(key));
+            }
+        }
+        if let Some(recovery) = &mut self.recovery {
+            recovery.maintain(
+                &mut self.seeds, self.scope, &self.identity, self.pins, &self.failures, now, wall,
+            );
+        }
+        if self.scope.is_none() {
+            // Only the original signed bootstrap pin may authorize disclosure.
+            // No cached address, relay identity or third-party hint grants this.
+            for seed in &mut self.seeds {
+                if seed.book.is_none() && now >= seed.next {
+                    seed.next = now + Duration::from_secs(10);
+                    if let Ok(record) = read_document::<PeerSignedRelayRecordV1>(&seed.path) {
+                        if record.issued_at_ms <= wall {
+                            if let Err(error) = Self::update_seed(
+                                seed, &record, self.pins, &self.identity, record.issued_at_ms,
+                            ) {
+                                self.failures.record("tls_directory_pin", None, &error);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some((scope, local)) = self.scope.zip(self.local.clone()) else {
             return Ok(Vec::new());
         };
         if now >= self.publish_at {
@@ -473,13 +592,11 @@ impl<'a> Discovery<'a> {
                 if let Some(read) = &local.read_service {
                     let ttl = read.expires_at_ms.saturating_sub(wall).min(30_000);
                     if ttl > 0 {
-                        if let Err(error) = store.put_public_read_locator_v1(
-                            self.identity.public_key(),
-                            read.sequence,
-                            Duration::from_millis(ttl),
-                            read.bytes.clone(),
-                            Instant::now(),
-                        ) {
+                        let result = store.put_public_read_locator_v1(
+                            self.identity.public_key(), read.sequence, Duration::from_millis(ttl),
+                            read.bytes.clone(), Instant::now(),
+                        );
+                        if let Err(error) = result {
                             self.failures.record(
                                 "discovery_local_read_publication",
                                 None,
@@ -504,11 +621,15 @@ impl<'a> Discovery<'a> {
                     if let Some(candidate) = seed.dial_candidate(wall)? {
                         seed.uca_sequence = Some(publication.sequence);
                         seed.uca_job = Some(Box::pin(query(
-                            self.scope,
+                            scope,
                             self.identity.clone(),
                             candidate,
                             self.pins,
-                            Exchange::UcaPublisher { address, publication: publication.clone() },
+                            Exchange::UcaPublisher {
+                                address,
+                                publication: publication.clone(),
+                                share_udp: local.provider == Some(address),
+                            },
                             Vec::new(),
                             self.failures.clone(),
                         )));
@@ -572,7 +693,7 @@ impl<'a> Discovery<'a> {
             let identity = self.identity.clone();
             let pins = self.pins;
             let own = Exchange::Publisher(local.clone());
-            let scope = self.scope;
+
             let count = self.keys.len().min(28);
             let lookups = (0..count)
                 .map(|i| self.keys[(self.lookup_turn + i) % self.keys.len()].clone())
@@ -609,12 +730,27 @@ impl<'a> Discovery<'a> {
     }
     pub(super) fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Vec<PeerSignedRelayRecordV1> {
         let mut records = Vec::new();
+        if let Some(recovery) = &mut self.recovery {
+            recovery.poll(cx);
+        }
         if let Some(uca) = &mut self.uca {
             if let Some(pending) = &mut uca.pending {
                 if let Poll::Ready(result) = pending.as_mut().poll(cx) {
                     uca.pending = None;
                     match result {
-                        Ok(publication) => uca.authorized = Some(publication),
+                        Ok(publication) => {
+                            if uca.share_udp {
+                                let result = self.store.lock()
+                                    .map_err(|_| anyhow::anyhow!("directory store poisoned"))
+                                    .and_then(|mut store| store.share_own_udp_locator(
+                                        &self.identity, self.pins, uca.address, &publication.bytes,
+                                    ));
+                                if let Err(error) = result {
+                                    self.failures.record("local_udp_directory", None, &error);
+                                }
+                            }
+                            uca.authorized = Some(publication);
+                        }
                         Err(error) => self.failures.record("discovery_local_uca_authority", None, &error),
                     }
                 }
@@ -695,136 +831,16 @@ async fn query(
             "selected_remote":selected.as_ref().map(|s|&s.1),
             "elapsed_ms":started.elapsed().as_millis()})
         });
-        let mut stream: CarrierStreamV1<'_> = stream.into();
-        observation.stage("entry write");
-        stream
-            .write_frame(DISCOVERY_ENTRY)
-            .await
-            .context("discovery entry write")?;
-        observation.stage("bound authentication");
-        let mut channel = authenticate_structured_bound_session_observed(
-            &mut stream,
-            &identity,
+        exchange_on_carrier(
+            stream.into(),
+            identity,
             candidate.key,
-            true,
-            &mut HandshakeReplayCacheV1::new(8),
-            &mut |_, _| Ok(()),
+            pins,
+            exchange,
+            lookups,
+            |phase| observation.stage(phase),
         )
         .await
-        .context("discovery bound authentication")?;
-        observation.stage("domain selection");
-        let instance = select(&mut stream, &mut channel, pins, None)
-            .await
-            .context("discovery domain selection")?;
-        let mut found = LookupResult::default();
-        if matches!(exchange, Exchange::Reader { .. }) {
-            // Sample the selected path on this authenticated connection. The
-            // observation never grants trust or substitutes for packet evidence.
-            found.path_at_authentication = stream
-                .iroh_path_observer()
-                .and_then(|observer| observer.selected())
-                .zip(wall_ms().ok())
-                .map(|(path, observed_unix_ms)| AuthenticatedDiscoveryPath {
-                    path,
-                    observed_unix_ms,
-                });
-        }
-        let mut client =
-            DiscoveryClient::from_authenticated_node_locators_v1(&mut stream, channel, instance)?;
-        if let Exchange::Publisher(own) = &exchange {
-            let publication_revision = wall_ms()?;
-            observation.stage("remote publication");
-            client
-                .put_node_locator_v1(publication_revision, 30_000, own.ordinary.clone())
-                .await
-                .context("discovery remote publication")?;
-        }
-        observation.stage("remote lookup");
-        for key in lookups {
-            if let Some(record) = client
-                .get_node_locator_v1(&key)
-                .await
-                .context("discovery remote lookup")?
-            {
-                found.records.push(decode_node_locator_v1(
-                    &record.ciphertext,
-                    &key,
-                    pins,
-                    wall_ms()?,
-                    &identity,
-                )?);
-            }
-        }
-        match exchange {
-            Exchange::Publisher(LocalLocators {
-                read_service: Some(read),
-                ..
-            }) => {
-                observation.stage("public read publication");
-                let ttl = read.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
-                if ttl > 0 {
-                    // Only a canonical rejection of the capability probe identifies a legacy peer.
-                    match client.sample_public_read_key_v1().await {
-                        Err(error) if error.is::<PublicReadReferralUnsupported>() => {
-                            return Ok(found)
-                        }
-                        result => {
-                            result.context("public read capability probe")?;
-                        }
-                    }
-                    client
-                        .put_public_read_locator_v1(read.sequence, ttl as u32, read.bytes)
-                        .await
-                        .context("public read publication")?;
-                }
-            }
-            Exchange::PublicReader(read) => {
-                observation.stage("public read publication");
-                let ttl = read.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
-                ensure!(ttl > 0, "public reader lease expired before publication");
-                client
-                    .put_public_read_locator_v1(read.sequence, ttl as u32, read.bytes)
-                    .await
-                    .context("public read publication")?;
-            }
-            Exchange::UcaPublisher { address, publication } => {
-                observation.stage("UCA locator publication");
-                let ttl = publication.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
-                ensure!(ttl > 0, "UCA directory lease expired before publication");
-                client.put_uca_locator_v2(
-                    address, publication.sequence, ttl.try_into()?, publication.bytes,
-                ).await?;
-            }
-            Exchange::UcaReader { address, mut after } => {
-                observation.stage("UCA lookup");
-                while client.can_read_uca_locator_v2() {
-                    let Some(key) = client.next_uca_locator_key_v2(address, after).await? else {
-                        break;
-                    };
-                    after = node_owner_id_v1(&key)?;
-                    if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
-                        let record = decode_uca_node_locator_v2(
-                            &wire.ciphertext, &key, pins, address, wall_ms()?, &identity,
-                        )?;
-                        ensure!(wire.revision == record.sequence, "UCA directory sequence differs");
-                        found.records.push(record);
-                    }
-                    if !client.can_read_uca_locator_v2() {
-                        found.uca_continuation = Some(after);
-                    }
-                }
-            }
-            Exchange::Reader {
-                sample_until: Some(until),
-            } => {
-                observation.stage("public read referral");
-                return finish_reader_lookup(client, &identity, pins, until, found).await;
-            }
-            _ => {}
-        }
-        observation.stage("close");
-        client.close().await.context("discovery close")?;
-        Ok(found)
     })
     .await;
     let result = match result {
@@ -853,8 +869,410 @@ async fn query(
     result
 }
 
+/// Snapshot of the existing owner's store and finality-bound recovery cache.
+/// No transport handle escapes the authenticated handoff.
+#[derive(Clone)]
+pub(super) struct TlsPhase {
+    store: Arc<Mutex<RendezvousStoreV1>>,
+    recovery: Option<RecoveryDirectory>,
+    seed: Option<Vec<u8>>,
+    share_udp: bool,
+    publication: Option<(ProofPositionV2, PublicReadPublication)>,
+}
+
+impl TlsPhase {
+    // Both directions share the admitted carrier but never a cipher counter.
+    // Only a signed seed receives third-party queries or publication uploads.
+    pub(super) async fn run(
+        mut stream: CarrierStreamV1<'static>,
+        mut updates: tokio::sync::watch::Receiver<Self>,
+        identity: &TransportIdentity, peer: &[u8], pins: Pins, initiator: bool,
+        reader: query_carrier::Ingress,
+        finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+    ) -> Result<()> {
+        let mut replay = HandshakeReplayCacheV1::new(8);
+        let role = if initiator { "query" } else { "serve" };
+        let trace = std::env::var_os("NOVOVM_TLS_DIRECTORY_TRACE").is_some();
+        loop {
+            if initiator {
+                updates.wait_for(|p| p.recovery.is_some()).await?;
+            }
+            let channel = authenticate_structured_bound_session_observed(
+                &mut stream, identity, peer.to_vec(), initiator, &mut replay, &mut |_, _| Ok(()),
+            ).await?;
+            let phase = updates.borrow_and_update().clone();
+            let started = Instant::now();
+            let last = Mutex::new("authenticated");
+            let mark = |stage: &'static str| {
+                if let Ok(mut current) = last.lock() { *current = stage; }
+                if trace {
+                    eprintln!("tls_directory role={role} elapsed_ms={} stage={stage}", started.elapsed().as_millis());
+                }
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            let exchange = phase.exchange(
+                &mut stream, channel, identity, pins, initiator, reader.clone(), finality.clone(),
+                deadline, mark,
+            );
+            tokio::pin!(exchange);
+            let result = tokio::time::timeout_at(deadline, &mut exchange).await;
+            if tokio::time::Instant::now() >= deadline || result.is_err() {
+                let stage = last.lock().map(|v| *v).unwrap_or("unknown");
+                eprintln!("TLS directory {role} expired during {stage}");
+                // Never restart on a partial ciphertext or reuse a stale response.
+                // Finish the outstanding frame and authenticated CLOSE only. No
+                // proof job from this round may enter recovery, even on timer races.
+                match result {
+                    Ok(done) => drop(done?),
+                    Err(_) => {
+                        let cleanup = deadline + LOCATOR_PUBLICATION_INTERVAL / 2;
+                        drop(tokio::time::timeout_at(cleanup, &mut exchange).await
+                            .context("TLS directory did not resynchronize at CLOSE")??);
+                    }
+                }
+                mark("expired round retired");
+            } else {
+                let (_, check) = result??;
+                mark("closed");
+                if let Some(check) = check { check.await?; }
+            }
+            if initiator { tokio::time::sleep(LOCATOR_PUBLICATION_INTERVAL / 2).await; }
+        }
+    }
+
+    pub(super) async fn exchange(
+        self,
+        stream: &mut CarrierStreamV1<'_>,
+        mut channel: BoundSecureChannelV1,
+        identity: &TransportIdentity,
+        pins: Pins,
+        initiator: bool,
+        reader: query_carrier::Ingress,
+        finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+        deadline: tokio::time::Instant,
+        mark: impl Fn(&'static str),
+    ) -> Result<(BoundSecureChannelV1, Option<Job<'static>>)> {
+        if !initiator {
+            let authority = resident_locator_authority(reader, pins)
+                .context("TLS directory requires final UCA authority")?;
+            let instance = self.store.lock()
+                .map_err(|_| anyhow::anyhow!("discovery store poisoned"))?.instance();
+            mark("select");
+            select(stream, &mut channel, pins, Some(instance)).await?;
+            mark("serve RPC");
+            let (_, channel) = novovm_network::discovery_control::serve_locator_phase_until_v1(
+                stream, channel, self.store, pins, identity, Some(authority.as_ref()), Some(deadline),
+            ).await?;
+            return Ok((channel, None));
+        }
+        let remote = channel.remote_identity_public_key();
+        let trusted_seed = self.seed.is_some();
+        let recovery = self.recovery.context("TLS directory recovery owner missing")?;
+        let mut targets = recovery.lookup_targets();
+        if trusted_seed {
+            ensure!(self.seed.as_deref() == Some(remote), "TLS directory differs from signed seed");
+        } else if let Exchange::RecoveryReader(keys) = &mut targets {
+            // An admitted business peer may answer only for its own pinned
+            // device. Never reveal other lookup keys or upload to a non-seed.
+            keys.retain(|(_, key)| key.as_slice() == remote);
+            ensure!(keys.len() == 1, "ambiguous TLS peer lookup");
+        }
+        let (mut rpc, records) = begin_locator_exchange(
+            stream, channel, identity, pins, &targets, Vec::new(), Some(deadline), &mark,
+        ).await?;
+        let active = || tokio::time::Instant::now() < deadline;
+        let hints = if active() && recovery.observe_enabled() && rpc.can_read_uca_locator_v2() {
+            mark("observation sample");
+            read_observation(&mut rpc, identity, pins, Some(deadline)).await?
+        } else {
+            LookupResult::default()
+        };
+        if let Some((address, publication)) = self.publication.filter(|_| active() && trusted_seed) {
+            let ttl = publication.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
+            if ttl > 0 && rpc.can_read_uca_locator_v2() {
+                mark("publish");
+                rpc.put_uca_locator_v2(address, publication.sequence, ttl as u32, publication.bytes).await?;
+                if active() && self.share_udp {
+                    mark("share UDP");
+                    rpc.share_udp_lease_v1(address, publication.sequence).await?;
+                }
+            }
+        }
+        mark("close");
+        let channel = rpc.close_locator_phase_v1().await?;
+        if !records.records.is_empty() { mark("signed record"); }
+        if hints.provider.is_some() { mark("observer hint"); }
+        let own = identity.public_key().to_vec();
+        // Only proof rechecks run beside the pump. Never run two encrypted
+        // readers on a single stream or delay delivery on a finality lookup.
+        let check = Box::pin(async move {
+            recovery.check_tls(reader, finality, own, pins, [records, hints]).await;
+            Ok(())
+        });
+        Ok((channel, Some(check)))
+    }
+}
+
+async fn read_observation(
+    client: &mut DiscoveryClient<'_, '_>,
+    identity: &TransportIdentity,
+    pins: Pins,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<LookupResult> {
+    let mut found = LookupResult::default();
+    let hint = client.sample_observation_provider_v1().await?;
+    if let Some((address, key)) = hint.filter(|_| deadline.is_none_or(|d| tokio::time::Instant::now() < d)) {
+        // A referral is only a hint. Verify the signed UCA record
+        // and recheck the device at the current finalized head.
+        let requested = wall_ms()?;
+        if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
+            let record = decode_uca_node_locator_v2(
+                &wire.ciphertext,
+                &key,
+                pins,
+                address,
+                wall_ms()?,
+                identity,
+            )?;
+            ensure!(wire.revision == record.sequence, "peer sequence differs");
+            found.provider = Some((
+                address,
+                record
+                    .expires_at_ms
+                    .min(requested.saturating_add(wire.remaining_ttl_ms)),
+            ));
+            found.records.push(record);
+        }
+    }
+    Ok(found)
+}
+
+/// Run the same signed lookup on a freshly authenticated carrier or one
+/// handed over by its exclusive owner. The caller owns CLOSE and stream FIN.
+async fn begin_locator_exchange<'a, 'scope>(
+    stream: &'a mut CarrierStreamV1<'scope>,
+    mut channel: BoundSecureChannelV1,
+    identity: &TransportIdentity,
+    pins: Pins,
+    exchange: &Exchange,
+    lookups: Vec<Vec<u8>>,
+    deadline: Option<tokio::time::Instant>,
+    stage: impl Fn(&'static str),
+) -> Result<(DiscoveryClient<'a, 'scope>, LookupResult)> {
+    stage("domain selection");
+    let instance = select(stream, &mut channel, pins, None)
+        .await
+        .context("discovery domain selection")?;
+    let mut found = LookupResult::default();
+    if matches!(exchange, Exchange::Reader { .. }) {
+        // Sample the selected path on this authenticated connection. The
+        // observation never grants trust or substitutes for packet evidence.
+        found.path_at_authentication = stream
+            .iroh_path_observer()
+            .and_then(|observer| observer.selected())
+            .zip(wall_ms().ok())
+            .map(|(path, observed_unix_ms)| AuthenticatedDiscoveryPath {
+                path,
+                observed_unix_ms,
+            });
+    }
+    let mut client =
+        DiscoveryClient::from_authenticated_node_locators_v1(stream, channel, instance)?;
+    if let Exchange::Publisher(own) = exchange {
+        let publication_revision = wall_ms()?;
+        stage("remote publication");
+        client
+            .put_node_locator_v1(publication_revision, 30_000, own.ordinary.clone())
+            .await
+            .context("discovery remote publication")?;
+    }
+    stage("remote lookup");
+    for key in lookups {
+        if let Some(record) = client
+            .get_node_locator_v1(&key)
+            .await
+            .context("discovery remote lookup")?
+        {
+            found.records.push(decode_node_locator_v1(
+                &record.ciphertext,
+                &key,
+                pins,
+                wall_ms()?,
+                identity,
+            )?);
+        }
+    }
+    if let Exchange::RecoveryReader(targets) = exchange {
+        stage("UCA recovery lookup");
+        for &(address, ref key) in targets {
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) || !client.can_read_uca_locator_v2() {
+                break;
+            }
+            if let Some(wire) = client.get_uca_locator_v2(address, key).await? {
+                let record = decode_uca_node_locator_v2(
+                    &wire.ciphertext,
+                    key,
+                    pins,
+                    address,
+                    wall_ms()?,
+                    identity,
+                )?;
+                ensure!(
+                    wire.revision == record.sequence,
+                    "UCA directory sequence differs"
+                );
+                found.records.push(record);
+            }
+        }
+    }
+    Ok((client, found))
+}
+
+/// Consume one exclusive directory stream. The caller owns the single deadline
+/// for connect + RPC. This standalone RPC closes its stream,
+/// so this must never borrow a carrier already handed to the object pump.
+/// The directory signing key is pinned independently of the carrier endpoint.
+async fn exchange_on_carrier(
+    mut stream: CarrierStreamV1<'_>,
+    identity: TransportIdentity,
+    directory_key: Vec<u8>,
+    pins: Pins,
+    exchange: Exchange,
+    lookups: Vec<Vec<u8>>,
+    stage: impl Fn(&'static str),
+) -> Result<LookupResult> {
+    stage("entry write");
+    stream
+        .write_frame(DISCOVERY_ENTRY)
+        .await
+        .context("discovery entry write")?;
+    stage("bound authentication");
+    let channel = authenticate_structured_bound_session_observed(
+        &mut stream,
+        &identity,
+        directory_key,
+        true,
+        &mut HandshakeReplayCacheV1::new(8),
+        &mut |_, _| Ok(()),
+    )
+    .await
+    .context("discovery bound authentication")?;
+    let (mut client, mut found) = begin_locator_exchange(
+        &mut stream, channel, &identity, pins, &exchange, lookups, None, |name| stage(name),
+    ).await?;
+    match exchange {
+        Exchange::Publisher(LocalLocators {
+            read_service: Some(read),
+            ..
+        }) => {
+            stage("public read publication");
+            let ttl = read.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
+            if ttl > 0 {
+                // Only a canonical rejection of the capability probe identifies a legacy peer.
+                match client.sample_public_read_key_v1().await {
+                    Err(error) if error.is::<PublicReadReferralUnsupported>() => return Ok(found),
+                    result => {
+                        result.context("public read capability probe")?;
+                    }
+                }
+                client
+                    .put_public_read_locator_v1(read.sequence, ttl as u32, read.bytes)
+                    .await
+                    .context("public read publication")?;
+            }
+        }
+        Exchange::PublicReader(read) => {
+            stage("public read publication");
+            let ttl = read.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
+            ensure!(ttl > 0, "public reader lease expired before publication");
+            client
+                .put_public_read_locator_v1(read.sequence, ttl as u32, read.bytes)
+                .await
+                .context("public read publication")?;
+        }
+        Exchange::UcaPublisher {
+            address,
+            publication,
+            share_udp,
+        } => {
+            stage("UCA locator publication");
+            let ttl = publication
+                .expires_at_ms
+                .saturating_sub(wall_ms()?)
+                .min(30_000);
+            ensure!(ttl > 0, "UCA directory lease expired before publication");
+            client
+                .put_uca_locator_v2(
+                    address,
+                    publication.sequence,
+                    ttl.try_into()?,
+                    publication.bytes,
+                )
+                .await?;
+            // The signed PUT has its own receipt. Legacy directories may
+            // decline the optional referral without invalidating that PUT.
+            if share_udp
+                && !client
+                    .share_udp_lease_v1(address, publication.sequence)
+                    .await?
+            {
+                return Ok(found);
+            }
+        }
+        Exchange::ObservationReader => {
+            stage("UDP observation provider referral");
+            match read_observation(&mut client, &identity, pins, None).await {
+                Err(e) if e.is::<PublicReadReferralUnsupported>() => return Ok(found),
+                result => {
+                    let hint = result?;
+                    found.provider = hint.provider;
+                    found.records.extend(hint.records);
+                }
+            }
+        }
+        Exchange::UcaReader { address, mut after } => {
+            stage("UCA lookup");
+            while client.can_read_uca_locator_v2() {
+                let Some(key) = client.next_uca_locator_key_v2(address, after).await? else {
+                    break;
+                };
+                after = node_owner_id_v1(&key)?;
+                if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
+                    let record = decode_uca_node_locator_v2(
+                        &wire.ciphertext,
+                        &key,
+                        pins,
+                        address,
+                        wall_ms()?,
+                        &identity,
+                    )?;
+                    ensure!(
+                        wire.revision == record.sequence,
+                        "UCA directory sequence differs"
+                    );
+                    found.records.push(record);
+                }
+                if !client.can_read_uca_locator_v2() {
+                    found.uca_continuation = Some(after);
+                }
+            }
+        }
+        Exchange::Reader {
+            sample_until: Some(until),
+        } => {
+            stage("public read referral");
+            return finish_reader_lookup(client, &identity, pins, until, found).await;
+        }
+        _ => {}
+    }
+    stage("close");
+    client.close().await.context("discovery close")?;
+    Ok(found)
+}
+
 #[derive(Debug, Default)]
 struct LookupResult {
+    provider: Option<(ProofPositionV2, u64)>,
     uca_continuation: Option<[u8; 32]>,
     records: Vec<PeerSignedRelayRecordV1>,
     referral_status: Option<&'static str>,
@@ -932,17 +1350,39 @@ pub(super) async fn serve(
 }
 
 pub(super) async fn serve_with_uca(
-    mut stream: CarrierStreamV1<'_>,
+    stream: CarrierStreamV1<'_>,
     identity: TransportIdentity,
     pins: Pins,
     store: Arc<Mutex<RendezvousStoreV1>>,
     authority: Option<&UcaLocatorAuthorityV2>,
 ) -> Result<()> {
+    serve_directory_stream(
+        stream,
+        identity,
+        pins,
+        store,
+        authority,
+        ServicePeerPolicyV1::AnyAuthenticated,
+    )
+    .await
+}
+
+/// A dedicated point-to-point carrier must pin the expected requesting
+/// device. This policy only restricts admission. Locator writes still pass
+/// through the same domain and current UCA authority checks.
+async fn serve_directory_stream(
+    mut stream: CarrierStreamV1<'_>,
+    identity: TransportIdentity,
+    pins: Pins,
+    store: Arc<Mutex<RendezvousStoreV1>>,
+    authority: Option<&UcaLocatorAuthorityV2>,
+    policy: ServicePeerPolicyV1<'_>,
+) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(8), async {
         let (mut channel, _) = authenticate_structured_service_client_observed(
             &mut stream,
             &identity,
-            ServicePeerPolicyV1::AnyAuthenticated,
+            policy,
             &mut HandshakeReplayCacheV1::new(8),
             &mut |_, _| Ok(()),
         )
@@ -1015,10 +1455,19 @@ pub(super) fn followed_locator_authority(
 
 pub(super) async fn authorize_locator_device(
     reader: query_carrier::Ingress,
-    (chain_id, genesis, _): Pins,
-    address: novovm_protocol::uca_number::ProofPositionV2,
+    pins: Pins,
+    address: ProofPositionV2,
     key: Vec<u8>,
 ) -> Result<()> {
+    locator_device_grant(reader, pins, address, key).await.map(|_| ())
+}
+
+async fn locator_device_grant(
+    reader: query_carrier::Ingress,
+    (chain_id, genesis, _): Pins,
+    address: ProofPositionV2,
+    key: Vec<u8>,
+) -> Result<novovm_protocol::native_query::ApplicationGrantViewV1> {
     use novovm_protocol::{
         native_query::{Answer, ApplicationGrantStateV1, Query, UcaOriginSelectorV1, UcaOriginStateV1},
         uca_application::ApplicationGrantSelectorV1,
@@ -1046,7 +1495,7 @@ pub(super) async fn authorize_locator_device(
             && grant.permits_device_at_observed_height(&selector, grant.revision),
         "UCA locator publisher grant is inactive or finalized state advanced"
     );
-    Ok(())
+    Ok(grant)
 }
 
 async fn select(
@@ -1111,6 +1560,7 @@ mod tests {
                                     uca_number: None,
                                     uca_bootstrap_only: false,
                                     relay_forwarding: false,
+                                    native_tls_relay: None,
                                     fallback_after_ms: 1000,
                                     retry_ms: 1000,
                                     udp_recovery_ms: 5000,
@@ -1147,7 +1597,7 @@ mod tests {
                                         wall + 120_000,
                                         sequence,
                                     )?;
-                                    discovery.set_local(&record, None, tick)?;
+                                    discovery.set_local(&record, None, None, tick)?;
                                     ensure!(discovery.maintain(tick, wall)?.is_empty());
                                     ensure!(discovery
                                         .store

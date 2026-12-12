@@ -7,6 +7,7 @@ use super::{
     datagram::NativeUdpSession,
     fragments::{FragmentProfile, OutgoingMessage},
     object_ack::*,
+    send_durability::NativeSendProgressV1,
     *,
 };
 use anyhow::{ensure, Context, Result};
@@ -56,6 +57,8 @@ struct PendingSend {
 pub struct NativeObjectSender {
     body: Arc<OutgoingMessage>,
     session: [u8; 16],
+    durable_origin: Option<[u8; 16]>,
+    durable_progress: Option<NativeSendProgressV1>,
     stream: u64,
     config: NovoRudpWindowConfig,
     pacing: NovoRudpPacingProfile,
@@ -71,6 +74,8 @@ pub struct NativeObjectSender {
     retry_tail_end: Option<u64>,
     repair_turn: bool,
     pending: Option<PendingSend>,
+    awaiting_resume_snapshot: bool,
+    probe_restored_object: bool,
     last_plan: Option<NovoRudpRepairPlan>,
     last_missing: Option<u64>,
     retry_pending: bool,
@@ -118,6 +123,8 @@ impl NativeObjectSender {
         Ok(Self {
             body,
             session,
+            durable_origin: None,
+            durable_progress: None,
             stream,
             config,
             pacing,
@@ -131,6 +138,8 @@ impl NativeObjectSender {
             retry_tail_end: None,
             repair_turn: false,
             pending: None,
+            awaiting_resume_snapshot: false,
+            probe_restored_object: false,
             last_plan: None,
             last_missing: None,
             retry_pending: false,
@@ -184,6 +193,33 @@ impl NativeObjectSender {
             self.last_plan = None;
         }
     }
+    pub(crate) fn rebind_carrier(&mut self, session: [u8; 16], now: Instant) {
+        if self.terminal != ObjectSendState::Sending {
+            return;
+        }
+        self.session = session;
+        self.pending = None;
+        self.repair = None;
+        self.last_plan = None;
+        self.repair_floor = 0;
+        self.retry_tail_end = None;
+        self.retry_pending = false;
+        self.repair_feedback_deadline = None;
+        self.copy = 0;
+        self.attempts = 0;
+        self.deferred_batch_sent = 0;
+        self.next_send = now;
+        self.feedback_deadline = now;
+        self.awaiting_resume_snapshot = self.last_missing.is_some();
+        // Use fresh authenticated feedback to drive every gap, including the
+        // unsent tail. Without any recorded ACK, keep the original initial
+        // prefix semantics because the receiver may never have seen this ID.
+        self.initial = if self.awaiting_resume_snapshot {
+            self.body.frame_count()
+        } else {
+            0
+        };
+    }
     pub(crate) fn cancel(&mut self) {
         if self.terminal == ObjectSendState::Sending {
             self.terminal = ObjectSendState::Cancelled;
@@ -206,6 +242,43 @@ impl NativeObjectSender {
         frame: &NovoRudpTransportFrameV0,
         now: Instant,
     ) -> Result<NovoRudpSenderRepairDecision> {
+        self.on_ack_committing(frame, now, None)
+    }
+
+    pub(crate) fn set_durable_origin(&mut self, logical_session: [u8; 16]) {
+        self.durable_origin = Some(logical_session);
+    }
+
+    pub(crate) fn durable_origin(&self) -> Option<[u8; 16]> {
+        self.durable_origin
+    }
+
+    pub(crate) fn restore_durable_progress(
+        &mut self,
+        progress: Option<NativeSendProgressV1>,
+    ) -> Result<()> {
+        let missing = progress
+            .as_ref()
+            .map_or(self.body.frame_count() as u64, |p| p.missing);
+        ensure!(
+            missing <= self.body.frame_count() as u64,
+            "outbox ACK exceeds object shape"
+        );
+        self.durable_progress = progress;
+        self.last_missing = Some(missing);
+        self.acknowledged_best = self.body.frame_count() as u64 - missing;
+        self.awaiting_resume_snapshot = true;
+        self.probe_restored_object = true;
+        self.initial = self.body.frame_count();
+        Ok(())
+    }
+
+    pub(crate) fn on_ack_committing(
+        &mut self,
+        frame: &NovoRudpTransportFrameV0,
+        now: Instant,
+        commit: Option<&mut dyn FnMut(&NativeSendProgressV1) -> Result<()>>,
+    ) -> Result<NovoRudpSenderRepairDecision> {
         ensure!(
             self.terminal == ObjectSendState::Sending && now < self.deadline,
             "object sender is terminal/expired"
@@ -217,11 +290,35 @@ impl NativeObjectSender {
             self.body.id(),
             self.body.frame_count() as u64,
         )?;
+        if self.awaiting_resume_snapshot {
+            ensure!(
+                self.last_missing
+                    .is_some_and(|missing| ack.missing_count <= missing),
+                "recovered receiver snapshot regressed confirmed progress"
+            );
+        }
+        if ack.header.epoch > self.state.latest_ack_epoch {
+            if let Some(commit) = commit {
+                if self
+                    .durable_progress
+                    .as_ref()
+                    .is_none_or(|saved| !saved.matches_ack(&ack))
+                {
+                    let next = NativeSendProgressV1::from(&ack);
+                    commit(&next)?;
+                    self.durable_progress = Some(next);
+                }
+            }
+        }
         let progress = self
             .last_missing
             .is_none_or(|previous| ack.missing_count < previous);
         let decision =
             sender_repair_decision_from_ack(&mut self.state, &ack, &self.config, &self.pacing);
+        if !matches!(decision, NovoRudpSenderRepairDecision::StaleAck { .. }) {
+            self.awaiting_resume_snapshot = false;
+            self.probe_restored_object = false;
+        }
         match &decision {
             NovoRudpSenderRepairDecision::StaleAck { .. } => return Ok(decision),
             NovoRudpSenderRepairDecision::ReceiverDone => {
@@ -338,6 +435,9 @@ impl NativeObjectSender {
         }
         if now >= self.deadline {
             self.terminal = ObjectSendState::Expired;
+            return Ok(0);
+        }
+        if self.awaiting_resume_snapshot && !self.probe_restored_object {
             return Ok(0);
         }
         if now < self.next_send {

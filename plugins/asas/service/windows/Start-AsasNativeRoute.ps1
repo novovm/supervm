@@ -1,0 +1,107 @@
+# Run under the existing ASAS profile. Never grant the worker firewall privileges.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Executable,
+    [Parameter(Mandatory)][string]$Root,
+    [Parameter(Mandatory)][guid]$AdapterId,
+    [Parameter(Mandatory)][ValidateRange(1,65535)][int]$Port,
+    [switch]$InspectOnly
+)
+$ErrorActionPreference = 'Stop'
+$exe = (Resolve-Path -LiteralPath $Executable).Path
+$config = (Resolve-Path -LiteralPath (Join-Path $Root 'novonet/node.json')).Path
+$tasks = (Resolve-Path -LiteralPath (Join-Path $Root 'tasks/tasks')).Path
+$logs = (Resolve-Path -LiteralPath (Join-Path $Root 'diagnostics')).Path
+$policy = Join-Path $Root 'native-listener.json'
+
+function Get-RouteEndpoint {
+    $script:tentative = $false
+    $nic = Get-NetAdapter -Physical | Where-Object {
+        $_.InterfaceGuid -eq $AdapterId.ToString('B') -and $_.Status -eq 'Up'
+    }
+    if (!$nic) { return }
+    $ip = Get-NetIPAddress -InterfaceIndex $nic.ifIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue |
+        Where-Object {
+            if ($_.AddressState -eq 'Tentative') { $script:tentative = $true }
+            $_.AddressState -eq 'Preferred' -and !$_.SkipAsSource -and
+            $_.IPAddress -match '^[23][0-9a-f]{3}:' -and $_.IPAddress -notmatch '^2001:db8:' -and
+            $_.SuffixOrigin -in 'Link','Manual','WellKnown','Dhcp'
+        } | Sort-Object IPAddress | Select-Object -First 1
+    if ($ip) { return "[$($ip.IPAddress)]:$Port" }
+}
+
+function Test-RouteIdle {
+    try {
+        foreach ($item in Get-ChildItem -LiteralPath $tasks -Filter '*.json' -File) {
+            $record = Get-Content -LiteralPath $item.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($record.status -notin 'completed','done','succeeded','failed','cancelled','canceled') {
+                return $false
+            }
+        }
+        return $true
+    } catch { return $false }
+}
+
+if ($InspectOnly) {
+    [pscustomobject]@{endpoint=Get-RouteEndpoint; idle=Test-RouteIdle}
+    return
+}
+
+$files = [IO.FileSystemWatcher]::new($tasks,'*.json')
+$child = $null
+$bound = $null
+try {
+    Register-ObjectEvent ([Net.NetworkInformation.NetworkChange]) NetworkAddressChanged -SourceIdentifier asas.ip
+    foreach ($kind in 'Changed','Created','Renamed','Deleted') {
+        Register-ObjectEvent $files $kind -SourceIdentifier "asas.$kind"
+    }
+    $files.EnableRaisingEvents = $true
+    $pending = $false
+    while ($true) {
+        $next = Get-RouteEndpoint
+        $pending = $child -and $next -and $bound -ne $next
+        if ($pending -and (Test-RouteIdle)) {
+            # Only recycle this launcher's own route on confirmed address replacement.
+            if (!$child.HasExited -and (Test-RouteIdle)) {
+                $child.Kill()
+                $child.WaitForExit()
+                Unregister-Event asas.exit
+                $child.Dispose()
+                $child = $null
+                $pending = $false
+            }
+        }
+        if (!$child -and $next) {
+            $spec = @{version=1; listen=$next; advertised=$next} | ConvertTo-Json -Compress
+            [IO.File]::WriteAllText($policy,$spec)
+            & $exe --set-self-owned-native $config $policy | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Native listener policy rejected' }
+            $bound = $next
+            $child = Start-Process -FilePath $exe -ArgumentList ('--foreground "'+$config+'"') `
+                -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs 'route.stdout.log') `
+                -RedirectStandardError (Join-Path $logs 'route.stderr.log')
+            Register-ObjectEvent $child Exited -SourceIdentifier asas.exit
+            $child.EnableRaisingEvents = $true
+            "$( [DateTime]::UtcNow.ToString('o') ) pid=$($child.Id) bound=$bound" |
+                Add-Content (Join-Path $logs 'native-address.log')
+        }
+        do {
+            if ($child -and $child.HasExited) { exit $child.ExitCode }
+            if ($script:tentative) {
+                $eventItem = Wait-Event -Timeout 2
+                if (!$eventItem) { break }
+            } else { $eventItem = Wait-Event }
+            Remove-Event -EventIdentifier $eventItem.EventIdentifier
+            if ($eventItem.SourceIdentifier -eq 'asas.exit') { continue }
+            if ($eventItem.SourceIdentifier -eq 'asas.ip' -or $pending) {
+                # Coalesce Windows duplicate address detection and atomic task-file renames.
+                Start-Sleep -Milliseconds 600
+                break
+            }
+        } while ($true)
+    }
+} finally {
+    Get-EventSubscriber | Where-Object SourceIdentifier -like 'asas.*' | Unregister-Event
+    $files.Dispose()
+    if ($child) { $child.Dispose() }
+}

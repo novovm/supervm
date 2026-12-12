@@ -1,0 +1,512 @@
+use super::*;
+use novovm_network::{
+    discovery_control::native_chain_query_address,
+    novorudp::endpoint::{NativeRecoveryAuthorityV1, NativeRecoveryLocatorV1},
+};
+use std::collections::BTreeMap;
+
+type Targets = Vec<(ProofPositionV2, Vec<u8>)>;
+type RecoveryJob<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
+
+#[derive(Clone)]
+pub(in crate::native_pipeline::service::network) struct RecoveryDirectory {
+    targets: Arc<Targets>,
+    observers: Option<Arc<ObserverPolicy>>,
+    leases: Arc<Mutex<BTreeMap<Vec<u8>, CheckedLocator>>>,
+}
+
+struct ObserverPolicy {
+    local: ProofPositionV2,
+    publication: NativePublication,
+}
+
+struct CheckedLocator {
+    provider: Option<(ProofPositionV2, u64)>,
+    retry_after: Option<Instant>,
+    head: relay::CertifiedHead,
+    record: PeerSignedRelayRecordV1,
+    revision: u64,
+    address: Option<SocketAddr>,
+}
+
+impl RecoveryDirectory {
+    pub(in crate::native_pipeline::service::network) fn new(targets: Targets) -> Self {
+        Self {
+            observers: None,
+            targets: Arc::new(targets),
+            leases: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    pub(in crate::native_pipeline::service::network) fn keys(&self) -> BTreeSet<Vec<u8>> {
+        self.targets.iter().map(|(_, key)| key.clone()).collect()
+    }
+
+    pub(in crate::native_pipeline::service::network) fn discover_observers(
+        &mut self,
+        local: ProofPositionV2,
+        publication: NativePublication,
+    ) {
+        self.observers = Some(Arc::new(ObserverPolicy { local, publication }));
+    }
+
+    pub(super) fn lookup_targets(&self) -> Exchange {
+        Exchange::RecoveryReader(self.targets.as_ref().clone())
+    }
+
+    pub(super) fn observe_enabled(&self) -> bool {
+        self.observers.is_some()
+    }
+
+    pub(super) async fn check_tls(
+        self,
+        reader: query_carrier::Ingress,
+        finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+        own: Vec<u8>,
+        pins: Pins,
+        records: [LookupResult; 2],
+    ) {
+        let timeout = Duration::from_secs(8);
+        for found in records {
+            check_records(&self, &reader, &finality, &own, pins, timeout, found).await;
+        }
+    }
+
+    fn select(
+        &self,
+        head: Option<relay::CertifiedHead>,
+        wall: u64,
+        now: Instant,
+        active: Option<&[Vec<u8>; 2]>,
+        cooldown: Duration,
+    ) -> Option<[Vec<u8>; 2]> {
+        let policy = self.observers.as_ref()?;
+        let failed = policy.publication.observations.failed_observer_v1();
+        let mut leases = self.leases.lock().ok()?;
+        leases.retain(|_, l| l.provider.is_none() || wall < l.record.expires_at_ms);
+        if let Some(l) = failed.and_then(|key| leases.get_mut(&key)) {
+            l.retry_after = Some(now + cooldown);
+        }
+        let mut candidates = leases
+            .iter()
+            .filter_map(|(key, l)| {
+                let (uca, expiry) = l.provider.or_else(|| {
+                    self.targets
+                        .iter()
+                        .find(|(_, k)| k == key)
+                        .map(|(uca, _)| (*uca, l.record.expires_at_ms))
+                })?;
+                let addr = l.address?;
+                (uca != policy.local
+                    && wall < l.record.expires_at_ms
+                    && l.head == head?
+                    && wall < expiry
+                    && l.revision > 0
+                    && l.record.sequence > 0
+                    && l.retry_after.is_none_or(|t| now >= t)
+                    && addr.is_ipv4() == policy.publication.bound.is_ipv4()
+                    && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(addr))
+                .then_some((key, uca, addr.ip()))
+            })
+            .collect::<Vec<_>>();
+        // Prefer live incumbents, without pinning one that prevents an independent pair.
+        candidates.sort_by_key(|(k, _, _)| !active.is_some_and(|a| a.contains(k)));
+        for (i, (a, u, ip)) in candidates.iter().enumerate() {
+            for (b, v, other) in &candidates[i + 1..] {
+                if u != v && ip != other {
+                    return Some([(*a).clone(), (*b).clone()]);
+                }
+            }
+        }
+        None
+    }
+
+    pub(in crate::native_pipeline::service::network) fn authority(
+        &self,
+        finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+    ) -> NativeRecoveryAuthorityV1 {
+        let leases = self.leases.clone();
+        Arc::new(move |key, wall| {
+            let head = (*finality.borrow())?;
+            let leases = leases.lock().ok()?;
+            let known = leases.get(key)?;
+            (known.head == head
+                && wall < known.record.expires_at_ms
+                && known.provider.is_none_or(|(_, expiry)| wall < expiry))
+            .then_some(())?;
+            Some(NativeRecoveryLocatorV1 {
+                address: known.address?,
+                sequence: known.record.sequence,
+                grant_revision: known.revision,
+                expires_at_ms: known.record.expires_at_ms,
+            })
+        })
+    }
+
+    fn accept(&self, key: Vec<u8>, mut proved: CheckedLocator) {
+        let Ok(mut leases) = self.leases.lock() else {
+            return;
+        };
+        if let Some((uca, _)) = proved.provider {
+            let Some(policy) = &self.observers else {
+                return;
+            };
+            if policy.local == uca
+                || self.targets.iter().any(|(u, k)| *k == key && *u != uca)
+                || (!leases.contains_key(&key)
+                    && leases.values().filter(|l| l.provider.is_some()).count()
+                        >= novovm_network::opaque_rendezvous::RENDEZVOUS_MAX_LIVE_RECORDS_V1)
+            {
+                return;
+            }
+        }
+        // Keep one monotonic lease per device. A directory referral for
+        // a known peer must never replace its business authorization policy.
+        if self.targets.iter().any(|(_, k)| *k == key) {
+            proved.provider = None;
+        }
+        if let Some(prior) = leases.get(&key) {
+            if prior.provider.map(|p| p.0) != proved.provider.map(|p| p.0) {
+                return;
+            }
+            if prior.address == proved.address {
+                proved.retry_after = prior.retry_after;
+            }
+            if proved.head.0 < prior.head.0
+                || proved.revision < prior.revision
+                || proved.record.sequence < prior.record.sequence
+                || (proved.record.sequence == prior.record.sequence
+                    && (proved.record != prior.record
+                        || proved.revision != prior.revision
+                        || proved.address != prior.address))
+            {
+                return;
+            }
+        }
+        leases.insert(key, proved);
+    }
+}
+
+async fn check_records(
+    directory: &RecoveryDirectory,
+    reader: &query_carrier::Ingress,
+    finality: &tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+    own: &[u8],
+    pins: Pins,
+    interval: Duration,
+    found: LookupResult,
+) {
+    for record in found.records {
+        let key = record.relay_public_key.clone();
+        if key == own {
+            continue;
+        }
+        let position = if let Some((uca, _)) = found.provider {
+            uca
+        } else if let Some((uca, _)) =
+            directory.targets.iter().find(|(_, k)| *k == key)
+        {
+            *uca
+        } else {
+            continue;
+        };
+        let grant = tokio::time::timeout(
+            interval,
+            locator_device_grant(reader.clone(), pins, position, key.clone()),
+        )
+        .await;
+        let Ok(Ok(grant)) = grant else { continue };
+        let head = (grant.height, grant.state_root);
+        if *finality.borrow() != Some(head) {
+            continue;
+        }
+        let Ok(address) = native_chain_query_address(&record) else {
+            continue;
+        };
+        directory.accept(
+            key,
+            CheckedLocator {
+                provider: found.provider,
+                retry_after: None,
+                head,
+                record,
+                revision: grant.revision,
+                address,
+            },
+        );
+    }
+}
+
+pub(super) struct RecoveryPoll<'a> {
+    directory: RecoveryDirectory,
+    reader: query_carrier::Ingress,
+    finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+    interval: Duration,
+    next: Instant,
+    jobs: Vec<(bool, RecoveryJob<'a>)>,
+    next_business: Instant,
+    turn: usize,
+    active: Option<[Vec<u8>; 2]>,
+}
+
+impl<'a> RecoveryPoll<'a> {
+    pub(super) fn new(
+        directory: RecoveryDirectory,
+        reader: query_carrier::Ingress,
+        finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+        interval: Duration,
+    ) -> Self {
+        Self {
+            directory,
+            reader,
+            finality,
+            interval,
+            next: Instant::now(),
+            jobs: Vec::new(),
+            next_business: Instant::now(),
+            turn: 0,
+            active: None,
+        }
+    }
+
+    pub(super) fn directory(&self) -> RecoveryDirectory {
+        self.directory.clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn maintain(
+        &mut self,
+        seeds: &mut [Seed<'a>],
+        scope: Option<&'a IrohScopeV1>,
+        identity: &TransportIdentity,
+        pins: Pins,
+        failures: &Arc<NetworkFailures>,
+        now: Instant,
+        wall: u64,
+    ) {
+        if now < self.next {
+            return;
+        }
+        // Sample often enough to collect two independent leases even when the
+        // business recovery interval is longer than the directory TTL.
+        let cadence = if self.directory.observers.is_some() {
+            self.interval.min(LOCATOR_PUBLICATION_INTERVAL / 2)
+        } else {
+            self.interval
+        };
+        self.next = now + cadence;
+        let head = *self.finality.borrow();
+        if let Some(policy) = &self.directory.observers {
+            let selected = self
+                .directory
+                .select(head, wall, now, self.active.as_ref(), cadence);
+            if selected != self.active {
+                let handle = &policy.publication.observations;
+                let result = match &selected {
+                    Some(pair) => handle.install_observers_v1(
+                        pair.clone(),
+                        self.directory.authority(self.finality.clone()),
+                    ),
+                    None => handle.clear_observers_v1(),
+                };
+                match result {
+                    Ok(()) => self.active = selected,
+                    Err(error) => failures.record("discovery_observer_update", None, &error),
+                }
+            }
+        }
+        if head.is_none() {
+            return;
+        }
+        // A slow referral must not block the original peer lookup or vice versa.
+        let discover = self.directory.observers.is_some() && !self.jobs.iter().any(|(obs, _)| *obs);
+        let business = now >= self.next_business && !self.jobs.iter().any(|(obs, _)| !*obs);
+        if !discover && !business {
+            return;
+        }
+        if business {
+            self.next_business = now + self.interval;
+        }
+        let count = if business {
+            self.directory.targets.len()
+        } else {
+            0
+        };
+        let targets = (0..count)
+            .map(|offset| &self.directory.targets[(self.turn + offset) % count])
+            .filter(|(_, key)| key.as_slice() != identity.public_key())
+            .cloned()
+            .collect::<Targets>();
+        if count > 0 {
+            self.turn = (self.turn + 1) % count;
+        }
+        let Some(scope) = scope else { return };
+        for seed in seeds {
+            let Ok(Some(candidate)) = seed.dial_candidate(wall) else {
+                continue;
+            };
+            for exchange in [
+                (!targets.is_empty()).then(|| Exchange::RecoveryReader(targets.clone())),
+                discover.then_some(Exchange::ObservationReader),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let candidate = candidate.clone();
+                let directory = self.directory.clone();
+                let reader = self.reader.clone();
+                let finality = self.finality.clone();
+                let identity = identity.clone();
+                let failures = failures.clone();
+                let own = identity.public_key().to_vec();
+                let interval = self.interval;
+                self.jobs.push((
+                    matches!(exchange, Exchange::ObservationReader),
+                    Box::pin(async move {
+                        let lookup = query(
+                            scope,
+                            identity,
+                            candidate,
+                            pins,
+                            exchange,
+                            Vec::new(),
+                            failures.clone(),
+                        )
+                        .await;
+                        let found = match lookup {
+                            Ok(found) => found,
+                            Err(error) => {
+                                failures.record("discovery_uca_recovery_lookup", None, &error);
+                                return;
+                            }
+                        };
+                        check_records(&directory, &reader, &finality, &own, pins, interval, found).await;
+                    }),
+                ));
+            }
+        }
+    }
+
+    pub(super) fn poll(&mut self, cx: &mut std::task::Context<'_>) {
+        self.jobs
+            .retain_mut(|(_, job)| job.as_mut().poll(cx).is_pending());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observer_selection_checks_independence_expiry_replacement_and_finality() -> Result<()> {
+        let mut directory = RecoveryDirectory::new(vec![("301400".parse()?, vec![4])]);
+        directory.discover_observers(
+            "301100".parse()?,
+            NativePublication {
+                bound: "0.0.0.0:47293".parse()?,
+                observations: Default::default(),
+            },
+        );
+        let head = (17, [2; 32]);
+        let now = Instant::now();
+        let candidate = |k: u8, u: &str, ip: u8, expiry| -> Result<()> {
+            directory.accept(
+                vec![k],
+                CheckedLocator {
+                    provider: Some((u.parse()?, expiry)),
+                    retry_after: None,
+                    head,
+                    revision: 1,
+                    address: Some(SocketAddr::from(([12, 1, 1, ip], 47000 + k as u16))),
+                    record: PeerSignedRelayRecordV1 {
+                        version: 1,
+                        suite: 1,
+                        record_id: String::new(),
+                        relay_peer_id: String::new(),
+                        relay_public_key: vec![k],
+                        endpoints: Vec::new(),
+                        issued_at_ms: 1,
+                        expires_at_ms: 200,
+                        sequence: 7,
+                        signature: Vec::new(),
+                    },
+                },
+            );
+            Ok(())
+        };
+        let select =
+            |wall, active| directory.select(Some(head), wall, now, active, Duration::from_secs(1));
+        candidate(1, "301100", 1, 100)?;
+        candidate(4, "301800", 4, 100)?; // key bound to a different UCA
+        candidate(2, "301200", 2, 50)?;
+        candidate(3, "301300", 2, 100)?;
+        assert_eq!(select(10, None), None);
+        candidate(5, "301300", 5, 100)?;
+        let pair = [vec![2], vec![5]];
+        assert_eq!(select(10, None), Some(pair.clone()));
+        candidate(6, "301600", 6, 100)?;
+        assert_eq!(select(10, Some(&pair)), Some(pair.clone()));
+        assert_eq!(select(50, Some(&pair)), Some([vec![5], vec![6]]));
+        assert_eq!(select(100, None), None);
+        assert!(directory
+            .select(Some((18, [3; 32])), 10, now, None, Duration::ZERO)
+            .is_none());
+        candidate(4, "301400", 4, 100)?;
+        assert_eq!(select(10, None), Some([vec![2], vec![4]]));
+        assert_eq!(directory.keys(), BTreeSet::from([vec![4]]));
+        Ok(())
+    }
+
+    #[test]
+    fn resident_recovery_rechecks_head_revision_sequence_and_expiry() -> Result<()> {
+        let key = vec![1];
+        let root = (7, [2; 32]);
+        let next = (8, [3; 32]);
+        let (finality, observed) = tokio::sync::watch::channel(Some(root));
+        let directory = RecoveryDirectory {
+            observers: None,
+            targets: Arc::new(Vec::new()),
+            leases: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        let lookup = directory.authority(observed);
+        let address = "192.0.2.1:1234".parse()?;
+        let record = |head, sequence, revision, address| CheckedLocator {
+            provider: None,
+            retry_after: None,
+            head,
+            record: PeerSignedRelayRecordV1 {
+                version: 1,
+                suite: 1,
+                record_id: String::new(),
+                relay_peer_id: String::new(),
+                relay_public_key: key.clone(),
+                endpoints: Vec::new(),
+                issued_at_ms: 3,
+                expires_at_ms: 100,
+                sequence,
+                signature: Vec::new(),
+            },
+            revision,
+            address,
+        };
+
+        directory.accept(key.clone(), record(root, 11, 2, Some(address)));
+        assert_eq!(lookup(&key, 99).unwrap().sequence, 11);
+        assert!(lookup(&key, 100).is_none());
+        directory.accept(key.clone(), record(root, 10, 2, None));
+        directory.accept(key.clone(), record(root, 11, 2, None));
+        assert_eq!(lookup(&key, 99).unwrap().sequence, 11);
+        finality.send_replace(Some(next));
+        assert!(lookup(&key, 99).is_none());
+        directory.accept(key.clone(), record(next, 11, 3, Some(address)));
+        assert!(lookup(&key, 99).is_none());
+        directory.accept(key.clone(), record(next, 12, 3, None));
+        directory.accept(key.clone(), record(next, 11, 3, Some(address)));
+        assert!(lookup(&key, 99).is_none());
+        directory.accept(key.clone(), record(next, 13, 3, Some(address)));
+        assert_eq!(lookup(&key, 99).unwrap().grant_revision, 3);
+        finality.send_replace(None);
+        assert!(lookup(&key, 99).is_none());
+        Ok(())
+    }
+}

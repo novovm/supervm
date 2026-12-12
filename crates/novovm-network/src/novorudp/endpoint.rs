@@ -55,6 +55,21 @@ pub struct NativeHandshakeBudget {
     pub retry: Duration,
 }
 
+/// The recovery attempt is bound to the exact authenticated locator and grant
+/// accepted by the discovery owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeRecoveryLocatorV1 {
+    pub address: SocketAddr,
+    pub sequence: u64,
+    pub grant_revision: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Runs synchronously at the native session commit point. Returning None
+/// withdraws permission; a changed locator invalidates any in-flight attempt.
+pub type NativeRecoveryAuthorityV1 =
+    Arc<dyn Fn(&[u8], u64) -> Option<NativeRecoveryLocatorV1> + Send + Sync>;
+
 struct Peer {
     id: Arc<str>,
     // Only bind[_shared] installs this pinned identity. An open client never
@@ -82,6 +97,7 @@ struct OpenAdmission {
     budget: NativeHandshakeBudget,
     reconnect_v1: bool,
     retire_clients: bool,
+    observer_only_stream: bool,
 }
 
 enum ReceivedDatagram {
@@ -146,6 +162,8 @@ pub struct NativePoll {
     pub rejected_datagrams: usize,
     pub rejection_reasons: NativeRejectCountsV1,
     pub receive_errors: usize,
+    /// Matching continuation challenge, not an authenticated session.
+    pub handshake_challenge_received: bool,
     pub handshake_send_failures: usize,
     /// Typed local network failures, never authentication or partial-write errors.
     pub handshake_transport_unavailable: usize,
@@ -215,12 +233,18 @@ pub struct NativeEndpoint {
     turn: usize,
     open: Option<OpenAdmission>,
     configured: Option<ConfiguredAdmission>,
+    // Local owner hints only. Never learned from unauthenticated packets.
+    return_paths: Option<(Vec<SocketAddr>, Instant, Option<Instant>)>,
     wire_budget: Option<NativeWireBudget>,
     traffic_started: bool,
     endpoint_observer: bool,
     observer_refresh: Option<observer_refresh::Refresh>,
+    configured_observation: Option<configured_observation::ProbeState>,
     observation_peer: Option<usize>,
     recovery_diagnostics: Option<Arc<NativeTransferDiagnosticsV1>>,
+    recovery_authority: Option<(BTreeSet<Vec<u8>>, NativeRecoveryAuthorityV1)>,
+    recovery_attempts: BTreeMap<usize, NativeRecoveryLocatorV1>,
+    recovery_highest: BTreeMap<usize, NativeRecoveryLocatorV1>,
     continuation: handshake_continuation::Receiver,
 }
 
@@ -241,11 +265,68 @@ impl NativeEndpoint {
         }
     }
 
+    /// Install the same authorization source used for discovery. Once enabled,
+    /// configured UDP recovery cannot fall back to a static socket address.
+    pub fn set_recovery_authority_v1(
+        &mut self,
+        keys: BTreeSet<Vec<u8>>,
+        authority: NativeRecoveryAuthorityV1,
+    ) -> Result<()> {
+        ensure!(
+            !self.traffic_started && self.configured.is_some() && self.recovery_authority.is_none(),
+            "install recovery authority exactly once before traffic"
+        );
+        let policy = self.configured.as_ref().context("configured peers missing")?;
+        ensure!(
+            policy.reconnect_v1 && !keys.is_empty(),
+            "locator recovery requires configured reconnect peers"
+        );
+        self.recovery_authority = Some((keys, authority));
+        Ok(())
+    }
+
+    fn requires_recovery_locator(&self, peer: usize) -> bool {
+        self.recovery_authority.as_ref().is_some_and(|(keys, _)| {
+            self.peers
+                .get(&peer)
+                .and_then(|p| p.configured_key.as_deref())
+                .is_some_and(|key| keys.contains(key))
+        })
+    }
+
+    fn current_recovery_locator(&self, peer: usize, wall_ms: u64) -> Option<NativeRecoveryLocatorV1> {
+        let key = self.peers.get(&peer)?.configured_key.as_deref()?;
+        let (keys, authority) = self.recovery_authority.as_ref()?;
+        if !keys.contains(key) {
+            return None;
+        }
+        let lease = authority(key, wall_ms)?;
+        (lease.sequence != 0
+            && lease.grant_revision != 0
+            && self.recovery_highest.get(&peer).is_none_or(|prior| {
+                (lease.sequence > prior.sequence && lease.grant_revision >= prior.grant_revision)
+                    || lease == *prior
+            })
+            && wall_ms < lease.expires_at_ms
+            && NativeRoute::Udp(lease.address).validate().is_ok())
+            .then_some(lease)
+    }
+
+    fn recovery_attempt_owner(&self, source: NativeRoute) -> Option<usize> {
+        self.recovery_attempts.iter().find_map(|(&index, lease)| {
+            (source == NativeRoute::Udp(lease.address)).then_some(index)
+        })
+    }
+
     fn recovery_peer_for_source(&self, source: NativeRoute) -> Option<usize> {
         if self.recovery_diagnostics.is_none() || !matches!(source, NativeRoute::Udp(_)) {
             return None;
         }
-        let peer = *self.sources.get(&source)?;
+        let peer = self
+            .sources
+            .get(&source)
+            .copied()
+            .or_else(|| self.recovery_attempt_owner(source))?;
         (self.peers.get(&peer)?.configured_key.is_some() && self.peer_uses_reliable_carrier(peer))
             .then_some(peer)
     }
@@ -358,12 +439,17 @@ impl NativeEndpoint {
             turn: 0,
             open: None,
             configured: None,
+            return_paths: None,
             wire_budget: None,
             traffic_started: false,
             endpoint_observer: false,
             observer_refresh: None,
+            configured_observation: None,
             observation_peer: None,
             recovery_diagnostics: None,
+            recovery_authority: None,
+            recovery_attempts: BTreeMap::new(),
+            recovery_highest: BTreeMap::new(),
             continuation: handshake_continuation::Receiver::new(Instant::now()),
         })
     }
@@ -421,12 +507,17 @@ impl NativeEndpoint {
             turn: 0,
             open: None,
             configured: None,
+            return_paths: None,
             wire_budget: None,
             traffic_started: false,
             endpoint_observer: false,
             observer_refresh: None,
+            configured_observation: None,
             observation_peer: None,
             recovery_diagnostics: None,
+            recovery_authority: None,
+            recovery_attempts: BTreeMap::new(),
+            recovery_highest: BTreeMap::new(),
             continuation: handshake_continuation::Receiver::new(Instant::now()),
         };
         endpoint.allow_clients(identity, clients, streams, budget)?;
@@ -542,12 +633,17 @@ impl NativeEndpoint {
                 reconnect_v1: false,
                 route_learning_v1: false,
             }),
+            return_paths: None,
             wire_budget: None,
             traffic_started: false,
             endpoint_observer: false,
             observer_refresh: None,
+            configured_observation: None,
             observation_peer: None,
             recovery_diagnostics: None,
+            recovery_authority: None,
+            recovery_attempts: BTreeMap::new(),
+            recovery_highest: BTreeMap::new(),
             continuation,
         })
     }
@@ -588,6 +684,7 @@ impl NativeEndpoint {
             budget,
             reconnect_v1: false,
             retire_clients: false,
+            observer_only_stream: false,
         });
         Ok(())
     }
@@ -705,12 +802,17 @@ impl NativeEndpoint {
             turn: 0,
             open: None,
             configured: None,
+            return_paths: None,
             wire_budget: None,
             traffic_started: false,
             endpoint_observer: false,
             observer_refresh: None,
+            configured_observation: None,
             observation_peer: None,
             recovery_diagnostics: None,
+            recovery_authority: None,
+            recovery_attempts: BTreeMap::new(),
+            recovery_highest: BTreeMap::new(),
             continuation,
         })
     }
@@ -785,6 +887,7 @@ impl NativeEndpoint {
                 None,
                 None,
                 Some(reconnect::PendingReconnect {
+                    recovery_locator: None,
                     source,
                     handshake,
                     session,
@@ -903,10 +1006,15 @@ impl NativeEndpoint {
             .open
             .as_mut()
             .context("observer requires native client admission")?;
-        open.streams
+        open.observer_only_stream |= open
+            .streams
             .insert(crate::endpoint_observation::ENDPOINT_OBSERVATION_STREAM);
         self.endpoint_observer = true;
         Ok(())
+    }
+
+    pub(crate) fn set_return_paths(&mut self, paths: Vec<SocketAddr>, until: Option<Instant>) {
+        self.return_paths = (!paths.is_empty()).then(|| (paths, Instant::now(), until));
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
@@ -1143,6 +1251,25 @@ impl NativeEndpoint {
         );
         self.traffic_started = true;
         let mut result = NativePoll::default();
+        // Refresh the outbound firewall mapping on the very same socket.
+        // No response, peer allocation, liveness credit or application payload.
+        if self.return_paths.as_ref().is_some_and(|(_, _, until)| until.is_some_and(|end| now >= end)) {
+            self.return_paths = None;
+        }
+        if let Some((paths, due, _)) = &mut self.return_paths {
+            if now >= *due {
+                *due = now + Duration::from_secs(15);
+                for &addr in paths.iter() {
+                    let _ = super::wire_budget::try_send_datagram(
+                        self.io.as_ref(),
+                        b"NVRPATH1",
+                        NativeRoute::Udp(addr),
+                        now,
+                        self.wire_budget.as_mut(),
+                    );
+                }
+            }
+        }
         self.expire_reconnects(now);
         self.continuation.expire(now);
         self.admit_waiting_clients(now)?;
@@ -1208,6 +1335,9 @@ impl NativeEndpoint {
                 ReceivedDatagram::Borrowed(..) => &wire[..length],
                 ReceivedDatagram::Owned(bytes, _) => bytes.as_slice(),
             };
+            if bytes == b"NVRPATH1" && matches!(source, NativeRoute::Udp(_)) {
+                continue;
+            }
             if bytes.starts_with(handshake_continuation::MAGIC) {
                 let recovery_peer = self.recovery_peer_for_source(source);
                 if let Some(peer) = recovery_peer {
@@ -1238,7 +1368,7 @@ impl NativeEndpoint {
                         .record(NativeRejectReasonV1::Handshake);
                 }
                 #[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
-                self.promote_udp_recoveries(&mut result, now)?;
+                self.promote_udp_recoveries(&mut result, wall_ms, now)?;
                 continue;
             }
             if bytes.starts_with(b"NVHSHK") {
@@ -1256,14 +1386,14 @@ impl NativeEndpoint {
                         .record(NativeRejectReasonV1::Handshake);
                 }
                 #[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
-                self.promote_udp_recoveries(&mut result, now)?;
+                self.promote_udp_recoveries(&mut result, wall_ms, now)?;
                 continue;
             }
-            if let Some((frame, change)) = self.confirm_reconnect(source, bytes, now) {
+            if let Some((frame, change)) = self.confirm_reconnect(source, bytes, wall_ms, now) {
                 result.frames.push(frame);
                 result.session_changes.extend(change);
                 #[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
-                self.promote_udp_recoveries(&mut result, now)?;
+                self.promote_udp_recoveries(&mut result, wall_ms, now)?;
                 continue;
             }
             let Some(&index) = self.sources.get(&source) else {
@@ -1371,7 +1501,7 @@ impl NativeEndpoint {
             }
         }
         #[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
-        self.promote_udp_recoveries(&mut result, now)?;
+        self.promote_udp_recoveries(&mut result, wall_ms, now)?;
         // Ordinary first-contact listeners can expose a mutually Finished
         // channel without waiting for business traffic. Reconnect/retirement
         // policy still requires the original allowed-stream confirmation.
@@ -1398,12 +1528,37 @@ impl NativeEndpoint {
             refresh.poll(self, &mut result.frames, wall_ms, now);
             self.observer_refresh = Some(refresh);
         }
+        if let Some(mut observation) = self.configured_observation.take() {
+            observation.poll(self, &mut result.frames, wall_ms, now);
+            self.configured_observation = Some(observation);
+        }
+        if self.configured.is_some() {
+            result.frames.retain(|frame| {
+                if !self.configured_udp_peer(frame.peer())
+                    || !crate::endpoint_observation::is_observation(frame.frame())
+                {
+                    return true;
+                }
+                if let Some((_, reply)) = crate::endpoint_observation::observation_reply_v2(self, frame) {
+                    // Only authenticated configured peers use this lane. The
+                    // existing wire budget remains in force.
+                    let _ = self.try_send(frame.peer(), &reply);
+                }
+                false
+            });
+        }
         if self.endpoint_observer {
             let mut remaining = 4;
             result.frames.retain(|frame| {
                 if frame.frame.stream_id != crate::endpoint_observation::ENDPOINT_OBSERVATION_STREAM
                 {
                     return true;
+                }
+                // A shared stream may carry business frames. Adding the probe
+                // stream to client admission must not grant it for other data.
+                if !crate::endpoint_observation::is_observation(frame.frame()) {
+                    return self.open.as_ref().is_some_and(|open| !open.observer_only_stream)
+                        || self.peers.get(&frame.peer).is_some_and(|p| p.configured_key.is_some());
                 }
                 if remaining > 0 {
                     if let Some((_, reply)) =
@@ -1487,6 +1642,7 @@ impl NativeEndpoint {
                                 .then_some(*index)
                         })
                     })
+                    .or_else(|| self.recovery_attempt_owner(source))
                     .context("unsolicited continuation source")?;
                 let peer = self.peers.get_mut(&index).context("unknown native peer")?;
                 if let Some(pending) = peer.reconnect.as_mut() {
@@ -1502,6 +1658,7 @@ impl NativeEndpoint {
                     .as_mut()
                     .context("no outgoing native handshake")?
                     .receive_continuation_challenge(source, wire, now)?;
+                result.handshake_challenge_received = true;
             }
             ContinuationReceived::Complete(transcript) => {
                 // A valid cookie and digest do NOT authenticate a peer. Keep
@@ -1678,6 +1835,8 @@ impl NativeEndpoint {
 #[cfg(test)]
 mod multiplex_tests;
 pub(crate) mod observer_refresh;
+mod configured_observation;
+pub use configured_observation::{ConfiguredUdpObservationsV1, ObservedUdpAddressV1};
 mod reconnect;
 #[cfg(test)]
 mod tests;

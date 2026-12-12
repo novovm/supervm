@@ -33,6 +33,19 @@ impl<'scope> CarrierMultiplexV1<'scope> {
 }
 
 impl<'scope> CarrierStreamV1<'scope> {
+    /// Local request and remote request streams, driven only by the native pump.
+    #[cfg(feature = "tls-transport")]
+    pub fn take_locator_lanes(&mut self) -> anyhow::Result<Option<[CarrierStreamV1<'static>; 2]>> {
+        if let Stream::Tls(stream) = &mut self.inner {
+            return Ok(stream.locator_lanes()?.map(|lanes| {
+                lanes.map(|lane| CarrierStreamV1 {
+                    inner: Stream::Locator(Box::new(lane)),
+                })
+            }));
+        }
+        Ok(None)
+    }
+
     #[cfg(all(feature = "iroh-transport", feature = "mailbox-seal"))]
     pub(crate) fn is_private(&self) -> bool {
         matches!(self.inner, Stream::Private(_))
@@ -45,6 +58,8 @@ impl<'scope> CarrierStreamV1<'scope> {
             Stream::Private(_) => false,
             Stream::Iroh(_) => true,
             #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => false,
+            #[cfg(feature = "tls-transport")]
             Stream::Tls(_) => false,
         }
     }
@@ -56,6 +71,8 @@ impl<'scope> CarrierStreamV1<'scope> {
             Stream::Private(_) => anyhow::bail!("operation unavailable on private APFL circuit"),
             Stream::Iroh(stream) => Ok(CarrierMultiplexV1(stream.multiplex_v1()?)),
             #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => anyhow::bail!("locator stream is reserved for directory RPC"),
+            #[cfg(feature = "tls-transport")]
             Stream::Tls(_) => anyhow::bail!("carrier has no multiplex service"),
         }
     }
@@ -66,6 +83,8 @@ impl<'scope> CarrierStreamV1<'scope> {
             #[cfg(all(feature = "iroh-transport", feature = "mailbox-seal"))]
             Stream::Private(_) => false,
             Stream::Iroh(stream) => stream.is_multiplexed(),
+            #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => false,
             #[cfg(feature = "tls-transport")]
             Stream::Tls(_) => false,
         }
@@ -80,6 +99,8 @@ impl<'scope> CarrierStreamV1<'scope> {
             #[cfg(feature = "iroh-transport")]
             Stream::Iroh(stream) => Ok(stream.next_inbound().await?.into()),
             #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => anyhow::bail!("locator stream is reserved for directory RPC"),
+            #[cfg(feature = "tls-transport")]
             Stream::Tls(_) => anyhow::bail!("carrier has no independent inbound streams"),
         }
     }
@@ -92,6 +113,8 @@ enum Stream<'scope> {
     Iroh(Box<IrohStreamV1<'scope>>),
     #[cfg(feature = "tls-transport")]
     Tls(Box<TlsStreamV1<'scope>>),
+    #[cfg(feature = "tls-transport")]
+    Locator(Box<crate::tls_transport::LocatorLane>),
 }
 
 #[cfg(feature = "iroh-transport")]
@@ -155,6 +178,8 @@ impl CarrierStreamV1<'_> {
             Stream::Private(_) => anyhow::bail!("operation unavailable on private APFL circuit"),
             Stream::Iroh(stream) => stream.admit_continuous_service_v4(),
             #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => anyhow::bail!("locator stream is reserved for directory RPC"),
+            #[cfg(feature = "tls-transport")]
             Stream::Tls(stream) => stream.admit_continuous_service_v4(),
         }
     }
@@ -165,6 +190,8 @@ impl CarrierStreamV1<'_> {
             #[cfg(all(feature = "iroh-transport", feature = "mailbox-seal"))]
             Stream::Private(_) => anyhow::bail!("operation unavailable on private APFL circuit"),
             Stream::Iroh(stream) => stream.begin_service_request_v4(),
+            #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => anyhow::bail!("locator stream is reserved for directory RPC"),
             #[cfg(feature = "tls-transport")]
             Stream::Tls(stream) => stream.begin_service_request_v4(),
         }
@@ -177,6 +204,8 @@ impl CarrierStreamV1<'_> {
             Stream::Private(_) => anyhow::bail!("operation unavailable on private APFL circuit"),
             Stream::Iroh(stream) => stream.complete_service_request_v6(),
             #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => anyhow::bail!("locator stream is reserved for directory RPC"),
+            #[cfg(feature = "tls-transport")]
             Stream::Tls(stream) => stream.complete_service_request_v6(),
         }
     }
@@ -188,6 +217,8 @@ impl CarrierStreamV1<'_> {
             Stream::Private(_) => anyhow::bail!("operation unavailable on private APFL circuit"),
             Stream::Iroh(stream) => stream.service_request_deadline_v6(),
             #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => anyhow::bail!("locator stream is reserved for directory RPC"),
+            #[cfg(feature = "tls-transport")]
             Stream::Tls(stream) => stream.service_request_deadline_v6(),
         }
     }
@@ -198,6 +229,8 @@ impl CarrierStreamV1<'_> {
             #[cfg(all(feature = "iroh-transport", feature = "mailbox-seal"))]
             Stream::Private(_) => anyhow::bail!("operation unavailable on private APFL circuit"),
             Stream::Iroh(stream) => stream.read_idle_service_frame_v6().await,
+            #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => anyhow::bail!("locator stream is reserved for directory RPC"),
             #[cfg(feature = "tls-transport")]
             Stream::Tls(stream) => stream.read_idle_service_frame_v6().await,
         }
@@ -213,6 +246,8 @@ impl CarrierStreamV1<'_> {
             Stream::Private(_) => anyhow::bail!("operation unavailable on private APFL circuit"),
             Stream::Iroh(stream) => stream.admit_service_window(deadline),
             #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => anyhow::bail!("locator stream is reserved for directory RPC"),
+            #[cfg(feature = "tls-transport")]
             Stream::Tls(_) => anyhow::bail!("carrier has no owned service window"),
         }
     }
@@ -224,6 +259,8 @@ impl CarrierStreamV1<'_> {
             #[cfg(feature = "iroh-transport")]
             Stream::Iroh(stream) => stream.binding(),
             #[cfg(feature = "tls-transport")]
+            Stream::Locator(lane) => lane.binding(),
+            #[cfg(feature = "tls-transport")]
             Stream::Tls(stream) => stream.binding(),
         }
     }
@@ -234,6 +271,8 @@ impl CarrierStreamV1<'_> {
             Stream::Private(stream) => Ok(stream.binding()?.native_route_material().0),
             #[cfg(feature = "iroh-transport")]
             Stream::Iroh(stream) => stream.remote_endpoint_key(),
+            #[cfg(feature = "tls-transport")]
+            Stream::Locator(lane) => Ok(lane.binding()?.native_route_material().0),
             #[cfg(feature = "tls-transport")]
             Stream::Tls(stream) => stream.remote_endpoint_key(),
         }
@@ -250,6 +289,8 @@ impl CarrierStreamV1<'_> {
             #[cfg(feature = "iroh-transport")]
             Stream::Iroh(stream) => stream.selected_path(),
             #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => Ok("tls-unclassified"),
+            #[cfg(feature = "tls-transport")]
             Stream::Tls(stream) => stream.selected_path(),
         }
     }
@@ -260,6 +301,8 @@ impl CarrierStreamV1<'_> {
             Stream::Iroh(stream) => Some(stream.path_observer()),
             #[cfg(feature = "mailbox-seal")]
             Stream::Private(_) => None,
+            #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => None,
             #[cfg(feature = "tls-transport")]
             Stream::Tls(_) => None,
         }
@@ -273,6 +316,8 @@ impl CarrierStreamV1<'_> {
             #[cfg(feature = "iroh-transport")]
             Stream::Iroh(stream) => stream.selected_rtt(),
             #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => None,
+            #[cfg(feature = "tls-transport")]
             Stream::Tls(_) => None,
         }
     }
@@ -284,6 +329,8 @@ impl CarrierStreamV1<'_> {
             #[cfg(feature = "iroh-transport")]
             Stream::Iroh(stream) => stream.write_frame(bytes).await,
             #[cfg(feature = "tls-transport")]
+            Stream::Locator(lane) => lane.write(bytes).await,
+            #[cfg(feature = "tls-transport")]
             Stream::Tls(stream) => stream.write_frame(bytes).await,
         }
     }
@@ -294,6 +341,8 @@ impl CarrierStreamV1<'_> {
             Stream::Private(stream) => Box::pin(stream.read_frame()).await,
             #[cfg(feature = "iroh-transport")]
             Stream::Iroh(stream) => stream.read_frame().await,
+            #[cfg(feature = "tls-transport")]
+            Stream::Locator(lane) => lane.read().await,
             #[cfg(feature = "tls-transport")]
             Stream::Tls(stream) => stream.read_frame().await,
         }
@@ -316,6 +365,8 @@ impl CarrierStreamV1<'_> {
                 ))
             }
             #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => anyhow::bail!("locator stream is reserved for directory RPC"),
+            #[cfg(feature = "tls-transport")]
             Stream::Tls(stream) => {
                 let (write, read) = stream.split_io()?;
                 Ok((
@@ -330,7 +381,6 @@ impl CarrierStreamV1<'_> {
         }
     }
 
-    #[cfg(feature = "iroh-transport")]
     pub(crate) fn split_native_continuous_v7(
         &mut self,
     ) -> anyhow::Result<(CarrierWriteHalfV1<'_>, CarrierReadHalfV1<'_>)> {
@@ -347,6 +397,7 @@ impl CarrierStreamV1<'_> {
                     },
                 ))
             }
+            #[cfg(feature = "iroh-transport")]
             Stream::Iroh(stream) => {
                 let (write, read) = stream.split_native_continuous_v7()?;
                 Ok((
@@ -358,6 +409,8 @@ impl CarrierStreamV1<'_> {
                     },
                 ))
             }
+            #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => anyhow::bail!("locator stream is reserved for directory RPC"),
             #[cfg(feature = "tls-transport")]
             Stream::Tls(stream) => {
                 let (write, read) = stream.split_native_continuous_v7()?;
@@ -395,6 +448,8 @@ impl CarrierStreamV1<'_> {
                 ))
             }
             #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => anyhow::bail!("locator stream is reserved for directory RPC"),
+            #[cfg(feature = "tls-transport")]
             Stream::Tls(_) => anyhow::bail!("native relay requires original Iroh fallback owner"),
         }
     }
@@ -406,12 +461,34 @@ impl CarrierStreamV1<'_> {
             #[cfg(feature = "iroh-transport")]
             Stream::Iroh(stream) => stream.finish().await,
             #[cfg(feature = "tls-transport")]
+            Stream::Locator(_) => anyhow::bail!("locator stream is reserved for directory RPC"),
+            #[cfg(feature = "tls-transport")]
             Stream::Tls(stream) => stream.finish().await,
         }
     }
 }
 
 impl CarrierWriteHalfV1<'_> {
+    #[cfg(feature = "tls-transport")]
+    pub(crate) fn poll_locator(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> Option<crate::tls_transport::LocatorWrite> {
+        if let WriteHalf::Tls(w) = &mut self.inner {
+            return w.poll_locator(cx);
+        }
+        None
+    }
+    #[cfg(feature = "tls-transport")]
+    pub(crate) async fn write_locator(
+        &mut self,
+        packet: crate::tls_transport::LocatorWrite,
+    ) -> anyhow::Result<()> {
+        if let WriteHalf::Tls(w) = &mut self.inner {
+            return w.write_locator(packet).await;
+        }
+        anyhow::bail!("directory writer unavailable")
+    }
     pub(crate) fn selected_rtt(&self) -> Option<(&'static str, std::time::Duration)> {
         match &self.inner {
             #[cfg(all(feature = "iroh-transport", feature = "mailbox-seal"))]

@@ -621,7 +621,7 @@ mod tests {
                             let ordinary = encode_node_locator_v1(&record, pins)?;
                             query(
                                 scope, identity.clone(), candidate, pins,
-                                Exchange::Publisher(LocalLocators { ordinary, read_service: None }),
+                                Exchange::Publisher(LocalLocators { provider: None, ordinary, read_service: None }),
                                 Vec::new(), Arc::new(NetworkFailures::default()),
                             ).await?;
                             println!("isolated restarted bootstrap authenticated its rotated locator to the primary");

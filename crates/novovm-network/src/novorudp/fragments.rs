@@ -1,6 +1,7 @@
 //! Bounded opaque message transport above the encrypted worker. A digest binds
 //! bytes, not their business validity or the sender's voting authority. Frame
-//! payloads never exceed the existing carrier limit. No persistence or signer.
+//! payloads never exceed the existing carrier limit. Checkpoints contain only
+//! reassembly state, with persistence owned by the application.
 //!
 //! Encoding/hashing an outgoing whole body belongs to an assembly owner, not
 //! the consensus poll loop. Receive hashing is incremental with a caller-given
@@ -14,6 +15,8 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
+
+mod checkpoint;
 
 const MAGIC: &[u8; 8] = b"NVFRAG01";
 const UDP_MAGIC: &[u8; 8] = b"NVFRAG02";
@@ -101,6 +104,9 @@ impl OutgoingMessage {
     pub fn domain(&self) -> Hash {
         self.domain
     }
+    pub(crate) fn body_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
     pub fn byte_len(&self) -> usize {
         self.bytes.len()
     }
@@ -161,6 +167,7 @@ struct Entry {
     chunks: Vec<Option<Vec<u8>>>,
     next_hash: usize,
     received: usize,
+    checkpoint_current: bool,
     first_missing: usize,
     hash: Sha256,
 }
@@ -192,6 +199,15 @@ pub struct Reassembler {
 }
 
 impl Reassembler {
+    pub(crate) fn feedback_objects(&self, peer: &str) -> impl Iterator<Item = Hash> + '_ {
+        let start = (peer.to_owned(), [0; 32]);
+        let end = (peer.to_owned(), [u8::MAX; 32]);
+        self.entries
+            .range(start.clone()..=end.clone())
+            .map(|((_, id), _)| *id)
+            .chain(self.completed.range(start..=end).map(|((_, id), _)| *id))
+    }
+
     pub(crate) fn has_pending_peer(&self, peer: &str) -> bool {
         self.entries.keys().any(|(id, _)| id == peer)
     }
@@ -420,6 +436,17 @@ impl Reassembler {
         now: Instant,
         observe: impl FnOnce(FragmentObservation),
     ) -> Result<FragmentAdmission> {
+        self.push_observed_with_completion_lookup(peer, frame, now, observe, |_| Ok(None))
+    }
+
+    pub(crate) fn push_observed_with_completion_lookup(
+        &mut self,
+        peer: &str,
+        frame: &[u8],
+        now: Instant,
+        observe: impl FnOnce(FragmentObservation),
+        lookup: impl FnOnce(Hash) -> Result<Option<usize>>,
+    ) -> Result<FragmentAdmission> {
         ensure!(self.peers.contains(peer), "fragment from unconfigured peer");
         ensure!(
             frame.len() > HEADER && frame.len() <= HEADER + self.profile.chunk_bytes(),
@@ -463,18 +490,16 @@ impl Reassembler {
                 return Ok(FragmentAdmission::Duplicate);
             }
         } else {
-            let (peer_count, peer_bytes) = self
-                .entries
-                .iter()
-                .filter(|((p, _), _)| p == peer)
-                .fold((0usize, 0usize), |(n, bytes), (_, entry)| {
-                    (n + 1, bytes + entry.length)
-                });
-            if self.entries.len() >= self.limits.messages
-                || peer_count >= self.limits.peer_messages
-                || length > self.limits.bytes.saturating_sub(self.reserved)
-                || length > self.limits.peer_bytes.saturating_sub(peer_bytes)
-            {
+            if let Some(committed_length) = lookup(id)? {
+                ensure!(
+                    committed_length == length,
+                    "durable completed object shape mismatch"
+                );
+                self.remember_completion(key, length, now);
+                observe(FragmentObservation::Duplicate { completed: true });
+                return Ok(FragmentAdmission::Duplicate);
+            }
+            if !self.can_reserve(peer, length) {
                 return Ok(FragmentAdmission::Backpressure);
             }
             self.entries.insert(
@@ -485,6 +510,7 @@ impl Reassembler {
                     chunks: vec![None; count],
                     next_hash: 0,
                     received: 0,
+                    checkpoint_current: false,
                     first_missing: 0,
                     hash: digest(self.domain, length),
                 },
@@ -499,6 +525,7 @@ impl Reassembler {
             .context("admitted fragment disappeared")?;
         entry.chunks[index] = Some(frame[HEADER..].to_vec());
         entry.received += 1;
+        entry.checkpoint_current = false;
         while entry.first_missing < entry.chunks.len()
             && entry.chunks[entry.first_missing].is_some()
         {
@@ -510,6 +537,20 @@ impl Reassembler {
             total: entry.chunks.len(),
         });
         Ok(FragmentAdmission::Accepted)
+    }
+
+    fn can_reserve(&self, peer: &str, length: usize) -> bool {
+        let (peer_count, peer_bytes) = self
+            .entries
+            .iter()
+            .filter(|((owner, _), _)| owner == peer)
+            .fold((0usize, 0usize), |(n, bytes), (_, entry)| {
+                (n + 1, bytes + entry.length)
+            });
+        self.entries.len() < self.limits.messages
+            && peer_count < self.limits.peer_messages
+            && length <= self.limits.bytes.saturating_sub(self.reserved)
+            && length <= self.limits.peer_bytes.saturating_sub(peer_bytes)
     }
 
     pub fn expire(&mut self, now: Instant) -> usize {
@@ -574,6 +615,16 @@ impl Reassembler {
         chunk_quantum: usize,
         mut hashed: impl FnMut(&str, Hash),
     ) -> Result<(Option<CompletedMessage>, bool)> {
+        self.poll_complete_with_commit(now, chunk_quantum, &mut hashed, |_, _, _| Ok(()))
+    }
+
+    pub(crate) fn poll_complete_with_commit(
+        &mut self,
+        now: Instant,
+        chunk_quantum: usize,
+        mut hashed: impl FnMut(&str, Hash),
+        mut commit: impl FnMut(&str, Hash, &[Option<Vec<u8>>]) -> Result<()>,
+    ) -> Result<(Option<CompletedMessage>, bool)> {
         ensure!(
             (1..=64).contains(&chunk_quantum),
             "invalid reassembly quantum"
@@ -601,22 +652,31 @@ impl Reassembler {
                 .entries
                 .get_mut(&key)
                 .context("selected fragment disappeared")?;
-            entry.hash.update(
-                entry.chunks[entry.next_hash]
-                    .as_ref()
-                    .context("fragment missing")?,
-            );
-            entry.next_hash += 1;
-            hashed(&key.0, key.1);
-            progress = true;
-            if entry.next_hash == entry.chunks.len() {
+            let chunk = entry.chunks[entry.next_hash]
+                .as_ref()
+                .context("fragment missing")?;
+            let finished = entry.next_hash + 1 == entry.chunks.len();
+            if !finished {
+                entry.hash.update(chunk);
+                entry.next_hash += 1;
+                hashed(&key.0, key.1);
+                progress = true;
+            } else {
+                // Keep the last chunk pending while durable custody commits.
+                // A failed or ambiguous commit cannot advertise DONE.
+                let mut hash = entry.hash.clone();
+                hash.update(chunk);
+                let actual: Hash = hash.finalize().into();
+                if actual == key.1 {
+                    commit(&key.0, key.1, &entry.chunks)?;
+                }
                 let entry = self
                     .entries
                     .remove(&key)
                     .context("completed fragment disappeared")?;
                 self.reserved -= entry.length;
-                let actual: Hash = entry.hash.finalize().into();
                 ensure!(actual == key.1, "completed message hash mismatch");
+                hashed(&key.0, key.1);
                 let chunks = entry
                     .chunks
                     .into_iter()
@@ -629,7 +689,7 @@ impl Reassembler {
                         id: key.1,
                         chunks,
                     }),
-                    progress,
+                    true,
                 ));
             }
         }

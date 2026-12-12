@@ -1070,3 +1070,214 @@ fn native_profile_partial_source_does_not_block_same_object_complete_source() ->
     assert_eq!(receiver.reserved_bytes(), 0);
     Ok(())
 }
+
+#[test]
+fn receive_checkpoint_preserves_missing_window_without_resetting_expiry() -> Result<()> {
+    let now = Instant::now();
+    let body = message(CHUNK_BYTES * 2 + 1, 43);
+    let mut before = receiver();
+    before.push(PEERS[0], &body.frame(0)?, now)?;
+    before.push(PEERS[0], &body.frame(2)?, now)?;
+    let saved = before
+        .checkpoint_pending(PEERS[0], body.id(), DOMAIN, now, 10_000)?
+        .unwrap();
+    let elapsed = Duration::from_secs(2);
+    let mut after = receiver();
+    assert!(after
+        .restore_pending(PEERS[0], [0; 32], &saved, now, 10_000)
+        .is_err());
+    assert!(after
+        .restore_pending(PEERS[0], DOMAIN, &saved, now, 9_999)
+        .is_err());
+    assert!(after
+        .restore_pending(PEERS[0], DOMAIN, &saved[..saved.len() - 1], now, 10_000)
+        .is_err());
+    assert_eq!(after.reserved_bytes(), 0);
+    assert_eq!(
+        after.restore_pending(PEERS[0], DOMAIN, &saved, now + elapsed, 12_000)?,
+        Some(body.id())
+    );
+    assert_eq!(
+        before.missing_ranges(PEERS[0], body.id()),
+        after.missing_ranges(PEERS[0], body.id())
+    );
+    assert!(after
+        .restore_pending(PEERS[0], DOMAIN, &saved, now + elapsed, 12_000)
+        .is_err());
+    assert_eq!(after.expire(now + limits().ttl), 1);
+    assert_eq!(after.reserved_bytes(), 0);
+    assert_eq!(
+        after.restore_pending(
+            PEERS[0],
+            DOMAIN,
+            &saved,
+            now + limits().ttl,
+            10_000 + limits().ttl.as_millis() as u64
+        )?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn receive_checkpoint_reopens_after_writer_process_is_killed() -> Result<()> {
+    use crate::product_service_file::ServiceLeaseFileV1;
+    use std::{env, path::PathBuf, process::Command, thread};
+    use zeroize::Zeroizing;
+
+    const CHILD_DIR: &str = "NOVOVM_RECEIVE_CHECKPOINT_TEST_CHILD";
+    let body = message(CHUNK_BYTES + 17, 47);
+    // This key is only for the temporary test journal.
+    let material = || Zeroizing::new([0xd1; 32]);
+    let now = Instant::now();
+    if let Some(path) = env::var_os(CHILD_DIR) {
+        let directory = PathBuf::from(path);
+        let mut receiver = receiver();
+        receiver.push(PEERS[0], &body.frame(0)?, now)?;
+        let checkpoint = receiver
+            .checkpoint_pending(PEERS[0], body.id(), DOMAIN, now, 10_000)?
+            .unwrap();
+        let _journal =
+            ServiceLeaseFileV1::create(&directory.join("journal"), material(), &checkpoint)?;
+        std::fs::write(directory.join("flushed"), [])?;
+        loop {
+            thread::park();
+        }
+    }
+    let directory = tempfile::tempdir()?;
+    let mut child = Command::new(env::current_exe()?)
+        .args([
+            "--exact",
+            "novorudp::fragments::tests::receive_checkpoint_reopens_after_writer_process_is_killed",
+        ])
+        .env(CHILD_DIR, directory.path())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !directory.path().join("flushed").is_file() {
+        if child.try_wait()?.is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("checkpoint writer failed before durable commit");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    child.kill()?;
+    assert!(!child.wait()?.success());
+    let (journal, saved) = ServiceLeaseFileV1::open(&directory.path().join("journal"), material())?;
+    let mut restored = receiver();
+    assert_eq!(
+        restored.restore_pending(PEERS[0], DOMAIN, &saved, now, 10_000)?,
+        Some(body.id())
+    );
+    assert_eq!(
+        restored.missing_ranges(PEERS[0], body.id()).unwrap().1,
+        vec![super::super::NovoRudpRange::new(1, 1)]
+    );
+    restored.push(PEERS[0], &body.frame(1)?, now)?;
+    let completed = restored.poll_complete(now, 2)?.unwrap();
+    assert_eq!(completed.id, body.id());
+    assert_eq!(completed.chunks.concat(), bytes(body.byte_len(), 47));
+    assert!(restored.poll_complete(now, 2)?.is_none());
+    // Truncate only the isolated journal, as a deterministic torn-write
+    // simulation. Never treat the unreadable checkpoint as an empty inbox.
+    drop(journal);
+    let path = directory.path().join("journal");
+    let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+    file.set_len(file.metadata()?.len() - 1)?;
+    file.sync_all()?;
+    drop(file);
+    assert!(ServiceLeaseFileV1::open_existing(&path, material()).is_err());
+    Ok(())
+}
+
+#[test]
+fn durable_completion_lookup_requires_canonical_matching_fragment_shape() -> Result<()> {
+    let now = Instant::now();
+    let body = message(17, 18);
+    let mut receiver = receiver().with_completion_history();
+    let valid = body.frame(0)?;
+    let mut malformed = valid.clone();
+    malformed.pop();
+    assert!(receiver
+        .push_observed_with_completion_lookup(
+            PEERS[0],
+            &malformed,
+            now,
+            |_| {},
+            |_| panic!("looked up malformed fragment"),
+        )
+        .is_err());
+    assert!(receiver
+        .push_observed_with_completion_lookup(
+            PEERS[0],
+            &valid,
+            now,
+            |_| {},
+            |_| Ok(Some(body.byte_len() + 1)),
+        )
+        .is_err());
+    assert!(receiver
+        .push_observed_with_completion_lookup(
+            PEERS[0],
+            &valid,
+            now,
+            |_| {},
+            |_| anyhow::bail!("custody unavailable"),
+        )
+        .is_err());
+    assert_eq!(receiver.reserved_bytes(), 0);
+    assert_eq!(receiver.completed_total(PEERS[0], body.id(), now), None);
+    assert_eq!(
+        receiver.push_observed_with_completion_lookup(
+            PEERS[0],
+            &valid,
+            now,
+            |_| {},
+            |id| {
+                assert_eq!(id, body.id());
+                Ok(Some(body.byte_len()))
+            },
+        )?,
+        FragmentAdmission::Duplicate
+    );
+    assert_eq!(receiver.completed_total(PEERS[0], body.id(), now), Some(1));
+    assert_eq!(receiver.pending_messages(), 0);
+    assert_eq!(receiver.reserved_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn repeated_feedback_reuses_durable_receiver_checkpoint() -> Result<()> {
+    let now = Instant::now();
+    let body = message(CHUNK_BYTES * 2 + 1, 43);
+    let mut receiver = receiver();
+    receiver.push(PEERS[0], &body.frame(0)?, now)?;
+    let mut writes = 0;
+    for epoch in 1..=1000 {
+        receiver.commit_pending_checkpoint(
+            PEERS[0],
+            body.id(),
+            DOMAIN,
+            now,
+            10_000 + epoch,
+            |_| {
+                writes += 1;
+                Ok(())
+            },
+        )?;
+    }
+    assert_eq!(writes, 1);
+
+    receiver.push(PEERS[0], &body.frame(1)?, now)?;
+    assert!(receiver
+        .commit_pending_checkpoint(PEERS[0], body.id(), DOMAIN, now, 11_001, |_| anyhow::bail!(
+            "disk failure"
+        ),)
+        .is_err());
+    receiver.commit_pending_checkpoint(PEERS[0], body.id(), DOMAIN, now, 11_002, |_| {
+        writes += 1;
+        Ok(())
+    })?;
+    assert_eq!(writes, 2);
+    Ok(())
+}

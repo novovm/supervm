@@ -30,6 +30,7 @@ mod diagnostic;
 mod discovery;
 #[cfg(any(windows, target_os = "linux"))]
 mod discovery_bootstrap;
+mod native_tls;
 #[cfg(test)]
 pub(in crate::native_pipeline::service) use discovery::test_slow_cached_receipt;
 #[cfg(test)]
@@ -47,7 +48,7 @@ pub use discovery::{
     run_installed_public_read_snapshot, run_installed_uca_application,
     run_installed_uca_registration, serve_installed_public_read_snapshot,
     serve_installed_read_snapshot, sync_installed_chain, sync_installed_chain_with_identity,
-    sync_installed_state, sync_installed_state_with_identity, uca_number_proof,
+    sync_installed_state, sync_installed_state_from_validator, sync_installed_state_with_identity, uca_number_proof,
     verify_installed_receipt_proof, verify_installed_registration_evidence,
     verify_installed_uca_authority, verify_installed_uca_execution,
     verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
@@ -64,6 +65,8 @@ pub use discovery_bootstrap::run_discovery_bootstrap;
 mod observation;
 mod probe;
 mod query_carrier;
+mod uca_write;
+pub(crate) use uca_write::{Command as UcaCarrierCommand, Outcome as UcaCarrierOutcome, may_submit as uca_carrier_may_submit};
 #[cfg(test)]
 pub(super) use query_carrier::test_same_identity_reconnect;
 #[cfg(feature = "iroh-transport")]
@@ -91,6 +94,7 @@ use tokio::sync::oneshot;
 
 const MAX_CONFIG: usize = 1024 * 1024;
 const SELECTOR: &[u8; 8] = b"NVCHAIN1";
+const TLS_CONTINUITY_SELECTOR: &[u8; 8] = b"NVTLS002";
 const OBJECT_ENTRY: &[u8; 8] = b"NVNETOB1";
 const DISCOVERY_ENTRY: &[u8; 8] = novovm_network::discovery_control::NATIVE_DISCOVERY_ENTRY;
 const RELAY_BYTES_PER_MINUTE: u64 =
@@ -150,6 +154,8 @@ pub struct Config {
     /// Opt-in resource provision/consumption under the original hop contract.
     #[serde(default)]
     pub relay_forwarding: bool,
+    #[serde(default)]
+    pub(super) native_tls_relay: Option<native_tls::Config>,
     pub fallback_after_ms: u64,
     pub retry_ms: u64,
     pub udp_recovery_ms: u64,
@@ -167,6 +173,19 @@ impl Config {
             if path.is_relative() {
                 *path = base.join(&*path);
             }
+        }
+        if let Some(native_tls) = &mut config.native_tls_relay {
+            native_tls.resolve(base)?;
+            let path = &native_tls.identity_file;
+            ensure!(
+                path != &config.public_record_file
+                    && path != &config.public_record_file.with_extension("discovery-cache.json")
+                    && config.carrier_identity_file.as_ref() != Some(path)
+                    && config.probe_control_file.as_ref() != Some(path)
+                    && !config.peer_records.contains(path)
+                    && !config.discovery_seeds.contains(path),
+                "private TLS carrier file cannot alias other network inputs or outputs"
+            );
         }
         ensure!(
             (100..=60_000).contains(&config.fallback_after_ms)
@@ -189,7 +208,15 @@ impl Config {
                     == config.discovery_seeds.len(),
             "duplicate NOVONET locator source"
         );
-        config.carrier()?;
+        if config.iroh_enabled() {
+            config.carrier()?;
+        } else {
+            ensure!(
+                !config.publish_public_read_provider && !config.relay_forwarding
+                    && config.probe_control_file.is_none(),
+                "Iroh forwarding, public read advertising and hop diagnostics require Iroh"
+            );
+        }
         ensure!(
             config.probe_control_file.as_ref().is_none_or(|path| path
                 != &config.public_record_file
@@ -252,6 +279,10 @@ impl Config {
         Ok(Some(position))
     }
 
+    fn iroh_enabled(&self) -> bool {
+        !self.native_tls_relay.as_ref().is_some_and(|tls| tls.disable_iroh)
+    }
+
     fn carrier(&self) -> Result<IrohConfigV1> {
         IrohConfigV1::new(&self.relays, self.nameserver)?.with_bind_address(self.bind_address)
     }
@@ -275,12 +306,19 @@ fn wall_ms() -> Result<u64> {
 struct PeerView {
     fallback: bool,
     session: Option<[u8; 16]>,
+    logical_session: Option<[u8; 16]>,
     bound: bool,
+}
+struct TlsHandoff {
+    authorization: native_tls::HandoffAuthorization,
+    previous: Option<([u8; 16], [u8; 16])>,
+    continuity: Option<novovm_network::bound_session::AuthenticatedObjectContinuityV1>,
 }
 struct Connected {
     peer: usize,
     endpoint: NativeEndpoint,
     accepted: oneshot::Sender<bool>,
+    tls: Option<TlsHandoff>,
 }
 type Job<'a> = Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 struct CarrierAttempt<'a> {
@@ -304,6 +342,8 @@ struct FailureDetails {
 #[derive(Default)]
 struct NetworkFailures {
     carrier: observation::CarrierObservations,
+    tls_lease_expiries: AtomicU64,
+    tls_continuity_adoptions: AtomicU64,
     count: AtomicU64,
     omitted: AtomicU64,
     details: Mutex<FailureDetails>,
@@ -357,10 +397,13 @@ pub struct Driver {
     views: Arc<Mutex<Vec<PeerView>>>,
     connected: mpsc::Receiver<Connected>,
     queries: mpsc::Receiver<query_carrier::Read>,
+    uca_writes: mpsc::Receiver<uca_write::Command>,
     stop: Arc<AtomicBool>,
     started: Instant,
     config: Config,
     next_udp_probe: Vec<Instant>,
+    native_tls_peers: Vec<bool>,
+    recovery: Option<discovery::RecoveryDirectory>,
     closed: bool,
     finished: bool,
     activated: bool,
@@ -411,9 +454,12 @@ impl Driver {
         let observer = node.controller.network_probe_diagnostics();
         let enabled = config.probe_control_file.is_some() && config.relay_forwarding;
         let query_address = if config.publish_native_query_address {
-            ensure!(config.discovery && node.native_client_limit > 0 && !node.native_udp_address.ip().is_unspecified(),
-                "published native query requires discovery, a query lane and a concrete bound UDP address");
-            Some(node.native_udp_address)
+            ensure!(config.discovery && node.native_client_limit > 0,
+                "published native query requires discovery and a query lane");
+            Some(NativePublication {
+                bound: node.native_udp_address,
+                observations: node.controller.observe_configured_udp_v1()?,
+            })
         } else {
             None
         };
@@ -427,6 +473,12 @@ impl Driver {
             node.native_client_limit > 0,
             query_peers,
         )?;
+        if let Some(directory) = driver.recovery.as_ref().filter(|d| !d.keys().is_empty()) {
+            node.controller.set_recovery_authority_v1(
+                directory.keys(),
+                directory.authority(driver.uca_finality.subscribe()),
+            )?;
+        }
         if enabled {
             driver
                 .diagnostic
@@ -442,7 +494,7 @@ impl Driver {
         keys: Vec<Vec<u8>>,
         pins: (u64, [u8; 32], [u8; 32]),
         observer: Option<Arc<NativeTransferDiagnosticsV1>>,
-        query_address: Option<SocketAddr>,
+        query_address: Option<NativePublication>,
         queries_enabled: bool,
         query_peers: Option<Arc<[Vec<u8>]>>,
     ) -> Result<Self> {
@@ -452,12 +504,27 @@ impl Driver {
                     || keys.len() == config.peer_records.len()),
             "NOVONET peer inventory"
         );
-        config.publication_uca(pins.2)?;
+        let uca = config.publication_uca(pins.2)?;
+        let native_tls_peers = if let Some(relay) = &config.native_tls_relay {
+            ensure!(
+                uca.is_some()
+                    && queries_enabled
+                    && pins.2 == super::config::phone_recovery_genesis_protocol_commitment(),
+                "native TLS relay requires formal V14 UCA authorization and local authority reads"
+            );
+            relay.configured_peers(&keys)?
+        } else {
+            vec![false; keys.len()]
+        };
+        let mut recovery = config.native_tls_relay.as_ref()
+            .map(|tls| tls.recovery_targets().map(discovery::RecoveryDirectory::new))
+            .transpose()?;
         let started = Instant::now();
         let views = Arc::new(Mutex::new(vec![
             PeerView {
                 fallback: false,
                 session: None,
+                logical_session: None,
                 bound: false
             };
             keys.len()
@@ -469,10 +536,19 @@ impl Driver {
         // One result per configured connection, not a business/data send queue.
         let (sender, connected) = mpsc::sync_channel(keys.len());
         let (requests, queries) = mpsc::sync_channel(1);
+        let (uca_write_tx, uca_writes) = mpsc::sync_channel(resources.snapshot().inbound_connections());
+        let uca_writer = (queries_enabled && super::config::is_economic_genesis_protocol(pins.2))
+            .then(|| uca_write::Ingress { writes: uca_write_tx, resources: resources.clone() });
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let (uca_finality, uca_finality_reader) = tokio::sync::watch::channel(None);
+        if let (Some(publication), Some(local)) = (&query_address, uca) {
+            if queries_enabled && pins.2 == super::config::phone_recovery_genesis_protocol_commitment() {
+                recovery.get_or_insert_with(|| discovery::RecoveryDirectory::new(Vec::new()))
+                    .discover_observers(local, publication.clone());
+            }
+        }
         let work = Box::pin(run(
             config.clone(),
             identity,
@@ -485,6 +561,7 @@ impl Driver {
                 slot: queries_enabled.then(|| Arc::new(query_carrier::QuerySlot::default())),
                 peers: query_peers,
                 uca_admission: None,
+                uca_writer,
             },
             stop.clone(),
             failures.clone(),
@@ -493,6 +570,7 @@ impl Driver {
             resources.clone(),
             query_address,
             uca_finality_reader,
+            recovery.clone(),
         ));
         let next_udp_probe = vec![
             started;
@@ -509,10 +587,13 @@ impl Driver {
             views,
             connected,
             queries,
+            uca_writes,
             stop,
             started,
             config,
             next_udp_probe,
+            native_tls_peers,
+            recovery,
             closed: false,
             finished: false,
             activated: false,
@@ -528,6 +609,9 @@ impl Driver {
         now: Instant,
     ) -> Result<()> {
         self.step(&mut product.node.controller, now)?;
+        if let Ok(command) = self.uca_writes.try_recv() {
+            product.handle_uca_carrier_command(command, now)?;
+        }
         if let Ok(read) = self.queries.try_recv() {
             if !read.answer.is_closed() {
                 let answer = if read.locator_authority {
@@ -587,9 +671,12 @@ impl Driver {
                 let stale = node.peer_last_authenticated(peer).unwrap_or(self.started);
                 *view = PeerView {
                     session,
+                    logical_session: self.native_tls_peers[peer]
+                        .then(|| node.peer_application_session_id(peer))
+                        .flatten(),
                     bound,
                     fallback: !bound
-                        && node.peer_pending_deliveries(peer)? > 0
+                        && (self.native_tls_peers[peer] || node.peer_pending_deliveries(peer)? > 0)
                         && now.saturating_duration_since(stale)
                             >= Duration::from_millis(self.config.fallback_after_ms),
                 };
@@ -605,14 +692,45 @@ impl Driver {
             let Ok(connection) = self.connected.try_recv() else {
                 break;
             };
-            let result = node.replace_bound_carrier_v1(connection.peer, connection.endpoint, now);
-            let accepted = result.is_ok();
+            let continuity = if self.native_tls_peers[connection.peer] {
+                let current = node
+                    .peer_application_session_id(connection.peer)
+                    .zip(node.peer_session_id(connection.peer));
+                let Some(tls) = connection.tls.filter(|tls| {
+                    tls.previous == current
+                        && !connection.accepted.is_closed()
+                        && tls
+                            .authorization
+                            .permits(*self.uca_finality.borrow(), Instant::now())
+                }) else {
+                    let _ = connection.accepted.send(false);
+                    continue;
+                };
+                tls.continuity
+            } else {
+                None
+            };
+            let resuming = continuity.is_some();
+            let result = node.adopt_bound_carrier_if_needed(
+                connection.peer,
+                connection.endpoint,
+                now,
+                Duration::from_millis(self.config.fallback_after_ms),
+                continuity,
+            );
+            let accepted = matches!(&result, Ok(true));
             if accepted {
+                if resuming {
+                    self.failures
+                        .tls_continuity_adoptions
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 self.views
                     .lock()
                     .map_err(|_| anyhow::anyhow!("NOVONET views poisoned"))?[connection.peer] =
                     PeerView {
                         session: node.peer_session_id(connection.peer),
+                        logical_session: node.peer_application_session_id(connection.peer),
                         bound: true,
                         fallback: false,
                     };
@@ -651,25 +769,41 @@ impl Driver {
     pub fn report_snapshot(&self) -> impl Serialize + Send + use<> {
         use crate::native_pipeline::report::record;
         let resources = self.resources.snapshot();
-        let bound = self
+        let carrier_counts = self
             .views
             .try_lock()
             .map(|views| {
                 if self.closed || self.finished {
-                    0
+                    (0, 0)
                 } else {
-                    views.iter().filter(|view| view.bound).count()
+                    let mut bound = 0;
+                    let mut tls = 0;
+                    for (view, use_tls) in views.iter().zip(&self.native_tls_peers) {
+                        bound += usize::from(view.bound);
+                        tls += usize::from(view.bound && *use_tls);
+                    }
+                    (bound, tls)
                 }
             })
             .ok();
-        record! { default: "native_novorudp", fallback: "iroh", installed_bound_peer_routes: bound,
+        let fallback = if self.config.native_tls_relay.is_some() {
+            "native_tls_relay_for_pinned_peers"
+        } else {
+            "iroh"
+        };
+        record! { default: "native_novorudp", fallback: fallback,
+            installed_bound_peer_routes: carrier_counts.map(|(bound, _)| bound),
+            installed_native_tls_relay_peer_routes: carrier_counts.map(|(_, tls)| tls),
+            native_tls_lease_expiries: self.failures.tls_lease_expiries.load(Ordering::Relaxed),
+            native_tls_continuity_adoptions: self.failures.tls_continuity_adoptions.load(Ordering::Relaxed),
             carrier_resources: record! {
                 effective_connection_limit: resources.connection_limit,
                 admission_rejections: resources.connection_admission_rejections,
             },
             probe_control: self.probe_control.as_ref().map(|control| control.report_snapshot()),
             diagnostic_relay: self.diagnostic.try_lock().ok().map(|s| s.report_snapshot()),
-            peer_discovery_rpc: self.config.discovery,
+            iroh_enabled: self.config.iroh_enabled(),
+            peer_discovery_rpc: self.config.discovery && self.config.iroh_enabled(),
             connection_failures: self.failures.count.load(Ordering::Relaxed),
             failure_details: self.failures.report_snapshot(),
             carrier_observation: self.failures.carrier.report_snapshot(),
@@ -745,9 +879,20 @@ async fn run(
     observer: Option<Arc<NativeTransferDiagnosticsV1>>,
     diagnostic: diagnostic::Shared,
     resources: Arc<ServiceConcurrencyV1>,
-    query_address: Option<SocketAddr>,
+    query_address: Option<NativePublication>,
     uca_finality: tokio::sync::watch::Receiver<Option<(u64, [u8; 32])>>,
+    recovery: Option<discovery::RecoveryDirectory>,
 ) -> Result<()> {
+    if !config.iroh_enabled() {
+        // Do not bind, generate Iroh custody, publish fictitious coordinates or
+        // construct an alternate network loop. TLS admission owns both UCA watches.
+        let (_, relay_checked) = tokio::sync::watch::channel(None);
+        return serve(
+            None, resources, &config, &identity, &keys, pins, &views, &connected,
+            &queries, &stop, &failures, observer, diagnostic, query_address,
+            uca_finality, relay_checked, recovery,
+        ).await;
+    }
     let check_stop = stop.clone();
     let mut carrier = config
         .carrier()?
@@ -804,7 +949,8 @@ async fn run(
                     tokio::select! {
                         result = authorization => result,
                         result = serve(
-                        scope,
+                        Some(scope),
+                        resources,
                         &config,
                         &identity,
                         &keys,
@@ -819,6 +965,7 @@ async fn run(
                         query_address,
                         uca_finality,
                         relay_checked,
+                        recovery,
                         ) => result,
                     }
                 })
@@ -834,6 +981,66 @@ async fn run(
 }
 
 // Both discovery namespaces are indexed by the same authenticated transport key.
+/// A wildcard listener accepts packets at the host interface address and its
+/// own bound port. Never infer a native public mapping from an Iroh endpoint.
+#[derive(Clone)]
+struct NativePublication {
+    bound: SocketAddr,
+    observations: novovm_network::novorudp::endpoint::ConfiguredUdpObservationsV1,
+}
+
+/// A publishable address is minted by the resident native listener owner only.
+#[derive(Clone, Copy)]
+struct QualifiedNativeEndpoint {
+    address: SocketAddr,
+    expires_at_ms: u64,
+}
+
+fn select_native_publication_address(
+    bound: SocketAddr,
+    previous: Option<SocketAddr>,
+    interfaces: &[(bool, std::net::IpAddr)],
+    evidence: impl IntoIterator<Item = novovm_network::novorudp::endpoint::ObservedUdpAddressV1>,
+    wall_ms: u64,
+) -> Option<novovm_network::novorudp::endpoint::ObservedUdpAddressV1> {
+    use novovm_network::endpoint_observation::is_public_observed_endpoint_v2;
+    evidence.into_iter().filter_map(|witness| {
+        let address = witness.address;
+        if address.is_ipv4() != bound.is_ipv4() || witness.expires_at_ms <= wall_ms
+            || address.port() == 0 || address.ip().is_unspecified() || address.ip().is_loopback()
+            || address.ip().is_multicast()
+        {
+            return None;
+        }
+        let public = is_public_observed_endpoint_v2(address);
+        let local = (address.port() == bound.port()
+            && (bound.ip().is_unspecified() || bound.ip() == address.ip()))
+            .then(|| interfaces.iter().filter(|(_, ip)| *ip == address.ip())
+                .map(|(running, _)| *running).max())
+            .flatten();
+        if (public && witness.independent_observers >= 2) || (!public && local.is_some()
+            && witness.independent_observers > 0)
+        {
+            Some(((previous != Some(address), !public, local != Some(true), address), witness))
+        } else {
+            None
+        }
+    }).min_by_key(|(order, _)| *order).map(|(_, witness)| witness)
+}
+
+fn scan_native_publication_addresses() -> Vec<(bool, std::net::IpAddr)> {
+    let mut addresses = Vec::new();
+    for interface in netdev::get_interfaces() {
+        if !interface.is_oper_up() || !interface.has_native_device() {
+            continue;
+        }
+        let preferred = interface.is_running();
+        addresses.extend(interface.ipv4.iter().map(|network| (preferred, network.addr().into())));
+        addresses.extend(interface.ipv6.iter().map(|network| (preferred, network.addr().into())));
+    }
+    addresses
+}
+
 fn publication_endpoint(
     mut route: IrohServiceEndpointV1,
     public_read_relays: Option<&[String]>,
@@ -860,7 +1067,8 @@ fn publication_endpoint(
 
 #[allow(clippy::too_many_arguments)]
 async fn serve<'a>(
-    scope: &'a IrohScopeV1,
+    scope: Option<&'a IrohScopeV1>,
+    resources: Arc<ServiceConcurrencyV1>,
     config: &Config,
     identity: &TransportIdentity,
     keys: &[Vec<u8>],
@@ -872,9 +1080,10 @@ async fn serve<'a>(
     failures: &Arc<NetworkFailures>,
     observer: Option<Arc<NativeTransferDiagnosticsV1>>,
     diagnostic: diagnostic::Shared,
-    query_address: Option<SocketAddr>,
+    query_address: Option<NativePublication>,
     uca_finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
     relay_checked: tokio::sync::watch::Receiver<Option<relay::LocalUcaVerdict>>,
+    recovery: Option<discovery::RecoveryDirectory>,
 ) -> Result<()> {
     // An isolated acceptance copy may serve an unregistered device while
     // keeping the test data restricted to that device's direct LAN path.
@@ -882,11 +1091,17 @@ async fn serve<'a>(
     let isolated_peer = std::env::var_os("NOVOVM_QUERY_COPY_ISOLATED_IROH_PEER")
         .map(|value| value.to_string_lossy().parse::<std::net::Ipv4Addr>())
         .transpose()?;
-    let resources = scope
-        .service_concurrency()
-        .context("native Carrier resource owner missing")?;
+
     let local_uca = config.publication_uca(pins.2)?
         .filter(|_| pins.2 == super::config::phone_recovery_genesis_protocol_commitment());
+    let tls = config
+        .native_tls_relay
+        .as_ref()
+        .map(|relay| {
+            let local = local_uca.context("native TLS relay requires a formal V14 UCA node")?;
+            relay.open(keys, identity.public_key(), pins.0, local, stop.clone())
+        })
+        .transpose()?;
     let mut books = (0..keys.len())
         .map(|_| None)
         .collect::<Vec<Option<ServiceLeaseBookV1>>>();
@@ -895,7 +1110,7 @@ async fn serve<'a>(
         .collect::<Vec<Option<Candidate>>>();
     let mut jobs = (0..keys.len())
         .map(|_| None)
-        .collect::<Vec<Option<CarrierAttempt<'a>>>>();
+        .collect::<Vec<Option<CarrierAttempt<'_>>>>();
     let mut pools = (0..keys.len())
         .map(|_| {
             RelayCandidatePoolV1::new(RelayCandidatePoolConfigV1 {
@@ -905,6 +1120,7 @@ async fn serve<'a>(
         })
         .collect::<Vec<_>>();
     let mut quarantined = vec![None; keys.len()];
+    let mut tls_due = vec![Instant::now(); keys.len()];
     let routes = Arc::new(Mutex::new(vec![None; keys.len()]));
     // SAME advertised IrohServiceEndpointV1 allowance, shared across circuits,
     // not multiplied by peers, directions, retries or intermediate hops.
@@ -924,8 +1140,16 @@ async fn serve<'a>(
     let renewal = native_locator_renewal(pins.2, public_read_kind.is_some());
     let mut discovery = config
         .discovery
-        .then(|| Discovery::new(scope, config, identity, keys, pins, failures.clone()))
+        .then(|| Discovery::with_owner(scope, resources.clone(), config, identity, keys, pins, failures.clone()))
         .transpose()?;
+    if let (Some(discovery), Some(recovery)) = (&mut discovery, recovery) {
+        discovery.enable_recovery(
+            recovery,
+            queries.clone(),
+            uca_finality.clone(),
+            Duration::from_millis(config.udp_recovery_ms),
+        );
+    }
     let mut instance = discovery
         .as_ref()
         .map(Discovery::instance)
@@ -944,9 +1168,14 @@ async fn serve<'a>(
     };
     let mut refresh = Instant::now();
     let mut publish_at = refresh;
-    let mut local_address = scope.service_address()?;
-    let mut address_changed = Box::pin(scope.service_address_changed(&local_address));
-    let mut accepting = Box::pin(scope.accept_inbound());
+    let mut native_address = None;
+    let mut native_interfaces = Vec::new();
+    let mut native_scan = None;
+    let mut native_scan_at = refresh;
+    let mut local_address = scope.map(|s| s.service_address()).transpose()?;
+    let mut address_changed = scope.zip(local_address.as_ref())
+        .map(|(s, addr)| Box::pin(s.service_address_changed(addr)));
+    let mut accepting = scope.map(|s| Box::pin(s.accept_inbound()));
     let mut incoming: Vec<Job<'a>> = Vec::new();
     let mut diagnostic_job: Option<Job<'a>> = None;
     let mut updates = Vec::new();
@@ -955,6 +1184,16 @@ async fn serve<'a>(
             return Ok(());
         }
         let now = Instant::now();
+        if scope.is_some() && query_address.is_some() {
+            if native_scan.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
+                native_interfaces = native_scan.take().expect("completed native address scan").await?;
+                refresh = now;
+            }
+            if native_scan.is_none() && now >= native_scan_at {
+                native_scan = Some(tokio::task::spawn_blocking(scan_native_publication_addresses));
+                native_scan_at = now + renewal;
+            }
+        }
         if diagnostic_job.is_some() && diagnostic::stop_requested(&diagnostic) {
             diagnostic_job = None;
             diagnostic::stopped(&diagnostic);
@@ -962,13 +1201,47 @@ async fn serve<'a>(
         if now >= refresh {
             resources.refresh_host();
             let wall = wall_ms()?;
+            let qualified = query_address.as_ref().and_then(|publication| {
+                select_native_publication_address(
+                    publication.bound,
+                    native_address,
+                    &native_interfaces,
+                    publication.observations.current(wall),
+                    wall,
+                )
+            });
+            let address = qualified.map(|witness| witness.address);
+            if native_address != address {
+                native_address = address;
+                publish_at = now;
+            }
             if let Some(discovery) = &mut discovery {
                 if discovery.rotate_if_due(now)? {
                     instance = discovery.instance()?;
                     publish_at = now;
                 }
             }
-            if now >= publish_at {
+            if scope.is_none() && now >= publish_at && config.publish_native_query_address {
+                if let Some(owner) = &mut discovery {
+                    if let Some(witness) = qualified.filter(|w|
+                        novovm_network::endpoint_observation::is_public_observed_endpoint_v2(w.address))
+                    {
+                        sequence = sequence.checked_add(1).context("NOVONET locator sequence exhausted")?;
+                        owner.authorize_native_only(
+                            queries, QualifiedNativeEndpoint {
+                                address: witness.address,
+                                expires_at_ms: witness.expires_at_ms,
+                            }, sequence, wall,
+                            query_address.as_ref().is_some_and(|p| p.observations.responder_available_v1()),
+                            config.public_record_file.clone(),
+                        );
+                    } else {
+                        owner.suspend_local();
+                    }
+                }
+                publish_at = now + renewal.min(LOCATOR_PUBLICATION_INTERVAL);
+            }
+            if let Some(scope) = scope.filter(|_| now >= publish_at) {
                 let route = IrohServiceEndpointV1 {
                     instance,
                     address: if public_read_kind.is_some() {
@@ -980,7 +1253,7 @@ async fn serve<'a>(
                 if let Some(endpoint) = publication_endpoint(
                     route,
                     public_read_kind.as_ref().map(|_| config.relays.as_slice()),
-                    query_address,
+                    native_address,
                 )? {
                     sequence = sequence
                         .checked_add(1)
@@ -988,6 +1261,7 @@ async fn serve<'a>(
                     let expires = wall
                         .checked_add(120_000)
                         .context("locator clock overflow")?;
+                    let expires = qualified.map_or(expires, |witness| expires.min(witness.expires_at_ms));
                     let sign = |kind: &str| {
                         sign_relay_record_v1(
                             identity,
@@ -1002,8 +1276,16 @@ async fn serve<'a>(
                     publish(&config.public_record_file, &record)?;
                     if let Some(discovery) = &mut discovery {
                         let public_read = public_read_kind.as_deref().map(sign).transpose()?;
-                        discovery.set_local(&record, public_read.as_ref(), now)?;
-                        discovery.authorize_local_uca(&record, queries);
+                        let provider = local_uca.filter(|_| {
+                            config.publish_native_query_address
+                                && query_address.as_ref().is_some_and(|p| p.observations.responder_available_v1())
+                                && address.is_some_and(novovm_network::endpoint_observation::is_public_observed_endpoint_v2)
+                        });
+                        discovery.set_local(&record, public_read.as_ref(), provider, now)?;
+                        discovery.authorize_local_uca(&record, queries, qualified.map(|witness| QualifiedNativeEndpoint {
+                            address: witness.address,
+                            expires_at_ms: witness.expires_at_ms,
+                        }));
                     }
                     publish_at = now + renewal;
                 } else {
@@ -1094,7 +1376,7 @@ async fn serve<'a>(
             }
             refresh = now + Duration::from_secs(1);
         }
-        if diagnostic_job.is_none() {
+        if let Some(scope) = scope.filter(|_| diagnostic_job.is_none()) {
             if let Some(request) = diagnostic::take_request(&diagnostic) {
                 diagnostic_job = Some(Box::pin(diagnostic::outgoing(
                     scope,
@@ -1114,6 +1396,29 @@ async fn serve<'a>(
             .map_err(|_| anyhow::anyhow!("NOVONET views poisoned"))?
             .clone();
         for peer in 0..keys.len() {
+            if let Some(tls) = tls.as_ref().filter(|tls| tls.has_peer(peer)) {
+                if jobs[peer].is_none()
+                    && (snapshot[peer].fallback || snapshot[peer].bound)
+                    && uca_finality.borrow().is_some()
+                    && tls_due[peer] <= now
+                {
+                    tls_due[peer] = now + Duration::from_millis(config.retry_ms);
+                    jobs[peer] = tls.attempt(
+                        peer,
+                        identity.clone(),
+                        keys[peer].clone(),
+                        pins,
+                        queries.clone(),
+                        uca_finality.clone(),
+                        views.clone(),
+                        connected.clone(),
+                        stop.clone(),
+                        discovery.as_mut(),
+                    );
+                }
+                continue;
+            }
+            let Some(scope) = scope else { continue };
             if jobs[peer].is_none()
                 && (snapshot[peer].fallback || snapshot[peer].bound)
                 && pools[peer].select(wall_ms()?).is_some()
@@ -1194,6 +1499,19 @@ async fn serve<'a>(
                 };
                 if let Poll::Ready(result) = job.future.as_mut().poll(cx) {
                     if let Err(error) = result {
+                        if error.is::<native_tls::LeaseElapsed>()
+                            && job.adopted.load(Ordering::Acquire)
+                        {
+                            // Release only the physical pump. The next turn rechecks
+                            // UDP preference and both current grants before resuming
+                            // the original owner through the usual continuity proof.
+                            failures
+                                .tls_lease_expiries
+                                .fetch_add(1, Ordering::Relaxed);
+                            tls_due[peer] = Instant::now();
+                            jobs[peer] = None;
+                            continue;
+                        }
                         #[cfg(test)]
                         if failures.count.load(Ordering::Relaxed) < 16 {
                             eprintln!(
@@ -1218,7 +1536,7 @@ async fn serve<'a>(
                             ),
                             poll_wall,
                         );
-                        if terminal_session_rejection(&error) {
+                        if !job.coordinates.is_empty() && terminal_session_rejection(&error) {
                             quarantined[peer] = candidates[peer]
                                 .as_ref()
                                 .map(|candidate| candidate.sequence);
@@ -1250,6 +1568,9 @@ async fn serve<'a>(
             if let Some(discovery) = &mut discovery {
                 updates.extend(discovery.poll(cx));
             }
+            let Some((scope, accepting)) = scope.zip(accepting.as_mut()) else {
+                return Poll::Ready(());
+            };
             match accepting.as_mut().poll(cx) {
                 Poll::Ready(Ok(stream)) => {
                     #[cfg(not(test))]
@@ -1286,29 +1607,34 @@ async fn serve<'a>(
                             }),
                         )));
                     }
-                    accepting = Box::pin(scope.accept_inbound());
+                    *accepting = Box::pin(scope.accept_inbound());
                 }
                 Poll::Ready(Err(error)) => {
                     failures.record("carrier_accept", None, &error);
-                    accepting = Box::pin(scope.accept_inbound());
+                    *accepting = Box::pin(scope.accept_inbound());
                 }
                 Poll::Pending => {}
             }
             Poll::Ready(())
         })
         .await;
+        let Some(scope) = scope else {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            continue;
+        };
         let changed = tokio::select! {
-            update = &mut address_changed => Some(update?),
+            update = address_changed.as_mut().context("missing address watcher")? => Some(update?),
             _ = tokio::time::sleep(Duration::from_millis(1)) => None,
         };
         if let Some(update) = changed {
             drop(address_changed);
-            local_address = update;
-            address_changed = Box::pin(scope.service_address_changed(&local_address));
+            local_address = Some(update);
+            address_changed = local_address.as_ref().map(|addr| Box::pin(scope.service_address_changed(addr)));
             // The same owner renews signed coordinates without leaving active
             // streams or waiting for its normal lease refresh.
             refresh = Instant::now();
             publish_at = refresh;
+            native_scan_at = refresh;
         }
     }
 }
@@ -1337,7 +1663,7 @@ async fn connection(
     )
     .await?;
     object_connection(
-        stream, channel, peer, initiator, pins, views, connected, adopted,
+        stream, channel, peer, initiator, pins, views, connected, adopted, None,
     )
     .await
 }
@@ -1380,6 +1706,9 @@ async fn incoming_connection(
         )
         .await;
     }
+    if entry == uca_write::ENTRY {
+        return uca_write::accept(stream, identity, pins, queries.uca_writer.context("UCA command carrier disabled")?).await;
+    }
     if entry == query_carrier::ENTRY {
         return query_carrier::accept(stream, identity, pins, queries).await;
     }
@@ -1412,6 +1741,7 @@ async fn incoming_connection(
         views,
         connected,
         Arc::new(AtomicBool::new(false)),
+        None,
     )
     .await
 }
@@ -1426,14 +1756,44 @@ async fn object_connection(
     views: Arc<Mutex<Vec<PeerView>>>,
     connected: mpsc::SyncSender<Connected>,
     adopted: Arc<AtomicBool>,
+    tls_authorization: Option<native_tls::HandoffAuthorization>,
 ) -> Result<()> {
-    select_chain_service(&mut stream, &mut channel, SELECTOR, pins, initiator).await?;
+    let selector = if tls_authorization.is_some() {
+        TLS_CONTINUITY_SELECTOR
+    } else {
+        SELECTOR
+    };
+    select_chain_service(&mut stream, &mut channel, selector, pins, initiator).await?;
+    let tls = if let Some(authorization) = tls_authorization {
+        let previous = {
+            let view = views.lock()
+                .map_err(|_| anyhow::anyhow!("NOVONET views poisoned"))?[peer];
+            view.logical_session.zip(view.session)
+        };
+        // Both peers must agree that this is a cold start, or prove continuity
+        // on this exact Finished channel. A mismatch must not erase progress.
+        let (logical, physical) = previous.unwrap_or(([0; 16], [0; 16]));
+        let proof = novovm_network::bound_session::confirm_object_continuity_v1(
+            &mut stream,
+            &channel,
+            logical,
+            physical,
+        )
+        .await?;
+        Some(TlsHandoff {
+            authorization,
+            previous,
+            continuity: previous.map(|_| proof),
+        })
+    } else {
+        None
+    };
     let (endpoint, pump) = NativeCarrierPump::attach_continuous_v7(
         &mut stream,
         channel,
         NativeChannel::carrier_streams(),
     )?;
-    run_native_pump(endpoint, pump, peer, views, connected, adopted).await
+    run_native_pump(endpoint, pump, peer, views, connected, adopted, tls).await
 }
 
 async fn select_chain_service(
@@ -1484,25 +1844,41 @@ async fn select_chain_service(
 }
 async fn run_native_pump(
     endpoint: NativeEndpoint,
-    mut pump: NativeCarrierPump<'_>,
+    pump: NativeCarrierPump<'_>,
     peer: usize,
     views: Arc<Mutex<Vec<PeerView>>>,
     connected: mpsc::SyncSender<Connected>,
     adopted: Arc<AtomicBool>,
+    tls: Option<TlsHandoff>,
 ) -> Result<()> {
     let session = endpoint
         .session_id(0)
         .context("Finished carrier session missing")?;
+    let deadline = tls.as_ref().map(|handoff| handoff.authorization.deadline);
     let (accepted, wait) = oneshot::channel();
     connected
         .try_send(Connected {
             peer,
             endpoint,
             accepted,
+            tls,
         })
         .map_err(|_| anyhow::anyhow!("NOVONET connection handoff full or closed"))?;
     ensure!(wait.await?, "NOVONET connection not adopted");
     adopted.store(true, Ordering::Release);
+    let running = drive_adopted_pump(pump, peer, session, views);
+    match deadline {
+        Some(deadline) => native_tls::during_lease(deadline, running).await,
+        None => running.await,
+    }
+}
+
+async fn drive_adopted_pump(
+    mut pump: NativeCarrierPump<'_>,
+    peer: usize,
+    session: [u8; 16],
+    views: Arc<Mutex<Vec<PeerView>>>,
+) -> Result<()> {
     loop {
         let view = views
             .lock()

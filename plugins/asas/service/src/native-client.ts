@@ -1,5 +1,5 @@
 import type { Readable, Writable } from 'node:stream';
-import { Event, id, TaskInput, ToolResult, MAX_BYTES, VERSION, OwnUsage, EngineControls, type AgentEvent, type TaskStatus } from './protocol';
+import { UltraBudget, AcodeActivity, AcodeShare, Event, id, TaskInput, ToolResult, MAX_BYTES, VERSION, OwnUsage, EngineControls, type AgentEvent, type TaskStatus } from './protocol';
 import { followTask } from './client';
 
 const IPC_TIMEOUT_MS = 35_000;
@@ -8,6 +8,30 @@ const NETWORK_STARTUP_TIMEOUT_MS = 60_000;
 
 export class NativeClient {
   ownUsage?: OwnUsage;
+  ultraBudget?: UltraBudget;
+  acodeActivity?: AcodeActivity;
+  acodeShare?: AcodeShare;
+  private revision = 0;
+  private subscribed = false;
+  private readonly changes = new Set<(bits: number) => void>();
+  onChange(listener: (bits: number) => void) {
+    this.changes.add(listener);
+    return () => { this.changes.delete(listener); };
+  }
+  private waitForTaskChange(before: number, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (this.closed) throw Error('ASAS IPC closed; inspect original task');
+    if (before !== this.revision) return;
+    return new Promise<void>((resolve, reject) => {
+      const abort = () => { off(); reject(signal?.reason); };
+      const off = this.onChange(bits => {
+        if (bits && !(bits & 1)) return;
+        off(); signal?.removeEventListener('abort', abort);
+        if (bits) resolve(); else reject(Error('ASAS IPC closed; inspect original task'));
+      });
+      signal?.addEventListener('abort', abort, {once:true});
+    });
+  }
   private nextId = 0;
   private buffer = Buffer.alloc(0);
   private closed = false;
@@ -38,6 +62,11 @@ export class NativeClient {
         if (end > MAX_BYTES) throw Error('ASAS IPC response exceeds limit');
         const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(this.buffer.subarray(0, end)));
         this.buffer = this.buffer.subarray(end + 1);
+        if (this.network && Object.keys(value).length === 1 && [1,2,3].includes(value.changed)) {
+          if (value.changed & 1) this.revision++;
+          for (const listener of [...this.changes]) listener(value.changed);
+          continue;
+        }
         if (!Number.isSafeInteger(value.id) || ('result' in value) === ('error' in value)) throw Error('Invalid ASAS IPC envelope');
         const pending = this.pending.get(value.id); if (!pending) continue;
         clearTimeout(pending.timer); this.pending.delete(value.id);
@@ -57,12 +86,34 @@ export class NativeClient {
     this.input.off('error', this.error); this.output.off('error', this.error); this.output.off('close', this.end);
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(Error('ASAS IPC closed; inspect original task')); }
     this.pending.clear();
+    for (const listener of [...this.changes]) listener(0);
+    this.changes.clear();
   }
-  async health(signal?: AbortSignal) { const value = await this.request('health', undefined, signal); if (value.version !== VERSION) throw Error('ASAS protocol version mismatch');
+  async health(signal?: AbortSignal, selection?: { projectId: string; sessionId: string; model: string; effort?: string; ultracode?: boolean }) { const value = await this.request('health', {
+    acceptEditsCapability: 1, ...(this.network && {subscribeChanges:1}), ...(selection ? { claudeSelection: selection } : {}),
+  }, signal); if (value.version !== VERSION) throw Error('ASAS protocol version mismatch');
+    this.subscribed = this.network && value.changeStream === 1;
+    this.ultraBudget = value.ultraBudget === undefined ? undefined : UltraBudget.parse(value.ultraBudget);
+    this.acodeActivity = value.acodeActivity === undefined ? undefined : AcodeActivity.parse(value.acodeActivity);
+    this.acodeShare = value.acodeShare === undefined ? undefined : AcodeShare.parse(value.acodeShare);
     this.ownUsage = value.ownUsage === undefined ? undefined : OwnUsage.parse(value.ownUsage); return value; }
-  async submit(input: TaskInput, signal?: AbortSignal) { return this.request('submit', TaskInput.parse(input), signal); }
+  async submit(input: TaskInput, signal?: AbortSignal) {
+    if (this.network && !this.subscribed) throw Error('Update ASAS for change notifications before submitting');
+    return this.request('submit', TaskInput.parse(input), signal);
+  }
   async events(taskId: string, after: number, signal?: AbortSignal): Promise<{ status: TaskStatus; events: AgentEvent[]; activeCallIds: string[] }> {
-    const value = await this.request('events', { taskId: id.parse(taskId), after, waitMs: 1000 }, signal);
+    let value;
+    for (;;) {
+      const before = this.revision;
+      value = await this.request('events', { taskId: id.parse(taskId), after, waitMs: this.network ? 0 : 1000 }, signal);
+      if (this.network && !this.subscribed && value.status === 'running' && value.events?.length === 0)
+        throw Error('ASAS change stream unavailable; preserve original cursor and update ASAS');
+      if (!this.subscribed || value.status !== 'running' || !Array.isArray(value.events) || value.events.length) break;
+      await this.waitForTaskChange(before, signal);
+    }
+    this.ultraBudget = value.ultraBudget === undefined ? undefined : UltraBudget.parse(value.ultraBudget);
+    this.acodeActivity = value.acodeActivity === undefined ? undefined : AcodeActivity.parse(value.acodeActivity);
+    this.acodeShare = value.acodeShare === undefined ? undefined : AcodeShare.parse(value.acodeShare);
     this.ownUsage = value.ownUsage === undefined ? undefined : OwnUsage.parse(value.ownUsage);
     if (!['running', 'completed', 'failed', 'cancelled', 'needs_recovery'].includes(value.status) || !Array.isArray(value.events)
       || !Array.isArray(value.activeCallIds) || !value.activeCallIds.every((callId: unknown) => id.safeParse(callId).success)) throw Error('Invalid ASAS task page');
@@ -78,8 +129,8 @@ export class NativeClient {
 /** B-only process interface. No application principal is supplied by B. */
 export class NetworkClient extends NativeClient {
   constructor(input: Readable, output: Writable) { super(input, output, '', true); }
-  override async health(signal?: AbortSignal) {
-    const value = await super.health(signal);
+  override async health(signal?: AbortSignal, selection?: { projectId: string; sessionId: string; model: string; effort?: string; ultracode?: boolean }) {
+    const value = await super.health(signal, selection);
     if (value.remoteRouteReady !== true || !Array.isArray(value.projects) || !value.projects.every((id: unknown) => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id))
       || value.projects.length > 256 || typeof value.peerId !== 'string' || !value.peerId || value.peerId.length > 200
       || typeof value.serverNodeId !== 'string' || !/^novovm-mldsa65:[a-f0-9]{64}$/.test(value.serverNodeId)

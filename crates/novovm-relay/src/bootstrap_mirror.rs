@@ -1,11 +1,9 @@
 //! Protected source mirror; distributes existing signed manifests over V2.
 //! Windows SCM and bounded foreground modes use the same owner.
 #[cfg(windows)]
-use novovm_relay::transport_identity;
+use novovm_relay::{transport_identity, windows_custody};
 #[cfg(windows)]
 mod bootstrap_mirror_owner;
-#[cfg(windows)]
-mod windows_custody;
 #[cfg(windows)]
 mod windows_owner_files;
 

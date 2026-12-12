@@ -103,6 +103,7 @@ async fn udp_runtime_failure_withdraws_locator_and_preserves_live_carrier() -> R
     )?;
     let listener = NativeMailboxListenerV7 {
         observation: None,
+        observers: None,
         link: mailbox_link(endpoint, false)?,
         readiness,
         connection_ceiling: route.max_connections,

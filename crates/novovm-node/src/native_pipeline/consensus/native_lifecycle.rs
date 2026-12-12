@@ -443,13 +443,46 @@ impl NativeLifecycle {
     /// A NOVONET route change keeps the same lifecycle, journal and immutable
     /// delivery obligations. Authentication failure leaves the old route intact.
     #[cfg(feature = "iroh-transport")]
-    pub fn replace_bound_carrier_v1(
+    pub(crate) fn peer_application_session_id(&self, peer: usize) -> Option<[u8; 16]> {
+        self.channel.application_session_id(peer)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn set_recovery_authority_v1(
+        &mut self,
+        keys: std::collections::BTreeSet<Vec<u8>>,
+        authority: novovm_network::novorudp::endpoint::NativeRecoveryAuthorityV1,
+    ) -> Result<()> {
+        self.channel.set_recovery_authority_v1(keys, authority)
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn adopt_bound_carrier_if_needed(
         &mut self,
         peer: usize,
         replacement: novovm_network::novorudp::endpoint::NativeEndpoint,
         now: Instant,
-    ) -> Result<()> {
+        fallback_after: std::time::Duration,
+        continuity: Option<novovm_network::bound_session::AuthenticatedObjectContinuityV1>,
+    ) -> Result<bool> {
         ensure!(!self.is_frozen(), "native lifecycle frozen");
+        let session = self.peer_session_id(peer);
+        let bound = session.is_some() && self.peer_uses_bound_carrier(peer)?;
+        if !allows_carrier_handoff(
+            session,
+            bound,
+            self.peer_last_authenticated(peer),
+            now,
+            fallback_after,
+        ) {
+            return Ok(false);
+        }
+        // Both transports advance through this exclusive owner. There is no
+        // reactor poll between the health check and the session mutation.
+        if let Some(proof) = continuity {
+            self.channel.resume_bound_carrier_v1(peer, proof, replacement, now)?;
+            return Ok(true);
+        }
         let report = self
             .channel
             .replace_bound_carrier_v1(peer, replacement, now)?;
@@ -457,8 +490,15 @@ impl NativeLifecycle {
         if result.is_err() {
             self.frozen = true;
         }
-        result
+        result.map(|()| true)
     }
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn observe_configured_udp_v1(
+        &mut self,
+    ) -> Result<novovm_network::novorudp::endpoint::ConfiguredUdpObservationsV1> {
+        self.channel.observe_configured_udp_v1()
+    }
+
     #[cfg(feature = "iroh-transport")]
     pub fn request_udp_recovery_v1(
         &mut self,
@@ -880,7 +920,7 @@ impl NativeLifecycle {
         }
         // Reserve the application handoff before taking transport custody. It
         // neither enters RoundProgress nor participates in validator fanout.
-        if self.client_transactions.len() < 2 {
+        if self.client_transactions.len() < ingress::CLIENT_SOURCE_SLOTS {
             match self.channel.poll_application(now, 64)? {
                 Some(ReceiveEvent::Message(message)) => {
                     self.client_transactions
@@ -1189,3 +1229,33 @@ pub use successor::SuccessorSelection;
 
 #[cfg(test)]
 mod archive_delivery_tests;
+
+#[cfg(feature = "iroh-transport")]
+/// Keep an authenticated UDP session that is still inside the existing
+/// fallback health window, even if a carrier has completed its own handshake.
+fn allows_carrier_handoff(
+    session: Option<[u8; 16]>,
+    bound: bool,
+    last_authenticated: Option<Instant>,
+    now: Instant,
+    fallback_after: std::time::Duration,
+) -> bool {
+    session.is_none()
+        || bound
+        || last_authenticated.is_none_or(|last| {
+            now.saturating_duration_since(last) >= fallback_after
+        })
+}
+
+#[cfg(all(test, feature = "iroh-transport"))]
+#[test]
+fn rejects_late_fallback_after_native_authentication() {
+    let now = Instant::now();
+    let window = std::time::Duration::from_millis(100);
+    let udp = Some([1; 16]);
+    assert!(!allows_carrier_handoff(udp, false, Some(now), now, window));
+    let stale = now - window;
+    assert!(allows_carrier_handoff(udp, false, Some(stale), now, window));
+    assert!(allows_carrier_handoff(None, false, None, now, window));
+    assert!(allows_carrier_handoff(Some([2; 16]), true, Some(now), now, window));
+}

@@ -255,7 +255,7 @@ async fn wrong_pin_missing_client_identity_and_alpn_never_produce_binding() -> R
             }))
             .with_no_client_auth()
         } else {
-            (*a.client_config(b.endpoint_key())?).clone()
+            (*a.client_config(b.endpoint_key(), false)?).clone()
         };
         if case == 2 {
             let mut spki = ED25519_SPKI_PREFIX.to_vec();

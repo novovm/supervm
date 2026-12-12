@@ -25,20 +25,8 @@ pub(crate) fn key_ref(public: &[u8]) -> Result<[u8; 32]> {
     .map_err(|_| anyhow::anyhow!("device reference length"))
 }
 fn pinned(path: &Path, digest: &str, max: u64) -> Result<()> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    ensure!(file.metadata()?.len() <= max, "authority file bound");
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 65536];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-    }
     ensure!(
-        format!("{:x}", hash.finalize()) == digest,
+        crate::transport_identity::pinned_file_digest(path, max)? == digest,
         "authority file changed"
     );
     Ok(())
@@ -52,8 +40,12 @@ struct Authority {
     chain_id: u64,
     genesis: [u8; 32],
     failed: bool,
+    locator_protocol: Option<[u8; 32]>,
 }
 trait PublishedGrants: Send {
+    fn locator(&self) -> Option<super::ObservationAuthority> {
+        None
+    }
     fn domain(&self) -> (u64, [u8; 32]);
     fn read<'a>(
         &'a mut self,
@@ -77,6 +69,73 @@ impl PublishedGrants for Authority {
         Box::pin(self.observe(selector, number))
     }
 }
+// Borrow the pinned login pipe for local, read-only, certified device checks.
+// No second identity, authority process, remote RPC or network listener.
+struct SharedAuthority {
+    pipe: Arc<tokio::sync::Mutex<Authority>>,
+    domain: (u64, [u8; 32]),
+    protocol: Option<[u8; 32]>,
+}
+impl SharedAuthority {
+    fn new(authority: Authority) -> Self {
+        Self {
+            domain: authority.domain(),
+            protocol: authority.locator_protocol,
+            pipe: Arc::new(tokio::sync::Mutex::new(authority)),
+        }
+    }
+}
+impl PublishedGrants for SharedAuthority {
+    fn domain(&self) -> (u64, [u8; 32]) {
+        self.domain
+    }
+
+    fn read<'a>(
+        &'a mut self,
+        selector: &'a ApplicationGrantSelectorV1,
+        number: Option<&'a str>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ApplicationGrantViewV1>> + Send + 'a>,
+    > {
+        Box::pin(async move { self.pipe.lock().await.observe(selector, number).await })
+    }
+
+    fn locator(&self) -> Option<super::ObservationAuthority> {
+        let protocol = self.protocol?;
+        let pipe = self.pipe.clone();
+        let pins = (self.domain.0, self.domain.1, protocol);
+        let check: Arc<novovm_network::discovery_control::UcaLocatorAuthorityV2> =
+            Arc::new(move |position, key| {
+                let pipe = pipe.clone();
+                Box::pin(async move {
+                    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+                    // Login owns priority. Never enqueue behind a business read.
+                    let mut owner = pipe.try_lock().context("authority busy")?;
+                    ensure!(!owner.failed && owner.locator_protocol == Some(protocol)
+                        && owner.domain() == (pins.0, pins.1), "observer authority unavailable");
+                    let id = owner.next.checked_add(1).context("authority sequence exhausted")?;
+                    let mut request = serde_json::to_vec(&json!({
+                        "id":id, "locator_position":position, "device_key":URL_SAFE_NO_PAD.encode(key)
+                    }))?;
+                    request.push(b'\n');
+                    ensure!(request.len() <= 4096, "observer request bound");
+                    owner.next = id;
+                    // A cancelled partial request must never be reused by login.
+                    owner.failed = true;
+                    owner.input.write_all(&request).await?;
+                    owner.input.flush().await?;
+                    let reply = owner.read(Duration::from_secs(1)).await?;
+                    ensure!(reply["id"].as_u64() == Some(id), "observer reply mismatch");
+                    let permitted = reply["locator_permitted"].as_bool().context("missing locator result")?;
+                    owner.failed = false;
+                    ensure!(permitted, "observer grant unavailable");
+                    Ok(())
+                })
+            });
+        Some((pins, check))
+    }
+}
+
 impl Authority {
     async fn start(config: &UcaAuthorityConfigV1) -> Result<Self> {
         pinned(
@@ -130,12 +189,16 @@ impl Authority {
             chain_id: 0,
             genesis: [0; 32],
             failed: false,
+            locator_protocol: None,
         };
         let hello = owner.read(Duration::from_secs(10)).await?;
         ensure!(
             hello["version"] == 1 && hello["role"] == "asas-published-authority",
             "native authority contract"
         );
+        if let Some(protocol) = hello.get("locator_protocol") {
+            owner.locator_protocol = Some(serde_json::from_value(protocol.clone())?);
+        }
         owner.chain_id = hello["chain_id"].as_u64().context("authority chain")?;
         owner.genesis = serde_json::from_value(hello["genesis"].clone())?;
         ensure!(
@@ -236,6 +299,9 @@ pub(super) struct LoginGate {
     sessions: BTreeMap<Binding, Session>,
 }
 impl LoginGate {
+    pub(super) fn locator(&self) -> Option<super::ObservationAuthority> {
+        self.authority.locator()
+    }
     fn authenticated(challenge: &LoginChallengeV1, number: Option<&str>) -> Value {
         let mut response = json!({"version":1,"status":"authenticated","identity":challenge.selector.identity,
             "revision":challenge.revision.to_string(),"service":challenge.selector.service,"device":challenge.selector.device});
@@ -258,7 +324,7 @@ impl LoginGate {
         identity: TransportIdentity,
     ) -> Result<Self> {
         Ok(Self {
-            authority: Box::new(Authority::start(config).await?),
+            authority: Box::new(SharedAuthority::new(Authority::start(config).await?)),
             identity,
             pending: BTreeMap::new(),
             sessions: BTreeMap::new(),

@@ -29,7 +29,8 @@ Y 的 SDK 工具许可允许发出协商范围内的请求。文件写入、命�
 | 目录 | `workspace_list` | `path` | 返回项目范围内的目录条目 | `project.read` | 可用 |
 | 读取 | `file_read` | `path`、`offset`、`limit` | 返回有界 UTF-8 文本及用于后续修改的 SHA-256 | `project.read` | 可用 |
 | 搜索 | `text_search` | `text`、`path` | 返回项目范围内的匹配 | `project.read` | 可用 |
-| 写文件 | `file_patch` | `path`、`expectedSha256`、`before`、`after` | C 展示差异并请求批准。写入前复查 SHA-256，返回实际修改结果 | `project.write` | 关闭 |
+| 写文件 | `file_patch` | `path`、`expectedSha256`、`before`、`after` | C 按当前会话编辑权限处理，写入前复查 SHA-256，返回实际修改结果 | `project.write` | 关闭 |
+| 删除文件 | `file_delete` | `path`、`expectedSha256` | 能力 `claudeFileDelete` 和当前任务协商通过后，C 按会话编辑权限核验并删除一份项目文件，回执绑定任务和调用 | `project.write` | 关闭 |
 | 终端、编译、测试、Git | `command_run` | `command`、`args`、`path`、`timeoutMs`、`maxBytes` | C 按参数数组执行已批准命令，回传退出码、信号、标准输出、标准错误及截断状态 | `host.execute` | 关闭 |
 | VS Code | `ide_execute` | `request` | C 按现有 IDE 工具合同校验并审批，回传实际结果 | `host.ide` | 关闭 |
 | 项目 Skills 列表 | `skills_list` | `owner`、`offset`、`limit` | 仅列出 C 明确共享的技能，包括归属和版本摘要 | `project.read` | 可用 |

@@ -33,6 +33,16 @@ struct ReadRequest {
     uca_number: Option<String>,
 }
 
+// Private, pinned ASAS pipe only. A locator read cannot authorize an ASAS login.
+#[cfg(feature = "iroh-transport")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocatorRequest {
+    id: u64,
+    locator_position: novovm_protocol::uca_number::ProofPositionV2,
+    device_key: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NumberPolicy {
@@ -43,6 +53,10 @@ struct NumberPolicy {
     #[serde(default, rename = "max_age_ms")]
     _legacy_max_age_ms: Option<std::num::NonZeroU64>,
 }
+
+// Leave time to reply before the ASAS authority pipe's 16-second deadline.
+#[cfg(feature = "iroh-transport")]
+const PUBLISHED_AUTHORITY_QUERY_TIMEOUT_MS: u64 = 14_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +70,11 @@ struct AuthorityConfig {
     #[cfg(feature = "iroh-transport")]
     #[serde(default)]
     local_state: Option<LocalStatePolicy>,
+    /// A transport key from the original validator set. Use its signed
+    /// NOVONET query carrier when the validator does not publish a UDP lane.
+    #[cfg(feature = "iroh-transport")]
+    #[serde(default)]
+    signed_query_validator: Option<Vec<u8>>,
 }
 
 #[cfg(feature = "iroh-transport")]
@@ -261,6 +280,8 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         discovery,
         #[cfg(feature = "iroh-transport")]
         local_state,
+        #[cfg(feature = "iroh-transport")]
+        signed_query_validator,
     } = match serde_json::from_slice::<ClientConfig>(&bytes) {
         Ok(native) => AuthorityConfig {
             native,
@@ -269,9 +290,23 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
             discovery: None,
             #[cfg(feature = "iroh-transport")]
             local_state: None,
+            #[cfg(feature = "iroh-transport")]
+            signed_query_validator: None,
         },
         Err(_) => serde_json::from_slice(&bytes)?,
     };
+    #[cfg(feature = "iroh-transport")]
+    if let Some(key) = &signed_query_validator {
+        ensure!(
+            discovery.is_some()
+                && local_state.is_some()
+                && config
+                    .validators
+                    .iter()
+                    .any(|validator| validator.transport_public_key == *key),
+            "signed query authority requires certified local state, matching discovery and a pinned original validator"
+        );
+    }
     #[cfg(feature = "iroh-transport")]
     let runtime = discovery
         .as_ref()
@@ -315,6 +350,11 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
     #[cfg(feature = "iroh-transport")]
     let mut verifier = None;
     #[cfg(feature = "iroh-transport")]
+    let background_follow = local_state.as_ref().is_some_and(|state| state.background_follow);
+    #[cfg(feature = "iroh-transport")]
+    ensure!(!background_follow || signed_query_validator.is_none(),
+        "background follow conflicts with a required live validator");
+    #[cfg(feature = "iroh-transport")]
     let local_authority = local_state.map(|state| {
         ensure!(runtime.is_some() && state.profile.is_absolute() && state.state_dir.is_absolute(),
             "local authority requires signed live status discovery and absolute installed state paths");
@@ -324,15 +364,36 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
     #[cfg(feature = "iroh-transport")]
     let authority_carriers = std::rc::Rc::new(authority_local::AuthorityCarriers::default());
     let (identity, domain) = config.identity(path.parent().context("authority directory")?)?;
+    #[cfg(feature = "iroh-transport")]
+    let read_signed_carrier = |selector, local, trace: &dyn Fn(&'static str)| {
+        trace("start_signed_validator_carrier");
+        authority_carriers.read_published(
+            runtime.as_ref().context("signed query runtime missing")?,
+            discovery.as_ref().context("signed query discovery missing")?,
+            signed_query_validator.as_deref().context("signed query validator missing")?,
+            &identity,
+            &domain,
+            local,
+            selector,
+            // Leave time for the parent pipe's 16-second response deadline
+            // after discovery, transport authentication and the grant read.
+            Duration::from_millis(config.timeout_ms.min(PUBLISHED_AUTHORITY_QUERY_TIMEOUT_MS)),
+        )
+    };
     // The pipe may sit idle before ASAS sees its first login. Start the
     // bounded native handshake only once there is a verified read to serve.
     let mut client = None;
     let mut output = std::io::stdout().lock();
-    writeln!(
-        output,
-        "{}",
-        json!({"version":1,"role":"asas-published-authority", "chain_id":config.chain_id,"genesis":config.genesis})
-    )?;
+    let hello = json!({"version":1,"role":"asas-published-authority", "chain_id":config.chain_id,"genesis":config.genesis});
+    #[cfg(feature = "iroh-transport")]
+    let hello = if background_follow && local_authority.is_some() {
+        let mut hello = hello;
+        hello["locator_protocol"] = json!(config.protocol);
+        hello
+    } else {
+        hello
+    };
+    writeln!(output, "{hello}")?;
     output.flush()?;
     let mut input = std::io::stdin().lock();
     let mut previous = None;
@@ -351,6 +412,29 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
             bytes.len() <= 4096 && bytes.last() == Some(&b'\n'),
             "authority request bound"
         );
+        #[cfg(feature = "iroh-transport")]
+        if background_follow {
+            if let Ok(probe) = serde_json::from_slice::<LocatorRequest>(&bytes) {
+                use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+                ensure!(previous.is_none_or(|id| probe.id > id), "authority sequence");
+                previous = Some(probe.id);
+                let allowed = (|| -> Result<bool> {
+                    let position = probe.locator_position;
+                    ensure!(position.block_height != 0
+                        && position.proof_index == novovm_protocol::uca_number::ProofPositionV2::IDENTITY,
+                        "observer requires an identity position");
+                    let key = URL_SAFE_NO_PAD.decode(probe.device_key)?;
+                    let mut local = local_authority.as_ref().context("no certified local grant")?.borrow_mut();
+                    local.permits_uca_directory_device(
+                        (config.chain_id, config.genesis, config.protocol), position, &key,
+                    )
+                })().unwrap_or(false);
+                let reply = json!({"id":probe.id,"locator_permitted":allowed});
+                writeln!(output, "{reply}")?;
+                output.flush()?;
+                continue;
+            }
+        }
         let request: ReadRequest = serde_json::from_slice(&bytes)?;
         ensure!(
             previous.is_none_or(|id| request.id > id),
@@ -372,6 +456,15 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
 
             #[cfg(feature = "iroh-transport")]
             let local = match (&local_authority, &runtime, &discovery) {
+                (Some(local), _, _) if background_follow => {
+                    // Re-read on every challenge and protected operation. A newer
+                    // header with missing state must fail closed, never use an older grant.
+                    trace("read_latest_certified_device_grant");
+                    Some(local.borrow_mut().read_current_device_grant(request.selector.clone())?)
+                }
+                (Some(local), Some(_), Some(_)) if signed_query_validator.is_some() => {
+                    Some(read_signed_carrier(request.selector.clone(), local.clone(), &trace)?.0)
+                }
                 (Some(local), Some(runtime), Some(discovery)) => {
                     trace("read_certified_local_grant_with_live_head");
                     Some(observe_certified_local(
@@ -444,33 +537,48 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                 );
                 let selector = request.selector.clone();
                 let proof = policy.verify(&mut verifier, request.selector, &view, number)?;
-                let head = match (&local_authority, &runtime, &discovery) {
-                    (Some(local), Some(runtime), Some(discovery)) => {
-                        authority_local::certified_local_with_head(
-                            runtime,
-                            discovery,
-                            &config,
-                            &identity,
-                            &domain,
-                            local.clone(),
-                            authority_carriers.clone(),
-                            selector,
-                        )?
-                        .1
-                    }
-                    _ => status(
-                        client.as_mut().context("authority query session missing")?,
-                        Instant::now() + Duration::from_millis(config.timeout_ms.min(8000)),
-                    )?,
-                };
-                ensure!(
-                    proof.height == view.height
-                        && proof.state_root == view.state_root
-                        && head.height == proof.height
-                        && head.block_hash == proof.block_hash
-                        && head.state_root == proof.state_root,
-                    "V8 proof does not match the current published authority head"
-                );
+                if background_follow {
+                    let local = local_authority.as_ref().context("missing followed authority")?;
+                    let mut local = local.borrow_mut();
+                    let latest = local.read_current_device_grant(selector)?;
+                    ensure!(
+                        proof.height == view.height && proof.state_root == view.state_root
+                            && latest.height == view.height && latest.state_root == view.state_root
+                            && local.authenticated_grant_block_hash() == Some(proof.block_hash),
+                        "V8 proof differs from the latest certified grant head"
+                    );
+                } else {
+                    let head = match (&local_authority, &runtime, &discovery) {
+                        (Some(local), Some(_), Some(_)) if signed_query_validator.is_some() => {
+                            read_signed_carrier(selector, local.clone(), &trace)?.1
+                        }
+                        (Some(local), Some(runtime), Some(discovery)) => {
+                            authority_local::certified_local_with_head(
+                                runtime,
+                                discovery,
+                                &config,
+                                &identity,
+                                &domain,
+                                local.clone(),
+                                authority_carriers.clone(),
+                                selector,
+                            )?
+                            .1
+                        }
+                        _ => status(
+                            client.as_mut().context("authority query session missing")?,
+                            Instant::now() + Duration::from_millis(config.timeout_ms.min(8000)),
+                        )?,
+                    };
+                    ensure!(
+                        proof.height == view.height
+                            && proof.state_root == view.state_root
+                            && head.height == proof.height
+                            && head.block_hash == proof.block_hash
+                            && head.state_root == proof.state_root,
+                        "V8 proof does not match the current published authority head"
+                    );
+                }
             }
             ensure!(
                 observed.is_none_or(|(height, root)| view.height > height

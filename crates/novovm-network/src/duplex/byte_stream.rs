@@ -1,6 +1,6 @@
 //! One bounded, non-reconnecting byte stream over the existing duplex relay.
 //!
-//! The caller selects/authorizes exactly one relay and pins the remote transport
+//! The caller supplies ordered, authorized relay candidates and pins the remote transport
 //! identity. This owner reuses the relay pipeline, signed peer handshake and
 //! encrypted NovoRUDP Data/Done frames. It does not select routes, qualify a
 //! privacy path, or acknowledge application delivery. A TLS owner may consume
@@ -15,7 +15,7 @@ use super::{
     product_relay_client::{
         pipeline::{PipelineProgress, ProductRelayPipelineV1},
         ProductRelayClientConfigV1, ProductRelayClientControlV1, ProductRelayClientEventV1,
-        ProductRelayClientV1, ProductRelayTlsTrustV1,
+        ProductRelayClientV1, ProductRelayEndpointUnavailableV1, ProductRelayTlsTrustV1,
     },
     E2eSecureChannelV1, HandshakeReplayCacheV1, NodeHandshakeInitiatorV1, NodeHandshakeResponderV1,
     NovoRudpTransportFrameKindV0, NovoRudpTransportFrameV0, RelayForwardDispositionV1,
@@ -44,6 +44,10 @@ use tokio::{
 pub const RELAY_BYTE_STREAM_MAX_OWNERS_V1: usize = 4;
 pub const RELAY_BYTE_STREAM_CHUNK_BYTES_V1: usize = 16 * 1024;
 pub const RELAY_BYTE_STREAM_QUEUE_BYTES_V1: usize = 64 * 1024;
+mod window;
+use window::{SendWindow, STREAM_DEPTH};
+pub use window::RelayForwardMetricsV1;
+
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_LIFETIME: Duration = Duration::from_secs(120);
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
@@ -92,6 +96,19 @@ struct Failure {
     kind: io::ErrorKind,
     reason: &'static str,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("authorized relay paths unavailable")]
+struct RelayPathsUnavailableV1;
+
+#[cfg(feature = "tls-transport")]
+pub(crate) fn relay_paths_unavailable(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|cause| {
+        cause
+            .get_ref()
+            .is_some_and(|source| source.is::<RelayPathsUnavailableV1>())
+    })
+}
 impl Failure {
     fn protocol(reason: &'static str) -> Self {
         Self {
@@ -105,6 +122,31 @@ impl Failure {
             reason: "relay byte stream cancelled",
         }
     }
+    fn disconnected() -> Self {
+        Self {
+            kind: io::ErrorKind::ConnectionReset,
+            reason: "relay disconnected before authenticated stream completion",
+        }
+    }
+    fn endpoints_unavailable() -> Self {
+        Self {
+            kind: io::ErrorKind::ConnectionRefused,
+            reason: "authorized relay paths unavailable",
+        }
+    }
+    fn from_pipeline(error: anyhow::Error) -> Self {
+        if error.downcast_ref::<io::Error>().is_some_and(|cause| {
+            matches!(
+                cause.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+            )
+        }) {
+            return Self::disconnected();
+        }
+        Self::protocol("relay byte-stream transport failed")
+    }
     fn deadline() -> Self {
         Self {
             kind: io::ErrorKind::TimedOut,
@@ -112,6 +154,9 @@ impl Failure {
         }
     }
     fn error(self) -> io::Error {
+        if self.kind == io::ErrorKind::ConnectionRefused {
+            return io::Error::new(self.kind, RelayPathsUnavailableV1);
+        }
         io::Error::new(self.kind, self.reason)
     }
 }
@@ -139,8 +184,10 @@ struct State {
     outbound: VecDeque<Vec<u8>>,
     // Includes a submitted chunk until its correlated relay result is accepted.
     outbound_bytes: usize,
+    window: SendWindow,
     written: u64,
     confirmed: u64,
+    flushed: u64,
     inbound: VecDeque<Vec<u8>>,
     inbound_bytes: usize,
     #[cfg(test)]
@@ -155,6 +202,7 @@ struct State {
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
     relay_waker: Option<Waker>,
+    stalled_reader: Option<thread::Thread>,
 }
 struct Shared {
     control: RelayByteStreamControlV1,
@@ -253,7 +301,30 @@ impl Shared {
 pub struct RelayByteStreamCompletionV1 {
     shared: Arc<Shared>,
 }
+/// A point-in-time view of outbound relay bytes, independent of object ACKs.
+#[derive(Debug, Clone, Copy)]
+pub struct RelayWriteProgressV1 {
+    pub queued_and_outstanding: usize,
+    pub flushed_unconfirmed: u64,
+    pub confirmed: u64,
+}
+
 impl RelayByteStreamCompletionV1 {
+    /// Forward timing is measured at the relay protocol boundary, not from echoes.
+    pub fn try_forward_metrics(&self) -> Option<RelayForwardMetricsV1> {
+        Some(self.shared.state.try_lock().ok()?.window.metrics())
+    }
+
+    /// Sample existing watermarks without blocking the stream worker.
+    pub fn try_write_progress(&self) -> Option<RelayWriteProgressV1> {
+        let state = self.shared.state.try_lock().ok()?;
+        Some(RelayWriteProgressV1 {
+            queued_and_outstanding: state.outbound_bytes,
+            flushed_unconfirmed: state.flushed.saturating_sub(state.confirmed),
+            confirmed: state.confirmed,
+        })
+    }
+
     pub fn cancel(&self) {
         self.shared.fail(Failure::cancelled());
     }
@@ -290,30 +361,50 @@ impl RelayByteStreamCompletionV1 {
 /// local bounded admission. Flush additionally waits for precise relay forward
 /// results, which do NOT prove peer consumption or application durable receipt.
 pub struct RelayByteStreamV1 {
+    tls_flush: bool,
     shared: Arc<Shared>,
 }
 impl RelayByteStreamV1 {
+    // TLS record boundaries require a socket flush, not a peer round trip.
+    // Keep credit charged until the relay result. Shutdown still drains all results.
+    pub(crate) fn for_tls(mut self) -> Self {
+        self.tls_flush = true;
+        self
+    }
+
     pub async fn connect(
         identity: TransportIdentity,
-        mut config: ProductRelayClientConfigV1,
+        config: ProductRelayClientConfigV1,
         remote_peer_key: Vec<u8>,
         initiator: bool,
         control: RelayByteStreamControlV1,
     ) -> Result<Self> {
+        Self::connect_authorized(identity, vec![config], remote_peer_key, initiator, control)
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    /// Open a new authenticated stream using the caller's authorized order.
+    /// Keep the successful relay first on subsequent opens if it is still
+    /// authorized. A replaced stream has a new session and cannot replay bytes.
+    pub async fn connect_authorized(
+        identity: TransportIdentity,
+        configs: Vec<ProductRelayClientConfigV1>,
+        remote_peer_key: Vec<u8>,
+        initiator: bool,
+        control: RelayByteStreamControlV1,
+    ) -> Result<(Self, String)> {
         control.check()?;
+        ensure!(!configs.is_empty(), "no authorized relay candidates");
         ensure!(
-            !matches!(
+            configs.iter().all(|config| !matches!(
                 config.tls_trust,
                 ProductRelayTlsTrustV1::NodeKeyBoundEncrypted
-            ),
+            )),
             "relay byte stream requires certificate validation"
         );
         validate_remote(&remote_peer_key, identity.public_key())?;
         let permit = Permit::acquire()?;
-        // The pipeline's existing wait uses this timeout. Clamping the private
-        // config copy keeps idle revocation checks bounded without altering the
-        // shared pipeline or resetting its existing absolute frame deadlines.
-        config.read_timeout_ms = 20;
         let shared = Arc::new(Shared {
             control,
             state: Mutex::new(State::default()),
@@ -337,7 +428,7 @@ impl RelayByteStreamV1 {
                     run_worker(
                         &worker_shared,
                         identity,
-                        config,
+                        configs,
                         remote_peer_key,
                         initiator,
                         &mut ready,
@@ -358,17 +449,16 @@ impl RelayByteStreamV1 {
             .worker
             .lock()
             .map_err(|_| anyhow::anyhow!("relay worker lock poisoned"))? = Some(worker);
-        if received.await.is_err() {
-            return Err(shared
+        let selected = received.await.map_err(|_| {
+            shared
                 .state()
                 .failure
                 .unwrap_or(Failure::protocol("relay byte-stream setup failed"))
                 .error()
-                .into());
-        }
+        })?;
         shared.check()?;
         connecting.armed = false;
-        Ok(Self { shared })
+        Ok((Self { shared, tls_flush: false }, selected))
     }
     pub fn completion(&self) -> RelayByteStreamCompletionV1 {
         RelayByteStreamCompletionV1 {
@@ -424,6 +514,9 @@ impl AsyncRead for RelayByteStreamV1 {
                 output.put_slice(&front[state.head_offset..state.head_offset + count]);
                 state.head_offset += count;
                 state.inbound_bytes -= count;
+                if let Some(worker) = state.stalled_reader.take() {
+                    worker.unpark();
+                }
                 if state.head_offset == state.inbound.front().expect("front remains").len() {
                     state.inbound.pop_front();
                     state.head_offset = 0;
@@ -467,11 +560,21 @@ impl AsyncWrite for RelayByteStreamV1 {
                 let count = input
                     .len()
                     .min(RELAY_BYTE_STREAM_CHUNK_BYTES_V1)
-                    .min(RELAY_BYTE_STREAM_QUEUE_BYTES_V1 - state.outbound_bytes);
+                    .min(state.window.available(state.outbound_bytes));
                 if count == 0 {
                     Poll::Pending
                 } else if let Some(next) = state.written.checked_add(count as u64) {
-                    state.outbound.push_back(input[..count].to_vec());
+                    // Fill a short queued TLS prefix even if the next record
+                    // crosses a chunk boundary. Never wait for extra data.
+                    let mut rest = &input[..count];
+                    if let Some(tail) = state.outbound.back_mut() {
+                        let take = rest.len().min(RELAY_BYTE_STREAM_CHUNK_BYTES_V1 - tail.len());
+                        tail.extend_from_slice(&rest[..take]);
+                        rest = &rest[take..];
+                    }
+                    if !rest.is_empty() {
+                        state.outbound.push_back(rest.to_vec());
+                    }
                     state.outbound_bytes += count;
                     state.written = next;
                     Poll::Ready(Ok(count))
@@ -501,7 +604,7 @@ impl AsyncWrite for RelayByteStreamV1 {
         let result = {
             let mut state = self.shared.state();
             state.write_waker = Some(cx.waker().clone());
-            if state.confirmed == state.written {
+            if state.confirmed == state.written || (self.tls_flush && state.flushed == state.written) {
                 Poll::Ready(Ok(()))
             } else {
                 Poll::Pending
@@ -553,13 +656,17 @@ fn now_ms() -> WorkResult<u64> {
         .try_into()
         .map_err(|_| Failure::protocol("relay byte-stream clock overflow"))
 }
-fn admitted(value: RelayForwardDispositionV1) -> bool {
-    matches!(
-        value,
-        RelayForwardDispositionV1::Forwarded
-            | RelayForwardDispositionV1::QueuedTargetOffline
-            | RelayForwardDispositionV1::QueuedBackpressure
-    )
+fn check_forward(flight: &Flight, value: RelayForwardDispositionV1) -> WorkResult<()> {
+    use RelayForwardDispositionV1::*;
+    match value {
+        Forwarded | QueuedBackpressure => Ok(()),
+        // A cold-start offer may precede the other endpoint's registration.
+        // Stream ciphertext, including FIN, belongs to the current session.
+        // An offline queue cannot confirm progress or train the send window.
+        QueuedTargetOffline if matches!(flight, Flight::Handshake) => Ok(()),
+        QueuedTargetOffline => Err(Failure::disconnected()),
+        _ => Err(Failure::protocol("relay byte-stream forward rejected")),
+    }
 }
 enum Flight {
     Handshake,
@@ -622,10 +729,10 @@ impl ReceiveOrder {
 fn run_worker(
     shared: &Arc<Shared>,
     identity: TransportIdentity,
-    config: ProductRelayClientConfigV1,
+    configs: Vec<ProductRelayClientConfigV1>,
     remote_key: Vec<u8>,
     initiator: bool,
-    ready: &mut Option<oneshot::Sender<()>>,
+    ready: &mut Option<oneshot::Sender<String>>,
 ) -> WorkResult<()> {
     shared.check_worker()?;
     let weak = Arc::downgrade(shared);
@@ -633,14 +740,36 @@ fn run_worker(
         weak.upgrade()
             .ok_or_else(|| Failure::cancelled().error())?
             .check()
-    })
-    .with_connect_deadline(shared.control.deadline);
-    let client = ProductRelayClientV1::connect_with_control(&identity, &config, control)
-        .map_err(|_| Failure::protocol("relay byte-stream connection failed"))?;
+    });
+    let total = configs.len();
+    let mut selected = None;
+    for (index, mut config) in configs.into_iter().enumerate() {
+        shared.check_worker()?;
+        // DNS, TCP or explicit gateway outages can advance the list. TLS, upgrade integrity,
+        // identity and authority errors remain terminal.
+        let now = Instant::now();
+        let remaining = shared.control.deadline.saturating_duration_since(now);
+        let attempt_deadline = now + remaining / u32::try_from(total - index).unwrap_or(u32::MAX);
+        config.read_timeout_ms = 20;
+        match ProductRelayClientV1::connect_with_control(
+            &identity,
+            &config,
+            control.clone().with_connect_deadline(attempt_deadline),
+        ) {
+            Ok(client) => {
+                selected = Some((client, config.expected_relay_peer_id));
+                break;
+            }
+            Err(error) if error.is::<ProductRelayEndpointUnavailableV1>() => continue,
+            Err(_) => return Err(Failure::protocol("relay byte-stream connection failed")),
+        }
+    }
+    let (client, relay_id) = selected.ok_or_else(Failure::endpoints_unavailable)?;
     shared.check_worker()?;
     let mut relay = client
         .into_pipeline()
         .map_err(|_| Failure::protocol("relay byte-stream pipeline unavailable"))?;
+    relay.use_stream_credit(STREAM_DEPTH);
     shared.state().relay_waker = Some(relay.read_waker());
     let local = peer_id_from_mldsa65_public_key_v1(identity.public_key());
     let remote = peer_id_from_mldsa65_public_key_v1(&remote_key);
@@ -661,7 +790,7 @@ fn run_worker(
         .map(|value| RelayPeerHandshakeV1::Offer(value.offer().clone()));
     let mut channel: Option<E2eSecureChannelV1> = None;
     let mut replay = HandshakeReplayCacheV1::new(8);
-    let mut flight: Option<(u64, Flight)> = None;
+    let mut flights: VecDeque<(u64, Flight, bool)> = VecDeque::new();
     let mut handshake_admitted = false;
     let mut order = ReceiveOrder {
         sequence: 0,
@@ -687,10 +816,10 @@ fn run_worker(
             ));
         }
         if let Some(bytes) = pending_receive.take() {
-            if !queue_received(shared, bytes, &mut pending_receive)? {
+            if !queue_received(&mut relay, shared, bytes, &mut pending_receive)? {
                 // Preserve exactly one bounded decrypted chunk. Do not poll
                 // another delivery until the consumer makes room; no TTL/drop.
-                thread::sleep(
+                thread::park_timeout(
                     POLL_INTERVAL.min(
                         shared
                             .control
@@ -701,105 +830,117 @@ fn run_worker(
                 continue;
             }
         }
-        let mut progressed =
-            match relay
-                .poll()
-                .map_err(|_| Failure::protocol("relay byte-stream transport failed"))?
-            {
-                PipelineProgress::Event(event) => {
-                    match *event {
-                        ProductRelayClientEventV1::PeerHandshake(delivery) => {
-                            if delivery.source_peer_id != remote
-                                || delivery.target_peer_id != local
-                                || channel.is_some()
-                            {
-                                return Err(Failure::protocol(
-                                    "relay byte-stream unexpected peer handshake",
-                                ));
-                            }
-                            match delivery.handshake {
-                                RelayPeerHandshakeV1::Offer(offer) if !initiator => {
-                                    if offer.initiator_identity_public_key != remote_key {
-                                        return Err(Failure::protocol(
-                                            "relay byte-stream wrong peer pin",
-                                        ));
-                                    }
-                                    let responder = NodeHandshakeResponderV1::respond(
-                                        &offer,
-                                        &identity,
-                                        current_wall,
-                                        ttl,
-                                        &mut replay,
-                                    )
-                                    .map_err(|_| {
-                                        Failure::protocol(
-                                            "relay byte-stream offer authentication failed",
-                                        )
-                                    })?;
-                                    pending_handshake = Some(RelayPeerHandshakeV1::Response(
-                                        responder.response().clone(),
+        let mut progressed = match relay.poll().map_err(Failure::from_pipeline)? {
+            PipelineProgress::Event(event) => {
+                match *event {
+                    ProductRelayClientEventV1::PeerHandshake(delivery) => {
+                        if delivery.source_peer_id != remote
+                            || delivery.target_peer_id != local
+                            || channel.is_some()
+                        {
+                            return Err(Failure::protocol(
+                                "relay byte-stream unexpected peer handshake",
+                            ));
+                        }
+                        match delivery.handshake {
+                            RelayPeerHandshakeV1::Offer(offer) if !initiator => {
+                                if offer.initiator_identity_public_key != remote_key {
+                                    return Err(Failure::protocol(
+                                        "relay byte-stream wrong peer pin",
                                     ));
-                                    channel = Some(responder.into_channel());
                                 }
-                                RelayPeerHandshakeV1::Response(response) if initiator => {
-                                    channel = Some(
-                                        handshake
-                                            .take()
-                                            .ok_or(Failure::protocol(
-                                                "relay byte-stream duplicate response",
-                                            ))?
-                                            .complete(&response, current_wall, &mut replay)
-                                            .map_err(|_| {
-                                                Failure::protocol(
+                                let responder = NodeHandshakeResponderV1::respond(
+                                    &offer,
+                                    &identity,
+                                    current_wall,
+                                    ttl,
+                                    &mut replay,
+                                )
+                                .map_err(|_| {
+                                    Failure::protocol(
+                                        "relay byte-stream offer authentication failed",
+                                    )
+                                })?;
+                                pending_handshake = Some(RelayPeerHandshakeV1::Response(
+                                    responder.response().clone(),
+                                ));
+                                channel = Some(responder.into_channel());
+                            }
+                            RelayPeerHandshakeV1::Response(response) if initiator => {
+                                channel = Some(
+                                    handshake
+                                        .take()
+                                        .ok_or(Failure::protocol(
+                                            "relay byte-stream duplicate response",
+                                        ))?
+                                        .complete(&response, current_wall, &mut replay)
+                                        .map_err(|_| {
+                                            Failure::protocol(
                                                 "relay byte-stream response authentication failed",
                                             )
-                                            })?,
-                                    );
-                                }
-                                _ => {
-                                    return Err(Failure::protocol(
-                                        "relay byte-stream handshake role mismatch",
-                                    ))
-                                }
+                                        })?,
+                                );
                             }
-                        }
-                        ProductRelayClientEventV1::Delivery(delivery) => {
-                            if delivery.source_peer_id != remote || delivery.target_peer_id != local
-                            {
+                            _ => {
                                 return Err(Failure::protocol(
-                                    "relay byte-stream wrong delivery route",
-                                ));
-                            }
-                            let channel = channel.as_mut().ok_or(Failure::protocol(
-                                "relay byte-stream unauthenticated data",
-                            ))?;
-                            match order.open(channel, &delivery.envelope)? {
-                                Some(bytes) => {
-                                    queue_received(shared, bytes, &mut pending_receive)?;
-                                }
-                                None => {
-                                    shared.state().remote_done = true;
-                                    shared.wake();
-                                }
+                                    "relay byte-stream handshake role mismatch",
+                                ))
                             }
                         }
-                        ProductRelayClientEventV1::HeartbeatAck => {}
-                        ProductRelayClientEventV1::Closed => {
+                    }
+                    ProductRelayClientEventV1::Delivery(delivery) => {
+                        if delivery.source_peer_id != remote || delivery.target_peer_id != local {
                             return Err(Failure::protocol(
-                                "relay byte-stream unauthenticated relay EOF",
-                            ))
+                                "relay byte-stream wrong delivery route",
+                            ));
+                        }
+                        let channel = channel
+                            .as_mut()
+                            .ok_or(Failure::protocol("relay byte-stream unauthenticated data"))?;
+                        match order.open(channel, &delivery.envelope)? {
+                            Some(bytes) => {
+                                queue_received(&mut relay, shared, bytes, &mut pending_receive)?;
+                            }
+                            None => {
+                                shared.state().remote_done = true;
+                                shared.wake();
+                            }
                         }
                     }
-                    true
-                }
-                PipelineProgress::Forward { ticket, outcome } => {
-                    let (expected, submitted) = flight.take().ok_or(Failure::protocol(
-                        "relay byte-stream unexpected forward result",
-                    ))?;
-                    if ticket != expected || !admitted(outcome.disposition) {
-                        return Err(Failure::protocol("relay byte-stream forward rejected"));
+                    ProductRelayClientEventV1::HeartbeatAck => {}
+                    ProductRelayClientEventV1::Closed => {
+                        return Err(Failure::disconnected());
                     }
-                    // Pipeline already verifies source/target/session/envelope-seq.
+                }
+                true
+            }
+            PipelineProgress::Forward { ticket, outcome } => {
+                let (_, matched, accepted) =
+                    flights
+                        .iter_mut()
+                        .find(|item| item.0 == ticket)
+                        .ok_or(Failure::protocol(
+                            "relay byte-stream unexpected forward result",
+                        ))?;
+                if *accepted {
+                    return Err(Failure::protocol("relay byte-stream forward rejected"));
+                }
+                check_forward(matched, outcome.disposition)?;
+                if let Flight::Data { bytes, .. } = matched {
+                    let mut state = shared.state();
+                    let occupied = state.outbound_bytes;
+                    state.window.observe(
+                        Instant::now(),
+                        relay.last_forward_rtt(),
+                        *bytes,
+                        occupied,
+                        matches!(outcome.disposition, RelayForwardDispositionV1::Forwarded),
+                    );
+                }
+                *accepted = true;
+                // Only the contiguous accepted prefix can advance flush or release credit.
+                while matches!(flights.front(), Some((_, _, true))) {
+                    let (_, submitted, _) = flights.pop_front().expect("accepted front");
                     match submitted {
                         Flight::Handshake => {
                             handshake_admitted = true;
@@ -816,22 +957,39 @@ fn run_worker(
                             local_done = true;
                         }
                     }
-                    shared.wake();
-                    true
                 }
-                PipelineProgress::Progress => true,
-                PipelineProgress::Idle => false,
-            };
+                shared.wake();
+                true
+            }
+            PipelineProgress::Progress => true,
+            PipelineProgress::Idle => false,
+        };
         shared.check_worker()?;
+        if progressed && !flights.is_empty() {
+            let through = flights.iter()
+                .take_while(|(ticket, _, accepted)| *accepted || relay.forward_flushed(*ticket))
+                .filter_map(|(_, flight, _)| match flight {
+                    Flight::Data { end, .. } => Some(*end),
+                    _ => None,
+                }).last();
+            if let Some(end) = through {
+                let mut state = shared.state();
+                if end > state.flushed {
+                    state.flushed = end;
+                    drop(state);
+                    shared.wake();
+                }
+            }
+        }
         if channel.is_some() && handshake_admitted {
             if let Some(ready) = ready.take() {
-                if ready.send(()).is_err() {
+                if ready.send(relay_id.clone()).is_err() {
                     return Err(Failure::cancelled());
                 }
             }
         }
         if let Some(item) = pending_handshake.take() {
-            if flight.is_none() && relay.can_submit_handshake() {
+            if flights.is_empty() && relay.can_submit_handshake() {
                 let ticket = relay
                     .try_submit_handshake(remote.clone(), item)
                     .map_err(|_| {
@@ -840,13 +998,13 @@ fn run_worker(
                     .ok_or(Failure::protocol(
                         "relay byte-stream handshake admission changed",
                     ))?;
-                flight = Some((ticket, Flight::Handshake));
+                flights.push_back((ticket, Flight::Handshake, false));
                 progressed = true;
             } else {
                 pending_handshake = Some(item);
             }
         }
-        if ready.is_none() && flight.is_none() && relay.can_submit() && !local_done {
+        if ready.is_none() && flights.len() < STREAM_DEPTH && relay.can_submit() && !local_done {
             let (bytes, closing) = {
                 let mut state = shared.state();
                 (state.outbound.pop_front(), state.shutdown_requested)
@@ -868,9 +1026,9 @@ fn run_worker(
                     "relay byte-stream send sequence exhausted",
                 ))?;
                 send_offset = end;
-                flight = Some((ticket, Flight::Data { end, bytes: size }));
+                flights.push_back((ticket, Flight::Data { end, bytes: size }, false));
                 progressed = true;
-            } else if closing {
+            } else if closing && flights.is_empty() {
                 let ticket = submit(
                     &mut relay,
                     channel.as_mut().expect("ready channel"),
@@ -879,11 +1037,11 @@ fn run_worker(
                     send_offset,
                     Vec::new(),
                 )?;
-                flight = Some((ticket, Flight::Done));
+                flights.push_back((ticket, Flight::Done, false));
                 progressed = true;
             }
         }
-        if local_done && order.done && flight.is_none() {
+        if local_done && order.done && flights.is_empty() {
             return Ok(());
         }
         if heartbeat.elapsed() >= Duration::from_secs(5)
@@ -903,6 +1061,7 @@ fn run_worker(
 }
 
 fn queue_received(
+    relay: &mut ProductRelayPipelineV1,
     shared: &Shared,
     bytes: Vec<u8>,
     pending: &mut Option<Vec<u8>>,
@@ -914,11 +1073,13 @@ fn queue_received(
                 "relay byte-stream trailing bytes after IO drop",
             ));
         }
+        relay.set_credit_batch(window::credit_batch(state.inbound_bytes));
         if state.inbound_bytes + bytes.len() > RELAY_BYTE_STREAM_QUEUE_BYTES_V1 {
             #[cfg(test)]
             {
                 state.receive_backpressured = true;
             }
+            state.stalled_reader = Some(thread::current());
             *pending = Some(bytes);
             false
         } else {
@@ -926,6 +1087,7 @@ fn queue_received(
             {
                 state.receive_backpressured = false;
             }
+            state.stalled_reader = None;
             state.inbound_bytes += bytes.len();
             state.inbound.push_back(bytes);
             true

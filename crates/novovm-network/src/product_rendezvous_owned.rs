@@ -610,6 +610,7 @@ impl Node {
             .native
             .as_ref()
             .and_then(NativeMailboxListenerV7::discovery);
+        let observers = self.native.as_ref().and_then(|listener| listener.observers.clone());
         let publisher_key = self.key.clone();
         let publisher_stop = self.stop.clone();
         let (route, mut published_route) = tokio::sync::watch::channel(None);
@@ -635,29 +636,10 @@ impl Node {
                     || Ok(()),
                     move |scope| {
                         Box::pin(async move {
-                            match position {
-                                Some(address) => {
-                                    discovery
-                                        .maintain_uca(
-                                            scope,
-                                            &publisher_key,
-                                            &publisher_stop,
-                                            published_route,
-                                            address,
-                                        )
-                                        .await
-                                }
-                                None => {
-                                    discovery
-                                        .maintain(
-                                            scope,
-                                            &publisher_key,
-                                            &publisher_stop,
-                                            published_route,
-                                        )
-                                        .await
-                                }
-                            }
+                            discovery.maintain_application(
+                                scope, &publisher_key, &publisher_stop, published_route,
+                                position, observers,
+                            ).await
                         })
                     },
                 )

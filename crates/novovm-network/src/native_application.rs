@@ -27,8 +27,13 @@ pub mod timing;
 pub const MAX_WIRE_BYTES: usize = 1_100_000;
 pub const MAX_JOBS: usize = 4;
 pub const DEADLINE: Duration = Duration::from_secs(35);
+// Negotiated only for subscribed UDP clients. A pulse consumes a normal
+// authenticated sequence and its ACK, but never invalidates business state.
+pub const IDLE_PULSE: u8 = 0x80;
+pub const PULSE_INTERVAL: Duration = Duration::from_millis(1500);
 const HEADER: usize = 32;
 const REQUEST: &[u8; 8] = b"NVAPP01Q";
+const CHANGED: &[u8; 8] = b"NVAPP01N";
 const RESPONSE: &[u8; 8] = b"NVAPP01S";
 const REJECTED: &[u8; 8] = b"NVAPP01E";
 
@@ -37,9 +42,27 @@ pub struct AuthenticatedApplicationPeerV1 {
     id: String,
     session: [u8; 16],
     channel_binding: [u8; 32],
+    pulse: Arc<std::sync::atomic::AtomicBool>,
+    changes: Arc<std::sync::atomic::AtomicU8>,
+    source: Option<std::net::SocketAddr>,
     validity: NativeSessionValidity,
 }
 impl AuthenticatedApplicationPeerV1 {
+    /// Coalesced invalidation only. Data still requires a fresh authorized read.
+    pub fn notify_change(&self, bits: u8) {
+        self.changes
+            .fetch_or(bits, std::sync::atomic::Ordering::Release);
+    }
+    pub fn enable_idle_pulse(&self) {
+        self.pulse.store(true, std::sync::atomic::Ordering::Release);
+    }
+    fn take_changes(&self) -> u8 {
+        self.changes.swap(0, std::sync::atomic::Ordering::AcqRel)
+    }
+    /// Transport observation only. Never take a return address from an application payload.
+    pub fn authenticated_udp_source(&self) -> Option<std::net::SocketAddr> {
+        self.source.filter(|_| self.is_current())
+    }
     pub fn session_id(&self) -> [u8; 16] {
         self.session
     }
@@ -145,6 +168,8 @@ fn decode(body: CompletedMessage, session: [u8; 16], sequence: u64) -> Result<([
 struct Binding {
     peer: AuthenticatedApplicationPeerV1,
     session: [u8; 16],
+    last_notice: Instant,
+    change_sequence: u64,
     next: u64,
     busy: bool,
 }
@@ -176,9 +201,17 @@ impl Binding {
                 id: remote,
                 session,
                 channel_binding: binding.finalize().into(),
+                pulse: Arc::default(),
+                changes: Arc::default(),
+                source: match link.peer_route(peer)? {
+                    crate::novorudp::carrier::NativeRoute::Udp(addr) => Some(addr),
+                    _ => None,
+                },
                 validity: link.session_validity(peer)?,
             },
             session,
+            last_notice: Instant::now(),
+            change_sequence: 0,
             next: 0,
             busy: false,
         })
@@ -294,6 +327,42 @@ impl NativeApplicationDispatcherV1 {
                 }
             }
             index += 1;
+        }
+        for (&index, binding) in &mut self.bindings {
+            if binding.busy || !binding.peer.is_current() {
+                continue;
+            }
+            let mut bits = binding.peer.take_changes();
+            if bits == 0
+                && binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
+                && now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL
+                && link.peer_last_authenticated(index).is_some_and(|last| {
+                    let idle = now.saturating_duration_since(last);
+                    idle >= PULSE_INTERVAL && idle < DEADLINE
+                })
+            {
+                bits = IDLE_PULSE;
+            }
+            if bits == 0 {
+                continue;
+            }
+            let notice = encode(
+                CHANGED,
+                binding.session,
+                binding.change_sequence,
+                &[bits],
+                self.route.domain,
+            )?;
+            if link.try_send_until(index, self.route.stream, &notice, now, now + DEADLINE)? {
+                binding.last_notice = now;
+                binding.change_sequence = binding
+                    .change_sequence
+                    .checked_add(1)
+                    .context("change sequence exhausted")?;
+                progress = true;
+            } else {
+                binding.peer.notify_change(bits);
+            }
         }
         if self.jobs.len() >= MAX_JOBS {
             return Ok(progress);
@@ -464,6 +533,48 @@ impl NativeApplicationClientV1 {
         }
         Ok(())
     }
+    /// Only consumers negotiating notifications use this single-peer adapter.
+    pub fn poll_subscribed(
+        &mut self,
+        link: &mut NativeObjectLink,
+        now: Instant,
+    ) -> Result<Option<Vec<u8>>> {
+        ensure!(link.peer_count() == 1, "application peer count");
+        self.progress(link, now)?;
+        let Some(body) = link.poll_complete(self.stream, now, 32)? else {
+            return Ok(None);
+        };
+        if !body
+            .chunks
+            .iter()
+            .flatten()
+            .take(8)
+            .copied()
+            .eq(CHANGED.iter().copied())
+        {
+            return self.receive(link, body, now).map(Some);
+        }
+        ensure!(
+            body.peer == self.binding.peer.id
+                && link.application_session_id(self.peer) == Some(self.binding.session),
+            "notification peer mismatch"
+        );
+        let (_, payload) = decode(body, self.binding.session, self.binding.change_sequence)?;
+        ensure!(
+            payload.len() == 1 && payload[0] != 0,
+            "invalid notification"
+        );
+        self.binding.change_sequence = self
+            .binding
+            .change_sequence
+            .checked_add(1)
+            .context("change sequence exhausted")?;
+        self.binding.peer.notify_change(payload[0]);
+        Ok(None)
+    }
+    pub fn take_changes(&self) -> u8 {
+        self.binding.peer.take_changes()
+    }
     /// Convenience only for a single-peer link; never consumes another peer's response.
     pub fn poll(&mut self, link: &mut NativeObjectLink, now: Instant) -> Result<Option<Vec<u8>>> {
         ensure!(
@@ -501,7 +612,7 @@ impl NativeApplicationClientV1 {
         ensure!(
             !self.failed
                 && self.binding.peer.is_current()
-                && link.session_id(self.peer) == Some(self.binding.session)
+                && link.application_session_id(self.peer) == Some(self.binding.session)
                 && link.peer_id(self.peer)? == self.binding.peer.id,
             "application response session retired"
         );

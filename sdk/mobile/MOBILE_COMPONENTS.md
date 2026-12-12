@@ -30,6 +30,38 @@ requests can attach to an existing authenticated native object link via
 `NativeApplicationClientV1`. A new session authenticates again. The caller
 maintains its original message/object identifier during retries.
 
+Rust hosts can open a native relay stream through
+`RelayByteStreamV1::connect_authorized` with `ProductRelayClientConfigV1`
+and `ProductRelayTlsTrustV1` from `novovm-novonet`. This uses the network
+core's authenticated relay selection. For a new TLS carrier on the application's
+existing `TlsScopeV1`, use `open_native_relay` with the pinned remote device and
+TLS endpoint keys. Finish the native bound handshake and check the current
+device authorization before installing the carrier. Selection runs when opening the
+stream. Resident session recovery and in-flight object continuation require
+their own end-to-end evidence. The Rust API is available to native Rust
+hosts. The Android JNI and iOS C/Swift entry points require integration
+through the existing application network owner.
+
+The retained object owner can call `NativeCarrierPump::resume` after a
+new native bound handshake. Both peers confirm the existing logical session
+and previous transport generation over the fresh authenticated carrier.
+The owner rechecks device and application authorization before installation.
+Live object jobs, receiver fragments, and bounded completion history remain
+with `NativeObjectLink`. ACKs from the old carrier are replaced with fresh
+snapshots of the receiver state. Durable business deduplication remains the
+responsibility of the existing application owner.
+
+`TlsScopeV1::run_native_relay_objects` runs the retained object owner and the
+same application poller through native relay loss. Its authorized route
+contains the original device and endpoint pins, the relay candidates and
+an overall deadline. Hosts supply a live cancellation/authorization check
+and an adoption check on each fresh bound channel. UCA hosts can reuse
+`uca::authorize_uca_relay_object_adoption` to check the two device grants
+against the installed verifier's finalized state, alongside application
+authorization. During recovery the driver retries classified carrier I/O
+failures and unavailable relay paths. Authentication and authorization
+failures are returned to the owner.
+
 On a UCA V2 chain, the Rust NOVONET component resolves a numeric destination
 with `uca::resolve_uca_application_route`. This uses the retained Iroh scope
 and the application's independently verified checkpoint, then returns a route

@@ -51,6 +51,7 @@ pub(super) struct Ingress {
     pub(super) slot: Option<Arc<QuerySlot>>,
     pub(super) peers: Option<Arc<[Vec<u8>]>>,
     pub(super) uca_admission: Option<Arc<NetworkUcaAdmission>>,
+    pub(super) uca_writer: Option<super::uca_write::Ingress>,
 }
 
 impl Ingress {

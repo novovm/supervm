@@ -1,5 +1,7 @@
 # ASAS Native L3 Application Plugin
 
+网络接入请先看 [NOVONET 与 Acode/ASAS 并行交接](../../docs/NOVONET_ASAS_ACODE_HANDOFF.md)。
+
 唯一源码：本目录的 `service/`；原生宿主：`crates/plugins/asas`。
 不另建 ASAS 仓库或目录，不复制造网络、账号、节点身份或加密协议。
 

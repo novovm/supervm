@@ -1,10 +1,10 @@
 //! A's ASAS application consumes the existing NOVONET-authenticated principal.
 //! This module owns only bounded IPC dispatch, never a socket or node key.
-use anyhow::{Context, Result, ensure};
-use novovm_asas_plugin::{MAX_FRAME_BYTES, Worker};
+use anyhow::{ensure, Context, Result};
+use novovm_asas_plugin::{Worker, MAX_FRAME_BYTES};
 use novovm_network::native_application::{
-    ApplicationFutureV1, AuthenticatedApplicationPeerV1, MAX_JOBS, NativeApplicationHandlerV1,
-    NativeApplicationRouteV1,
+    ApplicationFutureV1, AuthenticatedApplicationPeerV1, NativeApplicationHandlerV1,
+    NativeApplicationRouteV1, MAX_JOBS,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc,
         atomic::{AtomicBool, Ordering},
+        Arc,
     },
     time::Duration,
 };
@@ -96,7 +96,14 @@ impl NativeApplicationHandlerV1 for Handler {
                     .input
                     .as_object_mut()
                     .context("ASAS event input required")?;
-                object.insert("waitMs".into(), 1000.into());
+                object.insert(
+                    "waitMs".into(),
+                    if object.get("waitMs").and_then(Value::as_u64) == Some(0) {
+                        0.into()
+                    } else {
+                        1000.into()
+                    },
+                );
             }
             let (reply, result) = oneshot::channel();
             queue
@@ -113,11 +120,19 @@ impl NativeApplicationHandlerV1 for Handler {
         })
     }
 }
+pub type ObservationAuthority = (
+    (u64, [u8; 32], [u8; 32]),
+    Arc<novovm_network::discovery_control::UcaLocatorAuthorityV2>,
+);
+type LoginObservation = Box<dyn FnMut(&str, std::net::SocketAddr) + Send>;
+
 pub struct RouteDriverV1 {
+    observe_login: Option<LoginObservation>,
     worker: Worker,
     queue: mpsc::Receiver<Work>,
     available: Arc<AtomicBool>,
     login: Option<auth::LoginGate>,
+    listener_address: Arc<std::sync::OnceLock<std::net::SocketAddr>>,
 }
 impl RouteDriverV1 {
     pub fn new(
@@ -137,6 +152,8 @@ impl RouteDriverV1 {
                 queue: receive,
                 available,
                 login: None,
+                observe_login: None,
+                listener_address: Arc::default(),
             },
             NativeApplicationRouteV1 {
                 stream: STREAM,
@@ -156,6 +173,16 @@ impl RouteDriverV1 {
         driver.login = Some(gate);
         Ok((driver, route))
     }
+    pub fn observation_authority(&self) -> Option<ObservationAuthority> {
+        self.login.as_ref()?.locator()
+    }
+    pub fn observe_udp_login(&mut self, observe: impl FnMut(&str, std::net::SocketAddr) + Send + 'static) {
+        self.observe_login = Some(Box::new(observe));
+    }
+    /// Set once by the owner of this listener, never by the worker.
+    pub fn listener_address(&self) -> Arc<std::sync::OnceLock<std::net::SocketAddr>> {
+        self.listener_address.clone()
+    }
     pub async fn run(&mut self) -> Result<()> {
         let result = self.run_inner().await;
         self.available.store(false, Ordering::Release);
@@ -163,9 +190,20 @@ impl RouteDriverV1 {
         result
     }
     async fn run_inner(&mut self) -> Result<()> {
+        let mut subscriptions =
+            BTreeMap::<[u8; 16], (String, AuthenticatedApplicationPeerV1)>::new();
         loop {
+            subscriptions.retain(|_, (_, peer)| peer.is_current());
             let work = tokio::select! {
-                _ = self.worker.unexpected_exit() => anyhow::bail!("ASAS worker exited"),
+                changes = self.worker.next_changes() => {
+                    let changes = changes?;
+                    for (principal,peer) in subscriptions.values() {
+                        if let Some(bits)=changes.get(&(principal.clone(),peer.id().to_owned())) {
+                            if peer.is_current() { peer.notify_change(*bits); }
+                        }
+                    }
+                    continue;
+                },
                 work = self.queue.recv() => match work {
                     Some(work) => work,
                     None => anyhow::bail!("ASAS route closed; other L3 services continue"),
@@ -175,15 +213,28 @@ impl RouteDriverV1 {
                 continue;
             }
             let operation = work.request.operation;
+            let mut input = work.request.input;
+            let pulse = operation == "capabilities"
+                && input.as_object_mut().and_then(|v| v.remove("nativeIdlePulse")) == Some(1.into());
             timing("start", &operation, "-");
             let mut stage = "authorization";
             let result = async {
                 if let Some(gate) = &mut self.login {
-                    if let Some(response) = gate
-                        .request(&work.peer, &operation, &work.request.input)
+                    if let Some(mut response) = gate
+                        .request(&work.peer, &operation, &input)
                         .await?
                     {
                         ensure!(work.peer.is_current(), "login session retired");
+                        if operation == "login_complete" && response["status"] == "authenticated" {
+                            if let (Some(observe), Some(addr)) =
+                                (&mut self.observe_login, work.peer.authenticated_udp_source())
+                            {
+                                observe(work.peer.id(), addr);
+                            }
+                            if let Some(port) = self.listener_address.get() {
+                                attach_listener(&mut response, *port);
+                            }
+                        }
                         return Ok(serde_json::to_vec(&response)?);
                     }
                 } else {
@@ -192,6 +243,8 @@ impl RouteDriverV1 {
                         "UCA login not configured on A"
                     );
                 }
+                let subscribe =
+                    operation == "capabilities" && input["subscribeChanges"] == 1;
                 stage = "worker";
                 let mut value = self
                     .worker
@@ -199,7 +252,7 @@ impl RouteDriverV1 {
                         &work.principal,
                         Some(work.peer.id()),
                         &operation,
-                        work.request.input,
+                        input,
                     )
                     .await?;
                 stage = "reply";
@@ -208,6 +261,19 @@ impl RouteDriverV1 {
                     "ASAS session retired while executing; no replay"
                 );
                 if operation == "capabilities" {
+                    if subscribe && value["workerChanges"] == 1 {
+                        subscriptions.insert(
+                            work.peer.session_id(),
+                            (work.principal.clone(), work.peer.clone()),
+                        );
+                        value["changeStream"] = 1.into();
+                        if pulse {
+                            work.peer.enable_idle_pulse();
+                            value["nativeIdlePulse"] = 1.into();
+                            value["nativeIdlePulseMs"] =
+                                (novovm_network::native_application::PULSE_INTERVAL.as_millis() as u64).into();
+                        }
+                    }
                     value["remoteRouteReady"] = true.into();
                     value["ucaLogin"] = self
                         .login
@@ -216,6 +282,11 @@ impl RouteDriverV1 {
                         .unwrap_or_else(
                             || serde_json::json!({"version":1,"status":"not_configured"}),
                         );
+                    if value["ucaLogin"]["status"] == "authenticated" {
+                        if let Some(port) = self.listener_address.get() {
+                            attach_listener(&mut value["ucaLogin"], *port);
+                        }
+                    }
                 }
                 let bytes = serde_json::to_vec(&value)?;
                 ensure!(bytes.len() < MAX_FRAME_BYTES, "ASAS result budget");
@@ -247,3 +318,18 @@ impl RouteDriverV1 {
 #[cfg(test)]
 #[path = "asas_route_tests.rs"]
 mod tests;
+
+// Only authenticated peers receive a private overlay locator. Never export
+// host LAN addresses, interface lists or relay addresses to a directory.
+pub(crate) fn overlay_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => u32::from(v) >> 22 == 0x64400000 >> 22,
+        std::net::IpAddr::V6(v) => v.segments()[0] & 0xfe00 == 0xfc00,
+    }
+}
+fn attach_listener(login: &mut serde_json::Value, addr: std::net::SocketAddr) {
+    login["nativePort"] = addr.port().into();
+    if overlay_ip(addr.ip()) {
+        login["nativeOverlayIp"] = addr.ip().to_string().into();
+    }
+}

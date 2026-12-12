@@ -313,6 +313,17 @@ fn main() -> Result<()> {
         }
         #[cfg(not(feature = "iroh-transport"))]
         anyhow::bail!("origin claim review requires installed chain verification");
+    } else if action == "sync-state" && args.len() == 5 && args[3] == "--from-validator" {
+        #[cfg(feature = "iroh-transport")]
+        {
+            novovm_node::native_pipeline::service::network::sync_installed_state_from_validator(
+                config,
+                args[2].to_str().context("profile SHA-256")?,
+                args[4].to_str().context("validator transport fingerprint")?,
+            )?
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("installed discovery requires the NOVONET carrier feature");
     } else if matches!(action, "sync-chain" | "sync-state") {
         ensure!(args.len() == 2, "{USAGE}");
         sync_chain(config, action == "sync-state")?

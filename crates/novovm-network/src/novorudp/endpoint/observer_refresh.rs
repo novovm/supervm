@@ -6,15 +6,16 @@ use crate::endpoint_observation::{
 };
 use std::sync::Mutex;
 
-const INTERVAL: Duration = Duration::from_secs(20);
-const ATTEMPT: Duration = Duration::from_secs(3);
-const SAMPLE_LIFETIME: Duration = Duration::from_secs(80);
+pub(super) const INTERVAL: Duration = Duration::from_secs(20);
+pub(super) const ATTEMPT: Duration = Duration::from_secs(3);
+pub(super) const SAMPLE_LIFETIME: Duration = Duration::from_secs(80);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Mapping {
     pub address: SocketAddr,
     pub expires_ms: u64,
     expires: Instant,
+    pub(super) leases: Option<[NativeRecoveryLocatorV1; 2]>,
 }
 
 #[derive(Clone, Default)]
@@ -36,8 +37,38 @@ impl Observation {
     }
 }
 
+pub(super) struct Witnesses {
+    pub keys: [Vec<u8>; 2],
+    pub authority: NativeRecoveryAuthorityV1,
+    pub state: Observation,
+    pub failed: Mutex<Option<usize>>,
+}
+
+impl Witnesses {
+    pub fn failed_key(&self) -> Option<Vec<u8>> {
+        (*self.failed.lock().ok()?).map(|i| self.keys[i].clone())
+    }
+
+    pub fn leases(&self, wall: u64) -> Option<[NativeRecoveryLocatorV1; 2]> {
+        let resolve = |key: &[u8]| {
+            let lease = (self.authority)(key, wall)?;
+            (lease.sequence != 0
+                && lease.grant_revision != 0
+                && wall < lease.expires_at_ms
+                && NativeRoute::Udp(lease.address).validate().is_ok())
+            .then_some(lease)
+        };
+        Some([resolve(&self.keys[0])?, resolve(&self.keys[1])?])
+    }
+}
+
+enum Sources {
+    Listener(ObservationSourcesV2),
+    Configured(Arc<Witnesses>),
+}
+
 pub(super) struct Refresh {
-    source: ObservationSourcesV2,
+    source: Sources,
     local: SocketAddr,
     state: Observation,
     next: Instant,
@@ -45,6 +76,7 @@ pub(super) struct Refresh {
 }
 
 struct Round {
+    leases: Option<[NativeRecoveryLocatorV1; 2]>,
     peers: [NativePeer; 2],
     first: Option<SocketAddr>,
     attempt: Attempt,
@@ -69,7 +101,7 @@ impl NativeEndpoint {
         );
         let state = Observation::default();
         self.observer_refresh = Some(Refresh {
-            source,
+            source: Sources::Listener(source),
             local: self.local_addr()?,
             state: state.clone(),
             next: now,
@@ -86,6 +118,22 @@ impl NativeEndpoint {
     ) -> Result<Attempt> {
         let address = NativeRoute::Udp(peer.address);
         let id = peer_id_from_mldsa65_public_key_v1(&peer.key);
+        // Borrow an established authenticated route without changing its owner.
+        // end_observation_peer only removes the dedicated temporary handle.
+        if let Some(&handle) = self.sources.get(&address) {
+            ensure!(
+                self.configured_udp_peer(handle)
+                    && self.peers.get(&handle).is_some_and(|p| p.id.as_ref() == id)
+                    && self.peer_route(handle).is_ok_and(|route| route == address),
+                "observation route occupied by a different or inactive peer"
+            );
+            return Ok(Attempt {
+                peer: handle,
+                deadline: now + ATTEMPT,
+                probe: EndpointObservationProbeV2::default(),
+                sent: None,
+            });
+        }
         ensure!(
             self.observation_peer.is_none()
                 && !self.sources.contains_key(&address)
@@ -98,11 +146,13 @@ impl NativeEndpoint {
             "observation cannot replace an existing peer"
         );
         let identity = self
-            .open
+            .configured
             .as_ref()
+            .map(|p| &p.identity)
+            .or_else(|| self.open.as_ref().map(|p| &p.identity))
             .context("observation listener ended")?
-            .identity
             .clone();
+        ensure!(identity.public_key() != peer.key, "self observation");
         let handshake = NativeHandshake::start_role(
             identity,
             peer.key.clone(),
@@ -145,18 +195,66 @@ impl NativeEndpoint {
     }
 }
 
-fn eligible_sources(source: &ObservationSourcesV2, local: SocketAddr) -> Option<[NativePeer; 2]> {
-    let peers: [NativePeer; 2] = source().try_into().ok()?;
+fn eligible_sources(
+    source: &Sources,
+    local: SocketAddr,
+    wall: u64,
+) -> Option<([NativePeer; 2], Option<[NativeRecoveryLocatorV1; 2]>)> {
+    let (peers, leases): ([NativePeer; 2], _) = match source {
+        Sources::Listener(get) => (get().try_into().ok()?, None),
+        Sources::Configured(w) => {
+            let leases = w.leases(wall)?;
+            (
+                std::array::from_fn(|i| NativePeer {
+                    key: w.keys[i].clone(),
+                    address: leases[i].address,
+                }),
+                Some(leases),
+            )
+        }
+    };
     (peers[0].key != peers[1].key
         && peers[0].address.ip() != peers[1].address.ip()
         && peers.iter().all(|p| {
             p.key.len() == crate::product_overlay::MLDSA65_PUBLIC_KEY_BYTES
                 && p.address.is_ipv4() == local.is_ipv4()
         }))
-    .then_some(peers)
+    .then_some((peers, leases))
 }
 
 impl Refresh {
+    pub(super) fn is_configured(&self) -> bool {
+        matches!(self.source, Sources::Configured(_))
+    }
+
+    pub(super) fn cancel(self, endpoint: &mut NativeEndpoint) {
+        self.state.store(None);
+        if let Some(round) = self.round {
+            endpoint.end_observation_peer(round.attempt.peer);
+        }
+    }
+
+    fn notify(&self, failure: Option<usize>) {
+        if let Sources::Configured(w) = &self.source {
+            if failure.is_some() {
+                self.state.store(None);
+            }
+            if let Ok(mut slot) = w.failed.lock() {
+                *slot = failure;
+            }
+        }
+    }
+
+    pub(super) fn configured(w: Arc<Witnesses>, local: SocketAddr, now: Instant) -> Self {
+        Self {
+            state: w.state.clone(),
+            source: Sources::Configured(w),
+            local,
+            next: now,
+            round: None,
+        }
+    }
+
     pub(super) fn poll(
         &mut self,
         endpoint: &mut NativeEndpoint,
@@ -164,19 +262,37 @@ impl Refresh {
         wall_ms: u64,
         now: Instant,
     ) {
+        // ProbeState reconciles the selected generation immediately after
+        // this poll. Do not dispatch or promote frames from a retired peer.
+        if self.is_configured()
+            && endpoint
+                .configured_observation
+                .as_ref()
+                .is_some_and(|state| state.replaced())
+        {
+            if let Some(round) = self.round.take() {
+                if endpoint.observation_peer == Some(round.attempt.peer) {
+                    frames.retain(|frame| frame.peer() != round.attempt.peer);
+                }
+                endpoint.end_observation_peer(round.attempt.peer);
+            }
+            return;
+        }
         if self.round.is_none() {
             if now < self.next {
                 return;
             }
             self.next = now + INTERVAL;
-            let Some(peers) = eligible_sources(&self.source, self.local) else {
+            let Some((peers, leases)) = eligible_sources(&self.source, self.local, wall_ms) else {
                 self.state.store(None);
                 return;
             };
             let Ok(attempt) = endpoint.start_observation_peer(&peers[0], wall_ms, now) else {
+                self.notify(Some(0));
                 return;
             };
             self.round = Some(Round {
+                leases,
                 peers,
                 first: None,
                 attempt,
@@ -186,6 +302,19 @@ impl Refresh {
 
         let mut round = self.round.take().expect("active observation round");
         let attempt = &mut round.attempt;
+        let index = usize::from(round.first.is_some());
+        let expected = &round.peers[index];
+        if endpoint.observation_peer != Some(attempt.peer)
+            && (!endpoint.configured_udp_peer(attempt.peer)
+                || endpoint.peer_route(attempt.peer).ok()
+                    != Some(NativeRoute::Udp(expected.address))
+                || attempt
+                    .sent
+                    .is_some_and(|id| endpoint.session_id(attempt.peer) != Some(id)))
+        {
+            self.notify(Some(index));
+            return;
+        }
         let mut observed = None;
         frames.retain(|frame| {
             if frame.peer() != attempt.peer {
@@ -199,37 +328,50 @@ impl Refresh {
                         .or(observed);
                 }
             }
-            false
+            // A shared route also carries objects and other independent probes.
+            endpoint.observation_peer != Some(attempt.peer)
         });
         if let Some(address) = observed {
             endpoint.end_observation_peer(attempt.peer);
+            let approved = eligible_sources(&self.source, self.local, wall_ms).is_some_and(
+                |(approved, leases)| {
+                    leases == round.leases
+                        && approved
+                            .iter()
+                            .zip(&round.peers)
+                            .all(|(a, b)| a.key == b.key && a.address == b.address)
+                },
+            );
+            if !approved {
+                self.state.store(None);
+                return;
+            }
             if let Some(first) = round.first {
-                let approved = eligible_sources(&self.source, self.local).is_some_and(|approved| {
-                    approved
-                        .iter()
-                        .zip(&round.peers)
-                        .all(|(a, b)| a.key == b.key && a.address == b.address)
-                });
-                self.state.store(
-                    (approved
-                        && first == address
-                        && address.is_ipv4() == self.local.is_ipv4()
-                        && is_public_observed_endpoint_v2(address))
-                    .then_some(Mapping {
-                        address,
-                        expires_ms: wall_ms.saturating_add(SAMPLE_LIFETIME.as_millis() as u64),
-                        expires: now + SAMPLE_LIFETIME,
-                    }),
-                );
+                let valid = first == address
+                    && address.is_ipv4() == self.local.is_ipv4()
+                    && is_public_observed_endpoint_v2(address);
+                self.notify((!valid).then_some(1));
+                self.state.store(valid.then_some(Mapping {
+                    address,
+                    leases: round.leases,
+                    expires_ms: round.leases.iter().flatten().map(|l| l.expires_at_ms).fold(
+                        wall_ms.saturating_add(SAMPLE_LIFETIME.as_millis() as u64),
+                        u64::min,
+                    ),
+                    expires: now + SAMPLE_LIFETIME,
+                }));
             } else if let Ok(attempt) =
                 endpoint.start_observation_peer(&round.peers[1], wall_ms, now)
             {
                 round.first = Some(address);
                 round.attempt = attempt;
                 self.round = Some(round);
+            } else {
+                self.notify(Some(1));
             }
         } else if now >= attempt.deadline {
             endpoint.end_observation_peer(attempt.peer);
+            self.notify(Some(usize::from(round.first.is_some())));
         } else {
             if attempt.sent.is_none() {
                 if let Some(session) = endpoint.session_id(attempt.peer) {
@@ -375,11 +517,107 @@ mod tests {
     }
 
     #[test]
+    fn existing_peer_observation_borrows_only_the_authenticated_udp_route() -> Result<()> {
+        let now = Instant::now();
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        let a = Arc::new(UdpSocket::bind("127.0.0.1:0")?);
+        let b = Arc::new(UdpSocket::bind("127.0.0.1:0")?);
+        let remote = NativePeer {
+            address: b.local_addr()?,
+            key: key(2).public_key().to_vec(),
+        };
+        let local = NativePeer {
+            address: a.local_addr()?,
+            key: key(1).public_key().to_vec(),
+        };
+        let budget = NativeHandshakeBudget {
+            lifetime: ATTEMPT,
+            retry: Duration::from_millis(40),
+        };
+        let mut a = NativeEndpoint::bind_shared(
+            a,
+            key(1),
+            vec![remote.clone()],
+            budget.clone(),
+            wall,
+            now,
+        )?;
+        let mut b = NativeEndpoint::bind_shared(b, key(2), vec![local], budget, wall, now)?;
+        assert!(a.start_observation_peer(&remote, wall, now).is_err());
+        while a.session_id(0).is_none() || b.session_id(0).is_none() {
+            ensure!(now.elapsed() < ATTEMPT, "configured handshake timed out");
+            let time = wall + now.elapsed().as_millis() as u64;
+            a.poll(time, Instant::now(), 16)?;
+            b.poll(time, Instant::now(), 16)?;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let session = a.session_id(0);
+        let other = NativePeer {
+            key: key(3).public_key().to_vec(),
+            ..remote.clone()
+        };
+        assert!(a.start_observation_peer(&other, wall, now).is_err());
+        let borrowed = a.start_observation_peer(&remote, wall, now)?;
+        assert_eq!(borrowed.peer, 0);
+        assert!(a.observation_peer.is_none());
+        a.end_observation_peer(borrowed.peer);
+        assert_eq!(a.session_id(0), session);
+        assert_eq!(a.peer_route(0)?, NativeRoute::Udp(remote.address));
+        Ok(())
+    }
+
+    #[test]
+    fn configured_witnesses_reject_same_ip_expiry_and_withdrawal() -> Result<()> {
+        let keys = [
+            key(101).public_key().to_vec(),
+            key(102).public_key().to_vec(),
+        ];
+        let first = NativeRecoveryLocatorV1 {
+            sequence: 9,
+            grant_revision: 1,
+            expires_at_ms: 100,
+            address: "127.0.0.1:3000".parse()?,
+        };
+        let second = Arc::new(Mutex::new(Some(NativeRecoveryLocatorV1 {
+            address: "127.0.0.1:4000".parse()?,
+            ..first
+        })));
+        let other = second.clone();
+        let pin = keys[0].clone();
+        let witnesses = Witnesses {
+            keys,
+            state: Observation::default(),
+            failed: Default::default(),
+            authority: Arc::new(move |k, _| {
+                if k == pin {
+                    Some(first)
+                } else {
+                    *other.lock().unwrap()
+                }
+            }),
+        };
+        let local = "0.0.0.0:9000".parse()?;
+        let sources = Sources::Configured(Arc::new(witnesses));
+        assert!(eligible_sources(&sources, local, 99).is_none());
+        let update = NativeRecoveryLocatorV1 {
+            address: "127.0.0.2:4000".parse()?,
+            ..first
+        };
+        *second.lock().unwrap() = Some(update);
+        assert!(eligible_sources(&sources, local, 99).is_some());
+        assert!(eligible_sources(&sources, local, 100).is_none());
+        *second.lock().unwrap() = None;
+        assert!(eligible_sources(&sources, local, 99).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn mapping_expires_on_either_clock() {
         let state = Observation::default();
         let now = Instant::now();
         state.store(Some(Mapping {
             address: "8.8.8.8:42".parse().unwrap(),
+            leases: None,
             expires_ms: 2000,
             expires: now + Duration::from_secs(1),
         }));

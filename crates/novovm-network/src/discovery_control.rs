@@ -53,6 +53,10 @@ const UCA_LOCATOR_PUT: u8 = 19;
 const UCA_LOCATOR_KEY: u8 = 20;
 const UCA_LOCATOR_GET: u8 = 21;
 const UCA_LOCATOR_KEY_RESPONSE: u8 = 22;
+const OBSERVATION_OPT_IN: u8 = 23;
+const OBSERVATION_SAMPLE: u8 = 24;
+const OBSERVATION_PROVIDER: u8 = 25;
+const OBSERVATION_ACCEPTED: u8 = 26;
 
 pub type UcaLocatorAuthorityV2 = dyn Fn(ProofPositionV2, Vec<u8>) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>
     + Send
@@ -83,6 +87,8 @@ fn bounded_locator_rpc(kind: u8) -> bool {
         PUBLIC_READ_PUT
             | PUBLIC_READ_GET
             | PUBLIC_READ_SAMPLE
+            | OBSERVATION_OPT_IN
+            | OBSERVATION_SAMPLE
             | UCA_LOCATOR_PUT
             | UCA_LOCATOR_KEY
             | UCA_LOCATOR_GET
@@ -113,6 +119,7 @@ pub enum DiscoveryLookupDelayStage {
 const DIAGNOSTIC_LOOKUP_DELAY: Duration = Duration::from_secs(10);
 
 mod native_client;
+pub(crate) use native_client::ListenerObservers;
 mod node_locator;
 pub use native_client::{
     select_native_locator_domain_v1, NativeLocatorDiscoveryV1, NativeLocatorSeedV1,
@@ -121,9 +128,31 @@ pub use native_client::{
 pub use node_locator::{
     decode_node_locator_v1, decode_public_read_locator_v1, decode_uca_node_locator_v2,
     encode_node_locator_v1, encode_public_read_locator_v1, encode_uca_node_locator_v2,
-    native_chain_query_address, native_chain_query_endpoint, native_locator_id_v1,
+    native_chain_query_address, native_chain_query_endpoint, native_only_query_endpoint, native_locator_id_v1,
     public_read_locator_id_v1, uca_node_locator_id_v2, NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE,
 };
+
+impl RendezvousStoreV1 {
+    /// Install only this owner's already authorized, signed public UDP lease.
+    /// Remote readers still need their own finalized device check.
+    pub fn share_own_udp_locator(
+        &mut self,
+        owner: &crate::product_overlay::TransportIdentity,
+        pins: (u64, [u8; 32], [u8; 32]),
+        address: ProofPositionV2,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let wall = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        let record = decode_uca_node_locator_v2(bytes, owner.public_key(), pins, address, wall, owner)?;
+        let udp = native_chain_query_address(&record)?.context("missing native route")?;
+        ensure!(crate::endpoint_observation::is_public_observed_endpoint_v2(udp), "private UDP route");
+        let ttl = Duration::from_millis(record.expires_at_ms.saturating_sub(wall).min(30_000));
+        let now = Instant::now();
+        self.put_uca_locator_v2(owner.public_key(), address, record.sequence, ttl, bytes.to_vec(), now)?;
+        self.share_udp_lease(owner.public_key(), address, record.sequence, now)?;
+        Ok(())
+    }
+}
 
 /// A typed transport IO error from a carrier operation. The private constructor
 /// and upstream IO marker keep framing validation, RPC decoding, AEAD checks,
@@ -275,13 +304,29 @@ async fn receive(
     sequence: u64,
     magic: &[u8; 8],
 ) -> Result<Message> {
+    let mut phase = "idle";
+    receive_traced(stream, channel, sequence, magic, &mut phase).await
+}
+
+async fn receive_traced(
+    stream: &mut CarrierStreamV1<'_>,
+    channel: &mut BoundSecureChannelV1,
+    sequence: u64,
+    magic: &[u8; 8],
+    phase: &mut &'static str,
+) -> Result<Message> {
+    *phase = "read";
     let wire = stream.read_frame().await.map_err(service_io_failure)?;
+    *phase = "envelope";
     let envelope = decode_iroh_envelope_v1(&wire)?;
+    *phase = "sequence";
     ensure!(
         envelope.sequence == sequence,
         "discovery receive sequence differs"
     );
+    *phase = "open-frame";
     let frame = channel.open_novorudp_frame(&envelope)?;
+    *phase = "frame-route";
     ensure!(
         frame
             == NovoRudpTransportFrameV0::new(
@@ -295,6 +340,7 @@ async fn receive(
             ),
         "discovery route differs"
     );
+    *phase = "decode";
     Message::decode(
         frame
             .payload
@@ -314,6 +360,9 @@ pub struct DiscoveryClient<'a, 'scope> {
     failed: bool,
     node_locators: bool,
     sampled_public_reader: bool,
+    sampled_observer: bool,
+    // Fixed diagnostic labels only. Never consulted for trust or retry decisions.
+    rpc_phase: &'static str,
 }
 impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
     /// Compose the original RPC with the caller's completed native handshake
@@ -334,6 +383,8 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
             failed: false,
             node_locators: true,
             sampled_public_reader: false,
+            sampled_observer: false,
+            rpc_phase: "idle",
         })
     }
     pub async fn connect(
@@ -406,6 +457,8 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
             failed: false,
             node_locators: false,
             sampled_public_reader: false,
+            sampled_observer: false,
+            rpc_phase: "idle",
         })
     }
     async fn request(
@@ -416,10 +469,12 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
         ttl_ms: u32,
         body: Vec<u8>,
     ) -> Result<Message> {
+        self.rpc_phase = "session-check";
         ensure!(
             !self.failed && self.sequence < MAX_REQUESTS + u64::from(self.node_locators),
             "discovery session exhausted"
         );
+        self.rpc_phase = "profile";
         ensure!(
             if self.node_locators {
                 matches!(
@@ -428,6 +483,8 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
                         | NODE_GET
                         | PUBLIC_READ_PUT
                         | PUBLIC_READ_SAMPLE
+                        | OBSERVATION_OPT_IN
+                        | OBSERVATION_SAMPLE
                         | PUBLIC_READ_GET
                         | UCA_LOCATOR_PUT
                         | UCA_LOCATOR_KEY
@@ -443,6 +500,7 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
         // clears it, so cancellation cannot leave a reusable half-frame stream.
         self.failed = true;
         self.sequence += 1;
+        self.rpc_phase = "nonce";
         let mut request = [0u8; 16];
         rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut request)
             .map_err(|_| anyhow::anyhow!("OS entropy unavailable"))?;
@@ -455,6 +513,7 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
             ttl_ms,
             body,
         };
+        self.rpc_phase = "send";
         send(
             self.stream,
             &mut self.channel,
@@ -463,21 +522,37 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
             REQUEST,
         )
         .await?;
-        let reply = receive(self.stream, &mut self.channel, self.sequence, RESPONSE).await?;
+        let reply = receive_traced(
+            self.stream,
+            &mut self.channel,
+            self.sequence,
+            RESPONSE,
+            &mut self.rpc_phase,
+        )
+        .await?;
+        self.rpc_phase = "binding";
         ensure!(
             reply.instance == self.instance && reply.request == request,
             "discovery reply binding differs"
         );
+        self.rpc_phase = "size";
         if bounded_locator_rpc(kind) {
             ensure!(
                 reply.body.len() <= MAX_PUBLIC_READ_BODY,
                 "public read response exceeds limit"
             );
         }
-        if kind == PUBLIC_READ_SAMPLE && reply.kind == REJECTED && reply.is_empty() {
+        self.rpc_phase = "rejection";
+        if matches!(
+            kind,
+            PUBLIC_READ_SAMPLE | OBSERVATION_OPT_IN | OBSERVATION_SAMPLE
+        ) && reply.kind == REJECTED
+            && reply.is_empty()
+        {
             return Err(PublicReadReferralUnsupported(()).into());
         }
         ensure!(reply.kind != REJECTED, "discovery node rejected request");
+        self.rpc_phase = "reply";
         Ok(reply)
     }
     pub async fn put(
@@ -517,6 +592,90 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
         );
         self.put_inner(PUBLIC_READ_PUT, [0; 32], signed_sequence, ttl_ms, bytes)
             .await
+    }
+
+    /// First publish the ordinary signed public read lease. An older server
+    /// can reject the optional marker and close the stream after that receipt.
+    /// In that case return false and do not issue more RPCs on this stream.
+    pub async fn put_observation_provider_v1(
+        &mut self,
+        address: ProofPositionV2,
+        signed_sequence: u64,
+        ttl_ms: u32,
+        bytes: Vec<u8>,
+    ) -> Result<bool> {
+        let slot = uca_locator_slot(address)?;
+        self.put_public_read_locator_v1(signed_sequence, ttl_ms, bytes)
+            .await?;
+        self.share_lease(slot, signed_sequence, Vec::new()).await
+    }
+
+    /// Optional directory visibility for this authenticated UCA PUT only.
+    pub async fn share_udp_lease_v1(
+        &mut self,
+        address: ProofPositionV2,
+        signed_sequence: u64,
+    ) -> Result<bool> {
+        self.share_lease(uca_locator_slot(address)?, signed_sequence, vec![1])
+            .await
+    }
+
+    async fn share_lease(
+        &mut self,
+        slot: [u8; 32],
+        signed_sequence: u64,
+        marker: Vec<u8>,
+    ) -> Result<bool> {
+        let reply = match self
+            .request(OBSERVATION_OPT_IN, slot, signed_sequence, 0, marker)
+            .await
+        {
+            Err(error) if error.is::<PublicReadReferralUnsupported>() => return Ok(false),
+            other => other?,
+        };
+        ensure!(
+            reply.kind == OBSERVATION_ACCEPTED
+                && reply.slot == slot
+                && reply.revision == signed_sequence
+                && reply.ttl_ms == 0
+                && reply.body.is_empty(),
+            "invalid observation provider receipt"
+        );
+        self.failed = false;
+        Ok(true)
+    }
+
+    /// An untrusted referral only. Resolve and verify the UCA locator and
+    /// current device authorization independently before opening any probe.
+    pub async fn sample_observation_provider_v1(
+        &mut self,
+    ) -> Result<Option<(ProofPositionV2, Vec<u8>)>> {
+        self.rpc_phase = "sample-once";
+        ensure!(
+            !self.sampled_observer,
+            "observer already sampled in this session"
+        );
+        self.sampled_observer = true;
+        let reply = self
+            .request(OBSERVATION_SAMPLE, [0; 32], 0, 0, Vec::new())
+            .await?;
+        self.rpc_phase = "sample-shape";
+        let provider = if reply.kind == MISSING {
+            ensure!(reply.is_empty(), "nonempty missing observation provider");
+            None
+        } else {
+            ensure!(
+                reply.kind == OBSERVATION_PROVIDER && reply.revision == 0 && reply.ttl_ms == 0,
+                "invalid observation provider"
+            );
+            self.rpc_phase = "sample-key";
+            node_owner_id_v1(&reply.body)?;
+            self.rpc_phase = "sample-position";
+            Some((parse_uca_locator_slot(reply.slot)?, reply.body))
+        };
+        self.rpc_phase = "complete";
+        self.failed = false;
+        Ok(provider)
     }
 
     /// A key is only a lookup hint. Verify its purpose-bound locator before dialing.
@@ -715,13 +874,27 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
         self.failed = false;
         Ok(reply.kind == ACKED)
     }
-    pub async fn close(mut self) -> Result<()> {
+    async fn close_rpc(&mut self) -> Result<()> {
         let reply = self.request(CLOSE, [0; 32], 0, 0, Vec::new()).await?;
         ensure!(
             reply.kind == CLOSED && reply.is_empty(),
             "invalid discovery close"
         );
+        Ok(())
+    }
+    pub async fn close(mut self) -> Result<()> {
+        self.close_rpc().await?;
         self.stream.finish().await.map_err(service_io_failure)
+    }
+
+    /// End a mutually selected public locator phase before native pump adoption.
+    /// Both owners must agree to continue. Failure consumes the channel, and
+    /// private mailbox sessions always retain terminal CLOSE semantics.
+    pub async fn close_locator_phase_v1(mut self) -> Result<BoundSecureChannelV1> {
+        ensure!(self.node_locators, "not a node locator session");
+        self.close_rpc().await?;
+        self.channel.verify_transport_binding(&self.stream.binding()?)?;
+        Ok(self.channel)
     }
 }
 
@@ -820,17 +993,20 @@ where
         ),
     )
     .await??;
-    serve_finished_rpc(
+    let (owner, _) = serve_finished_rpc(
         stream,
         channel,
         owner,
         store,
         None,
         None,
+        None,
         lookup_delay,
         delay_observer,
     )
-    .await
+    .await?;
+    stream.finish().await.map_err(service_io_failure)?;
+    Ok(owner)
 }
 
 /// Same framed RPC/store/budgets, after native authentication and explicit
@@ -855,6 +1031,36 @@ pub async fn serve_authenticated_node_locators_with_uca_v2(
     verifier: &dyn crate::product_overlay::TransportVerifier,
     uca_authority: Option<&UcaLocatorAuthorityV2>,
 ) -> Result<Vec<u8>> {
+    let (owner, _) =
+        serve_locator_phase_v1(stream, channel, store, domain, verifier, uca_authority).await?;
+    stream.finish().await.map_err(service_io_failure)?;
+    Ok(owner)
+}
+
+/// Companion to DiscoveryClient::close_locator_phase_v1. No stream FIN here.
+/// Return the original channel with its advanced replay state only after
+/// authenticating CLOSE and successfully writing CLOSED.
+pub async fn serve_locator_phase_v1(
+    stream: &mut CarrierStreamV1<'_>,
+    channel: BoundSecureChannelV1,
+    store: Arc<Mutex<RendezvousStoreV1>>,
+    domain: (u64, [u8; 32], [u8; 32]),
+    verifier: &dyn crate::product_overlay::TransportVerifier,
+    uca_authority: Option<&UcaLocatorAuthorityV2>,
+) -> Result<(Vec<u8>, BoundSecureChannelV1)> {
+    serve_locator_phase_until_v1(stream, channel, store, domain, verifier, uca_authority, None).await
+}
+
+/// During authenticated lane cleanup only CLOSE is admissible after the deadline.
+pub async fn serve_locator_phase_until_v1(
+    stream: &mut CarrierStreamV1<'_>,
+    channel: BoundSecureChannelV1,
+    store: Arc<Mutex<RendezvousStoreV1>>,
+    domain: (u64, [u8; 32], [u8; 32]),
+    verifier: &dyn crate::product_overlay::TransportVerifier,
+    uca_authority: Option<&UcaLocatorAuthorityV2>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(Vec<u8>, BoundSecureChannelV1)> {
     channel.verify_transport_binding(&stream.binding()?)?;
     let owner = channel.remote_identity_public_key().to_vec();
     serve_finished_rpc(
@@ -864,6 +1070,7 @@ pub async fn serve_authenticated_node_locators_with_uca_v2(
         store,
         Some((domain, verifier)),
         uca_authority,
+        deadline,
         None,
         &mut |_| Ok(()),
     )
@@ -885,9 +1092,10 @@ async fn serve_finished_rpc<D>(
         &dyn crate::product_overlay::TransportVerifier,
     )>,
     uca_authority: Option<&UcaLocatorAuthorityV2>,
+    deadline: Option<tokio::time::Instant>,
     mut lookup_delay: Option<Duration>,
     delay_observer: &mut D,
-) -> Result<Vec<u8>>
+) -> Result<(Vec<u8>, BoundSecureChannelV1)>
 where
     D: FnMut(DiscoveryLookupDelayStage) -> Result<()> + Send + ?Sized,
 {
@@ -897,8 +1105,13 @@ where
     let node_locators = locator_authority.is_some();
     let offset = u64::from(node_locators);
     let mut sampled_public_reader = false;
+    let mut sampled_observer = false;
     for sequence in (1 + offset)..=(MAX_REQUESTS + offset) {
         let request = receive(stream, &mut channel, sequence, REQUEST).await?;
+        ensure!(
+            request.kind == CLOSE || deadline.is_none_or(|d| tokio::time::Instant::now() < d),
+            "locator request after service deadline"
+        );
         let mut locator = None;
         let uca_address = matches!(
             request.kind,
@@ -1116,6 +1329,36 @@ where
                         reply.ttl_ms = receipt.remaining_ttl_ms.try_into()?;
                     }
                 }
+                OBSERVATION_OPT_IN
+                    if node_locators && request.revision > 0 && request.ttl_ms == 0 =>
+                {
+                    if let Ok(address) = parse_uca_locator_slot(request.slot) {
+                        let accepted = match request.body.as_slice() {
+                            [] => store
+                                .opt_in_observation_v1(&owner, address, request.revision, now)
+                                .is_ok(),
+                            [1] => store
+                                .share_udp_lease(&owner, address, request.revision, now)
+                                .is_ok(),
+                            _ => false,
+                        };
+                        if accepted {
+                            reply.kind = OBSERVATION_ACCEPTED;
+                            reply.slot = request.slot;
+                            reply.revision = request.revision;
+                        }
+                    }
+                }
+                OBSERVATION_SAMPLE if node_locators && !sampled_observer && request.is_empty() => {
+                    sampled_observer = true;
+                    if let Some((address, key)) = store.sample_observation_provider_v1(now)? {
+                        reply.kind = OBSERVATION_PROVIDER;
+                        reply.slot = uca_locator_slot(address)?;
+                        reply.body = key;
+                    } else {
+                        reply.kind = MISSING;
+                    }
+                }
                 PUBLIC_READ_SAMPLE
                     if node_locators && !sampled_public_reader && request.is_empty() =>
                 {
@@ -1194,8 +1437,7 @@ where
         ensure!(response.kind != REJECTED, "invalid discovery request");
         sent?;
         if response.kind == CLOSED {
-            stream.finish().await.map_err(service_io_failure)?;
-            return Ok(owner);
+            return Ok((owner, channel));
         }
     }
     anyhow::bail!("discovery request budget exhausted")
@@ -1549,6 +1791,8 @@ mod tests {
                             .await?;
                         latest = Some(signed);
                     }
+                    // The peer has not published a public-read record.
+                    ensure!(client.share_udp_lease_v1(position, 22).await?);
                     let device = client
                         .next_uca_locator_key_v2(position, [0; 32])
                         .await?
@@ -1608,9 +1852,23 @@ mod tests {
                         12,
                     )?;
                     let read_wire = encode_public_read_locator_v1(&public_read, domain)?;
-                    client
-                        .put_public_read_locator_v1(public_read.sequence, 5000, read_wire.clone())
-                        .await?;
+                    ensure!(
+                        client
+                            .put_observation_provider_v1(
+                                position,
+                                public_read.sequence,
+                                5000,
+                                read_wire.clone()
+                            )
+                            .await?
+                    );
+                    ensure!(
+                        client.sample_observation_provider_v1().await?
+                            == Some((position, publisher.to_vec()))
+                    );
+                    ensure!(client.rpc_phase == "complete");
+                    ensure!(client.sample_observation_provider_v1().await.is_err());
+                    ensure!(client.rpc_phase == "sample-once");
                     let key = client
                         .sample_public_read_key_v1()
                         .await?

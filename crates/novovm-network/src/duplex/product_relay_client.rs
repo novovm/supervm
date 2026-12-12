@@ -75,6 +75,31 @@ pub struct ProductRelayClientConfigV1 {
     pub tls_trust: ProductRelayTlsTrustV1,
 }
 
+/// Unreachable before TLS, websocket upgrade, or peer authentication began.
+#[derive(Debug, thiserror::Error)]
+#[error("relay endpoint unavailable before authentication")]
+pub(super) struct ProductRelayEndpointUnavailableV1;
+
+fn relay_endpoint_error_v1(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<io::Error>().is_some_and(|cause| {
+        matches!(
+            cause.kind(),
+            io::ErrorKind::TimedOut
+                | io::ErrorKind::NotFound
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::AddrNotAvailable
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NetworkDown
+        )
+    }) {
+        error.context(ProductRelayEndpointUnavailableV1)
+    } else {
+        error
+    }
+}
+
 /// Runtime authorization/cancellation supplied by the product using this
 /// transport. The hook must be fast, nonblocking, and safe on any caller thread.
 /// It is checked before/after connection work and every socket IO for the
@@ -732,31 +757,21 @@ impl ProductRelayClientV1 {
             handshake_deadline,
             resolver_slots,
             resolver,
-        )?;
+        )
+        .map_err(|error| relay_endpoint_error_v1(error.into()))?;
         let tls_config = build_tls_config_v1(&config.tls_trust, addresses[0].ip())?;
         check_connect_control_v1(control.as_ref(), handshake_deadline)?;
         let read_timeout = Duration::from_millis(config.read_timeout_ms.max(1));
-        let mut connected = None;
-        let mut last_error = None;
-        for address in addresses {
-            check_connect_control_v1(control.as_ref(), handshake_deadline)?;
-            validate_tls_trust_endpoint_v1(&config.tls_trust, address.ip())?;
-            match connect_tcp_controlled_v1(address, control.as_ref(), handshake_deadline) {
-                Ok(tcp) => {
-                    connected = Some(tcp);
-                    break;
-                }
-                Err(error) => last_error = Some(error),
-            }
-        }
+        let tcp = connect_resolved_relay_v1(
+            &addresses,
+            &config.tls_trust,
+            control.as_ref(),
+            handshake_deadline,
+            connect_tcp_controlled_v1,
+        )
+        .map_err(relay_endpoint_error_v1)
+        .with_context(|| format!("connect relay endpoint: {}", config.endpoint))?;
         check_connect_control_v1(control.as_ref(), handshake_deadline)?;
-        let tcp = connected
-            .ok_or_else(|| {
-                last_error.unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::AddrNotAvailable, "no relay address")
-                })
-            })
-            .with_context(|| format!("connect relay endpoint: {}", config.endpoint))?;
         // The post-authentication idle poll interval must not shorten TLS, HTTP
         // upgrade or the signed node handshake. The wrapper caps every I/O at
         // the same absolute connect deadline.
@@ -1494,6 +1509,37 @@ fn resolve_controlled_v1(
     }
 }
 
+fn connect_resolved_relay_v1(
+    addresses: &[SocketAddr],
+    trust: &ProductRelayTlsTrustV1,
+    control: Option<&ProductRelayClientControlV1>,
+    deadline: Instant,
+    mut connect: impl FnMut(
+        SocketAddr,
+        Option<&ProductRelayClientControlV1>,
+        Instant,
+    ) -> io::Result<TcpStream>,
+) -> Result<TcpStream> {
+    let mut last_error = None;
+    for (i, &address) in addresses.iter().enumerate() {
+        check_connect_control_v1(control, deadline)?;
+        validate_tls_trust_endpoint_v1(trust, address.ip())?;
+        let now = Instant::now();
+        // A silent address must leave time for the other DNS results. The
+        // original deadline still bounds the whole TCP/TLS/authentication path.
+        let remaining_addresses = (addresses.len() - i) as u32;
+        let attempt_deadline = now + deadline.saturating_duration_since(now) / remaining_addresses;
+        match connect(address, control, attempt_deadline) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    check_connect_control_v1(control, deadline)?;
+    Err(last_error
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no relay address"))
+        .into())
+}
+
 fn connect_tcp_controlled_v1(
     address: SocketAddr,
     control: Option<&ProductRelayClientControlV1>,
@@ -1658,8 +1704,14 @@ fn websocket_upgrade_v1<S: Read + Write>(stream: &mut S, endpoint: &RelayEndpoin
     let response = read_http_headers_v1(stream)?;
     let mut lines = response.lines();
     let mut status = lines.next().unwrap_or_default().split_ascii_whitespace();
-    if status.next() != Some("HTTP/1.1") || status.next() != Some("101") {
-        bail!("relay rejected WebSocket upgrade");
+    match (status.next(), status.next()) {
+        (Some("HTTP/1.1"), Some("101")) => {}
+        // An authenticated gateway can remain up while its isolated relay is down.
+        // Advance only to another configured, independently authenticated endpoint.
+        (Some("HTTP/1.1"), Some("502" | "503" | "504")) => {
+            return Err(ProductRelayEndpointUnavailableV1.into());
+        }
+        _ => bail!("relay rejected WebSocket upgrade"),
     }
     let mut hasher = Sha1::new();
     hasher.update(key.as_bytes());
@@ -2088,6 +2140,34 @@ mod tests {
     }
 
     #[test]
+    fn silent_tcp_address_leaves_time_for_a_reachable_relay_address() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let reachable = listener.local_addr()?;
+        let silent = SocketAddr::from(([127, 0, 0, 2], reachable.port()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut attempts = Vec::new();
+        let stream = connect_resolved_relay_v1(
+            &[silent, reachable],
+            &ProductRelayTlsTrustV1::NativeWebPki,
+            None,
+            deadline,
+            |address, control, attempt_deadline| {
+                attempts.push(address);
+                if address == silent {
+                    assert!(attempt_deadline < deadline);
+                    thread::sleep(attempt_deadline.saturating_duration_since(Instant::now()));
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                assert_eq!(attempt_deadline, deadline);
+                connect_tcp_controlled_v1(address, control, attempt_deadline)
+            },
+        )?;
+        assert_eq!(attempts, [silent, reachable]);
+        assert_eq!(stream.peer_addr()?, reachable);
+        Ok(())
+    }
+
+    #[test]
     fn controlled_dns_worker_and_address_budgets_are_enforced() {
         static SLOTS: AtomicUsize = AtomicUsize::new(0);
         let permits: Vec<_> = (0..PRODUCT_RELAY_MAX_RESOLVERS_V1)
@@ -2272,6 +2352,18 @@ mod tests {
     }
 
     const TEST_UPGRADE_RESPONSE_V2: &str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: {protocol}\r\n\r\n";
+
+    #[test]
+    fn websocket_upgrade_only_gateway_outages_advance_the_relay_list() {
+        for status in ["502", "503", "504", "401", "403", "404", "429", "5020", "500"] {
+            let reply = format!("HTTP/1.1 {status} Error\r\nContent-Length: 0\r\n\r\n");
+            let err = check_test_upgrade_response_v2(&reply).unwrap_err();
+            assert_eq!(
+                err.is::<ProductRelayEndpointUnavailableV1>(),
+                matches!(status, "502" | "503" | "504")
+            );
+        }
+    }
 
     #[test]
     fn websocket_upgrade_rejects_status_prefix_accept_alias_suffix_duplicate_and_missing_tokens() {

@@ -249,6 +249,16 @@ impl ResidentConfig {
     }
 
     pub(super) fn read_config(path: &Path) -> Result<Self> {
+        Self::read_config_with_pin(path, None)
+    }
+
+    pub fn load_pinned(path: &Path, sha256: [u8; 32]) -> Result<Self> {
+        let config = Self::read_config_with_pin(path, Some(sha256))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn read_config_with_pin(path: &Path, sha256: Option<[u8; 32]>) -> Result<Self> {
         let path = path
             .canonicalize()
             .context("resolve resident configuration")?;
@@ -260,6 +270,12 @@ impl ResidentConfig {
             bytes.len() <= MAX_STARTUP_DOCUMENT_BYTES,
             "resident configuration exceeds bounded startup document size"
         );
+        if let Some(expected) = sha256 {
+            ensure!(
+                <[u8; 32]>::from(Sha256::digest(&bytes)) == expected,
+                "resident configuration SHA-256 mismatch"
+            );
+        }
         let mut config: Self =
             serde_json::from_slice(&bytes).context("decode resident configuration")?;
         let base = path.parent().context("configuration has no directory")?;

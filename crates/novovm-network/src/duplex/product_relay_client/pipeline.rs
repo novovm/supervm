@@ -5,7 +5,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const MAX_FORWARDS: usize = 8;
+pub(crate) const MAX_FORWARDS: usize = 8;
 const IO_QUANTUM: usize = 16 * 1024;
 const TLS_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_READ_BUFFER: usize = PRODUCT_RELAY_MAX_WIRE_MESSAGE_BYTES_V1 + 14 + IO_QUANTUM;
@@ -57,6 +57,9 @@ pub(crate) struct ProductRelayPipelineV1 {
     client: ProductRelayClientV1,
     pending: BTreeMap<u64, PendingForward>,
     next_ticket: u64,
+    forward_limit: usize,
+    credit_batch: u64,
+    last_forward_rtt: Duration,
     writing: Option<WritingFrame>,
     // A control frame cannot be inserted in the middle of an existing WS frame.
     // This is at most 64 * 125 bytes, not a second application payload queue.
@@ -90,6 +93,9 @@ impl ProductRelayClientV1 {
             client: self,
             pending: BTreeMap::new(),
             next_ticket: 0,
+            forward_limit: MAX_FORWARDS,
+            credit_batch: PRODUCT_RELAY_DELIVERY_WINDOW_V1 / 2,
+            last_forward_rtt: Duration::ZERO,
             writing: None,
             pongs: VecDeque::new(),
             tls_plaintext_bytes,
@@ -111,6 +117,23 @@ impl ProductRelayPipelineV1 {
         self.client.read_wait_probe()
     }
 
+    // A deadline is armed only once the complete frame leaves the TLS writer.
+    pub(crate) fn forward_flushed(&self, ticket: u64) -> bool {
+        self.pending.get(&ticket).is_some_and(|item| item.deadline.is_some())
+    }
+
+    pub(crate) fn use_stream_credit(&mut self, tickets: usize) {
+        self.forward_limit = tickets.min(PRODUCT_RELAY_CLIENT_FORWARD_OUTCOME_PENDING_EVENTS_V1);
+    }
+
+    pub(crate) fn set_credit_batch(&mut self, batch: u64) {
+        self.credit_batch = batch.clamp(1, PRODUCT_RELAY_DELIVERY_WINDOW_V1 / 2);
+    }
+
+    pub(crate) fn last_forward_rtt(&self) -> Duration {
+        self.last_forward_rtt
+    }
+
     pub(crate) fn can_submit(&self) -> bool {
         !self.closed
             && self.client.stream.sock.terminal_error.is_none()
@@ -118,7 +141,7 @@ impl ProductRelayPipelineV1 {
             && self.client.stream.sock.write_deadline.is_none()
             && self.pongs.is_empty()
             && !self.credit_due()
-            && self.pending.len() < MAX_FORWARDS
+            && self.pending.len() < self.forward_limit
     }
 
     pub(crate) fn can_submit_handshake(&self) -> bool {
@@ -275,7 +298,11 @@ impl ProductRelayPipelineV1 {
                         progressed |= self.read_plaintext()?;
                         frame = self.take_frame()?;
                         if count == 0 && frame.is_none() {
-                            bail!("relay TLS stream closed");
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "relay TLS stream closed",
+                            )
+                            .into());
                         }
                     }
                     Err(error)
@@ -400,6 +427,11 @@ impl ProductRelayPipelineV1 {
                             pending.sequence,
                             pending.wire_bytes,
                         )?;
+                        // The correlated deadline starts at full frame flush, excluding
+                        // sender queue time. This measures relay admission, not peer ACK.
+                        let start = pending.deadline.expect("checked above")
+                            - Duration::from_millis(PRODUCT_RELAY_PROTOCOL_ITEM_DEADLINE_MS_V1);
+                        self.last_forward_rtt = start.elapsed();
                         self.pending.remove(&ticket);
                         Ok(Some(PipelineProgress::Forward { ticket, outcome }))
                     }
@@ -420,7 +452,11 @@ impl ProductRelayPipelineV1 {
             RelayClientFrameV1::Close => {
                 self.closed = true;
                 if !self.pending.is_empty() {
-                    bail!("relay closed with unresolved forward obligations");
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "relay closed with unresolved forward obligations",
+                    )
+                    .into());
                 }
                 Ok(Some(PipelineProgress::Event(Box::new(
                     ProductRelayClientEventV1::Closed,
@@ -448,7 +484,7 @@ impl ProductRelayPipelineV1 {
 
     fn credit_due(&self) -> bool {
         self.client.delivery_consumed - self.client.delivery_consumed_reported
-            >= PRODUCT_RELAY_DELIVERY_WINDOW_V1 / 2
+            >= self.credit_batch
     }
 
     fn start_control(

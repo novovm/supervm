@@ -5,13 +5,34 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { cachedControls, readClaudeControls, readCodexControls, isolatedClaudeOptions } from '../controls';
+import { modelSettingsForCatalog, cachedControls, readClaudeControls, readCodexControls, isolatedClaudeOptions } from '../controls';
 import { claudeTaskControls, claudeEngine } from '../claude';
 import { Application } from '../application';
 import { TaskInput, EngineControls, CLAUDE_ATTACHMENT_BYTES } from '../protocol';
 import { nativeLifecyclePrefix, projectLifecycleHooks } from '../claude-native-hooks';
 import { SubagentEvents } from '../claude-subagents';
 import { modelHookPrefix, nativeModelHooks, readModelHooks, takeSkillModelHookUpdate } from '../claude-model-hooks';
+
+test('Claude settings probes share only the same catalog and options, retrying failures', async () => {
+  const snapshot = () => EngineControls.parse({version:1, models:{one:{efforts:['high'],permissionModes:[]}}});
+  let controls = snapshot(), calls = 0;
+  const read = modelSettingsForCatalog(async () => controls, async (_dir, _exe, model, effort, ultra) => {
+    calls++;
+    if (ultra) throw Error('unavailable');
+    return {model, resolvedModel:model, effort:effort ?? null};
+  });
+  const same = () => read('.', undefined, 'one');
+  await Promise.all([same(), same()]);
+  await same();
+  assert.equal(calls, 1);
+  await read('.', undefined, 'one', 'high');
+  for (let i=0; i<2; i++) await assert.rejects(read('.', undefined, 'one', undefined, true), /unavailable/);
+  assert.equal(calls, 4);
+  controls = snapshot();
+  await same();
+  assert.equal(calls, 5);
+  await assert.rejects(read('.', undefined, 'missing'), /no longer offered/);
+});
 
 const input = (): TaskInput => ({ id: randomUUID(), sessionId: randomUUID(), projectId: 'a'.repeat(64),
   engine: 'claude', model: 'fixture', mode: 'develop', prompt: 'Protocol fixture, no model inference' });
@@ -225,7 +246,7 @@ test('unavailable project authorization denies native injected skill commands', 
     assert.match(notices.join(''), /SubagentStart/);
   }
 });
-test('native model controls preserve allowlists and require successful Auto activation, not a model-name guess', async () => {
+test('native model controls preserve allowlists and expose only confirmed Accept edits and supported Auto', async () => {
   const requests: string[] = [];
   const controls = await readClaudeControls({ supportedModels: async () => [
     { value: 'alias', resolvedModel: 'fixture', displayName: 'Fixture', description: 'Official model name', supportsEffort: true,
@@ -234,12 +255,12 @@ test('native model controls preserve allowlists and require successful Auto acti
     { value: 'downgraded', displayName: '', description: '', supportsAutoMode: true },
     { value: 'not-granted', displayName: '', description: '', supportsEffort: true, supportedEffortLevels: ['max'] },
   ], setModel: async model => { requests.push(model!); }, setPermissionMode: async mode => {
-    if (mode === 'auto' && requests.at(-1) === 'blocked') throw Error('Native account restriction');
-    if (mode === 'auto' && requests.at(-1) === 'downgraded') return { mode: 'default' };
+    if (mode !== 'default' && requests.at(-1) === 'blocked') throw Error('Native account restriction');
+    if (mode !== 'default' && requests.at(-1) === 'downgraded') return { mode: 'default' };
     requests.push(mode);
     return { mode };
   } }, ['fixture', 'blocked', 'downgraded', 'unknown']);
-  assert.deepEqual(controls.models.fixture, { efforts: ['low', 'xhigh'], permissionModes: ['default', 'auto'] });
+  assert.deepEqual(controls.models.fixture, { efforts: ['low', 'xhigh'], permissionModes: ['default', 'acceptEdits', 'auto'] });
   assert.deepEqual(controls.models.blocked, { efforts: [], permissionModes: ['default'] });
   assert.deepEqual(controls.models.downgraded, { efforts: [], permissionModes: ['default'] });
   assert.equal(controls.models.unknown, undefined); assert.equal(controls.models['not-granted'], undefined);
@@ -298,6 +319,7 @@ test('Codex high stays available when app-server metadata refresh fails', async 
     assert.deepEqual(reply.engines.codex.controls?.models.fixture.efforts, ['high']);
     await assert.rejects(app.broker.submit(peer, { ...request, reasoningEffort: 'ultra' }), /unavailable/);
     await assert.rejects(app.broker.submit(peer, { ...request, enginePermissionMode: 'auto' }), /unavailable/);
+    await assert.rejects(app.broker.submit(peer, { ...request, enginePermissionMode: 'acceptEdits' }), /unavailable/);
     const accepted = await app.broker.submit(peer, request);
     assert.equal(accepted.reasoningEffort, 'high');
     let cursor = 0;
@@ -307,6 +329,17 @@ test('Codex high stays available when app-server metadata refresh fails', async 
       if (batch.status !== 'running') { assert.equal(batch.status, 'completed'); break; }
     }
   } finally { await app.close(); await rm(root, { recursive: true, force: true }); }
+});
+test('Ultracode enables Workflow for Claude only and keeps project tool approval', async () => {
+  const task = TaskInput.parse({ ...input(), ultracode: true });
+  assert.equal(TaskInput.safeParse({ ...task, engine: 'codex' }).success, false);
+  assert.equal(TaskInput.safeParse({ ...task, ultracode: 'yes' }).success, false);
+  const on = claudeTaskControls(task);
+  assert.ok(Array.isArray(on.tools) && on.tools.includes('Workflow'));
+  const off = claudeTaskControls(input());
+  assert.ok(Array.isArray(off.tools) && !off.tools.includes('Workflow'));
+  assert.equal((await on.canUseTool!('Bash', {}, { signal: new AbortController().signal, toolUseID:'x', requestId:'x' }))?.behavior, 'deny');
+  assert.deepEqual(claudeTaskControls({ ...task, enginePermissionMode:'auto' }).allowedTools, []);
 });
 test('Claude Auto does not preapprove MCP or override a classifier denial; local tools and hooks stay disabled', async () => {
   const task = { ...input(), reasoningEffort: 'xhigh' as const, enginePermissionMode: 'auto' as const };
@@ -324,7 +357,7 @@ test('Claude approves only negotiated project MCP tools available in the active 
   const call = { signal: new AbortController().signal, toolUseID: 'fixture', requestId: 'fixture' };
   assert.deepEqual(options.allowedTools, ['mcp__project__file_read']);
   assert.equal((await options.canUseTool!('mcp__project__file_read', {}, call))?.behavior, 'allow');
-  for (const name of ['mcp__project__file_patch', 'mcp__project__command_run', 'mcp__project__text_search', 'mcp__host__file_read']) {
+  for (const name of ['mcp__project__file_patch', 'mcp__project__command_run', 'mcp__project__text_search', 'mcp__host__file_read', 'mcp__acode__file_read']) {
     assert.equal((await options.canUseTool!(name, {}, call))?.behavior, 'deny');
   }
   assert.deepEqual(claudeTaskControls({ ...task, mode: 'develop' }).allowedTools,
@@ -383,10 +416,10 @@ test('native Claude questions use the original project response in plan, develop
 test('Claude limits each custom agent to its negotiated tools and enforces the limits at dispatch', async () => {
   const name = 'project_reader', auditor = 'project_auditor';
   const task: TaskInput = { ...input(), engine: 'claude', mode: 'develop',
-    toolContract: { version: 1, tools: ['file_read', 'file_patch', 'text_search', 'command_run'] },
+    toolContract: { version: 1, tools: ['file_read', 'file_patch', 'file_delete', 'text_search', 'command_run'] },
     claudeAgents: [
       { name, description: 'Review changes', prompt: 'Read the current file.', tools: ['file_read', 'text_search', 'ide_execute'], disallowedTools: ['text_search'] },
-      { name: auditor, description: 'Audit changes', prompt: 'Look for regressions.', disallowedTools: ['file_patch', 'command_run'] },
+      { name: auditor, description: 'Audit changes', prompt: 'Look for regressions.', disallowedTools: ['file_patch', 'file_delete', 'command_run'] },
     ] };
   assert.deepEqual(TaskInput.parse(task).claudeAgents, task.claudeAgents);
   assert.equal(TaskInput.safeParse({ ...task, engine: 'codex' }).success, false);
@@ -403,7 +436,7 @@ test('Claude limits each custom agent to its negotiated tools and enforces the l
   }, 'fixture', { signal });
   assert.deepEqual(await beforeTool('mcp__project__file_patch'), {});
   assert.deepEqual(await beforeTool('mcp__project__file_read', name), {});
-  for (const restricted of ['file_patch', 'text_search', 'command_run', 'ide_execute']) {
+  for (const restricted of ['file_patch', 'file_delete', 'text_search', 'command_run', 'ide_execute']) {
     assert.deepEqual(await beforeTool('mcp__project__' + restricted, name), { hookSpecificOutput: {
       hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Only negotiated project tools are available',
     } });
@@ -424,17 +457,21 @@ test('Codex controls read only the pinned native catalog, not another model or p
     assert.equal((await readCodexControls(file, ['fixture'], 'low')).models.fixture.defaultEffort, 'low');
   } finally { await rm(root, { recursive: true, force: true }); }
 });
-test('Claude configures actual native controls before releasing the prompt and rejects unsupported Auto without sending it', async () => {
+test('Claude confirms Auto or Accept edits before releasing the prompt and rejects a downgraded mode', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-gate-'));
   try {
-    for (const [available, promptText, resumeDefault] of [[true, 'Review the project', false], [true, '  /practice-status', false],
-      [false, 'Review the project', false], [true, 'Review the project', true]] as const) {
+    for (const [available, promptText, resumeDefault, mode] of [[true, 'Review the project', false, 'auto'], [true, '  /practice-status', false, 'auto'],
+      [false, 'Review the project', false, 'auto'], [true, 'Review the project', true, 'auto'],
+      [true, 'Edit the project', true, 'acceptEdits'], [false, 'Edit the project', true, 'acceptEdits']] as const) {
       const order: string[] = []; let closed = false;
       const task = { ...input(), prompt: promptText, model: resumeDefault ? 'default' : 'fixture',
-        reasoningEffort: 'high' as const, enginePermissionMode: 'auto' as const };
+        reasoningEffort: 'high' as const, enginePermissionMode: mode };
       const nativeSessionId = resumeDefault ? 'original-native-session' : undefined;
       const run = claudeEngine(root, undefined, ({ prompt, options }) => {
         assert.equal(options.effort, 'high'); assert.deepEqual(options.tools, ['Agent']);
+        assert.deepEqual(Object.keys(options.mcpServers ?? {}), ['project']);
+        assert.doesNotMatch(JSON.stringify([options.systemPrompt, options.agents]), /acode/i);
+        assert.match(JSON.stringify(options.systemPrompt), /mcp__project__/);
         assert.equal(options.resume, nativeSessionId);
         assert.equal(options.model, task.model);
         const stream = (async function* () {
@@ -448,14 +485,17 @@ test('Claude configures actual native controls before releasing the prompt and r
           initializationResult: async () => { order.push('initialize'); return {}; },
           mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
           supportedModels: async () => [{ value: task.model, supportsEffort: true, supportedEffortLevels: ['high'] }],
-          setPermissionMode: async (mode: string) => { assert.equal(mode, 'auto'); order.push('auto'); if (!available) throw Error('Auto unavailable'); },
+          setPermissionMode: async (requested: string) => {
+            assert.equal(requested, mode); order.push(mode);
+            return { mode: available ? requested : 'default' };
+          },
           close: () => { closed = true; },
         }) as any;
       });
       const work = run({ input: task, session: { id: task.sessionId, peerId: 'B', projectId: task.projectId, engine: 'claude', model: 'fixture', nativeSessionId },
         signal: new AbortController().signal, text: async () => {}, checkpoint: async () => {}, call: async () => { throw Error('No tool in SDK fixture'); } });
-      if (available) { await work; assert.deepEqual(order, ['initialize', 'auto', 'prompt']); }
-      else { await assert.rejects(work, /Auto unavailable/); assert.deepEqual(order, ['initialize', 'auto']); }
+      if (available) { await work; assert.deepEqual(order, ['initialize', mode, 'prompt']); }
+      else { await assert.rejects(work, /did not confirm/); assert.deepEqual(order, ['initialize', mode]); }
       assert.equal(closed, true);
     }
   } finally { await rm(root, { recursive: true, force: true }); }
@@ -722,7 +762,7 @@ test('admission persists per-turn settings without replacing sessions, rejects u
   const root = await mkdtemp(path.join(tmpdir(), 'asas-control-task-'));
   const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: ['a'.repeat(64)] }, seen: TaskInput[] = [];
   const app = await Application.open(root, [peer], { claude: { models: ['fixture'], controls: async () => ({ version: 1,
-    models: { fixture: { efforts: ['low', 'high'], permissionModes: ['default', 'auto'] } } }), run: async c => { seen.push(c.input); } } });
+    models: { fixture: { efforts: ['low', 'high'], permissionModes: ['default', 'auto', 'acceptEdits'] } } }), run: async c => { seen.push(c.input); } } });
   const completed = async (id: string) => {
     let cursor = 0;
     while (true) {
@@ -734,6 +774,9 @@ test('admission persists per-turn settings without replacing sessions, rejects u
   };
   try {
     const caps: any = await app.dispatch('B', 'capabilities', {}); assert.equal(caps.engines.claude.controls.version, 1);
+    assert.deepEqual(caps.engines.claude.controls.models.fixture.permissionModes, ['default', 'auto']);
+    const current: any = await app.dispatch('B', 'capabilities', { acceptEditsCapability: 1 });
+    assert.deepEqual(current.engines.claude.controls.models.fixture.permissionModes, ['default', 'auto', 'acceptEdits']);
     const first = { ...input(), reasoningEffort: 'high' as const, enginePermissionMode: 'auto' as const };
     await app.broker.submit(peer, first);
     await completed(first.id);
@@ -741,9 +784,62 @@ test('admission persists per-turn settings without replacing sessions, rejects u
     await assert.rejects(app.broker.submit(peer, { ...first, reasoningEffort: 'low' }), /409/);
     await assert.rejects(app.broker.submit(peer, { ...input(), reasoningEffort: 'max' }), /unavailable/);
     await assert.rejects(app.broker.submit(peer, { ...input(), mode: 'plan', enginePermissionMode: 'auto' }), /unavailable/);
-    const next = { ...input(), sessionId: first.sessionId, reasoningEffort: 'low' as const };
+    await assert.rejects(app.broker.submit(peer, { ...input(), mode: 'plan', enginePermissionMode: 'acceptEdits' }), /unavailable/);
+    const next = { ...input(), sessionId: first.sessionId, reasoningEffort: 'low' as const, enginePermissionMode: 'acceptEdits' as const };
     await app.broker.submit(peer, next);
     await completed(next.id);
     assert.equal(seen.length, 2); assert.equal(seen[0].sessionId, seen[1].sessionId);
+    assert.equal(seen[1].enginePermissionMode, 'acceptEdits');
+    const manual = { ...input(), sessionId: first.sessionId, enginePermissionMode: 'default' as const };
+    await app.broker.submit(peer, manual); await completed(manual.id);
+    assert.equal(seen[2].enginePermissionMode, 'default');
   } finally { await app.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('Claude catalog discovery and selection respect provider models and project grants', async () => {
+  const native = { supportedModels: async () => ['one','two'].map(value => ({value, displayName: value, description: '', supportsEffort: true, supportedEffortLevels: ['high'] as ['high']})),
+    setModel: async () => {}, setPermissionMode: async () => undefined };
+  const controls = await readClaudeControls(native, undefined);
+  assert.deepEqual(controls.catalog?.map(row => row.id), ['one','two']);
+  assert.deepEqual(Object.keys((await readClaudeControls(native, ['two','missing'])).models), ['two']);
+  const dir = await mkdtemp(path.join(tmpdir(), 'asas-selection-'));
+  let calls = 0;
+  const projectId = 'a'.repeat(64), sessionId = randomUUID();
+  const app = await Application.open(dir, [{id:'test', projects:[projectId], tokenSha256:'0'.repeat(64)}], {
+    claude: {models: [], offered: async () => Object.keys(controls.models), controls: async () => controls, run: async () => {throw Error('unexpected inference')},
+      confirm: async (model, effort) => {calls++; return {model, resolvedModel:model, effort:effort ?? null};} } });
+  try {
+    const select = (extra: object) => app.dispatch('test','capabilities',{claudeSelection:{projectId,sessionId,model:'one',effort:'high',...extra}});
+    for (const bad of [{projectId:'b'.repeat(64)},{model:'absent'},{effort:'low'}]) await assert.rejects(select(bad));
+    assert.equal(calls,0);
+    const result = await select({}) as any;
+    assert.deepEqual(result.claudeSelection,{projectId,sessionId,model:'one',resolvedModel:'one',effort:'high'});
+    assert.equal(calls,1);
+  } finally { await app.close(); await rm(dir,{recursive:true,force:true}); }
+});
+
+test('subscribed Claude reconnect uses last catalog during refresh, selection still waits for current controls', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-reconnect-'));
+  const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: ['a'.repeat(64)] };
+  const initial: EngineControls = { version: 1, models: { old: { efforts: ['high'], permissionModes: ['default'] } } };
+  let resolveFresh!: (value: EngineControls) => void;
+  const fresh = new Promise<EngineControls>(resolve => { resolveFresh = resolve; });
+  let calls = 0, updates = 0;
+  const controls = cachedControls(async () => ++calls === 1 ? initial : fresh);
+  const app = await Application.open(root, [peer], { claude: { models: [], controls,
+    offered: async () => Object.keys((await controls()).models), confirm: async () => assert.fail('removed model'), run: async () => {} } });
+  try {
+    await controls();
+    controls.onChange = () => { updates++; };
+    const now = Date.now();
+    t.mock.method(Date, 'now', () => now + 61000);
+    const reply = await app.dispatch('B', 'capabilities', {subscribeChanges:1}) as any;
+    assert.deepEqual(reply.engines.claude.models, ['old']);
+    const selection = app.dispatch('B','capabilities',{subscribeChanges:1,claudeSelection:{
+      model:'old',projectId:peer.projects[0],sessionId:randomUUID()}});
+    resolveFresh({version:1,models:{new:initial.models.old}});
+    await assert.rejects(selection,/unauthorized selection/);
+    assert.equal(updates,1);
+    assert.equal(calls,2);
+  } finally { await app.close(); await rm(root,{recursive:true,force:true}); }
 });

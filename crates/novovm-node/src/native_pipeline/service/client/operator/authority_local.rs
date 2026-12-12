@@ -176,6 +176,73 @@ pub(super) struct AuthorityCarriers {
 }
 
 impl AuthorityCarriers {
+    pub(super) fn read_published(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        discovery: &NativeLocatorDiscoveryV1,
+        validator: &[u8],
+        identity: &TransportIdentity,
+        domain: &MessageDomain,
+        authority: Rc<RefCell<InstalledUcaAuthority>>,
+        selector: ApplicationGrantSelectorV1,
+        budget: Duration,
+    ) -> HeadReadResult {
+        let discovery = discovery.clone();
+        let validator = validator.to_vec();
+        let identity = identity.clone();
+        let domain = domain.clone();
+        self.tasks.block_on(runtime, async {
+            tokio::time::timeout(budget, async {
+                let now = wall_ms()?;
+                let retained = self.queries.take().filter(|query| {
+                    query.locator.relay_public_key == validator
+                        && now < query.locator.expires_at_ms
+                        && query.matches(&query.locator, budget)
+                });
+                if let Some(mut query) = retained {
+                    record("authority-followed", format_args!("reuse_signed_validator_query"));
+                    match query.read(selector.clone()).await {
+                        Ok(head) => {
+                            query.observed_at = Instant::now();
+                            self.queries.replace(Some(query));
+                            return Ok(head);
+                        }
+                        Err(error) if query_carrier_unavailable(&error) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                let owner = self.discovery(|| discovery.carrier_config()).await?;
+                let lookup_identity = identity.clone();
+                let lookup_validator = validator.clone();
+                let locator = owner
+                    .with_continuous_service_v4(
+                        || Ok(()),
+                        move |scope| {
+                            Box::pin(async move {
+                                discovery
+                                    .lookup_original_chain_carrier(scope, &lookup_identity, &lookup_validator)
+                                    .await
+                            })
+                        },
+                    )
+                    .await?;
+                ensure!(
+                    locator.relay_public_key == validator && wall_ms()? < locator.expires_at_ms,
+                    "signed validator locator expired or changed identity"
+                );
+                record("authority-followed", format_args!("verified_validator_locator"));
+                let route = ReadRoute::pinned_validator(&locator)?;
+                let mut query = self.start_query(route, locator, identity, domain, authority);
+                let head = query.read(selector).await?;
+                query.observed_at = Instant::now();
+                self.queries.replace(Some(query));
+                record("authority-followed", format_args!("verified_certified_carrier_grant"));
+                Ok(head)
+            })
+            .await?
+        })
+    }
+
     async fn discovery(
         &self,
         config: impl FnOnce() -> Result<IrohConfigV1>,
@@ -248,12 +315,16 @@ impl AuthorityCarriers {
     }
 }
 
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LocalStatePolicy {
     pub(super) profile: PathBuf,
     pub(super) profile_sha256: String,
     pub(super) state_dir: PathBuf,
+    /// The original NOVONET follower maintains this certified store independently.
+    #[serde(default)]
+    pub(super) background_follow: bool,
 }
 
 pub(super) fn observe_certified_local(
@@ -287,7 +358,7 @@ pub(super) fn certified_local_with_head(
     let domain = domain.clone();
     let validators = config.validators.clone();
     // Leave time for the pipe reply after the two authenticated status reads.
-    let budget = Duration::from_millis(config.timeout_ms.min(9000));
+    let budget = Duration::from_millis(config.timeout_ms.min(PUBLISHED_AUTHORITY_QUERY_TIMEOUT_MS));
     let retained = carriers.clone();
     carriers.tasks.block_on(runtime, async move {
         let read = tokio::time::timeout(budget, Box::pin(async move {

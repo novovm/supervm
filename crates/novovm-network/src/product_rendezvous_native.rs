@@ -419,6 +419,7 @@ pub struct NativeMailboxListenerV7 {
     route: NativeMailboxEndpointV7,
     bound_address: SocketAddr,
     observation: Option<Observation>,
+    pub(super) observers: Option<crate::discovery_control::ListenerObservers>,
     stop: Arc<AtomicBool>,
     concurrency: Option<Arc<ServiceConcurrencyV1>>,
     connection_ceiling: u16,
@@ -431,6 +432,28 @@ pub struct NativeMailboxListenerV7 {
     )>,
 }
 impl NativeMailboxListenerV7 {
+    /// Optional locally provisioned public destinations for stateful IPv6 edges.
+    /// Not a peer allowlist. The original handshake and grants remain mandatory.
+    pub fn set_return_paths(&mut self, paths: Vec<SocketAddr>) -> Result<()> {
+        ensure!(
+            paths.iter().all(|addr| self.bound_address.is_ipv6()
+                && addr.is_ipv6()
+                && addr.port() >= 1024
+                && crate::endpoint_observation::is_public_observed_endpoint_v2(*addr)),
+            "invalid native return path"
+        );
+        self.link.set_return_paths(paths, None);
+        Ok(())
+    }
+
+    /// Previously authenticated routes are only hints during startup. Normal
+    /// session traffic keeps an established path open thereafter.
+    pub fn resume_return_paths(&mut self, paths: Vec<SocketAddr>) -> Result<()> {
+        self.set_return_paths(paths.clone())?;
+        self.link.set_return_paths(paths, Some(Instant::now() + Duration::from_secs(60)));
+        Ok(())
+    }
+
     /// The caller advertises its actually reachable address. Binding does not
     /// establish NAT reachability. The explicit capacity is local owner policy,
     /// independent of the number of clients served over the listener's lifetime.
@@ -711,6 +734,7 @@ impl NativeMailboxListenerV7 {
             route,
             bound_address,
             observation: None,
+            observers: None,
             stop,
             concurrency,
             connection_ceiling: max_connections,
@@ -734,8 +758,26 @@ impl NativeMailboxListenerV7 {
             "discovery requires the owner's application route"
         );
         config.validate()?;
+        if self.observation.is_none() {
+            let pool = crate::discovery_control::ListenerObservers::new(self.bound_address);
+            self.observers = Some(pool.clone());
+            self = self.with_listener_observation(Arc::new(move || pool.peers()))?;
+        }
         self.discovery = Some((config, None));
         Ok(self)
+    }
+
+    /// Authorize directory referrals in addition to release-pinned seeds.
+    /// The callback must verify the current device grant at the discovery domain.
+    /// Explicit caller-supplied observation sources remain untouched.
+    pub fn with_observation_authority_v2(
+        mut self,
+        check: Arc<crate::discovery_control::UcaLocatorAuthorityV2>,
+    ) -> Self {
+        if let Some(pool) = &mut self.observers {
+            pool.authority = Some(check);
+        }
+        self
     }
 
     /// Give the existing application listener a certified logical address. The
@@ -1011,7 +1053,7 @@ async fn serve_link_with_application(
         // Give the existing loop another turn to enqueue data/ACKs; otherwise
         // an inbound-only service sleeps its idle 200 ms after each frame.
         // No-progress/pacing/blocked writes still use the bounded wait below.
-        let mut progress = report.data_sent > 0 || report.feedback_sent > 0;
+        let mut progress = report.data_sent > 0 || report.feedback_sent > 0 || report.handshakes_sent > 0;
         if let Some(route) = &mut application {
             match route.poll_with_admission(&mut link, now, concurrency.as_ref(), || {
                 grant

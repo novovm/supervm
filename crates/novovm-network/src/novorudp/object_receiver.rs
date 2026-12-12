@@ -18,6 +18,10 @@ pub struct NativeObjectReceiver {
     objects: Reassembler,
 }
 impl NativeObjectReceiver {
+    pub(crate) fn feedback_objects(&self, peer: &str) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.objects.feedback_objects(peer)
+    }
+
     pub(crate) fn has_pending_peer(&self, peer: &str) -> bool {
         self.objects.has_pending_peer(peer)
     }
@@ -64,6 +68,43 @@ impl NativeObjectReceiver {
             .with_completion_history(),
         })
     }
+    pub(crate) fn checkpoint_pending(
+        &self,
+        peer: &str,
+        id: [u8; 32],
+        scope: [u8; 32],
+        now: Instant,
+        unix_ms: u64,
+    ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        self.objects
+            .checkpoint_pending(peer, id, scope, now, unix_ms)
+    }
+
+    pub(crate) fn commit_pending_checkpoint(
+        &mut self,
+        peer: &str,
+        id: [u8; 32],
+        scope: [u8; 32],
+        now: Instant,
+        unix_ms: u64,
+        commit: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.objects
+            .commit_pending_checkpoint(peer, id, scope, now, unix_ms, commit)
+    }
+
+    pub(crate) fn restore_pending(
+        &mut self,
+        peer: &str,
+        scope: [u8; 32],
+        saved: &[u8],
+        now: Instant,
+        unix_ms: u64,
+    ) -> Result<Option<[u8; 32]>> {
+        self.objects
+            .restore_pending(peer, scope, saved, now, unix_ms)
+    }
+
     pub fn accept_datagram(
         &mut self,
         session: &mut NativeUdpSession,
@@ -87,15 +128,16 @@ impl NativeObjectReceiver {
         frame: &NovoRudpTransportFrameV0,
         now: Instant,
     ) -> Result<FragmentAdmission> {
-        self.accept_open_frame_observed(peer, frame, now, |_| {})
+        self.accept_open_frame_observed(peer, frame, now, |_| {}, |_| Ok(None))
     }
     pub(crate) fn accept_received_observed(
         &mut self,
         received: &NativeReceivedFrame,
         now: Instant,
         observe: impl FnOnce(FragmentObservation),
+        lookup: impl FnOnce([u8; 32]) -> Result<Option<usize>>,
     ) -> Result<FragmentAdmission> {
-        self.accept_open_frame_observed(received.peer_id(), received.frame(), now, observe)
+        self.accept_open_frame_observed(received.peer_id(), received.frame(), now, observe, lookup)
     }
     fn accept_open_frame_observed(
         &mut self,
@@ -103,6 +145,7 @@ impl NativeObjectReceiver {
         frame: &NovoRudpTransportFrameV0,
         now: Instant,
         observe: impl FnOnce(FragmentObservation),
+        lookup: impl FnOnce([u8; 32]) -> Result<Option<usize>>,
     ) -> Result<FragmentAdmission> {
         ensure!(
             frame.stream_id == self.stream
@@ -120,8 +163,13 @@ impl NativeObjectReceiver {
             "object/index binding mismatch"
         );
         let _cost = super::diagnostics::io_span(super::diagnostics::IoPhase::FragmentAccept);
-        self.objects
-            .push_observed(peer, &frame.payload, now, observe)
+        self.objects.push_observed_with_completion_lookup(
+            peer,
+            &frame.payload,
+            now,
+            observe,
+            lookup,
+        )
     }
     /// Caller reserves an output slot before taking custody of the owned chunks.
     pub fn poll_complete(
@@ -145,6 +193,15 @@ impl NativeObjectReceiver {
         hashed: impl FnMut(&str, [u8; 32]),
     ) -> Result<(Option<CompletedMessage>, bool)> {
         self.objects.poll_complete_observed(now, quantum, hashed)
+    }
+    pub(crate) fn poll_complete_with_commit(
+        &mut self,
+        now: Instant,
+        quantum: usize,
+        commit: impl FnMut(&str, [u8; 32], &[Option<Vec<u8>>]) -> Result<()>,
+    ) -> Result<(Option<CompletedMessage>, bool)> {
+        self.objects
+            .poll_complete_with_commit(now, quantum, |_, _| {}, commit)
     }
     pub fn pending_messages(&self) -> usize {
         self.objects.pending_messages()

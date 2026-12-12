@@ -8,6 +8,10 @@ use crate::duplex::product_relay_daemon::{
 use std::{fs, path::PathBuf, sync::atomic::AtomicU64};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(feature = "tls-transport")]
+#[path = "tests/object_recovery.rs"]
+mod object_recovery;
+
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -178,6 +182,14 @@ struct RelayFixture {
 }
 impl RelayFixture {
     fn start() -> Self {
+        Self::start_with_identity(0x47)
+    }
+
+    fn start_with_identity(seed: u8) -> Self {
+        Self::start_with_lifetime(seed, 30_000)
+    }
+
+    fn start_with_lifetime(seed: u8, run_for_ms: u64) -> Self {
         let root = std::env::temp_dir().join(format!(
             "novovm-byte-fixture-{}-{}-{}",
             std::process::id(),
@@ -195,7 +207,7 @@ impl RelayFixture {
         let report_path = root.join("report.json");
         fs::write(&certificate_path, certificate.serialize_pem().unwrap()).unwrap();
         fs::write(&key_path, certificate.serialize_private_key_pem()).unwrap();
-        fs::write(&identity_path, "47".repeat(32)).unwrap();
+        fs::write(&identity_path, format!("{seed:02x}").repeat(32)).unwrap();
         let config: ProductRelayDaemonConfigV1 = serde_json::from_value(serde_json::json!({
             "bind_addr": "127.0.0.1:0",
             "tls_cert_path": certificate_path,
@@ -203,7 +215,7 @@ impl RelayFixture {
             "relay_identity_key_path": identity_path,
             "report_path": report_path,
             "report_interval_ms": 10,
-            "run_for_ms": 30_000,
+            "run_for_ms": run_for_ms,
             "max_connections": 8,
             "max_sessions": 4,
             "handshake_timeout_ms": 5_000
@@ -219,7 +231,7 @@ impl RelayFixture {
             config: ProductRelayClientConfigV1 {
                 endpoint: String::new(),
                 expected_relay_peer_id: peer_id_from_mldsa65_public_key_v1(
-                    TransportIdentity::from_bytes(&[0x47; 32]).public_key(),
+                    TransportIdentity::from_bytes(&[seed; 32]).public_key(),
                 ),
                 connect_timeout_ms: 4_000,
                 read_timeout_ms: 4_000,
@@ -653,18 +665,102 @@ async fn real_relay_disconnect_is_error_not_authenticated_eof() {
         Arc::new(AtomicBool::new(false)),
     )
     .await;
-    fixture.stop();
-    let mut a = [0];
-    let mut b = [0];
+    let payload = vec![0x5a; 32 * RELAY_BYTE_STREAM_QUEUE_BYTES_V1];
+    let send_progress = left.completion();
+    let mut prefix = [0; 64];
     let (left_result, right_result) = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::join!(left.read(&mut a), right.read(&mut b))
+        tokio::join!(left.write_all(&payload), async {
+            right.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(prefix, payload[..prefix.len()]);
+            assert!(send_progress.shared.state().written < payload.len() as u64);
+            fixture.stop();
+            let mut remainder = Vec::new();
+            right.read_to_end(&mut remainder).await
+        })
     })
     .await
-    .expect("relay disconnect remained pending");
-    assert!(left_result.is_err());
-    assert!(right_result.is_err());
+    .expect("relay disconnect left an in-flight transfer pending");
+    assert_eq!(
+        left_result.unwrap_err().kind(),
+        io::ErrorKind::ConnectionReset
+    );
+    assert_eq!(
+        right_result.unwrap_err().kind(),
+        io::ErrorKind::ConnectionReset
+    );
     drop((left, right));
     workers.failed().await;
+}
+
+#[tokio::test]
+async fn outbound_peers_can_reconnect_through_an_independent_tls_relay() {
+    let _serial = SERIAL.lock().await;
+    let mut primary = RelayFixture::start();
+    let secondary = RelayFixture::start_with_identity(0x48);
+    assert_ne!(
+        primary.config.expected_relay_peer_id,
+        secondary.config.expected_relay_peer_id,
+    );
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let revoked = Arc::new(AtomicBool::new(false));
+    let (mut left, mut right, first_workers) = pair(&primary, deadline, revoked.clone()).await;
+    left.write_all(b"primary").await.unwrap();
+    let mut first = [0; 7];
+    right.read_exact(&mut first).await.unwrap();
+    assert_eq!(&first, b"primary");
+
+    primary.stop();
+    let mut closed = [0];
+    assert!(left.read(&mut closed).await.is_err());
+    assert!(right.read(&mut closed).await.is_err());
+    drop((left, right));
+    first_workers.failed().await;
+
+    // Both endpoints reopen with the same candidate order. The owner, not
+    // the test, skips the unavailable relay before authenticating the stream.
+    let candidates = vec![primary.config.clone(), secondary.config.clone()];
+    let a = TransportIdentity::from_bytes(&[31; 32]);
+    let b = TransportIdentity::from_bytes(&[32; 32]);
+    let (a_key, b_key) = (a.public_key().to_vec(), b.public_key().to_vec());
+    let ((mut left, left_relay), (mut right, right_relay)) = tokio::try_join!(
+        RelayByteStreamV1::connect_authorized(
+            a, candidates.clone(), b_key, true, control(deadline, revoked.clone()),
+        ),
+        RelayByteStreamV1::connect_authorized(
+            b, candidates, a_key, false, control(deadline, revoked),
+        ),
+    ).unwrap();
+    assert_eq!(left_relay, secondary.config.expected_relay_peer_id);
+    assert_eq!(right_relay, left_relay);
+    let _workers = Workers(vec![left.completion(), right.completion()]);
+    left.write_all(b"forward").await.unwrap();
+    right.write_all(b"reverse").await.unwrap();
+    let mut forward = [0; 7];
+    let mut reverse = [0; 7];
+    right.read_exact(&mut forward).await.unwrap();
+    left.read_exact(&mut reverse).await.unwrap();
+    assert_eq!(&forward, b"forward");
+    assert_eq!(&reverse, b"reverse");
+}
+
+#[tokio::test]
+async fn authenticated_relay_pin_mismatch_does_not_try_an_alternate() {
+    let _serial = SERIAL.lock().await;
+    let primary = RelayFixture::start();
+    let secondary = RelayFixture::start_with_identity(0x48);
+    let mut wrong_pin = primary.config.clone();
+    wrong_pin.expected_relay_peer_id = secondary.config.expected_relay_peer_id.clone();
+    let failure = RelayByteStreamV1::connect_authorized(
+        TransportIdentity::from_bytes(&[31; 32]),
+        vec![wrong_pin, secondary.config.clone()],
+        TransportIdentity::from_bytes(&[32; 32]).public_key().to_vec(),
+        true,
+        control(Instant::now() + Duration::from_secs(4), Arc::new(AtomicBool::new(false))),
+    )
+    .await;
+    assert!(matches!(failure, Err(error) if error.to_string() == "relay byte-stream connection failed"));
+    let report = secondary.wait_report(|_| true).await;
+    assert_eq!(report.relay_runtime.registered_session_total, 0);
 }
 
 #[tokio::test]
@@ -807,18 +903,41 @@ async fn cancelling_pending_connect_releases_actual_workers_and_global_admission
 async fn actual_tls_finish_drops_io_then_both_workers_drain_done_before_success() {
     use crate::tls_transport::{TlsControlV1, TlsScopeV1};
     let _serial = SERIAL.lock().await;
-    let fixture = RelayFixture::start();
+    let mut unavailable = RelayFixture::start();
+    let fixture = RelayFixture::start_with_identity(0x48);
+    unavailable.stop();
+    let candidates = vec![unavailable.config.clone(), fixture.config.clone()];
     for _ in 0..3 {
         let deadline = Instant::now() + Duration::from_secs(8);
-        let (left, right, workers) =
-            pair(&fixture, deadline, Arc::new(AtomicBool::new(false))).await;
         let left_tls = TlsScopeV1::new(TlsControlV1::new(deadline, || Ok(())).unwrap()).unwrap();
         let right_tls = TlsScopeV1::new(TlsControlV1::new(deadline, || Ok(())).unwrap()).unwrap();
-        let (mut a, mut b) = tokio::try_join!(
-            left_tls.connect(left, right_tls.endpoint_key()),
-            right_tls.accept(right, Some(left_tls.endpoint_key())),
+        let left_identity = TransportIdentity::from_bytes(&[31; 32]);
+        let right_identity = TransportIdentity::from_bytes(&[32; 32]);
+        let left_key = left_identity.public_key().to_vec();
+        let right_key = right_identity.public_key().to_vec();
+        let revoked = Arc::new(AtomicBool::new(false));
+        let ((mut a, left_relay, left_completion), (mut b, right_relay, right_completion)) = tokio::try_join!(
+            left_tls.open_native_relay(
+                left_identity,
+                candidates.clone(),
+                right_key,
+                right_tls.endpoint_key(),
+                true,
+                control(deadline, revoked.clone()),
+            ),
+            right_tls.open_native_relay(
+                right_identity,
+                candidates.clone(),
+                left_key,
+                left_tls.endpoint_key(),
+                false,
+                control(deadline, revoked),
+            ),
         )
         .unwrap();
+        assert_eq!(left_relay, fixture.config.expected_relay_peer_id);
+        assert_eq!(right_relay, left_relay);
+        let workers = Workers(vec![left_completion, right_completion]);
         a.write_frame(b"real pinned TLS over actual duplex WSS")
             .await
             .unwrap();
@@ -840,4 +959,60 @@ async fn actual_tls_finish_drops_io_then_both_workers_drain_done_before_success(
         workers.completed().await;
     }
     assert_eq!(OWNERS.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn measured_forward_times_cover_verified_continuous_stream() {
+    let _serial = SERIAL.lock().await;
+    let fixture = RelayFixture::start();
+    let (mut left, mut right, workers) = pair(
+        &fixture,
+        Instant::now() + Duration::from_secs(45),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+    let payload: Vec<_> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let mut received = Vec::new();
+    let start = Instant::now();
+    tokio::try_join!(
+        async {
+            left.write_all(&payload).await?;
+            left.shutdown().await
+        },
+        right.read_to_end(&mut received)
+    )
+    .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(payload, received);
+    right.shutdown().await.unwrap();
+    let mut reply = Vec::new();
+    left.read_to_end(&mut reply).await.unwrap();
+    drop((left, right));
+    let meter = workers.0[0].clone();
+    workers.completed().await;
+    let stats = meter.try_forward_metrics().unwrap();
+    assert!(stats.accepted_frames >= (payload.len() / RELAY_BYTE_STREAM_CHUNK_BYTES_V1) as u64);
+    assert!(stats.max_forward_time > Duration::ZERO);
+    assert_eq!(
+        meter.try_write_progress().unwrap().confirmed,
+        payload.len() as u64
+    );
+    eprintln!(
+        "verified={} elapsed={elapsed:?} mean_forward={:?} {stats:?}",
+        received.len(),
+        stats.total_forward_time / stats.accepted_frames as u32
+    );
+}
+
+#[test]
+fn offline_registration_can_queue_a_handshake_but_never_confirm_stream_progress() {
+    use RelayForwardDispositionV1::*;
+    must(check_forward(&Flight::Handshake, QueuedTargetOffline));
+    for flight in [Flight::Data { end: 1, bytes: 1 }, Flight::Done] {
+        must(check_forward(&flight, Forwarded));
+        must(check_forward(&flight, QueuedBackpressure));
+        let failure = check_forward(&flight, QueuedTargetOffline).unwrap_err();
+        assert_eq!(failure.kind, Failure::disconnected().kind);
+        assert!(check_forward(&flight, RejectedStaleSourceSession).is_err());
+    }
 }

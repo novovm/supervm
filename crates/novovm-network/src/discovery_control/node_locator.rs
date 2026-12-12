@@ -108,11 +108,42 @@ pub fn native_chain_query_endpoint(
     Ok(endpoint)
 }
 
+/// Use the existing compact endpoint-list encoding for a native-only node.
+/// A mailbox or an unqualified private address cannot claim this service.
+pub fn native_only_query_endpoint(address: SocketAddr) -> Result<RelayEndpointV1> {
+    ensure!(
+        crate::endpoint_observation::is_public_observed_endpoint_v2(address)
+            && crate::product_service_lease::valid_chain_query_address(address),
+        "public native query address required"
+    );
+    Ok(RelayEndpointV1 {
+        transport: RelayTransportV1::Udp,
+        uri: format!("udp://{address}/novonet-chain-query/v1"),
+        priority: 0,
+        max_sessions: 4,
+        max_bytes_per_minute: NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE,
+    })
+}
+
 /// Read the native route from a locator whose chain pins and signature were verified.
 pub fn native_chain_query_address(record: &PeerSignedRelayRecordV1) -> Result<Option<SocketAddr>> {
     let [endpoint] = record.endpoints.as_slice() else {
         anyhow::bail!("native locator endpoint count");
     };
+    if endpoint.transport == RelayTransportV1::Udp {
+        let address = endpoint
+            .uri
+            .strip_prefix("udp://")
+            .and_then(|uri| uri.strip_suffix("/novonet-chain-query/v1"))
+            .ok_or_else(|| anyhow::anyhow!("not a native chain query"))?
+            .parse()?;
+        ensure!(
+            record.record_id.starts_with(NATIVE_CHAIN_LOCATOR_PREFIX)
+                && *endpoint == native_only_query_endpoint(address)?,
+            "noncanonical native query"
+        );
+        return Ok(Some(address));
+    }
     ensure!(
         record.record_id.starts_with(NATIVE_CHAIN_LOCATOR_PREFIX)
             && endpoint.transport == RelayTransportV1::IrohRendezvousV1,
@@ -176,7 +207,20 @@ fn encode_locator(
                 || endpoint.uri.ends_with("/novonet-mailbox/v8")
         })
     {
-        validate_application_routes(record)?;
+        if matches!(purpose, LocatorPurpose::Uca(_))
+            && matches!(native_chain_query_address(record), Ok(Some(_)))
+        {
+            ensure!(
+                record.sequence != 0
+                    && record
+                        .expires_at_ms
+                        .checked_sub(record.issued_at_ms)
+                        .is_some_and(|ttl| (1..=MAX_SERVICE_LEASE_MS).contains(&ttl)),
+                "invalid native lease"
+            );
+        } else {
+            validate_application_routes(record)?;
+        }
         let body = serde_json::to_vec(&record.endpoints)?;
         return compact_wire(record, MAGIC_V4, &body, purpose.max_body());
     }
@@ -550,6 +594,43 @@ mod tests {
             7,
         )?;
         assert!(encode_public_read_locator_v1(&oversized, pins).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_only_uca_keeps_domain_signature_and_expiry() -> Result<()> {
+        let key = TransportIdentity::from_bytes(&[104; 32]);
+        let pins = (7, [8; 32], [9; 32]);
+        let uca = ProofPositionV2::identity(novovm_protocol::uca_number::UcaOriginV1 {
+            height: 14,
+            index: 2,
+        });
+        assert!(native_only_query_endpoint("127.0.0.1:8080".parse()?).is_err());
+        for ip in ["8.8.8.8:51011", "[2606:4700:4700::1111]:51012"] {
+            let address = ip.parse()?;
+            let mut record = sign_relay_record_v1(
+                &key,
+                uca_node_locator_id_v2(pins, uca)?,
+                vec![native_only_query_endpoint(address)?],
+                1000,
+                2000,
+                4,
+            )?;
+            let mut wire = encode_uca_node_locator_v2(&record, pins, uca)?;
+            assert_eq!(&wire[..8], MAGIC_V4);
+            let decode = |w: &[u8], now| {
+                decode_uca_node_locator_v2(w, key.public_key(), pins, uca, now, &key)
+            };
+            assert_eq!(
+                native_chain_query_address(&decode(&wire, 1001)?)?,
+                Some(address)
+            );
+            assert!(decode(&wire, 2001).is_err());
+            wire[31] ^= 1;
+            assert!(decode(&wire, 1001).is_err());
+            record.endpoints[0].priority = 1;
+            assert!(encode_uca_node_locator_v2(&record, pins, uca).is_err());
+        }
         Ok(())
     }
 

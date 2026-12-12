@@ -93,7 +93,7 @@ impl Binding {
         ensure!(
             self.validity.is_current()
                 && link.local_identity() == self.local
-                && link.session_id(self.peer) == Some(self.session)
+                && link.application_session_id(self.peer) == Some(self.session)
                 && link.peer_id(self.peer)? == self.id,
             "native mailbox session changed"
         );
@@ -1181,7 +1181,7 @@ impl MailboxResponse {
                 "mailbox transport session retired"
             );
             ensure!(
-                link.session_id(self.peer) == Some(self.session),
+                link.application_session_id(self.peer) == Some(self.session),
                 "mailbox response session changed"
             );
             ensure!(

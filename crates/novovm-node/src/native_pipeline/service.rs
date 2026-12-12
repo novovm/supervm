@@ -590,9 +590,28 @@ fn native_genesis_parent(state_root: [u8; 32]) -> ParentPoint {
 /// Exercise existing recovery on a detached database without constructing
 /// a transport or loading either of the resident purpose keys.
 pub fn review_existing_activation(
+    config: ResidentConfig,
+    database_copy: &std::path::Path,
+    validator_id: [u8; 32],
+) -> Result<serde_json::Value> {
+    review_detached_progress(config, database_copy, validator_id, None)
+}
+
+/// Compare detached recovery with a parent independently authenticated by the caller.
+pub fn inspect_existing_progress(
+    config: ResidentConfig,
+    database_copy: &std::path::Path,
+    validator_id: [u8; 32],
+    expected_parent: ParentPoint,
+) -> Result<serde_json::Value> {
+    review_detached_progress(config, database_copy, validator_id, Some(expected_parent))
+}
+
+fn review_detached_progress(
     mut config: ResidentConfig,
     database_copy: &std::path::Path,
     validator_id: [u8; 32],
+    expected_parent: Option<ParentPoint>,
 ) -> Result<serde_json::Value> {
     use super::consensus::crypto::AoemConsensusCrypto;
 
@@ -601,8 +620,8 @@ pub fn review_existing_activation(
     let original = config.database.canonicalize()?;
     let detached = database_copy.canonicalize()?;
     ensure!(
-        !detached.starts_with(&original) && !original.starts_with(&detached),
-        "activation review requires a detached database copy"
+        detached.is_dir() && !detached.starts_with(&original) && !original.starts_with(&detached),
+        "offline review requires a detached database directory"
     );
     config.database = detached;
     config.normalize_native_paths();
@@ -648,13 +667,20 @@ pub fn review_existing_activation(
             .head()
             .context("detached database has no published head")?;
         let position = progress.context();
-        ensure!(
-            position == activation.context
-                && head.state_root == activation.parent_state_root
-                && head.receipt_batch_commitment == activation.parent_receipt_root
-                && head.state_version == activation.parent_state_version,
-            "recovered signer and head do not match the certified activation boundary"
-        );
+        if let Some(expected) = expected_parent {
+            ensure!(
+                head == expected,
+                "recovered head differs from the pinned authenticated parent"
+            );
+        } else {
+            ensure!(
+                position == activation.context
+                    && head.state_root == activation.parent_state_root
+                    && head.receipt_batch_commitment == activation.parent_receipt_root
+                    && head.state_version == activation.parent_state_version,
+                "recovered signer and head do not match the certified activation boundary"
+            );
+        }
         let recovery_candidates = progress.recovery_candidates().count();
         let limits = native_decode_limits(config.batch_size, true);
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -669,6 +695,10 @@ pub fn review_existing_activation(
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        ensure!(
+            progress.head() == Some(head) && progress.context() == position,
+            "offline recovery changed the reviewed chain position"
+        );
         let candidate = business_context_at(template, Some(schedule.as_ref()), position.height);
         ensure!(
             schedule.matches(&candidate, position, head),

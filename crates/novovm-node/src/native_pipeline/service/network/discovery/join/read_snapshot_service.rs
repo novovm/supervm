@@ -636,6 +636,7 @@ pub(super) fn start_reader(
         slot: Some(slots),
         peers: None,
         uca_admission: None,
+        uca_writer: None,
     };
     Ok((ingress, worker))
 }

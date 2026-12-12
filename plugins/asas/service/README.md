@@ -91,10 +91,11 @@ Create a private `config.json` on A:
   "directory": "/absolute/private/asas-data",
   "host": "127.0.0.1",
   "port": 7843,
-  "models": ["default"],
   "peers": [{"id":"B","tokenSha256":"REPLACE_WITH_64_HEX_HASH","projects":["REPLACE_WITH_B_PROJECT_HASH"]}]
 }
 ```
+
+Omit the optional Claude `models` list to discover the signed-in CLI catalog. An explicit list limits discovery and admission to those IDs. Model and effort selection uses the authenticated capabilities request and does not submit a conversation turn.
 
 Configure A's own authorized Anthropic API/cloud credentials using the official
 SDK setup. No credentials are copied from another application. `executable` may

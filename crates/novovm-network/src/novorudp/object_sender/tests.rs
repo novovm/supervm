@@ -518,6 +518,60 @@ fn gap_ack(
     )
 }
 #[test]
+fn unchanged_authenticated_ack_epochs_do_not_repeat_durable_writes() -> Result<()> {
+    let now = Instant::now();
+    let body = Arc::new(OutgoingMessage::with_profile(
+        [1; 32],
+        vec![7; 6144],
+        6144,
+        FragmentProfile::NativeUdpV2,
+    )?);
+    let (config, pacing) = settings();
+    let mut sender = NativeObjectSender::new(
+        body,
+        [2; 16],
+        11,
+        config,
+        pacing,
+        now,
+        Duration::from_secs(5),
+    )?;
+    let mut writes = Vec::new();
+    for epoch in 1..=1000 {
+        let frame = gap_ack(&sender, epoch, 2, 3)?;
+        sender.on_ack_committing(
+            &frame,
+            now,
+            Some(&mut |progress| {
+                writes.push(progress.clone());
+                Ok(())
+            }),
+        )?;
+    }
+    assert_eq!(sender.feedback_state_v1().0, 1000);
+    assert_eq!(writes.len(), 1);
+    // The same cumulative count with different holes still changes recovery.
+    let changed = gap_ack(&sender, 1001, 3, 4)?;
+    assert!(sender
+        .on_ack_committing(&changed, now, Some(&mut |_| anyhow::bail!("disk failure")))
+        .is_err());
+    assert_eq!(sender.feedback_state_v1().0, 1000);
+    sender.on_ack_committing(
+        &changed,
+        now,
+        Some(&mut |progress| {
+            writes.push(progress.clone());
+            Ok(())
+        }),
+    )?;
+    assert_eq!(sender.feedback_state_v1().0, 1001);
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].missing, writes[1].missing);
+    assert_ne!(writes[0].repair_ranges, writes[1].repair_ranges);
+    Ok(())
+}
+
+#[test]
 fn blocked_initial_write_keeps_exact_frame_across_new_ack_epoch() -> Result<()> {
     let (left, right, mut a, mut b) = link()?;
     let io = BlockedWriter {
