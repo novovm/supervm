@@ -502,7 +502,7 @@ impl Driver {
         } else {
             vec![false; keys.len()]
         };
-        let recovery = config.native_tls_relay.as_ref()
+        let mut recovery = config.native_tls_relay.as_ref()
             .map(|tls| tls.recovery_targets().map(discovery::RecoveryDirectory::new))
             .transpose()?;
         let started = Instant::now();
@@ -529,6 +529,18 @@ impl Driver {
             .enable_all()
             .build()?;
         let (uca_finality, uca_finality_reader) = tokio::sync::watch::channel(None);
+        if let (Some(tls), Some(directory), Some(local)) =
+            (&config.native_tls_relay, recovery.as_mut(), uca)
+        {
+            if let Some(observers) = tls.observer_targets(&keys, &identity, local)? {
+                let publication = query_address.as_ref().context("UDP observers require native publication")?;
+                let observer_keys = observers.clone().map(|(_, key)| key);
+                directory.add_observers(observers)?;
+                publication.observations.install_observers_v1(
+                    observer_keys, directory.authority(uca_finality.subscribe()),
+                )?;
+            }
+        }
         let work = Box::pin(run(
             config.clone(),
             identity,

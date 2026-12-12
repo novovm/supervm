@@ -1026,3 +1026,62 @@ fn configured_recovery_uses_current_locator_and_preserves_carrier_on_withdrawal(
     }
     anyhow::bail!("recovery with a new verified address did not converge")
 }
+
+
+#[test]
+fn observation_peers_share_configured_socket_without_a_business_udp_session() -> Result<()> {
+    use crate::{
+        endpoint_observation::{observation_reply_v2, ENDPOINT_OBSERVATION_STREAM},
+        novorudp::endpoint::NativeRecoveryLocatorV1,
+    };
+    let start = Instant::now();
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0")?);
+    let old = UdpSocket::bind("127.0.0.1:0")?;
+    let mut endpoint = configured_udp(socket.clone(), 1, vec![udp_peer(2, old.local_addr()?)], start)?;
+    let observations = endpoint.observe_configured_udp_v1()?;
+    let mut observers = Vec::new();
+    let mut pins = Vec::new();
+    for (seed, ip) in [(3, "127.0.0.1:0"), (4, "127.0.0.2:0")] {
+        let listener = UdpSocket::bind(ip)?;
+        pins.push(udp_peer(seed, listener.local_addr()?));
+        let mut observer = NativeEndpoint::listen_clients(
+            listener, super::key(seed), 1, vec![ENDPOINT_OBSERVATION_STREAM], udp_budget(),
+        )?;
+        observer.enable_client_reconnect_v1()?;
+        observers.push(observer);
+    }
+    observations.install_observers_v1(
+        [super::public(3), super::public(4)],
+        Arc::new(move |key, wall| {
+            let peer = pins.iter().find(|p| p.key == key)?;
+            Some(NativeRecoveryLocatorV1 {
+                address: peer.address, sequence: 1, grant_revision: 1, expires_at_ms: NOW + 10000,
+            }).filter(|lease| wall < lease.expires_at_ms)
+        }),
+    )?;
+    let mut owner = link(endpoint)?;
+    let (ab, _ba) = bound_pair_to(2)?;
+    let _ = owner.replace_bound_carrier_v1(0, ab, start)?;
+    let original = owner.session_id(0).expect("authenticated bound carrier");
+    let mut seen = [false; 2];
+    while start.elapsed() < Duration::from_secs(7) {
+        let now = Instant::now();
+        let _ = owned_poll(&mut owner, &socket, now)?;
+        assert_eq!(owner.session_id(0), Some(original));
+        for (i, observer) in observers.iter_mut().enumerate() {
+            for frame in observer.poll(NOW, now, 16)?.frames {
+                let (address, reply) = observation_reply_v2(observer, &frame).expect("valid probe");
+                assert_eq!(address, socket.local_addr()?);
+                seen[i] |= observer.try_send(frame.peer(), &reply)?;
+            }
+        }
+        if seen == [true, true] {
+            let _ = owned_poll(&mut owner, &socket, Instant::now())?;
+            assert!(observations.current(NOW).is_empty(), "loopback is not public");
+            assert_eq!(owner.session_id(0), Some(original));
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    anyhow::bail!("missing authenticated observations {seen:?}")
+}

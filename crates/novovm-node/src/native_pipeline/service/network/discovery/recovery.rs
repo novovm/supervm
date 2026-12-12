@@ -11,6 +11,7 @@ type RecoveryJob<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 #[derive(Clone)]
 pub(in crate::native_pipeline::service::network) struct RecoveryDirectory {
     targets: Arc<Targets>,
+    business_count: usize,
     leases: Arc<Mutex<BTreeMap<Vec<u8>, CheckedLocator>>>,
 }
 
@@ -24,13 +25,35 @@ struct CheckedLocator {
 impl RecoveryDirectory {
     pub(in crate::native_pipeline::service::network) fn new(targets: Targets) -> Self {
         Self {
+            business_count: targets.len(),
             targets: Arc::new(targets),
             leases: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
     pub(in crate::native_pipeline::service::network) fn keys(&self) -> BTreeSet<Vec<u8>> {
-        self.targets.iter().map(|(_, key)| key.clone()).collect()
+        self.targets[..self.business_count]
+            .iter()
+            .map(|(_, key)| key.clone())
+            .collect()
+    }
+
+    pub(in crate::native_pipeline::service::network) fn add_observers(
+        &mut self,
+        pins: [(ProofPositionV2, Vec<u8>); 2],
+    ) -> Result<()> {
+        ensure!(
+            self.targets.len() == self.business_count,
+            "observer pins already installed"
+        );
+        for (uca, key) in &pins {
+            ensure!(
+                !self.targets.iter().any(|(u, k)| u == uca || k == key),
+                "observer cannot double as a recovery peer"
+            );
+        }
+        Arc::make_mut(&mut self.targets).extend(pins);
+        Ok(())
     }
 
     pub(in crate::native_pipeline::service::network) fn authority(
@@ -198,12 +221,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn observer_pins_cannot_enter_business_recovery() -> Result<()> {
+        let peer = ("301400".parse()?, vec![1]);
+        let a = ("301100".parse()?, vec![2]);
+        let b = ("301500".parse()?, vec![3]);
+        let mut directory = RecoveryDirectory::new(vec![peer.clone()]);
+        assert!(directory.add_observers([peer, b.clone()]).is_err());
+        directory.add_observers([a, b])?;
+        assert_eq!(directory.targets.len(), 3);
+        assert_eq!(directory.keys(), BTreeSet::from([vec![1]]));
+        Ok(())
+    }
+
+    #[test]
     fn resident_recovery_rechecks_head_revision_sequence_and_expiry() -> Result<()> {
         let key = vec![1];
         let root = (7, [2; 32]);
         let next = (8, [3; 32]);
         let (finality, observed) = tokio::sync::watch::channel(Some(root));
         let directory = RecoveryDirectory {
+            business_count: 0,
             targets: Arc::new(Vec::new()),
             leases: Arc::new(Mutex::new(BTreeMap::new())),
         };

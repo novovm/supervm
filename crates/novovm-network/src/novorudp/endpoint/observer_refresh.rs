@@ -15,6 +15,7 @@ pub(crate) struct Mapping {
     pub address: SocketAddr,
     pub expires_ms: u64,
     expires: Instant,
+    pub(super) leases: Option<[NativeRecoveryLocatorV1; 2]>,
 }
 
 #[derive(Clone, Default)]
@@ -36,8 +37,34 @@ impl Observation {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct Witnesses {
+    pub keys: [Vec<u8>; 2],
+    pub authority: NativeRecoveryAuthorityV1,
+    pub state: Observation,
+}
+
+impl Witnesses {
+    pub fn leases(&self, wall: u64) -> Option<[NativeRecoveryLocatorV1; 2]> {
+        let resolve = |key: &[u8]| {
+            let lease = (self.authority)(key, wall)?;
+            (lease.sequence != 0
+                && lease.grant_revision != 0
+                && wall < lease.expires_at_ms
+                && NativeRoute::Udp(lease.address).validate().is_ok())
+            .then_some(lease)
+        };
+        Some([resolve(&self.keys[0])?, resolve(&self.keys[1])?])
+    }
+}
+
+enum Sources {
+    Listener(ObservationSourcesV2),
+    Configured(Witnesses),
+}
+
 pub(super) struct Refresh {
-    source: ObservationSourcesV2,
+    source: Sources,
     local: SocketAddr,
     state: Observation,
     next: Instant,
@@ -45,6 +72,7 @@ pub(super) struct Refresh {
 }
 
 struct Round {
+    leases: Option<[NativeRecoveryLocatorV1; 2]>,
     peers: [NativePeer; 2],
     first: Option<SocketAddr>,
     attempt: Attempt,
@@ -69,7 +97,7 @@ impl NativeEndpoint {
         );
         let state = Observation::default();
         self.observer_refresh = Some(Refresh {
-            source,
+            source: Sources::Listener(source),
             local: self.local_addr()?,
             state: state.clone(),
             next: now,
@@ -98,11 +126,13 @@ impl NativeEndpoint {
             "observation cannot replace an existing peer"
         );
         let identity = self
-            .open
+            .configured
             .as_ref()
+            .map(|p| &p.identity)
+            .or_else(|| self.open.as_ref().map(|p| &p.identity))
             .context("observation listener ended")?
-            .identity
             .clone();
+        ensure!(identity.public_key() != peer.key, "self observation");
         let handshake = NativeHandshake::start_role(
             identity,
             peer.key.clone(),
@@ -145,18 +175,44 @@ impl NativeEndpoint {
     }
 }
 
-fn eligible_sources(source: &ObservationSourcesV2, local: SocketAddr) -> Option<[NativePeer; 2]> {
-    let peers: [NativePeer; 2] = source().try_into().ok()?;
+fn eligible_sources(
+    source: &Sources,
+    local: SocketAddr,
+    wall: u64,
+) -> Option<([NativePeer; 2], Option<[NativeRecoveryLocatorV1; 2]>)> {
+    let (peers, leases): ([NativePeer; 2], _) = match source {
+        Sources::Listener(get) => (get().try_into().ok()?, None),
+        Sources::Configured(w) => {
+            let leases = w.leases(wall)?;
+            (
+                std::array::from_fn(|i| NativePeer {
+                    key: w.keys[i].clone(),
+                    address: leases[i].address,
+                }),
+                Some(leases),
+            )
+        }
+    };
     (peers[0].key != peers[1].key
         && peers[0].address.ip() != peers[1].address.ip()
         && peers.iter().all(|p| {
             p.key.len() == crate::product_overlay::MLDSA65_PUBLIC_KEY_BYTES
                 && p.address.is_ipv4() == local.is_ipv4()
         }))
-    .then_some(peers)
+    .then_some((peers, leases))
 }
 
 impl Refresh {
+    pub(super) fn configured(w: Witnesses, local: SocketAddr, now: Instant) -> Self {
+        Self {
+            state: w.state.clone(),
+            source: Sources::Configured(w),
+            local,
+            next: now,
+            round: None,
+        }
+    }
+
     pub(super) fn poll(
         &mut self,
         endpoint: &mut NativeEndpoint,
@@ -169,7 +225,7 @@ impl Refresh {
                 return;
             }
             self.next = now + INTERVAL;
-            let Some(peers) = eligible_sources(&self.source, self.local) else {
+            let Some((peers, leases)) = eligible_sources(&self.source, self.local, wall_ms) else {
                 self.state.store(None);
                 return;
             };
@@ -177,6 +233,7 @@ impl Refresh {
                 return;
             };
             self.round = Some(Round {
+                leases,
                 peers,
                 first: None,
                 attempt,
@@ -203,21 +260,31 @@ impl Refresh {
         });
         if let Some(address) = observed {
             endpoint.end_observation_peer(attempt.peer);
+            let approved = eligible_sources(&self.source, self.local, wall_ms).is_some_and(
+                |(approved, leases)| {
+                    leases == round.leases
+                        && approved
+                            .iter()
+                            .zip(&round.peers)
+                            .all(|(a, b)| a.key == b.key && a.address == b.address)
+                },
+            );
+            if !approved {
+                self.state.store(None);
+                return;
+            }
             if let Some(first) = round.first {
-                let approved = eligible_sources(&self.source, self.local).is_some_and(|approved| {
-                    approved
-                        .iter()
-                        .zip(&round.peers)
-                        .all(|(a, b)| a.key == b.key && a.address == b.address)
-                });
                 self.state.store(
-                    (approved
-                        && first == address
+                    (first == address
                         && address.is_ipv4() == self.local.is_ipv4()
                         && is_public_observed_endpoint_v2(address))
                     .then_some(Mapping {
                         address,
-                        expires_ms: wall_ms.saturating_add(SAMPLE_LIFETIME.as_millis() as u64),
+                        leases: round.leases,
+                        expires_ms: round.leases.iter().flatten().map(|l| l.expires_at_ms).fold(
+                            wall_ms.saturating_add(SAMPLE_LIFETIME.as_millis() as u64),
+                            u64::min,
+                        ),
                         expires: now + SAMPLE_LIFETIME,
                     }),
                 );
@@ -375,11 +442,56 @@ mod tests {
     }
 
     #[test]
+    fn configured_witnesses_reject_same_ip_expiry_and_withdrawal() -> Result<()> {
+        let keys = [
+            key(101).public_key().to_vec(),
+            key(102).public_key().to_vec(),
+        ];
+        let first = NativeRecoveryLocatorV1 {
+            sequence: 9,
+            grant_revision: 1,
+            expires_at_ms: 100,
+            address: "127.0.0.1:3000".parse()?,
+        };
+        let second = Arc::new(Mutex::new(Some(NativeRecoveryLocatorV1 {
+            address: "127.0.0.1:4000".parse()?,
+            ..first
+        })));
+        let other = second.clone();
+        let pin = keys[0].clone();
+        let witnesses = Witnesses {
+            keys,
+            state: Observation::default(),
+            authority: Arc::new(move |k, _| {
+                if k == pin {
+                    Some(first)
+                } else {
+                    *other.lock().unwrap()
+                }
+            }),
+        };
+        let local = "0.0.0.0:9000".parse()?;
+        let sources = Sources::Configured(witnesses);
+        assert!(eligible_sources(&sources, local, 99).is_none());
+        let update = NativeRecoveryLocatorV1 {
+            address: "127.0.0.2:4000".parse()?,
+            ..first
+        };
+        *second.lock().unwrap() = Some(update);
+        assert!(eligible_sources(&sources, local, 99).is_some());
+        assert!(eligible_sources(&sources, local, 100).is_none());
+        *second.lock().unwrap() = None;
+        assert!(eligible_sources(&sources, local, 99).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn mapping_expires_on_either_clock() {
         let state = Observation::default();
         let now = Instant::now();
         state.store(Some(Mapping {
             address: "8.8.8.8:42".parse().unwrap(),
+            leases: None,
             expires_ms: 2000,
             expires: now + Duration::from_secs(1),
         }));

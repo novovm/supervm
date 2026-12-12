@@ -13,11 +13,38 @@ pub struct ObservedUdpAddressV1 {
 }
 
 #[derive(Clone, Default)]
-pub struct ConfiguredUdpObservationsV1(Arc<Mutex<Vec<ObservedUdpAddressV1>>>);
+pub struct ConfiguredUdpObservationsV1(
+    Arc<Mutex<Vec<ObservedUdpAddressV1>>>,
+    Arc<std::sync::OnceLock<observer_refresh::Witnesses>>,
+);
 
 impl ConfiguredUdpObservationsV1 {
+    /// Two non-business observer pins. Resolve their addresses only through
+    /// the live finalized UCA authority, never from the carrier or a static IP.
+    pub fn install_observers_v1(
+        &self,
+        keys: [Vec<u8>; 2],
+        authority: NativeRecoveryAuthorityV1,
+    ) -> Result<()> {
+        ensure!(
+            keys[0] != keys[1]
+                && keys
+                    .iter()
+                    .all(|k| k.len() == crate::product_overlay::MLDSA65_PUBLIC_KEY_BYTES),
+            "distinct observation identities required"
+        );
+        self.1
+            .set(observer_refresh::Witnesses {
+                keys,
+                authority,
+                state: Default::default(),
+            })
+            .map_err(|_| anyhow::anyhow!("observation pins already installed"))
+    }
+
     pub fn current(&self, wall_ms: u64) -> Vec<ObservedUdpAddressV1> {
-        self.0
+        let mut current: Vec<_> = self
+            .0
             .lock()
             .map(|observations| {
                 observations
@@ -26,7 +53,19 @@ impl ConfiguredUdpObservationsV1 {
                     .filter(|entry| entry.expires_at_ms > wall_ms)
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(w) = self.1.get() {
+            if let Some(m) = w.state.current(wall_ms, Instant::now()) {
+                if m.leases.is_some() && m.leases == w.leases(wall_ms) {
+                    current.push(ObservedUdpAddressV1 {
+                        address: m.address,
+                        expires_at_ms: m.expires_ms,
+                        independent_observers: 2,
+                    });
+                }
+            }
+        }
+        current
     }
 }
 
@@ -85,6 +124,14 @@ impl ProbeState {
         wall_ms: u64,
         now: Instant,
     ) {
+        if endpoint.observer_refresh.is_none() {
+            if let Some(w) = self.shared.1.get() {
+                if let Ok(local) = endpoint.local_addr() {
+                    endpoint.observer_refresh =
+                        Some(observer_refresh::Refresh::configured(w.clone(), local, now));
+                }
+            }
+        }
         self.attempts.retain(|&peer, attempt| {
             now < attempt.deadline
                 && endpoint.configured_udp_peer(peer)
