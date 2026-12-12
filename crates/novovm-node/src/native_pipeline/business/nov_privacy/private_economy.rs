@@ -138,7 +138,7 @@ pub struct Domain {
 }
 
 pub use super::issued_recovery::{read_issued_recovery_v1, IssueOutput};
-use super::issued_recovery::{recovery_key, RECOVERY_PART};
+use super::issued_recovery::{recovery_key, source_key, IssueRoleV1, IssueSourceV1, RECOVERY_PART};
 
 pub enum Issue {
     /// Ordered founder and treasury notes. Only against the empty tree.
@@ -160,10 +160,19 @@ fn stage_recovery(
     note_key: &[u8],
     output: &PrivateNovOutputV1,
     body: &[u8],
+    source: IssueSourceV1,
     keys: &mut BTreeSet<Vec<u8>>,
     writes: &mut Vec<StateChange>,
 ) -> Result<()> {
     check_private_nov_recovery_v1(output, body)?;
+    let (slot, seal) = source.slot(note_key, &output.recovery_ciphertext_digest)?;
+    for (key, value) in [
+        (source_key(note_key), source.encode()?),
+        (slot, seal.to_vec()),
+    ] {
+        reserve_fresh(keys, &key)?;
+        writes.push(StateChange::Put { key, value });
+    }
     ensure!(
         (body.len() + 2).div_ceil(RECOVERY_PART)
             <= MAX_BATCH_READ_KEYS.saturating_sub(writes.len()),
@@ -529,11 +538,30 @@ impl Domain {
             });
         }
         let mut recovery_keys = BTreeSet::new();
-        for (allocation, body) in outputs.iter().zip(bodies) {
+        let transcript = Sha256::new()
+            .chain_update(b"NOV/private-economy/day-preview/v1\0")
+            .chain_update(domain)
+            .chain_update(review.statement);
+        let source_statement: NodeHash = transcript.clone().finalize().into();
+        for (index, (allocation, body)) in outputs.iter().zip(bodies).enumerate() {
             let out = &allocation.output;
             let note_key =
                 private_note_state_key_v1(day.chain, &day.genesis, &out.note_commitment)?;
-            stage_recovery(&note_key, out, body, &mut recovery_keys, &mut writes)?;
+            let source = IssueSourceV1 {
+                role: IssueRoleV1::Contribution,
+                parent_root: parent,
+                height_or_day: day.day,
+                index: index.try_into()?,
+                statement: source_statement,
+            };
+            stage_recovery(
+                &note_key,
+                out,
+                body,
+                source,
+                &mut recovery_keys,
+                &mut writes,
+            )?;
             writes.push(StateChange::Put {
                 key: note_key,
                 value: out.recovery_ciphertext_digest.to_vec(),
@@ -566,13 +594,7 @@ impl Domain {
             .concat(),
         });
         let stage = stage_state_update(reader, parent, &writes)?;
-        let statement = Sha256::new()
-            .chain_update(b"NOV/private-economy/day-preview/v1\0")
-            .chain_update(domain)
-            .chain_update(review.statement)
-            .chain_update(stage.root())
-            .finalize()
-            .into();
+        let statement = transcript.chain_update(stage.root()).finalize().into();
         // Clone the borrowed encrypted bytes only after the entire stage
         // succeeded. The allocation rows and beneficiary tags stay private.
         let deliveries = outputs
@@ -708,7 +730,15 @@ impl Domain {
                     != pair[1].output.recovery_ciphertext_digest,
                 "duplicate recovery envelope"
             );
-            for (item, amount) in pair.into_iter().zip(amounts) {
+            // Compute the complete ordered issue transcript before deriving
+            // either slot. The final preview additionally commits to the result root.
+            for (item, amount) in pair.iter().zip(amounts) {
+                h.update(amount.to_be_bytes());
+                h.update(item.output.note_commitment);
+                h.update(item.output.recovery_ciphertext_digest);
+            }
+            let source_statement: NodeHash = h.clone().finalize().into();
+            for (index, (item, amount)) in pair.into_iter().zip(amounts).enumerate() {
                 let out = item.output;
                 ensure!(
                     amount > 0 && out.recovery_ciphertext_digest != [0; 32],
@@ -720,10 +750,27 @@ impl Domain {
                     &out.note_commitment,
                 )?;
                 reserve_fresh(&mut keys, &k)?;
-                stage_recovery(&k, &out, &item.recovery_ciphertext, &mut keys, &mut writes)?;
-                h.update(amount.to_be_bytes());
-                h.update(out.note_commitment);
-                h.update(out.recovery_ciphertext_digest);
+                let source = IssueSourceV1 {
+                    role: match (kind, index) {
+                        (0, 0) => IssueRoleV1::GenesisFounder,
+                        (0, 1) => IssueRoleV1::GenesisTreasury,
+                        (2, 0) => IssueRoleV1::EnrollmentReward,
+                        (2, 1) => IssueRoleV1::EnrollmentTreasury,
+                        _ => anyhow::bail!("invalid native issue output"),
+                    },
+                    parent_root: parent,
+                    height_or_day: height,
+                    index: index.try_into()?,
+                    statement: source_statement,
+                };
+                stage_recovery(
+                    &k,
+                    &out,
+                    &item.recovery_ciphertext,
+                    source,
+                    &mut keys,
+                    &mut writes,
+                )?;
                 writes.push(StateChange::Put {
                     key: k,
                     value: out.recovery_ciphertext_digest.to_vec(),
@@ -760,6 +807,7 @@ impl Domain {
 
 #[cfg(test)]
 mod tests {
+    use super::super::issued_recovery::read_issued_recovery_with_source_v1;
     use super::*;
     use novovm_protocol::private_nov::private_nullifier_state_key_v1;
     use std::collections::BTreeMap;
@@ -887,7 +935,7 @@ mod tests {
         assert!(p.recovery_at(0, &output(4).output).is_err());
         assert_eq!(p.issued_atoms, INITIAL_SUPPLY_ATOMS + 10);
         let r2 = t.retain(st);
-        let stored = read_issued_recovery_v1(
+        let (stored, source) = read_issued_recovery_with_source_v1(
             &t,
             r2,
             day.chain,
@@ -895,6 +943,10 @@ mod tests {
             output(3).output.note_commitment,
         )?;
         assert_eq!(stored.recovery_ciphertext, output(3).recovery_ciphertext);
+        assert_eq!(source.role, IssueRoleV1::Contribution);
+        assert_eq!(source.parent_root, r1);
+        assert_eq!(source.height_or_day, day.day);
+        assert_eq!(source.index, 0);
         let k =
             private_note_state_key_v1(day.chain, &day.genesis, &output(3).output.note_commitment)?;
         assert!(read_state_value(&t, r1, &k)?.is_none());
@@ -1098,6 +1150,77 @@ mod tests {
     }
 
     #[test]
+    fn issued_note_and_body_without_matching_native_slot_are_rejected() -> Result<()> {
+        let d = domain();
+        let mut t = Tree::default();
+        let (_, st) = d.plan(&t, empty_root(), 0, Issue::Genesis([output(1), output(2)]))?;
+        let root = t.retain(st);
+        let out = output(1).output;
+        let k = private_note_state_key_v1(d.chain, &d.signing_domain, &out.note_commitment)?;
+        let read = |tree: &Tree, id| {
+            read_issued_recovery_with_source_v1(
+                tree,
+                root,
+                d.chain,
+                d.signing_domain,
+                output(id).output.note_commitment,
+            )
+        };
+        let (_, founder) = read(&t, 1)?;
+        let (_, treasury) = read(&t, 2)?;
+        assert_eq!(founder.statement, treasury.statement);
+        let (slot, _) = founder.slot(&k, &out.recovery_ciphertext_digest)?;
+        let mut altered = founder;
+        altered.statement[0] ^= 1;
+        let mut wrong_index = founder.encode()?;
+        wrong_index[48] ^= 1;
+        let mut wrong_parent = founder.encode()?;
+        wrong_parent[1] ^= 1;
+        let mut wrong_role = founder.encode()?;
+        wrong_role[0] = 0;
+        let mut changes = vec![
+            StateChange::Delete {
+                key: source_key(&k),
+            },
+            StateChange::Delete { key: slot },
+        ];
+        for value in [
+            treasury.encode()?,
+            altered.encode()?,
+            wrong_index,
+            wrong_parent,
+            wrong_role,
+            vec![0; 80],
+        ] {
+            changes.push(StateChange::Put {
+                key: source_key(&k),
+                value,
+            });
+        }
+        for change in changes {
+            let staged = stage_state_update(&t, root, &[change])?;
+            let changed = t.retain(staged);
+            // The note leaf and encrypted recovery bytes remain intact.
+            for key in [&k, &recovery_key(&k, 0)] {
+                assert_eq!(
+                    read_state_value(&t, root, key)?.unwrap(),
+                    read_state_value(&t, changed, key)?.unwrap()
+                );
+            }
+            assert!(read_issued_recovery_v1(
+                &t,
+                changed,
+                d.chain,
+                d.signing_domain,
+                out.note_commitment
+            )
+            .is_err());
+        }
+        assert_eq!(read(&t, 1)?.1, founder);
+        Ok(())
+    }
+
+    #[test]
     fn issued_recovery_strictly_requires_same_root_parts_and_digest() -> Result<()> {
         let d = domain();
         for len in [254, 255, 510, 511, usize::from(u16::MAX)] {
@@ -1276,7 +1399,7 @@ mod tests {
                 read_state_value(&t, parent, &k)?,
                 Some(out.recovery_ciphertext_digest.to_vec())
             );
-            let stored = read_issued_recovery_v1(
+            let (stored, source) = read_issued_recovery_with_source_v1(
                 &t,
                 parent,
                 d.chain,
@@ -1284,6 +1407,17 @@ mod tests {
                 out.note_commitment,
             )?;
             assert_eq!(stored.recovery_ciphertext, output(i).recovery_ciphertext);
+            assert_eq!(
+                source.role,
+                [
+                    IssueRoleV1::GenesisFounder,
+                    IssueRoleV1::GenesisTreasury,
+                    IssueRoleV1::EnrollmentReward,
+                    IssueRoleV1::EnrollmentTreasury
+                ][usize::from(i - 1)]
+            );
+            assert_eq!(source.index, u64::from((i - 1) % 2));
+            assert_eq!(source.parent_root, if i > 2 { r1 } else { empty_root() });
             if i > 2 {
                 assert!(read_state_value(&t, r1, &k)?.is_none());
             }

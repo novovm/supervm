@@ -7,6 +7,111 @@ use novovm_protocol::private_nov::{
     check_private_nov_recovery_v1, private_note_state_key_v1, PrivateNovOutputV1,
 };
 
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum IssueRoleV1 {
+    GenesisFounder = 1,
+    GenesisTreasury = 2,
+    EnrollmentReward = 3,
+    EnrollmentTreasury = 4,
+    Contribution = 5,
+}
+
+/// Evidence of a particular native issuance slot at the supplied trusted root.
+/// This is *not* a signature, a proof of opening or permission to spend.
+/// Never expose the role or per-event linkage in wallet telemetry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IssueSourceV1 {
+    pub role: IssueRoleV1,
+    pub parent_root: NodeHash,
+    pub height_or_day: u64,
+    pub index: u64,
+    /// Hash of the native issuance transcript before adding the staged root.
+    /// Including the resulting root here would make the root self-referential.
+    pub statement: NodeHash,
+}
+
+pub(super) fn source_key(note_key: &[u8]) -> Vec<u8> {
+    [b"novovm/private-economy/v1/source/".as_slice(), note_key].concat()
+}
+
+impl IssueSourceV1 {
+    fn check(&self) -> Result<()> {
+        use IssueRoleV1::*;
+        let empty = crate::native_pipeline::state::tree::empty_root();
+        ensure!(self.statement != [0; 32], "empty native issuance statement");
+        let valid = match self.role {
+            GenesisFounder | GenesisTreasury => {
+                self.parent_root == empty
+                    && self.height_or_day == 0
+                    && self.index == u64::from(self.role == GenesisTreasury)
+            }
+            EnrollmentReward | EnrollmentTreasury => {
+                self.parent_root != empty
+                    && self.height_or_day > 1
+                    && self.index == u64::from(self.role == EnrollmentTreasury)
+            }
+            Contribution => self.parent_root != empty,
+        };
+        ensure!(valid, "invalid native issuance role or position");
+        Ok(())
+    }
+
+    pub(super) fn encode(self) -> Result<Vec<u8>> {
+        self.check()?;
+        Ok([
+            &[self.role as u8][..],
+            &self.parent_root,
+            &self.height_or_day.to_be_bytes(),
+            &self.index.to_be_bytes(),
+            &self.statement,
+        ]
+        .concat())
+    }
+
+    fn decode(b: &[u8]) -> Result<Self> {
+        ensure!(b.len() == 81, "bad native issuance source length");
+        let role = match b[0] {
+            1 => IssueRoleV1::GenesisFounder,
+            2 => IssueRoleV1::GenesisTreasury,
+            3 => IssueRoleV1::EnrollmentReward,
+            4 => IssueRoleV1::EnrollmentTreasury,
+            5 => IssueRoleV1::Contribution,
+            _ => anyhow::bail!("unknown native issuance role"),
+        };
+        let source = Self {
+            role,
+            parent_root: b[1..33].try_into()?,
+            height_or_day: u64::from_be_bytes(b[33..41].try_into()?),
+            index: u64::from_be_bytes(b[41..49].try_into()?),
+            statement: b[49..].try_into()?,
+        };
+        source.check()?;
+        Ok(source)
+    }
+
+    // A statement slot maps to exactly one note. Distinct notes cannot
+    // claim the same slot even when both have a valid recovery digest.
+    pub(super) fn slot(&self, note_key: &[u8], digest: &NodeHash) -> Result<(Vec<u8>, NodeHash)> {
+        let key = [
+            b"novovm/private-economy/v1/slot/".as_slice(),
+            &self.statement,
+            &self.index.to_be_bytes(),
+        ]
+        .concat();
+        let seal = Sha256::new()
+            .chain_update(b"NOV/private-economy/slot/v1\0")
+            .chain_update(self.encode()?)
+            .chain_update(note_key) // includes chain, signing domain and note commitment
+            .chain_update(digest)
+            .finalize()
+            .into();
+        Ok((key, seal))
+    }
+}
+
 /// Issuance does not have a payment input. Require the same detached recovery
 /// bytes that a private payment would supply, without inventing a spend.
 /// The staged tree must retain these bodies under the same root as the digest.
@@ -39,12 +144,31 @@ pub fn read_issued_recovery_v1(
     signing_domain: NodeHash,
     commitment: NodeHash,
 ) -> Result<IssueOutput> {
+    Ok(read_issued_recovery_with_source_v1(reader, root, chain, signing_domain, commitment)?.0)
+}
+
+pub fn read_issued_recovery_with_source_v1(
+    reader: &dyn StateNodeReader,
+    root: NodeHash,
+    chain: u64,
+    signing_domain: NodeHash,
+    commitment: NodeHash,
+) -> Result<(IssueOutput, IssueSourceV1)> {
     let note_key = private_note_state_key_v1(chain, &signing_domain, &commitment)?;
     let note = read_state_value(reader, root, &note_key)?.context("missing issued note")?;
     let output = PrivateNovOutputV1 {
         note_commitment: commitment,
         recovery_ciphertext_digest: note.as_slice().try_into()?,
     };
+    let source = IssueSourceV1::decode(
+        &read_state_value(reader, root, &source_key(&note_key))?
+            .context("missing native issuance source")?,
+    )?;
+    let (slot, expected) = source.slot(&note_key, &output.recovery_ciphertext_digest)?;
+    ensure!(
+        read_state_value(reader, root, &slot)?.as_deref() == Some(expected.as_slice()),
+        "native issuance slot mismatch"
+    );
     let first = read_state_value(reader, root, &recovery_key(&note_key, 0))?
         .context("missing issued recovery header")?;
     let len = usize::from(u16::from_be_bytes(
@@ -78,8 +202,11 @@ pub fn read_issued_recovery_v1(
         "incomplete issued recovery"
     );
     check_private_nov_recovery_v1(&output, &recovery_ciphertext)?;
-    Ok(IssueOutput {
-        output,
-        recovery_ciphertext,
-    })
+    Ok((
+        IssueOutput {
+            output,
+            recovery_ciphertext,
+        },
+        source,
+    ))
 }
