@@ -380,6 +380,16 @@ fn remember_direct(config: &ClientConfigV1, device: &[u8], addr: SocketAddr) {
     }
 }
 
+// An authenticated peer may refresh its port on the last known host.
+// Never derive an IP from a relay, nor accept an unauthenticated redirect.
+fn moved_listener(mut previous: SocketAddr, login: &Value) -> Option<SocketAddr> {
+    if login["status"] != "authenticated" { return None; }
+    let port = u16::try_from(login["nativePort"].as_u64()?).ok()?;
+    if port == 0 || port == previous.port() { return None; }
+    previous.set_port(port);
+    Some(previous)
+}
+
 /// Only create the discovery owner after the last authenticated route is unavailable.
 pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     config.validate().context(ClientFailureStage::Profile)?;
@@ -389,9 +399,8 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
         return client.serve_stdio().await;
     };
     let identity = config.identity().context(ClientFailureStage::Identity)?;
-    if let Some(addr) =
-        direct_hint_path(config, identity.public_key()).and_then(|p| direct_hint(&p))
-    {
+    let cached = direct_hint_path(config, identity.public_key()).and_then(|p| direct_hint(&p));
+    if let Some(addr) = cached {
         match ClientOwnerV1::connect_native_transport(
             config,
             identity.clone(),
@@ -457,10 +466,28 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         .into();
                     let mut client =
                         ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
-                    eprintln!("ASAS B transport selected: authorized-carrier-fallback");
                     if let Some(uca) = &config.uca {
                         client.login(&config, uca, &identity).await?;
+                        // No application IPC has started. Only a transport miss
+                        // may retain this already authenticated carrier.
+                        if let Some(addr) = cached.and_then(|prev| moved_listener(prev, client.login.as_ref()?)) {
+                            match ClientOwnerV1::connect_native_transport(
+                                &config, identity.clone(), addr, Duration::from_secs(2),
+                            ).await {
+                                Ok(mut direct) => {
+                                    direct.login(&config, uca, &identity).await?;
+                                    remember_direct(&config, identity.public_key(), addr);
+                                    eprintln!("ASAS B transport selected: native-udp (authenticated port refresh)");
+                                    drop(client);
+                                    drop(stream);
+                                    return direct.serve_stdio().await;
+                                }
+                                Err(e) if e.is::<NativePathUnavailable>() => {}
+                                Err(e) => return Err(e.context(ClientFailureStage::Transport)),
+                            }
+                        }
                     }
+                    eprintln!("ASAS B transport selected: authorized-carrier-fallback");
                     client.serve_stdio().await
                 })
             },
@@ -798,6 +825,16 @@ impl<'a> ClientOwnerV1<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn listener_refresh_keeps_host_and_requires_authenticated_new_port() {
+        let previous = "127.0.0.1:5000".parse().unwrap();
+        for port in [0, 5000, 65536] {
+            assert_eq!(moved_listener(previous, &json!({"status":"authenticated","nativePort":port})), None);
+        }
+        assert_eq!(moved_listener(previous, &json!({"nativePort":5001})), None);
+        assert_eq!(moved_listener(previous, &json!({"status":"authenticated","nativePort":5001,"ip":"192.0.2.1"})), Some("127.0.0.1:5001".parse().unwrap()));
+    }
+
     #[test]
     fn automatic_profile_keeps_service_and_uca_pins_without_a_fixed_ip() -> Result<()> {
         let mut config: ClientConfigV1 = serde_json::from_value(json!({

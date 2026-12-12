@@ -118,6 +118,7 @@ pub struct RouteDriverV1 {
     queue: mpsc::Receiver<Work>,
     available: Arc<AtomicBool>,
     login: Option<auth::LoginGate>,
+    listener_port: Arc<std::sync::OnceLock<u16>>,
 }
 impl RouteDriverV1 {
     pub fn new(
@@ -137,6 +138,7 @@ impl RouteDriverV1 {
                 queue: receive,
                 available,
                 login: None,
+                listener_port: Arc::default(),
             },
             NativeApplicationRouteV1 {
                 stream: STREAM,
@@ -155,6 +157,10 @@ impl RouteDriverV1 {
         let (mut driver, route) = Self::new(worker, peers);
         driver.login = Some(gate);
         Ok((driver, route))
+    }
+    /// Set once by the owner of this listener, never by the worker.
+    pub fn listener_port(&self) -> Arc<std::sync::OnceLock<u16>> {
+        self.listener_port.clone()
     }
     pub async fn run(&mut self) -> Result<()> {
         let result = self.run_inner().await;
@@ -179,11 +185,16 @@ impl RouteDriverV1 {
             let mut stage = "authorization";
             let result = async {
                 if let Some(gate) = &mut self.login {
-                    if let Some(response) = gate
+                    if let Some(mut response) = gate
                         .request(&work.peer, &operation, &work.request.input)
                         .await?
                     {
                         ensure!(work.peer.is_current(), "login session retired");
+                        if operation == "login_complete" && response["status"] == "authenticated" {
+                            if let Some(port) = self.listener_port.get() {
+                                response["nativePort"] = (*port).into();
+                            }
+                        }
                         return Ok(serde_json::to_vec(&response)?);
                     }
                 } else {
@@ -216,6 +227,11 @@ impl RouteDriverV1 {
                         .unwrap_or_else(
                             || serde_json::json!({"version":1,"status":"not_configured"}),
                         );
+                    if value["ucaLogin"]["status"] == "authenticated" {
+                        if let Some(port) = self.listener_port.get() {
+                            value["ucaLogin"]["nativePort"] = (*port).into();
+                        }
+                    }
                 }
                 let bytes = serde_json::to_vec(&value)?;
                 ensure!(bytes.len() < MAX_FRAME_BYTES, "ASAS result budget");

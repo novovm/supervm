@@ -943,7 +943,7 @@ impl Owner {
             }
         };
         let _local_only_route = (!remote).then(|| route.clone());
-        let run = self.run_inner_with_application(stop.clone(), remote.then_some(route));
+        let run = self.run_inner_with_application(stop.clone(), remote.then_some(route), Some(driver.listener_port()));
         tokio::pin!(run);
         let result = tokio::select! {
             result = &mut run => result,
@@ -1069,13 +1069,14 @@ impl Owner {
     }
 
     async fn run_inner(self, stop: Arc<AtomicBool>) -> Result<()> {
-        self.run_inner_with_application(stop, None).await
+        self.run_inner_with_application(stop, None, None).await
     }
 
     async fn run_inner_with_application(
         self,
         stop: Arc<AtomicBool>,
         application: Option<novovm_network::native_application::NativeApplicationRouteV1>,
+        port: Option<Arc<std::sync::OnceLock<u16>>>,
     ) -> Result<()> {
         let _running_lock = self._lock.clone();
         let config = self.policy.config.clone();
@@ -1176,6 +1177,9 @@ impl Owner {
             });
             let selected = match with_application {
                 Some(Ok(listener)) => {
+                    if let Some(port) = port {
+                        let _ = port.set(listener.route().address.port());
+                    }
                     let _ = atomic(&config.root.join("asas-status.json"), serde_json::json!({
                         "version":1,"phase":"native_route_bound","remoteRouteReady":true,"inferenceVerified":false,
                         "crossDeviceVerified":false,"carrierFallbackReady":false
