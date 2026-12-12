@@ -29,7 +29,11 @@ pub fn open(dir: &Path) -> Result<AoemCrypto> {
     );
     AoemCrypto::open(
         &lib,
-        bytes32(b"e4e9642e681381da106f2ca12a3e048b1d7264a18ba639258efbf46dbacb6c20")?,
+        bytes32(if novovm_protocol::private_nov_k13::SIX_RESEARCH {
+            b"48003781731b7df836a1de53af21a913d7a7760814918f430cfe3817cdb1fbdf"
+        } else {
+            b"e4e9642e681381da106f2ca12a3e048b1d7264a18ba639258efbf46dbacb6c20"
+        })?,
     )
 }
 

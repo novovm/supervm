@@ -14,7 +14,16 @@ use novovm_protocol::{
 };
 use zeroize::Zeroizing;
 
-const PROVE_SEMANTIC: &[u8] = b"compute.zk.nov_payment_prove_v1";
+const PROVE_SEMANTIC: &[u8] = if private_nov_k13::SIX_RESEARCH {
+    b"compute.zk.nov_payment_prove_k13_six_v1"
+} else {
+    b"compute.zk.nov_payment_prove_v1"
+};
+const VERIFY_SEMANTIC: &[u8] = if private_nov_k13::SIX_RESEARCH {
+    b"compute.zk.nov_payment_verify_k13_six_v1"
+} else {
+    SEMANTIC
+};
 const PROVE_RESULT: &str = "novovm-nov-payment-k13-prove";
 const VERIFY_RESULT: &str = "novovm-nov-payment-k13-verify";
 
@@ -89,7 +98,7 @@ impl NovPaymentProofSession {
         )?;
         let response = self.execute_k13(
             101,
-            SEMANTIC,
+            VERIFY_SEMANTIC,
             VERIFY_RESULT,
             &statement,
             &transaction.public,

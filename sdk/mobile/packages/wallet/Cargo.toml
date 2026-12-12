@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [features]
+k13-uca32-six-research = ["k13-uca32", "novovm-protocol/k13-uca32-six-research", "novovm-exec/k13-uca32-six-research"]
 k13-uca32 = ["novovm-exec/k13-uca32", "novovm-protocol/k13-uca32"]
 k13-android-profile = ['k13-android-offline','dep:libloading']
 k13-android-offline = ['dep:novovm-aoem-crypto','dep:sha2','dep:postcard']

@@ -5,14 +5,23 @@ use crate::{
 };
 pub const UCA32: bool = cfg!(feature = "k13-uca32");
 pub const RECIPIENT_BYTES: usize = if UCA32 { 32 } else { 20 };
-pub const FRAME: &[u8; 8] = if UCA32 { b"AONK1302" } else { b"AONK1301" };
-#[cfg(feature = "k13-uca32")]
+pub const SIX_RESEARCH: bool = cfg!(feature = "k13-uca32-six-research");
+pub const FRAME: &[u8; 8] = if SIX_RESEARCH {
+    b"AONK1306"
+} else if UCA32 {
+    b"AONK1302"
+} else {
+    b"AONK1301"
+};
+#[cfg(feature = "k13-uca32-six-research")]
+pub const SPEND_CONTEXT: &[u8] = b"NOVOVM/NOV/B2/HALO2-K13/WALLET-UCA32-RESEARCH-SIX-V1";
+#[cfg(all(feature = "k13-uca32", not(feature = "k13-uca32-six-research")))]
 pub const SPEND_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-note-delegated-spend/k13-uca32-offline/v2";
 #[cfg(not(feature = "k13-uca32"))]
 pub const SPEND_CONTEXT: &[u8] = b"NOVOVM/asset/NOV-note-delegated-spend/k13-offline/v1";
 pub const PROOF_BYTES: usize = 28_640;
 pub const PUBLIC_BYTES: usize = 368;
-pub const MAX_PATH_DEPTH: u16 = 5;
+pub const MAX_PATH_DEPTH: u16 = if SIX_RESEARCH { 6 } else { 5 };
 const ENVELOPE: &[u8; 8] = if UCA32 { b"NVK13A02" } else { b"NVK13A01" };
 type Result<T> = std::result::Result<T, NovB2Error>;
 
@@ -96,7 +105,15 @@ impl<'a> Authorization<'a> {
 #[test]
 fn uca32_is_a_separate_signature_and_wire_suite() {
     assert_eq!(RECIPIENT_BYTES, 32);
-    assert_eq!(FRAME, b"AONK1302");
+    if SIX_RESEARCH {
+        assert_eq!(FRAME, b"AONK1306");
+        assert_eq!(MAX_PATH_DEPTH, 6);
+        assert_eq!(SPEND_CONTEXT, b"NOVOVM/NOV/B2/HALO2-K13/WALLET-UCA32-RESEARCH-SIX-V1");
+    } else {
+        assert_eq!(FRAME, b"AONK1302");
+        assert_eq!(MAX_PATH_DEPTH, 5);
+        assert_eq!(SPEND_CONTEXT, b"NOVOVM/asset/NOV-note-delegated-spend/k13-uca32-offline/v2");
+    }
     assert_eq!(ENVELOPE, b"NVK13A02");
     assert_ne!(
         SPEND_CONTEXT,

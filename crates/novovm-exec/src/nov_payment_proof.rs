@@ -45,16 +45,57 @@ pub struct NovPaymentProofSession {
     k13_signature: Option<crate::pq_signature::OwnedMldsaVerifier>,
 }
 
+fn k13_capabilities(caps: &serde_json::Value) -> (bool, bool) {
+    use novovm_protocol::private_nov_k13::{SIX_RESEARCH, UCA32};
+    let six = caps["compute_zk_nov_payment_k13_uca32_six_research_v1"].as_bool();
+    let five = caps["compute_zk_nov_payment_k13_uca32_v2"].as_bool();
+    let status = caps["compute_zk_nov_payment_b2_wallet_release_status"].as_str();
+    if SIX_RESEARCH {
+        let ready = six == Some(true)
+            && five == Some(false)
+            && status == Some("aoem-nov-b2-k13-uca32-six-research-v1");
+        return (ready, ready);
+    }
+    if six == Some(true) {
+        return (false, false);
+    }
+    if UCA32 {
+        (five == Some(true), status == Some("aoem-nov-b2-k13-uca32-offline-v2"))
+    } else {
+        (caps["compute_zk_nov_payment_k13_offline_v1"].as_bool() == Some(true),
+         status == Some("aoem-nov-b2-k13-offline-v1"))
+    }
+}
+
+#[test]
+fn k13_runtime_suite_is_not_negotiated() {
+    let mut caps = serde_json::json!({
+        "compute_zk_nov_payment_k13_uca32_six_research_v1": true,
+        "compute_zk_nov_payment_k13_uca32_v2": false,
+        "compute_zk_nov_payment_b2_wallet_release_status": "aoem-nov-b2-k13-uca32-six-research-v1"
+    });
+    let six = novovm_protocol::private_nov_k13::SIX_RESEARCH;
+    assert_eq!(k13_capabilities(&caps), (six, six));
+    caps["compute_zk_nov_payment_b2_wallet_release_status"] = "unknown".into();
+    assert_eq!(k13_capabilities(&caps), (false, false));
+    caps["compute_zk_nov_payment_k13_uca32_v2"] = true.into();
+    caps["compute_zk_nov_payment_b2_wallet_release_status"] = "aoem-nov-b2-k13-uca32-offline-v2".into();
+    assert_eq!(k13_capabilities(&caps), (false, false));
+    caps["compute_zk_nov_payment_k13_uca32_six_research_v1"] = false.into();
+    let five = novovm_protocol::private_nov_k13::UCA32 && !six;
+    assert_eq!(k13_capabilities(&caps), (five, five));
+}
+
 impl NovPaymentProofSession {
     pub fn new(facade: &AoemExecFacade) -> Result<Self> {
         let capabilities = facade.capabilities_json().unwrap_or_default();
+        let (k13_available, k13_prover) = k13_capabilities(&capabilities);
         Ok(Self {
             runtime: facade.create_session()?,
             sequence: 0,
             batch_verification: capabilities["compute_zk_nov_payment_verify_v1_batch"].as_bool() == Some(true),
-            k13_available: capabilities[if novovm_protocol::private_nov_k13::UCA32 { "compute_zk_nov_payment_k13_uca32_v2" } else { "compute_zk_nov_payment_k13_offline_v1" }].as_bool() == Some(true),
-            k13_prover: capabilities["compute_zk_nov_payment_b2_wallet_release_status"].as_str()
-                == Some(if novovm_protocol::private_nov_k13::UCA32 { "aoem-nov-b2-k13-uca32-offline-v2" } else { "aoem-nov-b2-k13-offline-v1" }),
+            k13_available,
+            k13_prover,
             k13_runtime: std::sync::Arc::clone(&facade.dynlib),
             k13_signature: None,
         })
