@@ -52,6 +52,20 @@ impl HandoffAuthorization {
     }
 }
 
+/// Validator pins contain a full ML-DSA-65 key, unlike a 32-byte TLS endpoint.
+fn transport_key(text: &str) -> Result<Vec<u8>> {
+    use novovm_protocol::uca_spend::MLDSA65_PUBLIC_KEY_BYTES;
+    let text = text.strip_prefix("0x").unwrap_or(text);
+    ensure!(
+        text.len() == 2 * MLDSA65_PUBLIC_KEY_BYTES && text.bytes().all(|b| b.is_ascii_hexdigit()),
+        "expected full ML-DSA-65 validator transport key"
+    );
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).context("invalid transport key hex"))
+        .collect()
+}
+
 fn validate_relay(config: &ProductRelayClientConfigV1) -> Result<()> {
     let endpoint = url::Url::parse(&config.endpoint).context("invalid native TLS relay URL")?;
     ensure!(
@@ -81,10 +95,7 @@ impl Config {
                     uca.block_height != 0 && uca.proof_index == ProofPositionV2::IDENTITY,
                     "native TLS peer pin requires a permanent UCA number"
                 );
-                Ok((
-                    uca,
-                    super::super::config::decode_hex(&pin.transport_key_hex)?,
-                ))
+                Ok((uca, transport_key(&pin.transport_key_hex)?))
             })
             .collect()
     }
@@ -107,7 +118,7 @@ impl Config {
     pub(super) fn configured_peers(&self, keys: &[Vec<u8>]) -> Result<Vec<bool>> {
         let mut selected = vec![false; keys.len()];
         for pin in &self.peers {
-            let key = super::super::config::decode_hex(&pin.transport_key_hex)?;
+            let key = transport_key(&pin.transport_key_hex)?;
             let index = keys
                 .iter()
                 .position(|expected| expected == &key)
@@ -136,7 +147,7 @@ impl Config {
         ensure!(!self.peers.is_empty(), "native TLS relay peer pins missing");
         let mut tls_keys = BTreeSet::from([scope.endpoint_key()]);
         for pin in &self.peers {
-            let key = super::super::config::decode_hex(&pin.transport_key_hex)?;
+            let key = transport_key(&pin.transport_key_hex)?;
             let uca: ProofPositionV2 = pin.uca_number.parse()?;
             let tls_key: [u8; 32] = super::super::config::decode_hex(&pin.tls_endpoint_key_hex)?
                 .try_into()
@@ -301,6 +312,17 @@ mod tests {
         assert!(!guard.permits(Some(newer)));
         remote.send_replace(Some((newer, true)));
         assert!(guard.permits(Some(newer)));
+    }
+
+    #[test]
+    fn native_tls_full_validator_pin_is_not_a_tls_endpoint() {
+        let key = vec![0xab; novovm_protocol::uca_spend::MLDSA65_PUBLIC_KEY_BYTES];
+        let pin = "ab".repeat(key.len());
+        assert_eq!(transport_key(&pin).unwrap(), key);
+        assert_eq!(transport_key(&format!("0x{pin}")).unwrap(), key);
+        assert!(transport_key(&pin[..64]).is_err());
+        assert!(transport_key(&format!("{pin}00")).is_err());
+        assert!(transport_key(&format!("+1{}", &pin[2..])).is_err());
     }
 
     #[test]
