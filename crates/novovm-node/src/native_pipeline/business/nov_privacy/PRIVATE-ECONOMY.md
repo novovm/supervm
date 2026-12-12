@@ -11,6 +11,31 @@ Source base 0fc6ecc3. This worktree must not be deployed or used to initialize a
 - This is a per-transition preview, not a multi-row registration executor. Registering two rows from one snapshot must never result in two separately accepted roots. The native ordered batch must serialize the counters and check all reservations against its overlay.
 - The private program refuses direct transfer binding, direct balance reads, direct spend queries and legacy UCA spend admission. The V14 program still requires historical semantics. The private transaction intake remains closed.
 
+## First note source audit
+
+At local main 59dc67ff and isolated 8b282c07 the four economic execution
+files below match. Paths start at crates/novovm-node/src/native_pipeline.
+No inference about any deployed database follows from this source review.
+
+- service/config.rs, GenesisConfig::prepare (502–514), writes each genesis
+  allocation to balance_key in little-endian form.
+- service/config/uca_genesis.rs, compile_for_version (654, 699–700, 725, 792),
+  initializes economic metadata and writes allocation or zero balance records.
+- business/uca_registration/origin_batch.rs, stage_founder_receiving (286,
+  320–340), binds the founder and enforces zero new issuance at H1.
+- business/uca_registration/paid_enrollment.rs, LedgerOverlay::stage
+  (248, 313–328), credits treasury and recipient balance keys. debit_sponsor
+  (380, 425) uses a balance debit. Neither supplies a note or recovery body.
+- The corresponding reader in service/network/discovery/join/chain_sync/
+  uca_first_enrollment.rs uses balance_key in treasury_declarations (main
+  1044, isolated 1062). That proof cannot establish an unspent note.
+
+The main native node uses private_note_state_key_v1 for transfers in
+business/nov_privacy/note_state.rs. A transfer already needs a spendable input.
+The first private output must come from an independently approved issuance
+transition with credential-bound encrypted delivery, atomic state and a
+certified body archive. Do not reinterpret historical balances as notes.
+
 ## Recovery handoff
 
 For each ordered genesis or enrollment output, the preview takes an IssueOutput
@@ -23,6 +48,11 @@ and the encrypted body digest again. Dropping the preview drops these copies.
 This only supports local inspection. A wallet must source spendable outputs
 from independently certified state and an authenticated archive.
 Never manufacture an NVNPAY transaction or synthetic input for issuance.
+
+Before returning a preview, the reader verifies every issued note's membership
+and recovery digest against the proposed Patricia subroot. proposed_depth_at
+returns its exact local depth. This can differ from the combined final state,
+so the wallet must read the final path independently.
 
 Only the recovery digest is stored in the native note leaf. The caller must
 retain the original encrypted bodies for the authenticated archive. No archive

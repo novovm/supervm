@@ -3,8 +3,8 @@
 //! never interpret a preview root as funding or the digest as authorization.
 use super::{require_absent, reserve_fresh};
 use crate::native_pipeline::state::tree::{
-    empty_root, read_state_value, read_state_values, stage_state_update, NodeHash,
-    StagedStateUpdate, StateChange, StateNodeReader,
+    empty_root, read_state_membership_v1, read_state_value, read_state_values, stage_state_update,
+    NodeHash, StagedStateUpdate, StateChange, StateNodeReader,
 };
 use anyhow::{ensure, Context, Result};
 use novovm_protocol::native_economics::contribution::{Allocation, ClosedSupply, Day, Work};
@@ -161,6 +161,36 @@ pub enum Issue {
     },
 }
 
+/// Resolve the proposed tree without publishing or populating an external store.
+struct ProposedTree<'a> {
+    parent: &'a dyn StateNodeReader,
+    update: &'a StagedStateUpdate,
+}
+
+impl StateNodeReader for ProposedTree<'_> {
+    fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
+        match self.update.nodes().get(hash) {
+            Some(bytes) => Ok(Some(bytes.clone())),
+            None => self.parent.read_node(hash),
+        }
+    }
+}
+
+fn delivery_depth(tree: &ProposedTree<'_>, domain: &Domain, item: &IssueOutput) -> Result<usize> {
+    let out = &item.output;
+    check_private_nov_recovery_v1(out, &item.recovery_ciphertext)?;
+    let key =
+        private_note_state_key_v1(domain.chain, &domain.signing_domain, &out.note_commitment)?;
+    let path = read_state_membership_v1(
+        tree,
+        tree.update.root(),
+        &key,
+        &out.recovery_ciphertext_digest,
+    )?
+    .context("recovery output missing or inconsistent at proposed private root")?;
+    Ok(path.len())
+}
+
 pub struct Preview {
     pub proposed_root: NodeHash,
     pub statement: NodeHash,
@@ -169,24 +199,44 @@ pub struct Preview {
     // Local-only, immutable output order. No second balance index or
     // plaintext recovery material. This is never a certified archive.
     deliveries: Box<[IssueOutput]>,
+    depths: Box<[usize]>,
     source: (NodeHash, NodeHash, u128, u128),
 }
 
 impl Preview {
-    fn new(
-        proposed_root: NodeHash,
+    fn checked(
+        tree: ProposedTree<'_>,
+        domain: &Domain,
         statement: NodeHash,
         supply: &Supply,
         deliveries: Vec<IssueOutput>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let proposed_root = tree.update.root();
+        let depths = deliveries
+            .iter()
+            .map(|item| delivery_depth(&tree, domain, item))
+            .collect::<Result<Vec<_>>>()?
+            .into_boxed_slice();
+        Ok(Self {
+            depths,
             proposed_root,
             statement,
             issued_atoms: supply.issued,
             identity_fees_atoms: supply.fees,
             deliveries: deliveries.into_boxed_slice(),
             source: (proposed_root, statement, supply.issued, supply.fees),
-        }
+        })
+    }
+
+    /// Exact membership depth at this proposed economic subroot only.
+    /// The combined finalized state can have a different path and must be read
+    /// again by the wallet. No geometry truncation or payment approval here.
+    pub fn proposed_depth_at(&self, index: usize, expected: &PrivateNovOutputV1) -> Result<usize> {
+        self.recovery_at(index, expected)?;
+        self.depths
+            .get(index)
+            .copied()
+            .context("missing proposed depth")
     }
 
     pub fn recovery_count(&self) -> usize {
@@ -490,7 +540,16 @@ impl Domain {
             })
             .collect();
         Ok((
-            Preview::new(stage.root(), statement, &supply, deliveries),
+            Preview::checked(
+                ProposedTree {
+                    parent: reader,
+                    update: &stage,
+                },
+                self,
+                statement,
+                &supply,
+                deliveries,
+            )?,
             stage,
         ))
     }
@@ -640,7 +699,16 @@ impl Domain {
         let stage = stage_state_update(reader, parent, &writes)?;
         h.update(stage.root());
         Ok((
-            Preview::new(stage.root(), h.finalize().into(), &s, deliveries),
+            Preview::checked(
+                ProposedTree {
+                    parent: reader,
+                    update: &stage,
+                },
+                self,
+                h.finalize().into(),
+                &s,
+                deliveries,
+            )?,
             stage,
         ))
     }
@@ -767,6 +835,7 @@ mod tests {
             .is_err());
         let (p, st) = d.plan_day(&t, r1, &day, &rows(8), &alloc(3), &[&[1, 3]])?;
         assert_eq!(p.recovery_count(), 1);
+        assert!(p.proposed_depth_at(0, &output(3).output)? > 0);
         assert_eq!(
             p.recovery_at(0, &output(3).output)?.recovery_ciphertext,
             [1, 3]
@@ -977,6 +1046,31 @@ mod tests {
     }
 
     #[test]
+    fn proposed_membership_requires_the_exact_native_note_and_body() -> Result<()> {
+        let t = Tree::default();
+        let d = domain();
+        let (preview, stage) =
+            d.plan(&t, empty_root(), 0, Issue::Genesis([output(1), output(2)]))?;
+        let tree = ProposedTree {
+            parent: &t,
+            update: &stage,
+        };
+        let expected = output(1);
+        let depth = delivery_depth(&tree, &d, &expected)?;
+        assert_eq!(preview.proposed_depth_at(0, &expected.output)?, depth);
+        assert!(preview.proposed_depth_at(1, &expected.output).is_err());
+        assert!(delivery_depth(&tree, &d, &output(3)).is_err());
+        let mut substituted = output(2);
+        substituted.output.note_commitment = expected.output.note_commitment;
+        // The encrypted bytes match their digest, but the digest does not
+        // belong to this commitment at the proposed root.
+        check_private_nov_recovery_v1(&substituted.output, &substituted.recovery_ciphertext)?;
+        assert!(delivery_depth(&tree, &d, &substituted).is_err());
+        assert!(delivery_depth(&tree, &Domain { chain: 2, ..d }, &expected).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn preview_recovery_rejects_relabelled_or_damaged_material() -> Result<()> {
         let mut p = domain().preview(
             &Tree::default(),
@@ -1054,6 +1148,7 @@ mod tests {
         let (p, st) = d.plan(&t, r1, 2, reward(5, 6, 3))?;
         assert_eq!(p.issued_atoms, INITIAL_SUPPLY_ATOMS + 50 * UCA_FEE_ATOMS);
         assert_eq!(p.recovery_count(), 2);
+        assert!(p.proposed_depth_at(1, &output(4).output)? > 0);
         for (index, id) in [3, 4].into_iter().enumerate() {
             let expected = output(id);
             let read = p.recovery_at(index, &expected.output)?;
