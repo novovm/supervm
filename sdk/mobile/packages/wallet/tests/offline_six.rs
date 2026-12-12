@@ -116,6 +116,7 @@ impl tree::StateNodeReader for Empty {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct OfflineParent {
     root: tree::NodeHash,
     nodes: BTreeMap<tree::NodeHash, Vec<u8>>,
@@ -322,12 +323,33 @@ fn run() -> Result<()> {
         state_path: &input_path,
     };
 
-    let payment = &witness;
-    NovPaymentProofSession::check_k13_wallet_shape(&intent, key, payment, &input)?;
-    let _approved = Zeroizing::new(public.checked_private_signing_bytes(&intent, payment)?);
+    export_vector(
+        output, &signer, &intent, &one_time, &witness, &input, &public, &fee,
+    )?;
+    review_round_trip(
+        output, initial, &signer, &payer, &recipient, &vault, &public, &intent, &witness, key, &fee,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_vector(
+    output: &Path,
+    signer: &MldsaRuntime,
+    intent: &AssetSpendIntentV3,
+    one_time: &MldsaKeyPair,
+    payment: &PrivateNovPaymentWitnessV1<'_>,
+    input: &NovWalletInputPath<'_>,
+    public: &PrivateNovPublicInputsV1,
+    fee: &PrivateNovFeePolicyV1,
+) -> Result<()> {
+    let key = one_time.public_key.as_slice().try_into()?;
+    let chain_id = public.chain_id;
+    let genesis = public.genesis;
+    NovPaymentProofSession::check_k13_wallet_shape(intent, key, payment, input)?;
+    let _approved = Zeroizing::new(public.checked_private_signing_bytes(intent, payment)?);
     fee.check_allocations(intent.amount, payment.fee_outputs)?;
     let digest = fee.digest(chain_id, &genesis, &public.effect_contract)?;
-    let signed = private_nov_k13::statement(&public, &digest, key)?;
+    let signed = private_nov_k13::statement(public, &digest, key)?;
     let sig = signer.sign(
         key,
         &one_time.expanded_secret_key,
@@ -380,7 +402,7 @@ fn run() -> Result<()> {
     payload.extend(private_nov_k13::FRAME);
     payload.extend(1u64.to_le_bytes());
     payload.extend(statement);
-    payload.extend(private_nov_k13::public_bytes(&public)?);
+    payload.extend(private_nov_k13::public_bytes(public)?);
     payload.extend(fee.vault);
     payload.extend(fee.rate_bps.to_be_bytes());
     payload.push(u8::from(fee.round_up));
@@ -398,8 +420,236 @@ fn run() -> Result<()> {
     fs::File::create_new(output.join("header.bin"))?.write_all(&payload[..547])?;
     fs::File::create_new(output.join("six.frame"))?.write_all(&payload)?;
     println!(
-        "offline_vector=true path_depth=6 frame_bytes={} outputs=3",
+        "offline_vector=true path_depth={} frame_bytes={} outputs=3",
+        input.state_path.len(),
         payload.len()
     );
+    Ok(())
+}
+
+// Arithmetic + state-tree qualification only. No execution approval, published
+// root, node RPC, controller secret export, or consensus receipt.
+#[allow(clippy::too_many_arguments)]
+fn review_round_trip(
+    output: &Path,
+    initial: OfflineParent,
+    signer: &MldsaRuntime,
+    payer: &Wallet,
+    recipient: &Wallet,
+    vault: &Wallet,
+    public: &PrivateNovPublicInputsV1,
+    intent: &AssetSpendIntentV3,
+    payment: &PrivateNovPaymentWitnessV1<'_>,
+    one_time: &[u8],
+    fee: &PrivateNovFeePolicyV1,
+) -> Result<()> {
+    use novovm_protocol::private_nov::{
+        independent::Parent, private_nullifier_state_key_v1, PRIVATE_NOV_SPEND_CONTEXT_V1,
+    };
+    let chain = public.chain_id;
+    let genesis = public.genesis;
+    let step = |mut state: OfflineParent,
+                owner: &Wallet,
+                tx: &PrivateNovPublicInputsV1,
+                intent: &AssetSpendIntentV3,
+                witness: &PrivateNovPaymentWitnessV1<'_>,
+                key: &[u8]|
+     -> Result<OfflineParent> {
+        let parent = Parent {
+            chain_id: chain,
+            genesis,
+            height: tx.anchor_height,
+            block_hash: tx.anchor_block_hash,
+            root: state.root,
+            effect_contract: public.effect_contract,
+            controller_account: owner.account.as_bytes().try_into()?,
+            active_controller: Some((owner.reference, 1)),
+            fee,
+        };
+        let (_, message) = parent.review_statement::<anyhow::Error, _>(
+            tx,
+            intent,
+            witness,
+            key,
+            Zeroizing::new,
+            |root, k| tree::read_state_value(&state, *root, k),
+        )?;
+        let sig = owner.sign(signer, &message, PRIVATE_NOV_SPEND_CONTEXT_V1)?;
+        signer.verify(
+            &owner.controller.public_key,
+            &message,
+            PRIVATE_NOV_SPEND_CONTEXT_V1,
+            &sig,
+        )?;
+        ensure!(signer
+            .verify(
+                &vault.controller.public_key,
+                &message,
+                PRIVATE_NOV_SPEND_CONTEXT_V1,
+                &sig
+            )
+            .is_err());
+        let spent = private_nullifier_state_key_v1(chain, &genesis, &tx.nullifiers[0])?;
+        let mut effects = vec![tree::StateChange::Put {
+            key: spent.clone(),
+            value: vec![1],
+        }];
+        for out in &tx.outputs {
+            effects.push(tree::StateChange::Put {
+                key: private_note_state_key_v1(chain, &genesis, &out.note_commitment)?,
+                value: out.recovery_ciphertext_digest.to_vec(),
+            });
+        }
+        let update = tree::stage_state_update(&state, state.root, &effects)?;
+        state.nodes.extend(update.nodes().clone());
+        state.root = update.root();
+        let encoded = postcard::to_allocvec(&state)?;
+        drop(state);
+        let reopened: OfflineParent = postcard::from_bytes(&encoded)?;
+        ensure!(
+            tree::read_state_value(&reopened, reopened.root, &spent)?.as_deref() == Some(&[1][..])
+        );
+        for out in &tx.outputs {
+            let k = private_note_state_key_v1(chain, &genesis, &out.note_commitment)?;
+            path(&reopened, &k, &out.recovery_ciphertext_digest)?;
+        }
+        // Re-anchor the same spend so rejection cannot be due just to an old root.
+        let replay = PrivateNovPublicInputsV1 {
+            chain_id: chain,
+            genesis,
+            anchor_height: tx.anchor_height,
+            anchor_block_hash: tx.anchor_block_hash,
+            anchor_state_root: reopened.root,
+            effect_contract: tx.effect_contract,
+            nullifiers: tx.nullifiers.clone(),
+            outputs: tx.outputs.clone(),
+        };
+        let replay_parent = Parent {
+            root: reopened.root,
+            ..parent
+        };
+        let failure = replay_parent
+            .review_statement::<anyhow::Error, _>(
+                &replay,
+                intent,
+                witness,
+                key,
+                Zeroizing::new,
+                |root, k| tree::read_state_value(&reopened, *root, k),
+            )
+            .err()
+            .context("replay accepted")?;
+        ensure!(matches!(
+            failure.downcast_ref::<novovm_protocol::private_nov::PrivateNovInputError>(),
+            Some(novovm_protocol::private_nov::PrivateNovInputError::Nullifier)
+        ));
+
+        Ok(reopened)
+    };
+    let state = step(initial, payer, public, intent, payment, one_time)?;
+    let incoming = &payment.produced[0];
+    let mut opening = novovm_wallet::recover_private_note(
+        chain,
+        &genesis,
+        &recipient.account,
+        &recipient.viewing,
+        &incoming.output,
+        incoming.recovery_ciphertext,
+    )?;
+    let spend = recipient
+        .viewing
+        .nullifier_key(chain, &genesis, &recipient.account)?;
+    let send = payer.prepare_note(signer, chain, &genesis, 50)?;
+    let change = recipient.prepare_note(signer, chain, &genesis, 49)?;
+    let charge = vault.prepare_note(signer, chain, &genesis, 1)?;
+    let tx = PrivateNovPublicInputsV1 {
+        chain_id: chain,
+        genesis,
+        anchor_height: 5,
+        anchor_block_hash: Sha256::digest(b"offline next parent").into(),
+        anchor_state_root: state.root,
+        effect_contract: public.effect_contract,
+        nullifiers: vec![private_nov_note_nullifier_v1(
+            chain,
+            &genesis,
+            &incoming.output,
+            &spend,
+        )],
+        outputs: vec![send.output, change.output, charge.output],
+    };
+    let next = AssetSpendIntentV3 {
+        authority: AssetSpendAuthorityV3::Controller,
+        chain_id: chain,
+        genesis,
+        payer: recipient.account.as_bytes().to_vec(),
+        authorization_epoch: 1,
+        spend_key_ref: recipient.reference,
+        recipient: payer.account.as_bytes().to_vec(),
+        asset: NATIVE_NOV_ASSET,
+        amount: 50,
+        max_fee: 1,
+        nonce: 1,
+        not_before_height: 6,
+        expires_at_height: 8,
+        authority_update: None,
+        recipient_creation: None,
+    };
+    let witness = PrivateNovPaymentWitnessV1 {
+        consumed: &[PrivateNovNoteWitnessV1 {
+            opening: &opening,
+            output: incoming.output,
+            recovery_ciphertext: incoming.recovery_ciphertext,
+        }],
+        input_nullifier_keys: &[&spend],
+        produced: &[send.witness(), change.witness(), charge.witness()],
+        recipient_index: 0,
+        fee_outputs: &[PrivateNovFeeOutputV1 {
+            index: 2,
+            recipient: &vault.account,
+            amount: 1,
+        }],
+    };
+    let signing = signer.generate_keypair()?;
+    let note_key = private_note_state_key_v1(chain, &genesis, &incoming.output.note_commitment)?;
+    let branches = path(
+        &state,
+        &note_key,
+        &incoming.output.recovery_ciphertext_digest,
+    )?;
+    // Keep full membership even when the resulting tree exceeds this proof suite.
+    let input_path = branches.into_iter().rev().map(Some).collect::<Vec<_>>();
+    let seed = recipient.viewing.protected_seed();
+    let input = NovWalletInputPath {
+        nullifier_seed: &seed,
+        state_path: &input_path,
+    };
+    let end = step(state, recipient, &tx, &next, &witness, &signing.public_key)?;
+    use zeroize::Zeroize;
+    if input_path.len() <= usize::from(MAX_PATH_DEPTH) {
+        export_vector(
+            &output.join("respend"),
+            signer,
+            &next,
+            &signing,
+            &witness,
+            &input,
+            &tx,
+            fee,
+        )?;
+    } else {
+        println!(
+            "respend_export=unsupported_depth actual={}",
+            input_path.len()
+        );
+    }
+    opening.blinding.zeroize();
+    opening.amount.zeroize();
+    ensure!(tree::read_state_value(
+        &end,
+        end.root,
+        &private_nullifier_state_key_v1(chain, &genesis, &public.nullifiers[0])?
+    )?
+    .is_some());
+    println!("offline_state_steps=2 local_reopens=2 rejected_replays=2 consensus=false");
     Ok(())
 }

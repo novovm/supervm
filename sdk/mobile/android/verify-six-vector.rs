@@ -25,13 +25,22 @@ fn main() -> Result<()> {
 fn check() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [mode, dll, params, dir] = args.as_slice() else {
-        anyhow::bail!("expected assemble|read DLL PARAMS VECTOR_DIR")
+        anyhow::bail!("expected assemble|read|assemble-respend|read-respend DLL PARAMS VECTOR_DIR")
     };
     ensure!(k::SIX_RESEARCH && SIX_SUITE == k::SPEND_CONTEXT);
     let dir = Path::new(dir);
     let header = fs::read(dir.join("header.bin"))?;
-    let read = mode == "read";
-    ensure!(read || mode == "assemble");
+    let (read, height, anchor) = match mode.to_str() {
+        Some("read" | "assemble") => (
+            mode == "read",
+            4,
+            b"NOV offline wallet qualification pre-grant".as_slice(),
+        ),
+        Some("read-respend" | "assemble-respend") => {
+            (mode == "read-respend", 5, b"offline next parent".as_slice())
+        }
+        _ => anyhow::bail!("unknown offline operation"),
+    };
     ensure!(header.len() == 547 && header.starts_with(b"AONK1306"));
     let bytes = &header[112..480];
     let policy: &[u8; 67] = header[480..].try_into()?;
@@ -39,8 +48,8 @@ fn check() -> Result<()> {
     let public = PrivateNovPublicInputsV1 {
         chain_id: 0x5553413332544553,
         genesis,
-        anchor_height: 4,
-        anchor_block_hash: Sha256::digest(b"NOV offline wallet qualification pre-grant").into(),
+        anchor_height: height,
+        anchor_block_hash: Sha256::digest(anchor).into(),
         anchor_state_root: bytes[80..112].try_into()?,
         effect_contract: Sha256::digest(b"NOV offline wallet qualification fee profile").into(),
         nullifiers: vec![bytes[144..176].try_into()?],
