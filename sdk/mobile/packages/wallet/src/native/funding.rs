@@ -279,9 +279,100 @@ pub fn recover_k13_inputs(
     Ok(result)
 }
 
+/// One untrusted encrypted delivery. Use payment slots or detached native outputs;
+/// the caller supplies only material already available in its local wallet.
+pub struct LocalRecoveryBody<'a> {
+    pub output: novovm_protocol::private_nov::PrivateNovOutputV1,
+    pub ciphertext: &'a [u8],
+}
+
+/// Local diagnostics for the explicitly selected deliveries only. No account,
+/// commitment, amount, nullifier, state hash or secret path belongs in telemetry.
+#[derive(Default)]
+pub struct RecoveryDepths {
+    pub certified_height: u64,
+    pub by_depth: std::collections::BTreeMap<usize, usize>,
+    pub fits_current_geometry: usize,
+}
+
+impl RecoveryDepths {
+    fn record(&mut self, depth: usize, fits: bool) {
+        *self.by_depth.entry(depth).or_default() += 1;
+        self.fits_current_geometry += usize::from(fits);
+    }
+}
+
+/// Re-open each supplied output under one verified local UCA32 account and head.
+/// Fail the entire read on any stale, missing, spent or repeated delivery. Never
+/// equate an error with zero funds. Excess path depth remains visible in the
+/// histogram; this read neither truncates a branch nor grants permission to pay.
+pub fn diagnose_recovery_depths(
+    resolver: &mut InstalledNovRecipientState,
+    account: &AccountId,
+    viewing: &NovNoteViewingKeyV1,
+    chain_id: u64,
+    genesis: &[u8; 32],
+    deliveries: &[LocalRecoveryBody<'_>],
+) -> Result<RecoveryDepths> {
+    use std::collections::BTreeSet;
+    ensure!(!deliveries.is_empty(), "no local recovery bodies supplied");
+    let mut stats = RecoveryDepths::default();
+    let mut head = None;
+    let mut commitments = BTreeSet::new();
+    let mut nullifiers = BTreeSet::new();
+    for body in deliveries {
+        ensure!(
+            commitments.insert(body.output.note_commitment),
+            "repeated local output"
+        );
+        let recovered = recover_native_output(
+            resolver,
+            account,
+            viewing,
+            chain_id,
+            genesis,
+            body.output,
+            body.ciphertext,
+        )?;
+        let at = &recovered.authority;
+        let observed = (
+            at.height,
+            at.block_hash,
+            at.state_root,
+            at.authorization_epoch,
+            at.management_key_ref,
+        );
+        ensure!(
+            *head.get_or_insert(observed) == observed,
+            "certified head changed during diagnostics"
+        );
+        ensure!(
+            nullifiers.insert(recovered.nullifier),
+            "repeated local nullifier"
+        );
+        stats.certified_height = at.height;
+        stats.record(recovered.path_depth, recovered.fits_uca32_input());
+    }
+    Ok(stats)
+}
+
 #[cfg(test)]
 mod tests {
     use super::validate_slots;
+
+    #[test]
+    fn diagnostics_keep_full_depth_and_separate_geometry_counts() {
+        let mut stats = super::RecoveryDepths::default();
+        stats.record(5, true);
+        stats.record(5, false);
+        stats.record(6, false);
+        stats.record(256, false);
+        assert_eq!(stats.fits_current_geometry, 1);
+        assert_eq!(
+            stats.by_depth.into_iter().collect::<Vec<_>>(),
+            [(5, 2), (6, 1), (256, 1)]
+        );
+    }
 
     #[test]
     fn local_slot_selection_is_bounded_unique_and_nonempty() {
