@@ -371,8 +371,13 @@ fn remember_direct(config: &ClientConfigV1, device: &[u8], addr: SocketAddr) {
     let Some(path) = direct_hint_path(config, device) else {
         return;
     };
-    if direct_hint(&path) == Some(addr) {
-        return;
+    if let Some(current) = direct_hint(&path) {
+        if current == addr {
+            return;
+        }
+        // One prior endpoint, scoped to the same UCA, device and server pin.
+        // This is a dial hint only. Never restore credentials or replay IPC.
+        save_hint(path.with_extension("previous"), current.to_string().as_bytes());
     }
     save_hint(path, addr.to_string().as_bytes());
 }
@@ -437,7 +442,9 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             config,
             identity.clone(),
             addr,
-            Duration::from_secs(3),
+            // Start directory lookup sooner on a silent cached address.
+            // A challenged handshake retains its full lifetime below.
+            Duration::from_millis(1200),
         )
         .await
         {
@@ -486,12 +493,17 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         discovery.validate_service_routes(&record).ok()?;
                         Some(record)
                     });
+                    let retry_addr = cached.map(|last| {
+                        direct_hint_path(&config, identity.public_key())
+                            .and_then(|p| direct_hint(&p.with_extension("previous")))
+                            .unwrap_or(last)
+                    });
                     let record = if let Some(record) = prior {
                         eprintln!("route-ms signed-cache={}", started.elapsed().as_millis());
                         record
                     } else {
                         let lookup = discovery.lookup(scope, &identity, &config.server_key);
-                        let record = if let Some(addr) = cached {
+                        let record = if let Some(addr) = retry_addr {
                             // The owner may resume on its last address before a fresh
                             // locator propagates. Race only transport work, never login
                             // or application IPC. Stop a silent probe on fresh discovery.
@@ -513,6 +525,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                 Ok(mut client) => {
                                     drop(lookup);
                                     client.login(&config, config.uca.as_ref().context("cached route requires UCA")?, &identity).await?;
+                                    remember_direct(&config, identity.public_key(), addr);
                                     eprintln!("route-ms recovered-during-discovery={}", started.elapsed().as_millis());
                                     eprintln!("ASAS B transport selected: native-udp (cached authenticated route)");
                                     return client.serve_stdio().await;
@@ -538,7 +551,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     eprintln!("route-ms verified-record={}", started.elapsed().as_millis());
                     let native = novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)?;
                     // Use only the signed native endpoint, never infer UDP addresses from a carrier.
-                    if let Some(addr) = native.map(|route| route.address).filter(|addr| Some(*addr) != cached) {
+                    if let Some(addr) = native.map(|route| route.address).filter(|addr| Some(*addr) != cached || retry_addr != cached) {
                         eprintln!("route-ms native-probe={}", started.elapsed().as_millis());
                         if let Some(mut client) = ClientOwnerV1::try_discovered_native(&config, &identity, addr).await? {
                             ensure!(wall_ms()? < record.expires_at_ms, "ASAS locator expired before native login");
@@ -730,7 +743,7 @@ impl ClientOwnerV1<'static> {
         socket.set_nonblocking(true)?;
         let readiness = tokio::net::UdpSocket::from_std(socket.try_clone()?)?;
         let first_offer = Instant::now();
-        let lifetime = if config.discovery.is_some() && config.carrier_fallback {
+        let lifetime = if config.discovery.is_some() {
             budget.max(Duration::from_secs(10))
         } else {
             budget
@@ -745,6 +758,7 @@ impl ClientOwnerV1<'static> {
             NativeHandshakeBudget {
                 lifetime,
                 retry: (budget / 5)
+                    .max((lifetime / 5).min(Duration::from_millis(600)))
                     .min(Duration::from_millis(800))
                     .max(Duration::from_millis(1)),
             },
@@ -1131,6 +1145,15 @@ mod tests {
             remember_direct(&config, &[1], addr);
             assert_eq!(direct_hint(&path), Some(addr));
         }
+        let previous = path.with_extension("previous");
+        let old = SocketAddr::from(([127, 0, 0, 1], 4555));
+        let latest = SocketAddr::from(([127, 0, 0, 1], 4556));
+        remember_direct(&config, &[1], latest);
+        assert_eq!(direct_hint(&previous), Some(old));
+        remember_direct(&config, &[1], old);
+        assert_eq!(direct_hint(&path), Some(old));
+        assert_eq!(direct_hint(&previous), Some(latest));
+        std::fs::remove_file(previous)?;
         std::fs::remove_file(path)?;
         std::fs::remove_dir(dir)?;
         assert!(
