@@ -1318,7 +1318,7 @@ impl ProductRelaySessionManagerV1 {
     pub async fn expire_stale_sessions(&self, now_ms: u64) -> usize {
         let mut state = self.state.write().await;
         let expired = prune_stale_sessions_locked_v1(&mut state, &self.config, now_ms);
-        prune_expired_offline_v1(&mut state, &self.config, now_ms);
+        prune_expired_offline_v1(&mut state, &self.config, Some(now_ms));
         prune_inactive_source_budgets_v1(&mut state, &self.config, now_ms);
         expired
     }
@@ -1331,6 +1331,9 @@ impl ProductRelaySessionManagerV1 {
         self.accepting.store(false, Ordering::Release);
         let mut state = self.state.write().await;
         state.sessions.clear();
+        // There is no next maintenance tick. Release dead live routes and
+        // cancel their waiters, leaving unrelated mailbox TTLs untouched.
+        prune_expired_offline_v1(&mut state, &self.config, None);
         snapshot_v1(&state, &self.config, false)
     }
 
@@ -2044,7 +2047,7 @@ fn drain_offline_queue_into_session_v1(
     control_sender: &mpsc::Sender<RelayActiveQueueItemV1<EncodedDeliveryV1>>,
     session_accounting: &Arc<RelayActiveQueueAccountingV1>,
 ) -> u64 {
-    prune_expired_offline_peer_v1(state, config, peer_id, now_ms);
+    prune_expired_offline_peer_v1(state, config, peer_id, Some(now_ms));
     let mut drained = 0u64;
     let mut remaining_queue = VecDeque::new();
     if let Some(mut queued) = state.offline_queues.remove(peer_id) {
@@ -2140,7 +2143,7 @@ fn decrement_queue_usage_entry_v1(
 fn prune_expired_offline_v1(
     state: &mut RelayRuntimeStateV1,
     config: &ProductRelayRuntimeConfigV1,
-    now_ms: u64,
+    now_ms: Option<u64>,
 ) {
     state.counters.offline_full_sweep_total =
         state.counters.offline_full_sweep_total.saturating_add(1);
@@ -2154,7 +2157,7 @@ fn prune_expired_offline_peer_v1(
     state: &mut RelayRuntimeStateV1,
     config: &ProductRelayRuntimeConfigV1,
     peer_id: &str,
-    now_ms: u64,
+    now_ms: Option<u64>,
 ) {
     let Some(mut queue) = state.offline_queues.remove(peer_id) else {
         return;
@@ -2166,9 +2169,13 @@ fn prune_expired_offline_peer_v1(
             RelayOfflineMessageV1::Control(frame) => frame
                 .1
                 .as_ref()
-                .is_some_and(|r| !r.current() || now_ms >= r.offer_expiry),
+                .is_some_and(|r| !r.current() || now_ms.is_some_and(|now| now >= r.offer_expiry)),
         };
-        if stale || now_ms.saturating_sub(item.received_at_ms) > config.offline_queue_ttl_ms {
+        if stale
+            || now_ms.is_some_and(|now| {
+                now.saturating_sub(item.received_at_ms) > config.offline_queue_ttl_ms
+            })
+        {
             release_offline_usage_v1(
                 state,
                 &item.source_peer_id,
@@ -4511,6 +4518,52 @@ mod tests {
         assert!(fresh.try_recv().is_err());
         let s = manager.snapshot().await;
         assert_eq!((s.queued_frame_count, s.queued_bytes), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_live_queue_but_keeps_unrelated_deposit() {
+        let relay = TransportIdentity::from_bytes(&[70; 32]);
+        let a = TransportIdentity::from_bytes(&[71; 32]);
+        let b = TransportIdentity::from_bytes(&[72; 32]);
+        let manager = ProductRelaySessionManagerV1::new(Default::default()).unwrap();
+        let id = peer_id_from_mldsa65_public_key_v1(b.public_key());
+        let t = 1000;
+        let (ra, _ia) = manager
+            .register_authenticated_session(authenticate_to_relay(&a, &relay, t), t)
+            .await
+            .unwrap();
+        let sender = NodeHandshakeInitiatorV1::start(&a, id.clone(), t + 1, 5000).unwrap();
+        assert_eq!(
+            manager
+                .forward_peer_handshake(
+                    &ra.peer_id,
+                    ra.session_id,
+                    &id,
+                    RelayPeerHandshakeV1::Offer(sender.offer().clone()),
+                    t + 1
+                )
+                .await
+                .disposition,
+            RelayForwardDispositionV1::QueuedTargetOffline
+        );
+
+        assert_eq!(
+            manager
+                .forward_opaque(
+                    &ra.peer_id,
+                    ra.session_id,
+                    opaque_envelope(&ra.peer_id, &id, 1, 16),
+                    t + 2
+                )
+                .await
+                .disposition,
+            RelayForwardDispositionV1::QueuedTargetOffline
+        );
+        assert_eq!(manager.snapshot().await.offline_queued_frame_count, 2);
+        let shutdown = manager.finish_graceful_shutdown().await;
+        assert_eq!(shutdown.offline_queued_frame_count, 1);
+        assert_eq!(shutdown.expired_queued_frame_total, 1);
+        assert!(shutdown.offline_queued_bytes > 0);
     }
 
     #[tokio::test]
