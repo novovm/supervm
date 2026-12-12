@@ -201,7 +201,7 @@ impl<'a> RecoveryPoll<'a> {
     pub(super) fn maintain(
         &mut self,
         seeds: &mut [Seed<'a>],
-        scope: &'a IrohScopeV1,
+        scope: Option<&'a IrohScopeV1>,
         identity: &TransportIdentity,
         pins: Pins,
         failures: &Arc<NetworkFailures>,
@@ -264,6 +264,7 @@ impl<'a> RecoveryPoll<'a> {
         if count > 0 {
             self.turn = (self.turn + 1) % count;
         }
+        let Some(scope) = scope else { return };
         for seed in seeds {
             let Ok(Some(candidate)) = seed.dial_candidate(wall) else {
                 continue;

@@ -12,6 +12,9 @@ use tokio::sync::watch;
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::native_pipeline::service) struct Config {
+    /// Explicit transport policy. Never silently downgrade an Iroh bind or custody error.
+    #[serde(default)]
+    pub(super) disable_iroh: bool,
     /// Independently provisioned protected TLS endpoint identity.
     pub(super) identity_file: PathBuf,
     relays: Vec<ProductRelayClientConfigV1>,

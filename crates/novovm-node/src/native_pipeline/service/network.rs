@@ -208,7 +208,15 @@ impl Config {
                     == config.discovery_seeds.len(),
             "duplicate NOVONET locator source"
         );
-        config.carrier()?;
+        if config.iroh_enabled() {
+            config.carrier()?;
+        } else {
+            ensure!(
+                !config.publish_public_read_provider && !config.relay_forwarding
+                    && config.probe_control_file.is_none(),
+                "Iroh forwarding, public read advertising and hop diagnostics require Iroh"
+            );
+        }
         ensure!(
             config.probe_control_file.as_ref().is_none_or(|path| path
                 != &config.public_record_file
@@ -269,6 +277,10 @@ impl Config {
             "UCA locator requires the economic genesis, an identity number and discovery sources"
         );
         Ok(Some(position))
+    }
+
+    fn iroh_enabled(&self) -> bool {
+        !self.native_tls_relay.as_ref().is_some_and(|tls| tls.disable_iroh)
     }
 
     fn carrier(&self) -> Result<IrohConfigV1> {
@@ -790,7 +802,8 @@ impl Driver {
             },
             probe_control: self.probe_control.as_ref().map(|control| control.report_snapshot()),
             diagnostic_relay: self.diagnostic.try_lock().ok().map(|s| s.report_snapshot()),
-            peer_discovery_rpc: self.config.discovery,
+            iroh_enabled: self.config.iroh_enabled(),
+            peer_discovery_rpc: self.config.discovery && self.config.iroh_enabled(),
             connection_failures: self.failures.count.load(Ordering::Relaxed),
             failure_details: self.failures.report_snapshot(),
             carrier_observation: self.failures.carrier.report_snapshot(),
@@ -870,6 +883,16 @@ async fn run(
     uca_finality: tokio::sync::watch::Receiver<Option<(u64, [u8; 32])>>,
     recovery: Option<discovery::RecoveryDirectory>,
 ) -> Result<()> {
+    if !config.iroh_enabled() {
+        // Do not bind, generate Iroh custody, publish fictitious coordinates or
+        // construct an alternate network loop. TLS admission owns both UCA watches.
+        let (_, relay_checked) = tokio::sync::watch::channel(None);
+        return serve(
+            None, resources, &config, &identity, &keys, pins, &views, &connected,
+            &queries, &stop, &failures, observer, diagnostic, query_address,
+            uca_finality, relay_checked, recovery,
+        ).await;
+    }
     let check_stop = stop.clone();
     let mut carrier = config
         .carrier()?
@@ -926,7 +949,8 @@ async fn run(
                     tokio::select! {
                         result = authorization => result,
                         result = serve(
-                        scope,
+                        Some(scope),
+                        resources,
                         &config,
                         &identity,
                         &keys,
@@ -1043,7 +1067,8 @@ fn publication_endpoint(
 
 #[allow(clippy::too_many_arguments)]
 async fn serve<'a>(
-    scope: &'a IrohScopeV1,
+    scope: Option<&'a IrohScopeV1>,
+    resources: Arc<ServiceConcurrencyV1>,
     config: &Config,
     identity: &TransportIdentity,
     keys: &[Vec<u8>],
@@ -1066,9 +1091,7 @@ async fn serve<'a>(
     let isolated_peer = std::env::var_os("NOVOVM_QUERY_COPY_ISOLATED_IROH_PEER")
         .map(|value| value.to_string_lossy().parse::<std::net::Ipv4Addr>())
         .transpose()?;
-    let resources = scope
-        .service_concurrency()
-        .context("native Carrier resource owner missing")?;
+
     let local_uca = config.publication_uca(pins.2)?
         .filter(|_| pins.2 == super::config::phone_recovery_genesis_protocol_commitment());
     let tls = config
@@ -1117,7 +1140,7 @@ async fn serve<'a>(
     let renewal = native_locator_renewal(pins.2, public_read_kind.is_some());
     let mut discovery = config
         .discovery
-        .then(|| Discovery::new(scope, config, identity, keys, pins, failures.clone()))
+        .then(|| Discovery::with_owner(scope, resources.clone(), config, identity, keys, pins, failures.clone()))
         .transpose()?;
     if let (Some(discovery), Some(recovery)) = (&mut discovery, recovery) {
         discovery.enable_recovery(
@@ -1149,9 +1172,10 @@ async fn serve<'a>(
     let mut native_interfaces = Vec::new();
     let mut native_scan = None;
     let mut native_scan_at = refresh;
-    let mut local_address = scope.service_address()?;
-    let mut address_changed = Box::pin(scope.service_address_changed(&local_address));
-    let mut accepting = Box::pin(scope.accept_inbound());
+    let mut local_address = scope.map(|s| s.service_address()).transpose()?;
+    let mut address_changed = scope.zip(local_address.as_ref())
+        .map(|(s, addr)| Box::pin(s.service_address_changed(addr)));
+    let mut accepting = scope.map(|s| Box::pin(s.accept_inbound()));
     let mut incoming: Vec<Job<'a>> = Vec::new();
     let mut diagnostic_job: Option<Job<'a>> = None;
     let mut updates = Vec::new();
@@ -1160,7 +1184,7 @@ async fn serve<'a>(
             return Ok(());
         }
         let now = Instant::now();
-        if query_address.is_some() {
+        if scope.is_some() && query_address.is_some() {
             if native_scan.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
                 native_interfaces = native_scan.take().expect("completed native address scan").await?;
                 refresh = now;
@@ -1197,7 +1221,7 @@ async fn serve<'a>(
                     publish_at = now;
                 }
             }
-            if now >= publish_at {
+            if let Some(scope) = scope.filter(|_| now >= publish_at) {
                 let route = IrohServiceEndpointV1 {
                     instance,
                     address: if public_read_kind.is_some() {
@@ -1332,7 +1356,7 @@ async fn serve<'a>(
             }
             refresh = now + Duration::from_secs(1);
         }
-        if diagnostic_job.is_none() {
+        if let Some(scope) = scope.filter(|_| diagnostic_job.is_none()) {
             if let Some(request) = diagnostic::take_request(&diagnostic) {
                 diagnostic_job = Some(Box::pin(diagnostic::outgoing(
                     scope,
@@ -1373,6 +1397,7 @@ async fn serve<'a>(
                 }
                 continue;
             }
+            let Some(scope) = scope else { continue };
             if jobs[peer].is_none()
                 && (snapshot[peer].fallback || snapshot[peer].bound)
                 && pools[peer].select(wall_ms()?).is_some()
@@ -1522,6 +1547,9 @@ async fn serve<'a>(
             if let Some(discovery) = &mut discovery {
                 updates.extend(discovery.poll(cx));
             }
+            let Some((scope, accepting)) = scope.zip(accepting.as_mut()) else {
+                return Poll::Ready(());
+            };
             match accepting.as_mut().poll(cx) {
                 Poll::Ready(Ok(stream)) => {
                     #[cfg(not(test))]
@@ -1558,25 +1586,29 @@ async fn serve<'a>(
                             }),
                         )));
                     }
-                    accepting = Box::pin(scope.accept_inbound());
+                    *accepting = Box::pin(scope.accept_inbound());
                 }
                 Poll::Ready(Err(error)) => {
                     failures.record("carrier_accept", None, &error);
-                    accepting = Box::pin(scope.accept_inbound());
+                    *accepting = Box::pin(scope.accept_inbound());
                 }
                 Poll::Pending => {}
             }
             Poll::Ready(())
         })
         .await;
+        let Some(scope) = scope else {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            continue;
+        };
         let changed = tokio::select! {
-            update = &mut address_changed => Some(update?),
+            update = address_changed.as_mut().context("missing address watcher")? => Some(update?),
             _ = tokio::time::sleep(Duration::from_millis(1)) => None,
         };
         if let Some(update) = changed {
             drop(address_changed);
-            local_address = update;
-            address_changed = Box::pin(scope.service_address_changed(&local_address));
+            local_address = Some(update);
+            address_changed = local_address.as_ref().map(|addr| Box::pin(scope.service_address_changed(addr)));
             // The same owner renews signed coordinates without leaving active
             // streams or waiting for its normal lease refresh.
             refresh = Instant::now();

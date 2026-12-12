@@ -169,7 +169,8 @@ enum Exchange {
 }
 
 pub(super) struct Discovery<'a> {
-    scope: &'a IrohScopeV1,
+    scope: Option<&'a IrohScopeV1>,
+    resources: Arc<ServiceConcurrencyV1>,
     identity: TransportIdentity,
     keys: Vec<Vec<u8>>,
     pins: Pins,
@@ -187,8 +188,22 @@ pub(super) struct Discovery<'a> {
     recovery: Option<recovery::RecoveryPoll<'a>>,
 }
 impl<'a> Discovery<'a> {
+    #[cfg(test)]
     pub(super) fn new(
         scope: &'a IrohScopeV1,
+        config: &Config,
+        identity: &TransportIdentity,
+        keys: &[Vec<u8>],
+        pins: Pins,
+        failures: Arc<NetworkFailures>,
+    ) -> Result<Self> {
+        let resources = scope.service_concurrency().unwrap_or_else(ServiceConcurrencyV1::from_host);
+        Self::with_owner(Some(scope), resources, config, identity, keys, pins, failures)
+    }
+
+    pub(super) fn with_owner(
+        scope: Option<&'a IrohScopeV1>,
+        resources: Arc<ServiceConcurrencyV1>,
         config: &Config,
         identity: &TransportIdentity,
         keys: &[Vec<u8>],
@@ -214,8 +229,8 @@ impl<'a> Discovery<'a> {
                     == cached.len(),
             "bounded unique discovery bootstrap checkpoint"
         );
-        let resources = scope.service_concurrency().unwrap_or_else(ServiceConcurrencyV1::from_host);
         Ok(Self {
+            resources: resources.clone(),
             scope,
             identity: identity.clone(),
             keys: keys.to_vec(),
@@ -276,7 +291,7 @@ impl<'a> Discovery<'a> {
         self.store = Arc::new(Mutex::new(RendezvousStoreV1::with_service_resources(
             rand::random(),
             now + Duration::from_secs(120),
-            self.scope.service_concurrency().unwrap_or_else(ServiceConcurrencyV1::from_host),
+            self.resources.clone(),
         )?));
         self.rotate_at = now + Duration::from_secs(100);
         self.local = None;
@@ -474,7 +489,7 @@ impl<'a> Discovery<'a> {
                 &mut self.seeds, self.scope, &self.identity, self.pins, &self.failures, now, wall,
             );
         }
-        let Some(local) = self.local.clone() else {
+        let Some((scope, local)) = self.scope.zip(self.local.clone()) else {
             return Ok(Vec::new());
         };
         if now >= self.publish_at {
@@ -528,7 +543,7 @@ impl<'a> Discovery<'a> {
                     if let Some(candidate) = seed.dial_candidate(wall)? {
                         seed.uca_sequence = Some(publication.sequence);
                         seed.uca_job = Some(Box::pin(query(
-                            self.scope,
+                            scope,
                             self.identity.clone(),
                             candidate,
                             self.pins,
@@ -600,7 +615,7 @@ impl<'a> Discovery<'a> {
             let identity = self.identity.clone();
             let pins = self.pins;
             let own = Exchange::Publisher(local.clone());
-            let scope = self.scope;
+
             let count = self.keys.len().min(28);
             let lookups = (0..count)
                 .map(|i| self.keys[(self.lookup_turn + i) % self.keys.len()].clone())
