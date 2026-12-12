@@ -956,3 +956,46 @@ async fn actual_tls_finish_drops_io_then_both_workers_drain_done_before_success(
     }
     assert_eq!(OWNERS.load(Ordering::Acquire), 0);
 }
+
+#[tokio::test]
+async fn measured_forward_times_cover_verified_continuous_stream() {
+    let _serial = SERIAL.lock().await;
+    let fixture = RelayFixture::start();
+    let (mut left, mut right, workers) = pair(
+        &fixture,
+        Instant::now() + Duration::from_secs(45),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+    let payload: Vec<_> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let mut received = Vec::new();
+    let start = Instant::now();
+    tokio::try_join!(
+        async {
+            left.write_all(&payload).await?;
+            left.shutdown().await
+        },
+        right.read_to_end(&mut received)
+    )
+    .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(payload, received);
+    right.shutdown().await.unwrap();
+    let mut reply = Vec::new();
+    left.read_to_end(&mut reply).await.unwrap();
+    drop((left, right));
+    let meter = workers.0[0].clone();
+    workers.completed().await;
+    let stats = meter.try_forward_metrics().unwrap();
+    assert!(stats.accepted_frames >= (payload.len() / RELAY_BYTE_STREAM_CHUNK_BYTES_V1) as u64);
+    assert!(stats.max_forward_time > Duration::ZERO);
+    assert_eq!(
+        meter.try_write_progress().unwrap().confirmed,
+        payload.len() as u64
+    );
+    eprintln!(
+        "verified={} elapsed={elapsed:?} mean_forward={:?} {stats:?}",
+        received.len(),
+        stats.total_forward_time / stats.accepted_frames as u32
+    );
+}

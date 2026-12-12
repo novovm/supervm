@@ -25,7 +25,7 @@ pub use novovm_network::{
     duplex::{
         byte_stream::{
             RelayByteStreamCompletionV1, RelayByteStreamControlV1, RelayByteStreamV1,
-            RelayWriteProgressV1,
+            RelayForwardMetricsV1, RelayWriteProgressV1,
         },
         product_relay_client::{ProductRelayClientConfigV1, ProductRelayTlsTrustV1},
     },

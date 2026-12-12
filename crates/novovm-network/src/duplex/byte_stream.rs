@@ -13,7 +13,7 @@
 use super::{
     peer_id_from_mldsa65_public_key_v1,
     product_relay_client::{
-        pipeline::{PipelineProgress, ProductRelayPipelineV1, MAX_FORWARDS},
+        pipeline::{PipelineProgress, ProductRelayPipelineV1},
         ProductRelayClientConfigV1, ProductRelayClientControlV1, ProductRelayClientEventV1,
         ProductRelayClientV1, ProductRelayEndpointUnavailableV1, ProductRelayTlsTrustV1,
     },
@@ -44,6 +44,10 @@ use tokio::{
 pub const RELAY_BYTE_STREAM_MAX_OWNERS_V1: usize = 4;
 pub const RELAY_BYTE_STREAM_CHUNK_BYTES_V1: usize = 16 * 1024;
 pub const RELAY_BYTE_STREAM_QUEUE_BYTES_V1: usize = 64 * 1024;
+mod window;
+use window::{SendWindow, STREAM_DEPTH};
+pub use window::RelayForwardMetricsV1;
+
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_LIFETIME: Duration = Duration::from_secs(120);
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
@@ -180,6 +184,7 @@ struct State {
     outbound: VecDeque<Vec<u8>>,
     // Includes a submitted chunk until its correlated relay result is accepted.
     outbound_bytes: usize,
+    window: SendWindow,
     written: u64,
     confirmed: u64,
     flushed: u64,
@@ -304,6 +309,11 @@ pub struct RelayWriteProgressV1 {
 }
 
 impl RelayByteStreamCompletionV1 {
+    /// Forward timing is measured at the relay protocol boundary, not from echoes.
+    pub fn try_forward_metrics(&self) -> Option<RelayForwardMetricsV1> {
+        Some(self.shared.state.try_lock().ok()?.window.metrics())
+    }
+
     /// Sample existing watermarks without blocking the stream worker.
     pub fn try_write_progress(&self) -> Option<RelayWriteProgressV1> {
         let state = self.shared.state.try_lock().ok()?;
@@ -546,17 +556,20 @@ impl AsyncWrite for RelayByteStreamV1 {
                 let count = input
                     .len()
                     .min(RELAY_BYTE_STREAM_CHUNK_BYTES_V1)
-                    .min(RELAY_BYTE_STREAM_QUEUE_BYTES_V1 - state.outbound_bytes);
+                    .min(state.window.available(state.outbound_bytes));
                 if count == 0 {
                     Poll::Pending
                 } else if let Some(next) = state.written.checked_add(count as u64) {
-                    // Pack adjacent TLS writes already waiting on the worker, without a timer.
-                    if let Some(tail) = state.outbound.back_mut().filter(|tail| {
-                        tail.len() + count <= RELAY_BYTE_STREAM_CHUNK_BYTES_V1
-                    }) {
-                        tail.extend_from_slice(&input[..count]);
-                    } else {
-                        state.outbound.push_back(input[..count].to_vec());
+                    // Fill a short queued TLS prefix even if the next record
+                    // crosses a chunk boundary. Never wait for extra data.
+                    let mut rest = &input[..count];
+                    if let Some(tail) = state.outbound.back_mut() {
+                        let take = rest.len().min(RELAY_BYTE_STREAM_CHUNK_BYTES_V1 - tail.len());
+                        tail.extend_from_slice(&rest[..take]);
+                        rest = &rest[take..];
+                    }
+                    if !rest.is_empty() {
+                        state.outbound.push_back(rest.to_vec());
                     }
                     state.outbound_bytes += count;
                     state.written = next;
@@ -748,6 +761,7 @@ fn run_worker(
     let mut relay = client
         .into_pipeline()
         .map_err(|_| Failure::protocol("relay byte-stream pipeline unavailable"))?;
+    relay.use_stream_credit();
     shared.state().relay_waker = Some(relay.read_waker());
     let local = peer_id_from_mldsa65_public_key_v1(identity.public_key());
     let remote = peer_id_from_mldsa65_public_key_v1(&remote_key);
@@ -893,7 +907,7 @@ fn run_worker(
                 true
             }
             PipelineProgress::Forward { ticket, outcome } => {
-                let (_, _, accepted) =
+                let (_, matched, accepted) =
                     flights
                         .iter_mut()
                         .find(|item| item.0 == ticket)
@@ -902,6 +916,17 @@ fn run_worker(
                         ))?;
                 if *accepted || !admitted(outcome.disposition) {
                     return Err(Failure::protocol("relay byte-stream forward rejected"));
+                }
+                if let Flight::Data { bytes, .. } = matched {
+                    let mut state = shared.state();
+                    let occupied = state.outbound_bytes;
+                    state.window.observe(
+                        Instant::now(),
+                        relay.last_forward_rtt(),
+                        *bytes,
+                        occupied,
+                        matches!(outcome.disposition, RelayForwardDispositionV1::Forwarded),
+                    );
                 }
                 *accepted = true;
                 // Only the contiguous accepted prefix can advance flush or release credit.
@@ -970,7 +995,7 @@ fn run_worker(
                 pending_handshake = Some(item);
             }
         }
-        if ready.is_none() && flights.len() < MAX_FORWARDS && relay.can_submit() && !local_done {
+        if ready.is_none() && flights.len() < STREAM_DEPTH && relay.can_submit() && !local_done {
             let (bytes, closing) = {
                 let mut state = shared.state();
                 (state.outbound.pop_front(), state.shutdown_requested)

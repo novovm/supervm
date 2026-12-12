@@ -2561,6 +2561,7 @@ dependencies = [
  "iroh",
  "k256",
  "mio",
+ "netdev 0.46.3",
  "novovm-protocol",
  "novovm-storage-budget",
  "novovm-udp-batch",

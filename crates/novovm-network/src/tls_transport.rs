@@ -847,11 +847,16 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     };
     control
         .during(state, async {
-            state.io_result(
-                control,
-                io.write_all(&(bytes.len() as u32).to_be_bytes()).await,
-            )?;
-            state.io_result(control, io.write_all(bytes).await)?;
+            // Give rustls both slices at once. A separate four-byte write can
+            // consume a whole authenticated relay ticket for the length alone.
+            let prefix = (bytes.len() as u32).to_be_bytes();
+            let mut parts = [std::io::IoSlice::new(&prefix), std::io::IoSlice::new(bytes)];
+            let mut pending = &mut parts[..];
+            while !pending.is_empty() {
+                let n = state.io_result(control, io.write_vectored(pending).await)?;
+                ensure!(n != 0, "TLS carrier frame write stalled");
+                std::io::IoSlice::advance_slices(&mut pending, n);
+            }
             state.io_result(control, io.flush().await)?;
             Ok(())
         })

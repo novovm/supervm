@@ -57,6 +57,8 @@ pub(crate) struct ProductRelayPipelineV1 {
     client: ProductRelayClientV1,
     pending: BTreeMap<u64, PendingForward>,
     next_ticket: u64,
+    forward_limit: usize,
+    last_forward_rtt: Duration,
     writing: Option<WritingFrame>,
     // A control frame cannot be inserted in the middle of an existing WS frame.
     // This is at most 64 * 125 bytes, not a second application payload queue.
@@ -90,6 +92,8 @@ impl ProductRelayClientV1 {
             client: self,
             pending: BTreeMap::new(),
             next_ticket: 0,
+            forward_limit: MAX_FORWARDS,
+            last_forward_rtt: Duration::ZERO,
             writing: None,
             pongs: VecDeque::new(),
             tls_plaintext_bytes,
@@ -116,6 +120,16 @@ impl ProductRelayPipelineV1 {
         self.pending.get(&ticket).is_some_and(|item| item.deadline.is_some())
     }
 
+    // Byte streams may use the negotiated v1 delivery depth. Other pipeline
+    // users keep their existing envelope admission budget.
+    pub(crate) fn use_stream_credit(&mut self) {
+        self.forward_limit = PRODUCT_RELAY_DELIVERY_WINDOW_V1 as usize;
+    }
+
+    pub(crate) fn last_forward_rtt(&self) -> Duration {
+        self.last_forward_rtt
+    }
+
     pub(crate) fn can_submit(&self) -> bool {
         !self.closed
             && self.client.stream.sock.terminal_error.is_none()
@@ -123,7 +137,7 @@ impl ProductRelayPipelineV1 {
             && self.client.stream.sock.write_deadline.is_none()
             && self.pongs.is_empty()
             && !self.credit_due()
-            && self.pending.len() < MAX_FORWARDS
+            && self.pending.len() < self.forward_limit
     }
 
     pub(crate) fn can_submit_handshake(&self) -> bool {
@@ -409,6 +423,11 @@ impl ProductRelayPipelineV1 {
                             pending.sequence,
                             pending.wire_bytes,
                         )?;
+                        // The correlated deadline starts at full frame flush, excluding
+                        // sender queue time. This measures relay admission, not peer ACK.
+                        let start = pending.deadline.expect("checked above")
+                            - Duration::from_millis(PRODUCT_RELAY_PROTOCOL_ITEM_DEADLINE_MS_V1);
+                        self.last_forward_rtt = start.elapsed();
                         self.pending.remove(&ticket);
                         Ok(Some(PipelineProgress::Forward { ticket, outcome }))
                     }
