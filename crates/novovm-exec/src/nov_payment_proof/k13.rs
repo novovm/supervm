@@ -294,3 +294,52 @@ fn encode_path<'a>(
     }
     Ok(())
 }
+
+impl NovPaymentProofSession {
+    /// Separate local UCA32 review for the protected witness holder. The
+    /// controller key/signature come from private approval, NOT the wire.
+    /// The caller supplies a certified parent, its state reader and an
+    /// authenticated AOEM runtime. Neither a proof nor its verdict can
+    /// substitute for either signature. This does not issue an MPC receipt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn review_k13_uca32_authorizations(
+        verifier: &crate::pq_signature::MldsaRuntime,
+        parent: &novovm_protocol::private_nov::independent::Parent<'_>,
+        packet: &[u8],
+        max_packet_bytes: usize,
+        intent: &AssetSpendIntentV3,
+        controller_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        controller_signature: &[u8; MLDSA65_SIGNATURE_BYTES],
+        payment: &PrivateNovPaymentWitnessV1<'_>,
+        read: impl FnMut(&[u8; 32], &[u8]) -> Result<Option<Vec<u8>>>,
+    ) -> Result<[u8; 96]> {
+        use novovm_protocol::{
+            private_nov::PRIVATE_NOV_SPEND_CONTEXT_V1,
+            uca_spend::spend_key_ref_v1,
+        };
+        ensure!(
+            private_nov_k13::UCA32
+                && verifier.parameters() == AoemMldsaParameterSet::MlDsa65
+                && spend_key_ref_v1(controller_key)? == intent.spend_key_ref,
+            "UCA32 review requires the authorized controller and ML-DSA-65"
+        );
+        let tx = PrivateNovTransactionV1::decode(packet, max_packet_bytes)?;
+        let auth = Authorization::decode(tx.proof)?;
+        let (statement, request) = parent.review_statement::<anyhow::Error, _>(
+            &tx.public,
+            intent,
+            payment,
+            auth.public_key,
+            Zeroizing::new,
+            read,
+        )?;
+        verifier.verify(
+            controller_key,
+            &request,
+            PRIVATE_NOV_SPEND_CONTEXT_V1,
+            controller_signature,
+        )?;
+        verifier.verify(auth.public_key, &statement, SPEND_CONTEXT, auth.signature)?;
+        Ok(statement)
+    }
+}

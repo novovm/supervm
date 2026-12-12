@@ -22,14 +22,17 @@ impl Parent<'_> {
     /// Recompute the public statement from an independently authorized intent
     /// and the exact note openings. No proof verdict is an input. Read must
     /// distinguish authenticated absence from unavailable or invalid state.
-    pub fn review_statement<E: From<PrivateNovInputError>>(
+    /// The caller wraps the private authorization bytes immediately in a
+    /// zeroizing owner, including on later state-read failures.
+    pub fn review_statement<E: From<PrivateNovInputError>, M>(
         &self,
         public: &PrivateNovPublicInputsV1,
         intent: &AssetSpendIntentV3,
         payment: &PrivateNovPaymentWitnessV1<'_>,
         one_time_key: &[u8],
+        protect: impl FnOnce(Vec<u8>) -> M,
         mut read: impl FnMut(&[u8; 32], &[u8]) -> Result<Option<Vec<u8>>, E>,
-    ) -> Result<[u8; 96], E> {
+    ) -> Result<([u8; 96], M), E> {
         use PrivateNovInputError::*;
         if self.chain_id != public.chain_id
             || self.genesis != public.genesis
@@ -62,7 +65,7 @@ impl Parent<'_> {
         }
         self.fee
             .check_allocations(intent.amount, payment.fee_outputs)?;
-        public.checked_private_signing_bytes(intent, payment)?;
+        let message = protect(public.checked_private_signing_bytes(intent, payment)?);
         let digest = self
             .fee
             .digest(self.chain_id, &self.genesis, &self.effect_contract)?;
@@ -88,7 +91,7 @@ impl Parent<'_> {
                 return Err(Note.into());
             }
         }
-        Ok(statement)
+        Ok((statement, message))
     }
 }
 #[cfg(test)]
@@ -184,11 +187,12 @@ mod tests {
                     amount: 1,
                 }],
             };
-            p.review_statement::<PrivateNovInputError>(
+            p.review_statement::<PrivateNovInputError, _>(
                 &public,
                 intent,
                 &payment,
                 &[8; MLDSA65_PUBLIC_KEY_BYTES],
+                drop,
                 |root, k| {
                     assert_eq!(*root, [5; 32]);
                     Ok(if k == input_key {
@@ -226,6 +230,24 @@ mod tests {
             Err(Payment)
         );
         intent.recipient = vec![2; 32];
+        intent.authorization_epoch = 2;
+        assert_eq!(
+            evaluate(&parent, &intent, &send, &change, false, false),
+            Err(Payment)
+        );
+        intent.authorization_epoch = 1;
+        intent.payer[31] ^= 1;
+        assert_eq!(
+            evaluate(&parent, &intent, &send, &change, false, false),
+            Err(Payment)
+        );
+        intent.payer[31] ^= 1;
+        intent.spend_key_ref[31] ^= 1;
+        assert_eq!(
+            evaluate(&parent, &intent, &send, &change, false, false),
+            Err(Payment)
+        );
+        intent.spend_key_ref[31] ^= 1;
         parent.active_controller = None;
         assert_eq!(
             evaluate(&parent, &intent, &send, &change, false, false),
