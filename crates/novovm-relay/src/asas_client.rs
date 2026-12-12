@@ -477,6 +477,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         .context(ClientFailureStage::Transport)?
                         .into();
                     eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
+                    let carrier_started = Instant::now();
                     let mut client =
                         ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
                     if let Some(uca) = &config.uca {
@@ -486,9 +487,11 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         eprintln!("route-ms carrier-login={}", started.elapsed().as_millis());
                         if let Some(addr) = cached.and_then(|prev| moved_listener(prev, client.login.as_ref()?)) {
                             match ClientOwnerV1::connect_native_transport(
-                                &config, identity.clone(), addr, Duration::from_secs(2),
+                                &config, identity.clone(), addr,
+                                carrier_started.elapsed().clamp(Duration::from_secs(2), Duration::from_secs(10)),
                             ).await {
                                 Ok(mut direct) => {
+                                    eprintln!("route-ms direct-handshake={}", started.elapsed().as_millis());
                                     direct.login(&config, uca, &identity).await?;
                                     eprintln!("route-ms direct-login={}", started.elapsed().as_millis());
                                     remember_direct(&config, identity.public_key(), addr);
@@ -605,7 +608,7 @@ impl ClientOwnerV1<'static> {
             NativeHandshakeBudget {
                 lifetime: budget,
                 retry: (budget / 5)
-                    .min(Duration::from_millis(200))
+                    .min(Duration::from_millis(800))
                     .max(Duration::from_millis(1)),
             },
             wall_ms()?,
