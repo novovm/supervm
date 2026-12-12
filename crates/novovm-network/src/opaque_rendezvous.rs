@@ -116,6 +116,7 @@ impl Entry {
 type UcaLocatorKey = (ProofPositionV2, [u8; 32]);
 
 struct UcaLocatorEntry {
+    share_udp: bool,
     revision: u64,
     digest: [u8; 32],
     expires_at: Instant,
@@ -324,6 +325,35 @@ impl RendezvousStoreV1 {
         Ok(())
     }
 
+    // Only the authenticated publisher may share its current signed locator.
+    // Never enumerate ordinary UCA records or carry consent across revisions.
+    pub(crate) fn share_udp_lease(
+        &mut self,
+        publisher: &[u8],
+        address: ProofPositionV2,
+        revision: u64,
+        now: Instant,
+    ) -> Result<(), RendezvousErrorV1> {
+        self.observe(now)?;
+        let owner = publisher_id(publisher)?;
+        let lease = self
+            .uca
+            .entries
+            .get_mut(&(address, owner))
+            .ok_or(RendezvousErrorV1::InvalidRecord)?;
+        if lease.revision != revision
+            || remaining_ms(lease.expires_at, now) == 0
+            || !lease
+                .live
+                .as_ref()
+                .is_some_and(|(key, _)| key.as_ref() == publisher)
+        {
+            return Err(RendezvousErrorV1::Conflict);
+        }
+        lease.share_udp = true;
+        Ok(())
+    }
+
     /// One random hint, never an authorization proof. Consumers must reverify
     /// the current UCA grant and signed UDP locator before probing.
     pub fn sample_observation_provider_v1(
@@ -343,6 +373,16 @@ impl RendezvousStoreV1 {
                     && remaining_ms(lease.expires_at, now) > 0)
                     .then_some((address, key))
             })
+            .chain(
+                self.uca
+                    .entries
+                    .iter()
+                    .filter_map(|(&(address, _), lease)| {
+                        let (key, _) = lease.live.as_ref()?;
+                        (lease.share_udp && remaining_ms(lease.expires_at, now) > 0)
+                            .then_some((address, key.as_ref()))
+                    }),
+            )
             .choose(&mut rand::thread_rng())
             .map(|(address, key)| copy_bounded(key).map(|key| (address, key)))
             .transpose()
@@ -416,6 +456,7 @@ impl RendezvousStoreV1 {
             copy_bounded(&bytes)?.into_boxed_slice(),
         ));
         let entry = UcaLocatorEntry {
+            share_udp: false,
             revision,
             digest,
             expires_at,
@@ -932,6 +973,23 @@ mod tests {
             ..address
         };
         let ttl = Duration::from_secs(10);
+        // A signed UCA lease alone is private. Its owner can make it eligible
+        // without advertising a read service. Consent never follows a renewal.
+        store
+            .put_uca_locator_v2(&other, second, 1, ttl, vec![9], now)
+            .unwrap();
+        assert!(store.sample_observation_provider_v1(now).unwrap().is_none());
+        assert!(store.share_udp_lease(&key, second, 1, now).is_err());
+        assert!(store.share_udp_lease(&other, second, 2, now).is_err());
+        store.share_udp_lease(&other, second, 1, now).unwrap();
+        assert_eq!(
+            store.sample_observation_provider_v1(now).unwrap(),
+            Some((second, other.clone()))
+        );
+        store
+            .put_uca_locator_v2(&other, second, 2, ttl, vec![8], now)
+            .unwrap();
+        assert!(store.sample_observation_provider_v1(now).unwrap().is_none());
         store
             .put_public_read_locator_v1(&key, 1, ttl, vec![1], now)
             .unwrap();

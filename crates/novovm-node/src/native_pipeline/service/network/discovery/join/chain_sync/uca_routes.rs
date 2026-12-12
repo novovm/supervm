@@ -309,6 +309,7 @@ async fn publish_to_seeds(
                     pins,
                     match position {
                         Some(address) => Exchange::UcaPublisher {
+                            share_udp: false,
                             address,
                             publication: publication.clone(),
                         },

@@ -118,6 +118,22 @@ impl NativeEndpoint {
     ) -> Result<Attempt> {
         let address = NativeRoute::Udp(peer.address);
         let id = peer_id_from_mldsa65_public_key_v1(&peer.key);
+        // Borrow an established authenticated route without changing its owner.
+        // end_observation_peer only removes the dedicated temporary handle.
+        if let Some(&handle) = self.sources.get(&address) {
+            ensure!(
+                self.configured_udp_peer(handle)
+                    && self.peers.get(&handle).is_some_and(|p| p.id.as_ref() == id)
+                    && self.peer_route(handle).is_ok_and(|route| route == address),
+                "observation route occupied by a different or inactive peer"
+            );
+            return Ok(Attempt {
+                peer: handle,
+                deadline: now + ATTEMPT,
+                probe: EndpointObservationProbeV2::default(),
+                sent: None,
+            });
+        }
         ensure!(
             self.observation_peer.is_none()
                 && !self.sources.contains_key(&address)
@@ -255,7 +271,9 @@ impl Refresh {
                 .is_some_and(|state| state.replaced())
         {
             if let Some(round) = self.round.take() {
-                frames.retain(|frame| frame.peer() != round.attempt.peer);
+                if endpoint.observation_peer == Some(round.attempt.peer) {
+                    frames.retain(|frame| frame.peer() != round.attempt.peer);
+                }
                 endpoint.end_observation_peer(round.attempt.peer);
             }
             return;
@@ -284,6 +302,19 @@ impl Refresh {
 
         let mut round = self.round.take().expect("active observation round");
         let attempt = &mut round.attempt;
+        let index = usize::from(round.first.is_some());
+        let expected = &round.peers[index];
+        if endpoint.observation_peer != Some(attempt.peer)
+            && (!endpoint.configured_udp_peer(attempt.peer)
+                || endpoint.peer_route(attempt.peer).ok()
+                    != Some(NativeRoute::Udp(expected.address))
+                || attempt
+                    .sent
+                    .is_some_and(|id| endpoint.session_id(attempt.peer) != Some(id)))
+        {
+            self.notify(Some(index));
+            return;
+        }
         let mut observed = None;
         frames.retain(|frame| {
             if frame.peer() != attempt.peer {
@@ -297,7 +328,8 @@ impl Refresh {
                         .or(observed);
                 }
             }
-            false
+            // A shared route also carries objects and other independent probes.
+            endpoint.observation_peer != Some(attempt.peer)
         });
         if let Some(address) = observed {
             endpoint.end_observation_peer(attempt.peer);
@@ -481,6 +513,56 @@ mod tests {
             assert_eq!(sampled, [1, 1], "both pinned observers queried once");
             assert!(listener.observation_peer.is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn existing_peer_observation_borrows_only_the_authenticated_udp_route() -> Result<()> {
+        let now = Instant::now();
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        let a = Arc::new(UdpSocket::bind("127.0.0.1:0")?);
+        let b = Arc::new(UdpSocket::bind("127.0.0.1:0")?);
+        let remote = NativePeer {
+            address: b.local_addr()?,
+            key: key(2).public_key().to_vec(),
+        };
+        let local = NativePeer {
+            address: a.local_addr()?,
+            key: key(1).public_key().to_vec(),
+        };
+        let budget = NativeHandshakeBudget {
+            lifetime: ATTEMPT,
+            retry: Duration::from_millis(40),
+        };
+        let mut a = NativeEndpoint::bind_shared(
+            a,
+            key(1),
+            vec![remote.clone()],
+            budget.clone(),
+            wall,
+            now,
+        )?;
+        let mut b = NativeEndpoint::bind_shared(b, key(2), vec![local], budget, wall, now)?;
+        assert!(a.start_observation_peer(&remote, wall, now).is_err());
+        while a.session_id(0).is_none() || b.session_id(0).is_none() {
+            ensure!(now.elapsed() < ATTEMPT, "configured handshake timed out");
+            let time = wall + now.elapsed().as_millis() as u64;
+            a.poll(time, Instant::now(), 16)?;
+            b.poll(time, Instant::now(), 16)?;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let session = a.session_id(0);
+        let other = NativePeer {
+            key: key(3).public_key().to_vec(),
+            ..remote.clone()
+        };
+        assert!(a.start_observation_peer(&other, wall, now).is_err());
+        let borrowed = a.start_observation_peer(&remote, wall, now)?;
+        assert_eq!(borrowed.peer, 0);
+        assert!(a.observation_peer.is_none());
+        a.end_observation_peer(borrowed.peer);
+        assert_eq!(a.session_id(0), session);
+        assert_eq!(a.peer_route(0)?, NativeRoute::Udp(remote.address));
         Ok(())
     }
 

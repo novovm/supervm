@@ -47,7 +47,7 @@ impl ConfiguredUdpObservationsV1 {
         self.selected.lock().ok()?.as_ref()?.failed_key()
     }
 
-    /// Two non-business observer pins. Resolve their addresses only through
+    /// Two independent peer keys, including live business peers. Resolve their addresses only through
     /// the live finalized UCA authority, never from the carrier or a static IP.
     pub fn install_observers_v1(
         &self,

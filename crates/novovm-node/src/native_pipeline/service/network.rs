@@ -532,7 +532,7 @@ impl Driver {
         if let (Some(publication), Some(local)) = (&query_address, uca) {
             if queries_enabled && pins.2 == super::config::phone_recovery_genesis_protocol_commitment() {
                 recovery.get_or_insert_with(|| discovery::RecoveryDirectory::new(Vec::new()))
-                    .discover_observers(local, &keys, publication.clone());
+                    .discover_observers(local, publication.clone());
             }
         }
         let work = Box::pin(run(
@@ -1220,7 +1220,7 @@ async fn serve<'a>(
                     if let Some(discovery) = &mut discovery {
                         let public_read = public_read_kind.as_deref().map(sign).transpose()?;
                         let provider = local_uca.filter(|_| {
-                            config.publish_public_read_provider
+                            config.publish_native_query_address
                                 && query_address.as_ref().is_some_and(|p| p.observations.responder_available_v1())
                                 && address.is_some_and(novovm_network::endpoint_observation::is_public_observed_endpoint_v2)
                         });

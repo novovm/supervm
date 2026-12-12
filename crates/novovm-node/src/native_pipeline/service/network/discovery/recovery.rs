@@ -17,7 +17,6 @@ pub(in crate::native_pipeline::service::network) struct RecoveryDirectory {
 
 struct ObserverPolicy {
     local: ProofPositionV2,
-    excluded: BTreeSet<Vec<u8>>,
     publication: NativePublication,
 }
 
@@ -46,14 +45,9 @@ impl RecoveryDirectory {
     pub(in crate::native_pipeline::service::network) fn discover_observers(
         &mut self,
         local: ProofPositionV2,
-        keys: &[Vec<u8>],
         publication: NativePublication,
     ) {
-        self.observers = Some(Arc::new(ObserverPolicy {
-            local,
-            excluded: keys.iter().cloned().collect(),
-            publication,
-        }));
+        self.observers = Some(Arc::new(ObserverPolicy { local, publication }));
     }
 
     fn select(
@@ -74,9 +68,16 @@ impl RecoveryDirectory {
         let mut candidates = leases
             .iter()
             .filter_map(|(key, l)| {
-                let (uca, expiry) = l.provider?;
+                let (uca, expiry) = l.provider.or_else(|| {
+                    self.targets
+                        .iter()
+                        .find(|(_, k)| k == key)
+                        .map(|(uca, _)| (*uca, l.record.expires_at_ms))
+                })?;
                 let addr = l.address?;
-                (l.head == head?
+                (uca != policy.local
+                    && wall < l.record.expires_at_ms
+                    && l.head == head?
                     && wall < expiry
                     && l.revision > 0
                     && l.record.sequence > 0
@@ -129,14 +130,18 @@ impl RecoveryDirectory {
                 return;
             };
             if policy.local == uca
-                || policy.excluded.contains(&key)
-                || self.targets.iter().any(|(u, k)| *u == uca || *k == key)
+                || self.targets.iter().any(|(u, k)| *k == key && *u != uca)
                 || (!leases.contains_key(&key)
                     && leases.values().filter(|l| l.provider.is_some()).count()
                         >= novovm_network::opaque_rendezvous::RENDEZVOUS_MAX_LIVE_RECORDS_V1)
             {
                 return;
             }
+        }
+        // Keep one monotonic lease per device. A directory referral for
+        // a known peer must never replace its business authorization policy.
+        if self.targets.iter().any(|(_, k)| *k == key) {
+            proved.provider = None;
         }
         if let Some(prior) = leases.get(&key) {
             if prior.provider.map(|p| p.0) != proved.provider.map(|p| p.0) {
@@ -358,7 +363,6 @@ mod tests {
         let mut directory = RecoveryDirectory::new(vec![("301400".parse()?, vec![4])]);
         directory.discover_observers(
             "301100".parse()?,
-            &[vec![4], vec![8]],
             NativePublication {
                 bound: "0.0.0.0:47293".parse()?,
                 observations: Default::default(),
@@ -394,8 +398,7 @@ mod tests {
         let select =
             |wall, active| directory.select(Some(head), wall, now, active, Duration::from_secs(1));
         candidate(1, "301100", 1, 100)?;
-        candidate(4, "301400", 4, 100)?;
-        candidate(8, "301800", 8, 100)?;
+        candidate(4, "301800", 4, 100)?; // key bound to a different UCA
         candidate(2, "301200", 2, 50)?;
         candidate(3, "301300", 2, 100)?;
         assert_eq!(select(10, None), None);
@@ -409,6 +412,8 @@ mod tests {
         assert!(directory
             .select(Some((18, [3; 32])), 10, now, None, Duration::ZERO)
             .is_none());
+        candidate(4, "301400", 4, 100)?;
+        assert_eq!(select(10, None), Some([vec![2], vec![4]]));
         assert_eq!(directory.keys(), BTreeSet::from([vec![4]]));
         Ok(())
     }

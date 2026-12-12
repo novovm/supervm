@@ -158,6 +158,7 @@ enum Exchange {
     Publisher(LocalLocators),
     PublicReader(PublicReadPublication),
     UcaPublisher {
+        share_udp: bool,
         address: ProofPositionV2,
         publication: PublicReadPublication,
     },
@@ -498,17 +499,10 @@ impl<'a> Discovery<'a> {
                 if let Some(read) = &local.read_service {
                     let ttl = read.expires_at_ms.saturating_sub(wall).min(30_000);
                     if ttl > 0 {
-                        let result = if let Some(uca) = local.provider {
-                            store.put_observation_provider_v1(
-                                self.identity.public_key(), uca, read.sequence, Duration::from_millis(ttl),
-                                read.bytes.clone(), Instant::now(),
-                            )
-                        } else {
-                            store.put_public_read_locator_v1(
-                                self.identity.public_key(), read.sequence, Duration::from_millis(ttl),
-                                read.bytes.clone(), Instant::now(),
-                            )
-                        };
+                        let result = store.put_public_read_locator_v1(
+                            self.identity.public_key(), read.sequence, Duration::from_millis(ttl),
+                            read.bytes.clone(), Instant::now(),
+                        );
                         if let Err(error) = result {
                             self.failures.record(
                                 "discovery_local_read_publication",
@@ -538,7 +532,11 @@ impl<'a> Discovery<'a> {
                             self.identity.clone(),
                             candidate,
                             self.pins,
-                            Exchange::UcaPublisher { address, publication: publication.clone() },
+                            Exchange::UcaPublisher {
+                                address,
+                                publication: publication.clone(),
+                                share_udp: local.provider == Some(address),
+                            },
                             Vec::new(),
                             self.failures.clone(),
                         )));
@@ -791,7 +789,7 @@ async fn query(
         match exchange {
             Exchange::Publisher(LocalLocators {
                 read_service: Some(read),
-                provider, ..
+                ..
             }) => {
                 observation.stage("public read publication");
                 let ttl = read.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
@@ -805,14 +803,8 @@ async fn query(
                             result.context("public read capability probe")?;
                         }
                     }
-                    if let Some(address) = provider {
-                        if !client.put_observation_provider_v1(address, read.sequence, ttl as u32, read.bytes).await? {
-                            return Ok(found);
-                        }
-                    } else {
-                        client.put_public_read_locator_v1(read.sequence, ttl as u32, read.bytes)
-                            .await.context("public read publication")?;
-                    }
+                    client.put_public_read_locator_v1(read.sequence, ttl as u32, read.bytes)
+                        .await.context("public read publication")?;
                 }
             }
             Exchange::PublicReader(read) => {
@@ -824,13 +816,18 @@ async fn query(
                     .await
                     .context("public read publication")?;
             }
-            Exchange::UcaPublisher { address, publication } => {
+            Exchange::UcaPublisher { address, publication, share_udp } => {
                 observation.stage("UCA locator publication");
                 let ttl = publication.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
                 ensure!(ttl > 0, "UCA directory lease expired before publication");
                 client.put_uca_locator_v2(
                     address, publication.sequence, ttl.try_into()?, publication.bytes,
                 ).await?;
+                // The signed PUT has its own receipt. Legacy directories may
+                // decline the optional referral without invalidating that PUT.
+                if share_udp && !client.share_udp_lease_v1(address, publication.sequence).await? {
+                    return Ok(found);
+                }
             }
             Exchange::ObservationReader => {
                 observation.stage("UDP observation provider referral");
@@ -839,23 +836,18 @@ async fn query(
                     result => result?,
                 };
                 if let Some((address, key)) = hint {
-                    // A referral grants no authority. Verify both signed leases and
-                    // let RecoveryPoll check the device against the finalized head.
+                    // A referral is only a hint. Verify the signed UCA record
+                    // and recheck the device at the current finalized head.
                     let requested = wall_ms()?;
-                    if let Some(public) = client.get_public_read_locator_v1(&key).await? {
-                        let service = decode_public_read_locator_v1(
-                            &public.ciphertext, &key, pins, wall_ms()?, &identity,
+                    if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
+                        let record = decode_uca_node_locator_v2(
+                            &wire.ciphertext, &key, pins, address, wall_ms()?, &identity,
                         )?;
-                        ensure!(public.revision == service.sequence, "provider sequence differs");
-                        if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
-                            let record = decode_uca_node_locator_v2(
-                                &wire.ciphertext, &key, pins, address, wall_ms()?, &identity,
-                            )?;
-                            ensure!(wire.revision == record.sequence, "observer sequence differs");
-                            let ttl = public.remaining_ttl_ms.min(wire.remaining_ttl_ms);
-                            found.provider = Some((address, service.expires_at_ms.min(requested.saturating_add(ttl))));
-                            found.records.push(record);
-                        }
+                        ensure!(wire.revision == record.sequence, "peer sequence differs");
+                        found.provider = Some((address, record.expires_at_ms.min(
+                            requested.saturating_add(wire.remaining_ttl_ms),
+                        )));
+                        found.records.push(record);
                     }
                 }
             }

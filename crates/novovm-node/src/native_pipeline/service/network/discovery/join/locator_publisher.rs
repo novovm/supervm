@@ -278,6 +278,7 @@ async fn publish_to_source(
             pins,
             match position {
                 Some(address) => Exchange::UcaPublisher {
+                    share_udp: false,
                     address,
                     publication: PublicReadPublication {
                         bytes: bytes.to_vec(),

@@ -548,8 +548,27 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
         let slot = uca_locator_slot(address)?;
         self.put_public_read_locator_v1(signed_sequence, ttl_ms, bytes)
             .await?;
+        self.share_lease(slot, signed_sequence, Vec::new()).await
+    }
+
+    /// Optional directory visibility for this authenticated UCA PUT only.
+    pub async fn share_udp_lease_v1(
+        &mut self,
+        address: ProofPositionV2,
+        signed_sequence: u64,
+    ) -> Result<bool> {
+        self.share_lease(uca_locator_slot(address)?, signed_sequence, vec![1])
+            .await
+    }
+
+    async fn share_lease(
+        &mut self,
+        slot: [u8; 32],
+        signed_sequence: u64,
+        marker: Vec<u8>,
+    ) -> Result<bool> {
         let reply = match self
-            .request(OBSERVATION_OPT_IN, slot, signed_sequence, 0, Vec::new())
+            .request(OBSERVATION_OPT_IN, slot, signed_sequence, 0, marker)
             .await
         {
             Err(error) if error.is::<PublicReadReferralUnsupported>() => return Ok(false),
@@ -1194,16 +1213,19 @@ where
                     }
                 }
                 OBSERVATION_OPT_IN
-                    if node_locators
-                        && request.revision > 0
-                        && request.ttl_ms == 0
-                        && request.body.is_empty() =>
+                    if node_locators && request.revision > 0 && request.ttl_ms == 0 =>
                 {
                     if let Ok(address) = parse_uca_locator_slot(request.slot) {
-                        if store
-                            .opt_in_observation_v1(&owner, address, request.revision, now)
-                            .is_ok()
-                        {
+                        let accepted = match request.body.as_slice() {
+                            [] => store
+                                .opt_in_observation_v1(&owner, address, request.revision, now)
+                                .is_ok(),
+                            [1] => store
+                                .share_udp_lease(&owner, address, request.revision, now)
+                                .is_ok(),
+                            _ => false,
+                        };
+                        if accepted {
                             reply.kind = OBSERVATION_ACCEPTED;
                             reply.slot = request.slot;
                             reply.revision = request.revision;
@@ -1653,6 +1675,8 @@ mod tests {
                             .await?;
                         latest = Some(signed);
                     }
+                    // The peer has not published a public-read record.
+                    ensure!(client.share_udp_lease_v1(position, 22).await?);
                     let device = client
                         .next_uca_locator_key_v2(position, [0; 32])
                         .await?
