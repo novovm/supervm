@@ -8,7 +8,7 @@ description = "NOVOVM network abstraction (transport traits + in-memory impl)."
 
 [features]
 default = []
-iroh-transport = ["dep:iroh", "dep:futures-util"]
+iroh-transport = ["dep:iroh", "dep:netdev", "dep:futures-util"]
 tls-transport = ["dep:tokio-rustls", "dep:curve25519-dalek", "tokio/net"]
 mailbox-seal = ["dep:hpke", "dep:rand09"]
 private-apfl-listener = ["iroh-transport", "mailbox-seal"]
@@ -51,6 +51,7 @@ zeroize = { version = "1", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
 atomicwrites = "=0.4.4"
+netdev = { version = "=0.46.3", default-features = false, optional = true }
 sysinfo = { version = "=0.38.4", default-features = false, features = ["system"] }
 
 [target.'cfg(target_os = "android")'.dependencies]

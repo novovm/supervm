@@ -234,7 +234,7 @@ pub struct NativeEndpoint {
     open: Option<OpenAdmission>,
     configured: Option<ConfiguredAdmission>,
     // Local owner hints only. Never learned from unauthenticated packets.
-    return_paths: Option<(Vec<SocketAddr>, Instant)>,
+    return_paths: Option<(Vec<SocketAddr>, Instant, Option<Instant>)>,
     wire_budget: Option<NativeWireBudget>,
     traffic_started: bool,
     endpoint_observer: bool,
@@ -1013,8 +1013,8 @@ impl NativeEndpoint {
         Ok(())
     }
 
-    pub(crate) fn set_return_paths(&mut self, paths: Vec<SocketAddr>) {
-        self.return_paths = (!paths.is_empty()).then(|| (paths, Instant::now()));
+    pub(crate) fn set_return_paths(&mut self, paths: Vec<SocketAddr>, until: Option<Instant>) {
+        self.return_paths = (!paths.is_empty()).then(|| (paths, Instant::now(), until));
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
@@ -1253,7 +1253,10 @@ impl NativeEndpoint {
         let mut result = NativePoll::default();
         // Refresh the outbound firewall mapping on the very same socket.
         // No response, peer allocation, liveness credit or application payload.
-        if let Some((paths, due)) = &mut self.return_paths {
+        if self.return_paths.as_ref().is_some_and(|(_, _, until)| until.is_some_and(|end| now >= end)) {
+            self.return_paths = None;
+        }
+        if let Some((paths, due, _)) = &mut self.return_paths {
             if now >= *due {
                 *due = now + Duration::from_secs(15);
                 for &addr in paths.iter() {

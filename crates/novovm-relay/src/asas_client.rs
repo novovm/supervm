@@ -702,7 +702,15 @@ impl ClientOwnerV1<'static> {
             && address.port() >= 1024
             && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(address)
         {
-            UdpSocket::bind(SocketAddr::new(bind.ip(), address.port()))
+            #[cfg(all(windows, feature = "iroh-transport"))]
+            let source = if bind.ip().is_unspecified() {
+                novovm_network::endpoint_observation::native_ipv6_source(address).unwrap_or(bind.ip())
+            } else {
+                bind.ip()
+            };
+            #[cfg(not(all(windows, feature = "iroh-transport")))]
+            let source = bind.ip();
+            UdpSocket::bind(SocketAddr::new(source, address.port()))
                 .or_else(|_| UdpSocket::bind(bind))
         } else {
             UdpSocket::bind(bind)

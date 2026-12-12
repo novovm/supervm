@@ -448,6 +448,36 @@ impl TlsListenerConfig {
     }
 }
 
+// A cache hit can only send the existing empty path probe. It cannot admit a
+// session or replace a UCA check. Keep one actual source per configured peer.
+#[derive(Serialize, Deserialize, Default)]
+struct AsasReturnHints {
+    owner: String,
+    entries: std::collections::BTreeMap<String, (String, SocketAddr, u64)>,
+}
+
+impl AsasReturnHints {
+    fn valid(addr: SocketAddr) -> bool {
+        addr.is_ipv6() && addr.port() >= 1024
+            && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(addr)
+    }
+
+    fn restore(&mut self, owner: String, peers: &std::collections::BTreeMap<String, String>, now: u64) -> Vec<SocketAddr> {
+        if self.owner != owner {
+            self.entries.clear();
+            self.owner = owner;
+        }
+        self.entries.retain(|id, (principal, addr, seen)| {
+            peers.get(id) == Some(principal) && Self::valid(*addr)
+                && now.checked_sub(*seen).is_some_and(|age| age < 86_400_000)
+        });
+        let mut paths: Vec<_> = self.entries.values().map(|v| v.1).collect();
+        paths.sort_unstable();
+        paths.dedup();
+        paths
+    }
+}
+
 /// Explicit native-only listener selection. Addresses and resource bounds are
 /// protected by the existing owner policy; signing keys remain in DPAPI custody.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -934,6 +964,9 @@ impl Owner {
         // snapshot must not stop the unrelated transport/mailbox owner.
         let _ = status("local_worker_ready");
         let remote = !peers.is_empty() && self.policy.native_listener.is_some();
+        let remember = remote && authority.is_some()
+            && self.policy.native_listener.as_ref().is_some_and(|cfg| cfg.listen.is_ipv6());
+        let allowed = peers.clone();
         let route = if let Some(authority) = authority {
             novovm_relay::asas_route::RouteDriverV1::with_uca(
                 worker,
@@ -952,8 +985,28 @@ impl Owner {
                 return self.run_inner(stop).await;
             }
         };
+        let mut resume = Vec::new();
+        if remember {
+            let path = self.policy.config.root.join("asas-udp-hints.sealed");
+            let mut hints: AsasReturnHints = read_custody(&path).ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+            let owner = novovm_network::product_overlay::peer_id_from_mldsa65_public_key_v1(self.key.public_key());
+            resume = hints.restore(owner, &allowed, now_ms()?);
+            driver.observe_udp_login(move |id, addr| {
+                let (Some(principal), Ok(now)) = (allowed.get(id), now_ms()) else { return };
+                if !AsasReturnHints::valid(addr) { return; }
+                hints.entries.insert(id.to_owned(), (principal.clone(), addr, now));
+                let persist = || -> Result<()> {
+                    let bytes = serde_json::to_vec(&hints)?;
+                    if path.try_exists()? { save_custody(&path, &bytes) } else { create_custody(&path, &bytes) }
+                };
+                if persist().is_err() {
+                    eprintln!("ASAS native route hint unavailable");
+                }
+            });
+        }
         let _local_only_route = (!remote).then(|| route.clone());
-        let run = self.run_inner_with_application(stop.clone(), remote.then_some(route), Some(driver.listener_address()));
+        let run = self.run_inner_with_application(stop.clone(), remote.then_some(route), Some(driver.listener_address()), resume);
         tokio::pin!(run);
         let result = tokio::select! {
             result = &mut run => result,
@@ -1079,7 +1132,7 @@ impl Owner {
     }
 
     async fn run_inner(self, stop: Arc<AtomicBool>) -> Result<()> {
-        self.run_inner_with_application(stop, None, None).await
+        self.run_inner_with_application(stop, None, None, Vec::new()).await
     }
 
     async fn run_inner_with_application(
@@ -1087,6 +1140,7 @@ impl Owner {
         stop: Arc<AtomicBool>,
         application: Option<novovm_network::native_application::NativeApplicationRouteV1>,
         port: Option<Arc<std::sync::OnceLock<SocketAddr>>>,
+        resume: Vec<SocketAddr>,
     ) -> Result<()> {
         let _running_lock = self._lock.clone();
         let config = self.policy.config.clone();
@@ -1187,7 +1241,11 @@ impl Owner {
             });
             let selected = match with_application {
                 Some(Ok(mut listener)) => {
-                    listener.set_return_paths(settings.return_paths.clone())?;
+                    if settings.return_paths.is_empty() {
+                        listener.resume_return_paths(resume)?;
+                    } else {
+                        listener.set_return_paths(settings.return_paths.clone())?;
+                    }
                     if let Some(port) = port {
                         let _ = port.set(listener.route().address);
                     }
@@ -1835,6 +1893,31 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0.root);
         }
     }
+    #[test]
+    fn native_return_paths_reject_retired_private_and_stale_sources() {
+        let mut hints = AsasReturnHints { owner: "server".into(), ..Default::default() };
+        let addr = "[2606:4700::1]:55497".parse().unwrap();
+        let now = 100_000_000;
+        let mut peers = std::collections::BTreeMap::new();
+        for (id, source, at) in [
+            ("live", addr, now),
+            ("retired", addr, now),
+            ("changed", addr, now),
+            ("stale", addr, 1),
+            ("future", addr, now + 1),
+            ("private", "[fd00::1]:55497".parse().unwrap(), now),
+        ] {
+            hints.entries.insert(id.into(), ("user".into(), source, at));
+            peers.insert(id.to_owned(), "user".to_owned());
+        }
+        peers.remove("retired");
+        peers.insert("changed".into(), "other".into());
+        assert_eq!(hints.restore("server".into(), &peers, now), [addr]);
+        assert_eq!(hints.entries.len(), 1);
+        assert!(hints.entries.contains_key("live"));
+        assert!(hints.restore("another-server".into(), &peers, now).is_empty());
+    }
+
     #[test]
     fn native_return_paths_are_public_local_policy_only() {
         let mut cfg = settings();

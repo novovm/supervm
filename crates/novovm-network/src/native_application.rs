@@ -44,6 +44,7 @@ pub struct AuthenticatedApplicationPeerV1 {
     channel_binding: [u8; 32],
     pulse: Arc<std::sync::atomic::AtomicBool>,
     changes: Arc<std::sync::atomic::AtomicU8>,
+    source: Option<std::net::SocketAddr>,
     validity: NativeSessionValidity,
 }
 impl AuthenticatedApplicationPeerV1 {
@@ -57,6 +58,10 @@ impl AuthenticatedApplicationPeerV1 {
     }
     fn take_changes(&self) -> u8 {
         self.changes.swap(0, std::sync::atomic::Ordering::AcqRel)
+    }
+    /// Transport observation only. Never take a return address from an application payload.
+    pub fn authenticated_udp_source(&self) -> Option<std::net::SocketAddr> {
+        self.source.filter(|_| self.is_current())
     }
     pub fn session_id(&self) -> [u8; 16] {
         self.session
@@ -198,6 +203,10 @@ impl Binding {
                 channel_binding: binding.finalize().into(),
                 pulse: Arc::default(),
                 changes: Arc::default(),
+                source: match link.peer_route(peer)? {
+                    crate::novorudp::carrier::NativeRoute::Udp(addr) => Some(addr),
+                    _ => None,
+                },
                 validity: link.session_validity(peer)?,
             },
             session,

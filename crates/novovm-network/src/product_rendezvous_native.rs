@@ -441,7 +441,15 @@ impl NativeMailboxListenerV7 {
                 && crate::endpoint_observation::is_public_observed_endpoint_v2(*addr)),
             "invalid native return path"
         );
-        self.link.set_return_paths(paths);
+        self.link.set_return_paths(paths, None);
+        Ok(())
+    }
+
+    /// Previously authenticated routes are only hints during startup. Normal
+    /// session traffic keeps an established path open thereafter.
+    pub fn resume_return_paths(&mut self, paths: Vec<SocketAddr>) -> Result<()> {
+        self.set_return_paths(paths.clone())?;
+        self.link.set_return_paths(paths, Some(Instant::now() + Duration::from_secs(60)));
         Ok(())
     }
 

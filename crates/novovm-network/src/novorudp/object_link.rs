@@ -786,8 +786,8 @@ impl NativeObjectLink {
             .usage;
         Ok((u.messages, u.bytes))
     }
-    pub(crate) fn set_return_paths(&mut self, paths: Vec<std::net::SocketAddr>) {
-        self.endpoint.set_return_paths(paths);
+    pub(crate) fn set_return_paths(&mut self, paths: Vec<std::net::SocketAddr>, until: Option<Instant>) {
+        self.endpoint.set_return_paths(paths, until);
     }
 
     /// The endpoint's node-wide wire allowance, if one is configured.

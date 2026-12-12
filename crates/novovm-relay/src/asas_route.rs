@@ -120,7 +120,10 @@ impl NativeApplicationHandlerV1 for Handler {
         })
     }
 }
+type LoginObservation = Box<dyn FnMut(&str, std::net::SocketAddr) + Send>;
+
 pub struct RouteDriverV1 {
+    observe_login: Option<LoginObservation>,
     worker: Worker,
     queue: mpsc::Receiver<Work>,
     available: Arc<AtomicBool>,
@@ -145,6 +148,7 @@ impl RouteDriverV1 {
                 queue: receive,
                 available,
                 login: None,
+                observe_login: None,
                 listener_address: Arc::default(),
             },
             NativeApplicationRouteV1 {
@@ -164,6 +168,9 @@ impl RouteDriverV1 {
         let (mut driver, route) = Self::new(worker, peers);
         driver.login = Some(gate);
         Ok((driver, route))
+    }
+    pub fn observe_udp_login(&mut self, observe: impl FnMut(&str, std::net::SocketAddr) + Send + 'static) {
+        self.observe_login = Some(Box::new(observe));
     }
     /// Set once by the owner of this listener, never by the worker.
     pub fn listener_address(&self) -> Arc<std::sync::OnceLock<std::net::SocketAddr>> {
@@ -212,6 +219,11 @@ impl RouteDriverV1 {
                     {
                         ensure!(work.peer.is_current(), "login session retired");
                         if operation == "login_complete" && response["status"] == "authenticated" {
+                            if let (Some(observe), Some(addr)) =
+                                (&mut self.observe_login, work.peer.authenticated_udp_source())
+                            {
+                                observe(work.peer.id(), addr);
+                            }
                             if let Some(port) = self.listener_address.get() {
                                 attach_listener(&mut response, *port);
                             }
