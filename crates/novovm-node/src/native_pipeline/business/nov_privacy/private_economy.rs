@@ -7,11 +7,11 @@ use crate::native_pipeline::state::tree::{
     StagedStateUpdate, StateChange, StateNodeReader,
 };
 use anyhow::{ensure, Context, Result};
-use novovm_protocol::native_economics::contribution::{Allocation, Day, Work};
+use novovm_protocol::native_economics::contribution::{Allocation, ClosedSupply, Day, Work};
 use novovm_protocol::{
     native_economics::{
         enrollment_amounts, founder_genesis_enrollment_amounts, EnrollmentFeeSource,
-        GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS, UCA_FEE_ATOMS,
+        MonthlyReferencePrice, GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS, UCA_FEE_ATOMS,
     },
     private_nov::{check_private_nov_recovery_v1, private_note_state_key_v1, PrivateNovOutputV1},
 };
@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 const SUPPLY: &[u8] = b"novovm/private-economy/v1/supply/";
+const SETTLEMENT: &[u8] = b"novovm/private-economy/v1/settlement/";
 const REQUEST: &[u8] = b"novovm/private-economy/v1/enrolled/";
 
 /// Public aggregate counters only. No asset address or individual balance.
@@ -138,6 +139,81 @@ impl Domain {
             .finalize();
         Ok(domain.into())
     }
+    /// Review one closed month within a single policy period. Only the
+    /// caller's authenticated head is trusted. The close record under that
+    /// head names both historical roots and the certified cost. No pricing
+    /// authority, year rollover or close writer is provided here.
+    pub fn preview_month(
+        &self,
+        reader: &dyn StateNodeReader,
+        head: NodeHash,
+        price: MonthlyReferencePrice,
+    ) -> Result<MonthlyReferencePrice> {
+        let domain = self.economic_domain()?;
+        let month = price.effective_month();
+        let close_key = [
+            b"novovm/private-economy/v1/closed-month/".as_slice(),
+            &domain,
+            &month.to_be_bytes(),
+        ]
+        .concat();
+        let close =
+            read_state_value(reader, head, &close_key)?.context("missing certified month")?;
+        ensure!(close.len() == 128, "invalid month close");
+        let policy: NodeHash = close[..32].try_into()?;
+        ensure!(policy != [0; 32], "empty monthly policy");
+        let cost = u128::from_be_bytes(close[112..].try_into()?);
+        let supply_key = [SUPPLY, domain.as_slice()].concat();
+        let cursor_key = [SETTLEMENT, domain.as_slice()].concat();
+        let snapshot = |bytes: &[u8], period: u64| -> Result<ClosedSupply> {
+            let height = u64::from_be_bytes(bytes[..8].try_into()?);
+            let root: NodeHash = bytes[8..].try_into()?;
+            let s = Supply::decode(
+                &read_state_value(reader, root, &supply_key)?.context("missing monthly supply")?,
+            )?;
+            ensure!(s.founder_bound, "unbound founder");
+            let contribution = match read_state_value(reader, root, &cursor_key)? {
+                None => 0,
+                Some(c) => {
+                    ensure!(
+                        c.len() == 72 && c[..32] == policy,
+                        "unsupported policy transition"
+                    );
+                    let total = u128::from_be_bytes(c[40..56].try_into()?);
+                    ensure!(
+                        total <= u128::from_be_bytes(c[56..].try_into()?),
+                        "invalid cumulative issue"
+                    );
+                    total
+                }
+            };
+            // Until rollover is defined, a reset is never inferred. The
+            // protocol replays the native enrollment schedule for each count.
+            let enrollment = s
+                .issued
+                .checked_sub(INITIAL_SUPPLY_ATOMS)
+                .and_then(|v| v.checked_sub(contribution))
+                .context("negative enrollment")?;
+            Ok(ClosedSupply {
+                chain: self.chain,
+                genesis: self.signing_domain,
+                month: period,
+                height,
+                root,
+                issued: s.issued,
+                nonfounder_count: s.count,
+                enrollment,
+                contribution,
+            })
+        };
+        let before = snapshot(
+            &close[32..72],
+            month.checked_sub(1).context("missing prior month")?,
+        )?;
+        let after = snapshot(&close[72..112], month)?;
+        Ok(after.next_price(&before, price, cost)?)
+    }
+
     /// The prior close must commit to the complete settlement. The day key
     /// is independent of draft policy and proposal data. The parent root
     /// cannot be part of a value stored underneath itself. Day::review binds
@@ -222,11 +298,7 @@ impl Domain {
         let mut supply =
             Supply::decode(&read_state_value(reader, parent, &key)?.context("missing supply")?)?;
         ensure!(supply.founder_bound, "missing founder binding");
-        let cursor = [
-            b"novovm/private-economy/v1/settlement/".as_slice(),
-            domain.as_slice(),
-        ]
-        .concat();
+        let cursor = [SETTLEMENT, domain.as_slice()].concat();
         if let Some(last) = read_state_value(reader, parent, &cursor)? {
             ensure!(
                 last.len() == 72
@@ -607,8 +679,52 @@ mod tests {
             .preview_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]])
             .is_err());
         day.cumulative_limit = 20;
-        let p = d.preview_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]])?;
+        let (p, st) = d.plan_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]])?;
         assert_eq!(p.issued_atoms, INITIAL_SUPPLY_ATOMS + 20);
+        let settled = t.retain(st);
+        let (_, st) = d.plan(&t, settled, 8, reward(10, 11, 12))?;
+        let end = t.retain(st);
+        let price = MonthlyReferencePrice::genesis(5);
+        assert!(d.preview_month(&t, end, price).is_err());
+        let key = [
+            b"novovm/private-economy/v1/closed-month/".as_slice(),
+            &d.economic_domain()?,
+            &5u64.to_be_bytes(),
+        ]
+        .concat();
+        let record =
+            |tree: &mut Tree, policy: NodeHash, prior: NodeHash, cost: u128| -> Result<NodeHash> {
+                let value = [
+                    policy.as_slice(),
+                    &1u64.to_be_bytes(),
+                    &prior,
+                    &8u64.to_be_bytes(),
+                    &end,
+                    &cost.to_be_bytes(),
+                ]
+                .concat();
+                let st = stage_state_update(
+                    tree,
+                    end,
+                    &[StateChange::Put {
+                        key: key.clone(),
+                        value,
+                    }],
+                )?;
+                Ok(tree.retain(st))
+            };
+        let head = record(&mut t, day.policy, r1, 20)?;
+        let quote = d.preview_month(&t, head, price)?;
+        assert_eq!(quote, price.schedule_from_closed_cost_period(5, 20, 20)?);
+        assert!(d.preview_month(&t, head, quote).is_err());
+        for head in [
+            record(&mut t, [99; 32], r1, 20)?,
+            record(&mut t, day.policy, r1, 0)?,
+            record(&mut t, day.policy, settled, 20)?,
+            record(&mut t, day.policy, [33; 32], 20)?,
+        ] {
+            assert!(d.preview_month(&t, head, price).is_err());
+        }
         Ok(())
     }
     #[test]
