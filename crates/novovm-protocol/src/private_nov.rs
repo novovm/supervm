@@ -6,6 +6,7 @@ use thiserror::Error;
 
 use crate::{native_query::AccountId, uca_spend::AssetSpendIntentV3};
 
+pub mod independent;
 mod transaction;
 pub use transaction::check_recovery as check_private_nov_recovery_v1;
 pub use transaction::PrivateNovTransactionV1;
