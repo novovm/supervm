@@ -111,3 +111,19 @@ test('subscribed task waits without polling, resumes from cursor and wakes on di
   await waiting;
   input.end(); output.end();
 });
+
+test('a legacy route never polls an empty page or starts a task without a subscription', async () => {
+  const input = new PassThrough(), output = new PassThrough(), client = new NetworkClient(input, output);
+  const frames: any[] = [];
+  output.on('data', bytes => {
+    const frame = JSON.parse(bytes.toString());
+    frames.push(frame);
+    input.write(JSON.stringify({id:frame.id, result:{status:'running',events:[],activeCallIds:[]}})+'\n');
+  });
+  try {
+    await assert.rejects(client.events(randomUUID(), 0), /change stream unavailable/);
+    await assert.rejects(client.submit({} as never), /change notifications/);
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0].input.waitMs, 0);
+  } finally { client.close(); input.end(); output.end(); }
+});

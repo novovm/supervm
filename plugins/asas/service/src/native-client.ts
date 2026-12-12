@@ -97,12 +97,17 @@ export class NativeClient {
     this.acodeActivity = value.acodeActivity === undefined ? undefined : AcodeActivity.parse(value.acodeActivity);
     this.acodeShare = value.acodeShare === undefined ? undefined : AcodeShare.parse(value.acodeShare);
     this.ownUsage = value.ownUsage === undefined ? undefined : OwnUsage.parse(value.ownUsage); return value; }
-  async submit(input: TaskInput, signal?: AbortSignal) { return this.request('submit', TaskInput.parse(input), signal); }
+  async submit(input: TaskInput, signal?: AbortSignal) {
+    if (this.network && !this.subscribed) throw Error('Update ASAS for change notifications before submitting');
+    return this.request('submit', TaskInput.parse(input), signal);
+  }
   async events(taskId: string, after: number, signal?: AbortSignal): Promise<{ status: TaskStatus; events: AgentEvent[]; activeCallIds: string[] }> {
     let value;
     for (;;) {
       const before = this.revision;
-      value = await this.request('events', { taskId: id.parse(taskId), after, waitMs: this.subscribed ? 0 : 1000 }, signal);
+      value = await this.request('events', { taskId: id.parse(taskId), after, waitMs: this.network ? 0 : 1000 }, signal);
+      if (this.network && !this.subscribed && value.status === 'running' && value.events?.length === 0)
+        throw Error('ASAS change stream unavailable; preserve original cursor and update ASAS');
       if (!this.subscribed || value.status !== 'running' || !Array.isArray(value.events) || value.events.length) break;
       await this.waitForTaskChange(before, signal);
     }
