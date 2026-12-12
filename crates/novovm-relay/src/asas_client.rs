@@ -517,14 +517,32 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         eprintln!("route-ms signed-cache={}", started.elapsed().as_millis());
                         record
                     } else {
-                        let lookup = discovery.lookup(scope, &identity, &config.server_key);
+                        let probe_budget = Duration::from_secs(10);
+                        let probe_deadline = tokio::time::Instant::now() + probe_budget;
+                        let lookup = async {
+                            let first = discovery.lookup(scope, &identity, &config.server_key).await;
+                            if first.is_ok() || retry_addr.is_none() || tokio::time::Instant::now() >= probe_deadline {
+                                return first;
+                            }
+                            // Spend only the remaining old-address probe time on a second
+                            // signed read. Reuse the same endpoint, identity and target.
+                            eprintln!("route-ms lookup-miss={}", started.elapsed().as_millis());
+                            match tokio::time::timeout_at(probe_deadline,
+                                discovery.lookup(scope, &identity, &config.server_key)).await {
+                                Ok(Ok(record)) => {
+                                    eprintln!("route-ms lookup-recovered={}", started.elapsed().as_millis());
+                                    Ok(record)
+                                }
+                                Ok(Err(_)) | Err(_) => first,
+                            }
+                        };
                         let record = if let Some(addr) = retry_addr {
                             // The owner may resume on its last address before a fresh
                             // locator propagates. Race only transport work, never login
                             // or application IPC. Stop a silent probe on fresh discovery.
                             let found = std::sync::atomic::AtomicBool::new(false);
                             let probe = ClientOwnerV1::probe_native_transport(
-                                &config, identity.clone(), addr, Duration::from_secs(10), Some(&found)
+                                &config, identity.clone(), addr, probe_budget, Some(&found)
                             );
                             tokio::pin!(probe);
                             let mut lookup = Box::pin(lookup);
