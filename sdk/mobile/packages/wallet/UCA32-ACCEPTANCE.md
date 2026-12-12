@@ -90,3 +90,9 @@ C 回读 E 宿主增量及编译交接文件，4 项 SHA-256 相符。PKL110 直
 
 在认证支付导出路径，先由原生规则校验 effect contract，再核实批准的双方宽度、输入槽数和三输出几何与编译套件一致。即便一条短路径同时能装进两个电路，也不能据此选择另一套件。仅几何匹配仍不足以证明套件获准上线。
 guard-five.log 和 guard-six.log 各 5/5。打包脚本双向传错运行库、同时选择两套件、错参数均在编译前拒绝。guard.patch 已另交 E，是否编入安装包仍需核实。
+
+### PKL110 六槽只读 APK 181 复测
+
+E 交付的 NOVOCHAT-Wallet-k13-Six-Slot-Diagnostic-QA.apk SHA-256 为 f4d285228cc094678758cf1d32bf9af2dfbafb631f8ffecaed733f8521500047。C 复核签名证书与 180 相同，包名 org.novochat.app.walletk13qa，无 INTERNET 权限，存在 existingSlotStatus。回读包内六槽库与参数和上文匹配，钱包库 e9f3241118864514fa8f9c651fab29d3c04fa58b85c498705433610b9345926a，Rust 宿主 cdb9e26a182b14eeea2011e070d3edb465f05db7883f8369ae529c55edcd924f。
+
+保留数据覆盖安装成功，设备 base.apk 哈希与交接一致。应用内点击检查本机资产槽，返回 QA_IDENTITY_MISSING 和 CHAIN_BINDING_MISSING。检查止于 QA 身份和链绑定，未判断密钥及票据是否存在。未访问现役应用数据。只读包未含 f9266c46，真实签名前必须另验该补丁。未执行签名、出证、独立交易验真、状态写入或联网广播。设备启动时间不计入支付成绩。
