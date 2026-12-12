@@ -279,6 +279,90 @@ pub fn recover_k13_inputs(
     Ok(result)
 }
 
+/// Supplied by the existing host after device login. Public account metadata
+/// is a consistency constraint, never evidence of device or asset authority.
+pub struct ExistingAccountView<'a> {
+    pub chain_id: u64,
+    pub genesis: &'a [u8; 32],
+    pub height: u64,
+    pub state_root: &'a [u8; 32],
+    pub account: &'a AccountId,
+    pub viewing: &'a NovNoteViewingKeyV1,
+    pub credential: SignedNovViewingKey<'a>,
+}
+
+/// Read only from a detached local archive. The application owns the state
+/// resolver, the UCA login session and all protected viewing material. Never
+/// auto-enroll or replace a missing key. An included output may be too deep for
+/// this prover; retain its full depth for inventory, not a truncated proof.
+pub fn recover_existing_archive_slot(
+    resolver: &mut InstalledNovRecipientState,
+    verifier: &MldsaRuntime,
+    local: &ExistingAccountView<'_>,
+    archive: &std::path::Path,
+    position: (u64, usize, usize),
+    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+) -> Result<RecoveredHolding> {
+    let (height, transaction, output) = position;
+    ensure!(
+        matches!(local.account, AccountId::Bytes32(_)),
+        "expected UCA32 account"
+    );
+    ensure!(
+        height > 0 && height <= local.height,
+        "archive height outside login snapshot"
+    );
+    let at = resolver.read_account(local.account)?;
+    ensure!(
+        at.account == *local.account
+            && at.chain_id == local.chain_id
+            && at.genesis == *local.genesis
+            && at.height == local.height
+            && at.state_root == *local.state_root,
+        "UCA login and wallet snapshots differ"
+    );
+    let expected = crate::ExpectedNovRecipientAuthority {
+        chain_id: at.chain_id,
+        genesis: &at.genesis,
+        account: local.account,
+        active: at.active,
+        authorization_epoch: at.authorization_epoch,
+        management_key_ref: at.management_key_ref,
+    };
+    let key = crate::verify_receiving_viewing_key(verifier, &expected, &local.credential)?;
+    ensure!(
+        key == local.viewing.public_key()
+            && local.credential.claim.nullifier_key_commitment
+                == local.viewing.nullifier_key_commitment(
+                    at.chain_id,
+                    &at.genesis,
+                    local.account
+                )?,
+        "protected viewing material differs from certified claim"
+    );
+    let packet = resolver.read_included_private_payment_packet(
+        archive,
+        height,
+        transaction,
+        profile.0,
+        profile.1,
+        PacketBudget::default(),
+    )?;
+    let holding = recover_holding(resolver, local.account, local.viewing, &packet, output)?;
+    let current = &holding.authority;
+    ensure!(
+        current.chain_id == at.chain_id
+            && current.genesis == at.genesis
+            && current.height == at.height
+            && current.block_hash == at.block_hash
+            && current.state_root == at.state_root
+            && current.authorization_epoch == at.authorization_epoch
+            && current.management_key_ref == at.management_key_ref,
+        "wallet head or account changed while recovering archived payment"
+    );
+    Ok(holding)
+}
+
 /// One untrusted encrypted delivery. Use payment slots or detached native outputs;
 /// the caller supplies only material already available in its local wallet.
 pub struct LocalRecoveryBody<'a> {
