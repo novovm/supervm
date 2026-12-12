@@ -4,7 +4,7 @@
 use super::{require_absent, reserve_fresh};
 use crate::native_pipeline::state::tree::{
     empty_root, read_state_membership_v1, read_state_value, read_state_values, stage_state_update,
-    NodeHash, StagedStateUpdate, StateChange, StateNodeReader,
+    NodeHash, StagedStateUpdate, StateChange, StateNodeReader, MAX_BATCH_READ_KEYS,
 };
 use anyhow::{ensure, Context, Result};
 use novovm_protocol::native_economics::contribution::{Allocation, ClosedSupply, Day, Work};
@@ -139,7 +139,7 @@ pub struct Domain {
 
 /// Issuance does not have a payment input. Require the same detached recovery
 /// bytes that a private payment would supply, without inventing a spend.
-/// The authenticated archive must retain these bodies before publication.
+/// The staged tree must retain these bodies under the same root as the digest.
 pub struct IssueOutput {
     pub output: PrivateNovOutputV1,
     pub recovery_ciphertext: Vec<u8>,
@@ -159,6 +159,100 @@ pub enum Issue {
         binding: NodeHash,
         outputs: [IssueOutput; 2],
     },
+}
+
+// Recovery bytes live under the same state root as the unchanged payment leaf.
+// No account, event class or beneficiary is present in the locator. The first
+// two bytes give the exact ciphertext length, as in PrivateNovTransactionV1.
+const RECOVERY_PART: usize = 256; // Patricia v1 maximum leaf value
+fn recovery_key(note_key: &[u8], part: u16) -> Vec<u8> {
+    [
+        b"novovm/private-economy/v1/recovery/".as_slice(),
+        note_key,
+        &part.to_be_bytes(),
+    ]
+    .concat()
+}
+
+fn stage_recovery(
+    note_key: &[u8],
+    output: &PrivateNovOutputV1,
+    body: &[u8],
+    keys: &mut BTreeSet<Vec<u8>>,
+    writes: &mut Vec<StateChange>,
+) -> Result<()> {
+    check_private_nov_recovery_v1(output, body)?;
+    ensure!(
+        (body.len() + 2).div_ceil(RECOVERY_PART)
+            <= MAX_BATCH_READ_KEYS.saturating_sub(writes.len()),
+        "issued recovery exceeds native state batch limit"
+    );
+    let framed = [&u16::try_from(body.len())?.to_be_bytes()[..], body].concat();
+    for (part, bytes) in framed.chunks(RECOVERY_PART).enumerate() {
+        let key = recovery_key(note_key, part.try_into()?);
+        reserve_fresh(keys, &key)?;
+        writes.push(StateChange::Put {
+            key,
+            value: bytes.to_vec(),
+        });
+    }
+    Ok(())
+}
+
+/// Read from an independently authenticated native root, not a Preview.
+/// Missing bodies (including old digest-only roots) fail closed. Membership
+/// binds these bytes but does not prove finality, ownership or unspentness.
+/// The wallet must verify the opening and nullifier at the same trusted head.
+pub fn read_issued_recovery_v1(
+    reader: &dyn StateNodeReader,
+    root: NodeHash,
+    chain: u64,
+    signing_domain: NodeHash,
+    commitment: NodeHash,
+) -> Result<IssueOutput> {
+    let note_key = private_note_state_key_v1(chain, &signing_domain, &commitment)?;
+    let note = read_state_value(reader, root, &note_key)?.context("missing issued note")?;
+    let output = PrivateNovOutputV1 {
+        note_commitment: commitment,
+        recovery_ciphertext_digest: note.as_slice().try_into()?,
+    };
+    let first = read_state_value(reader, root, &recovery_key(&note_key, 0))?
+        .context("missing issued recovery header")?;
+    let len = usize::from(u16::from_be_bytes(
+        first
+            .get(..2)
+            .context("short issued recovery header")?
+            .try_into()?,
+    ));
+    ensure!(
+        len > 0 && first.len() == (len + 2).min(RECOVERY_PART),
+        "invalid issued recovery header"
+    );
+    let mut recovery_ciphertext = Vec::with_capacity(len);
+    recovery_ciphertext.extend_from_slice(&first[2..]);
+    let count = u16::try_from((len + 2).div_ceil(RECOVERY_PART))?;
+    if count > 1 {
+        let keys = (1..count)
+            .map(|i| recovery_key(&note_key, i))
+            .collect::<Vec<_>>();
+        for part in read_state_values(reader, root, &keys)? {
+            let bytes = part.context("missing issued recovery part")?;
+            ensure!(
+                bytes.len() == (len - recovery_ciphertext.len()).min(RECOVERY_PART),
+                "invalid issued recovery part"
+            );
+            recovery_ciphertext.extend_from_slice(&bytes);
+        }
+    }
+    ensure!(
+        recovery_ciphertext.len() == len,
+        "incomplete issued recovery"
+    );
+    check_private_nov_recovery_v1(&output, &recovery_ciphertext)?;
+    Ok(IssueOutput {
+        output,
+        recovery_ciphertext,
+    })
 }
 
 /// Resolve the proposed tree without publishing or populating an external store.
@@ -214,7 +308,21 @@ impl Preview {
         let proposed_root = tree.update.root();
         let depths = deliveries
             .iter()
-            .map(|item| delivery_depth(&tree, domain, item))
+            .map(|item| {
+                let stored = read_issued_recovery_v1(
+                    &tree,
+                    proposed_root,
+                    domain.chain,
+                    domain.signing_domain,
+                    item.output.note_commitment,
+                )?;
+                ensure!(
+                    stored.output == item.output
+                        && stored.recovery_ciphertext == item.recovery_ciphertext,
+                    "staged recovery does not match issuance"
+                );
+                delivery_depth(&tree, domain, item)
+            })
             .collect::<Result<Vec<_>>>()?
             .into_boxed_slice();
         Ok(Self {
@@ -494,13 +602,23 @@ impl Domain {
                 value: vec![1],
             });
         }
+        let mut recovery_keys = BTreeSet::new();
         for (allocation, body) in outputs.iter().zip(bodies) {
             let out = &allocation.output;
-            check_private_nov_recovery_v1(out, body)?;
+            let note_key =
+                private_note_state_key_v1(day.chain, &day.genesis, &out.note_commitment)?;
+            stage_recovery(&note_key, out, body, &mut recovery_keys, &mut writes)?;
             writes.push(StateChange::Put {
-                key: private_note_state_key_v1(day.chain, &day.genesis, &out.note_commitment)?,
+                key: note_key,
                 value: out.recovery_ciphertext_digest.to_vec(),
             });
+        }
+        if !recovery_keys.is_empty() {
+            require_absent(&read_state_values(
+                reader,
+                parent,
+                &recovery_keys.into_iter().collect::<Vec<_>>(),
+            )?)?;
         }
         supply.issued = supply
             .issued
@@ -568,7 +686,7 @@ impl Domain {
         Ok(preview)
     }
 
-    fn plan(
+    pub(super) fn plan(
         &self,
         reader: &dyn StateNodeReader,
         parent: NodeHash,
@@ -666,7 +784,6 @@ impl Domain {
             );
             for (item, amount) in pair.into_iter().zip(amounts) {
                 let out = item.output;
-                check_private_nov_recovery_v1(&out, &item.recovery_ciphertext)?;
                 ensure!(
                     amount > 0 && out.recovery_ciphertext_digest != [0; 32],
                     "empty issuance"
@@ -677,6 +794,7 @@ impl Domain {
                     &out.note_commitment,
                 )?;
                 reserve_fresh(&mut keys, &k)?;
+                stage_recovery(&k, &out, &item.recovery_ciphertext, &mut keys, &mut writes)?;
                 h.update(amount.to_be_bytes());
                 h.update(out.note_commitment);
                 h.update(out.recovery_ciphertext_digest);
@@ -843,6 +961,14 @@ mod tests {
         assert!(p.recovery_at(0, &output(4).output).is_err());
         assert_eq!(p.issued_atoms, INITIAL_SUPPLY_ATOMS + 10);
         let r2 = t.retain(st);
+        let stored = read_issued_recovery_v1(
+            &t,
+            r2,
+            day.chain,
+            day.genesis,
+            output(3).output.note_commitment,
+        )?;
+        assert_eq!(stored.recovery_ciphertext, output(3).recovery_ciphertext);
         let k =
             private_note_state_key_v1(day.chain, &day.genesis, &output(3).output.note_commitment)?;
         assert!(read_state_value(&t, r1, &k)?.is_none());
@@ -1046,6 +1172,66 @@ mod tests {
     }
 
     #[test]
+    fn issued_recovery_strictly_requires_same_root_parts_and_digest() -> Result<()> {
+        let d = domain();
+        for len in [254, 255, 510, 511, usize::from(u16::MAX)] {
+            let mut t = Tree::default();
+            let mut first = output(1);
+            let body = vec![42; len];
+            first.recovery_ciphertext = body.clone();
+            first.output.recovery_ciphertext_digest = Sha256::new()
+                .chain_update(b"NOVOVM/private-recovery/v1\0")
+                .chain_update(&body)
+                .finalize()
+                .into();
+            let out = first.output;
+            let (_, st) = d.plan(&t, empty_root(), 0, Issue::Genesis([first, output(2)]))?;
+            let root = t.retain(st);
+            let read = |t: &Tree, at| {
+                read_issued_recovery_v1(t, at, d.chain, d.signing_domain, out.note_commitment)
+            };
+            let item = read(&t, root)?;
+            assert_eq!(item.output, out);
+            assert_eq!(item.recovery_ciphertext, body);
+            assert!(read(&t, empty_root()).is_err());
+            assert!(read_issued_recovery_v1(
+                &t,
+                root,
+                d.chain + 1,
+                d.signing_domain,
+                out.note_commitment
+            )
+            .is_err());
+            let key = private_note_state_key_v1(d.chain, &d.signing_domain, &out.note_commitment)?;
+            let part = recovery_key(&key, ((len + 1) / RECOVERY_PART).try_into()?);
+            let mut value = read_state_value(&t, root, &part)?.unwrap();
+            *value.last_mut().unwrap() ^= 1;
+            for change in [
+                StateChange::Put {
+                    key: part.clone(),
+                    value,
+                },
+                StateChange::Delete { key: part.clone() },
+                StateChange::Put {
+                    key: recovery_key(&key, 0),
+                    value: vec![0],
+                },
+                StateChange::Put {
+                    key: key.clone(),
+                    value: vec![8; 32],
+                },
+                StateChange::Delete { key: key.clone() },
+            ] {
+                let changed = stage_state_update(&t, root, &[change])?;
+                let changed = t.retain(changed);
+                assert!(read(&t, changed).is_err());
+            }
+            assert_eq!(read(&t, root)?.recovery_ciphertext, body);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn proposed_membership_requires_the_exact_native_note_and_body() -> Result<()> {
         let t = Tree::default();
         let d = domain();
@@ -1164,6 +1350,14 @@ mod tests {
                 read_state_value(&t, parent, &k)?,
                 Some(out.recovery_ciphertext_digest.to_vec())
             );
+            let stored = read_issued_recovery_v1(
+                &t,
+                parent,
+                d.chain,
+                d.signing_domain,
+                out.note_commitment,
+            )?;
+            assert_eq!(stored.recovery_ciphertext, output(i).recovery_ciphertext);
             if i > 2 {
                 assert!(read_state_value(&t, r1, &k)?.is_none());
             }
@@ -1262,6 +1456,14 @@ mod tests {
         )?);
         let root: NodeHash = db.0.get(b"test-head")?.unwrap().try_into().unwrap();
         assert_eq!(root, st.root());
+        let stored = read_issued_recovery_v1(
+            &db,
+            root,
+            d.chain,
+            d.signing_domain,
+            output(1).output.note_commitment,
+        )?;
+        assert_eq!(stored.recovery_ciphertext, output(1).recovery_ciphertext);
         assert!(require_absent(&read_state_values(&db, root, &[k])?).is_err());
         assert!(d
             .preview(&db, root, 0, Issue::Genesis([output(3), output(4)]))
