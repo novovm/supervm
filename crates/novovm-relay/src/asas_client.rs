@@ -276,6 +276,23 @@ fn pulse_deadline(period: Option<u64>) -> Duration {
     }
 }
 
+#[derive(Clone, Copy)]
+struct NativeRecovery<'a> {
+    config: &'a ClientConfigV1,
+    identity: &'a novovm_network::product_overlay::TransportIdentity,
+    address: SocketAddr,
+    expires: Option<u64>,
+}
+
+impl NativeRecovery<'_> {
+    fn current(&self) -> Result<bool> {
+        match self.expires {
+            Some(expiry) => Ok(wall_ms()? < expiry),
+            None => Ok(true),
+        }
+    }
+}
+
 pub struct ClientOwnerV1<'a> {
     link: NativeObjectLink,
     application: NativeApplicationClientV1,
@@ -340,7 +357,7 @@ fn carrier_fallback_route(
     );
     Ok(
         novovm_network::product_service_lease::NativeCarrierMailboxEndpointV8::from_record(record)?
-            .context("service did not declare a carrier fallback")?
+            .context(ClientFailureStage::Discovery)?
             .iroh
             .address,
     )
@@ -542,7 +559,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             // or application IPC. Stop a silent probe on fresh discovery.
                             let found = std::sync::atomic::AtomicBool::new(false);
                             let probe = ClientOwnerV1::probe_native_transport(
-                                &config, identity.clone(), addr, probe_budget, Some(&found)
+                                &config, identity.clone(), addr, probe_budget, Some(&found), false
                             );
                             tokio::pin!(probe);
                             let mut lookup = Box::pin(lookup);
@@ -584,7 +601,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     eprintln!("route-ms verified-record={}", started.elapsed().as_millis());
                     let native = novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)?;
                     // Use only the signed native endpoint, never infer UDP addresses from a carrier.
-                    if let Some(addr) = native.map(|route| route.address).filter(|addr| Some(*addr) != cached || retry_addr != cached) {
+                    if let Some(addr) = native.as_ref().map(|route| route.address).filter(|addr| Some(*addr) != cached || retry_addr != cached) {
                         eprintln!("route-ms native-probe={}", started.elapsed().as_millis());
                         if let Some(mut client) = ClientOwnerV1::try_discovered_native(&config, &identity, addr).await? {
                             ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
@@ -655,7 +672,15 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         }
                     };
                     tokio::select! {
-                        result = client.serve_stdio() => result,
+                        result = client.serve_io_upgrading(
+                            BufReader::new(tokio::io::stdin()), tokio::io::stdout(),
+                            native.as_ref().map(|n| n.address).or(cached).map(|address| NativeRecovery {
+                                config: &config,
+                                identity: &identity,
+                                address,
+                                expires: (Some(address) != cached).then_some(record.expires_at_ms),
+                            }),
+                        ) => result.context(ClientFailureStage::Stdio),
                         _ = observe => unreachable!(),
                     }
                 })
@@ -711,11 +736,13 @@ impl ClientOwnerV1<'static> {
         identity: &novovm_network::product_overlay::TransportIdentity,
         route: SocketAddr,
     ) -> Result<Option<Self>> {
-        match Self::connect_native_transport(
+        match Self::probe_native_transport(
             config,
             identity.clone(),
             route,
             native_probe_budget(config.carrier_fallback),
+            None,
+            true,
         )
         .await
         {
@@ -730,7 +757,7 @@ impl ClientOwnerV1<'static> {
         address: SocketAddr,
         budget: Duration,
     ) -> Result<Self> {
-        Self::probe_native_transport(config, key, address, budget, None).await
+        Self::probe_native_transport(config, key, address, budget, None, false).await
     }
 
     async fn probe_native_transport(
@@ -739,6 +766,7 @@ impl ClientOwnerV1<'static> {
         address: SocketAddr,
         budget: Duration,
         discovered: Option<&std::sync::atomic::AtomicBool>,
+        temporary_first: bool,
     ) -> Result<Self> {
         let mut bind = config.bind_address;
         if bind.ip().is_unspecified() && bind.is_ipv4() != address.is_ipv4() {
@@ -761,7 +789,11 @@ impl ClientOwnerV1<'static> {
         {
             #[cfg(all(windows, feature = "iroh-transport"))]
             let source = if bind.ip().is_unspecified() {
-                novovm_network::endpoint_observation::native_ipv6_source(address).unwrap_or(bind.ip())
+                // Stable source on cached reconnect. A freshly discovered endpoint
+                // still gets the OS privacy source if the cached attempt was silent.
+                novovm_network::endpoint_observation::native_ipv6_source_preference(
+                    address, temporary_first,
+                ).unwrap_or(bind.ip())
             } else {
                 bind.ip()
             };
@@ -1013,15 +1045,92 @@ impl<'a> ClientOwnerV1<'a> {
     }
     async fn serve_io<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
         &mut self,
+        input: R,
+        output: W,
+    ) -> Result<()> {
+        self.serve_io_upgrading(input, output, None).await
+    }
+
+    async fn serve_io_upgrading<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
+        &mut self,
         mut input: R,
         mut output: W,
+        recovery: Option<NativeRecovery<'_>>,
     ) -> Result<()> {
+        // Only a previously authenticated hint or a still-current signed locator.
+        // No caller-supplied address and no business operation on the candidate.
+        let expected = self.login.clone();
+        let promote = async {
+            if let Some(route) = recovery {
+                let NativeRecovery { config: cfg, identity: key, address: addr, .. } = route;
+                if let (Some(uca), Some(login)) = (&cfg.uca, expected) {
+                    let mut wait = novovm_network::native_application::PULSE_INTERVAL;
+                    loop {
+                        tokio::time::sleep(wait).await;
+                        if !route.current()? { break; }
+                        match ClientOwnerV1::connect_native_transport(cfg, key.clone(), addr, Duration::from_secs(10)).await {
+                            Err(e) if e.is::<NativePathUnavailable>() => {
+                                wait = (wait * 2).min(Duration::from_secs(60));
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                            Ok(mut direct) => {
+                                ensure!(route.current()?, ClientFailureStage::Discovery);
+                                direct.login(cfg, uca, key).await?;
+                                ensure!(direct.login.as_ref() == Some(&login), ClientFailureStage::CompletionBinding);
+                                let health = direct.request("capabilities", json!({
+                                    "subscribeChanges":1, "acceptEditsCapability":1
+                                })).await?;
+                                ensure!(health["remoteRouteReady"] == true && health["changeStream"] == 1
+                                    && direct.pulse_timeout.is_some(), "native subscription not confirmed");
+                                return Ok((direct, health["workerNodeId"].clone(), addr));
+                            }
+                        }
+                    }
+                }
+            }
+            std::future::pending().await
+        };
+        tokio::pin!(promote);
+        let mut subscribed_worker: Option<Value> = None;
+        let mut probing = recovery.is_some();
+        let mut ready = None;
         let mut frame = Vec::new();
         let mut peek = vec![0; 65536];
         let mut previous = None;
         loop {
             let mut bounded = (&mut input).take((IPC_LIMIT + 1 - frame.len()) as u64);
             let read = tokio::select! {
+                // A single IPC reader owns framing and monotonic IDs across the swap.
+                // This branch cannot run while a request is in flight.
+                upgraded = async {
+                    if let Some(result) = ready.take() { result } else { (&mut promote).await }
+                }, if probing && subscribed_worker.is_some() && matches!(self.readiness, Readiness::Carrier(_)) => {
+                    probing = false;
+                    let Ok((direct, worker, addr)) = upgraded else {
+                        eprintln!("ASAS native promotion failed; candidate discarded");
+                        continue;
+                    };
+                    ensure!(Some(worker) == subscribed_worker, "ASAS worker changed during promotion");
+                    if direct.pulse_timeout.is_none_or(|deadline| {
+                        direct.link.peer_last_authenticated(0).is_none_or(|last| last.elapsed() >= deadline)
+                    }) {
+                        eprintln!("ASAS native promotion discarded stale candidate");
+                        continue;
+                    }
+                    let Readiness::Udp(socket) = direct.readiness else { anyhow::bail!("expected native transport") };
+                    self.link = direct.link;
+                    self.application = direct.application;
+                    self.readiness = Readiness::Udp(socket);
+                    self.pulse_timeout = direct.pulse_timeout;
+                    if let Some(route) = recovery {
+                        remember_direct(route.config, route.identity.public_key(), addr);
+                    }
+                    eprintln!("ASAS B transport promoted: native-udp");
+                    output.write_all(b"{\"changed\":3}\n").await?;
+                    output.flush().await?;
+                    continue;
+                }
                 read = bounded.read_until(b'\n', &mut frame) => Some(read?),
                 result = self.readiness.progress(&mut peek) => { result?; None },
                 _ = tokio::time::sleep(Duration::from_millis(25)) => None,
@@ -1066,7 +1175,28 @@ impl<'a> ClientOwnerV1<'a> {
                 "B IPC identity order"
             );
             previous = Some(request.id);
-            let value = self.request(&request.operation, request.input).await;
+            // Keep the probe progressing during a slow capabilities response.
+            // Never duplicate the request or hand off an in-flight IPC operation.
+            let overlap = probing && ready.is_none() && subscribed_worker.is_some()
+                && request.operation == "capabilities";
+            let value = {
+                let original = self.request(&request.operation, request.input);
+                tokio::pin!(original);
+                tokio::select! {
+                    response = &mut original => response,
+                    candidate = &mut promote, if overlap => {
+                        ready = Some(candidate);
+                        original.await
+                    }
+                }
+            };
+            if request.operation == "capabilities" {
+                if let Ok(caps) = &value {
+                    if caps["changeStream"] == 1 && caps["workerNodeId"].is_string() {
+                        subscribed_worker = Some(caps["workerNodeId"].clone());
+                    }
+                }
+            }
             let failed = value.is_err();
             let value = match value {
                 Ok(result) => json!({"id":request.id,"result":result}),
@@ -1300,7 +1430,8 @@ mod tests {
             now + 10000,
             1,
         )?;
-        assert!(carrier_fallback_route(&config, &native_only).is_err());
+        let missing = carrier_fallback_route(&config, &native_only).err().expect("no carrier declared");
+        assert_eq!(public_failure_stage(&missing), "discovery");
         Ok(())
     }
     #[tokio::test(flavor = "current_thread")]
