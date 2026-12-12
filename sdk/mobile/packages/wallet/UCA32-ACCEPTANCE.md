@@ -57,3 +57,31 @@
 工作区上级目录保留 node-certified-month.log、wallet-depth-test.log、joint-rep4-32.log、six-verifier-build.log、six-ready.log 与两份 six-reject 日志。AOEM 在 D:/nov-k13-uca32/ 保留 six-tag-checks.log、six-zk-android-check.log、layout-probe7.log 和 six-research-layout-8.log。
 
 C 回读 E 宿主增量及编译交接文件，4 项 SHA-256 相符。PKL110 直接只读检查安装包，org.novochat.app.dev 的 18 个 DEX 和 org.novochat.app.walletk13qa 的 21 个 DEX 均含 AssetKeyOwner 字符串，均未发现 existingSlotStatus 方法名。未读资产槽，不能据此推断资产或密钥不存在。由 E 继续接同 UID 应用内状态查询，禁止外部导出。
+
+## e80eb9c6 之后的隔离集成记录
+
+* 010ba759 从已安装、获授权的五槽状态只读派生父根与费用策略摘要。node-pins.log 仅验证编码。五槽授权不能作为六槽批准。本轮交接未取得匹配当前链域及创世摘要的独立认证父状态、有效策略和可恢复票据。禁止以预演根、历史树或交易自带摘要代替。
+* AOEM a3fc2d81 与 SUPERVM 8c8a34dd 单独编译 k13-uca32-six-research。使用 AONK1306、独立签名域和执行语义，保留 UCA32 外层封装。六槽 AAR 只向 Java 提供证明验真，出证由现有受保护 Rust 宿主调用。protocol-six.log 130/130，exec-five.log 与 exec-six.log 各 1/1，wallet-six-tests.log 4/4。没有六槽合法交易包正例。
+* 1e295c8a 合入 0192a0b9。MP-SPDZ v0.4.4 同一 WSL 内四方进程接受一致输入，拒绝保总额改写、仅镜像、查询高位、同方两份改写。证据 D:/nov-k13-uca32/rep4-research/query-mirrors.log。仅验证输入一致性和算术，未验证跨机、独立票据来源或与 Halo2 同见证。Rep4 研究假设至多一方恶意。
+* 649ddb45 日结预演核对供应、前日标记及累计额度，拒绝缺少额度的旧 72 字节预演游标。node-econ6.log 6/6，单政策范围，未批准跨年规则，未接通真实贡献验真或发行。
+
+### 两份独立制品
+
+|制品|SHA-256|实测范围|
+|---|---|---|
+|E 资产槽诊断 APK 180|95cfd54ef7582a138e087df6e66e95b4b0a1e44229a4a9e97c8cd03516e5cf48|PKL110 同证书覆盖安装，读回一致，DEX 有 existingSlotStatus。仅 QA UID，检查返回 UNAVAILABLE|
+|C 六槽 ARM64 AAR|bc494baa13f4536132480046ff51ed9743fb183f731a081875a4809539cbac2c|已交接 From-C/uca32-six-8c8a34dd，未在上行 APK 中运行|
+
+诊断包中仍为 e4e9642e 开头的五槽 AOEM。六槽 AAR 回读 AOEM 48003781731b7df836a1de53af21a913d7a7760814918f430cfe3817cdb1fbdf，参数 76ebe6b75b5281cb1dcc2eb04888968573758672b521522f62abedf6366bb876。诊断结果不证明零资产或不存在密钥。
+
+### 结构对照
+
+67b4e74c 在主机布局探针复用 17 列，以独热门实现路径 nibble 解码。以下按本次探针实际保留 13 行。六槽仍为原门。七槽和八槽均未进手机库。
+
+|槽|k|占用行|门多项式|见证列数|见证列承诺系数|FFT 域|商扩展域|
+|---|---|---:|---:|---:|---:|---:|---:|
+|6|13|8141|312|107|876544|8192|32768|
+|7|13|8149|349|107|876544|8192|32768|
+|8|14|8661|349|107|1753088|16384|65536|
+
+证据 D:/nov-k13-uca32/layout-probe{6,7,8}-nibble.log。布局计数不能换算为出证时间。八槽没有自动回退。完整认证路径超出套件时拒绝，保留原路径深度。
