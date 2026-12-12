@@ -128,6 +128,49 @@ pub fn recover_holding(
         .recovery_ciphertexts
         .get(index)
         .context("missing NOV recovery body")?;
+    recover_at_head(resolver, at, account, viewing, output, ciphertext)
+}
+
+/// Recover an output delivered outside a payment packet (genesis, reward
+/// or settlement). The delivery envelope is untrusted. This does not
+/// authenticate an issuance category, grant spend rights or create a note.
+pub fn recover_native_output(
+    resolver: &mut InstalledNovRecipientState,
+    account: &AccountId,
+    viewing: &NovNoteViewingKeyV1,
+    chain_id: u64,
+    genesis: &[u8; 32],
+    output: novovm_protocol::private_nov::PrivateNovOutputV1,
+    ciphertext: &[u8],
+) -> Result<RecoveredHolding> {
+    ensure!(
+        matches!(account, AccountId::Bytes32(_)),
+        "expected native UCA32 account"
+    );
+    ensure!(
+        ciphertext.len() == crate::private_recovery::RECOVERY_BYTES,
+        "invalid recovery length"
+    );
+    let at = resolver.read_account(account)?;
+    ensure!(
+        at.chain_id == chain_id && &at.genesis == genesis,
+        "wrong NOV domain"
+    );
+    recover_at_head(resolver, at, account, viewing, output, ciphertext)
+}
+
+fn recover_at_head(
+    resolver: &mut InstalledNovRecipientState,
+    at: CertifiedNovRecipientAuthority,
+    account: &AccountId,
+    viewing: &NovNoteViewingKeyV1,
+    output: novovm_protocol::private_nov::PrivateNovOutputV1,
+    ciphertext: &[u8],
+) -> Result<RecoveredHolding> {
+    ensure!(
+        &at.account == account && at.active,
+        "inactive or mismatched account"
+    );
     let opening = crate::recover_private_note(
         at.chain_id,
         &at.genesis,
