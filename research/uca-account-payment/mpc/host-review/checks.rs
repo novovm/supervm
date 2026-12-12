@@ -71,6 +71,8 @@ fn unsigned_launcher() -> Result<()> {
                         verify_package(&node)?;
                         let statement = read_statement(&node, &session, id, party)?;
                         assert!(statement.pinned.is_some());
+                        // The arithmetic vector is deliberately ineligible for signing.
+                        assert!(check_packet_if_uca32(&node, &session, &statement).is_err());
                         run_arithmetic(&node, &session, party, &statement)?;
                         reserve_nullifier(&node, &statement)?;
                         let reopened = read_statement(&node, &session, id, party)?;
@@ -102,5 +104,114 @@ fn unsigned_launcher() -> Result<()> {
         assert!(result.is_ok(), "{result:?}");
     }
     assert!(results.windows(2).all(|pair| pair[0] == pair[1]));
+    Ok(())
+}
+
+#[test]
+fn native_transition_rejects_swapped_tail_and_stale_policy() -> Result<()> {
+    use novovm_protocol::private_nov::{PrivateNovOutputV1, PrivateNovPublicInputsV1};
+    // Public shape vectors only. No credentials, proof generation or account.
+    let tx = PrivateNovPublicInputsV1 {
+        chain_id: 42,
+        genesis: [1; 32],
+        anchor_height: 8,
+        anchor_block_hash: [2; 32],
+        anchor_state_root: [3; 32],
+        effect_contract: [4; 32],
+        nullifiers: vec![[5; 32]],
+        outputs: (6..=8)
+            .map(|n| PrivateNovOutputV1 {
+                note_commitment: [n; 32],
+                recovery_ciphertext_digest: [n + 3; 32],
+            })
+            .collect(),
+    };
+    let mut rules = [9; 72];
+    rules[..8].copy_from_slice(&tx.anchor_height.to_be_bytes());
+    rules[8..40].copy_from_slice(&tx.effect_contract);
+    let mut head = [1; rep4::HEADER];
+    head[..8].copy_from_slice(&tx.chain_id.to_be_bytes());
+    head[40..44].copy_from_slice(&rep4::PROFILE);
+    head[CHAIN_BYTES..CHAIN_BYTES + 32].copy_from_slice(&tx.anchor_block_hash);
+    head[CHAIN_BYTES + 32..PARENT_END].copy_from_slice(&tx.anchor_state_root);
+    let pins = rep4::bind(
+        &head,
+        b"rejection-only",
+        &[1; 96],
+        &tx.nullifiers[0],
+        &std::array::from_fn(|i| tx.outputs[i].note_commitment),
+        &[[3; 32]; 4],
+        &[[5; 32]; 4],
+    );
+    let mut pin = pins[0];
+    check_transition(&pin, &rules, &tx)?;
+    for index in [
+        0,
+        39,
+        40,
+        CHAIN_BYTES,
+        PARENT_END - 1,
+        EFFECT_END,
+        NULLIFIER_END - 1,
+        NULLIFIER_END,
+        STATEMENT_SIZE - 1,
+    ] {
+        pin[index] ^= 1;
+        assert!(check_transition(&pin, &rules, &tx).is_err());
+        pin[index] ^= 1;
+    }
+    let mut swapped = tx.clone();
+    swapped.outputs.swap(0, 2);
+    assert!(check_transition(&pin, &rules, &swapped).is_err());
+    rules[0] ^= 1;
+    assert!(check_transition(&pin, &rules, &tx).is_err());
+    rules[0] ^= 1;
+    let mut binding = [0; REVIEW_BYTES];
+    for body in [&b""[..], b"NVK13A01", b"NVNPAY01"] {
+        binding[..32].copy_from_slice(&Sha256::digest(body));
+        assert!(check_packet(&pin, &binding, &rules, body).is_err());
+    }
+
+    // Malformed signature vector only. No signer key, witness or account.
+    use novovm_protocol::{private_nov::PrivateNovTransactionV1, private_nov_k13 as k13};
+    let mut public = tx;
+    let mut bodies = [[0u8; 137]; 3];
+    for (i, body) in bodies.iter_mut().enumerate() {
+        body[..8].copy_from_slice(b"NVNREC01");
+        body[8] = i as u8;
+        public.outputs[i].recovery_ciphertext_digest = Sha256::new()
+            .chain_update(b"NOVOVM/private-recovery/v1\0")
+            .chain_update(body)
+            .finalize()
+            .into();
+    }
+    let invalid = k13::Authorization {
+        public_key: &[9; ml_dsa_65::PK_LEN],
+        signature: &[0; ml_dsa_65::SIG_LEN],
+        proof: &[0; k13::PROOF_BYTES],
+    };
+    let proof = invalid.encode();
+    let msg = k13::statement(&public, rules[40..].try_into()?, invalid.public_key)?;
+    let packet = PrivateNovTransactionV1 {
+        public,
+        recovery_ciphertexts: bodies.iter().map(|b| b.as_slice()).collect(),
+        proof: &proof,
+    }
+    .encode(1024 * 1024)?;
+    binding[..32].copy_from_slice(&Sha256::digest(&packet));
+    binding[32..128].copy_from_slice(&msg);
+    assert_eq!(
+        check_packet(&pin, &binding, &rules, &packet)
+            .unwrap_err()
+            .to_string(),
+        "invalid UCA32 one-time signature"
+    );
+    rules[71] ^= 1;
+    assert_eq!(
+        check_packet(&pin, &binding, &rules, &packet)
+            .unwrap_err()
+            .to_string(),
+        "UCA32 reviewed statement mismatch"
+    );
     Ok(())
 }

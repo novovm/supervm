@@ -14,6 +14,7 @@ name = "rep4_host_review"
 path = "../../examples/qualify_rep4_party.rs"
 
 [dev-dependencies]
+novovm-protocol = { path = "../../../../crates/novovm-protocol", features = ["k13-uca32"] }
 fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"] }
 getrandom = "=0.2.17"
 sha2 = "=0.10.9"

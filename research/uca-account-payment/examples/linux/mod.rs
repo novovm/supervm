@@ -34,7 +34,7 @@ const MANIFEST: &str = include_str!("../../mpc/hidden_query_joint.sha256");
 const CONTEXT: &[u8] = b"NOVOVM/research/rep4-arithmetic-qualification/v2";
 
 struct Statement {
-    pinned: Option<([u8; rep4::PIN_BYTES], [u8; 32])>,
+    pinned: Option<([u8; rep4::PIN_BYTES], [u8; 32], [u8; REVIEW_BYTES])>,
     digest: Digest64,
     nullifier: [u8; 32],
     roster: [PublicKey; PARTIES],
@@ -167,7 +167,7 @@ fn read_statement(node: &Path, session: &Path, id: [u8; 32], party: usize) -> Re
                 .with_extension("binding"),
         )?;
         check_review(party, &pin, &neighbor, &review)?;
-        Some((pin, neighbor))
+        Some((pin, neighbor, review))
     } else if configuration[40..44] == 1u32.to_be_bytes() {
         None
     } else {
@@ -239,7 +239,7 @@ fn stage_input(
     };
     let state = words(state, STATE_WORDS)?;
     let proposal = words(proposal, 2 * PAYMENT_WORDS)?;
-    if let Some((pin, neighbor)) = &statement.pinned {
+    if let Some((pin, neighbor, _)) = &statement.pinned {
         let frame: &[u8; rep4::SIZE] = pin[..rep4::SIZE].try_into()?;
         let (primary, mirror) = proposal.split_at(PAYMENT_WORDS);
         if !rep4::matches(pin, frame, party, &state, primary)
@@ -329,6 +329,7 @@ pub fn run() -> Result<()> {
     let session = sessions.join(id);
     private_dir(&session)?;
     let statement = read_statement(&node, &session, session_id, party)?;
+    check_packet_if_uca32(&node, &session, &statement)?;
     match mode.to_str() {
         Some("qualify") => run_and_sign(&node, &session, party, &statement),
         Some("verify") => release_verified(&session, &statement),
@@ -418,3 +419,75 @@ fn reserve_nullifier(node: &Path, statement: &Statement) -> Result<()> {
 #[cfg(test)]
 #[path = "../../mpc/host-review/checks.rs"]
 mod checks;
+
+// The pinned effect alone is not a packet, and the MPC header tail must
+// agree with the actual nullifier and all ordered commitments. Check at
+// both signing and receipt verification, before reserving any nullifier.
+fn check_packet_if_uca32(node: &Path, session: &Path, statement: &Statement) -> Result<()> {
+    let Some((pin, _, binding)) = &statement.pinned else {
+        return Ok(());
+    };
+    let rules = exact::<72>(&node.join("uca32-parent-rules.bin"))?;
+    let packet = read_private(&session.join("transaction.bin"), 1024 * 1024)?;
+    check_packet(pin, binding, &rules, &packet)
+}
+
+fn check_packet(
+    pin: &[u8; rep4::PIN_BYTES],
+    binding: &[u8; REVIEW_BYTES],
+    rules: &[u8; 72],
+    packet: &[u8],
+) -> Result<()> {
+    use novovm_protocol::{private_nov::PrivateNovTransactionV1, private_nov_k13};
+    if !private_nov_k13::UCA32 || Sha256::digest(packet)[..] != binding[..32] {
+        return Err("UCA32 packet digest mismatch".into());
+    }
+    let tx = PrivateNovTransactionV1::decode(packet, 1024 * 1024)?;
+    check_transition(pin, rules, &tx.public)?;
+    if tx
+        .recovery_ciphertexts
+        .iter()
+        .any(|c| c.len() != 137 || !c.starts_with(b"NVNREC01"))
+    {
+        return Err("unexpected UCA32 recovery format".into());
+    }
+    let auth = private_nov_k13::Authorization::decode(tx.proof)?;
+    let message = private_nov_k13::statement(&tx.public, rules[40..].try_into()?, auth.public_key)?;
+    if message != binding[32..128] {
+        return Err("UCA32 reviewed statement mismatch".into());
+    }
+    let signer = ml_dsa_65::PublicKey::try_from_bytes(*auth.public_key)
+        .map_err(|_| "invalid UCA32 one-time public key")?;
+    if !signer.verify(&message, auth.signature, private_nov_k13::SPEND_CONTEXT) {
+        return Err("invalid UCA32 one-time signature".into());
+    }
+    Ok(())
+}
+
+fn check_transition(
+    pin: &[u8; rep4::PIN_BYTES],
+    rules: &[u8; 72],
+    public: &novovm_protocol::private_nov::PrivateNovPublicInputsV1,
+) -> Result<()> {
+    public.digest()?;
+    if pin[40..44] != rep4::PROFILE
+        || public.chain_id.to_be_bytes() != pin[..8]
+        || public.genesis != pin[8..40]
+        || public.anchor_height.to_be_bytes() != rules[..8]
+        || public.anchor_block_hash != pin[CHAIN_BYTES..CHAIN_BYTES + 32]
+        || public.anchor_state_root != pin[CHAIN_BYTES + 32..PARENT_END]
+        || public.effect_contract != rules[8..40]
+        || rules[40..] == [0; 32]
+        || public.nullifiers.len() != 1
+        || public.nullifiers[0] != pin[EFFECT_END..NULLIFIER_END]
+        || public.outputs.len() != 3
+        || public
+            .outputs
+            .iter()
+            .zip(pin[NULLIFIER_END..STATEMENT_SIZE].chunks_exact(32))
+            .any(|(out, expected)| out.note_commitment != expected)
+    {
+        return Err("UCA32 packet differs from the reviewed transition".into());
+    }
+    Ok(())
+}

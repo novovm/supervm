@@ -7,6 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
+novovm-protocol = { path = "../../crates/novovm-protocol", features = ["k13-uca32"] }
 fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"] }
 getrandom = "=0.2.17"
 rayon = "=1.11.0"
