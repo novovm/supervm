@@ -5,6 +5,12 @@ use super::{
     private_allocations::{check_contribution_recipients, ContributionRecipient},
     require_absent, reserve_fresh,
 };
+use crate::native_pipeline::business::{
+    quoted_transfer::Account,
+    uca_spend_state::{
+        account_record_changes, read_account_authority_with, AssetAccountAuthorityV2,
+    },
+};
 use crate::native_pipeline::state::tree::{
     empty_root, read_state_membership_v1, read_state_value, read_state_values, stage_state_update,
     NodeHash, StagedStateUpdate, StateChange, StateNodeReader, MAX_BATCH_READ_KEYS,
@@ -18,6 +24,9 @@ use novovm_protocol::{
         MonthlyReferencePrice, GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS, UCA_FEE_ATOMS,
     },
     private_nov::{check_private_nov_recovery_v1, private_note_state_key_v1, PrivateNovOutputV1},
+};
+use novovm_protocol::{
+    native_query::AccountId, private_nov::private_nov_owner_reference, uca_spend::NATIVE_NOV_ASSET,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -677,12 +686,25 @@ impl Domain {
         Ok(preview)
     }
 
-    pub(super) fn plan(
+    fn plan(
         &self,
         reader: &dyn StateNodeReader,
         parent: NodeHash,
         height: u64,
         op: Issue,
+    ) -> Result<(Preview, StagedStateUpdate)> {
+        self.plan_with_controller(reader, parent, height, op, None)
+    }
+
+    /// Only the local signed allocation reviewer supplies controller material.
+    /// Raw arithmetic previews never register an asset controller.
+    pub(super) fn plan_with_controller(
+        &self,
+        reader: &dyn StateNodeReader,
+        parent: NodeHash,
+        height: u64,
+        op: Issue,
+        controller: Option<&AssetAccountAuthorityV2>,
     ) -> Result<(Preview, StagedStateUpdate)> {
         let domain = self.economic_domain()?;
         let key = [SUPPLY, domain.as_slice()].concat();
@@ -749,6 +771,41 @@ impl Domain {
             .chain_update(s.encode());
         let mut writes = Vec::new();
         let mut keys = BTreeSet::new();
+        if let Some(record) = controller {
+            let owner = AccountId::Bytes32(record.account.as_slice().try_into()?);
+            ensure!(
+                owner.as_bytes() != [0; 32]
+                    && private_nov_owner_reference(&owner) == binding
+                    && record.asset == NATIVE_NOV_ASSET
+                    && record.active
+                    && record.current_spend_epoch == 1
+                    && (kind != 2 || record.recovery_key_ref.is_none()),
+                "invalid initial native controller"
+            );
+            if kind == 1 {
+                // H1 binds the pre-existing founder authority, never rewrites it.
+                let address = Account::try_from(owner.as_bytes()).map_err(anyhow::Error::msg)?;
+                let original = read_account_authority_with(
+                    self.chain,
+                    &self.signing_domain,
+                    &address,
+                    |key| read_state_value(reader, parent, key),
+                )?;
+                ensure!(original == *record, "founder controller disagrees with H0");
+            } else {
+                for change in account_record_changes(self.chain, &self.signing_domain, record)? {
+                    let StateChange::Put { key, .. } = &change else {
+                        anyhow::bail!("unexpected account record deletion");
+                    };
+                    reserve_fresh(&mut keys, key)?;
+                    writes.push(change);
+                }
+            }
+            // The exact record is also part of the source transcript. No
+            // plaintext UCA-to-account index or balance key is created.
+            h.update(b"NOV/private-economy/controller/v1\0");
+            h.update(Sha256::digest(postcard::to_allocvec(record)?));
+        }
         if let Some(id) = request {
             ensure!(id != [0; 32], "empty registration digest");
             for (tag, value) in [(0u8, id), (1, binding)] {
@@ -831,6 +888,22 @@ impl Domain {
             value: s.encode(),
         });
         let stage = stage_state_update(reader, parent, &writes)?;
+        if let Some(expected) = controller {
+            let proposed = ProposedTree {
+                parent: reader,
+                update: &stage,
+            };
+            let address =
+                Account::try_from(expected.account.as_slice()).map_err(anyhow::Error::msg)?;
+            let stored =
+                read_account_authority_with(self.chain, &self.signing_domain, &address, |key| {
+                    read_state_value(&proposed, stage.root(), key)
+                })?;
+            ensure!(
+                stored == *expected,
+                "proposed native authority does not match signed allocation"
+            );
+        }
         h.update(stage.root());
         Ok((
             Preview::checked(
@@ -904,6 +977,96 @@ mod tests {
             binding: [b; 32],
             outputs: [output(i), output(i + 1)],
         }
+    }
+
+    #[test]
+    fn proposed_controllers_and_issued_notes_share_one_immutable_prefix() -> Result<()> {
+        // Structural authority records only. No signed genesis or real funding.
+        let mut t = Tree::default();
+        let owner = |id| AccountId::Bytes32([id; 32]);
+        let binding = |id| private_nov_owner_reference(&owner(id));
+        let d = Domain {
+            founder_binding: binding(2),
+            treasury_binding: binding(3),
+            ..domain()
+        };
+        let controller = |id| AssetAccountAuthorityV2 {
+            account: owner(id).as_bytes().to_vec(),
+            asset: NATIVE_NOV_ASSET,
+            active: true,
+            current_spend_epoch: 1,
+            management_key_ref: [id + 10; 32],
+            recovery_key_ref: None,
+        };
+        let read = |tree: &Tree, root, id| {
+            let address = Account::try_from(owner(id).as_bytes()).map_err(anyhow::Error::msg)?;
+            read_account_authority_with(d.chain, &d.signing_domain, &address, |key| {
+                read_state_value(tree, root, key)
+            })
+        };
+        let h0 = || Issue::Genesis([output(1), output(2)]);
+        let founder = AssetAccountAuthorityV2 {
+            recovery_key_ref: Some([42; 32]),
+            ..controller(2)
+        };
+        assert!(d
+            .plan_with_controller(&t, empty_root(), 0, h0(), Some(&controller(3)))
+            .is_err());
+        let (_, st) = d.plan_with_controller(&t, empty_root(), 0, h0(), Some(&founder))?;
+        let r0 = t.retain(st);
+        assert_eq!(read(&t, r0, 2)?, founder);
+        assert!(read(&t, r0, 3).is_err());
+        let bind = || Issue::Founder {
+            request: [4; 32],
+            binding: d.founder_binding,
+        };
+        assert!(d
+            .plan_with_controller(&t, r0, 1, bind(), Some(&controller(2)))
+            .is_err());
+        let (p, st) = d.plan_with_controller(&t, r0, 1, bind(), Some(&founder))?;
+        assert_eq!(p.recovery_count(), 0);
+        assert_eq!(p.issued_atoms, INITIAL_SUPPLY_ATOMS);
+        let r1 = t.retain(st);
+        let enroll = || Issue::Reward {
+            request: [5; 32],
+            binding: binding(6),
+            outputs: [output(3), output(4)],
+        };
+        for wrong in [
+            controller(7),
+            AssetAccountAuthorityV2 {
+                account: vec![6; 20],
+                ..controller(6)
+            },
+            AssetAccountAuthorityV2 {
+                active: false,
+                ..controller(6)
+            },
+            AssetAccountAuthorityV2 {
+                current_spend_epoch: 2,
+                ..controller(6)
+            },
+        ] {
+            assert!(d
+                .plan_with_controller(&t, r1, 2, enroll(), Some(&wrong))
+                .is_err());
+        }
+        let (_, st) = d.plan_with_controller(&t, r1, 2, enroll(), Some(&controller(6)))?;
+        let r2 = t.retain(st);
+        assert!(read(&t, r1, 6).is_err());
+        assert_eq!(read(&t, r2, 6)?, controller(6));
+        assert_eq!(read(&t, r2, 2)?, founder);
+        assert!(read(&t, r2, 3).is_err());
+        let commitment = output(3).output.note_commitment;
+        assert!(read_issued_recovery_v1(&t, r1, d.chain, d.signing_domain, commitment).is_err());
+        assert_eq!(
+            read_issued_recovery_v1(&t, r2, d.chain, d.signing_domain, commitment)?.output,
+            output(3).output
+        );
+        assert!(d
+            .plan_with_controller(&t, r2, 3, enroll(), Some(&controller(6)))
+            .is_err());
+        Ok(())
     }
 
     #[test]

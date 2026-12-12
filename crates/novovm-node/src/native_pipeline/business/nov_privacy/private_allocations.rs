@@ -6,8 +6,9 @@
 use super::private_economy::{Domain, Issue, IssueOutput, Preview};
 use crate::native_pipeline::{
     business::{
-        quoted_transfer::Account, uca_registration::paid_enrollment::PaidEnrollment,
-        uca_spend_state::read_account_authority_with,
+        quoted_transfer::Account,
+        uca_registration::paid_enrollment::PaidEnrollment,
+        uca_spend_state::{read_account_authority_with, AssetAccountAuthorityV2},
     },
     service::config::uca_genesis::{
         GenesisFounderAuthorityV1, UcaGenesisApprovalV2, UcaGenesisManifestV2,
@@ -28,7 +29,7 @@ use novovm_protocol::{
         NOV_VIEWING_KEY_CONTEXT_V2,
     },
     uca_application::{ApplicationGrantSelectorV1, APPLICATION_GRANT_NO_EXPIRY},
-    uca_spend::spend_key_ref_v1,
+    uca_spend::{spend_key_ref_v1, NATIVE_NOV_ASSET},
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,6 +50,8 @@ pub struct AllocationReview {
     root: NodeHash,
     last_height: u64,
     identities: BTreeSet<Vec<u8>>,
+    asset_keys: BTreeSet<NodeHash>,
+    founder_controller: AssetAccountAuthorityV2,
 }
 
 /// Process-local witness check only. No transport codec, public fields or
@@ -119,10 +122,24 @@ impl ContributionRecipient<'_> {
     }
 
     fn check_authority(&self, reader: &dyn StateNodeReader, day: &Day) -> Result<NodeHash> {
+        self.check_authority_at(reader, day.parent_root, day.chain, day.genesis)
+    }
+
+    fn check_authority_at(
+        &self,
+        reader: &dyn StateNodeReader,
+        root: NodeHash,
+        chain: u64,
+        signing_domain: NodeHash,
+    ) -> Result<NodeHash> {
         let claim = self.claim;
+        ensure!(
+            claim.chain_id == chain && claim.genesis == signing_domain,
+            "viewing credential belongs to another domain"
+        );
         let address = Account::try_from(claim.account.as_bytes()).map_err(anyhow::Error::msg)?;
-        let record = read_account_authority_with(day.chain, &day.genesis, &address, |key| {
-            read_state_value(reader, day.parent_root, key)
+        let record = read_account_authority_with(chain, &signing_domain, &address, |key| {
+            read_state_value(reader, root, key)
         })?;
         ensure!(
             record.active
@@ -234,11 +251,34 @@ impl AllocationReview {
             [GENESIS_ALLOCATION_ATOMS; 2],
         )?;
         let mut nodes = Nodes(BTreeMap::new());
-        let (preview, update) = domain.plan(&nodes, empty_root(), 0, Issue::Genesis(pair))?;
+        let [asset] = manifest.accounts.as_slice() else {
+            anyhow::bail!("missing single founder asset controller")
+        };
+        let founder_controller = AssetAccountAuthorityV2 {
+            account: founder.asset_account.clone(),
+            asset: NATIVE_NOV_ASSET,
+            active: true,
+            current_spend_epoch: 1,
+            management_key_ref: founder.asset_key_ref,
+            recovery_key_ref: asset
+                .recovery_public_key
+                .as_ref()
+                .map(|key| spend_key_ref_v1(key))
+                .transpose()?,
+        };
+        let (preview, update) = domain.plan_with_controller(
+            &nodes,
+            empty_root(),
+            0,
+            Issue::Genesis(pair),
+            Some(&founder_controller),
+        )?;
         nodes.0.extend(update.nodes().clone());
         Ok((
             Self {
                 domain,
+                asset_keys: BTreeSet::from([founder.asset_key_ref]),
+                founder_controller,
                 founder,
                 device: manifest.founder_transport_public_key()?.map(Vec::from),
                 treasury,
@@ -249,6 +289,56 @@ impl AllocationReview {
             },
             preview,
         ))
+    }
+
+    /// Local preflight against this exact proposal, never a funding proof.
+    /// This does not reopen a wallet or authorize spending. A certified head,
+    /// authenticated decryption and non-spend check remain wallet requirements.
+    pub fn check_proposed_recipient(
+        &self,
+        root: NodeHash,
+        verifier: &MldsaRuntime,
+        recipient: &ContributionRecipient<'_>,
+    ) -> Result<()> {
+        ensure!(
+            root == self.root && self.last_height >= 1,
+            "expected the current post-binding allocation prefix"
+        );
+        let local = recipient.opened;
+        let claim = recipient.claim;
+        ensure!(
+            verifier.parameters() == AoemMldsaParameterSet::MlDsa65
+                && local.chain == self.domain.chain
+                && local.signing_domain == self.domain.signing_domain
+                && local.owner == private_nov_owner_reference(&claim.account)
+                && local.nullifier_key_commitment == claim.nullifier_key_commitment,
+            "allocation recipient differs from local opening"
+        );
+        recipient.check_authority_at(
+            &self.nodes,
+            root,
+            self.domain.chain,
+            self.domain.signing_domain,
+        )?;
+        verifier.verify(
+            recipient.controller_public_key,
+            &claim.signing_bytes()?,
+            NOV_VIEWING_KEY_CONTEXT_V2,
+            recipient.signature,
+        )?;
+        let stored = super::private_economy::read_issued_recovery_v1(
+            &self.nodes,
+            root,
+            self.domain.chain,
+            self.domain.signing_domain,
+            local.item.output.note_commitment,
+        )?;
+        ensure!(
+            stored.output == local.item.output
+                && stored.recovery_ciphertext == local.item.recovery_ciphertext,
+            "allocation recovery does not match the signed recipient opening"
+        );
+        Ok(())
     }
 
     /// Replay ordered, signed enrollment evidence. H1 has no output pair.
@@ -317,8 +407,8 @@ impl AllocationReview {
         } else {
             ensure!(
                 signed_binding.founder_asset_account.is_none()
-                    && signed_binding.receiving_key_ref != self.founder.asset_key_ref,
-                "founder cannot receive a reward"
+                    && !self.asset_keys.contains(&signed_binding.receiving_key_ref),
+                "receiving key already registered"
             );
             let outputs = pair.ok_or_else(|| anyhow::anyhow!("missing reward outputs"))?;
             let amounts = self.domain.next_reward_amounts(&self.nodes, parent)?;
@@ -329,7 +419,22 @@ impl AllocationReview {
                 outputs,
             }
         };
-        let (preview, update) = self.domain.plan(&self.nodes, parent, height, op)?;
+        let controller = if height == 1 {
+            self.founder_controller.clone()
+        } else {
+            AssetAccountAuthorityV2 {
+                account: account.as_bytes().to_vec(),
+                asset: NATIVE_NOV_ASSET,
+                active: true,
+                current_spend_epoch: 1,
+                management_key_ref: signed_binding.receiving_key_ref,
+                recovery_key_ref: None,
+            }
+        };
+        let (preview, update) =
+            self.domain
+                .plan_with_controller(&self.nodes, parent, height, op, Some(&controller))?;
+        self.asset_keys.insert(controller.management_key_ref);
         self.nodes.0.extend(update.nodes().clone());
         self.root = update.root();
         self.identities.insert(id.primary_key_ref.to_vec());

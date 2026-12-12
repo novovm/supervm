@@ -152,3 +152,34 @@ actual worker and their choice of recipient when closing the day, a trusted
 close writer, proof of encrypted recovery, and review of any cross-tag identity
 or rounding policy. The viewing credential alone authorizes none of those.
 No closing, signing, issuance, authority update or broadcast is exposed.
+
+## Native controller and first payment prerequisites
+
+Signed allocation review stages the existing AssetAccountAuthorityV2 record in
+the same proposed Patricia root as the corresponding private issuance. H0 uses
+the verified founder management and optional recovery keys. H1 reads the exact
+record back and binds the founder without rewriting the authority or issuing
+additional notes. Rewarded registration uses the signed receiving key at
+epoch one. Existing controller pages cannot be overwritten by new allocations.
+The registration review rejects a reused receiving key before moving its local
+prefix. The raw arithmetic preview does not add controllers.
+
+The native account record contains the account address and controller key
+reference. It belongs exclusively in this local review until the public-state
+linkage design has been qualified. No identity association or balance key is
+written. No live node trusts a proposed root. The local check_proposed_recipient
+compares the post-H1 root, exact opening, signed viewing credential, controller,
+source record and recovery body. It cannot prove decryption or unspentness.
+
+The economic manifest validator economic_founder_authority in
+service/config/uca_genesis.rs accepts exactly one asset controller for two
+allocation addresses. There is no treasury controller in those approvals.
+No user key, founder credential, or address hash can supply that missing
+authorization. An independently approved treasury custody rule, a binding to
+the proper recovery material and the matching viewing authorization are needed.
+For real spending, use a certified native state containing the controller,
+the authorized issue and its encrypted body, local viewing and protected
+spending keys, an authenticated nullifier absence, and untruncated witness
+paths. Recheck the path budget at the combined root after adding controller
+pages. No test here establishes an approved replacement genesis, asset flow,
+network activation or entitlement to spend.
