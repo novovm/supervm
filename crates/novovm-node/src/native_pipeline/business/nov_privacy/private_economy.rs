@@ -1,12 +1,16 @@
 //! Preview-only private economic transitions. No wire opcode, activation,
 //! signed receipt, proof bypass or publication capability. The client must
 //! never interpret a preview root as funding or the digest as authorization.
-use super::{require_absent, reserve_fresh};
+use super::{
+    private_allocations::{check_contribution_recipients, ContributionRecipient},
+    require_absent, reserve_fresh,
+};
 use crate::native_pipeline::state::tree::{
     empty_root, read_state_membership_v1, read_state_value, read_state_values, stage_state_update,
     NodeHash, StagedStateUpdate, StateChange, StateNodeReader, MAX_BATCH_READ_KEYS,
 };
 use anyhow::{ensure, Context, Result};
+use novovm_exec::pq_signature::MldsaRuntime;
 use novovm_protocol::native_economics::contribution::{Allocation, ClosedSupply, Day, Work};
 use novovm_protocol::{
     native_economics::{
@@ -430,6 +434,7 @@ impl Domain {
         day: &Day,
         work: &[Work],
         outputs: &[Allocation],
+        recipient_digest: NodeHash,
     ) -> (Vec<u8>, NodeHash) {
         let key = [
             b"novovm/private-economy/v1/closed-day/".as_slice(),
@@ -438,8 +443,9 @@ impl Domain {
         ]
         .concat();
         let mut h = Sha256::new()
-            .chain_update(b"NOV/closed-day/settlement/v1\0")
+            .chain_update(b"NOV/closed-day/settlement/v2\0")
             .chain_update(&key)
+            .chain_update(recipient_digest)
             .chain_update(day.policy);
         for n in [
             day.annual_limit,
@@ -469,9 +475,9 @@ impl Domain {
         (key, h.finalize().into())
     }
 
-    /// Read-only preview within one approved policy period. The policy,
-    /// measured work and amount openings still require independent verification.
-    /// No transition across policy years is authorized by this helper.
+    /// Local-only opening audit against a previously authenticated close.
+    /// This does not certify the work, approve a policy, authorize issuance
+    /// or demonstrate that a recipient can decrypt its note.
     pub fn preview_day(
         &self,
         reader: &dyn StateNodeReader,
@@ -479,9 +485,28 @@ impl Domain {
         day: &Day,
         work: &[Work],
         outputs: &[Allocation],
-        bodies: &[&[u8]],
+        recipients: &[ContributionRecipient<'_>],
+        verifier: &MldsaRuntime,
     ) -> Result<Preview> {
-        Ok(self.plan_day(reader, parent, day, work, outputs, bodies)?.0)
+        ensure!(
+            self.chain == day.chain
+                && self.signing_domain == day.genesis
+                && day.parent_root == parent,
+            "wrong contribution parent or chain"
+        );
+        let (recipient_digest, bodies) =
+            check_contribution_recipients(reader, verifier, day, outputs, recipients)?;
+        Ok(self
+            .plan_day(
+                reader,
+                parent,
+                day,
+                work,
+                outputs,
+                &bodies,
+                recipient_digest,
+            )?
+            .0)
     }
 
     fn plan_day(
@@ -492,6 +517,7 @@ impl Domain {
         work: &[Work],
         outputs: &[Allocation],
         bodies: &[&[u8]],
+        recipient_digest: NodeHash,
     ) -> Result<(Preview, StagedStateUpdate)> {
         ensure!(
             self.chain == day.chain
@@ -541,7 +567,7 @@ impl Domain {
         let review = day.review(work, outputs, |root, k| -> Result<bool> {
             Ok(read_state_value(reader, *root, k)?.is_some())
         })?;
-        let (closed_key, expected) = Self::closed_day(domain, day, work, outputs);
+        let (closed_key, expected) = Self::closed_day(domain, day, work, outputs, recipient_digest);
         ensure!(
             read_state_value(reader, parent, &closed_key)?.as_deref() == Some(expected.as_slice()),
             "missing or mismatched certified contribution close"
@@ -555,7 +581,8 @@ impl Domain {
         }
         let mut recovery_keys = BTreeSet::new();
         let transcript = Sha256::new()
-            .chain_update(b"NOV/private-economy/day-preview/v1\0")
+            .chain_update(b"NOV/private-economy/day-preview/v2\0")
+            .chain_update(expected)
             .chain_update(domain)
             .chain_update(review.statement);
         let source_statement: NodeHash = transcript.clone().finalize().into();
@@ -827,6 +854,8 @@ mod tests {
     use super::*;
     use novovm_protocol::private_nov::private_nullifier_state_key_v1;
     use std::collections::BTreeMap;
+    // Opaque structural digest for state-only vectors. No signature or credential is asserted.
+    const TEST_CLOSE: NodeHash = [0x24; 32];
     // Structural vectors only. No user account, private key, spend or proof.
     #[derive(Default)]
     struct Tree(BTreeMap<NodeHash, Vec<u8>>);
@@ -914,7 +943,8 @@ mod tests {
         };
         // Structural state vectors only. No certification or issuance authority.
         let close = |tree: &mut Tree, day: &Day, id, i| -> Result<NodeHash> {
-            let (key, value) = Domain::closed_day(d.economic_domain()?, day, &rows(id), &alloc(i));
+            let (key, value) =
+                Domain::closed_day(d.economic_domain()?, day, &rows(id), &alloc(i), TEST_CLOSE);
             let st = stage_state_update(
                 tree,
                 day.parent_root,
@@ -926,22 +956,25 @@ mod tests {
             Ok(tree.retain(st))
         };
         assert!(d
-            .preview_day(&t, r1, &day, &rows(8), &alloc(3), &[&[1, 3]])
+            .plan_day(&t, r1, &day, &rows(8), &alloc(3), &[&[1, 3]], TEST_CLOSE)
             .is_err());
         let r1 = close(&mut t, &day, 8, 3)?;
         day.parent_root = r1;
         let mut changed = rows(8);
         changed[0].weight += 1;
         assert!(d
-            .preview_day(&t, r1, &day, &changed, &alloc(3), &[&[1, 3]])
+            .plan_day(&t, r1, &day, &changed, &alloc(3), &[&[1, 3]], TEST_CLOSE)
             .is_err());
         assert!(d
-            .preview_day(&t, r1, &day, &rows(8), &alloc(4), &[&[1, 4]])
+            .plan_day(&t, r1, &day, &rows(8), &alloc(4), &[&[1, 4]], TEST_CLOSE)
             .is_err());
         assert!(d
-            .preview_day(&t, r1, &day, &rows(8), &alloc(3), &[&[1, 4]])
+            .plan_day(&t, r1, &day, &rows(8), &alloc(3), &[&[1, 4]], TEST_CLOSE)
             .is_err());
-        let (p, st) = d.plan_day(&t, r1, &day, &rows(8), &alloc(3), &[&[1, 3]])?;
+        let (p, st) = d.plan_day(&t, r1, &day, &rows(8), &alloc(3), &[&[1, 3]], TEST_CLOSE)?;
+        assert!(d
+            .plan_day(&t, r1, &day, &rows(8), &alloc(3), &[&[1, 3]], [0x25; 32])
+            .is_err());
         assert_eq!(p.recovery_count(), 1);
         assert!(p.proposed_depth_at(0, &output(3).output)? > 0);
         assert_eq!(
@@ -971,7 +1004,7 @@ mod tests {
         day.cumulative_limit = 20;
         day.prior_in_year = 10;
         assert!(d
-            .preview_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]])
+            .plan_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]], TEST_CLOSE)
             .is_err());
         day.day = 2;
         // All failure cases below have their own matching close on a sibling
@@ -983,7 +1016,8 @@ mod tests {
                       bodies: &[&[u8]],
                       mut changes: Vec<StateChange>|
          -> Result<()> {
-            let (key, digest) = Domain::closed_day(d.economic_domain()?, &scenario, work, outputs);
+            let (key, digest) =
+                Domain::closed_day(d.economic_domain()?, &scenario, work, outputs, TEST_CLOSE);
             changes.push(StateChange::Put {
                 key,
                 value: digest.to_vec(),
@@ -991,8 +1025,16 @@ mod tests {
             let st = stage_state_update(t, r2, &changes)?;
             scenario.parent_root = t.retain(st);
             ensure!(
-                d.preview_day(t, scenario.parent_root, &scenario, work, outputs, bodies)
-                    .is_err(),
+                d.plan_day(
+                    t,
+                    scenario.parent_root,
+                    &scenario,
+                    work,
+                    outputs,
+                    bodies,
+                    TEST_CLOSE
+                )
+                .is_err(),
                 "invalid sibling settlement accepted"
             );
             Ok(())
@@ -1045,22 +1087,22 @@ mod tests {
         let r2 = close(&mut t, &day, 9, 4)?;
         day.parent_root = r2;
         assert!(d
-            .preview_day(&t, r2, &day, &rows(8), &alloc(4), &[&[1, 4]])
+            .plan_day(&t, r2, &day, &rows(8), &alloc(4), &[&[1, 4]], TEST_CLOSE)
             .is_err());
         day.prior_in_year = 0;
         assert!(d
-            .preview_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]])
+            .plan_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]], TEST_CLOSE)
             .is_err());
         day.prior_in_year = 10;
         assert!(d
-            .preview_day(&t, r2, &day, &rows(9), &alloc(3), &[&[1, 3]])
+            .plan_day(&t, r2, &day, &rows(9), &alloc(3), &[&[1, 3]], TEST_CLOSE)
             .is_err());
         day.cumulative_limit = 19;
         assert!(d
-            .preview_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]])
+            .plan_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]], TEST_CLOSE)
             .is_err());
         day.cumulative_limit = 20;
-        let (p, st) = d.plan_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]])?;
+        let (p, st) = d.plan_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]], TEST_CLOSE)?;
         assert_eq!(p.issued_atoms, INITIAL_SUPPLY_ATOMS + 20);
         let settled = t.retain(st);
         let (_, st) = d.plan(&t, settled, 8, reward(10, 11, 12))?;

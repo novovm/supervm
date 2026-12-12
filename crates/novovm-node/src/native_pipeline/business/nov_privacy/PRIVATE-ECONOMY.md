@@ -107,8 +107,8 @@ and compares each amount to the protocol's genesis split or next reward derived
 from the parent supply counter. A correct sum does not excuse an incorrect split.
 Never serialize this local object. It still contains a sensitive amount and owner
 reference. It is not a portable proof, authorization or recovery guarantee.
-The daily allocation audit still needs authenticated attribution of its private
-beneficiary tags to the intended recipients. No such mapping is inferred here.
+The daily allocation audit uses a separate authenticated attribution check
+described below. It never infers an account from a work tag.
 
 The prior preview encoded an 81-byte source with role, parent root, height or day,
 slot index and shared statement. It paired sibling notes and revealed their order.
@@ -126,3 +126,29 @@ preview state local. A public deployment needs a separate privacy review of
 batching, hidden issuer authorization, beneficiary binding, recipient viewing
 credentials and independent verification of recovery encryption. No existing
 state is migrated or approved by this preview.
+
+## Recipient-bound contribution review
+
+Domain::preview_day requires one process-local ContributionRecipient per paid
+allocation in the same order. Before staging any changes it checks the opening,
+32-byte owner, allocation amount, exact output, recovery body framing and
+nullifier-key commitment. It reads the account authority at the specified
+parent root, requires active status and the current spend epoch, and verifies
+the controller's viewing claim with ML-DSA-65 and the wallet viewing context.
+Private openings, controller keys and per-recipient data stay off the tree.
+
+The v2 close digest includes an ordered digest of the chain, signing domain,
+absolute day, policy and number of recipients followed by each beneficiary tag,
+management-key reference, SHA-256 of canonical claim bytes and note commitment.
+The close must already exist at the same authenticated root. A prior unbound
+close cannot qualify. The candidate transcript also binds this exact close.
+Work-slice and evidence replay keys retain their existing policy-independent
+domains. A controller change or different randomized signature cannot renew
+previously credited work.
+
+The authority and opening tests use isolated state vectors only. No signature
+verification is mocked. Production requires independent attestation of the
+actual worker and their choice of recipient when closing the day, a trusted
+close writer, proof of encrypted recovery, and review of any cross-tag identity
+or rounding policy. The viewing credential alone authorizes none of those.
+No closing, signing, issuance, authority update or broadcast is exposed.

@@ -5,20 +5,32 @@
 //! and verifiable encryption remain mandatory before admission.
 use super::private_economy::{Domain, Issue, IssueOutput, Preview};
 use crate::native_pipeline::{
-    business::uca_registration::paid_enrollment::PaidEnrollment,
+    business::{
+        quoted_transfer::Account, uca_registration::paid_enrollment::PaidEnrollment,
+        uca_spend_state::read_account_authority_with,
+    },
     service::config::uca_genesis::{
         GenesisFounderAuthorityV1, UcaGenesisApprovalV2, UcaGenesisManifestV2,
     },
-    state::tree::{empty_root, NodeHash, StateNodeReader},
+    state::tree::{empty_root, read_state_value, NodeHash, StateNodeReader},
 };
 use anyhow::{ensure, Result};
-use novovm_exec::AoemExecFacade;
+use novovm_exec::{
+    pq_signature::{AoemMldsaParameterSet, MldsaRuntime},
+    AoemExecFacade,
+};
 use novovm_protocol::{
+    native_economics::contribution::{Allocation, Day},
     native_economics::{SignedEconomicEnrollmentV1, GENESIS_ALLOCATION_ATOMS},
     native_query::AccountId,
-    private_nov::{private_nov_owner_reference, PrivateNovNoteOpeningV2},
+    private_nov::{
+        private_nov_owner_reference, NovViewingKeyClaimV2, PrivateNovNoteOpeningV2,
+        NOV_VIEWING_KEY_CONTEXT_V2,
+    },
     uca_application::{ApplicationGrantSelectorV1, APPLICATION_GRANT_NO_EXPIRY},
+    uca_spend::spend_key_ref_v1,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 struct Nodes(BTreeMap<NodeHash, Vec<u8>>);
@@ -46,6 +58,7 @@ pub struct LocallyOpenedIssue {
     chain: u64,
     signing_domain: NodeHash,
     owner: NodeHash,
+    nullifier_key_commitment: NodeHash,
     atoms: u128,
 }
 
@@ -70,9 +83,94 @@ impl LocallyOpenedIssue {
             chain,
             signing_domain,
             owner: opening.owner_reference(),
+            nullifier_key_commitment: opening.nullifier_key_commitment,
             atoms: opening.amount,
         })
     }
+}
+
+/// Local-only inputs. Neither a beneficiary tag nor a valid viewing signature
+/// alone assigns work to a recipient. The independently certified day close
+/// must also commit to the mapping, in the same order as its allocations.
+pub struct ContributionRecipient<'a> {
+    pub opened: &'a LocallyOpenedIssue,
+    pub claim: &'a NovViewingKeyClaimV2,
+    pub controller_public_key: &'a [u8],
+    pub signature: &'a [u8],
+}
+
+impl ContributionRecipient<'_> {
+    fn check_opening(&self, day: &Day, allocation: &Allocation) -> Result<Vec<u8>> {
+        let claim = self.claim;
+        let opened = self.opened;
+        ensure!(
+            opened.chain == day.chain
+                && opened.signing_domain == day.genesis
+                && claim.chain_id == day.chain
+                && claim.genesis == day.genesis
+                && opened.owner == private_nov_owner_reference(&claim.account)
+                && opened.nullifier_key_commitment == claim.nullifier_key_commitment
+                && opened.atoms == allocation.atoms
+                && opened.item.output == allocation.output,
+            "contribution opening or recipient mismatch"
+        );
+        check_envelope(&opened.item)?;
+        Ok(claim.signing_bytes()?)
+    }
+
+    fn check_authority(&self, reader: &dyn StateNodeReader, day: &Day) -> Result<NodeHash> {
+        let claim = self.claim;
+        let address = Account::try_from(claim.account.as_bytes()).map_err(anyhow::Error::msg)?;
+        let record = read_account_authority_with(day.chain, &day.genesis, &address, |key| {
+            read_state_value(reader, day.parent_root, key)
+        })?;
+        ensure!(
+            record.active
+                && record.current_spend_epoch == claim.authorization_epoch
+                && spend_key_ref_v1(self.controller_public_key)? == record.management_key_ref,
+            "inactive or superseded contribution recipient"
+        );
+        Ok(record.management_key_ref)
+    }
+}
+
+pub(super) fn check_contribution_recipients<'a>(
+    reader: &dyn StateNodeReader,
+    verifier: &MldsaRuntime,
+    day: &Day,
+    outputs: &[Allocation],
+    recipients: &[ContributionRecipient<'a>],
+) -> Result<(NodeHash, Vec<&'a [u8]>)> {
+    ensure!(
+        recipients.len() == outputs.len()
+            && verifier.parameters() == AoemMldsaParameterSet::MlDsa65,
+        "missing contribution recipient or wrong verifier"
+    );
+    let mut hash = Sha256::new()
+        .chain_update(b"NOV/closed-day/recipients/v1\0")
+        .chain_update(day.chain.to_be_bytes())
+        .chain_update(day.genesis)
+        .chain_update(day.day.to_be_bytes())
+        .chain_update(day.policy)
+        .chain_update((outputs.len() as u64).to_be_bytes());
+    let mut bodies = Vec::with_capacity(outputs.len());
+    for (row, recipient) in outputs.iter().zip(recipients) {
+        let message = recipient.check_opening(day, row)?;
+        let management_key_ref = recipient.check_authority(reader, day)?;
+        verifier.verify(
+            recipient.controller_public_key,
+            &message,
+            NOV_VIEWING_KEY_CONTEXT_V2,
+            recipient.signature,
+        )?;
+        // Bind the verified claim, not the randomized signature bytes.
+        hash.update(row.beneficiary);
+        hash.update(management_key_ref);
+        hash.update(Sha256::digest(&message));
+        hash.update(row.output.note_commitment);
+        bodies.push(recipient.opened.item.recovery_ciphertext.as_slice());
+    }
+    Ok((hash.finalize().into(), bodies))
 }
 
 fn check_allocation(
@@ -96,14 +194,16 @@ fn check_allocation(
 }
 
 fn check_pair(pair: &[IssueOutput; 2]) -> Result<()> {
-    for item in pair {
-        // Current wallet NVNREC01 envelope. Shape alone proves no opening.
-        ensure!(
-            item.recovery_ciphertext.len() == 8 + 32 + 81 + 16
-                && item.recovery_ciphertext.starts_with(b"NVNREC01"),
-            "unsupported wallet recovery envelope"
-        );
-    }
+    pair.iter().try_for_each(check_envelope)
+}
+
+fn check_envelope(item: &IssueOutput) -> Result<()> {
+    // Current wallet NVNREC01 envelope. Shape alone proves no opening.
+    ensure!(
+        item.recovery_ciphertext.len() == 8 + 32 + 81 + 16
+            && item.recovery_ciphertext.starts_with(b"NVNREC01"),
+        "unsupported wallet recovery envelope"
+    );
     Ok(())
 }
 
@@ -242,6 +342,125 @@ impl AllocationReview {
 mod tests {
     use super::*;
     use novovm_protocol::private_nov::PrivateNovOutputV1;
+
+    #[test]
+    fn contribution_opening_requires_exact_output_and_current_parent_authority() -> Result<()> {
+        use crate::native_pipeline::{
+            business::uca_spend_state::{account_record_changes, AssetAccountAuthorityV2},
+            state::tree::stage_state_update,
+        };
+        use novovm_protocol::uca_spend::MLDSA65_PUBLIC_KEY_BYTES;
+        // Only the state lookup and opening stages. No verifier substitute,
+        // signed credential, authorized account or spendable note is created.
+        let controller = [7; MLDSA65_PUBLIC_KEY_BYTES];
+        let account = AccountId::Bytes32([8; 32]);
+        let authority = AssetAccountAuthorityV2 {
+            account: account.as_bytes().to_vec(),
+            asset: 1,
+            active: true,
+            current_spend_epoch: 2,
+            management_key_ref: spend_key_ref_v1(&controller)?,
+            recovery_key_ref: None,
+        };
+        let mut nodes = Nodes(BTreeMap::new());
+        let mut day = Day {
+            chain: 1,
+            genesis: [3; 32],
+            parent_root: empty_root(),
+            policy: [4; 32],
+            day: 1,
+            prior_in_year: 0,
+            annual_limit: 20,
+            cumulative_limit: 10,
+            daily_limit: 10,
+            actual: 10,
+        };
+        let claim = NovViewingKeyClaimV2 {
+            chain_id: day.chain,
+            genesis: day.genesis,
+            account,
+            authorization_epoch: 2,
+            viewing_public_key: [5; 32],
+            nullifier_key_commitment: [6; 32],
+        };
+        let witness = PrivateNovNoteOpeningV2 {
+            owner: account,
+            amount: 10,
+            blinding: [9; 32],
+            nullifier_key_commitment: claim.nullifier_key_commitment,
+        };
+        let recovery_ciphertext = [b"NVNREC01".as_slice(), &[1; 129]].concat();
+        let output = witness.output(day.chain, &day.genesis, &recovery_ciphertext)?;
+        let opened = LocallyOpenedIssue::check(
+            day.chain,
+            day.genesis,
+            IssueOutput {
+                output,
+                recovery_ciphertext,
+            },
+            &witness,
+        )?;
+        let mut row = Allocation {
+            beneficiary: [1; 32],
+            atoms: 10,
+            output,
+        };
+        let recipient = ContributionRecipient {
+            opened: &opened,
+            claim: &claim,
+            controller_public_key: &controller,
+            signature: &[],
+        };
+        recipient.check_opening(&day, &row)?;
+        row.atoms += 1;
+        assert!(recipient.check_opening(&day, &row).is_err());
+        row.atoms -= 1;
+        let wrong = NovViewingKeyClaimV2 {
+            account: AccountId::Bytes32([2; 32]),
+            ..claim
+        };
+        assert!(ContributionRecipient {
+            claim: &wrong,
+            ..recipient
+        }
+        .check_opening(&day, &row)
+        .is_err());
+        let wrong = NovViewingKeyClaimV2 {
+            nullifier_key_commitment: [1; 32],
+            ..claim
+        };
+        assert!(ContributionRecipient {
+            claim: &wrong,
+            ..recipient
+        }
+        .check_opening(&day, &row)
+        .is_err());
+        row.output.note_commitment[0] ^= 1;
+        assert!(recipient.check_opening(&day, &row).is_err());
+        assert!(recipient.check_authority(&nodes, &day).is_err());
+        for (active, epoch, key, valid) in [
+            (true, 2, authority.management_key_ref, true),
+            (false, 2, authority.management_key_ref, false),
+            (true, 3, authority.management_key_ref, false),
+            (true, 2, [1; 32], false),
+        ] {
+            let record = AssetAccountAuthorityV2 {
+                active,
+                current_spend_epoch: epoch,
+                management_key_ref: key,
+                ..authority.clone()
+            };
+            let st = stage_state_update(
+                &nodes,
+                empty_root(),
+                &account_record_changes(day.chain, &day.genesis, &record)?,
+            )?;
+            nodes.0.extend(st.nodes().clone());
+            day.parent_root = st.root();
+            assert_eq!(recipient.check_authority(&nodes, &day).is_ok(), valid);
+        }
+        Ok(())
+    }
 
     #[test]
     fn opening_must_match_native_economic_roles_and_reward_split() -> Result<()> {
