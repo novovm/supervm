@@ -166,6 +166,55 @@ pub struct Preview {
     pub statement: NodeHash,
     pub issued_atoms: u128,
     pub identity_fees_atoms: u128,
+    // Local-only, immutable output order. No second balance index or
+    // plaintext recovery material. This is never a certified archive.
+    deliveries: Box<[IssueOutput]>,
+    source: (NodeHash, NodeHash, u128, u128),
+}
+
+impl Preview {
+    fn new(
+        proposed_root: NodeHash,
+        statement: NodeHash,
+        supply: &Supply,
+        deliveries: Vec<IssueOutput>,
+    ) -> Self {
+        Self {
+            proposed_root,
+            statement,
+            issued_atoms: supply.issued,
+            identity_fees_atoms: supply.fees,
+            deliveries: deliveries.into_boxed_slice(),
+            source: (proposed_root, statement, supply.issued, supply.fees),
+        }
+    }
+
+    pub fn recovery_count(&self) -> usize {
+        self.deliveries.len()
+    }
+
+    /// Read only the encrypted body for the exact expected slot. The caller
+    /// must keep its own expected output, independently verify the opening
+    /// and establish finality and unspent status before using a real holding.
+    pub fn recovery_at(&self, index: usize, expected: &PrivateNovOutputV1) -> Result<&IssueOutput> {
+        ensure!(
+            self.source
+                == (
+                    self.proposed_root,
+                    self.statement,
+                    self.issued_atoms,
+                    self.identity_fees_atoms
+                ),
+            "private preview context changed"
+        );
+        let item = self
+            .deliveries
+            .get(index)
+            .context("missing preview recovery slot")?;
+        ensure!(&item.output == expected, "preview recovery output mismatch");
+        check_private_nov_recovery_v1(expected, &item.recovery_ciphertext)?;
+        Ok(item)
+    }
 }
 
 impl Domain {
@@ -430,13 +479,18 @@ impl Domain {
             .chain_update(stage.root())
             .finalize()
             .into();
+        // Clone the borrowed encrypted bytes only after the entire stage
+        // succeeded. The allocation rows and beneficiary tags stay private.
+        let deliveries = outputs
+            .iter()
+            .zip(bodies)
+            .map(|(a, body)| IssueOutput {
+                output: a.output,
+                recovery_ciphertext: body.to_vec(),
+            })
+            .collect();
         Ok((
-            Preview {
-                proposed_root: stage.root(),
-                statement,
-                issued_atoms: supply.issued,
-                identity_fees_atoms: supply.fees,
-            },
+            Preview::new(stage.root(), statement, &supply, deliveries),
             stage,
         ))
     }
@@ -544,6 +598,7 @@ impl Domain {
                 });
             }
         }
+        let mut deliveries = Vec::new();
         if let Some(pair) = outputs {
             ensure!(
                 pair[0].output.recovery_ciphertext_digest
@@ -570,6 +625,7 @@ impl Domain {
                     key: k,
                     value: out.recovery_ciphertext_digest.to_vec(),
                 });
+                deliveries.push(item);
             }
         }
         require_absent(&read_state_values(
@@ -584,12 +640,7 @@ impl Domain {
         let stage = stage_state_update(reader, parent, &writes)?;
         h.update(stage.root());
         Ok((
-            Preview {
-                proposed_root: stage.root(),
-                statement: h.finalize().into(),
-                issued_atoms: s.issued,
-                identity_fees_atoms: s.fees,
-            },
+            Preview::new(stage.root(), h.finalize().into(), &s, deliveries),
             stage,
         ))
     }
@@ -715,6 +766,12 @@ mod tests {
             .preview_day(&t, r1, &day, &rows(8), &alloc(3), &[&[1, 4]])
             .is_err());
         let (p, st) = d.plan_day(&t, r1, &day, &rows(8), &alloc(3), &[&[1, 3]])?;
+        assert_eq!(p.recovery_count(), 1);
+        assert_eq!(
+            p.recovery_at(0, &output(3).output)?.recovery_ciphertext,
+            [1, 3]
+        );
+        assert!(p.recovery_at(0, &output(4).output).is_err());
         assert_eq!(p.issued_atoms, INITIAL_SUPPLY_ATOMS + 10);
         let r2 = t.retain(st);
         let k =
@@ -920,6 +977,35 @@ mod tests {
     }
 
     #[test]
+    fn preview_recovery_rejects_relabelled_or_damaged_material() -> Result<()> {
+        let mut p = domain().preview(
+            &Tree::default(),
+            empty_root(),
+            0,
+            Issue::Genesis([output(1), output(2)]),
+        )?;
+        let expected = output(1).output;
+        assert_eq!(p.recovery_at(0, &expected)?.recovery_ciphertext, [1, 1]);
+        assert!(p.recovery_at(1, &expected).is_err());
+        assert!(p.recovery_at(usize::MAX, &expected).is_err());
+        let mut changed = expected;
+        changed.note_commitment[0] ^= 1;
+        assert!(p.recovery_at(0, &changed).is_err());
+        changed = expected;
+        changed.recovery_ciphertext_digest[0] ^= 1;
+        assert!(p.recovery_at(0, &changed).is_err());
+        p.statement[0] ^= 1;
+        assert!(p.recovery_at(0, &expected).is_err());
+        p.statement[0] ^= 1;
+        p.proposed_root[0] ^= 1;
+        assert!(p.recovery_at(0, &expected).is_err());
+        p.proposed_root[0] ^= 1;
+        p.deliveries[0].recovery_ciphertext[0] ^= 1;
+        assert!(p.recovery_at(0, &expected).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn atomic_genesis_founder_reward_and_reopen() -> Result<()> {
         let mut t = Tree::default();
         let d = domain();
@@ -933,11 +1019,18 @@ mod tests {
             .preview(&t, empty_root(), 0, Issue::Genesis([output(1), missing]))
             .is_err());
         let (g, st) = d.plan(&t, empty_root(), 0, genesis())?;
+        assert_eq!(g.recovery_count(), 2);
+        assert_eq!(
+            g.recovery_at(1, &output(2).output)?.recovery_ciphertext,
+            [1, 2]
+        );
         assert_eq!(g.issued_atoms, INITIAL_SUPPLY_ATOMS);
         let r0 = t.retain(st);
         assert!(d.preview(&t, r0, 0, genesis()).is_err());
         assert!(d.preview(&t, r0, 2, reward(5, 6, 3)).is_err());
         let (f, st) = d.plan(&t, r0, 1, h1())?;
+        assert_eq!(f.recovery_count(), 0);
+        assert!(f.recovery_at(0, &output(1).output).is_err());
         assert_eq!(
             (f.issued_atoms, f.identity_fees_atoms),
             (INITIAL_SUPPLY_ATOMS, 0)
@@ -960,6 +1053,12 @@ mod tests {
         assert!(d.preview(&t, r1, 2, swapped).is_err());
         let (p, st) = d.plan(&t, r1, 2, reward(5, 6, 3))?;
         assert_eq!(p.issued_atoms, INITIAL_SUPPLY_ATOMS + 50 * UCA_FEE_ATOMS);
+        assert_eq!(p.recovery_count(), 2);
+        for (index, id) in [3, 4].into_iter().enumerate() {
+            let expected = output(id);
+            let read = p.recovery_at(index, &expected.output)?;
+            assert_eq!(read.recovery_ciphertext, expected.recovery_ciphertext);
+        }
         assert_eq!(p.identity_fees_atoms, UCA_FEE_ATOMS);
         let parent = t.retain(st);
         let t = Tree(t.0.clone());

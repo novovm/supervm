@@ -4,7 +4,7 @@ Source base 0fc6ecc3. This worktree must not be deployed or used to initialize a
 
 ## Scope of the native preview
 
-- The candidate builds an economic subtree on the native Patricia implementation. Its only public result is a proposed root, a statement digest and public supply aggregates. It cannot issue a receipt, publish nodes, sign a genesis manifest or activate new consensus rules.
+- The candidate builds an economic subtree on the native Patricia implementation. Its local result contains a proposed root, a statement digest, supply aggregates and encrypted recovery material. It cannot issue a receipt, publish nodes, sign a genesis manifest or activate new consensus rules.
 - The chain signing domain must be agreed before generating the two genesis commitments. Commit the resulting root separately in the final genesis approval to avoid a circular commitment. Never reuse a previous genesis signing domain or a previous approval.
 - The two genesis outputs are ordered founder then treasury. The authorized split remains 100 million NOV each. H1 binds the founder without minting, moving fees or consuming a reward rank. Subsequent rewarded registrations reserve an enrollment request and a beneficiary binding, and insert ordered recipient and treasury outputs. They share the existing private transfer note key and recovery digest format.
 - Registration issuance is derived from the protocol formula. The first 10,000 nonfounders accrue 77,800 NOV gross including 10,000 NOV in registration fees. The preview refuses the next enrollment until authenticated private sponsor or voucher spend is integrated. An identity fee has no authority to spend treasury assets.
@@ -16,7 +16,12 @@ Source base 0fc6ecc3. This worktree must not be deployed or used to initialize a
 For each ordered genesis or enrollment output, the preview takes an IssueOutput
 pair of PrivateNovOutputV1 and its exact recovery_ciphertext. The same recovery
 length and digest check as NVNPAY applies before staging. H1 carries no output.
-Pass each pair to local wallet recovery in the verified chain and signing domain.
+For genesis, enrollment and contribution settlement, Preview::recovery_count
+reports the number of retained slots. Preview::recovery_at borrows the exact
+ordered pair after checking the caller's expected output, the retained context
+and the encrypted body digest again. Dropping the preview drops these copies.
+This only supports local inspection. A wallet must source spendable outputs
+from independently certified state and an authenticated archive.
 Never manufacture an NVNPAY transaction or synthetic input for issuance.
 
 Only the recovery digest is stored in the native note leaf. The caller must
