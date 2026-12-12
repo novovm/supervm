@@ -679,6 +679,46 @@ impl InstalledNovRecipientState {
         Ok(path)
     }
 
+    /// Protected wallet only. Neither the private controller approval nor
+    /// note openings may be sent over the network. Read the local authenticated
+    /// parent independently of the exported proof and its verification result.
+    #[allow(clippy::too_many_arguments)]
+    pub fn review_uca32_export(
+        &mut self,
+        verifier: &novovm_exec::pq_signature::MldsaRuntime,
+        packet: &[u8],
+        intent: &AssetSpendIntentV3,
+        controller_key: &[u8; novovm_protocol::uca_spend::MLDSA65_PUBLIC_KEY_BYTES],
+        signature: &[u8; novovm_protocol::uca_spend::MLDSA65_SIGNATURE_BYTES],
+        payment: &novovm_protocol::private_nov::PrivateNovPaymentWitnessV1<'_>,
+        rules: &PrivateNovPaymentRules<'_>,
+        activation: &BusinessActivationConfig,
+    ) -> Result<()> {
+        use novovm_protocol::private_nov::{independent::Parent, PrivateNovTransactionV1};
+        let limit = crate::native_pipeline::persistence::PacketBudget::default().max_transaction_bytes;
+        let tx = PrivateNovTransactionV1::decode(packet, limit)?;
+        let payer: [u8; 32] = intent.payer.as_slice().try_into()?;
+        let at = self.read_account(&AccountId::Bytes32(payer))?;
+        self.verify_private_spend_profile(&tx.public, rules, activation)?;
+        let (_, fee) = rules.wallet_parameters(&tx.public)?;
+        let parent = Parent {
+            chain_id: at.chain_id,
+            genesis: at.genesis,
+            height: at.height,
+            block_hash: at.block_hash,
+            root: at.state_root,
+            effect_contract: rules.effect_contract(),
+            controller_account: payer,
+            active_controller: at.active.then_some((at.management_key_ref, at.authorization_epoch)),
+            fee,
+        };
+        novovm_exec::nov_payment_proof::NovPaymentProofSession::review_k13_uca32_authorizations(
+            verifier, &parent, packet, limit, intent, controller_key, signature, payment,
+            |root, key| read_state_value(&self.nodes, *root, key),
+        )?;
+        Ok(())
+    }
+
     pub fn read_account(&mut self, account: &AccountId) -> Result<CertifiedNovRecipientAuthority> {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;

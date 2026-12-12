@@ -206,6 +206,7 @@ pub fn export_with_signers(
         signature: &signature,
     }
     .verify_local(verifier, &public, fee, payment)?;
+    #[cfg(not(feature = "k13-uca32"))]
     drop(signature);
     resolver.verify_private_spend_profile(&public, rules, activation)?;
     let limit = PacketBudget::default().max_transaction_bytes;
@@ -228,6 +229,13 @@ pub fn export_with_signers(
         tx.public.digest()? == digest,
         "NOV exported payment changed"
     );
+    #[cfg(feature = "k13-uca32")]
+    {
+        resolver.review_uca32_export(
+            verifier, &bytes, intent, controller_public_key, &signature, payment, rules, activation,
+        )?;
+        drop(signature);
+    }
     sessions.verifier.verify_k13_offline(&tx, fee)?;
     resolver.verify_private_spend_profile(&tx.public, rules, activation)?;
     Ok(bytes)
