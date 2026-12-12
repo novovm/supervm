@@ -72,7 +72,10 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
             .enable_all()
             .build()?;
         runtime.block_on(async {
-            let pins = (domain.chain_id, domain.genesis, domain.protocol);
+            let pins = (
+                domain.chain_id, domain.genesis,
+                crate::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment(),
+            );
             let store = Arc::new(Mutex::new(RendezvousStoreV1::with_service_resources(
                 [21; 32],
                 Instant::now() + Duration::from_secs(120),
@@ -143,6 +146,7 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                 (reader, read(), directory, "read back"),
                 (publisher, put, directory, "uca put"),
                 (reader, recover, directory, "continue"),
+                (reader, read(), directory, "driver"),
             ] {
                 let client = TlsScopeV1::new_continuous_v4(|| Ok(()))?;
                 let deadline = Instant::now() + Duration::from_secs(8);
@@ -180,7 +184,17 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                 .err()
                 .context("directory displaced the active carrier")?;
                 ensure!(conflict.to_string().contains("reserved business carrier"));
-                if expected == "continue" {
+                if matches!(expected, "continue" | "driver") {
+                    let (requests, pending) = mpsc::sync_channel(1);
+                    let ingress = query_carrier::Ingress {
+                        requests, slot: None, peers: None, uca_admission: None, uca_writer: None,
+                    };
+                    let (_head, finality) = tokio::sync::watch::channel(None);
+                    let recovery = RecoveryDirectory::new(vec![(position, publisher.public_key().to_vec())]);
+                    let phase = || TlsPhase {
+                        store: store.clone(), recovery: Some(recovery.clone()),
+                        seed: Some(directory.public_key().to_vec()), publication: None,
+                    };
                     tokio::time::timeout_at(deadline.into(), async {
                         let mut a = CarrierStreamV1::from(outgoing);
                         let mut b = CarrierStreamV1::from(incoming);
@@ -190,6 +204,25 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                                 &mut HandshakeReplayCacheV1::new(8), &mut |_, _| Ok(()),
                             ).await?;
                             let session = channel.session_id();
+                            if expected == "driver" {
+                                let (channel, check) = phase().exchange(
+                                    &mut a, channel, reader, pins, true, ingress.clone(), finality.clone(),
+                                ).await?;
+                                ensure!(channel.session_id() == session);
+                                // A real signed read must reach the finality owner.
+                                // Missing authority is never synthesized by this transport test.
+                                let mut check = check.context("no finality recheck")?;
+                                std::future::poll_fn(|cx| {
+                                    assert!(check.as_mut().poll(cx).is_pending());
+                                    Poll::Ready(())
+                                }).await;
+                                let read = pending.try_recv()?;
+                                ensure!(read.locator_authority);
+                                drop(read);
+                                check.await?;
+                                ensure!(recovery.authority(finality.clone())(publisher.public_key(), wall_ms()?).is_none());
+                                return Ok::<_, anyhow::Error>(channel);
+                            }
                             let (rpc, found) = begin_locator_exchange(
                                 &mut a, channel, reader, pins, &exchange,
                                 vec![publisher.public_key().to_vec()], &|_| {},
@@ -204,6 +237,13 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                                 &mut b, directory, reader.public_key().to_vec(), false,
                                 &mut HandshakeReplayCacheV1::new(8), &mut |_, _| Ok(()),
                             ).await?;
+                            if expected == "driver" {
+                                let (channel, check) = phase().exchange(
+                                    &mut b, channel, directory, pins, false, ingress.clone(), finality.clone(),
+                                ).await?;
+                                ensure!(check.is_none());
+                                return Ok((channel.remote_identity_public_key().to_vec(), channel));
+                            }
                             let instance = store.lock().unwrap().instance();
                             select(&mut b, &mut channel, pins, Some(instance)).await?;
                             novovm_network::discovery_control::serve_locator_phase_v1(

@@ -27,11 +27,15 @@ struct PeerConfig {
     transport_key_hex: String,
     uca_number: String,
     tls_endpoint_key_hex: String,
+    /// Both pins must opt in before sending the locator selector to an old peer.
+    #[serde(default)]
+    locator_phase: bool,
 }
 
 struct Peer {
     uca: ProofPositionV2,
     tls_key: [u8; 32],
+    locator_phase: bool,
 }
 
 pub(super) struct Carrier {
@@ -253,7 +257,7 @@ impl Config {
                     && peers[index].is_none(),
                 "invalid or repeated native TLS peer pin"
             );
-            peers[index] = Some(Peer { uca, tls_key });
+            peers[index] = Some(Peer { uca, tls_key, locator_phase: pin.locator_phase });
         }
         Ok(Carrier {
             scope,
@@ -281,8 +285,10 @@ impl Carrier {
         views: Arc<Mutex<Vec<PeerView>>>,
         connected: mpsc::SyncSender<Connected>,
         stop: Arc<AtomicBool>,
+        directory: Option<&discovery::Discovery<'_>>,
     ) -> Option<CarrierAttempt<'_>> {
         let peer = self.peers.get(index)?.as_ref()?;
+        let phase = directory.filter(|_| peer.locator_phase).map(|d| d.tls_phase(&key));
         let adopted = Arc::new(AtomicBool::new(false));
         let flag = adopted.clone();
         Some(CarrierAttempt {
@@ -312,8 +318,8 @@ impl Carrier {
                     Some(peer.uca),
                     pins,
                     key.clone(),
-                    queries,
-                    finality,
+                    queries.clone(),
+                    finality.clone(),
                     remote_tx,
                 );
                 let connect = async {
@@ -350,7 +356,15 @@ impl Carrier {
                         &mut |_, _| Ok(()),
                     )
                     .await?;
-                    object_connection(
+                    let (channel, check) = if let Some(phase) = phase {
+                        tokio::time::timeout(
+                            Duration::from_secs(8),
+                            phase.exchange(&mut stream, channel, &identity, pins, initiator, queries, finality),
+                        ).await.context("TLS locator phase expired")??
+                    } else {
+                        (channel, None)
+                    };
+                    let business = object_connection(
                         stream,
                         channel,
                         index,
@@ -360,8 +374,15 @@ impl Carrier {
                         connected,
                         flag,
                         Some(adoption),
-                    )
-                    .await
+                    );
+                    tokio::pin!(business);
+                    if let Some(check) = check {
+                        tokio::select! {
+                            result = &mut business => return result,
+                            result = check => result?,
+                        }
+                    }
+                    business.await
                 };
                 tokio::select! {
                     result = local_proof => result,

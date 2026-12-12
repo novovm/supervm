@@ -1393,6 +1393,7 @@ async fn serve<'a>(
                         views.clone(),
                         connected.clone(),
                         stop.clone(),
+                        discovery.as_ref(),
                     );
                 }
                 continue;

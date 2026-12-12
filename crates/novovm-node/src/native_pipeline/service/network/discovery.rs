@@ -275,6 +275,18 @@ impl<'a> Discovery<'a> {
             recovery: None,
         })
     }
+    pub(super) fn tls_phase(&self, peer: &[u8]) -> TlsPhase {
+        TlsPhase {
+            store: self.store.clone(),
+            recovery: self.recovery.as_ref().map(recovery::RecoveryPoll::directory),
+            seed: self.seeds.iter().find(|seed| seed.key.as_deref() == Some(peer))
+                .and_then(|seed| seed.key.clone()),
+            publication: self.uca.as_ref().and_then(|u| {
+                u.authorized.clone().map(|record| (u.address, record))
+            }),
+        }
+    }
+
     pub(super) fn instance(&self) -> Result<[u8; 32]> {
         Ok(self
             .store
@@ -488,6 +500,24 @@ impl<'a> Discovery<'a> {
             recovery.maintain(
                 &mut self.seeds, self.scope, &self.identity, self.pins, &self.failures, now, wall,
             );
+        }
+        if self.scope.is_none() {
+            // Only the original signed bootstrap pin may authorize disclosure.
+            // No cached address, relay identity or third-party hint grants this.
+            for seed in &mut self.seeds {
+                if seed.book.is_none() && now >= seed.next {
+                    seed.next = now + Duration::from_secs(10);
+                    if let Ok(record) = read_document::<PeerSignedRelayRecordV1>(&seed.path) {
+                        if record.issued_at_ms <= wall {
+                            if let Err(error) = Self::update_seed(
+                                seed, &record, self.pins, &self.identity, record.issued_at_ms,
+                            ) {
+                                self.failures.record("tls_directory_pin", None, &error);
+                            }
+                        }
+                    }
+                }
+            }
         }
         let Some((scope, local)) = self.scope.zip(self.local.clone()) else {
             return Ok(Vec::new());
@@ -779,6 +809,109 @@ async fn query(
     result
 }
 
+/// Snapshot of the existing owner's store and finality-bound recovery cache.
+/// No transport handle escapes the authenticated handoff.
+pub(super) struct TlsPhase {
+    store: Arc<Mutex<RendezvousStoreV1>>,
+    recovery: Option<RecoveryDirectory>,
+    seed: Option<Vec<u8>>,
+    publication: Option<(ProofPositionV2, PublicReadPublication)>,
+}
+
+impl TlsPhase {
+    pub(super) async fn exchange(
+        self,
+        stream: &mut CarrierStreamV1<'_>,
+        mut channel: BoundSecureChannelV1,
+        identity: &TransportIdentity,
+        pins: Pins,
+        initiator: bool,
+        reader: query_carrier::Ingress,
+        finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+    ) -> Result<(BoundSecureChannelV1, Option<Job<'static>>)> {
+        if !initiator {
+            let authority = resident_locator_authority(reader, pins)
+                .context("TLS directory requires final UCA authority")?;
+            let instance = self.store.lock()
+                .map_err(|_| anyhow::anyhow!("discovery store poisoned"))?.instance();
+            select(stream, &mut channel, pins, Some(instance)).await?;
+            let (_, channel) = novovm_network::discovery_control::serve_locator_phase_v1(
+                stream, channel, self.store, pins, identity, Some(authority.as_ref()),
+            ).await?;
+            return Ok((channel, None));
+        }
+        if self.seed.is_none() {
+            // A temporarily missing bootstrap must not strand an authorized
+            // business peer. Disclose no publication, lookup key or referral.
+            let instance = select(stream, &mut channel, pins, None).await?;
+            let rpc = DiscoveryClient::from_authenticated_node_locators_v1(stream, channel, instance)?;
+            return Ok((rpc.close_locator_phase_v1().await?, None));
+        }
+        ensure!(
+            self.seed.as_deref() == Some(channel.remote_identity_public_key()),
+            "TLS directory channel differs from the signed seed"
+        );
+        let recovery = self.recovery.context("TLS directory recovery owner missing")?;
+        let targets = recovery.lookup_targets();
+        let (mut rpc, records) = begin_locator_exchange(
+            stream, channel, identity, pins, &targets, Vec::new(), |_| {},
+        ).await?;
+        let hints = if recovery.observe_enabled() && rpc.can_read_uca_locator_v2() {
+            read_observation(&mut rpc, identity, pins).await?
+        } else {
+            LookupResult::default()
+        };
+        if let Some((address, publication)) = self.publication {
+            let ttl = publication.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
+            if ttl > 0 && rpc.can_read_uca_locator_v2() {
+                rpc.put_uca_locator_v2(address, publication.sequence, ttl as u32, publication.bytes).await?;
+            }
+        }
+        let channel = rpc.close_locator_phase_v1().await?;
+        let own = identity.public_key().to_vec();
+        // Only proof rechecks run beside the pump. Never run two encrypted
+        // readers on a single stream or delay delivery on a finality lookup.
+        let check = Box::pin(async move {
+            recovery.check_tls(reader, finality, own, pins, [records, hints]).await;
+            Ok(())
+        });
+        Ok((channel, Some(check)))
+    }
+}
+
+async fn read_observation(
+    client: &mut DiscoveryClient<'_, '_>,
+    identity: &TransportIdentity,
+    pins: Pins,
+) -> Result<LookupResult> {
+    let mut found = LookupResult::default();
+    let hint = client.sample_observation_provider_v1().await?;
+    if let Some((address, key)) = hint {
+        // A referral is only a hint. Verify the signed UCA record
+        // and recheck the device at the current finalized head.
+        let requested = wall_ms()?;
+        if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
+            let record = decode_uca_node_locator_v2(
+                &wire.ciphertext,
+                &key,
+                pins,
+                address,
+                wall_ms()?,
+                identity,
+            )?;
+            ensure!(wire.revision == record.sequence, "peer sequence differs");
+            found.provider = Some((
+                address,
+                record
+                    .expires_at_ms
+                    .min(requested.saturating_add(wire.remaining_ttl_ms)),
+            ));
+            found.records.push(record);
+        }
+    }
+    Ok(found)
+}
+
 /// Run the same signed lookup on a freshly authenticated carrier or one
 /// handed over by its exclusive owner. The caller owns CLOSE and stream FIN.
 async fn begin_locator_exchange<'a, 'scope>(
@@ -952,31 +1085,12 @@ async fn exchange_on_carrier(
         }
         Exchange::ObservationReader => {
             stage("UDP observation provider referral");
-            let hint = match client.sample_observation_provider_v1().await {
+            match read_observation(&mut client, &identity, pins).await {
                 Err(e) if e.is::<PublicReadReferralUnsupported>() => return Ok(found),
-                result => result?,
-            };
-            if let Some((address, key)) = hint {
-                // A referral is only a hint. Verify the signed UCA record
-                // and recheck the device at the current finalized head.
-                let requested = wall_ms()?;
-                if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
-                    let record = decode_uca_node_locator_v2(
-                        &wire.ciphertext,
-                        &key,
-                        pins,
-                        address,
-                        wall_ms()?,
-                        &identity,
-                    )?;
-                    ensure!(wire.revision == record.sequence, "peer sequence differs");
-                    found.provider = Some((
-                        address,
-                        record
-                            .expires_at_ms
-                            .min(requested.saturating_add(wire.remaining_ttl_ms)),
-                    ));
-                    found.records.push(record);
+                result => {
+                    let hint = result?;
+                    found.provider = hint.provider;
+                    found.records.extend(hint.records);
                 }
             }
         }

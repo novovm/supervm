@@ -50,6 +50,28 @@ impl RecoveryDirectory {
         self.observers = Some(Arc::new(ObserverPolicy { local, publication }));
     }
 
+    pub(super) fn lookup_targets(&self) -> Exchange {
+        Exchange::RecoveryReader(self.targets.as_ref().clone())
+    }
+
+    pub(super) fn observe_enabled(&self) -> bool {
+        self.observers.is_some()
+    }
+
+    pub(super) async fn check_tls(
+        self,
+        reader: query_carrier::Ingress,
+        finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+        own: Vec<u8>,
+        pins: Pins,
+        records: [LookupResult; 2],
+    ) {
+        let timeout = Duration::from_secs(8);
+        for found in records {
+            check_records(&self, &reader, &finality, &own, pins, timeout, found).await;
+        }
+    }
+
     fn select(
         &self,
         head: Option<relay::CertifiedHead>,
@@ -165,6 +187,56 @@ impl RecoveryDirectory {
     }
 }
 
+async fn check_records(
+    directory: &RecoveryDirectory,
+    reader: &query_carrier::Ingress,
+    finality: &tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+    own: &[u8],
+    pins: Pins,
+    interval: Duration,
+    found: LookupResult,
+) {
+    for record in found.records {
+        let key = record.relay_public_key.clone();
+        if key == own {
+            continue;
+        }
+        let position = if let Some((uca, _)) = found.provider {
+            uca
+        } else if let Some((uca, _)) =
+            directory.targets.iter().find(|(_, k)| *k == key)
+        {
+            *uca
+        } else {
+            continue;
+        };
+        let grant = tokio::time::timeout(
+            interval,
+            locator_device_grant(reader.clone(), pins, position, key.clone()),
+        )
+        .await;
+        let Ok(Ok(grant)) = grant else { continue };
+        let head = (grant.height, grant.state_root);
+        if *finality.borrow() != Some(head) {
+            continue;
+        }
+        let Ok(address) = native_chain_query_address(&record) else {
+            continue;
+        };
+        directory.accept(
+            key,
+            CheckedLocator {
+                provider: found.provider,
+                retry_after: None,
+                head,
+                record,
+                revision: grant.revision,
+                address,
+            },
+        );
+    }
+}
+
 pub(super) struct RecoveryPoll<'a> {
     directory: RecoveryDirectory,
     reader: query_carrier::Ingress,
@@ -195,6 +267,10 @@ impl<'a> RecoveryPoll<'a> {
             turn: 0,
             active: None,
         }
+    }
+
+    pub(super) fn directory(&self) -> RecoveryDirectory {
+        self.directory.clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -304,45 +380,7 @@ impl<'a> RecoveryPoll<'a> {
                                 return;
                             }
                         };
-                        for record in found.records {
-                            let key = record.relay_public_key.clone();
-                            if key == own {
-                                continue;
-                            }
-                            let position = if let Some((uca, _)) = found.provider {
-                                uca
-                            } else if let Some((uca, _)) =
-                                directory.targets.iter().find(|(_, k)| *k == key)
-                            {
-                                *uca
-                            } else {
-                                continue;
-                            };
-                            let grant = tokio::time::timeout(
-                                interval,
-                                locator_device_grant(reader.clone(), pins, position, key.clone()),
-                            )
-                            .await;
-                            let Ok(Ok(grant)) = grant else { continue };
-                            let head = (grant.height, grant.state_root);
-                            if *finality.borrow() != Some(head) {
-                                continue;
-                            }
-                            let Ok(address) = native_chain_query_address(&record) else {
-                                continue;
-                            };
-                            directory.accept(
-                                key,
-                                CheckedLocator {
-                                    provider: found.provider,
-                                    retry_after: None,
-                                    head,
-                                    record,
-                                    revision: grant.revision,
-                                    address,
-                                },
-                            );
-                        }
+                        check_records(&directory, &reader, &finality, &own, pins, interval, found).await;
                     }),
                 ));
             }
