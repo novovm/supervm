@@ -459,6 +459,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     let native = novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)?;
                     // Use only the signed native endpoint, never infer UDP addresses from a carrier.
                     if let Some(addr) = native.map(|route| route.address) {
+                        eprintln!("route-ms native-probe={}", started.elapsed().as_millis());
                         if let Some(mut client) = ClientOwnerV1::try_discovered_native(&config, &identity, addr).await? {
                             ensure!(wall_ms()? < record.expires_at_ms, "ASAS locator expired before native login");
                             eprintln!("ASAS B transport selected: native-udp");
@@ -471,11 +472,9 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         }
                     }
                     let address = carrier_fallback_route(&config, &record)?;
-                    let mut stream: CarrierStreamV1<'_> = scope
-                        .connect(&address)
-                        .await
-                        .context(ClientFailureStage::Transport)?
-                        .into();
+                    let stream = scope.connect(&address).await.context(ClientFailureStage::Transport)?;
+                    let path = stream.path_observer();
+                    let mut stream: CarrierStreamV1<'_> = stream.into();
                     eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
                     let carrier_started = Instant::now();
                     let mut client =
@@ -510,7 +509,29 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         }
                     }
                     eprintln!("ASAS B transport selected: authorized-carrier-fallback");
-                    client.serve_stdio().await
+                    use novovm_network::iroh_transport::IrohSelectedPathV1;
+                    let mut previous = None;
+                    let observe = async {
+                        loop {
+                            let kind = match path.selected() {
+                                Some(IrohSelectedPathV1::Direct { remote_address, .. })
+                                    if novovm_network::endpoint_observation::is_public_observed_endpoint_v2(remote_address) =>
+                                        if remote_address.is_ipv6() { "public-ipv6" } else { "public-ipv4" },
+                                Some(IrohSelectedPathV1::Direct { .. }) => "nonpublic",
+                                Some(IrohSelectedPathV1::Relay { .. }) => "relay",
+                                None => "unknown",
+                            };
+                            if previous != Some(kind) {
+                                eprintln!("ASAS selected carrier path: {kind}");
+                                previous = Some(kind);
+                            }
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    };
+                    tokio::select! {
+                        result = client.serve_stdio() => result,
+                        _ = observe => unreachable!(),
+                    }
                 })
             },
         )
