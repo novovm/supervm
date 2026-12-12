@@ -144,3 +144,22 @@ insufficient. Keep full reread and hashing with today's file store.
 Android ARM64 dev uca, same lock as above. C build digests (SHA-256)
 * libnovovm_novonet.rlib CB7DBB58AFE0AE3742AE3E08BEE00663179229D6730885E02C63FDC71ED429EF
 * libnovovm_node.rlib 91A48EB0AFC529C425DC42AF6F54F1749C091A8AA6D262EA5D9C386C4C447CED
+
+## QA14 host linkage check for aeba206a
+
+Host 0fc6ecc38 with E's timing patch and verified local dependency paths.
+The Android dev build with uca-application,native-diagnostics alone linked
+but had only 25 Java exports. chat-core/src/lib.rs requires tls-transport
+for app_delivery_jni. Use all three features when reproducing this isolated
+host. The runtime and approval policy remain unchanged.
+
+    cargo +1.100.1 build --offline --locked --lib --target aarch64-linux-android -p novochat-core --features uca-application,native-diagnostics,tls-transport
+    python -B check_qa14_core.py <libnovochat_core.so> <NDK-llvm-nm>
+
+C ARM64 dev build with NDK 28.2.13676358 API 24, debug info and incremental
+build disabled, 94 Java exports, SHA-256
+9956929586BF075522827A561C223922526B22786FA5C724D147D4EF1C5B66E5.
+The E interop library correctly fails as a substitute for core.
+Check the existing host ABI and original deployment manifest separately.
+This static test cannot attest the loaded library, the reachability of an
+event, device identity, network pause, finality or recovery latency.
