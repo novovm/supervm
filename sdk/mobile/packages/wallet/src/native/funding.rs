@@ -116,6 +116,16 @@ pub fn recover_holding(
     );
     let tx =
         PrivateNovTransactionV1::decode(source, PacketBudget::default().max_transaction_bytes)?;
+    recover_packet_slot(resolver, account, viewing, &tx, index)
+}
+
+fn recover_packet_slot(
+    resolver: &mut InstalledNovRecipientState,
+    account: &AccountId,
+    viewing: &NovNoteViewingKeyV1,
+    tx: &PrivateNovTransactionV1<'_>,
+    index: usize,
+) -> Result<RecoveredHolding> {
     let at = resolver.read_account(account)?;
     ensure!(
         tx.public.chain_id == at.chain_id
@@ -195,4 +205,91 @@ fn recover_at_head(
         nullifier,
         path_depth,
     })
+}
+
+/// Only request slots for which this local wallet already holds viewing material.
+/// Never request another party's viewing key. Slot order conveys no role or provenance.
+pub struct LocalOutputSlot<'a> {
+    pub index: usize,
+    pub account: &'a AccountId,
+    pub viewing: &'a NovNoteViewingKeyV1,
+}
+
+fn validate_slots(indices: impl IntoIterator<Item = usize>) -> Result<()> {
+    let mut seen = [false; 3];
+    for index in indices {
+        let slot = seen.get_mut(index).context("invalid K13 output slot")?;
+        ensure!(!*slot, "duplicate K13 output slot");
+        *slot = true;
+    }
+    ensure!(seen.contains(&true), "no local K13 outputs selected");
+    Ok(())
+}
+
+/// Recover locally owned receipts or change from a three-output packet. Returns
+/// all selected holdings in request order or none. This checks the individual
+/// notes at one certified local head, not inclusion of the source transaction.
+/// Each holding still requires separate authorization and fresh spend checks.
+/// Use recover_holding for inventory of notes outside the current proof geometry.
+pub fn recover_k13_inputs(
+    resolver: &mut InstalledNovRecipientState,
+    source: &[u8],
+    slots: &[LocalOutputSlot<'_>],
+) -> Result<Vec<RecoveredHolding>> {
+    validate_slots(slots.iter().map(|slot| slot.index))?;
+    ensure!(
+        slots
+            .iter()
+            .all(|slot| matches!(slot.account, AccountId::Bytes32(_))),
+        "expected native UCA32 accounts"
+    );
+    let tx =
+        PrivateNovTransactionV1::decode(source, PacketBudget::default().max_transaction_bytes)?;
+    ensure!(
+        tx.public.nullifiers.len() == 1 && tx.public.outputs.len() == 3,
+        "unexpected K13 payment geometry"
+    );
+    let mut result = Vec::<RecoveredHolding>::with_capacity(slots.len());
+    for slot in slots {
+        let item = recover_packet_slot(resolver, slot.account, slot.viewing, &tx, slot.index)?;
+        ensure!(
+            item.fits_uca32_input(),
+            "recovered output outside current UCA32 geometry"
+        );
+        // Packet decoding already rejects repeated commitments. Check identifiers
+        // independently and reject a tip advance even for different local accounts.
+        for prior in &result {
+            let a = &prior.authority;
+            let b = &item.authority;
+            ensure!(
+                a.chain_id == b.chain_id
+                    && a.genesis == b.genesis
+                    && a.height == b.height
+                    && a.block_hash == b.block_hash
+                    && a.state_root == b.state_root,
+                "certified head changed across recovered outputs"
+            );
+            ensure!(
+                prior.nullifier != item.nullifier,
+                "repeated recovered nullifier"
+            );
+        }
+        result.push(item);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_slots;
+
+    #[test]
+    fn local_slot_selection_is_bounded_unique_and_nonempty() {
+        assert!(validate_slots([]).is_err());
+        assert!(validate_slots([0, 1, 0]).is_err());
+        assert!(validate_slots([3]).is_err());
+        assert!(validate_slots([usize::MAX]).is_err());
+        assert!(validate_slots([2, 0]).is_ok());
+        assert!(validate_slots([1]).is_ok());
+    }
 }
