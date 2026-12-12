@@ -295,7 +295,25 @@ impl Shared {
 pub struct RelayByteStreamCompletionV1 {
     shared: Arc<Shared>,
 }
+/// A point-in-time view of outbound relay bytes, independent of object ACKs.
+#[derive(Debug, Clone, Copy)]
+pub struct RelayWriteProgressV1 {
+    pub queued_and_outstanding: usize,
+    pub flushed_unconfirmed: u64,
+    pub confirmed: u64,
+}
+
 impl RelayByteStreamCompletionV1 {
+    /// Sample existing watermarks without blocking the stream worker.
+    pub fn try_write_progress(&self) -> Option<RelayWriteProgressV1> {
+        let state = self.shared.state.try_lock().ok()?;
+        Some(RelayWriteProgressV1 {
+            queued_and_outstanding: state.outbound_bytes,
+            flushed_unconfirmed: state.flushed.saturating_sub(state.confirmed),
+            confirmed: state.confirmed,
+        })
+    }
+
     pub fn cancel(&self) {
         self.shared.fail(Failure::cancelled());
     }

@@ -18,7 +18,10 @@ pub use novovm_network::{
     bound_session::{confirm_object_continuity_v1, AuthenticatedObjectContinuityV1},
     carrier_stream::{CarrierMultiplexV1, CarrierStreamV1},
     duplex::{
-        byte_stream::{RelayByteStreamCompletionV1, RelayByteStreamControlV1, RelayByteStreamV1},
+        byte_stream::{
+            RelayByteStreamCompletionV1, RelayByteStreamControlV1, RelayByteStreamV1,
+            RelayWriteProgressV1,
+        },
         product_relay_client::{ProductRelayClientConfigV1, ProductRelayTlsTrustV1},
     },
     iroh_transport::{IrohAddressV1, IrohControlV1, IrohEndpointOwnerV1},
