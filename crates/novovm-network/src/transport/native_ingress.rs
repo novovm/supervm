@@ -215,6 +215,12 @@ impl AuthenticatedUdpIngressV1 {
         self.link.set_recovery_authority_v1(keys, authority)
     }
 
+    pub fn observe_configured_udp_v1(
+        &mut self,
+    ) -> Result<crate::novorudp::endpoint::ConfiguredUdpObservationsV1> {
+        self.link.observe_configured_udp_v1()
+    }
+
     /// Learn a configured identity's actual UDP source only after the original
     /// fresh-secret confirmation. Open clients never inherit validator routes.
     pub fn enable_configured_route_learning_v1(&mut self) -> Result<()> {

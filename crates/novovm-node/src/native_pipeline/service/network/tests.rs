@@ -1038,3 +1038,48 @@ fn retained_tick_reactor_rejects_wrong_chain_selection_before_native_handoff() -
         .all(|channel| channel.session_id(0).is_none()));
     pair.close()
 }
+
+#[test]
+#[ignore = "run on a host with a known uplink and a listening virtual adapter"]
+fn native_publication_real_adapters_exclude_internal_addresses() -> Result<()> {
+    let expected: std::net::IpAddr = std::env::var("NOVOVM_PUBLICATION_TEST_UPLINK")?.parse()?;
+    let excluded: std::net::IpAddr = std::env::var("NOVOVM_PUBLICATION_TEST_VIRTUAL")?.parse()?;
+    let interfaces = scan_native_publication_addresses();
+    assert!(interfaces.iter().any(|(_, ip)| *ip == expected));
+    assert!(interfaces.iter().all(|(_, ip)| *ip != excluded));
+    Ok(())
+}
+
+#[test]
+fn native_publication_requires_udp_evidence_and_retains_a_qualified_path() -> Result<()> {
+    use novovm_network::novorudp::endpoint::ObservedUdpAddressV1;
+    let bound = "0.0.0.0:46059".parse()?;
+    let old: SocketAddr = "192.168.71.59:46059".parse()?;
+    let fresh: SocketAddr = "192.168.148.195:46059".parse()?;
+    let virtual_ip: SocketAddr = "172.18.0.1:46059".parse()?;
+    let loopback: SocketAddr = "127.0.0.1:46059".parse()?;
+    let public: SocketAddr = "93.184.216.34:47123".parse()?;
+    let select = |bound, previous, interfaces: &[_], evidence: Vec<_>, now| {
+        select_native_publication_address(bound, previous, interfaces, evidence, now)
+            .map(|entry| entry.address)
+    };
+    let witness = |address, independent_observers, expires_at_ms| ObservedUdpAddressV1 {
+        address,
+        expires_at_ms,
+        independent_observers,
+    };
+    let both = [(true, old.ip()), (true, fresh.ip()), (true, loopback.ip())];
+    assert_eq!(select(bound, None, &both, vec![], 10), None);
+    assert_eq!(select(bound, None, &both,
+        vec![witness(virtual_ip, 2, 20), witness(loopback, 2, 20)], 10), None);
+    assert_eq!(select(bound, Some(old), &both,
+        vec![witness(fresh, 1, 20), witness(old, 1, 20)], 10), Some(old));
+    assert_eq!(select(bound, Some(old), &both,
+        vec![witness(fresh, 1, 30), witness(old, 1, 20)], 20), Some(fresh));
+    assert_eq!(select(old, Some(old), &both, vec![witness(fresh, 1, 20)], 10), None);
+    assert_eq!(select(bound, None, &both, vec![witness(public, 1, 20)], 10), None);
+    assert_eq!(select(bound, None, &both, vec![witness(public, 2, 20)], 10), Some(public));
+    assert_eq!(select("0.0.0.0:46100".parse()?, None, &both,
+        vec![witness(old, 1, 20)], 10), None);
+    Ok(())
+}

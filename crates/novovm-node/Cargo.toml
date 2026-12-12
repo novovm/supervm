@@ -7,11 +7,12 @@ autobins = false
 
 [features]
 default = []
-iroh-transport = ["novovm-network/iroh-transport", "novovm-network/tls-transport", "novovm-relay/iroh-transport", "dep:tempfile", "tokio/signal", "rocksdb/snappy"]
+iroh-transport = ["dep:netdev", "novovm-network/iroh-transport", "novovm-network/tls-transport", "novovm-relay/iroh-transport", "dep:tempfile", "tokio/signal", "rocksdb/snappy"]
 # Explicit historical comparison only; never a native release listener.
 historical-http = []
 
 [dependencies]
+netdev = { version = "=0.45.1", default-features = false, optional = true }
 anyhow = "1"
 aoem-bindings = { path = "../aoem-bindings" }
 base64 = "0.22"

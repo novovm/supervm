@@ -440,9 +440,12 @@ impl Driver {
         let observer = node.controller.network_probe_diagnostics();
         let enabled = config.probe_control_file.is_some() && config.relay_forwarding;
         let query_address = if config.publish_native_query_address {
-            ensure!(config.discovery && node.native_client_limit > 0 && !node.native_udp_address.ip().is_unspecified(),
-                "published native query requires discovery, a query lane and a concrete bound UDP address");
-            Some(node.native_udp_address)
+            ensure!(config.discovery && node.native_client_limit > 0,
+                "published native query requires discovery and a query lane");
+            Some(NativePublication {
+                bound: node.native_udp_address,
+                observations: node.controller.observe_configured_udp_v1()?,
+            })
         } else {
             None
         };
@@ -477,7 +480,7 @@ impl Driver {
         keys: Vec<Vec<u8>>,
         pins: (u64, [u8; 32], [u8; 32]),
         observer: Option<Arc<NativeTransferDiagnosticsV1>>,
-        query_address: Option<SocketAddr>,
+        query_address: Option<NativePublication>,
         queries_enabled: bool,
         query_peers: Option<Arc<[Vec<u8>]>>,
     ) -> Result<Self> {
@@ -844,7 +847,7 @@ async fn run(
     observer: Option<Arc<NativeTransferDiagnosticsV1>>,
     diagnostic: diagnostic::Shared,
     resources: Arc<ServiceConcurrencyV1>,
-    query_address: Option<SocketAddr>,
+    query_address: Option<NativePublication>,
     uca_finality: tokio::sync::watch::Receiver<Option<(u64, [u8; 32])>>,
     recovery: Option<discovery::RecoveryDirectory>,
 ) -> Result<()> {
@@ -935,6 +938,66 @@ async fn run(
 }
 
 // Both discovery namespaces are indexed by the same authenticated transport key.
+/// A wildcard listener accepts packets at the host interface address and its
+/// own bound port. Never infer a native public mapping from an Iroh endpoint.
+#[derive(Clone)]
+struct NativePublication {
+    bound: SocketAddr,
+    observations: novovm_network::novorudp::endpoint::ConfiguredUdpObservationsV1,
+}
+
+/// A publishable address is minted by the resident native listener owner only.
+#[derive(Clone, Copy)]
+struct QualifiedNativeEndpoint {
+    address: SocketAddr,
+    expires_at_ms: u64,
+}
+
+fn select_native_publication_address(
+    bound: SocketAddr,
+    previous: Option<SocketAddr>,
+    interfaces: &[(bool, std::net::IpAddr)],
+    evidence: impl IntoIterator<Item = novovm_network::novorudp::endpoint::ObservedUdpAddressV1>,
+    wall_ms: u64,
+) -> Option<novovm_network::novorudp::endpoint::ObservedUdpAddressV1> {
+    use novovm_network::endpoint_observation::is_public_observed_endpoint_v2;
+    evidence.into_iter().filter_map(|witness| {
+        let address = witness.address;
+        if address.is_ipv4() != bound.is_ipv4() || witness.expires_at_ms <= wall_ms
+            || address.port() == 0 || address.ip().is_unspecified() || address.ip().is_loopback()
+            || address.ip().is_multicast()
+        {
+            return None;
+        }
+        let public = is_public_observed_endpoint_v2(address);
+        let local = (address.port() == bound.port()
+            && (bound.ip().is_unspecified() || bound.ip() == address.ip()))
+            .then(|| interfaces.iter().filter(|(_, ip)| *ip == address.ip())
+                .map(|(running, _)| *running).max())
+            .flatten();
+        if (public && witness.independent_observers >= 2) || (!public && local.is_some()
+            && witness.independent_observers > 0)
+        {
+            Some(((previous != Some(address), !public, local != Some(true), address), witness))
+        } else {
+            None
+        }
+    }).min_by_key(|(order, _)| *order).map(|(_, witness)| witness)
+}
+
+fn scan_native_publication_addresses() -> Vec<(bool, std::net::IpAddr)> {
+    let mut addresses = Vec::new();
+    for interface in netdev::get_interfaces() {
+        if !interface.is_oper_up() || !interface.has_native_device() {
+            continue;
+        }
+        let preferred = interface.is_running();
+        addresses.extend(interface.ipv4.iter().map(|network| (preferred, network.addr().into())));
+        addresses.extend(interface.ipv6.iter().map(|network| (preferred, network.addr().into())));
+    }
+    addresses
+}
+
 fn publication_endpoint(
     mut route: IrohServiceEndpointV1,
     public_read_relays: Option<&[String]>,
@@ -973,7 +1036,7 @@ async fn serve<'a>(
     failures: &Arc<NetworkFailures>,
     observer: Option<Arc<NativeTransferDiagnosticsV1>>,
     diagnostic: diagnostic::Shared,
-    query_address: Option<SocketAddr>,
+    query_address: Option<NativePublication>,
     uca_finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
     relay_checked: tokio::sync::watch::Receiver<Option<relay::LocalUcaVerdict>>,
     recovery: Option<discovery::RecoveryDirectory>,
@@ -1063,6 +1126,10 @@ async fn serve<'a>(
     };
     let mut refresh = Instant::now();
     let mut publish_at = refresh;
+    let mut native_address = None;
+    let mut native_interfaces = Vec::new();
+    let mut native_scan = None;
+    let mut native_scan_at = refresh;
     let mut local_address = scope.service_address()?;
     let mut address_changed = Box::pin(scope.service_address_changed(&local_address));
     let mut accepting = Box::pin(scope.accept_inbound());
@@ -1074,6 +1141,16 @@ async fn serve<'a>(
             return Ok(());
         }
         let now = Instant::now();
+        if query_address.is_some() {
+            if native_scan.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
+                native_interfaces = native_scan.take().expect("completed native address scan").await?;
+                refresh = now;
+            }
+            if native_scan.is_none() && now >= native_scan_at {
+                native_scan = Some(tokio::task::spawn_blocking(scan_native_publication_addresses));
+                native_scan_at = now + renewal;
+            }
+        }
         if diagnostic_job.is_some() && diagnostic::stop_requested(&diagnostic) {
             diagnostic_job = None;
             diagnostic::stopped(&diagnostic);
@@ -1081,6 +1158,20 @@ async fn serve<'a>(
         if now >= refresh {
             resources.refresh_host();
             let wall = wall_ms()?;
+            let qualified = query_address.as_ref().and_then(|publication| {
+                select_native_publication_address(
+                    publication.bound,
+                    native_address,
+                    &native_interfaces,
+                    publication.observations.current(wall),
+                    wall,
+                )
+            });
+            let address = qualified.map(|witness| witness.address);
+            if native_address != address {
+                native_address = address;
+                publish_at = now;
+            }
             if let Some(discovery) = &mut discovery {
                 if discovery.rotate_if_due(now)? {
                     instance = discovery.instance()?;
@@ -1099,7 +1190,7 @@ async fn serve<'a>(
                 if let Some(endpoint) = publication_endpoint(
                     route,
                     public_read_kind.as_ref().map(|_| config.relays.as_slice()),
-                    query_address,
+                    native_address,
                 )? {
                     sequence = sequence
                         .checked_add(1)
@@ -1107,6 +1198,7 @@ async fn serve<'a>(
                     let expires = wall
                         .checked_add(120_000)
                         .context("locator clock overflow")?;
+                    let expires = qualified.map_or(expires, |witness| expires.min(witness.expires_at_ms));
                     let sign = |kind: &str| {
                         sign_relay_record_v1(
                             identity,
@@ -1122,7 +1214,10 @@ async fn serve<'a>(
                     if let Some(discovery) = &mut discovery {
                         let public_read = public_read_kind.as_deref().map(sign).transpose()?;
                         discovery.set_local(&record, public_read.as_ref(), now)?;
-                        discovery.authorize_local_uca(&record, queries);
+                        discovery.authorize_local_uca(&record, queries, qualified.map(|witness| QualifiedNativeEndpoint {
+                            address: witness.address,
+                            expires_at_ms: witness.expires_at_ms,
+                        }));
                     }
                     publish_at = now + renewal;
                 } else {
@@ -1449,6 +1544,7 @@ async fn serve<'a>(
             // streams or waiting for its normal lease refresh.
             refresh = Instant::now();
             publish_at = refresh;
+            native_scan_at = refresh;
         }
     }
 }

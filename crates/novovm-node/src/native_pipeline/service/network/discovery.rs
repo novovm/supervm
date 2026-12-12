@@ -300,6 +300,7 @@ impl<'a> Discovery<'a> {
         &mut self,
         ordinary: &PeerSignedRelayRecordV1,
         queries: &query_carrier::Ingress,
+        qualified: Option<QualifiedNativeEndpoint>,
     ) {
         let Some(uca) = &mut self.uca else {
             return;
@@ -318,7 +319,7 @@ impl<'a> Discovery<'a> {
         uca.pending = Some(Box::pin(async move {
             authorize_locator_device(queries, pins, address, identity.public_key().to_vec()).await?;
             let record = join::sign_uca_node_coordinates(
-                &identity, uca_node_locator_id_v2(pins, address)?, &ordinary,
+                &identity, uca_node_locator_id_v2(pins, address)?, &ordinary, qualified, wall_ms()?,
             )?;
             Ok(PublicReadPublication {
                 sequence: record.sequence,

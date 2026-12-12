@@ -621,6 +621,10 @@ impl NativeObjectLink {
         self.endpoint.set_recovery_authority_v1(keys, authority)
     }
 
+    pub fn observe_configured_udp_v1(&mut self) -> Result<super::endpoint::ConfiguredUdpObservationsV1> {
+        self.endpoint.observe_configured_udp_v1()
+    }
+
     /// Opt into authenticated UDP route learning before this owner's first I/O.
     /// Does not change pinned identities, lane budgets or object completion.
     pub fn enable_configured_route_learning_v1(&mut self) -> Result<()> {

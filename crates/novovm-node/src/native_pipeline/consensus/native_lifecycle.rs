@@ -493,6 +493,13 @@ impl NativeLifecycle {
         result.map(|()| true)
     }
     #[cfg(feature = "iroh-transport")]
+    pub(crate) fn observe_configured_udp_v1(
+        &mut self,
+    ) -> Result<novovm_network::novorudp::endpoint::ConfiguredUdpObservationsV1> {
+        self.channel.observe_configured_udp_v1()
+    }
+
+    #[cfg(feature = "iroh-transport")]
     pub fn request_udp_recovery_v1(
         &mut self,
         peer: usize,

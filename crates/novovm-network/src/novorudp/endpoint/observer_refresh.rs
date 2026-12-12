@@ -6,9 +6,9 @@ use crate::endpoint_observation::{
 };
 use std::sync::Mutex;
 
-const INTERVAL: Duration = Duration::from_secs(20);
-const ATTEMPT: Duration = Duration::from_secs(3);
-const SAMPLE_LIFETIME: Duration = Duration::from_secs(80);
+pub(super) const INTERVAL: Duration = Duration::from_secs(20);
+pub(super) const ATTEMPT: Duration = Duration::from_secs(3);
+pub(super) const SAMPLE_LIFETIME: Duration = Duration::from_secs(80);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Mapping {

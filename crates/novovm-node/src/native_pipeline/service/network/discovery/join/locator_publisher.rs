@@ -198,6 +198,7 @@ pub(in crate::native_pipeline::service) fn validated_uca_node_locator(
         "UCA locator source does not belong to the local node"
     );
     verify_relay_record_authenticity_v1(ordinary, identity)?;
+    let projected = relay_only_uca_coordinates(ordinary)?;
     if let Some(prior) = checkpoint {
         verify_relay_record_authenticity_v1(prior, identity)?;
         ensure!(
@@ -208,7 +209,7 @@ pub(in crate::native_pipeline::service) fn validated_uca_node_locator(
         );
         if prior.sequence == ordinary.sequence {
             ensure!(
-                prior.endpoints == ordinary.endpoints
+                prior.endpoints == projected
                     && prior.issued_at_ms == ordinary.issued_at_ms
                     && prior.expires_at_ms == ordinary.expires_at_ms,
                 "same UCA locator sequence changed coordinates or lease"
@@ -216,20 +217,41 @@ pub(in crate::native_pipeline::service) fn validated_uca_node_locator(
             return Ok(prior.clone());
         }
     }
-    sign_uca_node_coordinates(identity, record_id, ordinary)
+    sign_uca_node_coordinates(identity, record_id, ordinary, None, wall_ms()?)
 }
 
-pub(crate) fn sign_uca_node_coordinates(
+fn relay_only_uca_coordinates(
+    ordinary: &PeerSignedRelayRecordV1,
+) -> Result<Vec<novovm_network::product_directory::RelayEndpointV1>> {
+    use novovm_network::discovery_control::native_chain_query_address;
+    let mut endpoints = ordinary.endpoints.clone();
+    if native_chain_query_address(ordinary)?.is_some() {
+        endpoints[0].uri = IrohServiceEndpointV1::from_record(ordinary)?.endpoint()?.uri;
+    }
+    Ok(endpoints)
+}
+
+pub(in crate::native_pipeline::service::network) fn sign_uca_node_coordinates(
     identity: &TransportIdentity,
     record_id: String,
     ordinary: &PeerSignedRelayRecordV1,
+    qualified: Option<crate::native_pipeline::service::network::QualifiedNativeEndpoint>,
+    wall: u64,
 ) -> Result<PeerSignedRelayRecordV1> {
+    let qualified = qualified.filter(|address| address.expires_at_ms > wall);
+    let (endpoints, expires_at_ms) = if let Some(address) = qualified {
+        let carrier = IrohServiceEndpointV1::from_record(ordinary)?;
+        let endpoint = novovm_network::discovery_control::native_chain_query_endpoint(&carrier, address.address)?;
+        (vec![endpoint], ordinary.expires_at_ms.min(address.expires_at_ms))
+    } else {
+        (relay_only_uca_coordinates(ordinary)?, ordinary.expires_at_ms)
+    };
     Ok(sign_relay_record_v1(
         identity,
         record_id,
-        ordinary.endpoints.clone(),
+        endpoints,
         ordinary.issued_at_ms,
-        ordinary.expires_at_ms,
+        expires_at_ms,
         ordinary.sequence,
     )?)
 }
@@ -293,6 +315,47 @@ async fn publish_to_source(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn uca_locator_requires_live_listener_evidence_before_signing_udp() -> Result<()> {
+        use crate::native_pipeline::consensus::native::tests::separated_material;
+        use crate::native_pipeline::service::network::QualifiedNativeEndpoint;
+        use novovm_network::discovery_control::{native_chain_query_address, native_chain_query_endpoint};
+
+        let (_, identities, _, _) = separated_material()?;
+        let identity = &identities[0];
+        let pins = (1, [2; 32], [3; 32]);
+        let position = "301100".parse()?;
+        let kind = uca_node_locator_id_v2(pins, position)?;
+        let carrier = IrohServiceEndpointV1 {
+            instance: [4; 32],
+            address: IrohAddressV1 {
+                endpoint_key: ed25519_dalek::SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes(),
+                direct: Vec::new(),
+                relays: vec!["https://relay.example/".into()],
+            },
+        };
+        let bridged = "172.18.0.1:47292".parse()?;
+        let verified = "192.168.71.58:47292".parse()?;
+        let ordinary = sign_relay_record_v1(
+            identity,
+            native_locator_id_v1(pins),
+            vec![native_chain_query_endpoint(&carrier, bridged)?],
+            10,
+            100,
+            1,
+        )?;
+        let relay = sign_uca_node_coordinates(identity, kind.clone(), &ordinary, None, 20)?;
+        assert_eq!(native_chain_query_address(&relay)?, None);
+        let witness = QualifiedNativeEndpoint { address: verified, expires_at_ms: 50 };
+        let native = sign_uca_node_coordinates(identity, kind.clone(), &ordinary, Some(witness), 20)?;
+        assert_eq!(native_chain_query_address(&native)?, Some(verified));
+        assert_eq!(native.expires_at_ms, 50);
+        verify_relay_record_authenticity_v1(&native, identity)?;
+        let expired = sign_uca_node_coordinates(identity, kind, &ordinary, Some(witness), 50)?;
+        assert_eq!(native_chain_query_address(&expired)?, None);
+        Ok(())
+    }
     use super::*;
     use crate::native_pipeline::service::network::{
         native_locator_renewal, LOCATOR_PUBLICATION_INTERVAL, RENDEZVOUS_MAX_TTL_V1,

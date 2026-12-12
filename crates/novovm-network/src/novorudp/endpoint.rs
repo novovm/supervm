@@ -234,6 +234,7 @@ pub struct NativeEndpoint {
     traffic_started: bool,
     endpoint_observer: bool,
     observer_refresh: Option<observer_refresh::Refresh>,
+    configured_observation: Option<configured_observation::ProbeState>,
     observation_peer: Option<usize>,
     recovery_diagnostics: Option<Arc<NativeTransferDiagnosticsV1>>,
     recovery_authority: Option<(BTreeSet<Vec<u8>>, NativeRecoveryAuthorityV1)>,
@@ -437,6 +438,7 @@ impl NativeEndpoint {
             traffic_started: false,
             endpoint_observer: false,
             observer_refresh: None,
+            configured_observation: None,
             observation_peer: None,
             recovery_diagnostics: None,
             recovery_authority: None,
@@ -503,6 +505,7 @@ impl NativeEndpoint {
             traffic_started: false,
             endpoint_observer: false,
             observer_refresh: None,
+            configured_observation: None,
             observation_peer: None,
             recovery_diagnostics: None,
             recovery_authority: None,
@@ -627,6 +630,7 @@ impl NativeEndpoint {
             traffic_started: false,
             endpoint_observer: false,
             observer_refresh: None,
+            configured_observation: None,
             observation_peer: None,
             recovery_diagnostics: None,
             recovery_authority: None,
@@ -793,6 +797,7 @@ impl NativeEndpoint {
             traffic_started: false,
             endpoint_observer: false,
             observer_refresh: None,
+            configured_observation: None,
             observation_peer: None,
             recovery_diagnostics: None,
             recovery_authority: None,
@@ -1486,6 +1491,25 @@ impl NativeEndpoint {
             refresh.poll(self, &mut result.frames, wall_ms, now);
             self.observer_refresh = Some(refresh);
         }
+        if let Some(mut observation) = self.configured_observation.take() {
+            observation.poll(self, &mut result.frames, wall_ms, now);
+            self.configured_observation = Some(observation);
+        }
+        if self.configured.is_some() {
+            result.frames.retain(|frame| {
+                if !self.configured_udp_peer(frame.peer())
+                    || !crate::endpoint_observation::is_observation(frame.frame())
+                {
+                    return true;
+                }
+                if let Some((_, reply)) = crate::endpoint_observation::observation_reply_v2(self, frame) {
+                    // Only authenticated configured peers use this lane. The
+                    // existing wire budget remains in force.
+                    let _ = self.try_send(frame.peer(), &reply);
+                }
+                false
+            });
+        }
         if self.endpoint_observer {
             let mut remaining = 4;
             result.frames.retain(|frame| {
@@ -1767,6 +1791,8 @@ impl NativeEndpoint {
 #[cfg(test)]
 mod multiplex_tests;
 pub(crate) mod observer_refresh;
+mod configured_observation;
+pub use configured_observation::{ConfiguredUdpObservationsV1, ObservedUdpAddressV1};
 mod reconnect;
 #[cfg(test)]
 mod tests;

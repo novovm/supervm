@@ -762,6 +762,17 @@ impl NativeChannel {
     }
 
     #[cfg(feature = "iroh-transport")]
+    pub(super) fn observe_configured_udp_v1(
+        &mut self,
+    ) -> Result<novovm_network::novorudp::endpoint::ConfiguredUdpObservationsV1> {
+        match &mut self.link {
+            ChannelLink::Original(link) => link.observe_configured_udp_v1(),
+            #[cfg(test)]
+            ChannelLink::Objects(link) => link.observe_configured_udp_v1(),
+        }
+    }
+
+    #[cfg(feature = "iroh-transport")]
     pub(super) fn set_recovery_authority_v1(
         &mut self,
         keys: BTreeSet<Vec<u8>>,

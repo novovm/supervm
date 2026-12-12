@@ -200,6 +200,19 @@ impl Interface {
             && !oui::is_virtual_mac(&self.mac_addr.unwrap_or(MacAddr::zero()))
             && !oui::is_known_loopback_mac(&self.mac_addr.unwrap_or(MacAddr::zero()))
     }
+    /// Require platform device evidence before publishing a native UDP address.
+    /// A link being up can also describe a host-only adapter or a local bridge.
+    pub fn has_native_device(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            !self.is_loopback() && super::flags::has_native_device(self)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            self.is_physical()
+        }
+    }
+
     /// Returns the cached operational state.
     pub fn oper_state(&self) -> OperState {
         self.oper_state

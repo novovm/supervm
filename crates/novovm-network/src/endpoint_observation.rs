@@ -66,7 +66,7 @@ impl EndpointObservationProbeV2 {
     }
 }
 
-fn is_observation(frame: &NovoRudpTransportFrameV0) -> bool {
+pub(crate) fn is_observation(frame: &NovoRudpTransportFrameV0) -> bool {
     frame.stream_id == ENDPOINT_OBSERVATION_STREAM
         && frame.kind == NovoRudpTransportFrameKindV0::Data
         && frame.payload.starts_with(MAGIC)

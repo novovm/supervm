@@ -3075,6 +3075,7 @@ dependencies = [
  "k256",
  "libloading",
  "mio",
+ "netdev 0.45.1",
  "novovm-adapter-api",
  "novovm-aoem-crypto",
  "novovm-adapter-evm-core",
