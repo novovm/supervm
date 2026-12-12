@@ -13,7 +13,7 @@ use novovm_node::native_pipeline::{
         statement::ParentPoint,
         wire::activation::ActivationApproval,
     },
-    service::{config::ResidentConfig, review_existing_activation},
+    service::{config::ResidentConfig, inspect_existing_progress, review_existing_activation},
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -25,6 +25,54 @@ use std::{
 };
 
 const COMMAND: &str = "native-business-activation";
+
+#[derive(Debug, ClapArgs)]
+/// Report recovered progress on a disposable database copy without keys or networking.
+pub struct InspectExistingArgs {
+    #[arg(long)]
+    node_config: PathBuf,
+    #[arg(long)]
+    node_config_sha256: String,
+    #[arg(long)]
+    library_sha256: String,
+    #[arg(long)]
+    database_copy: PathBuf,
+    #[arg(long)]
+    validator_id: String,
+    /// Original ParentPoint JSON independently authenticated by the operator.
+    #[arg(long)]
+    expected_parent: PathBuf,
+    #[arg(long)]
+    expected_parent_sha256: String,
+}
+
+pub fn inspect_existing(args: InspectExistingArgs) -> Result<(), CtlError> {
+    const COMMAND: &str = "native-inspect-existing";
+    let result = (|| {
+        let config =
+            ResidentConfig::load_pinned(&args.node_config, parse_digest(&args.node_config_sha256)?)
+                .map_err(invalid)?;
+        check_library(&config.library, parse_digest(&args.library_sha256)?)?;
+        let parent = bounded(&args.expected_parent, 4096)?;
+        if <[u8; 32]>::from(Sha256::digest(&parent)) != parse_digest(&args.expected_parent_sha256)?
+        {
+            return Err(invalid("expected parent SHA-256 mismatch"));
+        }
+        let expected_parent = serde_json::from_slice(&parent).map_err(invalid)?;
+        let recovered = inspect_existing_progress(
+            config,
+            &args.database_copy,
+            parse_digest(&args.validator_id)?,
+            expected_parent,
+        )
+        .map_err(invalid)?;
+        output::print_success_json(COMMAND, &recovered)
+    })();
+    if let Err(error) = &result {
+        output::print_error_json(COMMAND, error);
+    }
+    result
+}
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {

@@ -39,6 +39,7 @@ pub enum TopCommand {
     NativeBusinessActivation(crate::commands::native_business_activation::Args),
     NativeGenesis(native_genesis::NativeGenesisArgs),
     NativeIdentity(crate::commands::native_identity::NativeIdentityArgs),
+    NativeInspectExisting(crate::commands::native_business_activation::InspectExistingArgs),
     NativeNetworkProbe(crate::commands::native_network_probe::NativeNetworkProbeArgs),
     NativeNonceMigration(NativeNonceMigrationArgs),
     RolloutControl(RolloutControlArgs),
