@@ -55,3 +55,5 @@
 独立六槽宿主专用二进制 verify-uca32-six。宿主 feature six-research-verifier 转发 zkvm-executor/k13-uca32-six-research，并显式启用 k13-uca32。沿用 V2 宽度，一次性签名上下文固定为 SIX_SUITE。五槽签名不兼容，禁止自动回退。真实错误路径和父根负例仍待六槽正例。
 
 工作区上级目录保留 node-certified-month.log、wallet-depth-test.log、joint-rep4-32.log、six-verifier-build.log、six-ready.log 与两份 six-reject 日志。AOEM 在 D:/nov-k13-uca32/ 保留 six-tag-checks.log、six-zk-android-check.log、layout-probe7.log 和 six-research-layout-8.log。
+
+C 回读 E 宿主增量及编译交接文件，4 项 SHA-256 相符。PKL110 直接只读检查安装包，org.novochat.app.dev 的 18 个 DEX 和 org.novochat.app.walletk13qa 的 21 个 DEX 均含 AssetKeyOwner 字符串，均未发现 existingSlotStatus 方法名。未读资产槽，不能据此推断资产或密钥不存在。由 E 继续接同 UID 应用内状态查询，禁止外部导出。
