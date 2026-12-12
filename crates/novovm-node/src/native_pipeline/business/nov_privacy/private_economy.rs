@@ -1,0 +1,494 @@
+//! Preview-only private economic transitions. No wire opcode, activation,
+//! signed receipt, proof bypass or publication capability. The client must
+//! never interpret a preview root as funding or the digest as authorization.
+use super::{require_absent, reserve_fresh};
+use crate::native_pipeline::state::tree::{
+    empty_root, read_state_value, read_state_values, stage_state_update, NodeHash,
+    StagedStateUpdate, StateChange, StateNodeReader,
+};
+use anyhow::{ensure, Context, Result};
+use novovm_protocol::{
+    native_economics::{
+        enrollment_amounts, founder_genesis_enrollment_amounts, EnrollmentFeeSource,
+        GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS, UCA_FEE_ATOMS,
+    },
+    private_nov::{private_note_state_key_v1, PrivateNovOutputV1},
+};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+
+const SUPPLY: &[u8] = b"novovm/private-economy/v1/supply/";
+const REQUEST: &[u8] = b"novovm/private-economy/v1/enrolled/";
+
+/// Public aggregate counters only. No asset address or individual balance.
+#[derive(Default, PartialEq, Eq, Debug)]
+struct Supply {
+    founder_bound: bool,
+    count: u64,
+    issued: u128,
+    fees: u128,
+}
+
+impl Supply {
+    fn encode(&self) -> Vec<u8> {
+        let mut b = vec![u8::from(self.founder_bound)];
+        b.extend(self.count.to_be_bytes());
+        b.extend(self.issued.to_be_bytes());
+        b.extend(self.fees.to_be_bytes());
+        b
+    }
+    fn decode(b: &[u8]) -> Result<Self> {
+        ensure!(b.len() == 41 && b[0] <= 1, "invalid private supply record");
+        let s = Self {
+            founder_bound: b[0] == 1,
+            count: u64::from_be_bytes(b[1..9].try_into()?),
+            issued: u128::from_be_bytes(b[9..25].try_into()?),
+            fees: u128::from_be_bytes(b[25..41].try_into()?),
+        };
+        ensure!(
+            s.issued >= INITIAL_SUPPLY_ATOMS
+                && s.fees == u128::from(s.count) * UCA_FEE_ATOMS
+                && (s.founder_bound || (s.count == 0 && s.issued == INITIAL_SUPPLY_ATOMS)),
+            "inconsistent private supply"
+        );
+        Ok(s)
+    }
+    fn reward(&mut self) -> Result<[u128; 2]> {
+        ensure!(self.founder_bound, "missing H1");
+        // After the reward cutoff the existing protocol rejects Reward.
+        // No voucher or sponsor debit is inferred from a public account.
+        let a = enrollment_amounts(self.count, EnrollmentFeeSource::Reward)?;
+        ensure!(
+            a.sponsor_debit_atoms == 0
+                && a.recipient_atoms.checked_add(a.treasury_atoms) == Some(a.total_issuance_atoms),
+            "unbalanced issuance"
+        );
+        let issued = self
+            .issued
+            .checked_add(a.total_issuance_atoms)
+            .context("issuance overflow")?;
+        let fees = self
+            .fees
+            .checked_add(a.treasury_atoms)
+            .context("fee overflow")?;
+        self.count = a.next_nonfounder_count;
+        self.issued = issued;
+        self.fees = fees;
+        Ok([a.recipient_atoms, a.treasury_atoms])
+    }
+}
+
+/// Binding inputs must come from verified genesis / UCA transcripts. Opaque
+/// commitments here, never a UCA number, account prefix or raw signature.
+pub struct Domain {
+    pub chain: u64,
+    pub signing_domain: NodeHash,
+    pub founder_binding: NodeHash,
+    pub treasury_binding: NodeHash,
+}
+
+pub enum Issue {
+    /// Ordered founder and treasury notes. Only against the empty tree.
+    Genesis([PrivateNovOutputV1; 2]),
+    /// Bind already issued founder note, never issue it again.
+    Founder {
+        request: NodeHash,
+        binding: NodeHash,
+    },
+    /// Ordered recipient and treasury notes, no sponsor transaction.
+    Reward {
+        request: NodeHash,
+        binding: NodeHash,
+        outputs: [PrivateNovOutputV1; 2],
+    },
+}
+
+pub struct Preview {
+    pub proposed_root: NodeHash,
+    pub statement: NodeHash,
+    pub issued_atoms: u128,
+    pub identity_fees_atoms: u128,
+}
+
+impl Domain {
+    /// This is only the economic subroot. Both the authorization and
+    /// independent opening/recovery checks must cover statement before
+    /// integrating with the UCA batch. No StateChange escapes this API.
+    pub fn preview(
+        &self,
+        reader: &dyn StateNodeReader,
+        parent: NodeHash,
+        height: u64,
+        op: Issue,
+    ) -> Result<Preview> {
+        let (preview, _) = self.plan(reader, parent, height, op)?;
+        Ok(preview)
+    }
+
+    fn plan(
+        &self,
+        reader: &dyn StateNodeReader,
+        parent: NodeHash,
+        height: u64,
+        op: Issue,
+    ) -> Result<(Preview, StagedStateUpdate)> {
+        ensure!(
+            self.chain != 0
+                && self.signing_domain != [0; 32]
+                && self.founder_binding != [0; 32]
+                && self.treasury_binding != [0; 32]
+                && self.founder_binding != self.treasury_binding,
+            "invalid domain or roles"
+        );
+        let domain = Sha256::new()
+            .chain_update(b"NOV/private-economy/v1\0")
+            .chain_update(self.chain.to_be_bytes())
+            .chain_update(self.signing_domain)
+            .chain_update(self.founder_binding)
+            .chain_update(self.treasury_binding)
+            .finalize();
+        let key = [SUPPLY, domain.as_slice()].concat();
+        let mut s = if matches!(op, Issue::Genesis(_)) {
+            ensure!(
+                parent == empty_root() && height == 0,
+                "genesis only at empty root"
+            );
+            Supply {
+                issued: INITIAL_SUPPLY_ATOMS,
+                ..Default::default()
+            }
+        } else {
+            Supply::decode(
+                &read_state_value(reader, parent, &key)?.context("no private genesis at parent")?,
+            )?
+        };
+        let (kind, request, binding, outputs, amounts) = match op {
+            Issue::Genesis(outputs) => {
+                ensure!(
+                    GENESIS_ALLOCATION_ATOMS.checked_mul(2) == Some(s.issued),
+                    "bad genesis supply"
+                );
+                (
+                    0u8,
+                    None,
+                    self.founder_binding,
+                    Some(outputs),
+                    [GENESIS_ALLOCATION_ATOMS; 2],
+                )
+            }
+            Issue::Founder { request, binding } => {
+                ensure!(
+                    !s.founder_bound && binding == self.founder_binding,
+                    "invalid founder"
+                );
+                founder_genesis_enrollment_amounts(height, s.count)?;
+                s.founder_bound = true;
+                (1, Some(request), binding, None, [0; 2])
+            }
+            Issue::Reward {
+                request,
+                binding,
+                outputs,
+            } => {
+                ensure!(
+                    height > 1
+                        && binding != [0; 32]
+                        && binding != self.founder_binding
+                        && binding != self.treasury_binding,
+                    "invalid beneficiary"
+                );
+                (2, Some(request), binding, Some(outputs), s.reward()?)
+            }
+        };
+        let mut h = Sha256::new()
+            .chain_update(b"NOV/private-economy/statement/v1\0")
+            .chain_update(domain)
+            .chain_update(parent)
+            .chain_update(height.to_be_bytes())
+            .chain_update([kind])
+            .chain_update(request.unwrap_or_default())
+            .chain_update(binding)
+            .chain_update(s.encode());
+        let mut writes = Vec::new();
+        let mut keys = BTreeSet::new();
+        if let Some(id) = request {
+            ensure!(id != [0; 32], "empty registration digest");
+            for (tag, value) in [(0u8, id), (1, binding)] {
+                let marker = Sha256::new()
+                    .chain_update(REQUEST)
+                    .chain_update(domain)
+                    .chain_update([tag])
+                    .chain_update(value)
+                    .finalize();
+                let k = [REQUEST, marker.as_slice()].concat();
+                reserve_fresh(&mut keys, &k)?;
+                writes.push(StateChange::Put {
+                    key: k,
+                    value: vec![1],
+                });
+            }
+        }
+        if let Some(pair) = outputs {
+            ensure!(
+                pair[0].recovery_ciphertext_digest != pair[1].recovery_ciphertext_digest,
+                "duplicate recovery envelope"
+            );
+            for (out, amount) in pair.into_iter().zip(amounts) {
+                ensure!(
+                    amount > 0 && out.recovery_ciphertext_digest != [0; 32],
+                    "empty issuance"
+                );
+                let k = private_note_state_key_v1(
+                    self.chain,
+                    &self.signing_domain,
+                    &out.note_commitment,
+                )?;
+                reserve_fresh(&mut keys, &k)?;
+                h.update(amount.to_be_bytes());
+                h.update(out.note_commitment);
+                h.update(out.recovery_ciphertext_digest);
+                writes.push(StateChange::Put {
+                    key: k,
+                    value: out.recovery_ciphertext_digest.to_vec(),
+                });
+            }
+        }
+        require_absent(&read_state_values(
+            reader,
+            parent,
+            &keys.into_iter().collect::<Vec<_>>(),
+        )?)?;
+        writes.push(StateChange::Put {
+            key,
+            value: s.encode(),
+        });
+        let stage = stage_state_update(reader, parent, &writes)?;
+        h.update(stage.root());
+        Ok((
+            Preview {
+                proposed_root: stage.root(),
+                statement: h.finalize().into(),
+                issued_atoms: s.issued,
+                identity_fees_atoms: s.fees,
+            },
+            stage,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use novovm_protocol::private_nov::private_nullifier_state_key_v1;
+    use std::collections::BTreeMap;
+    // Structural vectors only. No user account, private key, spend or proof.
+    #[derive(Default)]
+    struct Tree(BTreeMap<NodeHash, Vec<u8>>);
+    impl StateNodeReader for Tree {
+        fn read_node(&self, h: &NodeHash) -> Result<Option<Vec<u8>>> {
+            Ok(self.0.get(h).cloned())
+        }
+    }
+    impl Tree {
+        fn retain(&mut self, st: StagedStateUpdate) -> NodeHash {
+            self.0.extend(st.nodes().clone());
+            st.root()
+        }
+    }
+    fn output(i: u8) -> PrivateNovOutputV1 {
+        PrivateNovOutputV1 {
+            note_commitment: Sha256::digest([0, i]).into(),
+            recovery_ciphertext_digest: Sha256::digest([1, i]).into(),
+        }
+    }
+    fn domain() -> Domain {
+        Domain {
+            chain: 1,
+            signing_domain: [1; 32],
+            founder_binding: [2; 32],
+            treasury_binding: [3; 32],
+        }
+    }
+    fn h1() -> Issue {
+        Issue::Founder {
+            request: [4; 32],
+            binding: [2; 32],
+        }
+    }
+    fn reward(r: u8, b: u8, i: u8) -> Issue {
+        Issue::Reward {
+            request: [r; 32],
+            binding: [b; 32],
+            outputs: [output(i), output(i + 1)],
+        }
+    }
+
+    #[test]
+    fn issuance_boundaries_and_no_free_sponsor() -> Result<()> {
+        let mut s = Supply {
+            issued: INITIAL_SUPPLY_ATOMS,
+            founder_bound: true,
+            ..Default::default()
+        };
+        let mut credited = 0u128;
+        for i in 1..=10000 {
+            let old = s.issued;
+            let [recipient, treasury] = s.reward()?;
+            assert_eq!(s.count, i);
+            assert_eq!(s.issued - old, recipient + treasury);
+            credited += recipient;
+            assert_eq!(s.issued, INITIAL_SUPPLY_ATOMS + credited + s.fees);
+            assert_eq!(s.fees, u128::from(i) * UCA_FEE_ATOMS);
+        }
+        assert_eq!(s.issued - INITIAL_SUPPLY_ATOMS, 77800 * UCA_FEE_ATOMS);
+        let before = s.encode();
+        assert!(s.reward().is_err());
+        assert_eq!(s.encode(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_genesis_founder_reward_and_reopen() -> Result<()> {
+        let mut t = Tree::default();
+        let d = domain();
+        let genesis = || Issue::Genesis([output(1), output(2)]);
+        assert!(d
+            .preview(&t, empty_root(), 0, Issue::Genesis([output(1); 2]))
+            .is_err());
+        let (g, st) = d.plan(&t, empty_root(), 0, genesis())?;
+        assert_eq!(g.issued_atoms, INITIAL_SUPPLY_ATOMS);
+        let r0 = t.retain(st);
+        assert!(d.preview(&t, r0, 0, genesis()).is_err());
+        assert!(d.preview(&t, r0, 2, reward(5, 6, 3)).is_err());
+        let (f, st) = d.plan(&t, r0, 1, h1())?;
+        assert_eq!(
+            (f.issued_atoms, f.identity_fees_atoms),
+            (INITIAL_SUPPLY_ATOMS, 0)
+        );
+        let r1 = t.retain(st);
+        assert!(d.preview(&t, r1, 1, h1()).is_err());
+        assert!(d.preview(&t, r1, 2, reward(5, 3, 3)).is_err());
+        let mut bad = reward(5, 6, 3);
+        if let Issue::Reward { outputs, .. } = &mut bad {
+            outputs[1] = output(1);
+        }
+        assert!(d.preview(&t, r1, 2, bad).is_err());
+        let (p, st) = d.plan(&t, r1, 2, reward(5, 6, 3))?;
+        assert_eq!(p.issued_atoms, INITIAL_SUPPLY_ATOMS + 50 * UCA_FEE_ATOMS);
+        assert_eq!(p.identity_fees_atoms, UCA_FEE_ATOMS);
+        let parent = t.retain(st);
+        let t = Tree(t.0.clone());
+        for i in 1..=4 {
+            let out = output(i);
+            let k = private_note_state_key_v1(d.chain, &d.signing_domain, &out.note_commitment)?;
+            assert_eq!(
+                read_state_value(&t, parent, &k)?,
+                Some(out.recovery_ciphertext_digest.to_vec())
+            );
+            if i > 2 {
+                assert!(read_state_value(&t, r1, &k)?.is_none());
+            }
+        }
+        for op in [reward(5, 7, 5), reward(7, 6, 5), reward(7, 8, 3)] {
+            assert!(d.preview(&t, parent, 3, op).is_err());
+        }
+        assert_eq!(
+            p.statement,
+            d.preview(&t, r1, 2, reward(5, 6, 3))?.statement
+        );
+        assert_ne!(
+            p.statement,
+            d.preview(&t, r1, 2, reward(5, 6, 7))?.statement
+        );
+        assert!(Domain { chain: 2, ..d }
+            .preview(&t, parent, 3, reward(7, 8, 5))
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn same_batch_and_persisted_nullifier_rejected() -> Result<()> {
+        let d = domain();
+        let mut t = Tree::default();
+        let key = private_nullifier_state_key_v1(d.chain, &d.signing_domain, &[9; 32])?;
+        let other = private_nullifier_state_key_v1(d.chain, &d.signing_domain, &[8; 32])?;
+        let mut taken = BTreeSet::new();
+        reserve_fresh(&mut taken, &key)?;
+        assert!(reserve_fresh(&mut taken, &key).is_err());
+        require_absent(&read_state_values(
+            &t,
+            empty_root(),
+            std::slice::from_ref(&key),
+        )?)?;
+        let st = stage_state_update(
+            &t,
+            empty_root(),
+            &[StateChange::Put {
+                key: key.clone(),
+                value: vec![1],
+            }],
+        )?;
+        let root = t.retain(st);
+        let reopened = Tree(t.0.clone());
+        assert!(
+            require_absent(&read_state_values(&reopened, root, &[other.clone(), key])?).is_err()
+        );
+        assert!(read_state_value(&reopened, root, &other)?.is_none());
+        Ok(())
+    }
+    // Persistence regression only. No finalized header or MPC verdict is made.
+    #[test]
+    fn reopen_native_tree_rejects_spent_identifier() -> Result<()> {
+        struct Disk(rocksdb::DB);
+        impl StateNodeReader for Disk {
+            fn read_node(&self, h: &NodeHash) -> Result<Option<Vec<u8>>> {
+                Ok(self.0.get(h)?)
+            }
+        }
+        let dir =
+            std::env::temp_dir().join(format!("nov-private-root-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&dir)?;
+        let d = domain();
+        let db = Disk(rocksdb::DB::open_default(&dir)?);
+        let (_, initial) = d.plan(&db, empty_root(), 0, Issue::Genesis([output(1), output(2)]))?;
+        let persist = |db: &Disk, st: &StagedStateUpdate| -> Result<()> {
+            let mut batch = rocksdb::WriteBatch::default();
+            for (h, b) in st.nodes() {
+                batch.put(h, b);
+            }
+            batch.put(b"test-head", st.root());
+            let mut opts = rocksdb::WriteOptions::default();
+            opts.set_sync(true);
+            db.0.write_opt(batch, &opts)?;
+            Ok(())
+        };
+        persist(&db, &initial)?;
+        let k = private_nullifier_state_key_v1(d.chain, &d.signing_domain, &[9; 32])?;
+        let change = StateChange::Put {
+            key: k.clone(),
+            value: vec![1],
+        };
+        require_absent(&read_state_values(
+            &db,
+            initial.root(),
+            std::slice::from_ref(&k),
+        )?)?;
+        let st = stage_state_update(&db, initial.root(), &[change])?;
+        persist(&db, &st)?;
+        drop(db);
+        let db = Disk(rocksdb::DB::open_for_read_only(
+            &rocksdb::Options::default(),
+            &dir,
+            false,
+        )?);
+        let root: NodeHash = db.0.get(b"test-head")?.unwrap().try_into().unwrap();
+        assert_eq!(root, st.root());
+        assert!(require_absent(&read_state_values(&db, root, &[k])?).is_err());
+        assert!(d
+            .preview(&db, root, 0, Issue::Genesis([output(3), output(4)]))
+            .is_err());
+        drop(db);
+        rocksdb::DB::destroy(&rocksdb::Options::default(), &dir)?;
+        Ok(())
+    }
+}

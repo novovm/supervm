@@ -37,7 +37,7 @@ impl RpcLifecycle {
         broadcast: bool,
     ) -> Result<Option<Hash>> {
         ensure!(
-            self.is_uca() && self.projection_error.is_none(),
+            self.is_uca() && !self.private_nov_only() && self.projection_error.is_none(),
             "UCA input/profile unavailable"
         );
         let AdmissionInput::Uca { batch, index } = input else {
@@ -92,7 +92,7 @@ impl RpcLifecycle {
         broadcast: bool,
     ) -> Result<UcaAdmission> {
         ensure!(
-            self.is_uca() && self.projection_error.is_none(),
+            self.is_uca() && !self.private_nov_only() && self.projection_error.is_none(),
             "UCA admission unavailable"
         );
         ensure!(

@@ -341,6 +341,8 @@ impl RpcLifecycle {
                 Query::StateNode(selector) => {
                     self.state_node_queries.answer(&self.node, selector, now)
                 }
+                Query::NovBalance { .. } | Query::AssetSpendState { .. }
+                    if self.private_nov_only() => Answer::Error(QueryError::Unavailable),
                 Query::NovBalance { account } => {
                     let account = Account::try_from(account.as_bytes().to_vec())
                         .map_err(anyhow::Error::msg)?;

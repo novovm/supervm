@@ -1,0 +1,22 @@
+# NOV private economic state review
+
+Source base 0fc6ecc3. This worktree must not be deployed or used to initialize a chain.
+
+## Scope of the native preview
+
+- The candidate builds an economic subtree on the native Patricia implementation. Its only public result is a proposed root, a statement digest and public supply aggregates. It cannot issue a receipt, publish nodes, sign a genesis manifest or activate new consensus rules.
+- The chain signing domain must be agreed before generating the two genesis commitments. Commit the resulting root separately in the final genesis approval to avoid a circular commitment. Never reuse a previous genesis signing domain or a previous approval.
+- The two genesis outputs are ordered founder then treasury. The authorized split remains 100 million NOV each. H1 binds the founder without minting, moving fees or consuming a reward rank. Subsequent rewarded registrations reserve an enrollment request and a beneficiary binding, and insert ordered recipient and treasury outputs. They share the existing private transfer note key and recovery digest format.
+- Registration issuance is derived from the protocol formula. The first 10,000 nonfounders accrue 77,800 NOV gross including 10,000 NOV in registration fees. The preview refuses the next enrollment until authenticated private sponsor or voucher spend is integrated. An identity fee has no authority to spend treasury assets.
+- This is a per-transition preview, not a multi-row registration executor. Registering two rows from one snapshot must never result in two separately accepted roots. The native ordered batch must serialize the counters and check all reservations against its overlay.
+- The private program refuses direct transfer binding, direct balance reads, direct spend queries and legacy UCA spend admission. The V14 program still requires historical semantics. The private transaction intake remains closed.
+
+## Required before any genesis proposal
+
+1. Agree whether the replacement chain starts from scratch or carries forward existing rights. A fresh allocation does not preserve H17 assets, numbers or device authorizations automatically. Never run two redeemable supplies. Preserve all historical evidence and rollback material.
+2. Authenticate the signing domain, new treasury custody, founder and recipient viewing credentials, UCA/device grants, current epochs, nonce and fee mode. Require the full enrollment intent, execution position and payment binding under the appropriate distinct signatures. Bind the preview statement to the authenticated parent block, effective rules and exact recovery envelopes. Use hiding, non-enumerable binding commitments. A hash of a public UCA number is insufficient.
+3. Verify ownership, correct amount opening, correct ciphertext and recipient recovery independently. The preview checks economic arithmetic only. It cannot inspect the amounts hidden by supplied commitments. Never admit a preview as a proof or an MPC verdict. Require the authenticated payment and independent asset decision to cover the same transaction. Never send private openings or keys to the node.
+4. Use the existing atomic proposal and receipt journal for the whole batch including supply, notes, spend markers, private recovery availability, grants and no public binding-owner index. Verify wallet path geometry at the actual combined root. No truncation, no historical direct credit import.
+5. Test authorized private sponsor and one-use voucher funding, quorum failure, forged proof, wrong recipient, crash/restart, recovery, concurrent spend, independent verification and re-spend of change. Reinstallation, network activation, production broadcast and deletion of original data are separate decisions.
+
+Unit vectors exercise state geometry and arithmetic only. They contain no user keys, accounts or valid payment proofs.

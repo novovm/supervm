@@ -216,6 +216,23 @@ pub fn check_private_nov_parent(
     Ok(())
 }
 
+/// Use the same insertion-only checks for issuance and spending.
+fn reserve_fresh(taken: &mut BTreeSet<Vec<u8>>, key: &[u8]) -> Result<()> {
+    ensure!(taken.insert(key.to_vec()), "duplicate private NOV state key in batch");
+    Ok(())
+}
+
+fn require_absent(prior: &[Option<Vec<u8>>]) -> Result<()> {
+    ensure!(
+        prior.iter().all(Option::is_none),
+        "private NOV batch spends an existing identifier or overwrites an output"
+    );
+    Ok(())
+}
+
+#[path = "private_economy.rs"]
+pub mod private_economy;
+
 fn private_nov_state_keys(public: &PrivateNovPublicInputsV1) -> Result<Vec<Vec<u8>>> {
     public.digest()?;
     let mut keys = Vec::with_capacity(public.nullifiers.len() + public.outputs.len());
@@ -326,10 +343,7 @@ impl PrivateNovBatchStatePlan {
             );
             let values = private_nov_state_values(payment);
             for (key, value) in keys.into_iter().zip(values) {
-                ensure!(
-                    taken.insert(key.clone()),
-                    "duplicate private NOV state key in batch"
-                );
+                reserve_fresh(&mut taken, &key)?;
                 writes.push(StateChange::Put { key, value });
             }
         }
@@ -401,10 +415,7 @@ impl PrivateNovBatchStatePlan {
             .map(|write| insert_key(write).to_vec())
             .collect();
         let prior = input.read_many(&keys)?;
-        ensure!(
-            prior.iter().all(Option::is_none),
-            "private NOV batch spends an existing identifier or overwrites an output"
-        );
+        require_absent(&prior)?;
         let rows = input
             .plan()
             .raw_transactions_if_materialized()

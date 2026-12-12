@@ -504,6 +504,16 @@ pub struct RpcLifecycle {
 }
 
 impl RpcLifecycle {
+    // Never answer a direct balance request (including one queued before
+    // a boundary) when the active or next program is confidential.
+    fn private_nov_only(&self) -> bool {
+        let height = self.node.controller.parent().height;
+        let private = crate::native_pipeline::business::nov_privacy::note_state::payment_program_id();
+        [height, height.saturating_add(1)].into_iter().any(|h| {
+            self.node.business_context(h).business_program == private
+        })
+    }
+
     fn body_context(
         &self,
         height: u64,
@@ -1471,6 +1481,10 @@ impl RpcLifecycle {
     }
 
     fn poll_balances(&mut self) -> Result<()> {
+        if !self.balances.is_empty() && self.private_nov_only() {
+            self.balances.clear();
+            return Ok(());
+        }
         for query in &mut self.balances {
             if query.result.is_some() {
                 continue;
@@ -1537,6 +1551,7 @@ impl RpcLifecycle {
     }
 
     fn balance_read(&mut self, account: Account) -> Result<Option<Balance>> {
+        ensure!(!self.private_nov_only(), "direct NOV balance unavailable");
         if let Some(position) = self.balances.iter().position(|q| q.account == account) {
             if self.balances[position].result.is_some() {
                 return Ok(self.balances.remove(position).unwrap().result);

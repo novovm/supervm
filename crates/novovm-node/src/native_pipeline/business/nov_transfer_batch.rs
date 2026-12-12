@@ -246,6 +246,10 @@ impl NovTransferBody {
             application_receipt_codec_v1, APPLICATION_SEMANTIC_VERSION_V1,
         };
 
+        ensure!(
+            context.business_program != super::nov_privacy::note_state::payment_program_id(),
+            "direct NOV execution forbidden under the private payment program"
+        );
         let uca = matches!(&self.batch, BodyInput::Uca { .. });
         if uca && super::uca_registration::is_profile(&context) {
             ensure!(
