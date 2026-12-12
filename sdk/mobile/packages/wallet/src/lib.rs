@@ -162,3 +162,9 @@ pub fn check_recovered_note(
     );
     Ok(opening.amount)
 }
+
+#[cfg(all(target_os = "android", feature = "k13-android-offline", not(test)))]
+#[allow(dead_code, unused_imports)]
+mod android_k13;
+#[cfg(all(target_os = "android", feature = "k13-android-offline", not(test)))]
+use android_k13::native_pipeline;
