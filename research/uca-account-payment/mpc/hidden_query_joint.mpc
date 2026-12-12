@@ -48,13 +48,13 @@ def same_key(left, right):
 
 # Public commitments are in canonical transaction order; no owner or role
 # is revealed. Check peers supplied exactly the same ordered bytes.
-header = [[sint.get_input_from(p) for _ in range(16 + 3 * KEY_WORDS)] for p in range(PARTIES)]
+header = [[sint.get_input_from(p) for _ in range(16 + 4 * KEY_WORDS)] for p in range(PARTIES)]
 checks = [
     ring_equality(expected, received)
     for party in header[1:]
     for expected, received in zip(header[0], party)
 ]
-outputs = [header[0][i:i + KEY_WORDS] for i in range(16, len(header[0]), KEY_WORDS)]
+outputs = [header[0][i:i + KEY_WORDS] for i in range(16 + KEY_WORDS, len(header[0]), KEY_WORDS)]
 for index, output in enumerate(outputs):
     checks.extend(u32_range(word) for word in output)
     checks.append(1 - ring_equality(sum(output), 0))
@@ -65,7 +65,17 @@ state = [state_row() for _ in range(ROWS)]
 # lets one party shift requested, sent and change while preserving the sum.
 proposal, consistent = replicated_words(KEY_WORDS + 5 * LIMBS)
 checks.append(consistent)
+# A separate, independently provisioned controller review. No verifier
+# verdict or caller-provided acceptance flag is consumed by this circuit.
+approved, consistent = replicated_words(KEY_WORDS + LIMBS + 4 * KEY_WORDS)
+checks.append(consistent)
 lookup = proposal[:KEY_WORDS]
+checks.append(same_key(approved[:KEY_WORDS], lookup))
+checks.append(same_key(approved[KEY_WORDS:KEY_WORDS + LIMBS],
+                       proposal[KEY_WORDS + LIMBS:KEY_WORDS + 2 * LIMBS]))
+checks.append(same_key(approved[KEY_WORDS + LIMBS:], header[0][16:]))
+checks.extend(u32_range(word) for word in header[0][16:16 + KEY_WORDS])
+checks.append(1 - ring_equality(sum(header[0][16:16 + KEY_WORDS]), 0))
 checks.extend(u32_range(word) for word in lookup)
 checks.append(1 - ring_equality(sum(lookup), 0))
 matches = []

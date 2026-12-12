@@ -36,6 +36,7 @@ const AMOUNT_WORDS: usize = 4;
 const STATE_ROWS: usize = 8;
 const STATE_WORDS: usize = 2 * STATE_ROWS * (1 + QUERY_WORDS + AMOUNT_WORDS);
 const PAYMENT_WORDS: usize = QUERY_WORDS + 5 * AMOUNT_WORDS;
+const APPROVAL_WORDS: usize = QUERY_WORDS + AMOUNT_WORDS + 4 * QUERY_WORDS;
 const MANIFEST: &str = include_str!("../../mpc/hidden_query_joint.sha256");
 const CONTEXT: &[u8] = b"NOVOVM/research/rep4-arithmetic-qualification/v2";
 
@@ -238,6 +239,7 @@ fn stage_input(
     statement: &Statement,
     state: &[u8],
     proposal: &[u8],
+    approval: &[u8],
 ) -> Result<RuntimeInput> {
     let words = |input: &[u8], count: usize| -> Result<Zeroizing<Vec<i64>>> {
         let values = Zeroizing::new(
@@ -253,6 +255,7 @@ fn stage_input(
     };
     let state = words(state, STATE_WORDS)?;
     let proposal = words(proposal, 2 * PAYMENT_WORDS)?;
+    let approval = words(approval, 2 * APPROVAL_WORDS)?;
     if let Some((pin, neighbor, _)) = &statement.pinned {
         let frame: &[u8; rep4::SIZE] = pin[..rep4::SIZE].try_into()?;
         let (primary, mirror) = proposal.split_at(PAYMENT_WORDS);
@@ -272,11 +275,12 @@ fn stage_input(
     for word in statement
         .digest
         .chunks_exact(4)
+        .chain(statement.nullifier.chunks_exact(4))
         .chain(statement.commitments.chunks_exact(4))
     {
         write!(file, "{} ", u32::from_be_bytes(word.try_into().unwrap()))?;
     }
-    for word in state.iter().chain(proposal.iter()) {
+    for word in state.iter().chain(proposal.iter()).chain(approval.iter()) {
         write!(file, "{word} ")?;
     }
     writeln!(file)?;
@@ -361,7 +365,17 @@ fn run_arithmetic(node: &Path, session: &Path, party: usize, statement: &Stateme
         &session.join("payment.shares"),
         (2 * PAYMENT_WORDS * 22) as u64,
     )?;
-    let scratch = stage_input(session, party, statement, &state, &proposal)?;
+    // Never reconstruct the authorization from the transaction proposal.
+    let reviewed = node.join("reviewed");
+    private_dir(&reviewed)?;
+    let approval = read_private(
+        &reviewed
+            .join(session.file_name().ok_or("invalid session")?)
+            .with_extension("approval"),
+        (2 * APPROVAL_WORDS * 22) as u64,
+    )?;
+    let scratch = stage_input(session, party, statement, &state, &proposal, &approval)?;
+    drop(approval);
     drop(state);
     drop(proposal);
     // Consumed attempts are retained across process or host restarts.

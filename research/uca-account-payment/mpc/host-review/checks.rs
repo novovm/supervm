@@ -58,8 +58,13 @@ fn unsigned_launcher() -> Result<()> {
     private_dir(&root)?;
     let session_id = "aa".repeat(32);
     let id = decode_id(&session_id)?;
-    let conflict = std::env::var("NOV_REP4_EXPECT_CONFLICT")? == "1";
-    println!("Input commitment conflict vector = {conflict}");
+    let scenario = std::env::var("NOV_REP4_SCENARIO")?;
+    let replay = scenario == "replay";
+    let conflict = !matches!(scenario.as_str(), "valid" | "replay");
+    // Test-only failure injection. The arithmetic side never sees the
+    // simulated verdict; the actual asset admission code remains closed.
+    let proof_verifier_fault = || true;
+    println!("assumed_proof_accept=true scenario={scenario}");
     let results = std::thread::scope(|scope| {
         let tasks: Vec<_> = (0..PARTIES)
             .map(|party| {
@@ -75,7 +80,14 @@ fn unsigned_launcher() -> Result<()> {
                         assert!(statement.pinned.is_some());
                         // The arithmetic vector is deliberately ineligible for signing.
                         assert!(check_packet_if_uca32(&node, &session, &statement).is_err());
-                        let result = run_arithmetic(&node, &session, party, &statement);
+                        let joint = |dir: &Path, tx: &Statement| -> Result<()> {
+                            if !proof_verifier_fault() {
+                                return Err("proof rejected".into());
+                            }
+                            run_arithmetic(&node, dir, party, tx)?;
+                            reserve_nullifier(&node, tx)
+                        };
+                        let result = joint(&session, &statement);
                         if conflict {
                             assert_eq!(
                                 result.unwrap_err().to_string(),
@@ -87,7 +99,20 @@ fn unsigned_launcher() -> Result<()> {
                             return Ok(statement.digest);
                         }
                         result?;
-                        reserve_nullifier(&node, &statement)?;
+                        if replay {
+                            let other = "bb".repeat(32);
+                            let dir = node.join("sessions").join(&other);
+                            let tx = read_statement(&node, &dir, decode_id(&other)?, party)?;
+                            assert_ne!(tx.digest, statement.digest);
+                            assert_eq!(tx.nullifier, statement.nullifier);
+                            assert_eq!(
+                                joint(&dir, &tx).unwrap_err().to_string(),
+                                "this public nullifier is already reserved"
+                            );
+                            assert_eq!(fs::read_dir(node.join("reservations"))?.count(), 1);
+                            assert!(!dir.join("qualified.sig").exists());
+                            assert!(!dir.join(format!("runtime-P{party}-0")).exists());
+                        }
                         let reopened = read_statement(&node, &session, id, party)?;
                         assert_eq!(
                             reserve_nullifier(&node, &reopened).unwrap_err().to_string(),
@@ -117,6 +142,16 @@ fn unsigned_launcher() -> Result<()> {
         assert!(result.is_ok(), "{result:?}");
     }
     assert!(results.windows(2).all(|pair| pair[0] == pair[1]));
+    println!(
+        "scenario={scenario} parties=4 outcome={} signatures=0",
+        if conflict {
+            "mpc-rejected"
+        } else if replay {
+            "second-session-rejected"
+        } else {
+            "arithmetic-only"
+        }
+    );
     Ok(())
 }
 

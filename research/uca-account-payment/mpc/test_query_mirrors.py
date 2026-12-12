@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from run_joint_local import run
-from test_party_qualification import install_table, payment, signed_words
+from test_party_qualification import approval, install_table, payment, signed_words
 
 
 def check(home):
@@ -44,6 +44,8 @@ def check(home):
                 outputs[:8] = [0] * 8
             elif label == "upper_bit_injected":
                 outputs[-1] |= 1 << 63
+            nullifier = [secrets.randbits(32) for _ in range(8)]
+            reviews = approval(key, 60_000_000_000, nullifier + outputs)
             inputs = []
             for i, node in enumerate(nodes):
                 values = list(map(int, proposals[i].split()))
@@ -53,8 +55,8 @@ def check(home):
                 supplied = outputs.copy()
                 if i == 0 and label == "one_host_changes_last_word":
                     supplied[-1] ^= 1
-                inputs.append(b" ".join((signed_words(header + supplied), (node / "state.shares").read_bytes(),
-                                          signed_words(values))).decode("ascii"))
+                inputs.append(b" ".join((signed_words(header + nullifier + supplied), (node / "state.shares").read_bytes(),
+                                          signed_words(values), reviews[i])).decode("ascii"))
             results = run(home, inputs, False, "hidden_query_joint")
             expected = [int(label == "consistent")] + header
             if any(list(map(int, line.split()[1:])) != expected for line in results):
