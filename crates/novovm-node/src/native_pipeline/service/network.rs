@@ -330,6 +330,8 @@ struct FailureDetails {
 #[derive(Default)]
 struct NetworkFailures {
     carrier: observation::CarrierObservations,
+    tls_lease_expiries: AtomicU64,
+    tls_continuity_adoptions: AtomicU64,
     count: AtomicU64,
     omitted: AtomicU64,
     details: Mutex<FailureDetails>,
@@ -684,7 +686,10 @@ impl Driver {
                     .zip(node.peer_session_id(connection.peer));
                 let Some(tls) = connection.tls.filter(|tls| {
                     tls.previous == current
-                        && tls.authorization.permits(*self.uca_finality.borrow())
+                        && !connection.accepted.is_closed()
+                        && tls
+                            .authorization
+                            .permits(*self.uca_finality.borrow(), Instant::now())
                 }) else {
                     let _ = connection.accepted.send(false);
                     continue;
@@ -693,6 +698,7 @@ impl Driver {
             } else {
                 None
             };
+            let resuming = continuity.is_some();
             let result = node.adopt_bound_carrier_if_needed(
                 connection.peer,
                 connection.endpoint,
@@ -702,6 +708,11 @@ impl Driver {
             );
             let accepted = matches!(&result, Ok(true));
             if accepted {
+                if resuming {
+                    self.failures
+                        .tls_continuity_adoptions
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 self.views
                     .lock()
                     .map_err(|_| anyhow::anyhow!("NOVONET views poisoned"))?[connection.peer] =
@@ -771,6 +782,8 @@ impl Driver {
         record! { default: "native_novorudp", fallback: fallback,
             installed_bound_peer_routes: carrier_counts.map(|(bound, _)| bound),
             installed_native_tls_relay_peer_routes: carrier_counts.map(|(_, tls)| tls),
+            native_tls_lease_expiries: self.failures.tls_lease_expiries.load(Ordering::Relaxed),
+            native_tls_continuity_adoptions: self.failures.tls_continuity_adoptions.load(Ordering::Relaxed),
             carrier_resources: record! {
                 effective_connection_limit: resources.connection_limit,
                 admission_rejections: resources.connection_admission_rejections,
@@ -1440,6 +1453,19 @@ async fn serve<'a>(
                 };
                 if let Poll::Ready(result) = job.future.as_mut().poll(cx) {
                     if let Err(error) = result {
+                        if error.is::<native_tls::LeaseElapsed>()
+                            && job.adopted.load(Ordering::Acquire)
+                        {
+                            // Release only the physical pump. The next turn rechecks
+                            // UDP preference and both current grants before resuming
+                            // the original owner through the usual continuity proof.
+                            failures
+                                .tls_lease_expiries
+                                .fetch_add(1, Ordering::Relaxed);
+                            tls_due[peer] = Instant::now();
+                            jobs[peer] = None;
+                            continue;
+                        }
                         #[cfg(test)]
                         if failures.count.load(Ordering::Relaxed) < 16 {
                             eprintln!(
@@ -1765,7 +1791,7 @@ async fn select_chain_service(
 }
 async fn run_native_pump(
     endpoint: NativeEndpoint,
-    mut pump: NativeCarrierPump<'_>,
+    pump: NativeCarrierPump<'_>,
     peer: usize,
     views: Arc<Mutex<Vec<PeerView>>>,
     connected: mpsc::SyncSender<Connected>,
@@ -1775,6 +1801,7 @@ async fn run_native_pump(
     let session = endpoint
         .session_id(0)
         .context("Finished carrier session missing")?;
+    let deadline = tls.as_ref().map(|handoff| handoff.authorization.deadline);
     let (accepted, wait) = oneshot::channel();
     connected
         .try_send(Connected {
@@ -1786,6 +1813,19 @@ async fn run_native_pump(
         .map_err(|_| anyhow::anyhow!("NOVONET connection handoff full or closed"))?;
     ensure!(wait.await?, "NOVONET connection not adopted");
     adopted.store(true, Ordering::Release);
+    let running = drive_adopted_pump(pump, peer, session, views);
+    match deadline {
+        Some(deadline) => native_tls::during_lease(deadline, running).await,
+        None => running.await,
+    }
+}
+
+async fn drive_adopted_pump(
+    mut pump: NativeCarrierPump<'_>,
+    peer: usize,
+    session: [u8; 16],
+    views: Arc<Mutex<Vec<PeerView>>>,
+) -> Result<()> {
     loop {
         let view = views
             .lock()

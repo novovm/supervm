@@ -41,15 +41,51 @@ pub(super) struct Carrier {
 pub(super) struct HandoffAuthorization {
     local: watch::Receiver<Option<relay::LocalUcaVerdict>>,
     remote: watch::Receiver<Option<relay::LocalUcaVerdict>>,
+    pub(super) deadline: Instant,
 }
 
 impl HandoffAuthorization {
-    pub(super) fn permits(&self, head: Option<relay::CertifiedHead>) -> bool {
-        head.is_some_and(|head| {
-            *self.local.borrow() == Some((head, true))
-                && *self.remote.borrow() == Some((head, true))
-        })
+    pub(super) fn permits(&self, head: Option<relay::CertifiedHead>, now: Instant) -> bool {
+        // A handoff may already be queued when its pump or verdict producer exits.
+        now < self.deadline
+            && self.local.has_changed().is_ok()
+            && self.remote.has_changed().is_ok()
+            && head.is_some_and(|head| {
+                *self.local.borrow() == Some((head, true))
+                    && *self.remote.borrow() == Some((head, true))
+            })
     }
+}
+
+/// Only a timer on an *adopted* relay lease can signal a scheduled renewal.
+/// An arbitrary I/O timeout, failed handshake or UCA rejection remains an error.
+#[derive(Debug)]
+pub(super) struct LeaseElapsed;
+
+impl std::fmt::Display for LeaseElapsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("adopted native TLS relay lease elapsed")
+    }
+}
+impl std::error::Error for LeaseElapsed {}
+
+pub(super) async fn during_lease(
+    deadline: Instant,
+    pump: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    // The underlying byte worker enforces this same Instant independently.
+    // Check before polling so a delayed reactor tick cannot reuse an expired grant.
+    tokio::pin!(pump);
+    let expiry = tokio::time::sleep_until(deadline.into());
+    tokio::pin!(expiry);
+    poll_fn(|cx| {
+        if Instant::now() >= deadline || expiry.as_mut().poll(cx).is_ready() {
+            Poll::Ready(Err(LeaseElapsed.into()))
+        } else {
+            pump.as_mut().poll(cx)
+        }
+    })
+    .await
 }
 
 /// Validator pins contain a full ML-DSA-65 key, unlike a 32-byte TLS endpoint.
@@ -203,17 +239,13 @@ impl Carrier {
             future: Box::pin(async move {
                 let (local_tx, local_checked) = watch::channel(None);
                 let (remote_tx, remote_checked) = watch::channel(None);
-                let adoption = HandoffAuthorization {
-                    local: local_checked.clone(),
-                    remote: remote_checked.clone(),
-                };
                 let local_guard = relay::LocalUcaAdmission {
                     finality: finality.clone(),
-                    checked: local_checked,
+                    checked: local_checked.clone(),
                 };
                 let remote_guard = relay::LocalUcaAdmission {
                     finality: finality.clone(),
-                    checked: remote_checked,
+                    checked: remote_checked.clone(),
                 };
                 let local_proof = relay::watch_local_uca(
                     Some(self.local),
@@ -233,19 +265,21 @@ impl Carrier {
                 );
                 let connect = async {
                     let initiator = identity.public_key() < key.as_slice();
-                    let control = RelayByteStreamControlV1::new(
-                        Instant::now() + Duration::from_secs(120),
-                        move || {
-                            if stop.load(Ordering::Acquire) {
-                                Err(std::io::Error::new(
-                                    std::io::ErrorKind::Interrupted,
-                                    "NOVONET owner stopped",
-                                ))
-                            } else {
-                                Ok(())
-                            }
-                        },
-                    )?;
+                    let adoption = HandoffAuthorization {
+                        local: local_checked,
+                        remote: remote_checked,
+                        deadline: Instant::now() + Duration::from_secs(120),
+                    };
+                    let control = RelayByteStreamControlV1::new(adoption.deadline, move || {
+                        if stop.load(Ordering::Acquire) {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "NOVONET owner stopped",
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    })?;
                     let (stream, _, _) = self
                         .scope
                         .open_native_relay(
@@ -300,18 +334,49 @@ mod tests {
         let newer = (18, [8; 32]);
         let (local, local_rx) = watch::channel(Some((head, true)));
         let (remote, remote_rx) = watch::channel(Some((head, true)));
+        let now = Instant::now();
         let guard = HandoffAuthorization {
             local: local_rx,
             remote: remote_rx,
+            deadline: now + Duration::from_secs(120),
         };
-        assert!(guard.permits(Some(head)));
-        assert!(!guard.permits(None));
-        assert!(!guard.permits(Some(newer)));
+        assert!(guard.permits(Some(head), now));
+        assert!(!guard.permits(Some(head), guard.deadline));
+        assert!(!guard.permits(None, now));
+        assert!(!guard.permits(Some(newer), now));
         local.send_replace(Some((newer, true)));
         remote.send_replace(Some((newer, false)));
-        assert!(!guard.permits(Some(newer)));
+        assert!(!guard.permits(Some(newer), now));
         remote.send_replace(Some((newer, true)));
-        assert!(guard.permits(Some(newer)));
+        assert!(guard.permits(Some(newer), now));
+        drop(remote);
+        assert!(!guard.permits(Some(newer), now));
+    }
+
+    #[tokio::test]
+    async fn only_the_active_lease_timer_signals_scheduled_renewal() {
+        let expired = during_lease(Instant::now(), async {
+            panic!("expired carrier must not be polled")
+        })
+        .await
+        .unwrap_err();
+        assert!(expired.is::<LeaseElapsed>());
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let io_error = during_lease(deadline, async {
+            Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+        })
+        .await
+        .unwrap_err();
+        assert!(io_error.is::<std::io::Error>());
+        assert!(!io_error.is::<LeaseElapsed>());
+        during_lease(deadline, async { Ok(()) }).await.unwrap();
+        let natural = during_lease(
+            Instant::now() + Duration::from_millis(10),
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(natural.is::<LeaseElapsed>());
     }
 
     #[test]
