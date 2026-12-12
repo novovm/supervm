@@ -8,6 +8,45 @@ from run_joint_local import run
 from test_party_qualification import approval, install_table, payment, signed_words
 
 
+def check_one_bad_holder(home, nodes, key, proposals):
+    """Touch only one holder's raw MPC input, after all host-side pin checks."""
+    header = [secrets.randbits(32) for _ in range(16)]
+    tail = [secrets.randbits(32) for _ in range(32)]
+    approvals = approval(key, 60_000_000_000, tail)
+    # Every edit preserves reconstructed amounts and identifiers if only
+    # primary components are used, or alters all corresponding amounts
+    # together. A final sum or statement hash alone cannot reject these.
+    for label, state_edits, proposal_edits, approval_edits in [
+        ("authorized_transfer_shift", [], [(12, 1), (16, 1), (20, -1)], [(8, 1)]),
+        ("inflated_state_and_change", [(9, 1)], [(8, 1), (20, 1)], []),
+        ("unused_state_high_bit", [(26 + 13 + 8, 1 << 63)], [], []),
+        ("approval_input_mirror", [], [], [(44 + 7, 1)]),
+        ("approval_nullifier_mirror", [], [], [(44 + 19, 1)]),
+        ("approval_last_output_mirror", [], [], [(44 + 43, 1 << 63)]),
+    ]:
+        for bad in range(4):
+            inputs = []
+            for party, node in enumerate(nodes):
+                chunks = [signed_words(header + tail)]
+                for raw, edits in [
+                    ((node / "state.shares").read_bytes(), state_edits),
+                    (proposals[party], proposal_edits),
+                    (approvals[party], approval_edits),
+                ]:
+                    words = list(map(int, raw.split()))
+                    if party == bad:
+                        for index, delta in edits:
+                            words[index] = (words[index] + delta) % (1 << 64)
+                    chunks.append(signed_words(words))
+                inputs.append(b" ".join(chunks).decode("ascii"))
+            results = run(home, inputs, False, "hidden_query_joint")
+            if len(results) != 4 or any(
+                list(map(int, line.split()[1:])) != [0] + header for line in results
+            ):
+                raise RuntimeError(f"bad input accepted for {label} at {bad}")
+            print(label, f"holder={bad}", "reject 4/4")
+
+
 def check(home):
     with TemporaryDirectory() as tmp:
         nodes = [Path(tmp) / str(i) for i in range(4)]
@@ -19,6 +58,7 @@ def check(home):
         install_table(nodes, [(1, key, 100_000_000_000), (1, other, 10_000_000_000)])
         proposals = payment(key, [100_000_000_000, 60_000_000_000, 60_000_000_000,
                                   39_000_000_000, 1_000_000_000])
+        check_one_bad_holder(home, nodes, key, proposals)
         for label, edits in [
             ("consistent", []),
             ("balanced_primary", [(12, 1), (16, 1), (20, -1)]),
