@@ -1,0 +1,78 @@
+"""Launch the existing Rust Rep4 host only up to arithmetic and local reservation.
+Disposable loopback TLS identities, arithmetic vectors only. No signer seed.
+"""
+import hashlib
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from run_joint_local import loopback_port
+from test_party_qualification import install_table, payment, private_write
+
+
+def digest(party, state, words):
+    body = b"".join(int(w).to_bytes(8, "big", signed=True) for w in words)
+    return hashlib.sha256(b"NOV/uca32/rep4/words/v1\x00" + bytes([party, state]) + body).digest()
+
+
+def exercise(runtime):
+    with TemporaryDirectory(prefix="nov-unsigned-review-", dir="/tmp") as tmp:
+        root = Path(tmp)
+        nodes = [root / f"rep4-party-{i}" for i in range(4)]
+        for node in nodes:
+            node.mkdir(mode=0o700)
+            for name in ("Player-Data", "reservations", "reviewed", "sessions"):
+                (node / name).mkdir(mode=0o700)
+            for name in ("Programs", "bin"):
+                (node / name).symlink_to(runtime / name, target_is_directory=True)
+        key = [secrets.randbits(32) for _ in range(8)]
+        install_table(nodes, [(1, key, 100_000_000_000)])
+        proposals = payment(key, [100_000_000_000, 60_000_000_000, 60_000_000_000,
+                                  39_000_000_000, 1_000_000_000])
+        state = [digest(i, True, (n / "state.shares").read_bytes().split()) for i, n in enumerate(nodes)]
+        shares = [digest(i, False, p.split()[:28]) for i, p in enumerate(proposals)]
+        session = bytes([170]) * 32
+        head = (1).to_bytes(8, "big") + secrets.token_bytes(32) + b"U32Q" + (1).to_bytes(8, "big")
+        parent = secrets.token_bytes(64)
+        binding = hashlib.sha256(b"qualification-only").digest() + secrets.token_bytes(96) + b"".join(state + shares)
+        header = head + parent + session
+        effect = hashlib.sha512(b"NOV/uca32/rep4/effect/v1\x00" + header + binding).digest()
+        frame = header + effect + secrets.token_bytes(128)
+        # Public encoding vectors used by the roster parser only. No signing or admission.
+        roster = b"".join(bytes([i+1]) * 1952 for i in range(4))
+        for i, n in enumerate(nodes):
+            data = n / "Player-Data"
+            subprocess.run(["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-x509",
+                            "-subj", f"/CN=P{i}", "-days", "1", "-keyout", data / f"P{i}.key",
+                            "-out", data / f"P{i}.pem"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=True)
+            (data / f"P{i}.pem").chmod(0o600)
+        base = loopback_port()
+        for i, n in enumerate(nodes):
+            data = n / "Player-Data"
+            for j, peer in enumerate(nodes):
+                if i != j:
+                    private_write(data / f"P{j}.pem", (peer / "Player-Data" / f"P{j}.pem").read_bytes())
+            subprocess.run(["openssl", "rehash", data], check=True)
+            private_write(n / "peers.txt", "".join(f"127.0.0.1:{base+j}\n" for j in range(4)).encode())
+            private_write(n / "chain.bin", head)
+            private_write(n / "parent.bin", parent)
+            private_write(n / "roster.bin", roster)
+            pin = n / "reviewed" / session.hex()
+            private_write(pin, frame + state[i] + shares[i])
+            private_write(pin.with_suffix(".mirror"), shares[(i+1) % 4])
+            private_write(pin.with_suffix(".binding"), binding)
+            folder = n / "sessions" / session.hex()
+            folder.mkdir(mode=0o700)
+            private_write(folder / "statement.bin", frame)
+            private_write(folder / "payment.shares", proposals[i])
+        subprocess.run(["cargo", "test", "--locked", "--offline", "--", "--include-ignored"],
+                       cwd=Path(__file__).parent / "host-review", check=True,
+                       env={**os.environ, "NOV_REP4_UNSIGNED_TEST": tmp})
+
+
+if __name__ == "__main__":
+    exercise(Path(sys.argv[1]).resolve())

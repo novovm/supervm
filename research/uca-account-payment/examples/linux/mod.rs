@@ -80,7 +80,35 @@ fn exact<const N: usize>(path: &Path) -> Result<[u8; N]> {
     Ok(read_private(path, N as u64)?.as_slice().try_into()?)
 }
 
-fn read_statement(node: &Path, session: &Path, id: [u8; 32]) -> Result<Statement> {
+// Re-open the native rep4::bind digest. A mutable local pin or a
+// substituted mirror must not select shares outside the common statement.
+const REVIEW_BYTES: usize = 32 + 96 + 2 * PARTIES * 32;
+fn check_review(
+    party: usize,
+    pin: &[u8; rep4::PIN_BYTES],
+    neighbor: &[u8; 32],
+    review: &[u8; REVIEW_BYTES],
+) -> Result<()> {
+    if party >= PARTIES || pin[40..44] != rep4::PROFILE {
+        return Err("unexpected UCA32 party or profile".into());
+    }
+    let effect = Sha512::new()
+        .chain_update(b"NOV/uca32/rep4/effect/v1\0")
+        .chain_update(&pin[..SESSION_END])
+        .chain_update(review)
+        .finalize();
+    let hash_at = |idx: usize| &review[128 + 32 * idx..128 + 32 * (idx + 1)];
+    if effect[..] != pin[SESSION_END..EFFECT_END]
+        || hash_at(party) != &pin[STATEMENT_SIZE..STATEMENT_SIZE + 32]
+        || hash_at(PARTIES + party) != &pin[STATEMENT_SIZE + 32..]
+        || hash_at(PARTIES + (party + 1) % PARTIES) != neighbor
+    {
+        return Err("UCA32 input hashes disagree with the reviewed effect".into());
+    }
+    Ok(())
+}
+
+fn read_statement(node: &Path, session: &Path, id: [u8; 32], party: usize) -> Result<Statement> {
     let bytes = exact::<STATEMENT_SIZE>(&session.join("statement.bin"))?;
     let configuration = exact::<CHAIN_BYTES>(&node.join("chain.bin"))?;
     let parent = exact::<64>(&node.join("parent.bin"))?;
@@ -134,6 +162,11 @@ fn read_statement(node: &Path, session: &Path, id: [u8; 32]) -> Result<Statement
             &dir.join(session.file_name().ok_or("invalid session")?)
                 .with_extension("mirror"),
         )?;
+        let review = exact::<REVIEW_BYTES>(
+            &dir.join(session.file_name().ok_or("invalid session")?)
+                .with_extension("binding"),
+        )?;
+        check_review(party, &pin, &neighbor, &review)?;
         Some((pin, neighbor))
     } else if configuration[40..44] == 1u32.to_be_bytes() {
         None
@@ -252,6 +285,58 @@ fn run_and_sign(node: &Path, session: &Path, party: usize, statement: &Statement
         }
     }
 
+    run_arithmetic(node, session, party, statement)?;
+    reserve_nullifier(node, statement)?;
+
+    let mut randomness = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut randomness[..]).map_err(|_| "node RNG unavailable")?;
+    let signature = secret
+        .try_sign_with_seed(&randomness, &statement.digest, CONTEXT)
+        .map_err(|_| "node receipt signing failed")?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(session.join("qualified.sig"))?;
+    file.write_all(&signature)?;
+    file.sync_all()?;
+    File::open(session)?.sync_all()?;
+    println!("party={party} arithmetic_qualification_signed");
+    Ok(())
+}
+
+pub fn run() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next().ok_or("missing qualify or verify mode")?;
+    let node = PathBuf::from(args.next().ok_or("missing private node directory")?);
+    let id = args.next().ok_or("missing session identifier")?;
+    let id = id.to_str().ok_or("invalid session identifier")?;
+    if args.next().is_some() {
+        return Err("unexpected commands or arguments".into());
+    }
+    private_dir(&node)?;
+    let node = node.canonicalize()?;
+    let party = match node.file_name().and_then(|name| name.to_str()) {
+        Some("rep4-party-0") => 0,
+        Some("rep4-party-1") => 1,
+        Some("rep4-party-2") => 2,
+        Some("rep4-party-3") => 3,
+        _ => return Err("the enrolled node directory must identify one of parties 0–3".into()),
+    };
+    let session_id = decode_id(id)?;
+    let sessions = node.join("sessions");
+    private_dir(&sessions)?;
+    let session = sessions.join(id);
+    private_dir(&session)?;
+    let statement = read_statement(&node, &session, session_id, party)?;
+    match mode.to_str() {
+        Some("qualify") => run_and_sign(&node, &session, party, &statement),
+        Some("verify") => release_verified(&session, &statement),
+        _ => Err("expected qualify or verify mode".into()),
+    }
+}
+
+fn run_arithmetic(node: &Path, session: &Path, party: usize, statement: &Statement) -> Result<()> {
     let state = read_private(&node.join("state.shares"), (STATE_WORDS * 22) as u64)?;
     let proposal = read_private(
         &session.join("payment.shares"),
@@ -304,6 +389,10 @@ fn run_and_sign(node: &Path, session: &Path, party: usize, statement: &Statement
         return Err("local Rep4 result does not match this statement".into());
     }
 
+    Ok(())
+}
+
+fn reserve_nullifier(node: &Path, statement: &Statement) -> Result<()> {
     let reservations = node.join("reservations");
     private_dir(&reservations)?;
     let mut nullifier = String::with_capacity(64);
@@ -323,50 +412,9 @@ fn run_and_sign(node: &Path, session: &Path, party: usize, statement: &Statement
     record.sync_all()?;
     File::open(&reservations)?.sync_all()?;
 
-    let mut randomness = Zeroizing::new([0u8; 32]);
-    getrandom::getrandom(&mut randomness[..]).map_err(|_| "node RNG unavailable")?;
-    let signature = secret
-        .try_sign_with_seed(&randomness, &statement.digest, CONTEXT)
-        .map_err(|_| "node receipt signing failed")?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(session.join("qualified.sig"))?;
-    file.write_all(&signature)?;
-    file.sync_all()?;
-    File::open(session)?.sync_all()?;
-    println!("party={party} arithmetic_qualification_signed");
     Ok(())
 }
 
-pub fn run() -> Result<()> {
-    let mut args = std::env::args_os().skip(1);
-    let mode = args.next().ok_or("missing qualify or verify mode")?;
-    let node = PathBuf::from(args.next().ok_or("missing private node directory")?);
-    let id = args.next().ok_or("missing session identifier")?;
-    let id = id.to_str().ok_or("invalid session identifier")?;
-    if args.next().is_some() {
-        return Err("unexpected commands or arguments".into());
-    }
-    private_dir(&node)?;
-    let node = node.canonicalize()?;
-    let party = match node.file_name().and_then(|name| name.to_str()) {
-        Some("rep4-party-0") => 0,
-        Some("rep4-party-1") => 1,
-        Some("rep4-party-2") => 2,
-        Some("rep4-party-3") => 3,
-        _ => return Err("the enrolled node directory must identify one of parties 0–3".into()),
-    };
-    let session_id = decode_id(id)?;
-    let sessions = node.join("sessions");
-    private_dir(&sessions)?;
-    let session = sessions.join(id);
-    private_dir(&session)?;
-    let statement = read_statement(&node, &session, session_id)?;
-    match mode.to_str() {
-        Some("qualify") => run_and_sign(&node, &session, party, &statement),
-        Some("verify") => release_verified(&session, &statement),
-        _ => Err("expected qualify or verify mode".into()),
-    }
-}
+#[cfg(test)]
+#[path = "../../mpc/host-review/checks.rs"]
+mod checks;
