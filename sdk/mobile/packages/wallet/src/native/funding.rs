@@ -291,26 +291,14 @@ pub struct ExistingAccountView<'a> {
     pub credential: SignedNovViewingKey<'a>,
 }
 
-/// Read only from a detached local archive. The application owns the state
-/// resolver, the UCA login session and all protected viewing material. Never
-/// auto-enroll or replace a missing key. An included output may be too deep for
-/// this prover; retain its full depth for inventory, not a truncated proof.
-pub fn recover_existing_archive_slot(
+fn checked_existing_view(
     resolver: &mut InstalledNovRecipientState,
     verifier: &MldsaRuntime,
     local: &ExistingAccountView<'_>,
-    archive: &std::path::Path,
-    position: (u64, usize, usize),
-    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
-) -> Result<RecoveredHolding> {
-    let (height, transaction, output) = position;
+) -> Result<CertifiedNovRecipientAuthority> {
     ensure!(
         matches!(local.account, AccountId::Bytes32(_)),
         "expected UCA32 account"
-    );
-    ensure!(
-        height > 0 && height <= local.height,
-        "archive height outside login snapshot"
     );
     let at = resolver.read_account(local.account)?;
     ensure!(
@@ -340,6 +328,52 @@ pub fn recover_existing_archive_slot(
                 )?,
         "protected viewing material differs from certified claim"
     );
+    Ok(at)
+}
+
+/// The commitment is a private lookup hint, never authority. Read the
+/// encrypted body locally and require an exact unspent proof after decryption.
+pub fn recover_existing_issuance(
+    resolver: &mut InstalledNovRecipientState,
+    verifier: &MldsaRuntime,
+    local: &ExistingAccountView<'_>,
+    commitment: [u8; 32],
+) -> Result<RecoveredHolding> {
+    let at = checked_existing_view(resolver, verifier, local)?;
+    let item = resolver.read_local_issuance_body(&at, commitment)?;
+    ensure!(
+        item.output.note_commitment == commitment
+            && item.recovery_ciphertext.len() == crate::private_recovery::RECOVERY_BYTES,
+        "invalid issued note envelope"
+    );
+    recover_at_head(
+        resolver,
+        at,
+        local.account,
+        local.viewing,
+        item.output,
+        &item.recovery_ciphertext,
+    )
+}
+
+/// Read only from a detached local archive. The application owns the state
+/// resolver, the UCA login session and all protected viewing material. Never
+/// auto-enroll or replace a missing key. An included output may be too deep for
+/// this prover; retain its full depth for inventory, not a truncated proof.
+pub fn recover_existing_archive_slot(
+    resolver: &mut InstalledNovRecipientState,
+    verifier: &MldsaRuntime,
+    local: &ExistingAccountView<'_>,
+    archive: &std::path::Path,
+    position: (u64, usize, usize),
+    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+) -> Result<RecoveredHolding> {
+    let (height, transaction, output) = position;
+    ensure!(
+        height > 0 && height <= local.height,
+        "archive height outside login snapshot"
+    );
+    let at = checked_existing_view(resolver, verifier, local)?;
     let packet = resolver.read_included_private_payment_packet(
         archive,
         height,

@@ -657,6 +657,24 @@ impl InstalledNovRecipientState {
         Ok(header)
     }
 
+    /// Local inventory only. The caller must still decrypt and verify the
+    /// owner, opening and unspent path at this very same certified head.
+    pub fn read_local_issuance_body(
+        &mut self,
+        at: &CertifiedNovRecipientAuthority,
+        commitment: [u8; 32],
+    ) -> Result<crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::IssueOutput> {
+        let current = self.read_account(&at.account)?;
+        ensure!(current.active && current.chain_id == at.chain_id && current.genesis == at.genesis
+            && current.height == at.height && current.block_hash == at.block_hash
+            && current.state_root == at.state_root && current.authorization_epoch == at.authorization_epoch
+            && current.management_key_ref == at.management_key_ref,
+            "certified issuance account changed");
+        crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::read_issued_recovery_v1(
+            &self.nodes, current.state_root, current.chain_id, current.genesis, commitment,
+        )
+    }
+
     /// Only for a locally recovered note. The wallet derives the nullifier.
     /// Re-read the tree, including the spent marker, on every call.
     pub fn read_unspent_note_path(

@@ -651,13 +651,15 @@ impl UcaGenesisManifestV2 {
         self.compile_for_version(2, runtime, expected_domain, approvals)
     }
 
-    pub fn compile_for_version(
+    // Shared by historical replay and the private-only allocation review.
+    // Verification must not materialize legacy balance changes for review.
+    pub(crate) fn verify_allocation_approvals(
         &self,
         version: u32,
         runtime: &AoemExecFacade,
         expected_domain: NodeHash,
         approvals: &[UcaGenesisApprovalV2],
-    ) -> Result<VerifiedUcaGenesisV2> {
+    ) -> Result<NodeHash> {
         let plan = self.prepare_approvals_for_version(version)?;
         let domain = plan.domain();
         ensure!(
@@ -691,6 +693,29 @@ impl UcaGenesisManifestV2 {
                     .context("missing identity/asset purpose approval")?,
             )?;
         }
+        Ok(domain)
+    }
+
+    pub(crate) fn private_allocation_roles(&self) -> Result<(GenesisFounderAuthorityV1, [u8; 32])> {
+        let founder = self.economic_founder_authority()?.context("economic genesis required")?;
+        let [_, treasury] = self.genesis.allocations.as_slice() else {
+            anyhow::bail!("expected exactly two economic allocations")
+        };
+        let treasury = decode_hex(&treasury.account_hex)?;
+        ensure!(founder.asset_account.len() == 32 && treasury.len() == 32
+            && founder.asset_account != treasury && founder.asset_account != [0; 32]
+            && treasury != [0; 32], "private founder and treasury require distinct UCA32 accounts");
+        Ok((founder, treasury.as_slice().try_into()?))
+    }
+
+    pub fn compile_for_version(
+        &self,
+        version: u32,
+        runtime: &AoemExecFacade,
+        expected_domain: NodeHash,
+        approvals: &[UcaGenesisApprovalV2],
+    ) -> Result<VerifiedUcaGenesisV2> {
+        let domain = self.verify_allocation_approvals(version, runtime, expected_domain, approvals)?;
         let mut state = InitialStateBuilder::new();
         state.extend(fee_record_changes(
             &self.genesis.policy,

@@ -234,8 +234,12 @@ fn require_absent(prior: &[Option<Vec<u8>>]) -> Result<()> {
     Ok(())
 }
 
+#[path = "issued_recovery.rs"]
+pub mod issued_recovery;
 #[path = "private_economy.rs"]
 pub mod private_economy;
+#[path = "private_allocations.rs"]
+pub mod private_allocations;
 
 fn private_nov_state_keys(public: &PrivateNovPublicInputsV1) -> Result<Vec<Vec<u8>>> {
     public.digest()?;

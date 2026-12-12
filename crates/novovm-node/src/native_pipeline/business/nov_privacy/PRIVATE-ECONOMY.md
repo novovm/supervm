@@ -68,3 +68,30 @@ UCA32 recipient ownership, amount openings, finality, or unspent status.
 5. Test authorized private sponsor and one-use voucher funding, quorum failure, forged proof, wrong recipient, crash/restart, recovery, concurrent spend, independent verification and re-spend of change. Reinstallation, network activation, production broadcast and deletion of original data are separate decisions.
 
 Unit vectors exercise state geometry and arithmetic only. They contain no user keys, accounts or valid payment proofs.
+
+## Cross-check against main 694e60da
+
+C and UCA independently confirmed the local and remote main tip. The four
+execution files above match the pre-review SDK checkout faf00281. The most
+recent genesis and paid enrollment edits on main are 8670b491 and 9a2f2e92.
+Neither a registered identity nor a balance-key proof supplies a note.
+
+AllocationReview shares the original manifest approval verifier without
+executing historical balance writes. It checks the economic roles, requires
+two distinct native 32-byte accounts, and reviews signed H1 and paid
+enrollments in order. It only retains proposed economic nodes in memory.
+The parent passed to review_enrollment is the preceding proposal root, never
+a substitute for a certified block. Signed legacy transcripts do not authorize
+new output commitments. No UCA grant, payment or issuance is published.
+Role references and registration markers stay in local review. They must
+not be exposed as hiding commitments.
+
+The preview now places framed encrypted recovery bodies under the same root
+as private note leaves. New roots are incompatible with digest-only previews.
+The read-only SDK entry native::funding::recover_existing_issuance needs
+an existing commitment hint, signed viewing claim, protected viewing key and
+a matching certified local head. There is no fallback from absent ciphertext
+to a balance lookup or a fabricated opening. Final ownership, authorization,
+opening and encryption checks for issuance, commitment discovery and atomic
+consensus integration with account records remain pending. Additional leaves
+may change membership depths. Never truncate the returned proof.
