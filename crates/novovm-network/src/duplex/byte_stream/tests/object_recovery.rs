@@ -991,6 +991,13 @@ async fn resident_driver_retains_one_object_across_two_120s_leases() -> Result<(
 }
 
 #[tokio::test]
+#[ignore = "real elapsed time: enqueue a 30-second object near a 120-second lease boundary"]
+async fn resident_driver_delivers_30s_object_across_120s_lease() -> Result<()> {
+    assert_eq!(MAX_LIFETIME, Duration::from_secs(120));
+    exercise_with_lease(Cut::LeaseExpiry, MAX_LIFETIME).await
+}
+
+#[tokio::test]
 async fn unavailable_relay_is_distinct_from_an_authorization_error() -> Result<()> {
     let _serial = SERIAL.lock().await;
     let mut primary = RelayFixture::start();
@@ -1042,10 +1049,19 @@ async fn exercise_with_lease(cut_at: Cut, lease: Duration) -> Result<()> {
 
     let _serial = SERIAL.lock().await;
     // Set one send/receive TTL before enqueue. No renewal refreshes this TTL.
-    let object_ttl = if lease == MAX_LIFETIME {
+    let late_enqueue = lease == MAX_LIFETIME && cut_at == Cut::LeaseExpiry;
+    let object_ttl = if late_enqueue {
+        // Match the node's send and reassembly policies, independent of carrier age.
+        Duration::from_secs(30)
+    } else if lease == MAX_LIFETIME {
         lease * 2 + OBJECT_TTL
     } else {
         OBJECT_TTL
+    };
+    let enqueue_delay = if late_enqueue {
+        lease - Duration::from_secs(5)
+    } else {
+        Duration::ZERO
     };
     let link = |endpoint| {
         let (mut lanes, mut policy) = link_config();
@@ -1053,7 +1069,7 @@ async fn exercise_with_lease(cut_at: Cut, lease: Duration) -> Result<()> {
         policy.ttl = object_ttl;
         NativeObjectLink::new(endpoint, lanes, policy)
     };
-    let run_ms = (object_ttl + Duration::from_secs(20))
+    let run_ms = (enqueue_delay + object_ttl + Duration::from_secs(20))
         .as_millis()
         .try_into()?;
     let mut primary = RelayFixture::start_with_lifetime(0x47, run_ms);
@@ -1063,9 +1079,12 @@ async fn exercise_with_lease(cut_at: Cut, lease: Duration) -> Result<()> {
     let leasing = matches!(cut_at, Cut::LeaseExpiry | Cut::TwoLeaseExpiries);
     let candidates = vec![primary.config.clone(), secondary.config.clone()];
     let started = Instant::now();
-    let deadline = started + object_ttl;
+    let deadline = started + enqueue_delay + object_ttl;
+    let mut enqueue_timer = Box::pin(tokio::time::sleep_until((started + enqueue_delay).into()));
+    let mut enqueued = None;
     let first_deadline = match cut_at {
         Cut::TwoLeaseExpiries => started + lease,
+        Cut::LeaseExpiry if late_enqueue => started + lease,
         Cut::LeaseExpiry => started + Duration::from_secs(4),
         _ => deadline,
     };
@@ -1188,6 +1207,12 @@ async fn exercise_with_lease(cut_at: Cut, lease: Duration) -> Result<()> {
                 assert_eq!(logical, Some(initial));
             } else {
                 assert_eq!(relay, primary_id);
+                if late_enqueue
+                    && std::future::Future::poll(enqueue_timer.as_mut(), cx).is_pending()
+                {
+                    return Poll::Pending;
+                }
+                enqueued = Some(now);
                 assert!(link.try_send(0, 1, &body, now)?);
                 sent_on = logical;
             }
@@ -1321,6 +1346,17 @@ async fn exercise_with_lease(cut_at: Cut, lease: Duration) -> Result<()> {
     let (sent, received, ()) = result?;
     assert_eq!((sent, received), (Some(()), Some(())));
     assert_eq!(sent_on, receiver_session);
+    if late_enqueue {
+        let enqueued = enqueued.context("late object not queued")?;
+        let finished = Instant::now();
+        assert!(started + enqueue_delay <= enqueued && enqueued < first_deadline);
+        assert!(first_deadline <= finished && finished < enqueued + object_ttl);
+        assert!(lease_ack[0].load(Ordering::Acquire));
+        eprintln!(
+            "lease={lease:?} enqueue={:?} completion={:?} age={:?} ttl={object_ttl:?} object={id:?} fragments={fragments:?} presentations={objects}",
+            enqueued - started, finished - started, finished - enqueued,
+        );
+    }
     match cut_at {
         Cut::BeforeSend => assert_eq!(fragments[0], 0),
         Cut::AtPresentation => assert_eq!(fragments[1], 0),
