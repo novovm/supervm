@@ -104,15 +104,17 @@ pub struct NativeLocatorDiscoveryV1 {
     pub seeds: Vec<NativeLocatorSeedV1>,
 }
 
-// Only existing domain pins are eligible. A directory's carrier contact is
+// A seed pin or a signed UCA referral with a current device grant is required. A carrier contact is
 // never a UDP observation address. Keep evidence in this listener's lifetime.
 #[derive(Clone)]
 pub(crate) struct ListenerObservers {
     local: SocketAddr,
+    pub(crate) authority: Option<Arc<UcaLocatorAuthorityV2>>,
     entries: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<Vec<u8>, ObserverLease>>>,
 }
 
 struct ObserverLease {
+    position: Option<ProofPositionV2>,
     address: SocketAddr,
     sequence: u64,
     expires: u64,
@@ -121,15 +123,20 @@ struct ObserverLease {
 
 impl ListenerObservers {
     pub(crate) fn new(local: SocketAddr) -> Self {
-        Self { local, entries: Default::default() }
+        Self { local, authority: None, entries: Default::default() }
     }
 
     pub(crate) fn peers(&self) -> Vec<crate::novorudp::endpoint::NativePeer> {
         let (Ok(now), Ok(entries)) = (now_ms(), self.entries.lock()) else { return vec![] };
         let instant = std::time::Instant::now();
         let mut ips = std::collections::BTreeSet::new();
+        let mut owners = std::collections::BTreeSet::new();
         entries.iter()
-            .filter(|(_, e)| e.expires > now && e.deadline > instant && ips.insert(e.address.ip()))
+            .filter(|(_, e)| {
+                e.expires > now && e.deadline > instant && !ips.contains(&e.address.ip())
+                    && e.position.is_none_or(|position| owners.insert(position))
+                    && ips.insert(e.address.ip())
+            })
             .take(2)
             .map(|(key, e)| crate::novorudp::endpoint::NativePeer {
                 key: key.clone(), address: e.address,
@@ -137,15 +144,95 @@ impl ListenerObservers {
     }
 
     fn accept(&self, record: PeerSignedRelayRecordV1, expires: u64) -> Result<&'static str> {
+        self.insert(record, expires, None)
+    }
+
+    // The same authenticated socket answers challenges for both canonical
+    // mailbox and chain locators. Never substitute an Iroh contact address.
+    fn socket(record: &PeerSignedRelayRecordV1) -> Result<Option<SocketAddr>> {
+        if let Some(route) = NativeMailboxEndpointV7::from_record(record)? {
+            return Ok(Some(route.address));
+        }
+        if NativeCarrierMailboxEndpointV8::from_record(record)?.is_some() {
+            return Ok(None);
+        }
+        super::native_chain_query_address(record)
+    }
+
+    async fn accept_referral(
+        &self,
+        position: ProofPositionV2,
+        record: PeerSignedRelayRecordV1,
+        expires: u64,
+    ) -> Result<&'static str> {
+        let Some(check) = &self.authority else {
+            return Ok(match Self::socket(&record)? {
+                None => "no-native",
+                Some(udp) if udp.is_ipv4() != self.local.is_ipv4() => "family-mismatch",
+                Some(_) => "requires-current-device-grant",
+            });
+        };
+        if check(position, record.relay_public_key.clone()).await.is_err() {
+            return Ok("grant-unavailable");
+        }
+        self.insert(record, expires, Some(position))
+    }
+
+    // Recheck on directory maintenance, never perform authority I/O in UDP poll.
+    async fn refresh_grants(&self) {
+        let Some(check) = &self.authority else { return };
+        let pending = {
+            let Ok(mut entries) = self.entries.lock() else { return };
+            entries.retain(|_, e| e.deadline > Instant::now());
+            entries.iter().filter_map(|(key, lease)| {
+                Some((key.clone(), lease.position?))
+            }).collect::<Vec<_>>()
+        };
+        for (key, position) in pending {
+            if check(position, key.clone()).await.is_err() {
+                if let Ok(mut entries) = self.entries.lock() {
+                    entries.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn insert(
+        &self,
+        record: PeerSignedRelayRecordV1,
+        expires: u64,
+        position: Option<ProofPositionV2>,
+    ) -> Result<&'static str> {
         let now = now_ms()?;
         let lifetime = expires.min(record.expires_at_ms).saturating_sub(now);
         ensure!(lifetime > 0, "expired observer locator");
         let mut entries = self.entries.lock().map_err(|_| anyhow::anyhow!("observer lock"))?;
         let key = record.relay_public_key.clone();
-        if entries.get(&key).is_some_and(|old| old.sequence >= record.sequence && old.expires > now) {
-            return Ok("unchanged");
+        if let Some(old) = entries.get(&key).filter(|e| e.expires > now && e.deadline > Instant::now()) {
+            if old.position == position && old.sequence >= record.sequence {
+                return Ok("unchanged");
+            }
+            // A carrier-only seed record must not erase a distinct UCA lease.
+            // Their sequence counters belong to different signed namespaces.
+            if old.position != position {
+                return Ok("already-selected");
+            }
         }
-        let address = super::native_chain_query_address(&record)?;
+        let address = Self::socket(&record)?;
+        if let Some(position) = position {
+            if entries.iter().any(|(other, e)| other != &key && Some(e.address.ip()) == address.map(|a| a.ip())
+                && e.expires > now && e.deadline > Instant::now()) {
+                return Ok("same-ip");
+            }
+            // Concurrent seeds may refer the same UCA through different devices.
+            if entries.iter().any(|(other, e)| other != &key && e.position == Some(position)
+                && e.expires > now && e.deadline > Instant::now()) {
+                return Ok("same-owner");
+            }
+            if !entries.contains_key(&key) && entries.values().filter(|e| e.position.is_some()).count() >= 2 {
+                return Ok("full");
+            }
+        }
         entries.remove(&key);
         let Some(address) = address else { return Ok("no-native") };
         if address.is_ipv4() != self.local.is_ipv4() { return Ok("family-mismatch"); }
@@ -153,7 +240,7 @@ impl ListenerObservers {
             return Ok("ineligible");
         }
         entries.insert(key, ObserverLease {
-            address, sequence: record.sequence, expires: now + lifetime,
+            position, address, sequence: record.sequence, expires: now + lifetime,
             deadline: std::time::Instant::now() + Duration::from_millis(lifetime),
         });
         Ok("eligible")
@@ -350,30 +437,31 @@ impl NativeLocatorDiscoveryV1 {
             if matches!(result, Ok(Ok(_))) {
                 let diagnostics_until = std::env::var("NOVOVM_ASAS_TIMING_UNTIL")
                     .ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or_default();
-                if record.sequence < diagnostics_until && pool.peers().len() < 2 {
-                    // A directory referral cannot authorize a probe. Verify its
-                    // signed locator to distinguish a missing route from a
-                    // missing current grant. Never feed unverified keys to UDP.
+                if (pool.authority.is_some() || record.sequence < diagnostics_until) && pool.peers().len() < 2 {
+                    // A referral is only a hint. Verify this exact UCA and key at
+                    // the local finalized head before admitting it as a source.
+                    let local_position = address;
+                    let mut stage = "sample";
                     let sample = async {
                         let Some((address, key)) = client.sample_observation_provider_v1().await? else {
                             return Ok::<_, anyhow::Error>("none");
                         };
+                        if Some(address) == local_position || key == identity.public_key() {
+                            return Ok("self");
+                        }
+                        stage = "uca-get";
                         let requested = now_ms()?;
                         let Some(wire) = client.get_uca_locator_v2(address, &key).await? else {
                             return Ok("missing");
                         };
+                        stage = "verify-locator";
                         let candidate = decode_uca_node_locator_v2(
                             &wire.ciphertext, &key, self.pins(), address, now_ms()?, identity,
                         )?;
                         ensure!(candidate.sequence == wire.revision && now_ms()? < requested.saturating_add(wire.remaining_ttl_ms),
                             "observer referral expired or superseded");
-                        let Some(udp) = super::native_chain_query_address(&candidate)? else {
-                            return Ok("no-native");
-                        };
-                        if udp.is_ipv4() != pool.local.is_ipv4() {
-                            return Ok("family-mismatch");
-                        }
-                        Ok("requires-current-device-grant")
+                        stage = "admit";
+                        pool.accept_referral(address, candidate, requested.saturating_add(wire.remaining_ttl_ms)).await
                     };
                     let referral = match tokio::time::timeout_at(deadline, sample).await {
                         Ok(Ok(status)) => status,
@@ -382,7 +470,7 @@ impl NativeLocatorDiscoveryV1 {
                         Err(_) => "timeout",
                     };
                     crate::native_application::timing::record("observer",
-                        format_args!("publication={} referral={referral}", record.sequence));
+                        format_args!("publication={} referral={referral} stage={stage} eligible={}", record.sequence, pool.peers().len()));
                 }
                 let _ = tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + Duration::from_millis(250)), client.close()).await;
             }
@@ -612,6 +700,9 @@ impl NativeLocatorDiscoveryV1 {
         let instance = rand::random();
         let mut sequence = 0u64;
         while !stop.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(pool) = &observers {
+                pool.refresh_grants().await;
+            }
             let current = scope.service_address()?;
             let now = now_ms()?;
             let native_lease = native.borrow_and_update().clone();
@@ -741,6 +832,58 @@ mod tests {
         assert_eq!(add(3, 2, second, until)?, "eligible");
         assert_eq!(add(3, 1, first, until)?, "unchanged");
         assert_eq!(pool.peers().len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn listener_observers_require_current_grants_for_signed_uca_mailbox_routes() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut pool = ListenerObservers::new("[::]:55497".parse()?);
+        let pins = (25, [21; 32], [22; 32]);
+        let now = now_ms()?;
+        let until = now + 10_000;
+        let first = ProofPositionV2 { block_height: 14, transaction_index: 2, proof_index: 0 };
+        let second = ProofPositionV2 { transaction_index: 3, ..first };
+        let signed = |device: u8, position: ProofPositionV2, address: &str| -> Result<_> {
+            let key = TransportIdentity::from_bytes(&[device; 32]);
+            let native = NativeMailboxEndpointV7 {
+                address: address.parse()?,
+                max_connections: 4,
+                max_bytes_per_minute: 67108864,
+            };
+            let record = sign_relay_record_v1(
+                &key, uca_node_locator_id_v2(pins, position)?, vec![native.endpoint()?],
+                now, until, 1,
+            )?;
+            let wire = encode_uca_node_locator_v2(&record, pins, position)?;
+            decode_uca_node_locator_v2(&wire, key.public_key(), pins, position, now, &key)
+        };
+        let a = signed(11, first, "[2606:4700::1]:3000")?;
+        let b = signed(12, second, "[2606:4700::2]:3000")?;
+        assert_eq!(pool.accept_referral(first, a.clone(), until).await?,
+            "requires-current-device-grant");
+        let live = Arc::new(AtomicBool::new(false));
+        let grant = live.clone();
+        pool.authority = Some(Arc::new(move |_, _| {
+            let allowed = grant.load(Ordering::Acquire);
+            Box::pin(async move {
+                ensure!(allowed, "revoked");
+                Ok(())
+            })
+        }));
+        assert_eq!(pool.accept_referral(first, a.clone(), until).await?, "grant-unavailable");
+        assert!(pool.peers().is_empty());
+        live.store(true, Ordering::Release);
+        assert_eq!(pool.accept_referral(first, a, until).await?, "eligible");
+        let same = signed(13, first, "[2606:4700::3]:3000")?;
+        assert_eq!(pool.accept_referral(first, same, until).await?, "same-owner");
+        assert_eq!(pool.accept_referral(second, b.clone(), until).await?, "eligible");
+        assert_eq!(pool.peers().len(), 2);
+        live.store(false, Ordering::Release);
+        pool.refresh_grants().await;
+        assert!(pool.peers().is_empty());
+        live.store(true, Ordering::Release);
+        assert!(pool.accept_referral(second, b, now).await.is_err());
         Ok(())
     }
 

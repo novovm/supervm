@@ -1006,7 +1006,7 @@ impl Owner {
             });
         }
         let _local_only_route = (!remote).then(|| route.clone());
-        let run = self.run_inner_with_application(stop.clone(), remote.then_some(route), Some(driver.listener_address()), resume);
+        let run = self.run_inner_with_application(stop.clone(), remote.then_some(route), Some(driver.listener_address()), resume, driver.observation_authority());
         tokio::pin!(run);
         let result = tokio::select! {
             result = &mut run => result,
@@ -1132,7 +1132,7 @@ impl Owner {
     }
 
     async fn run_inner(self, stop: Arc<AtomicBool>) -> Result<()> {
-        self.run_inner_with_application(stop, None, None, Vec::new()).await
+        self.run_inner_with_application(stop, None, None, Vec::new(), None).await
     }
 
     async fn run_inner_with_application(
@@ -1141,6 +1141,7 @@ impl Owner {
         application: Option<novovm_network::native_application::NativeApplicationRouteV1>,
         port: Option<Arc<std::sync::OnceLock<SocketAddr>>>,
         resume: Vec<SocketAddr>,
+        observer_authority: Option<novovm_relay::asas_route::ObservationAuthority>,
     ) -> Result<()> {
         let _running_lock = self._lock.clone();
         let config = self.policy.config.clone();
@@ -1278,11 +1279,15 @@ impl Owner {
             None
         };
         let native = if let Some(approved) = &discovery {
-            Some(
-                native
-                    .context("ASAS discovery requires its existing native application listener")?
-                    .with_application_discovery(approved.clone())?,
-            )
+            let mut listener = native
+                .context("ASAS discovery requires its existing native application listener")?
+                .with_application_discovery(approved.clone())?;
+            if let Some((pins, authority)) = observer_authority {
+                if pins == approved.pins() {
+                    listener = listener.with_observation_authority_v2(authority);
+                }
+            }
+            Some(listener)
         } else {
             native
         };

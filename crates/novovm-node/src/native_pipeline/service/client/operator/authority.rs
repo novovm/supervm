@@ -33,6 +33,16 @@ struct ReadRequest {
     uca_number: Option<String>,
 }
 
+// Private, pinned ASAS pipe only. A locator read cannot authorize an ASAS login.
+#[cfg(feature = "iroh-transport")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocatorRequest {
+    id: u64,
+    locator_position: novovm_protocol::uca_number::ProofPositionV2,
+    device_key: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NumberPolicy {
@@ -374,11 +384,16 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
     // bounded native handshake only once there is a verified read to serve.
     let mut client = None;
     let mut output = std::io::stdout().lock();
-    writeln!(
-        output,
-        "{}",
-        json!({"version":1,"role":"asas-published-authority", "chain_id":config.chain_id,"genesis":config.genesis})
-    )?;
+    let hello = json!({"version":1,"role":"asas-published-authority", "chain_id":config.chain_id,"genesis":config.genesis});
+    #[cfg(feature = "iroh-transport")]
+    let hello = if background_follow && local_authority.is_some() {
+        let mut hello = hello;
+        hello["locator_protocol"] = json!(config.protocol);
+        hello
+    } else {
+        hello
+    };
+    writeln!(output, "{hello}")?;
     output.flush()?;
     let mut input = std::io::stdin().lock();
     let mut previous = None;
@@ -397,6 +412,29 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
             bytes.len() <= 4096 && bytes.last() == Some(&b'\n'),
             "authority request bound"
         );
+        #[cfg(feature = "iroh-transport")]
+        if background_follow {
+            if let Ok(probe) = serde_json::from_slice::<LocatorRequest>(&bytes) {
+                use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+                ensure!(previous.is_none_or(|id| probe.id > id), "authority sequence");
+                previous = Some(probe.id);
+                let allowed = (|| -> Result<bool> {
+                    let position = probe.locator_position;
+                    ensure!(position.block_height != 0
+                        && position.proof_index == novovm_protocol::uca_number::ProofPositionV2::IDENTITY,
+                        "observer requires an identity position");
+                    let key = URL_SAFE_NO_PAD.decode(probe.device_key)?;
+                    let mut local = local_authority.as_ref().context("no certified local grant")?.borrow_mut();
+                    local.permits_uca_directory_device(
+                        (config.chain_id, config.genesis, config.protocol), position, &key,
+                    )
+                })().unwrap_or(false);
+                let reply = json!({"id":probe.id,"locator_permitted":allowed});
+                writeln!(output, "{reply}")?;
+                output.flush()?;
+                continue;
+            }
+        }
         let request: ReadRequest = serde_json::from_slice(&bytes)?;
         ensure!(
             previous.is_none_or(|id| request.id > id),

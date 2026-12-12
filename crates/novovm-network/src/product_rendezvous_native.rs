@@ -758,13 +758,26 @@ impl NativeMailboxListenerV7 {
             "discovery requires the owner's application route"
         );
         config.validate()?;
-        if self.observation.is_none() && config.seeds.len() >= 2 {
+        if self.observation.is_none() {
             let pool = crate::discovery_control::ListenerObservers::new(self.bound_address);
             self.observers = Some(pool.clone());
             self = self.with_listener_observation(Arc::new(move || pool.peers()))?;
         }
         self.discovery = Some((config, None));
         Ok(self)
+    }
+
+    /// Authorize directory referrals in addition to release-pinned seeds.
+    /// The callback must verify the current device grant at the discovery domain.
+    /// Explicit caller-supplied observation sources remain untouched.
+    pub fn with_observation_authority_v2(
+        mut self,
+        check: Arc<crate::discovery_control::UcaLocatorAuthorityV2>,
+    ) -> Self {
+        if let Some(pool) = &mut self.observers {
+            pool.authority = Some(check);
+        }
+        self
     }
 
     /// Give the existing application listener a certified logical address. The

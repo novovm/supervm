@@ -120,6 +120,10 @@ impl NativeApplicationHandlerV1 for Handler {
         })
     }
 }
+pub type ObservationAuthority = (
+    (u64, [u8; 32], [u8; 32]),
+    Arc<novovm_network::discovery_control::UcaLocatorAuthorityV2>,
+);
 type LoginObservation = Box<dyn FnMut(&str, std::net::SocketAddr) + Send>;
 
 pub struct RouteDriverV1 {
@@ -168,6 +172,9 @@ impl RouteDriverV1 {
         let (mut driver, route) = Self::new(worker, peers);
         driver.login = Some(gate);
         Ok((driver, route))
+    }
+    pub fn observation_authority(&self) -> Option<ObservationAuthority> {
+        self.login.as_ref()?.locator()
     }
     pub fn observe_udp_login(&mut self, observe: impl FnMut(&str, std::net::SocketAddr) + Send + 'static) {
         self.observe_login = Some(Box::new(observe));
