@@ -1,5 +1,7 @@
 # 原生客户端共享传输交接（2026-10-16）
 
+2026-12-13 · [UCA 开发与 Acode/ASAS 并行交接](NOVONET_ASAS_ACODE_HANDOFF.md) · 双端缓存、中继共享、eligible=0 与回切验收。
+
 ## 2026-11-24 20:19 CURRENT　A/B 原信箱已接入 NVNATP02，B 公网 IPv4 挑战通过
 
 A 已沿原固定 SSH 配置接通云 B。只切换 A、B 的独立 V8 信箱到 `9bf396b3`，
