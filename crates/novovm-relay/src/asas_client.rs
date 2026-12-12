@@ -318,6 +318,14 @@ fn challenge_fresh_at(now: u64, expires_at: u64) -> bool {
     // Tolerate the existing NOVONET clock skew only on the future plausibility bound.
     now < expires_at && expires_at <= now.saturating_add(30_000 + PRODUCT_OVERLAY_CLOCK_SKEW_MS_V1)
 }
+fn native_probe_budget(carrier_fallback: bool) -> Duration {
+    Duration::from_secs(if carrier_fallback { 2 } else { 10 })
+}
+
+fn locator_covers_probe(now: u64, expires: u64, carrier_fallback: bool) -> bool {
+    expires.saturating_sub(now) > native_probe_budget(carrier_fallback).as_millis() as u64
+}
+
 fn carrier_fallback_route(
     config: &ClientConfigV1,
     record: &novovm_network::product_directory::PeerSignedRelayRecordV1,
@@ -328,7 +336,7 @@ fn carrier_fallback_route(
     );
     ensure!(
         wall_ms()? < record.expires_at_ms,
-        "ASAS locator expired before fallback; reconnect for fresh discovery"
+        ClientFailureStage::Discovery
     );
     Ok(
         novovm_network::product_service_lease::NativeCarrierMailboxEndpointV8::from_record(record)?
@@ -491,6 +499,13 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         let record = decode_node_locator_v1(&bytes, &config.server_key,
                             discovery.pins(), wall_ms().ok()?, &identity).ok()?;
                         discovery.validate_service_routes(&record).ok()?;
+                        // Reuse a signed hint only if it can survive a silent UDP probe.
+                        // A fresh lookup still races the prior authenticated endpoint.
+                        let now = wall_ms().ok()?;
+                        if !locator_covers_probe(now, record.expires_at_ms, config.carrier_fallback) {
+                            eprintln!("ASAS signed cache too short for probe; remaining-ms={}", record.expires_at_ms.saturating_sub(now));
+                            return None;
+                        }
                         Some(record)
                     });
                     let retry_addr = cached.map(|last| {
@@ -546,7 +561,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     };
                     ensure!(
                         wall_ms()? < record.expires_at_ms,
-                        "ASAS locator expired before connection"
+                        ClientFailureStage::Discovery
                     );
                     eprintln!("route-ms verified-record={}", started.elapsed().as_millis());
                     let native = novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)?;
@@ -554,7 +569,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     if let Some(addr) = native.map(|route| route.address).filter(|addr| Some(*addr) != cached || retry_addr != cached) {
                         eprintln!("route-ms native-probe={}", started.elapsed().as_millis());
                         if let Some(mut client) = ClientOwnerV1::try_discovered_native(&config, &identity, addr).await? {
-                            ensure!(wall_ms()? < record.expires_at_ms, "ASAS locator expired before native login");
+                            ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
                             eprintln!("ASAS B transport selected: native-udp");
                             if let Some(uca) = &config.uca {
                                 client.login(&config, uca, &identity).await?;
@@ -682,7 +697,7 @@ impl ClientOwnerV1<'static> {
             config,
             identity.clone(),
             route,
-            Duration::from_secs(if config.carrier_fallback { 2 } else { 10 }),
+            native_probe_budget(config.carrier_fallback),
         )
         .await
         {
@@ -1054,6 +1069,15 @@ impl<'a> ClientOwnerV1<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_locator_must_outlive_the_native_probe() {
+        assert!(!locator_covers_probe(100, 90, true));
+        assert!(!locator_covers_probe(100, 2100, true));
+        assert!(locator_covers_probe(100, 2101, true));
+        assert!(!locator_covers_probe(100, 10100, false));
+        assert!(locator_covers_probe(100, 10101, false));
+    }
+
     #[test]
     fn pulse_budget_requires_known_server_cadence() {
         for unknown in [None, Some(0), Some(3000), Some(u64::MAX)] {
