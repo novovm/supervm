@@ -2,26 +2,83 @@ use super::*;
 use crate::native_pipeline::consensus::native::tests::separated_material;
 
 /// Exercise the actual directory entry, Finished, domain selection, signed
-/// PUT/GET and authenticated CLOSE with no QUIC socket or Iroh scope. A new
+/// PUT/GET and authenticated CLOSE through the real loopback WSS daemon. A new
 /// TLS connection is required for every exchange, including the independent
 /// reader. These are isolated transport keys, not production device grants.
 #[test]
 fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
+    use novovm_network::duplex::{
+        byte_stream::RelayByteStreamControlV1,
+        peer_id_from_mldsa65_public_key_v1,
+        product_relay_client::{ProductRelayClientConfigV1, ProductRelayTlsTrustV1},
+        product_relay_daemon::{
+            run_product_relay_daemon_with_shutdown_v1, ProductRelayDaemonConfigV1,
+            ProductRelayDaemonReportV1,
+        },
+    };
     use novovm_network::tls_transport::TlsScopeV1;
-    use tokio::net::{TcpListener, TcpStream};
 
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            let (_, keys, domain, _) = separated_material()?;
+    let (_, keys, domain, _) = separated_material()?;
+    let relay = keys[3].clone();
+    let expected_relay_peer_id = peer_id_from_mldsa65_public_key_v1(relay.public_key());
+    let root = tempfile::tempdir()?;
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let certificate_path = root.path().join("ca.pem");
+    let key_path = root.path().join("server.pem");
+    let report_path = root.path().join("report.json");
+    std::fs::write(&certificate_path, certificate.serialize_pem()?)?;
+    std::fs::write(&key_path, certificate.serialize_private_key_pem())?;
+    let config: ProductRelayDaemonConfigV1 = serde_json::from_value(serde_json::json!({
+        "bind_addr": "127.0.0.1:0",
+        "tls_cert_path": certificate_path,
+        "tls_key_path": key_path,
+        "relay_identity_key_path": root.path().join("unused-injected-relay-identity"),
+        "report_path": report_path,
+        "report_interval_ms": 10,
+        "run_for_ms": 30_000,
+        "max_connections": 8,
+        "max_sessions": 4,
+    }))?;
+    let stopping = Arc::new(AtomicBool::new(false));
+    let worker_stop = stopping.clone();
+    let worker = std::thread::spawn(move || {
+        run_product_relay_daemon_with_shutdown_v1(config, worker_stop, relay)
+    });
+    let result = (|| -> Result<()> {
+        let ready = Instant::now() + Duration::from_secs(5);
+        let address = loop {
+            if let Some(report) = std::fs::read(&report_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<ProductRelayDaemonReportV1>(&bytes).ok())
+            {
+                break report.listen_addr.parse::<SocketAddr>()?;
+            }
+            ensure!(
+                !worker.is_finished() && Instant::now() < ready,
+                "loopback Relay failed to bind"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        ensure!(address.ip().is_loopback());
+        let route_config = ProductRelayClientConfigV1 {
+            endpoint: format!("wss://localhost:{}/novovm", address.port()),
+            expected_relay_peer_id,
+            tls_trust: ProductRelayTlsTrustV1::ExplicitCa { certificate_path },
+            connect_timeout_ms: 4_000,
+            read_timeout_ms: 4_000,
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
             let pins = (domain.chain_id, domain.genesis, domain.protocol);
             let store = Arc::new(Mutex::new(RendezvousStoreV1::new(
                 [21; 32],
                 Instant::now() + Duration::from_secs(120),
             )?));
             let server = TlsScopeV1::new_continuous_v4(|| Ok(()))?;
-            let listener = TcpListener::bind("127.0.0.1:0").await?;
+
             let now = wall_ms()?;
             let route = IrohServiceEndpointV1 {
                 instance: [22; 32],
@@ -56,11 +113,22 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                 (reader, read(), directory, "read back"),
             ] {
                 let client = TlsScopeV1::new_continuous_v4(|| Ok(()))?;
+                let deadline = Instant::now() + Duration::from_secs(8);
+                let ((outgoing, outbound_relay, left), (incoming, inbound_relay, right)) =
+                    tokio::try_join!(
+                        client.open_native_relay(
+                            owner.clone(), vec![route_config.clone()], directory.public_key().to_vec(),
+                            server.endpoint_key(), true, RelayByteStreamControlV1::new(deadline, || Ok(()))?,
+                        ),
+                        server.open_native_relay(
+                            directory.clone(), vec![route_config.clone()], owner.public_key().to_vec(),
+                            client.endpoint_key(), false, RelayByteStreamControlV1::new(deadline, || Ok(()))?,
+                        )
+                    )?;
+                ensure!(outbound_relay == route_config.expected_relay_peer_id && inbound_relay == outbound_relay);
                 let send = async {
-                    let socket = TcpStream::connect(listener.local_addr()?).await?;
-                    let stream = client.connect(socket, server.endpoint_key()).await?;
                     exchange_on_carrier(
-                        stream.into(),
+                        outgoing.into(),
                         owner.clone(),
                         directory_pin.public_key().to_vec(),
                         pins,
@@ -75,25 +143,33 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                     .await
                 };
                 let receive = async {
-                    let (socket, _) = listener.accept().await?;
-                    let mut stream = CarrierStreamV1::from(
-                        server.accept(socket, Some(client.endpoint_key())).await?,
-                    );
+                    let mut stream = CarrierStreamV1::from(incoming);
                     ensure!(stream.read_frame().await? == DISCOVERY_ENTRY);
                     serve(stream, directory.clone(), pins, store.clone()).await
                 };
-                let (sent, received) = tokio::time::timeout(Duration::from_secs(8), async {
-                    tokio::join!(send, receive)
+                // A rejected pin can leave the other side waiting for Finished.
+                // Cancel its RPC immediately, without relying on a relay EOF.
+                let pair = tokio::time::timeout_at(deadline.into(), async {
+                    tokio::try_join!(send, receive)
                 })
                 .await?;
                 if expected == "wrong pin" {
-                    let error = sent.expect_err("TLS trust cannot replace the directory key");
-                    ensure!(format!("{error:#}").contains("discovery bound authentication"));
-                    ensure!(received.is_err());
+                    let error = pair.expect_err("TLS trust cannot replace the directory key");
+                    // Either endpoint may detect the mismatched transcript first.
+                    ensure!(
+                        error.chain().any(|cause| cause.to_string().contains(
+                            "bound transport context does not match the authenticated carrier and pinned identities"
+                        )),
+                        "wrong pin failure: {error:#}"
+                    );
+                    left.cancel();
+                    right.cancel();
+                    let _ = tokio::join!(left.wait_finished(deadline), right.wait_finished(deadline));
+                    ensure!(left.is_finished() && right.is_finished());
                     continue;
                 }
-                let result = sent?;
-                received?;
+                let (result, ()) = pair?;
+                tokio::try_join!(left.wait_finished(deadline), right.wait_finished(deadline))?;
                 ensure!(result.path_at_authentication.is_none());
                 if expected == "read back" {
                     assert_eq!(result.records, vec![signed.clone()]);
@@ -101,6 +177,12 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
             }
             Ok(())
         })
+    })();
+    stopping.store(true, Ordering::Release);
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("loopback relay panicked"))??;
+    result
 }
 
 #[test]
