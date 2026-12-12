@@ -21,7 +21,38 @@ pub(crate) fn record(key: &str, start: Instant) {
     VALUES
         .with_borrow_mut(|v| v[key] = serde_json::Value::from(start.elapsed().as_micros() as u64));
 }
+// Keep loaded handles only for this worker. Re-hash both files on every
+// dispatch, including verification and negative tests. Never cache decisions.
+struct Runtime {
+    dir: std::path::PathBuf,
+    crypto: AoemCrypto,
+    library: libloading::Library,
+}
+
+fn acquire<'a>(slot: &'a mut Option<Runtime>, dir: &Path) -> Result<&'a Runtime> {
+    let (library, checksum) = runtime_pins(dir)?;
+    ensure!(
+        library.canonicalize()? == library,
+        "unexpected AOEM library location"
+    );
+    if let Some(current) = slot.as_ref() {
+        ensure!(current.dir == dir, "changed runtime directory");
+        AoemCrypto::verify_library(&library, checksum)?;
+    } else {
+        let crypto = AoemCrypto::open(&library, checksum)?;
+        // The profile counters live in the same authenticated application library.
+        let library = unsafe { libloading::Library::new(library)? };
+        *slot = Some(Runtime {
+            dir: dir.to_owned(),
+            crypto,
+            library,
+        });
+    }
+    slot.as_ref().context("no authenticated runtime")
+}
+
 fn measure(
+    runtime: &mut Option<Runtime>,
     dir: &Path,
     amount: u128,
     session: &mut Option<(std::path::PathBuf, NovPaymentProofSession)>,
@@ -29,10 +60,10 @@ fn measure(
     VALUES.with_borrow_mut(|v| *v = serde_json::json!({}));
     let start = Instant::now();
     let dir = dir.canonicalize()?;
-    let crypto = runtime(&dir)?;
+    let Runtime {
+        crypto, library, ..
+    } = acquire(runtime, &dir)?;
     record("runtime_open_us", start);
-    // runtime() already checked the exact packaged library and canonical parameter digest.
-    let library = unsafe { libloading::Library::new(dir.join("libaoem_ffi.so"))? };
     let read =
         unsafe { library.get::<unsafe extern "C" fn(u32) -> u64>(b"aoem_k13_profile_v1\0")? };
     let init = Instant::now();
@@ -42,7 +73,7 @@ fn measure(
     let (bound, prover) = session.as_mut().context("no prover")?;
     ensure!(bound == &dir, "changed runtime directory");
     record("prover_session_us", init);
-    let out = export(&dir, amount, &crypto, prover)?;
+    let out = export(&dir, amount, crypto, prover)?;
     let keys = [
         "params_us",
         "vk_us",
@@ -100,6 +131,7 @@ fn measure(
 type Session = Option<(std::path::PathBuf, NovPaymentProofSession)>;
 
 fn verify_measured(
+    runtime: &mut Option<Runtime>,
     dir: &Path,
     bytes: &[u8],
     policy: &[u8],
@@ -110,8 +142,9 @@ fn verify_measured(
     let decoded = start.elapsed().as_micros() as u64;
     let dir = dir.canonicalize()?;
     let open = Instant::now();
-    let crypto = runtime(&dir)?;
-    let library = unsafe { libloading::Library::new(dir.join("libaoem_ffi.so"))? };
+    let Runtime {
+        crypto, library, ..
+    } = acquire(runtime, &dir)?;
     let read =
         unsafe { library.get::<unsafe extern "C" fn(u32) -> u64>(b"aoem_k13_profile_v1\0")? };
     let reset = unsafe { library.get::<unsafe extern "C" fn()>(b"aoem_k13_profile_reset_v1\0")? };
@@ -143,12 +176,13 @@ fn dispatch(job: Job) -> Result<()> {
             std::thread::Builder::new()
                 .stack_size(32 * 1024 * 1024)
                 .spawn(move || {
+                    let mut runtime = None;
                     let mut session = None;
                     let mut verifier = None;
                     for job in rx {
                         match job {
                             Job::Prove((dir, amount, reply)) => {
-                                let result = measure(&dir, amount, &mut session);
+                                let result = measure(&mut runtime, &dir, amount, &mut session);
                                 if result.is_err() {
                                     session = None;
                                 }
@@ -158,6 +192,7 @@ fn dispatch(job: Job) -> Result<()> {
                             }
                             Job::Verify(dir, bytes, policy, reply) => {
                                 let result = verify_measured(
+                                    &mut runtime,
                                     Path::new(&dir),
                                     &bytes,
                                     &policy,

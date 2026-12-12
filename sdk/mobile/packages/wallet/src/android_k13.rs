@@ -374,7 +374,13 @@ pub extern "system" fn Java_org_novovm_wallet_WalletSdk_exportK13OfflineCheck(
     }
 }
 
+#[cfg(not(feature="k13-android-profile"))]
 fn runtime(dir: &Path) -> Result<AoemCrypto> {
+    let (library, checksum) = runtime_pins(dir)?;
+    AoemCrypto::open(&library, checksum)
+}
+
+fn runtime_pins(dir: &Path) -> Result<(std::path::PathBuf, [u8; 32])> {
     let library = dir.join("libaoem_ffi.so");
     #[cfg(feature="k13-android-profile")]
     let checksum = bytes32(b"d390f78f60708aa66cf46b7b359462af9ab7c12911e6692694bebdba3ae6645c")?;
@@ -387,7 +393,7 @@ fn runtime(dir: &Path) -> Result<AoemCrypto> {
                 == bytes32(b"76ebe6b75b5281cb1dcc2eb04888968573758672b521522f62abedf6366bb876")?,
         "invalid parameters"
     );
-    AoemCrypto::open(&library, checksum)
+    Ok((library, checksum))
 }
 
 use novovm_sdk_mobile_ffi::jni::objects::JByteArray;

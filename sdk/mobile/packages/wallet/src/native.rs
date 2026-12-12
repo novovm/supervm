@@ -262,3 +262,5 @@ pub fn prove_private_payment_from_installed_state(
         column_bytes,
     )
 }
+
+pub mod certified_k13;

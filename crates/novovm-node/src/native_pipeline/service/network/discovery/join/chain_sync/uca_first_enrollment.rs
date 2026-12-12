@@ -413,6 +413,26 @@ impl InstalledUcaAuthority {
         self.read_receiving_position(&head, &nodes, receiving.receiving())
     }
 
+    /// Local lookup pinned to a wallet's independently authenticated spend parent.
+    pub fn resolve_receiving_at_parent(
+        &self,
+        number: &str,
+        parent: &novovm_protocol::private_nov::PrivateNovPublicInputsV1,
+    ) -> Result<ResolvedReceivingV2> {
+        let parsed: UcaReceivingNumberV2 = number.parse()?;
+        let (head, nodes) = self.current_economic_state()?;
+        ensure!(
+            self.domain == (parent.chain_id, parent.genesis)
+                && head.point.height == parent.anchor_height
+                && head.point.block_hash == parent.anchor_block_hash
+                && head.point.state_root == parent.anchor_state_root,
+            "UCA directory and NOV payment parent differ"
+        );
+        let record = self.read_receiving_position(&head, &nodes, parsed.receiving())?;
+        ensure!(record.number == number, "noncanonical NOV receiving number");
+        Ok(record)
+    }
+
     pub fn resolve_receiving_number(&self, number: &str) -> Result<ResolvedReceivingV2> {
         let number: UcaReceivingNumberV2 = number.parse()?;
         let (head, nodes) = self.current_economic_state()?;

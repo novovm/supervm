@@ -36,6 +36,12 @@ pub fn export_k13_offline_payment(
     ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
 ) -> Result<Vec<u8>> {
     prover.require_k13_prover()?;
+    NovPaymentProofSession::check_k13_wallet_shape(
+        payment.intent,
+        payment.one_time_public_key,
+        payment.witness,
+        payment.input,
+    )?;
     let approved = Zeroizing::new(
         payment
             .public
@@ -83,5 +89,82 @@ pub fn export_k13_offline_payment(
     .encode(max_bytes)?;
     #[cfg(all(target_os = "android", feature = "k13-android-profile", not(test)))]
     crate::android_k13::profile::record("encode_us", enc);
+    check_export_binding(&bytes, max_bytes, payment.fee, &signed)?;
     Ok(bytes)
+}
+
+/// Compare the actual encoded transaction to the pre-sign request. A match
+/// does not attest to the proof, signature, or the existence of funds.
+fn check_export_binding(
+    bytes: &[u8],
+    limit: usize,
+    fee: &PrivateNovFeePolicyV1,
+    expected: &[u8; 96],
+) -> Result<()> {
+    let tx = PrivateNovTransactionV1::decode(bytes, limit)?;
+    let auth = novovm_protocol::private_nov_k13::Authorization::decode(tx.proof)?;
+    let public = &tx.public;
+    let policy = fee.digest(public.chain_id, &public.genesis, &public.effect_contract)?;
+    anyhow::ensure!(
+        statement(public, &policy, auth.public_key)? == *expected,
+        "NOV K13 wire differs from approved statement"
+    );
+    Ok(())
+}
+
+#[cfg(all(test, feature = "k13-android-offline"))]
+#[test]
+#[ignore = "requires archived NOVOCHAT device exports"]
+fn check_device_export_binding() -> Result<()> {
+    use novovm_protocol::private_nov_k13::Authorization;
+    let root =
+        std::path::PathBuf::from(std::env::var_os("NOV_K13_EVIDENCE").expect("missing evidence"));
+    for device in ["PKL110-repeat", "R11st"] {
+        let dir = root.join(device);
+        let raw = std::fs::read(dir.join("halo2-k13.nvnpay"))?;
+        let policy = std::fs::read(dir.join("policy.bin"))?;
+        let (vault, rate_bps, round_up, minimum, maximum) = postcard::from_bytes(&policy)?;
+        let fee = PrivateNovFeePolicyV1 {
+            vault,
+            rate_bps,
+            round_up,
+            minimum,
+            maximum,
+        };
+        let n = raw.len();
+        let tx = PrivateNovTransactionV1::decode(&raw, n)?;
+        let p = &tx.public;
+        let auth = Authorization::decode(tx.proof)?;
+        let policy = fee.digest(p.chain_id, &p.genesis, &p.effect_contract)?;
+        let expected = statement(p, &policy, auth.public_key)?;
+        let check = |bytes: &[u8]| check_export_binding(bytes, n, &fee, &expected);
+        check(&raw)?;
+        for mutate in [
+            (|p: &mut PrivateNovPublicInputsV1| p.anchor_state_root[0] ^= 1)
+                as fn(&mut PrivateNovPublicInputsV1),
+            |p| p.anchor_block_hash[0] ^= 1,
+            |p| p.anchor_height ^= 1,
+            |p| p.nullifiers[0][0] ^= 1,
+            |p| p.outputs[0].note_commitment[0] ^= 1,
+            |p| p.outputs[1].note_commitment[0] ^= 1,
+            |p| p.outputs[2].note_commitment[0] ^= 1,
+            |p| p.effect_contract[0] ^= 1,
+        ] {
+            let mut altered = PrivateNovTransactionV1::decode(&raw, n)?;
+            mutate(&mut altered.public);
+            assert!(check(&altered.encode(n)?).is_err());
+        }
+        for field in tx
+            .recovery_ciphertexts
+            .iter()
+            .copied()
+            .chain([auth.public_key.as_slice()])
+        {
+            let offset = field.as_ptr() as usize - raw.as_ptr() as usize;
+            let mut altered = raw.clone();
+            altered[offset] ^= 1;
+            assert!(check(&altered).is_err());
+        }
+    }
+    Ok(())
 }

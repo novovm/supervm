@@ -104,6 +104,36 @@ impl NovPaymentProofSession {
         Ok(())
     }
 
+    /// Reject unrepresentable inputs before invoking the protected signer.
+    pub fn check_k13_wallet_shape(
+        intent: &AssetSpendIntentV3,
+        one_time_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        payment: &PrivateNovPaymentWitnessV1<'_>,
+        input: &NovWalletInputPath<'_>,
+    ) -> Result<()> {
+        ensure!(
+            intent.authority == AssetSpendAuthorityV3::Controller
+                && intent.payer.len() == 32
+                && intent.recipient.len() == 20
+                && novovm_protocol::uca_spend::spend_key_ref_v1(one_time_key)?
+                    != intent.spend_key_ref,
+            "unsupported NOV B2 wallet authority or address shape"
+        );
+        ensure!(
+            payment.consumed.len() == 1
+                && payment.produced.len() == 3
+                && payment.consumed[0].recovery_ciphertext.len() == 137,
+            "unsupported NOV B2 wallet proof shape"
+        );
+        let depth = input.state_path.iter().take_while(|b| b.is_some()).count();
+        ensure!(
+            depth <= usize::from(MAX_PATH_DEPTH)
+                && input.state_path[depth..].iter().all(Option::is_none),
+            "NOV B2 noncanonical or unsupported authenticated path"
+        );
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn prove_k13_offline(
         &mut self,
@@ -115,20 +145,7 @@ impl NovPaymentProofSession {
     ) -> Result<Vec<u8>> {
         self.require_k13_prover()?;
         let intent = approval.intent;
-        ensure!(
-            intent.authority == AssetSpendAuthorityV3::Controller
-                && intent.payer.len() == 32
-                && intent.recipient.len() == 20
-                && novovm_protocol::uca_spend::spend_key_ref_v1(approval.public_key)?
-                    != intent.spend_key_ref,
-            "unsupported NOV B2 wallet authority or address shape"
-        );
-        ensure!(
-            payment.consumed.len() == 1
-                && payment.produced.len() == 3
-                && payment.consumed[0].recovery_ciphertext.len() == 137,
-            "unsupported NOV B2 wallet proof shape"
-        );
+        Self::check_k13_wallet_shape(intent, approval.public_key, payment, input)?;
         fee.check_allocations(intent.amount, payment.fee_outputs)?;
         let _checked = Zeroizing::new(public.checked_private_signing_bytes(intent, payment)?);
         let fee_digest = fee.digest(public.chain_id, &public.genesis, &public.effect_contract)?;

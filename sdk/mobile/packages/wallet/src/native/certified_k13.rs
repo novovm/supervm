@@ -1,0 +1,169 @@
+//! Isolated export only. This module never prepares a network submission.
+use super::*;
+use anyhow::ensure;
+use novovm_exec::{nov_payment_proof::NovWalletInputPath, pq_signature::MldsaRuntime};
+use novovm_node::native_pipeline::service::network::InstalledUcaAuthority;
+use novovm_protocol::private_nov::PrivateNovNoteWitnessV1;
+use zeroize::Zeroize;
+
+/// Opaque: only the local directory and current controller checks can create it.
+pub struct CertifiedRecipientNote {
+    note: crate::PreparedPrivateNote,
+    parent: (u64, [u8; 32], u64, [u8; 32], [u8; 32]),
+}
+
+fn anchor(p: &PrivateNovPublicInputsV1) -> (u64, [u8; 32], u64, [u8; 32], [u8; 32]) {
+    (
+        p.chain_id,
+        p.genesis,
+        p.anchor_height,
+        p.anchor_block_hash,
+        p.anchor_state_root,
+    )
+}
+
+impl CertifiedRecipientNote {
+    pub fn witness(&self) -> PrivateNovNoteWitnessV1<'_> {
+        self.note.witness()
+    }
+}
+
+/// Only anchor fields are used before output construction. The signed viewing
+/// claim comes over a private channel. Never encrypt to an enrollment key.
+pub fn prepare_recipient(
+    directory: &InstalledUcaAuthority,
+    resolver: &mut InstalledNovRecipientState,
+    verifier: &MldsaRuntime,
+    parent: &PrivateNovPublicInputsV1,
+    number: &str,
+    recipient: &crate::SignedNovViewingKey<'_>,
+    amount: u128,
+) -> Result<CertifiedRecipientNote> {
+    let opening = directory.resolve_receiving_at_parent(number, parent)?;
+    let current = resolver.read_account(&opening.account)?;
+    ensure!(
+        current.chain_id == parent.chain_id
+            && current.genesis == parent.genesis
+            && current.height == parent.anchor_height
+            && current.state_root == parent.anchor_state_root,
+        "NOV controller and enrollment snapshots differ"
+    );
+    let expected = crate::ExpectedNovRecipientAuthority {
+        chain_id: current.chain_id,
+        genesis: &current.genesis,
+        account: &opening.account,
+        active: current.active,
+        authorization_epoch: current.authorization_epoch,
+        management_key_ref: current.management_key_ref,
+    };
+    let note = crate::prepare_private_note(verifier, &expected, recipient, amount)?;
+    Ok(CertifiedRecipientNote {
+        note,
+        parent: anchor(parent),
+    })
+}
+
+/// Independent local controller approval plus a distinct single-use signer.
+/// Neither a successful proof nor this local check is a network asset receipt.
+#[allow(clippy::too_many_arguments)]
+pub fn export_from_installed_state(
+    resolver: &mut InstalledNovRecipientState,
+    sessions: PrivatePaymentProofSessions<'_>,
+    verifier: &MldsaRuntime,
+    public: PrivateNovPublicInputsV1,
+    profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+    approval: &PrivateNovPaymentApproval<'_>,
+    recipient: &CertifiedRecipientNote,
+    witness: &LocalPrivateNovWitness<'_>,
+    one_time_public_key: &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+    sign: impl FnOnce(
+        &[u8; MLDSA65_PUBLIC_KEY_BYTES],
+        &'static [u8],
+        &[u8],
+    ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
+) -> Result<Vec<u8>> {
+    let (rules, activation) = profile;
+    let payment = witness.payment;
+    let selected = payment
+        .produced
+        .get(payment.recipient_index)
+        .context("missing NOV recipient")?;
+    ensure!(
+        anchor(&public) == recipient.parent
+            && selected.output == recipient.note.output
+            && selected.recovery_ciphertext == recipient.note.recovery_ciphertext,
+        "NOV recipient output or parent changed"
+    );
+    let paths = resolver.read_private_spend_proof_paths(
+        &public,
+        approval.intent,
+        payment.consumed,
+        rules,
+        activation,
+    )?;
+    let (_, fee) = rules.wallet_parameters(&public)?;
+    approval.verify_local(verifier, &public, fee, payment)?;
+    let [path] = paths.notes.as_slice() else {
+        anyhow::bail!("expected one certified input")
+    };
+    let seed = witness.viewing_key.protected_seed();
+    let input = NovWalletInputPath {
+        nullifier_seed: &seed,
+        state_path: path,
+    };
+    NovPaymentProofSession::check_k13_wallet_shape(
+        approval.intent,
+        one_time_public_key,
+        payment,
+        &input,
+    )?;
+    let spent = &payment.consumed[0];
+    let key = witness.viewing_key.nullifier_key(
+        public.chain_id,
+        &public.genesis,
+        &spent.opening.owner,
+    )?;
+    ensure!(
+        payment.input_nullifier_keys == [&*key],
+        "NOV nullifier key mismatch"
+    );
+    let mut recovered = crate::recover_private_note(
+        public.chain_id,
+        &public.genesis,
+        &spent.opening.owner,
+        witness.viewing_key,
+        &spent.output,
+        spent.recovery_ciphertext,
+    )?;
+    let matches = recovered.owner == spent.opening.owner
+        && recovered.amount == spent.opening.amount
+        && recovered.blinding == spent.opening.blinding
+        && recovered.nullifier_key_commitment == spent.opening.nullifier_key_commitment;
+    recovered.amount.zeroize();
+    recovered.blinding.zeroize();
+    recovered.nullifier_key_commitment.zeroize();
+    ensure!(matches, "NOV recovered input differs from approved opening");
+    let limit = PacketBudget::default().max_transaction_bytes;
+    let digest = public.digest()?;
+    let bytes = crate::export_k13_offline_payment(
+        sessions.prover,
+        crate::K13OfflinePayment {
+            public,
+            intent: approval.intent,
+            fee,
+            witness: payment,
+            input: &input,
+            one_time_public_key,
+        },
+        limit,
+        sign,
+    )?;
+    let tx = PrivateNovTransactionV1::decode(&bytes, limit)?;
+    ensure!(
+        tx.public.digest()? == digest,
+        "NOV exported payment changed"
+    );
+    sessions.verifier.verify_k13_offline(&tx, fee)?;
+    resolver.verify_private_spend_profile(&tx.public, rules, activation)?;
+    Ok(bytes)
+}
