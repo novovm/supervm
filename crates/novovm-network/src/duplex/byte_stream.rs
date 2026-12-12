@@ -656,13 +656,17 @@ fn now_ms() -> WorkResult<u64> {
         .try_into()
         .map_err(|_| Failure::protocol("relay byte-stream clock overflow"))
 }
-fn admitted(value: RelayForwardDispositionV1) -> bool {
-    matches!(
-        value,
-        RelayForwardDispositionV1::Forwarded
-            | RelayForwardDispositionV1::QueuedTargetOffline
-            | RelayForwardDispositionV1::QueuedBackpressure
-    )
+fn check_forward(flight: &Flight, value: RelayForwardDispositionV1) -> WorkResult<()> {
+    use RelayForwardDispositionV1::*;
+    match value {
+        Forwarded | QueuedBackpressure => Ok(()),
+        // A cold-start offer may precede the other endpoint's registration.
+        // Stream ciphertext, including FIN, belongs to the current session.
+        // An offline queue cannot confirm progress or train the send window.
+        QueuedTargetOffline if matches!(flight, Flight::Handshake) => Ok(()),
+        QueuedTargetOffline => Err(Failure::disconnected()),
+        _ => Err(Failure::protocol("relay byte-stream forward rejected")),
+    }
 }
 enum Flight {
     Handshake,
@@ -918,9 +922,10 @@ fn run_worker(
                         .ok_or(Failure::protocol(
                             "relay byte-stream unexpected forward result",
                         ))?;
-                if *accepted || !admitted(outcome.disposition) {
+                if *accepted {
                     return Err(Failure::protocol("relay byte-stream forward rejected"));
                 }
+                check_forward(matched, outcome.disposition)?;
                 if let Flight::Data { bytes, .. } = matched {
                     let mut state = shared.state();
                     let occupied = state.outbound_bytes;

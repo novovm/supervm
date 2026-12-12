@@ -1003,3 +1003,16 @@ async fn measured_forward_times_cover_verified_continuous_stream() {
         stats.total_forward_time / stats.accepted_frames as u32
     );
 }
+
+#[test]
+fn offline_registration_can_queue_a_handshake_but_never_confirm_stream_progress() {
+    use RelayForwardDispositionV1::*;
+    must(check_forward(&Flight::Handshake, QueuedTargetOffline));
+    for flight in [Flight::Data { end: 1, bytes: 1 }, Flight::Done] {
+        must(check_forward(&flight, Forwarded));
+        must(check_forward(&flight, QueuedBackpressure));
+        let failure = check_forward(&flight, QueuedTargetOffline).unwrap_err();
+        assert_eq!(failure.kind, Failure::disconnected().kind);
+        assert!(check_forward(&flight, RejectedStaleSourceSession).is_err());
+    }
+}
