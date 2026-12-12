@@ -45,6 +45,19 @@ fn verify() -> Result<()> {
                 == b"NOVOVM/NOV/B2/HALO2-K13/WALLET-UCA32-V2",
         "incorrect verifier build"
     );
+    // Exactly one chain per executable. Never select the domain from a packet.
+    let (chain, genesis) = match option_env!("NOV_K13_VERIFY_DOMAIN") {
+        None | Some("original") => (
+            91129655606029u64,
+            "f8396bae7c0150eef98ab2f1532057b706a5576b89c149c12561ef5d6b847ec6",
+        ),
+        Some("v14-lab-781") => (
+            781u64,
+            "a2077733e289050229a72ca174724af7a729bb86ba5dc0b3f77161eb6bb55091",
+        ),
+        _ => anyhow::bail!("unknown build domain"),
+    };
+    println!("pinned_chain={chain} pinned_genesis={genesis}");
     if dir == "--prepare-only" {
         println!("uca32_k13_vk_ready=true payment_verified=false");
         return Ok(());
@@ -93,14 +106,13 @@ fn verify() -> Result<()> {
     );
     let p = &tx.public;
     ensure!(
-        p.chain_id == 91129655606029
+        p.chain_id == chain
             && p.anchor_height > 0
             && p.genesis
-                == [
-                    0xf8, 0x39, 0x6b, 0xae, 0x7c, 0x01, 0x50, 0xee, 0xf9, 0x8a, 0xb2, 0xf1, 0x53,
-                    0x20, 0x57, 0xb7, 0x06, 0xa5, 0x57, 0x6b, 0x89, 0xc1, 0x49, 0xc1, 0x25, 0x61,
-                    0xef, 0x5d, 0x6b, 0x84, 0x7e, 0xc6
-                ],
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+                == genesis,
         "chain"
     );
     let expected = env::var("NOV_LOCAL_K13_PARENT_SHA256")?;

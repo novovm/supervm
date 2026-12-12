@@ -264,3 +264,4 @@ pub fn prove_private_payment_from_installed_state(
 }
 
 pub mod certified_k13;
+pub mod funding;

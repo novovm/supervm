@@ -49,6 +49,7 @@ pub fn prepare_recipient(
         current.chain_id == parent.chain_id
             && current.genesis == parent.genesis
             && current.height == parent.anchor_height
+            && current.block_hash == parent.anchor_block_hash
             && current.state_root == parent.anchor_state_root,
         "NOV controller and enrollment snapshots differ"
     );

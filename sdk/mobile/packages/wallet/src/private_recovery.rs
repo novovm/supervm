@@ -28,7 +28,7 @@ const INFO: &[u8] = b"novovm.nov.private-note-recovery.v1\0";
 const VIEW_KEY_DOMAIN: &[u8] = b"novovm.nov.private-view-key.v1\0";
 const NOTE_BYTES: usize = 1 + 32 + 16 + 32;
 const ENCAPSULATION_END: usize = HEADER.len() + 32;
-const RECOVERY_BYTES: usize = ENCAPSULATION_END + NOTE_BYTES + 16;
+pub(crate) const RECOVERY_BYTES: usize = ENCAPSULATION_END + NOTE_BYTES + 16;
 
 /// NOV wallet viewing seed. It decrypts recovery bodies and cannot authorize
 /// NOV spending. Persist it only through the user's protected wallet storage.
@@ -135,7 +135,7 @@ fn seal_note(
 pub struct PreparedPrivateNote {
     pub output: PrivateNovOutputV1,
     pub recovery_ciphertext: Vec<u8>,
-    opening: PrivateNovNoteOpeningV2,
+    pub(crate) opening: PrivateNovNoteOpeningV2,
 }
 
 impl PreparedPrivateNote {
