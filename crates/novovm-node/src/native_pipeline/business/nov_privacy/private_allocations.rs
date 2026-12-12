@@ -345,21 +345,44 @@ mod tests {
 
     #[test]
     fn contribution_opening_requires_exact_output_and_current_parent_authority() -> Result<()> {
+        use novovm_protocol::uca_spend::MLDSA65_PUBLIC_KEY_BYTES;
+        check_recipient_vector(&[7; MLDSA65_PUBLIC_KEY_BYTES], None)
+    }
+
+    #[test]
+    #[ignore = "requires the independently qualified AOEM test runtime"]
+    fn aoem_mldsa65_contribution_recipient() -> Result<()> {
+        use anyhow::Context;
+        use novovm_exec::AoemExecOpenOptions;
+
+        let path =
+            std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY").context("missing AOEM test runtime")?;
+        let runtime =
+            AoemExecFacade::open(std::path::Path::new(&path), AoemExecOpenOptions::default())?;
+        let verifier = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+        // The ephemeral test key signs a viewing claim only. Never read wallet
+        // custody material, close a period, sign an issuance or spend a note.
+        let key = verifier.generate_keypair()?;
+        check_recipient_vector(&key.public_key, Some((&verifier, &key.expanded_secret_key)))
+    }
+
+    fn check_recipient_vector(
+        controller: &[u8],
+        signing: Option<(&MldsaRuntime, &[u8])>,
+    ) -> Result<()> {
         use crate::native_pipeline::{
             business::uca_spend_state::{account_record_changes, AssetAccountAuthorityV2},
             state::tree::stage_state_update,
         };
-        use novovm_protocol::uca_spend::MLDSA65_PUBLIC_KEY_BYTES;
-        // Only the state lookup and opening stages. No verifier substitute,
-        // signed credential, authorized account or spendable note is created.
-        let controller = [7; MLDSA65_PUBLIC_KEY_BYTES];
+        // Reuse the structural opening and envelope vector. Neither this
+        // authority fixture nor envelope framing proves real decryption.
         let account = AccountId::Bytes32([8; 32]);
         let authority = AssetAccountAuthorityV2 {
             account: account.as_bytes().to_vec(),
             asset: 1,
             active: true,
             current_spend_epoch: 2,
-            management_key_ref: spend_key_ref_v1(&controller)?,
+            management_key_ref: spend_key_ref_v1(controller)?,
             recovery_key_ref: None,
         };
         let mut nodes = Nodes(BTreeMap::new());
@@ -405,11 +428,22 @@ mod tests {
             atoms: 10,
             output,
         };
+        let signature = signing
+            .map(|(runtime, secret)| -> Result<Vec<u8>> {
+                Ok(runtime.sign(
+                    controller,
+                    secret,
+                    &claim.signing_bytes()?,
+                    NOV_VIEWING_KEY_CONTEXT_V2,
+                )?)
+            })
+            .transpose()?
+            .unwrap_or_default();
         let recipient = ContributionRecipient {
             opened: &opened,
             claim: &claim,
-            controller_public_key: &controller,
-            signature: &[],
+            controller_public_key: controller,
+            signature: &signature,
         };
         recipient.check_opening(&day, &row)?;
         row.atoms += 1;
@@ -437,6 +471,7 @@ mod tests {
         .is_err());
         row.output.note_commitment[0] ^= 1;
         assert!(recipient.check_opening(&day, &row).is_err());
+        row.output = output;
         assert!(recipient.check_authority(&nodes, &day).is_err());
         for (active, epoch, key, valid) in [
             (true, 2, authority.management_key_ref, true),
@@ -458,6 +493,95 @@ mod tests {
             nodes.0.extend(st.nodes().clone());
             day.parent_root = st.root();
             assert_eq!(recipient.check_authority(&nodes, &day).is_ok(), valid);
+            if let Some((runtime, secret)) = signing {
+                let verify = |credential: &ContributionRecipient<'_>, row: &Allocation| {
+                    check_contribution_recipients(
+                        &nodes,
+                        runtime,
+                        &day,
+                        std::slice::from_ref(row),
+                        std::slice::from_ref(credential),
+                    )
+                    .map(|(digest, bodies)| {
+                        assert_eq!(bodies, vec![opened.item.recovery_ciphertext.as_slice()]);
+                        digest
+                    })
+                };
+                if !valid {
+                    assert!(verify(&recipient, &row).is_err());
+                    continue;
+                }
+                let expected = verify(&recipient, &row)?;
+                let wrong_context = runtime.sign(
+                    controller,
+                    secret,
+                    &claim.signing_bytes()?,
+                    b"NOV/test/other-context",
+                )?;
+                assert!(verify(
+                    &ContributionRecipient {
+                        signature: &wrong_context,
+                        ..recipient
+                    },
+                    &row
+                )
+                .is_err());
+                let mut signature_error = signature.clone();
+                signature_error[0] ^= 1;
+                assert!(verify(
+                    &ContributionRecipient {
+                        signature: &signature_error,
+                        ..recipient
+                    },
+                    &row
+                )
+                .is_err());
+                let other = NovViewingKeyClaimV2 {
+                    viewing_public_key: [10; 32],
+                    ..claim
+                };
+                assert!(verify(
+                    &ContributionRecipient {
+                        claim: &other,
+                        ..recipient
+                    },
+                    &row
+                )
+                .is_err());
+                let other_signature = runtime.sign(
+                    controller,
+                    secret,
+                    &other.signing_bytes()?,
+                    NOV_VIEWING_KEY_CONTEXT_V2,
+                )?;
+                let alternate = ContributionRecipient {
+                    claim: &other,
+                    signature: &other_signature,
+                    ..recipient
+                };
+                assert_ne!(verify(&alternate, &row)?, expected);
+                let re_signed = runtime.sign(
+                    controller,
+                    secret,
+                    &claim.signing_bytes()?,
+                    NOV_VIEWING_KEY_CONTEXT_V2,
+                )?;
+                assert_eq!(
+                    verify(
+                        &ContributionRecipient {
+                            signature: &re_signed,
+                            ..recipient
+                        },
+                        &row
+                    )?,
+                    expected
+                );
+                let redirected = Allocation {
+                    beneficiary: [2; 32],
+                    ..row
+                };
+                assert_ne!(verify(&recipient, &redirected)?, expected);
+            }
         }
         Ok(())
     }
