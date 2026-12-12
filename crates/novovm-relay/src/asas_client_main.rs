@@ -70,10 +70,15 @@ fn run() -> Result<()> {
         println!("{}", serde_json::to_string(&receipt)?);
         return Ok(());
     }
-    tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
-        .block_on(serve_client(&config))
+        .build()?;
+    let result = runtime.block_on(serve_client(&config));
+    // A remote close can leave Tokio's blocking stdin reader waiting for
+    // Acode, which itself waits for this process to exit before reconnecting.
+    // The connection owner has finished and closed the endpoint at this point.
+    runtime.shutdown_background();
+    result
 }
 fn main() {
     let result = run();

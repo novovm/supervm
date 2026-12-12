@@ -43,8 +43,12 @@ export class Application {
       for (const [name, engine] of Object.entries(this.engines)) {
         if (!engine?.controls) continue;
         try {
-          if (engine.offered) health.engines[name]!.models = await engine.offered();
-          const metadata = !engine.offered && engine.controls.snapshot ? engine.controls.snapshot() : await engine.controls();
+          // A reconnect can display the previous catalog while the provider
+          // refreshes. Explicit selection and task admission still await live controls.
+          const display = name === 'claude' && engine.offered && input?.subscribeChanges === 1 &&
+            input.claudeSelection === undefined ? engine.controls.snapshot?.() : undefined;
+          if (engine.offered) health.engines[name]!.models = display ? Object.keys(display.models) : await engine.offered();
+          const metadata = display ?? (!engine.offered && engine.controls.snapshot ? engine.controls.snapshot() : await engine.controls());
           // The provider catalog used for actual turns owns the control list.
           // Enrichment from app-server is optional and can refresh independently.
           const admission = await engine.admissionControls?.();

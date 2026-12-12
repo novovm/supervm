@@ -356,13 +356,17 @@ fn direct_hint(path: &Path) -> Option<SocketAddr> {
 }
 
 fn remember_direct(config: &ClientConfigV1, device: &[u8], addr: SocketAddr) {
-    use std::io::Write;
     let Some(path) = direct_hint_path(config, device) else {
         return;
     };
     if direct_hint(&path) == Some(addr) {
         return;
     }
+    save_hint(path, addr.to_string().as_bytes());
+}
+
+fn save_hint(path: PathBuf, bytes: &[u8]) {
+    use std::io::Write;
     let tmp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -372,7 +376,7 @@ fn remember_direct(config: &ClientConfigV1, device: &[u8], addr: SocketAddr) {
         eprintln!("ASAS direct hint unavailable");
         return;
     };
-    let written = write!(file, "{addr}");
+    let written = file.write_all(bytes);
     drop(file);
     if written.and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
         let _ = std::fs::remove_file(tmp);
@@ -453,10 +457,34 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             || Ok(()),
             move |scope| {
                 Box::pin(async move {
-                    let record = discovery
-                        .lookup(scope, &identity, &config.server_key)
-                        .await
-                        .context(ClientFailureStage::Discovery)?;
+                    use novovm_network::discovery_control::{decode_node_locator_v1, encode_node_locator_v1};
+                    // A signed locator is only a short-lived route hint. Never cache
+                    // login, device grants or transport state. Consume once so a
+                    // failed connection returns to discovery on the next attempt.
+                    let hint = direct_hint_path(&config, identity.public_key())
+                        .map(|path| path.with_extension("locator"));
+                    let prior = hint.as_ref().and_then(|path| {
+                        use std::io::Read;
+                        let mut bytes = Vec::new();
+                        let file = std::fs::File::open(path).ok()?;
+                        file.take(MAX_WIRE_BYTES as u64).read_to_end(&mut bytes).ok()?;
+                        std::fs::remove_file(path).ok()?;
+                        let record = decode_node_locator_v1(&bytes, &config.server_key,
+                            discovery.pins(), wall_ms().ok()?, &identity).ok()?;
+                        discovery.validate_service_routes(&record).ok()?;
+                        Some(record)
+                    });
+                    let record = if let Some(record) = prior {
+                        eprintln!("route-ms signed-cache={}", started.elapsed().as_millis());
+                        record
+                    } else {
+                        let record = discovery.lookup(scope, &identity, &config.server_key)
+                            .await.context(ClientFailureStage::Discovery)?;
+                        if let (Some(path), Ok(bytes)) = (hint, encode_node_locator_v1(&record, discovery.pins())) {
+                            save_hint(path, &bytes);
+                        }
+                        record
+                    };
                     ensure!(
                         wall_ms()? < record.expires_at_ms,
                         "ASAS locator expired before connection"

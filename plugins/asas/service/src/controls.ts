@@ -17,7 +17,10 @@ export function cachedControls(load: () => Promise<EngineControls>): ControlProv
       if (changed) get.onChange?.();
       return cached;
     }).catch(() => {
-      cached = { version: 1, models: {} }; expires = Date.now() + 15000; return cached;
+      const previous = cached;
+      cached = { version: 1, models: {} }; expires = Date.now() + 15000;
+      if (previous && JSON.stringify(previous) !== JSON.stringify(cached)) get.onChange?.();
+      return cached;
     }).finally(() => { pending = undefined; });
   };
   return Object.assign(get, { snapshot: () => {

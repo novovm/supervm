@@ -817,3 +817,29 @@ test('Claude catalog discovery and selection respect provider models and project
     assert.equal(calls,1);
   } finally { await app.close(); await rm(dir,{recursive:true,force:true}); }
 });
+
+test('subscribed Claude reconnect uses last catalog during refresh, selection still waits for current controls', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-reconnect-'));
+  const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: ['a'.repeat(64)] };
+  const initial: EngineControls = { version: 1, models: { old: { efforts: ['high'], permissionModes: ['default'] } } };
+  let resolveFresh!: (value: EngineControls) => void;
+  const fresh = new Promise<EngineControls>(resolve => { resolveFresh = resolve; });
+  let calls = 0, updates = 0;
+  const controls = cachedControls(async () => ++calls === 1 ? initial : fresh);
+  const app = await Application.open(root, [peer], { claude: { models: [], controls,
+    offered: async () => Object.keys((await controls()).models), confirm: async () => assert.fail('removed model'), run: async () => {} } });
+  try {
+    await controls();
+    controls.onChange = () => { updates++; };
+    const now = Date.now();
+    t.mock.method(Date, 'now', () => now + 61000);
+    const reply = await app.dispatch('B', 'capabilities', {subscribeChanges:1}) as any;
+    assert.deepEqual(reply.engines.claude.models, ['old']);
+    const selection = app.dispatch('B','capabilities',{subscribeChanges:1,claudeSelection:{
+      model:'old',projectId:peer.projects[0],sessionId:randomUUID()}});
+    resolveFresh({version:1,models:{new:initial.models.old}});
+    await assert.rejects(selection,/unauthorized selection/);
+    assert.equal(updates,1);
+    assert.equal(calls,2);
+  } finally { await app.close(); await rm(root,{recursive:true,force:true}); }
+});
