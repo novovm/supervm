@@ -1000,6 +1000,7 @@ where
         store,
         None,
         None,
+        None,
         lookup_delay,
         delay_observer,
     )
@@ -1047,6 +1048,19 @@ pub async fn serve_locator_phase_v1(
     verifier: &dyn crate::product_overlay::TransportVerifier,
     uca_authority: Option<&UcaLocatorAuthorityV2>,
 ) -> Result<(Vec<u8>, BoundSecureChannelV1)> {
+    serve_locator_phase_until_v1(stream, channel, store, domain, verifier, uca_authority, None).await
+}
+
+/// During authenticated lane cleanup only CLOSE is admissible after the deadline.
+pub async fn serve_locator_phase_until_v1(
+    stream: &mut CarrierStreamV1<'_>,
+    channel: BoundSecureChannelV1,
+    store: Arc<Mutex<RendezvousStoreV1>>,
+    domain: (u64, [u8; 32], [u8; 32]),
+    verifier: &dyn crate::product_overlay::TransportVerifier,
+    uca_authority: Option<&UcaLocatorAuthorityV2>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(Vec<u8>, BoundSecureChannelV1)> {
     channel.verify_transport_binding(&stream.binding()?)?;
     let owner = channel.remote_identity_public_key().to_vec();
     serve_finished_rpc(
@@ -1056,6 +1070,7 @@ pub async fn serve_locator_phase_v1(
         store,
         Some((domain, verifier)),
         uca_authority,
+        deadline,
         None,
         &mut |_| Ok(()),
     )
@@ -1077,6 +1092,7 @@ async fn serve_finished_rpc<D>(
         &dyn crate::product_overlay::TransportVerifier,
     )>,
     uca_authority: Option<&UcaLocatorAuthorityV2>,
+    deadline: Option<tokio::time::Instant>,
     mut lookup_delay: Option<Duration>,
     delay_observer: &mut D,
 ) -> Result<(Vec<u8>, BoundSecureChannelV1)>
@@ -1092,6 +1108,10 @@ where
     let mut sampled_observer = false;
     for sequence in (1 + offset)..=(MAX_REQUESTS + offset) {
         let request = receive(stream, &mut channel, sequence, REQUEST).await?;
+        ensure!(
+            request.kind == CLOSE || deadline.is_none_or(|d| tokio::time::Instant::now() < d),
+            "locator request after service deadline"
+        );
         let mut locator = None;
         let uca_address = matches!(
             request.kind,

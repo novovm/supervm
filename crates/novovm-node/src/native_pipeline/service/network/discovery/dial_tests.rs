@@ -150,7 +150,7 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                 (reader, read(), directory, "peer"),
             ] {
                 let client = TlsScopeV1::new_continuous_v4(|| Ok(()))?;
-                let deadline = Instant::now() + Duration::from_secs(8);
+                let deadline = Instant::now() + Duration::from_secs(if expected == "driver" { 20 } else { 8 });
                 let dial = async {
                     let args = RelayByteStreamControlV1::new(deadline, || Ok(()))?;
                     if matches!(expected, "peer" | "driver" | "continue") {
@@ -230,7 +230,7 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                             }
                             let (rpc, found) = begin_locator_exchange(
                                 &mut a, channel, reader, pins, &exchange,
-                                vec![publisher.public_key().to_vec()], &|_| {},
+                                vec![publisher.public_key().to_vec()], None, &|_| {},
                             ).await?;
                             ensure!(found.records == vec![signed.clone(), uca.clone()]);
                             let channel = rpc.close_locator_phase_v1().await?;
@@ -302,22 +302,28 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                                 pins, true, ingress.clone(), finality.clone());
                             let ready = std::cell::Cell::new(false);
                             let resume = tokio::sync::Notify::new();
+                            let retired = std::cell::Cell::new(false);
                             let response = async {
                                 if expected == "peer" {
                                     return TlsPhase::run(inbound, rx, directory, &caller_key,
                                         pins, false, ingress.clone(), finality.clone()).await;
                                 }
                                 let channel = authenticate_structured_bound_session_observed(
-                                    &mut inbound, directory, caller_key, false,
+                                    &mut inbound, directory, caller_key.clone(), false,
                                     &mut HandshakeReplayCacheV1::new(8), &mut |_, _| Ok(()),
                                 ).await?;
                                 // The client is waiting for the directory selector reply.
                                 // Do not allow that reply until native traffic gets through.
                                 ready.set(true);
                                 resume.notified().await;
+                                // Delay the selector beyond the unchanged 8s RPC deadline.
+                                // The first round must close cleanly without a proof lookup.
+                                tokio::time::sleep(Duration::from_millis(8300)).await;
                                 phase().exchange(&mut inbound, channel, directory, pins, false,
-                                    ingress.clone(), finality.clone(), |_| {}).await?;
-                                std::future::pending::<Result<()>>().await
+                                    ingress.clone(), finality.clone(), tokio::time::Instant::now() + Duration::from_secs(8), |_| {}).await?;
+                                retired.set(true);
+                                TlsPhase::run(inbound, rx, directory, &caller_key,
+                                    pins, false, ingress.clone(), finality.clone()).await
                             };
                             tokio::pin!(request, response);
                             let mut proof = None;
@@ -330,7 +336,10 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                                 }
                                 // Hold the actual finality lookup pending while the
                                 // same pumps transport a second native frame.
-                                if let Some(read) = &proof { ensure!(read.locator_authority); }
+                                if let Some(read) = &proof {
+                                    ensure!(read.locator_authority);
+                                    ensure!(expected != "driver" || retired.get());
+                                }
                                 if (during_rpc && ready.get()) || proof.is_some() {
                                     if !sent { sent = ea.try_send(0, &next)?; }
                                     let poll = eb.poll(wall_ms()?, Instant::now(), 1)?;

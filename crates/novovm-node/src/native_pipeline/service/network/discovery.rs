@@ -909,14 +909,33 @@ impl TlsPhase {
                     eprintln!("tls_directory role={role} elapsed_ms={} stage={stage}", started.elapsed().as_millis());
                 }
             };
-            let (_, check) = tokio::time::timeout(Duration::from_secs(8),
-                phase.exchange(&mut stream, channel, identity, pins, initiator, reader.clone(), finality.clone(), mark)
-            ).await.with_context(|| {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            let exchange = phase.exchange(
+                &mut stream, channel, identity, pins, initiator, reader.clone(), finality.clone(),
+                deadline, mark,
+            );
+            tokio::pin!(exchange);
+            let result = tokio::time::timeout_at(deadline, &mut exchange).await;
+            if tokio::time::Instant::now() >= deadline || result.is_err() {
                 let stage = last.lock().map(|v| *v).unwrap_or("unknown");
-                format!("TLS directory {role} expired during {stage}")
-            })??;
-            mark("closed");
-            if let Some(check) = check { check.await?; }
+                eprintln!("TLS directory {role} expired during {stage}");
+                // Never restart on a partial ciphertext or reuse a stale response.
+                // Finish the outstanding frame and authenticated CLOSE only. No
+                // proof job from this round may enter recovery, even on timer races.
+                match result {
+                    Ok(done) => drop(done?),
+                    Err(_) => {
+                        let cleanup = deadline + LOCATOR_PUBLICATION_INTERVAL / 2;
+                        drop(tokio::time::timeout_at(cleanup, &mut exchange).await
+                            .context("TLS directory did not resynchronize at CLOSE")??);
+                    }
+                }
+                mark("expired round retired");
+            } else {
+                let (_, check) = result??;
+                mark("closed");
+                if let Some(check) = check { check.await?; }
+            }
             if initiator { tokio::time::sleep(LOCATOR_PUBLICATION_INTERVAL / 2).await; }
         }
     }
@@ -930,6 +949,7 @@ impl TlsPhase {
         initiator: bool,
         reader: query_carrier::Ingress,
         finality: tokio::sync::watch::Receiver<Option<relay::CertifiedHead>>,
+        deadline: tokio::time::Instant,
         mark: impl Fn(&'static str),
     ) -> Result<(BoundSecureChannelV1, Option<Job<'static>>)> {
         if !initiator {
@@ -940,8 +960,8 @@ impl TlsPhase {
             mark("select");
             select(stream, &mut channel, pins, Some(instance)).await?;
             mark("serve RPC");
-            let (_, channel) = novovm_network::discovery_control::serve_locator_phase_v1(
-                stream, channel, self.store, pins, identity, Some(authority.as_ref()),
+            let (_, channel) = novovm_network::discovery_control::serve_locator_phase_until_v1(
+                stream, channel, self.store, pins, identity, Some(authority.as_ref()), Some(deadline),
             ).await?;
             return Ok((channel, None));
         }
@@ -958,20 +978,22 @@ impl TlsPhase {
             ensure!(keys.len() == 1, "ambiguous TLS peer lookup");
         }
         let (mut rpc, records) = begin_locator_exchange(
-            stream, channel, identity, pins, &targets, Vec::new(), &mark,
+            stream, channel, identity, pins, &targets, Vec::new(), Some(deadline), &mark,
         ).await?;
-        let hints = if recovery.observe_enabled() && rpc.can_read_uca_locator_v2() {
+        let active = || tokio::time::Instant::now() < deadline;
+        let hints = if active() && recovery.observe_enabled() && rpc.can_read_uca_locator_v2() {
             mark("observation sample");
-            read_observation(&mut rpc, identity, pins).await?
+            read_observation(&mut rpc, identity, pins, Some(deadline)).await?
         } else {
             LookupResult::default()
         };
-        if let Some((address, publication)) = self.publication.filter(|_| trusted_seed) {
+        if let Some((address, publication)) = self.publication.filter(|_| active() && trusted_seed) {
             let ttl = publication.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
             if ttl > 0 && rpc.can_read_uca_locator_v2() {
                 mark("publish");
                 rpc.put_uca_locator_v2(address, publication.sequence, ttl as u32, publication.bytes).await?;
-                if self.share_udp {
+                if active() && self.share_udp {
+                    mark("share UDP");
                     rpc.share_udp_lease_v1(address, publication.sequence).await?;
                 }
             }
@@ -995,10 +1017,11 @@ async fn read_observation(
     client: &mut DiscoveryClient<'_, '_>,
     identity: &TransportIdentity,
     pins: Pins,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<LookupResult> {
     let mut found = LookupResult::default();
     let hint = client.sample_observation_provider_v1().await?;
-    if let Some((address, key)) = hint {
+    if let Some((address, key)) = hint.filter(|_| deadline.is_none_or(|d| tokio::time::Instant::now() < d)) {
         // A referral is only a hint. Verify the signed UCA record
         // and recheck the device at the current finalized head.
         let requested = wall_ms()?;
@@ -1033,6 +1056,7 @@ async fn begin_locator_exchange<'a, 'scope>(
     pins: Pins,
     exchange: &Exchange,
     lookups: Vec<Vec<u8>>,
+    deadline: Option<tokio::time::Instant>,
     stage: impl Fn(&'static str),
 ) -> Result<(DiscoveryClient<'a, 'scope>, LookupResult)> {
     stage("domain selection");
@@ -1081,7 +1105,7 @@ async fn begin_locator_exchange<'a, 'scope>(
     if let Exchange::RecoveryReader(targets) = exchange {
         stage("UCA recovery lookup");
         for &(address, ref key) in targets {
-            if !client.can_read_uca_locator_v2() {
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) || !client.can_read_uca_locator_v2() {
                 break;
             }
             if let Some(wire) = client.get_uca_locator_v2(address, key).await? {
@@ -1134,7 +1158,7 @@ async fn exchange_on_carrier(
     .await
     .context("discovery bound authentication")?;
     let (mut client, mut found) = begin_locator_exchange(
-        &mut stream, channel, &identity, pins, &exchange, lookups, |name| stage(name),
+        &mut stream, channel, &identity, pins, &exchange, lookups, None, |name| stage(name),
     ).await?;
     match exchange {
         Exchange::Publisher(LocalLocators {
@@ -1197,7 +1221,7 @@ async fn exchange_on_carrier(
         }
         Exchange::ObservationReader => {
             stage("UDP observation provider referral");
-            match read_observation(&mut client, &identity, pins).await {
+            match read_observation(&mut client, &identity, pins, None).await {
                 Err(e) if e.is::<PublicReadReferralUnsupported>() => return Ok(found),
                 result => {
                     let hint = result?;
