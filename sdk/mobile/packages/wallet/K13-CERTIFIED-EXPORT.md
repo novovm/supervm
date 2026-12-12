@@ -23,6 +23,8 @@ private spend context for the reviewed payment. The independent one-time
 signer signs the V2 statement. Do not substitute enrollment, chat, identity
 or ordinary transfer signatures. Do not send private witness data to C.
 
+## Historical five-slot verification only
+
 Build android/verify-uca32.rs as a separate Windows binary with the same
 Wallet and protocol features plus zkvm-executor feature k13-uca32. Pass
 the pinned Windows AOEM DLL, pinned IPA parameters and either --prepare-only
@@ -81,3 +83,32 @@ and fee policy before admission. Reject any missing result. Test forced proof
 success against minting, theft, revoked keys, redirection and double spend
 with zero committed writes. Recovery, respending, atomic consensus commit
 and restart replay remain unqualified. No fixed privileged signer fallback.
+
+## Certified six-slot research verifier
+
+Build the same source in a separate Windows host with the feature
+six-research-verifier forwarding zkvm-executor/k13-uca32-six-research.
+Keep zkvm-executor/k13-uca32 enabled, use novovm-wallet with native-client
+and k13-uca32-six-research, and add serde_json 1 and novovm-node with
+iroh-transport. Resolve all NOV dependencies from the same checkout and
+use the workspace vendor patches for netdev, netwatch and simple-dns.
+Select the chain at compile time with NOV_K13_VERIFY_DOMAIN. A different
+chain requires a separately reviewed build. No runtime suite fallback.
+
+Invoke verify-uca32-six.exe DLL PARAMS DIRECTORY on the independent host.
+Only halo2-k13.nvnpay comes from DIRECTORY. Set these trusted local inputs
+outside the incoming packet directory before starting the verifier.
+
+- NOV_LOCAL_K13_PROFILE and NOV_LOCAL_K13_PROFILE_SHA256 identify the
+  installed profile and its independently approved SHA-256.
+- NOV_LOCAL_K13_STATE_DIR points to the isolated certified native state.
+- NOV_LOCAL_K13_DIRECT_FEE points to the DirectNovFeePolicy JSON.
+- NOV_LOCAL_K13_ACTIVATION points to the existing BusinessActivationConfig
+  JSON with approved private payment rules. No activation is performed.
+
+Use absolute paths. The old policy and parent digest overrides are ignored.
+The reader refreshes the certified tip before reading the packet and after
+proof verification. Both observations must agree. This is an offline check,
+not a lock on future state. Timing excludes state reads and negative cases.
+Passing --prepare-only instead of DIRECTORY never checks an account, a
+chain approval or a payment.

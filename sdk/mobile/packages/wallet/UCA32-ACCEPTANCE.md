@@ -107,3 +107,9 @@ E 交付的 NOVOCHAT-Wallet-k13-Six-Slot-Diagnostic-QA.apk SHA-256 为 f4d285228
 6. AOEM 179d1b8a 静态检查 APK 181，宿主未检出六槽出证语义和结果标识。7ec30dd7 八槽空布局 8085 行、107 见证列、17 固定列、362 门多项式；未进入手机。E 已收到 existing.patch 与 guard.patch，实际使用须以新 APK 和设备回读为准。
 
 本地日志位于工作区上级目录。uca-existing.log 8/8，archive-wallet-six.log 5/5，existing-node-regression.log 9/9，existing-vk-ready.log 仅制钥准备。WSL 证据 D:/nov-k13-uca32/rep4-research/unsigned-host.log 3/3。以上均未使用真实用户密钥，未验收已登录账户恢复正例、三输出出证、交易验真或多机提交。
+
+## PKL110 钱包页 182 与独立认证状态读取
+
+- E 隔离 APK 182，SHA-256 acd590aa15e061f9a917d58950f27b2c6d4a7ce9da022a1d89a283d9a6ebbf5e。C 核对签名、无 INTERNET、覆盖安装及 base.apk 回读。钱包页点击检查返回 QA_IDENTITY_MISSING 和 CHAIN_BINDING_MISSING。未读取现役。apk182-audit.log 显示 AAR、库及参数匹配，宿主仍缺两个出证标识。禁止用此包作真实签名验收。
+- C 六槽独立验真器开发构建 SHA-256 1df73d7309102f67c4123476becf771dc38c588a0fab6701e53e74336b92144a。certified-vk.log 仅准备 VK，certified-missing-profile.log 缺 NOV_LOCAL_K13_PROFILE 时拒绝。未取得合法隔离链输入、真实三输出包或验真成绩。
+- bfbbb87c 首张票据预演回读、归档和状态专项 first-note-regression.log 10/10。61024605 和 891d5b39 的 Rep4 主机核验在 WSL 五槽及六槽分别 5/5，无签发回环，不代表多机主动安全或真实资产准入。AOEM 88a5aa7d 为约束测试，未切换随包库。
