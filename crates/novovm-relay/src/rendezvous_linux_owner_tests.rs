@@ -72,6 +72,7 @@ async fn linux_owner_child() -> Result<()> {
     assert!(open_component(config.clone(), true, None).is_err());
     assert!(open_component(config.clone(), true, Some(serde_json::json!({}))).is_err());
     let native = NativeListenerConfig {
+        return_paths: Vec::new(),
         version: 1,
         listen: "127.0.0.1:0".parse()?,
         advertised: "127.0.0.1:0".parse()?,

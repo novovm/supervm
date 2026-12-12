@@ -231,6 +231,8 @@ pub struct NativeEndpoint {
     turn: usize,
     open: Option<OpenAdmission>,
     configured: Option<ConfiguredAdmission>,
+    // Local owner hints only. Never learned from unauthenticated packets.
+    return_paths: Option<(Vec<SocketAddr>, Instant)>,
     wire_budget: Option<NativeWireBudget>,
     traffic_started: bool,
     endpoint_observer: bool,
@@ -435,6 +437,7 @@ impl NativeEndpoint {
             turn: 0,
             open: None,
             configured: None,
+            return_paths: None,
             wire_budget: None,
             traffic_started: false,
             endpoint_observer: false,
@@ -502,6 +505,7 @@ impl NativeEndpoint {
             turn: 0,
             open: None,
             configured: None,
+            return_paths: None,
             wire_budget: None,
             traffic_started: false,
             endpoint_observer: false,
@@ -627,6 +631,7 @@ impl NativeEndpoint {
                 reconnect_v1: false,
                 route_learning_v1: false,
             }),
+            return_paths: None,
             wire_budget: None,
             traffic_started: false,
             endpoint_observer: false,
@@ -795,6 +800,7 @@ impl NativeEndpoint {
             turn: 0,
             open: None,
             configured: None,
+            return_paths: None,
             wire_budget: None,
             traffic_started: false,
             endpoint_observer: false,
@@ -1003,6 +1009,10 @@ impl NativeEndpoint {
             .insert(crate::endpoint_observation::ENDPOINT_OBSERVATION_STREAM);
         self.endpoint_observer = true;
         Ok(())
+    }
+
+    pub(crate) fn set_return_paths(&mut self, paths: Vec<SocketAddr>) {
+        self.return_paths = (!paths.is_empty()).then(|| (paths, Instant::now()));
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
@@ -1239,6 +1249,22 @@ impl NativeEndpoint {
         );
         self.traffic_started = true;
         let mut result = NativePoll::default();
+        // Refresh the outbound firewall mapping on the very same socket.
+        // No response, peer allocation, liveness credit or application payload.
+        if let Some((paths, due)) = &mut self.return_paths {
+            if now >= *due {
+                *due = now + Duration::from_secs(15);
+                for &addr in paths.iter() {
+                    let _ = super::wire_budget::try_send_datagram(
+                        self.io.as_ref(),
+                        b"NVRPATH1",
+                        NativeRoute::Udp(addr),
+                        now,
+                        self.wire_budget.as_mut(),
+                    );
+                }
+            }
+        }
         self.expire_reconnects(now);
         self.continuation.expire(now);
         self.admit_waiting_clients(now)?;
@@ -1304,6 +1330,9 @@ impl NativeEndpoint {
                 ReceivedDatagram::Borrowed(..) => &wire[..length],
                 ReceivedDatagram::Owned(bytes, _) => bytes.as_slice(),
             };
+            if bytes == b"NVRPATH1" && matches!(source, NativeRoute::Udp(_)) {
+                continue;
+            }
             if bytes.starts_with(handshake_continuation::MAGIC) {
                 let recovery_peer = self.recovery_peer_for_source(source);
                 if let Some(peer) = recovery_peer {

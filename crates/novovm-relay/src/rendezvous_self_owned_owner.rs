@@ -453,6 +453,8 @@ impl TlsListenerConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeListenerConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_paths: Vec<SocketAddr>,
     pub version: u8,
     pub listen: SocketAddr,
     pub advertised: SocketAddr,
@@ -475,6 +477,14 @@ impl NativeListenerConfig {
                 && !matches!(self.listen.ip(), IpAddr::V4(ip) if ip.is_broadcast())
                 && !matches!(self.listen, SocketAddr::V6(a) if a.scope_id() != 0 || a.flowinfo() != 0),
             "native listener address bounds"
+        );
+        ensure!(
+            self.return_paths.iter().all(|addr| self.listen.is_ipv6()
+                && addr.is_ipv6()
+                && addr.port() >= 1024
+                && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(*addr))
+                && self.return_paths.windows(2).all(|pair| pair[0] < pair[1]),
+            "expected sorted unique public IPv6 return paths"
         );
         // Zero requests the actual bound port, just as the existing TLS owner.
         let mut address = self.advertised;
@@ -1176,7 +1186,8 @@ impl Owner {
                 )
             });
             let selected = match with_application {
-                Some(Ok(listener)) => {
+                Some(Ok(mut listener)) => {
+                    listener.set_return_paths(settings.return_paths.clone())?;
                     if let Some(port) = port {
                         let _ = port.set(listener.route().address);
                     }
@@ -1824,8 +1835,27 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0.root);
         }
     }
+    #[test]
+    fn native_return_paths_are_public_local_policy_only() {
+        let mut cfg = settings();
+        assert!(cfg.validate().is_ok());
+        assert!(serde_json::to_value(&cfg).unwrap().get("return_paths").is_none());
+        cfg.return_paths = vec!["[2606:4700::1]:50000".parse().unwrap()];
+        assert!(cfg.validate().is_err());
+        cfg.listen = "[::]:0".parse().unwrap();
+        cfg.advertised = "[2606:4700::2]:50000".parse().unwrap();
+        assert!(cfg.validate().is_ok());
+        cfg.return_paths.push(cfg.return_paths[0]);
+        assert!(cfg.validate().is_err());
+        for addr in ["[::1]:50000", "[fd00::1]:50000", "[2606:4700::1]:53", "127.0.0.1:50000"] {
+            cfg.return_paths = vec![addr.parse().unwrap()];
+            assert!(cfg.validate().is_err());
+        }
+    }
+
     fn settings() -> NativeListenerConfig {
         NativeListenerConfig {
+            return_paths: Vec::new(),
             version: 1,
             listen: "127.0.0.1:0".parse().unwrap(),
             advertised: "127.0.0.1:0".parse().unwrap(),

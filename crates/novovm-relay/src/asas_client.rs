@@ -492,7 +492,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     eprintln!("route-ms verified-record={}", started.elapsed().as_millis());
                     let native = novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)?;
                     // Use only the signed native endpoint, never infer UDP addresses from a carrier.
-                    if let Some(addr) = native.map(|route| route.address) {
+                    if let Some(addr) = native.map(|route| route.address).filter(|addr| Some(*addr) != cached) {
                         eprintln!("route-ms native-probe={}", started.elapsed().as_millis());
                         if let Some(mut client) = ClientOwnerV1::try_discovered_native(&config, &identity, addr).await? {
                             ensure!(wall_ms()? < record.expires_at_ms, "ASAS locator expired before native login");
@@ -623,7 +623,7 @@ impl ClientOwnerV1<'static> {
             config,
             identity.clone(),
             route,
-            Duration::from_secs(10),
+            Duration::from_secs(if config.carrier_fallback { 2 } else { 10 }),
         )
         .await
         {
@@ -650,7 +650,19 @@ impl ClientOwnerV1<'static> {
             bind.is_ipv4() == address.is_ipv4(),
             "native discovery bind family differs"
         );
-        let socket = UdpSocket::bind(bind).map_err(|error| native_io_error(error.into()))?;
+        // Preserve explicit bindings. A matching port lets the listener owner
+        // open a return path before an ephemeral client has sent its first offer.
+        let socket = if bind.port() == 0
+            && address.is_ipv6()
+            && address.port() >= 1024
+            && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(address)
+        {
+            UdpSocket::bind(SocketAddr::new(bind.ip(), address.port()))
+                .or_else(|_| UdpSocket::bind(bind))
+        } else {
+            UdpSocket::bind(bind)
+        }
+        .map_err(|error| native_io_error(error.into()))?;
         socket.set_nonblocking(true)?;
         let readiness = tokio::net::UdpSocket::from_std(socket.try_clone()?)?;
         let endpoint = NativeEndpoint::connect_clients(

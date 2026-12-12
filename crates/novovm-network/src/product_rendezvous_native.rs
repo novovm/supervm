@@ -431,6 +431,20 @@ pub struct NativeMailboxListenerV7 {
     )>,
 }
 impl NativeMailboxListenerV7 {
+    /// Optional locally provisioned public destinations for stateful IPv6 edges.
+    /// Not a peer allowlist. The original handshake and grants remain mandatory.
+    pub fn set_return_paths(&mut self, paths: Vec<SocketAddr>) -> Result<()> {
+        ensure!(
+            paths.iter().all(|addr| self.bound_address.is_ipv6()
+                && addr.is_ipv6()
+                && addr.port() >= 1024
+                && crate::endpoint_observation::is_public_observed_endpoint_v2(*addr)),
+            "invalid native return path"
+        );
+        self.link.set_return_paths(paths);
+        Ok(())
+    }
+
     /// The caller advertises its actually reachable address. Binding does not
     /// establish NAT reachability. The explicit capacity is local owner policy,
     /// independent of the number of clients served over the listener's lifetime.
