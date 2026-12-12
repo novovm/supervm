@@ -112,6 +112,7 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                 (reader, read(), publisher, "wrong pin"),
                 (reader, read(), directory, "wrong client"),
                 (reader, read(), directory, "read back"),
+                (reader, read(), directory, "continue"),
             ] {
                 let client = TlsScopeV1::new_continuous_v4(|| Ok(()))?;
                 let deadline = Instant::now() + Duration::from_secs(8);
@@ -149,6 +150,90 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                 .err()
                 .context("directory displaced the active carrier")?;
                 ensure!(conflict.to_string().contains("reserved business carrier"));
+                if expected == "continue" {
+                    tokio::time::timeout_at(deadline.into(), async {
+                        let mut a = CarrierStreamV1::from(outgoing);
+                        let mut b = CarrierStreamV1::from(incoming);
+                        let open = async {
+                            let mut channel = authenticate_structured_bound_session_observed(
+                                &mut a, reader, directory.public_key().to_vec(), true,
+                                &mut HandshakeReplayCacheV1::new(8), &mut |_, _| Ok(()),
+                            ).await?;
+                            let session = channel.session_id();
+                            let instance = select(&mut a, &mut channel, pins, None).await?;
+                            let mut rpc = DiscoveryClient::from_authenticated_node_locators_v1(
+                                &mut a, channel, instance,
+                            )?;
+                            let record = rpc.get_node_locator_v1(publisher.public_key()).await?
+                                .context("missing signed locator")?;
+                            let found = decode_node_locator_v1(
+                                &record.ciphertext, publisher.public_key(), pins, wall_ms()?, reader,
+                            )?;
+                            ensure!(found == signed);
+                            let channel = rpc.close_locator_phase_v1().await?;
+                            ensure!(channel.session_id() == session);
+                            Ok::<_, anyhow::Error>(channel)
+                        };
+                        let accept = async {
+                            let mut channel = authenticate_structured_bound_session_observed(
+                                &mut b, directory, reader.public_key().to_vec(), false,
+                                &mut HandshakeReplayCacheV1::new(8), &mut |_, _| Ok(()),
+                            ).await?;
+                            let instance = store.lock().unwrap().instance();
+                            select(&mut b, &mut channel, pins, Some(instance)).await?;
+                            novovm_network::discovery_control::serve_locator_phase_v1(
+                                &mut b, channel, store.clone(), pins, directory, None,
+                            ).await
+                        };
+                        let (mut ac, (caller, mut bc)) = tokio::try_join!(open, accept)?;
+                        ensure!(caller == reader.public_key());
+                        ensure!(ac.session_id() == bc.session_id());
+                        tokio::try_join!(
+                            select_chain_service(&mut a, &mut ac, TLS_CONTINUITY_SELECTOR, pins, true),
+                            select_chain_service(&mut b, &mut bc, TLS_CONTINUITY_SELECTOR, pins, false)
+                        )?;
+                        use novovm_network::bound_session::confirm_object_continuity_v1;
+                        tokio::try_join!(
+                            confirm_object_continuity_v1(&mut a, &ac, [0;16], [0;16]),
+                            confirm_object_continuity_v1(&mut b, &bc, [0;16], [0;16])
+                        )?;
+                        let session = ac.session_id();
+                        let (mut ea, mut pa) = NativeCarrierPump::attach_continuous_v7(
+                            &mut a, ac, NativeChannel::carrier_streams(),
+                        )?;
+                        let (mut eb, mut pb) = NativeCarrierPump::attach_continuous_v7(
+                            &mut b, bc, NativeChannel::carrier_streams(),
+                        )?;
+                        ensure!(ea.session_id(0) == Some(session) && eb.session_id(0) == Some(session));
+                        // The original pumps must carry encrypted native data after CLOSED.
+                        let lane = NativeChannel::carrier_streams()[0];
+                        let frame = Frame::new(Kind::Data, session, lane, 1, 0, 0, vec![37; 512]);
+                        let send = async {
+                            while !ea.try_send(0, &frame)? {
+                                pa.progress().await?;
+                            }
+                            Ok::<_, anyhow::Error>(())
+                        };
+                        let receive = async {
+                            loop {
+                                let poll = eb.poll(wall_ms()?, Instant::now(), 1)?;
+                                ensure!(poll.rejected_datagrams == 0 && poll.receive_errors == 0);
+                                if let Some(data) = poll.frames.first() {
+                                    ensure!(data.peer() == 0 && data.frame() == &frame);
+                                    return Ok::<_, anyhow::Error>(());
+                                }
+                                pb.progress().await?;
+                            }
+                        };
+                        tokio::try_join!(send, receive)?;
+                        Ok::<_, anyhow::Error>(())
+                    }).await??;
+                    left.cancel();
+                    right.cancel();
+                    let _ = tokio::join!(left.wait_finished(deadline), right.wait_finished(deadline));
+                    ensure!(left.is_finished() && right.is_finished());
+                    continue;
+                }
                 let send = async {
                     exchange_on_carrier(
                         outgoing.into(),

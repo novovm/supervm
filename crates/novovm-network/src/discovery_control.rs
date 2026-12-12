@@ -852,13 +852,27 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
         self.failed = false;
         Ok(reply.kind == ACKED)
     }
-    pub async fn close(mut self) -> Result<()> {
+    async fn close_rpc(&mut self) -> Result<()> {
         let reply = self.request(CLOSE, [0; 32], 0, 0, Vec::new()).await?;
         ensure!(
             reply.kind == CLOSED && reply.is_empty(),
             "invalid discovery close"
         );
+        Ok(())
+    }
+    pub async fn close(mut self) -> Result<()> {
+        self.close_rpc().await?;
         self.stream.finish().await.map_err(service_io_failure)
+    }
+
+    /// End a mutually selected public locator phase before native pump adoption.
+    /// Both owners must agree to continue. Failure consumes the channel, and
+    /// private mailbox sessions always retain terminal CLOSE semantics.
+    pub async fn close_locator_phase_v1(mut self) -> Result<BoundSecureChannelV1> {
+        ensure!(self.node_locators, "not a node locator session");
+        self.close_rpc().await?;
+        self.channel.verify_transport_binding(&self.stream.binding()?)?;
+        Ok(self.channel)
     }
 }
 
@@ -957,7 +971,7 @@ where
         ),
     )
     .await??;
-    serve_finished_rpc(
+    let (owner, _) = serve_finished_rpc(
         stream,
         channel,
         owner,
@@ -967,7 +981,9 @@ where
         lookup_delay,
         delay_observer,
     )
-    .await
+    .await?;
+    stream.finish().await.map_err(service_io_failure)?;
+    Ok(owner)
 }
 
 /// Same framed RPC/store/budgets, after native authentication and explicit
@@ -992,6 +1008,23 @@ pub async fn serve_authenticated_node_locators_with_uca_v2(
     verifier: &dyn crate::product_overlay::TransportVerifier,
     uca_authority: Option<&UcaLocatorAuthorityV2>,
 ) -> Result<Vec<u8>> {
+    let (owner, _) =
+        serve_locator_phase_v1(stream, channel, store, domain, verifier, uca_authority).await?;
+    stream.finish().await.map_err(service_io_failure)?;
+    Ok(owner)
+}
+
+/// Companion to DiscoveryClient::close_locator_phase_v1. No stream FIN here.
+/// Return the original channel with its advanced replay state only after
+/// authenticating CLOSE and successfully writing CLOSED.
+pub async fn serve_locator_phase_v1(
+    stream: &mut CarrierStreamV1<'_>,
+    channel: BoundSecureChannelV1,
+    store: Arc<Mutex<RendezvousStoreV1>>,
+    domain: (u64, [u8; 32], [u8; 32]),
+    verifier: &dyn crate::product_overlay::TransportVerifier,
+    uca_authority: Option<&UcaLocatorAuthorityV2>,
+) -> Result<(Vec<u8>, BoundSecureChannelV1)> {
     channel.verify_transport_binding(&stream.binding()?)?;
     let owner = channel.remote_identity_public_key().to_vec();
     serve_finished_rpc(
@@ -1024,7 +1057,7 @@ async fn serve_finished_rpc<D>(
     uca_authority: Option<&UcaLocatorAuthorityV2>,
     mut lookup_delay: Option<Duration>,
     delay_observer: &mut D,
-) -> Result<Vec<u8>>
+) -> Result<(Vec<u8>, BoundSecureChannelV1)>
 where
     D: FnMut(DiscoveryLookupDelayStage) -> Result<()> + Send + ?Sized,
 {
@@ -1362,8 +1395,7 @@ where
         ensure!(response.kind != REJECTED, "invalid discovery request");
         sent?;
         if response.kind == CLOSED {
-            stream.finish().await.map_err(service_io_failure)?;
-            return Ok(owner);
+            return Ok((owner, channel));
         }
     }
     anyhow::bail!("discovery request budget exhausted")

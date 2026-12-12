@@ -15,7 +15,7 @@ use anyhow::Result;
 use novovm_network::product_service_lease::request_mailbox_multiplex_v6;
 
 pub use novovm_network::{
-    discovery_control::{DiscoveryClient, PublicReadReferralUnsupported},
+    discovery_control::{serve_locator_phase_v1, DiscoveryClient, PublicReadReferralUnsupported},
     novorudp::endpoint::{
         ConfiguredUdpObservationsV1, NativeRecoveryAuthorityV1, NativeRecoveryLocatorV1,
         ObservedUdpAddressV1,
