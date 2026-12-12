@@ -380,40 +380,6 @@ fn remember_direct(config: &ClientConfigV1, device: &[u8], addr: SocketAddr) {
     }
 }
 
-fn native_candidates(
-    native: Option<novovm_network::product_service_lease::NativeMailboxEndpointV7>,
-    record: &novovm_network::product_directory::PeerSignedRelayRecordV1,
-) -> Result<Vec<SocketAddr>> {
-    let mut addresses = Vec::new();
-    if let Some(route) = native {
-        // A multihomed peer can publish its LAN address and a directly
-        // routed shared-network interface in the same signed locator.
-        // Probe the native port only on a matching local shared route.
-        if let Some(carrier) =
-            novovm_network::product_service_lease::NativeCarrierMailboxEndpointV8::from_record(
-                record,
-            )?
-        {
-            for endpoint in carrier.iroh.address.direct {
-                let shared = |ip| matches!(ip, std::net::IpAddr::V4(v) if v.octets()[0] == 100 && (64..128).contains(&v.octets()[1]));
-                if shared(endpoint.ip())
-                    && endpoint.ip() != route.address.ip()
-                    && UdpSocket::bind("0.0.0.0:0")
-                        .and_then(|s| {
-                            s.connect(endpoint)?;
-                            s.local_addr()
-                        })
-                        .is_ok_and(|a| shared(a.ip()))
-                {
-                    addresses.push(SocketAddr::new(endpoint.ip(), route.address.port()));
-                }
-            }
-        }
-        addresses.push(route.address);
-    }
-    Ok(addresses)
-}
-
 /// Only create the discovery owner after the last authenticated route is unavailable.
 pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     config.validate().context(ClientFailureStage::Profile)?;
@@ -470,14 +436,18 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         "ASAS locator expired before connection"
                     );
                     let native = novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)?;
-                    for addr in native_candidates(native, &record)? {
-                        ensure!(wall_ms()? < record.expires_at_ms, "ASAS locator expired before native handshake");
-                        let Some(mut client) = ClientOwnerV1::try_discovered_native(&config, &identity, addr).await? else { continue };
-                        ensure!(wall_ms()? < record.expires_at_ms, "ASAS locator expired before native login");
-                        eprintln!("ASAS B transport selected: native-udp");
-                        if let Some(uca) = &config.uca { client.login(&config, uca, &identity).await?; remember_direct(&config, identity.public_key(), addr); }
-                        // Once authenticated, a failed login/request is terminal; never replay on the carrier.
-                        return client.serve_stdio().await;
+                    // Use only the signed native endpoint, never infer UDP addresses from a carrier.
+                    if let Some(addr) = native.map(|route| route.address) {
+                        if let Some(mut client) = ClientOwnerV1::try_discovered_native(&config, &identity, addr).await? {
+                            ensure!(wall_ms()? < record.expires_at_ms, "ASAS locator expired before native login");
+                            eprintln!("ASAS B transport selected: native-udp");
+                            if let Some(uca) = &config.uca {
+                                client.login(&config, uca, &identity).await?;
+                                remember_direct(&config, identity.public_key(), addr);
+                            }
+                            // Login or IPC failure must never replay on a carrier.
+                            return client.serve_stdio().await;
+                        }
                     }
                     let address = carrier_fallback_route(&config, &record)?;
                     let mut stream: CarrierStreamV1<'_> = scope
