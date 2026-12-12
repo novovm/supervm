@@ -382,6 +382,7 @@ enum RelayOfflineMessageV1 {
 }
 
 struct RelayOfflineQueueItemV1 {
+    drained: Option<tokio::sync::oneshot::Sender<()>>,
     source_peer_id: String,
     target_peer_id: String,
     received_at_ms: u64,
@@ -710,6 +711,17 @@ impl ProductRelaySessionManagerV1 {
         envelope: SecureNovoRudpEnvelopeV1,
         now_ms: u64,
     ) -> RelayForwardOutcomeV1 {
+        self.forward_with_drain_v1(admission, envelope, now_ms, None)
+            .await
+    }
+
+    pub(crate) async fn forward_with_drain_v1(
+        &self,
+        admission: RelayIngressAdmissionV1,
+        envelope: SecureNovoRudpEnvelopeV1,
+        now_ms: u64,
+        wait: Option<&mut Option<tokio::sync::oneshot::Receiver<()>>>,
+    ) -> RelayForwardOutcomeV1 {
         let source_peer_id = admission.source_peer_id.clone();
         let wire_bytes = admission.wire_bytes;
         let target_peer_id = envelope.recipient_peer_id.clone();
@@ -833,7 +845,8 @@ impl ProductRelaySessionManagerV1 {
                     Arc::clone(&target.active_queue_accounting),
                 )
             });
-        match target_session {
+        let live = delivery.1.is_some();
+        let outcome = match target_session {
             Some((_target_session_id, sender, target_accounting))
                 if !state.offline_queues.contains_key(&target_peer_id) =>
             {
@@ -920,7 +933,24 @@ impl ProductRelaySessionManagerV1 {
                 },
                 now_ms,
             ),
+        };
+        // Still under the manager lock. Only a successful enqueue can
+        // install a waiter on this exact tail item. Deposits and the active
+        // fast path allocate no channel. Removal without drain cancels it.
+        if live && outcome.disposition == RelayForwardDispositionV1::QueuedBackpressure {
+            if let Some(wait) = wait {
+                let (notify, rx) = tokio::sync::oneshot::channel();
+                *wait = Some(rx);
+                if let Some(item) = state
+                    .offline_queues
+                    .get_mut(&target_peer_id)
+                    .and_then(|q| q.back_mut())
+                {
+                    item.drained = Some(notify);
+                }
+            }
         }
+        outcome
     }
 
     pub async fn forward_peer_handshake(
@@ -1865,6 +1895,7 @@ impl RelayOfflineQueueItemV1 {
             received_at_ms,
             active_accounted_bytes,
             offline_accounted_bytes,
+            drained: None,
             message: RelayOfflineMessageV1::Data(delivery),
         }
     }
@@ -1883,6 +1914,7 @@ impl RelayOfflineQueueItemV1 {
             received_at_ms,
             active_accounted_bytes,
             offline_accounted_bytes,
+            drained: None,
             message: RelayOfflineMessageV1::Control(delivery),
         }
     }
@@ -2023,6 +2055,7 @@ fn drain_offline_queue_into_session_v1(
                 received_at_ms,
                 active_accounted_bytes,
                 offline_accounted_bytes,
+                drained: notify,
                 message,
             } = item;
             let pushed = match message {
@@ -2052,6 +2085,9 @@ fn drain_offline_queue_into_session_v1(
                         offline_accounted_bytes,
                     );
                     drained = drained.saturating_add(1);
+                    if let Some(notify) = notify {
+                        let _ = notify.send(());
+                    }
                 }
                 Err(message) => {
                     remaining_queue.push_back(RelayOfflineQueueItemV1 {
@@ -2060,6 +2096,7 @@ fn drain_offline_queue_into_session_v1(
                         received_at_ms,
                         active_accounted_bytes,
                         offline_accounted_bytes,
+                        drained: notify,
                         message,
                     });
                     remaining_queue.append(&mut queued);
@@ -4300,6 +4337,76 @@ mod tests {
                 .unwrap(),
             receiver.into_channel(),
         )
+    }
+
+    #[tokio::test]
+    async fn live_backpressure_defers_credit_until_drain_and_cancels_on_replacement() {
+        let relay = TransportIdentity::from_bytes(&[66; 32]);
+        let a = TransportIdentity::from_bytes(&[67; 32]);
+        let b = TransportIdentity::from_bytes(&[68; 32]);
+        let manager = ProductRelaySessionManagerV1::new(ProductRelayRuntimeConfigV1 {
+            session_queue_capacity: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let (ra, mut ia) = manager
+            .register_authenticated_session(authenticate_to_relay(&a, &relay, 1000), 1000)
+            .await
+            .unwrap();
+        let (rb, mut ib) = manager
+            .register_authenticated_session(authenticate_to_relay(&b, &relay, 1000), 1000)
+            .await
+            .unwrap();
+        let (mut tx, _) = live_pair(&manager, &a, &b, &ra, &rb, &mut ia, &mut ib, 1010).await;
+
+        use tokio::sync::oneshot::error::TryRecvError;
+        for i in 1..=3 {
+            let packet = tx.seal_novorudp_frame(&frame(i)).unwrap();
+            let wire = encode_message_v2(&ProductRelayWireMessageV1::Data(packet.clone())).unwrap();
+            let admission = manager
+                .admit_authenticated_wire_v1(&ra.peer_id, ra.session_id, wire.len(), 1020 + i)
+                .await
+                .unwrap();
+            let mut wait = None;
+            let result = manager
+                .forward_with_drain_v1(admission, packet, 1020 + i, Some(&mut wait))
+                .await;
+            if i == 1 {
+                assert_eq!(result.disposition, RelayForwardDispositionV1::Forwarded);
+                assert!(wait.is_none());
+                continue;
+            }
+            assert_eq!(
+                result.disposition,
+                RelayForwardDispositionV1::QueuedBackpressure
+            );
+            let mut wait = wait.unwrap();
+            assert_eq!(wait.try_recv(), Err(TryRecvError::Empty));
+            if i == 2 {
+                assert_eq!(
+                    manager
+                        .drain_queued_for_session(&rb.peer_id, rb.session_id, 1022)
+                        .await,
+                    0
+                );
+                assert_eq!(wait.try_recv(), Err(TryRecvError::Empty));
+                ib.try_recv().unwrap();
+                assert_eq!(
+                    manager
+                        .drain_queued_for_session(&rb.peer_id, rb.session_id, 1022)
+                        .await,
+                    1
+                );
+                assert_eq!(wait.try_recv(), Ok(()));
+            } else {
+                let (_, mut new_inbox) = manager
+                    .register_authenticated_session(authenticate_to_relay(&b, &relay, 1030), 1030)
+                    .await
+                    .unwrap();
+                assert_eq!(wait.try_recv(), Err(TryRecvError::Closed));
+                assert!(new_inbox.try_recv().is_err());
+            }
+        }
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ const MAX_REPLY_COUNT: usize = PRODUCT_RELAY_CLIENT_FORWARD_OUTCOME_PENDING_EVEN
 const MAX_REPLY_BYTES: usize = PRODUCT_RELAY_MAX_WIRE_MESSAGE_BYTES_V1;
 
 struct Reply {
+    drain: Option<tokio::sync::oneshot::Receiver<()>>,
     opcode: u8,
     payload: Vec<u8>,
     deadline: Instant,
@@ -38,6 +39,7 @@ impl Replies {
         // Charge the retained allocation, not the serializer's spare capacity.
         let payload = payload.into_boxed_slice().into_vec();
         self.queued.push_back(Reply {
+            drain: None,
             opcode,
             payload,
             deadline,
@@ -86,6 +88,23 @@ impl Replies {
     }
 
     fn start(&mut self, pump: &mut RelayServerPumpV1) -> Result<bool> {
+        // Preserve reply order without parking the duplex socket owner.
+        // A drain is a relay admission, never an end-to-end acknowledgement.
+        if let Some(rx) = self
+            .queued
+            .front_mut()
+            .and_then(|reply| reply.drain.as_mut())
+        {
+            let waker = pump.read_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            match std::future::Future::poll(std::pin::Pin::new(rx), &mut cx) {
+                std::task::Poll::Pending => return Ok(false),
+                std::task::Poll::Ready(Err(_)) => {
+                    bail!("live relay queue retired before admission")
+                }
+                std::task::Poll::Ready(Ok(())) => {}
+            }
+        }
         let Some(reply) = self.take_next()? else {
             return Ok(false);
         };
@@ -273,13 +292,20 @@ fn dispatch(
             drop(bytes);
             match message {
                 ProductRelayWireMessageV1::Data(envelope) => {
-                    let outcome = runtime.block_on(manager.forward_opaque_admitted_v1(
+                    let mut drain = None;
+                    let outcome = runtime.block_on(manager.forward_with_drain_v1(
                         admission,
                         envelope,
                         now_ms_v1(),
+                        Some(&mut drain),
                     ));
                     let disposition = outcome.disposition;
                     replies.wire(ProductRelayWireMessageV1::ForwardOutcome(outcome), deadline)?;
+                    replies
+                        .queued
+                        .back_mut()
+                        .context("missing relay response")?
+                        .drain = drain;
                     if relay_forward_disposition_requires_close_v1(disposition) {
                         return Ok(Incoming::Rejected(disposition));
                     }
