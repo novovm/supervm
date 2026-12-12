@@ -57,6 +57,26 @@ export async function readClaudeControls(stream: Pick<Query, 'supportedModels' |
   return EngineControls.parse({ ...result, catalog });
 }
 
+// Share only provider metadata within the existing controls snapshot.
+// Every request still checks the peer/project and gets its own session acknowledgement.
+export function modelSettingsForCatalog(controls: ControlProvider, probe: typeof confirmClaudeSelection) {
+  const epochs = new WeakMap<EngineControls, Map<string, ReturnType<typeof probe>>>();
+  return async (...args: Parameters<typeof probe>) => {
+    const catalog = await controls();
+    const [, , model, effort, ultra] = args;
+    if (!Object.hasOwn(catalog.models, model)) throw Error('Claude model no longer offered');
+    const key = JSON.stringify([model, effort, !!ultra]);
+    let entries = epochs.get(catalog);
+    if (!entries) epochs.set(catalog, entries = new Map());
+    const hit = entries.get(key);
+    if (hit) return hit;
+    const pending = probe(...args);
+    entries.set(key, pending);
+    try { return await pending; }
+    catch (error) { entries.delete(key); throw error; }
+  };
+}
+
 export async function discoverClaudeControls(directory: string, models: string[] | undefined, executable?: string): Promise<EngineControls> {
   const { query } = await import('@anthropic-ai/claude-agent-sdk');
   const cwd = path.join(directory, 'isolated', 'capabilities'); await mkdir(cwd, { recursive: true, mode: 0o700 });

@@ -5,13 +5,34 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { cachedControls, readClaudeControls, readCodexControls, isolatedClaudeOptions } from '../controls';
+import { modelSettingsForCatalog, cachedControls, readClaudeControls, readCodexControls, isolatedClaudeOptions } from '../controls';
 import { claudeTaskControls, claudeEngine } from '../claude';
 import { Application } from '../application';
 import { TaskInput, EngineControls, CLAUDE_ATTACHMENT_BYTES } from '../protocol';
 import { nativeLifecyclePrefix, projectLifecycleHooks } from '../claude-native-hooks';
 import { SubagentEvents } from '../claude-subagents';
 import { modelHookPrefix, nativeModelHooks, readModelHooks, takeSkillModelHookUpdate } from '../claude-model-hooks';
+
+test('Claude settings probes share only the same catalog and options, retrying failures', async () => {
+  const snapshot = () => EngineControls.parse({version:1, models:{one:{efforts:['high'],permissionModes:[]}}});
+  let controls = snapshot(), calls = 0;
+  const read = modelSettingsForCatalog(async () => controls, async (_dir, _exe, model, effort, ultra) => {
+    calls++;
+    if (ultra) throw Error('unavailable');
+    return {model, resolvedModel:model, effort:effort ?? null};
+  });
+  const same = () => read('.', undefined, 'one');
+  await Promise.all([same(), same()]);
+  await same();
+  assert.equal(calls, 1);
+  await read('.', undefined, 'one', 'high');
+  for (let i=0; i<2; i++) await assert.rejects(read('.', undefined, 'one', undefined, true), /unavailable/);
+  assert.equal(calls, 4);
+  controls = snapshot();
+  await same();
+  assert.equal(calls, 5);
+  await assert.rejects(read('.', undefined, 'missing'), /no longer offered/);
+});
 
 const input = (): TaskInput => ({ id: randomUUID(), sessionId: randomUUID(), projectId: 'a'.repeat(64),
   engine: 'claude', model: 'fixture', mode: 'develop', prompt: 'Protocol fixture, no model inference' });

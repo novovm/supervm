@@ -5,7 +5,7 @@ import { CodexProfile } from './codex/process';
 import { claudeEngine } from './claude';
 import { codexEngine } from './codex/engine';
 import type { Engines } from './broker';
-import { cachedControls, confirmClaudeSelection, discoverClaudeControls, readCodexControls } from './controls';
+import { cachedControls, modelSettingsForCatalog, confirmClaudeSelection, discoverClaudeControls, readCodexControls } from './controls';
 import { discoverCodexMetadata } from './codex/metadata';
 
 const models = z.array(z.string().min(1).max(200)).min(1).max(100);
@@ -32,9 +32,10 @@ export function enginesFor(config: z.infer<typeof Configuration>): Engines {
     !config.peers.some(peer => peer.id === device.peerId))) throw Error('Acode allowance requires an existing authenticated peer');
   if (claude) {
     const controls = cachedControls(() => discoverClaudeControls(config.directory, claude.models, claude.executable));
+    const resolveSettings = modelSettingsForCatalog(controls, confirmClaudeSelection);
     engines.claude = { allowance: config.acodeAllowance, models: claude.models ?? [], run: claudeEngine(config.directory, claude.executable), controls,
       offered: async () => Object.keys((await controls()).models),
-      confirm: (model, effort, ultracode) => confirmClaudeSelection(config.directory, claude.executable, model, effort, ultracode) };
+      confirm: (model, effort, ultracode) => resolveSettings(config.directory, claude.executable, model, effort, ultracode) };
   }
   return engines;
 }
