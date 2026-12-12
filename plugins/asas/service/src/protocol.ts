@@ -141,11 +141,11 @@ const TaskBody = z.object({
   prompt: z.string().min(1).max(250000), model: z.string().min(1).max(200),
   mode: z.enum(['develop', 'plan']), context: z.string().max(250000).optional(), toolContract: ToolCapability.optional(), workerNodeId: NodeId.optional(),
   reasoningEffort: ReasoningEffort.optional(), enginePermissionMode: EnginePermissionMode.optional(),
-  claudeSubagents: z.literal(1).optional(),
+  ultracode: z.boolean().optional(), claudeSubagents: z.literal(1).optional(),
   claudeAgents: ClaudeAgentDefinitions.optional(),
 }).strict();
 export const TaskInput = TaskBody.extend({ attachments: ClaudeAttachments.optional() }).strict()
-  .refine(task => task.engine === 'claude' || !task.attachments && !task.claudeAgents, 'Attachments and agent definitions require Claude Code');
+  .refine(task => task.engine === 'claude' || task.ultracode === undefined && !task.attachments && !task.claudeAgents, 'Attachments and agent definitions require Claude Code');
 export type TaskInput = z.infer<typeof TaskInput>;
 export const ToolResult = z.object({ callId: id, ok: z.boolean(), output: z.string().max(240000) }).strict();
 export type ToolResult = z.infer<typeof ToolResult>;

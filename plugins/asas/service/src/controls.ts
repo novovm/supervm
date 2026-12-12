@@ -78,7 +78,7 @@ export async function discoverClaudeControls(directory: string, models: string[]
 // The SDK exposes getContextUsage but not get_settings. Read the official CLI
 // control response so organization caps and model-specific defaults are honored.
 export async function confirmClaudeSelection(directory: string, executable: string | undefined, model: string,
-  effort?: NonNullable<Options['effort']>) {
+  effort?: NonNullable<Options['effort']>, ultracode = false) {
   const cwd = path.join(directory, 'isolated', 'capabilities'); await mkdir(cwd, { recursive: true, mode: 0o700 });
   const binary = process.platform === 'win32' ? 'claude.exe' : 'claude';
   const prefix = `@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}`;
@@ -91,11 +91,11 @@ export async function confirmClaudeSelection(directory: string, executable: stri
     }
   };
   const child = spawn(executable || resolveBinary(), ['-p','--input-format','stream-json','--output-format','stream-json',
-    '--verbose','--no-session-persistence','--strict-mcp-config','--tools','','--setting-sources','',
-    '--settings',JSON.stringify({disableAllHooks:true}), '--model',model, ...(effort ? ['--effort',effort] : [])],
+    '--verbose','--no-session-persistence','--strict-mcp-config','--tools','Workflow','--setting-sources','',
+    '--settings',JSON.stringify({disableAllHooks:true,enableWorkflows:true,ultracode}), '--model',model, ...(effort ? ['--effort',effort] : [])],
     { cwd, windowsHide:true, stdio:['pipe','pipe','ignore'] });
   try {
-    return await new Promise<{ model:string; resolvedModel:string; effort:string|null }>((resolve,reject) => {
+    return await new Promise<{ model:string; resolvedModel:string; effort:string|null; ultracode?:boolean; ultracodeAvailable?:boolean }>((resolve,reject) => {
       const fail = () => reject(Error('Claude did not confirm effective session settings'));
       const send = (request_id:string, subtype:string) => child.stdin.write(JSON.stringify({type:'control_request',request_id,request:{subtype}})+'\n');
       child.on('error',fail); child.stdin.on('error',fail); child.on('close',fail);
@@ -119,7 +119,11 @@ export async function confirmClaudeSelection(directory: string, executable: stri
             if (!applied || typeof applied.model !== 'string' || !applied.model.trim() || applied.model.length>200 ||
               (applied.effort !== null && !ReasoningEffort.safeParse(applied.effort).success) ||
               (effort && applied.effort !== effort)) { fail(); return; }
-            resolve({model,resolvedModel:applied.model,effort:applied.effort});
+            if (ultracode && (applied.ultracode !== true || applied.ultracodeAvailable !== true)) {
+              reject(Error('Claude did not enable Ultracode for this model')); return;
+            }
+            resolve({model,resolvedModel:applied.model,effort:applied.effort,
+              ...(typeof applied.ultracodeAvailable === 'boolean' && {ultracodeAvailable:applied.ultracodeAvailable,ultracode:applied.ultracode === true})});
           } catch { fail(); return; }
         }
       });

@@ -62,12 +62,13 @@ export class Application {
       const engine = this.engines.claude;
       let selection;
       if (input?.claudeSelection !== undefined) {
-        const { projectId, sessionId, model, effort } = input.claudeSelection;
+        const { projectId, sessionId, model, effort, ultracode } = input.claudeSelection;
+        if (ultracode !== undefined && typeof ultracode !== 'boolean') throw Error('Invalid ultracode setting');
         if (!engine?.confirm || !peer.projects.includes(projectId) || !id.safeParse(sessionId).success ||
             !health.engines.claude?.models.includes(model)) throw Error('403 unauthorized selection');
         const allowed = (await engine.controls?.())?.models[model]?.efforts;
         if (effort != null && !allowed?.includes(effort)) throw Error('403 unsupported effort');
-        selection = { projectId, sessionId, ...await engine.confirm(model, effort ?? undefined) };
+        selection = { projectId, sessionId, ...await engine.confirm(model, effort ?? undefined, ultracode) };
       }
       return { ...health, ...(engine?.confirm ? { claudeSelectionVersion: 1 } : {}), ...(selection ? { claudeSelection: selection } : {}), peerId: peer.id, projects: peer.projects, ownUsage: ownUsage(), ultraBudget: this.broker.meter.ultraBudget(peer.id, peer.nodeId), acodeActivity: this.broker.meter.activity(peer.id, peer.nodeId), acodeShare: this.broker.meter.share(peer.id, peer.nodeId), ...(peer.nodeId ? { workerNodeId: peer.nodeId } : {}) };
     }

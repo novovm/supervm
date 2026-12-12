@@ -34,7 +34,7 @@ export function enginesFor(config: z.infer<typeof Configuration>): Engines {
     const controls = cachedControls(() => discoverClaudeControls(config.directory, claude.models, claude.executable));
     engines.claude = { allowance: config.acodeAllowance, models: claude.models ?? [], run: claudeEngine(config.directory, claude.executable), controls,
       offered: async () => Object.keys((await controls()).models),
-      confirm: (model, effort) => confirmClaudeSelection(config.directory, claude.executable, model, effort) };
+      confirm: (model, effort, ultracode) => confirmClaudeSelection(config.directory, claude.executable, model, effort, ultracode) };
   }
   return engines;
 }

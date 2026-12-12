@@ -309,6 +309,17 @@ test('Codex high stays available when app-server metadata refresh fails', async 
     }
   } finally { await app.close(); await rm(root, { recursive: true, force: true }); }
 });
+test('Ultracode enables Workflow for Claude only and keeps project tool approval', async () => {
+  const task = TaskInput.parse({ ...input(), ultracode: true });
+  assert.equal(TaskInput.safeParse({ ...task, engine: 'codex' }).success, false);
+  assert.equal(TaskInput.safeParse({ ...task, ultracode: 'yes' }).success, false);
+  const on = claudeTaskControls(task);
+  assert.ok(Array.isArray(on.tools) && on.tools.includes('Workflow'));
+  const off = claudeTaskControls(input());
+  assert.ok(Array.isArray(off.tools) && !off.tools.includes('Workflow'));
+  assert.equal((await on.canUseTool!('Bash', {}, { signal: new AbortController().signal, toolUseID:'x', requestId:'x' }))?.behavior, 'deny');
+  assert.deepEqual(claudeTaskControls({ ...task, enginePermissionMode:'auto' }).allowedTools, []);
+});
 test('Claude Auto does not preapprove MCP or override a classifier denial; local tools and hooks stay disabled', async () => {
   const task = { ...input(), reasoningEffort: 'xhigh' as const, enginePermissionMode: 'auto' as const };
   const options = claudeTaskControls(task);

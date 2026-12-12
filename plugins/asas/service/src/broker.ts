@@ -25,7 +25,7 @@ export type EngineContext = { input: TaskInput; session: Session; signal: AbortS
   usage?: (counts: TokenCounts, final: boolean, cumulative?: TokenCounts) => Promise<void>; plan?: (snapshot: PlanSnapshot) => Promise<void> };
 export type Engine = (context: EngineContext) => Promise<void>;
 export type Engines = Partial<Record<EngineName, {
-  allowance?: import('./quota').AcodeAllowance; models: string[]; offered?: () => Promise<string[]>; confirm?: (model: string, effort?: 'low'|'medium'|'high'|'xhigh'|'max') => Promise<{ model: string; resolvedModel: string; effort: string | null }>; run: Engine; controls?: ControlProvider; admissionControls?: () => Promise<EngineControls>;
+  allowance?: import('./quota').AcodeAllowance; models: string[]; offered?: () => Promise<string[]>; confirm?: (model: string, effort?: 'low'|'medium'|'high'|'xhigh'|'max', ultracode?: boolean) => Promise<{ model: string; resolvedModel: string; effort: string | null; ultracode?: boolean; ultracodeAvailable?: boolean }>; run: Engine; controls?: ControlProvider; admissionControls?: () => Promise<EngineControls>;
 }>>;
 const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const EVENT_PAGE_MAX_BYTES = 900_000;

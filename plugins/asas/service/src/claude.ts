@@ -75,7 +75,8 @@ export function claudeTaskControls(input: TaskInput, report?: (text: string) => 
   if (input.reasoningEffort === 'none' || input.reasoningEffort === 'minimal' || input.reasoningEffort === 'ultra') throw Error('Unsupported Claude effort');
   const remoteTools = new Set(claudeToolNames(input).map(name => projectTool + name));
   const taskTools = [...remoteTools];
-  const tracking = new Set(input.mode === 'develop' && trackTasks ? taskTrackingTools : []);
+  const tracking = new Set<string>(input.mode === 'develop' && trackTasks ? taskTrackingTools : []);
+  if (input.ultracode) tracking.add('Workflow');
   const ask = toolNamesFor(input).includes('user_question') ? call : undefined;
   const configured = projectAgents(input);
   const agentTools = new Map([[agentName, remoteTools]]);
@@ -236,6 +237,7 @@ export function claudeEngine(directory: string, executable?: string,
       ...(context.input.model === 'default' && !context.session.nativeSessionId ? {} : { model: context.input.model }),
       ...(context.session.nativeSessionId ? { resume: context.session.nativeSessionId } : {}),
       ...controls,
+      ...(context.input.ultracode && { settings: { disableAllHooks: true, enableWorkflows: true, ultracode: true } }),
       mcpServers: { [projectServer]: createSdkMcpServer({ name: projectServer, version: '0.1.0', tools }) },
       abortController, maxTurns: 100, maxBudgetUsd: 5, includePartialMessages: true,
       ...(context.subagent ? { forwardSubagentText: true } : {}),
