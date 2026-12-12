@@ -113,3 +113,25 @@ E 交付的 NOVOCHAT-Wallet-k13-Six-Slot-Diagnostic-QA.apk SHA-256 为 f4d285228
 - E 隔离 APK 182，SHA-256 acd590aa15e061f9a917d58950f27b2c6d4a7ce9da022a1d89a283d9a6ebbf5e。C 核对签名、无 INTERNET、覆盖安装及 base.apk 回读。钱包页点击检查返回 QA_IDENTITY_MISSING 和 CHAIN_BINDING_MISSING。未读取现役。apk182-audit.log 显示 AAR、库及参数匹配，宿主仍缺两个出证标识。禁止用此包作真实签名验收。
 - C 六槽独立验真器开发构建 SHA-256 1df73d7309102f67c4123476becf771dc38c588a0fab6701e53e74336b92144a。certified-vk.log 仅准备 VK，certified-missing-profile.log 缺 NOV_LOCAL_K13_PROFILE 时拒绝。未取得合法隔离链输入、真实三输出包或验真成绩。
 - bfbbb87c 首张票据预演回读、归档和状态专项 first-note-regression.log 10/10。61024605 和 891d5b39 的 Rep4 主机核验在 WSL 五槽及六槽分别 5/5，无签发回环，不代表多机主动安全或真实资产准入。AOEM 88a5aa7d 为约束测试，未切换随包库。
+
+## 2026-12-13 独立离线六槽向量
+
+仅在 Windows CPU 运行。测试链域 0x5553413332544553，独立创世摘要，随机一次性测试密钥。无真实账户、获准账本、手机签名、资产准入或提交。输入 111 个原子单位，收款 100，找零 9，费用 2。使用原生 Patricia 实现真实构造六层路径，完整保留路径。测试专用代码按 Wallet 协议编码帧，不计作 Android SDK 入口验收。
+
+1. 使用 Wallet 的 offline_six 集成测试，启用 native-client、k13-uca32-six-research、k13-android-profile，显式运行 ignored 测试。NOVOVM_AOEM_TEST_LIBRARY 指向已固定 SHA-256 的 Windows 密码库。NOV_OFFLINE_VECTOR 指向新的私有本机目录。six.frame 含一次性测试查看种子与开口，禁止提交或共享。
+2. 按 AOEM ae532116 的 tools/aoem-six-vector/README.md 以 prove-test-vector、verify 两进程运行，输出命名为 six.proof 和 six.header。比较 six.header 与 header.bin。出证器使用 CPU 研究实现，未采用 Android 固定访存排程。
+3. Windows 独立工具 sdk/mobile/android/verify-six-vector.rs 用六槽 zkvm-executor、novovm-protocol、novovm-aoem-crypto、sha2、anyhow 构建。调用 verify-six-vector assemble DLL PARAMS DIR，再只复制 header.bin 和 offline-only.nvnpay 到空目录，调用 verify-six-vector read DLL PARAMS DIR。两次都执行签名、证明和八项拒绝测试。本工具不得作为认证父状态验证器，正式门禁不引用此工具。
+
+首次公开头 C5A950402633CBFC480BE0D6FFB593427B8D10659903DBA05CC38BAA7908C580。交易包 EE2442C320FC391FA7FA069ED7119972A04FFB01D3DCF51474367A772832B2F1，34,708 B，证明 28,640 B。独立开发构建 1A201147928A363CEB78ED769CA325DBB455956255BC6B1D24295ABFC06DFF9B 重新解析验签验真 64.761 ms，纯验真 64.598 ms，未计 VK 准备和文件读取。与下表不同构建。
+
+锁定同一 AOEM Windows release 工具、同一测试帧的三次额外独立进程复测。同期有其他编译活动，不能作为无争用性能结论。单位 ms。
+
+|轮次|制钥准备|纯出证|含准备和写证明|纯验真|
+|---|---:|---:|---:|---:|
+|1|554.994|1396.322|1956.132|11.098|
+|2|580.725|1388.826|1975.974|10.906|
+|3|566.957|1493.362|2065.106|11.462|
+
+edb31d2c 增加同根发行来源和顺序槽校验，缺来源的票据与密文拒绝，原生专项 alloc12.log 13/13。预演记录含角色与关联，未经隐私审查禁止公开。da6376c5 在 WSL 四进程故障注入，6 组算术拒绝及 1 组跨会话本地预留拒绝，未签发。尚无真实多机独立认证及全网防双花结论。
+
+第二份独立随机向量在出证前解密校验输入及收款、找零、费用，四次错误查看钥均拒绝。纯出证 2803.156 ms，独立验真 8.856 ms，输出 34,708 B，SHA-256 7999BE5BEA405E88B307E4049C23D7CCF0C85BB18E8F186ACCB63A7EE2203A3B。把第一份 proof 放入第二份签名及输出中，独立验真拒绝且未写交易包。frame-six-recovery.log、source-wallet-all.log 和 D:/nov-k13-uca32/offline-vector-recovery 下的日志只覆盖离线数学与编码。未测终局收款或复花。

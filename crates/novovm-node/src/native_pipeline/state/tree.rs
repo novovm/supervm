@@ -602,7 +602,7 @@ pub struct StateMembershipBranchV1 {
     pub sibling: NodeHash,
 }
 
-pub(crate) fn read_state_membership_v1(
+pub fn read_state_membership_v1(
     reader: &dyn StateNodeReader,
     root: NodeHash,
     key: &[u8],
