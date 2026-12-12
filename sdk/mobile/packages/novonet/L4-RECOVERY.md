@@ -109,3 +109,38 @@ Underlying libnovovm_node rlib SHA-256
 F2D45584337CE20720F96E20E4CEE23092770D958DF6EFAD2FCCF2ECF617EC9C.
 The rlib is not a JNI library. No publication of a platform release, iOS build,
 consumer deployment or device acceptance is implied.
+
+## Optional referral completion candidate after 8af35941
+
+Keep the same 0.1.0 SDK, API, timing schema and locks. Add the event
+`optional_referral_elided` to host allowlists. It can occur once per
+cancelled directory tail. Count attempts containing the event, not event
+count, when measuring eligibility.
+
+Both authenticated directories must complete all fixed GETs and each
+return just the same single signed locator. Require a live record, an
+authenticated matching Status and a locally ready certified tip. Disable
+this shortcut with competing fallback routes. Public-reader samples
+cannot replace a fixed key. Cancel only outstanding optional referral
+work within the owner scope and discard unpaired public candidates.
+Keep the normal merge, conflict, expiry and finality checks. A slow
+mandatory lookup can still stall the operation. No timeout was reduced.
+
+C Windows discovery/join 25 passed, 19 ignored by default. Ran the
+signed locator preflight and offline H42 independently. Ten H42 paired
+medians were 12744.5 us full and 3052.5 us warm. Five transport
+cancellation regressions passed. These timings do not measure discovery.
+For E compare identical cold and warm attempts through first protected
+read, including failures, retries, pause TX and event offsets. Separate
+attempts with no event from eligible attempts. QA14's four pinned keys
+need not yield just one live record. No new phone result is claimed.
+
+Longer term, seal ordered immutable header segments under an authenticated
+manifest anchored to the certified tip, chain, validator policy and
+rollback-protected generation. Require integrity-enforced reads and atomic
+publication before skipping prefix IO. Timestamps and lengths alone are
+insufficient. Keep full reread and hashing with today's file store.
+
+Android ARM64 dev uca, same lock as above. C build digests (SHA-256)
+* libnovovm_novonet.rlib CB7DBB58AFE0AE3742AE3E08BEE00663179229D6730885E02C63FDC71ED429EF
+* libnovovm_node.rlib 91A48EB0AFC529C425DC42AF6F54F1749C091A8AA6D262EA5D9C386C4C447CED

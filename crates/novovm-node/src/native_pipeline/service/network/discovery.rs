@@ -1154,7 +1154,7 @@ async fn exchange_on_carrier(
     let channel = authenticate_structured_bound_session_observed(
         &mut stream,
         &identity,
-        directory_key,
+        directory_key.clone(),
         true,
         &mut HandshakeReplayCacheV1::new(8),
         &mut |_, _| Ok(()),
@@ -1265,7 +1265,16 @@ async fn exchange_on_carrier(
             sample_until: Some(until),
         } => {
             stage("public read referral");
-            return finish_reader_lookup(client, &identity, pins, until, found).await;
+            let signal = join::chain_sync::recovery::pinned_replies(&directory_key, &found.records);
+            let Some(signal) = signal else {
+                return finish_reader_lookup(client, &identity, pins, until, found).await;
+            };
+            let records = found.records.clone();
+            return join::chain_sync::recovery::optional_tail(
+                Some(signal),
+                finish_reader_lookup(client, &identity, pins, until, found),
+                &records,
+            ).await;
         }
         _ => {}
     }

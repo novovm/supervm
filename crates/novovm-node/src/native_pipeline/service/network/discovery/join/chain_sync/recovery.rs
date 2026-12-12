@@ -61,6 +61,83 @@ pub(super) async fn measured<F: std::future::Future<Output = Result<serde_json::
         .await
 }
 
+// Each source must finish every pinned lookup. Public referrals cannot
+// supersede a pinned key (InstalledLookups::accepts_public_reader). Do not
+// shortcut when a second route could still win for the same directory.
+struct Completion {
+    sources: [Vec<u8>; 2],
+    replies: [Option<PeerSignedRelayRecordV1>; 2],
+    matched: Option<PeerSignedRelayRecordV1>,
+    ready: tokio::sync::watch::Sender<bool>,
+    elided: bool,
+}
+impl Completion {
+    fn new(sources: [Vec<u8>; 2]) -> Self {
+        Self {
+            sources,
+            replies: [None, None],
+            matched: None,
+            elided: false,
+            ready: tokio::sync::watch::channel(false).0,
+        }
+    }
+    fn reply(&mut self, source: &[u8], records: &[PeerSignedRelayRecordV1]) {
+        let [only] = records else { return };
+        let Some(index) = self.sources.iter().position(|k| k == source) else {
+            return;
+        };
+        self.replies[index] = Some(only.clone());
+        self.check();
+    }
+    fn check(&self) {
+        if let Some(record) = &self.matched {
+            if self.replies.iter().all(|r| r.as_ref() == Some(record))
+                && wall_ms()
+                    .is_ok_and(|now| record.issued_at_ms <= now && now < record.expires_at_ms)
+            {
+                self.ready.send_replace(true);
+            }
+        }
+    }
+}
+tokio::task_local! {
+    static COMPLETION: Option<Mutex<Completion>>;
+}
+pub(in crate::native_pipeline::service::network::discovery) fn pinned_replies(
+    source: &[u8],
+    records: &[PeerSignedRelayRecordV1],
+) -> Option<tokio::sync::watch::Receiver<bool>> {
+    COMPLETION
+        .try_with(|c| {
+            let mut gate = c.as_ref()?.lock().ok()?;
+            gate.reply(source, records);
+            Some(gate.ready.subscribe())
+        })
+        .ok()
+        .flatten()
+}
+pub(in crate::native_pipeline::service::network::discovery) async fn optional_tail(
+    mut signal: Option<tokio::sync::watch::Receiver<bool>>,
+    tail: impl std::future::Future<Output = Result<LookupResult>>,
+    records: &[PeerSignedRelayRecordV1],
+) -> Result<LookupResult> {
+    let Some(ref mut ready) = signal else {
+        return tail.await;
+    };
+    tokio::pin!(tail);
+    tokio::select! {
+        biased;
+        completed=&mut tail=>completed,
+        fired=ready.wait_for(|v|*v)=>{
+            if fired.is_err(){return tail.await}
+            let _=COMPLETION.try_with(|gate| {
+                if let Some(g)=gate {g.lock().unwrap().elided=true;}
+            });
+            mark("optional_referral_elided");
+            Ok(LookupResult{records:records.to_vec(),referral_status:Some("matched_pinned_tip"),..Default::default()})
+        }
+    }
+}
 // One process-local hint. No persisted key, no external trust input.
 // A cached locator only permits a speculative authenticated Status request.
 // The final merged report must independently contain the identical record.
@@ -113,6 +190,18 @@ pub(super) async fn discover_and_probe(
     } else {
         "route_miss"
     });
+    let gate = if candidates
+        .iter()
+        .all(|c| c.as_ref().is_ok_and(|s| s.fallback.is_none()))
+        && profile.public_read_referrals()
+        && !plan.fixed.is_empty()
+    {
+        Some(Mutex::new(Completion::new(
+            profile.seeds.each_ref().map(|s| s.transport_key.clone()),
+        )))
+    } else {
+        None
+    };
     let lookup = FIRST.scope(
         Mutex::new(Some(tx)),
         lookup_sources(
@@ -165,14 +254,33 @@ pub(super) async fn discover_and_probe(
             }
         }
     };
+    COMPLETION.scope(gate,async {
     // A probe never delays a completed lookup. Drop all unfinished I/O
     // before leaving the existing owner's operation.
     tokio::pin!(lookup);
-    let (report, hint) = tokio::select! {
+    let (mut report, hint) = tokio::select! {
         biased;
-        hint=probe=>(lookup.await?,hint),
+        hint=probe=>{
+            if hint.is_some() && wall_ms().is_ok_and(|now|state_tip_readiness(minimum_checkpoint(profile),tip.height,now).is_ok()){
+                COMPLETION.with(|gate|{
+                    if let Some(gate)=gate{
+                        let mut g=gate.lock().unwrap();
+                        g.matched=hint.clone();
+                        g.check();
+                    }
+                });
+            }
+            (lookup.await?,hint)
+        },
         report=&mut lookup=>(report?,None),
     };
+    // Never use a single public referral if its counterpart was cancelled.
+    // Public keys cannot participate in the fixed-key conflict namespace.
+    COMPLETION.with(|gate|{
+        if gate.as_ref().is_some_and(|g|g.lock().unwrap().elided){
+            report.records.retain(|key,_|profile.lookup_transport_keys.contains(key));
+        }
+    });
     mark("sources_merged");
     let usable = hint.filter(|record| confirmed(record, &report));
     mark(if usable.is_some() {
@@ -181,6 +289,7 @@ pub(super) async fn discover_and_probe(
         "normal_route"
     });
     Ok((report, usable))
+    }).await
 }
 
 // Cache one fully verified prefix, never a disk-supplied trust bit.
@@ -293,6 +402,23 @@ pub(in crate::native_pipeline::service::network::discovery::join) fn check_recor
     let mut bad = record.clone();
     bad.signature[0] ^= 1;
     assert!(!eligible(&bad, profile, identity));
+    let mut gate = Completion::new([vec![1], vec![2]]);
+    gate.matched = Some(record.clone());
+    gate.reply(&[1], std::slice::from_ref(&record));
+    gate.reply(&[1], std::slice::from_ref(&record));
+    gate.reply(&[9], std::slice::from_ref(&record));
+    gate.reply(&[2], &[record.clone(), conflict.clone()]);
+    assert!(!*gate.ready.borrow());
+    gate.reply(&[2], std::slice::from_ref(&conflict));
+    assert!(!*gate.ready.borrow());
+    let mut valid = Completion::new([vec![1], vec![2]]);
+    for key in [1, 2] {
+        valid.reply(&[key], std::slice::from_ref(&record));
+    }
+    assert!(!*valid.ready.borrow());
+    valid.matched = Some(record.clone());
+    valid.check();
+    assert!(*valid.ready.borrow());
     let mut report = DiscoveryReport::default();
     assert!(!confirmed(&record, &report));
     report.record_locator("first", record.clone(), "");
@@ -306,6 +432,27 @@ pub(in crate::native_pipeline::service::network::discovery::join) fn check_recor
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn optional_lookup_releases_only_on_positive_signal() {
+        let (sender, rx) = tokio::sync::watch::channel(false);
+        let tail = optional_tail(Some(rx), std::future::pending(), &[]);
+        tokio::pin!(tail);
+        tokio::select! {biased; _=&mut tail=>panic!("premature completion"),_=tokio::task::yield_now()=>{}}
+        sender.send_replace(true);
+        let report = tokio::time::timeout(Duration::from_secs(1), tail)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.referral_status, Some("matched_pinned_tip"));
+        let (sender, rx) = tokio::sync::watch::channel(false);
+        drop(sender);
+        let fail = async {
+            tokio::task::yield_now().await;
+            anyhow::bail!("original lookup failed")
+        };
+        assert!(optional_tail(Some(rx), fail, &[]).await.is_err());
+    }
+
     #[test]
     fn prefix_commits_to_domain_position_bytes_and_order() {
         let d = [1; 32];
