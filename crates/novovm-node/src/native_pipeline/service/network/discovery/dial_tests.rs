@@ -1,6 +1,108 @@
 use super::*;
 use crate::native_pipeline::consensus::native::tests::separated_material;
 
+/// Exercise the actual directory entry, Finished, domain selection, signed
+/// PUT/GET and authenticated CLOSE with no QUIC socket or Iroh scope. A new
+/// TLS connection is required for every exchange, including the independent
+/// reader. These are isolated transport keys, not production device grants.
+#[test]
+fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
+    use novovm_network::tls_transport::TlsScopeV1;
+    use tokio::net::{TcpListener, TcpStream};
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let (_, keys, domain, _) = separated_material()?;
+            let pins = (domain.chain_id, domain.genesis, domain.protocol);
+            let store = Arc::new(Mutex::new(RendezvousStoreV1::new(
+                [21; 32],
+                Instant::now() + Duration::from_secs(120),
+            )?));
+            let server = TlsScopeV1::new_continuous_v4(|| Ok(()))?;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let now = wall_ms()?;
+            let route = IrohServiceEndpointV1 {
+                instance: [22; 32],
+                address: IrohAddressV1 {
+                    endpoint_key: ed25519_dalek::SigningKey::from_bytes(&[23; 32])
+                        .verifying_key()
+                        .to_bytes(),
+                    direct: vec!["127.0.0.1:3333".parse()?],
+                    relays: vec![],
+                },
+            };
+            let publisher = &keys[0];
+            let directory = &keys[1];
+            let reader = &keys[2];
+            let signed = sign_relay_record_v1(
+                publisher,
+                native_locator_id_v1(pins),
+                vec![route.endpoint()?],
+                now,
+                now + 120_000,
+                1,
+            )?;
+            let publish = Exchange::Publisher(LocalLocators {
+                ordinary: encode_node_locator_v1(&signed, pins)?,
+                provider: None,
+                read_service: None,
+            });
+            let read = || Exchange::Reader { sample_until: None };
+            for (owner, exchange, directory_pin, expected) in [
+                (publisher, publish, directory, "published"),
+                (reader, read(), publisher, "wrong pin"),
+                (reader, read(), directory, "read back"),
+            ] {
+                let client = TlsScopeV1::new_continuous_v4(|| Ok(()))?;
+                let send = async {
+                    let socket = TcpStream::connect(listener.local_addr()?).await?;
+                    let stream = client.connect(socket, server.endpoint_key()).await?;
+                    exchange_on_carrier(
+                        stream.into(),
+                        owner.clone(),
+                        directory_pin.public_key().to_vec(),
+                        pins,
+                        exchange,
+                        if expected == "published" {
+                            vec![]
+                        } else {
+                            vec![publisher.public_key().to_vec()]
+                        },
+                        |_| {},
+                    )
+                    .await
+                };
+                let receive = async {
+                    let (socket, _) = listener.accept().await?;
+                    let mut stream = CarrierStreamV1::from(
+                        server.accept(socket, Some(client.endpoint_key())).await?,
+                    );
+                    ensure!(stream.read_frame().await? == DISCOVERY_ENTRY);
+                    serve(stream, directory.clone(), pins, store.clone()).await
+                };
+                let (sent, received) = tokio::time::timeout(Duration::from_secs(8), async {
+                    tokio::join!(send, receive)
+                })
+                .await?;
+                if expected == "wrong pin" {
+                    let error = sent.expect_err("TLS trust cannot replace the directory key");
+                    ensure!(format!("{error:#}").contains("discovery bound authentication"));
+                    ensure!(received.is_err());
+                    continue;
+                }
+                let result = sent?;
+                received?;
+                ensure!(result.path_at_authentication.is_none());
+                if expected == "read back" {
+                    assert_eq!(result.records, vec![signed.clone()]);
+                }
+            }
+            Ok(())
+        })
+}
+
 #[test]
 fn unreachable_latest_and_seed_obey_original_deadline_and_release_owner() -> Result<()> {
     tokio::runtime::Builder::new_current_thread()

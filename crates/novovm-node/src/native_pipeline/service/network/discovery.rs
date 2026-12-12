@@ -726,176 +726,16 @@ async fn query(
             "selected_remote":selected.as_ref().map(|s|&s.1),
             "elapsed_ms":started.elapsed().as_millis()})
         });
-        let mut stream: CarrierStreamV1<'_> = stream.into();
-        observation.stage("entry write");
-        stream
-            .write_frame(DISCOVERY_ENTRY)
-            .await
-            .context("discovery entry write")?;
-        observation.stage("bound authentication");
-        let mut channel = authenticate_structured_bound_session_observed(
-            &mut stream,
-            &identity,
+        exchange_on_carrier(
+            stream.into(),
+            identity,
             candidate.key,
-            true,
-            &mut HandshakeReplayCacheV1::new(8),
-            &mut |_, _| Ok(()),
+            pins,
+            exchange,
+            lookups,
+            |phase| observation.stage(phase),
         )
         .await
-        .context("discovery bound authentication")?;
-        observation.stage("domain selection");
-        let instance = select(&mut stream, &mut channel, pins, None)
-            .await
-            .context("discovery domain selection")?;
-        let mut found = LookupResult::default();
-        if matches!(exchange, Exchange::Reader { .. }) {
-            // Sample the selected path on this authenticated connection. The
-            // observation never grants trust or substitutes for packet evidence.
-            found.path_at_authentication = stream
-                .iroh_path_observer()
-                .and_then(|observer| observer.selected())
-                .zip(wall_ms().ok())
-                .map(|(path, observed_unix_ms)| AuthenticatedDiscoveryPath {
-                    path,
-                    observed_unix_ms,
-                });
-        }
-        let mut client =
-            DiscoveryClient::from_authenticated_node_locators_v1(&mut stream, channel, instance)?;
-        if let Exchange::Publisher(own) = &exchange {
-            let publication_revision = wall_ms()?;
-            observation.stage("remote publication");
-            client
-                .put_node_locator_v1(publication_revision, 30_000, own.ordinary.clone())
-                .await
-                .context("discovery remote publication")?;
-        }
-        observation.stage("remote lookup");
-        for key in lookups {
-            if let Some(record) = client
-                .get_node_locator_v1(&key)
-                .await
-                .context("discovery remote lookup")?
-            {
-                found.records.push(decode_node_locator_v1(
-                    &record.ciphertext,
-                    &key,
-                    pins,
-                    wall_ms()?,
-                    &identity,
-                )?);
-            }
-        }
-        match exchange {
-            Exchange::Publisher(LocalLocators {
-                read_service: Some(read),
-                ..
-            }) => {
-                observation.stage("public read publication");
-                let ttl = read.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
-                if ttl > 0 {
-                    // Only a canonical rejection of the capability probe identifies a legacy peer.
-                    match client.sample_public_read_key_v1().await {
-                        Err(error) if error.is::<PublicReadReferralUnsupported>() => {
-                            return Ok(found)
-                        }
-                        result => {
-                            result.context("public read capability probe")?;
-                        }
-                    }
-                    client.put_public_read_locator_v1(read.sequence, ttl as u32, read.bytes)
-                        .await.context("public read publication")?;
-                }
-            }
-            Exchange::PublicReader(read) => {
-                observation.stage("public read publication");
-                let ttl = read.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
-                ensure!(ttl > 0, "public reader lease expired before publication");
-                client
-                    .put_public_read_locator_v1(read.sequence, ttl as u32, read.bytes)
-                    .await
-                    .context("public read publication")?;
-            }
-            Exchange::UcaPublisher { address, publication, share_udp } => {
-                observation.stage("UCA locator publication");
-                let ttl = publication.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
-                ensure!(ttl > 0, "UCA directory lease expired before publication");
-                client.put_uca_locator_v2(
-                    address, publication.sequence, ttl.try_into()?, publication.bytes,
-                ).await?;
-                // The signed PUT has its own receipt. Legacy directories may
-                // decline the optional referral without invalidating that PUT.
-                if share_udp && !client.share_udp_lease_v1(address, publication.sequence).await? {
-                    return Ok(found);
-                }
-            }
-            Exchange::ObservationReader => {
-                observation.stage("UDP observation provider referral");
-                let hint = match client.sample_observation_provider_v1().await {
-                    Err(e) if e.is::<PublicReadReferralUnsupported>() => return Ok(found),
-                    result => result?,
-                };
-                if let Some((address, key)) = hint {
-                    // A referral is only a hint. Verify the signed UCA record
-                    // and recheck the device at the current finalized head.
-                    let requested = wall_ms()?;
-                    if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
-                        let record = decode_uca_node_locator_v2(
-                            &wire.ciphertext, &key, pins, address, wall_ms()?, &identity,
-                        )?;
-                        ensure!(wire.revision == record.sequence, "peer sequence differs");
-                        found.provider = Some((address, record.expires_at_ms.min(
-                            requested.saturating_add(wire.remaining_ttl_ms),
-                        )));
-                        found.records.push(record);
-                    }
-                }
-            }
-            Exchange::RecoveryReader(targets) => {
-                observation.stage("UCA recovery lookup");
-                for (address, key) in targets {
-                    if !client.can_read_uca_locator_v2() {
-                        break;
-                    }
-                    if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
-                        let record = decode_uca_node_locator_v2(
-                            &wire.ciphertext, &key, pins, address, wall_ms()?, &identity,
-                        )?;
-                        ensure!(wire.revision == record.sequence, "UCA directory sequence differs");
-                        found.records.push(record);
-                    }
-                }
-            }
-            Exchange::UcaReader { address, mut after } => {
-                observation.stage("UCA lookup");
-                while client.can_read_uca_locator_v2() {
-                    let Some(key) = client.next_uca_locator_key_v2(address, after).await? else {
-                        break;
-                    };
-                    after = node_owner_id_v1(&key)?;
-                    if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
-                        let record = decode_uca_node_locator_v2(
-                            &wire.ciphertext, &key, pins, address, wall_ms()?, &identity,
-                        )?;
-                        ensure!(wire.revision == record.sequence, "UCA directory sequence differs");
-                        found.records.push(record);
-                    }
-                    if !client.can_read_uca_locator_v2() {
-                        found.uca_continuation = Some(after);
-                    }
-                }
-            }
-            Exchange::Reader {
-                sample_until: Some(until),
-            } => {
-                observation.stage("public read referral");
-                return finish_reader_lookup(client, &identity, pins, until, found).await;
-            }
-            _ => {}
-        }
-        observation.stage("close");
-        client.close().await.context("discovery close")?;
-        Ok(found)
     })
     .await;
     let result = match result {
@@ -922,6 +762,230 @@ async fn query(
         }
     };
     result
+}
+
+/// Consume one exclusive directory stream. The caller owns the single deadline
+/// for connect + RPC. TLS has no multiplexing and CLOSE finishes the stream,
+/// so this must never borrow a carrier already handed to the object pump.
+/// The directory signing key is pinned independently of the carrier endpoint.
+async fn exchange_on_carrier(
+    mut stream: CarrierStreamV1<'_>,
+    identity: TransportIdentity,
+    directory_key: Vec<u8>,
+    pins: Pins,
+    exchange: Exchange,
+    lookups: Vec<Vec<u8>>,
+    stage: impl Fn(&'static str),
+) -> Result<LookupResult> {
+    stage("entry write");
+    stream
+        .write_frame(DISCOVERY_ENTRY)
+        .await
+        .context("discovery entry write")?;
+    stage("bound authentication");
+    let mut channel = authenticate_structured_bound_session_observed(
+        &mut stream,
+        &identity,
+        directory_key,
+        true,
+        &mut HandshakeReplayCacheV1::new(8),
+        &mut |_, _| Ok(()),
+    )
+    .await
+    .context("discovery bound authentication")?;
+    stage("domain selection");
+    let instance = select(&mut stream, &mut channel, pins, None)
+        .await
+        .context("discovery domain selection")?;
+    let mut found = LookupResult::default();
+    if matches!(exchange, Exchange::Reader { .. }) {
+        // Sample the selected path on this authenticated connection. The
+        // observation never grants trust or substitutes for packet evidence.
+        found.path_at_authentication = stream
+            .iroh_path_observer()
+            .and_then(|observer| observer.selected())
+            .zip(wall_ms().ok())
+            .map(|(path, observed_unix_ms)| AuthenticatedDiscoveryPath {
+                path,
+                observed_unix_ms,
+            });
+    }
+    let mut client =
+        DiscoveryClient::from_authenticated_node_locators_v1(&mut stream, channel, instance)?;
+    if let Exchange::Publisher(own) = &exchange {
+        let publication_revision = wall_ms()?;
+        stage("remote publication");
+        client
+            .put_node_locator_v1(publication_revision, 30_000, own.ordinary.clone())
+            .await
+            .context("discovery remote publication")?;
+    }
+    stage("remote lookup");
+    for key in lookups {
+        if let Some(record) = client
+            .get_node_locator_v1(&key)
+            .await
+            .context("discovery remote lookup")?
+        {
+            found.records.push(decode_node_locator_v1(
+                &record.ciphertext,
+                &key,
+                pins,
+                wall_ms()?,
+                &identity,
+            )?);
+        }
+    }
+    match exchange {
+        Exchange::Publisher(LocalLocators {
+            read_service: Some(read),
+            ..
+        }) => {
+            stage("public read publication");
+            let ttl = read.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
+            if ttl > 0 {
+                // Only a canonical rejection of the capability probe identifies a legacy peer.
+                match client.sample_public_read_key_v1().await {
+                    Err(error) if error.is::<PublicReadReferralUnsupported>() => return Ok(found),
+                    result => {
+                        result.context("public read capability probe")?;
+                    }
+                }
+                client
+                    .put_public_read_locator_v1(read.sequence, ttl as u32, read.bytes)
+                    .await
+                    .context("public read publication")?;
+            }
+        }
+        Exchange::PublicReader(read) => {
+            stage("public read publication");
+            let ttl = read.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
+            ensure!(ttl > 0, "public reader lease expired before publication");
+            client
+                .put_public_read_locator_v1(read.sequence, ttl as u32, read.bytes)
+                .await
+                .context("public read publication")?;
+        }
+        Exchange::UcaPublisher {
+            address,
+            publication,
+            share_udp,
+        } => {
+            stage("UCA locator publication");
+            let ttl = publication
+                .expires_at_ms
+                .saturating_sub(wall_ms()?)
+                .min(30_000);
+            ensure!(ttl > 0, "UCA directory lease expired before publication");
+            client
+                .put_uca_locator_v2(
+                    address,
+                    publication.sequence,
+                    ttl.try_into()?,
+                    publication.bytes,
+                )
+                .await?;
+            // The signed PUT has its own receipt. Legacy directories may
+            // decline the optional referral without invalidating that PUT.
+            if share_udp
+                && !client
+                    .share_udp_lease_v1(address, publication.sequence)
+                    .await?
+            {
+                return Ok(found);
+            }
+        }
+        Exchange::ObservationReader => {
+            stage("UDP observation provider referral");
+            let hint = match client.sample_observation_provider_v1().await {
+                Err(e) if e.is::<PublicReadReferralUnsupported>() => return Ok(found),
+                result => result?,
+            };
+            if let Some((address, key)) = hint {
+                // A referral is only a hint. Verify the signed UCA record
+                // and recheck the device at the current finalized head.
+                let requested = wall_ms()?;
+                if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
+                    let record = decode_uca_node_locator_v2(
+                        &wire.ciphertext,
+                        &key,
+                        pins,
+                        address,
+                        wall_ms()?,
+                        &identity,
+                    )?;
+                    ensure!(wire.revision == record.sequence, "peer sequence differs");
+                    found.provider = Some((
+                        address,
+                        record
+                            .expires_at_ms
+                            .min(requested.saturating_add(wire.remaining_ttl_ms)),
+                    ));
+                    found.records.push(record);
+                }
+            }
+        }
+        Exchange::RecoveryReader(targets) => {
+            stage("UCA recovery lookup");
+            for (address, key) in targets {
+                if !client.can_read_uca_locator_v2() {
+                    break;
+                }
+                if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
+                    let record = decode_uca_node_locator_v2(
+                        &wire.ciphertext,
+                        &key,
+                        pins,
+                        address,
+                        wall_ms()?,
+                        &identity,
+                    )?;
+                    ensure!(
+                        wire.revision == record.sequence,
+                        "UCA directory sequence differs"
+                    );
+                    found.records.push(record);
+                }
+            }
+        }
+        Exchange::UcaReader { address, mut after } => {
+            stage("UCA lookup");
+            while client.can_read_uca_locator_v2() {
+                let Some(key) = client.next_uca_locator_key_v2(address, after).await? else {
+                    break;
+                };
+                after = node_owner_id_v1(&key)?;
+                if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
+                    let record = decode_uca_node_locator_v2(
+                        &wire.ciphertext,
+                        &key,
+                        pins,
+                        address,
+                        wall_ms()?,
+                        &identity,
+                    )?;
+                    ensure!(
+                        wire.revision == record.sequence,
+                        "UCA directory sequence differs"
+                    );
+                    found.records.push(record);
+                }
+                if !client.can_read_uca_locator_v2() {
+                    found.uca_continuation = Some(after);
+                }
+            }
+        }
+        Exchange::Reader {
+            sample_until: Some(until),
+        } => {
+            stage("public read referral");
+            return finish_reader_lookup(client, &identity, pins, until, found).await;
+        }
+        _ => {}
+    }
+    stage("close");
+    client.close().await.context("discovery close")?;
+    Ok(found)
 }
 
 #[derive(Debug, Default)]
