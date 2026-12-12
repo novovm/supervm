@@ -16,16 +16,6 @@ pub(in crate::native_pipeline::service) struct Config {
     pub(super) identity_file: PathBuf,
     relays: Vec<ProductRelayClientConfigV1>,
     peers: Vec<PeerConfig>,
-    /// Dedicated observation identities, never business peers or TLS endpoints.
-    #[serde(default)]
-    udp_observers: Option<[ObserverPin; 2]>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ObserverPin {
-    transport_key_hex: String,
-    uca_number: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -108,34 +98,6 @@ impl Config {
                 Ok((uca, transport_key(&pin.transport_key_hex)?))
             })
             .collect()
-    }
-
-    pub(super) fn observer_targets(
-        &self,
-        validators: &[Vec<u8>],
-        identity: &TransportIdentity,
-        local: ProofPositionV2,
-    ) -> Result<Option<[(ProofPositionV2, Vec<u8>); 2]>> {
-        let Some(pins) = &self.udp_observers else {
-            return Ok(None);
-        };
-        let parse = |pin: &ObserverPin| -> Result<_> {
-            let uca: ProofPositionV2 = pin.uca_number.parse()?;
-            let key = transport_key(&pin.transport_key_hex)?;
-            ensure!(
-                uca.block_height != 0
-                    && uca.proof_index == ProofPositionV2::IDENTITY
-                    && uca != local
-                    && key != identity.public_key()
-                    && !validators.contains(&key),
-                "UDP observer must be a separate permanent identity"
-            );
-            Ok((uca, key))
-        };
-        let a = parse(&pins[0])?;
-        let b = parse(&pins[1])?;
-        ensure!(a.0 != b.0 && a.1 != b.1, "duplicate UDP observer");
-        Ok(Some([a, b]))
     }
 
     pub(super) fn resolve(&mut self, base: &Path) -> Result<()> {

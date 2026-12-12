@@ -285,7 +285,7 @@ async fn publish_to_source(
                         expires_at_ms: record.expires_at_ms,
                     },
                 },
-                None => Exchange::Publisher(LocalLocators {
+                None => Exchange::Publisher(LocalLocators { provider: None,
                     ordinary: bytes.to_vec(),
                     read_service: None,
                 }),

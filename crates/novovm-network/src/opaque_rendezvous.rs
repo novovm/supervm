@@ -97,6 +97,7 @@ struct Entry {
     expires_at: Instant,
     ciphertext: Option<Box<[u8]>>,
     publisher_key: Option<Box<[u8]>>,
+    observation_uca: Option<ProofPositionV2>,
 }
 
 impl Entry {
@@ -108,6 +109,7 @@ impl Entry {
     fn retire(&mut self) {
         self.ciphertext = None;
         self.publisher_key = None;
+        self.observation_uca = None;
     }
 }
 
@@ -274,6 +276,76 @@ impl RendezvousStoreV1 {
             Some(publisher),
             now,
         )
+    }
+
+    /// Opt in only this public read lease and this UCA. A later signed read
+    /// revision must opt in again. The UCA lease may arrive in either order.
+    pub fn put_observation_provider_v1(
+        &mut self,
+        publisher: &[u8],
+        address: ProofPositionV2,
+        signed_sequence: u64,
+        ttl: Duration,
+        bytes: Vec<u8>,
+        now: Instant,
+    ) -> Result<RendezvousReceiptV1, RendezvousErrorV1> {
+        if address.proof_index != ProofPositionV2::IDENTITY || address.block_height == 0 {
+            return Err(RendezvousErrorV1::InvalidCapability);
+        }
+        let receipt =
+            self.put_public_read_locator_v1(publisher, signed_sequence, ttl, bytes, now)?;
+        self.opt_in_observation_v1(publisher, address, signed_sequence, now)?;
+        Ok(receipt)
+    }
+
+    pub(crate) fn opt_in_observation_v1(
+        &mut self,
+        publisher: &[u8],
+        address: ProofPositionV2,
+        signed_sequence: u64,
+        now: Instant,
+    ) -> Result<(), RendezvousErrorV1> {
+        self.observe(now)?;
+        let owner = publisher_id(publisher)?;
+        let slot = self.public_read_slot_hash(owner)?;
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.slot_hash == slot && e.owner == owner)
+            .ok_or(RendezvousErrorV1::InvalidRecord)?;
+        if entry.revision != signed_sequence
+            || entry.publisher_key.as_deref() != Some(publisher)
+            || remaining_ms(entry.expires_at, now) == 0
+            || entry.observation_uca.is_some_and(|prior| prior != address)
+        {
+            return Err(RendezvousErrorV1::Conflict);
+        }
+        entry.observation_uca = Some(address);
+        Ok(())
+    }
+
+    /// One random hint, never an authorization proof. Consumers must reverify
+    /// the current UCA grant and signed UDP locator before probing.
+    pub fn sample_observation_provider_v1(
+        &mut self,
+        now: Instant,
+    ) -> Result<Option<(ProofPositionV2, Vec<u8>)>, RendezvousErrorV1> {
+        self.observe(now)?;
+        self.entries
+            .iter()
+            .filter_map(|entry| {
+                let address = entry.observation_uca?;
+                let key = entry.publisher_key.as_deref()?;
+                let lease = self.uca.entries.get(&(address, entry.owner))?;
+                let (device, _) = lease.live.as_ref()?;
+                (device.as_ref() == key
+                    && remaining_ms(entry.expires_at, now) > 0
+                    && remaining_ms(lease.expires_at, now) > 0)
+                    .then_some((address, key))
+            })
+            .choose(&mut rand::thread_rng())
+            .map(|(address, key)| copy_bounded(key).map(|key| (address, key)))
+            .transpose()
     }
 
     /// A directory must check the owner's current NOVONET device grant before
@@ -512,6 +584,7 @@ impl RendezvousStoreV1 {
             digest,
             expires_at,
             ciphertext: Some(payload),
+            observation_uca: None,
             publisher_key: publisher_key
                 .map(copy_bounded)
                 .transpose()?
@@ -835,6 +908,91 @@ mod tests {
         assert!(resources.snapshot().reserved_bytes > 0);
         drop(directory);
         assert_eq!(resources.snapshot().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn observer_hint_requires_explicit_same_device_and_two_live_leases() {
+        let now = Instant::now();
+        let mut store = RendezvousStoreV1::with_service_resources(
+            [1; 32],
+            now + Duration::from_secs(60),
+            ServiceConcurrencyV1::from_host(),
+        )
+        .unwrap();
+        let now = Instant::now();
+        let key = vec![7; MLDSA65_PUBLIC_KEY_BYTES];
+        let other = vec![8; MLDSA65_PUBLIC_KEY_BYTES];
+        let address = ProofPositionV2 {
+            block_height: 14,
+            transaction_index: 2,
+            proof_index: ProofPositionV2::IDENTITY,
+        };
+        let second = ProofPositionV2 {
+            transaction_index: 3,
+            ..address
+        };
+        let ttl = Duration::from_secs(10);
+        store
+            .put_public_read_locator_v1(&key, 1, ttl, vec![1], now)
+            .unwrap();
+        store
+            .put_uca_locator_v2(&key, second, 1, ttl, vec![2], now)
+            .unwrap();
+        store
+            .put_uca_locator_v2(&other, address, 1, ttl, vec![3], now)
+            .unwrap();
+        assert!(store.sample_observation_provider_v1(now).unwrap().is_none());
+        store
+            .put_observation_provider_v1(&key, address, 2, ttl, vec![4], now)
+            .unwrap();
+        assert!(store.sample_observation_provider_v1(now).unwrap().is_none());
+        store
+            .put_uca_locator_v2(&key, address, 3, Duration::from_secs(2), vec![5], now)
+            .unwrap();
+        assert_eq!(
+            store.sample_observation_provider_v1(now).unwrap(),
+            Some((address, key.clone()))
+        );
+        let later = now + Duration::from_secs(3);
+        assert!(store
+            .sample_observation_provider_v1(later)
+            .unwrap()
+            .is_none());
+        store
+            .put_uca_locator_v2(&key, address, 4, ttl, vec![6], later)
+            .unwrap();
+        assert!(store
+            .sample_observation_provider_v1(later)
+            .unwrap()
+            .is_some());
+        store
+            .put_public_read_locator_v1(&key, 3, ttl, vec![7], later)
+            .unwrap();
+        assert!(store
+            .opt_in_observation_v1(&key, address, 2, later)
+            .is_err());
+        assert!(store
+            .sample_observation_provider_v1(later)
+            .unwrap()
+            .is_none());
+        store
+            .opt_in_observation_v1(&key, address, 3, later)
+            .unwrap();
+        assert!(store.opt_in_observation_v1(&key, second, 3, later).is_err());
+        store
+            .put_uca_locator_v2(
+                &key,
+                address,
+                5,
+                ttl,
+                vec![8],
+                later + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(store
+            .sample_observation_provider_v1(later + ttl)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

@@ -142,6 +142,7 @@ struct PublicReadPublication {
 
 #[derive(Clone)]
 struct LocalLocators {
+    provider: Option<ProofPositionV2>,
     ordinary: Vec<u8>,
     read_service: Option<PublicReadPublication>,
 }
@@ -161,6 +162,7 @@ enum Exchange {
         publication: PublicReadPublication,
     },
     UcaReader { address: ProofPositionV2, after: [u8; 32] },
+    ObservationReader,
     RecoveryReader(Vec<(ProofPositionV2, Vec<u8>)>),
     Reader { sample_until: Option<Instant> },
 }
@@ -333,6 +335,7 @@ impl<'a> Discovery<'a> {
         &mut self,
         record: &PeerSignedRelayRecordV1,
         read_service: Option<&PeerSignedRelayRecordV1>,
+        provider: Option<ProofPositionV2>,
         now: Instant,
     ) -> Result<()> {
         let public = read_service
@@ -352,6 +355,7 @@ impl<'a> Discovery<'a> {
             })
             .transpose()?;
         self.local = Some(LocalLocators {
+            provider,
             ordinary: encode_node_locator_v1(record, self.pins)?,
             read_service: public,
         });
@@ -494,13 +498,18 @@ impl<'a> Discovery<'a> {
                 if let Some(read) = &local.read_service {
                     let ttl = read.expires_at_ms.saturating_sub(wall).min(30_000);
                     if ttl > 0 {
-                        if let Err(error) = store.put_public_read_locator_v1(
-                            self.identity.public_key(),
-                            read.sequence,
-                            Duration::from_millis(ttl),
-                            read.bytes.clone(),
-                            Instant::now(),
-                        ) {
+                        let result = if let Some(uca) = local.provider {
+                            store.put_observation_provider_v1(
+                                self.identity.public_key(), uca, read.sequence, Duration::from_millis(ttl),
+                                read.bytes.clone(), Instant::now(),
+                            )
+                        } else {
+                            store.put_public_read_locator_v1(
+                                self.identity.public_key(), read.sequence, Duration::from_millis(ttl),
+                                read.bytes.clone(), Instant::now(),
+                            )
+                        };
+                        if let Err(error) = result {
                             self.failures.record(
                                 "discovery_local_read_publication",
                                 None,
@@ -782,7 +791,7 @@ async fn query(
         match exchange {
             Exchange::Publisher(LocalLocators {
                 read_service: Some(read),
-                ..
+                provider, ..
             }) => {
                 observation.stage("public read publication");
                 let ttl = read.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
@@ -796,10 +805,14 @@ async fn query(
                             result.context("public read capability probe")?;
                         }
                     }
-                    client
-                        .put_public_read_locator_v1(read.sequence, ttl as u32, read.bytes)
-                        .await
-                        .context("public read publication")?;
+                    if let Some(address) = provider {
+                        if !client.put_observation_provider_v1(address, read.sequence, ttl as u32, read.bytes).await? {
+                            return Ok(found);
+                        }
+                    } else {
+                        client.put_public_read_locator_v1(read.sequence, ttl as u32, read.bytes)
+                            .await.context("public read publication")?;
+                    }
                 }
             }
             Exchange::PublicReader(read) => {
@@ -818,6 +831,33 @@ async fn query(
                 client.put_uca_locator_v2(
                     address, publication.sequence, ttl.try_into()?, publication.bytes,
                 ).await?;
+            }
+            Exchange::ObservationReader => {
+                observation.stage("UDP observation provider referral");
+                let hint = match client.sample_observation_provider_v1().await {
+                    Err(e) if e.is::<PublicReadReferralUnsupported>() => return Ok(found),
+                    result => result?,
+                };
+                if let Some((address, key)) = hint {
+                    // A referral grants no authority. Verify both signed leases and
+                    // let RecoveryPoll check the device against the finalized head.
+                    let requested = wall_ms()?;
+                    if let Some(public) = client.get_public_read_locator_v1(&key).await? {
+                        let service = decode_public_read_locator_v1(
+                            &public.ciphertext, &key, pins, wall_ms()?, &identity,
+                        )?;
+                        ensure!(public.revision == service.sequence, "provider sequence differs");
+                        if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
+                            let record = decode_uca_node_locator_v2(
+                                &wire.ciphertext, &key, pins, address, wall_ms()?, &identity,
+                            )?;
+                            ensure!(wire.revision == record.sequence, "observer sequence differs");
+                            let ttl = public.remaining_ttl_ms.min(wire.remaining_ttl_ms);
+                            found.provider = Some((address, service.expires_at_ms.min(requested.saturating_add(ttl))));
+                            found.records.push(record);
+                        }
+                    }
+                }
             }
             Exchange::RecoveryReader(targets) => {
                 observation.stage("UCA recovery lookup");
@@ -894,6 +934,7 @@ async fn query(
 
 #[derive(Debug, Default)]
 struct LookupResult {
+    provider: Option<(ProofPositionV2, u64)>,
     uca_continuation: Option<[u8; 32]>,
     records: Vec<PeerSignedRelayRecordV1>,
     referral_status: Option<&'static str>,
@@ -1196,7 +1237,7 @@ mod tests {
                                         wall + 120_000,
                                         sequence,
                                     )?;
-                                    discovery.set_local(&record, None, tick)?;
+                                    discovery.set_local(&record, None, None, tick)?;
                                     ensure!(discovery.maintain(tick, wall)?.is_empty());
                                     ensure!(discovery
                                         .store

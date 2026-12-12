@@ -312,7 +312,7 @@ async fn publish_to_seeds(
                             address,
                             publication: publication.clone(),
                         },
-                        None => Exchange::Publisher(LocalLocators {
+                        None => Exchange::Publisher(LocalLocators { provider: None,
                             ordinary: publication.bytes.clone(),
                             read_service: None,
                         }),

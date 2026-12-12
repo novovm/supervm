@@ -459,7 +459,7 @@ impl Driver {
             node.native_client_limit > 0,
             query_peers,
         )?;
-        if let Some(directory) = &driver.recovery {
+        if let Some(directory) = driver.recovery.as_ref().filter(|d| !d.keys().is_empty()) {
             node.controller.set_recovery_authority_v1(
                 directory.keys(),
                 directory.authority(driver.uca_finality.subscribe()),
@@ -529,16 +529,10 @@ impl Driver {
             .enable_all()
             .build()?;
         let (uca_finality, uca_finality_reader) = tokio::sync::watch::channel(None);
-        if let (Some(tls), Some(directory), Some(local)) =
-            (&config.native_tls_relay, recovery.as_mut(), uca)
-        {
-            if let Some(observers) = tls.observer_targets(&keys, &identity, local)? {
-                let publication = query_address.as_ref().context("UDP observers require native publication")?;
-                let observer_keys = observers.clone().map(|(_, key)| key);
-                directory.add_observers(observers)?;
-                publication.observations.install_observers_v1(
-                    observer_keys, directory.authority(uca_finality.subscribe()),
-                )?;
+        if let (Some(publication), Some(local)) = (&query_address, uca) {
+            if queries_enabled && pins.2 == super::config::phone_recovery_genesis_protocol_commitment() {
+                recovery.get_or_insert_with(|| discovery::RecoveryDirectory::new(Vec::new()))
+                    .discover_observers(local, &keys, publication.clone());
             }
         }
         let work = Box::pin(run(
@@ -1225,7 +1219,12 @@ async fn serve<'a>(
                     publish(&config.public_record_file, &record)?;
                     if let Some(discovery) = &mut discovery {
                         let public_read = public_read_kind.as_deref().map(sign).transpose()?;
-                        discovery.set_local(&record, public_read.as_ref(), now)?;
+                        let provider = local_uca.filter(|_| {
+                            config.publish_public_read_provider
+                                && query_address.as_ref().is_some_and(|p| p.observations.responder_available_v1())
+                                && address.is_some_and(novovm_network::endpoint_observation::is_public_observed_endpoint_v2)
+                        });
+                        discovery.set_local(&record, public_read.as_ref(), provider, now)?;
                         discovery.authorize_local_uca(&record, queries, qualified.map(|witness| QualifiedNativeEndpoint {
                             address: witness.address,
                             expires_at_ms: witness.expires_at_ms,

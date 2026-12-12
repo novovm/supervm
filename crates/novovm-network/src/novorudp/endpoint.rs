@@ -97,6 +97,7 @@ struct OpenAdmission {
     budget: NativeHandshakeBudget,
     reconnect_v1: bool,
     retire_clients: bool,
+    observer_only_stream: bool,
 }
 
 enum ReceivedDatagram {
@@ -676,6 +677,7 @@ impl NativeEndpoint {
             budget,
             reconnect_v1: false,
             retire_clients: false,
+            observer_only_stream: false,
         });
         Ok(())
     }
@@ -996,7 +998,8 @@ impl NativeEndpoint {
             .open
             .as_mut()
             .context("observer requires native client admission")?;
-        open.streams
+        open.observer_only_stream |= open
+            .streams
             .insert(crate::endpoint_observation::ENDPOINT_OBSERVATION_STREAM);
         self.endpoint_observer = true;
         Ok(())
@@ -1516,6 +1519,12 @@ impl NativeEndpoint {
                 if frame.frame.stream_id != crate::endpoint_observation::ENDPOINT_OBSERVATION_STREAM
                 {
                     return true;
+                }
+                // A shared stream may carry business frames. Adding the probe
+                // stream to client admission must not grant it for other data.
+                if !crate::endpoint_observation::is_observation(frame.frame()) {
+                    return self.open.as_ref().is_some_and(|open| !open.observer_only_stream)
+                        || self.peers.get(&frame.peer).is_some_and(|p| p.configured_key.is_some());
                 }
                 if remaining > 0 {
                     if let Some((_, reply)) =

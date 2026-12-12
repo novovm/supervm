@@ -1039,6 +1039,7 @@ fn observation_peers_share_configured_socket_without_a_business_udp_session() ->
     let old = UdpSocket::bind("127.0.0.1:0")?;
     let mut endpoint = configured_udp(socket.clone(), 1, vec![udp_peer(2, old.local_addr()?)], start)?;
     let observations = endpoint.observe_configured_udp_v1()?;
+    assert!(!observations.responder_available_v1());
     let mut observers = Vec::new();
     let mut pins = Vec::new();
     for (seed, ip) in [(3, "127.0.0.1:0"), (4, "127.0.0.2:0")] {
@@ -1075,7 +1076,9 @@ fn observation_peers_share_configured_socket_without_a_business_udp_session() ->
                 seen[i] |= observer.try_send(frame.peer(), &reply)?;
             }
         }
-        if seen == [true, true] {
+        if seen == [true, true] && observations.failed_observer_v1().is_some() {
+            assert_eq!(observations.failed_observer_v1(), Some(super::public(4)));
+            observations.clear_observers_v1()?;
             let _ = owned_poll(&mut owner, &socket, Instant::now())?;
             assert!(observations.current(NOW).is_empty(), "loopback is not public");
             assert_eq!(owner.session_id(0), Some(original));

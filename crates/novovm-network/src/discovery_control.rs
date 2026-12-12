@@ -53,6 +53,10 @@ const UCA_LOCATOR_PUT: u8 = 19;
 const UCA_LOCATOR_KEY: u8 = 20;
 const UCA_LOCATOR_GET: u8 = 21;
 const UCA_LOCATOR_KEY_RESPONSE: u8 = 22;
+const OBSERVATION_OPT_IN: u8 = 23;
+const OBSERVATION_SAMPLE: u8 = 24;
+const OBSERVATION_PROVIDER: u8 = 25;
+const OBSERVATION_ACCEPTED: u8 = 26;
 
 pub type UcaLocatorAuthorityV2 = dyn Fn(ProofPositionV2, Vec<u8>) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>
     + Send
@@ -83,6 +87,8 @@ fn bounded_locator_rpc(kind: u8) -> bool {
         PUBLIC_READ_PUT
             | PUBLIC_READ_GET
             | PUBLIC_READ_SAMPLE
+            | OBSERVATION_OPT_IN
+            | OBSERVATION_SAMPLE
             | UCA_LOCATOR_PUT
             | UCA_LOCATOR_KEY
             | UCA_LOCATOR_GET
@@ -314,6 +320,7 @@ pub struct DiscoveryClient<'a, 'scope> {
     failed: bool,
     node_locators: bool,
     sampled_public_reader: bool,
+    sampled_observer: bool,
 }
 impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
     /// Compose the original RPC with the caller's completed native handshake
@@ -334,6 +341,7 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
             failed: false,
             node_locators: true,
             sampled_public_reader: false,
+            sampled_observer: false,
         })
     }
     pub async fn connect(
@@ -406,6 +414,7 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
             failed: false,
             node_locators: false,
             sampled_public_reader: false,
+            sampled_observer: false,
         })
     }
     async fn request(
@@ -428,6 +437,8 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
                         | NODE_GET
                         | PUBLIC_READ_PUT
                         | PUBLIC_READ_SAMPLE
+                        | OBSERVATION_OPT_IN
+                        | OBSERVATION_SAMPLE
                         | PUBLIC_READ_GET
                         | UCA_LOCATOR_PUT
                         | UCA_LOCATOR_KEY
@@ -474,7 +485,12 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
                 "public read response exceeds limit"
             );
         }
-        if kind == PUBLIC_READ_SAMPLE && reply.kind == REJECTED && reply.is_empty() {
+        if matches!(
+            kind,
+            PUBLIC_READ_SAMPLE | OBSERVATION_OPT_IN | OBSERVATION_SAMPLE
+        ) && reply.kind == REJECTED
+            && reply.is_empty()
+        {
             return Err(PublicReadReferralUnsupported(()).into());
         }
         ensure!(reply.kind != REJECTED, "discovery node rejected request");
@@ -517,6 +533,66 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
         );
         self.put_inner(PUBLIC_READ_PUT, [0; 32], signed_sequence, ttl_ms, bytes)
             .await
+    }
+
+    /// First publish the ordinary signed public read lease. An older server
+    /// can reject the optional marker and close the stream after that receipt.
+    /// In that case return false and do not issue more RPCs on this stream.
+    pub async fn put_observation_provider_v1(
+        &mut self,
+        address: ProofPositionV2,
+        signed_sequence: u64,
+        ttl_ms: u32,
+        bytes: Vec<u8>,
+    ) -> Result<bool> {
+        let slot = uca_locator_slot(address)?;
+        self.put_public_read_locator_v1(signed_sequence, ttl_ms, bytes)
+            .await?;
+        let reply = match self
+            .request(OBSERVATION_OPT_IN, slot, signed_sequence, 0, Vec::new())
+            .await
+        {
+            Err(error) if error.is::<PublicReadReferralUnsupported>() => return Ok(false),
+            other => other?,
+        };
+        ensure!(
+            reply.kind == OBSERVATION_ACCEPTED
+                && reply.slot == slot
+                && reply.revision == signed_sequence
+                && reply.ttl_ms == 0
+                && reply.body.is_empty(),
+            "invalid observation provider receipt"
+        );
+        self.failed = false;
+        Ok(true)
+    }
+
+    /// An untrusted referral only. Resolve and verify the UCA locator and
+    /// current device authorization independently before opening any probe.
+    pub async fn sample_observation_provider_v1(
+        &mut self,
+    ) -> Result<Option<(ProofPositionV2, Vec<u8>)>> {
+        ensure!(
+            !self.sampled_observer,
+            "observer already sampled in this session"
+        );
+        self.sampled_observer = true;
+        let reply = self
+            .request(OBSERVATION_SAMPLE, [0; 32], 0, 0, Vec::new())
+            .await?;
+        let provider = if reply.kind == MISSING {
+            ensure!(reply.is_empty(), "nonempty missing observation provider");
+            None
+        } else {
+            ensure!(
+                reply.kind == OBSERVATION_PROVIDER && reply.revision == 0 && reply.ttl_ms == 0,
+                "invalid observation provider"
+            );
+            node_owner_id_v1(&reply.body)?;
+            Some((parse_uca_locator_slot(reply.slot)?, reply.body))
+        };
+        self.failed = false;
+        Ok(provider)
     }
 
     /// A key is only a lookup hint. Verify its purpose-bound locator before dialing.
@@ -897,6 +973,7 @@ where
     let node_locators = locator_authority.is_some();
     let offset = u64::from(node_locators);
     let mut sampled_public_reader = false;
+    let mut sampled_observer = false;
     for sequence in (1 + offset)..=(MAX_REQUESTS + offset) {
         let request = receive(stream, &mut channel, sequence, REQUEST).await?;
         let mut locator = None;
@@ -1114,6 +1191,33 @@ where
                         reply.revision = receipt.revision;
                         reply.slot = receipt.digest;
                         reply.ttl_ms = receipt.remaining_ttl_ms.try_into()?;
+                    }
+                }
+                OBSERVATION_OPT_IN
+                    if node_locators
+                        && request.revision > 0
+                        && request.ttl_ms == 0
+                        && request.body.is_empty() =>
+                {
+                    if let Ok(address) = parse_uca_locator_slot(request.slot) {
+                        if store
+                            .opt_in_observation_v1(&owner, address, request.revision, now)
+                            .is_ok()
+                        {
+                            reply.kind = OBSERVATION_ACCEPTED;
+                            reply.slot = request.slot;
+                            reply.revision = request.revision;
+                        }
+                    }
+                }
+                OBSERVATION_SAMPLE if node_locators && !sampled_observer && request.is_empty() => {
+                    sampled_observer = true;
+                    if let Some((address, key)) = store.sample_observation_provider_v1(now)? {
+                        reply.kind = OBSERVATION_PROVIDER;
+                        reply.slot = uca_locator_slot(address)?;
+                        reply.body = key;
+                    } else {
+                        reply.kind = MISSING;
                     }
                 }
                 PUBLIC_READ_SAMPLE
@@ -1608,9 +1712,21 @@ mod tests {
                         12,
                     )?;
                     let read_wire = encode_public_read_locator_v1(&public_read, domain)?;
-                    client
-                        .put_public_read_locator_v1(public_read.sequence, 5000, read_wire.clone())
-                        .await?;
+                    ensure!(
+                        client
+                            .put_observation_provider_v1(
+                                position,
+                                public_read.sequence,
+                                5000,
+                                read_wire.clone()
+                            )
+                            .await?
+                    );
+                    ensure!(
+                        client.sample_observation_provider_v1().await?
+                            == Some((position, publisher.to_vec()))
+                    );
+                    ensure!(client.sample_observation_provider_v1().await.is_err());
                     let key = client
                         .sample_public_read_key_v1()
                         .await?

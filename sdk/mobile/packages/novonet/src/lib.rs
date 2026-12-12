@@ -15,6 +15,7 @@ use anyhow::Result;
 use novovm_network::product_service_lease::request_mailbox_multiplex_v6;
 
 pub use novovm_network::{
+    discovery_control::{DiscoveryClient, PublicReadReferralUnsupported},
     novorudp::endpoint::{
         ConfiguredUdpObservationsV1, NativeRecoveryAuthorityV1, NativeRecoveryLocatorV1,
         ObservedUdpAddressV1,
@@ -63,7 +64,8 @@ pub mod uca {
     use novovm_network::transport_binding::BoundSecureChannelV1;
 
     pub use novovm_network::{
-        discovery_control::NativeLocatorDiscoveryV1, iroh_transport::IrohScopeV1,
+        discovery_control::NativeLocatorDiscoveryV1,
+        iroh_transport::IrohScopeV1,
         novorudp::carrier::NativeDatagramIo, product_directory::PeerSignedRelayRecordV1,
     };
     pub use novovm_node::native_pipeline::service::{
