@@ -73,9 +73,10 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
             .build()?;
         runtime.block_on(async {
             let pins = (domain.chain_id, domain.genesis, domain.protocol);
-            let store = Arc::new(Mutex::new(RendezvousStoreV1::new(
+            let store = Arc::new(Mutex::new(RendezvousStoreV1::with_service_resources(
                 [21; 32],
                 Instant::now() + Duration::from_secs(120),
+                ServiceConcurrencyV1::from_host(),
             )?));
             let server = TlsScopeV1::new_continuous_v4(|| Ok(()))?;
 
@@ -106,13 +107,42 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                 provider: None,
                 read_service: None,
             });
+            // Isolated admission covers just this publisher and UCA. The signed
+            // record still crosses the real RPC and domain/sequence verifier.
+            let position = ProofPositionV2::identity(novovm_protocol::uca_number::UcaOriginV1 {
+                height: 14, index: 2,
+            });
+            let key = publisher.public_key().to_vec();
+            let authority = move |address: ProofPositionV2, device: Vec<u8>|
+                -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+                let matches = address == position && device == key;
+                Box::pin(async move {
+                    ensure!(matches, "unexpected directory publisher");
+                    Ok(())
+                })
+            };
+            let uca = sign_relay_record_v1(
+                publisher, uca_node_locator_id_v2(pins, position)?,
+                vec![route.endpoint()?], now, now + 30_000, 2,
+            )?;
+            let put = Exchange::UcaPublisher {
+                address: position,
+                share_udp: false,
+                publication: PublicReadPublication {
+                    bytes: encode_uca_node_locator_v2(&uca, pins, position)?,
+                    sequence: uca.sequence,
+                    expires_at_ms: uca.expires_at_ms,
+                },
+            };
+            let recover = Exchange::RecoveryReader(vec![(position, publisher.public_key().to_vec())]);
             let read = || Exchange::Reader { sample_until: None };
             for (owner, exchange, directory_pin, expected) in [
                 (publisher, publish, directory, "published"),
                 (reader, read(), publisher, "wrong pin"),
                 (reader, read(), directory, "wrong client"),
                 (reader, read(), directory, "read back"),
-                (reader, read(), directory, "continue"),
+                (publisher, put, directory, "uca put"),
+                (reader, recover, directory, "continue"),
             ] {
                 let client = TlsScopeV1::new_continuous_v4(|| Ok(()))?;
                 let deadline = Instant::now() + Duration::from_secs(8);
@@ -155,21 +185,16 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                         let mut a = CarrierStreamV1::from(outgoing);
                         let mut b = CarrierStreamV1::from(incoming);
                         let open = async {
-                            let mut channel = authenticate_structured_bound_session_observed(
+                            let channel = authenticate_structured_bound_session_observed(
                                 &mut a, reader, directory.public_key().to_vec(), true,
                                 &mut HandshakeReplayCacheV1::new(8), &mut |_, _| Ok(()),
                             ).await?;
                             let session = channel.session_id();
-                            let instance = select(&mut a, &mut channel, pins, None).await?;
-                            let mut rpc = DiscoveryClient::from_authenticated_node_locators_v1(
-                                &mut a, channel, instance,
-                            )?;
-                            let record = rpc.get_node_locator_v1(publisher.public_key()).await?
-                                .context("missing signed locator")?;
-                            let found = decode_node_locator_v1(
-                                &record.ciphertext, publisher.public_key(), pins, wall_ms()?, reader,
-                            )?;
-                            ensure!(found == signed);
+                            let (rpc, found) = begin_locator_exchange(
+                                &mut a, channel, reader, pins, &exchange,
+                                vec![publisher.public_key().to_vec()], &|_| {},
+                            ).await?;
+                            ensure!(found.records == vec![signed.clone(), uca.clone()]);
                             let channel = rpc.close_locator_phase_v1().await?;
                             ensure!(channel.session_id() == session);
                             Ok::<_, anyhow::Error>(channel)
@@ -182,7 +207,7 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                             let instance = store.lock().unwrap().instance();
                             select(&mut b, &mut channel, pins, Some(instance)).await?;
                             novovm_network::discovery_control::serve_locator_phase_v1(
-                                &mut b, channel, store.clone(), pins, directory, None,
+                                &mut b, channel, store.clone(), pins, directory, Some(&authority),
                             ).await
                         };
                         let (mut ac, (caller, mut bc)) = tokio::try_join!(open, accept)?;
@@ -241,7 +266,7 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                         directory_pin.public_key().to_vec(),
                         pins,
                         exchange,
-                        if expected == "published" {
+                        if matches!(expected, "published" | "uca put") {
                             vec![]
                         } else {
                             vec![publisher.public_key().to_vec()]
@@ -259,7 +284,7 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                         directory.clone(),
                         pins,
                         store.clone(),
-                        None,
+                        Some(&authority),
                         ServicePeerPolicyV1::Pinned(&[caller.public_key().to_vec()]),
                     )
                     .await

@@ -764,37 +764,19 @@ async fn query(
     result
 }
 
-/// Consume one exclusive directory stream. The caller owns the single deadline
-/// for connect + RPC. TLS has no multiplexing and CLOSE finishes the stream,
-/// so this must never borrow a carrier already handed to the object pump.
-/// The directory signing key is pinned independently of the carrier endpoint.
-async fn exchange_on_carrier(
-    mut stream: CarrierStreamV1<'_>,
-    identity: TransportIdentity,
-    directory_key: Vec<u8>,
+/// Run the same signed lookup on a freshly authenticated carrier or one
+/// handed over by its exclusive owner. The caller owns CLOSE and stream FIN.
+async fn begin_locator_exchange<'a, 'scope>(
+    stream: &'a mut CarrierStreamV1<'scope>,
+    mut channel: BoundSecureChannelV1,
+    identity: &TransportIdentity,
     pins: Pins,
-    exchange: Exchange,
+    exchange: &Exchange,
     lookups: Vec<Vec<u8>>,
     stage: impl Fn(&'static str),
-) -> Result<LookupResult> {
-    stage("entry write");
-    stream
-        .write_frame(DISCOVERY_ENTRY)
-        .await
-        .context("discovery entry write")?;
-    stage("bound authentication");
-    let mut channel = authenticate_structured_bound_session_observed(
-        &mut stream,
-        &identity,
-        directory_key,
-        true,
-        &mut HandshakeReplayCacheV1::new(8),
-        &mut |_, _| Ok(()),
-    )
-    .await
-    .context("discovery bound authentication")?;
+) -> Result<(DiscoveryClient<'a, 'scope>, LookupResult)> {
     stage("domain selection");
-    let instance = select(&mut stream, &mut channel, pins, None)
+    let instance = select(stream, &mut channel, pins, None)
         .await
         .context("discovery domain selection")?;
     let mut found = LookupResult::default();
@@ -811,8 +793,8 @@ async fn exchange_on_carrier(
             });
     }
     let mut client =
-        DiscoveryClient::from_authenticated_node_locators_v1(&mut stream, channel, instance)?;
-    if let Exchange::Publisher(own) = &exchange {
+        DiscoveryClient::from_authenticated_node_locators_v1(stream, channel, instance)?;
+    if let Exchange::Publisher(own) = exchange {
         let publication_revision = wall_ms()?;
         stage("remote publication");
         client
@@ -832,10 +814,68 @@ async fn exchange_on_carrier(
                 &key,
                 pins,
                 wall_ms()?,
-                &identity,
+                identity,
             )?);
         }
     }
+    if let Exchange::RecoveryReader(targets) = exchange {
+        stage("UCA recovery lookup");
+        for &(address, ref key) in targets {
+            if !client.can_read_uca_locator_v2() {
+                break;
+            }
+            if let Some(wire) = client.get_uca_locator_v2(address, key).await? {
+                let record = decode_uca_node_locator_v2(
+                    &wire.ciphertext,
+                    key,
+                    pins,
+                    address,
+                    wall_ms()?,
+                    identity,
+                )?;
+                ensure!(
+                    wire.revision == record.sequence,
+                    "UCA directory sequence differs"
+                );
+                found.records.push(record);
+            }
+        }
+    }
+    Ok((client, found))
+}
+
+/// Consume one exclusive directory stream. The caller owns the single deadline
+/// for connect + RPC. TLS has no multiplexing and CLOSE finishes the stream,
+/// so this must never borrow a carrier already handed to the object pump.
+/// The directory signing key is pinned independently of the carrier endpoint.
+async fn exchange_on_carrier(
+    mut stream: CarrierStreamV1<'_>,
+    identity: TransportIdentity,
+    directory_key: Vec<u8>,
+    pins: Pins,
+    exchange: Exchange,
+    lookups: Vec<Vec<u8>>,
+    stage: impl Fn(&'static str),
+) -> Result<LookupResult> {
+    stage("entry write");
+    stream
+        .write_frame(DISCOVERY_ENTRY)
+        .await
+        .context("discovery entry write")?;
+    stage("bound authentication");
+    let channel = authenticate_structured_bound_session_observed(
+        &mut stream,
+        &identity,
+        directory_key,
+        true,
+        &mut HandshakeReplayCacheV1::new(8),
+        &mut |_, _| Ok(()),
+    )
+    .await
+    .context("discovery bound authentication")?;
+    let (mut client, mut found) = begin_locator_exchange(
+        &mut stream, channel, &identity, pins, &exchange, lookups, |name| stage(name),
+    ).await?;
     match exchange {
         Exchange::Publisher(LocalLocators {
             read_service: Some(read),
@@ -921,29 +961,6 @@ async fn exchange_on_carrier(
                             .expires_at_ms
                             .min(requested.saturating_add(wire.remaining_ttl_ms)),
                     ));
-                    found.records.push(record);
-                }
-            }
-        }
-        Exchange::RecoveryReader(targets) => {
-            stage("UCA recovery lookup");
-            for (address, key) in targets {
-                if !client.can_read_uca_locator_v2() {
-                    break;
-                }
-                if let Some(wire) = client.get_uca_locator_v2(address, &key).await? {
-                    let record = decode_uca_node_locator_v2(
-                        &wire.ciphertext,
-                        &key,
-                        pins,
-                        address,
-                        wall_ms()?,
-                        &identity,
-                    )?;
-                    ensure!(
-                        wire.revision == record.sequence,
-                        "UCA directory sequence differs"
-                    );
                     found.records.push(record);
                 }
             }
