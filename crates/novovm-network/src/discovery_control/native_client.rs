@@ -366,13 +366,15 @@ impl NativeLocatorDiscoveryV1 {
             target.len() == MLDSA65_PUBLIC_KEY_BYTES,
             "pinned discovery target required"
         );
-        for seed in &self.seeds {
-            if let Ok(Ok(Some(record))) = tokio::time::timeout(
+        use futures_util::{stream::FuturesUnordered, StreamExt};
+        let mut readers = self.seeds.iter().map(|seed| {
+            tokio::time::timeout(
                 Duration::from_secs(8),
                 self.exchange(scope, identity, seed, Some(target), None, None),
             )
-            .await
-            {
+        }).collect::<FuturesUnordered<_>>();
+        while let Some(reply) = readers.next().await {
+            if let Ok(Ok(Some(record))) = reply {
                 if accepts(&record)? {
                     return Ok(record);
                 }
@@ -507,10 +509,13 @@ impl NativeLocatorDiscoveryV1 {
                 };
                 let record =
                     sign_relay_record_v1(identity, record_id, routes, now, expires, sequence)?;
-                for (index, seed) in self.seeds.iter().enumerate() {
+                use futures_util::{stream::FuturesUnordered, StreamExt};
+                let mut writes = self.seeds.iter().enumerate().map(|(index, seed)| {
+                    let record = &record;
+                    async move {
                     let outcome = match tokio::time::timeout(
                         Duration::from_secs(8),
-                        self.exchange(scope, identity, seed, None, Some(&record), address),
+                        self.exchange(scope, identity, seed, None, Some(record), address),
                     )
                     .await
                     {
@@ -522,7 +527,9 @@ impl NativeLocatorDiscoveryV1 {
                         "locator",
                         format_args!("publish seed={} sequence={sequence} {outcome}", index + 1),
                     );
-                }
+                    }
+                }).collect::<FuturesUnordered<_>>();
+                while writes.next().await.is_some() {}
             }
             tokio::select! {
                 changed = scope.service_address_changed(&current) => { changed?; },

@@ -380,12 +380,21 @@ fn remember_direct(config: &ClientConfigV1, device: &[u8], addr: SocketAddr) {
     }
 }
 
-// An authenticated peer may refresh its port on the last known host.
+// An authenticated service can also move between private overlay addresses.
 // Never derive an IP from a relay, nor accept an unauthenticated redirect.
 fn moved_listener(mut previous: SocketAddr, login: &Value) -> Option<SocketAddr> {
     if login["status"] != "authenticated" { return None; }
     let port = u16::try_from(login["nativePort"].as_u64()?).ok()?;
-    if port == 0 || port == previous.port() { return None; }
+    if port == 0 { return None; }
+    if let Some(ip) = login.get("nativeOverlayIp") {
+        let ip = ip.as_str()?.parse().ok()?;
+        if !crate::asas_route::overlay_ip(previous.ip()) || !crate::asas_route::overlay_ip(ip) {
+            return None;
+        }
+        let addr = SocketAddr::new(ip, port);
+        return (addr != previous).then_some(addr);
+    }
+    if port == previous.port() { return None; }
     previous.set_port(port);
     Some(previous)
 }
@@ -399,6 +408,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
         return client.serve_stdio().await;
     };
     let identity = config.identity().context(ClientFailureStage::Identity)?;
+    let started = Instant::now();
     let cached = direct_hint_path(config, identity.public_key()).and_then(|p| direct_hint(&p));
     if let Some(addr) = cached {
         match ClientOwnerV1::connect_native_transport(
@@ -426,6 +436,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             Err(error) => return Err(error.context(ClientFailureStage::Transport)),
         }
     }
+    eprintln!("route-ms discovery-start={}", started.elapsed().as_millis());
     let endpoint = IrohEndpointOwnerV1::bind(discovery.carrier_config()?, || Ok(()))
         .await
         .context(ClientFailureStage::Discovery)?;
@@ -444,6 +455,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         wall_ms()? < record.expires_at_ms,
                         "ASAS locator expired before connection"
                     );
+                    eprintln!("route-ms verified-record={}", started.elapsed().as_millis());
                     let native = novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)?;
                     // Use only the signed native endpoint, never infer UDP addresses from a carrier.
                     if let Some(addr) = native.map(|route| route.address) {
@@ -464,20 +476,27 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         .await
                         .context(ClientFailureStage::Transport)?
                         .into();
+                    eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
                     let mut client =
                         ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
                     if let Some(uca) = &config.uca {
                         client.login(&config, uca, &identity).await?;
                         // No application IPC has started. Only a transport miss
                         // may retain this already authenticated carrier.
+                        eprintln!("route-ms carrier-login={}", started.elapsed().as_millis());
                         if let Some(addr) = cached.and_then(|prev| moved_listener(prev, client.login.as_ref()?)) {
                             match ClientOwnerV1::connect_native_transport(
                                 &config, identity.clone(), addr, Duration::from_secs(2),
                             ).await {
                                 Ok(mut direct) => {
                                     direct.login(&config, uca, &identity).await?;
+                                    eprintln!("route-ms direct-login={}", started.elapsed().as_millis());
                                     remember_direct(&config, identity.public_key(), addr);
-                                    eprintln!("ASAS B transport selected: native-udp (authenticated port refresh)");
+                                    if cached.is_some_and(|old| old.ip() != addr.ip()) {
+                                        eprintln!("ASAS B transport selected: native-udp (authenticated address refresh)");
+                                    } else {
+                                        eprintln!("ASAS B transport selected: native-udp (authenticated port refresh)");
+                                    }
                                     drop(client);
                                     drop(stream);
                                     return direct.serve_stdio().await;
@@ -833,6 +852,21 @@ mod tests {
         }
         assert_eq!(moved_listener(previous, &json!({"nativePort":5001})), None);
         assert_eq!(moved_listener(previous, &json!({"status":"authenticated","nativePort":5001,"ip":"192.0.2.1"})), Some("127.0.0.1:5001".parse().unwrap()));
+    }
+
+    #[test]
+    fn overlay_move_requires_authenticated_service_and_private_overlay_pair() {
+        let old = "100.64.1.2:5000".parse().unwrap();
+        let mut login = json!({"status":"authenticated","nativePort":5000,"nativeOverlayIp":"fd00::9"});
+        assert_eq!(moved_listener(old, &login), Some("[fd00::9]:5000".parse().unwrap()));
+        assert_eq!(moved_listener("127.0.0.1:5000".parse().unwrap(), &login), None);
+        login["status"] = "denied".into();
+        assert_eq!(moved_listener(old, &login), None);
+        login["status"] = "authenticated".into();
+        for bad in ["127.0.0.1", "169.254.169.254", "::1", "fe80::1", "192.168.1.2", "224.1.1.1"] {
+            login["nativeOverlayIp"] = bad.into();
+            assert_eq!(moved_listener(old, &login), None);
+        }
     }
 
     #[test]

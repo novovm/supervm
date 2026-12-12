@@ -118,7 +118,7 @@ pub struct RouteDriverV1 {
     queue: mpsc::Receiver<Work>,
     available: Arc<AtomicBool>,
     login: Option<auth::LoginGate>,
-    listener_port: Arc<std::sync::OnceLock<u16>>,
+    listener_address: Arc<std::sync::OnceLock<std::net::SocketAddr>>,
 }
 impl RouteDriverV1 {
     pub fn new(
@@ -138,7 +138,7 @@ impl RouteDriverV1 {
                 queue: receive,
                 available,
                 login: None,
-                listener_port: Arc::default(),
+                listener_address: Arc::default(),
             },
             NativeApplicationRouteV1 {
                 stream: STREAM,
@@ -159,8 +159,8 @@ impl RouteDriverV1 {
         Ok((driver, route))
     }
     /// Set once by the owner of this listener, never by the worker.
-    pub fn listener_port(&self) -> Arc<std::sync::OnceLock<u16>> {
-        self.listener_port.clone()
+    pub fn listener_address(&self) -> Arc<std::sync::OnceLock<std::net::SocketAddr>> {
+        self.listener_address.clone()
     }
     pub async fn run(&mut self) -> Result<()> {
         let result = self.run_inner().await;
@@ -191,8 +191,8 @@ impl RouteDriverV1 {
                     {
                         ensure!(work.peer.is_current(), "login session retired");
                         if operation == "login_complete" && response["status"] == "authenticated" {
-                            if let Some(port) = self.listener_port.get() {
-                                response["nativePort"] = (*port).into();
+                            if let Some(port) = self.listener_address.get() {
+                                attach_listener(&mut response, *port);
                             }
                         }
                         return Ok(serde_json::to_vec(&response)?);
@@ -228,8 +228,8 @@ impl RouteDriverV1 {
                             || serde_json::json!({"version":1,"status":"not_configured"}),
                         );
                     if value["ucaLogin"]["status"] == "authenticated" {
-                        if let Some(port) = self.listener_port.get() {
-                            value["ucaLogin"]["nativePort"] = (*port).into();
+                        if let Some(port) = self.listener_address.get() {
+                            attach_listener(&mut value["ucaLogin"], *port);
                         }
                     }
                 }
@@ -263,3 +263,19 @@ impl RouteDriverV1 {
 #[cfg(test)]
 #[path = "asas_route_tests.rs"]
 mod tests;
+
+
+// Only authenticated peers receive a private overlay locator. Never export
+// host LAN addresses, interface lists or relay addresses to a directory.
+pub(crate) fn overlay_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => u32::from(v) >> 22 == 0x64400000 >> 22,
+        std::net::IpAddr::V6(v) => v.segments()[0] & 0xfe00 == 0xfc00,
+    }
+}
+fn attach_listener(login: &mut serde_json::Value, addr: std::net::SocketAddr) {
+    login["nativePort"] = addr.port().into();
+    if overlay_ip(addr.ip()) {
+        login["nativeOverlayIp"] = addr.ip().to_string().into();
+    }
+}
