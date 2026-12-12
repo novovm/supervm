@@ -138,6 +138,54 @@ impl Domain {
             .finalize();
         Ok(domain.into())
     }
+    /// The prior close must commit to the complete settlement. The day key
+    /// is independent of draft policy and proposal data. The parent root
+    /// cannot be part of a value stored underneath itself. Day::review binds
+    /// that root separately. This consumer never creates a close record.
+    fn closed_day(
+        domain: NodeHash,
+        day: &Day,
+        work: &[Work],
+        outputs: &[Allocation],
+    ) -> (Vec<u8>, NodeHash) {
+        let key = [
+            b"novovm/private-economy/v1/closed-day/".as_slice(),
+            &domain,
+            &day.day.to_be_bytes(),
+        ]
+        .concat();
+        let mut h = Sha256::new()
+            .chain_update(b"NOV/closed-day/settlement/v1\0")
+            .chain_update(&key)
+            .chain_update(day.policy);
+        for n in [
+            day.annual_limit,
+            day.cumulative_limit,
+            day.daily_limit,
+            day.prior_in_year,
+            day.actual,
+        ] {
+            h.update(n.to_be_bytes());
+        }
+        let mut rows: Vec<_> = work.iter().collect();
+        rows.sort_unstable_by_key(|r| r.slice);
+        h.update((rows.len() as u64).to_be_bytes());
+        for r in rows {
+            h.update(r.slice);
+            h.update(r.evidence);
+            h.update(r.beneficiary);
+            h.update(r.weight.to_be_bytes());
+        }
+        h.update((outputs.len() as u64).to_be_bytes());
+        for a in outputs {
+            h.update(a.beneficiary);
+            h.update(a.atoms.to_be_bytes());
+            h.update(a.output.note_commitment);
+            h.update(a.output.recovery_ciphertext_digest);
+        }
+        (key, h.finalize().into())
+    }
+
     /// Read-only preview within one approved policy period. The policy,
     /// measured work and amount openings still require independent verification.
     /// No transition across policy years is authorized by this helper.
@@ -194,6 +242,11 @@ impl Domain {
         let review = day.review(work, outputs, |root, k| -> Result<bool> {
             Ok(read_state_value(reader, *root, k)?.is_some())
         })?;
+        let (closed_key, expected) = Self::closed_day(domain, day, work, outputs);
+        ensure!(
+            read_state_value(reader, parent, &closed_key)?.as_deref() == Some(expected.as_slice()),
+            "missing or mismatched certified contribution close"
+        );
         let mut writes = Vec::new();
         for id in review.replay_keys {
             writes.push(StateChange::Put {
@@ -490,6 +543,32 @@ mod tests {
                 output: output(i).output,
             }]
         };
+        // Structural state vectors only. No certification or issuance authority.
+        let close = |tree: &mut Tree, day: &Day, id, i| -> Result<NodeHash> {
+            let (key, value) = Domain::closed_day(d.economic_domain()?, day, &rows(id), &alloc(i));
+            let st = stage_state_update(
+                tree,
+                day.parent_root,
+                &[StateChange::Put {
+                    key,
+                    value: value.to_vec(),
+                }],
+            )?;
+            Ok(tree.retain(st))
+        };
+        assert!(d
+            .preview_day(&t, r1, &day, &rows(8), &alloc(3), &[&[1, 3]])
+            .is_err());
+        let r1 = close(&mut t, &day, 8, 3)?;
+        day.parent_root = r1;
+        let mut changed = rows(8);
+        changed[0].weight += 1;
+        assert!(d
+            .preview_day(&t, r1, &day, &changed, &alloc(3), &[&[1, 3]])
+            .is_err());
+        assert!(d
+            .preview_day(&t, r1, &day, &rows(8), &alloc(4), &[&[1, 4]])
+            .is_err());
         assert!(d
             .preview_day(&t, r1, &day, &rows(8), &alloc(3), &[&[1, 4]])
             .is_err());
@@ -510,6 +589,8 @@ mod tests {
             .preview_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]])
             .is_err());
         day.day = 2;
+        let r2 = close(&mut t, &day, 9, 4)?;
+        day.parent_root = r2;
         assert!(d
             .preview_day(&t, r2, &day, &rows(8), &alloc(4), &[&[1, 4]])
             .is_err());
