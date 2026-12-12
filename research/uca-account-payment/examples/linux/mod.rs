@@ -1,6 +1,9 @@
 //! A host-local qualification signer for the pinned arithmetic program.
 //! Its signature context is deliberately separate from asset admission.
 
+#[path = "../../../../crates/novovm-protocol/src/private_nov/independent/rep4.rs"]
+mod rep4;
+
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use sha2::{Digest, Sha256, Sha512};
@@ -31,6 +34,7 @@ const MANIFEST: &str = include_str!("../../mpc/hidden_query_joint.sha256");
 const CONTEXT: &[u8] = b"NOVOVM/research/rep4-arithmetic-qualification/v2";
 
 struct Statement {
+    pinned: Option<[u8; rep4::PIN_BYTES]>,
     digest: Digest64,
     nullifier: [u8; 32],
     roster: [PublicKey; PARTIES],
@@ -117,7 +121,23 @@ fn read_statement(node: &Path, session: &Path, id: [u8; 32]) -> Result<Statement
         let pem = read_private(&node.join(format!("Player-Data/P{index}.pem")), 8192)?;
         hash.update(Sha256::digest(&*pem));
     }
+    // U32Q pins come from independent review, never the session inbox.
+    let pinned = if configuration[40..44] == rep4::PROFILE {
+        let dir = node.join("reviewed");
+        private_dir(&dir)?;
+        let pin =
+            exact::<{ rep4::PIN_BYTES }>(&dir.join(session.file_name().ok_or("invalid session")?))?;
+        if pin[..STATEMENT_SIZE] != bytes {
+            return Err("UCA32 review disagrees with proposed packet".into());
+        }
+        Some(pin)
+    } else if configuration[40..44] == 1u32.to_be_bytes() {
+        None
+    } else {
+        return Err("unknown arithmetic qualification profile".into());
+    };
     Ok(Statement {
+        pinned,
         digest: hash.finalize().into(),
         nullifier: bytes[EFFECT_END..NULLIFIER_END].try_into()?,
         roster,
@@ -164,7 +184,7 @@ impl Drop for RuntimeInput {
 fn stage_input(
     session: &Path,
     party: usize,
-    digest: &Digest64,
+    statement: &Statement,
     state: &[u8],
     proposal: &[u8],
 ) -> Result<RuntimeInput> {
@@ -182,6 +202,12 @@ fn stage_input(
     };
     let state = words(state, STATE_WORDS)?;
     let proposal = words(proposal, PAYMENT_WORDS)?;
+    if let Some(pin) = &statement.pinned {
+        let frame: &[u8; rep4::SIZE] = pin[..rep4::SIZE].try_into()?;
+        if !rep4::matches(pin, frame, party, &state, &proposal) {
+            return Err("local shares do not match independent UCA32 review".into());
+        }
+    }
     let path = session.join(format!("runtime-P{party}-0"));
     let mut file = OpenOptions::new()
         .write(true)
@@ -189,7 +215,7 @@ fn stage_input(
         .mode(0o600)
         .open(&path)?;
     let scratch = RuntimeInput(path);
-    for word in digest.chunks_exact(4) {
+    for word in statement.digest.chunks_exact(4) {
         write!(file, "{} ", u32::from_be_bytes(word.try_into().unwrap()))?;
     }
     for word in state.iter().chain(proposal.iter()) {
@@ -221,7 +247,7 @@ fn run_and_sign(node: &Path, session: &Path, party: usize, statement: &Statement
 
     let state = read_private(&node.join("state.shares"), (STATE_WORDS * 22) as u64)?;
     let proposal = read_private(&session.join("payment.shares"), (PAYMENT_WORDS * 22) as u64)?;
-    let scratch = stage_input(session, party, &statement.digest, &state, &proposal)?;
+    let scratch = stage_input(session, party, statement, &state, &proposal)?;
     drop(state);
     drop(proposal);
     // Consumed attempts are retained across process or host restarts.

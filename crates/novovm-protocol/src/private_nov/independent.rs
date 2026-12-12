@@ -2,6 +2,7 @@
 //! openings to a node. This computes a binding, never an admission receipt.
 //! The caller must authenticate the state reader and controller, verify both
 //! signatures and validate recovery encryption inside the protected boundary.
+pub mod rep4;
 use super::*;
 use crate::{private_nov_k13, uca_spend::AssetSpendAuthorityV3};
 
@@ -258,5 +259,92 @@ mod tests {
             evaluate(&parent, &intent, &send, &change, false, false),
             Err(Domain)
         );
+    }
+}
+
+/// Local protected adapter for the existing hidden_query_joint program.
+/// Only the wallet's outgoing proposal is checked here. No participant or
+/// coordinator receives all shares, and old state shares are never opened.
+/// The caller must supply independent state pins and check BOTH signatures
+/// with review_k13_uca32_authorizations before distributing any private pins.
+#[cfg(feature = "k13-uca32")]
+impl Parent<'_> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn rep4_qualification_pins<E: From<PrivateNovInputError>, M>(
+        &self,
+        packet: &[u8],
+        limit: usize,
+        approved_statement: &[u8; 96],
+        intent: &AssetSpendIntentV3,
+        payment: &PrivateNovPaymentWitnessV1<'_>,
+        epoch: u64,
+        session: [u8; 32],
+        state: &[[u8; 32]; 4],
+        proposal: &[[i64; 28]; 4],
+        protect: impl FnOnce(Vec<u8>) -> M,
+        read: impl FnMut(&[u8; 32], &[u8]) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<[[u8; rep4::PIN_BYTES]; 4], E> {
+        use PrivateNovInputError::*;
+        if epoch == 0 || session == [0; 32] || state.contains(&[0; 32]) {
+            return Err(Domain.into());
+        }
+        let tx = PrivateNovTransactionV1::decode(packet, limit)?;
+        let auth = private_nov_k13::Authorization::decode(tx.proof).map_err(|_| Wire)?;
+        let (statement, _request) =
+            self.review_statement(&tx.public, intent, payment, auth.public_key, protect, read)?;
+        if statement != *approved_statement {
+            return Err(Payment.into());
+        }
+        let fee = &payment.fee_outputs[0];
+        if fee.amount != crate::native_economics::NOV_ATOMS_PER_NOV {
+            return Err(FeePolicy.into());
+        }
+        let change = (0..3)
+            .find(|i| *i != fee.index && *i != payment.recipient_index)
+            .ok_or(Witness)?;
+        let input = &payment.consumed[0];
+        let value = |i: usize| {
+            proposal
+                .iter()
+                .fold(0u64, |sum, row| sum.wrapping_add(row[i] as u64))
+        };
+        let mut diff = 0u64;
+        for (i, word) in input.output.note_commitment.chunks_exact(4).enumerate() {
+            diff |= value(i) ^ u64::from(u32::from_be_bytes(word.try_into().unwrap()));
+        }
+        for (j, n) in [
+            input.opening.amount,
+            intent.amount,
+            payment.produced[payment.recipient_index].opening.amount,
+            payment.produced[change].opening.amount,
+            fee.amount,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for i in 0..4 {
+                diff |= value(8 + 4 * j + i) ^ ((n >> (32 * i)) as u32 as u64);
+            }
+        }
+        if diff != 0 {
+            return Err(Witness.into());
+        }
+        let mut header = [0; rep4::HEADER];
+        header[..8].copy_from_slice(&self.chain_id.to_be_bytes());
+        header[8..40].copy_from_slice(&self.genesis);
+        header[40..44].copy_from_slice(&rep4::PROFILE);
+        header[44..52].copy_from_slice(&epoch.to_be_bytes());
+        header[52..84].copy_from_slice(&self.block_hash);
+        header[84..116].copy_from_slice(&self.root);
+        header[116..].copy_from_slice(&session);
+        Ok(rep4::bind(
+            &header,
+            packet,
+            &statement,
+            &tx.public.nullifiers[0],
+            &std::array::from_fn(|i| tx.public.outputs[i].note_commitment),
+            state,
+            &std::array::from_fn(|i| rep4::share_hash(i, false, &proposal[i])),
+        ))
     }
 }
