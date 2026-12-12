@@ -116,6 +116,10 @@ impl<'a> PrivateNovPaymentRules<'a> {
         self.effect_contract
     }
 
+    pub(crate) fn verifier_fee_policy(&self) -> &PrivateNovFeePolicyV1 {
+        &self.fee
+    }
+
     /// Resolve wallet parameters from the same rules used for native verification.
     /// The caller obtains these rules from the authenticated execution profile.
     pub fn wallet_parameters(

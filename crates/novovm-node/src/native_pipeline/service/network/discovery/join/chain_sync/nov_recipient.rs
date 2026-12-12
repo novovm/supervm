@@ -340,6 +340,8 @@ fn private_payment_proposal_context(
     })
 }
 
+mod uca32_pins;
+
 /// A retained read-only state client. Candidate writes require an explicitly
 /// supplied native execution pipeline.
 pub struct InstalledNovRecipientState {
