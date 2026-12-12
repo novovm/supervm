@@ -426,7 +426,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             config,
             identity.clone(),
             addr,
-            Duration::from_secs(2),
+            Duration::from_secs(3),
         )
         .await
         {
@@ -697,12 +697,18 @@ impl ClientOwnerV1<'static> {
                 ttl: DEADLINE,
             },
         )?;
-        tokio::time::timeout(lifetime, async {
+        let mut rejected = false;
+        let attempt = tokio::time::timeout(lifetime, async {
             let mut challenged = false;
             while link.session_id(0).is_none() {
                 let report = link
                     .poll(wall_ms()?, Instant::now(), 64)
                     .map_err(native_io_error)?;
+                // A stable UDP port can receive a retired session's delayed
+                // ciphertext or Finished. The endpoint has already discarded
+                // these. Keep the SAME flight alive for a valid pinned response.
+                // A failed attempt with any rejection may never downgrade.
+                rejected |= report.rejected != 0;
                 if !challenged && report.handshake_challenge_received {
                     challenged = true;
                     eprintln!("route-ms udp-challenge={}", first_offer.elapsed().as_millis());
@@ -710,10 +716,6 @@ impl ClientOwnerV1<'static> {
                 if !challenged && first_offer.elapsed() >= budget && link.session_id(0).is_none() {
                     return Err(anyhow::Error::new(NativePathUnavailable));
                 }
-                if report.rejected != 0 {
-                    eprintln!("native handshake reject: {:?}", report.rejection_reasons);
-                }
-                ensure!(report.rejected == 0, "native handshake rejected; no carrier downgrade");
                 if report.handshake_send_failures > 0 {
                     if report.handshake_transport_unavailable == report.handshake_send_failures {
                         return Err(anyhow::Error::new(NativePathUnavailable));
@@ -726,8 +728,11 @@ impl ClientOwnerV1<'static> {
             }
             Ok::<_, anyhow::Error>(())
         })
-        .await
-        .map_err(|error| anyhow::Error::new(error).context(NativePathUnavailable))??;
+        .await;
+        if rejected && !matches!(attempt, Ok(Ok(()))) {
+            anyhow::bail!("native handshake rejected; no carrier downgrade");
+        }
+        attempt.map_err(|error| anyhow::Error::new(error).context(NativePathUnavailable))??;
         ensure!(
             link.peer_id(0)? == config.server_id(),
             "A node pin mismatch"
@@ -1232,6 +1237,8 @@ mod tests {
         let a = component_identity([95; 32]);
         let socket = UdpSocket::bind("127.0.0.1:0")?;
         let address = socket.local_addr()?;
+        let delayed = socket.try_clone()?;
+        delayed.set_nonblocking(true)?;
         let endpoint = NativeEndpoint::listen_clients(
             socket,
             a.clone(),
@@ -1271,6 +1278,17 @@ mod tests {
             uca: None,
         };
         let server = async {
+            // A rejected datagram before the first valid response must not
+            // abort the still-current attempt or authorize a fallback.
+            let mut first = [0; 1200];
+            let remote = loop {
+                match delayed.peek_from(&mut first) {
+                    Ok((_, remote)) => break remote,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            delayed.send_to(b"NVHSHK03", remote)?;
             loop {
                 let now = Instant::now();
                 let _ = link.poll(wall_ms()?, now, 64)?;
