@@ -165,9 +165,10 @@ fn stage_recovery(
     writes: &mut Vec<StateChange>,
 ) -> Result<()> {
     check_private_nov_recovery_v1(output, body)?;
-    let (slot, seal) = source.slot(note_key, &output.recovery_ciphertext_digest)?;
+    let source = source.commitment(note_key)?;
+    let (slot, seal) = source.slot(note_key, &output.recovery_ciphertext_digest);
     for (key, value) in [
-        (source_key(note_key), source.encode()?),
+        (source_key(note_key), source.encode()),
         (slot, seal.to_vec()),
     ] {
         reserve_fresh(keys, &key)?;
@@ -329,6 +330,21 @@ impl Domain {
             .finalize();
         Ok(domain.into())
     }
+    /// Derive both expected reward outputs from this exact prefix. Never
+    /// accept a client-supplied enrollment rank or amount.
+    pub(super) fn next_reward_amounts(
+        &self,
+        reader: &dyn StateNodeReader,
+        parent: NodeHash,
+    ) -> Result<[u128; 2]> {
+        let key = [SUPPLY, self.economic_domain()?.as_slice()].concat();
+        Supply::decode(
+            &read_state_value(reader, parent, &key)?
+                .context("missing supply at enrollment prefix")?,
+        )?
+        .reward()
+    }
+
     /// Review one closed month within a single policy period. Only the
     /// caller's authenticated head is trusted. The close record under that
     /// head names both historical roots and the certified cost. No pricing
@@ -943,10 +959,7 @@ mod tests {
             output(3).output.note_commitment,
         )?;
         assert_eq!(stored.recovery_ciphertext, output(3).recovery_ciphertext);
-        assert_eq!(source.role, IssueRoleV1::Contribution);
-        assert_eq!(source.parent_root, r1);
-        assert_eq!(source.height_or_day, day.day);
-        assert_eq!(source.index, 0);
+        assert_eq!(source.encode().len(), 64);
         let k =
             private_note_state_key_v1(day.chain, &day.genesis, &output(3).output.note_commitment)?;
         assert!(read_state_value(&t, r1, &k)?.is_none());
@@ -1150,6 +1163,39 @@ mod tests {
     }
 
     #[test]
+    fn source_record_omits_plaintext_role_rank_and_shared_statement() -> Result<()> {
+        let item = IssueSourceV1 {
+            role: IssueRoleV1::EnrollmentReward,
+            parent_root: [7; 32],
+            height_or_day: 42,
+            index: 0,
+            statement: [9; 32],
+        };
+        let other = IssueSourceV1 {
+            role: IssueRoleV1::EnrollmentTreasury,
+            index: 1,
+            ..item
+        };
+        let first = item.commitment(b"note1")?.encode();
+        let second = other.commitment(b"note2")?.encode();
+        assert_ne!(&first[..32], &second[..32]);
+        assert_ne!(&first[32..], &second[32..]);
+        for bytes in [first, second] {
+            assert_eq!(bytes.len(), 64);
+            assert!(!bytes
+                .windows(32)
+                .any(|x| x == item.statement || x == item.parent_root));
+            assert!(!bytes
+                .windows(8)
+                .any(|x| x == item.index.to_be_bytes() || x == item.height_or_day.to_be_bytes()));
+        }
+        assert!(IssueSourceV1 { index: 1, ..item }
+            .commitment(b"note1")
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
     fn issued_note_and_body_without_matching_native_slot_are_rejected() -> Result<()> {
         let d = domain();
         let mut t = Tree::default();
@@ -1168,16 +1214,12 @@ mod tests {
         };
         let (_, founder) = read(&t, 1)?;
         let (_, treasury) = read(&t, 2)?;
-        assert_eq!(founder.statement, treasury.statement);
-        let (slot, _) = founder.slot(&k, &out.recovery_ciphertext_digest)?;
-        let mut altered = founder;
-        altered.statement[0] ^= 1;
-        let mut wrong_index = founder.encode()?;
-        wrong_index[48] ^= 1;
-        let mut wrong_parent = founder.encode()?;
-        wrong_parent[1] ^= 1;
-        let mut wrong_role = founder.encode()?;
-        wrong_role[0] = 0;
+        assert!(founder != treasury);
+        let (slot, _) = founder.slot(&k, &out.recovery_ciphertext_digest);
+        let mut altered = founder.encode();
+        altered[0] ^= 1;
+        let mut wrong_binding = founder.encode();
+        wrong_binding[63] ^= 1;
         let mut changes = vec![
             StateChange::Delete {
                 key: source_key(&k),
@@ -1185,12 +1227,11 @@ mod tests {
             StateChange::Delete { key: slot },
         ];
         for value in [
-            treasury.encode()?,
-            altered.encode()?,
-            wrong_index,
-            wrong_parent,
-            wrong_role,
-            vec![0; 80],
+            treasury.encode(),
+            altered,
+            wrong_binding,
+            vec![0; 64],
+            vec![1; 81],
         ] {
             changes.push(StateChange::Put {
                 key: source_key(&k),
@@ -1216,7 +1257,7 @@ mod tests {
             )
             .is_err());
         }
-        assert_eq!(read(&t, 1)?.1, founder);
+        assert!(read(&t, 1)?.1 == founder);
         Ok(())
     }
 
@@ -1390,6 +1431,11 @@ mod tests {
             assert_eq!(read.recovery_ciphertext, expected.recovery_ciphertext);
         }
         assert_eq!(p.identity_fees_atoms, UCA_FEE_ATOMS);
+        assert_eq!(
+            d.next_reward_amounts(&t, r1)?,
+            [49 * UCA_FEE_ATOMS, UCA_FEE_ATOMS]
+        );
+        assert!(d.next_reward_amounts(&t, empty_root()).is_err());
         let parent = t.retain(st);
         let t = Tree(t.0.clone());
         for i in 1..=4 {
@@ -1407,17 +1453,7 @@ mod tests {
                 out.note_commitment,
             )?;
             assert_eq!(stored.recovery_ciphertext, output(i).recovery_ciphertext);
-            assert_eq!(
-                source.role,
-                [
-                    IssueRoleV1::GenesisFounder,
-                    IssueRoleV1::GenesisTreasury,
-                    IssueRoleV1::EnrollmentReward,
-                    IssueRoleV1::EnrollmentTreasury
-                ][usize::from(i - 1)]
-            );
-            assert_eq!(source.index, u64::from((i - 1) % 2));
-            assert_eq!(source.parent_root, if i > 2 { r1 } else { empty_root() });
+            assert_eq!(source.encode().len(), 64);
             if i > 2 {
                 assert!(read_state_value(&t, r1, &k)?.is_none());
             }

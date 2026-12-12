@@ -63,7 +63,7 @@ UCA32 recipient ownership, amount openings, finality, or unspent status.
 
 1. Agree whether the replacement chain starts from scratch or carries forward existing rights. A fresh allocation does not preserve H17 assets, numbers or device authorizations automatically. Never run two redeemable supplies. Preserve all historical evidence and rollback material.
 2. Authenticate the signing domain, new treasury custody, founder and recipient viewing credentials, UCA/device grants, current epochs, nonce and fee mode. Require the full enrollment intent, execution position and payment binding under the appropriate distinct signatures. Bind the preview statement to the authenticated parent block, effective rules and exact recovery envelopes. Use hiding, non-enumerable binding commitments. A hash of a public UCA number is insufficient.
-3. Verify ownership, correct amount opening, correct ciphertext and recipient recovery independently. The preview checks economic arithmetic only. It cannot inspect the amounts hidden by supplied commitments. Never admit a preview as a proof or an MPC verdict. Require the authenticated payment and independent asset decision to cover the same transaction. Never send private openings or keys to the node.
+3. Verify ownership, correct amount opening, correct ciphertext and recipient recovery independently. The raw Domain preview checks arithmetic only. AllocationReview additionally requires local opening checks for genesis and enrollment. Never admit a preview as a proof or an MPC verdict. Require the authenticated payment and independent asset decision to cover the same transaction. Never send private openings or keys to the node.
 4. Use the existing atomic proposal and receipt journal for the whole batch including supply, notes, spend markers, private recovery availability, grants and no public binding-owner index. Verify wallet path geometry at the actual combined root. No truncation, no historical direct credit import.
 5. Test authorized private sponsor and one-use voucher funding, quorum failure, forged proof, wrong recipient, crash/restart, recovery, concurrent spend, independent verification and re-spend of change. Reinstallation, network activation, production broadcast and deletion of original data are separate decisions.
 
@@ -95,3 +95,34 @@ to a balance lookup or a fabricated opening. Final ownership, authorization,
 opening and encryption checks for issuance, commitment discovery and atomic
 consensus integration with account records remain pending. Additional leaves
 may change membership depths. Never truncate the returned proof.
+
+## Isolated opening check and source privacy
+
+AllocationReview requires LocallyOpenedIssue for each founder, treasury,
+enrollment reward and enrollment fee output. This in-process helper borrows a
+private opening, recomputes the protocol commitment against the exact encrypted
+bytes and chain, and retains no opening or blinding. The local review compares
+the owner reference to the signed manifest or verified enrollment recipient
+and compares each amount to the protocol's genesis split or next reward derived
+from the parent supply counter. A correct sum does not excuse an incorrect split.
+Never serialize this local object. It still contains a sensitive amount and owner
+reference. It is not a portable proof, authorization or recovery guarantee.
+The daily allocation audit still needs authenticated attribution of its private
+beneficiary tags to the intended recipients. No such mapping is inferred here.
+
+The prior preview encoded an 81-byte source with role, parent root, height or day,
+slot index and shared statement. It paired sibling notes and revealed their order.
+The v2 source leaf contains two domain-separated hashes. One reserves the private
+statement slot and the other binds the source to the specific native note key.
+Recovery still checks the cross-reference, note digest and encrypted body at the
+same root. It rejects the prior plaintext format. Only the local planner checks
+the private role and position. An arbitrary root or a fabricated pair of hashes
+cannot substitute for validation of the originating transition.
+
+This removes direct fields, not all inference. Anyone with the private statement
+can enumerate positions. Ordered updates, small batches, known inputs, aggregate
+counter deltas and recovery lookups may still reveal relationships. Keep all
+preview state local. A public deployment needs a separate privacy review of
+batching, hidden issuer authorization, beneficiary binding, recipient viewing
+credentials and independent verification of recovery encryption. No existing
+state is migrated or approved by this preview.

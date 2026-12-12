@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
-pub enum IssueRoleV1 {
+pub(super) enum IssueRoleV1 {
     GenesisFounder = 1,
     GenesisTreasury = 2,
     EnrollmentReward = 3,
@@ -23,7 +23,7 @@ pub enum IssueRoleV1 {
 /// This is *not* a signature, a proof of opening or permission to spend.
 /// Never expose the role or per-event linkage in wallet telemetry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IssueSourceV1 {
+pub(super) struct IssueSourceV1 {
     pub role: IssueRoleV1,
     pub parent_root: NodeHash,
     pub height_or_day: u64,
@@ -34,7 +34,7 @@ pub struct IssueSourceV1 {
 }
 
 pub(super) fn source_key(note_key: &[u8]) -> Vec<u8> {
-    [b"novovm/private-economy/v1/source/".as_slice(), note_key].concat()
+    [b"novovm/private-economy/v2/source/".as_slice(), note_key].concat()
 }
 
 impl IssueSourceV1 {
@@ -59,7 +59,7 @@ impl IssueSourceV1 {
         Ok(())
     }
 
-    pub(super) fn encode(self) -> Result<Vec<u8>> {
+    fn encode(self) -> Result<Vec<u8>> {
         self.check()?;
         Ok([
             &[self.role as u8][..],
@@ -71,44 +71,59 @@ impl IssueSourceV1 {
         .concat())
     }
 
-    fn decode(b: &[u8]) -> Result<Self> {
-        ensure!(b.len() == 81, "bad native issuance source length");
-        let role = match b[0] {
-            1 => IssueRoleV1::GenesisFounder,
-            2 => IssueRoleV1::GenesisTreasury,
-            3 => IssueRoleV1::EnrollmentReward,
-            4 => IssueRoleV1::EnrollmentTreasury,
-            5 => IssueRoleV1::Contribution,
-            _ => anyhow::bail!("unknown native issuance role"),
-        };
-        let source = Self {
-            role,
-            parent_root: b[1..33].try_into()?,
-            height_or_day: u64::from_be_bytes(b[33..41].try_into()?),
-            index: u64::from_be_bytes(b[41..49].try_into()?),
-            statement: b[49..].try_into()?,
-        };
-        source.check()?;
-        Ok(source)
+    // Never store the economic transcript, role, period or rank in the tree.
+    // Each private transcript commits to the ordered, blinded outputs.
+    // The locator enforces uniqueness of the statement/slot pair. The second
+    // hash binds its private opening and the note without linking sibling slots.
+    pub(super) fn commitment(&self, note_key: &[u8]) -> Result<SourceCommitmentV2> {
+        let slot = Sha256::new()
+            .chain_update(b"NOV/private-economy/slot-locator/v2\0")
+            .chain_update(self.statement)
+            .chain_update(self.index.to_be_bytes())
+            .finalize()
+            .into();
+        let binding = Sha256::new()
+            .chain_update(b"NOV/private-economy/source/v2\0")
+            .chain_update(self.encode()?)
+            .chain_update(note_key)
+            .finalize()
+            .into();
+        Ok(SourceCommitmentV2 { slot, binding })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SourceCommitmentV2 {
+    slot: NodeHash,
+    binding: NodeHash,
+}
+
+impl SourceCommitmentV2 {
+    pub(super) fn encode(self) -> Vec<u8> {
+        [self.slot.as_slice(), self.binding.as_slice()].concat()
     }
 
-    // A statement slot maps to exactly one note. Distinct notes cannot
-    // claim the same slot even when both have a valid recovery digest.
-    pub(super) fn slot(&self, note_key: &[u8], digest: &NodeHash) -> Result<(Vec<u8>, NodeHash)> {
-        let key = [
-            b"novovm/private-economy/v1/slot/".as_slice(),
-            &self.statement,
-            &self.index.to_be_bytes(),
-        ]
-        .concat();
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        ensure!(bytes.len() == 64, "missing opaque issuance source");
+        let slot: NodeHash = bytes[..32].try_into()?;
+        let binding: NodeHash = bytes[32..].try_into()?;
+        ensure!(
+            slot != [0; 32] && binding != [0; 32],
+            "empty issuance source"
+        );
+        Ok(Self { slot, binding })
+    }
+
+    pub(super) fn slot(&self, note_key: &[u8], digest: &NodeHash) -> (Vec<u8>, NodeHash) {
+        let key = [b"novovm/private-economy/v2/slot/".as_slice(), &self.slot].concat();
         let seal = Sha256::new()
-            .chain_update(b"NOV/private-economy/slot/v1\0")
-            .chain_update(self.encode()?)
-            .chain_update(note_key) // includes chain, signing domain and note commitment
+            .chain_update(b"NOV/private-economy/slot/v2\0")
+            .chain_update(self.encode())
+            .chain_update(note_key)
             .chain_update(digest)
             .finalize()
             .into();
-        Ok((key, seal))
+        (key, seal)
     }
 }
 
@@ -147,24 +162,24 @@ pub fn read_issued_recovery_v1(
     Ok(read_issued_recovery_with_source_v1(reader, root, chain, signing_domain, commitment)?.0)
 }
 
-pub fn read_issued_recovery_with_source_v1(
+pub(super) fn read_issued_recovery_with_source_v1(
     reader: &dyn StateNodeReader,
     root: NodeHash,
     chain: u64,
     signing_domain: NodeHash,
     commitment: NodeHash,
-) -> Result<(IssueOutput, IssueSourceV1)> {
+) -> Result<(IssueOutput, SourceCommitmentV2)> {
     let note_key = private_note_state_key_v1(chain, &signing_domain, &commitment)?;
     let note = read_state_value(reader, root, &note_key)?.context("missing issued note")?;
     let output = PrivateNovOutputV1 {
         note_commitment: commitment,
         recovery_ciphertext_digest: note.as_slice().try_into()?,
     };
-    let source = IssueSourceV1::decode(
+    let source = SourceCommitmentV2::decode(
         &read_state_value(reader, root, &source_key(&note_key))?
             .context("missing native issuance source")?,
     )?;
-    let (slot, expected) = source.slot(&note_key, &output.recovery_ciphertext_digest)?;
+    let (slot, expected) = source.slot(&note_key, &output.recovery_ciphertext_digest);
     ensure!(
         read_state_value(reader, root, &slot)?.as_deref() == Some(expected.as_slice()),
         "native issuance slot mismatch"

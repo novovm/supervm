@@ -1,7 +1,8 @@
 //! Local transcript review only. A historical approval authorizes its original
 //! manifest, never issuance on another chain. No state updates leave this module.
-//! Amount/recipient openings and recovery encryption still require independent
-//! proof before any admission. The transient account bindings stay local.
+//! This local check requires the original amount and owner to match the rule.
+//! Never forward opening material to a node. A private proof of authorization
+//! and verifiable encryption remain mandatory before admission.
 use super::private_economy::{Domain, Issue, IssueOutput, Preview};
 use crate::native_pipeline::{
     business::uca_registration::paid_enrollment::PaidEnrollment,
@@ -13,9 +14,9 @@ use crate::native_pipeline::{
 use anyhow::{ensure, Result};
 use novovm_exec::AoemExecFacade;
 use novovm_protocol::{
-    native_economics::SignedEconomicEnrollmentV1,
+    native_economics::{SignedEconomicEnrollmentV1, GENESIS_ALLOCATION_ATOMS},
     native_query::AccountId,
-    private_nov::private_nov_owner_reference,
+    private_nov::{private_nov_owner_reference, PrivateNovNoteOpeningV2},
     uca_application::{ApplicationGrantSelectorV1, APPLICATION_GRANT_NO_EXPIRY},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +39,62 @@ pub struct AllocationReview {
     identities: BTreeSet<Vec<u8>>,
 }
 
+/// Process-local witness check only. No transport codec, public fields or
+/// debug output. Neither an opening nor its blinding is retained by review.
+pub struct LocallyOpenedIssue {
+    item: IssueOutput,
+    chain: u64,
+    signing_domain: NodeHash,
+    owner: NodeHash,
+    atoms: u128,
+}
+
+impl LocallyOpenedIssue {
+    pub fn check(
+        chain: u64,
+        signing_domain: NodeHash,
+        item: IssueOutput,
+        opening: &PrivateNovNoteOpeningV2,
+    ) -> Result<Self> {
+        ensure!(
+            matches!(opening.owner,AccountId::Bytes32(bytes) if bytes != [0;32])
+                && opening.amount > 0,
+            "invalid native issue opening"
+        );
+        ensure!(
+            opening.output(chain, &signing_domain, &item.recovery_ciphertext)? == item.output,
+            "issuance opening mismatch"
+        );
+        Ok(Self {
+            item,
+            chain,
+            signing_domain,
+            owner: opening.owner_reference(),
+            atoms: opening.amount,
+        })
+    }
+}
+
+fn check_allocation(
+    domain: &Domain,
+    pair: [LocallyOpenedIssue; 2],
+    recipient: NodeHash,
+    amounts: [u128; 2],
+) -> Result<[IssueOutput; 2]> {
+    for (i, open) in pair.iter().enumerate() {
+        ensure!(
+            open.chain == domain.chain
+                && open.signing_domain == domain.signing_domain
+                && open.owner == [recipient, domain.treasury_binding][i]
+                && open.atoms == amounts[i],
+            "private allocation disagrees with signed roles or economic rule"
+        );
+    }
+    let outputs = pair.map(|opened| opened.item);
+    check_pair(&outputs)?;
+    Ok(outputs)
+}
+
 fn check_pair(pair: &[IssueOutput; 2]) -> Result<()> {
     for item in pair {
         // Current wallet NVNREC01 envelope. Shape alone proves no opening.
@@ -57,7 +114,7 @@ impl AllocationReview {
         runtime: &AoemExecFacade,
         pin: NodeHash,
         approvals: &[UcaGenesisApprovalV2],
-        pair: [IssueOutput; 2],
+        pair: [LocallyOpenedIssue; 2],
     ) -> Result<(Self, Preview)> {
         let signing_domain =
             manifest.verify_allocation_approvals(version, runtime, pin, approvals)?;
@@ -70,7 +127,12 @@ impl AllocationReview {
             founder_binding: private_nov_owner_reference(&account),
             treasury_binding: private_nov_owner_reference(&treasury),
         };
-        check_pair(&pair)?;
+        let pair = check_allocation(
+            &domain,
+            pair,
+            domain.founder_binding,
+            [GENESIS_ALLOCATION_ATOMS; 2],
+        )?;
         let mut nodes = Nodes(BTreeMap::new());
         let (preview, update) = domain.plan(&nodes, empty_root(), 0, Issue::Genesis(pair))?;
         nodes.0.extend(update.nodes().clone());
@@ -97,7 +159,7 @@ impl AllocationReview {
         parent: NodeHash,
         height: u64,
         raw: &[u8],
-        pair: Option<[IssueOutput; 2]>,
+        pair: Option<[LocallyOpenedIssue; 2]>,
     ) -> Result<Preview> {
         ensure!(
             parent == self.root && height > 0 && height >= self.last_height,
@@ -159,7 +221,8 @@ impl AllocationReview {
                 "founder cannot receive a reward"
             );
             let outputs = pair.ok_or_else(|| anyhow::anyhow!("missing reward outputs"))?;
-            check_pair(&outputs)?;
+            let amounts = self.domain.next_reward_amounts(&self.nodes, parent)?;
+            let outputs = check_allocation(&self.domain, outputs, binding, amounts)?;
             Issue::Reward {
                 request,
                 binding,
@@ -179,6 +242,61 @@ impl AllocationReview {
 mod tests {
     use super::*;
     use novovm_protocol::private_nov::PrivateNovOutputV1;
+
+    #[test]
+    fn opening_must_match_native_economic_roles_and_reward_split() -> Result<()> {
+        use novovm_protocol::native_economics::{enrollment_amounts, EnrollmentFeeSource};
+        // Structural commitment vectors only, no wallet credentials or spend.
+        let owner = |id| AccountId::Bytes32([id; 32]);
+        let d = Domain {
+            chain: 1,
+            signing_domain: [9; 32],
+            founder_binding: private_nov_owner_reference(&owner(1)),
+            treasury_binding: private_nov_owner_reference(&owner(2)),
+        };
+        let open = |id, amount, damage| -> Result<LocallyOpenedIssue> {
+            let witness = PrivateNovNoteOpeningV2 {
+                owner: owner(id),
+                amount,
+                blinding: [id; 32],
+                nullifier_key_commitment: [8; 32],
+            };
+            let mut body = [b"NVNREC01".as_slice(), &[id; 129]].concat();
+            let output = witness.output(d.chain, &d.signing_domain, &body)?;
+            if damage {
+                body[10] ^= 1;
+            }
+            LocallyOpenedIssue::check(
+                d.chain,
+                d.signing_domain,
+                IssueOutput {
+                    output,
+                    recovery_ciphertext: body,
+                },
+                &witness,
+            )
+        };
+        let g = GENESIS_ALLOCATION_ATOMS;
+        let genesis = |a, b| check_allocation(&d, [a, b], d.founder_binding, [g; 2]);
+        genesis(open(1, g, false)?, open(2, g, false)?)?;
+        assert!(genesis(open(2, g, false)?, open(1, g, false)?).is_err());
+        assert!(genesis(open(1, g - 1, false)?, open(2, g + 1, false)?).is_err());
+        assert!(open(1, g, true).is_err());
+        let recipient = private_nov_owner_reference(&owner(3));
+        for rank in [0, 100, 500, 5000, 9999] {
+            let rule = enrollment_amounts(rank, EnrollmentFeeSource::Reward)?;
+            let (a, b) = (rule.recipient_atoms, rule.treasury_atoms);
+            let reward = |x, y| check_allocation(&d, [x, y], recipient, [a, b]);
+            reward(open(3, a, false)?, open(2, b, false)?)?;
+            assert!(reward(open(1, a, false)?, open(2, b, false)?).is_err());
+            assert!(reward(open(3, a, false)?, open(1, b, false)?).is_err());
+            assert!(reward(open(3, a + 1, false)?, open(2, b - 1, false)?).is_err());
+            let mut wrong = open(3, a, false)?;
+            wrong.signing_domain[0] ^= 1;
+            assert!(reward(wrong, open(2, b, false)?).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn envelope_shape_is_mandatory_for_both_slots() {
