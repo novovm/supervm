@@ -202,6 +202,7 @@ struct State {
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
     relay_waker: Option<Waker>,
+    stalled_reader: Option<thread::Thread>,
 }
 struct Shared {
     control: RelayByteStreamControlV1,
@@ -513,6 +514,9 @@ impl AsyncRead for RelayByteStreamV1 {
                 output.put_slice(&front[state.head_offset..state.head_offset + count]);
                 state.head_offset += count;
                 state.inbound_bytes -= count;
+                if let Some(worker) = state.stalled_reader.take() {
+                    worker.unpark();
+                }
                 if state.head_offset == state.inbound.front().expect("front remains").len() {
                     state.inbound.pop_front();
                     state.head_offset = 0;
@@ -761,7 +765,7 @@ fn run_worker(
     let mut relay = client
         .into_pipeline()
         .map_err(|_| Failure::protocol("relay byte-stream pipeline unavailable"))?;
-    relay.use_stream_credit();
+    relay.use_stream_credit(STREAM_DEPTH);
     shared.state().relay_waker = Some(relay.read_waker());
     let local = peer_id_from_mldsa65_public_key_v1(identity.public_key());
     let remote = peer_id_from_mldsa65_public_key_v1(&remote_key);
@@ -808,10 +812,10 @@ fn run_worker(
             ));
         }
         if let Some(bytes) = pending_receive.take() {
-            if !queue_received(shared, bytes, &mut pending_receive)? {
+            if !queue_received(&mut relay, shared, bytes, &mut pending_receive)? {
                 // Preserve exactly one bounded decrypted chunk. Do not poll
                 // another delivery until the consumer makes room; no TTL/drop.
-                thread::sleep(
+                thread::park_timeout(
                     POLL_INTERVAL.min(
                         shared
                             .control
@@ -891,7 +895,7 @@ fn run_worker(
                             .ok_or(Failure::protocol("relay byte-stream unauthenticated data"))?;
                         match order.open(channel, &delivery.envelope)? {
                             Some(bytes) => {
-                                queue_received(shared, bytes, &mut pending_receive)?;
+                                queue_received(&mut relay, shared, bytes, &mut pending_receive)?;
                             }
                             None => {
                                 shared.state().remote_done = true;
@@ -1052,6 +1056,7 @@ fn run_worker(
 }
 
 fn queue_received(
+    relay: &mut ProductRelayPipelineV1,
     shared: &Shared,
     bytes: Vec<u8>,
     pending: &mut Option<Vec<u8>>,
@@ -1063,11 +1068,13 @@ fn queue_received(
                 "relay byte-stream trailing bytes after IO drop",
             ));
         }
+        relay.set_credit_batch(window::credit_batch(state.inbound_bytes));
         if state.inbound_bytes + bytes.len() > RELAY_BYTE_STREAM_QUEUE_BYTES_V1 {
             #[cfg(test)]
             {
                 state.receive_backpressured = true;
             }
+            state.stalled_reader = Some(thread::current());
             *pending = Some(bytes);
             false
         } else {
@@ -1075,6 +1082,7 @@ fn queue_received(
             {
                 state.receive_backpressured = false;
             }
+            state.stalled_reader = None;
             state.inbound_bytes += bytes.len();
             state.inbound.push_back(bytes);
             true

@@ -58,6 +58,7 @@ pub(crate) struct ProductRelayPipelineV1 {
     pending: BTreeMap<u64, PendingForward>,
     next_ticket: u64,
     forward_limit: usize,
+    credit_batch: u64,
     last_forward_rtt: Duration,
     writing: Option<WritingFrame>,
     // A control frame cannot be inserted in the middle of an existing WS frame.
@@ -93,6 +94,7 @@ impl ProductRelayClientV1 {
             pending: BTreeMap::new(),
             next_ticket: 0,
             forward_limit: MAX_FORWARDS,
+            credit_batch: PRODUCT_RELAY_DELIVERY_WINDOW_V1 / 2,
             last_forward_rtt: Duration::ZERO,
             writing: None,
             pongs: VecDeque::new(),
@@ -120,10 +122,12 @@ impl ProductRelayPipelineV1 {
         self.pending.get(&ticket).is_some_and(|item| item.deadline.is_some())
     }
 
-    // Byte streams may use the negotiated v1 delivery depth. Other pipeline
-    // users keep their existing envelope admission budget.
-    pub(crate) fn use_stream_credit(&mut self) {
-        self.forward_limit = PRODUCT_RELAY_DELIVERY_WINDOW_V1 as usize;
+    pub(crate) fn use_stream_credit(&mut self, tickets: usize) {
+        self.forward_limit = tickets.min(PRODUCT_RELAY_CLIENT_FORWARD_OUTCOME_PENDING_EVENTS_V1);
+    }
+
+    pub(crate) fn set_credit_batch(&mut self, batch: u64) {
+        self.credit_batch = batch.clamp(1, PRODUCT_RELAY_DELIVERY_WINDOW_V1 / 2);
     }
 
     pub(crate) fn last_forward_rtt(&self) -> Duration {
@@ -480,7 +484,7 @@ impl ProductRelayPipelineV1 {
 
     fn credit_due(&self) -> bool {
         self.client.delivery_consumed - self.client.delivery_consumed_reported
-            >= PRODUCT_RELAY_DELIVERY_WINDOW_V1 / 2
+            >= self.credit_batch
     }
 
     fn start_control(

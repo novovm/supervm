@@ -4,10 +4,24 @@ use super::{
 };
 use crate::duplex::product_relay::PRODUCT_RELAY_DELIVERY_WINDOW_V1;
 
-// The advertised depth is a conservative local ceiling, not a grant of
-// additional peer credit. The daemon still tracks actual consumed deliveries.
-pub(super) const STREAM_DEPTH: usize = PRODUCT_RELAY_DELIVERY_WINDOW_V1 as usize;
+use crate::duplex::product_relay_client::{
+    PRODUCT_RELAY_CLIENT_FORWARD_OUTCOME_PENDING_BYTES_V1 as BYTE_BUDGET,
+    PRODUCT_RELAY_CLIENT_FORWARD_OUTCOME_PENDING_EVENTS_V1 as EVENTS,
+};
+
+// Reserve space for a complete inbound v1 flight and control event. Outbound
+// forwarding tickets are independent of the daemon's unconsumed-delivery cap.
+pub(super) const STREAM_DEPTH: usize = EVENTS - PRODUCT_RELAY_DELIVERY_WINDOW_V1 as usize - 1;
 const CEILING: usize = STREAM_DEPTH * CHUNK;
+const _: () = assert!(CEILING * super::RELAY_BYTE_STREAM_MAX_OWNERS_V1 <= BYTE_BUDGET);
+
+// Return existing v1 credits earlier when the reader drains the queue.
+// A stalled reader retains bounded backpressure. Never grant extra wire credit.
+pub(super) fn credit_batch(buffered: usize) -> u64 {
+    let half = PRODUCT_RELAY_DELIVERY_WINDOW_V1 / 2;
+    let minimum = half.div_ceil(INITIAL as u64 / CHUNK as u64);
+    minimum + (half - minimum) * buffered.min(INITIAL) as u64 / INITIAL as u64
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RelayForwardMetricsV1 {
@@ -134,6 +148,14 @@ mod tests {
             w.metrics().total_forward_time,
             rtt * w.metrics().accepted_frames as u32
         );
+    }
+    #[test]
+    fn receive_pressure_bounds_watermark_batch() {
+        let half = PRODUCT_RELAY_DELIVERY_WINDOW_V1 / 2;
+        assert!(credit_batch(0) > 0);
+        assert!(credit_batch(0) < credit_batch(INITIAL / 2));
+        assert!(credit_batch(INITIAL / 2) < half);
+        assert_eq!(credit_batch(usize::MAX), half);
     }
     #[test]
     fn sparse_writes_and_slow_delivery_do_not_expand() {
