@@ -18,7 +18,57 @@ def digest(party, state, words):
     return hashlib.sha256(b"NOV/uca32/rep4/words/v1\x00" + bytes([party, state]) + body).digest()
 
 
-def exercise(runtime, six, scenario):
+def check_unsigned_entry(executable, nodes, session):
+    # No attempt to synthesize a valid signed packet from arithmetic vectors.
+    # Compare metadata (not key contents) across every CLI invocation.
+    symbols = subprocess.run(["nm", "-C", executable], check=True, capture_output=True,
+                             text=True, timeout=20).stdout
+    names = {row.split("::")[2] for row in symbols.splitlines()
+             if " nov_rep4_unsigned_review::linux::" in row}
+    if not {"run_arithmetic", "check_packet", "unsigned_scope"} <= names or names.intersection(
+            {"run_and_sign", "reserve_nullifier", "release_verified"}):
+        raise RuntimeError("require an unstripped unsigned launcher with packet and scope checks")
+    print("launcher_symbols_checked=true signing_and_reservation_symbols=0")
+    def snapshot(node):
+        return {p.relative_to(node): (m.st_ino, m.st_mode, m.st_size, m.st_ctime_ns)
+                for p in [node, *node.rglob("*")] for m in [p.lstat()]}
+
+    def run(node, mode, expected):
+        before = snapshot(node)
+        result = subprocess.run([executable, mode, node, session.hex()],
+                                capture_output=True, text=True, timeout=15)
+        if before != snapshot(node):
+            raise RuntimeError("unsigned preflight changed local state")
+        if expected is None:
+            if result.returncode or result.stdout.strip() != (
+                    "review_pins_only=true packet_checked=false mpc=false admission=false"):
+                raise RuntimeError("unexpected inspection result")
+        elif not result.returncode or expected not in result.stderr or result.stdout:
+            raise RuntimeError("unexpected rejection for " + mode)
+
+    for node in nodes:
+        run(node, "inspect-local", None)
+    node = nodes[0]
+    folder = node / "sessions" / session.hex()
+    for mode in ("qualify", "verify", "unknown"):
+        run(node, mode, "only unsigned local")
+    for path in (node / "receipt.seed", folder / "qualified.sig", folder / "receipts"):
+        path.symlink_to("absent")
+        run(node, "inspect-local", "signing or receipt artifacts")
+        path.unlink()
+    peers = node / "peers.txt"
+    saved = peers.read_bytes()
+    peers.write_bytes(saved.replace(b"127.0.0.1", b"192.0.2.1", 1))
+    run(node, "inspect-local", "only distinct IPv4 loopback")
+    peers.write_bytes(saved)
+    private_write(node / "uca32-parent-rules.bin", bytes(72))
+    private_write(folder / "transaction.bin", b"invalid-packet")
+    run(node, "review-local", "UCA32 packet digest mismatch")
+    run(node, "inspect-local", None)
+    print("unsigned inspections=5 rejects=8 filesystem_unchanged=true signatures=0 mpc_runs=0")
+
+
+def exercise(runtime, six, scenario, entry=None):
     with TemporaryDirectory(prefix="nov-unsigned-review-", dir="/tmp") as tmp:
         root = Path(tmp)
         nodes = [root / f"rep4-party-{i}" for i in range(4)]
@@ -105,6 +155,9 @@ def exercise(runtime, six, scenario):
                 folder.mkdir(mode=0o700)
                 private_write(folder / "statement.bin", frame)
                 private_write(folder / "payment.shares", proposals[i])
+        if entry is not None:
+            check_unsigned_entry(entry, nodes, session)
+            return
         features = ["--features", "k13-uca32-six-research"] if six else []
         subprocess.run(["cargo", "test", "--locked", "--offline", *features,
                         "--", "--include-ignored", "--nocapture"],
@@ -119,8 +172,13 @@ if __name__ == "__main__":
     parser.add_argument("--six", action="store_true", help="pin the UCA32 six-slot research suite")
     parser.add_argument("--conflict", action="store_true", help="require MPC to reject input re-issuance")
     parser.add_argument("--faults", action="store_true")
+    parser.add_argument("--test-entry", type=Path)
     args = parser.parse_args()
-    if args.faults:
+    if args.test_entry:
+        if args.faults or args.conflict or args.six:
+            parser.error("entry inspection uses its compiled suite and cannot execute arithmetic scenarios")
+        exercise(args.runtime.resolve(), args.six, "valid", args.test_entry.resolve())
+    elif args.faults:
         for scenario in ("inflate", "stolen_input", "changed_amount", "changed_nullifier",
                          "changed_recipient", "conflict", "stale_parent", "stale_session",
                          "stale_packet", "stale_statement", "stale_state_pin", "replay"):

@@ -5,8 +5,11 @@
 mod rep4;
 
 use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
+#[cfg(not(feature = "unsigned-review"))]
+use fips204::traits::{KeyGen, Signer};
+use fips204::traits::{SerDes, Verifier};
 use sha2::{Digest, Sha256, Sha512};
+#[cfg(not(feature = "unsigned-review"))]
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -46,6 +49,7 @@ struct Statement {
     effect: Digest64,
     nullifier: [u8; 32],
     commitments: [u8; 96],
+    #[cfg(not(feature = "unsigned-review"))]
     roster: [PublicKey; PARTIES],
     transport: [[u8; 32]; PARTIES],
     peer_hash: [u8; 32],
@@ -168,6 +172,8 @@ fn read_statement(node: &Path, session: &Path, id: [u8; 32], party: usize) -> Re
             .map_err(|_| "invalid committee verification key")?;
     }
     let peers = read_private(&node.join("peers.txt"), 1024)?;
+    #[cfg(feature = "unsigned-review")]
+    local_only(&peers)?;
     let mut program = Sha256::new();
     for line in MANIFEST.lines() {
         program.update(line.as_bytes());
@@ -222,12 +228,14 @@ fn read_statement(node: &Path, session: &Path, id: [u8; 32], party: usize) -> Re
         effect: bytes[SESSION_END..EFFECT_END].try_into()?,
         nullifier: bytes[EFFECT_END..NULLIFIER_END].try_into()?,
         commitments: bytes[NULLIFIER_END..].try_into()?,
+        #[cfg(not(feature = "unsigned-review"))]
         roster,
         transport,
         peer_hash,
     })
 }
 
+#[cfg(not(feature = "unsigned-review"))]
 fn release_verified(session: &Path, statement: &Statement) -> Result<()> {
     let receipts = session.join("receipts");
     private_dir(&receipts)?;
@@ -320,6 +328,7 @@ fn stage_input(
     Ok(scratch)
 }
 
+#[cfg(not(feature = "unsigned-review"))]
 fn run_and_sign(node: &Path, session: &Path, party: usize, statement: &Statement) -> Result<()> {
     verify_package(node)?;
     let seed = read_private(&node.join("receipt.seed"), 32)?;
@@ -348,9 +357,56 @@ fn run_and_sign(node: &Path, session: &Path, party: usize, statement: &Statement
     Ok(())
 }
 
+#[cfg(feature = "unsigned-review")]
+fn unsigned_scope(node: &Path, session: &Path) -> Result<()> {
+    let root = node.parent().ok_or("missing review root")?;
+    if root.parent() != Some(Path::new("/tmp"))
+        || !root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.starts_with("nov-unsigned-review-"))
+    {
+        return Err("requires an isolated temporary review directory".into());
+    }
+    private_dir(root)?;
+    for path in [
+        node.join("receipt.seed"),
+        session.join("qualified.sig"),
+        session.join("receipts"),
+    ] {
+        if !matches!(path.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+            return Err("signing or receipt artifacts are forbidden".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "unsigned-review")]
+fn local_only(peers: &[u8]) -> Result<()> {
+    let mut ports = std::collections::BTreeSet::new();
+    for line in std::str::from_utf8(peers)?.split_terminator('\n') {
+        let endpoint: std::net::SocketAddrV4 = line.parse()?;
+        if *endpoint.ip() != std::net::Ipv4Addr::LOCALHOST
+            || endpoint.to_string() != line
+            || endpoint.port() == 0
+            || !ports.insert(endpoint.port())
+        {
+            return Err("only distinct IPv4 loopback endpoints are permitted".into());
+        }
+    }
+    if ports.len() != PARTIES || !peers.ends_with(b"\n") {
+        return Err("need exactly four loopback parties".into());
+    }
+    Ok(())
+}
+
 pub fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().ok_or("missing qualify or verify mode")?;
+    #[cfg(feature = "unsigned-review")]
+    if mode != "inspect-local" && mode != "review-local" {
+        return Err("only unsigned local inspection or review allowed".into());
+    }
     let node = PathBuf::from(args.next().ok_or("missing private node directory")?);
     let id = args.next().ok_or("missing session identifier")?;
     let id = id.to_str().ok_or("invalid session identifier")?;
@@ -371,8 +427,28 @@ pub fn run() -> Result<()> {
     private_dir(&sessions)?;
     let session = sessions.join(id);
     private_dir(&session)?;
+    #[cfg(feature = "unsigned-review")]
+    unsigned_scope(&node, &session)?;
     let statement = read_statement(&node, &session, session_id, party)?;
+    #[cfg(feature = "unsigned-review")]
+    {
+        if statement.pinned.is_none() {
+            return Err("unsigned review requires U32Q".into());
+        }
+        verify_package(&node)?;
+        if mode == "inspect-local" {
+            println!("review_pins_only=true packet_checked=false mpc=false admission=false");
+            return Ok(());
+        }
+    }
     check_packet_if_uca32(&node, &session, &statement)?;
+    #[cfg(feature = "unsigned-review")]
+    {
+        run_arithmetic(&node, &session, party, &statement)?;
+        println!("arithmetic_only=true signatures=0 reservations=0 admission=false");
+        Ok(())
+    }
+    #[cfg(not(feature = "unsigned-review"))]
     match mode.to_str() {
         Some("qualify") => run_and_sign(&node, &session, party, &statement),
         Some("verify") => release_verified(&session, &statement),
@@ -576,6 +652,7 @@ fn run_arithmetic(node: &Path, session: &Path, party: usize, statement: &Stateme
     Ok(())
 }
 
+#[cfg(not(feature = "unsigned-review"))]
 fn reserve_nullifier(node: &Path, statement: &Statement) -> Result<()> {
     let reservations = node.join("reservations");
     private_dir(&reservations)?;
@@ -599,7 +676,7 @@ fn reserve_nullifier(node: &Path, statement: &Statement) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "unsigned-review")))]
 #[path = "../../mpc/host-review/checks.rs"]
 mod checks;
 
