@@ -979,6 +979,11 @@ async fn resident_driver_retains_partial_object_across_route_lease_expiry() -> R
 }
 
 #[tokio::test]
+async fn resident_driver_retains_one_object_across_two_natural_lease_expiries() -> Result<()> {
+    exercise_resident_driver(Cut::TwoLeaseExpiries).await
+}
+
+#[tokio::test]
 async fn unavailable_relay_is_distinct_from_an_authorization_error() -> Result<()> {
     let _serial = SERIAL.lock().await;
     let mut primary = RelayFixture::start();
@@ -1016,6 +1021,7 @@ enum Cut {
     AfterAck,
     AfterAckWithRevocation,
     LeaseExpiry,
+    TwoLeaseExpiries,
     BeforeSend,
     AtPresentation,
 }
@@ -1026,10 +1032,18 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
     let _serial = SERIAL.lock().await;
     let mut primary = RelayFixture::start();
     let secondary = RelayFixture::start_with_identity(0x48);
+    let third = (cut_at == Cut::TwoLeaseExpiries).then(|| RelayFixture::start_with_identity(0x49));
+    let leasing = matches!(cut_at, Cut::LeaseExpiry | Cut::TwoLeaseExpiries);
     let candidates = vec![primary.config.clone(), secondary.config.clone()];
-    let deadline = Instant::now() + OBJECT_TTL;
-    let first_deadline = if cut_at == Cut::LeaseExpiry {
-        Instant::now() + Duration::from_secs(4)
+    let started = Instant::now();
+    let deadline = started + OBJECT_TTL;
+    let first_deadline = match cut_at {
+        Cut::TwoLeaseExpiries => started + Duration::from_secs(3),
+        Cut::LeaseExpiry => started + Duration::from_secs(4),
+        _ => deadline,
+    };
+    let second_deadline = if third.is_some() {
+        started + Duration::from_secs(6)
     } else {
         deadline
     };
@@ -1050,16 +1064,25 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
             candidates: candidates.clone(),
             streams: vec![1],
         };
-        let second = (cut_at == Cut::LeaseExpiry).then(|| NativeRelayObjectRouteV1 {
+        let second = leasing.then(|| NativeRelayObjectRouteV1 {
+            identity: identity.clone(),
+            remote_device_key: remote_device_key.clone(),
+            remote_endpoint_key,
+            initiator,
+            deadline: second_deadline,
+            candidates: vec![secondary.config.clone()],
+            streams: vec![1],
+        });
+        let last = third.as_ref().map(|relay| NativeRelayObjectRouteV1 {
             identity,
             remote_device_key,
             remote_endpoint_key,
             initiator,
             deadline,
-            candidates: vec![secondary.config.clone()],
+            candidates: vec![relay.config.clone()],
             streams: vec![1],
         });
-        let mut routes = std::iter::once(first).chain(second);
+        let mut routes = std::iter::once(first).chain(second).chain(last);
         move || std::future::ready(Ok(routes.next()))
     };
     let a_routes = routes(
@@ -1076,6 +1099,19 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
     );
     let primary_id = primary.config.expected_relay_peer_id.clone();
     let secondary_id = secondary.config.expected_relay_peer_id.clone();
+    let final_id = third
+        .as_ref()
+        .map_or(&secondary_id, |relay| &relay.config.expected_relay_peer_id);
+    let generation = |relay: &str| {
+        if relay == primary_id {
+            0
+        } else if relay == secondary_id {
+            1
+        } else {
+            assert_eq!(relay, final_id);
+            2
+        }
+    };
     let bytes = vec![0xa4; MAX_OBJECT / 2];
     let body = Arc::new(OutgoingMessage::with_profile(
         [1; 32],
@@ -1097,7 +1133,14 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
     let initial_sender_waker = std::sync::Mutex::new(None::<Waker>);
     let mut authenticated_generations = Vec::new();
     let revoked = AtomicBool::new(false);
-    let lease_ack = AtomicBool::new(false);
+    // Pause only application progress after a confirmed partial transfer.
+    // Leave the TLS owners, relay servers and lease timers running normally.
+    let lease_ack = [
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+    ];
+    let second_progress = AtomicBool::new(false);
     let a_run = a.run_native_relay_objects_with_renewal(
         a_routes,
         || Ok(()),
@@ -1129,22 +1172,27 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
                 }
                 return Poll::Pending;
             }
-            if relay == primary_id && lease_ack.load(Ordering::Acquire) {
+            let phase = generation(relay);
+            if lease_ack[phase].load(Ordering::Acquire) {
                 return Poll::Pending;
             }
             let report = link.poll(now_ms().map_err(Failure::error)?, now, 1)?;
             if report.ack_progress > 0
                 && relay == primary_id
-                && matches!(
-                    cut_at,
-                    Cut::AfterAck | Cut::AfterAckWithRevocation | Cut::LeaseExpiry
-                )
+                && (leasing || matches!(cut_at, Cut::AfterAck | Cut::AfterAckWithRevocation))
             {
-                lease_ack.store(cut_at == Cut::LeaseExpiry, Ordering::Release);
+                lease_ack[phase].store(leasing, Ordering::Release);
                 signal_cut();
             }
+            if third.is_some()
+                && phase == 1
+                && report.ack_progress > 0
+                && second_progress.load(Ordering::Acquire)
+            {
+                lease_ack[phase].store(true, Ordering::Release);
+            }
             if let Some(completion) = report.completed.into_iter().next() {
-                assert_eq!(relay, secondary_id);
+                assert_eq!(relay, final_id);
                 assert_eq!(completion.state, ObjectSendState::Delivered);
                 assert_eq!(completion.body.id(), id);
                 if let Some(waker) = completed.lock().unwrap().replace(None).flatten() {
@@ -1155,29 +1203,37 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
             Poll::Pending
         },
     );
-    let mut fragments = [0; 2];
+    let mut fragments = [0; 3];
     let mut objects = 0;
+    let mut receiver_session = None;
     let b_run = b.run_native_relay_objects_with_renewal(
         b_routes,
         || Ok(()),
         |_| Ok(()),
         link,
         |link, relay, cx| {
+            let logical = link
+                .application_session_id(0)
+                .context("missing receiver session")?;
+            assert_eq!(*receiver_session.get_or_insert(logical), logical);
             if !initial_receiver.swap(true, Ordering::AcqRel) {
                 if let Some(waker) = initial_sender_waker.lock().unwrap().take() {
                     waker.wake();
                 }
             }
-            if relay == primary_id
-                && ((objects > 0 && cut_at == Cut::AtPresentation)
-                    || lease_ack.load(Ordering::Acquire))
+            let phase = generation(relay);
+            if (relay == primary_id && objects > 0 && cut_at == Cut::AtPresentation)
+                || lease_ack[phase].load(Ordering::Acquire)
             {
                 return Poll::Pending;
             }
             let now = Instant::now();
             let report = link.poll(now_ms().map_err(Failure::error)?, now, 4)?;
-            fragments[usize::from(relay == secondary_id)] += report.accepted_fragments;
-            if relay == secondary_id {
+            fragments[phase] += report.accepted_fragments;
+            if phase == 1 && report.accepted_fragments > 0 {
+                second_progress.store(true, Ordering::Release);
+            }
+            if phase != 0 {
                 assert_eq!(report.duplicate_fragments, 0);
             }
             let (object, hashing) = link.poll_complete_with_progress(1, now, 32)?;
@@ -1190,7 +1246,7 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
                     if cut_at == Cut::AtPresentation {
                         &primary_id
                     } else {
-                        &secondary_id
+                        final_id
                     }
                 );
                 assert_eq!(object.id, id);
@@ -1212,13 +1268,20 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
     let fail_primary = async {
         observed.await?;
         revoked.store(cut_at == Cut::AfterAckWithRevocation, Ordering::Release);
-        if cut_at != Cut::LeaseExpiry {
+        if !leasing {
             primary.stop();
         }
         Ok::<_, anyhow::Error>(())
     };
-    let result = tokio::try_join!(a_run, b_run, fail_primary);
-    assert_eq!(authenticated_generations.len(), 2);
+    let result = tokio::time::timeout_at(deadline.into(), async {
+        tokio::try_join!(a_run, b_run, fail_primary)
+    })
+    .await
+    .context("resident object did not complete within its original lifetime")?;
+    assert_eq!(
+        authenticated_generations.len(),
+        2 + usize::from(third.is_some())
+    );
     if cut_at == Cut::AfterAckWithRevocation {
         let error = result.expect_err("revoked grant installed a replacement carrier");
         assert!(error
@@ -1230,9 +1293,16 @@ async fn exercise_resident_driver(cut_at: Cut) -> Result<()> {
     }
     let (sent, received, ()) = result?;
     assert_eq!((sent, received), (Some(()), Some(())));
+    assert_eq!(sent_on, receiver_session);
     match cut_at {
         Cut::BeforeSend => assert_eq!(fragments[0], 0),
         Cut::AtPresentation => assert_eq!(fragments[1], 0),
+        Cut::TwoLeaseExpiries => {
+            assert!(Instant::now() >= second_deadline);
+            assert!(lease_ack[..2].iter().all(|ack| ack.load(Ordering::Acquire)));
+            assert!(fragments.iter().all(|count| *count > 0));
+            eprintln!("logical object {id:?}: generations=3, fragments={fragments:?}, presentations={objects}");
+        }
         _ => assert!(fragments[0] > 0 && fragments[1] > 0),
     }
     assert_eq!(fragments.iter().sum::<usize>(), body.frame_count());
