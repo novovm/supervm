@@ -22,6 +22,35 @@ const SUPPLY: &[u8] = b"novovm/private-economy/v1/supply/";
 const SETTLEMENT: &[u8] = b"novovm/private-economy/v1/settlement/";
 const REQUEST: &[u8] = b"novovm/private-economy/v1/enrolled/";
 
+/// Single-policy preview only. Reject the earlier 72-byte preview record:
+/// it lacks the cumulative allowance, so continuity cannot be established.
+struct Cursor {
+    day: u64,
+    actual: u128,
+    annual_limit: u128,
+    cumulative_limit: u128,
+}
+
+impl Cursor {
+    fn decode(bytes: &[u8], policy: NodeHash) -> Result<Self> {
+        ensure!(
+            bytes.len() == 88 && bytes[..32] == policy,
+            "invalid settlement cursor or policy"
+        );
+        let c = Self {
+            day: u64::from_be_bytes(bytes[32..40].try_into()?),
+            actual: u128::from_be_bytes(bytes[40..56].try_into()?),
+            annual_limit: u128::from_be_bytes(bytes[56..72].try_into()?),
+            cumulative_limit: u128::from_be_bytes(bytes[72..88].try_into()?),
+        };
+        ensure!(
+            c.actual <= c.cumulative_limit && c.cumulative_limit <= c.annual_limit,
+            "invalid cumulative allowance"
+        );
+        Ok(c)
+    }
+}
+
 /// Public aggregate counters only. No asset address or individual balance.
 #[derive(Default, PartialEq, Eq, Debug)]
 struct Supply {
@@ -55,6 +84,25 @@ impl Supply {
         );
         Ok(s)
     }
+    /// Before policy rollover exists, all non-genesis issuance is either
+    /// the native reward schedule or the current cumulative contribution.
+    fn check_contribution(&self, prior: u128) -> Result<()> {
+        let mut expected = Self {
+            founder_bound: true,
+            issued: INITIAL_SUPPLY_ATOMS,
+            ..Self::default()
+        };
+        // Same reward-only boundary as plan(). Never issue a sponsor credit.
+        for _ in 0..self.count {
+            expected.reward()?;
+        }
+        ensure!(
+            expected.issued.checked_add(prior) == Some(self.issued),
+            "settlement cursor disagrees with private supply"
+        );
+        Ok(())
+    }
+
     fn reward(&mut self) -> Result<[u128; 2]> {
         ensure!(self.founder_bound, "missing H1");
         // After the reward cutoff the existing protocol rejects Reward.
@@ -165,28 +213,17 @@ impl Domain {
         let cost = u128::from_be_bytes(close[112..].try_into()?);
         let supply_key = [SUPPLY, domain.as_slice()].concat();
         let cursor_key = [SETTLEMENT, domain.as_slice()].concat();
-        let snapshot = |bytes: &[u8], period: u64| -> Result<ClosedSupply> {
+        let snapshot = |bytes: &[u8], period: u64| -> Result<(ClosedSupply, Option<Cursor>)> {
             let height = u64::from_be_bytes(bytes[..8].try_into()?);
             let root: NodeHash = bytes[8..].try_into()?;
             let s = Supply::decode(
                 &read_state_value(reader, root, &supply_key)?.context("missing monthly supply")?,
             )?;
             ensure!(s.founder_bound, "unbound founder");
-            let contribution = match read_state_value(reader, root, &cursor_key)? {
-                None => 0,
-                Some(c) => {
-                    ensure!(
-                        c.len() == 72 && c[..32] == policy,
-                        "unsupported policy transition"
-                    );
-                    let total = u128::from_be_bytes(c[40..56].try_into()?);
-                    ensure!(
-                        total <= u128::from_be_bytes(c[56..].try_into()?),
-                        "invalid cumulative issue"
-                    );
-                    total
-                }
-            };
+            let cursor = read_state_value(reader, root, &cursor_key)?
+                .map(|bytes| Cursor::decode(&bytes, policy))
+                .transpose()?;
+            let contribution = cursor.as_ref().map_or(0, |c| c.actual);
             // Until rollover is defined, a reset is never inferred. The
             // protocol replays the native enrollment schedule for each count.
             let enrollment = s
@@ -194,23 +231,35 @@ impl Domain {
                 .checked_sub(INITIAL_SUPPLY_ATOMS)
                 .and_then(|v| v.checked_sub(contribution))
                 .context("negative enrollment")?;
-            Ok(ClosedSupply {
-                chain: self.chain,
-                genesis: self.signing_domain,
-                month: period,
-                height,
-                root,
-                issued: s.issued,
-                nonfounder_count: s.count,
-                enrollment,
-                contribution,
-            })
+            Ok((
+                ClosedSupply {
+                    chain: self.chain,
+                    genesis: self.signing_domain,
+                    month: period,
+                    height,
+                    root,
+                    issued: s.issued,
+                    nonfounder_count: s.count,
+                    enrollment,
+                    contribution,
+                },
+                cursor,
+            ))
         };
-        let before = snapshot(
+        let (before, start) = snapshot(
             &close[32..72],
             month.checked_sub(1).context("missing prior month")?,
         )?;
-        let after = snapshot(&close[72..112], month)?;
+        let (after, end) = snapshot(&close[72..112], month)?;
+        if let Some(start) = start {
+            let end = end.context("missing month-end settlement cursor")?;
+            ensure!(
+                end.day > start.day
+                    && start.annual_limit == end.annual_limit
+                    && end.cumulative_limit >= start.cumulative_limit,
+                "inconsistent monthly settlement sequence"
+            );
+        }
         Ok(after.next_price(&before, price, cost)?)
     }
 
@@ -299,18 +348,38 @@ impl Domain {
             Supply::decode(&read_state_value(reader, parent, &key)?.context("missing supply")?)?;
         ensure!(supply.founder_bound, "missing founder binding");
         let cursor = [SETTLEMENT, domain.as_slice()].concat();
-        if let Some(last) = read_state_value(reader, parent, &cursor)? {
+        if let Some(bytes) = read_state_value(reader, parent, &cursor)? {
+            let last = Cursor::decode(&bytes, day.policy)?;
             ensure!(
-                last.len() == 72
-                    && last[..32] == day.policy
-                    && u64::from_be_bytes(last[32..40].try_into()?).checked_add(1) == Some(day.day)
-                    && u128::from_be_bytes(last[40..56].try_into()?) == day.prior_in_year
-                    && u128::from_be_bytes(last[56..].try_into()?) == day.annual_limit,
+                last.day.checked_add(1) == Some(day.day)
+                    && last.actual == day.prior_in_year
+                    && last.annual_limit == day.annual_limit
+                    && last.cumulative_limit <= day.cumulative_limit,
                 "inconsistent settlement cursor"
+            );
+            let previous = Day {
+                day: last.day,
+                ..*day
+            };
+            ensure!(
+                read_state_value(reader, parent, &previous.settlement_key())?.as_deref()
+                    == Some(&[1][..]),
+                "missing prior settlement replay marker"
             );
         } else {
             ensure!(day.prior_in_year == 0, "missing prior settlement");
+            if let Some(number) = day.day.checked_sub(1) {
+                let previous = Day {
+                    day: number,
+                    ..*day
+                };
+                ensure!(
+                    read_state_value(reader, parent, &previous.settlement_key())?.is_none(),
+                    "missing cursor after previously settled day"
+                );
+            }
         }
+        supply.check_contribution(day.prior_in_year)?;
         let review = day.review(work, outputs, |root, k| -> Result<bool> {
             Ok(read_state_value(reader, *root, k)?.is_some())
         })?;
@@ -349,6 +418,7 @@ impl Domain {
                 &day.day.to_be_bytes(),
                 &review.cumulative_atoms.to_be_bytes(),
                 &day.annual_limit.to_be_bytes(),
+                &day.cumulative_limit.to_be_bytes(),
             ]
             .concat(),
         });
@@ -596,7 +666,7 @@ mod tests {
             day: 1,
             prior_in_year: 0,
             annual_limit: 20,
-            cumulative_limit: 10,
+            cumulative_limit: 15,
             daily_limit: 10,
             actual: 10,
         };
@@ -661,6 +731,74 @@ mod tests {
             .preview_day(&t, r2, &day, &rows(9), &alloc(4), &[&[1, 4]])
             .is_err());
         day.day = 2;
+        // All failure cases below have their own matching close on a sibling
+        // branch. A close mismatch must not mask a failed replay check.
+        let branch = |t: &mut Tree,
+                      mut scenario: Day,
+                      work: &[Work],
+                      outputs: &[Allocation],
+                      bodies: &[&[u8]],
+                      mut changes: Vec<StateChange>|
+         -> Result<()> {
+            let (key, digest) = Domain::closed_day(d.economic_domain()?, &scenario, work, outputs);
+            changes.push(StateChange::Put {
+                key,
+                value: digest.to_vec(),
+            });
+            let st = stage_state_update(t, r2, &changes)?;
+            scenario.parent_root = t.retain(st);
+            ensure!(
+                d.preview_day(t, scenario.parent_root, &scenario, work, outputs, bodies)
+                    .is_err(),
+                "invalid sibling settlement accepted"
+            );
+            Ok(())
+        };
+        let mut repeated_slice = rows(9);
+        repeated_slice[0].slice = [8; 32];
+        let mut repeated_evidence = rows(9);
+        repeated_evidence[0].evidence = [8; 32];
+        for work in [repeated_slice, repeated_evidence] {
+            branch(&mut t, Day { ..day }, &work, &alloc(4), &[&[1, 4]], vec![])?;
+        }
+        // Actual is still 10. A day with zero issuance must not roll its
+        // cumulative allowance back from 15 to 14 even though 10 fits.
+        branch(
+            &mut t,
+            Day {
+                actual: 0,
+                cumulative_limit: 14,
+                ..day
+            },
+            &[],
+            &[],
+            &[],
+            vec![],
+        )?;
+        branch(
+            &mut t,
+            Day {
+                prior_in_year: 0,
+                ..day
+            },
+            &rows(9),
+            &alloc(4),
+            &[&[1, 4]],
+            vec![StateChange::Delete {
+                key: [SETTLEMENT, d.economic_domain()?.as_slice()].concat(),
+            }],
+        )?;
+        let prior_marker = Day { day: 1, ..day }.settlement_key();
+        branch(
+            &mut t,
+            Day { ..day },
+            &rows(9),
+            &alloc(4),
+            &[&[1, 4]],
+            vec![StateChange::Delete {
+                key: prior_marker.to_vec(),
+            }],
+        )?;
         let r2 = close(&mut t, &day, 9, 4)?;
         day.parent_root = r2;
         assert!(d
@@ -727,6 +865,36 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn settlement_cursor_enforces_supply_and_allowance() -> Result<()> {
+        let mut supply = Supply {
+            founder_bound: true,
+            issued: INITIAL_SUPPLY_ATOMS,
+            ..Supply::default()
+        };
+        supply.reward()?;
+        supply.issued += 5;
+        supply.check_contribution(5)?;
+        assert!(supply.check_contribution(0).is_err());
+        assert!(supply.check_contribution(6).is_err());
+        let policy = [7u8; 32];
+        let record = |limit: u128| {
+            [
+                policy.as_slice(),
+                &1u64.to_be_bytes(),
+                &5u128.to_be_bytes(),
+                &10u128.to_be_bytes(),
+                &limit.to_be_bytes(),
+            ]
+            .concat()
+        };
+        assert!(Cursor::decode(&record(5)[..72], policy).is_err());
+        assert!(Cursor::decode(&record(4), policy).is_err());
+        assert!(Cursor::decode(&record(11), policy).is_err());
+        assert!(Cursor::decode(&record(5), policy).is_ok());
+        Ok(())
+    }
+
     #[test]
     fn issuance_boundaries_and_no_free_sponsor() -> Result<()> {
         let mut s = Supply {
