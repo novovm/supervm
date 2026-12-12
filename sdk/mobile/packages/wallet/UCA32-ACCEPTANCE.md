@@ -135,3 +135,9 @@ E 交付的 NOVOCHAT-Wallet-k13-Six-Slot-Diagnostic-QA.apk SHA-256 为 f4d285228
 edb31d2c 增加同根发行来源和顺序槽校验，缺来源的票据与密文拒绝，原生专项 alloc12.log 13/13。预演记录含角色与关联，未经隐私审查禁止公开。da6376c5 在 WSL 四进程故障注入，6 组算术拒绝及 1 组跨会话本地预留拒绝，未签发。尚无真实多机独立认证及全网防双花结论。
 
 第二份独立随机向量在出证前解密校验输入及收款、找零、费用，四次错误查看钥均拒绝。纯出证 2803.156 ms，独立验真 8.856 ms，输出 34,708 B，SHA-256 7999BE5BEA405E88B307E4049C23D7CCF0C85BB18E8F186ACCB63A7EE2203A3B。把第一份 proof 放入第二份签名及输出中，独立验真拒绝且未写交易包。frame-six-recovery.log、source-wallet-all.log 和 D:/nov-k13-uca32/offline-vector-recovery 下的日志只覆盖离线数学与编码。未测终局收款或复花。
+
+## PKL110 隔离钱包 183
+
+C 复核 E 的 APK、同签名证书、隔离包名及无 INTERNET 权限，保留数据安装成功。手机回读 base.apk 的 SHA-256 为 276681db1ed6f2e9eca5375820e979875d3c67dd3bef55862f6ffb03ad82328e。apk183-audit.log 核对随包 AOEM、Wallet 及参数，interop 为 657dfefeab4be9c831e69f6cb41f77bee606a2ef8610e5fbe8e22a1cb16ca836，两个六槽出证标识均存在。
+
+应用内实际操作。已有身份检查返回 QA_IDENTITY_MISSING 和 CHAIN_BINDING_MISSING。点击导出显示“本机没有已审核的受保护付款上下文。请先检查已有身份与资产槽。” 未获得支付签名、手机证明或交易包。不得将启动时长或上述拒绝当作手机性能。新发行来源补丁的应用情况须另核对。UCA 会话确认 B/C H17 仅供网络联调，无新增获准支付域和首张发行归档。
