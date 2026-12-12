@@ -2,11 +2,21 @@ use anyhow::{ensure, Result};
 use novovm_aoem_crypto::{AoemCrypto, AoemMldsaParameterSet};
 use novovm_protocol::{
     private_nov::{PrivateNovFeePolicyV1, PrivateNovTransactionV1},
-    private_nov_k13::{public_bytes, statement, Authorization, SPEND_CONTEXT},
+    private_nov_k13::{public_bytes, statement, Authorization},
 };
 use sha2::{Digest, Sha256};
 use std::{env, fs, path::Path, time::Instant};
+// A separate executable explicitly selects the research VK. No selection by
+// transaction contents. The V2 envelope carries the same fixed-width fields,
+// but the one-time key signs under the six-slot suite's distinct context.
+#[cfg(not(feature = "six-research-verifier"))]
+use novovm_protocol::private_nov_k13::SPEND_CONTEXT;
+#[cfg(not(feature = "six-research-verifier"))]
 use zkvm_executor::native_uca::public_policy_qualification::K13WalletProofVerifier;
+#[cfg(feature = "six-research-verifier")]
+use zkvm_executor::native_uca::public_policy_qualification::{
+    SixResearchVerifier as K13WalletProofVerifier, SIX_SUITE as SPEND_CONTEXT,
+};
 
 fn main() -> Result<()> {
     std::thread::Builder::new()
@@ -45,6 +55,14 @@ fn verify() -> Result<()> {
                 == b"NOVOVM/NOV/B2/HALO2-K13/WALLET-UCA32-V2",
         "incorrect verifier build"
     );
+    #[cfg(feature = "six-research-verifier")]
+    {
+        ensure!(
+            SPEND_CONTEXT == b"NOVOVM/NOV/B2/HALO2-K13/WALLET-UCA32-RESEARCH-SIX-V1",
+            "wrong six-slot verifier"
+        );
+        println!("six_research_only=true");
+    }
     // Exactly one chain per executable. Never select the domain from a packet.
     let (chain, genesis) = match option_env!("NOV_K13_VERIFY_DOMAIN") {
         None | Some("original") => (
@@ -131,6 +149,9 @@ fn verify() -> Result<()> {
     signer.verify(auth.public_key, &msg, SPEND_CONTEXT, auth.signature)?;
     let pubdata = public_bytes(p)?;
     let verify_start = Instant::now();
+    #[cfg(feature = "six-research-verifier")]
+    verifier.verify_tagged(SPEND_CONTEXT, &msg, &pubdata, &policy, auth.proof)?;
+    #[cfg(not(feature = "six-research-verifier"))]
     verifier.verify(&msg, &pubdata, &policy, auth.proof)?;
     println!(
         "verify_proof_ms={:.3} decode_signature_proof_ms={:.3}",
@@ -163,12 +184,31 @@ fn verify() -> Result<()> {
     ensure!(verifier
         .verify(&alt, &public_bytes(&other)?, &policy, auth.proof)
         .is_err());
+    let mut other_parent = p.clone();
+    other_parent.anchor_state_root[0] ^= 1;
+    let changed_statement = statement(&other_parent, &fee_hash, auth.public_key)?;
+    ensure!(signer
+        .verify(
+            auth.public_key,
+            &changed_statement,
+            SPEND_CONTEXT,
+            auth.signature
+        )
+        .is_err());
+    ensure!(verifier
+        .verify(
+            &changed_statement,
+            &public_bytes(&other_parent)?,
+            &policy,
+            auth.proof
+        )
+        .is_err());
     for ct in &tx.recovery_ciphertexts {
         let mut changed = bytes.clone();
         changed[ct.as_ptr() as usize - bytes.as_ptr() as usize] ^= 1;
         ensure!(PrivateNovTransactionV1::decode(&changed, 1048576).is_err());
     }
-    println!("rejected=bad_signature,wrong_suite,bad_proof,reordered_outputs_signature,reordered_outputs_proof,all_three_modified_recovery_blobs");
+    println!("rejected=wrong_parent_signature,wrong_parent_proof,bad_signature,wrong_suite,bad_proof,reordered_outputs_signature,reordered_outputs_proof,all_three_modified_recovery_blobs");
     println!("offline_only=true trusted_parent=false asset_admission=false");
     Ok(())
 }
