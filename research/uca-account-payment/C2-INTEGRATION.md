@@ -22,3 +22,13 @@ The node checks public domain, suite, proof binding and atomic spent state. A fu
 - c2-native.log 8A858455E5C0C1B91FD7902F7660A43155D6FDFCE83F8FB5CE2970DDB2FFDE66
 - c2-h42.log CE134C83A43365BB79E6FF1C0D27E83426A66B02F37368F1092853069996C6BE
 - pkl-abba1/results.json 56F2B6DDF9C5602799E90EEA3F3BAAA7B4836A42C3F8556AB6B7BA1E24228A9E
+
+## PKL110 follow-up
+
+AOEM 1efe43ff records the fb8836f1 top-window build, ARM64 library SHA-256 ABD8E4AF47FC7814B88B5BB60584C1AFF405CCDBC803F523C38C4892CD9D57C0.
+One ten-slot offline proof, 29408 bytes. Cold FFI 11702091 us including 6901654 us proving.
+Same proof rechecked with borrowed VK 86508 us and fresh context 2673751 us including VK setup 2516390 us.
+Standalone C CPU verification 12126 us, cold total 421015 us. Ten negative cases rejected.
+Peak sampled RSS 191980 KiB, process swap zero, global swap-out delta 1063 pages.
+This one run qualifies neither sustained stability nor user payment.
+Phone log SHA-256 9D3787E5E0758A73AAE28CB4223BBE0412713EC5BD88836F09B06C48A22C75DE.
