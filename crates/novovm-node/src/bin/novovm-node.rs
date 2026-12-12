@@ -42430,10 +42430,15 @@ mod native_execution_pipeline_tests {
 #[cfg(windows)]
 use novovm_udp_batch::foreground_stop;
 
+#[cfg(all(target_os = "linux", feature = "iroh-transport"))]
+#[path = "novovm-node/linux_foreground_stop.rs"]
+mod linux_foreground_stop;
+
 fn run_native_execution_tick_node_mode_v1(
     verbose: bool,
     service_control: Option<novovm_node::native_service::Control>,
     #[cfg(windows)] foreground_stop: Option<foreground_stop::StopEvent>,
+    #[cfg(all(target_os = "linux", feature = "iroh-transport"))] linux_stop: Option<linux_foreground_stop::Signals>,
 ) -> Result<()> {
     let configured_product = string_env_nonempty("NOVOVM_NATIVE_EXECUTION_CONFIG").is_some();
     if configured_product {
@@ -42626,6 +42631,8 @@ fn run_native_execution_tick_node_mode_v1(
     let product_started = Instant::now();
     #[cfg(windows)]
     let mut foreground_stop_received = false;
+    #[cfg(all(target_os = "linux", feature = "iroh-transport"))]
+    let mut linux_stop_received = None;
     loop {
         if service_control
             .as_ref()
@@ -42644,6 +42651,18 @@ fn run_native_execution_tick_node_mode_v1(
                 "native_foreground_stop_received: pid={} instance={}",
                 std::process::id(),
                 stop.instance()
+            );
+            break;
+        }
+        #[cfg(all(target_os = "linux", feature = "iroh-transport"))]
+        if let Some(signal) = linux_stop
+            .as_ref()
+            .and_then(linux_foreground_stop::Signals::requested)
+        {
+            linux_stop_received = Some(signal);
+            println!(
+                "native_linux_foreground_stop_received: pid={} signal={signal}",
+                std::process::id()
             );
             break;
         }
@@ -43009,6 +43028,13 @@ fn run_native_execution_tick_node_mode_v1(
             .expect("configured product has a reporter")
             .finish(status, path);
         let result = network_drain.and(drain).and(summary);
+        #[cfg(all(target_os = "linux", feature = "iroh-transport"))]
+        if let Some(signal) = linux_stop_received.filter(|_| result.is_ok()) {
+            println!(
+                "native_linux_foreground_stop_drained: pid={} chain_id={chain_id} signal={signal}",
+                std::process::id()
+            );
+        }
         #[cfg(windows)]
         if foreground_stop_received && result.is_ok() {
             let stop = foreground_stop.as_ref().unwrap();
@@ -43184,6 +43210,8 @@ fn run_native_scm_tick(
         false,
         Some(control),
         #[cfg(windows)]
+        None,
+        #[cfg(all(target_os = "linux", feature = "iroh-transport"))]
         None,
     )
 }
@@ -43402,6 +43430,8 @@ fn main() -> Result<()> {
                     None,
                     #[cfg(windows)]
                     stop,
+                    #[cfg(all(target_os = "linux", feature = "iroh-transport"))]
+                    Some(linux_foreground_stop::Signals::start()?),
                 )
             })?
             .join()
