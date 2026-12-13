@@ -15,6 +15,11 @@ struct Reply {
 
 #[derive(Default)]
 struct Replies {
+    blocked_since: Option<Instant>,
+    longest: std::time::Duration,
+    heartbeat_behind: u64,
+    credits_during: u64,
+    high_water: usize,
     queued: VecDeque<Reply>,
     // The pump owns these bytes until its TLS output is fully flushed. Moving
     // a reply out of the FIFO must not turn its capacity into a free credit.
@@ -44,6 +49,7 @@ impl Replies {
             payload,
             deadline,
         });
+        self.high_water = self.high_water.max(self.queued.len());
         self.bytes = bytes;
         Ok(())
     }
@@ -98,11 +104,18 @@ impl Replies {
             let waker = pump.read_waker();
             let mut cx = std::task::Context::from_waker(&waker);
             match std::future::Future::poll(std::pin::Pin::new(rx), &mut cx) {
-                std::task::Poll::Pending => return Ok(false),
+                std::task::Poll::Pending => {
+                    self.blocked_since.get_or_insert_with(Instant::now);
+                    return Ok(false);
+                }
                 std::task::Poll::Ready(Err(_)) => {
                     bail!("live relay queue retired before admission")
                 }
-                std::task::Poll::Ready(Ok(())) => {}
+                std::task::Poll::Ready(Ok(())) => {
+                    if let Some(t) = self.blocked_since.take() {
+                        self.longest = self.longest.max(t.elapsed());
+                    }
+                }
             }
         }
         let Some(reply) = self.take_next()? else {
@@ -139,99 +152,117 @@ pub(super) fn run(
     let mut prefer_control = false;
     let mut prefer_reply = true;
     let mut closing = None;
-    while !stopping.load(Ordering::Acquire) {
-        replies.check()?;
-        if closing.is_none()
-            && !runtime.block_on(manager.is_current_session(peer_id, session_id, now_ms_v1()))
-        {
-            bail!("product relay session was replaced, expired, or revoked");
-        }
+    use crate::duplex::product_relay::relay_trace;
+    relay_trace(&session_id, format_args!("relay_open"));
+    let result = (|| -> Result<()> {
+        while !stopping.load(Ordering::Acquire) {
+            replies.check()?;
+            if closing.is_none()
+                && !runtime.block_on(manager.is_current_session(peer_id, session_id, now_ms_v1()))
+            {
+                bail!("product relay session was replaced, expired, or revoked");
+            }
 
-        // No preemption inside a WS frame. Every pump turn still services read
-        // and write independently, including while a large delivery is stalled.
-        let progress = pump.poll()?;
-        if pump.can_write() {
-            replies.flushed();
-        }
-        if progress.delivery_finished {
-            // Account this completion before a credit arriving in the same turn.
-            window.sent()?;
-        }
-        if closing.is_none() {
-            if let Some((frame, deadline)) = progress.frame {
-                match dispatch(
-                    frame,
-                    deadline,
-                    manager,
-                    runtime,
-                    (peer_id, session_id),
-                    &mut replies,
-                    &mut window,
-                )? {
-                    Incoming::Continue => {}
-                    Incoming::Close => return Ok(()),
-                    Incoming::Rejected(reason) => closing = Some(reason),
+            // No preemption inside a WS frame. Every pump turn still services read
+            // and write independently, including while a large delivery is stalled.
+            let progress = pump.poll()?;
+            if pump.can_write() {
+                replies.flushed();
+            }
+            if progress.delivery_finished {
+                // Account this completion before a credit arriving in the same turn.
+                window.sent()?;
+            }
+            if closing.is_none() {
+                if let Some((frame, deadline)) = progress.frame {
+                    match dispatch(
+                        frame,
+                        deadline,
+                        manager,
+                        runtime,
+                        (peer_id, session_id),
+                        &mut replies,
+                        &mut window,
+                    )? {
+                        Incoming::Continue => {}
+                        Incoming::Close => return Ok(()),
+                        Incoming::Rejected(reason) => closing = Some(reason),
+                    }
                 }
             }
-        }
-        replies.check()?;
+            replies.check()?;
 
-        let mut started = false;
-        if pump.can_write() {
-            // Alternate responses and existing inbox work under continuous
-            // traffic. Within each lane FIFO is preserved; no extra delivery
-            // reservation is taken until the preceding TLS frame is flushed.
-            if prefer_reply || closing.is_some() {
-                started = replies.start(&mut pump)?;
-                if started {
-                    prefer_reply = false;
+            let mut started = false;
+            if pump.can_write() {
+                // Alternate responses and existing inbox work under continuous
+                // traffic. Within each lane FIFO is preserved; no extra delivery
+                // reservation is taken until the preceding TLS frame is flushed.
+                if prefer_reply || closing.is_some() {
+                    started = replies.start(&mut pump)?;
+                    if started {
+                        prefer_reply = false;
+                    }
                 }
-            }
-            if !started && closing.is_none() && window.available() > 0 {
-                runtime.block_on(manager.drain_queued_for_session(
-                    peer_id,
-                    session_id,
-                    now_ms_v1(),
-                ));
-                if let Some(delivery) = next_delivery(inbox, &mut prefer_control) {
-                    if !runtime.block_on(manager.is_current_session(
+                if !started && closing.is_none() && window.available() > 0 {
+                    runtime.block_on(manager.drain_queued_for_session(
                         peer_id,
                         session_id,
                         now_ms_v1(),
-                    )) {
-                        bail!("product relay session was replaced before incremental delivery");
+                    ));
+                    if let Some(delivery) = next_delivery(inbox, &mut prefer_control) {
+                        if !runtime.block_on(manager.is_current_session(
+                            peer_id,
+                            session_id,
+                            now_ms_v1(),
+                        )) {
+                            bail!("product relay session was replaced before incremental delivery");
+                        }
+                        if !delivery.current() {
+                            continue;
+                        }
+                        pump.start_delivery(delivery)?;
+                        prefer_reply = true;
+                        started = true;
                     }
-                    if !delivery.current() {
-                        continue;
+                }
+                if !started {
+                    started = replies.start(&mut pump)?;
+                    if started {
+                        prefer_reply = false;
                     }
-                    pump.start_delivery(delivery)?;
-                    prefer_reply = true;
-                    started = true;
                 }
             }
-            if !started {
-                started = replies.start(&mut pump)?;
-                if started {
-                    prefer_reply = false;
+            if let Some(reason) = closing {
+                if pump.can_write() && replies.queued.is_empty() {
+                    bail!("product relay rejected authenticated forward: {reason:?}");
                 }
             }
-        }
-        if let Some(reason) = closing {
-            if pump.can_write() && replies.queued.is_empty() {
-                bail!("product relay rejected authenticated forward: {reason:?}");
-            }
-        }
 
-        if !progress.progressed && !started {
-            if closing.is_none() && pump.can_write() && window.available() > 0 {
-                // Do not re-arm a ready inbox while its preceding frame is
-                // still writing: that would self-wake a backpressured socket.
-                inbox.arm_delivery_wake(&waker);
+            if !progress.progressed && !started {
+                if closing.is_none() && pump.can_write() && window.available() > 0 {
+                    // Do not re-arm a ready inbox while its preceding frame is
+                    // still writing: that would self-wake a backpressured socket.
+                    inbox.arm_delivery_wake(&waker);
+                }
+                pump.wait(replies.earliest_deadline())?;
             }
-            pump.wait(replies.earliest_deadline())?;
         }
-    }
-    Ok(())
+        Ok(())
+    })();
+    let blocked = replies
+        .blocked_since
+        .map(|t| t.elapsed())
+        .unwrap_or_default();
+    let reason = match &result {
+        Ok(()) if stopping.load(Ordering::Acquire) => "local_shutdown",
+        Ok(()) => "peer_close",
+        Err(e) if e.to_string().contains("close_notify") => "peer_tls_close",
+        Err(e) if e.to_string().contains("deadline") => "deadline",
+        Err(_) if closing.is_some() => "forward_rejection",
+        Err(_) => "io_or_protocol",
+    };
+    relay_trace(&session_id,format_args!("relay_exit reason={reason} blocked_us={} max_blocked_us={} replies_peak={} heartbeat_behind={} credits_during={}",blocked.as_micros(),replies.longest.max(blocked).as_micros(),replies.high_water,replies.heartbeat_behind,replies.credits_during));
+    result
 }
 
 fn next_delivery(
@@ -327,12 +358,18 @@ fn dispatch(
                     }
                 }
                 ProductRelayWireMessageV1::Heartbeat => {
+                    if replies.blocked_since.is_some() {
+                        replies.heartbeat_behind += 1;
+                    }
                     if !runtime.block_on(manager.heartbeat_admitted_v1(admission, now_ms_v1())) {
                         bail!("product relay rejected heartbeat budget or stale session");
                     }
                     replies.wire(ProductRelayWireMessageV1::HeartbeatAck, deadline)?;
                 }
                 ProductRelayWireMessageV1::DeliveryConsumedV1 { through } => {
+                    if replies.blocked_since.is_some() {
+                        replies.credits_during += 1;
+                    }
                     if let Err(error) = window.acknowledge(through) {
                         runtime.block_on(manager.reject_admitted_wire_v1(admission));
                         return Err(error);

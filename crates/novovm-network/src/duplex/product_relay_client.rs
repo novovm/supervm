@@ -233,6 +233,7 @@ impl RelayHeartbeatHealthV1 {
 }
 
 pub struct ProductRelayClientV1 {
+    pub(super) registration_id: [u8; 16],
     stream: rustls::StreamOwned<rustls::ClientConnection, ProductRelayDeadlineTcpStreamV1>,
     session: ProductRelayClientSessionV1,
     read_buffer: Vec<u8>,
@@ -813,6 +814,7 @@ impl ProductRelayClientV1 {
             .context("finish product relay client handshake deadline")?;
         Ok(Self {
             stream,
+            registration_id: response.session_id,
             session: ProductRelayClientSessionV1 {
                 relay_peer_id: config.expected_relay_peer_id.clone(),
                 endpoint: config.endpoint.clone(),

@@ -145,6 +145,35 @@ impl Failure {
         }) {
             return Self::disconnected();
         }
+        // Keep diagnostics bounded and never print untrusted peer strings.
+        for cause in error.chain() {
+            let detail = cause.to_string();
+            for marker in [
+                "relay forward outcome correlation mismatch",
+                "relay forward outcome flags contradict its disposition",
+                "product relay client absolute frame deadline exceeded",
+                "product relay client absolute write deadline exceeded",
+                "relay forward/write absolute deadline exceeded",
+                "relay heartbeat response deadline exceeded",
+                "product relay protocol-item absolute deadline exceeded",
+                "relay TLS close_notify before WebSocket close",
+                "relay returned an unknown or duplicate forward outcome",
+                "relay returned outcome before its complete frame was flushed",
+                "relay incremental read buffer capacity exceeded",
+                "relay pending Pong capacity exceeded",
+                "relay pipeline is closed",
+            ] {
+                if detail.contains(marker) {
+                    return Self::protocol(marker);
+                }
+            }
+        }
+        if error.downcast_ref::<rustls::Error>().is_some() {
+            return Self::protocol("relay TLS protocol error");
+        }
+        if error.downcast_ref::<io::Error>().is_some() {
+            return Self::protocol("relay socket I/O error");
+        }
         Self::protocol("relay byte-stream transport failed")
     }
     fn deadline() -> Self {
@@ -199,6 +228,7 @@ struct State {
     consumer_dropped: bool,
     successful: bool,
     failure: Option<Failure>,
+    registration: Option<[u8; 16]>,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
     relay_waker: Option<Waker>,
@@ -239,9 +269,16 @@ impl Shared {
             waker.wake();
         }
     }
+    #[track_caller]
     fn fail(&self, failure: Failure) {
         {
             let mut state = self.state();
+            if state.failure.is_none() {
+                if let Some(id) = state.registration {
+                    let caller = std::panic::Location::caller();
+                    super::product_relay::relay_trace(&id,format_args!("client_first_failure line={} kind={:?} reason={:?} outbound={} inbound={} written={} admitted={} remote_done={}",caller.line(),failure.kind,failure.reason,state.outbound_bytes,state.inbound_bytes,state.written,state.confirmed,state.remote_done));
+                }
+            }
             state.failure.get_or_insert(failure);
             state.outbound.clear();
             state.outbound_bytes = 0;
@@ -766,6 +803,12 @@ fn run_worker(
     }
     let (client, relay_id) = selected.ok_or_else(Failure::endpoints_unavailable)?;
     shared.check_worker()?;
+    let registration = client.registration_id;
+    shared.state().registration = Some(registration);
+    super::product_relay::relay_trace(
+        &registration,
+        format_args!("client_open initiator={initiator}"),
+    );
     let mut relay = client
         .into_pipeline()
         .map_err(|_| Failure::protocol("relay byte-stream pipeline unavailable"))?;
@@ -925,7 +968,12 @@ fn run_worker(
                 if *accepted {
                     return Err(Failure::protocol("relay byte-stream forward rejected"));
                 }
-                check_forward(matched, outcome.disposition)?;
+                check_forward(matched, outcome.disposition).inspect_err(|_| {
+                    super::product_relay::relay_trace(
+                        &registration,
+                        format_args!("client_forward_error disposition={:?}", outcome.disposition),
+                    );
+                })?;
                 if let Flight::Data { bytes, .. } = matched {
                     let mut state = shared.state();
                     let occupied = state.outbound_bytes;
@@ -1053,9 +1101,7 @@ fn run_worker(
             progressed = true;
         }
         if !progressed {
-            relay
-                .wait()
-                .map_err(|_| Failure::protocol("relay byte-stream wait failed"))?;
+            relay.wait().map_err(Failure::from_pipeline)?;
         }
     }
 }

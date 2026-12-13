@@ -180,6 +180,34 @@ pub struct RelayForwardOutcomeV1 {
     pub admitted_wire_bytes: usize,
 }
 
+// Diagnostic correlation only. Never print identities, keys, ciphertext or raw session IDs.
+pub(crate) fn relay_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("NOVOVM_TLS_DIRECTORY_TRACE").as_deref() == Ok("1"))
+}
+
+pub(crate) fn relay_trace(session: &[u8; 16], event: std::fmt::Arguments<'_>) {
+    if !relay_trace_enabled() {
+        return;
+    }
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    let digest = Sha256::digest(session);
+    let tag = u64::from_be_bytes(digest[..8].try_into().unwrap());
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "relay_trace utc_ms={wall} mono_us={} gen={tag:016x} {event}",
+        start.elapsed().as_micros()
+    );
+}
+
 #[derive(Debug)]
 #[must_use = "an admitted relay wire token must be consumed by dispatch or rejection accounting"]
 pub struct RelayIngressAdmissionV1 {
@@ -771,6 +799,10 @@ impl ProductRelaySessionManagerV1 {
             );
         }
         if !route_matches {
+            relay_trace(
+                &admission.source_session_id,
+                format_args!("route_rejected cause=data_identity"),
+            );
             state.counters.rejected_frame_total =
                 state.counters.rejected_frame_total.saturating_add(1);
             state.counters.rejected_wire_bytes_total = state
@@ -820,6 +852,19 @@ impl ProductRelaySessionManagerV1 {
                 .get(&target_peer_id)
                 .is_some_and(|target| route.binds(&source.generation, &target.generation))
             {
+                let cause = if !state.sessions.contains_key(&target_peer_id) {
+                    "target_absent"
+                } else if !route.current() {
+                    "retired_generation"
+                } else if route.responder.get().is_none() {
+                    "unbound_offer"
+                } else {
+                    "registration_mismatch"
+                };
+                relay_trace(
+                    &admission.source_session_id,
+                    format_args!("route_rejected cause={cause}"),
+                );
                 record_rejected_wire_v1(&mut state, wire_bytes);
                 return data_outcome_v1(
                     RelayForwardDispositionV1::RejectedRouteMismatch,
@@ -1061,6 +1106,10 @@ impl ProductRelaySessionManagerV1 {
             return outcome_with_wire_v1(disposition, &source_peer_id, target_peer_id, wire_bytes);
         }
         if !route_matches {
+            relay_trace(
+                &admission.source_session_id,
+                format_args!("route_rejected cause=handshake_identity"),
+            );
             state.counters.rejected_frame_total =
                 state.counters.rejected_frame_total.saturating_add(1);
             state.counters.rejected_wire_bytes_total = state
@@ -1116,6 +1165,17 @@ impl ProductRelaySessionManagerV1 {
             }
         };
         if !allowed || expires <= now_ms {
+            let cause = match known {
+                _ if expires <= now_ms => "expired_handshake",
+                None => "route_budget",
+                Some(r) if !r.current() => "retired_handshake",
+                Some(r) if r.offer_expiry <= now_ms => "expired_offer",
+                _ => "handshake_binding",
+            };
+            relay_trace(
+                &admission.source_session_id,
+                format_args!("route_rejected cause={cause}"),
+            );
             record_rejected_wire_v1(&mut state, wire_bytes);
             return outcome_with_wire_v1(
                 RelayForwardDispositionV1::RejectedRouteMismatch,
