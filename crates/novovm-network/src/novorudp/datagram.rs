@@ -381,6 +381,12 @@ impl NativeUdpSession {
             .map(|sent| sent.is_some())
     }
 
+    pub(crate) fn retains_write(&self, frame: &NovoRudpTransportFrameV0) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| &pending.frame == frame)
+    }
+
     pub(crate) fn cancel_send(
         &mut self,
         io: &dyn NativeDatagramIo,

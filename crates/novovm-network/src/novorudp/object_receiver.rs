@@ -18,6 +18,10 @@ pub struct NativeObjectReceiver {
     objects: Reassembler,
 }
 impl NativeObjectReceiver {
+    pub(crate) fn feedback_deadline(&self, peer: &str, id: [u8; 32]) -> Option<Instant> {
+        self.objects.feedback_deadline(peer, id)
+    }
+
     pub(crate) fn feedback_objects(&self, peer: &str) -> impl Iterator<Item = [u8; 32]> + '_ {
         self.objects.feedback_objects(peer)
     }

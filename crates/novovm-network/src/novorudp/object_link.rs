@@ -139,6 +139,7 @@ impl NativeSendCancellation {
     }
 }
 struct PendingFeedback {
+    original_deadline: Option<Instant>,
     frame: NovoRudpTransportFrameV0,
     dirty: bool,
     evidence: Option<(u64, u64, Option<u64>)>,
@@ -1491,8 +1492,8 @@ impl NativeObjectLink {
                     .context("native ACK epoch exhausted")?;
                 self.epoch
             };
-            // Also checks receiver TTL/history expiry. Never keep a blocked ACK
-            // alive after the object it describes has left the receiver state.
+            // Expiry still cancels the write. Capacity eviction alone must
+            // not truncate an authenticated frame already in flight.
             let ack = {
                 let _cost = super::diagnostics::io_span(super::diagnostics::IoPhase::AckPrepare);
                 lane.receiver.transport_feedback(
@@ -1503,7 +1504,60 @@ impl NativeObjectLink {
                     now,
                 )?
             };
-            let Some(ack) = ack else {
+            let draining_evicted = ack.is_none();
+            if let Some(ack) = ack {
+                if !ack.receiver_done && !lane.pending_feedback.contains_key(&key) {
+                    if let Some(durability) = lane.durability.as_mut() {
+                        let checkpoint = (|| {
+                            let scope =
+                                receive_checkpoint_scope(&self.endpoint, &lane.config, peer)?;
+                            lane.receiver.commit_pending_checkpoint(
+                                self.endpoint.peer_id(peer)?,
+                                id,
+                                scope,
+                                Instant::now(),
+                                checkpoint_wall_ms()?,
+                                |snapshot| durability.commit_checkpoint(scope, id, snapshot),
+                            )
+                        })();
+                        if let Err(error) = checkpoint {
+                            lane.requeue_feedback(peer, id);
+                            return Err(error.context("persist receive progress before ACK"));
+                        }
+                    }
+                }
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    lane.pending_feedback.entry(key)
+                {
+                    entry.insert(PendingFeedback {
+                        original_deadline: if self.endpoint.peer_uses_deferred_writes(peer) {
+                            lane.receiver
+                                .feedback_deadline(self.endpoint.peer_id(peer)?, id)
+                        } else {
+                            None
+                        },
+                        frame: encode_object_ack(id, stream, &ack)?,
+                        dirty: false,
+                        evidence: self
+                            .diagnostics
+                            .as_ref()
+                            .filter(|d| d.tracks_stream(stream))
+                            .map(|_| {
+                                (
+                                    ack.header.epoch,
+                                    ack.missing_count,
+                                    ack.current_window.map(|w| w.start),
+                                )
+                            }),
+                    });
+                }
+            } else if !lane.pending_feedback.get(&key).is_some_and(|pending| {
+                // Bounded completion history can evict a verified object while
+                // its ACK is mid-frame. Finish only the already sealed write
+                // on this session. Never issue a fresh ACK from stale history.
+                pending.original_deadline.is_some_and(|d| now < d)
+                    && self.endpoint.retains_feedback(peer, &pending.frame)
+            }) {
                 if let Err(error) = self.endpoint.cancel_feedback_send(peer, stream, id) {
                     if self.endpoint.recoverable_carrier_failure(peer, &error) {
                         report.send_failures += 1;
@@ -1514,44 +1568,6 @@ impl NativeObjectLink {
                 }
                 lane.pending_feedback.remove(&key);
                 continue;
-            };
-            if !ack.receiver_done && !lane.pending_feedback.contains_key(&key) {
-                if let Some(durability) = lane.durability.as_mut() {
-                    let checkpoint = (|| {
-                        let scope = receive_checkpoint_scope(&self.endpoint, &lane.config, peer)?;
-                        lane.receiver.commit_pending_checkpoint(
-                            self.endpoint.peer_id(peer)?,
-                            id,
-                            scope,
-                            Instant::now(),
-                            checkpoint_wall_ms()?,
-                            |snapshot| durability.commit_checkpoint(scope, id, snapshot),
-                        )
-                    })();
-                    if let Err(error) = checkpoint {
-                        lane.requeue_feedback(peer, id);
-                        return Err(error.context("persist receive progress before ACK"));
-                    }
-                }
-            }
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                lane.pending_feedback.entry(key)
-            {
-                entry.insert(PendingFeedback {
-                    frame: encode_object_ack(id, stream, &ack)?,
-                    dirty: false,
-                    evidence: self
-                        .diagnostics
-                        .as_ref()
-                        .filter(|d| d.tracks_stream(stream))
-                        .map(|_| {
-                            (
-                                ack.header.epoch,
-                                ack.missing_count,
-                                ack.current_window.map(|w| w.start),
-                            )
-                        }),
-                });
             }
             let pending = lane
                 .pending_feedback
@@ -1559,6 +1575,12 @@ impl NativeObjectLink {
                 .expect("prepared native ACK");
             match self.endpoint.try_send(peer, &pending.frame) {
                 Ok(true) => {
+                    if draining_evicted {
+                        crate::duplex::product_relay::relay_trace(
+                            &session,
+                            format_args!("native_feedback_drained_after_eviction"),
+                        );
+                    }
                     report.feedback_sent += 1;
                     let pending = lane
                         .pending_feedback
