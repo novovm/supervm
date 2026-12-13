@@ -62,3 +62,9 @@ apfl_cmp4 对照组前六对正常向量四进程墙钟中位数从 130.312 ms �
 仍用上述独立编译目录，python3 -B <本目录>/apfl_bin.py Programs/Source 后 PYTHONHASHSEED=0 python3 -B compile.py -E rep4-ring -R 64 apfl_bin，按 apfl_bin.sha256 核对播放器、字节码和排程。探索阶段未加检查点的草版编译曾崩溃，并一次报 trans 参数错误，原因未定位。最终带检查点的版本两处独立编译结果逐字节吻合。使用全新一次性测试 TLS 和 unshare -Urn -- python3 -B <本目录>/test_apfl_carry.py --compare apfl_bin --extra-bits 对比 apfl_cmp4，85 对四进程回环全部匹配预期，9 正 76 负。脱敏日志 bin-checked.log SHA-256 f4e5f40398287d5ae68af75c5fa66e6831f8419c162154357ce18a84e362535c。
 
 P0 在线 49→38 轮，全体发送 0.485166→0.278872 MB，编译 VM 40→33 轮，最终不需 daBit。前六对正常向量 P0 在线中位数 11.369→9.387 ms，四进程启动至退出中位数 52.025→46.569 ms，候选墙钟 4/6 更短。此处仍只测固定四方算术向量和单席输入篡改，未测主动篡改二进制协议实现、独立多机、真实票据认证或资产提交。仍依赖 Rep4 主动协议最多一方恶意等前提，拒绝任何进程异常，未改变正式准入。
+
+## 单次播放器会话 apfl_session
+
+保持 apfl_bin 的源码散列、每轮全部机构输入、揭示前后检查点及 joint 输出。MP-SPDZ 的 for_range 在同一 tape、同一组播放器内逐轮运行，未复用算术输入。首次连接由播放器负责，未单独测 TLS 握手。该工具一次预备七轮隔离向量，不支持在线接单。每轮单独调用 vectors()，仅使用对应 case，另检查同席头部、表、交易及批准份额各片段无重复。使用原一次性测试 TLS 流程，编译 python3 -B <本目录>/apfl_session.py Programs/Source 和 PYTHONHASHSEED=0 python3 -B compile.py -E rep4-ring -R 64 apfl_session，运行 unshare -Urn -- python3 -B <本目录>/test_apfl_session.py。复编时编译器一次段错误，重试结果与初次编译清单 3/3 一致。勿在编译异常后使用未核验的残留制品。
+
+每席预读 7×448 个字，valid、excess、valid、mirror、valid、shift、valid。四席均逐轮比对判定位及全部 16 个回显头字，进程退出成功且所有结果完全一致后才记录。-v 的 Stopped timer 1 为累计值，取相邻差得到每轮程序内用时。计时含揭示和打印，不含播放器进程启动和最终退出。WSL 独立 lo 命名空间单次四进程从启动到退出共 86.470 ms，P0 在线 54.1183 ms，P0 按轮 7.0583、8.2755、7.2198、7.8401、8.3854、7.3502、7.8950 ms，每轮 38 轮交互，全局发送共 1.9521 MB。日志 session-checked.log SHA-256 为 9fca37429a9c589a4448e82bf47b375f686b00d6e617b6743ed6b1071c159fc9。仅限裸算术拒绝及同进程重复执行，未测独立四机、生产身份、实时网络、状态更新和完整支付。

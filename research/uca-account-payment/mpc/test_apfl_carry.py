@@ -56,6 +56,12 @@ def boundary(case):
 
 
 def execute(home, name, lines, expected):
+    joint = [["joint", str(expected)] + lines[0].split()[:16]]
+    run_players(home, name, lines, joint, f"bit={expected}")
+
+
+def run_players(home, name, lines, joint, label, meter=None):
+    measurements = []
     with TemporaryDirectory(dir=home) as tmp:
         root = Path(tmp)
         (root/"Programs").symlink_to(home/"Programs")
@@ -79,8 +85,10 @@ def execute(home, name, lines, expected):
             for i, p in enumerate(process):
                 output = p.communicate(timeout=25)[0]
                 opened = [s.split() for s in output.splitlines() if s.startswith("joint ")]
-                if p.returncode or opened != [["joint", str(expected)] + lines[0].split()[:16]]:
+                if p.returncode or opened != joint:
                     raise RuntimeError(f"incorrect output, party {i}")
+                if meter:
+                    measurements.extend(meter(i, output))
                 if i == 0:
                     stats = [s for s in output.splitlines() if re.fullmatch(
                         r"(Spent [0-9 .(),a-zA-Z/+-]+phase\.|Time = [0-9.e+-]+ seconds *|"
@@ -91,8 +99,8 @@ def execute(home, name, lines, expected):
                 if p.poll() is None:
                     p.kill()
                 p.wait()
-        print(name, "parties=4", f"bit={expected}", f"wall_ms={1000*(time.monotonic()-start):.3f}")
-        print(*stats, sep="\n", flush=True)
+        print(name, "parties=4", label, f"wall_ms={1000*(time.monotonic()-start):.3f}")
+        print(*measurements, *stats, sep="\n", flush=True)
 
 
 def main():
