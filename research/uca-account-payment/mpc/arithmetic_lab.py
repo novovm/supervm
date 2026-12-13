@@ -12,10 +12,10 @@ import tempfile
 import time
 
 PINS = (
-    "d17ac16aafc2990479009d077d9e4a86578f21296c3c2062237d01be5cff106d",
-    "09fcd5949e9f59222c74cb8c09313aa368d1b6b43b844f7ffefb748c857b31a6",
-    "9e730f63f62c791d86f769e04cc3539208dab85facdc5d596412fc4a23b2e9c8",
-    "30756db3a5e69e8f716900057c0c05f5e47ec7a8d3787cf1e7a06834bcf6e6be",
+    "3d8884e7d6ed7dfffbfec642ed2d6dc68d64dfe80da953951ab6e11e218e37ff",
+    "54946510e602665ca573c7f5008aa951322b7c641a7eb1d15a02aaf9a6da8ee5",
+    "f8a07afc480c1d00f5e0fb5d1b9c4e97c76dcdad64e0cd6debf80160ae67e9c8",
+    "d8ccc13d09c5d392c91b9d8b48dbb0a46e92530fbcd6d5f6493bbd6bcf469d37",
 )
 ARTIFACTS = "b9d92acb12f30f6315a2512c8119c49651f91fa32ddef16b9817b394fd70c6eb"
 CASES = ("valid", "excess", "mirror", "shift", "digest", "absent")
@@ -106,6 +106,46 @@ def transport(tls, party, pin, seconds):
     return certs, key
 
 
+def loopback_bytes():
+    # Only used in the isolated, loopback-only P3 test namespace.
+    rows = Path("/proc/net/dev").read_text().splitlines()[2:]
+    require(len(rows) == 1 and rows[0].strip().startswith("lo:"), "P3 namespace required")
+    return int(rows[0].split(":")[1].split()[0])
+
+
+def drop_own_player(command, folder, deadline):
+    import socket
+    import struct
+    targets = set()
+    for line in (folder / "peers.txt").read_text().splitlines()[:3]:
+        host, port = line.split(":")
+        ip = struct.unpack("<I", socket.inet_aton(host))[0]
+        targets.add(f"{ip:08X}:{int(port):04X}")
+    before = loopback_bytes()
+    with subprocess.Popen(command, cwd=folder, stdin=subprocess.DEVNULL, env={},
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as player:
+        try:
+            while player.poll() is None and time.monotonic() < deadline:
+                traffic = loopback_bytes() - before
+                if traffic >= 131072:
+                    rows = Path("/proc/net/tcp").read_text().splitlines()[1:]
+                    connected = {r.split()[2] for r in rows if r.split()[3] == "01"}
+                    if targets <= connected:
+                        player.terminate()
+                        stdout, _ = player.communicate(timeout=5)
+                        require(player.returncode != 0 and b"joint " not in stdout,
+                                "unexpected P3 result")
+                        print(f"INTERRUPTED P3 peers=3 lo_bytes={traffic} no_result admission=false",
+                              flush=True)
+                        return
+                time.sleep(0.02)
+            raise ValueError("no verified in-flight interruption")
+        finally:
+            if player.poll() is None:
+                player.kill()
+                player.communicate()
+
+
 def execute(args):
     root = Path.cwd()
     common = root / "common"
@@ -120,7 +160,7 @@ def execute(args):
             "dedicated arithmetic directory required")
     peer_data = (root/"peers.txt").read_bytes()
     peers(peer_data, args.peers_sha256)
-    text = vector((seat/"vector.json").read_bytes(), args.party, args.case)
+    text = vector((seat/"vector.json").read_bytes(), args.party, "valid" if args.case == "interrupted" else args.case)
     exe = package(common)
     delay = 0 if args.start is None else args.start - time.time()
     require(0 <= delay <= 3600, "start must be within next hour")
@@ -149,19 +189,24 @@ def execute(args):
         if args.case == "absent" and args.party == 3:
             print("ARITH_ONLY P3 deliberately absent admission=false", flush=True)
             return
+        command = [exe, str(args.party), "hidden_query_joint", "-ip", "peers.txt",
+                   "-m", "empty", "-OF", "."]
+        if args.case == "interrupted" and args.party == 3:
+            return drop_own_player(command, folder, start + args.timeout)
+        incomplete = args.case in ("absent", "interrupted")
         try:
-            result = subprocess.run([exe, str(args.party), "hidden_query_joint", "-ip", "peers.txt",
-                                 "-m", "empty", "-OF", "."], cwd=folder, stdin=subprocess.DEVNULL,
-                                env={}, capture_output=True, timeout=args.timeout, check=False)
+            result = subprocess.run(command, cwd=folder, stdin=subprocess.DEVNULL,
+                                    env={}, capture_output=True, timeout=args.timeout, check=False)
         except subprocess.TimeoutExpired as exc:
             require(b"joint " not in (exc.stdout or b""), "partial result on timeout")
-            if args.case != "absent":
+            if not incomplete:
                 raise
-            print(f"ARITH_ONLY P{args.party} absent timeout no_result admission=false", flush=True)
+            print(f"ARITH_ONLY P{args.party} {args.case} timeout no_result admission=false", flush=True)
             return
-        if args.case == "absent":
+        if incomplete:
             require(result.returncode != 0 and b"joint " not in result.stdout, "unexpected quorum")
-            print(f"ARITH_ONLY P{args.party} absent aborted rc={result.returncode} admission=false", flush=True)
+            print(f"ARITH_ONLY P{args.party} {args.case} aborted rc={result.returncode} admission=false",
+                  flush=True)
             return
         if result.returncode:
             print(f"player failed rc={result.returncode} stderr_digest={digest(result.stderr)}", flush=True)
@@ -185,7 +230,7 @@ def execute(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--party", type=int, choices=range(4), required=True)
-    parser.add_argument("--case", choices=(*CASES, "all"), required=True)
+    parser.add_argument("--case", choices=(*CASES, "interrupted", "all"), required=True)
     parser.add_argument("--interval", type=int, default=60, help="seconds between fixed start times")
     parser.add_argument("--peers-sha256", required=True)
     parser.add_argument("--tls-sha256", required=True)

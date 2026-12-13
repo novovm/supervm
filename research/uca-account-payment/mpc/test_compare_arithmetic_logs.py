@@ -41,3 +41,16 @@ class Reports(unittest.TestCase):
                               (b"no_result", b"result"), (b"start=100", b"start=110")]:
             with self.assertRaises(ValueError):
                 compare([logs[0].replace(before, after)] + logs[1:], 100, 40)
+
+    def test_interrupted(self):
+        logs = []
+        for seat in range(4):
+            head = f"ARITH_ONLY ready P{seat} case=interrupted start=100 no_admission=true"
+            body = ("INTERRUPTED P3 peers=3 lo_bytes=140000 no_result admission=false" if seat == 3 else
+                    f"ARITH_ONLY P{seat} interrupted aborted rc=1 admission=false")
+            logs.append((head + "\n" + body).encode())
+        self.assertEqual(compare(logs, 100, 130)["interrupted"], "no output")
+        for bad in (logs[3].replace(b"140000", b"0"), logs[3].replace(b"peers=3", b"peers=2"),
+                    logs[3]+b"\njoint 1"):
+            with self.assertRaises(ValueError):
+                compare(logs[:3]+[bad], 100, 130)

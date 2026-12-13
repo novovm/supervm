@@ -7,6 +7,8 @@ import re
 def compare(logs, start, interval):
     if len(logs) != 4 or start <= 0 or interval < 30:
         raise ValueError("expected four ordered logs and an explicit experiment window")
+    if any(b"case=interrupted" in raw for raw in logs):
+        return compare_drop(logs, start)
     if any(b"RESULT " in raw for raw in logs):
         return compare_c4(logs, start, interval)
     maxima = {}
@@ -27,6 +29,22 @@ def compare(logs, start, interval):
                 raise ValueError("elapsed time outside window")
             maxima[case] = max(maxima.get(case, 0), duration)
     return maxima
+
+
+def compare_drop(logs, start):
+    for seat, raw in enumerate(logs):
+        lines = raw.decode("ascii").splitlines()
+        header = f"ARITH_ONLY ready P{seat} case=interrupted start={start} no_admission=true"
+        if len(lines) != 2 or lines[0] != header:
+            raise ValueError("unexpected interruption transcript")
+        if seat == 3:
+            m = re.fullmatch(r"INTERRUPTED P3 peers=3 lo_bytes=([0-9]+) no_result admission=false",
+                             lines[1])
+            if not m or int(m[1]) < 131072:
+                raise ValueError("missing in-flight evidence")
+        elif not re.fullmatch(rf"ARITH_ONLY P{seat} interrupted (timeout no_result|aborted rc=-?[1-9][0-9]*) admission=false", lines[1]):
+            raise ValueError("missing peer rejection")
+    return {"interrupted": "no output"}
 
 
 def compare_c4(logs, start, interval):
