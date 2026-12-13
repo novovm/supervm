@@ -324,6 +324,26 @@ impl Preview {
     }
 }
 
+fn stage_private_issuance(
+    reader: &dyn StateNodeReader,
+    parent: NodeHash,
+    writes: &[StateChange],
+) -> Result<StagedStateUpdate> {
+    use crate::native_pipeline::business::nov_transfer_batch::legacy_asset_key;
+    use novovm_protocol::native_economics::NativeEconomicStateV1;
+    ensure!(
+        read_state_value(reader, parent, NativeEconomicStateV1::STATE_KEY)?.is_none(),
+        "legacy economic ledger at private issuance parent"
+    );
+    for change in writes {
+        let key = match change {
+            StateChange::Put { key, .. } | StateChange::Delete { key } => key,
+        };
+        ensure!(!legacy_asset_key(key), "legacy leaf in private issuance");
+    }
+    stage_state_update(reader, parent, writes)
+}
+
 impl Domain {
     fn economic_domain(&self) -> Result<NodeHash> {
         ensure!(
@@ -645,7 +665,7 @@ impl Domain {
             ]
             .concat(),
         });
-        let stage = stage_state_update(reader, parent, &writes)?;
+        let stage = stage_private_issuance(reader, parent, &writes)?;
         let statement = transcript.chain_update(stage.root()).finalize().into();
         // Clone the borrowed encrypted bytes only after the entire stage
         // succeeded. The allocation rows and beneficiary tags stay private.
@@ -887,7 +907,7 @@ impl Domain {
             key,
             value: s.encode(),
         });
-        let stage = stage_state_update(reader, parent, &writes)?;
+        let stage = stage_private_issuance(reader, parent, &writes)?;
         if let Some(expected) = controller {
             let proposed = ProposedTree {
                 parent: reader,
@@ -1577,6 +1597,35 @@ mod tests {
         p.proposed_root[0] ^= 1;
         p.deliveries[0].recovery_ciphertext[0] ^= 1;
         assert!(p.recovery_at(0, &expected).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn genesis3_issuance_rejects_mixed_parent_and_writes() -> Result<()> {
+        use novovm_protocol::native_economics::NativeEconomicStateV1;
+        let mut tree = Tree::default();
+        let ledger = NativeEconomicStateV1::STATE_KEY;
+        let old = StateChange::Put { key: ledger.to_vec(), value: vec![1] };
+        let polluted = tree.retain(stage_state_update(&tree, empty_root(), &[old])?);
+        let d = domain();
+        let (_, clean) = d.plan(&tree, empty_root(), 0, Issue::Genesis([output(1), output(2)]))?;
+        let clean_root = tree.retain(clean);
+        let mixed = tree.retain(stage_state_update(&tree, clean_root, &[StateChange::Put {
+            key: ledger.to_vec(),
+            value: vec![1],
+        }])?);
+        assert!(d.preview(&tree, mixed, 1, h1()).is_err());
+        assert!(d.preview(&tree, clean_root, 1, h1()).is_ok());
+        let valid = StateChange::Put { key: SUPPLY.to_vec(), value: vec![1] };
+        assert!(stage_private_issuance(&tree, polluted, &[valid.clone()]).is_err());
+        for key in [ledger, b"novovm/replacement/nov-direct/v1/balance/test"] {
+            for change in [
+                StateChange::Delete { key: key.to_vec() },
+                StateChange::Put { key: key.to_vec(), value: vec![0; 16] },
+            ] {
+                assert!(stage_private_issuance(&tree, empty_root(), &[valid.clone(), change]).is_err());
+            }
+        }
         Ok(())
     }
 

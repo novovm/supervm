@@ -1,6 +1,6 @@
 # 第三次创世联合阻塞清单 · 2026-12-14
 
-状态为不具备正式创世条件。C 统一集成，A、D、E 与 UCA 开发已回传，B/G 由网络线汇总。远端 main 核对点 daf0bc27，主线报告 c77f1695，隔离基线 ddc34729。下表各项均未放行。无正式签署、发行或启动授权。
+状态为不具备正式创世条件。C 统一集成，A、D、E 与 UCA 开发已回传，B/G 由网络线汇总。远端 main 核对点 daf0bc27，主线报告 c77f1695，隔离分支 001a50aa 已通过 54b16788 合入上述主线。下表各项均未放行。无正式签署、发行或启动授权。
 
 ## P0 责任与关闭证据
 
@@ -11,11 +11,32 @@
 |P1|C 支付与 E|手机离线签名与出证。AOEM 4c4525ad，PKL110 6.967→6.932 秒，4 对仅 2 对更快，峰值 194636 KiB|获准同域父根、合法发行记录、恢复密文、成员路径、有效查看凭证和受保护资产钥，在 NOVOCHAT 完成真实 32 字节三输出支付与独立验真|
 |P2|C MPC、A/B/C/D|c43df62a，mpc/C12-C13-SESSION.md，38 轮，后续有效输入最慢席中位 5.8772 秒，零签发|原生认证通道、同隐藏见证、独立授权与资产真实性、守恒及消费标识派生，强制 Halo2 误放行仍拒绝非法交易，真实恶意节点和断链恢复|
 |P3|C 支付、链核心|8bec4652 排查封存包，同一支付效果反复出证不能计多笔|原生同根提交 Nullifier、输出、回执，独立节点验终局，收款找零与复花，重启拒绝双花，整笔支付 ≤3 秒。手机出证 ≤1 秒为研究目标|
-|G1|C 创世与经济|private_economy.rs 已有预演，主线仍可写余额|逐项退出下列旧路径，拒绝旧入口及双来源，独立核对 H0/H1、奖励、代付、国库、服务和贡献的供应变化|
+|G1|C 创世与经济|private_economy.rs 已有预演，历史域仍可写余额，隔离分支新增程序、创世和写集检查，详见下节|逐项退出下列旧路径，拒绝旧入口及双来源，独立核对 H0/H1、奖励、代付、国库、服务和贡献的供应变化|
 |G2|C 协议及用户决策|native_economics/contribution/content.rs 和 CONTENT-REWARDS.md，协议测试 133 项通过|签定规则前保持未核准类别关闭。把已批准规则摘要和参数承诺接入创世清单、节点复算及不可绕过的贡献认证。无有效证明不得计发|
 |G3|UCA 开发主责链和网络，C 统筹 A/B/C/D/G|B/C 网络候选 D:/Temp/NOVONET-36/sha37.txt，旧 H17 只作通信证据，G 历史设备已撤销|独立新域身份和信任锚、G 新授权、统一多平台制品与参数摘要、开机发现、五机连续终局、单机退出与重启恢复、独立回执及终局 TPS。冻结验收清单后才可部署合格版本|
 
-主线路径相对 crates/novovm-node/src/native_pipeline。service/config/uca_genesis.rs:725,792，business/uca_registration/paid_enrollment.rs:321,325,425，business/nov_transfer_batch/execution.rs:716 仍出现 balance_key 写入。历史验证和新版执行须按域和版本隔离。禁止用旧余额合成首张票据。不得使用 H17 代替支付验收。
+## G1 旧资产执行排查 · 部分完成，正式发布仍阻塞
+
+路径相对 crates/novovm-node/src/native_pipeline。远端 daf0bc27 与本地 001a50aa 的共同祖先为 0a0f08d3，合并前各自独有 12 和 127 笔提交。仅合入 research/nov-unified-sdk。下列位置按函数核对，行号随分支而变。
+
+|入口|本次核对和限制|仍需关闭的条件|
+|---|---|---|
+|service/config.rs 的 GenesisConfig::prepare 与 service/config/uca_genesis.rs 的 compile_for_version|通用分配、UCA 分配与未出资账户零值均走旧程序。两个构造器只允许已知历史协议承诺。以后通用配置接受新协议也不会自动打开旧写入|新域还没有批准的协议承诺、隐私 H0 构造器及签署清单。不得把初始化格式 v3 当作第三次创世|
+|business/uca_registration/origin_batch.rs 与 paid_enrollment.rs|H1 读取旧经济状态。后续登记经 LedgerOverlay::stage 给国库和收款账户记账，debit_sponsor 扣代付人，changes 合入整批。已在声明、暂存、代付前要求历史经济开户配置|新域身份与默认账户、奖励、国库、回执同根提交。奖励耗尽后的代付须有真实隐私消费授权|
+|business/nov_transfer_batch/execution.rs 与 uca_effects.rs|直接转账、费用结算和账户变更最终经 input.stage 写入。保留历史程序，新增批计划程序、版本和回执检查，未识别程序不得申请旧余额或旧经济账本键|实际新域共识和历史回放必须绑定经认证的域及程序，不能由请求人指定旧程序|
+|execution/plan.rs 与 business/nov_privacy/note_state.rs|隐私支付程序及回执必须成对。只接受同链同创世的票据与 Nullifier 键，禁止删除。暂存检查数量、摘要与消费标志形状。密码学验真和父状态空值检查仍由原验证器执行|不能把结构测试当作证明通过或终局消费|
+|business/nov_privacy/private_economy.rs|创世、H1、奖励及贡献日结预演共用写集检查。拒绝含旧经济账本的父根、旧余额和旧经济账本的写入或删除|未扫描整棵树证明不存在任意历史孤立余额叶。须从可信空根及每次受控转换归纳保证，不得从旧域导入|
+|business/uca_spend_state.rs、service/rpc.rs、service/network/discovery/join/chain_sync/uca_first_enrollment.rs、persistence/packet/uca.rs|余额读取、授权预算、国库或代付证明、可写键检查仍服务历史规则。旧余额、旧证明不能恢复隐私票据。测试和负载工具也有独立初始化数据|历史回放与新域发布制品隔离。H17 仅通信，不可用作支付验收|
+
+下一项由 C 先把现有 AllocationReview::start 的授权分配与同根私有输出接入独立的创世候选构造和复算，验证两个账户的恢复材料、供应与零旧余额写入。缺少已批准的新域承诺和授权资料时拒绝导出正式创世。不得以预演生成真实资金。
+
+## 本次回归证据
+
+2026-12-14，Windows，隔离分支合并点 54b16788。共享构建缓存 D:/WEB3_AI/SUPERVM/target/runtime-rebuild。协议使用 daily-rust.ps1 test novovm-protocol。节点定向运行 lib，关闭测试调试符号，保留断言和溢出检查。首次扩大测试发现历史错误文本不兼容，恢复 protocol pin mismatch 后重跑通过。
+
+- 协议 133 通过。节点选定范围 112 通过、0 失败、28 忽略、1750 未选。忽略项包括依赖指定 AOEM、签名样本和 GPU 的测试，不计为通过。筛选命令和逐项结果见 GENESIS3-TESTS.txt。
+- 正例限于状态预演、历史批计划结构、私有键暂存及同根恢复检查。负例覆盖未知创世协议、跨域键、旧余额混写、删除、残缺写集、错误消费标志、旧经济账本污染父根。已验证同批重复标识拒绝、RocksDB 重开后拒绝已花标识。权限失败无部分暂存的测试没有覆盖共识提交中断。
+- BLOCKED：真实授权票据付款与费用守恒、同一授权不同票据、两笔竞争消费仅一笔终局、提交故障注入、合法收款找零再消费、重启后的完整交易重放、独立 MPC 授权与证明篡改联验。欠获准新域、首张认证发行归档、设备授权和原生终局输入。此处不使用离线向量代签。
 
 ## 已确认的经济边界
 

@@ -46,6 +46,19 @@ pub(crate) fn is_payment_profile(context: &BatchContext) -> bool {
         && context.receipt_codec == payment_receipt_codec()
 }
 
+// Reconstruct exact domain-bound keys with the protocol codec. The
+// transaction verifier independently checks the contents and freshness.
+pub(crate) fn payment_leaf(ctx: &BatchContext, key: &[u8], value: Option<&[u8]>) -> bool {
+    let Some(id) = key.last_chunk::<32>() else {
+        return false;
+    };
+    let domain = &ctx.genesis_config_commitment;
+    (private_note_state_key_v1(ctx.chain_id, domain, id).is_ok_and(|k| k == key)
+        && value.is_none_or(|v| v.len() == 32 && v != [0; 32]))
+        || (private_nullifier_state_key_v1(ctx.chain_id, domain, id).is_ok_and(|k| k == key)
+            && value.is_none_or(|v| v == [1]))
+}
+
 /// Resolved rules for the private payment program. The authenticated execution
 /// context must commit these same rules before any candidate can use them.
 pub struct PrivateNovPaymentRules<'a> {

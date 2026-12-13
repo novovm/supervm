@@ -715,6 +715,7 @@ impl UcaGenesisManifestV2 {
         expected_domain: NodeHash,
         approvals: &[UcaGenesisApprovalV2],
     ) -> Result<VerifiedUcaGenesisV2> {
+        self.genesis.require_legacy_allocation_domain()?;
         let domain = self.verify_allocation_approvals(version, runtime, expected_domain, approvals)?;
         let mut state = InitialStateBuilder::new();
         state.extend(fee_record_changes(

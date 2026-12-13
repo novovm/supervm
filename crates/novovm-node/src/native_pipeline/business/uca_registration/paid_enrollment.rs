@@ -139,6 +139,7 @@ pub(crate) fn declarations(
     binding: &EnrollmentAccountIntent,
     origin: UcaOriginV1,
 ) -> Result<Vec<DeclaredAccess>> {
+    ensure!(super::is_economic_enrollment_profile(context), "legacy economic enrollment required");
     let receiver_id = binding.receiving_account()?;
     let receiver = account(receiver_id)?;
     let treasury = account(signed.treasury_account)?;
@@ -254,6 +255,7 @@ impl LedgerOverlay {
         origin: UcaOriginV1,
     ) -> Result<(EnrollmentAmounts, Vec<StateChange>)> {
         let context = input.plan().context();
+        ensure!(super::is_economic_enrollment_profile(context), "legacy economic enrollment required");
         let ledger_key = NativeEconomicStateV1::STATE_KEY;
         let data = self
             .read(input, ledger_key)?
@@ -384,6 +386,7 @@ impl LedgerOverlay {
         debit: u128,
     ) -> Result<()> {
         let context = input.plan().context();
+        ensure!(super::is_economic_enrollment_profile(context), "legacy economic enrollment required");
         let payer = account(sponsor.payer)?;
         let authority = read_account_authority_with(
             context.chain_id,

@@ -515,7 +515,22 @@ impl GenesisConfig {
         )
     }
 
+    // Frozen direct-write domains. Adding a new protocol to the generic
+    // allocation validator must never implicitly opt it into balance writes.
+    pub(super) fn require_legacy_allocation_domain(&self) -> Result<()> {
+        let pin = self.protocol_commitment;
+        ensure!(
+            pin == protocol_commitment()
+                || pin == economic_genesis_protocol_commitment()
+                || pin == phone_replacement_genesis_protocol_commitment()
+                || pin == phone_recovery_genesis_protocol_commitment(),
+            "resident protocol pin mismatch; direct NOV allocations forbidden for this genesis protocol"
+        );
+        Ok(())
+    }
+
     pub(super) fn prepare(&self) -> Result<(Arc<ValidatorSet>, StagedStateUpdate)> {
+        self.require_legacy_allocation_domain()?;
         let (set, allocations) = self.validated_allocations()?;
         let mut initial = InitialStateBuilder::new();
         initial.extend(fee_record_changes(&self.policy, &FeeState::default())?)?;
@@ -736,6 +751,13 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn genesis3_unknown_protocol_cannot_use_direct_allocations() {
+        let mut g = genesis();
+        g.protocol_commitment = [255; 32];
+        assert!(g.prepare().err().unwrap().to_string().contains("direct NOV allocations forbidden"));
     }
 
     #[test]
