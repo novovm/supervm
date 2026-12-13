@@ -1016,3 +1016,23 @@ fn offline_registration_can_queue_a_handshake_but_never_confirm_stream_progress(
         assert!(check_forward(&flight, RejectedStaleSourceSession).is_err());
     }
 }
+
+#[test]
+fn pipeline_failure_preserves_known_cause_without_leaking_peer_text() {
+    let cause = anyhow::anyhow!("relay forward outcome correlation mismatch")
+        .context("incremental relay pump failed");
+    assert_eq!(
+        Failure::from_pipeline(cause).reason,
+        "relay forward outcome correlation mismatch"
+    );
+    let cause = io::Error::new(
+        io::ErrorKind::TimedOut,
+        "relay forward/write absolute deadline exceeded",
+    );
+    assert_eq!(
+        Failure::from_pipeline(cause.into()).reason,
+        "relay forward/write absolute deadline exceeded"
+    );
+    let opaque = anyhow::anyhow!("not for telemetry");
+    assert!(!Failure::from_pipeline(opaque).reason.contains("telemetry"));
+}

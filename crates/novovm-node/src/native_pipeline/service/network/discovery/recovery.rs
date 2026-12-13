@@ -11,8 +11,18 @@ type RecoveryJob<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 #[derive(Clone)]
 pub(in crate::native_pipeline::service::network) struct RecoveryDirectory {
     targets: Arc<Targets>,
+    // Bound to pre-authorized TLS peers. Persist turns across carrier replacement,
+    // not across process restarts. No candidate is added to the business set.
+    tls_turns: Arc<Mutex<BTreeMap<Vec<u8>, TlsTurn>>>,
     observers: Option<Arc<ObserverPolicy>>,
     leases: Arc<Mutex<BTreeMap<Vec<u8>, CheckedLocator>>>,
+}
+
+#[derive(Default)]
+struct TlsTurn {
+    lookup_next: bool,
+    publish_next: bool,
+    target: usize,
 }
 
 struct ObserverPolicy {
@@ -34,6 +44,7 @@ impl RecoveryDirectory {
         Self {
             observers: None,
             targets: Arc::new(targets),
+            tls_turns: Default::default(),
             leases: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -50,12 +61,47 @@ impl RecoveryDirectory {
         self.observers = Some(Arc::new(ObserverPolicy { local, publication }));
     }
 
-    pub(super) fn lookup_targets(&self) -> Exchange {
-        Exchange::RecoveryReader(self.targets.as_ref().clone())
-    }
-
-    pub(super) fn observe_enabled(&self) -> bool {
-        self.observers.is_some()
+    // A sequence of lookups followed by SAMPLE and PUT regularly exhausted
+    // the shared RPC deadline before CLOSE. Give each operation its own turn
+    // on the same authenticated lane, advancing even when the carrier drops.
+    pub(super) fn tls_exchange(
+        &self,
+        remote: &[u8],
+        trusted_seed: bool,
+        publication: bool,
+    ) -> Result<Option<Exchange>> {
+        let mut targets = self
+            .targets
+            .iter()
+            .filter(|(_, key)| trusted_seed || key.as_slice() == remote);
+        let first = targets.next();
+        if !trusted_seed {
+            ensure!(first.is_some() && targets.next().is_none(), "ambiguous TLS peer lookup");
+        }
+        let mut turns = self.tls_turns.lock()
+            .map_err(|_| anyhow::anyhow!("TLS directory cursor poisoned"))?;
+        if !turns.contains_key(remote) {
+            turns.insert(remote.to_vec(), TlsTurn::default());
+        }
+        let turn = turns.get_mut(remote).expect("installed directory cursor");
+        if publication && trusted_seed && turn.publish_next {
+            turn.publish_next = false;
+            return Ok(None);
+        }
+        turn.publish_next = publication && trusted_seed;
+        if self.observers.is_some() && (!turn.lookup_next || first.is_none()) {
+            turn.lookup_next = true;
+            return Ok(Some(Exchange::ObservationReader));
+        }
+        turn.lookup_next = false;
+        let target = if trusted_seed && !self.targets.is_empty() {
+            let entry = &self.targets[turn.target];
+            turn.target = (turn.target + 1) % self.targets.len();
+            Some(entry)
+        } else {
+            first
+        };
+        Ok(Some(Exchange::RecoveryReader(target.cloned().into_iter().collect())))
     }
 
     pub(super) async fn check_tls(
@@ -398,6 +444,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tls_discovery_survives_reconnect_and_limits_peer_disclosure() -> Result<()> {
+        let mut directory = RecoveryDirectory::new(vec![
+            ("301400".parse()?, vec![4]),
+            ("301200".parse()?, vec![2]),
+        ]);
+        directory.discover_observers("301100".parse()?, NativePublication {
+            bound: "0.0.0.0:47293".parse()?,
+            observations: Default::default(),
+        });
+        assert!(directory.tls_exchange(&[7], false, true).is_err());
+        for key in [4, 2] {
+            assert!(matches!(directory.tls_exchange(&[key], false, true)?,
+                Some(Exchange::ObservationReader)));
+            assert!(matches!(directory.clone().tls_exchange(&[key], false, true)?,
+                Some(Exchange::RecoveryReader(keys)) if keys.len() == 1 && keys[0].1 == vec![key]));
+        }
+        for expected in [4, 2, 4] {
+            assert!(matches!(directory.tls_exchange(&[8], true, true)?,
+                Some(Exchange::ObservationReader)));
+            assert!(directory.tls_exchange(&[8], true, true)?.is_none());
+            assert!(matches!(directory.clone().tls_exchange(&[8], true, true)?,
+                Some(Exchange::RecoveryReader(keys)) if keys.len() == 1 && keys[0].1 == vec![expected]));
+            assert!(directory.tls_exchange(&[8], true, true)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn observer_selection_checks_independence_expiry_replacement_and_finality() -> Result<()> {
         let mut directory = RecoveryDirectory::new(vec![("301400".parse()?, vec![4])]);
         directory.discover_observers(
@@ -463,11 +537,7 @@ mod tests {
         let root = (7, [2; 32]);
         let next = (8, [3; 32]);
         let (finality, observed) = tokio::sync::watch::channel(Some(root));
-        let directory = RecoveryDirectory {
-            observers: None,
-            targets: Arc::new(Vec::new()),
-            leases: Arc::new(Mutex::new(BTreeMap::new())),
-        };
+        let directory = RecoveryDirectory::new(Vec::new());
         let lookup = directory.authority(observed);
         let address = "192.0.2.1:1234".parse()?;
         let record = |head, sequence, revision, address| CheckedLocator {

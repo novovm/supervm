@@ -1021,7 +1021,9 @@ fn select_native_publication_address(
         if (public && witness.independent_observers >= 2) || (!public && local.is_some()
             && witness.independent_observers > 0)
         {
-            Some(((previous != Some(address), !public, local != Some(true), address), witness))
+            // Native-only publication requires a public witness. Keep affinity
+            // within a reachability class, never pin LAN over qualified WAN.
+            Some(((!public, previous != Some(address), local != Some(true), address), witness))
         } else {
             None
         }
@@ -1770,20 +1772,16 @@ async fn object_connection(
                 .map_err(|_| anyhow::anyhow!("NOVONET views poisoned"))?[peer];
             view.logical_session.zip(view.session)
         };
-        // Both peers must agree that this is a cold start, or prove continuity
-        // on this exact Finished channel. A mismatch must not erase progress.
-        let (logical, physical) = previous.unwrap_or(([0; 16], [0; 16]));
-        let proof = novovm_network::bound_session::confirm_object_continuity_v1(
+        let continuity = novovm_network::bound_session::negotiate_object_continuity_v1(
             &mut stream,
-            &channel,
-            logical,
-            physical,
+            &mut channel,
+            previous,
         )
         .await?;
         Some(TlsHandoff {
             authorization,
             previous,
-            continuity: previous.map(|_| proof),
+            continuity,
         })
     } else {
         None

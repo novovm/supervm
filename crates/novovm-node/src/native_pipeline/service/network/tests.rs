@@ -1079,6 +1079,12 @@ fn native_publication_requires_udp_evidence_and_retains_a_qualified_path() -> Re
     assert_eq!(select(old, Some(old), &both, vec![witness(fresh, 1, 20)], 10), None);
     assert_eq!(select(bound, None, &both, vec![witness(public, 1, 20)], 10), None);
     assert_eq!(select(bound, None, &both, vec![witness(public, 2, 20)], 10), Some(public));
+    assert_eq!(select(bound, Some(old), &both,
+        vec![witness(old, 1, 20), witness(public, 2, 20)], 10), Some(public));
+    assert_eq!(select(bound, Some(old), &both,
+        vec![witness(public, 1, 20), witness(old, 1, 20)], 10), Some(old));
+    assert_eq!(select(bound, Some(public), &both,
+        vec![witness(public, 2, 10), witness(old, 1, 20)], 10), Some(old));
     assert_eq!(select("0.0.0.0:46100".parse()?, None, &both,
         vec![witness(old, 1, 20)], 10), None);
     Ok(())

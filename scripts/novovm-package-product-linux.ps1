@@ -227,8 +227,7 @@ function Get-CargoExecutable([object[]]$Messages, [string]$Binary, [string]$Expe
 }
 
 function Publish-LinuxPackage([string]$Repository, [string]$Staged, [string]$Destination, [switch]$Replace) {
-  # Publication uses same-directory renames. Never recursively delete an old
-  # package; retain it for rollback, even after a successful replacement.
+  # Preserve the previous package until publication and local package checks succeed.
   $Destination = Resolve-PackageDestination $Repository $Destination
   $Staged = Resolve-PackageDestination $Repository $Staged
   if ($Staged -eq $Destination -or !(Test-Path -LiteralPath $Staged -PathType Container)) {
@@ -249,7 +248,14 @@ function Publish-LinuxPackage([string]$Repository, [string]$Staged, [string]$Des
     }
     throw
   }
-  if ($previous) { Write-Host "Previous package retained for rollback: $previous" }
+  if ($env:OS -eq 'Windows_NT') {
+    try { & "$PSScriptRoot/retire-local-bundle.ps1" -Current $Destination -Apply | Out-Host }
+    catch { Write-Warning "Package cleanup deferred: $_" }
+    if ($Repository -eq 'D:\WEB3_AI\SUPERVM' -and (Test-Path -LiteralPath "$Repository/.vscode/retire-libraries.ps1")) {
+      try { & "$Repository/.vscode/retire-libraries.ps1" -Apply | Out-Host }
+      catch { Write-Warning "Library cleanup deferred: $_" }
+    }
+  }
 }
 
 function Publish-ProfileFromVerifiedBase(
@@ -337,6 +343,8 @@ function Publish-ProfileFromVerifiedBase(
 }
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$priorTarget=$env:CARGO_TARGET_DIR
+$priorBuild=$env:CARGO_BUILD_BUILD_DIR
 Push-Location $repo
 try {
   if ($Target -eq 'x86_64-pc-windows-msvc' -and !$PSBoundParameters.ContainsKey('PackageDir')) {
@@ -362,6 +370,11 @@ try {
     throw 'Acode client packaging requires Windows x64, an explicit package destination, and an issued discovery profile.'
   }
   $platform = if ($windowsPackage) { 'windows' } else { 'linux' }
+  if (!$priorTarget -and $env:OS -eq 'Windows_NT' -and (Test-Path 'D:/WEB3_AI/SUPERVM')) {
+    $variant = if ($WindowsAcodeClientOnly) { 'acode' } else { 'standard' }
+    $env:CARGO_TARGET_DIR="D:/novovm-build-cache/product-$Target-$variant"
+    $env:CARGO_BUILD_BUILD_DIR=$env:CARGO_TARGET_DIR
+  }
   $platformId = "$platform-x86_64"
   $coreName = if ($windowsPackage) { 'aoem_ffi.dll' } else { 'libaoem_ffi.so' }
   $packageScope = if ($windowsPackage) { 'novovm_unified_windows_release_v1' } else { 'novovm_unified_linux_release_v3' }
@@ -1379,5 +1392,7 @@ key, database, or read-query service. No listener is installed by default.
   Write-Host "Unified $platform artifacts assembled, not installed or started: $destination"
 }
 finally {
+  $env:CARGO_TARGET_DIR=$priorTarget
+  $env:CARGO_BUILD_BUILD_DIR=$priorBuild
   Pop-Location
 }

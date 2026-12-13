@@ -1239,3 +1239,60 @@ fn verified_completion_partial_repair_stops_at_original_deadline() -> Result<()>
 fn verified_completion_partial_repair_stops_after_owner_cancellation() -> Result<()> {
     verified_partial_repair_completion(PartialRepairEnd::Cancel)
 }
+
+#[test]
+fn evicted_completion_does_not_abort_partial_done() -> Result<()> {
+    partial_done_after_eviction(false)
+}
+
+#[test]
+fn evicted_completion_still_expires_at_original_deadline() -> Result<()> {
+    partial_done_after_eviction(true)
+}
+
+fn partial_done_after_eviction(expire: bool) -> Result<()> {
+    let (mut client, mut server, io) = blocked_feedback_pair()?;
+    client
+        .lanes
+        .get_mut(&CONTROL)
+        .unwrap()
+        .config
+        .send
+        .peer_messages = 2;
+    io.blocked.store(false, Ordering::Relaxed);
+    let now = Instant::now();
+    let session = server.session_id(0);
+    for value in 1..=2 {
+        let t = now + Duration::from_millis(value);
+        let body = message(CONTROL, value as u8, 80)?;
+        assert!(client.try_send(0, CONTROL, &body, t)?);
+        let _ = client.poll(1000, t, 8)?;
+        let _ = server.poll(1000, t, 8)?;
+        assert_eq!(server.poll_complete(CONTROL, t, 8)?.unwrap().id, body.id());
+        if value == 1 {
+            io.stepped.store(true, Ordering::Relaxed);
+            io.partial_writes.store(true, Ordering::Relaxed);
+            let _ = server.poll(1000, t, 8)?;
+            assert!(io.write.lock().unwrap().is_some());
+        }
+    }
+    if expire {
+        let deadline = now + Duration::from_millis(5001);
+        let error = server
+            .poll(6001, deadline, 8)
+            .err()
+            .context("expected expired frame")?;
+        assert!(error.is::<crate::novorudp::carrier::NativeCarrierIoFailure>());
+        assert!(io.failed.load(Ordering::Relaxed));
+        return Ok(());
+    }
+    // Completion history holds just one entry. The first DONE is still writing.
+    let t = now + Duration::from_millis(3);
+    let _ = server.poll(1000, t, 8)?;
+    assert_eq!(io.cancellations.load(Ordering::Relaxed), 0);
+    assert!(!io.failed.load(Ordering::Relaxed));
+    io.write.lock().unwrap().as_mut().unwrap().2 = true;
+    assert_eq!(server.poll(1000, t, 8)?.feedback_sent, 1);
+    assert_eq!(server.session_id(0), session);
+    Ok(())
+}

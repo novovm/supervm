@@ -220,6 +220,20 @@ impl NativeObjectSender {
             0
         };
     }
+    pub(crate) fn probe_restarted_receiver(&mut self) {
+        // A cold receiver has no in-memory feedback to requeue. Reuse the
+        // restored-object probe. Never infer an ACK from the handoff itself.
+        if self.awaiting_resume_snapshot {
+            // Volatile ACK epochs belong to the lost receiver. Keep the
+            // diagnostic high-water and the original object deadline. A
+            // durable sender still enforces its saved missing-count bound.
+            self.state = NovoRudpSenderState::new();
+            if self.durable_origin.is_none() {
+                self.last_missing = Some(self.body.frame_count() as u64);
+            }
+            self.probe_restored_object = true;
+        }
+    }
     pub(crate) fn cancel(&mut self) {
         if self.terminal == ObjectSendState::Sending {
             self.terminal = ObjectSendState::Cancelled;

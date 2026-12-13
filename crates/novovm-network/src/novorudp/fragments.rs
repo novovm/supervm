@@ -322,6 +322,16 @@ impl Reassembler {
         self
     }
 
+    pub(crate) fn feedback_deadline(&self, peer: &str, id: Hash) -> Option<Instant> {
+        let key = (peer.to_owned(), id);
+        let created = self
+            .completed
+            .get(&key)
+            .map(|(_, at)| *at)
+            .or_else(|| self.entries.get(&key).map(|entry| entry.created))?;
+        created.checked_add(self.limits.ttl)
+    }
+
     pub fn completed_total(&self, peer: &str, id: Hash, now: Instant) -> Option<u64> {
         self.completed
             .get(&(peer.to_owned(), id))

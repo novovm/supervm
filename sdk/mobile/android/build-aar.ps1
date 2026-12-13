@@ -14,7 +14,13 @@ $clang = (Get-Item -LiteralPath (Join-Path $tools 'aarch64-linux-android24-clang
 $javac = (Get-Item -LiteralPath (Join-Path $JdkRoot 'bin/javac.exe')).FullName
 $jar = (Get-Item -LiteralPath (Join-Path $JdkRoot 'bin/jar.exe')).FullName
 $target = 'aarch64-linux-android'
-$env:CARGO_TARGET_DIR = Join-Path $output 'cargo'
+$cache = if (Test-Path 'D:/WEB3_AI/SUPERVM') { 'D:/novovm-build-cache/mobile-uca-arm64' } else { Join-Path $sdk 'target/mobile-uca-arm64' }
+$oldTarget = $env:CARGO_TARGET_DIR
+$oldLinker = $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
+$oldBuild = $env:CARGO_BUILD_BUILD_DIR
+try {
+$env:CARGO_TARGET_DIR = $cache
+$env:CARGO_BUILD_BUILD_DIR = $cache
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $clang
 $cargoArgs = @('+1.100.1', 'rustc', '--locked', '--release', '--manifest-path',
     (Join-Path $sdk 'Cargo.toml'), '--target', $target, '--lib', '--crate-type', 'cdylib')
@@ -34,6 +40,12 @@ Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR "$target/release/libnovo
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'AndroidManifest.xml') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'proguard.txt') -Destination $stage
 $package = Join-Path $output 'novovm-uca-android-arm64-0.1.0.aar'
-& $jar --create --no-manifest --file $package -C $stage AndroidManifest.xml -C $stage classes.jar -C $stage jni -C $stage proguard.txt
+& $jar --create --no-manifest --file "$package.pending" -C $stage AndroidManifest.xml -C $stage classes.jar -C $stage jni -C $stage proguard.txt
 if ($LASTEXITCODE -ne 0) { throw "AAR build failed: $LASTEXITCODE" }
-Get-FileHash -Algorithm SHA256 -LiteralPath $package,(Join-Path $jni 'libnovovm_uca_sdk.so')
+& "$PSScriptRoot/verify-aar.ps1" $package (Join-Path $jni 'libnovovm_uca_sdk.so')
+Get-FileHash -Algorithm SHA256 -LiteralPath $package
+} finally {
+    $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $oldLinker
+    $env:CARGO_TARGET_DIR = $oldTarget
+    $env:CARGO_BUILD_BUILD_DIR = $oldBuild
+}

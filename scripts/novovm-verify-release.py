@@ -170,6 +170,14 @@ def main():
     except (KeyError, OSError, TypeError, ValueError) as error:
         print(f"Release verification failed: {error}", file=sys.stderr)
         return 1
+    # Only register after every requested signature and the cross-platform lock check.
+    helper = Path(__file__).with_name("verified_retention.py")
+    managed = Path(__file__).resolve().parents[1] / "artifacts" / "product-overlay"
+    for platform in releases:
+        folder = getattr(args, platform).absolute()
+        if helper.is_file() and folder.parent == managed:
+            subprocess.run([sys.executable, "-B", str(helper), "signed", str(folder),
+                            releases[platform]["release_manifest_sha256"]], check=False)
     print(json.dumps({"novovm_commit": args.novovm_commit, "aoem_commit": args.aoem_commit,
                       **releases}, indent=2))
     return 0

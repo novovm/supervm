@@ -7,7 +7,9 @@ function Resolve-OverlayGateBinary {
     $root = [System.IO.Path]::GetFullPath($RepoRoot)
     $target = [Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR', 'Process')
     if ([string]::IsNullOrWhiteSpace($target)) {
-        $target = Join-Path $root 'target'
+        $target = if ($env:OS -eq 'Windows_NT' -and (Test-Path 'D:/WEB3_AI/SUPERVM')) {
+            'D:/WEB3_AI/SUPERVM/target/runtime-rebuild'
+        } else { Join-Path $root 'target' }
     } elseif (-not [System.IO.Path]::IsPathRooted($target)) {
         $target = Join-Path $root $target
     }
@@ -16,12 +18,15 @@ function Resolve-OverlayGateBinary {
     # different directory from the executable lookup below.
     if (-not $SkipBuild) {
         Push-Location $root
+        $savedBuild=$env:CARGO_BUILD_BUILD_DIR
         try {
+            $env:CARGO_BUILD_BUILD_DIR=$target
             & cargo build -q -p novovm-node --bin supervm-network-overlay-gate --target-dir $target
             if ($LASTEXITCODE -ne 0) {
                 throw "overlay gate build failed (exit=$LASTEXITCODE); refusing stale executable"
             }
         } finally {
+            $env:CARGO_BUILD_BUILD_DIR=$savedBuild
             Pop-Location
         }
     }

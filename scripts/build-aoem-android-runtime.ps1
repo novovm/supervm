@@ -43,8 +43,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Fixed source export failed' }
 & tar -xf $SourceOverlay -C $source 2>&1 | Tee-Object -FilePath (Join-Path $OutputRoot 'overlay-extract.log')
 if ($LASTEXITCODE -ne 0) { throw 'Fixed overlay extraction failed' }
 Copy-Item -LiteralPath $QualifiedLock -Destination (Join-Path $source 'Cargo.lock')
+$cache = if (Test-Path 'D:/WEB3_AI/SUPERVM') { 'D:/novovm-build-cache/aoem-android-original-mldsa' } else { Join-Path $AoemRepository 'target/android-original-mldsa' }
 $environment = @{
-    CARGO_TARGET_DIR = (Join-Path $OutputRoot 'build')
+    CARGO_TARGET_DIR = $cache
+    CARGO_BUILD_BUILD_DIR = $cache
     CARGO_BUILD_JOBS = '4'
     CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $compiler
     CC_aarch64_linux_android = $compiler
@@ -68,7 +70,7 @@ try {
     foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
 }
 $library = Join-Path $package 'libaoem_ffi.so'
-Copy-Item -LiteralPath (Join-Path $OutputRoot 'build/aarch64-linux-android/release/libaoem_ffi.so') -Destination $library
+Copy-Item -LiteralPath (Join-Path $cache 'aarch64-linux-android/release/libaoem_ffi.so') -Destination $library
 Copy-Item -LiteralPath (Join-Path $source 'crates/ffi/aoem-ffi/include/aoem.h') -Destination $package
 foreach ($notice in @('LICENSE.COMMERCIAL', 'LICENSE.RESEARCH', 'THIRD_PARTY_NOTICES.txt')) {
     Copy-Item -LiteralPath (Join-Path $source $notice) -Destination $package

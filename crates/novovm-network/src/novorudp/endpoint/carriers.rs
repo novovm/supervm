@@ -533,6 +533,9 @@ impl NativeDatagramIo for BoundCarrierSet {
     fn cancel_send(&self, bytes: &[u8], route: NativeRoute) -> io::Result<usize> {
         self.for_route(route)?.cancel_send(bytes, route)
     }
+    fn retire_repair(&self, bytes: &[u8], route: NativeRoute) -> io::Result<Option<usize>> {
+        self.for_route(route)?.retire_repair(bytes, route)
+    }
     fn deferred_writes(&self) -> bool {
         self.io.read().map_or(true, |routes| {
             routes.iter().any(|(_, io)| io.deferred_writes())

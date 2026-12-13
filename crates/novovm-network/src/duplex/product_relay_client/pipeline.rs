@@ -250,6 +250,30 @@ impl ProductRelayPipelineV1 {
         Ok(true)
     }
 
+    fn trace_failure(&self, operation: &'static str, error: &anyhow::Error) {
+        use crate::duplex::product_relay::{relay_trace, relay_trace_enabled};
+        if !relay_trace_enabled() {
+            return;
+        }
+        let now = Instant::now();
+        let io = error
+            .downcast_ref::<io::Error>()
+            .map(|e| (e.kind(), e.raw_os_error()));
+        let tls = error.downcast_ref::<rustls::Error>().is_some();
+        let overdue = self
+            .pending
+            .values()
+            .filter(|item| item.deadline.is_some_and(|t| now >= t))
+            .count();
+        let stalled = self.write_stall_deadline.is_some_and(|t| now >= t);
+        let heartbeat_ms = self
+            .client
+            .heartbeat_health
+            .sent_at
+            .map(|t| now.saturating_duration_since(t).as_millis());
+        relay_trace(&self.client.registration_id,format_args!("client_error op={operation} io={io:?} tls={tls} pending={} overdue={overdue} write_stalled={stalled} heartbeat_ms={heartbeat_ms:?} buffered={}",self.pending.len(),self.client.read_buffer.len().saturating_sub(self.client.read_buffer_offset)));
+    }
+
     pub(crate) fn poll(&mut self) -> Result<PipelineProgress> {
         self.idle = false;
         let result = self.poll_inner();
@@ -260,6 +284,7 @@ impl ProductRelayPipelineV1 {
             }
             Ok(progress) => Ok(progress),
             Err(error) => {
+                self.trace_failure("poll_inner", &error);
                 self.client.stream.sock.poison_v1(&error);
                 Err(error.context(ProductRelayTerminalErrorV1(
                     "incremental relay pump failed".into(),
@@ -632,6 +657,7 @@ impl ProductRelayPipelineV1 {
     pub(crate) fn wait(&mut self) -> Result<()> {
         let result = self.wait_inner();
         if let Err(error) = &result {
+            self.trace_failure("wait_inner", error);
             self.client.stream.sock.poison_v1(error);
         }
         result

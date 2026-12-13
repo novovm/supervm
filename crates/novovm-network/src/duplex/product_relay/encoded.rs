@@ -4,13 +4,16 @@
 use super::{OpaqueRelayDeliveryV1, ProductRelayWireMessageV1, RelayPeerHandshakeDeliveryV1};
 use crate::duplex::product_relay_wire::{decode_message_v2, encode_message_v2};
 
-pub(super) struct EncodedDeliveryV1(Box<[u8]>);
+pub(super) struct EncodedDeliveryV1(
+    Box<[u8]>,
+    pub(super) Option<std::sync::Arc<super::LiveRoute>>,
+);
 
 impl EncodedDeliveryV1 {
     pub(super) fn prepare(message: ProductRelayWireMessageV1) -> Option<Self> {
         encode_message_v2(&message)
             .ok()
-            .map(|bytes| Self(bytes.into_boxed_slice()))
+            .map(|bytes| Self(bytes.into_boxed_slice(), None))
     }
 
     pub(super) fn wire_bytes(&self) -> &[u8] {

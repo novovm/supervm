@@ -38,7 +38,8 @@ if [[ -e "$product" ]]; then
     printf 'Choose an output directory without an existing XCFramework.\n' >&2
     exit 1
 fi
-export CARGO_TARGET_DIR="$out/cargo"
+export CARGO_TARGET_DIR="${NOVOVM_APPLE_CACHE:-$HOME/Library/Caches/novovm-sdk}/$component"
+export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-14.0}"
 for target in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
     case "$target" in
@@ -73,3 +74,8 @@ xcodebuild -create-xcframework \
     -library "$out/$library-simulator.a" -headers "$headers" \
     -output "$product"
 cp "$swift" "$out/$module.swift"
+plutil -lint "$product/Info.plist"
+for arch in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios simulator; do
+    rm -f -- "$out/$library-$arch.a"
+done
+python3 -B "$(dirname "$0")/../../../scripts/verified_retention.py" apple "$out" "$(basename "$product")"

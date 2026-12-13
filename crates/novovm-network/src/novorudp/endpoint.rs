@@ -1773,6 +1773,13 @@ impl NativeEndpoint {
     ) -> Result<()> {
         self.cancel_retained_send(peer, stream, id, false)
     }
+    pub(crate) fn retains_feedback(&self, peer: usize, frame: &NovoRudpTransportFrameV0) -> bool {
+        self.peers
+            .get(&peer)
+            .and_then(|p| p.session.as_ref())
+            .is_some_and(|session| session.retains_write(frame))
+    }
+
     pub(crate) fn cancel_feedback_send(
         &mut self,
         peer: usize,

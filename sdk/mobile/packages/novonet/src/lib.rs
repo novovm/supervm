@@ -23,7 +23,9 @@ pub use novovm_network::{
         ConfiguredUdpObservationsV1, NativeRecoveryAuthorityV1, NativeRecoveryLocatorV1,
         ObservedUdpAddressV1,
     },
-    bound_session::{confirm_object_continuity_v1, AuthenticatedObjectContinuityV1},
+    bound_session::{
+        confirm_object_continuity_v1, negotiate_object_continuity_v1, AuthenticatedObjectContinuityV1,
+    },
     carrier_stream::{CarrierMultiplexV1, CarrierStreamV1},
     duplex::{
         byte_stream::{

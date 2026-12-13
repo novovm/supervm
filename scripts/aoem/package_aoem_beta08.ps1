@@ -221,5 +221,8 @@ if ($CreateZip) {
   Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath $zipPath -CompressionLevel Optimal
 }
 
+if ((Test-Path -LiteralPath $coreDll) -and $verify -and (Get-Command python -ErrorAction SilentlyContinue)) {
+  & python -B "$PSScriptRoot/../verified_retention.py" beta $bundle "$SkipMacOS" "$RequireFullPlatform" "$CreateZip" "$RequireWindowsVariants" $Version
+}
 Write-Output "bundle_ready=$bundle"
 if ($CreateZip) { Write-Output "zip_ready=$zipPath" }

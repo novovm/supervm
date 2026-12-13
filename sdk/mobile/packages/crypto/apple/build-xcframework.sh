@@ -20,7 +20,8 @@ test -x "${AOEM_GLSLC_PATH:?set AOEM_GLSLC_PATH to the approved host shader comp
 export AOEM_GPU_SHADER_COMPILE=1
 export AOEM_FULLMAX_UCA_PARAMS_DIR="$params"
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-14.0}"
-export CARGO_TARGET_DIR="$output/cargo"
+export CARGO_TARGET_DIR="$HOME/Library/Caches/novovm/crypto-apple"
+export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
 
 for target in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
     case "$target" in
@@ -59,3 +60,9 @@ xcodebuild -create-xcframework \
 printf '%s\n' "$source_commit" > "$output/AOEM_SOURCE_COMMIT"
 (cd "$output" && find AOEMCryptoNative.xcframework -type f -exec shasum -a 256 {} + | LC_ALL=C sort) \
     > "$output/SHA256SUMS"
+plutil -lint "$product/Info.plist"
+(cd "$output" && shasum -a 256 -c SHA256SUMS)
+for arch in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios simulator; do
+    rm -f -- "$output/libaoem_ffi-$arch.a"
+done
+python3 -B "$(dirname "$0")/../../../../../scripts/verified_retention.py" apple "$output" "$(basename "$product")"

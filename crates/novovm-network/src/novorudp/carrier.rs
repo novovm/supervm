@@ -81,6 +81,11 @@ pub trait NativeDatagramIo: Send + Sync {
     fn deferred_writes(&self) -> bool {
         false
     }
+    /// Retire redundant repair traffic. None means the exact frame is already
+    /// writing. Retain its reservation and poll retirement without resending.
+    fn retire_repair(&self, bytes: &[u8], route: NativeRoute) -> io::Result<Option<usize>> {
+        self.cancel_send(bytes, route).map(Some)
+    }
     /// Cancel the exact retained write. Zero means it never started; a full count
     /// means it already completed. Partial/uncertain cancellation retires the carrier.
     fn cancel_send(&self, _bytes: &[u8], _route: NativeRoute) -> io::Result<usize> {

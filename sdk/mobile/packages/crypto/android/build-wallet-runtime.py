@@ -6,6 +6,7 @@ import mmap
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -55,7 +56,10 @@ def build(args):
                CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=str(cc),
                CC_aarch64_linux_android=str(cc), CXX_aarch64_linux_android=str(cxx),
                AR_aarch64_linux_android=str(args.ndk_bin / ar))
-    command = ["cargo", "build", "--locked", "--release", "--target", "aarch64-linux-android",
+    cache = (Path("D:/novovm-build-cache") if os.name == "nt" and Path("D:/WEB3_AI").is_dir()
+             else Path.home() / ".cache" / "novovm") / "crypto-wallet-android-arm64"
+    env.update(CARGO_TARGET_DIR=str(cache), CARGO_BUILD_BUILD_DIR=str(cache))
+    command = ["cargo", "build", "--target-dir", str(cache), "--locked", "--release", "--target", "aarch64-linux-android",
                "--no-default-features", "--features", "native-uca-vulkan,mldsa", "--lib",
                "--manifest-path", "crates/ffi/aoem-ffi/Cargo.toml",
                "--message-format=json-render-diagnostics"]
@@ -84,6 +88,10 @@ def build(args):
             if manifest["source_commit"] != args.commit or manifest["library_sha256"] != sha or packed_sha != sha:
                 raise ValueError("Packaged Android library or source differs from the verified build")
         archive.replace(args.output)
+    helper = Path(__file__).resolve().parents[5] / "scripts" / "verified_retention.py"
+    if helper.is_file():
+        subprocess.run([sys.executable, "-B", str(helper), "wallet", str(args.output.parent),
+                        args.output.name, sha], check=False)
     print(f"{args.output}  libaoem_ffi.so SHA-256 {sha}")
 
 
