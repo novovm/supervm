@@ -12,10 +12,10 @@ import tempfile
 import time
 
 PINS = (
-    "ef178905b75596268862de6846d3d6f3f8ba1ea8466eb636a0357bb6e1718b64",
-    "2da07a69b947eb5c73d43aec10ef707d3220a3c8d8aec4bc47500dbea0568ede",
-    "6f5181d984fea578299cfc780c67d486fea3b82648e94ab896e47107166e3bf0",
-    "66865eef5195d6a56c03e9289f0aea8c8b87602647bb657af83fdb1550d7ee2b",
+    "d17ac16aafc2990479009d077d9e4a86578f21296c3c2062237d01be5cff106d",
+    "09fcd5949e9f59222c74cb8c09313aa368d1b6b43b844f7ffefb748c857b31a6",
+    "9e730f63f62c791d86f769e04cc3539208dab85facdc5d596412fc4a23b2e9c8",
+    "30756db3a5e69e8f716900057c0c05f5e47ec7a8d3787cf1e7a06834bcf6e6be",
 )
 ARTIFACTS = "b9d92acb12f30f6315a2512c8119c49651f91fa32ddef16b9817b394fd70c6eb"
 CASES = ("valid", "excess", "mirror", "shift", "digest", "absent")
@@ -141,7 +141,8 @@ def execute(args):
         (folder/"Programs").symlink_to(common/"Programs", target_is_directory=True)
         (folder/"peers.txt").write_bytes(peer_data)
         (d/f"Input-P{args.party}-0").write_text(text+"\n", encoding="ascii")
-        time.sleep(max(0.0, args.start - time.time()))
+        while (remaining := args.start - time.time()) > 0:
+            time.sleep(min(0.2, remaining))
         package(common)
         require(abs(time.time() - args.start) <= 5, "missed lab window")
         start = time.monotonic()
@@ -152,7 +153,8 @@ def execute(args):
             result = subprocess.run([exe, str(args.party), "hidden_query_joint", "-ip", "peers.txt",
                                  "-m", "empty", "-OF", "."], cwd=folder, stdin=subprocess.DEVNULL,
                                 env={}, capture_output=True, timeout=args.timeout, check=False)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            require(b"joint " not in (exc.stdout or b""), "partial result on timeout")
             if args.case != "absent":
                 raise
             print(f"ARITH_ONLY P{args.party} absent timeout no_result admission=false", flush=True)
@@ -163,6 +165,7 @@ def execute(args):
             return
         if result.returncode:
             print(f"player failed rc={result.returncode} stderr_digest={digest(result.stderr)}", flush=True)
+            (root / f"local-stderr-{args.start}").write_bytes(result.stderr)
             raise ValueError("player failed")
         elapsed = time.monotonic() - start
         lines = [line.split() for line in result.stdout.decode().splitlines() if line.startswith("joint ")]
