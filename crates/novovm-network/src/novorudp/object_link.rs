@@ -530,9 +530,21 @@ impl NativeObjectLink {
         now: Instant,
         authorize_continuity: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        let expected = if continuity.local_restart {
+            ensure!(
+                !self.retained_sessions.contains_key(&peer)
+                    && !self.jobs.keys().any(|(index, _, _)| *index == peer),
+                "restart cannot overwrite retained objects"
+            );
+            None
+        } else {
+            Some((
+                continuity.logical_session,
+                continuity.previous_physical_session,
+            ))
+        };
         ensure!(
-            self.application_session_id(peer) == Some(continuity.logical_session)
-                && self.session_id(peer) == Some(continuity.previous_physical_session)
+            self.application_session_id(peer).zip(self.session_id(peer)) == expected
                 && replacement.session_id(0) == Some(continuity.physical_session),
             "recovering carrier does not match the live logical session and generation"
         );
@@ -541,21 +553,28 @@ impl NativeObjectLink {
         let identity = self.endpoint.peer_id(peer)?.to_owned();
         let change = self
             .endpoint
-            .replace_bound_carrier_v1(peer, replacement, now)?
-            .context("carrier recovery requires a previous authenticated session")?;
-        self.retained_sessions.insert(peer, continuity.logical_session);
+            .replace_bound_carrier_v1(peer, replacement, now)?;
+        debug_assert_eq!(change.is_none(), continuity.local_restart);
+        self.retained_sessions
+            .insert(peer, continuity.logical_session);
         for lane in self.lanes.values_mut() {
             lane.feedback.retain(|(index, _)| *index != peer);
             lane.queued.retain(|(index, _)| *index != peer);
             lane.pending_feedback.retain(|(index, _), _| *index != peer);
-            let objects = lane.receiver.feedback_objects(&identity).collect::<Vec<_>>();
+            let objects = lane
+                .receiver
+                .feedback_objects(&identity)
+                .collect::<Vec<_>>();
             for id in objects {
                 lane.requeue_feedback(peer, id);
             }
         }
         for ((index, _, _), sender) in &mut self.jobs {
             if *index == peer {
-                sender.rebind_carrier(change.current, now);
+                sender.rebind_carrier(continuity.physical_session, now);
+                if continuity.remote_restart {
+                    sender.probe_restarted_receiver();
+                }
             }
         }
         Ok(())

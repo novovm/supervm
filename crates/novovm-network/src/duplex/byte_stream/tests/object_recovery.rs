@@ -763,6 +763,15 @@ async fn authenticated_outbox_reopen_repairs_only_missing_fragments() -> Result<
 
 #[tokio::test]
 async fn acknowledged_object_resumes_across_real_relays_without_duplicate_delivery() -> Result<()> {
+    interrupted_receiver(false).await
+}
+
+#[tokio::test]
+async fn single_restart_rejoins_retained_owner_after_partial_ack() -> Result<()> {
+    interrupted_receiver(true).await
+}
+
+async fn interrupted_receiver(restart: bool) -> Result<()> {
     let _serial = SERIAL.lock().await;
     let mut primary = RelayFixture::start();
     let secondary = RelayFixture::start_with_identity(0x48);
@@ -836,14 +845,54 @@ async fn acknowledged_object_resumes_across_real_relays_without_duplicate_delive
     let ([(mut next_a, next_ac), (mut next_b, next_bc)], relay) =
         relay_pair([&a, &b], &identities, &candidates, deadline).await?;
     assert_eq!(relay, secondary.config.expected_relay_peer_id);
-    let (mut a_pump, mut b_pump) = tokio::try_join!(
-        NativeCarrierPump::resume(&mut next_a, next_ac, vec![1], &mut sender, 0, || Ok(())),
-        NativeCarrierPump::resume(&mut next_b, next_bc, vec![1], &mut receiver, 0, || Ok(())),
-    )?;
+    let (mut a_pump, mut b_pump) = if restart {
+        use crate::bound_session::negotiate_object_continuity_v1;
+        use crate::novorudp::endpoint::{NativeHandshakeBudget, NativePeer};
+        use std::net::UdpSocket;
+
+        drop(receiver);
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let other = UdpSocket::bind("127.0.0.1:0")?;
+        let mut cold = NativeEndpoint::bind(
+            socket,
+            identities[1].clone(),
+            vec![NativePeer {
+                key: identities[0].public_key().to_vec(),
+                address: other.local_addr()?,
+            }],
+            NativeHandshakeBudget {
+                lifetime: Duration::from_secs(5),
+                retry: Duration::from_millis(10),
+            },
+            now_ms().map_err(Failure::error)?,
+            Instant::now(),
+        )?;
+        cold.enable_configured_reconnect_v1()?;
+        receiver = link(cold)?;
+        assert_eq!(receiver.session_id(0), None);
+        let (mut ac, mut bc) = (next_ac, next_bc);
+        let previous = Some((logical, sender.session_id(0).unwrap()));
+        let (ap, bp) = tokio::try_join!(
+            negotiate_object_continuity_v1(&mut next_a, &mut ac, previous),
+            negotiate_object_continuity_v1(&mut next_b, &mut bc, None),
+        )?;
+        let (ae, pa) = NativeCarrierPump::attach(&mut next_a, ac, vec![1])?;
+        let (be, pb) = NativeCarrierPump::attach(&mut next_b, bc, vec![1])?;
+        sender.resume_bound_carrier_v1(0, ap.unwrap(), ae, Instant::now(), || Ok(()))?;
+        receiver.resume_bound_carrier_v1(0, bp.unwrap(), be, Instant::now(), || Ok(()))?;
+        (pa, pb)
+    } else {
+        tokio::try_join!(
+            NativeCarrierPump::resume(&mut next_a, next_ac, vec![1], &mut sender, 0, || Ok(())),
+            NativeCarrierPump::resume(&mut next_b, next_bc, vec![1], &mut receiver, 0, || Ok(())),
+        )?
+    };
     assert_ne!(sender.session_id(0), Some(logical));
     assert_eq!(sender.application_session_id(0), Some(logical));
     assert_eq!(receiver.application_session_id(0), Some(logical));
-    assert!(validity.is_current());
+    if !restart {
+        assert!(validity.is_current());
+    }
     assert!(sender
         .claim_application_session(0, 1, [1; 32], NativeApplicationRole::Client)
         .is_err());
@@ -876,7 +925,10 @@ async fn acknowledged_object_resumes_across_real_relays_without_duplicate_delive
             _ = tokio::time::sleep(POLL_INTERVAL) => {},
         }
     }
-    assert_eq!(before + after, body.frame_count());
+    assert_eq!(
+        if restart { after } else { before + after },
+        body.frame_count()
+    );
     assert!(receiver.poll_complete(1, Instant::now(), 1)?.is_none());
     eprintln!("native relay object recovery: bytes={}, primary_fragments={before}, repair_fragments={after}, presentations=1", bytes.len());
     Ok(())

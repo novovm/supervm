@@ -150,6 +150,8 @@ pub async fn authenticate_bound_session(
 /// over this exact, freshly authenticated carrier.
 pub struct AuthenticatedObjectContinuityV1 {
     pub(crate) logical_session: [u8; 16],
+    pub(crate) local_restart: bool,
+    pub(crate) remote_restart: bool,
     pub(crate) previous_physical_session: [u8; 16],
     pub(crate) physical_session: [u8; 16],
 }
@@ -160,21 +162,153 @@ pub async fn confirm_object_continuity_v1(
     logical_session: [u8; 16],
     previous_physical_session: [u8; 16],
 ) -> anyhow::Result<AuthenticatedObjectContinuityV1> {
+    let remote =
+        exchange_continuity(stream, channel, logical_session, previous_physical_session).await?;
+    anyhow::ensure!(
+        remote == (logical_session, previous_physical_session),
+        "peer did not confirm the retained object session"
+    );
+    Ok(AuthenticatedObjectContinuityV1 {
+        logical_session,
+        previous_physical_session,
+        local_restart: false,
+        remote_restart: false,
+        physical_session: channel.session_id(),
+    })
+}
+
+async fn exchange_continuity(
+    stream: &mut CarrierStreamV1<'_>,
+    channel: &BoundSecureChannelV1,
+    logical_session: [u8; 16],
+    previous_physical_session: [u8; 16],
+) -> anyhow::Result<([u8; 16], [u8; 16])> {
     channel.verify_transport_binding(&stream.binding()?)?;
     let mut message = [0; 40];
     message[..8].copy_from_slice(b"NVORES01");
     message[8..24].copy_from_slice(&logical_session);
     message[24..].copy_from_slice(&previous_physical_session);
     stream.write_frame(&message).await?;
+    let remote = stream.read_frame().await?;
     anyhow::ensure!(
-        stream.read_frame().await? == message,
-        "peer did not confirm the retained object session"
+        remote.len() == 40 && &remote[..8] == b"NVORES01",
+        "invalid continuity offer"
     );
-    Ok(AuthenticatedObjectContinuityV1 {
+    Ok((remote[8..24].try_into()?, remote[24..].try_into()?))
+}
+
+/// Node TLS handoff only. A cold peer can rejoin the retained logical
+/// session, but cannot assert any prior delivery, ACK or key material.
+/// A matching pair keeps the original wire exchange, including legacy peers.
+pub async fn negotiate_object_continuity_v1(
+    stream: &mut CarrierStreamV1<'_>,
+    channel: &mut BoundSecureChannelV1,
+    previous: Option<([u8; 16], [u8; 16])>,
+) -> anyhow::Result<Option<AuthenticatedObjectContinuityV1>> {
+    use crate::duplex::{
+        decode_iroh_envelope_v1, encode_iroh_envelope_v1, NovoRudpTransportFrameKindV0 as Kind,
+        NovoRudpTransportFrameV0 as Frame,
+    };
+    let cold = ([0; 16], [0; 16]);
+    let local = previous.unwrap_or(cold);
+    let remote = exchange_continuity(stream, channel, local.0, local.1).await?;
+    let physical_session = channel.session_id();
+    let Some((logical_session, previous_physical_session)) =
+        restart_agreement(previous, remote, physical_session)?
+    else {
+        return Ok(None);
+    };
+    if local != remote {
+        // Confirm both roles and the exact retained tuple in the fresh
+        // Finished channel. A legacy peer rejecting the mismatch cannot
+        // accidentally authorize this path by returning its initial offer.
+        let confirm = |is_cold: bool| {
+            let mut bytes = b"NVORST01".to_vec();
+            bytes.push(u8::from(is_cold));
+            bytes.extend_from_slice(&logical_session);
+            bytes.extend_from_slice(&previous_physical_session);
+            Frame::new(
+                Kind::Data,
+                physical_session,
+                0,
+                u64::from_be_bytes(*b"NVORST01"),
+                0,
+                0,
+                bytes,
+            )
+        };
+        let envelope = channel.seal_novorudp_frame(&confirm(previous.is_none()))?;
+        stream
+            .write_frame(&encode_iroh_envelope_v1(&envelope)?)
+            .await?;
+        let reply = decode_iroh_envelope_v1(&stream.read_frame().await?)?;
+        anyhow::ensure!(
+            channel.open_novorudp_frame(&reply)? == confirm(previous.is_some()),
+            "unconfirmed restart handoff"
+        );
+    }
+    Ok(Some(AuthenticatedObjectContinuityV1 {
         logical_session,
         previous_physical_session,
-        physical_session: channel.session_id(),
-    })
+        physical_session,
+        local_restart: previous.is_none(),
+        remote_restart: remote == cold,
+    }))
+}
+
+type RetainedPair = ([u8; 16], [u8; 16]);
+
+fn restart_agreement(
+    local: Option<RetainedPair>,
+    remote: RetainedPair,
+    fresh: [u8; 16],
+) -> anyhow::Result<Option<RetainedPair>> {
+    let remote = (remote != ([0; 16], [0; 16])).then_some(remote);
+    anyhow::ensure!(
+        local.is_none() || remote.is_none() || local == remote,
+        "conflicting retained object sessions"
+    );
+    let agreed = local.or(remote);
+    if let Some((logical, physical)) = agreed {
+        anyhow::ensure!(
+            logical != [0; 16] && physical != [0; 16] && logical != fresh && physical != fresh,
+            "invalid retained generation"
+        );
+    }
+    Ok(agreed)
+}
+
+#[cfg(test)]
+#[test]
+fn single_restart_rejects_conflicts_partial_and_reused_generations() {
+    let retained = ([1; 16], [2; 16]);
+    let cold = ([0; 16], [0; 16]);
+    let fresh = [3; 16];
+    assert_eq!(restart_agreement(None, cold, fresh).unwrap(), None);
+    assert_eq!(
+        restart_agreement(Some(retained), retained, fresh).unwrap(),
+        Some(retained)
+    );
+    assert_eq!(
+        restart_agreement(None, retained, fresh).unwrap(),
+        Some(retained)
+    );
+    assert_eq!(
+        restart_agreement(Some(retained), cold, fresh).unwrap(),
+        Some(retained)
+    );
+    for other in [([1; 16], [4; 16]), ([4; 16], [2; 16])] {
+        assert!(restart_agreement(Some(retained), other, fresh).is_err());
+    }
+    for other in [
+        ([0; 16], [2; 16]),
+        ([1; 16], [0; 16]),
+        (fresh, [2; 16]),
+        ([1; 16], fresh),
+    ] {
+        assert!(restart_agreement(None, other, fresh).is_err());
+        assert!(restart_agreement(Some(other), cold, fresh).is_err());
+    }
 }
 
 /// Observe completed steps without inspecting plaintext, pins, addresses,
