@@ -334,7 +334,7 @@ impl<'a> NativeCarrierPump<'a> {
                     self.locator_writing = None;
                     self.writer = Some(writer);
                     if let Err(error) = result {
-                        return self.fail(error);
+                        return self.fail(error.context("native locator write"));
                     }
                     progressed = true;
                 }
@@ -376,7 +376,7 @@ impl<'a> NativeCarrierPump<'a> {
                 self.writing = None;
                 self.writer = Some(writer);
                 if let Err(error) = result {
-                    return self.fail(error);
+                    return self.fail(error.context("native data write"));
                 }
                 let mut state = self.io.state();
                 if state.failed {
@@ -401,7 +401,7 @@ impl<'a> NativeCarrierPump<'a> {
                     self.reading = None;
                     let bytes = match result {
                         Ok(bytes) => bytes,
-                        Err(error) => return self.fail(error),
+                        Err(error) => return self.fail(error.context("native frame read")),
                     };
                     if bytes.is_empty() || bytes.len() > MAX_DATAGRAM_BYTES {
                         return self.fail(anyhow::anyhow!(

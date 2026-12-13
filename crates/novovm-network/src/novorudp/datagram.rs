@@ -413,7 +413,7 @@ impl NativeUdpSession {
         if !matches {
             return Ok(());
         }
-        self.retire_pending_send(io, budget, now)
+        self.retire_write(io, budget, now, if feedback { "feedback" } else { "object" })
     }
 
     /// Retire the exact retained write before replacing this authenticated
@@ -424,10 +424,31 @@ impl NativeUdpSession {
         budget: Option<&mut NativeWireBudget>,
         now: Instant,
     ) -> Result<()> {
+        self.retire_write(io, budget, now, "handover")
+    }
+
+    fn retire_write(
+        &mut self,
+        io: &dyn NativeDatagramIo,
+        budget: Option<&mut NativeWireBudget>,
+        now: Instant,
+        cause: &'static str,
+    ) -> Result<()> {
         let Some(pending) = self.pending.take() else {
             return Ok(());
         };
-        match io.cancel_send(&pending.wire, self.remote) {
+        let cancellation = io.cancel_send(&pending.wire, self.remote);
+        if let Err(error) = &cancellation {
+            crate::duplex::product_relay::relay_trace(
+                &self.session_id(),
+                format_args!(
+                    "native_retire_failed cause={cause} frame={:?} io={:?}",
+                    pending.frame.kind,
+                    error.kind()
+                ),
+            );
+        }
+        match cancellation {
             Ok(count) if count == 0 || count == pending.wire.len() => {
                 if count != 0 {
                     super::diagnostics::frame_traffic(
