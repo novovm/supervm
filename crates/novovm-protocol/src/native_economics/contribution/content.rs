@@ -7,6 +7,11 @@ use sha2::{Digest, Sha256};
 /// One fixed metering slot per assigned replica, or one canonical chunk
 /// of a validated demand. A retry, new sender or transport cannot change it.
 pub enum Service {
+    Compute {
+        assignment: Hash,
+        slot: u64,
+        eligible_units: u64,
+    },
     Storage {
         replica: Hash,
         slot: u64,
@@ -22,17 +27,77 @@ pub enum Service {
     },
 }
 
+/// Candidate commitment only. No default rate or automatic activation.
+/// None disables a class. The rules digest must cover qualification,
+/// allocation, oracle and fiscal decisions in the approved manifest.
+pub struct ContributionPolicy {
+    pub rules: Hash,
+    pub compute: Option<u128>,
+    pub storage: Option<u128>,
+    pub delivery: Option<u128>,
+}
+
+impl ContributionPolicy {
+    pub fn commitment(&self) -> Result<Hash, ReviewError> {
+        if self.rules == [0; 32] {
+            return Err(ReviewError::Period);
+        }
+        let mut h = Sha256::new()
+            .chain_update(b"NOV/contribution/policy/v1\0")
+            .chain_update(self.rules);
+        for rate in [self.compute, self.storage, self.delivery] {
+            if rate == Some(0) {
+                return Err(ReviewError::Allocation);
+            }
+            h.update(rate.unwrap_or_default().to_be_bytes());
+        }
+        Ok(h.finalize().into())
+    }
+
+    /// Caller independently authenticates Day and each measurement.
+    pub fn review(
+        &self,
+        day: &super::Day,
+        service: Service,
+        evidence: Hash,
+        beneficiary: Hash,
+    ) -> Result<Work, ReviewError> {
+        if day.policy != self.commitment()? {
+            return Err(ReviewError::Period);
+        }
+        service.review(
+            evidence,
+            beneficiary,
+            self.storage.unwrap_or_default(),
+            self.delivery.unwrap_or_default(),
+            self.compute.unwrap_or_default(),
+        )
+    }
+}
+
 impl Service {
     /// Prices are integer contribution weights per byte-second and per
     /// delivered byte, in the same scale as all other work in this day.
-    pub fn review(
+    fn review(
         self,
         evidence: Hash,
         beneficiary: Hash,
         storage_rate: u128,
         delivery_rate: u128,
+        compute_rate: u128,
     ) -> Result<Work, ReviewError> {
         let (kind, id, index, units, rate) = match self {
+            Self::Compute {
+                assignment,
+                slot,
+                eligible_units,
+            } => (
+                2,
+                assignment,
+                slot,
+                u128::from(eligible_units),
+                compute_rate,
+            ),
             Self::Storage {
                 replica,
                 slot,
@@ -100,28 +165,28 @@ mod tests {
     }
     #[test]
     fn more_verified_storage_and_separate_delivery() {
-        let s = |n| storage(n).review([2; 32], [3; 32], 2, 3).unwrap();
+        let s = |n| storage(n).review([2; 32], [3; 32], 2, 3, 1).unwrap();
         assert_eq!((s(50).weight, s(110).weight), (1000, 2000));
-        let d = delivery(100).review([4; 32], [3; 32], 2, 3).unwrap();
+        let d = delivery(100).review([4; 32], [3; 32], 2, 3, 1).unwrap();
         assert_ne!(s(100).slice, d.slice);
         assert_eq!(s(100).weight + d.weight, 2300);
     }
     #[test]
     fn reject_incomplete_and_overflow() {
         for n in [0, 99, 101] {
-            assert!(delivery(n).review([2; 32], [3; 32], 1, 1).is_err());
+            assert!(delivery(n).review([2; 32], [3; 32], 1, 1, 1).is_err());
         }
-        assert!(storage(0).review([2; 32], [3; 32], 1, 1).is_err());
+        assert!(storage(0).review([2; 32], [3; 32], 1, 1, 1).is_err());
         assert!(matches!(
-            storage(100).review([2; 32], [3; 32], u128::MAX, 1),
+            storage(100).review([2; 32], [3; 32], u128::MAX, 1, 1),
             Err(ReviewError::Overflow)
         ));
     }
     #[test]
     fn failover_cannot_credit_same_chunk_twice() {
         let rows = [
-            delivery(100).review([2; 32], [3; 32], 2, 3).unwrap(),
-            delivery(100).review([4; 32], [5; 32], 2, 4).unwrap(),
+            delivery(100).review([2; 32], [3; 32], 2, 3, 1).unwrap(),
+            delivery(100).review([4; 32], [5; 32], 2, 4, 1).unwrap(),
         ];
         let day = Day {
             chain: 1,
@@ -139,5 +204,54 @@ mod tests {
             day.review::<ReviewError>(&rows, &[], |_, _| Ok(false)),
             Err(ReviewError::Replay)
         ));
+    }
+
+    #[test]
+    fn committed_rates_only() {
+        let mut policy = ContributionPolicy {
+            rules: [1; 32],
+            compute: Some(7),
+            storage: Some(2),
+            delivery: None,
+        };
+        let day = Day {
+            chain: 1,
+            genesis: [6; 32],
+            parent_root: [7; 32],
+            policy: policy.commitment().unwrap(),
+            day: 1,
+            annual_limit: 10,
+            cumulative_limit: 10,
+            prior_in_year: 0,
+            daily_limit: 10,
+            actual: 1,
+        };
+        let compute = || Service::Compute {
+            assignment: [1; 32],
+            slot: 0,
+            eligible_units: 10,
+        };
+        let row = policy.review(&day, compute(), [2; 32], [3; 32]).unwrap();
+        assert_eq!(row.weight, 70);
+        assert_ne!(
+            row.slice,
+            policy
+                .review(&day, storage(10), [4; 32], [3; 32])
+                .unwrap()
+                .slice
+        );
+        assert!(policy
+            .review(&day, delivery(100), [2; 32], [3; 32])
+            .is_err());
+        assert!(policy.review(&day, compute(), [0; 32], [3; 32]).is_err());
+        policy.delivery = Some(3);
+        assert!(policy
+            .review(&day, delivery(100), [2; 32], [3; 32])
+            .is_err());
+        policy.compute = Some(0);
+        assert!(policy.commitment().is_err());
+        policy.rules = [0; 32];
+        policy.compute = Some(7);
+        assert!(policy.commitment().is_err());
     }
 }
