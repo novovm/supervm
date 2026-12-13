@@ -98,6 +98,15 @@ impl NativeDatagramIo for CarrierIo {
         }
     }
     fn cancel_send(&self, bytes: &[u8], route: NativeRoute) -> io::Result<usize> {
+        self.retire_exact(bytes, route, false)?
+            .ok_or_else(|| io::ErrorKind::ConnectionAborted.into())
+    }
+    fn retire_repair(&self, bytes: &[u8], route: NativeRoute) -> io::Result<Option<usize>> {
+        self.retire_exact(bytes, route, true)
+    }
+}
+impl CarrierIo {
+    fn retire_exact(&self, bytes: &[u8], route: NativeRoute, drain: bool) -> io::Result<Option<usize>> {
         let mut state = self.state();
         if state.failed {
             return Err(io::ErrorKind::ConnectionAborted.into());
@@ -109,6 +118,9 @@ impl NativeDatagramIo for CarrierIo {
             WriteState::Queued(old) if old.as_ref() == bytes => 0,
             WriteState::Complete(old) if old.as_ref() == bytes => bytes.len(),
             WriteState::Writing(old) if old.as_ref() == bytes => {
+                if drain {
+                    return Ok(None);
+                }
                 state.failed = true;
                 Self::wake(&mut state);
                 return Err(io::ErrorKind::ConnectionAborted.into());
@@ -118,7 +130,7 @@ impl NativeDatagramIo for CarrierIo {
         state.write = WriteState::Idle;
         state.capacity_released = true;
         Self::wake(&mut state);
-        Ok(completed)
+        Ok(Some(completed))
     }
 }
 
@@ -502,6 +514,20 @@ mod tests {
         io.state().capacity_released = true;
         io.state().failed = true;
         assert!(matches!(pump.poll_progress(&mut cx), Poll::Ready(Err(_))));
+    }
+
+    #[test]
+    fn retiring_repair_keeps_exact_started_frame_until_completion() {
+        let io = fixture();
+        let bytes = [1, 2, 3];
+        io.state().write = WriteState::Writing(bytes.as_slice().into());
+        assert!(io.retire_repair(&[4], io.route).is_err());
+        assert_eq!(io.retire_repair(&bytes, io.route).unwrap(), None);
+        assert!(matches!(io.state().write, WriteState::Writing(_)));
+        io.state().write = WriteState::Complete(bytes.as_slice().into());
+        assert_eq!(io.retire_repair(&bytes, io.route).unwrap(), Some(3));
+        assert_eq!(io.try_send(&[4], io.route).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(io.retire_repair(&[4], io.route).unwrap(), Some(0));
     }
 
     #[test]

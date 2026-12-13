@@ -33,6 +33,7 @@ pub struct NativeUdpSession {
     pending: Option<PendingWrite>,
 }
 struct PendingWrite {
+    retiring: bool,
     frame: NovoRudpTransportFrameV0,
     wire: Vec<u8>,
     reservation: Option<NativeSendReservation>,
@@ -232,6 +233,12 @@ impl NativeUdpSession {
         mut budget: Option<&mut NativeWireBudget>,
     ) -> Result<Option<usize>> {
         if io.deferred_writes() {
+            if self.pending.as_ref().is_some_and(|p| p.retiring) {
+                self.retire_write(io, budget.as_deref_mut(), now, "object")?;
+                if self.pending.is_some() {
+                    return Ok(None);
+                }
+            }
             if self.pending.is_none() {
                 let wire = self.encode(frame)?;
                 let reservation = match budget.as_deref_mut() {
@@ -242,6 +249,7 @@ impl NativeUdpSession {
                     None => None,
                 };
                 self.pending = Some(PendingWrite {
+                    retiring: false,
                     frame: frame.clone(),
                     wire,
                     reservation,
@@ -437,7 +445,23 @@ impl NativeUdpSession {
         let Some(pending) = self.pending.take() else {
             return Ok(());
         };
-        let cancellation = io.cancel_send(&pending.wire, self.remote);
+        // A started repair belongs to this authenticated stream. Let its pump
+        // finish framing without extending the object deadline or crediting ACK.
+        // Handover and explicit hard cancellation remain fail-closed.
+        let cancellation = if cause == "object"
+            && pending.frame.kind == NovoRudpTransportFrameKindV0::Repair
+        {
+            match io.retire_repair(&pending.wire, self.remote) {
+                Ok(None) => {
+                    self.pending = Some(PendingWrite { retiring: true, ..pending });
+                    return Ok(());
+                }
+                Ok(Some(n)) => Ok(n),
+                Err(error) => Err(error),
+            }
+        } else {
+            io.cancel_send(&pending.wire, self.remote)
+        };
         if let Err(error) = &cancellation {
             crate::duplex::product_relay::relay_trace(
                 &self.session_id(),

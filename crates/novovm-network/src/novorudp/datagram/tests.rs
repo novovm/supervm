@@ -423,3 +423,48 @@ fn native_udp_large_object_loss_reorder_uses_original_window_repair_without_exec
     // automatic retransmission timers and node publication remain separate tests.
     Ok(())
 }
+
+#[test]
+fn retired_repair_holds_budget_until_stream_completion_without_resend() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Stream {
+        finished: AtomicBool,
+        submissions: AtomicUsize,
+    }
+    impl NativeDatagramIo for Stream {
+        fn deferred_writes(&self) -> bool { true }
+        fn try_receive(&self, _: &mut [u8]) -> std::io::Result<Option<(usize, NativeRoute)>> {
+            unreachable!()
+        }
+        fn try_send(&self, _: &[u8], _: NativeRoute) -> std::io::Result<usize> {
+            self.submissions.fetch_add(1, Ordering::Relaxed);
+            Err(ErrorKind::WouldBlock.into())
+        }
+        fn retire_repair(&self, bytes: &[u8], _: NativeRoute) -> std::io::Result<Option<usize>> {
+            Ok(self.finished.load(Ordering::Relaxed).then_some(bytes.len()))
+        }
+    }
+    let io = Stream::default();
+    let (channel, _) = channels();
+    let mut s = NativeUdpSession::new(channel, "127.0.0.1:12345".parse()?)?;
+    let now = Instant::now();
+    let mut budget = NativeWireBudget::new(100_000, now)?;
+    let mut repair = frame(s.session_id(), 0, vec![7; 72]);
+    repair.kind = NovoRudpTransportFrameKindV0::Repair;
+    let next = frame(s.session_id(), 1, vec![8; 72]);
+    assert!(s.try_send_limited(&io, &repair, now, Some(&mut budget))?.is_none());
+    let held = budget.usage(now).reserved_send_bytes;
+    assert!(held > 0);
+    s.cancel_send(&io, 11, [7; 32], false, Some(&mut budget), now)?;
+    assert!(s.try_send_limited(&io, &next, now, Some(&mut budget))?.is_none());
+    assert_eq!(budget.usage(now).reserved_send_bytes, held);
+    assert_eq!(budget.usage(now).sent_bytes, 0);
+    assert_eq!(io.submissions.load(Ordering::Relaxed), 1);
+    io.finished.store(true, Ordering::Relaxed);
+    assert!(s.try_send_limited(&io, &next, now, Some(&mut budget))?.is_none());
+    assert_eq!(io.submissions.load(Ordering::Relaxed), 2);
+    assert_eq!(budget.usage(now).sent_bytes, held);
+    assert!(s.retains_write(&next));
+    Ok(())
+}
