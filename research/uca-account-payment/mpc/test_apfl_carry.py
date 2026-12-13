@@ -1,6 +1,7 @@
 """Run in a fresh scratch MP-SPDZ root using unshare -Urn and fresh test TLS only."""
 from pathlib import Path
 import re
+import argparse
 import secrets
 import subprocess
 from tempfile import TemporaryDirectory
@@ -95,6 +96,11 @@ def execute(home, name, lines, expected):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--compare", choices=("apfl_carry", "apfl_cmp3", "apfl_cmp4"),
+                        default="apfl_carry")
+    parser.add_argument("--extra-bits", action="store_true")
+    args = parser.parse_args()
     names = [s.split(":")[0].strip() for s in Path("/proc/net/dev").read_text().splitlines()[2:]]
     if names != ["lo"]:
         raise SystemExit("loopback-only network namespace required")
@@ -102,12 +108,22 @@ def main():
     cases = ["valid"] * 6 + ["excess", "mirror", "shift", "two_carry", "max_value", "last_slot",
                                "bad_flag", "bad_top_bit", "duplicate", "inactive", "wide_claim",
                                "overflow", "zero_sent", "borrow", "broken_carry"]
-    programs = ("hidden_query_joint", "apfl_carry")
+    if args.extra_bits:
+        cases.extend(["upper_%d" % i for i in range(64)])
+    programs = ("hidden_query_joint", args.compare) if args.compare == "apfl_carry" else ("apfl_carry", args.compare)
     for i, case in enumerate(cases):
         if case in ("valid", "excess", "mirror", "shift"):
             lines = [party["cases"][case] for party in vectors()]
         else:
             lines = boundary(case)
+        if case.startswith("upper_"):
+            # One party edits its ring word, including bits above 32.
+            # Rotate over all seats and SIMD lanes in the independent review.
+            bit = int(case[6:])
+            party = bit % 4
+            values = list(map(int, lines[party].split()))
+            values[328 + (bit % 60)] ^= 1 << bit
+            lines[party] = signed_words([n % (1 << 64) for n in values]).decode()
         expected = int(case in ("valid", "max_value", "two_carry", "last_slot"))
         print(f"case={case} pair={i+1}")
         for name in programs if i % 2 == 0 else reversed(programs):

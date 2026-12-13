@@ -1,0 +1,210 @@
+# Fixed-size private state lookup and arithmetic qualification.
+# Each stored cell has four additive components. Node i holds components i and i+1.
+from operator import mul, and_
+from Compiler.floatingpoint import BitDecSplit
+from Compiler.types import sintbit, _bitint
+from Compiler.GC.types import sbits
+
+from Compiler.library import print_ln, tree_reduce
+from Compiler.types import sint
+
+PARTIES = 4
+ROWS = 8
+KEY_WORDS = 8
+LIMBS = 4
+ROW_WORDS = 1 + KEY_WORDS + LIMBS
+FEE = 1000000000
+
+
+def all_true(bits):
+    return tree_reduce(mul, bits)
+
+
+def complement64(target):
+    x, y = target.split_to_two_summands(64)
+    assert len(x) == len(y) == 64
+    return sintbit.conv(tree_reduce(and_, (a ^ b for a, b in zip(x, y))))
+
+
+# The first pass only schedules linear forms over the original 448 words per
+# party. It has no opens, branches on public shape only, and its predicate
+# values are discarded. The second pass consumes every computed bit in order.
+inputs, equalities, widths, deltas = [], [], [], []
+
+def take_input(p):
+    if collect:
+        word = sint.get_input_from(p)
+        inputs.append((p, word))
+        return word
+    owner, word = next(source)
+    assert owner == p
+    return word
+
+def ring_equality(left, right):
+    if collect:
+        equalities.append(left - right - 1)
+        return 0
+    return next(eqbits)
+
+def u32_range(value):
+    if collect:
+        widths.append(value)
+        return 0
+    return next(rangebits)
+
+def scalar_bits(delta):
+    if collect:
+        deltas.append(delta)
+        return [0]*64
+    return next(deltabits)
+
+
+def replicated_words(width):
+    primary = [[take_input(p) for _ in range(width)] for p in range(PARTIES)]
+    mirror = [[take_input(p) for _ in range(width)] for p in range(PARTIES)]
+    consistent = list(
+        ring_equality(primary[party][word], mirror[(party - 1) % PARTIES][word])
+        for word in range(width)
+        for party in range(PARTIES)
+    )
+    return [sum(values) for values in zip(*primary)], consistent
+
+
+def state_row():
+    row, consistent = replicated_words(ROW_WORDS)
+    occupied, key, balance = row[0], row[1:1 + KEY_WORDS], row[-LIMBS:]
+    return occupied, key, balance, consistent
+
+
+def same_key(left, right):
+    assert len(left) == len(right)
+    return all_true(ring_equality(a, b) for a, b in zip(left, right))
+
+
+# Public commitments are in canonical transaction order; no owner or role
+# is revealed. Check peers supplied exactly the same ordered bytes.
+# The independently provisioned approval must open to this reviewed
+# effect, including its authenticated parent, transaction and session.
+EFFECT_WORDS = 16
+EFFECT_START = 16 + 4 * KEY_WORDS
+def relation():
+    header = [[take_input(p) for _ in range(EFFECT_START + EFFECT_WORDS)] for p in range(PARTIES)]
+    late = []
+    end = []
+    checks = [
+        ring_equality(expected, received)
+        for party in header[1:]
+        for expected, received in zip(header[0], party)
+    ]
+    outputs = [header[0][i:i + KEY_WORDS] for i in range(16 + KEY_WORDS, EFFECT_START, KEY_WORDS)]
+    for index, output in enumerate(outputs):
+        late.extend(u32_range(word) for word in output)
+        checks.append(1 - ring_equality(sum(output), 0))
+        late.extend(1 - same_key(output, previous) for previous in outputs[:index])
+    state = [state_row() for _ in range(ROWS)]
+    # The query and all five amounts must be the same inputs independently
+    # provisioned to both holders. Testing only the final reconstructed amounts
+    # lets one party shift requested, sent and change while preserving the sum.
+    proposal, consistent = replicated_words(KEY_WORDS + 5 * LIMBS)
+    checks.extend(consistent)
+    # A separate, independently provisioned controller review. No verifier
+    # verdict or caller-provided acceptance flag is consumed by this circuit.
+    approved, consistent = replicated_words(KEY_WORDS + LIMBS + 4 * KEY_WORDS + EFFECT_WORDS)
+    checks.extend(consistent)
+    lookup = proposal[:KEY_WORDS]
+    late.append(same_key(approved[:KEY_WORDS], lookup))
+    late.append(same_key(approved[KEY_WORDS:KEY_WORDS + LIMBS],
+                           proposal[KEY_WORDS + LIMBS:KEY_WORDS + 2 * LIMBS]))
+    late.append(same_key(approved[KEY_WORDS + LIMBS:], header[0][16:]))
+    effect = header[0][EFFECT_START:]
+    late.extend(u32_range(word) for word in effect)
+    checks.append(1 - ring_equality(sum(effect), 0))
+    late.extend(u32_range(word) for word in header[0][16:16 + KEY_WORDS])
+    checks.append(1 - ring_equality(sum(header[0][16:16 + KEY_WORDS]), 0))
+    late.extend(u32_range(word) for word in lookup)
+    checks.append(1 - ring_equality(sum(lookup), 0))
+    claimed, requested, sent, change, fee = [
+        proposal[i:i + LIMBS] for i in range(KEY_WORDS, len(proposal), LIMBS)
+    ]
+    matches = []
+    for occupied, key, balance, consistent in state:
+        checks.extend(consistent)
+        checks.append(ring_equality(occupied, 0) + ring_equality(occupied, 1))
+        late.extend(u32_range(word) for word in key + balance)
+        # Reject both re-emission of the input and overwriting another note.
+        # Never reveal the matching row, its balance or the output role.
+        late.extend(1 - occupied * same_key(output, key) for output in outputs)
+        selected = occupied * same_key(lookup, key)
+
+        # Exactly one selected row; constrain it to the full four-limb claim.
+        late.append(1 - selected * (1 - same_key(balance, claimed)))
+        late.extend(1 - selected * earlier for earlier in matches)
+        matches.append(selected)
+    end.append(1 - all_true(1 - selected for selected in matches))
+
+    # With base B=2^32, sent+change+fee-claimed+2 = B*carry_out + (2-carry_in).
+    # Decompose all four deltas independently. Reject negative ring wrap, every
+    # middle bit, out-of-range carries and any disagreement across boundaries.
+    prev_lo, prev_hi = 0, 0
+    for i in range(LIMBS):
+        late.extend(u32_range(value[i]) for value in (claimed, requested, sent, change, fee))
+        checks.extend((
+            ring_equality(requested[i], sent[i]),
+            ring_equality(fee[i], FEE if i == 0 else 0),
+        ))
+        delta = (sent[i] + change[i] + fee[i] - claimed[i] + 2)
+        delta = scalar_bits(delta)
+        late.append(all_true(1 - b for b in delta[2:32] + delta[34:]))
+        # For the two bits (lo,hi) of a valid carry 0..2, the bits of 2-c
+        # are (lo,1-lo-hi). Both sides are bits when the carry check holds.
+        for bit, expected in ((delta[0], prev_lo), (delta[1], 1 - prev_lo - prev_hi)):
+            checks.append(1 - (bit - expected) * (bit - expected))
+        prev_lo, prev_hi = delta[32:34]
+        checks.append(1 - prev_lo * prev_hi)
+    checks.extend((1 - prev_lo, 1 - prev_hi, 1 - ring_equality(sum(sent), 0)))
+    valid = all_true(checks) * (all_true(late) * all_true(end))
+
+    return valid, header
+
+
+collect = True
+relation()
+assert tuple(map(len, (inputs, equalities, widths, deltas))) == (1792, 1363, 172, 4)
+if PACKED:
+    raw = sint.concat(equalities + widths + deltas)
+    x, y = raw.split_to_two_summands(64)
+
+    def separate(words):
+        assert len(words) == 64
+        return [sbits.bit_compose(w.bit_decompose()[:len(equalities)]) if not isinstance(w, int) else w
+                for w in words], [sbits.bit_compose(w.bit_decompose()[len(equalities):]) if not isinstance(w, int) else w
+                for w in words]
+
+    ex, wx = separate(x)
+    ey, wy = separate(y)
+    eq = tree_reduce(and_, (a ^ b for a, b in zip(ex, ey)))
+    width = _bitint.bit_adder(wx, wy)[:64]
+    fits = tree_reduce(and_, (~b for b in width[32:]))
+    packed = sbits.bit_compose(eq.bit_decompose() + fits.bit_decompose()[:len(widths)] +
+                                [bit for b in width for bit in b.bit_decompose()[len(widths):]])
+    values = sintbit.conv(packed)
+    collect = False
+    source = iter(inputs)
+    eqbits = iter(values[i] for i in range(len(equalities)))
+    rangebits = iter(values[len(equalities)+i] for i in range(len(widths)))
+    deltabits = iter([values[len(equalities)+len(widths)+j*LIMBS+i] for j in range(64)] for i in range(LIMBS))
+else:
+    eq = complement64(sint.concat(equalities))
+    width = BitDecSplit(sint.concat(widths), 64, 64)
+    fits = sintbit.conv(tree_reduce(and_, (~bit for bit in width[32:])))
+    delta = [sintbit.conv(bit) for bit in BitDecSplit(sint.concat(deltas), 64, 64)]
+    collect = False
+    source = iter(inputs)
+    eqbits = iter(eq[i] for i in range(len(equalities)))
+    rangebits = iter(fits[i] for i in range(len(widths)))
+    deltabits = iter([b[i] for b in delta] for i in range(LIMBS))
+valid, header = relation()
+for stream in (source, eqbits, rangebits, deltabits):
+    assert next(stream, None) is None
+print_ln('joint ' + ' '.join(['%s'] * 17),
+         *([valid.reveal()] + [word.reveal() for word in header[0][:16]]))
