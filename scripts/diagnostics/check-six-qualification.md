@@ -10,7 +10,7 @@ C 端调试版可执行文件、AOEM 运行库和参数的 SHA-256，调用只�
 
 EXE、DLL、PARAMS 用绝对路径。DIR 中仅读取 header.bin 与
 offline-only.nvnpay。read 对应离线首笔，read-respend 对应离线后续支出。
-先独立验签和验真，再核对 137 字节恢复封装。运行期间不允许其他进程改动
+独立验签验真与本地字节复核可以并行，全部完成后再复查文件。运行期间不允许其他进程改动
 验真器、依赖、参数或输入。脚本无组包、填写份额或启动网络功能。
 
 另有独立材料时可同时提供以下选项，缺一拒绝。
@@ -40,3 +40,28 @@ mobile-six-183 的 qualification.sha256 自身摘要为
 offline-vector-pair 的 read 与 respend/read 分别按相应模式验签验真通过，
 另有 16 项包级拒绝测试通过。将后续支出按首笔模式读取时拒绝。
 没有独立会话材料，字段核对未取得真实正例。未运行 MPC 或对接终局状态。
+
+
+## U32Q 的最小依赖与计时边界
+
+- 钱包 certified_k13::prepare_offline_payment 可在确认前准备整条票据路径、
+  控制器和费用。export_prepared 在两次签名及导出阶段重查认证头。
+  单票据三输出仅限定本套件，不截断其他路径。
+- 节点 review_uca32_export 从认证头读取当前资产控制器。底层
+  review_k13_uca32_authorizations 同时验证控制器签名及一次性签名。
+  Parent::review_statement 读取真实票据、未花费状态和输出空位。
+  当前节点封装丢弃返回的 96 字节声明，未接入独立份额分发。
+- Parent::rep4_qualification_pins 需要另行完成双签验真。rep4::bind
+  把完整交易包摘要、声明、会话及各席状态和支付摘要纳入 effect。
+  因此可预备本地状态，不能提前确定最终 effect 或跳过双签。
+  同一包导出后可让独立验真与只读字段检查并行，合流前不可交付结果。
+  本工具额外拒绝零代次、空白或重复的席位摘要。摘要不同不保证席位独立。
+- local_field_checks_ms 覆盖独立复算公开输入摘要、三个密文摘要、
+  一次性公钥引用及可选本席核对。joint_diagnostic_wall_ms 从输入快照
+  完成后计至合流及复读，包含子进程启动、初始化与八项负例，排除首次
+  文件读取和工具哈希校验。不可用作支付或 MPC 耗时。文件须保持只读，
+  前后复核无法保证期间没有短暂更改。
+- python -B scripts/diagnostics/test_six_wire.py DIR，其中 DIR 指向
+  mobile-six-183。11 份原始包字节复核通过，440 次字段替换拒绝。
+  单独重跑 pkl-0 的独立验签、证明验真及八项负例均通过。此次未提供
+  真实 U32Q 会话或受保护资料，未执行 MPC、状态写入或签发。
