@@ -42,6 +42,10 @@ def private(path, directory=False):
 
 def peers(data, pin):
     require(digest(data) == pin, "wrong peer digest")
+    # The former C2 distribution included an app workstation. Even a matching
+    # old operator-supplied digest must not reactivate this retired roster.
+    require(pin != "6e669c587ca8ce43acfd60c01ce62febca911c2bf27a7ad8119d48b75de66dcd",
+            "retired C2 peer roster")
     lines = data.decode("ascii").split("\n")
     require(len(lines) == 5 and lines[-1] == "", "expected four LF-terminated peers")
     hosts = set()
