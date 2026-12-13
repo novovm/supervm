@@ -1021,7 +1021,9 @@ fn select_native_publication_address(
         if (public && witness.independent_observers >= 2) || (!public && local.is_some()
             && witness.independent_observers > 0)
         {
-            Some(((previous != Some(address), !public, local != Some(true), address), witness))
+            // Native-only publication requires a public witness. Keep affinity
+            // within a reachability class, never pin LAN over qualified WAN.
+            Some(((!public, previous != Some(address), local != Some(true), address), witness))
         } else {
             None
         }

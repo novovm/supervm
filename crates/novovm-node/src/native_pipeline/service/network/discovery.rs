@@ -968,26 +968,27 @@ impl TlsPhase {
         let remote = channel.remote_identity_public_key();
         let trusted_seed = self.seed.is_some();
         let recovery = self.recovery.context("TLS directory recovery owner missing")?;
-        let mut targets = recovery.lookup_targets();
         if trusted_seed {
             ensure!(self.seed.as_deref() == Some(remote), "TLS directory differs from signed seed");
-        } else if let Exchange::RecoveryReader(keys) = &mut targets {
-            // An admitted business peer may answer only for its own pinned
-            // device. Never reveal other lookup keys or upload to a non-seed.
-            keys.retain(|(_, key)| key.as_slice() == remote);
-            ensure!(keys.len() == 1, "ambiguous TLS peer lookup");
         }
+        let publication = self.publication.filter(|_| trusted_seed);
+        let turn = recovery.tls_exchange(remote, trusted_seed, publication.is_some())?;
+        let publish = turn.is_none();
+        let targets = turn.unwrap_or_else(|| Exchange::RecoveryReader(Vec::new()));
         let (mut rpc, records) = begin_locator_exchange(
             stream, channel, identity, pins, &targets, Vec::new(), Some(deadline), &mark,
         ).await?;
         let active = || tokio::time::Instant::now() < deadline;
-        let hints = if active() && recovery.observe_enabled() && rpc.can_read_uca_locator_v2() {
+        let hints = if active()
+            && matches!(targets, Exchange::ObservationReader)
+            && rpc.can_read_uca_locator_v2()
+        {
             mark("observation sample");
             read_observation(&mut rpc, identity, pins, Some(deadline)).await?
         } else {
             LookupResult::default()
         };
-        if let Some((address, publication)) = self.publication.filter(|_| active() && trusted_seed) {
+        if let Some((address, publication)) = publication.filter(|_| active() && publish) {
             let ttl = publication.expires_at_ms.saturating_sub(wall_ms()?).min(30_000);
             if ttl > 0 && rpc.can_read_uca_locator_v2() {
                 mark("publish");
@@ -1103,7 +1104,7 @@ async fn begin_locator_exchange<'a, 'scope>(
         }
     }
     if let Exchange::RecoveryReader(targets) = exchange {
-        stage("UCA recovery lookup");
+        if !targets.is_empty() { stage("UCA recovery lookup"); }
         for &(address, ref key) in targets {
             if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) || !client.can_read_uca_locator_v2() {
                 break;

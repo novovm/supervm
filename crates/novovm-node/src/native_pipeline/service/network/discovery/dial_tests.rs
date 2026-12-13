@@ -35,7 +35,8 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
         "relay_identity_key_path": root.path().join("unused-injected-relay-identity"),
         "report_path": report_path,
         "report_interval_ms": 10,
-        "run_for_ms": 30_000,
+        // Cover sequential scenarios including intentional RPC expiry.
+        "run_for_ms": 120_000,
         "max_connections": 8,
         "max_sessions": 4,
     }))?;
