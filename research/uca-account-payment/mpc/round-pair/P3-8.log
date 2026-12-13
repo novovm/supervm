@@ -1,0 +1,7 @@
+ARITH_ONLY ready P3 case=valid start=1797182424 no_admission=true
+RESULT valid df5b6f6e6fb18aa61a5ec62a902cb023d12cc48f278ea72378ff299a913e61ed
+Spent 8.52429 seconds (0.828171 MB, 50 rounds, 0.0711652 CPU seconds, 8.47907 communication seconds) on the online phase and 4.67145 seconds (0.78896 MB, 30 rounds, 0.0713781 CPU seconds, 4.65348 communication seconds) on the preprocessing/offline phase.
+Time = 13.5637 seconds
+Data sent = 1.61713 MB in ~81 rounds (party 3 only)
+Global data sent = 11.2281 MB (all parties)
+ARITH_ONLY P3 case=valid bit=1 elapsed_s=27.700 signatures=0 admission=false

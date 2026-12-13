@@ -5,6 +5,7 @@ import fcntl
 import ipaddress
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
@@ -221,6 +222,9 @@ def execute(args):
         require(lines == [["joint", str(expected)] + public], "unexpected arithmetic output")
         print(f"RESULT {args.case} {digest(result.stdout.split(b'joint ')[-1].splitlines()[0])}", flush=True)
         for line in result.stderr.splitlines():
+            if "-v" in command and len(line) < 400 and re.fullmatch(
+                    rb"(?:Spent [0-9.e+-]+ seconds \([0-9.e+-]+ MB, [0-9]+ rounds, [0-9.e+-]+ CPU seconds, [0-9.e+-]+ communication seconds\) on the online phase and [0-9.e+-]+ seconds \([0-9.e+-]+ MB, [0-9]+ rounds, [0-9.e+-]+ CPU seconds, [0-9.e+-]+ communication seconds\) on the preprocessing/offline phase\.|Global data sent = [0-9.e+-]+ MB \(all parties\)|Time = [0-9.e+-]+ seconds) *", line):
+                print(line.decode("ascii"), flush=True)
             if line.startswith(b"Data sent = ") and len(line) < 150:
                 print(line.decode("ascii"),flush=True)
         print(f"ARITH_ONLY P{args.party} case={args.case} bit={expected} elapsed_s={elapsed:.3f} "

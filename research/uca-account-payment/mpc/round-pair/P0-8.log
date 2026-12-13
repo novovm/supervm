@@ -1,0 +1,7 @@
+ARITH_ONLY ready P0 case=valid start=1797182424 no_admission=true
+RESULT valid df5b6f6e6fb18aa61a5ec62a902cb023d12cc48f278ea72378ff299a913e61ed
+Spent 8.57839 seconds (1.63246 MB, 50 rounds, 0.0383161 CPU seconds, 8.56184 communication seconds) on the online phase and 4.67588 seconds (2.36448 MB, 30 rounds, 0.0384679 CPU seconds, 4.66959 communication seconds) on the preprocessing/offline phase.
+Time = 13.5738 seconds
+Data sent = 3.99694 MB in ~81 rounds (party 0 only)
+Global data sent = 11.2281 MB (all parties)
+ARITH_ONLY P0 case=valid bit=1 elapsed_s=27.735 signatures=0 admission=false
