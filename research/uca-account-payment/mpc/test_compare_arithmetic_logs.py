@@ -22,3 +22,22 @@ class Reports(unittest.TestCase):
                      (b"signatures=0", b"signatures=1"), (b"false", b"true")]:
             with self.assertRaises(ValueError):
                 compare([logs[0].replace(a, b)] + logs[1:], 100, 30)
+
+    def test_result_consistency_only(self):
+        def record(i):
+            rows = []
+            for j, name in enumerate(("valid", "excess", "mirror", "shift", "digest", "absent")):
+                rows.append(f"ARITH_ONLY ready P{i} case={name} start={100+40*j} no_admission=true")
+                if name == "absent":
+                    rows.append("ARITH_ONLY P3 deliberately absent admission=false" if i == 3 else
+                                f"ARITH_ONLY P{i} absent timeout no_result admission=false")
+                    break
+                rows.append(f"RESULT {name} {j:064x}")
+                rows.append(f"ARITH_ONLY P{i} case={name} bit={int(j==0)} elapsed_s=1.000 signatures=0 admission=false")
+            return "\n".join(rows).encode()
+        logs = list(map(record, range(4)))
+        self.assertEqual(compare(logs, 100, 40)["digest"], 1)
+        for before, after in [(b"valid 0", b"valid 1"), (b"bit=1", b"bit=0"),
+                              (b"no_result", b"result"), (b"start=100", b"start=110")]:
+            with self.assertRaises(ValueError):
+                compare([logs[0].replace(before, after)] + logs[1:], 100, 40)

@@ -12,13 +12,13 @@ import tempfile
 import time
 
 PINS = (
-    "cb880c031d78244240b31aa0af09a15f1e77b07f12e1daf200c7bd2d30ab6568",
-    "3b7aa6ca1296ae02dc56b13fd662060d14e9b045c69193f00d4c9c1a30890b48",
-    "daf1c149e9173829101ff29520cb6af3955bcf7b0add52855c9b5e468dbb0a1d",
-    "26d5d52b94b42ae5b439bdd01f5bb512acddad57f43fa945d501017a0322a581",
+    "ef178905b75596268862de6846d3d6f3f8ba1ea8466eb636a0357bb6e1718b64",
+    "2da07a69b947eb5c73d43aec10ef707d3220a3c8d8aec4bc47500dbea0568ede",
+    "6f5181d984fea578299cfc780c67d486fea3b82648e94ab896e47107166e3bf0",
+    "66865eef5195d6a56c03e9289f0aea8c8b87602647bb657af83fdb1550d7ee2b",
 )
 ARTIFACTS = "b9d92acb12f30f6315a2512c8119c49651f91fa32ddef16b9817b394fd70c6eb"
-CASES = ("valid", "excess", "mirror", "shift")
+CASES = ("valid", "excess", "mirror", "shift", "digest", "absent")
 PORTS = (49080, 49081, 15402, 49083)
 PRIVATE = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
@@ -145,13 +145,36 @@ def execute(args):
         package(common)
         require(abs(time.time() - args.start) <= 5, "missed lab window")
         start = time.monotonic()
-        result = subprocess.run([exe, str(args.party), "hidden_query_joint", "-ip", "peers.txt",
+        if args.case == "absent" and args.party == 3:
+            print("ARITH_ONLY P3 deliberately absent admission=false", flush=True)
+            return
+        try:
+            result = subprocess.run([exe, str(args.party), "hidden_query_joint", "-ip", "peers.txt",
                                  "-m", "empty", "-OF", "."], cwd=folder, stdin=subprocess.DEVNULL,
-                                env={}, capture_output=True, timeout=args.timeout, check=True)
+                                env={}, capture_output=True, timeout=args.timeout, check=False)
+        except subprocess.TimeoutExpired:
+            if args.case != "absent":
+                raise
+            print(f"ARITH_ONLY P{args.party} absent timeout no_result admission=false", flush=True)
+            return
+        if args.case == "absent":
+            require(result.returncode != 0 and b"joint " not in result.stdout, "unexpected quorum")
+            print(f"ARITH_ONLY P{args.party} absent aborted rc={result.returncode} admission=false", flush=True)
+            return
+        if result.returncode:
+            print(f"player failed rc={result.returncode} stderr_digest={digest(result.stderr)}", flush=True)
+            raise ValueError("player failed")
         elapsed = time.monotonic() - start
         lines = [line.split() for line in result.stdout.decode().splitlines() if line.startswith("joint ")]
         expected = int(args.case == "valid")
-        require(lines == [["joint", str(expected)] + text.split()[:16]], "unexpected arithmetic output")
+        public = text.split()[:16]
+        if args.case == "digest" and args.party == 2:
+            public[0] = str(int(public[0]) ^ 1)
+        require(lines == [["joint", str(expected)] + public], "unexpected arithmetic output")
+        print(f"RESULT {args.case} {digest(result.stdout.split(b'joint ')[-1].splitlines()[0])}", flush=True)
+        for line in result.stderr.splitlines():
+            if line.startswith(b"Data sent = ") and len(line) < 150:
+                print(line.decode("ascii"),flush=True)
         print(f"ARITH_ONLY P{args.party} case={args.case} bit={expected} elapsed_s={elapsed:.3f} "
               "signatures=0 admission=false")
 

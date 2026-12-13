@@ -7,6 +7,8 @@ import re
 def compare(logs, start, interval):
     if len(logs) != 4 or start <= 0 or interval < 30:
         raise ValueError("expected four ordered logs and an explicit experiment window")
+    if any(b"RESULT " in raw for raw in logs):
+        return compare_c4(logs, start, interval)
     maxima = {}
     for seat, raw in enumerate(logs):
         lines = raw.decode("ascii").splitlines()
@@ -24,6 +26,40 @@ def compare(logs, start, interval):
             if not 0 < duration <= min(120, interval - 10):
                 raise ValueError("elapsed time outside window")
             maxima[case] = max(maxima.get(case, 0), duration)
+    return maxima
+
+
+def compare_c4(logs, start, interval):
+    hashes = {}
+    maxima = {}
+    for seat, raw in enumerate(logs):
+        lines = iter(raw.decode("ascii").splitlines())
+        for i, case in enumerate(("valid", "excess", "mirror", "shift", "digest", "absent")):
+            prefix = f"ARITH_ONLY ready P{seat} case={case} start={start+i*interval} no_admission=true"
+            if next(lines, None) != prefix:
+                raise ValueError("incorrect seat, case or schedule")
+            if case == "absent":
+                expected = ("ARITH_ONLY P3 deliberately absent admission=false" if seat == 3 else
+                            rf"ARITH_ONLY P{seat} absent (timeout no_result|aborted rc=-?[1-9][0-9]*) admission=false")
+                if not re.fullmatch(expected, next(lines, "")):
+                    raise ValueError("missing absence record")
+                break
+            match = re.fullmatch(rf"RESULT {case} ([a-f0-9]{{64}})", next(lines, ""))
+            if not match or hashes.setdefault(case, match[1]) != match[1]:
+                raise ValueError("inconsistent public result")
+            line = next(lines, "")
+            if line.startswith("Data sent = "):
+                line = next(lines, "")
+            pattern = (rf"ARITH_ONLY P{seat} case={case} bit={int(i==0)} "
+                       r"elapsed_s=([0-9]+[.][0-9]{3}) signatures=0 admission=false")
+            match = re.fullmatch(pattern, line)
+            if not match or not 0 < float(match[1]) <= min(120, interval - 10):
+                raise ValueError("unexpected arithmetic result")
+            maxima[case] = max(float(match[1]), maxima.get(case, 0))
+        if next(lines, None) is not None:
+            raise ValueError("trailing data")
+    if len(set(hashes.values())) != 5:
+        raise ValueError("reused result")
     return maxima
 
 

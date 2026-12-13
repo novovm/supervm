@@ -22,7 +22,7 @@ def vectors():
         old = [(node/"state.shares").read_bytes() for node in nodes]
     batch = secrets.token_bytes(32)
     seats = [dict(party=i, arithmetic_only=batch.hex(), cases={}) for i in range(4)]
-    for case in ("valid", "excess", "mirror", "shift"):
+    for case in ("valid", "excess", "mirror", "shift", "digest", "absent"):
         word_bytes = hashlib.sha512(b"NOV/isolated/arithmetic-vector-only/" + batch + case.encode()).digest()
         prefix = [int.from_bytes(word_bytes[j:j+4], "big") for j in range(0, 64, 4)]
         tail = [secrets.randbits(32) for _ in range(48)]
@@ -40,7 +40,10 @@ def vectors():
                 for idx, delta in [(12, 1), (16, 1), (20, -1)]:
                     candidate[idx] = (candidate[idx] + delta) % (1 << 64)
                 mirror[8] = (mirror[8] + 1) % (1 << 64)
-            fields = [signed_words(prefix + tail), old[i], signed_words(candidate), signed_words(mirror)]
+            local_prefix = prefix.copy()
+            if case == "digest" and i == 2:
+                local_prefix[0] ^= 1
+            fields = [signed_words(local_prefix + tail), old[i], signed_words(candidate), signed_words(mirror)]
             words = b" ".join(fields).decode()
             if len(words.split()) != 448:
                 raise RuntimeError("vector layout changed")
