@@ -97,7 +97,7 @@ def execute(home, name, lines, expected):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--compare", choices=("apfl_carry", "apfl_cmp3", "apfl_cmp4"),
+    parser.add_argument("--compare", choices=("apfl_carry", "apfl_cmp3", "apfl_cmp4", "apfl_bin"),
                         default="apfl_carry")
     parser.add_argument("--extra-bits", action="store_true")
     args = parser.parse_args()
@@ -111,6 +111,8 @@ def main():
     if args.extra_bits:
         cases.extend(["upper_%d" % i for i in range(64)])
     programs = ("hidden_query_joint", args.compare) if args.compare == "apfl_carry" else ("apfl_carry", args.compare)
+    if args.compare == "apfl_bin":
+        programs = ("apfl_cmp4", args.compare)
     for i, case in enumerate(cases):
         if case in ("valid", "excess", "mirror", "shift"):
             lines = [party["cases"][case] for party in vectors()]

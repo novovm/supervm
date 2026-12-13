@@ -54,3 +54,11 @@ MP-SPDZ 0.4.4 的 Compiler/types.py 中 split_to_two_summands 调用 split_to_n_
 |全体发送 MB|11.2281|0.488224|0.485166|
 
 apfl_cmp4 对照组前六对正常向量四进程墙钟中位数从 130.312 ms 降至 44.213 ms，P0 在线从 22.151 ms 降至 9.164 ms。apfl_cmp3 另一窗口的对应墙钟为 224.031 ms 与 76.770 ms。两窗口负载不同，不得据此跨窗口推断相对速度。主收益来自减少转换和流量。外部网络延迟受在线轮影响，四机收益必须另测。脱敏 compare3.log SHA-256 为 ee4939a256d35217c631d3dd2a480557b03c59599af7ed6f56f2f00bd3f90232，compare4.log 为 4b999b3012eea40de88e31f76e68bfcddd213c4bc366e1ca80c4ce04129d021e。
+
+## 独立候选 apfl_bin
+
+以固定 cmp4 模板的同一批算术输入和完整秘密拆分为起点。去掉 1791 个谓词位转回算术域的 daBit 转换，保留所有 64 位比较、范围和进位检查。非布尔 occupied 对 0 和 1 的等值均为假，整体拒绝。合法时以等于 1 的位代替占用乘数。进位两位同时为 1 时仍拒绝，其余情况下 1-lo-hi 等于 1 XOR lo XOR hi。两布尔位差的平方等于其 XOR，其余布尔乘积和补位分别为 AND 和 XOR 1。断言最终判定位宽为 1，在打开前和打印前强制 check_point，打印格式不变。编译报告的 8 bit opens 是 GC/instructions.py 的 reveal.add_usage 按每个 64 位寄存器 8 单位取整，实际只请求公开一个判定位和原有 16 个公开头字。
+
+仍用上述独立编译目录，python3 -B <本目录>/apfl_bin.py Programs/Source 后 PYTHONHASHSEED=0 python3 -B compile.py -E rep4-ring -R 64 apfl_bin，按 apfl_bin.sha256 核对播放器、字节码和排程。探索阶段未加检查点的草版编译曾崩溃，并一次报 trans 参数错误，原因未定位。最终带检查点的版本两处独立编译结果逐字节吻合。使用全新一次性测试 TLS 和 unshare -Urn -- python3 -B <本目录>/test_apfl_carry.py --compare apfl_bin --extra-bits 对比 apfl_cmp4，85 对四进程回环全部匹配预期，9 正 76 负。脱敏日志 bin-checked.log SHA-256 f4e5f40398287d5ae68af75c5fa66e6831f8419c162154357ce18a84e362535c。
+
+P0 在线 49→38 轮，全体发送 0.485166→0.278872 MB，编译 VM 40→33 轮，最终不需 daBit。前六对正常向量 P0 在线中位数 11.369→9.387 ms，四进程启动至退出中位数 52.025→46.569 ms，候选墙钟 4/6 更短。此处仍只测固定四方算术向量和单席输入篡改，未测主动篡改二进制协议实现、独立多机、真实票据认证或资产提交。仍依赖 Rep4 主动协议最多一方恶意等前提，拒绝任何进程异常，未改变正式准入。
