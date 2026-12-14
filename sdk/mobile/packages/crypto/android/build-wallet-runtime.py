@@ -56,7 +56,7 @@ def build(args):
                CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=str(cc),
                CC_aarch64_linux_android=str(cc), CXX_aarch64_linux_android=str(cxx),
                AR_aarch64_linux_android=str(args.ndk_bin / ar))
-    cache = (Path("D:/novovm-build-cache") if os.name == "nt" and Path("D:/WEB3_AI").is_dir()
+    cache = (Path("D:/DevCache/NOVOVM/cargo") if os.name == "nt" and Path("D:/WEB3_AI").is_dir()
              else Path.home() / ".cache" / "novovm") / "crypto-wallet-android-arm64"
     env.update(CARGO_TARGET_DIR=str(cache), CARGO_BUILD_BUILD_DIR=str(cache))
     command = ["cargo", "build", "--target-dir", str(cache), "--locked", "--release", "--target", "aarch64-linux-android",

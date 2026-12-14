@@ -43,7 +43,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Fixed source export failed' }
 & tar -xf $SourceOverlay -C $source 2>&1 | Tee-Object -FilePath (Join-Path $OutputRoot 'overlay-extract.log')
 if ($LASTEXITCODE -ne 0) { throw 'Fixed overlay extraction failed' }
 Copy-Item -LiteralPath $QualifiedLock -Destination (Join-Path $source 'Cargo.lock')
-$cache = if (Test-Path 'D:/WEB3_AI/SUPERVM') { 'D:/novovm-build-cache/aoem-android-original-mldsa' } else { Join-Path $AoemRepository 'target/android-original-mldsa' }
+$cache = if (Test-Path 'D:/WEB3_AI/SUPERVM') { 'D:/DevCache/NOVOVM/cargo/aoem-android-original-mldsa' } else { Join-Path $AoemRepository 'target/android-original-mldsa' }
 $environment = @{
     CARGO_TARGET_DIR = $cache
     CARGO_BUILD_BUILD_DIR = $cache

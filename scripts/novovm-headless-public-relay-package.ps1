@@ -11,7 +11,7 @@ $ErrorActionPreference = "Stop"
 $repo = Resolve-Path (Join-Path $PSScriptRoot "..")
 Push-Location $repo
 try {
-  $cache=if(Test-Path 'D:/WEB3_AI/SUPERVM'){'D:/novovm-build-cache/headless-relay'}else{Join-Path $repo 'target/headless-relay'}
+  $cache=if(Test-Path 'D:/WEB3_AI/SUPERVM'){'D:/DevCache/NOVOVM/cargo/headless-relay'}else{Join-Path $repo 'target/headless-relay'}
   $profile=if($Release){'release'}else{'debug'}
   $saved=$env:CARGO_BUILD_BUILD_DIR
   try {

@@ -166,7 +166,22 @@ if ($Action -ne 'Keys') {
 }
 
 if (-not $Role) { throw 'Select an isolated validator slot' }
-$base = Join-Path $env:LOCALAPPDATA 'NOVOVM-Isolated-Catchup'
+Confirm-Domain
+# Keep sealed identities under the user's private profile. Resume legacy runs in place.
+$legacyBase = Join-Path $env:LOCALAPPDATA 'NOVOVM-Isolated-Catchup'
+$base = Join-Path $env:LOCALAPPDATA 'NOVOVM\tests\isolated-catchup'
+if (Test-Path -LiteralPath (Join-Path $legacyBase $RunId)) {
+    if (Test-Path -LiteralPath (Join-Path $base $RunId)) { throw 'Ambiguous validator run' }
+    Confirm-Directory $legacyBase
+    $base = $legacyBase
+} else {
+    foreach ($parent in @((Join-Path $env:LOCALAPPDATA 'NOVOVM'), (Split-Path $base))) {
+        if ($Action -eq 'Keys' -and !(Test-Path -LiteralPath $parent)) {
+            $null = New-Item -ItemType Directory -Path $parent
+        }
+        Confirm-Directory $parent
+    }
+}
 $root = Join-Path $base $RunId
 $slotPath = Join-Path $root $Role
 if ($Action -eq 'Keys') {

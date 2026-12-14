@@ -372,7 +372,7 @@ try {
   $platform = if ($windowsPackage) { 'windows' } else { 'linux' }
   if (!$priorTarget -and $env:OS -eq 'Windows_NT' -and (Test-Path 'D:/WEB3_AI/SUPERVM')) {
     $variant = if ($WindowsAcodeClientOnly) { 'acode' } else { 'standard' }
-    $env:CARGO_TARGET_DIR="D:/novovm-build-cache/product-$Target-$variant"
+    $env:CARGO_TARGET_DIR="D:/DevCache/NOVOVM/cargo/product-$Target-$variant"
     $env:CARGO_BUILD_BUILD_DIR=$env:CARGO_TARGET_DIR
   }
   $platformId = "$platform-x86_64"
