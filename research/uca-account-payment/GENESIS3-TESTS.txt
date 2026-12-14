@@ -623,3 +623,72 @@ Error: missing NOVOVM_PRIVACY_QUALIFICATION_AOEM for CUDA qualification
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1890 filtered out; finished in 0.00s
 g3-p3-lib2 raw local log SHA256 fa477109478c8167932936da0e5373e224da28725ba6d9ffdf7c12baa5e43ae7
     Finished `test` profile [unoptimized] target(s) in 21.92s
+
+Genesis III offline candidate 7c06dbd7 + 40f183e8, AOEM bced3b0d. No issuance or deployment.
+AOEM crates/optional/zkvm-executor: cargo test --release --locked --offline --features genesis-pair-qualification --lib genesis_pair -- --nocapture
+cargo build --release --locked --offline --features genesis-pair-qualification --example genesis_pair_qualification
+NOV_H0_TEST_DLL=D:/nov-b2-minimal-target/release/examples/genesis_pair_qualification.dll
+NOV_H0_TEST_SHA256=DF3A5635AFDEC8F9AAEE6AA7CD3FFB543E63E6791388E7D8A279D723DA70EF47
+Same ML-DSA runtime as Phase 3. Candidate-only opt-in DLL. No production key handling.
+cargo test --locked -p novovm-node --lib --features genesis-pair-qualification -- genesis3_ --include-ignored --nocapture
+NOV_H0_PUBLIC_OUT=D:/Temp/g3-bind-33dec1e7-44b1-46d9-9e08-a3be85a38cbc.bin (create new, never overwrite)
+Separate verify_h0_pair.py process with these DLL and reviewed statement hashes accepted 603-byte statement + 27968-byte proof. Local binding vector only.
+Public fields in order: chain u64be, genesis32, asset 1, total u128be, root32, declaration32, ordered founder then treasury (ownerRef32, SHA256(NVVK)32, note32, NVNREC01 ciphertext137, epoch u64be).
+AOEM tamper cases: chain, total, asset, swap, claim, owner, commitment, ciphertext, epoch, root, declaration, duplicate, trailing bytes and proof alteration.
+Same 140 selection as Phase 3, CUDA fixture still excluded. No exception to let old writes pass. Two obsolete RPC balance queue tests removed with queue, outside selection.
+rustc 1.100.1 intermittent ICE and access violation observed before successful build retries, cause unresolved.
+g3pair.log
+    Finished `release` profile [optimized] target(s) in 16.46s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 66 filtered out; finished in 2.95s
+g3-p4-protocol.log
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.73s
+test result: ok. 133 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+g3-wallet.log
+    Finished `test` profile [unoptimized] target(s) in 6.82s
+test offline_k13::reject_pre_uca32_packages ... ignored, requires the frozen pre-UCA32 NOVOCHAT archives
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+g3-iroh.log
+    Finished `dev` profile [unoptimized] target(s) in 15.97s
+g3-pair-one.log
+    Finished `test` profile [unoptimized] target(s) in 49.80s
+test native_pipeline::service::config::tests::genesis3_unknown_protocol_cannot_use_direct_allocations ... ok
+test native_pipeline::execution::plan::tests::genesis3_private_plan_blocks_legacy_access_and_partial_effects ... ok
+test native_pipeline::business::nov_privacy::note_state::private_economy::tests::genesis3_issuance_rejects_mixed_parent_and_writes ... ok
+test native_pipeline::business::nov_privacy::note_state::private_allocations::genesis3_tests::genesis3_signed_pair_and_founder ... ok
+H0 binding only: public_sha256=1D210A6D776B9D631C6677D0B77D2D60D2B7C257F50963E7391DD4E890B03AA7 proof_sha256=3CD8A1AD23691767B2B32C2CA9AA0692F8B29593F57E4E18E9F57C9EEC674374
+test native_pipeline::business::nov_privacy::note_state::private_allocations::genesis3_tests::genesis3_public_pair_proof ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1885 filtered out; finished in 6.49s
+g3-p2-full.log
+    Finished `test` profile [unoptimized] target(s) in 45.03s
+test native_pipeline::business::nov_privacy::note_state::private_economy::tests::genesis3_issuance_rejects_mixed_parent_and_writes ... ok
+test native_pipeline::business::nov_transfer_batch::body_tests::compiler_owns_original_policy_and_signed_bytes_and_is_send ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::body_bind_and_compatibility_compile_match_original_plan_and_complete_effects ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::valid_context_fields_are_late_bound_but_all_change_the_commitment ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::each_parent_requires_new_exact_capture_and_nonce_is_not_preapproved ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::unsupported_signed_assets_and_wrong_local_policies_do_not_prepare_or_bind ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::plan_budget_boundaries_match_canonical_constructor_without_relaxation ... FAILED
+test native_pipeline::business::uca_registration::paid_enrollment::tests::funded_sponsor_and_scanned_voucher_debit_once_after_reward_cutoff ... FAILED
+test native_pipeline::execution::plan::tests::genesis3_private_plan_blocks_legacy_access_and_partial_effects ... ok
+test native_pipeline::service::config::tests::genesis3_unknown_protocol_cannot_use_direct_allocations ... ok
+test native_pipeline::service::config::tests::economic_genesis_requires_two_equal_allocations_and_binds_their_roles ... FAILED
+test native_pipeline::service::config::tests::genesis_commits_transport_binding_and_rejects_same_key_or_partial_mapping ... FAILED
+test native_pipeline::service::config::tests::genesis_derivation_binds_economics_validator_weights_and_protocol ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::native_body_capture_matches_original_compiler_for_each_exact_parent ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::native_apfl_views_match_raw_execution_failures_fees_nonce_and_proof_input ... FAILED
+test native_pipeline::business::nov_transfer_batch::uca_effects_tests::actual_mldsa_capture_uca_cpu_atomic_effects ... FAILED
+test native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_mldsa_controller_cpu_atomic_effects ... FAILED
+test native_pipeline::service::config::uca_genesis::application_tests::actual_application_initialization_requires_fresh_approvals_and_all_three_pins ... FAILED
+test native_pipeline::service::config::uca_genesis::tests::economic_genesis_authenticates_the_only_founder_without_activating_a_uca ... FAILED
+test native_pipeline::service::config::uca_genesis::tests::actual_65_account_initialization_requires_independent_approvals ... FAILED
+test native_pipeline::service::config::uca_startup_tests::actual_uca_startup_three_pins_reopen_and_legacy_asset_rejection ... FAILED
+test native_pipeline::service::config::uca_startup_tests::actual_uca_startup_protected_windows_keys_and_cold_reopen ... FAILED
+test native_pipeline::service::config::tests::real_resident_startup_reopen_preserves_genesis_and_refuses_recreate ... FAILED
+test native_pipeline::business::nov_privacy::note_state::private_allocations::genesis3_tests::genesis3_signed_pair_and_founder ... ok
+test native_pipeline::business::nov_transfer_batch::uca_effects_tests::actual_mldsa_capture_uca_cpu_integer_atomic_effect_equivalence ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::resident_complete_plan_windows_diagnostics_and_capacity_edges ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::resident_integer_matches_cpu_complete_effects_and_global_fee_dependency_repair ... FAILED
+test native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_proportional_controller_fee_cpu_integer_and_replay ... FAILED
+test native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_mldsa_controller_cpu_integer_atomic_effect_equivalence ... FAILED
+test result: FAILED. 115 passed; 25 failed; 0 ignored; 0 measured; 1749 filtered out; finished in 9.99s
+25 failures: 15 retired batch plan, 5 retired UCA genesis, 4 retired allocation construction, 1 retired sponsored debit. Not a passing regression.
