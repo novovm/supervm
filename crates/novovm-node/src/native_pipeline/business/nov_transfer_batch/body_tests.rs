@@ -547,6 +547,9 @@ fn signed_fields_cannot_be_replaced_before_independent_preparation() {
 
 #[test]
 fn private_policy_mismatch_and_foreign_asset_wire_cannot_bind() -> Result<()> {
+    let retired = body(&[signed(21, 0)]);
+    assert!(retired.requests.is_empty() && retired.declarations.is_empty());
+    assert!(retired.bind(context(empty_root())).is_err());
     for (ctx, raw) in private_packets()? {
         let plan = private_plan(ctx, &raw)?;
         assert_eq!(plan.context(), &ctx);

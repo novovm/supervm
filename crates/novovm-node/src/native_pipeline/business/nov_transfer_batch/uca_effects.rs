@@ -352,8 +352,7 @@ impl NovTransferBody {
                     .entry(d.key.clone())
                     .or_insert_with(|| d.clone());
             }
-            // Only explicitly delegated spending consumes a grant. Controller
-            // payment uses the same balance, nonce and fee effects without one.
+            // Only explicitly delegated spending consumes a grant.
             if i.uses_grant() {
                 for d in uca_spend_state::grant_write_declarations(i)? {
                     declarations.insert(d.key.clone(), d);
@@ -377,16 +376,12 @@ impl NovTransferBody {
                     }
                 }
             }
-            for key in [
-                balance_key(payer),
-                balance_key(recipient),
-                nonce_key(&i.nonce_identity()?),
-            ] {
-                declarations
-                    .get_mut(&key)
-                    .context("economic key not declared")?
-                    .may_put = true;
-            }
+            // Legacy balance reads already make this profile ineligible for
+            // candidate binding. Never grant a write to either balance leaf.
+            declarations
+                .get_mut(&nonce_key(&i.nonce_identity()?))
+                .context("nonce key not declared")?
+                .may_put = true;
             accesses.push(access);
             ensure!(
                 declarations.len() <= plan_budget.access_keys

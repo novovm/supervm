@@ -7,7 +7,7 @@ use crate::native_pipeline::ingress::batch::BatchSource;
 use crate::native_pipeline::state::frontier::StateReadSeed;
 
 pub(super) enum BodyInput {
-    Reference(SignatureCheckedBatch),
+    Retired,
     Uca {
         source: BatchSource,
         metadata: Box<uca_effects::UcaMetadata>,
@@ -21,9 +21,7 @@ impl BodyInput {
         budget: PlanBudget,
     ) -> Result<PlanInput> {
         Ok(match self {
-            Self::Reference(batch) => {
-                PlanInput::Reference(batch.bind(context, declarations, budget)?)
-            }
+            Self::Retired => anyhow::bail!("retired NOV transfer cannot bind state"),
             Self::Uca { source, metadata } => {
                 metadata.check_domain(&context)?;
                 PlanInput::Uca {
