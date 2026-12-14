@@ -13,17 +13,22 @@ pub fn verify_binding(
     verifier: &aoem_bindings::genesis_pair::Qualification,
     domain: &Domain,
     controller: &AssetAccountAuthorityV2,
+    approval: NodeHash,
     grants: [(NodeHash, u64); 2],
     public: &[u8; 603],
     proof: &[u8; 27968],
 ) -> Result<NodeHash> {
-    Ok(verified_update(verifier, domain, controller, grants, public, proof)?.root())
+    Ok(verified_update(
+        verifier, domain, controller, approval, grants, public, proof,
+    )?
+    .root())
 }
 
 pub(crate) fn verified_update(
     verifier: &aoem_bindings::genesis_pair::Qualification,
     domain: &Domain,
     controller: &AssetAccountAuthorityV2,
+    approval: NodeHash,
     grants: [(NodeHash, u64); 2],
     public: &[u8; 603],
     proof: &[u8; 27968],
@@ -65,19 +70,20 @@ pub(crate) fn verified_update(
     check_pair(&pair)?;
     let outputs = pair.each_ref().map(|item| item.output);
     let mut nodes = Nodes(BTreeMap::new());
-    let (preview, update) = domain.plan_with_controller(
+    let (preview, update) = domain.plan_with_binding(
         &nodes,
         empty_root(),
         0,
         Issue::Genesis(pair),
         Some(controller),
+        Some(EnrollmentRecords::genesis(approval)),
     )?;
     ensure!(
         public[57..89] == preview.proposed_root && public[89..121] == preview.statement,
         "H0 root or statement mismatch"
     );
     nodes.0.extend(update.nodes().clone());
-    verify_initial_root(domain, controller, &preview, &nodes, &outputs)?;
+    verify_initial_root(domain, controller, approval, &preview, &nodes, &outputs)?;
     ensure!(verifier.verify(public, proof)?, "H0 binding proof rejected");
     Ok(update)
 }

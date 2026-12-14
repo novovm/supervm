@@ -101,7 +101,7 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
                     == business::origin_batch::enrollment_receipt(
                         context,
                         Sha256::digest(&raw).into(),
-                        Sha256::digest(transcript).into(),
+                        Sha256::digest(&transcript).into(),
                         signed.intent.device_scope.grant_id()?,
                         origin
                     ),
@@ -112,7 +112,10 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
                 business::supports_phone_recovery(context),
             )?);
             if founder {
-                expected.extend(business::origin_batch::founder_declarations(context));
+                let (signed, binding) = payment.as_ref().context("missing founder enrollment")?;
+                expected.extend(business::origin_batch::founder_declarations(
+                    context, binding, signed.treasury_account, Sha256::digest(&transcript).into(),
+                )?);
             }
             if let Some((payment, binding)) = payment.filter(|_| paid) {
                 expected.extend(business::paid_enrollment::declarations(context, &payment, &binding, origin)?);
@@ -157,7 +160,7 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
             context.height,
         )?;
         ensure!(
-            *actual == business::origin_batch::receipt(Sha256::digest(transcript).into(), origin),
+            *actual == business::origin_batch::receipt(Sha256::digest(&transcript).into(), origin),
             "receipt does not bind the original authorization position and command"
         );
         expected.extend(business::origin_batch::row_declarations(

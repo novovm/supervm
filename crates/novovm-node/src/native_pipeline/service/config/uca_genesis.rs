@@ -366,11 +366,15 @@ impl UcaInitializationConfigV2 {
             let signing_domain = manifest.verify_allocation_approvals(
                 self.version, runtime, self.expected_signing_domain, &self.approvals,
             )?;
-            let (domain, controller, _, _) = AllocationReview::initial_roles(&manifest, signing_domain)?;
+            let (domain, controller, founder, _) = AllocationReview::initial_roles(&manifest, signing_domain)?;
+            let device = manifest.founder_transport_public_key()?.context("missing H0 device")?;
+            let approval = crate::native_pipeline::business::nov_privacy::note_state::private_economy::founder::approval(
+                &domain, &founder, device,
+            )?;
             let public: &[u8; 603] = pair.public.as_slice().try_into()?;
             let state = public_pair::verified_update(
                 &aoem_bindings::genesis_pair::Qualification::load()?,
-                &domain, &controller, pair.grants, public, pair.proof.as_slice().try_into()?,
+                &domain, &controller, approval, pair.grants, public, pair.proof.as_slice().try_into()?,
             )?;
             VerifiedUcaGenesisV2 {
                 signing_domain,

@@ -8,8 +8,11 @@ use crate::native_pipeline::business::{
     uca_registration_origin::{verify_origin_claim, RegistrationOriginTrust, VerifiedOriginClaim},
 };
 use crate::native_pipeline::service::config::uca_genesis::{
-    GenesisFounderAuthorityV1, GenesisFounderAuthorityV14,
+    GenesisFounderAuthorityV1,
 };
+use crate::native_pipeline::business::nov_privacy::note_state::private_economy::{founder as h1, Domain};
+use novovm_protocol::private_nov::private_nov_owner_reference;
+use novovm_protocol::native_economics::FOUNDER_UCA_ORIGIN;
 use anyhow::Context;
 use novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1;
 use novovm_protocol::uca_enrollment::{
@@ -17,8 +20,7 @@ use novovm_protocol::uca_enrollment::{
 };
 use novovm_protocol::{
     native_economics::{
-        founder_genesis_enrollment_amounts, is_economic_enrollment, FounderReceivingRecordV1,
-        NativeEconomicStateV1, SignedEconomicEnrollmentV1, FOUNDER_UCA_ORIGIN,
+        is_economic_enrollment, EnrollmentAccountIntent, SignedEconomicEnrollmentV1,
     },
     native_query::{AccountId, IdentityStatusV1},
     uca_application::{ApplicationGrantSelectorV1, APPLICATION_GRANT_NO_EXPIRY},
@@ -29,7 +31,9 @@ use std::collections::BTreeSet;
 /// 33 original identity pages, one old-number guard and two origin keys.
 pub(crate) const ORIGIN_REGISTRATION_ROW_KEYS: usize = 36;
 pub(crate) const FIRST_ENROLLMENT_ROW_KEYS: usize = ORIGIN_REGISTRATION_ROW_KEYS + 2;
-pub(crate) const FOUNDER_ENROLLMENT_ROW_KEYS: usize = FIRST_ENROLLMENT_ROW_KEYS + 2 + 3;
+// V14 also captures the second grant, phone recovery index, H0 pin,
+// private supply and the two replay markers. Include the phone key in RPC budgets.
+pub(crate) const FOUNDER_ENROLLMENT_ROW_KEYS: usize = FIRST_ENROLLMENT_ROW_KEYS + 2 + 1 + 4;
 pub(crate) const ECONOMIC_ENROLLMENT_ROW_KEYS: usize = FIRST_ENROLLMENT_ROW_KEYS + 4;
 
 pub(crate) struct OriginPlan {
@@ -162,7 +166,7 @@ impl OriginPlan {
                             ) && signed.intent.expires_at_height == APPLICATION_GRANT_NO_EXPIRY,
                         "founder initialization requires a perpetual self-authorized NOVONET device"
                     );
-                    access.extend(founder_declarations(&context));
+
                 }
                 let proof = if let Some((envelope, _)) = &payment {
                     owner.verify_paid_first_enrollment(
@@ -183,6 +187,9 @@ impl OriginPlan {
                     supports_phone_recovery(&context),
                 )?);
                 let paid = if let Some((signed, binding)) = payment {
+                    if founder {
+                        access.extend(founder_declarations(&context, &binding, signed.treasury_account, proof.intent_digest())?);
+                    }
                     if paid {
                         access.extend(paid_enrollment::declarations(&context, &signed, &binding, origin)?);
                     }
@@ -260,27 +267,35 @@ impl OriginPlan {
     }
 }
 
-pub(crate) fn founder_declarations(context: &BatchContext) -> [DeclaredAccess; 3] {
-    [
-        DeclaredAccess {
-            key: GenesisFounderAuthorityV1::STATE_KEY.to_vec(),
-            may_put: false,
-            may_delete: false,
-        },
-        DeclaredAccess {
-            key: FounderReceivingRecordV1::state_key(
-                context.chain_id,
-                &context.genesis_config_commitment,
-            ),
-            may_put: true,
-            may_delete: false,
-        },
-        DeclaredAccess {
-            key: NativeEconomicStateV1::STATE_KEY.to_vec(),
-            may_put: false,
-            may_delete: false,
-        },
-    ]
+fn founder_domain(
+    context: &BatchContext,
+    binding: &EnrollmentAccountIntent,
+    treasury: AccountId,
+) -> Result<Domain> {
+    let owner = binding.founder_asset_account.context("missing founder account")?;
+    ensure!(supports_phone_recovery(context) && context.height == 1
+        && binding.chain_id == context.chain_id && binding.genesis == context.genesis_config_commitment
+        && matches!(owner, AccountId::Bytes32(_)) && matches!(treasury, AccountId::Bytes32(_))
+        && owner == binding.receiving_account()? && owner != treasury,
+        "invalid private founder domain or asset roles");
+    Ok(Domain {
+        chain: context.chain_id,
+        signing_domain: context.genesis_config_commitment,
+        founder_binding: private_nov_owner_reference(&owner),
+        treasury_binding: private_nov_owner_reference(&treasury),
+    })
+}
+
+pub(crate) fn founder_declarations(
+    context: &BatchContext,
+    binding: &EnrollmentAccountIntent,
+    treasury: AccountId,
+    request: NodeHash,
+) -> Result<Vec<DeclaredAccess>> {
+    let domain = founder_domain(context, binding, treasury)?;
+    Ok(h1::keys(&domain, request)?.into_iter().map(|key| DeclaredAccess {
+        may_put: key != h1::PIN, key, may_delete: false,
+    }).collect())
 }
 
 fn stage_founder_receiving(
@@ -289,69 +304,18 @@ fn stage_founder_receiving(
     proof: &VerifiedUcaFirstEnrollmentV1,
     payment: &PaidEnrollment,
     origin: UcaOriginV1,
-    request_hash: NodeHash,
-) -> Result<StateChange> {
-    let [authority, receiving, treasury] = founder_declarations(context);
-    ensure!(
-        origin == FOUNDER_UCA_ORIGIN,
-        "unexpected founder credential position"
-    );
-    let authority = input
-        .read(&authority.key)?
-        .context("missing genesis founder approval")?;
-    let founder = if supports_phone_recovery(context) {
-        let approved: GenesisFounderAuthorityV14 = postcard::from_bytes(&authority)?;
-        let submitted: NodeHash = Sha256::digest(proof.device_public_key()).into();
-        ensure!(
-            approved.transport_key_sha256 == submitted,
-            "V14 H1 device does not match the approved genesis founder transport"
-        );
-        approved.founder
-    } else {
-        postcard::from_bytes(&authority)?
+) -> Result<Vec<StateChange>> {
+    let domain = founder_domain(context, &payment.binding, payment.treasury)?;
+    let id = &proof.intent().registration;
+    let founder = GenesisFounderAuthorityV1 {
+        identity: id.identity.as_str().to_owned(),
+        identity_key_ref: id.primary_key_ref.to_vec(),
+        asset_account: payment.binding.receiving_account()?.as_bytes().to_vec(),
+        asset_key_ref: payment.binding.receiving_key_ref,
     };
-    let intent = &proof.intent().registration;
-    ensure!(
-        founder.identity == intent.identity.as_str()
-            && founder.identity_key_ref == intent.primary_key_ref
-            && input.read(&receiving.key)?.is_none(),
-        "founder identity or receiving slot differs from the approved genesis"
-    );
-    let amounts = founder_genesis_enrollment_amounts(context.height, 0)?;
-    ensure!(
-        amounts.total_issuance_atoms == 0
-            && amounts.treasury_atoms == 0
-            && amounts.next_nonfounder_count == 0,
-        "founder genesis cannot change supply, treasury, or airdrop order"
-    );
-    let account = match founder.asset_account.len() {
-        20 => AccountId::Bytes20(founder.asset_account.as_slice().try_into()?),
-        32 => AccountId::Bytes32(founder.asset_account.as_slice().try_into()?),
-        _ => anyhow::bail!("invalid genesis founder asset account"),
-    };
-    ensure!(
-        payment.binding.founder_asset_account == Some(account)
-            && payment.binding.receiving_key_ref == founder.asset_key_ref,
-        "signed founder receiving proof differs from the genesis asset approval"
-    );
-    let ledger: NativeEconomicStateV1 = postcard::from_bytes(
-        &input.read(&treasury.key)?.context("missing genesis treasury")?,
-    )?;
-    ensure!(ledger.treasury == payment.treasury, "signed founder treasury differs from genesis");
-    let record = FounderReceivingRecordV1 {
-        account,
-        asset_key_ref: founder.asset_key_ref,
-        enrollment_request_hash: request_hash,
-    };
-    let value = postcard::to_allocvec(&record)?;
-    ensure!(
-        FounderReceivingRecordV1::from_state(&value)? == record,
-        "invalid founder receiving record"
-    );
-    Ok(StateChange::Put {
-        key: receiving.key,
-        value,
-    })
+    let expected = h1::approval(&domain, &founder, proof.device_public_key())?;
+    h1::bind(&domain, proof.intent_digest(), origin, expected,
+        |key| Ok(input.read(key)?.map(|v| v.to_vec())))
 }
 
 pub(crate) fn first_enrollment_declarations(
@@ -610,13 +574,12 @@ impl OriginInput {
                     paid,
                 } => {
                     if supports_founder_enrollment(context) {
-                        changes.push(stage_founder_receiving(
+                        changes.extend(stage_founder_receiving(
                             &self.input,
                             context,
                             proof,
                             paid.as_ref().context("missing signed founder receiving proof")?,
                             row.origin,
-                            *request_hash,
                         )?);
                     } else if paid.is_some() {
                         anyhow::bail!("paid enrollment requires private note effects");

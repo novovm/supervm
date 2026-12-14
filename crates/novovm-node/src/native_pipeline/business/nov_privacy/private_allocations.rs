@@ -3,7 +3,7 @@
 //! This local check requires the original amount and owner to match the rule.
 //! Never forward opening material to a node. A private proof of authorization
 //! and verifiable encryption remain mandatory before admission.
-use super::private_economy::{Domain, Issue, IssueOutput, Preview};
+use super::private_economy::{founder as h1, Domain, Issue, IssueOutput, Preview};
 use crate::native_pipeline::{
     business::{
         quoted_transfer::Account,
@@ -15,7 +15,7 @@ use crate::native_pipeline::{
     },
     state::tree::{empty_root, read_state_value, NodeHash, StateNodeReader},
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use novovm_exec::{
     pq_signature::{AoemMldsaParameterSet, MldsaRuntime},
     AoemExecFacade,
@@ -44,6 +44,11 @@ impl StateNodeReader for Nodes {
 // Only the authenticated enrollment path can construct binding writes.
 pub(super) struct EnrollmentRecords(Vec<crate::native_pipeline::state::tree::StateChange>);
 impl EnrollmentRecords {
+    fn genesis(pin: NodeHash) -> Self {
+        Self(vec![crate::native_pipeline::state::tree::StateChange::Put {
+            key: h1::PIN.to_vec(), value: pin.to_vec(),
+        }])
+    }
     pub(super) fn into_changes(self) -> Vec<crate::native_pipeline::state::tree::StateChange> {
         self.0
     }
@@ -304,15 +309,18 @@ impl AllocationReview {
         )?;
         let expected = pair.each_ref().map(|item| item.output);
         let mut nodes = Nodes(BTreeMap::new());
-        let (preview, update) = domain.plan_with_controller(
+        let device = manifest.founder_transport_public_key()?.context("missing approved founder device")?;
+        let approval = h1::approval(&domain, &founder, device)?;
+        let (preview, update) = domain.plan_with_binding(
             &nodes,
             empty_root(),
             0,
             Issue::Genesis(pair),
             Some(&founder_controller),
+            Some(EnrollmentRecords::genesis(approval)),
         )?;
         nodes.0.extend(update.nodes().clone());
-        verify_initial_root(&domain, &founder_controller, &preview, &nodes, &expected)?;
+        verify_initial_root(&domain, &founder_controller, approval, &preview, &nodes, &expected)?;
         Ok((
             Self {
                 domain,
@@ -321,10 +329,7 @@ impl AllocationReview {
                 asset_keys: BTreeSet::from([founder.asset_key_ref]),
                 founder_controller,
                 founder,
-                device: manifest
-                    .founder_transport_public_key()?
-                    .ok_or_else(|| anyhow::anyhow!("missing approved founder device"))?
-                    .to_vec(),
+                device: device.to_vec(),
                 treasury,
                 nodes,
                 root: update.root(),
@@ -461,6 +466,9 @@ impl AllocationReview {
                     && intent.expires_at_height == APPLICATION_GRANT_NO_EXPIRY,
                 "incorrect founder binding"
             );
+            let approval = h1::approval(&self.domain, &self.founder, first.device_public_key())?;
+            h1::bind(&self.domain, request, origin, approval,
+                |k| read_state_value(&self.nodes, parent, k))?;
             Issue::Founder { request, binding }
         } else {
             ensure!(
@@ -516,6 +524,7 @@ impl AllocationReview {
 fn verify_initial_root(
     d: &Domain,
     controller: &AssetAccountAuthorityV2,
+    approval: NodeHash,
     p: &Preview,
     nodes: &Nodes,
     expected: &[novovm_protocol::private_nov::PrivateNovOutputV1; 2],
@@ -559,6 +568,7 @@ fn verify_initial_root(
         .chain_update(b"NOV/private-economy/controller/v1\0")
         .chain_update(Sha256::digest(postcard::to_allocvec(controller)?));
     let mut writes = account_record_changes(d.chain, &d.signing_domain, controller)?;
+    writes.push(StateChange::Put { key: h1::PIN.to_vec(), value: approval.to_vec() });
     writes.push(StateChange::Put {
         key: [SUPPLY, &domain[..]].concat(),
         value: supply,

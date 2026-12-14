@@ -362,6 +362,8 @@ fn stage_private_issuance(
 
 #[path = "private_economy/sponsored.rs"]
 mod sponsored;
+#[path = "private_economy/founder.rs"]
+pub(crate) mod founder;
 pub use sponsored::PendingSponsoredEnrollment;
 
 impl Domain {
@@ -859,8 +861,14 @@ impl Domain {
             h.update(Sha256::digest(postcard::to_allocvec(record)?));
         }
         if let Some(binding_records) = binding_records {
-            ensure!(matches!(kind, 1 | 2) && controller.is_some(), "unexpected enrollment records");
-            for change in binding_records.into_changes() {
+            ensure!(controller.is_some(), "unexpected enrollment records");
+            let records = binding_records.into_changes();
+            if kind == 0 {
+                ensure!(matches!(records.as_slice(), [StateChange::Put {key, value}]
+                    if key == founder::PIN && value.len() == 32 && value != &[0; 32]),
+                    "only the founder authorization commitment may accompany H0");
+            }
+            for change in records {
                 // Page codecs emit deletes for unused tails. Reserve them for
                 // the same parent absence check but never execute a delete.
                 let k = match &change {
@@ -876,13 +884,7 @@ impl Domain {
         if let Some(id) = request {
             ensure!(id != [0; 32], "empty registration digest");
             for (tag, value) in [(0u8, id), (1, binding)] {
-                let marker = Sha256::new()
-                    .chain_update(REQUEST)
-                    .chain_update(domain)
-                    .chain_update([tag])
-                    .chain_update(value)
-                    .finalize();
-                let k = [REQUEST, marker.as_slice()].concat();
+                let k = founder::marker(domain, tag, value);
                 reserve_fresh(&mut keys, &k)?;
                 writes.push(StateChange::Put {
                     key: k,

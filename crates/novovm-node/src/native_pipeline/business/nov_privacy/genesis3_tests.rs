@@ -242,7 +242,14 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
             "H0 proving failed"
         );
         drop(private);
-        verify_initial_root(&b.domain, &b.founder_controller, &q, &b.nodes, &expected)?;
+        verify_initial_root(
+            &b.domain,
+            &b.founder_controller,
+            h1::approval(&b.domain, &b.founder, &b.device)?,
+            &q,
+            &b.nodes,
+            &expected,
+        )?;
         let pins = [0, 1].map(|i| {
             let grant = viewing_claim(i)?;
             Ok::<_, anyhow::Error>((
@@ -257,6 +264,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                 &library,
                 &b.domain,
                 &b.founder_controller,
+                h1::approval(&b.domain, &b.founder, &b.device)?,
                 grants,
                 bytes,
                 proof,
@@ -296,14 +304,42 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
     }
     let mut wrong = expected;
     wrong[0].note_commitment[0] ^= 1;
-    assert!(verify_initial_root(&a.domain, &a.founder_controller, &p, &a.nodes, &wrong).is_err());
+    let approval = h1::approval(&a.domain, &a.founder, &a.device)?;
+    let mut tampered = approval;
+    tampered[0] ^= 1;
+    assert!(verify_initial_root(
+        &a.domain,
+        &a.founder_controller,
+        tampered,
+        &p,
+        &a.nodes,
+        &expected
+    )
+    .is_err());
+    assert!(verify_initial_root(
+        &a.domain,
+        &a.founder_controller,
+        approval,
+        &p,
+        &a.nodes,
+        &wrong
+    )
+    .is_err());
     let mut wrong_asset = a.founder_controller.clone();
     wrong_asset.asset ^= 1;
-    assert!(verify_initial_root(&a.domain, &wrong_asset, &p, &a.nodes, &expected).is_err());
-    p.statement[0] ^= 1;
     assert!(
-        verify_initial_root(&a.domain, &a.founder_controller, &p, &a.nodes, &expected).is_err()
+        verify_initial_root(&a.domain, &wrong_asset, approval, &p, &a.nodes, &expected).is_err()
     );
+    p.statement[0] ^= 1;
+    assert!(verify_initial_root(
+        &a.domain,
+        &a.founder_controller,
+        approval,
+        &p,
+        &a.nodes,
+        &expected
+    )
+    .is_err());
     assert!(
         AllocationReview::start(&m, 2, &runtime, [9; 32], &approvals, [open(0)?, open(1)?])
             .is_err()
@@ -366,13 +402,82 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
     let enroll = |r: &MldsaKeyPair, d: &MldsaKeyPair| sign_enrollment(r, d, &wallet, true);
     let h0 = a.root;
     let raw = enroll(&root, &device)?;
+    let execute_h1 = |nodes: &Nodes, parent: NodeHash, command: &[u8]| -> Result<NodeHash> {
+        use crate::native_pipeline::{
+            business::uca_registration::{self as uca, origin_batch::OriginPlan},
+            execution::plan::{BatchContext, PlanBudget},
+            pipeline::test_fee_policy,
+            state::frontier::CaptureStep,
+        };
+        let policy = test_fee_policy();
+        let context = BatchContext {
+            chain_id: chain,
+            genesis_config_commitment: pin,
+            protocol_commitment: phone_recovery_genesis_protocol_commitment(),
+            business_program: uca::phone_recovery_program_id(),
+            semantic_version: uca::PHONE_RECOVERY_SEMANTIC_VERSION,
+            effect_contract: uca::phone_recovery_effect_contract(&policy)?,
+            parent_block_hash: [0; 32],
+            parent_height: 0,
+            parent_state_root: parent,
+            parent_receipt_root: empty_root(),
+            parent_state_version: 0,
+            receipt_codec: uca::founder_enrollment_receipt_codec(),
+            height: 1,
+            slot: 1,
+            timestamp_unix_ms: 124,
+        };
+        let keys = uca::origin_batch::FOUNDER_ENROLLMENT_ROW_KEYS;
+        let plan = OriginPlan::prepare(
+            vec![command.to_vec()],
+            context,
+            &policy,
+            PlanBudget {
+                transactions: 1,
+                transaction_bytes: command.len(),
+                body_bytes: command.len(),
+                access_keys: keys,
+            },
+            &runtime,
+            None,
+        )?;
+        let (mut capture, rows) = plan.begin_capture(CaptureBudget {
+            keys,
+            nodes: nodes.0.len(),
+            bytes: nodes.0.values().map(Vec::len).sum(),
+        })?;
+        loop {
+            match capture.advance(keys)? {
+                CaptureStep::Complete => break,
+                CaptureStep::More => (),
+                CaptureStep::NeedRead => {
+                    let wanted = capture
+                        .next_request()?
+                        .context("missing H1 capture reads")?;
+                    capture.accept(
+                        wanted
+                            .iter()
+                            .map(|key| nodes.read_node(key))
+                            .collect::<Result<_>>()?,
+                    )?;
+                }
+            }
+        }
+        let (effects, receipts) = rows.finish(capture.finish()?).execute()?.parts();
+        ensure!(receipts.len() == 1, "wrong H1 receipt count");
+        Ok(effects.update().root())
+    };
+    let executed_root = execute_h1(&a.nodes, h0, &raw)?;
     for bad in [enroll(&root, &treasury)?, enroll(&treasury, &device)?] {
+        assert!(execute_h1(&a.nodes, h0, &bad).is_err());
         assert!(a
             .review_enrollment(&runtime, h0, 1, 124, &bad, None)
             .is_err());
         assert_eq!(a.root, h0);
     }
     let h = a.review_enrollment(&runtime, h0, 1, 124, &raw, None)?;
+    assert_eq!(executed_root, h.proposed_root);
+    assert!(execute_h1(&a.nodes, executed_root, &raw).is_err());
     assert_eq!(
         (h.issued_atoms, h.identity_fees_atoms, h.recovery_count()),
         (INITIAL_SUPPLY_ATOMS, 0, 0)
