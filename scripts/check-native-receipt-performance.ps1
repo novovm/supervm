@@ -36,14 +36,14 @@ if (!(Test-Path -LiteralPath "$source/report.json")) { throw "No report from fix
 Copy-Item -LiteralPath "$source/report.json" -Destination "$dir/report.json"
 if ($code) { throw "Fixture failed ($code), see $dir/load.log" }
 $r = Get-Content "$dir/report.json" -Raw | ConvertFrom-Json
-if (!$r.passed -or !$r.cold_recovery_pass -or !$r.receipt_nonce_sequence_verified -or
+if ($r.transport -ne 'native_novorudp_apfl' -or $r.signature_generation_timed -or !$r.passed -or !$r.cold_recovery_pass -or !$r.receipt_nonce_sequence_verified -or
     !$r.account_amount_and_receipt_fee_conservation -or $r.transactions_not_receipt_query_observed_on_all_four -ne 0 -or
     $r.counts.successful_transactions -ne [int]$env:NOVOVM_NATIVE_LOAD_TRANSACTIONS -or $r.counts.business_failed_transactions -ne 0 -or
     $r.real_processes -ne 4 -or $r.real_machines -ne 1 -or $r.diagnostics_enabled -or
     $r.backend -ne 'cpu_callbacks' -or $r.window -ne 8192 -or $r.query_batch -ne 128 -or $r.batch_size -ne 1024 -or
     $r.binary_sha256 -ne "0x$($manifest[0])" -or $r.aoem_sha256 -ne "0x$($manifest[2])") { throw 'Invalid sample' }
 if ($Preflight) { Write-Output 'Preflight only'; return }
-if (!$r.full_65536_workload -or $r.transactions -ne 65536) { throw 'Incomplete load' }
+if (!$r.full_65536_workload -or $r.transactions -ne 65536 -or $r.latency_us.sample_count -ne 65536 -or $r.receipt_fee_total -ne '2949120') { throw 'Incomplete load' }
 $history = Get-Content artifacts/audit/native-tps-forward-progress-20261024/samepath-measurements.json -Raw | ConvertFrom-Json
 $base = @($history.runs | Where-Object label -like 'samepath-final-*')
 if ($base.Count -ne 2) { throw 'Historical pair missing' }
