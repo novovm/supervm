@@ -442,6 +442,10 @@ struct Counts {
     application_batches_transport_delivered: usize,
     transport_failures: usize,
     observation_requests: usize,
+    stalled_query_us: [u64; 4],
+    advancing_query_us: [u64; 4],
+    last_submit_us: u64,
+    last_transport_completion_us: u64,
     receipt_query_requests_by_node: [usize; 4],
     observation_rows_received: usize,
     receipt_query_rows_received_by_node: [usize; 4],
@@ -661,6 +665,10 @@ struct LoadDriver {
     ids: BTreeSet<Hash>,
     last_alive: Instant,
     finalized_heights: [u64; 4],
+    adaptive_reads: bool,
+    read_started: [Instant; 4],
+    next_read: [Instant; 4],
+    retry_delay: [Duration; 4],
 }
 
 impl LoadDriver {
@@ -679,6 +687,11 @@ impl LoadDriver {
             ids: inputs.iter().map(PreparedApplicationInput::id).collect(),
             last_alive: Instant::now(),
             finalized_heights: [0; 4],
+            adaptive_reads: !cold
+                && std::env::var("NOVOVM_NATIVE_ADAPTIVE_READS").as_deref() == Ok("1"),
+            read_started: [start; 4],
+            next_read: [start; 4],
+            retry_delay: [Duration::ZERO; 4],
         })
     }
 
@@ -739,6 +752,7 @@ impl LoadDriver {
                 }
                 if self.delivered.insert(done.body.id()) {
                     counts.application_batches_transport_delivered += 1;
+                    counts.last_transport_completion_us = start.elapsed().as_micros() as u64;
                 }
             }
         }
@@ -753,6 +767,7 @@ impl LoadDriver {
                     self.dispatched = end;
                     self.next_batch += 1;
                     counts.application_batches_sent += 1;
+                    counts.last_submit_us = start.elapsed().as_micros() as u64;
                     counts.maximum_outstanding = counts
                         .maximum_outstanding
                         .max(self.dispatched - self.complete);
@@ -762,6 +777,10 @@ impl LoadDriver {
         for node in 0..4 {
             if self.reads[node].is_none() && self.cursors[node] < self.dispatched {
                 let index = self.cursors[node];
+                if self.adaptive_reads && now < self.next_read[node] {
+                    continue;
+                }
+                self.read_started[node] = Instant::now();
                 let count = query_batch.min(self.dispatched - index);
                 let selector = if query_batch == 1 {
                     Query::Receipt {
@@ -860,6 +879,24 @@ impl LoadDriver {
                 && observations[self.cursors[node]].receipt_query_observed_us[node].is_some()
             {
                 self.cursors[node] += 1;
+            }
+            // Per-peer RPC wall times overlap one another and execution.
+            let rtt = self.read_started[node].elapsed();
+            if self.cursors[node] == index {
+                counts.stalled_query_us[node] += rtt.as_micros() as u64;
+                if self.adaptive_reads {
+                    // Back off only unchanged prefixes. Keep driving all sockets.
+                    let cadence = start.elapsed() / self.next_batch.max(1) as u32;
+                    let delay = (self.retry_delay[node] * 2)
+                        .max(rtt)
+                        .min(cadence / 2)
+                        .min(rtt * 32);
+                    self.retry_delay[node] = delay;
+                    self.next_read[node] = Instant::now() + delay;
+                }
+            } else {
+                counts.advancing_query_us[node] += rtt.as_micros() as u64;
+                self.retry_delay[node] = Duration::ZERO;
             }
         }
         Ok(())
@@ -1212,6 +1249,9 @@ fn original_native_sdk_65536_final_receipts_and_cold_economics() -> Result<()> {
         .flat_map(|row| row.receipt_query_observed_us.iter().flatten())
         .max());
     evidence["phase"] = json!(phase);
+    evidence["adaptive_reads"] = json!(std::env::var("NOVOVM_NATIVE_ADAPTIVE_READS").as_deref() == Ok("1"));
+    evidence["first_receipt_us"] = json!(observations.iter()
+        .flat_map(|row| row.receipt_query_observed_us.iter().flatten()).min());
     evidence["passed"] = json!(result.is_ok());
     evidence["error"] = json!(result.as_ref().err().map(|e| format!("{e:#}")));
     evidence["counts"] = json!(counts);
