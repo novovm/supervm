@@ -317,9 +317,11 @@ fn signed_directory_exchanges_on_exclusive_tls_carriers() -> Result<()> {
                                 // Do not allow that reply until native traffic gets through.
                                 ready.set(true);
                                 resume.notified().await;
-                                // Delay the selector beyond the unchanged 8s RPC deadline.
-                                // The first round must close cleanly without a proof lookup.
-                                tokio::time::sleep(Duration::from_millis(8300)).await;
+                                // Cross both the unchanged 8s RPC deadline and the old
+                                // cleanup cutoff. No stale proof job may reach ingress.
+                                tokio::time::sleep(Duration::from_secs(8)
+                                    + LOCATOR_PUBLICATION_INTERVAL / 2
+                                    + Duration::from_millis(300)).await;
                                 phase().exchange(&mut inbound, channel, directory, pins, false,
                                     ingress.clone(), finality.clone(), tokio::time::Instant::now() + Duration::from_secs(8), |_| {}).await?;
                                 retired.set(true);

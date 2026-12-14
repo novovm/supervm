@@ -15,6 +15,7 @@ pub(in crate::native_pipeline::service::network) struct RecoveryDirectory {
     // not across process restarts. No candidate is added to the business set.
     tls_turns: Arc<Mutex<BTreeMap<Vec<u8>, TlsTurn>>>,
     observers: Option<Arc<ObserverPolicy>>,
+    observations_changed: Arc<AtomicBool>,
     leases: Arc<Mutex<BTreeMap<Vec<u8>, CheckedLocator>>>,
 }
 
@@ -43,6 +44,7 @@ impl RecoveryDirectory {
     pub(in crate::native_pipeline::service::network) fn new(targets: Targets) -> Self {
         Self {
             observers: None,
+            observations_changed: Default::default(),
             targets: Arc::new(targets),
             tls_turns: Default::default(),
             leases: Arc::new(Mutex::new(BTreeMap::new())),
@@ -230,6 +232,9 @@ impl RecoveryDirectory {
             }
         }
         leases.insert(key, proved);
+        if self.observers.is_some() {
+            self.observations_changed.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -330,7 +335,11 @@ impl<'a> RecoveryPoll<'a> {
         now: Instant,
         wall: u64,
     ) {
-        if now < self.next {
+        // A newly verified pair may have less lifetime left than the poll interval.
+        // Reconcile local observers immediately without accelerating directory RPCs.
+        let due = now >= self.next;
+        let changed = self.directory.observations_changed.swap(false, Ordering::AcqRel);
+        if !due && !changed {
             return;
         }
         // Sample often enough to collect two independent leases even when the
@@ -340,7 +349,6 @@ impl<'a> RecoveryPoll<'a> {
         } else {
             self.interval
         };
-        self.next = now + cadence;
         let head = *self.finality.borrow();
         if let Some(policy) = &self.directory.observers {
             let selected = self
@@ -361,6 +369,10 @@ impl<'a> RecoveryPoll<'a> {
                 }
             }
         }
+        if !due {
+            return;
+        }
+        self.next = now + cadence;
         if head.is_none() {
             return;
         }
@@ -512,10 +524,13 @@ mod tests {
             |wall, active| directory.select(Some(head), wall, now, active, Duration::from_secs(1));
         candidate(1, "301100", 1, 100)?;
         candidate(4, "301800", 4, 100)?; // key bound to a different UCA
+        assert!(!directory.observations_changed.load(Ordering::Acquire));
         candidate(2, "301200", 2, 50)?;
         candidate(3, "301300", 2, 100)?;
         assert_eq!(select(10, None), None);
+        assert!(directory.observations_changed.swap(false, Ordering::AcqRel));
         candidate(5, "301300", 5, 100)?;
+        assert!(directory.observations_changed.load(Ordering::Acquire));
         let pair = [vec![2], vec![5]];
         assert_eq!(select(10, None), Some(pair.clone()));
         candidate(6, "301600", 6, 100)?;

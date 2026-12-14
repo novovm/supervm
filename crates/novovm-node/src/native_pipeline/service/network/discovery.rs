@@ -532,11 +532,33 @@ impl<'a> Discovery<'a> {
         now: Instant,
         wall: u64,
     ) -> Result<Vec<PeerSignedRelayRecordV1>> {
+        // Resolve trusted pins before notifying the first authenticated TLS lane.
+        // Otherwise a cold start spends a whole exchange in unpinned peer mode.
+        if self.scope.is_none() {
+            // Only the original signed bootstrap pin may authorize disclosure.
+            // No cached address, relay identity or third-party hint grants this.
+            for seed in &mut self.seeds {
+                if seed.book.is_none() && now >= seed.next {
+                    seed.next = now + Duration::from_secs(10);
+                    if let Ok(record) = read_document::<PeerSignedRelayRecordV1>(&seed.path) {
+                        if record.issued_at_ms <= wall {
+                            if let Err(error) = Self::update_seed(
+                                seed, &record, self.pins, &self.identity, wall,
+                            ) {
+                                self.failures.record("tls_directory_pin", None, &error);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.tls_updates.retain(|_, tx| tx.receiver_count() > 0);
         for (key, tx) in &self.tls_updates {
             let old = tx.borrow();
             let pinned = self.seeds.iter().any(|seed| seed.key.as_deref() == Some(key.as_slice()));
             if !Arc::ptr_eq(&old.store, &self.store) || pinned != old.seed.is_some()
+                || old.recovery.is_some() != self.recovery.is_some()
+                || old.share_udp != self.uca.as_ref().is_some_and(|u| u.share_udp)
                 || old.publication.as_ref().map(|(_, p)| p.sequence)
                     != self.uca.as_ref().and_then(|u| u.authorized.as_ref()).map(|p| p.sequence)
             {
@@ -548,24 +570,6 @@ impl<'a> Discovery<'a> {
             recovery.maintain(
                 &mut self.seeds, self.scope, &self.identity, self.pins, &self.failures, now, wall,
             );
-        }
-        if self.scope.is_none() {
-            // Only the original signed bootstrap pin may authorize disclosure.
-            // No cached address, relay identity or third-party hint grants this.
-            for seed in &mut self.seeds {
-                if seed.book.is_none() && now >= seed.next {
-                    seed.next = now + Duration::from_secs(10);
-                    if let Ok(record) = read_document::<PeerSignedRelayRecordV1>(&seed.path) {
-                        if record.issued_at_ms <= wall {
-                            if let Err(error) = Self::update_seed(
-                                seed, &record, self.pins, &self.identity, record.issued_at_ms,
-                            ) {
-                                self.failures.record("tls_directory_pin", None, &error);
-                            }
-                        }
-                    }
-                }
-            }
         }
         let Some((scope, local)) = self.scope.zip(self.local.clone()) else {
             return Ok(Vec::new());
@@ -922,15 +926,18 @@ impl TlsPhase {
                 // Never restart on a partial ciphertext or reuse a stale response.
                 // Finish the outstanding frame and authenticated CLOSE only. No
                 // proof job from this round may enter recovery, even on timer races.
+                // The publication cadence cannot bound an in-flight stream write.
+                // Keep polling the SAME future under the existing carrier lease,
+                // frame limits and live authorization until both sides are aligned.
+                // No new RPC may start after deadline, including referral follow-ups.
                 match result {
                     Ok(done) => drop(done?),
-                    Err(_) => {
-                        let cleanup = deadline + LOCATOR_PUBLICATION_INTERVAL / 2;
-                        drop(tokio::time::timeout_at(cleanup, &mut exchange).await
-                            .context("TLS directory did not resynchronize at CLOSE")??);
-                    }
+                    Err(_) => drop(exchange.await?),
                 }
                 mark("expired round retired");
+                // The expired round itself already exceeded the refresh cadence.
+                // Reauthenticate immediately instead of sleeping a second time.
+                continue;
             } else {
                 let (_, check) = result??;
                 mark("closed");
@@ -1087,7 +1094,9 @@ async fn begin_locator_exchange<'a, 'scope>(
             .await
             .context("discovery remote publication")?;
     }
-    stage("remote lookup");
+    if !lookups.is_empty() {
+        stage("remote lookup");
+    }
     for key in lookups {
         if let Some(record) = client
             .get_node_locator_v1(&key)
