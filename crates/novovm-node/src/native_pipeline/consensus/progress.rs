@@ -967,8 +967,8 @@ impl RoundProgress {
         let Some((height, ready)) = self.resident_demand else {
             return false;
         };
-        self.round() == 0
-            && self.step() == TimeoutStep::Propose
+        self.step() == TimeoutStep::Propose
+            && self.journal.valid_certificate().is_none()
             && !(ready && height == self.context().height)
             && !self.journal.is_pending()
             && self.journal.decided().is_none()
@@ -979,7 +979,7 @@ impl RoundProgress {
             && self.collector.vote_count() == 0
             && self
                 .pacemaker
-                .deadline_at(self.context(), 0, TimeoutStep::Propose)
+                .deadline_at(self.context(), self.round(), TimeoutStep::Propose)
                 .is_none()
     }
 
@@ -999,7 +999,7 @@ impl RoundProgress {
         }
         let result = (|| {
             self.drive_consensus()?;
-            // Idle wall time must not burn rounds before the first transaction.
+            // Idle time must not burn another empty round after a failed proposer.
             // Never disarm an active clock or delay journal I/O or peer evidence.
             if self.waiting_for_first_work() {
                 return Ok(());

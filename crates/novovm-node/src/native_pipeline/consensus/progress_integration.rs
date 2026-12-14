@@ -29,6 +29,8 @@ mod early_vote;
 mod lifecycle;
 #[path = "published_projection_integration.rs"]
 mod published_projection;
+#[path = "resident_idle_integration.rs"]
+mod resident_idle;
 #[path = "progress_split_integration.rs"]
 mod split;
 #[path = "native_successor_integration.rs"]
