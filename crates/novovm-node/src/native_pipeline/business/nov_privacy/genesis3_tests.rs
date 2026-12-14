@@ -73,16 +73,20 @@ fn genesis3_signed_pair_and_founder() -> Result<()> {
         NovNoteViewingKeyV1::generate()?,
         NovNoteViewingKeyV1::generate()?,
     ];
-    let prepare = |i: usize, k: &MldsaKeyPair| {
+    let viewing_claim = |i: usize| -> Result<NovViewingKeyClaimV2> {
         let account = owners[i];
-        let claim = NovViewingKeyClaimV2 {
+        Ok(NovViewingKeyClaimV2 {
             chain_id: chain,
             genesis: pin,
             account,
             authorization_epoch: 1,
             viewing_public_key: views[i].public_key(),
             nullifier_key_commitment: views[i].nullifier_key_commitment(chain, &pin, &account)?,
-        };
+        })
+    };
+    let prepare = |i: usize, k: &MldsaKeyPair, amount: u128| {
+        let account = owners[i];
+        let claim = viewing_claim(i)?;
         let sig = sign(k, &claim.signing_bytes()?, NOV_VIEWING_KEY_CONTEXT_V2)?;
         prepare_private_note(
             &s,
@@ -99,10 +103,13 @@ fn genesis3_signed_pair_and_founder() -> Result<()> {
                 controller_public_key: &k.public_key,
                 signature: &sig,
             },
-            GENESIS_ALLOCATION_ATOMS,
+            amount,
         )
     };
-    let notes = [prepare(0, &wallet)?, prepare(1, &treasury)?];
+    let notes = [
+        prepare(0, &wallet, GENESIS_ALLOCATION_ATOMS)?,
+        prepare(1, &treasury, GENESIS_ALLOCATION_ATOMS)?,
+    ];
     let open = |i: usize| {
         LocallyOpenedIssue::check(
             chain,
@@ -291,6 +298,231 @@ fn genesis3_signed_pair_and_founder() -> Result<()> {
         };
         assert!(decrypt(&views[1 - i]).is_err());
         assert_eq!(decrypt(&views[i])?.amount, GENESIS_ALLOCATION_ATOMS);
+    }
+    // These fee and block pins are isolated authorization vectors only.
+    use control::{Request, ReviewPins};
+    use novovm_protocol::{
+        private_nov::*,
+        private_nov_k13,
+        uca_spend::{AssetSpendAuthorityV3, AssetSpendIntentV3},
+    };
+    let fee = PrivateNovFeePolicyV1 {
+        vault: a.domain.treasury_binding,
+        rate_bps: 100,
+        round_up: true,
+        minimum: 1,
+        maximum: 10,
+    };
+    let mut pins = ReviewPins {
+        block: [6; 32],
+        contract: [7; 32],
+        fee: &fee,
+        experimental_treasury: None,
+    };
+    let worker = s.generate_keypair()?;
+    let controllers = [&wallet, &treasury];
+    for i in 0..2 {
+        let other = 1 - i;
+        let key = controllers[i];
+        let ephemeral = s.generate_keypair()?;
+        let null_key = views[i].nullifier_key(chain, &pin, &owners[i])?;
+        let out = [
+            prepare(other, controllers[other], 60)?,
+            prepare(i, key, GENESIS_ALLOCATION_ATOMS - 61)?,
+            prepare(1, &treasury, 1)?,
+        ];
+        let pubin = PrivateNovPublicInputsV1 {
+            chain_id: chain,
+            genesis: pin,
+            anchor_height: 1,
+            anchor_block_hash: pins.block,
+            anchor_state_root: a.root,
+            effect_contract: pins.contract,
+            nullifiers: vec![private_nov_note_nullifier_v1(
+                chain,
+                &pin,
+                &expected[i],
+                &null_key,
+            )],
+            outputs: out.iter().map(|n| n.output).collect(),
+        };
+        let intent = AssetSpendIntentV3 {
+            authority: AssetSpendAuthorityV3::Controller,
+            chain_id: chain,
+            genesis: pin,
+            payer: owners[i].as_bytes().to_vec(),
+            recipient: owners[other].as_bytes().to_vec(),
+            asset: NATIVE_NOV_ASSET,
+            amount: 60,
+            max_fee: 1,
+            nonce: 1,
+            not_before_height: 2,
+            expires_at_height: 3,
+            authority_update: None,
+            recipient_creation: None,
+            authorization_epoch: 1,
+            spend_key_ref: spend_key_ref_v1(&key.public_key)?,
+        };
+        let input = super::super::private_economy::read_issued_recovery_v1(
+            &disk,
+            a.root,
+            chain,
+            pin,
+            expected[i].note_commitment,
+        )?;
+        let recovered = recover_private_note(
+            chain,
+            &pin,
+            &owners[i],
+            &views[i],
+            &input.output,
+            &input.recovery_ciphertext,
+        )?;
+        let witness = PrivateNovPaymentWitnessV1 {
+            consumed: &[PrivateNovNoteWitnessV1 {
+                opening: &recovered,
+                output: input.output,
+                recovery_ciphertext: &input.recovery_ciphertext,
+            }],
+            input_nullifier_keys: &[&null_key],
+            produced: &out.each_ref().map(|n| n.witness()),
+            recipient_index: 0,
+            fee_outputs: &[PrivateNovFeeOutputV1 {
+                index: 2,
+                recipient: &owners[1],
+                amount: 1,
+            }],
+        };
+        let msg = zeroize::Zeroizing::new(pubin.checked_private_signing_bytes(&intent, &witness)?);
+        let auth = sign(key, &msg, PRIVATE_NOV_SPEND_CONTEXT_V1)?;
+        let statement = private_nov_k13::statement(
+            &pubin,
+            &fee.digest(chain, &pin, &pins.contract)?,
+            &ephemeral.public_key,
+        )?;
+        let sig = sign(&ephemeral, &statement, private_nov_k13::SPEND_CONTEXT)?;
+        let claim = viewing_claim(i)?;
+        let grant = sign(key, &claim.signing_bytes()?, NOV_VIEWING_KEY_CONTEXT_V2)?;
+        let req = Request {
+            claim: &claim,
+            viewing_authorization: &grant,
+            intent: &intent,
+            public: &pubin,
+            witness: &witness,
+            controller: &key.public_key,
+            authorization: &auth,
+            ephemeral: &ephemeral.public_key,
+            ephemeral_signature: &sig,
+        };
+        if !private_nov_k13::UCA32 {
+            assert_eq!(
+                a.review_initial_spend(&s, &pins, &req)
+                    .unwrap_err()
+                    .to_string(),
+                "native UCA32 suite required"
+            );
+            continue;
+        }
+        if i == 1 {
+            assert!(a.review_initial_spend(&s, &pins, &req).is_err());
+            pins.experimental_treasury = Some(spend_key_ref_v1(&treasury.public_key)?);
+        }
+        let mut wrong = viewing_claim(i)?;
+        wrong.nullifier_key_commitment = viewing_claim(other)?.nullifier_key_commitment;
+        let swapped = sign(key, &wrong.signing_bytes()?, NOV_VIEWING_KEY_CONTEXT_V2)?;
+        assert!(a
+            .review_initial_spend(
+                &s,
+                &pins,
+                &Request {
+                    claim: &wrong,
+                    viewing_authorization: &swapped,
+                    ..req
+                }
+            )
+            .is_err());
+        assert!(a
+            .review_initial_spend(
+                &s,
+                &pins,
+                &Request {
+                    authorization: &grant,
+                    ..req
+                }
+            )
+            .is_err());
+        for bad in [controllers[other], &root, &device, &worker] {
+            let forged = sign(bad, &msg, PRIVATE_NOV_SPEND_CONTEXT_V1)?;
+            assert!(a
+                .review_initial_spend(
+                    &s,
+                    &pins,
+                    &Request {
+                        controller: &bad.public_key,
+                        authorization: &forged,
+                        ..req
+                    }
+                )
+                .is_err());
+            assert!(a
+                .review_initial_spend(
+                    &s,
+                    &pins,
+                    &Request {
+                        authorization: &forged,
+                        ..req
+                    }
+                )
+                .is_err());
+        }
+        assert!(a
+            .review_initial_spend(
+                &s,
+                &pins,
+                &Request {
+                    controller: &views[i].public_key(),
+                    ..req
+                }
+            )
+            .is_err());
+        let mut altered = pubin.clone();
+        altered.outputs.swap(0, 1);
+        assert!(a
+            .review_initial_spend(
+                &s,
+                &pins,
+                &Request {
+                    public: &altered,
+                    ..req
+                }
+            )
+            .is_err());
+        altered = pubin.clone();
+        altered.chain_id += 1;
+        assert!(a
+            .review_initial_spend(
+                &s,
+                &pins,
+                &Request {
+                    public: &altered,
+                    ..req
+                }
+            )
+            .is_err());
+        assert!(a
+            .review_initial_spend(
+                &s,
+                &pins,
+                &Request {
+                    ephemeral_signature: &auth,
+                    ..req
+                }
+            )
+            .is_err());
+        assert_eq!(a.reviewed.len(), i);
+        a.review_initial_spend(&s, &pins, &req)?;
+        assert!(a.review_initial_spend(&s, &pins, &req).is_err());
+        assert_eq!(a.root, h.proposed_root);
     }
     drop(disk);
     rocksdb::DB::destroy(&rocksdb::Options::default(), &dir)?;
