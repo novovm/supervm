@@ -96,36 +96,58 @@ impl PaidEnrollment {
         first: &novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1,
         binding: EnrollmentAccountIntent,
     ) -> Result<Self> {
-        let (_, expected) = signed.check_shape()?;
-        ensure!(expected == binding, "enrollment binding differs from signed request");
         binding.check_asset_roles(signed.treasury_account, signed.sponsor.as_ref().map(|s| s.intent))?;
-        let intent = &first.intent().registration;
-        let sponsor = signed
-            .sponsor
-            .as_ref()
-            .map(|sponsor| EnrollmentSponsorProof {
-                intent: sponsor.intent,
-                public_key: &sponsor.public_key,
-                signature: &sponsor.signature,
-            });
-        let verified = owner.verify_enrollment_economics(
-            intent.chain_id,
-            intent.genesis,
-            first.intent_digest(),
-            first.root_public_key(),
-            EnrollmentAccountProof {
-                intent: binding,
-                receiving_public_key: &signed.receiving_public_key,
-                receiving_signature: &signed.receiving_signature,
-            },
-            sponsor,
-        )?;
+        let verified = verified_signatures(owner, &signed, first, binding)?;
         Ok(Self {
             sponsor: verified.sponsor(),
             treasury: signed.treasury_account,
             binding,
         })
     }
+}
+
+// The historical header and position are checked by the chain verifier. Never
+// return a live admission object to a caller verifying an archived receipt.
+pub(crate) fn verify_archived_signatures(
+    owner: &AoemExecFacade,
+    signed: &SignedEconomicEnrollmentV1,
+    first: &novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1,
+) -> Result<()> {
+    let (_, binding) = signed.check_shape()?;
+    verified_signatures(owner, signed, first, binding)?;
+    Ok(())
+}
+
+fn verified_signatures(
+    owner: &AoemExecFacade,
+    signed: &SignedEconomicEnrollmentV1,
+    first: &novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1,
+    binding: EnrollmentAccountIntent,
+) -> Result<novovm_exec::economic_enrollment::VerifiedEnrollmentEconomics> {
+    let (_, expected) = signed.check_shape()?;
+    ensure!(expected == binding, "enrollment binding differs from signed request");
+    let intent = &first.intent().registration;
+    let sponsor = signed
+        .sponsor
+        .as_ref()
+        .map(|sponsor| EnrollmentSponsorProof {
+            intent: sponsor.intent,
+            public_key: &sponsor.public_key,
+            signature: &sponsor.signature,
+        });
+    let verified = owner.verify_enrollment_economics(
+        intent.chain_id,
+        intent.genesis,
+        first.intent_digest(),
+        first.root_public_key(),
+        EnrollmentAccountProof {
+            intent: binding,
+            receiving_public_key: &signed.receiving_public_key,
+            receiving_signature: &signed.receiving_signature,
+        },
+        sponsor,
+    )?;
+    Ok(verified)
 }
 
 pub(crate) fn receiving_prefix(

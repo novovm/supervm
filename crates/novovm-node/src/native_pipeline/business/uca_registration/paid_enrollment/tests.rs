@@ -342,3 +342,25 @@ fn private_sponsor_and_voucher_require_matching_uca_payment() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "uses the installed AOEM ML-DSA-65 runtime"]
+fn historical_uca_proof_preserves_signatures_without_live_admission() -> Result<()> {
+    let path = std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY").context("AOEM runtime path")?;
+    let runtime = AoemExecFacade::open(Path::new(&path), AoemExecOpenOptions::default())?;
+    let signer = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+    let key = signer.generate_keypair()?;
+    let raw = encode_signed(&signer, &key, AccountId::Bytes20([10; 20]), EnrollmentSponsorKind::Direct)?;
+    let signed = SignedEconomicEnrollmentV1::decode(&raw)?;
+    let first = runtime.verify_paid_first_enrollment(&signed, CHAIN, GENESIS, HEIGHT)?;
+    let (_, binding) = signed.check_shape()?;
+    verify_archived_signatures(&runtime, &signed, &first)?;
+    assert!(PaidEnrollment::verify(&runtime, signed.clone(), &first, binding).is_err());
+    let mut changed = signed.clone();
+    changed.receiving_signature[0] ^= 1;
+    assert!(verify_archived_signatures(&runtime, &changed, &first).is_err());
+    let mut changed = signed;
+    changed.sponsor.as_mut().unwrap().signature[0] ^= 1;
+    assert!(verify_archived_signatures(&runtime, &changed, &first).is_err());
+    Ok(())
+}

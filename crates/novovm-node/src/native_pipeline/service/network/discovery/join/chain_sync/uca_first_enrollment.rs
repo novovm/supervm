@@ -1027,8 +1027,7 @@ impl InstalledUcaAuthority {
             let proof =
                 self.facade
                     .verify_paid_first_enrollment(&payment, chain, genesis, height.get())?;
-            let (_, binding) = payment.check_shape()?;
-            paid_enrollment::PaidEnrollment::verify(&self.facade, payment, &proof, binding)?;
+            paid_enrollment::verify_archived_signatures(&self.facade, &payment, &proof)?;
             proof
         } else {
             self.facade
