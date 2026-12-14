@@ -25,6 +25,18 @@ use novovm_wallet::{
 #[test]
 #[ignore = "isolated ML-DSA and Wallet SDK, no deployment"]
 fn genesis3_signed_pair_and_founder() -> Result<()> {
+    signed_pair(false)
+}
+
+#[cfg(feature = "genesis-pair-qualification")]
+#[test]
+#[ignore = "requires a pinned AOEM zero-input pair qualification DLL and ML-DSA runtime"]
+fn genesis3_public_pair_proof() -> Result<()> {
+    ensure!(novovm_protocol::private_nov_k13::UCA32, "UCA32 required");
+    signed_pair(true)
+}
+
+fn signed_pair(prove_pair: bool) -> Result<()> {
     let lib = std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY").unwrap();
     let runtime = AoemExecFacade::open(std::path::Path::new(&lib), AoemExecOpenOptions::default())?;
     let s = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
@@ -129,6 +141,74 @@ fn genesis3_signed_pair_and_founder() -> Result<()> {
         (q.proposed_root, q.statement)
     );
     let expected = notes.each_ref().map(|n| n.output);
+    #[cfg(not(feature = "genesis-pair-qualification"))]
+    assert!(!prove_pair);
+    #[cfg(feature = "genesis-pair-qualification")]
+    if prove_pair {
+        use sha2::{Digest, Sha256};
+        let library = aoem_bindings::genesis_pair::Qualification::load()?;
+        let mut public = Vec::with_capacity(603);
+        public.extend(chain.to_be_bytes());
+        public.extend(pin);
+        public.push(NATIVE_NOV_ASSET);
+        public.extend(INITIAL_SUPPLY_ATOMS.to_be_bytes());
+        public.extend(q.proposed_root);
+        public.extend(q.statement);
+        let mut private = zeroize::Zeroizing::new([0u8; 256]);
+        for i in 0..2 {
+            let claim = viewing_claim(i)?;
+            let grant = claim.signing_bytes()?;
+            public.extend([a.domain.founder_binding, a.domain.treasury_binding][i]);
+            public.extend(Sha256::digest(&grant));
+            public.extend(expected[i].note_commitment);
+            public.extend(&notes[i].recovery_ciphertext);
+            public.extend(claim.authorization_epoch.to_be_bytes());
+            // Recover from the real wallet ciphertext before preparing witness.
+            let recovered = recover_private_note(
+                chain,
+                &pin,
+                &owners[i],
+                &views[i],
+                &expected[i],
+                &notes[i].recovery_ciphertext,
+            )?;
+            let part = &mut private[i * 128..(i + 1) * 128];
+            part[..32].copy_from_slice(owners[i].as_bytes());
+            part[32..64].copy_from_slice(&claim.viewing_public_key);
+            part[64..96].copy_from_slice(&recovered.nullifier_key_commitment);
+            part[96..].copy_from_slice(&recovered.blinding);
+        }
+        let public: &[u8; 603] = public.as_slice().try_into()?;
+        let mut proof = [0u8; 27968];
+        ensure!(
+            library.prove(public, &private, &mut proof)?,
+            "H0 proving failed"
+        );
+        drop(private);
+        verify_initial_root(&b.domain, &b.founder_controller, &q, &b.nodes, &expected)?;
+        ensure!(library.verify(public, &proof)?, "public H0 proof invalid");
+        eprintln!(
+            "H0 binding only: public_sha256={:X} proof_sha256={:X}",
+            Sha256::digest(public),
+            Sha256::digest(proof)
+        );
+        // Opt-in public qualification vector. No key, claim body or opening.
+        if let Some(path) = std::env::var_os("NOV_H0_PUBLIC_OUT") {
+            use std::io::Write;
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?;
+            out.write_all(public)?;
+            out.write_all(&proof)?;
+            out.sync_all()?;
+        }
+        let mut wrong = *public;
+        wrong[57] ^= 1;
+        assert!(!library.verify(&wrong, &proof)?);
+        proof[0] ^= 1;
+        assert!(!library.verify(public, &proof)?);
+    }
     let mut wrong = expected;
     wrong[0].note_commitment[0] ^= 1;
     assert!(verify_initial_root(&a.domain, &a.founder_controller, &p, &a.nodes, &wrong).is_err());
@@ -313,11 +393,10 @@ fn genesis3_signed_pair_and_founder() -> Result<()> {
         minimum: 1,
         maximum: 10,
     };
-    let mut pins = ReviewPins {
+    let pins = ReviewPins {
         block: [6; 32],
         contract: [7; 32],
         fee: &fee,
-        experimental_treasury: None,
     };
     let worker = s.generate_keypair()?;
     let controllers = [&wallet, &treasury];
@@ -423,10 +502,6 @@ fn genesis3_signed_pair_and_founder() -> Result<()> {
             );
             continue;
         }
-        if i == 1 {
-            assert!(a.review_initial_spend(&s, &pins, &req).is_err());
-            pins.experimental_treasury = Some(spend_key_ref_v1(&treasury.public_key)?);
-        }
         let mut wrong = viewing_claim(i)?;
         wrong.nullifier_key_commitment = viewing_claim(other)?.nullifier_key_commitment;
         let swapped = sign(key, &wrong.signing_bytes()?, NOV_VIEWING_KEY_CONTEXT_V2)?;
@@ -520,6 +595,17 @@ fn genesis3_signed_pair_and_founder() -> Result<()> {
             )
             .is_err());
         assert_eq!(a.reviewed.len(), i);
+        if i == 1 {
+            assert_eq!(
+                a.review_initial_spend(&s, &pins, &req)
+                    .unwrap_err()
+                    .to_string(),
+                "treasury cannot enter M1"
+            );
+            assert_eq!(a.reviewed.len(), i);
+            assert_eq!(a.root, h.proposed_root);
+            continue;
+        }
         a.review_initial_spend(&s, &pins, &req)?;
         assert!(a.review_initial_spend(&s, &pins, &req).is_err());
         assert_eq!(a.root, h.proposed_root);

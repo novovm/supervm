@@ -55,8 +55,6 @@ pub mod control;
 pub struct AllocationReview {
     initial: [novovm_protocol::private_nov::PrivateNovOutputV1; 2],
     reviewed: BTreeSet<NodeHash>,
-    #[cfg(test)]
-    root_spend_ref: NodeHash,
     domain: Domain,
     founder: GenesisFounderAuthorityV1,
     device: Vec<u8>,
@@ -302,8 +300,6 @@ impl AllocationReview {
                 domain,
                 initial: expected,
                 reviewed: BTreeSet::new(),
-                #[cfg(test)]
-                root_spend_ref: spend_key_ref_v1(&manifest.identities[0].identity_public_key)?,
                 asset_keys: BTreeSet::from([founder.asset_key_ref]),
                 founder_controller,
                 founder,

@@ -28,8 +28,6 @@ pub struct ReviewPins<'a> {
     pub block: NodeHash,
     pub contract: NodeHash,
     pub fee: &'a PrivateNovFeePolicyV1,
-    #[cfg(test)]
-    pub(crate) experimental_treasury: Option<NodeHash>,
 }
 
 impl AllocationReview {
@@ -52,7 +50,18 @@ impl AllocationReview {
         ensure!(private_nov_k13::UCA32, "native UCA32 suite required");
         let payer: NodeHash = r.intent.payer.as_slice().try_into()?;
         let owner = private_nov_owner_reference(&AccountId::Bytes32(payer));
-        let (index, key, epoch) = if owner == self.domain.founder_binding {
+        // Treasury custody uses the same UCA32 NOV notes. No route to an
+        // authenticated non-M1 destination has been approved. Fail closed
+        // regardless of the supplied signature, including in tests.
+        ensure!(
+            owner != self.domain.treasury_binding,
+            "treasury cannot enter M1"
+        );
+        ensure!(
+            owner == self.domain.founder_binding,
+            "unrecognized H0 owner"
+        );
+        let (key, epoch) = {
             let account = Account::try_from(payer.as_slice()).map_err(anyhow::Error::msg)?;
             let current = read_account_authority_with(
                 self.domain.chain,
@@ -66,27 +75,7 @@ impl AllocationReview {
                     && current.asset == NATIVE_NOV_ASSET,
                 "founder authority mismatch"
             );
-            (0, current.management_key_ref, current.current_spend_epoch)
-        } else {
-            ensure!(
-                owner == self.domain.treasury_binding,
-                "unrecognized genesis role"
-            );
-            #[cfg(not(test))]
-            anyhow::bail!("treasury spend policy unapproved");
-            #[cfg(test)]
-            {
-                let key = pins
-                    .experimental_treasury
-                    .ok_or_else(|| anyhow::anyhow!("treasury disabled"))?;
-                ensure!(
-                    key != self.founder.asset_key_ref
-                        && key != spend_key_ref_v1(&self.device)?
-                        && key != self.root_spend_ref,
-                    "overlapping treasury authority"
-                );
-                (1, key, 1)
-            }
+            (current.management_key_ref, current.current_spend_epoch)
         };
         ensure!(
             r.intent.asset == NATIVE_NOV_ASSET
@@ -94,7 +83,7 @@ impl AllocationReview {
                 && r.controller != self.device
                 && r.controller != r.ephemeral
                 && r.witness.consumed.len() == 1
-                && r.witness.consumed[0].output == self.initial[index]
+                && r.witness.consumed[0].output == self.initial[0]
                 && r.witness.consumed[0].opening.amount == GENESIS_ALLOCATION_ATOMS,
             "wrong H0 input or controller"
         );
