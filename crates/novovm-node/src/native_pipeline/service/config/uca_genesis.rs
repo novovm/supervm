@@ -27,8 +27,6 @@ use novovm_adapter_api::uca_spend_policy::SuppliedAssetSpendGrantV2;
 use novovm_adapter_api::unified_account::UcaKeyAlgo;
 #[cfg(test)]
 use novovm_adapter_api::unified_account::UcaKeyProofType;
-#[cfg(test)]
-use novovm_protocol::uca_spend::{AssetSpendAuthorityV3, AssetSpendIntentV3};
 use novovm_exec::pq_signature::AoemMldsaParameterSet;
 use novovm_exec::uca_registration::registration_identity_from_key_ref;
 use novovm_exec::AoemExecFacade;
@@ -1022,22 +1020,22 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires trusted NOVOVM_AOEM_TEST_LIBRARY and isolated genesis verification"]
-    fn economic_genesis_authenticates_the_only_founder_without_activating_a_uca() -> Result<()> {
-        use crate::native_pipeline::{
-            business::{
-                nov_privacy::note_state::{
-                    private_allocations::{AllocationReview, LocallyOpenedIssue},
-                    private_economy::IssueOutput,
-                },
-                uca_identity::IdentityAccessV1,
-            },
-            service::config::test_asset_genesis::approve_manifest,
-        };
-        use novovm_exec::pq_signature::MldsaKeyPair;
+    use crate::native_pipeline::business::nov_privacy::note_state::{
+        private_allocations::{AllocationReview, LocallyOpenedIssue},
+        private_economy::{IssueOutput, Preview},
+    };
+    use novovm_exec::pq_signature::{MldsaKeyPair, MldsaRuntime};
+    use novovm_wallet::PreparedPrivateNote;
+
+    pub(super) fn private_notes(
+        signer: &MldsaRuntime,
+        chain: u64,
+        domain: NodeHash,
+        wallet: &MldsaKeyPair,
+        treasury: &MldsaKeyPair,
+    ) -> Result<[PreparedPrivateNote; 2]> {
         use novovm_protocol::{
-            native_economics::{GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS},
+            native_economics::GENESIS_ALLOCATION_ATOMS,
             native_query::AccountId,
             private_nov::{NovViewingKeyClaimV2, NOV_VIEWING_KEY_CONTEXT_V2},
         };
@@ -1045,6 +1043,85 @@ pub(crate) mod tests {
             prepare_private_note, ExpectedNovRecipientAuthority, NovNoteViewingKeyV1,
             SignedNovViewingKey,
         };
+
+        let issue = |account: AccountId, key: &MldsaKeyPair| -> Result<PreparedPrivateNote> {
+            let view = NovNoteViewingKeyV1::generate()?;
+            let claim = NovViewingKeyClaimV2 {
+                chain_id: chain,
+                genesis: domain,
+                account,
+                authorization_epoch: 1,
+                viewing_public_key: view.public_key(),
+                nullifier_key_commitment: view.nullifier_key_commitment(chain, &domain, &account)?,
+            };
+            let signature = signer.sign(
+                &key.public_key,
+                &key.expanded_secret_key,
+                &claim.signing_bytes()?,
+                NOV_VIEWING_KEY_CONTEXT_V2,
+            )?;
+            let note = prepare_private_note(
+                signer,
+                &ExpectedNovRecipientAuthority {
+                    chain_id: chain,
+                    genesis: &domain,
+                    account: &account,
+                    active: true,
+                    authorization_epoch: 1,
+                    management_key_ref: spend_key_ref_v1(&key.public_key)?,
+                },
+                &SignedNovViewingKey {
+                    claim: &claim,
+                    controller_public_key: &key.public_key,
+                    signature: &signature,
+                },
+                GENESIS_ALLOCATION_ATOMS,
+            )?;
+            Ok(note)
+        };
+        Ok([
+            issue(AccountId::Bytes32([1; 32]), wallet)?,
+            issue(AccountId::Bytes32([2; 32]), treasury)?,
+        ])
+    }
+
+    pub(super) fn review_notes(
+        launch: &UcaGenesisManifestV2,
+        version: u32,
+        runtime: &AoemExecFacade,
+        domain: NodeHash,
+        approvals: &[UcaGenesisApprovalV2],
+        notes: &[PreparedPrivateNote; 2],
+    ) -> Result<(AllocationReview, Preview)> {
+        let open = |note: &PreparedPrivateNote| {
+            LocallyOpenedIssue::check(
+                launch.genesis.chain_id,
+                domain,
+                IssueOutput {
+                    output: note.output,
+                    recovery_ciphertext: note.recovery_ciphertext.clone(),
+                },
+                note.opening(),
+            )
+        };
+        AllocationReview::start(
+            launch,
+            version,
+            runtime,
+            domain,
+            approvals,
+            [open(&notes[0])?, open(&notes[1])?],
+        )
+    }
+
+    #[test]
+    #[ignore = "requires trusted NOVOVM_AOEM_TEST_LIBRARY and isolated genesis verification"]
+    fn economic_genesis_authenticates_the_only_founder_without_activating_a_uca() -> Result<()> {
+        use crate::native_pipeline::{
+            business::uca_identity::IdentityAccessV1,
+            service::config::test_asset_genesis::approve_manifest,
+        };
+        use novovm_protocol::native_economics::INITIAL_SUPPLY_ATOMS;
 
         let library = std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY")
             .context("explicit trusted AOEM library required")?;
@@ -1073,55 +1150,8 @@ pub(crate) mod tests {
         )?;
         let domain = launch.signing_domain()?;
         let chain = launch.genesis.chain_id;
-        let issue = |account: AccountId, key: &MldsaKeyPair| -> Result<LocallyOpenedIssue> {
-            let view = NovNoteViewingKeyV1::generate()?;
-            let claim = NovViewingKeyClaimV2 {
-                chain_id: chain,
-                genesis: domain,
-                account,
-                authorization_epoch: 1,
-                viewing_public_key: view.public_key(),
-                nullifier_key_commitment: view.nullifier_key_commitment(chain, &domain, &account)?,
-            };
-            let signature = signer.sign(
-                &key.public_key,
-                &key.expanded_secret_key,
-                &claim.signing_bytes()?,
-                NOV_VIEWING_KEY_CONTEXT_V2,
-            )?;
-            let note = prepare_private_note(
-                &signer,
-                &ExpectedNovRecipientAuthority {
-                    chain_id: chain,
-                    genesis: &domain,
-                    account: &account,
-                    active: true,
-                    authorization_epoch: 1,
-                    management_key_ref: spend_key_ref_v1(&key.public_key)?,
-                },
-                &SignedNovViewingKey {
-                    claim: &claim,
-                    controller_public_key: &key.public_key,
-                    signature: &signature,
-                },
-                GENESIS_ALLOCATION_ATOMS,
-            )?;
-            LocallyOpenedIssue::check(
-                chain,
-                domain,
-                IssueOutput {
-                    output: note.output,
-                    recovery_ciphertext: note.recovery_ciphertext.clone(),
-                },
-                note.opening(),
-            )
-        };
-        let pair = [
-            issue(AccountId::Bytes32([1; 32]), &wallet)?,
-            issue(AccountId::Bytes32([2; 32]), &treasury)?,
-        ];
-        let (review, preview) =
-            AllocationReview::start(&launch, 2, &runtime, domain, &approvals, pair)?;
+        let notes = private_notes(&signer, chain, domain, &wallet, &treasury)?;
+        let (review, preview) = review_notes(&launch, 2, &runtime, domain, &approvals, &notes)?;
         assert_eq!(preview.issued_atoms, INITIAL_SUPPLY_ATOMS);
         assert_eq!(preview.recovery_count(), 2);
         let read = |key: &[u8]| review.candidate_read(key);
@@ -1491,12 +1521,15 @@ pub(crate) mod tests {
             keys.push((key.public_key, key.expanded_secret_key));
         }
         for (index, account) in manifest.accounts.iter_mut().enumerate() {
+            // Approval and controller-record scaling only. H0 remains a two-note pair.
+            account.asset_account.resize(32, 0);
             let management = keygen.generate_keypair()?;
             account.management_public_key = management.public_key.clone();
             keys.push((management.public_key, management.expanded_secret_key));
             if index == 0 {
                 account.grants.clear();
             } else {
+                account.grants[0].grant.account = account.asset_account.clone();
                 let spending = keygen.generate_keypair()?;
                 account.grants[0].grant.key_ref = spend_key_ref_v1(&spending.public_key)?;
                 account.grants[0].spend_public_key = spending.public_key;
@@ -1513,61 +1546,66 @@ pub(crate) mod tests {
                 &references,
             )?;
         let domain = manifest.signing_domain()?;
-        let verified = manifest.compile(&runtime, domain, &approvals)?;
-        assert_ne!(
-            verified.state().root(),
-            crate::native_pipeline::state::tree::empty_root()
+        use crate::native_pipeline::{
+            business::uca_spend_state::{
+                account_record_changes, read_account_authority_with, AssetAccountAuthorityV2,
+            },
+            state::tree::{empty_root, read_state_value, stage_state_update},
+        };
+        assert_eq!(
+            manifest.verify_allocation_approvals(2, &runtime, domain, &approvals)?,
+            domain
         );
-        assert!(verified.state().nodes().len() > 65);
+        for index in 0..approvals.len() {
+            let mut missing = approvals.clone();
+            missing.remove(index);
+            assert!(manifest
+                .verify_allocation_approvals(2, &runtime, domain, &missing)
+                .is_err());
+        }
         struct InitialNodes<'a>(&'a BTreeMap<NodeHash, Vec<u8>>);
         impl crate::native_pipeline::state::tree::StateNodeReader for InitialNodes<'_> {
             fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
                 Ok(self.0.get(hash).cloned())
             }
         }
-        let reader = InitialNodes(verified.state().nodes());
-        let intent = AssetSpendIntentV3 {
-            authority: AssetSpendAuthorityV3::Controller,
-            chain_id: manifest.genesis.chain_id,
-            genesis: domain,
-            payer: manifest.accounts[0].asset_account.clone(),
-            recipient: manifest.accounts[1].asset_account.clone(),
-            asset: NATIVE_NOV_ASSET,
-            authorization_epoch: 1,
-            spend_key_ref: spend_key_ref_v1(&manifest.accounts[0].management_public_key)?,
-            amount: 1,
-            max_fee: 0,
-            nonce: 0,
-            not_before_height: 1,
-            expires_at_height: 2,
-            authority_update: None,
-            recipient_creation: None,
-        };
-        let access =
-            crate::native_pipeline::business::uca_spend_state::AssetSpendStateAccessV2::new(
-                intent.clone(),
-                Account::try_from(intent.payer.as_slice()).map_err(anyhow::Error::msg)?,
-                Account::try_from(intent.recipient.as_slice()).map_err(anyhow::Error::msg)?,
-            )?;
-        let captured = access
-            .read_optional_with(verified.state().root(), |key| {
-                crate::native_pipeline::state::tree::read_state_value(
-                    &reader,
-                    verified.state().root(),
-                    key,
-                )
-            })?
-            .context("grantless account must include initialized authority, balance and nonce")?;
-        assert!(captured.grant().is_none());
-        assert_eq!(captured.next_nonce(), 0);
-        assert!(captured.static_failure(1).is_none());
-        assert_eq!(captured.payer().management_key_ref, intent.spend_key_ref);
+        let chain = manifest.genesis.chain_id;
+        let mut writes = Vec::new();
+        for account in &manifest.accounts {
+            let authority = AssetAccountAuthorityV2 {
+                account: account.asset_account.clone(),
+                asset: NATIVE_NOV_ASSET,
+                active: true,
+                current_spend_epoch: 1,
+                management_key_ref: spend_key_ref_v1(&account.management_public_key)?,
+                recovery_key_ref: None,
+            };
+            writes.extend(account_record_changes(chain, &domain, &authority)?);
+        }
+        let state = stage_state_update(&InitialNodes(&BTreeMap::new()), empty_root(), &writes)?;
+        assert_ne!(state.root(), empty_root());
+        assert!(state.nodes().len() > 65);
+        let reader = InitialNodes(state.nodes());
+        let read = |key: &[u8]| read_state_value(&reader, state.root(), key);
+        assert!(manifest.accounts[0].grants.is_empty());
+        for account in &manifest.accounts {
+            let address = Account::try_from(account.asset_account.as_slice())
+                .map_err(anyhow::Error::msg)?;
+            let captured = read_account_authority_with(chain, &domain, &address, read)?;
+            assert!(captured.active);
+            assert_eq!(captured.current_spend_epoch, 1);
+            assert_eq!(
+                captured.management_key_ref,
+                spend_key_ref_v1(&account.management_public_key)?
+            );
+            assert!(read(&balance_key(&address))?.is_none());
+        }
         let mut forged = approvals.clone();
         forged[0].signature[0] ^= 1;
-        assert!(manifest.compile(&runtime, domain, &forged).is_err());
+        assert!(manifest.verify_allocation_approvals(2, &runtime, domain, &forged).is_err());
         let mut changed = manifest;
         changed.accounts[1].grants[0].grant.remaining_debit_budget += 1;
-        assert!(changed.compile(&runtime, domain, &approvals).is_err());
+        assert!(changed.verify_allocation_approvals(2, &runtime, changed.signing_domain()?, &approvals).is_err());
         Ok(())
     }
 }
