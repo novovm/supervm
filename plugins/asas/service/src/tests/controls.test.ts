@@ -13,6 +13,26 @@ import { nativeLifecyclePrefix, projectLifecycleHooks } from '../claude-native-h
 import { SubagentEvents } from '../claude-subagents';
 import { modelHookPrefix, nativeModelHooks, readModelHooks, takeSkillModelHookUpdate } from '../claude-model-hooks';
 
+test('Claude capabilities only expose the recognized plan, outside strict controls', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-plan-'));
+  const peer = { id:'B', projects:['a'.repeat(64)], tokenSha256:'b'.repeat(64) };
+  let subscriptionType = 'pro';
+  const controls = () => readClaudeControls({
+    accountInfo: async () => ({subscriptionType, email:'private@example.invalid'}),
+    supportedModels: async () => [], setModel: async () => {}, setPermissionMode: async () => undefined,
+  }, []);
+  const app = await Application.open(root,[peer],{claude:{models:['fixture'],controls,run:async()=>{throw Error('no inference')}}});
+  try {
+    for (const [raw,expected] of [['Claude Pro','Pro'],['Claude Max','Max'],['Claude Ultra','Ultra'],['pro','Pro'],[' MAX ','Max'],['Ultra','Ultra'],['team',undefined],['max20x',undefined]] as const) {
+      subscriptionType = raw;
+      const response = await app.dispatch('B','capabilities',{}) as any;
+      assert.equal(response.engines.claude.claudePlan,expected);
+      assert.ok(!('claudePlan' in response.engines.claude.controls));
+      assert.ok(!JSON.stringify(response).includes('private@example.invalid'));
+    }
+  } finally { await app.close(); await rm(root,{recursive:true,force:true}); }
+});
+
 test('Claude settings probes share only the same catalog and options, retrying failures', async () => {
   const snapshot = () => EngineControls.parse({version:1, models:{one:{efforts:['high'],permissionModes:[]}}});
   let controls = snapshot(), calls = 0;

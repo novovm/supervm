@@ -104,6 +104,7 @@ export const ProviderRateLimits = z.object({ status: z.enum(['available', 'unkno
 }).strict().refine(value => value.status === 'available' || !value.windows.length && value.ordinaryUsageAllowed === null,
   'Unavailable quota cannot imply capacity');
 export const EngineControls = z.object({ version: z.literal(1),
+  claudePlan: z.enum(['Pro','Max','Ultra']).optional(),
   models: z.record(z.string().min(1).max(200), ModelControls).refine(value => Object.keys(value).length <= 100),
   catalog: z.array(z.object({ id: z.string().min(1).max(200), label: z.string().min(1).max(200), description: z.string().max(2000) }).strict()).max(100).optional(),
   rateLimits: ProviderRateLimits.optional(),

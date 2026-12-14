@@ -176,7 +176,7 @@ impl ClientConfigV1 {
             "pinned UCA genesis required"
         );
         if let Some(number) = self.uca.as_ref().and_then(|uca| uca.uca_number.as_ref()) {
-            number.parse::<novovm_protocol::uca_number::UcaOriginV1>()?;
+            novovm_protocol::uca_number::parse_identity_number(number)?;
         }
         if let Some(discovery) = &self.discovery {
             discovery.validate()?;

@@ -54,7 +54,9 @@ export class Application {
           const admission = await engine.admissionControls?.();
           const controls = admission ? { ...metadata, ...admission } : metadata;
           if (controls) {
-            const verified = EngineControls.parse(controls);
+            // Older desktops validate controls strictly. Send plan alongside controls.
+            const { claudePlan, ...verified } = EngineControls.parse(controls);
+            if (name === 'claude' && claudePlan) Object.assign(health.engines[name]!, { claudePlan });
             // Earlier clients strictly validate the original two-value enum.
             if (input?.acceptEditsCapability !== 1) for (const model of Object.values(verified.models))
               model.permissionModes = model.permissionModes.filter(mode => mode !== 'acceptEdits');

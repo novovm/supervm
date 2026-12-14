@@ -352,7 +352,7 @@ impl LoginGate {
             }
             let begin: Begin = serde_json::from_value(input.clone())?;
             if let Some(number) = &begin.uca_number {
-                number.parse::<novovm_protocol::uca_number::UcaOriginV1>()?;
+                novovm_protocol::uca_number::parse_identity_number(number)?;
             }
             ensure!(
                 peer_id_from_mldsa65_public_key_v1(&begin.public_key) == peer.id(),
