@@ -757,3 +757,23 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2003 filtered out; f
 10 FAILED native_pipeline::business::nov_transfer_batch::uca_effects_tests::actual_mldsa_capture_uca_cpu_integer_atomic_effect_equivalence
 11 FAILED native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_proportional_controller_fee_cpu_integer_and_replay
 12 FAILED native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_mldsa_controller_cpu_integer_atomic_effect_equivalence
+
+2026-12-15 4b162584 isolated UCA candidate. No deployment, issuance or activation.
+cargo test --locked --offline -p novovm-node --lib --features iroh-transport,genesis-pair-qualification --no-run
+Use resulting executable with --include-ignored and --exact for original 12, separately --include-ignored --nocapture for 3 startup names plus ::nov_privacy::note_state:: nov_transfer_batch::body_tests::private_ plan_budget_boundaries_match_canonical_constructor_without_relaxation private_sponsor_and_voucher_require_matching_uca_payment.
+Same H0 and ML-DSA runtimes as above. Ubuntu-24.04 NOV_REP4_HOME=/home/leadbrand/nov-rep4-uca32-effect, mpc/hidden_query_joint.sha256. Local wall time includes process startup. No four-host or independent custody claim.
+Build diagnostics before successful retry: rustc ICE and access violation. No failed compile counted.
+D:/Temp/g3-uca-spend-5ad37617770245bba233cbcd7b0d9351/old.log sha256 37821f1f164da66d7e7947fabb29ed21838aeb719104b77542b61f9e96214d95
+test result: FAILED. 0 passed; 12 failed; 0 ignored; 0 measured; 1996 filtered out; finished in 0.61s
+D:/Temp/g3-uca-spend-5ad37617770245bba233cbcd7b0d9351/private.log sha256 6a415dde8b9fe6c3c1f3df528418d80d573c3e54a64b62e501673f99959f095a
+isolated Rep4 height=1 case=mirror accept=false four matching results, wall_ms=1247
+isolated Rep4 height=1 case=inflation accept=false four matching results, wall_ms=960
+isolated Rep4 height=1 case=wrong-input accept=false four matching results, wall_ms=1371
+isolated Rep4 height=1 case=wrong-approval accept=false four matching results, wall_ms=1026
+isolated Rep4 height=1 case=valid accept=true four matching results, wall_ms=835
+isolated Rep4 height=2 case=mirror accept=false four matching results, wall_ms=826
+isolated Rep4 height=2 case=inflation accept=false four matching results, wall_ms=939
+isolated Rep4 height=2 case=wrong-input accept=false four matching results, wall_ms=806
+isolated Rep4 height=2 case=wrong-approval accept=false four matching results, wall_ms=856
+isolated Rep4 height=2 case=valid accept=true four matching results, wall_ms=910
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 1978 filtered out; finished in 30.37s
