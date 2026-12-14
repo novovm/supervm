@@ -46,3 +46,12 @@ Linux 单进程四个原生 UDP 端点和四套独立存储。R443 经签名空�
 Windows 修复前自动查询 B 在 12044 ms 超时。636dcac3 修正运维客户端公网未指定源的状态和共识查询入口，保留显式绑定与提交路径。待 Windows 同源候选实测。
 
 主线提交标题以 `[ci full] ` 开头可请求已有完整 CI。仍执行变更范围检查。完整检查增加 NUAP 三高度及高轮次在线唤醒测试，预期失败的离线诊断单独记录。
+
+## Windows 复验与剩余门槛
+
+旧直接转账退出后，05b86da6 的三高度输入已能形成预投票证书，但测试在 native_lifecycle_integration.rs 第 394 行发现 proposed_value 仍为 None。NUAP 按设计没有普通转账 receipt_projection。f553ff7b 将提议查询限定在该已执行候选所绑定的原始交易上按命令 ID 匹配，不将提议视为终局，不给资产增加索引。
+
+- Windows Debug 联合开发工作区，节点测试程序 SHA-256 64b20ca35334e7252240a02d74de6e8fc634cea550a59bf69bf79f90982adddf。运行时由 ci-native-runtime-candidate.ps1 校验，SHA-256 1b764a36c1f782425237d40446d4ea827f56a66fb341b870855d84c15acdce50。
+- native_lifecycle_single_body_three_heights_cpu 两次通过，algebraic 一次通过。每高度两笔签名授权，第四端在首高度延迟处理后追赶，四库重开逐高度校验证书及授权回执。单进程测试直接提供提议输入，未覆盖独立主机和 RPC 入池。R444 在线复测 250 ms。
+- actual_economic_founder_first_block_and_receiving_proof 与 actual_native_uca_application_publication_and_cold_recovery 均在旧创世入口被拒绝。没有正式隐私支付准入或可比 Release TPS 成绩。
+- Windows Debug 客户端 SHA-256 569b578522b2ea5e996d782bbdc42eb956700c62af68a69db2e99b9d41ac5d99。C 通过现有受信对端配置仅将源设为 0.0.0.0:0。B 三次只读状态耗时 2496、1833、1861 ms。旧 peer-0 超时 9522 ms，peer-current-A 耗时 1529 ms，D 耗时 1617 ms。成功响应均为 H16 R88。原机汇总 D:/Temp/NOVONET-H17-liveness-20261215/windows-auto/。没有修改路由。本轮未取得物理网卡抓包、动态寻址、独立双观察或自动回切证据。
