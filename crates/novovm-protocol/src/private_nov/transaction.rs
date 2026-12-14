@@ -132,7 +132,9 @@ fn take_array<const N: usize>(src: &mut &[u8]) -> Result<[u8; N], PrivateNovInpu
     Ok(*head)
 }
 
-fn check_recovery(
+/// Verify the exact bounded recovery bytes for one output, including issuance
+/// outside a payment frame. This does not establish decryptability or ownership.
+pub fn check_recovery(
     output: &PrivateNovOutputV1,
     ciphertext: &[u8],
 ) -> Result<(), PrivateNovInputError> {
@@ -148,6 +150,23 @@ fn check_recovery(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_recovery_requires_exact_bounded_bytes() {
+        let check = crate::private_nov::check_private_nov_recovery_v1;
+        let output = |body: &[u8]| PrivateNovOutputV1 {
+            note_commitment: [8; 32],
+            recovery_ciphertext_digest: recovery_digest(body),
+        };
+        let limit = usize::from(u16::MAX);
+        let body = vec![1; limit + 1];
+        assert!(check(&output(&[]), &[]).is_err());
+        assert!(check(&output(&body), &body).is_err());
+        let out = output(&body[..limit]);
+        assert!(check(&out, &body[..limit]).is_ok());
+        assert!(check(&out, &body[..limit - 1]).is_err());
+        assert!(check(&out, &vec![2; limit]).is_err());
+    }
 
     #[test]
     fn frame_binds_ordered_ciphertexts_and_has_no_ignored_tail() {

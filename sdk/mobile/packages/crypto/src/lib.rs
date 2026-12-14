@@ -22,6 +22,14 @@ impl AoemCrypto {
     /// Use an immutable, application-owned native-code directory and an
     /// independently supplied manifest digest. Do not use a download directory.
     pub fn open(library: &Path, sha256: [u8; 32]) -> Result<Self> {
+        let library = Self::verify_library(library, sha256)?;
+        Ok(Self {
+            facade: AoemExecFacade::open(library, AoemExecOpenOptions::default())?,
+        })
+    }
+
+    /// Check the pinned bytes without creating a second facade on warm use.
+    pub fn verify_library(library: &Path, sha256: [u8; 32]) -> Result<std::path::PathBuf> {
         let library = library.canonicalize()?;
         let mut file = File::open(&library)?;
         ensure!(
@@ -41,9 +49,7 @@ impl AoemCrypto {
             <[u8; 32]>::from(digest.finalize()) == sha256,
             "AOEM runtime SHA-256 mismatch"
         );
-        Ok(Self {
-            facade: AoemExecFacade::open(library, AoemExecOpenOptions::default())?,
-        })
+        Ok(library)
     }
 
     /// Existing AOEM qualification checks run when acquiring the long-lived owner.
@@ -73,6 +79,13 @@ impl AoemCrypto {
     pub fn open_nov_payment_proof(&self) -> Result<NovPaymentProofSession> {
         let session = NovPaymentProofSession::new(&self.facade)?;
         session.require_wallet_prover()?;
+        Ok(session)
+    }
+
+    /// Open the isolated k=13 wallet suite on the explicitly pinned AOEM library.
+    pub fn open_offline_k13_wallet_proof(&self) -> Result<NovPaymentProofSession> {
+        let session = NovPaymentProofSession::new(&self.facade)?;
+        session.require_k13_prover()?;
         Ok(session)
     }
 }

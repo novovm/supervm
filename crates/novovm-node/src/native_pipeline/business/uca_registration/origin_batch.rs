@@ -1,6 +1,6 @@
 //! One captured parent and ordered receipts for a batch of registration origins.
 use super::*;
-use super::paid_enrollment::{self, LedgerOverlay, PaidEnrollment};
+use super::paid_enrollment::{self, PaidEnrollment};
 use crate::native_pipeline::business::{
     uca_application::{phone_recovery, ApplicationGrantAccessV1},
     uca_identity::IdentityAccessV1,
@@ -376,7 +376,7 @@ pub(crate) fn first_enrollment_declarations(
     Ok(access)
 }
 
-fn enrollment_phone_reference(
+pub(crate) fn enrollment_phone_reference(
     grants: &[novovm_protocol::uca_application::ApplicationGrantIntentV1],
     intent: &UcaFirstEnrollmentIntentV1,
     device_public_key: &[u8],
@@ -522,7 +522,6 @@ impl OriginInput {
         );
         let mut changes = Vec::new();
         let mut receipts = Vec::with_capacity(self.rows.0.len());
-        let mut ledger = LedgerOverlay::default();
         for row in self.rows.0 {
             let intent = match &row.proof {
                 RegistrationProof::Legacy(proof) => proof.intent(),
@@ -571,9 +570,8 @@ impl OriginInput {
                             row.origin,
                             *request_hash,
                         )?);
-                    } else if let Some(paid) = paid {
-                        let (_, economic_changes) = ledger.stage(&self.input, paid, id, *request_hash, row.origin)?;
-                        changes.extend(economic_changes);
+                    } else if paid.is_some() {
+                        anyhow::bail!("paid enrollment requires private note effects");
                     }
                     changes.extend(stage_new_identity(
                         intent,
@@ -620,7 +618,6 @@ impl OriginInput {
                 value: id.as_bytes().to_vec(),
             });
         }
-        changes.extend(ledger.changes());
         Ok(ExecutedRegistration {
             effects: self.input.stage(&changes)?,
             receipts,

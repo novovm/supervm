@@ -862,6 +862,8 @@ fn run_native_uca_service_fixture_with_versioned(
         manifest.compile(&runtime, domain, &approvals)?
     };
     let material = UcaInitializationConfigV2 {
+        #[cfg(all(test, feature = "genesis-pair-qualification"))]
+        qualification_pair: None,
         version,
         pages: vec![],
         identities: manifest.identities.clone(),

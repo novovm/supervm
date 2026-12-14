@@ -1,15 +1,6 @@
-//! Original-node resident, authenticated NOV Transfer business compiler.
-//!
-//! This is a new complete direct-NOV economic effect layout, not the old Store,
-//! per-transaction root/seal, or receipt codec. A private compiled input binds
-//! the installed program, all resolved fee policy, body and exact parent input.
-//! CPU reference components run on AOEM with ordered settlement/repair. The
-//! resident integer path compiles effective fees/accounts/diagnostics into one
-//! typed composition; it never calls that repair callback. Both reuse original
-//! batch tree staging and publication, not a second authority.
-//!
-//! Outputs remain tentative. No persistent admission, validity proof, cumulative
-//! receipt tree, canonical publication or finality is established here.
+//! Historical NOV wire preflight and UCA metadata compiler.
+//! Reference transfers have no executable plan. Payment planning, verification
+//! and staging belong to nov_privacy::note_state::PrivateNovBatchStatePlan.
 
 use super::direct_nov_fee::{DirectNovFeePolicy, FeeState, TransferFeeRequest};
 use super::quoted_transfer::Account;
@@ -74,12 +65,16 @@ pub fn effect_contract(policy: &DirectNovFeePolicy) -> Result<NodeHash> {
     Ok(digest.finalize().into())
 }
 
+const BALANCE_PREFIX: &[u8] = b"novovm/replacement/nov-direct/v1/balance/";
+
 pub fn balance_key(account: &Account) -> Vec<u8> {
-    [
-        b"novovm/replacement/nov-direct/v1/balance/".as_slice(),
-        account.as_bytes(),
-    ]
-    .concat()
+    [BALANCE_PREFIX, account.as_bytes()].concat()
+}
+
+pub(crate) fn legacy_asset_key(key: &[u8]) -> bool {
+    // Reject all historical versions, including nonce and paged fee/policy records.
+    key.starts_with(b"novovm/replacement/nov-direct/")
+        || key == novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY
 }
 
 pub fn nonce_key(identity: &[u8; 32]) -> Vec<u8> {
@@ -121,10 +116,9 @@ fn is_nov(asset: &str) -> bool {
     asset.trim().is_empty() || asset.trim().eq_ignore_ascii_case("NOV")
 }
 
-/// Parent-independent, authenticated NOV business input. This compiler alone
-/// derives the typed requests and complete access declarations from the exact
-/// signature-checked body. It owns no parent, root, timestamp, state witness,
-/// balance/nonce approval, or permission to execute, persist or sign.
+/// Parent-independent authenticated input. Retired wire formats are limited
+/// to structural inspection and cannot bind a candidate, including a UCA
+/// candidate that requests access to a retired ledger key.
 ///
 /// Binding consumes the body; a captured input cannot be relabelled with a new
 /// parent. The caller must independently authorize every supplied context.
@@ -154,10 +148,8 @@ pub struct NovTransferBody {
 }
 
 impl NovTransferBody {
-    /// Authentication and canonical transaction deduplication have already
-    /// succeeded in SignatureCheckedBatch. Plan limits are checked again here
-    /// before retaining compiler-derived work; the structural plan rechecks
-    /// them at binding. No parent state is read during preparation.
+    /// Legacy ingress still accounts for authenticated bytes and access limits.
+    /// Never derive balance leaves, fee requests or an executable transfer here.
     pub fn prepare(
         batch: SignatureCheckedBatch,
         policy: DirectNovFeePolicy,
@@ -165,11 +157,6 @@ impl NovTransferBody {
     ) -> Result<Self> {
         let effect_contract = effect_contract(&policy)?;
         let raw = batch.source();
-        // The same size predicates as BatchPlan::new, evaluated before a
-        // parent exists. Its raw-content deduplication is already implied by
-        // canonical transaction deduplication in this privately built batch;
-        // bind still runs the canonical constructor, including all remaining
-        // context-dependent checks. No provisional context is manufactured.
         ensure!(
             !raw.is_empty() && raw.len() <= budget.transactions,
             "batch transaction budget exceeded or empty"
@@ -179,58 +166,29 @@ impl NovTransferBody {
             max <= budget.transaction_bytes && bytes <= budget.body_bytes,
             "batch canonical body byte budget exceeded"
         );
-        let mut keys = BTreeSet::new();
-        let mut requests = Vec::with_capacity(batch.transactions().len());
+        let mut accounts = BTreeSet::new();
+        let mut identities = BTreeSet::new();
         for authenticated in batch.transactions() {
             let tx = authenticated.transfer();
             ensure!(
                 is_nov(tx.asset) && is_nov(tx.fee_policy.pay_asset),
                 "NOV direct profile does not support this asset or fee asset"
             );
-            let payer = Account::try_from(tx.from).map_err(anyhow::Error::msg)?;
-            let recipient = Account::try_from(tx.to).map_err(anyhow::Error::msg)?;
-            keys.insert(balance_key(&payer));
-            keys.insert(balance_key(&recipient));
-            keys.insert(nonce_key(&authenticated.nonce_identity()));
-            requests.push(TransferFeeRequest {
-                tx_hash: authenticated.tx_hash(),
-                payer,
-                recipient,
-                asset: tx.asset.to_owned(),
-                amount: tx.amount,
-                pay_asset: tx.fee_policy.pay_asset.to_owned(),
-                max_pay_amount: tx.fee_policy.max_pay_amount,
-                slippage_bps: tx.fee_policy.slippage_bps,
-            });
+            accounts.insert(Account::try_from(tx.from).map_err(anyhow::Error::msg)?);
+            accounts.insert(Account::try_from(tx.to).map_err(anyhow::Error::msg)?);
+            identities.insert(authenticated.nonce_identity());
         }
-        let mut declarations: Vec<_> = keys
-            .into_iter()
-            .map(|key| DeclaredAccess {
-                key,
-                may_put: true,
-                may_delete: false,
-            })
-            .collect();
-        declarations.extend(record_pages::declarations(
-            POLICY_PREFIX,
-            POLICY_BYTES,
-            false,
-        )?);
-        declarations.extend(record_pages::declarations(FEE_PREFIX, FEE_BYTES, true)?);
-        // Preserve the tree's existing bound, not an after-compute surprise.
-        ensure!(
-            declarations.len() <= 4096,
-            "NOV effect key budget exceeds tree bound"
-        );
-        ensure!(
-            declarations.len() <= budget.access_keys,
-            "batch access budget exceeded or empty"
-        );
+        let count = accounts.len()
+            + identities.len()
+            + record_pages::declarations(POLICY_PREFIX, POLICY_BYTES, false)?.len()
+            + record_pages::declarations(FEE_PREFIX, FEE_BYTES, true)?.len();
+        ensure!(count <= 4096, "NOV effect key budget exceeds tree bound");
+        ensure!(count <= budget.access_keys, "batch access budget exceeded or empty");
         Ok(Self {
-            batch: BodyInput::Reference(batch),
+            batch: BodyInput::Retired,
             policy,
-            requests,
-            declarations,
+            requests: Vec::new(),
+            declarations: Vec::new(),
             effect_contract,
             budget,
         })
@@ -246,8 +204,19 @@ impl NovTransferBody {
             application_receipt_codec_v1, APPLICATION_SEMANTIC_VERSION_V1,
         };
 
-        let uca = matches!(&self.batch, BodyInput::Uca { .. });
-        if uca && super::uca_registration::is_profile(&context) {
+        ensure!(
+            context.business_program != super::nov_privacy::note_state::payment_program_id(),
+            "direct NOV execution forbidden under the private payment program"
+        );
+        ensure!(
+            matches!(&self.batch, BodyInput::Uca { .. }),
+            "direct NOV transfers retired; require a private payment"
+        );
+        ensure!(
+            !self.declarations.iter().any(|d| legacy_asset_key(&d.key)),
+            "retired NOV ledger cannot be used in a batch plan"
+        );
+        if super::uca_registration::is_profile(&context) {
             ensure!(
                 super::uca_registration::matches_profile(&context, &self.policy)?,
                 "fee/effect policy commitment mismatch"
@@ -258,15 +227,13 @@ impl NovTransferBody {
                 requests: self.requests,
             });
         }
-        let v4_asset = uca && context.semantic_version == APPLICATION_SEMANTIC_VERSION_V1;
+        let v4_asset = context.semantic_version == APPLICATION_SEMANTIC_VERSION_V1;
         ensure!(
             context.business_program
                 == if v4_asset {
                     application_program_id_v1()
-                } else if uca {
-                    uca_program_id()
                 } else {
-                    program_id()
+                    uca_program_id()
                 },
             "unsupported NOV business program"
         );
@@ -278,10 +245,8 @@ impl NovTransferBody {
             context.receipt_codec
                 == if v4_asset {
                     application_receipt_codec_v1()
-                } else if uca {
-                    uca_receipt_codec()
                 } else {
-                    receipt_codec()
+                    uca_receipt_codec()
                 },
             "unsupported NOV receipt codec"
         );

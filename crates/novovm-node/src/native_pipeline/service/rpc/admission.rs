@@ -937,7 +937,16 @@ impl RpcLifecycle {
                 match parsed {
                     Err(err) => slots.push(ResponseSlot::Ready(error(id, &err.to_string()))),
                     Ok(raw) => {
-                        if bytes + raw.len() > super::super::body_byte_limit(self.batch_size) {
+                        // Never park a row that cannot fit even an empty window.
+                        // In particular, a signed legacy NUAS can fit the V14 hex
+                        // decoder while exceeding the entire HTTP body budget.
+                        let limit = super::super::body_byte_limit(self.batch_size);
+                        if raw.len() > limit {
+                            slots.push(ResponseSlot::Ready(error(id, "transaction exceeds admission body limit")));
+                            count += 1;
+                            continue;
+                        }
+                        if bytes + raw.len() > limit {
                             work.requests.push_front(request);
                             break;
                         }

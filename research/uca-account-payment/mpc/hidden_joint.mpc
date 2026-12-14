@@ -1,0 +1,35 @@
+# The joint lab checks the exact recovered outputs against authenticated old shares.
+from Compiler.library import print_ln
+from Compiler.types import sint
+
+PARTIES = 4
+FEE = 1000000000
+
+
+def amount():
+    return [sum(sint.get_input_from(p) for p in range(PARTIES)) for _ in range(4)]
+
+
+header = [[sint.get_input_from(p) for _ in range(16)] for p in range(PARTIES)]
+same_header = sint(1)
+for party in header[1:]:
+    for expected, received in zip(header[0], party):
+        same_header *= expected == received
+
+old, claimed, requested, sent, change, fee = [amount() for _ in range(6)]
+valid = same_header
+carry = sint(0)
+for i in range(4):
+    for value in (old, claimed, requested, sent, change, fee):
+        for high in value[i].bit_decompose(64)[32:]:
+            valid *= 1 - high
+    valid *= old[i] == claimed[i]
+    valid *= requested[i] == sent[i]
+    valid *= fee[i] == (FEE if i == 0 else 0)
+    total = (sent[i] + change[i] + fee[i] + carry).bit_decompose(34)
+    valid *= old[i] == sum(total[j] * 2**j for j in range(32))
+    carry = total[32] + 2 * total[33]
+valid *= (carry == 0) * (sum(sent) != 0)
+
+print_ln('joint ' + ' '.join(['%s'] * 17),
+         *([valid.reveal()] + [word.reveal() for word in header[0]]))

@@ -1,0 +1,17 @@
+ARITH_ONLY ready P2 case=valid start=1797192970 no_admission=true
+MARKS vm=0.016066 setup_end=14.900896 tape_end=56.590410 threads_end=56.591528 costs=56.591542 cpu=56.591597 time=56.600864 global=56.920214 exit=56.928176
+Setup took 14.8848 seconds.
+Passing around 0.052024 MB in 56 rounds, taking 5.19132 seconds
+Sending/receiving 0.297388 MB in 210 rounds, taking 36.4706 seconds
+STEP 0 valid seconds=6.2728100 MB=0.04991600 rounds=38
+STEP 1 excess seconds=5.8317900 MB=0.04991600 rounds=38
+STEP 2 valid seconds=5.8772000 MB=0.04991600 rounds=38
+STEP 3 mirror seconds=5.9105000 MB=0.04991600 rounds=38
+STEP 4 valid seconds=5.9151000 MB=0.04991600 rounds=38
+STEP 5 shift seconds=6.0217000 MB=0.04991600 rounds=38
+STEP 6 valid seconds=5.8599000 MB=0.04991600 rounds=38
+RESULT valid 528abe3402f600fccf6029d70308d8e52429aa62da0b60b8cd4c7e3e970deb06
+Time = 41.7 seconds
+Data sent = 0.349412 MB in ~266 rounds (party 2 only)
+Global data sent = 1.9521 MB (all parties)
+ARITH_ONLY P2 case=valid bit=1 elapsed_s=56.929 signatures=0 admission=false

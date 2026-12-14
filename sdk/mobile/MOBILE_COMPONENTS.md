@@ -106,6 +106,10 @@ precision across hosts.
 
 - Online `parse_amount` takes `nov`. `prepare_transfer` takes the serialized
   `payment` and `public_key` and returns the canonical `transcript`.
+- `parse_asset_account` takes `number` and returns local identity and opening
+  positions for default and additional asset accounts. Use only
+  `opening_position` to look up the record in a verified local index. Parsing
+  does not authenticate ownership, finality, or the current receiving key.
 - Offline `review` takes `scope` and `transcript`. Use independently chosen
   `scope` fields `chain_id`, `genesis`, `payer`, and `public_key`.
 - Offline `prepare_signature` additionally takes `approval` with

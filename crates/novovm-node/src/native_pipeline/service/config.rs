@@ -1,12 +1,12 @@
 //! Explicit experimental profile; no fixture accounts, signer, chain or AOEM path.
-use crate::native_pipeline::business::direct_nov_fee::{DirectNovFeePolicy, FeeState};
+use crate::native_pipeline::business::direct_nov_fee::DirectNovFeePolicy;
 use crate::native_pipeline::business::nov_transfer_batch::{
-    balance_key, fee_record_changes, program_id, receipt_codec, SEMANTIC_VERSION,
+    program_id, receipt_codec, SEMANTIC_VERSION,
 };
 use crate::native_pipeline::business::quoted_transfer::Account;
 use crate::native_pipeline::consensus::native::ValidatorTransportBindings;
 use crate::native_pipeline::consensus::wire::{Hash, Validator, ValidatorSet};
-use crate::native_pipeline::state::tree::{InitialStateBuilder, StagedStateUpdate, StateChange};
+use crate::native_pipeline::state::tree::{StagedStateUpdate, StateChange};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -515,19 +515,10 @@ impl GenesisConfig {
         )
     }
 
+    // No historical commitment can authorize a fresh balance tree.
     pub(super) fn prepare(&self) -> Result<(Arc<ValidatorSet>, StagedStateUpdate)> {
-        let (set, allocations) = self.validated_allocations()?;
-        let mut initial = InitialStateBuilder::new();
-        initial.extend(fee_record_changes(&self.policy, &FeeState::default())?)?;
-        initial.extend(self.economic_genesis_state()?)?;
-        initial.extend(self.economic_ledger_state()?)?;
-        for (account, amount) in allocations {
-            initial.extend([StateChange::Put {
-                key: balance_key(&account),
-                value: amount.to_le_bytes().to_vec(),
-            }])?;
-        }
-        Ok((set, initial.finish()?))
+        self.validated_allocations().context("direct NOV allocations forbidden on invalid manifest")?;
+        anyhow::bail!("direct NOV allocations forbidden; private genesis proof required")
     }
 
     pub(super) fn economic_genesis_state(&self) -> Result<Option<StateChange>> {
@@ -569,18 +560,6 @@ impl GenesisConfig {
             _ => anyhow::bail!("invalid native treasury account"),
         };
         Ok(Some(treasury))
-    }
-
-    pub(super) fn economic_ledger_state(&self) -> Result<Option<StateChange>> {
-        use novovm_protocol::native_economics::NativeEconomicStateV1;
-
-        let Some(treasury) = self.economic_treasury_account()? else {
-            return Ok(None);
-        };
-        Ok(Some(StateChange::Put {
-            key: NativeEconomicStateV1::STATE_KEY.to_vec(),
-            value: postcard::to_allocvec(&NativeEconomicStateV1::genesis(treasury, 0))?,
-        }))
     }
 
     /// Shared pure validation for manifest commitments and actual staging.
@@ -739,6 +718,13 @@ mod tests {
     }
 
     #[test]
+    fn genesis3_unknown_protocol_cannot_use_direct_allocations() {
+        let mut g = genesis();
+        g.protocol_commitment = [255; 32];
+        assert!(g.prepare().err().unwrap().to_string().contains("direct NOV allocations forbidden"));
+    }
+
+    #[test]
     fn pre_amount_fee_protocol_cannot_be_reinterpreted_as_current_genesis() {
         for (version, program, codec) in [
             (
@@ -816,18 +802,18 @@ mod tests {
         }
     }
 
+    fn private_launch() -> uca_genesis::UcaGenesisManifestV2 {
+        // Encoding-only keys. Real approvals are exercised separately with AOEM.
+        uca_genesis::tests::private_manifest(&[61; 1952], &[62; 1952]).unwrap()
+    }
+
     #[test]
     fn genesis_derivation_binds_economics_validator_weights_and_protocol() {
-        let mut base = genesis();
-        base.genesis_config_commitment = base.derive_commitment().unwrap();
-        base.validate().unwrap();
+        let base = private_launch();
+        let domain = base.signing_domain().unwrap();
         let mut reordered = base.clone();
-        reordered.validators.reverse();
-        reordered.allocations.reverse();
-        assert_eq!(
-            reordered.derive_commitment().unwrap(),
-            base.genesis_config_commitment
-        );
+        reordered.genesis.validators.reverse();
+        assert_eq!(reordered.signing_domain().unwrap(), domain);
         for mutate in [
             |c: &mut GenesisConfig| c.chain_id += 1,
             |c: &mut GenesisConfig| c.validator_epoch += 1,
@@ -837,54 +823,46 @@ mod tests {
             |c: &mut GenesisConfig| c.policy.quote_ttl_ms += 1,
         ] {
             let mut changed = base.clone();
-            mutate(&mut changed);
-            assert!(changed.validate().is_err());
+            mutate(&mut changed.genesis);
+            assert_ne!(changed.signing_domain().ok(), Some(domain));
         }
         let mut old_protocol = base;
-        old_protocol.protocol_commitment = [7; 32];
-        assert!(old_protocol.derive_commitment().is_err());
+        old_protocol.genesis.protocol_commitment = [7; 32];
+        assert!(old_protocol.signing_domain().is_err());
     }
 
     #[test]
     fn economic_genesis_requires_two_equal_allocations_and_binds_their_roles() {
         use novovm_protocol::native_economics::{GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS};
 
-        let mut config = genesis();
-        config.protocol_commitment = economic_genesis_protocol_commitment();
-        config.allocations.truncate(2);
-        for allocation in &mut config.allocations {
-            allocation.amount = GENESIS_ALLOCATION_ATOMS.to_string();
-        }
-        config.genesis_config_commitment = config.derive_commitment().unwrap();
-        config.validate().unwrap();
+        let launch = private_launch();
+        let domain = launch.signing_domain().unwrap();
+        let mut swapped = launch.clone();
+        swapped.genesis.allocations.swap(0, 1);
+        assert!(swapped.signing_domain().is_err());
+        swapped.accounts[0].asset_account = vec![2; 32];
+        assert_ne!(swapped.signing_domain().unwrap(), domain);
 
-        let mut swapped = config.clone();
-        swapped.allocations.swap(0, 1);
-        assert_ne!(
-            swapped.derive_commitment().unwrap(),
-            config.genesis_config_commitment
-        );
-        assert!(swapped.validate().is_err());
-
+        let mut config = launch.genesis;
         let mut unequal = config.clone();
         unequal.allocations[0].amount = (GENESIS_ALLOCATION_ATOMS - 1).to_string();
         unequal.allocations[1].amount = (GENESIS_ALLOCATION_ATOMS + 1).to_string();
-        assert!(unequal.derive_commitment().is_err());
+        assert!(unequal.validated_allocations().is_err());
 
         let mut lump_sum = config.clone();
         lump_sum.allocations.truncate(1);
         lump_sum.allocations[0].amount = INITIAL_SUPPLY_ATOMS.to_string();
-        assert!(lump_sum.derive_commitment().is_err());
+        assert!(lump_sum.validated_allocations().is_err());
 
         config.protocol_commitment = protocol_commitment();
-        assert!(config.derive_commitment().is_err());
+        assert!(config.validated_allocations().is_err());
     }
 
     #[test]
     fn duplicate_allocations_bad_numbers_and_missing_quorum_profile_are_rejected() {
-        let mut config = genesis();
-        config.allocations.push(config.allocations[0].clone());
-        assert!(config.derive_commitment().is_err());
+        let mut config = private_launch().genesis;
+        config.allocations[1] = config.allocations[0].clone();
+        assert!(config.validated_allocations().is_err());
         for amount in [
             "0",
             "01",
@@ -892,41 +870,38 @@ mod tests {
             "1.0",
             "340282366920938463463374607431768211456",
         ] {
-            let mut config = genesis();
+            let mut config = private_launch().genesis;
             config.allocations[0].amount = amount.into();
-            assert!(config.derive_commitment().is_err());
+            assert!(config.validated_allocations().is_err());
         }
-        let mut config = genesis();
+        let mut config = private_launch().genesis;
         config.validators.pop();
-        assert!(config.derive_commitment().is_err());
-        let mut config = genesis();
+        assert!(config.validated_allocations().is_err());
+        let mut config = private_launch().genesis;
         config.validators[1] = config.validators[0].clone();
-        assert!(config.derive_commitment().is_err());
+        assert!(config.validated_allocations().is_err());
     }
 
     #[test]
     fn genesis_commits_transport_binding_and_rejects_same_key_or_partial_mapping() {
-        let mut base = genesis();
-        base.genesis_config_commitment = base.derive_commitment().unwrap();
-        let mut changed = base.clone();
-        let first = changed.validators[0].transport_public_key.clone();
-        changed.validators[0].transport_public_key =
-            changed.validators[1].transport_public_key.clone();
-        changed.validators[1].transport_public_key = first;
+        let launch = private_launch();
+        let mut changed = launch.clone();
+        let first = changed.genesis.validators[0].transport_public_key.clone();
+        changed.genesis.validators[0].transport_public_key =
+            changed.genesis.validators[1].transport_public_key.clone();
+        changed.genesis.validators[1].transport_public_key = first;
         assert_ne!(
-            base.derive_commitment().unwrap(),
-            changed.derive_commitment().unwrap()
-        );
-        assert!(
-            changed.validate().is_err(),
+            launch.signing_domain().unwrap(),
+            changed.signing_domain().unwrap(),
             "old approved pin must reject swapped bindings"
         );
+        let base = launch.genesis;
         let mut bad = base.clone();
         bad.validators[0].public_key = base.validators[1].transport_public_key.to_vec();
-        assert!(bad.derive_commitment().is_err());
+        assert!(bad.validated_allocations().is_err());
         bad = base.clone();
         bad.validators[0].transport_public_key = base.validators[1].transport_public_key.clone();
-        assert!(bad.derive_commitment().is_err());
+        assert!(bad.validated_allocations().is_err());
         for key in [
             vec![7; 32],
             vec![0; 1952],
@@ -935,7 +910,7 @@ mod tests {
             let mut bad = base.clone();
             bad.validators[0].transport_public_key = key;
             assert!(
-                bad.derive_commitment().is_err(),
+                bad.validated_allocations().is_err(),
                 "old, empty or shared-purpose key accepted"
             );
         }
@@ -1108,7 +1083,15 @@ mod tests {
         let mut genesis = genesis();
         genesis.validators[0].public_key = validator.public_key;
         genesis.validators[0].transport_public_key = transport.public_key;
-        genesis.genesis_config_commitment = genesis.derive_commitment()?;
+        let (manifest, material) = uca_startup_tests::private_startup_material(
+            &runtime,
+            genesis,
+            &crypto.generate_keypair()?,
+            &crypto.generate_keypair()?,
+            &crypto.generate_keypair()?,
+        )?;
+        let mut genesis = manifest.genesis;
+        genesis.genesis_config_commitment = material.expected_signing_domain;
         let config = ResidentConfig {
             native_client_limit: 0,
             public_asset_receipt_proofs: false,
@@ -1116,11 +1099,11 @@ mod tests {
             scoped_finalized_body_reads: Default::default(),
             public_state_sync: false,
             learn_authenticated_peer_routes: false,
-            novonet_config_file: None,
-            profile: PROFILE.into(),
+            novonet_config_file: Some(uca_startup_tests::local_bootstrap(&root)?),
+            profile: ORIGINAL_PROFILE.into(),
             library,
             database: root.join("state.rocksdb"),
-            rpc_addr: Some("127.0.0.1:0".parse()?),
+            rpc_addr: None,
             signing_key_file: key_file,
             transport_key_file: transport_file,
             key_storage: NodeKeyStorage::ProtectedV1,
@@ -1136,7 +1119,7 @@ mod tests {
                 })
                 .collect(),
             genesis,
-            uca_initialization: None,
+            uca_initialization: Some(material),
             business_activation: None,
             workers: 2,
             execution_backend: Default::default(),

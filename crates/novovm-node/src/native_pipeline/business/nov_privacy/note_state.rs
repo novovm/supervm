@@ -46,6 +46,19 @@ pub(crate) fn is_payment_profile(context: &BatchContext) -> bool {
         && context.receipt_codec == payment_receipt_codec()
 }
 
+// Reconstruct exact domain-bound keys with the protocol codec. The
+// transaction verifier independently checks the contents and freshness.
+pub(crate) fn payment_leaf(ctx: &BatchContext, key: &[u8], value: Option<&[u8]>) -> bool {
+    let Some(id) = key.last_chunk::<32>() else {
+        return false;
+    };
+    let domain = &ctx.genesis_config_commitment;
+    (private_note_state_key_v1(ctx.chain_id, domain, id).is_ok_and(|k| k == key)
+        && value.is_none_or(|v| v.len() == 32 && v != [0; 32]))
+        || (private_nullifier_state_key_v1(ctx.chain_id, domain, id).is_ok_and(|k| k == key)
+            && value.is_none_or(|v| v == [1]))
+}
+
 /// Resolved rules for the private payment program. The authenticated execution
 /// context must commit these same rules before any candidate can use them.
 pub struct PrivateNovPaymentRules<'a> {
@@ -68,8 +81,9 @@ impl<'a> PrivateNovPaymentRules<'a> {
             .as_ref()
             .context("private NOV payments require the proportional amount policy")?;
         ensure!(
-            matches!(geometry.payer_bytes, 20 | 32)
-                && matches!(geometry.recipient_bytes, 20 | 32)
+            matches!(vault, AccountId::Bytes32(id) if *id != [0; 32])
+                && geometry.payer_bytes == 32
+                && geometry.recipient_bytes == 32
                 && (1..=32).contains(&geometry.input_path_depths.len())
                 && (1..=16).contains(&geometry.outputs)
                 && geometry
@@ -114,6 +128,10 @@ impl<'a> PrivateNovPaymentRules<'a> {
 
     pub fn effect_contract(&self) -> NodeHash {
         self.effect_contract
+    }
+
+    pub(crate) fn verifier_fee_policy(&self) -> &PrivateNovFeePolicyV1 {
+        &self.fee
     }
 
     /// Resolve wallet parameters from the same rules used for native verification.
@@ -216,6 +234,30 @@ pub fn check_private_nov_parent(
     Ok(())
 }
 
+/// Use the same insertion-only checks for issuance and spending.
+fn reserve_fresh(taken: &mut BTreeSet<Vec<u8>>, key: &[u8]) -> Result<()> {
+    ensure!(
+        taken.insert(key.to_vec()),
+        "duplicate private NOV state key in batch"
+    );
+    Ok(())
+}
+
+fn require_absent(prior: &[Option<Vec<u8>>]) -> Result<()> {
+    ensure!(
+        prior.iter().all(Option::is_none),
+        "private NOV batch spends an existing identifier or overwrites an output"
+    );
+    Ok(())
+}
+
+#[path = "issued_recovery.rs"]
+pub mod issued_recovery;
+#[path = "private_allocations.rs"]
+pub mod private_allocations;
+#[path = "private_economy.rs"]
+pub mod private_economy;
+
 fn private_nov_state_keys(public: &PrivateNovPublicInputsV1) -> Result<Vec<Vec<u8>>> {
     public.digest()?;
     let mut keys = Vec::with_capacity(public.nullifiers.len() + public.outputs.len());
@@ -264,6 +306,69 @@ pub(crate) fn verify_private_nov_persisted_writes(
     Ok(())
 }
 
+fn reserve_payment(
+    context: &BatchContext,
+    payment: &PrivateNovPublicInputsV1,
+    taken: &mut BTreeSet<Vec<u8>>,
+    access_keys: usize,
+) -> Result<Vec<Vec<u8>>> {
+    ensure!(
+        payment.chain_id == context.chain_id
+            && payment.genesis == context.genesis_config_commitment
+            && payment.anchor_height == context.parent_height
+            && payment.anchor_block_hash == context.parent_block_hash
+            && payment.anchor_state_root == context.parent_state_root
+            && payment.effect_contract == context.effect_contract,
+        "private NOV payment does not match the batch parent and effect contract"
+    );
+    let keys = private_nov_state_keys(payment)?;
+    ensure!(
+        keys.len() <= access_keys.saturating_sub(taken.len()),
+        "private NOV access budget exceeded"
+    );
+    for key in &keys {
+        reserve_fresh(taken, key)?;
+    }
+    Ok(keys)
+}
+
+/// Read-only wallet/archive diagnostics. Cannot produce a write set, receipt
+/// or admission. Execution separately requires the exact captured proof bytes.
+pub fn check_private_nov_batch_parent(
+    reader: &dyn StateNodeReader,
+    context: &BatchContext,
+    payments: &[&PrivateNovPublicInputsV1],
+    access_keys: usize,
+) -> Result<()> {
+    ensure!(
+        is_payment_profile(context) && !payments.is_empty(),
+        "invalid payment profile"
+    );
+    let mut taken = BTreeSet::new();
+    for payment in payments {
+        reserve_payment(context, payment, &mut taken, access_keys)?;
+    }
+    let keys: Vec<_> = taken.into_iter().collect();
+    require_absent(&read_state_values(
+        reader,
+        context.parent_state_root,
+        &keys,
+    )?)
+}
+
+// Shared by the native plan and the isolated storage qualification.
+// Callers must reserve the exact keys first. This is not an admission token.
+fn payment_changes(
+    keys: Vec<Vec<u8>>,
+    payment: &PrivateNovPublicInputsV1,
+) -> Result<Vec<StateChange>> {
+    ensure!(keys.len() == payment.nullifiers.len() + payment.outputs.len(),
+        "incomplete private payment write set");
+    Ok(keys.into_iter().zip(private_nov_state_values(payment))
+        .map(|(key, value)| StateChange::Put { key, value })
+        .collect())
+}
+
 /// Ordered state writes for the public half of private payments. Plans are
 /// prepared before spending GPU resources on proofs. They certify neither the
 /// wallet's authorization nor the derivation of its nullifiers.
@@ -304,34 +409,14 @@ impl PrivateNovBatchStatePlan {
                 .context("private NOV batch exceeds its body byte budget")?;
             let transaction = PrivateNovTransactionV1::decode(raw, budget.transaction_bytes)?;
             let payment = &transaction.public;
-            ensure!(
-                payment.chain_id == context.chain_id
-                    && payment.genesis == context.genesis_config_commitment
-                    && payment.anchor_height == context.parent_height
-                    && payment.anchor_block_hash == context.parent_block_hash
-                    && payment.anchor_state_root == context.parent_state_root
-                    && payment.effect_contract == context.effect_contract,
-                "private NOV payment does not match the batch parent and effect contract"
-            );
-            let keys = private_nov_state_keys(payment)?;
+            let keys = reserve_payment(&context, payment, &mut taken, budget.access_keys)?;
             payments.push(PlannedPayment {
                 digest: payment.digest()?,
                 proof_offset: raw.len() - transaction.proof.len(),
                 inputs: payment.nullifiers.len(),
                 outputs: payment.outputs.len(),
             });
-            ensure!(
-                keys.len() <= budget.access_keys.saturating_sub(writes.len()),
-                "private NOV batch exceeds its access key budget"
-            );
-            let values = private_nov_state_values(payment);
-            for (key, value) in keys.into_iter().zip(values) {
-                ensure!(
-                    taken.insert(key.clone()),
-                    "duplicate private NOV state key in batch"
-                );
-                writes.push(StateChange::Put { key, value });
-            }
+            writes.extend(payment_changes(keys, payment)?);
         }
         let declarations = writes
             .iter()
@@ -401,10 +486,7 @@ impl PrivateNovBatchStatePlan {
             .map(|write| insert_key(write).to_vec())
             .collect();
         let prior = input.read_many(&keys)?;
-        ensure!(
-            prior.iter().all(Option::is_none),
-            "private NOV batch spends an existing identifier or overwrites an output"
-        );
+        require_absent(&prior)?;
         let rows = input
             .plan()
             .raw_transactions_if_materialized()
@@ -583,6 +665,51 @@ mod tests {
     }
 
     #[test]
+    fn genesis3_payment_profile_requires_three_uca32_roles() -> Result<()> {
+        use crate::native_pipeline::{
+            business::direct_nov_fee::{ProportionalFeeV3, SplitRemainderV2},
+            pipeline::test_fee_policy,
+        };
+        let mut policy = test_fee_policy();
+        policy.policy_version = 3;
+        policy.reserve_share_bps = 0;
+        policy.fee_share_bps = 0;
+        policy.risk_buffer_share_bps = 0;
+        policy.min_risk_buffer_nov = 0;
+        policy.clearing_enabled = false;
+        policy.redeem_paused = true;
+        policy.amount_fee_v3 = Some(ProportionalFeeV3 {
+            minimum_fee_units: 0,
+            maximum_fee_units: u64::MAX.into(),
+            rate_bps: 10,
+            rounding: FeeRoundingV2::Ceil,
+            service_share_bps: 6234,
+            network_share_bps: 3766,
+            split_remainder: SplitRemainderV2::Service,
+        });
+        let rules = |vault, payer_bytes, recipient_bytes| {
+            PrivateNovPaymentRules::new(
+                &policy,
+                &vault,
+                NovPaymentVerificationGeometry {
+                    payer_bytes,
+                    recipient_bytes,
+                    input_path_depths: &[6],
+                    outputs: 3,
+                    controller_depths: [6, 6],
+                },
+            )
+        };
+        let vault = AccountId::Bytes32([3; 32]);
+        rules(vault, 32, 32)?;
+        assert!(rules(vault, 20, 32).is_err());
+        assert!(rules(vault, 32, 20).is_err());
+        assert!(rules(AccountId::Bytes20([3; 20]), 32, 32).is_err());
+        assert!(rules(AccountId::Bytes32([0; 32]), 32, 32).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn wallet_paths_rebuild_the_state_tree_leaf_first() -> Result<()> {
         let keys = [vec![1], vec![2], vec![3]];
         let changes = keys.each_ref().map(|key| StateChange::Put {
@@ -600,6 +727,9 @@ mod tests {
                     (path[1].bit as u8, path[1].sibling),
                 ];
                 assert!(rootward.0 < leafward.0);
+                // An undersized profile must never silently truncate an authenticated branch.
+                let (_, short) = read_state_value_with_path(&nodes, root, &key)?;
+                assert!(pad_proof_path(short, 1).is_err());
                 let proof = pad_proof_path(path, 3)?;
                 let slots: Vec<_> = proof
                     .iter()

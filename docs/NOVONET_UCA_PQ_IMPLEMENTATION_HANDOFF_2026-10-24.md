@@ -537,6 +537,9 @@ U2/U3 可按文件归属并行；手机只消费同一协议，不用本地余�
 
 ## 8. 用户纠正：禁止双机重复开发（当前执行边界）
 
+2026-12-13 分工更新。C 支付线维护 native_economics、原生隐私票据、独立资产检查、AOEM 和 Wallet SDK 恢复入口。UCA 开发会话负责网络与通信联调。E 只集成 NOVOCHAT，不另建钱包或密钥协议。发行输出向 Wallet 传递链域、创世摘要、PrivateNovOutputV1 与对应密文，由同一已认证状态核验成员关系及未消费性。当前仅隔离研发，无发行或激活授权。
+
+
 2026-12-05 用户指定 NOVOCHAT 集成会话修改共享 NOVONET SDK 的手机 UCA 接入边界。已 fetch 并快进至 `6616cd79`。本轮负责 `native_pipeline/service/client`、`native_pipeline/service/network/discovery` 与 `sdk/mobile/packages/novonet` 中既有登记入口和只读证明入口的借用适配，以及 NOVOCHAT 消费端。沿用原链域、签名请求、路由和验真。不修改协议、授权规则、现役服务或链状态。保留移动构建脚本的独立改动。
 
 2026-11-09 A在main从112e9cca接续原NOVONET认领，固定源码883c6183：仅原

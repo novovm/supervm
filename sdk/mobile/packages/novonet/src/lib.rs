@@ -79,7 +79,7 @@ pub mod uca {
             NativeApplicationClient,
         },
         network::{
-            discover_uca_command_routes, sync_installed_chain_with_identity,
+            discover_uca_command_routes, sync_installed_chain_with_identity, sync_installed_chain_observed,
             sync_installed_state_with_identity, uca_number_proof::fetch_origin_proof_with_identity,
             InstalledUcaAuthority, UcaAuthorityReviewV1,
         },

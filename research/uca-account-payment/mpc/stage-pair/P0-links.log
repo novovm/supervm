@@ -1,0 +1,2 @@
+LINK 0 1 tcp_ms=7.654 tls_ms=509.296 echo_ms=5.988
+LINK 0 2 tcp_ms=5.860 tls_ms=676.602 echo_ms=6.662

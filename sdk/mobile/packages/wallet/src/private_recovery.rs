@@ -28,7 +28,7 @@ const INFO: &[u8] = b"novovm.nov.private-note-recovery.v1\0";
 const VIEW_KEY_DOMAIN: &[u8] = b"novovm.nov.private-view-key.v1\0";
 const NOTE_BYTES: usize = 1 + 32 + 16 + 32;
 const ENCAPSULATION_END: usize = HEADER.len() + 32;
-const RECOVERY_BYTES: usize = ENCAPSULATION_END + NOTE_BYTES + 16;
+pub(crate) const RECOVERY_BYTES: usize = ENCAPSULATION_END + NOTE_BYTES + 16;
 
 /// NOV wallet viewing seed. It decrypts recovery bodies and cannot authorize
 /// NOV spending. Persist it only through the user's protected wallet storage.
@@ -135,7 +135,7 @@ fn seal_note(
 pub struct PreparedPrivateNote {
     pub output: PrivateNovOutputV1,
     pub recovery_ciphertext: Vec<u8>,
-    opening: PrivateNovNoteOpeningV2,
+    pub(crate) opening: PrivateNovNoteOpeningV2,
 }
 
 impl PreparedPrivateNote {
@@ -192,17 +192,17 @@ pub struct SignedNovViewingKey<'a> {
     pub signature: &'a [u8],
 }
 
-/// Authenticate the receiving account's viewing key before encrypting. The
-/// wallet generates a fresh secret blinding value for every output.
-pub fn prepare_private_note(
+/// Verify a recipient's viewing key under the current certified controller.
+/// This check can be used independently of amount selection and note creation.
+pub fn verify_receiving_viewing_key(
     verifier: &MldsaRuntime,
     expected: &ExpectedNovRecipientAuthority<'_>,
     recipient: &SignedNovViewingKey<'_>,
-    amount: u128,
-) -> Result<PreparedPrivateNote> {
+) -> Result<[u8; 32]> {
     let claim = recipient.claim;
     ensure!(
         verifier.parameters() == AoemMldsaParameterSet::MlDsa65
+            && matches!(expected.account, AccountId::Bytes32(id) if *id != [0; 32])
             && expected.active
             && claim.chain_id == expected.chain_id
             && &claim.genesis == expected.genesis
@@ -217,6 +217,19 @@ pub fn prepare_private_note(
         NOV_VIEWING_KEY_CONTEXT_V2,
         recipient.signature,
     )?;
+    Ok(claim.viewing_public_key)
+}
+
+/// Authenticate the receiving account's viewing key before encrypting. The
+/// wallet generates a fresh secret blinding value for every output.
+pub fn prepare_private_note(
+    verifier: &MldsaRuntime,
+    expected: &ExpectedNovRecipientAuthority<'_>,
+    recipient: &SignedNovViewingKey<'_>,
+    amount: u128,
+) -> Result<PreparedPrivateNote> {
+    let viewing_key = verify_receiving_viewing_key(verifier, expected, recipient)?;
+    let claim = recipient.claim;
     let aad = recovery_scope(claim.chain_id, &claim.genesis)?;
     let mut blind = Zeroizing::new([0; 32]);
     OsRng.try_fill_bytes(blind.as_mut())?;
@@ -227,7 +240,7 @@ pub fn prepare_private_note(
     plaintext[33..49].copy_from_slice(&amount.to_be_bytes());
     plaintext[49..].copy_from_slice(blind.as_ref());
 
-    let recovery_ciphertext = seal_note(claim.viewing_public_key, &plaintext, &aad)?;
+    let recovery_ciphertext = seal_note(viewing_key, &plaintext, &aad)?;
     let opening = PrivateNovNoteOpeningV2 {
         owner: claim.account.clone(),
         amount,
@@ -242,7 +255,47 @@ pub fn prepare_private_note(
     })
 }
 
-/// Decrypt and bind an authenticated chain output to the selected account.
+/// Check delivery against an independently authenticated UCA asset controller.
+/// This is recipient-side evidence only. It grants no authority to spend.
+pub fn recover_authorized_private_note(
+    verifier: &MldsaRuntime,
+    expected: &ExpectedNovRecipientAuthority<'_>,
+    recipient: &SignedNovViewingKey<'_>,
+    viewing_key: &NovNoteViewingKeyV1,
+    output: &PrivateNovOutputV1,
+    ciphertext: &[u8],
+) -> Result<PrivateNovNoteOpeningV2> {
+    check_local_view(verifier, expected, recipient, viewing_key)?;
+    recover_private_note(
+        expected.chain_id,
+        expected.genesis,
+        expected.account,
+        viewing_key,
+        output,
+        ciphertext,
+    )
+}
+
+pub(crate) fn check_local_view(
+    verifier: &MldsaRuntime,
+    expected: &ExpectedNovRecipientAuthority<'_>,
+    recipient: &SignedNovViewingKey<'_>,
+    viewing_key: &NovNoteViewingKeyV1,
+) -> Result<()> {
+    let key = verify_receiving_viewing_key(verifier, expected, recipient)?;
+    ensure!(
+        key == viewing_key.public_key()
+            && recipient.claim.nullifier_key_commitment
+                == viewing_key.nullifier_key_commitment(
+                    expected.chain_id,
+                    expected.genesis,
+                    expected.account,
+                )?,
+        "NOV recovery key does not match the authenticated UCA viewing grant"
+    );
+    Ok(())
+}
+
 /// The returned opening remains private for later wallet-local proof creation.
 pub fn recover_private_note(
     chain_id: u64,

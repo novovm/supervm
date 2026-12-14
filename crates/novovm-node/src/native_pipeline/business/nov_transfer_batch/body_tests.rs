@@ -338,81 +338,162 @@ fn bind_preserves_all_original_domain_shape_rejections() {
     }
 }
 
-#[test]
-fn valid_context_fields_are_late_bound_but_all_change_the_commitment() {
-    let raw = vec![signed(21, 0)];
-    let base = context(empty_root());
-    let original = body(&raw).bind(base).unwrap().commitment();
-    let mutations: &[fn(&mut BatchContext)] = &[
-        |c| c.genesis_config_commitment = [7; 32],
-        |c| c.protocol_commitment = [7; 32],
-        |c| {
-            c.parent_block_hash = [7; 32];
-            c.parent_height = 1;
-            c.height = 2;
-        },
-        |c| c.parent_state_root = [7; 32],
-        |c| c.parent_receipt_root = [7; 32],
-        |c| c.parent_state_version += 1,
-        |c| c.slot += 1,
-        |c| c.timestamp_unix_ms += 1,
-    ];
-    for mutation in mutations {
-        let independent = body(&raw); // Prepared before the parent fields exist.
-        let mut changed = base;
-        mutation(&mut changed);
-        let plan = independent.bind(changed).unwrap();
-        assert_ne!(original, plan.commitment());
-        assert_same_plan(
-            &plan,
-            &original_compile(checked(&raw), changed, policy(), budget()).unwrap(),
+use crate::native_pipeline::business::nov_privacy::note_state::{
+    payment_program_id, payment_receipt_codec, PrivateNovBatchStatePlan,
+};
+use novovm_protocol::private_nov::{
+    private_note_state_key_v1, private_nullifier_state_key_v1, PrivateNovTransactionV1,
+};
+
+// Public UCA payment packet + corresponding respend, pinned to independent verifier evidence.
+// Planning is not cryptographic admission. No private inputs, state or prover in this fixture.
+fn private_packets() -> Result<Vec<(BatchContext, Vec<u8>)>> {
+    let base = std::path::PathBuf::from(
+        std::env::var_os("NOV_PRIVATE_BATCH_EVIDENCE")
+            .context("set NOV_PRIVATE_BATCH_EVIDENCE to the UCA offline-vector-pair directory")?,
+    );
+    let mut packets = Vec::new();
+    for (file, hash) in [
+        (
+            "offline-only.nvnpay",
+            "1cb48abc4ab31dd88d616cca842307318c2539f57fcaa3845f934570ce5fae31",
+        ),
+        (
+            "respend/offline-only.nvnpay",
+            "a853a244a1faf002b2a3643f2492a7ad5c3f96447dc7ab62f26c720368e81f55",
+        ),
+    ] {
+        let raw = std::fs::read(base.join(file))?;
+        ensure!(
+            format!("{:x}", Sha256::digest(&raw)) == hash,
+            "wrong UCA payment packet"
         );
+        let tx = PrivateNovTransactionV1::decode(&raw, raw.len())?;
+        assert_eq!(tx.encode(raw.len())?, raw);
+        let p = &tx.public;
+        assert_eq!((p.nullifiers.len(), p.outputs.len()), (1, 3));
+        let ctx = BatchContext {
+            chain_id: p.chain_id,
+            genesis_config_commitment: p.genesis,
+            business_program: payment_program_id(),
+            receipt_codec: payment_receipt_codec(),
+            effect_contract: p.effect_contract,
+            parent_block_hash: p.anchor_block_hash,
+            parent_state_root: p.anchor_state_root,
+            parent_height: p.anchor_height,
+            height: p
+                .anchor_height
+                .checked_add(1)
+                .context("parent height overflow")?,
+            ..context(p.anchor_state_root)
+        };
+        packets.push((ctx, raw));
     }
-    // A nonzero claimed genesis/protocol/parent is NOT independently trusted by
-    // either compiler. The configured domain and exact parent owner still gate it.
+    Ok(packets)
+}
+
+fn exact_private_budget(raw: &[u8]) -> PlanBudget {
+    PlanBudget {
+        transactions: 1,
+        transaction_bytes: raw.len(),
+        body_bytes: raw.len(),
+        access_keys: 4,
+    }
+}
+
+fn private_plan(ctx: BatchContext, raw: &[u8]) -> Result<BatchPlan> {
+    Ok(PrivateNovBatchStatePlan::new(ctx, vec![raw.to_vec()], exact_private_budget(raw))?.1)
 }
 
 #[test]
-fn plan_budget_boundaries_match_canonical_constructor_without_relaxation() {
-    let raw = vec![signed(21, 0), signed(22, 0)];
-    let context = context(empty_root());
-    let count = original_compile(checked(&raw), context, policy(), budget())
-        .unwrap()
-        .plan()
-        .declared_access()
-        .len();
-    let exact = PlanBudget {
-        transactions: raw.len(),
-        transaction_bytes: raw.iter().map(Vec::len).max().unwrap(),
-        body_bytes: raw.iter().map(Vec::len).sum(),
-        access_keys: count,
-    };
-    assert!(NovTransferBody::prepare(checked(&raw), policy(), exact)
-        .unwrap()
-        .bind(context)
-        .is_ok());
-    for tight in [
-        PlanBudget {
-            transactions: exact.transactions - 1,
-            ..exact
-        },
-        PlanBudget {
-            transaction_bytes: exact.transaction_bytes - 1,
-            ..exact
-        },
-        PlanBudget {
-            body_bytes: exact.body_bytes - 1,
-            ..exact
-        },
-        PlanBudget {
-            access_keys: exact.access_keys - 1,
-            ..exact
-        },
-    ] {
-        assert!(original_compile(checked(&raw), context, policy(), tight).is_err());
-        assert!(NovTransferBody::prepare(checked(&raw), policy(), tight).is_err());
-        assert!(NovTransferPlan::compile(checked(&raw), context, policy(), tight).is_err());
+fn private_parent_is_fixed_and_remaining_context_changes_commitment() -> Result<()> {
+    for (ctx, raw) in private_packets()? {
+        let original = private_plan(ctx, &raw)?.commitment();
+        let changes: &[fn(&mut BatchContext)] = &[
+            |c| c.protocol_commitment[0] ^= 1,
+            |c| c.parent_receipt_root[0] ^= 1,
+            |c| c.parent_state_version += 1,
+            |c| c.slot += 1,
+            |c| c.timestamp_unix_ms += 1,
+        ];
+        for change in changes {
+            let mut other = ctx;
+            change(&mut other);
+            assert_ne!(private_plan(other, &raw)?.commitment(), original);
+        }
+        let forbidden: &[fn(&mut BatchContext)] = &[
+            |c| c.chain_id ^= 1,
+            |c| c.genesis_config_commitment[0] ^= 1,
+            |c| c.parent_block_hash[0] ^= 1,
+            |c| {
+                c.parent_height += 1;
+                c.height += 1;
+            },
+            |c| c.parent_state_root[0] ^= 1,
+        ];
+        for change in forbidden {
+            let mut other = ctx;
+            change(&mut other);
+            assert!(private_plan(other, &raw).is_err());
+        }
     }
+    Ok(())
+}
+
+#[test]
+fn plan_budget_boundaries_match_canonical_constructor_without_relaxation() -> Result<()> {
+    for (ctx, raw) in private_packets()? {
+        let tx = PrivateNovTransactionV1::decode(&raw, raw.len())?;
+        let p = tx.public;
+        let mut keys = vec![private_nullifier_state_key_v1(
+            p.chain_id,
+            &p.genesis,
+            &p.nullifiers[0],
+        )?];
+        for output in p.outputs {
+            keys.push(private_note_state_key_v1(
+                p.chain_id,
+                &p.genesis,
+                &output.note_commitment,
+            )?);
+        }
+        let access: Vec<_> = keys
+            .into_iter()
+            .map(|key| DeclaredAccess {
+                key,
+                may_put: true,
+                may_delete: false,
+            })
+            .collect();
+        let exact = exact_private_budget(&raw);
+        let reference = |budget| BatchPlan::new(ctx, vec![raw.clone()], access.clone(), budget);
+        assert_eq!(
+            reference(exact)?.commitment(),
+            private_plan(ctx, &raw)?.commitment()
+        );
+        for tight in [
+            PlanBudget {
+                transactions: 0,
+                ..exact
+            },
+            PlanBudget {
+                transaction_bytes: raw.len() - 1,
+                ..exact
+            },
+            PlanBudget {
+                body_bytes: raw.len() - 1,
+                ..exact
+            },
+            PlanBudget {
+                access_keys: 3,
+                ..exact
+            },
+        ] {
+            assert!(reference(tight).is_err());
+            assert!(PrivateNovBatchStatePlan::new(ctx, vec![raw.clone()], tight).is_err());
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -465,40 +546,41 @@ fn signed_fields_cannot_be_replaced_before_independent_preparation() {
 }
 
 #[test]
-fn unsupported_signed_assets_and_wrong_local_policies_do_not_prepare_or_bind() {
-    for raw in [
-        signed_with(21, 0, |tx| tx.asset = "ETH".into()),
-        signed_with(21, 0, |tx| tx.fee_policy.pay_asset = "ETH".into()),
-    ] {
-        let raw = [raw];
-        assert!(
-            original_compile(checked(&raw), context(empty_root()), policy(), budget()).is_err()
-        );
-        assert!(NovTransferBody::prepare(checked(&raw), policy(), budget()).is_err());
+fn private_policy_mismatch_and_foreign_asset_wire_cannot_bind() -> Result<()> {
+    let retired = body(&[signed(21, 0)]);
+    assert!(retired.requests.is_empty() && retired.declarations.is_empty());
+    assert!(retired.bind(context(empty_root())).is_err());
+    for (ctx, raw) in private_packets()? {
+        let plan = private_plan(ctx, &raw)?;
+        assert_eq!(plan.context(), &ctx);
+        for foreign in [
+            signed_with(21, 0, |tx| tx.asset = "ETH".into()),
+            signed_with(21, 0, |tx| tx.fee_policy.pay_asset = "ETH".into()),
+            signed(21, 0),
+        ] {
+            assert!(private_plan(ctx, &foreign).is_err());
+        }
+        let mut changed = ctx;
+        changed.effect_contract[0] ^= 1;
+        assert!(private_plan(changed, &raw).is_err());
+        assert!(private_plan(
+            BatchContext {
+                business_program: program_id(),
+                ..ctx
+            },
+            &raw
+        )
+        .is_err());
+        assert!(private_plan(
+            BatchContext {
+                receipt_codec: receipt_codec(),
+                ..ctx
+            },
+            &raw
+        )
+        .is_err());
     }
-    let raw = [signed(21, 0)];
-    let mut invalid = policy();
-    invalid.fee_share_bps += 1;
-    assert!(NovTransferBody::prepare(checked(&raw), invalid, budget()).is_err());
-    let mut changed = policy();
-    changed.quote_ttl_ms += 1;
-    assert!(
-        NovTransferBody::prepare(checked(&raw), changed.clone(), budget())
-            .unwrap()
-            .bind(context(empty_root()))
-            .is_err()
-    );
-    let (memory, root) = parent(&raw, 10_000, 0);
-    let mut changed_context = context(root);
-    changed_context.effect_contract = effect_contract(&changed).unwrap();
-    let plan = NovTransferBody::prepare(checked(&raw), changed, budget())
-        .unwrap()
-        .bind(changed_context)
-        .unwrap();
-    assert!(
-        plan.capture(&memory, capture_budget()).is_err(),
-        "binding cannot replace exact parent policy"
-    );
+    Ok(())
 }
 
 #[test]
@@ -543,20 +625,25 @@ fn each_parent_requires_new_exact_capture_and_nonce_is_not_preapproved() {
 }
 
 #[test]
-fn compiler_owns_original_policy_and_signed_bytes_and_is_send() {
+fn private_compiler_owns_original_contract_and_proof_bytes_and_is_send() -> Result<()> {
     fn is_send<T: Send>() {}
-    is_send::<NovTransferBody>();
-    let mut raw = [signed(21, 0)];
-    let original = raw.clone();
-    let mut local_policy = policy();
-    let independent =
-        NovTransferBody::prepare(checked(&raw), local_policy.clone(), budget()).unwrap();
-    raw[0][0] ^= 1;
-    local_policy.quote_ttl_ms += 1;
-    let plan = independent.bind(context(empty_root())).unwrap();
-    assert_eq!(plan.plan().canonical_transactions_for_test(), original);
-    assert_eq!(plan.policy, policy());
-    assert_ne!(plan.policy, local_policy);
+    is_send::<PrivateNovBatchStatePlan>();
+    is_send::<BatchPlan>();
+    for (mut ctx, mut raw) in private_packets()? {
+        let original = raw.clone();
+        let original_ctx = ctx;
+        let plan = private_plan(ctx, &raw)?;
+        *raw.last_mut().unwrap() ^= 1;
+        ctx.effect_contract[0] ^= 1;
+        assert_eq!(plan.canonical_transactions_for_test(), vec![original]);
+        assert_eq!(plan.context(), &original_ctx);
+        assert_ne!(plan.context(), &ctx);
+        assert_ne!(
+            plan.commitment(),
+            private_plan(original_ctx, &raw)?.commitment()
+        );
+    }
+    Ok(())
 }
 
 #[test]

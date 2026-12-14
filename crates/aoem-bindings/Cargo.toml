@@ -5,6 +5,7 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [features]
+genesis-pair-qualification = []
 default = ["ffi-dll"]
 ffi-dll = []
 

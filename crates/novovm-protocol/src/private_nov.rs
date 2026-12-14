@@ -6,7 +6,9 @@ use thiserror::Error;
 
 use crate::{native_query::AccountId, uca_spend::AssetSpendIntentV3};
 
+pub mod independent;
 mod transaction;
+pub use transaction::check_recovery as check_private_nov_recovery_v1;
 pub use transaction::PrivateNovTransactionV1;
 
 pub const NOV_VIEWING_KEY_CONTEXT_V2: &[u8] = b"NOVOVM/asset/NOV-viewing-key/v2";
@@ -47,6 +49,11 @@ pub enum PrivateNovInputError {
     Wire,
     #[error("invalid private NOV fee policy")]
     FeePolicy,
+}
+
+/// Reserved even when a foreign program supplies a malformed or cross-domain key.
+pub fn is_private_nov_state_key(key: &[u8]) -> bool {
+    key.starts_with(NOTE_STATE_KEY_V1) || key.starts_with(SPENT_STATE_KEY_V1)
 }
 
 fn private_state_key(
@@ -213,6 +220,72 @@ impl PrivateNovFeePolicyV1 {
         Ok(())
     }
 
+    /// The authenticated NOV vault may receive fees but cannot spend into
+    /// circulation. A caller-supplied channel label is not policy evidence.
+    /// The current relation proves no restricted destination, so deny all
+    /// vault inputs until an approved non-M1 route can be authenticated.
+    pub fn check_private_payment(
+        &self,
+        intent: &AssetSpendIntentV3,
+        outputs: &[PrivateNovFeeOutputV1<'_>],
+    ) -> Result<(), PrivateNovInputError> {
+        let payer = AccountId::Bytes32(
+            intent.payer.as_slice().try_into().map_err(|_| PrivateNovInputError::Payment)?,
+        );
+        if private_nov_owner_reference(&payer) == self.vault {
+            return Err(PrivateNovInputError::Payment);
+        }
+        self.check_allocations(intent.amount, outputs)
+    }
+
+    /// Enforce custody against the actual hidden input owners, including
+    /// additional notes. The vault reference must come from the authenticated
+    /// parent policy, never from a fee output or a channel in the proposal.
+    /// The caller must also verify the signed note commitments and state.
+    pub fn check_private_witness(
+        &self,
+        intent: &AssetSpendIntentV3,
+        payment: &PrivateNovPaymentWitnessV1<'_>,
+    ) -> Result<(), PrivateNovInputError> {
+        use PrivateNovInputError::{FeePolicy, Payment, Shape, Witness};
+        if !(1..=MAX_INPUTS).contains(&payment.consumed.len())
+            || !(1..=MAX_OUTPUTS).contains(&payment.produced.len())
+            || payment.fee_outputs.len() >= payment.produced.len()
+            || payment.recipient_index >= payment.produced.len()
+        {
+            return Err(Shape);
+        }
+        if intent.recipient.len() != 32 || intent.asset != crate::uca_spend::NATIVE_NOV_ASSET {
+            return Err(Payment);
+        }
+        self.check_private_payment(intent, payment.fee_outputs)?;
+        for input in payment.consumed {
+            if input.opening.owner_reference() == self.vault {
+                return Err(Payment);
+            }
+            if input.opening.owner.as_bytes() != intent.payer {
+                return Err(Witness);
+            }
+        }
+        // Recheck the committed fee role, not just the allocation descriptor.
+        // A treasury credit never grants authority over that output.
+        let mut assigned = [false; MAX_OUTPUTS];
+        for fee in payment.fee_outputs {
+            let output = payment.produced.get(fee.index).ok_or(Witness)?;
+            if fee.index == payment.recipient_index || assigned[fee.index] {
+                return Err(Witness);
+            }
+            assigned[fee.index] = true;
+            if !matches!(output.opening.owner, AccountId::Bytes32(_))
+                || output.opening.owner_reference() != self.vault
+                || output.opening.amount != fee.amount
+            {
+                return Err(FeePolicy);
+            }
+        }
+        Ok(())
+    }
+
     /// Check private fee allocations against the locally authenticated rules.
     /// The signing request separately binds each allocation to its actual note.
     pub fn check_allocations(
@@ -269,7 +342,8 @@ impl PrivateNovFeePolicyV1 {
     }
 }
 
-fn recovery_digest(ciphertext: &[u8]) -> [u8; 32] {
+/// Public commitment to recovery bytes. Does not establish decryptability.
+pub fn recovery_digest(ciphertext: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(RECOVERY_DOMAIN);
     hash.update(ciphertext);

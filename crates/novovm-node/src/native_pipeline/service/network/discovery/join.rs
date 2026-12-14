@@ -30,12 +30,14 @@ mod read_snapshot_service;
 pub use chain_sync::{
     export_activation_parent, follow_and_serve_installed_state, follow_installed_execution,
     follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
-    sync_installed_chain, sync_installed_chain_with_identity, sync_installed_state,
-    sync_installed_state_from_validator, sync_installed_state_with_identity, uca_number_proof, verify_installed_registration_evidence,
-    verify_installed_uca_authority, verify_installed_uca_execution,
-    verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
-    UcaAuthorityReviewV1, VerifiedEnrollmentVoucher, VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics, NativeNodeEnrollment, NativeNodeEnrollmentCustody, NativeNodeEnrollmentMode, ResolvedReceivingV2, ResolvedUcaAddressV2, VerifiedPaidReceiving,
-    MAX_UCA_AUTHORITY_PROOF_BYTES,
+    sync_installed_chain, sync_installed_chain_observed, sync_installed_chain_with_identity,
+    sync_installed_state, sync_installed_state_from_validator, sync_installed_state_with_identity,
+    uca_number_proof, verify_installed_registration_evidence, verify_installed_uca_authority,
+    verify_installed_uca_execution, verify_transferred_uca_authority, verify_uca_authority_object,
+    InstalledUcaAuthority, NativeNodeEnrollment, NativeNodeEnrollmentCustody,
+    NativeNodeEnrollmentMode, ResolvedReceivingV2, ResolvedUcaAddressV2, UcaAuthorityReviewV1,
+    VerifiedEnrollmentVoucher, VerifiedFirstEnrollment, VerifiedFounderReceiving,
+    VerifiedNativeEconomics, VerifiedPaidReceiving, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use chain_sync::{
     replay_discovered_private_payment_body, replay_installed_private_payment_body,
@@ -664,6 +666,7 @@ fn client_identity(
     Ok(identity)
 }
 
+#[derive(Default)]
 struct DiscoveryReport {
     sources: Vec<String>,
     paths_at_authentication: BTreeMap<String, AuthenticatedDiscoveryPath>,
@@ -1337,23 +1340,27 @@ async fn lookup_sources(
         .with_context(|| format!("bootstrap {source}"))?;
         Ok::<_, anyhow::Error>((source, records))
     };
-    let (primary, secondary) = tokio::join!(
-        lookup(
-            first,
-            identity.clone(),
-            plan.fixed.clone(),
-            failures.clone()
-        ),
-        lookup(second, identity, plan.fixed.clone(), failures),
-    );
-    let mut report = DiscoveryReport {
-        sources: Vec::new(),
-        paths_at_authentication: BTreeMap::new(),
-        locators_by_source: BTreeMap::new(),
-        referral_status: BTreeMap::new(),
-        conflicting_locator_keys: BTreeMap::new(),
-        records: BTreeMap::new(),
+    let observed = async |name, future| {
+        let result = future.await;
+        chain_sync::recovery::mark(name);
+        result
     };
+    let (primary, secondary) = tokio::join!(
+        observed(
+            "primary_end",
+            lookup(
+                first,
+                identity.clone(),
+                plan.fixed.clone(),
+                failures.clone()
+            )
+        ),
+        observed(
+            "secondary_end",
+            lookup(second, identity, plan.fixed.clone(), failures)
+        ),
+    );
+    let mut report = DiscoveryReport::default();
     let mut errors = Vec::new();
     let public_id = novovm_network::discovery_control::public_read_locator_id_v1(pins);
     let wall = wall_ms()?;

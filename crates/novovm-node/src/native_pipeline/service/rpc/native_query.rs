@@ -125,7 +125,7 @@ impl RpcLifecycle {
 
     /// At most one request/turn; bounded replies share the original socket.
     /// During recovery only status is observable, never an unverified head's
-    /// balance/receipt projection. Balance None means pending, NOT zero/absence.
+    /// receipt projection. Public balance and direct spend state queries are retired.
     pub(super) fn poll_native_query(&mut self, now: Instant) -> Result<()> {
         let _span = crate::native_pipeline::profile::span(
             crate::native_pipeline::profile::Phase::NativeQuery,
@@ -371,14 +371,8 @@ impl RpcLifecycle {
                 Query::StateNode(selector) => {
                     self.state_node_queries.answer(&self.node, selector, now)
                 }
-                Query::NovBalance { account } => {
-                    let account = Account::try_from(account.as_bytes().to_vec())
-                        .map_err(anyhow::Error::msg)?;
-                    match self.balance_read(account) {
-                        Ok(balance) => Answer::NovBalance(balance),
-                        Err(_) => Answer::Error(QueryError::Busy),
-                    }
-                }
+                Query::NovBalance { .. } | Query::AssetSpendState { .. } =>
+                    Answer::Error(QueryError::Unavailable),
                 Query::UcaIdentity {
                     chain_id, genesis, ..
                 }
@@ -426,19 +420,6 @@ impl RpcLifecycle {
                             self.node.pipeline.capture_budget(),
                             native_registration,
                         )
-                    }
-                }
-                Query::AssetSpendState { intent, .. } => {
-                    let intent_value = intent.intent();
-                    if intent_value.chain_id != self.node.template.chain_id
-                        || intent_value.genesis != self.node.template.genesis_config_commitment
-                        || !self.is_uca()
-                    {
-                        Answer::Error(QueryError::Unavailable)
-                    } else {
-                        let parent = self.node.controller.parent();
-                        self.uca_queries
-                            .read(query.clone(), parent.state_root, parent.height, now)
                     }
                 }
             }

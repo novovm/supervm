@@ -40,7 +40,7 @@ impl PrivateNovPaymentApproval<'_> {
                 && spend_key_ref_v1(self.public_key)? == self.intent.spend_key_ref,
             "NOV spend approval requires the selected ML-DSA-65 key"
         );
-        fee.check_allocations(self.intent.amount, witness.fee_outputs)?;
+        fee.check_private_witness(self.intent, witness)?;
         let message = Zeroizing::new(public.checked_private_signing_bytes(self.intent, witness)?);
         verifier.verify(
             self.public_key,
@@ -82,7 +82,7 @@ pub fn prove_local_private_payment(
     let payment = witness.payment;
     profile
         .1
-        .check_allocations(approval.intent.amount, payment.fee_outputs)?;
+        .check_private_witness(approval.intent, payment)?;
     let signed_message =
         Zeroizing::new(public.checked_private_signing_bytes(approval.intent, payment)?);
     ensure!(

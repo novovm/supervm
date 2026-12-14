@@ -1,0 +1,35 @@
+[package]
+name = "nov-rep4-host-review"
+version = "0.1.0"
+edition = "2024"
+publish = false
+autobins = false
+
+[workspace]
+
+[features]
+default = []
+unsigned-review = []
+lab-review = ["unsigned-review"]
+k13-uca32-six-research = ["novovm-protocol/k13-uca32-six-research"]
+
+# Exercise the actual Linux launcher without building the legacy relation,
+# installing a signer binary or touching a node directory.
+[[test]]
+name = "rep4_host_review"
+path = "../../examples/qualify_rep4_party.rs"
+
+[[bin]]
+name = "nov-rep4-unsigned-review"
+path = "unsigned.rs"
+required-features = ["unsigned-review"]
+test = false
+
+[dependencies]
+novovm-protocol = { path = "../../../../crates/novovm-protocol", features = ["k13-uca32"] }
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"] }
+sha2 = "=0.10.9"
+zeroize = "=1.9.0"
+
+[dev-dependencies]
+getrandom = "=0.2.17"

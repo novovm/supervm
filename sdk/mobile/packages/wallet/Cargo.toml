@@ -6,12 +6,18 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [features]
+k13-uca32-six-research = ["k13-uca32", "novovm-protocol/k13-uca32-six-research", "novovm-exec/k13-uca32-six-research"]
+k13-uca32 = ["novovm-exec/k13-uca32", "novovm-protocol/k13-uca32"]
+k13-android-offline = ['k13-uca32','dep:novovm-aoem-crypto','dep:sha2','dep:postcard']
 native-client = ["dep:novovm-node", "dep:novovm-wallet-cold"]
 
 [lib]
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
+novovm-aoem-crypto = { path = '../crypto', optional = true }
+sha2 = { version = '0.10', optional = true }
+postcard = { version = '1', optional = true, features = ['alloc'] }
 novovm-sdk-mobile-ffi = { path = "../mobile-ffi" }
 serde_json = "1"
 anyhow = "1"

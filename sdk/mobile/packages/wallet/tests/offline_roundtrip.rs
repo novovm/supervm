@@ -665,7 +665,7 @@ fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Resu
         ..claim
     };
     let short_signature = sign_view(&short_claim)?;
-    let short_note = prepare_private_note(
+    assert!(prepare_private_note(
         &controller,
         &ExpectedNovRecipientAuthority {
             account: &short_owner,
@@ -677,32 +677,10 @@ fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Resu
             signature: &short_signature,
         },
         72,
-    )?;
-    assert_eq!(
-        outgoing.recovery_ciphertext.len(),
-        short_note.recovery_ciphertext.len()
-    );
+    ).is_err());
     assert!(recover_private_note(
-        chain_id,
-        &genesis,
-        &short_owner,
-        &view,
-        &outgoing.output,
-        &outgoing.recovery_ciphertext,
-    )
-    .is_err());
-    assert_eq!(
-        recover_private_note(
-            chain_id,
-            &genesis,
-            &short_owner,
-            &view,
-            &short_note.output,
-            &short_note.recovery_ciphertext,
-        )?
-        .amount,
-        72
-    );
+        chain_id, &genesis, &short_owner, &view, &outgoing.output, &outgoing.recovery_ciphertext,
+    ).is_err());
     let restored = NovNoteViewingKeyV1::restore(view.protected_seed())?;
     let recovered = recover_private_note(
         chain_id,
@@ -890,11 +868,11 @@ fn original_chain_recipient_authority_is_read_from_certified_state() -> Result<(
 fn private_nov_paths_and_spent_keys_use_the_original_state_tree() -> Result<()> {
     use novovm_node::native_pipeline::{
         business::nov_privacy::note_state::{
-            check_private_nov_parent, read_private_nov_input_paths, PrivateNovBatchStatePlan,
+            check_private_nov_batch_parent, check_private_nov_parent, payment_program_id,
+            payment_receipt_codec, read_private_nov_input_paths,
         },
-        execution::plan::{BatchContext, BatchPlan, PlanBudget},
+        execution::plan::BatchContext,
         state::{
-            frontier::CaptureBudget,
             tree::{
                 read_state_value, stage_state_update, state_key_hash, validate_state_node_bytes,
                 NodeHash, StateChange, StateNodeReader,
@@ -1055,7 +1033,7 @@ fn private_nov_paths_and_spent_keys_use_the_original_state_tree() -> Result<()> 
         chain_id: public.chain_id,
         genesis_config_commitment: public.genesis,
         protocol_commitment: [0x41; 32],
-        business_program: [0x42; 32],
+        business_program: payment_program_id(),
         semantic_version: 1,
         effect_contract: public.effect_contract,
         parent_block_hash: public.anchor_block_hash,
@@ -1063,52 +1041,42 @@ fn private_nov_paths_and_spent_keys_use_the_original_state_tree() -> Result<()> 
         parent_state_root: public.anchor_state_root,
         parent_receipt_root: [0x43; 32],
         parent_state_version: 4,
-        receipt_codec: [0x44; 32],
+        receipt_codec: payment_receipt_codec(),
         height: 5,
         slot: 5,
         timestamp_unix_ms: 1,
     };
-    let budget = PlanBudget {
-        transactions: 2,
-        transaction_bytes: 32,
-        body_bytes: 64,
-        access_keys: 4,
+    // No proof is present in this archive test. Exercise the shared parent
+    // checks, then build only an unpublished state-tree overlay for readback.
+    let check = |ctx: &BatchContext, other: &PrivateNovPublicInputsV1, keys| {
+        check_private_nov_batch_parent(&archive, ctx, &[&public, other], keys)
     };
-    let capture = CaptureBudget {
-        keys: 4,
-        nodes: 256,
-        bytes: 65_536,
-    };
-    assert!(PrivateNovBatchStatePlan::new(context, &[&public, &second], 3).is_err());
+    assert!(check(&context, &second, 3).is_err());
     second.nullifiers[0] = public.nullifiers[0];
-    assert!(PrivateNovBatchStatePlan::new(context, &[&public, &second], 4).is_err());
+    assert!(check(&context, &second, 4).is_err());
     second.nullifiers[0] = [0x39; 32];
     second.outputs[0] = outgoing.output;
-    assert!(PrivateNovBatchStatePlan::new(context, &[&public, &second], 4).is_err());
+    assert!(check(&context, &second, 4).is_err());
     second.outputs[0] = alternate.output;
-    let private = PrivateNovBatchStatePlan::new(context, &[&public, &second], 4)?;
-    // Exercise only the state owner on the audited archive. The test bodies
-    // are public-input commitments, without proof admission or publication.
-    let bodies = vec![public.digest()?.to_vec(), second.digest()?.to_vec()];
-    let wrong_context = BatchContext {
-        effect_contract: [0x49; 32],
-        ..context
-    };
-    let wrong_capture = BatchPlan::new(
-        wrong_context,
-        bodies.clone(),
-        private.declarations(),
-        budget,
-    )?
-    .capture(&archive, capture)?;
-    assert!(private.checked_changes(&wrong_capture).is_err());
-    let captured = BatchPlan::new(context, bodies, private.declarations(), budget)?
-        .capture(&archive, capture)?;
-    let changes = private.checked_changes(&captured)?;
-    let staged = captured.stage(changes)?;
-    let candidate_root = staged.update().root();
+    let wrong = BatchContext { effect_contract: [0x49; 32], ..context };
+    assert!(check(&wrong, &second, 4).is_err());
+    check(&context, &second, 4)?;
+    let mut changes = Vec::new();
+    for payment in [&public, &second] {
+        changes.push(StateChange::Put {
+            key: private_nullifier_state_key_v1(payment.chain_id, &genesis, &payment.nullifiers[0])?,
+            value: vec![1],
+        });
+        let out = payment.outputs[0];
+        changes.push(StateChange::Put {
+            key: private_note_state_key_v1(payment.chain_id, &genesis, &out.note_commitment)?,
+            value: out.recovery_ciphertext_digest.to_vec(),
+        });
+    }
+    let staged = stage_state_update(&archive, context.parent_state_root, &changes)?;
+    let candidate_root = staged.root();
     assert_ne!(candidate_root, context.parent_state_root);
-    archive.overlay.extend(staged.update().nodes().clone());
+    archive.overlay.extend(staged.nodes().clone());
     for payment in [&public, &second] {
         let nullifier_key =
             private_nullifier_state_key_v1(payment.chain_id, &genesis, &payment.nullifiers[0])?;
@@ -1134,15 +1102,7 @@ fn private_nov_paths_and_spent_keys_use_the_original_state_tree() -> Result<()> 
     };
     let original_root = public.anchor_state_root;
     public.anchor_state_root = candidate_root;
-    let replay = PrivateNovBatchStatePlan::new(replay_context, &[&public], 4)?;
-    let replay_capture = BatchPlan::new(
-        replay_context,
-        vec![public.digest()?.to_vec()],
-        replay.declarations(),
-        budget,
-    )?
-    .capture(&archive, capture)?;
-    assert!(replay.checked_changes(&replay_capture).is_err());
+    assert!(check_private_nov_batch_parent(&archive, &replay_context, &[&public], 4).is_err());
     public.anchor_state_root = original_root;
 
     let note_key = |commitment| private_note_state_key_v1(claim.chain_id, &genesis, commitment);

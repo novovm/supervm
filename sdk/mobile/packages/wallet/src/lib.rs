@@ -1,5 +1,6 @@
 //! NOV payment details and authenticated native wallet operations.
 mod mobile;
+mod offline_k13;
 mod private_payment;
 mod private_recovery;
 
@@ -7,15 +8,19 @@ pub use private_payment::{
     prove_local_private_payment, LocalPrivateNovWitness, PrivateNovPaymentApproval,
     PrivateNovProofPaths,
 };
+pub use offline_k13::{export_k13_offline_payment, K13OfflinePayment};
 pub use private_recovery::{
-    prepare_private_note, recover_private_note, ExpectedNovRecipientAuthority, NovNoteViewingKeyV1,
-    NovViewingKeyClaimV2, PreparedPrivateNote, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V2,
+    prepare_private_note, recover_authorized_private_note, recover_private_note, verify_receiving_viewing_key,
+    ExpectedNovRecipientAuthority, NovNoteViewingKeyV1, NovViewingKeyClaimV2, PreparedPrivateNote,
+    SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V2,
 };
 
 use anyhow::{ensure, Context, Result};
 use novovm_exec::uca_spend::{AssetSpendVerifierV3, SignatureCheckedAssetSpendV3};
 use novovm_protocol::native_query::AccountId;
 pub use novovm_protocol::private_nov::{PrivateNovNoteOpeningV2, PrivateNovOutputV1};
+use novovm_protocol::uca_number::ProofPositionV2;
+use novovm_protocol::uca_receiving_number::{UcaAssetAccountNumberV1, UcaReceivingNumberV2};
 use novovm_protocol::uca_spend::{spend_key_ref_v1, NATIVE_NOV_ASSET};
 pub use novovm_protocol::uca_spend::{
     AssetSpendAuthorityV3, AssetSpendIntentV3, SignedAssetSpendV3,
@@ -25,6 +30,41 @@ pub use novovm_protocol::uca_spend::{
 pub mod native;
 
 const BASE_UNITS_PER_NOV: u128 = 1_000_000_000;
+
+/// Locally decoded positions. Callers must authenticate the corresponding records separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetAccountLocator {
+    Default(UcaReceivingNumberV2),
+    Additional(UcaAssetAccountNumberV1),
+}
+
+impl std::str::FromStr for AssetAccountLocator {
+    type Err = anyhow::Error;
+
+    fn from_str(number: &str) -> Result<Self> {
+        if number.starts_with('4') {
+            Ok(Self::Additional(number.parse()?))
+        } else {
+            Ok(Self::Default(number.parse()?))
+        }
+    }
+}
+
+impl AssetAccountLocator {
+    pub fn identity_position(self) -> ProofPositionV2 {
+        match self {
+            Self::Default(number) => number.identity(),
+            Self::Additional(number) => number.identity(),
+        }
+    }
+
+    pub fn opening_position(self) -> ProofPositionV2 {
+        match self {
+            Self::Default(number) => number.receiving(),
+            Self::Additional(number) => number.opening(),
+        }
+    }
+}
 
 /// Exact parsing without binary floats, exponents, signs or locale separators.
 pub fn parse_nov_decimal(value: &str) -> Result<u128> {
@@ -122,3 +162,6 @@ pub fn check_recovered_note(
     );
     Ok(opening.amount)
 }
+
+#[cfg(all(feature = "k13-uca32", feature = "k13-android-offline"))]
+pub mod uca32;

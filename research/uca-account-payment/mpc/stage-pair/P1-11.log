@@ -1,0 +1,11 @@
+ARITH_ONLY ready P1 case=valid start=1797185205 no_admission=true
+MARKS vm=0.000897 setup_end=13.028255 tape_end=20.744140 threads_end=21.291390 costs=21.291390 cpu=21.291413 time=21.357307 global=21.657469 exit=21.660195
+Setup took 13.0273 seconds.
+Passing around 0.007656 MB in 8 rounds, taking 0.612077 seconds
+Sending/receiving 0.140746 MB in 44 rounds, taking 7.64609 seconds
+RESULT valid ba7e5c62d6b22ba282db26bcc652fefc5f93442a885e6223e6c83ba8a6391bcd
+Spent 7.71747 seconds (0.119682 MB, 49 rounds, 0.0165912 CPU seconds, 7.71384 communication seconds) on the online phase and 0.300084 seconds (0.02872 MB, 3 rounds, 0.0167834 CPU seconds, 0.299732 communication seconds) on the preprocessing/offline phase.
+Time = 8.32903 seconds
+Data sent = 0.148402 MB in ~53 rounds (party 1 only)
+Global data sent = 0.485166 MB (all parties)
+ARITH_ONLY P1 case=valid bit=1 elapsed_s=21.660 signatures=0 admission=false

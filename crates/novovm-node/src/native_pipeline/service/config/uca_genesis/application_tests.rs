@@ -2,6 +2,8 @@ use super::*;
 
 fn material(manifest: &UcaGenesisManifestV2, version: u32) -> Result<UcaInitializationConfigV2> {
     Ok(UcaInitializationConfigV2 {
+        #[cfg(all(test, feature = "genesis-pair-qualification"))]
+        qualification_pair: None,
         version,
         identities: manifest.identities.clone(),
         accounts: manifest.accounts.clone(),
@@ -177,15 +179,11 @@ fn actual_application_initialization_requires_fresh_approvals_and_all_three_pins
     )?;
     let keygen = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
     let signer = runtime.mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)?;
-    let mut manifest = tests::manifest();
-    manifest.identities.truncate(1);
-    manifest.accounts.truncate(1);
-    manifest.accounts[0].grants.clear();
     let identity = keygen.generate_keypair()?;
     let management = keygen.generate_keypair()?;
     let recovery = keygen.generate_keypair()?;
-    manifest.identities[0].identity_public_key = identity.public_key.clone();
-    manifest.accounts[0].management_public_key = management.public_key.clone();
+    let treasury = keygen.generate_keypair()?;
+    let mut manifest = tests::private_manifest(&identity.public_key, &management.public_key)?;
     manifest.accounts[0].recovery_public_key = Some(recovery.public_key.clone());
     let keys = [identity, management, recovery];
     let approve = |version| -> Result<Vec<UcaGenesisApprovalV2>> {
@@ -210,48 +208,63 @@ fn actual_application_initialization_requires_fresh_approvals_and_all_three_pins
     };
     let old_approvals = approve(2)?;
     let old_domain = manifest.signing_domain()?;
-    let old = manifest.compile(&runtime, old_domain, &old_approvals)?;
-    let explicit_old = manifest.compile_for_version(2, &runtime, old_domain, &old_approvals)?;
-    assert_eq!(old.state().root(), explicit_old.state().root());
-    assert_eq!(old.final_commitment(), explicit_old.final_commitment());
-    let mut legacy_final = Sha256::new();
-    legacy_final.update(b"NOVOVM/identity-and-asset/initial-final-commitment/v3\0");
-    legacy_final.update(old_domain);
-    legacy_final.update(old.state().root());
-    assert_eq!(
-        old.final_commitment(),
-        <NodeHash>::from(legacy_final.finalize())
-    );
+    let notes = |domain| {
+        tests::private_notes(&keygen, manifest.genesis.chain_id, domain, &keys[1], &treasury)
+    };
+    let preview = |version, domain, approvals: &[UcaGenesisApprovalV2], pair| {
+        tests::review_notes(&manifest, version, &runtime, domain, approvals, pair)
+            .map(|(_, candidate)| candidate)
+    };
+    let old_pair = notes(old_domain)?;
+    let old = preview(2, old_domain, &old_approvals, &old_pair)?;
+    let repeated = preview(2, old_domain, &approve(2)?, &old_pair)?;
+    assert_eq!(old.proposed_root, repeated.proposed_root);
+    assert_eq!(old.statement, repeated.statement);
 
     let new_domain = manifest.signing_domain_for_version(3)?;
-    assert!(manifest
-        .compile_for_version(3, &runtime, old_domain, &old_approvals)
-        .is_err());
-    assert!(manifest
-        .compile_for_version(3, &runtime, new_domain, &old_approvals)
-        .is_err());
+    let new_pair = notes(new_domain)?;
+    assert!(preview(3, old_domain, &old_approvals, &old_pair).is_err());
+    assert!(preview(3, new_domain, &old_approvals, &new_pair).is_err());
     let new_approvals = approve(3)?;
-    let new = manifest.compile_for_version(3, &runtime, new_domain, &new_approvals)?;
-    assert_ne!(old.state().root(), new.state().root());
-    assert_ne!(old.final_commitment(), new.final_commitment());
-    assert!(manifest
-        .compile(&runtime, old_domain, &new_approvals)
-        .is_err());
+    let new = preview(3, new_domain, &new_approvals, &new_pair)?;
+    assert_ne!(old.proposed_root, new.proposed_root);
+    assert_ne!(old.statement, new.statement);
+    assert!(preview(2, old_domain, &new_approvals, &old_pair).is_err());
+
+    // The private candidate commits its issue statement separately from the
+    // proposed state root. No legacy startup final or spendable balance exists.
+    let verify = |config: &UcaInitializationConfigV2, genesis: &GenesisConfig| -> Result<()> {
+        let launch = config.validate_manifest(genesis)?;
+        let (_, candidate) = tests::review_notes(
+            &launch,
+            config.version,
+            &runtime,
+            config.expected_signing_domain,
+            &config.approvals,
+            &new_pair,
+        )?;
+        ensure!(
+            candidate.proposed_root == config.expected_initial_root
+                && candidate.statement == config.expected_final_commitment,
+            "private allocation candidate pin mismatch"
+        );
+        Ok(())
+    };
     let mut explicit = material(&manifest, 3)?;
     explicit.approvals = new_approvals;
-    explicit.expected_initial_root = new.state().root();
-    explicit.expected_final_commitment = new.final_commitment();
+    explicit.expected_initial_root = new.proposed_root;
+    explicit.expected_final_commitment = new.statement;
     let mut genesis = manifest.genesis.clone();
     genesis.genesis_config_commitment = new_domain;
-    explicit.verify(&genesis, &runtime)?;
+    verify(&explicit, &genesis)?;
     // A new-domain approval cannot accept legacy roots/finals, nor can a page
     // container's format version authorize a change of initialization profile.
     let mut mixed = explicit.clone();
-    mixed.expected_initial_root = old.state().root();
-    assert!(mixed.verify(&genesis, &runtime).is_err());
+    mixed.expected_initial_root = old.proposed_root;
+    assert!(verify(&mixed, &genesis).is_err());
     mixed = explicit.clone();
-    mixed.expected_final_commitment = old.final_commitment();
-    assert!(mixed.verify(&genesis, &runtime).is_err());
+    mixed.expected_final_commitment = old.statement;
+    assert!(verify(&mixed, &genesis).is_err());
     let directory = std::env::temp_dir().join(format!(
         "novovm-approved-application-init-pages-{}-{}",
         std::process::id(),
@@ -263,9 +276,9 @@ fn actual_application_initialization_requires_fresh_approvals_and_all_three_pins
     let mut paged = explicit.write_pages_with_genesis(&mut paged_genesis, &directory, 2)?;
     assert_eq!(paged.version, 3);
     paged.hydrate_pages_with_genesis(&directory, &mut paged_genesis)?;
-    paged.verify(&paged_genesis, &runtime)?;
+    verify(&paged, &paged_genesis)?;
     paged.approvals = old_approvals;
-    assert!(paged.verify(&paged_genesis, &runtime).is_err());
+    assert!(verify(&paged, &paged_genesis).is_err());
     std::fs::remove_dir_all(&directory)?;
     for pin in 0..3 {
         let mut altered = explicit.clone();
@@ -274,13 +287,13 @@ fn actual_application_initialization_requires_fresh_approvals_and_all_three_pins
             1 => altered.expected_initial_root[0] ^= 1,
             _ => altered.expected_final_commitment[0] ^= 1,
         }
-        assert!(altered.verify(&genesis, &runtime).is_err(), "pin {pin}");
+        assert!(verify(&altered, &genesis).is_err(), "pin {pin}");
     }
     let mut missing = explicit.clone();
     missing.approvals.pop();
-    assert!(missing.verify(&genesis, &runtime).is_err());
+    assert!(verify(&missing, &genesis).is_err());
     let mut forged = explicit.clone();
     forged.approvals[0].signature[0] ^= 1;
-    assert!(forged.verify(&genesis, &runtime).is_err());
+    assert!(verify(&forged, &genesis).is_err());
     Ok(())
 }

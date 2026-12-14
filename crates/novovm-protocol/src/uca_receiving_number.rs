@@ -108,9 +108,108 @@ impl FromStr for UcaReceivingNumberV2 {
     }
 }
 
+/// Private address of an additional asset account, issued after enrollment.
+/// A parsed address still requires resolution against certified chain state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UcaAssetAccountNumberV1 {
+    identity: ProofPositionV2,
+    opening: ProofPositionV2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid canonical UCA asset account number")]
+pub struct InvalidUcaAssetAccountNumber;
+
+impl UcaAssetAccountNumberV1 {
+    pub fn new(
+        identity: ProofPositionV2,
+        opening: ProofPositionV2,
+    ) -> Result<Self, InvalidUcaAssetAccountNumber> {
+        if identity.proof_index != ProofPositionV2::IDENTITY
+            || opening.proof_index != ProofPositionV2::RECEIVING
+            || opening.transaction() <= identity.transaction()
+        {
+            return Err(InvalidUcaAssetAccountNumber);
+        }
+        Ok(Self { identity, opening })
+    }
+
+    pub fn identity(self) -> ProofPositionV2 {
+        self.identity
+    }
+
+    pub fn opening(self) -> ProofPositionV2 {
+        self.opening
+    }
+}
+
+// 4 | two-digit identity length | identity proof position | opening proof position.
+impl fmt::Display for UcaAssetAccountNumberV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let identity = self.identity.to_string();
+        write!(f, "4{:02}{identity}{}", identity.len(), self.opening)
+    }
+}
+
+impl FromStr for UcaAssetAccountNumberV1 {
+    type Err = InvalidUcaAssetAccountNumber;
+
+    fn from_str(number: &str) -> Result<Self, Self::Err> {
+        if !(15..=71).contains(&number.len()) || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(InvalidUcaAssetAccountNumber);
+        }
+        let fields = number
+            .strip_prefix('4')
+            .ok_or(InvalidUcaAssetAccountNumber)?;
+        let width: usize = fields[..2]
+            .parse()
+            .map_err(|_| InvalidUcaAssetAccountNumber)?;
+        if !(6..=34).contains(&width) || fields.len() < 2 + width + 6 {
+            return Err(InvalidUcaAssetAccountNumber);
+        }
+        let (identity, opening) = fields[2..].split_at(width);
+        Self::new(
+            identity.parse().map_err(|_| InvalidUcaAssetAccountNumber)?,
+            opening.parse().map_err(|_| InvalidUcaAssetAccountNumber)?,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn additional_assets_use_a_separate_canonical_namespace() {
+        let origin = UcaOriginV1 {
+            height: 1,
+            index: 0,
+        };
+        let identity = ProofPositionV2::identity(origin);
+        let default = UcaReceivingNumberV2::for_enrollment(origin);
+        assert_eq!(default.to_string(), "301100301101");
+        assert!(UcaAssetAccountNumberV1::new(identity, default.receiving()).is_err());
+        assert!(default
+            .to_string()
+            .parse::<UcaAssetAccountNumberV1>()
+            .is_err());
+
+        for (height, index) in [(1, 1), (100, 5), (100, 8), (u64::MAX, u32::MAX)] {
+            let issuance = UcaOriginV1 { height, index };
+            let opening = ProofPositionV2::receiving(issuance);
+            let account = UcaAssetAccountNumberV1::new(identity, opening).unwrap();
+            let encoded = account.to_string();
+            assert_eq!(encoded.parse(), Ok(account));
+            assert_eq!(account.identity(), identity);
+            assert_eq!(account.opening(), opening);
+            assert!(encoded.parse::<UcaReceivingNumberV2>().is_err());
+            assert!(encoded.parse::<UcaReceivingNumberV1>().is_err());
+            assert!(
+                UcaAssetAccountNumberV1::new(identity, ProofPositionV2::identity(issuance))
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn v2_receiving_numbers_require_two_ordered_proofs_of_one_transaction() {

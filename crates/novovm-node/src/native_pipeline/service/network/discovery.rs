@@ -43,7 +43,7 @@ pub use join::{
     run_installed_public_read_archive,
     run_installed_public_read_snapshot, run_installed_uca_application,
     run_installed_uca_registration, serve_installed_public_read_snapshot,
-    serve_installed_read_snapshot, sync_installed_chain, sync_installed_chain_with_identity,
+    serve_installed_read_snapshot, sync_installed_chain, sync_installed_chain_with_identity, sync_installed_chain_observed,
     sync_installed_state, sync_installed_state_from_validator, sync_installed_state_with_identity, uca_number_proof,
     verify_installed_receipt_proof, verify_installed_registration_evidence,
     verify_installed_uca_authority, verify_installed_uca_execution,
@@ -1157,13 +1157,17 @@ async fn begin_locator_exchange<'a, 'scope>(
             .await
             .context("discovery remote lookup")?
         {
-            found.records.push(decode_node_locator_v1(
+            let decoded = decode_node_locator_v1(
                 &record.ciphertext,
                 &key,
                 pins,
                 wall_ms()?,
                 identity,
-            )?);
+            )?;
+            if matches!(exchange, Exchange::Reader { .. }) {
+                join::chain_sync::recovery::offer(&decoded);
+            }
+            found.records.push(decoded);
         }
     }
     if let Exchange::RecoveryReader(targets) = exchange {
@@ -1214,7 +1218,7 @@ async fn exchange_on_carrier(
     let channel = authenticate_structured_bound_session_observed(
         &mut stream,
         &identity,
-        directory_key,
+        directory_key.clone(),
         true,
         &mut HandshakeReplayCacheV1::new(8),
         &mut |_, _| Ok(()),
@@ -1325,7 +1329,16 @@ async fn exchange_on_carrier(
             sample_until: Some(until),
         } => {
             stage("public read referral");
-            return finish_reader_lookup(client, &identity, pins, until, found).await;
+            let signal = join::chain_sync::recovery::pinned_replies(&directory_key, &found.records);
+            let Some(signal) = signal else {
+                return finish_reader_lookup(client, &identity, pins, until, found).await;
+            };
+            let records = found.records.clone();
+            return join::chain_sync::recovery::optional_tail(
+                Some(signal),
+                finish_reader_lookup(client, &identity, pins, until, found),
+                &records,
+            ).await;
         }
         _ => {}
     }

@@ -177,8 +177,31 @@ impl BatchPlan {
             .parent_state_version
             .checked_add(u64::try_from(source.len())?)
             .context("batch state version exhausted")?;
+        use crate::native_pipeline::business::{nov_privacy::note_state, nov_transfer_batch};
+        if context.business_program == nov_transfer_batch::program_id()
+            || context.receipt_codec == nov_transfer_batch::receipt_codec()
+        {
+            bail!("retired NOV transfer program or receipt codec");
+        }
+        let private = context.business_program == note_state::payment_program_id()
+            || context.receipt_codec == note_state::payment_receipt_codec();
         for access in &declared_access {
             tree::state_key_hash(&access.key)?;
+            if private {
+                if !note_state::is_payment_profile(&context)
+                    || !access.may_put
+                    || access.may_delete
+                    || !note_state::payment_leaf(&context, &access.key, None)
+                {
+                    bail!("invalid private NOV access");
+                }
+            } else if nov_transfer_batch::legacy_asset_key(&access.key) {
+                bail!("retired NOV ledger cannot be used in a batch plan");
+            } else if (access.may_put || access.may_delete)
+                && novovm_protocol::private_nov::is_private_nov_state_key(&access.key)
+            {
+                bail!("foreign program cannot mutate private NOV notes or nullifiers");
+            }
         }
         declared_access.sort_by(|left, right| left.key.cmp(&right.key));
         if declared_access
@@ -400,6 +423,21 @@ impl OwnedBatchInput {
     /// pinned business program must compute and validate them in the execution
     /// layer. This constructor cannot produce a durable/finalized certificate.
     pub fn stage(self, changes: &[StateChange]) -> Result<UnpublishedBatchEffects> {
+        use crate::native_pipeline::business::nov_privacy::note_state;
+        let context = self.plan.context();
+        if note_state::is_payment_profile(context) {
+            if changes.len() != self.plan.declared_access.len() {
+                bail!("incomplete private NOV write set");
+            }
+            for change in changes {
+                let StateChange::Put { key, value } = change else {
+                    bail!("private NOV cannot delete state");
+                };
+                if !note_state::payment_leaf(context, key, Some(value)) {
+                    bail!("invalid private NOV leaf");
+                }
+            }
+        }
         let update = self.state.stage(changes)?;
         Ok(UnpublishedBatchEffects {
             plan: self.plan,

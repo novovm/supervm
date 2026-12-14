@@ -540,7 +540,18 @@ fn stage_new_identity(
             "identity or orphan identity page already exists"
         );
     }
-    let timestamp = context.timestamp_unix_ms;
+    initial_identity_changes(intent, public_key, proof_digest, proof_type, context.timestamp_unix_ms)
+}
+
+// Caller validates the signed enrollment and checks every page for absence
+// against the same parent before staging the combined write set.
+pub(super) fn initial_identity_changes(
+    intent: &UcaRegistrationIntentV1,
+    public_key: &[u8],
+    proof_digest: NodeHash,
+    proof_type: UcaKeyProofType,
+    timestamp: u64,
+) -> Result<Vec<StateChange>> {
     let record = UcaAccount {
         uca_id: intent.identity.as_str().into(),
         primary_key_ref: intent.primary_key_ref.to_vec(),

@@ -340,6 +340,9 @@ fn private_payment_proposal_context(
     })
 }
 
+mod payment_archive;
+mod uca32_pins;
+
 /// A retained read-only state client. Candidate writes require an explicitly
 /// supplied native execution pipeline.
 pub struct InstalledNovRecipientState {
@@ -349,6 +352,7 @@ pub struct InstalledNovRecipientState {
     minimum: Option<MinimumFinalizedCheckpoint>,
     chain_id: u64,
     genesis: [u8; 32],
+    protocol_commitment: [u8; 32],
     runtime: Arc<novovm_exec::AoemExecFacade>,
     library_sha256: String,
     anchor: ParentPoint,
@@ -360,6 +364,7 @@ pub struct InstalledNovRecipientState {
 /// The controller authorization as it appears at the certified cache head.
 /// Newer headers not yet observed by the follower are outside this read's scope.
 pub struct CertifiedNovRecipientAuthority {
+    pub block_hash: [u8; 32],
     pub chain_id: u64,
     pub genesis: [u8; 32],
     pub account: AccountId,
@@ -402,6 +407,7 @@ impl InstalledNovRecipientState {
             minimum: minimum_checkpoint(&profile),
             chain_id: domain.chain_id,
             genesis: domain.genesis,
+            protocol_commitment: domain.protocol,
             runtime: Arc::new(runtime),
             library_sha256: profile.library_sha256.to_ascii_lowercase(),
             anchor,
@@ -651,6 +657,91 @@ impl InstalledNovRecipientState {
         Ok(header)
     }
 
+    /// Local inventory only. The caller must still decrypt and verify the
+    /// owner, opening and unspent path at this very same certified head.
+    pub fn read_local_issuance_body(
+        &mut self,
+        at: &CertifiedNovRecipientAuthority,
+        commitment: [u8; 32],
+    ) -> Result<crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::IssueOutput> {
+        let current = self.read_account(&at.account)?;
+        ensure!(current.active && current.chain_id == at.chain_id && current.genesis == at.genesis
+            && current.height == at.height && current.block_hash == at.block_hash
+            && current.state_root == at.state_root && current.authorization_epoch == at.authorization_epoch
+            && current.management_key_ref == at.management_key_ref,
+            "certified issuance account changed");
+        crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::read_issued_recovery_v1(
+            &self.nodes, current.state_root, current.chain_id, current.genesis, commitment,
+        )
+    }
+
+    /// Only for a locally recovered note. The wallet derives the nullifier.
+    /// Re-read the tree, including the spent marker, on every call.
+    pub fn read_unspent_note_path(
+        &mut self,
+        at: &CertifiedNovRecipientAuthority,
+        output: &novovm_protocol::private_nov::PrivateNovOutputV1,
+        nullifier: &[u8; 32],
+    ) -> Result<Vec<StateMembershipBranchV1>> {
+        use crate::native_pipeline::state::tree::read_state_membership_v1;
+        use novovm_protocol::private_nov::{private_note_state_key_v1, private_nullifier_state_key_v1};
+        let current = self.read_account(&at.account)?;
+        ensure!(
+            current.chain_id == at.chain_id && current.genesis == at.genesis
+                && current.height == at.height && current.block_hash == at.block_hash
+                && current.state_root == at.state_root,
+            "NOV certified head changed during recovery"
+        );
+        let key = private_note_state_key_v1(self.chain_id, &self.genesis, &output.note_commitment)?;
+        let spent = private_nullifier_state_key_v1(self.chain_id, &self.genesis, nullifier)?;
+        let path = read_state_membership_v1(
+            &self.nodes, current.state_root, &key, &output.recovery_ciphertext_digest,
+        )?.context("note or recovery digest absent from certified state")?;
+        ensure!(read_state_value(&self.nodes, current.state_root, &spent)?.is_none(),
+            "recovered NOV note already spent");
+        Ok(path)
+    }
+
+    /// Protected wallet only. Neither the private controller approval nor
+    /// note openings may be sent over the network. Read the local authenticated
+    /// parent independently of the exported proof and its verification result.
+    #[allow(clippy::too_many_arguments)]
+    pub fn review_uca32_export(
+        &mut self,
+        verifier: &novovm_exec::pq_signature::MldsaRuntime,
+        packet: &[u8],
+        intent: &AssetSpendIntentV3,
+        controller_key: &[u8; novovm_protocol::uca_spend::MLDSA65_PUBLIC_KEY_BYTES],
+        signature: &[u8; novovm_protocol::uca_spend::MLDSA65_SIGNATURE_BYTES],
+        payment: &novovm_protocol::private_nov::PrivateNovPaymentWitnessV1<'_>,
+        rules: &PrivateNovPaymentRules<'_>,
+        activation: &BusinessActivationConfig,
+    ) -> Result<()> {
+        use novovm_protocol::private_nov::{independent::Parent, PrivateNovTransactionV1};
+        let limit = crate::native_pipeline::persistence::PacketBudget::default().max_transaction_bytes;
+        let tx = PrivateNovTransactionV1::decode(packet, limit)?;
+        let payer: [u8; 32] = intent.payer.as_slice().try_into()?;
+        let at = self.read_account(&AccountId::Bytes32(payer))?;
+        self.verify_private_spend_profile(&tx.public, rules, activation)?;
+        let (_, fee) = rules.wallet_parameters(&tx.public)?;
+        let parent = Parent {
+            chain_id: at.chain_id,
+            genesis: at.genesis,
+            height: at.height,
+            block_hash: at.block_hash,
+            root: at.state_root,
+            effect_contract: rules.effect_contract(),
+            controller_account: payer,
+            active_controller: at.active.then_some((at.management_key_ref, at.authorization_epoch)),
+            fee,
+        };
+        novovm_exec::nov_payment_proof::NovPaymentProofSession::review_k13_uca32_authorizations(
+            verifier, &parent, packet, limit, intent, controller_key, signature, payment,
+            |root, key| read_state_value(&self.nodes, *root, key),
+        )?;
+        Ok(())
+    }
+
     pub fn read_account(&mut self, account: &AccountId) -> Result<CertifiedNovRecipientAuthority> {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
@@ -659,6 +750,7 @@ impl InstalledNovRecipientState {
             read_state_value(&self.nodes, self.tip.state_root, key)
         })?;
         Ok(CertifiedNovRecipientAuthority {
+            block_hash: self.tip.block_hash,
             chain_id: self.chain_id,
             genesis: self.genesis,
             account: account.clone(),
