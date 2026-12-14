@@ -118,7 +118,7 @@ E 交付的 NOVOCHAT-Wallet-k13-Six-Slot-Diagnostic-QA.apk SHA-256 为 f4d285228
 
 仅在 Windows CPU 运行。测试链域 0x5553413332544553，独立创世摘要，随机一次性测试密钥。无真实账户、获准账本、手机签名、资产准入或提交。输入 111 个原子单位，收款 100，找零 9，费用 2。使用原生 Patricia 实现真实构造六层路径，完整保留路径。测试专用代码按 Wallet 协议编码帧，不计作 Android SDK 入口验收。
 
-1. 使用 Wallet 的 offline_six 集成测试，启用 native-client、k13-uca32-six-research、k13-android-profile，显式运行 ignored 测试。NOVOVM_AOEM_TEST_LIBRARY 指向已固定 SHA-256 的 Windows 密码库。NOV_OFFLINE_VECTOR 指向新的私有本机目录。six.frame 含一次性测试查看种子与开口，禁止提交或共享。
+1. 使用 Wallet 的 offline_six 集成测试，启用 native-client、k13-uca32-six-research、k13-android-offline，显式运行 ignored 测试。NOVOVM_AOEM_TEST_LIBRARY 指向已固定 SHA-256 的 Windows 密码库。NOV_OFFLINE_VECTOR 指向新的私有本机目录。six.frame 含一次性测试查看种子与开口，禁止提交或共享。
 2. 按 AOEM ae532116 的 tools/aoem-six-vector/README.md 以 prove-test-vector、verify 两进程运行，输出命名为 six.proof 和 six.header。比较 six.header 与 header.bin。出证器使用 CPU 研究实现，未采用 Android 固定访存排程。
 3. Windows 独立工具 sdk/mobile/android/verify-six-vector.rs 用六槽 zkvm-executor、novovm-protocol、novovm-aoem-crypto、sha2、anyhow 构建。调用 verify-six-vector assemble DLL PARAMS DIR，再只复制 header.bin 和 offline-only.nvnpay 到空目录，调用 verify-six-vector read DLL PARAMS DIR。两次都执行签名、证明和八项拒绝测试。本工具不得作为认证父状态验证器，正式门禁不引用此工具。
 

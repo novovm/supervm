@@ -72,7 +72,8 @@ pub fn balance_key(account: &Account) -> Vec<u8> {
 }
 
 pub(crate) fn legacy_asset_key(key: &[u8]) -> bool {
-    key.starts_with(BALANCE_PREFIX)
+    // Reject all historical versions, including nonce and paged fee/policy records.
+    key.starts_with(b"novovm/replacement/nov-direct/")
         || key == novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY
 }
 

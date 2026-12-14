@@ -202,6 +202,7 @@ pub fn verify_receiving_viewing_key(
     let claim = recipient.claim;
     ensure!(
         verifier.parameters() == AoemMldsaParameterSet::MlDsa65
+            && matches!(expected.account, AccountId::Bytes32(id) if *id != [0; 32])
             && expected.active
             && claim.chain_id == expected.chain_id
             && &claim.genesis == expected.genesis
@@ -254,7 +255,47 @@ pub fn prepare_private_note(
     })
 }
 
-/// Decrypt and bind an authenticated chain output to the selected account.
+/// Check delivery against an independently authenticated UCA32 controller.
+/// This is recipient-side evidence only. It grants no authority to spend.
+pub fn recover_authorized_private_note(
+    verifier: &MldsaRuntime,
+    expected: &ExpectedNovRecipientAuthority<'_>,
+    recipient: &SignedNovViewingKey<'_>,
+    viewing_key: &NovNoteViewingKeyV1,
+    output: &PrivateNovOutputV1,
+    ciphertext: &[u8],
+) -> Result<PrivateNovNoteOpeningV2> {
+    check_local_view(verifier, expected, recipient, viewing_key)?;
+    recover_private_note(
+        expected.chain_id,
+        expected.genesis,
+        expected.account,
+        viewing_key,
+        output,
+        ciphertext,
+    )
+}
+
+pub(crate) fn check_local_view(
+    verifier: &MldsaRuntime,
+    expected: &ExpectedNovRecipientAuthority<'_>,
+    recipient: &SignedNovViewingKey<'_>,
+    viewing_key: &NovNoteViewingKeyV1,
+) -> Result<()> {
+    let key = verify_receiving_viewing_key(verifier, expected, recipient)?;
+    ensure!(
+        key == viewing_key.public_key()
+            && recipient.claim.nullifier_key_commitment
+                == viewing_key.nullifier_key_commitment(
+                    expected.chain_id,
+                    expected.genesis,
+                    expected.account,
+                )?,
+        "NOV recovery key does not match the authenticated UCA32 grant"
+    );
+    Ok(())
+}
+
 /// The returned opening remains private for later wallet-local proof creation.
 pub fn recover_private_note(
     chain_id: u64,

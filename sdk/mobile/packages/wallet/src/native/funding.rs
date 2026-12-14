@@ -317,17 +317,7 @@ fn checked_existing_view(
         authorization_epoch: at.authorization_epoch,
         management_key_ref: at.management_key_ref,
     };
-    let key = crate::verify_receiving_viewing_key(verifier, &expected, &local.credential)?;
-    ensure!(
-        key == local.viewing.public_key()
-            && local.credential.claim.nullifier_key_commitment
-                == local.viewing.nullifier_key_commitment(
-                    at.chain_id,
-                    &at.genesis,
-                    local.account
-                )?,
-        "protected viewing material differs from certified claim"
-    );
+    crate::private_recovery::check_local_view(verifier, &expected, &local.credential, local.viewing)?;
     Ok(at)
 }
 

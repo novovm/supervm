@@ -81,8 +81,9 @@ impl<'a> PrivateNovPaymentRules<'a> {
             .as_ref()
             .context("private NOV payments require the proportional amount policy")?;
         ensure!(
-            matches!(geometry.payer_bytes, 20 | 32)
-                && matches!(geometry.recipient_bytes, 20 | 32)
+            matches!(vault, AccountId::Bytes32(id) if *id != [0; 32])
+                && geometry.payer_bytes == 32
+                && geometry.recipient_bytes == 32
                 && (1..=32).contains(&geometry.input_path_depths.len())
                 && (1..=16).contains(&geometry.outputs)
                 && geometry
@@ -235,7 +236,10 @@ pub fn check_private_nov_parent(
 
 /// Use the same insertion-only checks for issuance and spending.
 fn reserve_fresh(taken: &mut BTreeSet<Vec<u8>>, key: &[u8]) -> Result<()> {
-    ensure!(taken.insert(key.to_vec()), "duplicate private NOV state key in batch");
+    ensure!(
+        taken.insert(key.to_vec()),
+        "duplicate private NOV state key in batch"
+    );
     Ok(())
 }
 
@@ -249,10 +253,10 @@ fn require_absent(prior: &[Option<Vec<u8>>]) -> Result<()> {
 
 #[path = "issued_recovery.rs"]
 pub mod issued_recovery;
-#[path = "private_economy.rs"]
-pub mod private_economy;
 #[path = "private_allocations.rs"]
 pub mod private_allocations;
+#[path = "private_economy.rs"]
+pub mod private_economy;
 
 fn private_nov_state_keys(public: &PrivateNovPublicInputsV1) -> Result<Vec<Vec<u8>>> {
     public.digest()?;
@@ -302,6 +306,56 @@ pub(crate) fn verify_private_nov_persisted_writes(
     Ok(())
 }
 
+fn reserve_payment(
+    context: &BatchContext,
+    payment: &PrivateNovPublicInputsV1,
+    taken: &mut BTreeSet<Vec<u8>>,
+    access_keys: usize,
+) -> Result<Vec<Vec<u8>>> {
+    ensure!(
+        payment.chain_id == context.chain_id
+            && payment.genesis == context.genesis_config_commitment
+            && payment.anchor_height == context.parent_height
+            && payment.anchor_block_hash == context.parent_block_hash
+            && payment.anchor_state_root == context.parent_state_root
+            && payment.effect_contract == context.effect_contract,
+        "private NOV payment does not match the batch parent and effect contract"
+    );
+    let keys = private_nov_state_keys(payment)?;
+    ensure!(
+        keys.len() <= access_keys.saturating_sub(taken.len()),
+        "private NOV access budget exceeded"
+    );
+    for key in &keys {
+        reserve_fresh(taken, key)?;
+    }
+    Ok(keys)
+}
+
+/// Read-only wallet/archive diagnostics. Cannot produce a write set, receipt
+/// or admission. Execution separately requires the exact captured proof bytes.
+pub fn check_private_nov_batch_parent(
+    reader: &dyn StateNodeReader,
+    context: &BatchContext,
+    payments: &[&PrivateNovPublicInputsV1],
+    access_keys: usize,
+) -> Result<()> {
+    ensure!(
+        is_payment_profile(context) && !payments.is_empty(),
+        "invalid payment profile"
+    );
+    let mut taken = BTreeSet::new();
+    for payment in payments {
+        reserve_payment(context, payment, &mut taken, access_keys)?;
+    }
+    let keys: Vec<_> = taken.into_iter().collect();
+    require_absent(&read_state_values(
+        reader,
+        context.parent_state_root,
+        &keys,
+    )?)
+}
+
 /// Ordered state writes for the public half of private payments. Plans are
 /// prepared before spending GPU resources on proofs. They certify neither the
 /// wallet's authorization nor the derivation of its nullifiers.
@@ -342,29 +396,15 @@ impl PrivateNovBatchStatePlan {
                 .context("private NOV batch exceeds its body byte budget")?;
             let transaction = PrivateNovTransactionV1::decode(raw, budget.transaction_bytes)?;
             let payment = &transaction.public;
-            ensure!(
-                payment.chain_id == context.chain_id
-                    && payment.genesis == context.genesis_config_commitment
-                    && payment.anchor_height == context.parent_height
-                    && payment.anchor_block_hash == context.parent_block_hash
-                    && payment.anchor_state_root == context.parent_state_root
-                    && payment.effect_contract == context.effect_contract,
-                "private NOV payment does not match the batch parent and effect contract"
-            );
-            let keys = private_nov_state_keys(payment)?;
+            let keys = reserve_payment(&context, payment, &mut taken, budget.access_keys)?;
             payments.push(PlannedPayment {
                 digest: payment.digest()?,
                 proof_offset: raw.len() - transaction.proof.len(),
                 inputs: payment.nullifiers.len(),
                 outputs: payment.outputs.len(),
             });
-            ensure!(
-                keys.len() <= budget.access_keys.saturating_sub(writes.len()),
-                "private NOV batch exceeds its access key budget"
-            );
             let values = private_nov_state_values(payment);
             for (key, value) in keys.into_iter().zip(values) {
-                reserve_fresh(&mut taken, &key)?;
                 writes.push(StateChange::Put { key, value });
             }
         }
@@ -612,6 +652,51 @@ mod tests {
                 .and_then(|update| update.nodes().get(hash))
                 .cloned())
         }
+    }
+
+    #[test]
+    fn genesis3_payment_profile_requires_three_uca32_roles() -> Result<()> {
+        use crate::native_pipeline::{
+            business::direct_nov_fee::{ProportionalFeeV3, SplitRemainderV2},
+            pipeline::test_fee_policy,
+        };
+        let mut policy = test_fee_policy();
+        policy.policy_version = 3;
+        policy.reserve_share_bps = 0;
+        policy.fee_share_bps = 0;
+        policy.risk_buffer_share_bps = 0;
+        policy.min_risk_buffer_nov = 0;
+        policy.clearing_enabled = false;
+        policy.redeem_paused = true;
+        policy.amount_fee_v3 = Some(ProportionalFeeV3 {
+            minimum_fee_units: 0,
+            maximum_fee_units: u64::MAX.into(),
+            rate_bps: 10,
+            rounding: FeeRoundingV2::Ceil,
+            service_share_bps: 6234,
+            network_share_bps: 3766,
+            split_remainder: SplitRemainderV2::Service,
+        });
+        let rules = |vault, payer_bytes, recipient_bytes| {
+            PrivateNovPaymentRules::new(
+                &policy,
+                &vault,
+                NovPaymentVerificationGeometry {
+                    payer_bytes,
+                    recipient_bytes,
+                    input_path_depths: &[6],
+                    outputs: 3,
+                    controller_depths: [6, 6],
+                },
+            )
+        };
+        let vault = AccountId::Bytes32([3; 32]);
+        rules(vault, 32, 32)?;
+        assert!(rules(vault, 20, 32).is_err());
+        assert!(rules(vault, 32, 20).is_err());
+        assert!(rules(AccountId::Bytes20([3; 20]), 32, 32).is_err());
+        assert!(rules(AccountId::Bytes32([0; 32]), 32, 32).is_err());
+        Ok(())
     }
 
     #[test]

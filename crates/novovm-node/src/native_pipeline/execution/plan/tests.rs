@@ -124,6 +124,11 @@ fn genesis3_private_plan_blocks_legacy_access_and_partial_effects() -> Result<()
     let mut unrecognized = ctx;
     unrecognized.business_program = [9; 32];
     unrecognized.receipt_codec = [8; 32];
+    for key in [&note, &spent, &wrong] {
+        for (put, delete) in [(true, false), (false, true)] {
+            assert!(BatchPlan::new(unrecognized, raw(), vec![access(key, put, delete)], budget()).is_err());
+        }
+    }
     let legacy = || vec![access(balance, true, false)];
     assert!(BatchPlan::new(unrecognized, raw(), legacy(), budget()).is_err());
     use crate::native_pipeline::business::nov_transfer_batch as direct;
@@ -134,7 +139,20 @@ fn genesis3_private_plan_blocks_legacy_access_and_partial_effects() -> Result<()
         protocol_commitment: crate::native_pipeline::service::config::protocol_commitment(),
         ..ctx
     };
-    for key in [balance.as_slice(), ledger] {
+    for retired in [
+        historical,
+        BatchContext { business_program: direct::program_id(), ..unrecognized },
+        BatchContext { receipt_codec: direct::receipt_codec(), ..unrecognized },
+    ] {
+        assert!(BatchPlan::new(retired, raw(), vec![access(b"unrelated", true, false)], budget()).is_err());
+    }
+    for key in [
+        balance.as_slice(), ledger,
+        b"novovm/replacement/nov-direct/v1/nonce/test",
+        b"novovm/replacement/nov-direct/v3/policy",
+        b"novovm/replacement/nov-direct/v3/fees/page",
+    ] {
+        assert!(BatchPlan::new(unrecognized, raw(), vec![access(key, true, false)], budget()).is_err());
         for (put, delete) in [(false, false), (true, false), (false, true)] {
             assert!(BatchPlan::new(historical, raw(), vec![access(key, put, delete)], budget()).is_err());
         }

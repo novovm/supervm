@@ -52,6 +52,10 @@ impl FounderRecords {
 #[path = "genesis_control.rs"]
 pub mod control;
 
+#[cfg(feature = "genesis-pair-qualification")]
+#[path = "genesis_pair_public.rs"]
+pub mod public_pair;
+
 pub struct AllocationReview {
     initial: [novovm_protocol::private_nov::PrivateNovOutputV1; 2],
     reviewed: BTreeSet<NodeHash>,

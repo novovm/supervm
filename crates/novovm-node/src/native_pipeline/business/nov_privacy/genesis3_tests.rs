@@ -122,6 +122,56 @@ fn signed_pair(prove_pair: bool) -> Result<()> {
         prepare(0, &wallet, GENESIS_ALLOCATION_ATOMS)?,
         prepare(1, &treasury, GENESIS_ALLOCATION_ATOMS)?,
     ];
+    let delivery = |i: usize,
+                    claim: &NovViewingKeyClaimV2,
+                    output: &novovm_wallet::PrivateNovOutputV1,
+                    ciphertext: &[u8]| {
+        let controller = [&wallet, &treasury][i];
+        let signature = sign(
+            controller,
+            &claim.signing_bytes()?,
+            NOV_VIEWING_KEY_CONTEXT_V2,
+        )?;
+        novovm_wallet::recover_authorized_private_note(
+            &s,
+            &ExpectedNovRecipientAuthority {
+                chain_id: chain,
+                genesis: &pin,
+                account: &owners[i],
+                active: true,
+                authorization_epoch: 1,
+                management_key_ref: spend_key_ref_v1(&controller.public_key)?,
+            },
+            &SignedNovViewingKey {
+                claim,
+                controller_public_key: &controller.public_key,
+                signature: &signature,
+            },
+            &views[i],
+            output,
+            ciphertext,
+        )
+    };
+    for (i, note) in notes.iter().enumerate() {
+        let check = |claim: &NovViewingKeyClaimV2| {
+            delivery(i, claim, &note.output, &note.recovery_ciphertext)
+        };
+        check(&viewing_claim(i)?)?;
+        let mut wrong = viewing_claim(i)?;
+        wrong.viewing_public_key = views[1 - i].public_key();
+        assert!(check(&wrong).is_err());
+        let mut wrong = viewing_claim(i)?;
+        wrong.nullifier_key_commitment = viewing_claim(1 - i)?.nullifier_key_commitment;
+        assert!(check(&wrong).is_err());
+        let mut wrong = viewing_claim(i)?;
+        wrong.genesis[0] ^= 1;
+        assert!(check(&wrong).is_err());
+        // Even a matching commitment to a corrupt AEAD tag must not pass recovery.
+        let mut corrupt = note.recovery_ciphertext.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        let rebound = note.opening().output(chain, &pin, &corrupt)?;
+        assert!(delivery(i, &viewing_claim(i)?, &rebound, &corrupt).is_err());
+    }
     let open = |i: usize| {
         LocallyOpenedIssue::check(
             chain,
@@ -164,14 +214,7 @@ fn signed_pair(prove_pair: bool) -> Result<()> {
             public.extend(&notes[i].recovery_ciphertext);
             public.extend(claim.authorization_epoch.to_be_bytes());
             // Recover from the real wallet ciphertext before preparing witness.
-            let recovered = recover_private_note(
-                chain,
-                &pin,
-                &owners[i],
-                &views[i],
-                &expected[i],
-                &notes[i].recovery_ciphertext,
-            )?;
+            let recovered = delivery(i, &claim, &expected[i], &notes[i].recovery_ciphertext)?;
             let part = &mut private[i * 128..(i + 1) * 128];
             part[..32].copy_from_slice(owners[i].as_bytes());
             part[32..64].copy_from_slice(&claim.viewing_public_key);
@@ -186,7 +229,35 @@ fn signed_pair(prove_pair: bool) -> Result<()> {
         );
         drop(private);
         verify_initial_root(&b.domain, &b.founder_controller, &q, &b.nodes, &expected)?;
-        ensure!(library.verify(public, &proof)?, "public H0 proof invalid");
+        let pins = [0, 1].map(|i| {
+            let grant = viewing_claim(i)?;
+            Ok::<_, anyhow::Error>((
+                NodeHash::from(Sha256::digest(grant.signing_bytes()?)),
+                grant.authorization_epoch,
+            ))
+        });
+        let [founder, vault] = pins;
+        let pins = [founder?, vault?];
+        let verify = |bytes: &[u8; 603], proof: &[u8; 27968], grants| {
+            public_pair::verify_binding(
+                &library,
+                &b.domain,
+                &b.founder_controller,
+                grants,
+                bytes,
+                proof,
+            )
+        };
+        assert_eq!(verify(public, &proof, pins)?, q.proposed_root);
+        assert!(verify(public, &proof, [pins[1], pins[0]]).is_err());
+        let mut stale = pins;
+        stale[1].1 += 1;
+        assert!(verify(public, &proof, stale).is_err());
+        for index in [0, 8, 40, 41, 57, 89, 121, 153, 185, 223, 361, 426, 520, 602] {
+            let mut bad = *public;
+            bad[index] ^= 1;
+            assert!(verify(&bad, &proof, pins).is_err());
+        }
         eprintln!(
             "H0 binding only: public_sha256={:X} proof_sha256={:X}",
             Sha256::digest(public),
@@ -207,7 +278,7 @@ fn signed_pair(prove_pair: bool) -> Result<()> {
         wrong[57] ^= 1;
         assert!(!library.verify(&wrong, &proof)?);
         proof[0] ^= 1;
-        assert!(!library.verify(public, &proof)?);
+        assert!(verify(public, &proof, pins).is_err());
     }
     let mut wrong = expected;
     wrong[0].note_commitment[0] ^= 1;
@@ -425,6 +496,37 @@ fn signed_pair(prove_pair: bool) -> Result<()> {
             )],
             outputs: out.iter().map(|n| n.output).collect(),
         };
+        // Both owners have fresh keys on the reopened parent. This read-only
+        // check must never be treated as spend authorization for either one.
+        use crate::native_pipeline::{
+            business::nov_privacy::note_state::{
+                check_private_nov_batch_parent, payment_program_id, payment_receipt_codec,
+            },
+            execution::plan::BatchContext,
+        };
+        let context = BatchContext {
+            chain_id: chain,
+            genesis_config_commitment: pin,
+            protocol_commitment: phone_recovery_genesis_protocol_commitment(),
+            business_program: payment_program_id(),
+            semantic_version: 1,
+            effect_contract: pins.contract,
+            parent_block_hash: pins.block,
+            parent_height: 1,
+            parent_state_root: a.root,
+            parent_receipt_root: empty_root(),
+            parent_state_version: 1,
+            receipt_codec: payment_receipt_codec(),
+            height: 2,
+            slot: 2,
+            timestamp_unix_ms: 1,
+        };
+        check_private_nov_batch_parent(&disk, &context, &[&pubin], 4)?;
+        assert!(check_private_nov_batch_parent(&disk, &context, &[&pubin], 3).is_err());
+        assert!(check_private_nov_batch_parent(&disk, &context, &[&pubin, &pubin], 8).is_err());
+        let mut wrong_parent = context;
+        wrong_parent.parent_state_root = h0;
+        assert!(check_private_nov_batch_parent(&disk, &wrong_parent, &[&pubin], 4).is_err());
         let intent = AssetSpendIntentV3 {
             authority: AssetSpendAuthorityV3::Controller,
             chain_id: chain,

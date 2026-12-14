@@ -51,6 +51,11 @@ pub enum PrivateNovInputError {
     FeePolicy,
 }
 
+/// Reserved even when a foreign program supplies a malformed or cross-domain key.
+pub fn is_private_nov_state_key(key: &[u8]) -> bool {
+    key.starts_with(NOTE_STATE_KEY_V1) || key.starts_with(SPENT_STATE_KEY_V1)
+}
+
 fn private_state_key(
     domain: &[u8],
     chain_id: u64,
@@ -337,7 +342,8 @@ impl PrivateNovFeePolicyV1 {
     }
 }
 
-fn recovery_digest(ciphertext: &[u8]) -> [u8; 32] {
+/// Public commitment to recovery bytes. Does not establish decryptability.
+pub fn recovery_digest(ciphertext: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(RECOVERY_DOMAIN);
     hash.update(ciphertext);

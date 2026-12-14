@@ -10,7 +10,7 @@ pub use private_payment::{
 };
 pub use offline_k13::{export_k13_offline_payment, K13OfflinePayment};
 pub use private_recovery::{
-    prepare_private_note, recover_private_note, verify_receiving_viewing_key,
+    prepare_private_note, recover_authorized_private_note, recover_private_note, verify_receiving_viewing_key,
     ExpectedNovRecipientAuthority, NovNoteViewingKeyV1, NovViewingKeyClaimV2, PreparedPrivateNote,
     SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V2,
 };
@@ -162,12 +162,6 @@ pub fn check_recovered_note(
     );
     Ok(opening.amount)
 }
-
-#[cfg(all(target_os = "android", feature = "k13-android-offline", not(feature="k13-uca32"), not(test)))]
-#[allow(dead_code, unused_imports)]
-mod android_k13;
-#[cfg(all(target_os = "android", feature = "k13-android-offline", not(feature="k13-uca32"), not(test)))]
-use android_k13::native_pipeline;
 
 #[cfg(all(feature = "k13-uca32", feature = "k13-android-offline"))]
 pub mod uca32;

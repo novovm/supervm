@@ -347,7 +347,7 @@ fn export_vector(
     let genesis = public.genesis;
     NovPaymentProofSession::check_k13_wallet_shape(intent, key, payment, input)?;
     let _approved = Zeroizing::new(public.checked_private_signing_bytes(intent, payment)?);
-    fee.check_allocations(intent.amount, payment.fee_outputs)?;
+    fee.check_private_witness(intent, payment)?;
     let digest = fee.digest(chain_id, &genesis, &public.effect_contract)?;
     let signed = private_nov_k13::statement(public, &digest, key)?;
     let sig = signer.sign(
