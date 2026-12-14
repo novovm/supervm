@@ -157,7 +157,12 @@ pub fn sign_to_file(
     identity_key: &Path,
     output: &Path,
 ) -> Result<SigningReceipt> {
-    config.validate()?;
+    match kind {
+        SigningKind::Registration | SigningKind::NumberClaim | SigningKind::OriginClaim => {
+            config.validate_material()?;
+        }
+        SigningKind::Application => config.validate()?,
+    }
     config.check_custody_environment()?;
     explicit_path(identity_key)?;
     output_available(output)?;

@@ -124,7 +124,7 @@ impl ClientConfigV1 {
         Ok(())
     }
     pub fn uca_root_matches(&self, root: &Path) -> Result<bool> {
-        self.validate()?;
+        self.validate_material()?;
         self.check_custody_environment()?;
         let uca = self.uca.as_ref().context("B UCA selection required")?;
         crate::transport_identity::matches_uca_identity(
@@ -157,6 +157,15 @@ impl ClientConfigV1 {
         )
     }
     pub fn validate(&self) -> Result<()> {
+        self.validate_material()?;
+        if let Some(uca) = &self.uca {
+            uca.uca_number.as_deref().context("numeric UCA required")?;
+        }
+        Ok(())
+    }
+    // Original custody must be verifiable before a number has been assigned.
+    // Neither the network owner nor the login handshake accepts this alone.
+    fn validate_material(&self) -> Result<()> {
         if let Some(directory) = &self.credentials_directory {
             ensure!(
                 cfg!(target_os = "linux")
@@ -175,8 +184,7 @@ impl ClientConfigV1 {
             self.uca.as_ref().is_none_or(|uca| uca.genesis != [0; 32]),
             "pinned UCA genesis required"
         );
-        if let Some(uca) = &self.uca {
-            let number = uca.uca_number.as_deref().context("numeric UCA required")?;
+        if let Some(number) = self.uca.as_ref().and_then(|uca| uca.uca_number.as_deref()) {
             novovm_protocol::uca_number::parse_identity_number(number)?;
         }
         if let Some(discovery) = &self.discovery {
@@ -236,7 +244,7 @@ impl ClientConfigV1 {
             "B profile changed; explicit reconnect required"
         );
         let value: Self = serde_json::from_slice(&bytes)?;
-        value.validate()?;
+        value.validate_material()?;
         Ok(value)
     }
     pub fn server_id(&self) -> String {
@@ -1304,6 +1312,10 @@ mod tests {
                     "contact":{"endpoint_key":ed25519_dalek::SigningKey::from_bytes(&[3;32]).verifying_key().to_bytes(),"direct":[],"relays":["https://relay.example.com/"]}}]}
         }))?;
         config.validate()?;
+        let mut before_assignment = config.clone();
+        before_assignment.uca.as_mut().unwrap().uca_number = None;
+        before_assignment.validate_material()?;
+        assert!(before_assignment.validate().is_err());
         assert!(config.server_address.is_none());
         let dir = std::env::temp_dir().join(format!("asas-hint-{}", rand::random::<u64>()));
         std::fs::create_dir(&dir)?;
