@@ -259,8 +259,22 @@ pub struct UcaInitializationConfigV2 {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<std::path::PathBuf>,
     pub expected_signing_domain: NodeHash,
+    // Only isolated node tests may install a candidate. Production still
+    // requires independent encryption correctness and treasury authorization.
+    #[cfg(all(test, feature = "genesis-pair-qualification"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) qualification_pair: Option<QualificationPair>,
     pub expected_initial_root: NodeHash,
     pub expected_final_commitment: NodeHash,
+}
+
+#[cfg(all(test, feature = "genesis-pair-qualification"))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QualificationPair {
+    pub grants: [(NodeHash, u64); 2],
+    pub public: Vec<u8>,
+    pub proof: Vec<u8>,
 }
 
 impl UcaInitializationConfigV2 {
@@ -335,12 +349,37 @@ impl UcaInitializationConfigV2 {
         runtime: &AoemExecFacade,
     ) -> Result<VerifiedUcaGenesisV2> {
         let manifest = self.validate_manifest(genesis)?;
-        let verified = manifest.compile_for_version(
+        let compile = || manifest.compile_for_version(
             self.version,
             runtime,
             self.expected_signing_domain,
             &self.approvals,
-        )?;
+        );
+        #[cfg(not(all(test, feature = "genesis-pair-qualification")))]
+        let verified = compile()?;
+        #[cfg(all(test, feature = "genesis-pair-qualification"))]
+        let verified = if let Some(pair) = &self.qualification_pair {
+            use crate::native_pipeline::business::nov_privacy::note_state::private_allocations::{
+                public_pair, AllocationReview,
+            };
+            ensure!(self.version == 2, "unexpected qualification profile");
+            let signing_domain = manifest.verify_allocation_approvals(
+                self.version, runtime, self.expected_signing_domain, &self.approvals,
+            )?;
+            let (domain, controller, _, _) = AllocationReview::initial_roles(&manifest, signing_domain)?;
+            let public: &[u8; 603] = pair.public.as_slice().try_into()?;
+            let state = public_pair::verified_update(
+                &aoem_bindings::genesis_pair::Qualification::load()?,
+                &domain, &controller, pair.grants, public, pair.proof.as_slice().try_into()?,
+            )?;
+            VerifiedUcaGenesisV2 {
+                signing_domain,
+                final_commitment: public[89..121].try_into()?,
+                state,
+            }
+        } else {
+            compile()?
+        };
         ensure!(
             verified.signing_domain() == self.expected_signing_domain
                 && verified.state().root() == self.expected_initial_root
@@ -1034,6 +1073,16 @@ pub(crate) mod tests {
         wallet: &MldsaKeyPair,
         treasury: &MldsaKeyPair,
     ) -> Result<[PreparedPrivateNote; 2]> {
+        Ok(private_notes_with_views(signer, chain, domain, wallet, treasury)?.0)
+    }
+
+    pub(crate) fn private_notes_with_views(
+        signer: &MldsaRuntime,
+        chain: u64,
+        domain: NodeHash,
+        wallet: &MldsaKeyPair,
+        treasury: &MldsaKeyPair,
+    ) -> Result<([PreparedPrivateNote; 2], [novovm_wallet::NovNoteViewingKeyV1; 2])> {
         use novovm_protocol::{
             native_economics::GENESIS_ALLOCATION_ATOMS,
             native_query::AccountId,
@@ -1044,7 +1093,7 @@ pub(crate) mod tests {
             SignedNovViewingKey,
         };
 
-        let issue = |account: AccountId, key: &MldsaKeyPair| -> Result<PreparedPrivateNote> {
+        let issue = |account: AccountId, key: &MldsaKeyPair| -> Result<(PreparedPrivateNote, NovNoteViewingKeyV1)> {
             let view = NovNoteViewingKeyV1::generate()?;
             let claim = NovViewingKeyClaimV2 {
                 chain_id: chain,
@@ -1077,12 +1126,11 @@ pub(crate) mod tests {
                 },
                 GENESIS_ALLOCATION_ATOMS,
             )?;
-            Ok(note)
+            Ok((note, view))
         };
-        Ok([
-            issue(AccountId::Bytes32([1; 32]), wallet)?,
-            issue(AccountId::Bytes32([2; 32]), treasury)?,
-        ])
+        let (first, f_view) = issue(AccountId::Bytes32([1; 32]), wallet)?;
+        let (second, t_view) = issue(AccountId::Bytes32([2; 32]), treasury)?;
+        Ok(([first, second], [f_view, t_view]))
     }
 
     pub(crate) fn review_notes(
@@ -1386,6 +1434,8 @@ pub(crate) mod tests {
     fn paged_initialization_preserves_pins_and_rejects_mixed_or_tampered_material() -> Result<()> {
         let manifest = many_accounts(65);
         let material = UcaInitializationConfigV2 {
+            #[cfg(all(test, feature = "genesis-pair-qualification"))]
+            qualification_pair: None,
             version: 2,
             pages: vec![],
             identities: manifest.identities.clone(),
@@ -1471,6 +1521,8 @@ pub(crate) mod tests {
         assert_eq!(loaded.genesis.allocations.len(), 65);
         assert_eq!(loaded.signing_domain()?, domain);
         let material = UcaInitializationConfigV2 {
+            #[cfg(all(test, feature = "genesis-pair-qualification"))]
+            qualification_pair: None,
             version: 2,
             identities: loaded.identities.clone(),
             accounts: loaded.accounts.clone(),

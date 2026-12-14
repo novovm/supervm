@@ -2,6 +2,8 @@ use super::*;
 
 fn material(manifest: &UcaGenesisManifestV2, version: u32) -> Result<UcaInitializationConfigV2> {
     Ok(UcaInitializationConfigV2 {
+        #[cfg(all(test, feature = "genesis-pair-qualification"))]
+        qualification_pair: None,
         version,
         identities: manifest.identities.clone(),
         accounts: manifest.accounts.clone(),

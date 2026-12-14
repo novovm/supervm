@@ -99,6 +99,8 @@ impl UcaGenesisManifestV2 {
                 "initialization manifest page version"
             );
             let mut material = UcaInitializationConfigV2 {
+                #[cfg(all(test, feature = "genesis-pair-qualification"))]
+                qualification_pair: None,
                 version: 2,
                 identities: vec![],
                 accounts: vec![],
@@ -134,6 +136,8 @@ impl UcaGenesisManifestV2 {
     ) -> Result<UcaGenesisManifestPagesV3> {
         let mut genesis = self.genesis.clone();
         let header = UcaInitializationConfigV2 {
+            #[cfg(all(test, feature = "genesis-pair-qualification"))]
+            qualification_pair: None,
             version: 2,
             identities: self.identities.clone(),
             accounts: self.accounts.clone(),
@@ -237,6 +241,8 @@ impl UcaInitializationConfigV2 {
             write(page)?;
         }
         Ok(Self {
+            #[cfg(all(test, feature = "genesis-pair-qualification"))]
+            qualification_pair: self.qualification_pair.clone(),
             version: self.version,
             identities: vec![],
             accounts: vec![],

@@ -2,9 +2,7 @@
 //! Native typed NUAS admission has a separate real-UDP service regression.
 use super::uca_genesis::*;
 use super::*;
-use crate::native_pipeline::business::nov_transfer_batch::{
-    uca_effect_contract, uca_program_id, uca_receipt_codec,
-};
+use crate::native_pipeline::business::uca_registration as enrollment;
 use crate::native_pipeline::service::{ResidentNode, StartMode};
 use novovm_exec::pq_signature::AoemMldsaParameterSet;
 use novovm_exec::{AoemExecFacade, AoemExecOpenOptions};
@@ -200,7 +198,7 @@ fn actual_uca_startup_with_custody() -> Result<()> {
     // Each rejection must precede CandidateStore::open: even its directory may
     // not appear. The same invalid materials also cannot repair an existing DB.
     let mut invalid = Vec::new();
-    for case in 0..13 {
+    for case in 0..if cfg!(feature = "genesis-pair-qualification") { 17 } else { 13 } {
         let mut bad = config.clone();
         let init = bad.uca_initialization.as_mut().unwrap();
         match case {
@@ -250,6 +248,14 @@ fn actual_uca_startup_with_custody() -> Result<()> {
                     INITIALIZATION_CONTEXT_V2,
                 )?;
             }
+            #[cfg(feature = "genesis-pair-qualification")]
+            13 => init.qualification_pair.as_mut().unwrap().proof[0] ^= 1,
+            #[cfg(feature = "genesis-pair-qualification")]
+            14 => init.qualification_pair.as_mut().unwrap().public[217] ^= 1,
+            #[cfg(feature = "genesis-pair-qualification")]
+            15 => init.qualification_pair.as_mut().unwrap().grants.swap(0, 1),
+            #[cfg(feature = "genesis-pair-qualification")]
+            16 => init.qualification_pair = None,
             _ => unreachable!(),
         }
         invalid.push(bad.clone());
@@ -290,11 +296,13 @@ fn actual_uca_startup_with_custody() -> Result<()> {
     assert_eq!(log_generations()?, 1, "fresh startup opened the DB twice");
     assert_eq!(first.template.genesis_config_commitment, domain);
     assert_eq!(first.template.parent_state_root, expected_root);
-    assert_eq!(first.template.business_program, uca_program_id());
-    assert_eq!(first.template.receipt_codec, uca_receipt_codec());
+    // V14 starts at the founder enrollment profile, not the retired batch profile.
+    assert_eq!(first.template.business_program, enrollment::phone_recovery_program_id());
+    assert_eq!(first.template.semantic_version, enrollment::PHONE_RECOVERY_SEMANTIC_VERSION);
+    assert_eq!(first.template.receipt_codec, enrollment::founder_enrollment_receipt_codec());
     assert_eq!(
         first.template.effect_contract,
-        uca_effect_contract(&config.genesis.policy)?
+        enrollment::phone_recovery_effect_contract(&config.genesis.policy)?
     );
     let parent = first.controller.parent();
     let mut lifecycle = crate::native_pipeline::service::rpc::RpcLifecycle::new(first, 2)?;
@@ -356,7 +364,7 @@ pub(super) fn private_startup_material(
     management: &novovm_exec::pq_signature::MldsaKeyPair,
     recovery: &novovm_exec::pq_signature::MldsaKeyPair,
 ) -> Result<(UcaGenesisManifestV2, UcaInitializationConfigV2)> {
-    use super::uca_genesis::tests::{private_notes, review_notes};
+    use super::uca_genesis::tests::{private_notes_with_views, review_notes};
     use super::test_asset_genesis::approve_manifest;
 
     let manifest = EconomicGenesisInputsV1 {
@@ -388,12 +396,69 @@ pub(super) fn private_startup_material(
     let domain = manifest.signing_domain()?;
     let signer = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
     let treasury = signer.generate_keypair()?;
-    let notes = private_notes(&signer, manifest.genesis.chain_id, domain, management, &treasury)?;
+    let (notes, _views) = private_notes_with_views(&signer, manifest.genesis.chain_id, domain, management, &treasury)?;
     let (_, first) = review_notes(&manifest, 2, runtime, domain, &approvals, &notes)?;
     let (_, second) = review_notes(&manifest, 2, runtime, domain, &approve()?, &notes)?;
     assert_eq!(first.proposed_root, second.proposed_root);
     assert_eq!(first.statement, second.statement);
+    #[cfg(all(test, feature = "genesis-pair-qualification"))]
+    let pair = {
+        use novovm_protocol::{
+            native_economics::INITIAL_SUPPLY_ATOMS,
+            native_query::AccountId,
+            private_nov::{private_nov_owner_reference, NovViewingKeyClaimV2},
+        };
+        use sha2::{Digest, Sha256};
+        let chain = manifest.genesis.chain_id;
+        let mut public = Vec::with_capacity(603);
+        public.extend(chain.to_be_bytes());
+        public.extend(domain);
+        public.push(NATIVE_NOV_ASSET);
+        public.extend(INITIAL_SUPPLY_ATOMS.to_be_bytes());
+        public.extend(first.proposed_root);
+        public.extend(first.statement);
+        let mut grants = [([0u8; 32], 1u64); 2];
+        let mut witness = zeroize::Zeroizing::new([0u8; 256]);
+        for (i, view) in _views.iter().enumerate() {
+            let account = AccountId::Bytes32([(i+1) as u8; 32]);
+            let note = &notes[i];
+            let opening = novovm_wallet::recover_private_note(
+                chain, &domain, &account, view, &note.output, &note.recovery_ciphertext,
+            )?;
+            let claim = NovViewingKeyClaimV2 {
+                chain_id: chain, genesis: domain, account, authorization_epoch: 1,
+                viewing_public_key: view.public_key(),
+                nullifier_key_commitment: view.nullifier_key_commitment(chain, &domain, &account)?,
+            };
+            grants[i].0 = Sha256::digest(claim.signing_bytes()?).into();
+            public.extend(private_nov_owner_reference(&account));
+            public.extend(grants[i].0);
+            public.extend(note.output.note_commitment);
+            public.extend(&note.recovery_ciphertext);
+            public.extend(claim.authorization_epoch.to_be_bytes());
+            let part = &mut witness[i*128..(i+1)*128];
+            part[..32].copy_from_slice(account.as_bytes());
+            part[32..64].copy_from_slice(&claim.viewing_public_key);
+            part[64..96].copy_from_slice(&opening.nullifier_key_commitment);
+            part[96..].copy_from_slice(&opening.blinding);
+        }
+        let mut proof = [0; 27968];
+        // Keep the native worker pool's code mapped through process exit.
+        // Each load still verifies the operator-pinned library before use.
+        static KEEP_ALIVE: std::sync::OnceLock<aoem_bindings::genesis_pair::Qualification> =
+            std::sync::OnceLock::new();
+        let library = aoem_bindings::genesis_pair::Qualification::load()?;
+        if KEEP_ALIVE.get().is_none() {
+            let _ = KEEP_ALIVE.set(aoem_bindings::genesis_pair::Qualification::load()?);
+        }
+        ensure!(library.prove(
+            public.as_slice().try_into()?, &witness, &mut proof,
+        )?, "H0 qualification proving failed");
+        QualificationPair { public, grants, proof: proof.to_vec() }
+    };
     let material = UcaInitializationConfigV2 {
+        #[cfg(all(test, feature = "genesis-pair-qualification"))]
+        qualification_pair: Some(pair),
         version: 2,
         pages: vec![],
         identities: manifest.identities.clone(),

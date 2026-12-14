@@ -17,6 +17,17 @@ pub fn verify_binding(
     public: &[u8; 603],
     proof: &[u8; 27968],
 ) -> Result<NodeHash> {
+    Ok(verified_update(verifier, domain, controller, grants, public, proof)?.root())
+}
+
+pub(crate) fn verified_update(
+    verifier: &aoem_bindings::genesis_pair::Qualification,
+    domain: &Domain,
+    controller: &AssetAccountAuthorityV2,
+    grants: [(NodeHash, u64); 2],
+    public: &[u8; 603],
+    proof: &[u8; 27968],
+) -> Result<crate::native_pipeline::state::tree::StagedStateUpdate> {
     ensure!(
         public[..8] == domain.chain.to_be_bytes()
             && public[8..40] == domain.signing_domain
@@ -68,5 +79,5 @@ pub fn verify_binding(
     nodes.0.extend(update.nodes().clone());
     verify_initial_root(domain, controller, &preview, &nodes, &outputs)?;
     ensure!(verifier.verify(public, proof)?, "H0 binding proof rejected");
-    Ok(preview.proposed_root)
+    Ok(update)
 }

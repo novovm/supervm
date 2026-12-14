@@ -247,16 +247,10 @@ impl AllocationReview {
         read_state_value(&self.nodes, self.root, key)
     }
 
-    pub fn start(
+    pub(crate) fn initial_roles(
         manifest: &UcaGenesisManifestV2,
-        version: u32,
-        runtime: &AoemExecFacade,
-        pin: NodeHash,
-        approvals: &[UcaGenesisApprovalV2],
-        pair: [LocallyOpenedIssue; 2],
-    ) -> Result<(Self, Preview)> {
-        let signing_domain =
-            manifest.verify_allocation_approvals(version, runtime, pin, approvals)?;
+        signing_domain: NodeHash,
+    ) -> Result<(Domain, AssetAccountAuthorityV2, GenesisFounderAuthorityV1, AccountId)> {
         let (founder, treasury) = manifest.private_allocation_roles()?;
         let treasury = AccountId::Bytes32(treasury);
         let account = AccountId::Bytes32(founder.asset_account.as_slice().try_into()?);
@@ -272,14 +266,6 @@ impl AllocationReview {
                 "invalid genesis allocation"
             );
         }
-        let pair = check_allocation(
-            &domain,
-            pair,
-            domain.founder_binding,
-            [GENESIS_ALLOCATION_ATOMS; 2],
-        )?;
-        let expected = pair.each_ref().map(|item| item.output);
-        let mut nodes = Nodes(BTreeMap::new());
         let [asset] = manifest.accounts.as_slice() else {
             anyhow::bail!("missing single founder asset controller")
         };
@@ -295,6 +281,29 @@ impl AllocationReview {
                 .map(|key| spend_key_ref_v1(key))
                 .transpose()?,
         };
+        Ok((domain, founder_controller, founder, treasury))
+    }
+
+    pub fn start(
+        manifest: &UcaGenesisManifestV2,
+        version: u32,
+        runtime: &AoemExecFacade,
+        pin: NodeHash,
+        approvals: &[UcaGenesisApprovalV2],
+        pair: [LocallyOpenedIssue; 2],
+    ) -> Result<(Self, Preview)> {
+        let signing_domain =
+            manifest.verify_allocation_approvals(version, runtime, pin, approvals)?;
+        let (domain, founder_controller, founder, treasury) =
+            Self::initial_roles(manifest, signing_domain)?;
+        let pair = check_allocation(
+            &domain,
+            pair,
+            domain.founder_binding,
+            [GENESIS_ALLOCATION_ATOMS; 2],
+        )?;
+        let expected = pair.each_ref().map(|item| item.output);
+        let mut nodes = Nodes(BTreeMap::new());
         let (preview, update) = domain.plan_with_controller(
             &nodes,
             empty_root(),

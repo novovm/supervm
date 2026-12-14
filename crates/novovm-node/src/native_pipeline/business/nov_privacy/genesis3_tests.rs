@@ -708,6 +708,41 @@ fn signed_pair(prove_pair: bool) -> Result<()> {
             assert_eq!(a.root, h.proposed_root);
             continue;
         }
+        // Preserve the former batch safety properties against a real recovered
+        // note. Admission review is read-only, not an execution receipt.
+        for variant in 0..8 {
+            let mut changed = pubin.clone();
+            match variant {
+                0 => changed.anchor_height += 1,
+                1 => changed.anchor_block_hash[0] ^= 1,
+                2 => changed.anchor_state_root[0] ^= 1,
+                3 => changed.effect_contract[0] ^= 1,
+                4 => changed.nullifiers[0][0] ^= 1,
+                5 => changed.outputs[2].recovery_ciphertext_digest[0] ^= 1,
+                6 => changed.outputs[1] = changed.outputs[0],
+                7 => changed.outputs[0].note_commitment[0] ^= 1,
+                _ => unreachable!(),
+            }
+            assert!(a.review_initial_spend(
+                &s, &pins, &Request { public: &changed, ..req }
+            ).is_err(), "accepted modified statement {variant}");
+        }
+        for variant in 0..5 {
+            let mut changed = intent.clone();
+            match variant {
+                0 => changed.authorization_epoch += 1,
+                1 => changed.nonce += 1,
+                2 => changed.amount += 1,
+                3 => changed.max_fee = 0,
+                4 => changed.recipient[0] ^= 1,
+                _ => unreachable!(),
+            }
+            assert!(a.review_initial_spend(
+                &s, &pins, &Request { intent: &changed, ..req }
+            ).is_err(), "accepted modified signed intent {variant}");
+        }
+        assert_eq!(a.root, h.proposed_root);
+        assert!(a.reviewed.is_empty());
         a.review_initial_spend(&s, &pins, &req)?;
         assert!(a.review_initial_spend(&s, &pins, &req).is_err());
         assert_eq!(a.root, h.proposed_root);
