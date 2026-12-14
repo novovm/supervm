@@ -692,3 +692,39 @@ test native_pipeline::business::nov_transfer_batch::uca_effects_tests::controlle
 test native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_mldsa_controller_cpu_integer_atomic_effect_equivalence ... FAILED
 test result: FAILED. 115 passed; 25 failed; 0 ignored; 0 measured; 1749 filtered out; finished in 9.99s
 25 failures: 15 retired batch plan, 5 retired UCA genesis, 4 retired allocation construction, 1 retired sponsored debit. Not a passing regression.
+
+2026-12-14 isolated research/nov-unified-sdk 2098f544
+Protocol daily-rust.ps1 test novovm-protocol 133 pass / 0 fail
+Wallet --lib --features k13-uca32 -- --include-ignored 2 pass / 0 fail, NOV_K13_EVIDENCE=D:/nov-k13-profile-03
+cargo check --locked --offline -p novovm-wallet --tests --features native-client,k13-uca32-six-research,k13-android-offline passed (compile only).
+AAR negative argument checks: no suite, both suites, retired ProfileK13 all rejected before build. No Android deployment.
+NOV_PRIVATE_BATCH_EVIDENCE=D:/nov-k13-uca32/offline-vector-pair
+NOVOVM_AOEM_TEST_LIBRARY=D:/WEB3_AI/SUPERVM/artifacts/runtime-candidates/native-transport-mldsa65-20261103/windows/aoem_ffi.dll
+NOV_H0_TEST_DLL=D:/nov-b2-minimal-target/release/examples/genesis_pair_qualification.dll
+NOV_H0_TEST_SHA256=DF3A5635AFDEC8F9AAEE6AA7CD3FFB543E63E6791388E7D8A279D723DA70EF47
+Node --lib --features genesis-pair-qualification -- genesis3_ --include-ignored --nocapture
+g3-pair-one.log 6 pass / 0 fail (five overlap the group below)
+Public-only external verify_h0_pair.py also passed on D:/Temp/g3-bind-2ba1db0d-9e34-4246-ba49-de14d1a8c82d.bin
+Vector sha256 877E407DDC9057B16D53D2C336F9F201F77357C372CB818D832DFCD002A9CE63
+Public statement sha256 01EADBEBD499B3D1EDE15D5663A48C037CA54A74DDCFA1D5AD3B786870304C5B
+Proof sha256 0272dd26e772e86e0df57738e64ed6ca9e4a189039d52f1143963ad1f77f3b3e
+603 public bytes + 27968 proof bytes. Binding only. No public HPKE correctness, no formal approval.
+Node original group plus new UCA32 geometry, --include-ignored --skip verifies_and_stages_signed_spends_through_the_native_aoem_abi --skip genesis3_public_pair_proof
+Original external CUDA fixture excluded as before. H0 qualification run separately above.
+g3-refresh-full.log 126 pass / 15 fail / 0 ignored. 125 of original 140 now pass.
+Outstanding failures (not waived)
+test native_pipeline::business::nov_transfer_batch::body_tests::body_bind_and_compatibility_compile_match_original_plan_and_complete_effects ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::each_parent_requires_new_exact_capture_and_nonce_is_not_preapproved ... FAILED
+test native_pipeline::business::uca_registration::paid_enrollment::tests::funded_sponsor_and_scanned_voucher_debit_once_after_reward_cutoff ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::native_body_capture_matches_original_compiler_for_each_exact_parent ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::native_apfl_views_match_raw_execution_failures_fees_nonce_and_proof_input ... FAILED
+test native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_mldsa_controller_cpu_atomic_effects ... FAILED
+test native_pipeline::business::nov_transfer_batch::uca_effects_tests::actual_mldsa_capture_uca_cpu_atomic_effects ... FAILED
+test native_pipeline::service::config::tests::real_resident_startup_reopen_preserves_genesis_and_refuses_recreate ... FAILED
+test native_pipeline::service::config::uca_startup_tests::actual_uca_startup_protected_windows_keys_and_cold_reopen ... FAILED
+test native_pipeline::service::config::uca_startup_tests::actual_uca_startup_three_pins_reopen_and_legacy_asset_rejection ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::resident_integer_matches_cpu_complete_effects_and_global_fee_dependency_repair ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::resident_complete_plan_windows_diagnostics_and_capacity_edges ... FAILED
+test native_pipeline::business::nov_transfer_batch::uca_effects_tests::actual_mldsa_capture_uca_cpu_integer_atomic_effect_equivalence ... FAILED
+test native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_proportional_controller_fee_cpu_integer_and_replay ... FAILED
+test native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_mldsa_controller_cpu_integer_atomic_effect_equivalence ... FAILED
