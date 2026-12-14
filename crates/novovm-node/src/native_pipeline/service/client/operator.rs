@@ -642,14 +642,49 @@ pub(crate) fn run_discovered_uca_command(
     run_connected(config, identity, domain, operation)
 }
 
+#[cfg(feature = "iroh-transport")]
+fn auto_select_read_source(config: &ClientConfig, operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::Query(
+            Query::Status | Query::ConsensusProposal { .. } | Query::ConsensusProposalProgress { .. }
+        )
+    ) && config.bind_addr.ip().is_unspecified()
+        && config.bind_addr.port() == 0
+        && config.node.as_ref().is_some_and(|peer| {
+            config.bind_addr.is_ipv4() == peer.address.is_ipv4()
+                && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(peer.address)
+        })
+}
+
 fn run_connected(
     config: &ClientConfig,
     identity: TransportIdentity,
     domain: MessageDomain,
     operation: Operation,
 ) -> Result<Value> {
-    let mut client = config.connect(identity, domain)?;
-    let started = Instant::now();
+    #[cfg(feature = "iroh-transport")]
+    let (mut client, started) = if auto_select_read_source(config, &operation)
+        && tokio::runtime::Handle::try_current().is_err()
+    {
+        // The CLI previously bypassed the follower's native source selection.
+        // Never retry a submit or replace an explicit operator source binding.
+        let session = crate::native_pipeline::service::network::QuerySession::connect_native(
+            identity,
+            config.pinned_peer()?,
+            domain,
+        )?;
+        let start = Instant::now();
+        let reader = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(session.into_native_reader(start + Duration::from_millis(config.timeout_ms)))?;
+        (reader, start)
+    } else {
+        (config.connect(identity, domain)?, Instant::now())
+    };
+    #[cfg(not(feature = "iroh-transport"))]
+    let (mut client, started) = (config.connect(identity, domain)?, Instant::now());
     let deadline = started + Duration::from_millis(config.timeout_ms);
     let result = match operation {
         Operation::Query(selector) => {
@@ -746,6 +781,25 @@ mod tests {
             library: "qualified-aoem-not-loaded.dll".into(),
             library_sha256: "00".repeat(32),
             timeout_ms: 5000,
+        }
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    #[test]
+    fn auto_source_only_for_unbound_public_health_queries() {
+        let mut config = metadata_client_config(4);
+        let status = Operation::Query(Query::Status);
+        config.bind_addr = "0.0.0.0:0".parse().unwrap();
+        assert!(!auto_select_read_source(&config, &status));
+        config.node.as_mut().unwrap().address = "8.8.8.8:9000".parse().unwrap();
+        assert!(auto_select_read_source(&config, &status));
+        assert!(!auto_select_read_source(
+            &config,
+            &Operation::Submit(SignedInput::Application(vec![]))
+        ));
+        for bind in ["0.0.0.0:9001", "192.168.1.2:0", "[::]:0"] {
+            config.bind_addr = bind.parse().unwrap();
+            assert!(!auto_select_read_source(&config, &status));
         }
     }
 

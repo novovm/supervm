@@ -524,6 +524,19 @@ fn query_sources(
 }
 
 impl QuerySession<'static> {
+    /// Hand the selected native socket to the synchronous operator. Its normal
+    /// query validation and request deadline still apply after route selection.
+    pub(crate) async fn into_native_reader(
+        mut self,
+        deadline: Instant,
+    ) -> Result<NativeApplicationClient> {
+        ensure!(self.pump.is_none(), "cannot detach a bound carrier");
+        if let Some(route) = self.initial_route.take() {
+            self.begin_native_query(*route, deadline).await?;
+        }
+        Ok(self.client)
+    }
+
     pub(crate) fn connect_native(
         identity: TransportIdentity,
         node: novovm_network::novorudp::endpoint::NativePeer,
