@@ -509,14 +509,37 @@ impl RoundProgress {
     pub(super) fn current_local_candidate(
         &self,
         hash: Hash,
+        bodies: &super::bodies::CandidateBodies,
     ) -> Option<(Hash, Hash, Option<&super::wire::Proposal>)> {
         let contains = |candidate: &Candidate| {
-            candidate
-                .candidate
-                .packet()
-                .receipt_projection()
-                .iter()
-                .any(|receipt| receipt.tx_hash == hash)
+            let packet = candidate.candidate.packet();
+            if !packet.receipt_projection().is_empty() {
+                return packet
+                    .receipt_projection()
+                    .iter()
+                    .any(|r| r.tx_hash == hash);
+            }
+            // NUAP deliberately has no transfer projection. Only inspect the
+            // exact retained input of an already executed candidate on a read.
+            // A command ID identifies the proposal, never a finalized receipt.
+            let Some(body) = bodies.response(candidate.body_id, self) else {
+                return false;
+            };
+            let Message::Body {
+                context,
+                raw_transactions,
+            } = body.as_ref()
+            else {
+                return false;
+            };
+            context == packet.context()
+                && raw_transactions.iter().any(|raw| {
+                    raw.starts_with(b"NUAP")
+                        && novovm_protocol::uca_application::SignedApplicationGrantV1::decode(raw)
+                            .ok()
+                            .and_then(|grant| grant.intent.command_id().ok())
+                            == Some(hash)
+                })
         };
         if let Some(offer) = self.offers.get(&(self.local_validator(), false)) {
             let proposal = offer.proposal.proposal();

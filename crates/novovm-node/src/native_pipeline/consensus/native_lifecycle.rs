@@ -561,7 +561,7 @@ impl NativeLifecycle {
         hash: Hash,
     ) -> Result<Option<CandidateObservation>> {
         self.progress
-            .current_local_candidate(hash)
+            .current_local_candidate(hash, &self.bodies)
             .map(|(value, body_id, proposal)| {
                 let signed_proposal = if let Some(proposal) = proposal {
                     let dispatch = self
