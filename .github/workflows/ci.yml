@@ -384,6 +384,16 @@ jobs:
         shell: pwsh
         run: ./scripts/ci-native-runtime-candidate.ps1 -Platform linux-x86_64 -GitHubEnvironment
 
+      - name: Signed NUAP three-height recovery and high-round wake
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$NOVOVM_AOEM_TEST_LIBRARY" = "$NOVOVM_AOEM_DLL"
+          for case in native_lifecycle_single_body_three_heights_cpu resident_idle_high_round_first_body_reaches_all_four; do
+            cargo test -p novovm-node --lib --locked "$case" -- --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/$case.log"
+            grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/$case.log"
+          done
+
       - name: Integrated original tick with the pinned native ML-DSA runtime
         # The preceding formal-SDK resident/private-profile checks remain intact.
         # Only the new signature contract consumes the isolated qualified core.

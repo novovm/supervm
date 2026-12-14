@@ -19,6 +19,15 @@ SPEC.loader.exec_module(ci)
 
 
 class ScopeTests(unittest.TestCase):
+    def test_main_candidate_can_only_expand_coverage(self):
+        event = {"ref": "refs/heads/main", "head_commit": {"message": "[ci full] qualify"}}
+        for scope in ("sync", "rust-source", "full"):
+            self.assertEqual(ci.candidate_scope(scope, "push", event), "full")
+        self.assertEqual(ci.candidate_scope("security", "schedule", event), "security")
+        for head in (None, {}, {"message": "mention [ci full] in text"}):
+            self.assertEqual(ci.candidate_scope("rust-source", "push", dict(event, head_commit=head)),
+                             "rust-source")
+
     def test_nested_node_package_keeps_install_test_and_lockfile_cache(self):
         workflow = (Path(__file__).parents[2] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         jobs = dict(re.findall(r"^  (\w+):\n(.*?)(?=^  \w+:\n|\Z)", workflow, re.M | re.S))

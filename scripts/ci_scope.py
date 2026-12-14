@@ -176,6 +176,16 @@ def validate_results(needs):
     return scope
 
 
+def candidate_scope(scope, event_name, event):
+    # A mainline candidate can opt into the existing full workflow from Git.
+    # Only expand coverage after the ordinary change-range checks have run.
+    if event_name == "push" and event.get("ref") == "refs/heads/main":
+        head = event.get("head_commit") or {}
+        if head.get("message", "").startswith("[ci full] "):
+            return "full"
+    return scope
+
+
 def main():
     event_name = os.environ.get("GITHUB_EVENT_NAME", "")
     paths = None
@@ -190,9 +200,10 @@ def main():
         event_name, event = "unknown", {}
     scope = select_scope(event_name, event, paths)
     tracked = [p.decode("utf-8") for p in git("ls-files", "-z").split(b"\0") if p]
-    outputs = outputs_for(scope, tracked)
     if scope in ("sync", "docs", "rust-source"):
         check_sync(event_name, event, paths)
+    scope = candidate_scope(scope, event_name, event)
+    outputs = outputs_for(scope, tracked)
     if scope == "docs":
         for name in paths:
             path = Path(name)
