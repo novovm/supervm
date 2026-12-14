@@ -218,6 +218,18 @@ impl NativeEndpoint {
             "UDP recovery requires an active configured carrier"
         );
         let desired = self.current_recovery_locator(index, wall_ms);
+        // A responder can be waiting for Finished/AEAD on an earlier signed
+        // locator. Confirmation would already reject it, but until then its
+        // slot consumes new offers (even after a same-address renewal).
+        // Retire only that unconfirmed transcript, never the live carrier,
+        // replay cache, high-water mark or an unrelated configured handshake.
+        if let Some(peer) = self.peers.get_mut(&index) {
+            if peer.reconnect.as_ref().and_then(|p| p.recovery_locator)
+                .is_some_and(|pending| Some(pending) != desired)
+            {
+                peer.reconnect = None;
+            }
+        }
         let prior = self.recovery_attempts.get(&index).copied();
         if prior != desired || (self.requires_recovery_locator(index) && desired.is_none()) {
             self.recovery_attempts.remove(&index);

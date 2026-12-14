@@ -934,6 +934,16 @@ fn reliable_carrier_corrupt_complete_object_never_emits_done() -> Result<()> {
 
 #[test]
 fn configured_recovery_uses_current_locator_and_preserves_carrier_on_withdrawal() -> Result<()> {
+    exercise_locator_replacement(false)
+}
+
+#[test]
+fn udp_recovery_retires_obsolete_responder_before_handshake_timeout() -> Result<()> {
+    exercise_locator_replacement(true)
+}
+
+fn exercise_locator_replacement(renew_while_pending: bool) -> Result<()> {
+    use crate::novorudp::diagnostics::NativeTransferDiagnosticsV1;
     use crate::novorudp::endpoint::NativeRecoveryLocatorV1;
     let now = Instant::now();
     let a_socket = Arc::new(UdpSocket::bind("127.0.0.1:0")?);
@@ -963,17 +973,47 @@ fn configured_recovery_uses_current_locator_and_preserves_carrier_on_withdrawal(
     let _ = a.replace_bound_carrier_v1(0, ab, now)?;
     let _ = b.replace_bound_carrier_v1(0, ba, now)?;
     let original = a.session_id(0);
+    let responder = Arc::new(NativeTransferDiagnosticsV1::new());
+    let a_initiates = super::key(1).peer_id() < super::key(2).peer_id();
+    if renew_while_pending {
+        let passive = if a_initiates { &mut b } else { &mut a };
+        passive.set_diagnostics_v1(responder.clone());
+    }
     a.request_udp_recovery_v1(0, NOW, now)?;
     b.request_udp_recovery_v1(0, NOW, now)?;
-    let _ = owned_poll(&mut a, &a_socket, now)?;
-    let _ = owned_poll(&mut b, &b_socket, now)?;
-    assert_eq!(a.session_id(0), original);
-    assert_eq!(b.session_id(0), original);
-    *a_lease.lock().unwrap() = None;
-    *b_lease.lock().unwrap() = None;
-    for _ in 0..64 {
+    if renew_while_pending {
+        // Stop immediately after the offer has been verified, before the
+        // responder receives any proof of the new secret. Never advance to
+        // the two-second handshake deadline to free the slot for the test.
+        let mut pending = false;
+        for _ in 0..64 {
+            if a_initiates {
+                let _ = owned_poll(&mut a, &a_socket, now)?;
+                let _ = owned_poll(&mut b, &b_socket, now)?;
+            } else {
+                let _ = owned_poll(&mut b, &b_socket, now)?;
+                let _ = owned_poll(&mut a, &a_socket, now)?;
+            }
+            let snapshot = responder.snapshot().unwrap();
+            let event = snapshot.udp_recovery_event_names.iter()
+                .position(|name| *name == "awaiting_aead_confirmation").unwrap();
+            if snapshot.udp_recovery.iter().any(|row| row.counts[event] > 0) {
+                pending = true;
+                break;
+            }
+        }
+        assert!(pending, "responder did not accept the initial offer");
+    } else {
         let _ = owned_poll(&mut a, &a_socket, now)?;
         let _ = owned_poll(&mut b, &b_socket, now)?;
+        assert_eq!(a.session_id(0), original);
+        assert_eq!(b.session_id(0), original);
+        *a_lease.lock().unwrap() = None;
+        *b_lease.lock().unwrap() = None;
+        for _ in 0..64 {
+            let _ = owned_poll(&mut a, &a_socket, now)?;
+            let _ = owned_poll(&mut b, &b_socket, now)?;
+        }
     }
     assert_eq!(a.session_id(0), original);
     assert_eq!(b.session_id(0), original);
