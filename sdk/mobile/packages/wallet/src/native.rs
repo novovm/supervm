@@ -172,7 +172,7 @@ pub fn finish_approved_private_payment(
         activation,
     )?;
     let (geometry, fee) = rules.wallet_parameters(&public)?;
-    fee.check_allocations(intent.amount, witness.payment.fee_outputs)?;
+    fee.check_private_payment(intent, witness.payment.fee_outputs)?;
     let (context, transcript) = approved.private_signing_request(&public, witness.payment)?;
     let transcript = Zeroizing::new(transcript);
     let signature = Zeroizing::new(sign(public_key, context, &transcript)?);

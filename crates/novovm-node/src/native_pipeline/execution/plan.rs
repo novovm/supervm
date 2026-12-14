@@ -180,7 +180,6 @@ impl BatchPlan {
         use crate::native_pipeline::business::{nov_privacy::note_state, nov_transfer_batch};
         let private = context.business_program == note_state::payment_program_id()
             || context.receipt_codec == note_state::payment_receipt_codec();
-        let mut legacy_checked = false;
         for access in &declared_access {
             tree::state_key_hash(&access.key)?;
             if private {
@@ -191,11 +190,8 @@ impl BatchPlan {
                 {
                     bail!("invalid private NOV access");
                 }
-            } else if !legacy_checked && nov_transfer_batch::legacy_asset_key(&access.key) {
-                if !nov_transfer_batch::legacy_asset_program(&context) {
-                    bail!("legacy NOV access forbidden for this program");
-                }
-                legacy_checked = true;
+            } else if nov_transfer_batch::legacy_asset_key(&access.key) {
+                bail!("retired NOV ledger cannot be used in a batch plan");
             }
         }
         declared_access.sort_by(|left, right| left.key.cmp(&right.key));

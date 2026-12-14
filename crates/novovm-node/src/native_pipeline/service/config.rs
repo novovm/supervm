@@ -1,12 +1,12 @@
 //! Explicit experimental profile; no fixture accounts, signer, chain or AOEM path.
-use crate::native_pipeline::business::direct_nov_fee::{DirectNovFeePolicy, FeeState};
+use crate::native_pipeline::business::direct_nov_fee::DirectNovFeePolicy;
 use crate::native_pipeline::business::nov_transfer_batch::{
-    balance_key, fee_record_changes, program_id, receipt_codec, SEMANTIC_VERSION,
+    program_id, receipt_codec, SEMANTIC_VERSION,
 };
 use crate::native_pipeline::business::quoted_transfer::Account;
 use crate::native_pipeline::consensus::native::ValidatorTransportBindings;
 use crate::native_pipeline::consensus::wire::{Hash, Validator, ValidatorSet};
-use crate::native_pipeline::state::tree::{InitialStateBuilder, StagedStateUpdate, StateChange};
+use crate::native_pipeline::state::tree::{StagedStateUpdate, StateChange};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -515,34 +515,10 @@ impl GenesisConfig {
         )
     }
 
-    // Frozen direct-write domains. Adding a new protocol to the generic
-    // allocation validator must never implicitly opt it into balance writes.
-    pub(super) fn require_legacy_allocation_domain(&self) -> Result<()> {
-        let pin = self.protocol_commitment;
-        ensure!(
-            pin == protocol_commitment()
-                || pin == economic_genesis_protocol_commitment()
-                || pin == phone_replacement_genesis_protocol_commitment()
-                || pin == phone_recovery_genesis_protocol_commitment(),
-            "resident protocol pin mismatch; direct NOV allocations forbidden for this genesis protocol"
-        );
-        Ok(())
-    }
-
+    // No historical commitment can authorize a fresh balance tree.
     pub(super) fn prepare(&self) -> Result<(Arc<ValidatorSet>, StagedStateUpdate)> {
-        self.require_legacy_allocation_domain()?;
-        let (set, allocations) = self.validated_allocations()?;
-        let mut initial = InitialStateBuilder::new();
-        initial.extend(fee_record_changes(&self.policy, &FeeState::default())?)?;
-        initial.extend(self.economic_genesis_state()?)?;
-        initial.extend(self.economic_ledger_state()?)?;
-        for (account, amount) in allocations {
-            initial.extend([StateChange::Put {
-                key: balance_key(&account),
-                value: amount.to_le_bytes().to_vec(),
-            }])?;
-        }
-        Ok((set, initial.finish()?))
+        self.validated_allocations().context("direct NOV allocations forbidden on invalid manifest")?;
+        anyhow::bail!("direct NOV allocations forbidden; private genesis proof required")
     }
 
     pub(super) fn economic_genesis_state(&self) -> Result<Option<StateChange>> {
@@ -584,18 +560,6 @@ impl GenesisConfig {
             _ => anyhow::bail!("invalid native treasury account"),
         };
         Ok(Some(treasury))
-    }
-
-    pub(super) fn economic_ledger_state(&self) -> Result<Option<StateChange>> {
-        use novovm_protocol::native_economics::NativeEconomicStateV1;
-
-        let Some(treasury) = self.economic_treasury_account()? else {
-            return Ok(None);
-        };
-        Ok(Some(StateChange::Put {
-            key: NativeEconomicStateV1::STATE_KEY.to_vec(),
-            value: postcard::to_allocvec(&NativeEconomicStateV1::genesis(treasury, 0))?,
-        }))
     }
 
     /// Shared pure validation for manifest commitments and actual staging.

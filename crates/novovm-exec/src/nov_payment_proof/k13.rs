@@ -155,7 +155,7 @@ impl NovPaymentProofSession {
         self.require_k13_prover()?;
         let intent = approval.intent;
         Self::check_k13_wallet_shape(intent, approval.public_key, payment, input)?;
-        fee.check_allocations(intent.amount, payment.fee_outputs)?;
+        fee.check_private_payment(intent, payment.fee_outputs)?;
         let _checked = Zeroizing::new(public.checked_private_signing_bytes(intent, payment)?);
         let fee_digest = fee.digest(public.chain_id, &public.genesis, &public.effect_contract)?;
         let statement = private_nov_k13::statement(public, &fee_digest, approval.public_key)?;

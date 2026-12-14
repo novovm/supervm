@@ -7,7 +7,7 @@
 
 use super::{ResidentConfig, ResidentNode, StartMode};
 use crate::native_fresh_rpc::FreshRpcServer;
-use crate::native_pipeline::business::nov_transfer_batch::{balance_key, nonce_key};
+use crate::native_pipeline::business::nov_transfer_batch::nonce_key;
 use crate::native_pipeline::business::quoted_transfer::Account;
 use crate::native_pipeline::consensus::transport::Message;
 use crate::native_pipeline::consensus::wire::{Context as VoteContext, Hash};
@@ -112,15 +112,7 @@ mod query_slot_snapshot;
 mod selection_budget_tests;
 mod uca;
 use nonce_cache::NonceCache;
-use novovm_protocol::native_query::{Balance, ReceiptState};
-
-struct BalanceQuery {
-    account: Account,
-    root: Hash,
-    height: u64,
-    ticket: Option<IoTicket<Option<Vec<u8>>>>,
-    result: Option<Balance>,
-}
+use novovm_protocol::native_query::ReceiptState;
 
 struct Pending {
     input: AdmissionInput,
@@ -492,7 +484,6 @@ pub struct RpcLifecycle {
     gossip_rejected: u64,
     authentication_cache_hits: u64,
     projection_error: Option<String>,
-    balances: VecDeque<BalanceQuery>,
     admission: admission::AdmissionState,
     history: history::ReceiptHistory,
     uca_queries: native_query::UcaQueries,
@@ -504,16 +495,6 @@ pub struct RpcLifecycle {
 }
 
 impl RpcLifecycle {
-    // Never answer a direct balance request (including one queued before
-    // a boundary) when the active or next program is confidential.
-    fn private_nov_only(&self) -> bool {
-        let height = self.node.controller.parent().height;
-        let private = crate::native_pipeline::business::nov_privacy::note_state::payment_program_id();
-        [height, height.saturating_add(1)].into_iter().any(|h| {
-            self.node.business_context(h).business_program == private
-        })
-    }
-
     fn body_context(
         &self,
         height: u64,
@@ -627,7 +608,6 @@ impl RpcLifecycle {
             gossip_rejected: 0,
             authentication_cache_hits: 0,
             projection_error: None,
-            balances: VecDeque::new(),
             admission: admission::AdmissionState::default(),
             history: history::ReceiptHistory::default(),
             uca_queries: native_query::UcaQueries::default(),
@@ -675,7 +655,6 @@ impl RpcLifecycle {
             crate::native_pipeline::profile::Phase::Lifecycle,
         );
         self.poll_consensus(now)?;
-        self.poll_balances()?;
         if self.projection_error.is_none() {
             let _span = crate::native_pipeline::profile::span(
                 crate::native_pipeline::profile::Phase::Projection,
@@ -1367,95 +1346,8 @@ impl RpcLifecycle {
         admitted: AdmittedTransfer,
         broadcast: bool,
     ) -> Result<Hash> {
-        ensure!(
-            !matches!(input, AdmissionInput::Application(_))
-                && admitted.checked_application().is_none(),
-            "application signature evidence cannot enter the asset pool"
-        );
-        ensure!(
-            self.node.template.business_program
-                == crate::native_pipeline::business::nov_transfer_batch::program_id(),
-            "UCA native asset admission is not active; legacy V3 admission is forbidden"
-        );
-        ensure!(
-            self.projection_error.is_none(),
-            "RPC projection unavailable"
-        );
-        let checked = admitted.checked();
-        let matches = match &input {
-            crate::native_pipeline::pipeline::AdmissionInput::Raw(raw) => {
-                checked.transfer().matches_canonical_bytes(raw)?
-            }
-            crate::native_pipeline::pipeline::AdmissionInput::Apfl { batch, index } => {
-                checked.transfer() == batch.row(*index)?
-            }
-            AdmissionInput::Uca { .. } | AdmissionInput::Application(_) => false,
-        };
-        ensure!(matches, "admission signature/input mismatch");
-        // Signature-checked memory admission is not current-state admission.
-        // A lagging query projection must not stall ingress. Selection still
-        // requires the exact published projection above; optional lookahead
-        // overlays only locally executed durable parent receipts. Publication
-        // alone removes stale nonces from the authoritative query projection.
-        for asset in [
-            &checked.transfer().asset,
-            &checked.transfer().fee_policy.pay_asset,
-        ] {
-            ensure!(
-                asset.trim().is_empty() || asset.trim().eq_ignore_ascii_case("NOV"),
-                "resident transfer profile supports direct NOV only"
-            );
-        }
-        let hash = checked.tx_hash();
-        if self.receipts.contains_key(&hash) {
-            return Ok(hash);
-        }
-        if self.pending.contains_key(&hash) {
-            if broadcast {
-                self.queue_gossip(hash);
-            }
-            return Ok(hash);
-        }
-        let signer = checked.nonce_identity();
-        let nonce = checked.transfer().nonce;
-        ensure!(
-            self.nonces.get(&signer).is_none_or(|known| nonce >= *known),
-            "nonce replay"
-        );
-        ensure!(
-            !self.reservations.contains(&(signer, nonce)),
-            "signer nonce already reserved"
-        );
-        let canonical_len = input.encoded_len()?;
-        ensure!(
-            self.pending.len() < MAX_POOL
-                && canonical_len <= MAX_POOL_BYTES.saturating_sub(self.pending_bytes),
-            "RPC pool backpressure; transaction not accepted"
-        );
-        let admitted = retain_admitted_for_pool(&input, admitted)?;
-        let metadata = admitted
-            .as_ref()
-            .map_or(0, AdmittedTransfer::retained_metadata_bytes);
-        self.pending_retention
-            .reserve(&input, metadata, MAX_POOL_BYTES)?;
-        self.pending_bytes += canonical_len;
-        self.pending.insert(
-            hash,
-            Pending {
-                input,
-                admitted,
-                canonical_len,
-                position: PendingPosition::Asset { signer, nonce },
-                gossip_missing: 0,
-            },
-        );
-        self.reservations.insert((signer, nonce));
-        self.order.push_back(hash);
-        self.pool_revision = self.pool_revision.wrapping_add(1);
-        if broadcast {
-            self.queue_gossip(hash);
-        }
-        Ok(hash)
+        let _ = (input, admitted, broadcast);
+        anyhow::bail!("direct NOV admission retired")
     }
 
     fn queue_gossip(&mut self, hash: Hash) {
@@ -1478,101 +1370,6 @@ impl RpcLifecycle {
             "admission_durable":false,"nonce_checked_at_execution":true,
             "nonce_projection_height":self.indexed_height,
             "executed":false,"finalized":false,"proof_verified":false})
-    }
-
-    fn poll_balances(&mut self) -> Result<()> {
-        if !self.balances.is_empty() && self.private_nov_only() {
-            self.balances.clear();
-            return Ok(());
-        }
-        for query in &mut self.balances {
-            if query.result.is_some() {
-                continue;
-            }
-            if query.ticket.is_none() {
-                query.ticket = self
-                    .node
-                    .pipeline
-                    .try_read_value(query.root, balance_key(&query.account))?;
-            }
-            let Some(ticket) = &mut query.ticket else {
-                continue;
-            };
-            let Some(value) = ticket.try_take()? else {
-                continue;
-            };
-            let amount = match value {
-                None => 0,
-                Some(bytes) => u128::from_le_bytes(
-                    bytes
-                        .try_into()
-                        .map_err(|_| anyhow::anyhow!("invalid authoritative NOV balance width"))?,
-                ),
-            };
-            query.ticket = None;
-            query.result = Some(Balance {
-                amount,
-                state_root: query.root,
-                height: query.height,
-            });
-        }
-        Ok(())
-    }
-
-    fn balance(&mut self, params: &Value) -> Result<Value> {
-        let params = params
-            .as_object()
-            .context("balance params object required")?;
-        for (key, value) in params {
-            match key.as_str() {
-                "account" => (),
-                "asset" | "asset_id" => ensure!(
-                    value
-                        .as_str()
-                        .is_some_and(|a| a.eq_ignore_ascii_case("NOV")),
-                    "resident balance supports public NOV only"
-                ),
-                _ => anyhow::bail!("unsupported balance parameter"),
-            }
-        }
-        let text = params
-            .get("account")
-            .and_then(Value::as_str)
-            .context("account required")?;
-        let bytes = super::config::decode_hex(text)?;
-        let account = Account::try_from(bytes).map_err(anyhow::Error::msg)?;
-        let result = self.balance_read(account.clone())?;
-        Ok(match result {
-            Some(value) => json!({"account":hex(account.as_bytes()),"asset":"NOV",
-                "balance":value.amount.to_string(),"state_root":hex(&value.state_root),
-                "block_height":value.height,"finalized":value.height>0,"query_complete":true}),
-            None => json!({"query_complete":false,"state":"query_pending"}),
-        })
-    }
-
-    fn balance_read(&mut self, account: Account) -> Result<Option<Balance>> {
-        ensure!(!self.private_nov_only(), "direct NOV balance unavailable");
-        if let Some(position) = self.balances.iter().position(|q| q.account == account) {
-            if self.balances[position].result.is_some() {
-                return Ok(self.balances.remove(position).unwrap().result);
-            }
-            return Ok(None);
-        }
-        reserve_balance_slot(&mut self.balances)?;
-        let (root, height) = self
-            .node
-            .controller
-            .head()
-            .map(|h| (h.state_root, h.height))
-            .unwrap_or((self.node.template.parent_state_root, 0));
-        self.balances.push_back(BalanceQuery {
-            account,
-            root,
-            height,
-            ticket: None,
-            result: None,
-        });
-        Ok(None)
     }
 
     #[cfg(test)]
@@ -1720,7 +1517,6 @@ impl RpcLifecycle {
                 Some("nov_sendRawTransaction") => {
                     anyhow::bail!("signed admission requires deferred resident RPC")
                 }
-                Some("nov_getAssetBalance") => self.balance(&request["params"]),
                 Some("nov_getTransactionStatus") => {
                     let (hash, height) = history::parse_lookup(&request)?;
                     if let Some(height) = height {
@@ -2203,16 +1999,6 @@ fn select_pending_batch_with_budget(
     }
     let no_ready = exhausted && all_known && selected.is_empty();
     (selected, budget_full, no_ready)
-}
-
-fn reserve_balance_slot(balances: &mut VecDeque<BalanceQuery>) -> Result<()> {
-    if balances.len() == 8 {
-        if let Some(old) = balances.iter().position(|q| q.result.is_some()) {
-            balances.remove(old);
-        }
-    }
-    ensure!(balances.len() < 8, "balance query backpressure; retry");
-    Ok(())
 }
 
 fn receipt_json(receipt: ReceiptView, height: u64, block: Hash) -> Value {
@@ -2953,54 +2739,6 @@ mod tests {
         retained.release(&input, 0);
         assert_eq!(retained.bytes, 0);
         Ok(())
-    }
-
-    fn query(index: u8, complete: bool) -> BalanceQuery {
-        BalanceQuery {
-            account: Account::try_from(vec![index; 20]).unwrap(),
-            root: [index; 32],
-            height: 1,
-            ticket: None,
-            result: complete.then_some(Balance {
-                amount: 7,
-                state_root: [index; 32],
-                height: 1,
-            }),
-        }
-    }
-
-    #[test]
-    fn abandoned_completed_balance_results_do_not_exhaust_query_slots() {
-        let mut balances: VecDeque<_> = (0..8).map(|i| query(i, true)).collect();
-        for next in 8..24 {
-            reserve_balance_slot(&mut balances).unwrap();
-            assert_eq!(balances.len(), 7);
-            balances.push_back(query(next, true));
-            assert_eq!(balances.len(), 8);
-        }
-        assert_eq!(balances.front().unwrap().root, [16; 32]);
-    }
-
-    #[test]
-    fn balance_backpressure_preserves_all_unfinished_slots_and_only_evicts_completed() {
-        let mut balances: VecDeque<_> = (0..8).map(|i| query(i, false)).collect();
-        assert!(reserve_balance_slot(&mut balances).is_err());
-        assert_eq!(balances.len(), 8);
-        assert_eq!(
-            balances.iter().map(|q| q.root[0]).collect::<Vec<_>>(),
-            (0..8).collect::<Vec<_>>()
-        );
-        balances[4].result = Some(Balance {
-            amount: 7,
-            state_root: [4; 32],
-            height: 1,
-        });
-        reserve_balance_slot(&mut balances).unwrap();
-        assert_eq!(
-            balances.iter().map(|q| q.root[0]).collect::<Vec<_>>(),
-            vec![0, 1, 2, 3, 5, 6, 7]
-        );
-        assert!(balances.iter().all(|q| q.result.is_none()));
     }
 
     #[test]

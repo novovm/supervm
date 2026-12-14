@@ -50,7 +50,7 @@ pub fn export_k13_offline_payment(
     drop(approved);
     payment
         .fee
-        .check_allocations(payment.intent.amount, payment.witness.fee_outputs)?;
+        .check_private_payment(payment.intent, payment.witness.fee_outputs)?;
     let fee_digest = payment.fee.digest(
         payment.public.chain_id,
         &payment.public.genesis,

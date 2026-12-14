@@ -1,9 +1,9 @@
-//! NUAS adapts the original bounded pool, compute verifier and captured-state
-//! reader. Admission is volatile; only the original plan/journal spends funds.
+//! The former direct spend RPC cannot admit NOV into the pool.
 use super::*;
 #[cfg(test)]
 use novovm_protocol::uca_spend::SignedAssetSpendV3;
 use novovm_protocol::uca_spend_batch::{AssetSpendBatchLimitsV3, AssetSpendBatchV3};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 pub(super) enum UcaAdmission {
@@ -36,250 +36,19 @@ impl RpcLifecycle {
         input: &AdmissionInput,
         broadcast: bool,
     ) -> Result<Option<Hash>> {
-        ensure!(
-            self.is_uca() && !self.private_nov_only() && self.projection_error.is_none(),
-            "UCA input/profile unavailable"
-        );
-        let AdmissionInput::Uca { batch, index } = input else {
-            anyhow::bail!("UCA requires the explicit native structured contract");
-        };
-        let view = batch.view(*index)?;
-        let intent = view.intent()?;
-        ensure!(
-            intent.chain_id == self.node.template.chain_id
-                && intent.genesis == self.node.template.genesis_config_commitment,
-            "UCA input chain/signing domain mismatch"
-        );
-        let id: Hash = Sha256::digest(intent.signing_bytes()?).into();
-        if crate::native_pipeline::profile::asset_track(&id) {
-            crate::native_pipeline::profile::asset_event(
-                "row_seen",
-                self.node.controller.context().height,
-                || {
-                    json!({
-                        "source_ref":Arc::as_ptr(batch) as usize,"index":index,"tx":hex(&id),
-                        "broadcast":broadcast
-                    })
-                },
-            );
-        }
-        if let Some(entry) = self.pending.get(&id) {
-            if let AdmissionInput::Uca {
-                batch: old,
-                index: row,
-            } = &entry.input
-            {
-                // Full views include every action cell, public key and signature.
-                if old.view(*row)? == view {
-                    self.authentication_cache_hits += 1;
-                    if broadcast {
-                        self.queue_gossip(id);
-                    }
-                    return Ok(Some(id));
-                }
-            }
-        }
-        Ok(None)
+        let _ = (input, broadcast);
+        anyhow::bail!("direct asset admission retired")
     }
 
-    /// Called only after a fresh exact-parent UCA read. Never creates or mutates
-    /// an account/grant. Two different grants still reserve one account nonce.
     pub(super) fn admit_uca_checked(
         &mut self,
-        mut input: AdmissionInput,
-        mut admitted: AdmittedTransfer,
+        input: AdmissionInput,
+        admitted: AdmittedTransfer,
         state: &crate::native_pipeline::business::uca_spend_state::CapturedAssetSpendStateV2,
         broadcast: bool,
     ) -> Result<UcaAdmission> {
-        ensure!(
-            self.is_uca() && !self.private_nov_only() && self.projection_error.is_none(),
-            "UCA admission unavailable"
-        );
-        ensure!(
-            self.node.pipeline.owns_admitted(&admitted),
-            "foreign UCA verifier owner"
-        );
-        let checked = admitted
-            .checked_uca()
-            .context("UCA signature capability required")?;
-        let intent = checked.intent();
-        ensure!(state.matches_intent(intent), "UCA captured intent mismatch");
-        let parent = self.node.controller.parent();
-        ensure!(
-            state.parent_root() == parent.state_root,
-            "UCA admission parent changed"
-        );
-        ensure!(
-            intent.chain_id == self.node.template.chain_id
-                && intent.genesis == self.node.template.genesis_config_commitment,
-            "UCA signature domain mismatch"
-        );
-        ensure!(
-            state
-                .static_failure(parent.height.checked_add(1).context("height overflow")?)
-                .is_none(),
-            "UCA authority rejected at published parent"
-        );
-        ensure!(intent.nonce >= state.next_nonce(), "UCA nonce replay");
-        let debit = intent
-            .amount
-            .checked_add(intent.max_fee)
-            .context("UCA debit overflow")?;
-        if intent.uses_grant() {
-            let grant = state.grant().context("asset spend grant missing")?;
-            ensure!(
-                debit <= grant.max_debit_per_intent && debit <= grant.remaining_debit_budget,
-                "asset grant debit limit"
-            );
-        }
-        let AdmissionInput::Uca { batch, index } = &input else {
-            anyhow::bail!("UCA source required");
-        };
-        ensure!(
-            admitted.matches_uca_source(batch, *index),
-            "UCA source capability mismatch"
-        );
-        let source_ref = Arc::as_ptr(batch) as usize;
-        let source_index = *index;
-        let id: Hash = Sha256::digest(intent.signing_bytes()?).into();
-        if self.receipts.contains_key(&id) || self.pending.contains_key(&id) {
-            return Ok(UcaAdmission::Accepted);
-        }
-        let signer = intent.nonce_identity()?;
-        let nonce = intent.nonce;
-        ensure!(
-            !self.reservations.contains(&(signer, nonce)),
-            "UCA account nonce already reserved"
-        );
-        let canonical_len = input.encoded_len()?;
-        let limit = MAX_POOL_BYTES;
-        #[cfg(test)]
-        let limit = self.admission.pool_byte_limit.unwrap_or(limit);
-        // Reuse the original one-row signature-retention allowance. Future
-        // gaps cannot consume the last legal bridge row's slot and bytes.
-        let reserve = super::super::native_decode_limits(self.batch_size, true)
-            .transaction_bytes
-            .checked_mul(3)
-            .and_then(|bytes| bytes.checked_add(512 + 4096))
-            .context("bridge row retained bound overflow")?;
-        #[cfg(test)]
-        let reserve = self.admission.bridge_reserve_bytes.unwrap_or(reserve);
-        let future_limit = limit.saturating_sub(reserve);
-        let mut metadata = admitted.retained_metadata_bytes();
-        let reserved = if self.pending.len() < MAX_POOL.saturating_sub(1)
-            && canonical_len <= future_limit.saturating_sub(self.pending_bytes)
-        {
-            self.pending_retention
-                .reserve(&input, metadata, future_limit)
-        } else {
-            Err(PoolBackpressure.into())
-        };
-        match reserved {
-            Ok(()) => {}
-            Err(error) if error.is::<PoolBackpressure>() => {
-                // This scan is only at actual pressure, never once per hot
-                // incoming row. Reservations grant priority, not spend authority.
-                let mut expected = state.next_nonce();
-                while self.reservations.contains(&(signer, expected)) {
-                    expected = expected
-                        .checked_add(1)
-                        .context("pending nonce prefix overflow")?;
-                }
-                if nonce != expected
-                    || self.pending.len() >= MAX_POOL
-                    || canonical_len > limit.saturating_sub(self.pending_bytes)
-                {
-                    return Ok(UcaAdmission::Backpressured(input, admitted));
-                }
-                match self.pending_retention.reserve(&input, metadata, limit) {
-                    Ok(()) => {}
-                    Err(error) if error.is::<PoolBackpressure>() => {
-                        self.nonces.bind_current_parent(parent);
-                        let has_ready = self.pending.values().any(|entry| {
-                            let Some((entry_signer, entry_nonce)) = entry.asset_position() else {
-                                return false;
-                            };
-                            let known = if entry_signer == signer {
-                                Some(state.next_nonce())
-                            } else {
-                                self.nonces.get(&entry_signer).copied()
-                            };
-                            known == Some(entry_nonce)
-                        });
-                        if has_ready {
-                            return Ok(UcaAdmission::Backpressured(input, admitted));
-                        }
-                        // Only a real bridge blocked by its larger frame gets
-                        // a compact original-APFL single-row projection.
-                        let (projected, rebound) =
-                            self.node.pipeline.project_admitted_uca_row(&admitted)?;
-                        let AdmissionInput::Uca { batch, .. } = &projected else {
-                            unreachable!("typed UCA projection");
-                        };
-                        let rebound_metadata = rebound.retained_metadata_bytes();
-                        let retained = batch
-                            .retained_bytes()?
-                            .checked_add(rebound_metadata)
-                            .context("bridge projection retained bytes overflow")?;
-                        if retained > reserve {
-                            return Ok(UcaAdmission::Backpressured(input, admitted));
-                        }
-                        if let Err(error) =
-                            self.pending_retention
-                                .reserve(&projected, rebound_metadata, limit)
-                        {
-                            if error.is::<PoolBackpressure>() {
-                                return Ok(UcaAdmission::Backpressured(input, admitted));
-                            }
-                            return Err(error);
-                        }
-                        input = projected;
-                        admitted = rebound;
-                        metadata = rebound_metadata;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(error) => return Err(error),
-        }
-        self.nonces.bind_current_parent(parent);
-        if let Err(error) =
-            self.nonces
-                .observe_present_at_parent(parent, signer, state.next_nonce())
-        {
-            self.pending_retention.release(&input, metadata);
-            return Err(error);
-        }
-        self.pending_bytes += canonical_len;
-        if crate::native_pipeline::profile::asset_track(&id) {
-            crate::native_pipeline::profile::asset_event(
-                "row_pool_insert",
-                parent.height + 1,
-                || {
-                    json!({
-                        "source_ref":source_ref,"index":source_index,"tx":hex(&id),
-                        "parent_height":parent.height,"parent_root":hex(&parent.state_root)
-                    })
-                },
-            );
-        }
-        self.pending.insert(
-            id,
-            Pending {
-                input,
-                admitted: Some(admitted),
-                canonical_len,
-                position: PendingPosition::Asset { signer, nonce },
-                gossip_missing: 0,
-            },
-        );
-        self.reservations.insert((signer, nonce));
-        self.order.push_back(id);
-        self.pool_revision = self.pool_revision.wrapping_add(1);
-        if broadcast {
-            self.queue_gossip(id);
-        }
-        Ok(UcaAdmission::Accepted)
+        let _ = (input, admitted, state, broadcast);
+        anyhow::bail!("direct asset admission retired")
     }
 
     pub(super) fn selected_uca_batch(&self, selected: &[Hash]) -> Result<Arc<AssetSpendBatchV3>> {

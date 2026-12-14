@@ -85,21 +85,6 @@ pub(crate) fn legacy_asset_key(key: &[u8]) -> bool {
         || key == novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY
 }
 
-// Only the existing direct program tuples may request these leaves. This
-// cannot grant execution: the compiler still checks the authenticated policy.
-pub(crate) fn legacy_asset_program(ctx: &BatchContext) -> bool {
-    use super::uca_application::{
-        application_program_id_v1, application_receipt_codec_v1, APPLICATION_SEMANTIC_VERSION_V1,
-    };
-    (ctx.semantic_version == SEMANTIC_VERSION
-        && ((ctx.business_program == program_id() && ctx.receipt_codec == receipt_codec())
-            || (ctx.business_program == uca_program_id() && ctx.receipt_codec == uca_receipt_codec())))
-        || (ctx.semantic_version == APPLICATION_SEMANTIC_VERSION_V1
-            && ctx.business_program == application_program_id_v1()
-            && ctx.receipt_codec == application_receipt_codec_v1())
-        || super::uca_registration::is_profile(ctx)
-}
-
 pub fn nonce_key(identity: &[u8; 32]) -> Vec<u8> {
     [
         b"novovm/replacement/nov-direct/v1/nonce/".as_slice(),

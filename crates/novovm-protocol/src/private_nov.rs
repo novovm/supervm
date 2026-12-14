@@ -215,6 +215,24 @@ impl PrivateNovFeePolicyV1 {
         Ok(())
     }
 
+    /// The authenticated NOV vault may receive fees but cannot spend into
+    /// circulation. A caller-supplied channel label is not policy evidence.
+    /// The current relation proves no restricted destination, so deny all
+    /// vault inputs until an approved non-M1 route can be authenticated.
+    pub fn check_private_payment(
+        &self,
+        intent: &AssetSpendIntentV3,
+        outputs: &[PrivateNovFeeOutputV1<'_>],
+    ) -> Result<(), PrivateNovInputError> {
+        let payer = AccountId::Bytes32(
+            intent.payer.as_slice().try_into().map_err(|_| PrivateNovInputError::Payment)?,
+        );
+        if private_nov_owner_reference(&payer) == self.vault {
+            return Err(PrivateNovInputError::Payment);
+        }
+        self.check_allocations(intent.amount, outputs)
+    }
+
     /// Check private fee allocations against the locally authenticated rules.
     /// The signing request separately binds each allocation to its actual note.
     pub fn check_allocations(

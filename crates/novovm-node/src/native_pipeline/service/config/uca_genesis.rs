@@ -7,9 +7,10 @@
 //! A supplied manifest/hash or proof
 //! of a spending key alone is not authority to alter an existing chain.
 use super::{decode_hex, is_economic_genesis_protocol, phone_recovery_genesis_protocol_commitment, GenesisConfig};
-use crate::native_pipeline::business::{direct_nov_fee::FeeState, record_pages};
+#[cfg(test)]
+use crate::native_pipeline::business::nov_transfer_batch::balance_key;
 use crate::native_pipeline::business::nov_transfer_batch::{
-    balance_key, fee_record_changes, nonce_key, uca_effect_contract, uca_program_id,
+    uca_effect_contract, uca_program_id,
     uca_receipt_codec,
 };
 use crate::native_pipeline::business::quoted_transfer::Account;
@@ -17,24 +18,22 @@ use crate::native_pipeline::business::uca_application::{
     application_effect_contract_v1, application_program_id_v1, application_receipt_codec_v1,
     APPLICATION_SEMANTIC_VERSION_V1,
 };
-use crate::native_pipeline::business::uca_spend_state::{
-    account_record_changes, grant_record_changes, identity_association_changes,
-    identity_record_changes, AssetAccountAuthorityV2,
-};
 use crate::native_pipeline::state::tree::{
-    InitialStateBuilder, NodeHash, StagedStateUpdate, StateChange,
+    NodeHash, StagedStateUpdate, StateChange,
 };
 use anyhow::{ensure, Context, Result};
 use novovm_adapter_api::uca_key_binding::derive_primary_key_ref_from_binding_v1;
 use novovm_adapter_api::uca_spend_policy::SuppliedAssetSpendGrantV2;
-use novovm_adapter_api::unified_account::{
-    UcaAccount, UcaKeyAlgo, UcaKeyProofType, UcaPrimaryKeyBinding, UcaStatus,
-};
+use novovm_adapter_api::unified_account::UcaKeyAlgo;
+#[cfg(test)]
+use novovm_adapter_api::unified_account::UcaKeyProofType;
+#[cfg(test)]
+use novovm_protocol::uca_spend::{AssetSpendAuthorityV3, AssetSpendIntentV3};
 use novovm_exec::pq_signature::AoemMldsaParameterSet;
 use novovm_exec::uca_registration::registration_identity_from_key_ref;
 use novovm_exec::AoemExecFacade;
 use novovm_protocol::uca_spend::{
-    spend_key_ref_v1, AssetSpendAuthorityV3, AssetSpendIntentV3, MAX_UCA_ID_BYTES,
+    spend_key_ref_v1, MAX_UCA_ID_BYTES,
     MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, NATIVE_NOV_ASSET,
 };
 use serde::{Deserialize, Serialize};
@@ -715,152 +714,8 @@ impl UcaGenesisManifestV2 {
         expected_domain: NodeHash,
         approvals: &[UcaGenesisApprovalV2],
     ) -> Result<VerifiedUcaGenesisV2> {
-        self.genesis.require_legacy_allocation_domain()?;
-        let domain = self.verify_allocation_approvals(version, runtime, expected_domain, approvals)?;
-        let mut state = InitialStateBuilder::new();
-        state.extend(fee_record_changes(
-            &self.genesis.policy,
-            &FeeState::default(),
-        )?)?;
-        state.extend(self.genesis.economic_genesis_state()?)?;
-        state.extend(self.genesis.economic_ledger_state()?)?;
-        let economic_founder = self.economic_founder_authority()?;
-        if let Some(founder) = &economic_founder {
-            state.extend([StateChange::Put {
-                key: GenesisFounderAuthorityV1::STATE_KEY.to_vec(),
-                value: match self.founder_transport_public_key()? {
-                    Some(key) => postcard::to_allocvec(&GenesisFounderAuthorityV14 {
-                        founder: founder.clone(),
-                        transport_key_sha256: Sha256::digest(key).into(),
-                    })?,
-                    None => postcard::to_allocvec(founder)?,
-                },
-            }])?;
-            state.extend(record_pages::record_changes(
-                GenesisFounderAuthorityV1::ASSET_KEY_PREFIX,
-                &self.accounts[0].management_public_key,
-                MLDSA65_PUBLIC_KEY_BYTES,
-            )?)?;
-        }
-        let mut funded = BTreeSet::new();
-        for allocation in &self.genesis.allocations {
-            let address = decode_hex(&allocation.account_hex)?;
-            funded.insert(address.clone());
-            let account = Account::try_from(address).map_err(anyhow::Error::msg)?;
-            state.extend([StateChange::Put {
-                key: balance_key(&account),
-                value: allocation.amount.parse::<u128>()?.to_le_bytes().to_vec(),
-            }])?;
-        }
-        for identity in self
-            .identities
-            .iter()
-            .filter(|_| economic_founder.is_none())
-        {
-            let record = UcaAccount {
-                uca_id: identity.uca_id.clone(),
-                primary_key_ref: derive_primary_key_ref_from_binding_v1(
-                    UcaKeyAlgo::Mldsa65,
-                    &identity.identity_public_key,
-                ),
-                primary_key_binding: Some(UcaPrimaryKeyBinding {
-                    key_algo: UcaKeyAlgo::Mldsa65,
-                    public_key: identity.identity_public_key.clone(),
-                    proof_type: UcaKeyProofType::GenesisInitializationV1,
-                    proof_payload: verified_initialization_commitment(
-                        &domain,
-                        &identity.identity_public_key,
-                    )
-                    .to_vec(),
-                    verified_at: self.genesis.timestamp_unix_ms,
-                }),
-                status: UcaStatus::Active,
-                created_at: self.genesis.timestamp_unix_ms,
-                updated_at: self.genesis.timestamp_unix_ms,
-            };
-            state.extend(identity_record_changes(
-                self.genesis.chain_id,
-                &domain,
-                &record,
-            )?)?;
-        }
-        for account in &self.accounts {
-            let record = AssetAccountAuthorityV2 {
-                account: account.asset_account.clone(),
-                asset: NATIVE_NOV_ASSET,
-                active: true,
-                current_spend_epoch: 1,
-                management_key_ref: spend_key_ref_v1(&account.management_public_key)?,
-                recovery_key_ref: account
-                    .recovery_public_key
-                    .as_ref()
-                    .map(|key| spend_key_ref_v1(key))
-                    .transpose()?,
-            };
-            state.extend(account_record_changes(
-                self.genesis.chain_id,
-                &domain,
-                &record,
-            )?)?;
-            if economic_founder.is_none() {
-                state.extend(identity_association_changes(
-                    self.genesis.chain_id,
-                    &domain,
-                    &account.uca_id,
-                    &Account::try_from(account.asset_account.as_slice())
-                        .map_err(anyhow::Error::msg)?,
-                )?)?;
-            }
-            if !funded.contains(&account.asset_account) {
-                let address = Account::try_from(account.asset_account.as_slice())
-                    .map_err(anyhow::Error::msg)?;
-                state.extend([StateChange::Put {
-                    key: balance_key(&address),
-                    value: 0u128.to_le_bytes().to_vec(),
-                }])?;
-            }
-            // One stable nonce per concrete account, never per identity/key.
-            let mut intent = AssetSpendIntentV3 {
-                authority: AssetSpendAuthorityV3::Controller,
-                chain_id: self.genesis.chain_id,
-                genesis: domain,
-                payer: account.asset_account.clone(),
-                authorization_epoch: 1,
-                spend_key_ref: record.management_key_ref,
-                recipient: account.asset_account.clone(),
-                asset: NATIVE_NOV_ASSET,
-                amount: 0,
-                max_fee: 0,
-                nonce: 0,
-                not_before_height: 0,
-                expires_at_height: 1,
-                authority_update: None,
-                recipient_creation: None,
-            };
-            state.extend([StateChange::Put {
-                key: nonce_key(&intent.nonce_identity()?),
-                value: 0u64.to_le_bytes().to_vec(),
-            }])?;
-            for entry in &account.grants {
-                intent.authority = AssetSpendAuthorityV3::DelegatedGrant;
-                intent.spend_key_ref = entry.grant.key_ref;
-                state.extend(grant_record_changes(&intent, &entry.grant)?)?;
-            }
-        }
-        let state = state.finish()?;
-        let mut final_hash = Sha256::new();
-        final_hash.update(if version == 3 {
-            b"NOVOVM/identity-and-asset/initial-final-commitment/v4\0"
-        } else {
-            b"NOVOVM/identity-and-asset/initial-final-commitment/v3\0"
-        });
-        final_hash.update(domain);
-        final_hash.update(state.root());
-        Ok(VerifiedUcaGenesisV2 {
-            signing_domain: domain,
-            final_commitment: final_hash.finalize().into(),
-            state,
-        })
+        self.verify_allocation_approvals(version, runtime, expected_domain, approvals)?;
+        anyhow::bail!("direct NOV genesis retired; manifest approval cannot issue notes")
     }
 
     /// The one canonical approval transcript consumed by node, CLI and clients.

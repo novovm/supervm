@@ -134,7 +134,11 @@ fn genesis3_private_plan_blocks_legacy_access_and_partial_effects() -> Result<()
         protocol_commitment: crate::native_pipeline::service::config::protocol_commitment(),
         ..ctx
     };
-    BatchPlan::new(historical, raw(), legacy(), budget())?;
+    for key in [balance.as_slice(), ledger] {
+        for (put, delete) in [(false, false), (true, false), (false, true)] {
+            assert!(BatchPlan::new(historical, raw(), vec![access(key, put, delete)], budget()).is_err());
+        }
+    }
     let declarations = || vec![access(&note, true, false), access(&spent, true, false)];
     let mut mixed = ctx;
     mixed.receipt_codec = [8; 32];

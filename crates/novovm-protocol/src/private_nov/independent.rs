@@ -65,7 +65,7 @@ impl Parent<'_> {
             return Err(Shape.into());
         }
         self.fee
-            .check_allocations(intent.amount, payment.fee_outputs)?;
+            .check_private_payment(intent, payment.fee_outputs)?;
         let message = protect(public.checked_private_signing_bytes(intent, payment)?);
         let digest = self
             .fee
@@ -205,6 +205,16 @@ mod tests {
             )
         };
         assert!(evaluate(&parent, &intent, &send, &change, false, false).is_ok());
+        let locked = PrivateNovFeePolicyV1 {
+            vault: old.owner_reference(),
+            ..fee
+        };
+        parent.fee = &locked;
+        assert_eq!(
+            evaluate(&parent, &intent, &send, &change, false, false),
+            Err(Payment)
+        );
+        parent.fee = &fee;
         assert_eq!(
             evaluate(&parent, &intent, &send, &change, true, false),
             Err(Nullifier)

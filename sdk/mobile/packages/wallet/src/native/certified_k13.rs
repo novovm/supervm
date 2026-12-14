@@ -197,7 +197,7 @@ pub fn prepare_offline_payment<'a>(
     // A short note can fit several suites. Select only the certified geometry
     // before requesting either local signature, never by observed note depth.
     require_uca32_geometry(geometry)?;
-    fee.check_allocations(intent.amount, payment.fee_outputs)?;
+    fee.check_private_payment(intent, payment.fee_outputs)?;
     let request = Zeroizing::new(public.checked_private_signing_bytes(intent, payment)?);
     Ok(PreparedOfflinePayment {
         public,
