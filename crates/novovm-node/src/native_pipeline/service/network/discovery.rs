@@ -428,6 +428,32 @@ impl<'a> Discovery<'a> {
         self.publish_at = now;
         Ok(())
     }
+    fn restore_seed(
+        seed: &mut Seed<'a>,
+        configured: &PeerSignedRelayRecordV1,
+        cache: &[PeerSignedRelayRecordV1],
+        pins: Pins,
+        identity: &TransportIdentity,
+        wall: u64,
+    ) -> Result<()> {
+        Self::update_seed(seed, configured, pins, identity, wall)?;
+        if let Some(saved) = cache.iter().find(|r| {
+            r.relay_public_key == configured.relay_public_key && r.sequence >= configured.sequence
+        }) {
+            // An old address can only bootstrap a fresh pinned handshake.
+            // Never expose even a transient pin after a failed checkpoint check.
+            if saved.issued_at_ms > wall
+                || Self::update_seed(seed, saved, pins, identity, saved.issued_at_ms).is_err()
+            {
+                seed.book = None;
+                seed.key = None;
+                seed.bootstrap = None;
+                seed.fallback = false;
+                anyhow::bail!("cached bootstrap is future-dated or invalid");
+            }
+        }
+        Ok(())
+    }
     fn update_seed(
         seed: &mut Seed<'a>,
         record: &PeerSignedRelayRecordV1,
@@ -532,23 +558,28 @@ impl<'a> Discovery<'a> {
         now: Instant,
         wall: u64,
     ) -> Result<Vec<PeerSignedRelayRecordV1>> {
-        // Resolve trusted pins before notifying the first authenticated TLS lane.
-        // Otherwise a cold start spends a whole exchange in unpinned peer mode.
-        if self.scope.is_none() {
-            // Only the original signed bootstrap pin may authorize disclosure.
-            // No cached address, relay identity or third-party hint grants this.
-            for seed in &mut self.seeds {
-                if seed.book.is_none() && now >= seed.next {
-                    seed.next = now + Duration::from_secs(10);
-                    if let Ok(record) = read_document::<PeerSignedRelayRecordV1>(&seed.path) {
-                        if record.issued_at_ms <= wall {
-                            if let Err(error) = Self::update_seed(
-                                seed, &record, self.pins, &self.identity, wall,
-                            ) {
-                                self.failures.record("tls_directory_pin", None, &error);
-                            }
-                        }
-                    }
+        // Resolve the configured pin before either carrier starts a lookup.
+        // A cold Iroh endpoint may have no local publication yet. It must not
+        // delay the TLS lane or make the first exchange use unpinned mode.
+        for seed in &mut self.seeds {
+            if now < seed.next || seed.job.is_some() {
+                continue;
+            }
+            let dial_due = self.scope.is_some() && self.local.is_some();
+            if !dial_due {
+                seed.next = now + Duration::from_secs(10);
+                if seed.book.is_some() {
+                    continue;
+                }
+            }
+            if let Ok(record) = read_document::<PeerSignedRelayRecordV1>(&seed.path) {
+                if seed.book.is_some() {
+                    // A stale configured record cannot roll back a signed update.
+                    let _ = Self::update_seed(seed, &record, self.pins, &self.identity, wall);
+                } else if let Err(error) = Self::restore_seed(
+                    seed, &record, &self.cached, self.pins, &self.identity, wall,
+                ) {
+                    self.failures.record("discovery_checkpoint", None, &error);
                 }
             }
         }
@@ -644,53 +675,6 @@ impl<'a> Discovery<'a> {
                 continue;
             }
             seed.next = now + Duration::from_secs(10);
-            if let Ok(record) = read_document::<PeerSignedRelayRecordV1>(&seed.path) {
-                // A stale disk copy must not roll back a newer network record.
-                if seed.book.is_none() {
-                    if record.issued_at_ms > wall {
-                        continue;
-                    }
-                    if Self::update_seed(
-                        seed,
-                        &record,
-                        self.pins,
-                        &self.identity,
-                        record.issued_at_ms,
-                    )
-                    .is_ok()
-                    {
-                        if let Some(cached) = self.cached.iter().find(|r| {
-                            r.relay_public_key == record.relay_public_key
-                                && r.sequence >= record.sequence
-                        }) {
-                            // Retain the independently configured root pin. A
-                            // checkpoint supplies coordinates, never new trust.
-                            if cached.issued_at_ms > wall
-                                || Self::update_seed(
-                                    seed,
-                                    cached,
-                                    self.pins,
-                                    &self.identity,
-                                    cached.issued_at_ms,
-                                )
-                                .is_err()
-                            {
-                                seed.book = None;
-                                seed.key = None;
-                                seed.bootstrap = None;
-                                seed.fallback = false;
-                                self.failures.record(
-                                    "discovery_checkpoint",
-                                    None,
-                                    &anyhow::anyhow!("cached bootstrap is future-dated or invalid"),
-                                );
-                            }
-                        }
-                    }
-                } else {
-                    let _ = Self::update_seed(seed, &record, self.pins, &self.identity, wall);
-                }
-            }
             let Some(candidate) = seed.dial_candidate(wall)? else {
                 continue;
             };
@@ -1705,6 +1689,12 @@ mod tests {
             now + 120_000,
             1,
         )?;
+        let mut cold = empty();
+        Discovery::restore_seed(&mut cold, &older, &[other.clone(), record.clone()], pins, &keys[1], now)?;
+        ensure!(cold.dial_candidate(now)?.unwrap().sequence == record.sequence);
+        let mut invalid = empty();
+        ensure!(Discovery::restore_seed(&mut invalid, &older, &[tampered], pins, &keys[1], now).is_err());
+        ensure!(invalid.key.is_none() && invalid.dial_candidate(now)?.is_none());
         ensure!(Discovery::update_seed(&mut seed, &older, pins, &keys[1], now).is_err());
         ensure!(seed.book.as_ref().unwrap().self_owned_records()?[0] == record);
         // Expired coordinates may locate a pinned fresh handshake, never become

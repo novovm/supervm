@@ -31,6 +31,24 @@ struct ObserverPolicy {
     publication: NativePublication,
 }
 
+// A device can keep its key across a network change. The installed probe
+// round belongs to the endpoints it started on, not to every future address
+// for those keys. A same-address lease refresh need not cancel an active probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObserverPair {
+    keys: [Vec<u8>; 2],
+    addresses: [SocketAddr; 2],
+}
+
+impl ObserverPair {
+    fn contains_route(&self, key: &[u8], address: Option<SocketAddr>) -> bool {
+        self.keys
+            .iter()
+            .zip(self.addresses)
+            .any(|(k, addr)| k.as_slice() == key && Some(addr) == address)
+    }
+}
+
 struct CheckedLocator {
     provider: Option<(ProofPositionV2, u64)>,
     retry_after: Option<Instant>,
@@ -125,15 +143,22 @@ impl RecoveryDirectory {
         head: Option<relay::CertifiedHead>,
         wall: u64,
         now: Instant,
-        active: Option<&[Vec<u8>; 2]>,
+        active: Option<&ObserverPair>,
         cooldown: Duration,
-    ) -> Option<[Vec<u8>; 2]> {
+    ) -> Option<ObserverPair> {
         let policy = self.observers.as_ref()?;
         let failed = policy.publication.observations.failed_observer_v1();
         let mut leases = self.leases.lock().ok()?;
         leases.retain(|_, l| l.provider.is_none() || wall < l.record.expires_at_ms);
-        if let Some(l) = failed.and_then(|key| leases.get_mut(&key)) {
-            l.retry_after = Some(now + cooldown);
+        // A late failure on the old route must not suppress a newly
+        // authenticated endpoint for the same device.
+        if let Some(key) = failed {
+            if let Some(l) = leases
+                .get_mut(&key)
+                .filter(|l| active.is_some_and(|pair| pair.contains_route(&key, l.address)))
+            {
+                l.retry_after = Some(now + cooldown);
+            }
         }
         let mut candidates = leases
             .iter()
@@ -154,15 +179,18 @@ impl RecoveryDirectory {
                     && l.retry_after.is_none_or(|t| now >= t)
                     && addr.is_ipv4() == policy.publication.bound.is_ipv4()
                     && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(addr))
-                .then_some((key, uca, addr.ip()))
+                .then_some((key, uca, addr))
             })
             .collect::<Vec<_>>();
         // Prefer live incumbents, without pinning one that prevents an independent pair.
-        candidates.sort_by_key(|(k, _, _)| !active.is_some_and(|a| a.contains(k)));
-        for (i, (a, u, ip)) in candidates.iter().enumerate() {
+        candidates.sort_by_key(|(k, _, _)| !active.is_some_and(|a| a.keys.contains(k)));
+        for (i, (a, u, addr)) in candidates.iter().enumerate() {
             for (b, v, other) in &candidates[i + 1..] {
-                if u != v && ip != other {
-                    return Some([(*a).clone(), (*b).clone()]);
+                if u != v && addr.ip() != other.ip() {
+                    return Some(ObserverPair {
+                        keys: [(*a).clone(), (*b).clone()],
+                        addresses: [*addr, *other],
+                    });
                 }
             }
         }
@@ -297,7 +325,7 @@ pub(super) struct RecoveryPoll<'a> {
     jobs: Vec<(bool, RecoveryJob<'a>)>,
     next_business: Instant,
     turn: usize,
-    active: Option<[Vec<u8>; 2]>,
+    active: Option<ObserverPair>,
 }
 
 impl<'a> RecoveryPoll<'a> {
@@ -358,7 +386,7 @@ impl<'a> RecoveryPoll<'a> {
                 let handle = &policy.publication.observations;
                 let result = match &selected {
                     Some(pair) => handle.install_observers_v1(
-                        pair.clone(),
+                        pair.keys.clone(),
                         self.directory.authority(self.finality.clone()),
                     ),
                     None => handle.clear_observers_v1(),
@@ -495,7 +523,7 @@ mod tests {
         );
         let head = (17, [2; 32]);
         let now = Instant::now();
-        let candidate = |k: u8, u: &str, ip: u8, expiry| -> Result<()> {
+        let publish = |k: u8, u: &str, ip: u8, port: u16, expiry, sequence| -> Result<()> {
             directory.accept(
                 vec![k],
                 CheckedLocator {
@@ -503,7 +531,7 @@ mod tests {
                     retry_after: None,
                     head,
                     revision: 1,
-                    address: Some(SocketAddr::from(([12, 1, 1, ip], 47000 + k as u16))),
+                    address: Some(SocketAddr::from(([12, 1, 1, ip], port))),
                     record: PeerSignedRelayRecordV1 {
                         version: 1,
                         suite: 1,
@@ -513,13 +541,14 @@ mod tests {
                         endpoints: Vec::new(),
                         issued_at_ms: 1,
                         expires_at_ms: 200,
-                        sequence: 7,
+                        sequence,
                         signature: Vec::new(),
                     },
                 },
             );
             Ok(())
         };
+        let candidate = |k: u8, u: &str, ip, expiry| publish(k, u, ip, 47000 + k as u16, expiry, 7);
         let select =
             |wall, active| directory.select(Some(head), wall, now, active, Duration::from_secs(1));
         candidate(1, "301100", 1, 100)?;
@@ -531,17 +560,39 @@ mod tests {
         assert!(directory.observations_changed.swap(false, Ordering::AcqRel));
         candidate(5, "301300", 5, 100)?;
         assert!(directory.observations_changed.load(Ordering::Acquire));
-        let pair = [vec![2], vec![5]];
-        assert_eq!(select(10, None), Some(pair.clone()));
+        let pair = select(10, None).expect("two independent endpoints");
+        assert_eq!(pair.keys, [vec![2], vec![5]]);
+        // A signed renewal at the same address does not churn the probe owner.
+        publish(2, "301200", 2, 47002, 50, 8)?;
+        assert_eq!(select(10, Some(&pair)), Some(pair.clone()));
+        // A NAT rebinding changes only the port. A second change moves the IP.
+        publish(2, "301200", 2, 48002, 50, 9)?;
+        let rebound = select(10, Some(&pair)).unwrap();
+        assert_eq!(rebound.keys, pair.keys);
+        assert_ne!(rebound, pair);
+        assert!(!pair.contains_route(&[2], Some(rebound.addresses[0])));
+        assert!(rebound.contains_route(&[2], Some(rebound.addresses[0])));
+        publish(2, "301200", 7, 48002, 50, 10)?;
+        let moved = select(10, Some(&rebound)).unwrap();
+        assert_eq!(moved.keys, pair.keys);
+        assert_ne!(moved, rebound);
+        assert_eq!(moved.addresses[0], "12.1.1.7:48002".parse::<SocketAddr>()?);
+        // A delayed response for the previous IP must not undo the new route.
+        publish(2, "301200", 2, 48002, 50, 9)?;
+        let pair = moved;
         candidate(6, "301600", 6, 100)?;
         assert_eq!(select(10, Some(&pair)), Some(pair.clone()));
-        assert_eq!(select(50, Some(&pair)), Some([vec![5], vec![6]]));
+        assert_eq!(select(50, Some(&pair)).unwrap().keys, [vec![5], vec![6]]);
         assert_eq!(select(100, None), None);
         assert!(directory
             .select(Some((18, [3; 32])), 10, now, None, Duration::ZERO)
             .is_none());
+        // The move made 2 and 3 independent. Return to the shared IP with
+        // a newer signed sequence before checking the configured peer path.
+        assert_eq!(select(10, None).unwrap().keys, [vec![2], vec![3]]);
+        publish(2, "301200", 2, 47002, 50, 11)?;
         candidate(4, "301400", 4, 100)?;
-        assert_eq!(select(10, None), Some([vec![2], vec![4]]));
+        assert_eq!(select(10, None).unwrap().keys, [vec![2], vec![4]]);
         assert_eq!(directory.keys(), BTreeSet::from([vec![4]]));
         Ok(())
     }
