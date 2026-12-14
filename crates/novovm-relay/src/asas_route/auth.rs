@@ -351,9 +351,8 @@ impl LoginGate {
                 uca_number: Option<String>,
             }
             let begin: Begin = serde_json::from_value(input.clone())?;
-            if let Some(number) = &begin.uca_number {
-                novovm_protocol::uca_number::parse_identity_number(number)?;
-            }
+            let number = begin.uca_number.as_deref().context("numeric UCA required")?;
+            novovm_protocol::uca_number::parse_identity_number(number)?;
             ensure!(
                 peer_id_from_mldsa65_public_key_v1(&begin.public_key) == peer.id(),
                 "device differs from authenticated peer"

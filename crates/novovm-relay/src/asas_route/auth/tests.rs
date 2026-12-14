@@ -206,6 +206,8 @@ async fn exercise(
         sessions: BTreeMap::new(),
     };
     assert!(gate.request(&peer, "submit", &Value::Null).await.is_err());
+    assert!(begin(&mut gate, &peer, &b, None).await.is_err());
+    assert!(begin(&mut gate, &peer, &b, Some("301101")).await.is_err());
     assert!(begin(&mut gate, &peer, &b, Some("101221")).await.is_err());
     assert!(begin(&mut gate, &peer, &b, Some("1010220")).await.is_err());
     let proof = begin(&mut gate, &peer, &b, number).await?;
@@ -299,7 +301,7 @@ async fn native_session_login_consumes_challenges_and_rechecks_revocation() -> R
         crate::transport_identity::component_fixture::component_identity([71; 32]),
         crate::transport_identity::component_fixture::component_identity([72; 32]),
         crate::transport_identity::component_fixture::component_identity([73; 32]),
-        None,
+        Some("301100"),
     )
     .await
 }

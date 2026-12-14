@@ -175,7 +175,8 @@ impl ClientConfigV1 {
             self.uca.as_ref().is_none_or(|uca| uca.genesis != [0; 32]),
             "pinned UCA genesis required"
         );
-        if let Some(number) = self.uca.as_ref().and_then(|uca| uca.uca_number.as_ref()) {
+        if let Some(uca) = &self.uca {
+            let number = uca.uca_number.as_deref().context("numeric UCA required")?;
             novovm_protocol::uca_number::parse_identity_number(number)?;
         }
         if let Some(discovery) = &self.discovery {
@@ -943,10 +944,9 @@ impl<'a> ClientOwnerV1<'a> {
         use novovm_protocol::asas_login::{
             application_id, LoginChallengeV1, LoginProofV1, CONTEXT,
         };
-        let mut begin = json!({"identity":uca.identity,"public_key":key.public_key()});
-        if let Some(number) = &uca.uca_number {
-            begin["uca_number"] = json!(number);
-        }
+        let number = uca.uca_number.as_deref().context("numeric UCA required")?;
+        novovm_protocol::uca_number::parse_identity_number(number)?;
+        let begin = json!({"identity":uca.identity,"public_key":key.public_key(),"uca_number":number});
         let challenge: LoginChallengeV1 = serde_json::from_value(
             self.request("login_begin", begin)
                 .await
@@ -1297,7 +1297,7 @@ mod tests {
             "version":1, "identity_path":std::env::temp_dir().join("not-loaded-key"), "chain_id":7,
             "library":std::env::temp_dir().join("not-loaded-library"), "library_sha256":"a".repeat(64),
             "server_key":vec![1; MLDSA65_PUBLIC_KEY_BYTES], "bind_address":"0.0.0.0:0",
-            "uca":{"identity":format!("uca:{}", "1".repeat(64)), "genesis":vec![1;32]},
+            "uca":{"uca_number":"101220","identity":format!("uca:{}", "1".repeat(64)), "genesis":vec![1;32]},
             "discovery":{"chain_id":7,"genesis":vec![1;32],"protocol":vec![2;32],
                 "nameserver":"127.0.0.1","relays":["https://relay.example.com/"],
                 "seeds":[{"transport_key":vec![2; MLDSA65_PUBLIC_KEY_BYTES],
