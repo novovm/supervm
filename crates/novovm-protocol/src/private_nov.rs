@@ -233,6 +233,54 @@ impl PrivateNovFeePolicyV1 {
         self.check_allocations(intent.amount, outputs)
     }
 
+    /// Enforce custody against the actual hidden input owners, including
+    /// additional notes. The vault reference must come from the authenticated
+    /// parent policy, never from a fee output or a channel in the proposal.
+    /// The caller must also verify the signed note commitments and state.
+    pub fn check_private_witness(
+        &self,
+        intent: &AssetSpendIntentV3,
+        payment: &PrivateNovPaymentWitnessV1<'_>,
+    ) -> Result<(), PrivateNovInputError> {
+        use PrivateNovInputError::{FeePolicy, Payment, Shape, Witness};
+        if !(1..=MAX_INPUTS).contains(&payment.consumed.len())
+            || !(1..=MAX_OUTPUTS).contains(&payment.produced.len())
+            || payment.fee_outputs.len() >= payment.produced.len()
+            || payment.recipient_index >= payment.produced.len()
+        {
+            return Err(Shape);
+        }
+        if intent.recipient.len() != 32 || intent.asset != crate::uca_spend::NATIVE_NOV_ASSET {
+            return Err(Payment);
+        }
+        self.check_private_payment(intent, payment.fee_outputs)?;
+        for input in payment.consumed {
+            if input.opening.owner_reference() == self.vault {
+                return Err(Payment);
+            }
+            if input.opening.owner.as_bytes() != intent.payer {
+                return Err(Witness);
+            }
+        }
+        // Recheck the committed fee role, not just the allocation descriptor.
+        // A treasury credit never grants authority over that output.
+        let mut assigned = [false; MAX_OUTPUTS];
+        for fee in payment.fee_outputs {
+            let output = payment.produced.get(fee.index).ok_or(Witness)?;
+            if fee.index == payment.recipient_index || assigned[fee.index] {
+                return Err(Witness);
+            }
+            assigned[fee.index] = true;
+            if !matches!(output.opening.owner, AccountId::Bytes32(_))
+                || output.opening.owner_reference() != self.vault
+                || output.opening.amount != fee.amount
+            {
+                return Err(FeePolicy);
+            }
+        }
+        Ok(())
+    }
+
     /// Check private fee allocations against the locally authenticated rules.
     /// The signing request separately binds each allocation to its actual note.
     pub fn check_allocations(
