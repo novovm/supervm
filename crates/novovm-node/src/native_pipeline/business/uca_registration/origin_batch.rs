@@ -406,6 +406,54 @@ pub(crate) fn initial_device_grants(
     }
 }
 
+/// Bind a verified credential to its actual position. Both live capture and
+/// the private settlement planner use this encoding. The caller must reserve
+/// every key against the same parent, including unused identity page tails.
+pub(crate) fn origin_changes(
+    registration: &UcaRegistrationIntentV1,
+    origin: UcaOriginV1,
+) -> Result<[StateChange; 2]> {
+    let id = registration.identity.as_str();
+    let chain = registration.chain_id;
+    let genesis = &registration.genesis;
+    Ok([
+        StateChange::Put {
+            key: identity_origin_key(chain, genesis, id)?,
+            value: origin.to_bytes().to_vec(),
+        },
+        StateChange::Put {
+            key: origin_identity_key(chain, genesis, origin)?,
+            value: id.as_bytes().to_vec(),
+        },
+    ])
+}
+
+pub(crate) fn private_enrollment_records(
+    proof: &VerifiedUcaFirstEnrollmentV1,
+    origin: UcaOriginV1,
+    enrollment_hash: NodeHash,
+    timestamp: u64,
+) -> Result<Vec<StateChange>> {
+    let intent = proof.intent();
+    let id = &intent.registration;
+    ensure!(proof.height() == origin.height && (origin.height != 1 || origin == FOUNDER_UCA_ORIGIN),
+        "wrong enrollment proof position");
+    let mut changes = initial_identity_changes(
+        id, proof.root_public_key(), enrollment_hash,
+        UcaKeyProofType::NativeFirstEnrollmentV1, timestamp,
+    )?;
+    changes.extend(origin_changes(id, origin)?);
+    let grants = initial_device_grants(intent, proof.device_public_key(), true, origin.height == 1)?;
+    if let Some((key, device)) = enrollment_phone_reference(&grants, intent, proof.device_public_key())? {
+        changes.push(StateChange::Put { key, value: device.to_vec() });
+    }
+    for grant in grants {
+        changes.extend(ApplicationGrantAccessV1::new(grant.selector.clone())?
+            .initial_grant_changes(&grant)?);
+    }
+    Ok(changes)
+}
+
 pub(crate) fn first_enrollment_receipt(
     request_hash: NodeHash,
     intent_digest: NodeHash,
@@ -609,14 +657,7 @@ impl OriginInput {
                     )
                 }
             });
-            changes.push(StateChange::Put {
-                key: forward,
-                value: row.origin.to_bytes().to_vec(),
-            });
-            changes.push(StateChange::Put {
-                key: reverse,
-                value: id.as_bytes().to_vec(),
-            });
+            changes.extend(origin_changes(intent, row.origin)?);
         }
         Ok(ExecutedRegistration {
             effects: self.input.stage(&changes)?,

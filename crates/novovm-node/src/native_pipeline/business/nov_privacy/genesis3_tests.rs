@@ -311,7 +311,11 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
     assert!(
         AllocationReview::start(&m, 2, &runtime, pin, &approvals, [open(0)?, open(0)?]).is_err()
     );
-    let enroll = |r: &MldsaKeyPair, d: &MldsaKeyPair| -> Result<Vec<u8>> {
+    let sign_enrollment = |r: &MldsaKeyPair,
+                           d: &MldsaKeyPair,
+                           asset: &MldsaKeyPair,
+                           founder: bool|
+     -> Result<Vec<u8>> {
         let key = identity(r);
         let id = UcaIdentityIdV1::new(&registration_identity_from_key_ref(&key))
             .map_err(anyhow::Error::msg)?;
@@ -322,15 +326,14 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                     genesis: pin,
                     identity: id.clone(),
                     primary_key_ref: key.as_slice().try_into()?,
-                    valid_from_height: 1,
-                    valid_until_height: 2,
+                    valid_from_height: if founder { 1 } else { 2 },
+                    valid_until_height: if founder { 2 } else { 3 },
                 },
-                device_scope: ApplicationGrantSelectorV1::novonet_self_device(
-                    chain,
-                    pin,
-                    id,
-                    &d.public_key,
-                ),
+                device_scope: if !founder {
+                    ApplicationGrantSelectorV1::novochat_self_device(chain, pin, id, &d.public_key)
+                } else {
+                    ApplicationGrantSelectorV1::novonet_self_device(chain, pin, id, &d.public_key)
+                },
                 expires_at_height: APPLICATION_GRANT_NO_EXPIRY,
             },
             root_public_key: r.public_key.clone(),
@@ -338,18 +341,21 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
             root_signature: vec![],
             device_signature: vec![],
         };
-        let binding =
-            SignedEconomicEnrollmentV1::binding(&first, &wallet.public_key, Some(owners[0]))?;
+        let binding = SignedEconomicEnrollmentV1::binding(
+            &first,
+            &asset.public_key,
+            founder.then_some(owners[0]),
+        )?;
         let msg = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, owners[1])?;
         first.root_signature = sign(r, &msg, FIRST_ENROLLMENT_ROOT_CONTEXT)?;
         first.device_signature = sign(d, &msg, FIRST_ENROLLMENT_DEVICE_CONTEXT)?;
         Ok(SignedEconomicEnrollmentV1 {
             first_enrollment: first.encode()?,
             treasury_account: owners[1],
-            founder_asset_account: Some(owners[0]),
-            receiving_public_key: wallet.public_key.clone(),
+            founder_asset_account: founder.then_some(owners[0]),
+            receiving_public_key: asset.public_key.clone(),
             receiving_signature: sign(
-                &wallet,
+                asset,
                 &binding.signing_bytes()?,
                 ENROLLMENT_RECEIVING_CONTEXT,
             )?,
@@ -357,6 +363,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         }
         .encode()?)
     };
+    let enroll = |r: &MldsaKeyPair, d: &MldsaKeyPair| sign_enrollment(r, d, &wallet, true);
     let h0 = a.root;
     let raw = enroll(&root, &device)?;
     for bad in [enroll(&root, &treasury)?, enroll(&treasury, &device)?] {
@@ -378,6 +385,166 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
     assert!(a
         .review_enrollment(&runtime, a.root, 1, 124, &raw, None)
         .is_err());
+    // Check the complete reward transition on the second verified prefix.
+    // No note opening or private key leaves the holder.
+    let (reward_keys, reward_user, reward_device, reward_request) = {
+        use crate::native_pipeline::business::{
+            uca_identity::IdentityAccessV1,
+            uca_number::{identity_origin_key, origin_identity_key},
+        };
+        use novovm_protocol::{
+            native_economics::{enrollment_amounts, EnrollmentFeeSource},
+            uca_number::UcaOriginV1,
+        };
+        let user = s.generate_keypair()?;
+        let phone = s.generate_keypair()?;
+        let asset = s.generate_keypair()?;
+        let request = sign_enrollment(&user, &phone, &asset, false)?;
+        let command = SignedEconomicEnrollmentV1::decode(&request)?;
+        let (first, binding) = command.check_shape()?;
+        let account = binding.receiving_account()?;
+        let who = first.intent.registration.identity.as_str();
+        let view = NovNoteViewingKeyV1::generate()?;
+        let claim = NovViewingKeyClaimV2 {
+            chain_id: chain,
+            genesis: pin,
+            account,
+            authorization_epoch: 1,
+            viewing_public_key: view.public_key(),
+            nullifier_key_commitment: view.nullifier_key_commitment(chain, &pin, &account)?,
+        };
+        let signature = sign(&asset, &claim.signing_bytes()?, NOV_VIEWING_KEY_CONTEXT_V2)?;
+        let cost = enrollment_amounts(0, EnrollmentFeeSource::Reward)?;
+        let recipient = prepare_private_note(
+            &s,
+            &ExpectedNovRecipientAuthority {
+                chain_id: chain,
+                genesis: &pin,
+                account: &account,
+                active: true,
+                authorization_epoch: 1,
+                management_key_ref: binding.receiving_key_ref,
+            },
+            &SignedNovViewingKey {
+                claim: &claim,
+                controller_public_key: &asset.public_key,
+                signature: &signature,
+            },
+            cost.recipient_atoms,
+        )?;
+        let fee = prepare(1, &treasury, cost.treasury_atoms)?;
+        let pair = || -> Result<_> {
+            let check = |n: &novovm_wallet::PreparedPrivateNote| {
+                LocallyOpenedIssue::check(
+                    chain,
+                    pin,
+                    IssueOutput {
+                        output: n.output,
+                        recovery_ciphertext: n.recovery_ciphertext.clone(),
+                    },
+                    n.opening(),
+                )
+            };
+            Ok([check(&recipient)?, check(&fee)?])
+        };
+        let origin = UcaOriginV1 {
+            height: 2,
+            index: 3,
+        };
+        let previous = b.root;
+        let mut reversed = pair()?;
+        reversed.swap(0, 1);
+        assert!(b
+            .review_enrollment_at(&runtime, previous, origin, 125, &request, Some(reversed))
+            .is_err());
+        assert_eq!(b.root, previous);
+        let forward = identity_origin_key(chain, &pin, who)?;
+        assert!(b.candidate_read(&forward)?.is_none());
+        let post =
+            b.review_enrollment_at(&runtime, previous, origin, 125, &request, Some(pair()?))?;
+        assert_eq!(
+            (
+                post.issued_atoms,
+                post.identity_fees_atoms,
+                post.recovery_count()
+            ),
+            (
+                INITIAL_SUPPLY_ATOMS + cost.total_issuance_atoms,
+                cost.treasury_atoms,
+                2
+            )
+        );
+        assert_eq!(b.candidate_read(&forward)?.unwrap(), origin.to_bytes());
+        assert_eq!(
+            b.candidate_read(&origin_identity_key(chain, &pin, origin)?)?
+                .unwrap(),
+            who.as_bytes()
+        );
+        let capture = |keys: &[crate::native_pipeline::state::frontier::DeclaredAccess]| {
+            OwnedStateInput::capture(
+                &b.nodes,
+                b.root,
+                keys,
+                CaptureBudget {
+                    keys: keys.len(),
+                    nodes: b.nodes.0.len(),
+                    bytes: b.nodes.0.values().map(Vec::len).sum(),
+                },
+            )
+        };
+        let identity_access = IdentityAccessV1::new(chain, &pin, who)?;
+        identity_access.verify_first_enrollment_binding(
+            &capture(identity_access.declarations())?,
+            &user.public_key,
+            Sha256::digest(&request).into(),
+        )?;
+        let grants = first
+            .intent
+            .economic_device_grants(&phone.public_key, false)?;
+        assert_eq!(grants.len(), 2);
+        for grant in grants {
+            let access = ApplicationGrantAccessV1::new(grant.selector.clone())?;
+            access.verify_first_enrollment_grant(
+                &capture(access.declarations())?,
+                &grant,
+                origin.height,
+            )?;
+        }
+        for (note, owner, key, amount) in [
+            (&recipient, &account, &view, cost.recipient_atoms),
+            (&fee, &owners[1], &views[1], cost.treasury_atoms),
+        ] {
+            let stored = super::super::private_economy::read_issued_recovery_v1(
+                &b.nodes,
+                b.root,
+                chain,
+                pin,
+                note.output.note_commitment,
+            )?;
+            assert_eq!(
+                recover_private_note(
+                    chain,
+                    &pin,
+                    owner,
+                    key,
+                    &stored.output,
+                    &stored.recovery_ciphertext
+                )?
+                .amount,
+                amount
+            );
+        }
+        assert!(b
+            .review_enrollment_at(&runtime, b.root, origin, 125, &request, Some(pair()?))
+            .is_err());
+        assert_eq!(b.root, post.proposed_root);
+        (
+            [forward, origin_identity_key(chain, &pin, origin)?],
+            user.public_key.clone(),
+            phone.public_key.clone(),
+            request,
+        )
+    };
     struct Disk(rocksdb::DB);
     impl StateNodeReader for Disk {
         fn read_node(&self, h: &NodeHash) -> Result<Option<Vec<u8>>> {
@@ -391,6 +558,10 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
     for (key, value) in &a.nodes.0 {
         batch.put(key, value);
     }
+    for (key, value) in &b.nodes.0 {
+        batch.put(key, value);
+    }
+    batch.put(b"reward-root", b.root);
     batch.put(b"candidate-root", a.root);
     db.write(batch)?;
     drop(db);
@@ -423,6 +594,43 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         business::uca_application::ApplicationGrantAccessV1,
         state::frontier::{CaptureBudget, OwnedStateInput},
     };
+    // Check the full reward state after closing and reopening the same store.
+    assert_eq!(disk.0.get(b"reward-root")?.unwrap(), b.root);
+    for key in reward_keys.iter().chain([&supply_key]) {
+        let expected = b.candidate_read(key)?.context("missing reward record")?;
+        assert_eq!(read_state_value(&disk, b.root, key)?, Some(expected));
+    }
+    let command = SignedEconomicEnrollmentV1::decode(&reward_request)?;
+    let (registration, _) = command.check_shape()?;
+    let capture_reward = |keys: &[crate::native_pipeline::state::frontier::DeclaredAccess]| {
+        OwnedStateInput::capture(
+            &disk,
+            b.root,
+            keys,
+            CaptureBudget {
+                keys: keys.len(),
+                nodes: b.nodes.0.len(),
+                bytes: b.nodes.0.values().map(Vec::len).sum(),
+            },
+        )
+    };
+    let identity = crate::native_pipeline::business::uca_identity::IdentityAccessV1::new(
+        chain,
+        &pin,
+        registration.intent.registration.identity.as_str(),
+    )?;
+    identity.verify_first_enrollment_binding(
+        &capture_reward(identity.declarations())?,
+        &reward_user,
+        Sha256::digest(&reward_request).into(),
+    )?;
+    for grant in registration
+        .intent
+        .economic_device_grants(&reward_device, false)?
+    {
+        let access = ApplicationGrantAccessV1::new(grant.selector.clone())?;
+        access.verify_first_enrollment_grant(&capture_reward(access.declarations())?, &grant, 2)?;
+    }
     let signed = SignedEconomicEnrollmentV1::decode(&raw)?;
     let verified = runtime.verify_paid_first_enrollment(&signed, chain, pin, 1)?;
     let grants = verified

@@ -105,8 +105,12 @@ impl Supply {
             issued: INITIAL_SUPPLY_ATOMS,
             ..Self::default()
         };
-        // Same reward-only boundary as plan(). Never issue a sponsor credit.
-        for _ in 0..self.count {
+        // Only the reward prefix contributes to supply. A paid tail can be
+        // arbitrarily long. Validate its boundary without iterating over it.
+        while expected.count < self.count {
+            if enrollment_amounts(expected.count, EnrollmentFeeSource::Sponsor).is_ok() {
+                break;
+            }
             expected.reward()?;
         }
         ensure!(
@@ -114,6 +118,18 @@ impl Supply {
             "settlement cursor disagrees with private supply"
         );
         Ok(())
+    }
+
+    fn sponsored(&mut self) -> Result<u128> {
+        ensure!(self.founder_bound, "missing H1");
+        let cost = enrollment_amounts(self.count, EnrollmentFeeSource::Sponsor)?;
+        ensure!(cost.total_issuance_atoms == 0 && cost.recipient_atoms == 0
+            && cost.treasury_atoms == UCA_FEE_ATOMS && cost.sponsor_debit_atoms == cost.treasury_atoms,
+            "invalid sponsor accounting");
+        let fees = self.fees.checked_add(cost.treasury_atoms).context("fee overflow")?;
+        self.count = cost.next_nonfounder_count;
+        self.fees = fees;
+        Ok(cost.sponsor_debit_atoms)
     }
 
     fn reward(&mut self) -> Result<[u128; 2]> {
@@ -343,6 +359,10 @@ fn stage_private_issuance(
     }
     stage_state_update(reader, parent, writes)
 }
+
+#[path = "private_economy/sponsored.rs"]
+mod sponsored;
+pub use sponsored::PendingSponsoredEnrollment;
 
 impl Domain {
     pub(super) fn economic_domain(&self) -> Result<NodeHash> {
@@ -736,7 +756,7 @@ impl Domain {
         height: u64,
         op: Issue,
         controller: Option<&AssetAccountAuthorityV2>,
-        binding_records: Option<super::private_allocations::FounderRecords>,
+        binding_records: Option<super::private_allocations::EnrollmentRecords>,
     ) -> Result<(Preview, StagedStateUpdate)> {
         let domain = self.economic_domain()?;
         let key = [SUPPLY, domain.as_slice()].concat();
@@ -839,14 +859,14 @@ impl Domain {
             h.update(Sha256::digest(postcard::to_allocvec(record)?));
         }
         if let Some(binding_records) = binding_records {
-            ensure!(kind == 1 && controller.is_some(), "unexpected founder records");
+            ensure!(matches!(kind, 1 | 2) && controller.is_some(), "unexpected enrollment records");
             for change in binding_records.into_changes() {
                 // Page codecs emit deletes for unused tails. Reserve them for
                 // the same parent absence check but never execute a delete.
                 let k = match &change {
                     StateChange::Put { key, .. } | StateChange::Delete { key } => key,
                 };
-                ensure!(k != &key, "founder record collides with supply");
+                ensure!(k != &key, "enrollment record collides with supply");
                 reserve_fresh(&mut keys, k)?;
                 if matches!(change, StateChange::Put { .. }) {
                     writes.push(change);
@@ -1397,6 +1417,9 @@ mod tests {
             founder_bound: true,
             ..Default::default()
         };
+        let initial = s.encode();
+        assert!(s.sponsored().is_err());
+        assert_eq!(s.encode(), initial);
         let mut credited = 0u128;
         for i in 1..=10000 {
             let old = s.issued;
@@ -1410,6 +1433,17 @@ mod tests {
         assert_eq!(s.issued - INITIAL_SUPPLY_ATOMS, 77800 * UCA_FEE_ATOMS);
         let before = s.encode();
         assert!(s.reward().is_err());
+        assert_eq!(s.encode(), before);
+        let supply = s.issued;
+        assert_eq!(s.sponsored()?, UCA_FEE_ATOMS);
+        assert_eq!(s.count, 10001);
+        assert_eq!(s.fees, 10001 * UCA_FEE_ATOMS);
+        assert_eq!(s.issued, supply);
+        Supply::decode(&s.encode())?.check_contribution(0)?;
+        assert!(s.check_contribution(1).is_err());
+        s.count = u64::MAX;
+        let before = s.encode();
+        assert!(s.sponsored().is_err());
         assert_eq!(s.encode(), before);
         Ok(())
     }

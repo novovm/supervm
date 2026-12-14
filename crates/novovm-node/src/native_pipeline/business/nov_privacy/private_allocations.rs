@@ -42,8 +42,8 @@ impl StateNodeReader for Nodes {
 }
 
 // Only the authenticated enrollment path can construct binding writes.
-pub(super) struct FounderRecords(Vec<crate::native_pipeline::state::tree::StateChange>);
-impl FounderRecords {
+pub(super) struct EnrollmentRecords(Vec<crate::native_pipeline::state::tree::StateChange>);
+impl EnrollmentRecords {
     pub(super) fn into_changes(self) -> Vec<crate::native_pipeline::state::tree::StateChange> {
         self.0
     }
@@ -396,6 +396,21 @@ impl AllocationReview {
         raw: &[u8],
         pair: Option<[LocallyOpenedIssue; 2]>,
     ) -> Result<Preview> {
+        ensure!(height == 1, "nonfounder requires actual enrollment position");
+        self.review_enrollment_at(runtime, parent, novovm_protocol::native_economics::FOUNDER_UCA_ORIGIN,
+            timestamp_unix_ms, raw, pair)
+    }
+
+    pub fn review_enrollment_at(
+        &mut self,
+        runtime: &AoemExecFacade,
+        parent: NodeHash,
+        origin: novovm_protocol::uca_number::UcaOriginV1,
+        timestamp_unix_ms: u64,
+        raw: &[u8],
+        pair: Option<[LocallyOpenedIssue; 2]>,
+    ) -> Result<Preview> {
+        let height = origin.height;
         ensure!(
             parent == self.root && height > 0 && height >= self.last_height,
             "wrong allocation prefix"
@@ -426,7 +441,6 @@ impl AllocationReview {
             "invalid asset account"
         );
         let binding = private_nov_owner_reference(&account);
-        let mut records = Vec::new();
         let op = if height == 1 {
             ensure!(
                 pair.is_none()
@@ -447,36 +461,6 @@ impl AllocationReview {
                     && intent.expires_at_height == APPLICATION_GRANT_NO_EXPIRY,
                 "incorrect founder binding"
             );
-            use crate::native_pipeline::business::{
-                uca_application::ApplicationGrantAccessV1,
-                uca_registration::{initial_identity_changes, origin_batch},
-            };
-            use novovm_adapter_api::unified_account::UcaKeyProofType;
-            records = initial_identity_changes(
-                id,
-                first.root_public_key(),
-                request,
-                UcaKeyProofType::NativeFirstEnrollmentV1,
-                timestamp_unix_ms,
-            )?;
-            let grants =
-                origin_batch::initial_device_grants(intent, first.device_public_key(), true, true)?;
-            if let Some((key, device)) = origin_batch::enrollment_phone_reference(
-                &grants,
-                intent,
-                first.device_public_key(),
-            )? {
-                records.push(crate::native_pipeline::state::tree::StateChange::Put {
-                    key,
-                    value: device.to_vec(),
-                });
-            }
-            for grant in grants {
-                records.extend(
-                    ApplicationGrantAccessV1::new(grant.selector.clone())?
-                        .initial_grant_changes(&grant)?,
-                );
-            }
             Issue::Founder { request, binding }
         } else {
             ensure!(
@@ -505,13 +489,19 @@ impl AllocationReview {
                 recovery_key_ref: None,
             }
         };
+        use crate::native_pipeline::business::{uca_number::identity_number_key, uca_registration::origin_batch};
+        let old_number = identity_number_key(id.chain_id, &id.genesis, id.identity.as_str())?;
+        ensure!(read_state_value(&self.nodes, parent, &old_number)?.is_none(), "identity already numbered");
+        let records = origin_batch::private_enrollment_records(
+            &first, origin, Sha256::digest(raw).into(), timestamp_unix_ms,
+        )?;
         let (preview, update) = self.domain.plan_with_binding(
             &self.nodes,
             parent,
             height,
             op,
             Some(&controller),
-            (height == 1).then_some(FounderRecords(records)),
+            Some(EnrollmentRecords(records)),
         )?;
         self.asset_keys.insert(controller.management_key_ref);
         self.nodes.0.extend(update.nodes().clone());
