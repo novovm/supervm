@@ -138,6 +138,67 @@ impl RecoveryDirectory {
         }
     }
 
+    fn candidate(
+        &self,
+        key: &[u8],
+        lease: &CheckedLocator,
+        wall: u64,
+        now: Instant,
+    ) -> Option<(ProofPositionV2, SocketAddr)> {
+        let policy = self.observers.as_ref()?;
+        let (uca, expiry) = lease.provider.or_else(|| {
+            self.targets.iter().find(|(_, k)| k == key)
+                .map(|(uca, _)| (*uca, lease.record.expires_at_ms))
+        })?;
+        let addr = lease.address?;
+        (uca != policy.local
+            && wall < lease.record.expires_at_ms
+            && wall < expiry
+            && lease.revision > 0
+            && lease.record.sequence > 0
+            && lease.retry_after.is_none_or(|t| now >= t)
+            && addr.is_ipv4() == policy.publication.bound.is_ipv4()
+            && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(addr))
+        .then_some((uca, addr))
+    }
+
+    // SAMPLE returns one peer per RPC. A new finalized block between replies
+    // must not require collecting both signed records again. Only re-read the
+    // independent partner's local grant when no current pair is available.
+    fn partner_to_recheck(
+        &self, fresh: &[u8], head: relay::CertifiedHead, wall: u64, now: Instant,
+    ) -> Option<(Vec<u8>, ProofPositionV2, u64, u64)> {
+        let leases = self.leases.lock().ok()?;
+        let current = leases.get(fresh).filter(|l| l.head == head)?;
+        let (owner, addr) = self.candidate(fresh, current, wall, now)?;
+        let mut partner: Option<(&Vec<u8>, &CheckedLocator, ProofPositionV2)> = None;
+        for (key, lease) in leases.iter() {
+            let Some((uca, other)) = self.candidate(key, lease, wall, now) else { continue };
+            if owner == uca || addr.ip() == other.ip() { continue }
+            if lease.head == head { return None }
+            if lease.head.0 < head.0 && partner.is_none_or(|(_, l, _)| lease.head.0 > l.head.0) {
+                partner = Some((key, lease, uca));
+            }
+        }
+        let (key, lease, uca) = partner?;
+        Some((key.clone(), uca, lease.record.sequence, lease.revision))
+    }
+
+    fn refresh_partner(
+        &self, key: &[u8], uca: ProofPositionV2, sequence: u64, revision: u64,
+        head: relay::CertifiedHead, wall: u64,
+    ) {
+        let Ok(mut leases) = self.leases.lock() else { return };
+        let Some(lease) = leases.get_mut(key) else { return };
+        if lease.record.sequence == sequence && lease.revision == revision
+            && lease.head.0 < head.0
+            && self.candidate(key, lease, wall, Instant::now()).is_some_and(|(owner, _)| owner == uca)
+        {
+            lease.head = head;
+            self.observations_changed.store(true, Ordering::Release);
+        }
+    }
+
     fn select(
         &self,
         head: Option<relay::CertifiedHead>,
@@ -163,23 +224,9 @@ impl RecoveryDirectory {
         let mut candidates = leases
             .iter()
             .filter_map(|(key, l)| {
-                let (uca, expiry) = l.provider.or_else(|| {
-                    self.targets
-                        .iter()
-                        .find(|(_, k)| k == key)
-                        .map(|(uca, _)| (*uca, l.record.expires_at_ms))
-                })?;
-                let addr = l.address?;
-                (uca != policy.local
-                    && wall < l.record.expires_at_ms
-                    && l.head == head?
-                    && wall < expiry
-                    && l.revision > 0
-                    && l.record.sequence > 0
-                    && l.retry_after.is_none_or(|t| now >= t)
-                    && addr.is_ipv4() == policy.publication.bound.is_ipv4()
-                    && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(addr))
-                .then_some((key, uca, addr))
+                if l.head != head? { return None }
+                let (uca, addr) = self.candidate(key, l, wall, now)?;
+                Some((key, uca, addr))
             })
             .collect::<Vec<_>>();
         // Prefer live incumbents, without pinning one that prevents an independent pair.
@@ -303,7 +350,7 @@ async fn check_records(
             continue;
         };
         directory.accept(
-            key,
+            key.clone(),
             CheckedLocator {
                 provider: found.provider,
                 retry_after: None,
@@ -313,6 +360,22 @@ async fn check_records(
                 address,
             },
         );
+        if directory.observers.is_none() { continue }
+        let Ok(wall) = wall_ms() else { continue };
+        let Some((peer, uca, sequence, revision)) =
+            directory.partner_to_recheck(&key, head, wall, Instant::now())
+        else { continue };
+        let Ok(Ok(other)) = tokio::time::timeout(
+            interval,
+            locator_device_grant(reader.clone(), pins, uca, peer.clone()),
+        ).await else { continue };
+        if (other.height, other.state_root) == head && other.revision == revision
+            && *finality.borrow() == Some(head)
+        {
+            if let Ok(wall) = wall_ms() {
+                directory.refresh_partner(&peer, uca, sequence, revision, head, wall);
+            }
+        }
     }
 }
 
@@ -594,6 +657,25 @@ mod tests {
         candidate(4, "301400", 4, 100)?;
         assert_eq!(select(10, None).unwrap().keys, [vec![2], vec![4]]);
         assert_eq!(directory.keys(), BTreeSet::from([vec![4]]));
+        // Only one sample arrived after the head advanced. The cached partner
+        // stays ineligible until its unmodified grant is verified on that head.
+        let next = (18, [3; 32]);
+        let uca = "301200".parse()?;
+        directory.refresh_partner(&[2], uca, 11, 1, next, 10);
+        let choose = || directory.select(Some(next), 10, now, None, Duration::ZERO);
+        assert!(choose().is_none());
+        let (key, owner, sequence, revision) =
+            directory.partner_to_recheck(&[2], next, 10, now).expect("independent partner");
+        assert_eq!(key, vec![4]);
+        directory.refresh_partner(&key, uca, sequence, revision, next, 10);
+        directory.refresh_partner(&key, owner, sequence, revision + 1, next, 10);
+        directory.refresh_partner(&key, owner, sequence + 1, revision, next, 10);
+        directory.refresh_partner(&key, owner, sequence, revision, next, 200);
+        assert!(choose().is_none());
+        directory.refresh_partner(&key, owner, sequence, revision, next, 10);
+        assert_eq!(choose().unwrap().keys, [vec![2], vec![4]]);
+        assert!(directory.partner_to_recheck(&[2], next, 10, now).is_none());
+        assert!(directory.select(Some(next), 50, now, None, Duration::ZERO).is_none());
         Ok(())
     }
 
