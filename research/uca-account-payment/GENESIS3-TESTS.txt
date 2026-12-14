@@ -590,3 +590,36 @@ test native_pipeline::business::nov_transfer_batch::full_effects::tests::residen
 test native_pipeline::business::nov_transfer_batch::uca_effects_tests::actual_mldsa_capture_uca_cpu_integer_atomic_effect_equivalence ... ok
 test native_pipeline::business::nov_transfer_batch::full_effects::tests::resident_complete_plan_tile_cost_and_output_equivalence ... ok
 test result: ok. 140 passed; 0 failed; 0 ignored; 0 measured; 1751 filtered out; finished in 10.50s
+
+Phase 3 | source 7514f1b9 | Windows x86_64 | local qualification only
+AOEM native-transport-mldsa65-20261103/windows/aoem_ffi.dll, manifest ABI expected 1, base 4c57372ad0cc12123df5ca9e163a130039bfb599
+SHA256 1B764A36C1F782425237D40446D4EA827F56A66FB341B870855D84C15ACDCE50 | git blob 079db3c47e6863f03d58b21f287541ecb2aa2466
+Same AOEM variables and target as Phase 2. RUST_MIN_STACK=33554432, CARGO_PROFILE_TEST_DEBUG=0, CARGO_INCREMENTAL=0 for node tests.
+Protocol: daily-rust.ps1 test novovm-protocol
+Node: first CARGO_PROFILE command above plus --include-ignored --skip verifies_and_stages_signed_spends_through_the_native_aoem_abi
+U32: cargo test --locked -p novovm-node --lib --features novovm-exec/k13-uca32 -- --ignored genesis3_signed
+cargo tree confirms novovm-protocol/k13-uca32. Same test, different feature, not counted twice.
+Default suite refuses initial spend review. U32 checks both recovered inputs separately with isolated controllers.
+Per input in atoms: 100000000000000000 = 60 recipient + 99999999999999939 change + 1 fee. No payment executed.
+Rejected swapped roles, root/device/unrelated key, view-only key, signed wrong nullifier commitment, grant substituted for payment, swapped outputs, altered chain, wrong ephemeral signature and same-object replay. Root unchanged.
+Non-test lib: cargo build --locked --profile test -p novovm-node --lib --features novovm-exec/k13-uca32
+First compile rustc 1.100.1 resolver imports.rs:430 panic. Retry with RUST_MIN_STACK=33554432 succeeded. Cause unconfirmed.
+CUDA separate --ignored verifies_and_stages_signed_spends_through_the_native_aoem_abi: BLOCKED before GPU execution. C requires pinned CUDA library and two signed ring transactions for expected domain. ARCHIVE is a fresh output directory. No k13 substitutions.
+No independent public issuance proof, H0 proof tampering test, protected phone signature, MPC approval or consensus receipt.
+g3-p3-protocol raw local log SHA256 7a20b5a6f1cecc345c700b00b8110f329029e424078afc03cbbdc5737724a587
+    Finished `test` profile [unoptimized] target(s) in 4.81s
+test result: ok. 133 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+g3-p2-full raw local log SHA256 00980b63acd94fa8a22dff8aab46052e0170faf6e634d88d4dde3ccb5498fbd9
+    Finished `test` profile [unoptimized] target(s) in 1m 15s
+test native_pipeline::business::nov_privacy::note_state::private_allocations::genesis3_tests::genesis3_signed_pair_and_founder ... ok
+test result: ok. 140 passed; 0 failed; 0 ignored; 0 measured; 1751 filtered out; finished in 12.59s
+g3-u32-one raw local log SHA256 b71d6b0055576510db2632942835fd1fbcd245333cd63925a82a10814e33ab9d
+    Finished `test` profile [unoptimized] target(s) in 1m 18s
+test native_pipeline::business::nov_privacy::note_state::private_allocations::genesis3_tests::genesis3_signed_pair_and_founder ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1890 filtered out; finished in 0.12s
+g3-p3-cuda raw local log SHA256 ec0fd425d38cf6e345e6da58af785f6e8d698b5f5ad321dc16d208885f07d1ed
+Error: missing NOVOVM_PRIVACY_QUALIFICATION_AOEM for CUDA qualification
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1890 filtered out; finished in 0.00s
+g3-p3-lib2 raw local log SHA256 fa477109478c8167932936da0e5373e224da28725ba6d9ffdf7c12baa5e43ae7
+    Finished `test` profile [unoptimized] target(s) in 21.92s
