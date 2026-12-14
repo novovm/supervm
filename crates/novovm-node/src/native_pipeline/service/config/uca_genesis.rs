@@ -1027,7 +1027,7 @@ pub(crate) mod tests {
     use novovm_exec::pq_signature::{MldsaKeyPair, MldsaRuntime};
     use novovm_wallet::PreparedPrivateNote;
 
-    pub(super) fn private_notes(
+    pub(crate) fn private_notes(
         signer: &MldsaRuntime,
         chain: u64,
         domain: NodeHash,
@@ -1085,7 +1085,7 @@ pub(crate) mod tests {
         ])
     }
 
-    pub(super) fn review_notes(
+    pub(crate) fn review_notes(
         launch: &UcaGenesisManifestV2,
         version: u32,
         runtime: &AoemExecFacade,

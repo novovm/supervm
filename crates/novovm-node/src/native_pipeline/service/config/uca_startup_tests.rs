@@ -108,74 +108,15 @@ fn actual_uca_startup_with_custody() -> Result<()> {
     for validator in &mut genesis.validators[1..] {
         validator.public_key = signer.generate_keypair()?.public_key;
     }
-    genesis.allocations = vec![GenesisAllocation {
-        account_hex: "01".repeat(20),
-        amount: crate::native_pipeline::business::fixed_supply::NOV_FIXED_SUPPLY_BASE_UNITS
-            .to_string(),
-    }];
     let key_storage = NodeKeyStorage::ProtectedV1;
     let mut original_key_files = vec![
         (key.clone(), std::fs::read(&key)?),
         (transport_key.clone(), std::fs::read(&transport_key)?),
     ];
-    let id = "uca:startup-owner";
-    let manifest = UcaGenesisManifestV2 {
-        genesis,
-        identities: vec![UcaGenesisIdentityV2 {
-            uca_id: id.into(),
-            identity_public_key: identity.public_key.clone(),
-            founder_transport_public_key: None,
-        }],
-        accounts: vec![UcaGenesisAccountV2 {
-            uca_id: id.into(),
-            asset_account: vec![1; 20],
-            management_public_key: management.public_key.clone(),
-            recovery_public_key: Some(recovery.public_key.clone()),
-            grants: vec![],
-        }],
-    };
-    let domain = manifest.signing_domain()?;
-    let approve = || -> Result<Vec<UcaGenesisApprovalV2>> {
-        [
-            (UcaGenesisApprovalSubjectV2::Identity(id.into()), &identity),
-            (
-                UcaGenesisApprovalSubjectV2::AssetManagement(vec![1; 20]),
-                &management,
-            ),
-            (
-                UcaGenesisApprovalSubjectV2::AssetRecovery(vec![1; 20]),
-                &recovery,
-            ),
-        ]
-        .into_iter()
-        .map(|(subject, key)| {
-            let signature = signer.sign(
-                &key.public_key,
-                &key.expanded_secret_key,
-                &manifest.approval_signing_bytes(&subject)?,
-                INITIALIZATION_CONTEXT_V2,
-            )?;
-            Ok(UcaGenesisApprovalV2 { subject, signature })
-        })
-        .collect()
-    };
-    let approvals = approve()?;
-    let verified = manifest.compile(&runtime, domain, &approvals)?;
-    // Randomized signatures attest the same meaning; signatures themselves are
-    // never inserted into the initial state or used to choose a new chain root.
-    let repeated = manifest.compile(&runtime, domain, &approve()?)?;
-    assert_eq!(verified.state().root(), repeated.state().root());
-    assert_eq!(verified.final_commitment(), repeated.final_commitment());
-    let material = UcaInitializationConfigV2 {
-        version: 2,
-        pages: vec![],
-        identities: manifest.identities.clone(),
-        accounts: manifest.accounts.clone(),
-        approvals,
-        expected_signing_domain: domain,
-        expected_initial_root: verified.state().root(),
-        expected_final_commitment: verified.final_commitment(),
-    };
+    let (manifest, material) =
+        private_startup_material(&runtime, genesis, &identity, &management, &recovery)?;
+    let domain = material.expected_signing_domain;
+    let expected_root = material.expected_initial_root;
     let mut genesis = manifest.genesis.clone();
     genesis.genesis_config_commitment = domain;
     let config = ResidentConfig {
@@ -237,7 +178,7 @@ fn actual_uca_startup_with_custody() -> Result<()> {
             .as_ref()
             .unwrap()
             .expected_initial_root,
-        verified.state().root()
+        expected_root
     );
     let mut unknown = public_config;
     unknown["uca_initialization"]["ignored_root"] = serde_json::json!(vec![0_u8; 32]);
@@ -283,7 +224,7 @@ fn actual_uca_startup_with_custody() -> Result<()> {
             10 => init.approvals[2].signature = init.approvals[1].signature.clone(),
             11 => {
                 init.approvals[1].subject =
-                    UcaGenesisApprovalSubjectV2::AssetManagement(vec![2; 20])
+                    UcaGenesisApprovalSubjectV2::AssetManagement(vec![2; 32])
             }
             12 => {
                 // Even a genuine manager signature over just the manifest is
@@ -334,7 +275,7 @@ fn actual_uca_startup_with_custody() -> Result<()> {
     // not open/drop the store before the original pipeline opens it again.
     assert_eq!(log_generations()?, 1, "fresh startup opened the DB twice");
     assert_eq!(first.template.genesis_config_commitment, domain);
-    assert_eq!(first.template.parent_state_root, verified.state().root());
+    assert_eq!(first.template.parent_state_root, expected_root);
     assert_eq!(first.template.business_program, uca_program_id());
     assert_eq!(first.template.receipt_codec, uca_receipt_codec());
     assert_eq!(
@@ -390,4 +331,63 @@ fn actual_uca_startup_with_custody() -> Result<()> {
     }
     println!("UCA startup: custody={key_storage:?}; real approvals + three pins before DB; fresh/reopen root retained; invalid fresh/Existing rejected; legacy Raw/APFL and HTTP asset carriers rejected");
     Ok(())
+}
+
+/// Prepare an isolated candidate only. Resident startup must still authenticate
+/// the public issuance material itself. Never pass local openings to a node.
+pub(super) fn private_startup_material(
+    runtime: &AoemExecFacade,
+    genesis: GenesisConfig,
+    identity: &novovm_exec::pq_signature::MldsaKeyPair,
+    management: &novovm_exec::pq_signature::MldsaKeyPair,
+    recovery: &novovm_exec::pq_signature::MldsaKeyPair,
+) -> Result<(UcaGenesisManifestV2, UcaInitializationConfigV2)> {
+    use super::uca_genesis::tests::{private_notes, review_notes};
+    use super::test_asset_genesis::approve_manifest;
+
+    let manifest = EconomicGenesisInputsV1 {
+        chain_id: genesis.chain_id,
+        validator_epoch: genesis.validator_epoch,
+        timestamp_unix_ms: genesis.timestamp_unix_ms,
+        founder_transport_public_key: genesis.validators[0].transport_public_key.clone(),
+        validators: genesis.validators,
+        policy: genesis.policy,
+        founder_identity_public_key: identity.public_key.clone(),
+        founder_receiving_account_hex: "01".repeat(32),
+        founder_receiving_public_key: management.public_key.clone(),
+        founder_asset_recovery_public_key: Some(recovery.public_key.clone()),
+        treasury_account_hex: "02".repeat(32),
+    }
+    .assemble()?;
+    let approve = || {
+        approve_manifest(
+            runtime,
+            &manifest,
+            &[
+                (&identity.public_key, &identity.expanded_secret_key),
+                (&management.public_key, &management.expanded_secret_key),
+                (&recovery.public_key, &recovery.expanded_secret_key),
+            ],
+        )
+    };
+    let approvals = approve()?;
+    let domain = manifest.signing_domain()?;
+    let signer = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+    let treasury = signer.generate_keypair()?;
+    let notes = private_notes(&signer, manifest.genesis.chain_id, domain, management, &treasury)?;
+    let (_, first) = review_notes(&manifest, 2, runtime, domain, &approvals, &notes)?;
+    let (_, second) = review_notes(&manifest, 2, runtime, domain, &approve()?, &notes)?;
+    assert_eq!(first.proposed_root, second.proposed_root);
+    assert_eq!(first.statement, second.statement);
+    let material = UcaInitializationConfigV2 {
+        version: 2,
+        pages: vec![],
+        identities: manifest.identities.clone(),
+        accounts: manifest.accounts.clone(),
+        approvals,
+        expected_signing_domain: domain,
+        expected_initial_root: first.proposed_root,
+        expected_final_commitment: first.statement,
+    };
+    Ok((manifest, material))
 }

@@ -1083,7 +1083,15 @@ mod tests {
         let mut genesis = genesis();
         genesis.validators[0].public_key = validator.public_key;
         genesis.validators[0].transport_public_key = transport.public_key;
-        genesis.genesis_config_commitment = genesis.derive_commitment()?;
+        let (manifest, material) = uca_startup_tests::private_startup_material(
+            &runtime,
+            genesis,
+            &crypto.generate_keypair()?,
+            &crypto.generate_keypair()?,
+            &crypto.generate_keypair()?,
+        )?;
+        let mut genesis = manifest.genesis;
+        genesis.genesis_config_commitment = material.expected_signing_domain;
         let config = ResidentConfig {
             native_client_limit: 0,
             public_asset_receipt_proofs: false,
@@ -1092,10 +1100,10 @@ mod tests {
             public_state_sync: false,
             learn_authenticated_peer_routes: false,
             novonet_config_file: None,
-            profile: PROFILE.into(),
+            profile: ORIGINAL_PROFILE.into(),
             library,
             database: root.join("state.rocksdb"),
-            rpc_addr: Some("127.0.0.1:0".parse()?),
+            rpc_addr: None,
             signing_key_file: key_file,
             transport_key_file: transport_file,
             key_storage: NodeKeyStorage::ProtectedV1,
@@ -1111,7 +1119,7 @@ mod tests {
                 })
                 .collect(),
             genesis,
-            uca_initialization: None,
+            uca_initialization: Some(material),
             business_activation: None,
             workers: 2,
             execution_backend: Default::default(),
