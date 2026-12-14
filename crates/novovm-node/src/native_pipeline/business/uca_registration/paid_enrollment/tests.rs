@@ -213,6 +213,16 @@ fn encode_signed(
     payer: AccountId,
     kind: EnrollmentSponsorKind,
 ) -> Result<Vec<u8>> {
+    encode_for_treasury(signer, sponsor, payer, kind, TREASURY)
+}
+
+fn encode_for_treasury(
+    signer: &MldsaRuntime,
+    sponsor: &MldsaKeyPair,
+    payer: AccountId,
+    kind: EnrollmentSponsorKind,
+    treasury: AccountId,
+) -> Result<Vec<u8>> {
     let root = signer.generate_keypair()?;
     let device = signer.generate_keypair()?;
     let wallet = signer.generate_keypair()?;
@@ -248,7 +258,7 @@ fn encode_signed(
         Ok(signer.sign(&key.public_key, &key.expanded_secret_key, message, context)?)
     };
     let binding = SignedEconomicEnrollmentV1::binding(&first, &wallet.public_key, None)?;
-    let message = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, TREASURY)?;
+    let message = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)?;
     first.root_signature = sign(&root, &message, FIRST_ENROLLMENT_ROOT_CONTEXT)?;
     first.device_signature = sign(&device, &message, FIRST_ENROLLMENT_DEVICE_CONTEXT)?;
     let fee = EnrollmentSponsorIntent {
@@ -260,7 +270,7 @@ fn encode_signed(
     };
     Ok(SignedEconomicEnrollmentV1 {
         first_enrollment: first.encode()?,
-        treasury_account: TREASURY,
+        treasury_account: treasury,
         founder_asset_account: None,
         receiving_signature: sign(
             &wallet,
@@ -279,4 +289,56 @@ fn encode_signed(
         }),
     }
     .encode()?)
+}
+
+#[test]
+#[ignore = "requires AOEM ML-DSA-65, isolated enrollment signature and payment-intent binding only"]
+fn private_sponsor_and_voucher_require_matching_uca_payment() -> Result<()> {
+    use novovm_protocol::uca_spend::{AssetSpendAuthorityV3, AssetSpendIntentV3};
+    let path = std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY").context("AOEM runtime path")?;
+    let runtime = AoemExecFacade::open(Path::new(&path), AoemExecOpenOptions::default())?;
+    let signer = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+    let treasury = AccountId::Bytes32([5;32]);
+    for kind in [EnrollmentSponsorKind::Direct, EnrollmentSponsorKind::Voucher] {
+        let key = signer.generate_keypair()?;
+        let key_ref = spend_key_ref_v1(&key.public_key)?;
+        let payer = match kind {
+            EnrollmentSponsorKind::Direct => AccountId::Bytes32([10;32]),
+            EnrollmentSponsorKind::Voucher => EnrollmentSponsorIntent::for_voucher(CHAIN, &GENESIS, key_ref)?.payer,
+        };
+        let raw = encode_for_treasury(&signer, &key, payer, kind, treasury)?;
+        let signed = SignedEconomicEnrollmentV1::decode(&raw)?;
+        let (_, binding) = signed.check_shape()?;
+        let first = runtime.verify_paid_first_enrollment(&signed, CHAIN, GENESIS, HEIGHT)?;
+        let mut bad = signed.clone();
+        bad.sponsor.as_mut().unwrap().signature[0] ^= 1;
+        assert!(PaidEnrollment::verify(&runtime, bad, &first, binding).is_err());
+        let verified = PaidEnrollment::verify(&runtime, signed, &first, binding)?;
+        let intent = AssetSpendIntentV3 {
+            authority: AssetSpendAuthorityV3::Controller,
+            chain_id: CHAIN, genesis: GENESIS, payer: payer.as_bytes().to_vec(),
+            authorization_epoch: 1, spend_key_ref: key_ref, nonce: 0,
+            recipient: treasury.as_bytes().to_vec(), asset: NATIVE_NOV_ASSET,
+            amount: UCA_FEE_ATOMS, max_fee: 1, not_before_height: HEIGHT,
+            expires_at_height: HEIGHT+1, authority_update: None, recipient_creation: None,
+        };
+        let review = |n, tx: &AssetSpendIntentV3| verified.check_private_sponsor(treasury, n, HEIGHT, tx);
+        review(10_000, &intent)?;
+        assert!(review(9_999, &intent).is_err());
+        for i in 0..7 {
+            let mut changed = intent.clone();
+            match i {
+                0 => changed.amount += 1,
+                1 => changed.recipient[0] ^= 1,
+                2 => changed.payer[0] ^= 1,
+                3 => changed.nonce += 1,
+                4 => changed.genesis[0] ^= 1,
+                5 => changed.authorization_epoch += 1,
+                6 => changed.spend_key_ref[0] ^= 1,
+                _ => unreachable!(),
+            }
+            assert!(review(10_000, &changed).is_err());
+        }
+    }
+    Ok(())
 }

@@ -3,6 +3,7 @@ use crate::native_pipeline::service::config::{
     phone_recovery_genesis_protocol_commitment, test_asset_genesis::approve_manifest,
     uca_genesis::tests::manifest, GenesisAllocation,
 };
+use anyhow::Context;
 use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
 use novovm_exec::{
     pq_signature::MldsaKeyPair, uca_registration::registration_identity_from_key_ref,
@@ -25,18 +26,31 @@ use novovm_wallet::{
 #[test]
 #[ignore = "isolated ML-DSA and Wallet SDK, no deployment"]
 fn genesis3_signed_pair_and_founder() -> Result<()> {
-    signed_pair(false)
+    signed_pair(false, false)
 }
 
 #[cfg(feature = "genesis-pair-qualification")]
 #[test]
 #[ignore = "requires a pinned AOEM zero-input pair qualification DLL and ML-DSA runtime"]
 fn genesis3_public_pair_proof() -> Result<()> {
-    ensure!(novovm_protocol::private_nov_k13::UCA32, "32-byte asset account identifiers required");
-    signed_pair(true)
+    ensure!(
+        novovm_protocol::private_nov_k13::UCA32,
+        "32-byte asset account identifiers required"
+    );
+    signed_pair(true, false)
 }
 
-fn signed_pair(prove_pair: bool) -> Result<()> {
+#[path = "rep4_candidate_tests.rs"]
+mod rep4_candidate;
+
+#[cfg(feature = "genesis-pair-qualification")]
+#[test]
+#[ignore = "requires pinned H0 DLL and local isolated Rep4 hidden_query_joint"]
+fn genesis3_local_rep4_two_payments() -> Result<()> {
+    signed_pair(true, true)
+}
+
+fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
     let lib = std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY").unwrap();
     let runtime = AoemExecFacade::open(std::path::Path::new(&lib), AoemExecOpenOptions::default())?;
     let s = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
@@ -380,7 +394,7 @@ fn signed_pair(prove_pair: bool) -> Result<()> {
     batch.put(b"candidate-root", a.root);
     db.write(batch)?;
     drop(db);
-    let disk = Disk(rocksdb::DB::open_for_read_only(
+    let mut disk = Disk(rocksdb::DB::open_for_read_only(
         &rocksdb::Options::default(),
         &dir,
         false,
@@ -402,7 +416,7 @@ fn signed_pair(prove_pair: bool) -> Result<()> {
     );
     supply[0] = 1;
     ensure!(
-        read_state_value(&disk, a.root, &supply_key)? == Some(supply),
+        read_state_value(&disk, a.root, &supply_key)? == Some(supply.clone()),
         "incorrect H1"
     );
     use crate::native_pipeline::{
@@ -457,12 +471,20 @@ fn signed_pair(prove_pair: bool) -> Result<()> {
         private_nov_k13,
         uca_spend::{AssetSpendAuthorityV3, AssetSpendIntentV3},
     };
+    // Separate arithmetic profile. Never rescale or replace a received transaction.
+    let (amount, fee_atoms, ceiling) = if rep4 {
+        let unit = novovm_protocol::native_economics::NOV_ATOMS_PER_NOV;
+        (100 * unit, unit, unit)
+    } else {
+        (60, 1, 10)
+    };
+    let debit = amount + fee_atoms;
     let fee = PrivateNovFeePolicyV1 {
         vault: a.domain.treasury_binding,
         rate_bps: 100,
         round_up: true,
         minimum: 1,
-        maximum: 10,
+        maximum: ceiling,
     };
     let pins = ReviewPins {
         block: [6; 32],
@@ -471,15 +493,16 @@ fn signed_pair(prove_pair: bool) -> Result<()> {
     };
     let worker = s.generate_keypair()?;
     let controllers = [&wallet, &treasury];
+    let mut reviewed = None;
     for i in 0..2 {
         let other = 1 - i;
         let key = controllers[i];
         let ephemeral = s.generate_keypair()?;
         let null_key = views[i].nullifier_key(chain, &pin, &owners[i])?;
         let out = [
-            prepare(other, controllers[other], 60)?,
-            prepare(i, key, GENESIS_ALLOCATION_ATOMS - 61)?,
-            prepare(1, &treasury, 1)?,
+            prepare(other, controllers[other], amount)?,
+            prepare(i, key, GENESIS_ALLOCATION_ATOMS - debit)?,
+            prepare(1, &treasury, fee_atoms)?,
         ];
         let pubin = PrivateNovPublicInputsV1 {
             chain_id: chain,
@@ -534,8 +557,8 @@ fn signed_pair(prove_pair: bool) -> Result<()> {
             payer: owners[i].as_bytes().to_vec(),
             recipient: owners[other].as_bytes().to_vec(),
             asset: NATIVE_NOV_ASSET,
-            amount: 60,
-            max_fee: 1,
+            amount,
+            max_fee: fee_atoms,
             nonce: 1,
             not_before_height: 2,
             expires_at_height: 3,
@@ -571,7 +594,7 @@ fn signed_pair(prove_pair: bool) -> Result<()> {
             fee_outputs: &[PrivateNovFeeOutputV1 {
                 index: 2,
                 recipient: &owners[1],
-                amount: 1,
+                amount: fee_atoms,
             }],
         };
         let msg = zeroize::Zeroizing::new(pubin.checked_private_signing_bytes(&intent, &witness)?);
@@ -723,9 +746,18 @@ fn signed_pair(prove_pair: bool) -> Result<()> {
                 7 => changed.outputs[0].note_commitment[0] ^= 1,
                 _ => unreachable!(),
             }
-            assert!(a.review_initial_spend(
-                &s, &pins, &Request { public: &changed, ..req }
-            ).is_err(), "accepted modified statement {variant}");
+            assert!(
+                a.review_initial_spend(
+                    &s,
+                    &pins,
+                    &Request {
+                        public: &changed,
+                        ..req
+                    }
+                )
+                .is_err(),
+                "accepted modified statement {variant}"
+            );
         }
         for variant in 0..5 {
             let mut changed = intent.clone();
@@ -737,16 +769,357 @@ fn signed_pair(prove_pair: bool) -> Result<()> {
                 4 => changed.recipient[0] ^= 1,
                 _ => unreachable!(),
             }
-            assert!(a.review_initial_spend(
-                &s, &pins, &Request { intent: &changed, ..req }
-            ).is_err(), "accepted modified signed intent {variant}");
+            assert!(
+                a.review_initial_spend(
+                    &s,
+                    &pins,
+                    &Request {
+                        intent: &changed,
+                        ..req
+                    }
+                )
+                .is_err(),
+                "accepted modified signed intent {variant}"
+            );
         }
         assert_eq!(a.root, h.proposed_root);
         assert!(a.reviewed.is_empty());
         a.review_initial_spend(&s, &pins, &req)?;
         assert!(a.review_initial_spend(&s, &pins, &req).is_err());
         assert_eq!(a.root, h.proposed_root);
+        if rep4 {
+            rep4_candidate::check(
+                &pubin,
+                &witness,
+                &intent,
+                &statement,
+                &auth,
+                &sig,
+                &expected[0],
+                GENESIS_ALLOCATION_ATOMS,
+            )?;
+        }
+        reviewed = Some((pubin, out, intent));
     }
+
+    // Use the actual local review and H1 RocksDB prefix. No consensus API,
+    // independent MPC admission, publication or finality is available here.
+    use super::super::{
+        check_private_nov_parent, payment_changes, read_private_nov_input_paths, reserve_payment,
+        verify_private_nov_persisted_writes,
+    };
+    use crate::native_pipeline::{
+        business::nov_privacy::note_state::{payment_program_id, payment_receipt_codec},
+        execution::plan::BatchContext,
+        state::tree::stage_state_update,
+    };
+    use novovm_protocol::private_nov::{self, independent::Parent};
+    use std::sync::{Barrier, Mutex};
+
+    let (payment, outputs, intent) = reviewed.context("missing authenticated H0 spend")?;
+    let local_context = |public: &private_nov::PrivateNovPublicInputsV1| BatchContext {
+        chain_id: chain,
+        genesis_config_commitment: pin,
+        protocol_commitment: phone_recovery_genesis_protocol_commitment(),
+        business_program: payment_program_id(),
+        semantic_version: 1,
+        effect_contract: pins.contract,
+        parent_block_hash: public.anchor_block_hash,
+        parent_height: public.anchor_height,
+        parent_state_root: public.anchor_state_root,
+        parent_receipt_root: empty_root(),
+        parent_state_version: public.anchor_height,
+        receipt_codec: payment_receipt_codec(),
+        height: public.anchor_height + 1,
+        slot: public.anchor_height + 1,
+        timestamp_unix_ms: 1,
+    };
+    let candidate = |tree: &Disk, public: &private_nov::PrivateNovPublicInputsV1| {
+        let parent: NodeHash = tree
+            .0
+            .get(b"candidate-root")?
+            .context("missing candidate head")?
+            .as_slice()
+            .try_into()?;
+        ensure!(parent == public.anchor_state_root, "stale candidate");
+        check_private_nov_parent(tree, parent, public)?;
+        let keys = reserve_payment(&local_context(public), public, &mut BTreeSet::new(), 4)?;
+        let writes = payment_changes(keys, public)?;
+        stage_state_update(tree, parent, &writes)
+    };
+    // Ciphertexts are normally carried by the transaction body. Keep a
+    // test-only archive of these bytes, never a second spendable index.
+    let archive_key = |digest: &[u8; 32]| [b"candidate-body/".as_slice(), digest].concat();
+    let load_body = |tree: &Disk, public: &PrivateNovPublicInputsV1| -> Result<Vec<Vec<u8>>> {
+        public
+            .outputs
+            .iter()
+            .map(|o| {
+                let bytes = tree
+                    .0
+                    .get(archive_key(&o.recovery_ciphertext_digest))?
+                    .context("missing body")?;
+                ensure!(
+                    recovery_digest(&bytes) == o.recovery_ciphertext_digest,
+                    "invalid body"
+                );
+                Ok(bytes)
+            })
+            .collect()
+    };
+    let store = |tree: &Disk,
+                 public: &private_nov::PrivateNovPublicInputsV1,
+                 body: &[&[u8]],
+                 abort: bool|
+     -> Result<NodeHash> {
+        let update = candidate(tree, public)?;
+        let mut batch = rocksdb::WriteBatch::default();
+        for (key, value) in update.nodes() {
+            batch.put(key, value);
+        }
+        ensure!(
+            body.len() == public.outputs.len(),
+            "missing recovery ciphertext"
+        );
+        for (o, bytes) in public.outputs.iter().zip(body) {
+            ensure!(
+                recovery_digest(bytes) == o.recovery_ciphertext_digest,
+                "wrong ciphertext"
+            );
+            batch.put(archive_key(&o.recovery_ciphertext_digest), *bytes);
+        }
+        batch.put(b"candidate-root", update.root());
+        ensure!(!abort, "precommit abort");
+        let mut opts = rocksdb::WriteOptions::default();
+        opts.set_sync(true);
+        tree.0.write_opt(batch, &opts)?;
+        Ok(update.root())
+    };
+    let body = outputs.each_ref().map(|n| n.recovery_ciphertext.as_slice());
+    let first_root = candidate(&disk, &payment)?.root();
+    drop(disk);
+    disk = Disk(rocksdb::DB::open_default(&dir)?);
+    assert_eq!(
+        store(&disk, &payment, &body, true).unwrap_err().to_string(),
+        "precommit abort"
+    );
+    assert_eq!(disk.0.get(b"candidate-root")?.unwrap(), h.proposed_root);
+    let mut swapped = body;
+    swapped.swap(0, 2);
+    assert_eq!(
+        store(&disk, &payment, &swapped, false)
+            .unwrap_err()
+            .to_string(),
+        "wrong ciphertext"
+    );
+    for o in &payment.outputs {
+        assert!(disk
+            .0
+            .get(archive_key(&o.recovery_ciphertext_digest))?
+            .is_none());
+    }
+    assert!(disk.0.get(first_root)?.is_none());
+    check_private_nov_parent(&disk, h.proposed_root, &payment)?;
+    // Race two submissions through one writer, as required for a single
+    // process owner. This is not a distributed consensus race.
+    let writer = Mutex::new(disk);
+    let start = Barrier::new(2);
+    let submit = || {
+        start.wait();
+        store(&writer.lock().unwrap(), &payment, &body, false)
+    };
+    let results = std::thread::scope(|scope| {
+        let rival = scope.spawn(submit);
+        [submit(), rival.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results.iter().find_map(|r| r.as_ref().ok()),
+        Some(&first_root)
+    );
+    assert_eq!(
+        results
+            .iter()
+            .find_map(|r| r.as_ref().err())
+            .unwrap()
+            .to_string(),
+        "stale candidate"
+    );
+    drop(writer);
+    drop(outputs);
+    disk = Disk(rocksdb::DB::open_default(&dir)?);
+    verify_private_nov_persisted_writes(&disk, first_root, &payment)?;
+    assert!(check_private_nov_parent(&disk, first_root, &payment).is_err());
+    assert_eq!(
+        read_state_value(&disk, first_root, &supply_key)?,
+        Some(supply.clone())
+    );
+    let mut recovered = Vec::new();
+    let archived = load_body(&disk, &payment)?;
+    for ((o, bytes), who) in payment.outputs.iter().zip(&archived).zip([1, 0, 1]) {
+        recovered.push(recover_private_note(
+            chain,
+            &pin,
+            &owners[who],
+            &views[who],
+            o,
+            bytes,
+        )?);
+    }
+    assert_eq!(
+        recovered.iter().map(|n| n.amount).collect::<Vec<_>>(),
+        vec![amount, GENESIS_ALLOCATION_ATOMS - debit, fee_atoms]
+    );
+    let change = &recovered[1];
+    let null_key = views[0].nullifier_key(chain, &pin, &owners[0])?;
+    let next = [
+        prepare(1, &treasury, amount)?,
+        prepare(
+            0,
+            &wallet,
+            change
+                .amount
+                .checked_sub(debit)
+                .context("change underflow")?,
+        )?,
+        prepare(1, &treasury, fee_atoms)?,
+    ];
+    let second = private_nov::PrivateNovPublicInputsV1 {
+        anchor_height: 2,
+        anchor_block_hash: payment.digest()?,
+        anchor_state_root: first_root,
+        nullifiers: vec![private_nov::private_nov_note_nullifier_v1(
+            chain,
+            &pin,
+            &payment.outputs[1],
+            &null_key,
+        )],
+        outputs: next.iter().map(|n| n.output).collect(),
+        ..payment.clone()
+    };
+    let mut next_intent = intent.clone();
+    next_intent.nonce += 1;
+    next_intent.not_before_height += 1;
+    next_intent.expires_at_height += 1;
+    let next_witness = private_nov::PrivateNovPaymentWitnessV1 {
+        consumed: &[private_nov::PrivateNovNoteWitnessV1 {
+            opening: change,
+            output: payment.outputs[1],
+            recovery_ciphertext: &archived[1],
+        }],
+        input_nullifier_keys: &[&null_key],
+        produced: &next.each_ref().map(|n| n.witness()),
+        recipient_index: 0,
+        fee_outputs: &[private_nov::PrivateNovFeeOutputV1 {
+            index: 2,
+            recipient: &owners[1],
+            amount: fee_atoms,
+        }],
+    };
+    let paths = read_private_nov_input_paths(&disk, &second, next_witness.consumed)?;
+    ensure!(
+        paths.len() == 1 && !paths[0].is_empty(),
+        "missing authenticated change path"
+    );
+    let payer = Account::try_from(next_intent.payer.as_slice()).map_err(anyhow::Error::msg)?;
+    let current = read_account_authority_with(chain, &pin, &payer, |k| {
+        read_state_value(&disk, first_root, k)
+    })?;
+    ensure!(
+        current == a.founder_controller && current.active,
+        "changed controller"
+    );
+    let parent = Parent {
+        chain_id: chain,
+        genesis: pin,
+        height: 2,
+        block_hash: payment.digest()?,
+        root: first_root,
+        effect_contract: pins.contract,
+        controller_account: next_intent.payer.as_slice().try_into()?,
+        active_controller: Some((current.management_key_ref, current.current_spend_epoch)),
+        fee: &fee,
+    };
+    let one_time = s.generate_keypair()?;
+    let (statement, msg) = parent.review_statement::<anyhow::Error, _>(
+        &second,
+        &next_intent,
+        &next_witness,
+        &one_time.public_key,
+        zeroize::Zeroizing::new,
+        |root, k| read_state_value(&disk, *root, k),
+    )?;
+    let auth = sign(&wallet, &msg, private_nov::PRIVATE_NOV_SPEND_CONTEXT_V1)?;
+    let signature = sign(&one_time, &statement, private_nov_k13::SPEND_CONTEXT)?;
+    s.verify(
+        &wallet.public_key,
+        &msg,
+        private_nov::PRIVATE_NOV_SPEND_CONTEXT_V1,
+        &auth,
+    )?;
+    s.verify(
+        &one_time.public_key,
+        &statement,
+        private_nov_k13::SPEND_CONTEXT,
+        &signature,
+    )?;
+    if rep4 {
+        rep4_candidate::check(
+            &second,
+            &next_witness,
+            &next_intent,
+            &statement,
+            &auth,
+            &signature,
+            &payment.outputs[1],
+            change.amount,
+        )?;
+    }
+    let last = store(
+        &disk,
+        &second,
+        &next.each_ref().map(|n| n.recovery_ciphertext.as_slice()),
+        false,
+    )?;
+    drop(next);
+    drop(disk);
+    let disk = Disk(rocksdb::DB::open_for_read_only(
+        &rocksdb::Options::default(),
+        &dir,
+        false,
+    )?);
+    ensure!(
+        disk.0.get(b"candidate-root")?.unwrap() == last,
+        "wrong reopened payment root"
+    );
+    for item in [&payment, &second] {
+        verify_private_nov_persisted_writes(&disk, last, item)?;
+        assert_eq!(
+            check_private_nov_parent(&disk, last, item)
+                .unwrap_err()
+                .to_string(),
+            "private NOV identifier already spent"
+        );
+        let archived = load_body(&disk, item)?;
+        let spent = if item.anchor_height == 1 {
+            debit
+        } else {
+            debit * 2
+        };
+        for (((o, bytes), who), expected_amount) in item
+            .outputs
+            .iter()
+            .zip(archived)
+            .zip([1, 0, 1])
+            .zip([amount, GENESIS_ALLOCATION_ATOMS - spent, fee_atoms])
+        {
+            assert_eq!(
+                recover_private_note(chain, &pin, &owners[who], &views[who], o, &bytes)?.amount,
+                expected_amount
+            );
+        }
+    }
+    assert_eq!(read_state_value(&disk, last, &supply_key)?, Some(supply));
     drop(disk);
     rocksdb::DB::destroy(&rocksdb::Options::default(), &dir)?;
     Ok(())

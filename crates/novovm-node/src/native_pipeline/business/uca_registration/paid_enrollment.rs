@@ -42,9 +42,54 @@ pub struct ReceivingRecord {
 pub(crate) struct PaidEnrollment {
     pub(super) treasury: AccountId,
     pub(super) binding: EnrollmentAccountIntent,
+    sponsor: Option<novovm_protocol::native_economics::EnrollmentSponsorIntent>,
 }
 
 impl PaidEnrollment {
+    /// Local protected review only. A matching sponsor is not a debit or
+    /// admission. Consensus must authenticate the prefix, bind both intents
+    /// to one MPC decision and atomically consume the note and enrollment.
+    pub(crate) fn check_private_sponsor(
+        &self,
+        expected_treasury: AccountId,
+        nonfounder_count: u64,
+        height: u64,
+        intent: &novovm_protocol::uca_spend::AssetSpendIntentV3,
+    ) -> Result<()> {
+        use novovm_protocol::{
+            native_economics::{enrollment_amounts, EnrollmentFeeSource},
+            uca_spend::{AssetSpendAuthorityV3, NATIVE_NOV_ASSET},
+        };
+        let sponsor = self.sponsor.as_ref().ok_or_else(|| anyhow::anyhow!("missing sponsor"))?;
+        let cost = enrollment_amounts(nonfounder_count, EnrollmentFeeSource::Sponsor)?;
+        intent.validate()?;
+        ensure!(
+            self.binding.founder_asset_account.is_none()
+                && matches!(sponsor.payer, AccountId::Bytes32(_))
+                && matches!(expected_treasury, AccountId::Bytes32(_))
+                && self.treasury == expected_treasury
+                && self.binding.receiving_account()? != expected_treasury
+                && sponsor.payer != expected_treasury
+                && intent.chain_id == self.binding.chain_id
+                && intent.genesis == self.binding.genesis
+                && intent.authority == AssetSpendAuthorityV3::Controller
+                && intent.payer == sponsor.payer.as_bytes()
+                && intent.spend_key_ref == sponsor.payer_key_ref
+                && intent.authorization_epoch == sponsor.authorization_epoch
+                && intent.nonce == sponsor.nonce
+                && (intent.not_before_height..intent.expires_at_height).contains(&height)
+                && intent.authority_update.is_none()
+                && intent.recipient_creation.is_none()
+                && intent.asset == NATIVE_NOV_ASSET
+                && intent.recipient == expected_treasury.as_bytes()
+                && cost.total_issuance_atoms == 0 && cost.recipient_atoms == 0
+                && intent.amount == cost.sponsor_debit_atoms
+                && intent.amount == cost.treasury_atoms,
+            "private sponsor intent does not match approved enrollment"
+        );
+        Ok(())
+    }
+
     pub(crate) fn verify(
         owner: &AoemExecFacade,
         signed: SignedEconomicEnrollmentV1,
@@ -60,7 +105,7 @@ impl PaidEnrollment {
                 public_key: &sponsor.public_key,
                 signature: &sponsor.signature,
             });
-        owner.verify_enrollment_economics(
+        let verified = owner.verify_enrollment_economics(
             intent.chain_id,
             intent.genesis,
             first.intent_digest(),
@@ -73,6 +118,7 @@ impl PaidEnrollment {
             sponsor,
         )?;
         Ok(Self {
+            sponsor: verified.sponsor(),
             treasury: signed.treasury_account,
             binding,
         })

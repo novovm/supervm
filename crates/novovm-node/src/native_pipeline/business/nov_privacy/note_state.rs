@@ -356,6 +356,19 @@ pub fn check_private_nov_batch_parent(
     )?)
 }
 
+// Shared by the native plan and the isolated storage qualification.
+// Callers must reserve the exact keys first. This is not an admission token.
+fn payment_changes(
+    keys: Vec<Vec<u8>>,
+    payment: &PrivateNovPublicInputsV1,
+) -> Result<Vec<StateChange>> {
+    ensure!(keys.len() == payment.nullifiers.len() + payment.outputs.len(),
+        "incomplete private payment write set");
+    Ok(keys.into_iter().zip(private_nov_state_values(payment))
+        .map(|(key, value)| StateChange::Put { key, value })
+        .collect())
+}
+
 /// Ordered state writes for the public half of private payments. Plans are
 /// prepared before spending GPU resources on proofs. They certify neither the
 /// wallet's authorization nor the derivation of its nullifiers.
@@ -403,10 +416,7 @@ impl PrivateNovBatchStatePlan {
                 inputs: payment.nullifiers.len(),
                 outputs: payment.outputs.len(),
             });
-            let values = private_nov_state_values(payment);
-            for (key, value) in keys.into_iter().zip(values) {
-                writes.push(StateChange::Put { key, value });
-            }
+            writes.extend(payment_changes(keys, payment)?);
         }
         let declarations = writes
             .iter()
