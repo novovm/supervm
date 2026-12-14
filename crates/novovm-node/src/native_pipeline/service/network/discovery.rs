@@ -449,6 +449,51 @@ impl<'a> Discovery<'a> {
         self.publish_at = now;
         Ok(())
     }
+    // The native-only publisher emits a signed public chain-query URI, not a
+    // mailbox or Iroh service offer. In TLS-only mode the configured file can
+    // pin the directory identity, never a data route or a current UCA grant.
+    fn restore_native_pin(
+        seed: &mut Seed<'a>,
+        configured: &PeerSignedRelayRecordV1,
+        cache: &[PeerSignedRelayRecordV1],
+        pins: Pins,
+        identity: &TransportIdentity,
+        wall: u64,
+    ) -> Result<()> {
+        use novovm_network::{
+            discovery_control::native_chain_query_address,
+            product_directory::verify_relay_record_authenticity_v1,
+            product_service_lease::MAX_SERVICE_LEASE_MS,
+        };
+        ensure!(
+            seed.key.is_none() && seed.book.is_none()
+                && configured.record_id == native_locator_id_v1(pins)
+                && configured.sequence > 0
+                && configured.issued_at_ms <= wall
+                && configured.expires_at_ms.checked_sub(configured.issued_at_ms)
+                    .is_some_and(|ttl| (1..=MAX_SERVICE_LEASE_MS).contains(&ttl))
+                && native_chain_query_address(configured)?.is_some(),
+            "invalid native directory pin"
+        );
+        verify_relay_record_authenticity_v1(configured, identity)?;
+        if let Some(saved) = cache.iter().find(|r| {
+            r.relay_public_key == configured.relay_public_key && r.sequence >= configured.sequence
+        }) {
+            ensure!(
+                saved.sequence != configured.sequence || saved == configured,
+                "conflicting signed bootstrap checkpoint"
+            );
+            if saved.sequence > configured.sequence {
+                // Preserve the existing Iroh checkpoint checks across a mode
+                // change. Never adopt its address or promote a cache-only pin.
+                let mut previous = Seed::new(PathBuf::new(), Instant::now(), 0);
+                Self::update_seed(&mut previous, saved, pins, identity, wall)?;
+            }
+        }
+        seed.key = Some(configured.relay_public_key.clone());
+        Ok(())
+    }
+
     fn restore_seed(
         seed: &mut Seed<'a>,
         configured: &PeerSignedRelayRecordV1,
@@ -589,7 +634,7 @@ impl<'a> Discovery<'a> {
             let dial_due = self.scope.is_some() && self.local.is_some();
             if !dial_due {
                 seed.next = now + Duration::from_secs(10);
-                if seed.book.is_some() {
+                if seed.key.is_some() {
                     continue;
                 }
             }
@@ -597,10 +642,20 @@ impl<'a> Discovery<'a> {
                 if seed.book.is_some() {
                     // A stale configured record cannot roll back a signed update.
                     let _ = Self::update_seed(seed, &record, self.pins, &self.identity, wall);
-                } else if let Err(error) = Self::restore_seed(
-                    seed, &record, &self.cached, self.pins, &self.identity, wall,
-                ) {
-                    self.failures.record("discovery_checkpoint", None, &error);
+                } else {
+                    let restore = if self.scope.is_none() && record.endpoints.iter().any(|e|
+                        e.transport == novovm_network::product_directory::RelayTransportV1::Udp)
+                        && matches!(novovm_network::discovery_control::native_chain_query_address(&record), Ok(Some(_)))
+                    {
+                        Self::restore_native_pin
+                    } else {
+                        Self::restore_seed
+                    };
+                    if let Err(error) = restore(
+                        seed, &record, &self.cached, self.pins, &self.identity, wall,
+                    ) {
+                        self.failures.record("discovery_checkpoint", None, &error);
+                    }
                 }
             }
         }
@@ -1647,6 +1702,36 @@ mod tests {
         assert_eq!(first.next_lookups(&keys), keys[28..]);
         assert_eq!(first.next_lookups(&keys), keys[..28]);
         assert_eq!(second.next_lookups(&keys), keys[..28]);
+    }
+
+    #[test]
+    fn native_bootstrap_pins_only_the_authenticated_directory() -> Result<()> {
+        let (_, keys, domain, _) = separated_material()?;
+        let pins = (domain.chain_id, domain.genesis, domain.protocol);
+        let now = wall_ms()?;
+        let record = sign_relay_record_v1(
+            &keys[0], native_locator_id_v1(pins),
+            vec![novovm_network::discovery_control::native_only_query_endpoint(
+                "12.1.1.8:41050".parse()?,
+            )?],
+            now, now + 120_000, 4,
+        )?;
+        let empty = || Seed::new(PathBuf::new(), Instant::now(), 0);
+        let mut seed = empty();
+        Discovery::restore_native_pin(&mut seed, &record, &[], pins, &keys[1], now + 120_001)?;
+        ensure!(seed.key.as_deref() == Some(keys[0].public_key()));
+        ensure!(seed.dial_candidate(now + 120_001)?.is_none() && seed.book.is_none());
+        let mut wrong = record.clone();
+        wrong.signature[0] ^= 1;
+        let mut invalid = empty();
+        ensure!(Discovery::restore_native_pin(&mut invalid, &wrong, &[], pins, &keys[1], now).is_err());
+        ensure!(Discovery::restore_native_pin(&mut invalid, &record, &[wrong], pins, &keys[1], now).is_err());
+        ensure!(Discovery::restore_native_pin(&mut invalid, &record, &[], pins, &keys[1], now - 1).is_err());
+        ensure!(Discovery::restore_native_pin(
+            &mut invalid, &record, &[], (pins.0 + 1, pins.1, pins.2), &keys[1], now
+        ).is_err());
+        ensure!(invalid.key.is_none());
+        Ok(())
     }
 
     #[test]
