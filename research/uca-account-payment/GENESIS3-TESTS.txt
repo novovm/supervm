@@ -777,3 +777,69 @@ isolated Rep4 height=2 case=wrong-input accept=false four matching results, wall
 isolated Rep4 height=2 case=wrong-approval accept=false four matching results, wall_ms=856
 isolated Rep4 height=2 case=valid accept=true four matching results, wall_ms=910
 test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 1978 filtered out; finished in 30.37s
+
+2026-12-15 main a77faddd + a5c898c4 | Windows node lib | features iroh-transport,novovm-exec/k13-uca32
+No genesis-pair-qualification. 26 includes the 4 targeted checks. No joint sponsor MPC result or release.
+target/runtime-rebuild/debug/build/novovm-node/bf55c1591b914be8/out/novovm_node-bf55c1591b914be8.exe
+SHA256 5D91F1EC9AE4844BA68564242D75849B68B815FD51978F02FE262426FAD59A94
+native-transport-mldsa65-20261103/windows/aoem_ffi.dll SHA256 1B764A36C1F782425237D40446D4EA827F56A66FB341B870855D84C15ACDCE50
+uca-main-suite-d90c846e18c44e4bb9a708d4fc2f535c.log
+test native_pipeline::business::nov_privacy::note_state::private_allocations::tests::envelope_shape_is_mandatory_for_both_slots ... ok
+test native_pipeline::business::nov_privacy::note_state::private_economy::tests::source_record_omits_plaintext_role_rank_and_shared_statement ... ok
+test native_pipeline::business::nov_privacy::note_state::private_allocations::tests::opening_must_match_native_economic_roles_and_reward_split ... ok
+test native_pipeline::business::nov_privacy::note_state::private_allocations::tests::contribution_opening_requires_exact_output_and_current_parent_authority ... ok
+test native_pipeline::business::nov_privacy::note_state::private_economy::tests::settlement_cursor_enforces_supply_and_allowance ... ok
+test native_pipeline::business::nov_privacy::note_state::private_economy::tests::issuance_boundaries_and_no_free_sponsor ... ok
+test native_pipeline::business::nov_privacy::note_state::private_economy::tests::same_batch_and_persisted_nullifier_rejected ... ok
+test native_pipeline::business::nov_privacy::note_state::tests::genesis3_payment_profile_requires_three_uca32_roles ... ok
+test native_pipeline::business::nov_privacy::note_state::tests::wallet_paths_rebuild_the_state_tree_leaf_first ... ok
+test native_pipeline::business::nov_privacy::note_state::private_economy::tests::proposed_membership_requires_the_exact_native_note_and_body ... ok
+test native_pipeline::business::nov_privacy::note_state::private_economy::tests::genesis3_issuance_rejects_mixed_parent_and_writes ... ok
+test native_pipeline::business::nov_privacy::note_state::private_economy::tests::preview_recovery_rejects_relabelled_or_damaged_material ... ok
+test native_pipeline::business::nov_privacy::note_state::private_economy::tests::issued_note_and_body_without_matching_native_slot_are_rejected ... ok
+test native_pipeline::business::nov_privacy::note_state::private_economy::tests::proposed_controllers_and_issued_notes_share_one_immutable_prefix ... ok
+test native_pipeline::business::nov_transfer_batch::body_tests::private_policy_mismatch_and_foreign_asset_wire_cannot_bind ... ok
+test native_pipeline::business::nov_transfer_batch::body_tests::private_compiler_owns_original_contract_and_proof_bytes_and_is_send ... ok
+test native_pipeline::business::nov_transfer_batch::body_tests::plan_budget_boundaries_match_canonical_constructor_without_relaxation ... ok
+test native_pipeline::business::nov_privacy::note_state::private_economy::tests::atomic_genesis_founder_reward_and_reopen ... ok
+test native_pipeline::business::nov_transfer_batch::body_tests::private_parent_is_fixed_and_remaining_context_changes_commitment ... ok
+test native_pipeline::business::nov_privacy::note_state::private_economy::tests::contribution_replay_and_supply_share_one_root ... ok
+test native_pipeline::business::nov_privacy::note_state::private_allocations::tests::aoem_mldsa65_contribution_recipient ... ok
+test native_pipeline::business::uca_registration::paid_enrollment::tests::historical_uca_proof_preserves_signatures_without_live_admission ... ok
+test native_pipeline::business::nov_privacy::note_state::private_economy::tests::issued_recovery_strictly_requires_same_root_parts_and_digest ... ok
+test native_pipeline::business::uca_registration::paid_enrollment::tests::private_sponsor_and_voucher_require_matching_uca_payment ... ok
+test native_pipeline::business::nov_privacy::note_state::private_economy::tests::reopen_native_tree_rejects_spent_identifier ... ok
+test native_pipeline::business::nov_privacy::note_state::private_allocations::genesis3_tests::genesis3_signed_pair_and_founder ... ok
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 1989 filtered out; finished in 0.37s
+uca-main-previous-a9aeafce557e4f3b8d515b6cd5f925cf.log
+test native_pipeline::business::nov_transfer_batch::body_tests::each_parent_requires_new_exact_capture_and_nonce_is_not_preapproved ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::body_bind_and_compatibility_compile_match_original_plan_and_complete_effects ... FAILED
+test native_pipeline::business::uca_registration::paid_enrollment::tests::funded_sponsor_and_scanned_voucher_debit_once_after_reward_cutoff ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::native_apfl_views_match_raw_execution_failures_fees_nonce_and_proof_input ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::native_body_capture_matches_original_compiler_for_each_exact_parent ... FAILED
+test native_pipeline::service::config::tests::real_resident_startup_reopen_preserves_genesis_and_refuses_recreate ... FAILED
+test native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_mldsa_controller_cpu_atomic_effects ... FAILED
+test native_pipeline::business::nov_transfer_batch::uca_effects_tests::actual_mldsa_capture_uca_cpu_atomic_effects ... FAILED
+test native_pipeline::service::config::uca_startup_tests::actual_uca_startup_protected_windows_keys_and_cold_reopen ... FAILED
+test native_pipeline::service::config::uca_startup_tests::actual_uca_startup_three_pins_reopen_and_legacy_asset_rejection ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::resident_integer_matches_cpu_complete_effects_and_global_fee_dependency_repair ... FAILED
+test native_pipeline::business::nov_transfer_batch::uca_effects_tests::actual_mldsa_capture_uca_cpu_integer_atomic_effect_equivalence ... FAILED
+test native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_proportional_controller_fee_cpu_integer_and_replay ... FAILED
+test native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_mldsa_controller_cpu_integer_atomic_effect_equivalence ... FAILED
+test native_pipeline::business::nov_transfer_batch::body_tests::resident_complete_plan_windows_diagnostics_and_capacity_edges ... FAILED
+called `Result::unwrap()` on an `Err` value: direct NOV transfers retired; require a private payment
+called `Result::unwrap()` on an `Err` value: retired NOV transfer program or receipt codec
+unexpected error direct NOV enrollment retired; require private allocation evidence
+Error: direct NOV transfers retired; require a private payment
+Error: retired NOV transfer program or receipt codec
+Error: direct NOV genesis retired; manifest approval cannot issue notes
+Error: retired NOV ledger cannot be used in a batch plan
+Error: retired NOV ledger cannot be used in a batch plan
+Error: direct NOV genesis retired; manifest approval cannot issue notes
+Error: direct NOV genesis retired; manifest approval cannot issue notes
+Error: direct NOV transfers retired; require a private payment
+Error: retired NOV ledger cannot be used in a batch plan
+Error: retired NOV ledger cannot be used in a batch plan
+Error: retired NOV ledger cannot be used in a batch plan
+Error: direct NOV transfers retired; require a private payment
+test result: FAILED. 0 passed; 15 failed; 0 ignored; 0 measured; 2000 filtered out; finished in 0.98s
