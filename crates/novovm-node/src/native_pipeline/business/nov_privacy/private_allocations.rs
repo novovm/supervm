@@ -238,6 +238,11 @@ fn check_envelope(item: &IssueOutput) -> Result<()> {
 }
 
 impl AllocationReview {
+    #[cfg(test)]
+    pub(crate) fn candidate_read(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        read_state_value(&self.nodes, self.root, key)
+    }
+
     pub fn start(
         manifest: &UcaGenesisManifestV2,
         version: u32,

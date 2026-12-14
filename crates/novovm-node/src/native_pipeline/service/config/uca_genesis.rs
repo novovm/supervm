@@ -874,6 +874,27 @@ pub(crate) mod tests {
         protocol_commitment, GenesisAllocation, GenesisValidator,
     };
 
+    pub(crate) fn private_manifest(
+        identity: &[u8],
+        wallet: &[u8],
+    ) -> Result<UcaGenesisManifestV2> {
+        let config = super::super::tests::genesis();
+        EconomicGenesisInputsV1 {
+            chain_id: config.chain_id,
+            validator_epoch: config.validator_epoch,
+            timestamp_unix_ms: config.timestamp_unix_ms,
+            founder_transport_public_key: config.validators[0].transport_public_key.clone(),
+            validators: config.validators,
+            policy: config.policy,
+            founder_identity_public_key: identity.to_vec(),
+            founder_receiving_account_hex: "01".repeat(32),
+            founder_receiving_public_key: wallet.to_vec(),
+            founder_asset_recovery_public_key: None,
+            treasury_account_hex: "02".repeat(32),
+        }
+        .assemble()
+    }
+
     pub(crate) fn manifest() -> UcaGenesisManifestV2 {
         let accounts = (1u8..=2)
             .map(|i| {
@@ -1005,11 +1026,25 @@ pub(crate) mod tests {
     #[ignore = "requires trusted NOVOVM_AOEM_TEST_LIBRARY and isolated genesis verification"]
     fn economic_genesis_authenticates_the_only_founder_without_activating_a_uca() -> Result<()> {
         use crate::native_pipeline::{
-            business::uca_identity::IdentityAccessV1,
+            business::{
+                nov_privacy::note_state::{
+                    private_allocations::{AllocationReview, LocallyOpenedIssue},
+                    private_economy::IssueOutput,
+                },
+                uca_identity::IdentityAccessV1,
+            },
             service::config::test_asset_genesis::approve_manifest,
-            state::tree::{read_state_value, StateNodeReader},
         };
-        use novovm_protocol::native_economics::GENESIS_ALLOCATION_ATOMS;
+        use novovm_exec::pq_signature::MldsaKeyPair;
+        use novovm_protocol::{
+            native_economics::{GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS},
+            native_query::AccountId,
+            private_nov::{NovViewingKeyClaimV2, NOV_VIEWING_KEY_CONTEXT_V2},
+        };
+        use novovm_wallet::{
+            prepare_private_note, ExpectedNovRecipientAuthority, NovNoteViewingKeyV1,
+            SignedNovViewingKey,
+        };
 
         let library = std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY")
             .context("explicit trusted AOEM library required")?;
@@ -1020,26 +1055,8 @@ pub(crate) mod tests {
         let signer = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
         let identity = signer.generate_keypair()?;
         let wallet = signer.generate_keypair()?;
-        let identity_ref =
-            derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &identity.public_key);
-        let mut launch = manifest();
-        launch.genesis.protocol_commitment = phone_recovery_genesis_protocol_commitment();
-        launch.identities[0].founder_transport_public_key =
-            Some(launch.genesis.validators[0].transport_public_key.clone());
-        launch.genesis.allocations[0].amount = GENESIS_ALLOCATION_ATOMS.to_string();
-        launch.genesis.allocations.push(GenesisAllocation {
-            account_hex: "02".repeat(20),
-            amount: GENESIS_ALLOCATION_ATOMS.to_string(),
-        });
-        launch.identities.truncate(1);
-        launch.identities[0].uca_id = registration_identity_from_key_ref(&identity_ref);
-        launch.identities[0].identity_public_key = identity.public_key.clone();
-        launch.accounts.truncate(1);
-        launch.accounts[0].uca_id = launch.identities[0].uca_id.clone();
-        launch.accounts[0].management_public_key = wallet.public_key.clone();
-        launch.accounts[0].recovery_public_key = None;
-        launch.accounts[0].grants.clear();
-
+        let treasury = signer.generate_keypair()?;
+        let launch = private_manifest(&identity.public_key, &wallet.public_key)?;
         let approvals = approve_manifest(
             &runtime,
             &launch,
@@ -1055,31 +1072,72 @@ pub(crate) mod tests {
             ],
         )?;
         let domain = launch.signing_domain()?;
-        let verified = launch.compile(&runtime, domain, &approvals)?;
-        struct InitialNodes<'a>(&'a BTreeMap<NodeHash, Vec<u8>>);
-        impl StateNodeReader for InitialNodes<'_> {
-            fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
-                Ok(self.0.get(hash).cloned())
-            }
-        }
-        let reader = InitialNodes(verified.state().nodes());
-        let read = |key: &[u8]| read_state_value(&reader, verified.state().root(), key);
-        let raw_founder =
-            read(GenesisFounderAuthorityV1::STATE_KEY)?.context("missing founder authority")?;
-        let authority: GenesisFounderAuthorityV14 = postcard::from_bytes(&raw_founder)?;
-        let founder = authority.founder;
-        assert_eq!(founder, launch.economic_founder_authority()?.unwrap());
-        assert_eq!(
-            authority.transport_key_sha256,
-            <[u8; 32]>::from(Sha256::digest(launch.founder_transport_public_key()?.unwrap())),
-        );
+        let chain = launch.genesis.chain_id;
+        let issue = |account: AccountId, key: &MldsaKeyPair| -> Result<LocallyOpenedIssue> {
+            let view = NovNoteViewingKeyV1::generate()?;
+            let claim = NovViewingKeyClaimV2 {
+                chain_id: chain,
+                genesis: domain,
+                account,
+                authorization_epoch: 1,
+                viewing_public_key: view.public_key(),
+                nullifier_key_commitment: view.nullifier_key_commitment(chain, &domain, &account)?,
+            };
+            let signature = signer.sign(
+                &key.public_key,
+                &key.expanded_secret_key,
+                &claim.signing_bytes()?,
+                NOV_VIEWING_KEY_CONTEXT_V2,
+            )?;
+            let note = prepare_private_note(
+                &signer,
+                &ExpectedNovRecipientAuthority {
+                    chain_id: chain,
+                    genesis: &domain,
+                    account: &account,
+                    active: true,
+                    authorization_epoch: 1,
+                    management_key_ref: spend_key_ref_v1(&key.public_key)?,
+                },
+                &SignedNovViewingKey {
+                    claim: &claim,
+                    controller_public_key: &key.public_key,
+                    signature: &signature,
+                },
+                GENESIS_ALLOCATION_ATOMS,
+            )?;
+            LocallyOpenedIssue::check(
+                chain,
+                domain,
+                IssueOutput {
+                    output: note.output,
+                    recovery_ciphertext: note.recovery_ciphertext.clone(),
+                },
+                note.opening(),
+            )
+        };
+        let pair = [
+            issue(AccountId::Bytes32([1; 32]), &wallet)?,
+            issue(AccountId::Bytes32([2; 32]), &treasury)?,
+        ];
+        let (review, preview) =
+            AllocationReview::start(&launch, 2, &runtime, domain, &approvals, pair)?;
+        assert_eq!(preview.issued_atoms, INITIAL_SUPPLY_ATOMS);
+        assert_eq!(preview.recovery_count(), 2);
+        let read = |key: &[u8]| review.candidate_read(key);
+        let (founder, treasury_account) = launch.private_allocation_roles()?;
+        assert_eq!(founder.asset_key_ref, spend_key_ref_v1(&wallet.public_key)?);
+        assert_eq!(treasury_account, [2; 32]);
+        assert!(read(GenesisFounderAuthorityV1::STATE_KEY)?.is_none());
 
         let mut changed_device = launch.clone();
         changed_device.identities[0].founder_transport_public_key =
             Some(launch.genesis.validators[1].transport_public_key.clone());
         let changed_domain = changed_device.signing_domain()?;
         assert_ne!(changed_domain, domain);
-        assert!(changed_device.compile(&runtime, changed_domain, &approvals).is_err());
+        assert!(changed_device
+            .verify_allocation_approvals(2, &runtime, changed_domain, &approvals)
+            .is_err());
         changed_device.identities[0].founder_transport_public_key = None;
         assert!(changed_device.signing_domain().is_err());
         changed_device.identities[0].founder_transport_public_key = Some(wallet.public_key.clone());
@@ -1092,10 +1150,7 @@ pub(crate) mod tests {
         for allocation in &launch.genesis.allocations {
             let account = Account::try_from(decode_hex(&allocation.account_hex)?)
                 .map_err(anyhow::Error::msg)?;
-            assert_eq!(
-                read(&balance_key(&account))?.unwrap(),
-                GENESIS_ALLOCATION_ATOMS.to_le_bytes()
-            );
+            assert!(read(&balance_key(&account))?.is_none());
         }
         let mut incorrect = launch.clone();
         incorrect.genesis.allocations.swap(0, 1);

@@ -802,18 +802,18 @@ mod tests {
         }
     }
 
+    fn private_launch() -> uca_genesis::UcaGenesisManifestV2 {
+        // Encoding-only keys. Real approvals are exercised separately with AOEM.
+        uca_genesis::tests::private_manifest(&[61; 1952], &[62; 1952]).unwrap()
+    }
+
     #[test]
     fn genesis_derivation_binds_economics_validator_weights_and_protocol() {
-        let mut base = genesis();
-        base.genesis_config_commitment = base.derive_commitment().unwrap();
-        base.validate().unwrap();
+        let base = private_launch();
+        let domain = base.signing_domain().unwrap();
         let mut reordered = base.clone();
-        reordered.validators.reverse();
-        reordered.allocations.reverse();
-        assert_eq!(
-            reordered.derive_commitment().unwrap(),
-            base.genesis_config_commitment
-        );
+        reordered.genesis.validators.reverse();
+        assert_eq!(reordered.signing_domain().unwrap(), domain);
         for mutate in [
             |c: &mut GenesisConfig| c.chain_id += 1,
             |c: &mut GenesisConfig| c.validator_epoch += 1,
@@ -823,54 +823,46 @@ mod tests {
             |c: &mut GenesisConfig| c.policy.quote_ttl_ms += 1,
         ] {
             let mut changed = base.clone();
-            mutate(&mut changed);
-            assert!(changed.validate().is_err());
+            mutate(&mut changed.genesis);
+            assert_ne!(changed.signing_domain().ok(), Some(domain));
         }
         let mut old_protocol = base;
-        old_protocol.protocol_commitment = [7; 32];
-        assert!(old_protocol.derive_commitment().is_err());
+        old_protocol.genesis.protocol_commitment = [7; 32];
+        assert!(old_protocol.signing_domain().is_err());
     }
 
     #[test]
     fn economic_genesis_requires_two_equal_allocations_and_binds_their_roles() {
         use novovm_protocol::native_economics::{GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS};
 
-        let mut config = genesis();
-        config.protocol_commitment = economic_genesis_protocol_commitment();
-        config.allocations.truncate(2);
-        for allocation in &mut config.allocations {
-            allocation.amount = GENESIS_ALLOCATION_ATOMS.to_string();
-        }
-        config.genesis_config_commitment = config.derive_commitment().unwrap();
-        config.validate().unwrap();
+        let launch = private_launch();
+        let domain = launch.signing_domain().unwrap();
+        let mut swapped = launch.clone();
+        swapped.genesis.allocations.swap(0, 1);
+        assert!(swapped.signing_domain().is_err());
+        swapped.accounts[0].asset_account = vec![2; 32];
+        assert_ne!(swapped.signing_domain().unwrap(), domain);
 
-        let mut swapped = config.clone();
-        swapped.allocations.swap(0, 1);
-        assert_ne!(
-            swapped.derive_commitment().unwrap(),
-            config.genesis_config_commitment
-        );
-        assert!(swapped.validate().is_err());
-
+        let mut config = launch.genesis;
         let mut unequal = config.clone();
         unequal.allocations[0].amount = (GENESIS_ALLOCATION_ATOMS - 1).to_string();
         unequal.allocations[1].amount = (GENESIS_ALLOCATION_ATOMS + 1).to_string();
-        assert!(unequal.derive_commitment().is_err());
+        assert!(unequal.validated_allocations().is_err());
 
         let mut lump_sum = config.clone();
         lump_sum.allocations.truncate(1);
         lump_sum.allocations[0].amount = INITIAL_SUPPLY_ATOMS.to_string();
-        assert!(lump_sum.derive_commitment().is_err());
+        assert!(lump_sum.validated_allocations().is_err());
 
         config.protocol_commitment = protocol_commitment();
-        assert!(config.derive_commitment().is_err());
+        assert!(config.validated_allocations().is_err());
     }
 
     #[test]
     fn duplicate_allocations_bad_numbers_and_missing_quorum_profile_are_rejected() {
-        let mut config = genesis();
-        config.allocations.push(config.allocations[0].clone());
-        assert!(config.derive_commitment().is_err());
+        let mut config = private_launch().genesis;
+        config.allocations[1] = config.allocations[0].clone();
+        assert!(config.validated_allocations().is_err());
         for amount in [
             "0",
             "01",
@@ -878,41 +870,38 @@ mod tests {
             "1.0",
             "340282366920938463463374607431768211456",
         ] {
-            let mut config = genesis();
+            let mut config = private_launch().genesis;
             config.allocations[0].amount = amount.into();
-            assert!(config.derive_commitment().is_err());
+            assert!(config.validated_allocations().is_err());
         }
-        let mut config = genesis();
+        let mut config = private_launch().genesis;
         config.validators.pop();
-        assert!(config.derive_commitment().is_err());
-        let mut config = genesis();
+        assert!(config.validated_allocations().is_err());
+        let mut config = private_launch().genesis;
         config.validators[1] = config.validators[0].clone();
-        assert!(config.derive_commitment().is_err());
+        assert!(config.validated_allocations().is_err());
     }
 
     #[test]
     fn genesis_commits_transport_binding_and_rejects_same_key_or_partial_mapping() {
-        let mut base = genesis();
-        base.genesis_config_commitment = base.derive_commitment().unwrap();
-        let mut changed = base.clone();
-        let first = changed.validators[0].transport_public_key.clone();
-        changed.validators[0].transport_public_key =
-            changed.validators[1].transport_public_key.clone();
-        changed.validators[1].transport_public_key = first;
+        let launch = private_launch();
+        let mut changed = launch.clone();
+        let first = changed.genesis.validators[0].transport_public_key.clone();
+        changed.genesis.validators[0].transport_public_key =
+            changed.genesis.validators[1].transport_public_key.clone();
+        changed.genesis.validators[1].transport_public_key = first;
         assert_ne!(
-            base.derive_commitment().unwrap(),
-            changed.derive_commitment().unwrap()
-        );
-        assert!(
-            changed.validate().is_err(),
+            launch.signing_domain().unwrap(),
+            changed.signing_domain().unwrap(),
             "old approved pin must reject swapped bindings"
         );
+        let base = launch.genesis;
         let mut bad = base.clone();
         bad.validators[0].public_key = base.validators[1].transport_public_key.to_vec();
-        assert!(bad.derive_commitment().is_err());
+        assert!(bad.validated_allocations().is_err());
         bad = base.clone();
         bad.validators[0].transport_public_key = base.validators[1].transport_public_key.clone();
-        assert!(bad.derive_commitment().is_err());
+        assert!(bad.validated_allocations().is_err());
         for key in [
             vec![7; 32],
             vec![0; 1952],
@@ -921,7 +910,7 @@ mod tests {
             let mut bad = base.clone();
             bad.validators[0].transport_public_key = key;
             assert!(
-                bad.derive_commitment().is_err(),
+                bad.validated_allocations().is_err(),
                 "old, empty or shared-purpose key accepted"
             );
         }
