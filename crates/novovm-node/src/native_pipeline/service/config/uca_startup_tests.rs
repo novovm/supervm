@@ -10,6 +10,19 @@ use novovm_exec::pq_signature::AoemMldsaParameterSet;
 use novovm_exec::{AoemExecFacade, AoemExecOpenOptions};
 use novovm_protocol::uca_spend::{spend_key_ref_v1, AssetSpendAuthorityV3, NATIVE_NOV_ASSET};
 
+// Bootstrap only, with no external resolver, relays or published UCA identity.
+pub(super) fn local_bootstrap(root: &std::path::Path) -> Result<PathBuf> {
+    let path = root.join("novonet.json");
+    let config = serde_json::json!({
+        "relays": [], "nameserver": "127.0.0.1", "bind_address": "127.0.0.1:0",
+        "public_record_file": root.join("discovery.json"),
+        "peer_records": [], "discovery": true, "uca_bootstrap_only": true,
+        "fallback_after_ms": 1000, "retry_ms": 500, "udp_recovery_ms": 2000
+    });
+    std::fs::write(&path, serde_json::to_vec(&config)?)?;
+    Ok(path)
+}
+
 #[test]
 #[ignore = "requires trusted NOVOVM_AOEM_TEST_LIBRARY; actual fresh original service and reopen, not asset activation"]
 fn actual_uca_startup_three_pins_reopen_and_legacy_asset_rejection() -> Result<()> {
@@ -144,7 +157,7 @@ fn actual_uca_startup_with_custody() -> Result<()> {
         scoped_finalized_body_reads: Default::default(),
         public_state_sync: false,
         learn_authenticated_peer_routes: false,
-        novonet_config_file: None,
+        novonet_config_file: Some(local_bootstrap(&root)?),
         genesis,
         uca_initialization: Some(material),
         business_activation: None,
@@ -155,6 +168,7 @@ fn actual_uca_startup_with_custody() -> Result<()> {
     };
     let public_config_path = root.join("public-initialization.json");
     let public_config = serde_json::json!({
+        "novonet_config_file": config.novonet_config_file,
         "profile": config.profile, "library": config.library,
         "database": config.database, "rpc_addr": config.rpc_addr,
         "signing_key_file": config.signing_key_file, "udp_addr": config.udp_addr,

@@ -1099,7 +1099,7 @@ mod tests {
             scoped_finalized_body_reads: Default::default(),
             public_state_sync: false,
             learn_authenticated_peer_routes: false,
-            novonet_config_file: None,
+            novonet_config_file: Some(uca_startup_tests::local_bootstrap(&root)?),
             profile: ORIGINAL_PROFILE.into(),
             library,
             database: root.join("state.rocksdb"),
