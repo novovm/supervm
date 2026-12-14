@@ -124,6 +124,12 @@ impl RegistrationQueue {
         self.byte_budget
     }
 
+    pub(super) fn verified_at(&self, parent: ParentPoint) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.verified && entry.parent == Some(parent))
+    }
+
     pub(super) fn status(&self, hash: &Hash) -> RegistrationStatusV1 {
         if let Some(entry) = self.entries.iter().find(|entry| &entry.hash == hash) {
             return if entry.verified {

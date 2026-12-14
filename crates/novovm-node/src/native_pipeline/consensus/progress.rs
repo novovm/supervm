@@ -194,6 +194,9 @@ pub struct RoundProgress {
     limits: ProgressLimits,
     collector: VoteCollector,
     pacemaker: Pacemaker,
+    // Only the resident admission owner knows whether this height has local work.
+    // A standalone controller has no such signal and retains eager timing.
+    resident_demand: Option<(u64, bool)>,
     candidates: BTreeMap<Hash, Candidate>,
     candidate_bytes: usize,
     published: Option<PublishedCandidate>,
@@ -252,6 +255,7 @@ impl RoundProgress {
         let mut this = Self {
             collector: VoteCollector::new(context, validators, journal.round(), vote_limits)?,
             pacemaker: Pacemaker::new(timeouts)?,
+            resident_demand: None,
             business_schedule: pipeline.business_schedule.clone(),
             genesis_parent_timestamp_ms: pipeline.genesis_parent_timestamp_ms(),
             journal,
@@ -488,7 +492,8 @@ impl RoundProgress {
             "pacemaker_last_poll_age_us": self.pacemaker.last_polled_at()
                 .map(|at| now.saturating_duration_since(at).as_micros() as u64),
             "propose": {
-                "timer_eligible": self.step() == TimeoutStep::Propose,
+                "timer_eligible": self.step() == TimeoutStep::Propose && !self.waiting_for_first_work(),
+                "waiting_for_first_work": self.waiting_for_first_work(),
                 "timer_armed": propose_deadline.is_some(),
                 "timer_elapsed": propose_deadline.map(|at| now >= at),
                 "remaining_us": propose_deadline
@@ -952,6 +957,32 @@ impl RoundProgress {
             .observe_decision(&offer.proposal, &candidate, certificate)
     }
 
+    pub(crate) fn observe_resident_demand(&mut self, ready: bool) {
+        // A durable height ACK can land later in this same poll. Never carry
+        // the previous height's not-yet-retired pool rows into its successor.
+        self.resident_demand = Some((self.context().height, ready));
+    }
+
+    fn waiting_for_first_work(&self) -> bool {
+        let Some((height, ready)) = self.resident_demand else {
+            return false;
+        };
+        self.round() == 0
+            && self.step() == TimeoutStep::Propose
+            && !(ready && height == self.context().height)
+            && !self.journal.is_pending()
+            && self.journal.decided().is_none()
+            && self.proposed_round.is_none()
+            && self.offers.is_empty()
+            && self.future_offers.is_empty()
+            && self.candidates.is_empty()
+            && self.collector.vote_count() == 0
+            && self
+                .pacemaker
+                .deadline_at(self.context(), 0, TimeoutStep::Propose)
+                .is_none()
+    }
+
     /// Process already qualified proposals/QCs before the unchanged local
     /// timer. Outbox/recovery backpressure still prevents another transition.
     pub(crate) fn poll_after_receive(
@@ -968,6 +999,11 @@ impl RoundProgress {
         }
         let result = (|| {
             self.drive_consensus()?;
+            // Idle wall time must not burn rounds before the first transaction.
+            // Never disarm an active clock or delay journal I/O or peer evidence.
+            if self.waiting_for_first_work() {
+                return Ok(());
+            }
             self.pacemaker
                 .poll(&mut self.journal, &self.collector, now)?;
             if self.journal.is_pending() {

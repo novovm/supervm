@@ -74,6 +74,54 @@ fn native_progress_algebraic_three_heights_with_unresolved_restart() -> Result<(
 }
 
 #[test]
+#[ignore = "real AOEM journal; fresh idle height, admission wake and verified peer recovery"]
+fn resident_idle_height_keeps_initial_round_until_real_work() -> Result<()> {
+    use crate::native_pipeline::consensus::message_evidence;
+    use novovm_consensus::round_bft::test_vectors::sign_vote;
+
+    let mut f = fixture(ExecutionBackend::CpuCallbacks)?;
+    let start = Instant::now();
+    let wake = start + Duration::from_secs(3600);
+    let journal = &mut f.drivers[0];
+    let pipeline = &f.services.0[0];
+    journal.observe_resident_demand(false);
+    journal.poll_after_receive(pipeline, start)?;
+    journal.poll_after_receive(pipeline, wake)?;
+    let idle = journal.consensus_diagnostic(wake);
+    ensure!(idle["propose"]["waiting_for_first_work"] == true);
+    ensure!(idle["propose"]["timer_armed"] == false);
+    ensure!(idle["pending_journal"].is_null() && journal.round() == 0);
+    journal.observe_resident_demand(true);
+    journal.poll_after_receive(pipeline, wake)?;
+    let active = journal.consensus_diagnostic(wake);
+    ensure!(active["propose"]["remaining_us"] == 5_000_000);
+    journal.observe_resident_demand(false);
+    journal.poll_after_receive(pipeline, wake + Duration::from_secs(5))?;
+    ensure!(!journal.consensus_diagnostic(wake)["pending_journal"].is_null());
+    ensure!(journal.pending_message().is_none());
+
+    // A different replica with no local transactions still follows real votes.
+    let peer = &mut f.drivers[1];
+    peer.observe_resident_demand(false);
+    let domain = MessageDomain {
+        chain_id: f.genesis.chain_id,
+        genesis: f.genesis.genesis_config_commitment,
+        protocol: f.genesis.protocol_commitment,
+        validators: f.set.clone(),
+    };
+    for signer in [2, 3] {
+        let vote = sign_vote(f.genesis, 1, Phase::Prevote, None, &f.set, &f.keys[signer])?;
+        let message = Message::Vote(vote.clone());
+        let evidence = message_evidence::verify(&message, &domain)?;
+        peer.receive_verified(vote.validator_id, &message, evidence)?;
+    }
+    peer.poll_after_receive(&f.services.0[1], wake)?;
+    ensure!(!peer.consensus_diagnostic(wake)["pending_journal"].is_null());
+    ensure!(peer.round() == 0 && peer.pending_message().is_none());
+    Ok(())
+}
+
+#[test]
 #[ignore = "real AOEM journal; exercise exact nil recovery through the original round timer and ACK"]
 fn native_nil_precommit_recovery_requires_quorum_and_advances_only_after_ack() -> Result<()> {
     use crate::native_pipeline::consensus::{

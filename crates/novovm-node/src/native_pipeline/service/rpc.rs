@@ -647,6 +647,10 @@ impl RpcLifecycle {
                 )?;
             }
         }
+        let parent = self.node.controller.parent();
+        let ready = self.indexed_height == parent.height
+            && (!self.pending.is_empty() || self.registrations.verified_at(parent));
+        self.node.controller.progress.observe_resident_demand(ready);
         self.node.poll(now)
     }
 
