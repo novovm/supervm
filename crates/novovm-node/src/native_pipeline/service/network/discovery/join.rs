@@ -1214,18 +1214,7 @@ fn seed_candidate(
     identity: &TransportIdentity,
     wall: u64,
 ) -> Result<DialCandidate> {
-    let mut seed = Seed {
-        path: PathBuf::new(),
-        book: None,
-        key: None,
-        bootstrap: None,
-        fallback: false,
-        job: None,
-        uca_job: None,
-        uca_sequence: None,
-        next: Instant::now(),
-        quarantined: None,
-    };
+    let mut seed = Seed::new(PathBuf::new(), Instant::now(), 0);
     Discovery::update_seed(&mut seed, &record, pins, identity, wall)?;
     seed.dial_candidate(wall)?
         .context("installed bootstrap is unavailable")

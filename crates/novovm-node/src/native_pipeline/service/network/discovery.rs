@@ -56,6 +56,8 @@ pub use join::{
     verify_installed_private_payment_archive, CertifiedNovRecipientAuthority,
     CertifiedNovSpendPaths, InstalledNovRecipientState, PreparedPrivatePaymentProposal,
 };
+const LOOKUPS_PER_EXCHANGE: usize = 28;
+
 struct Seed<'a> {
     path: PathBuf,
     book: Option<ServiceLeaseBookV1>,
@@ -68,6 +70,7 @@ struct Seed<'a> {
     uca_sequence: Option<u64>,
     next: Instant,
     quarantined: Option<u64>,
+    lookup_turn: usize,
 }
 #[derive(Clone)]
 struct DialCandidate {
@@ -85,6 +88,36 @@ impl std::fmt::Display for BootstrapDialUnavailable {
 }
 impl std::error::Error for BootstrapDialUnavailable {}
 impl Seed<'_> {
+    fn new(path: PathBuf, now: Instant, index: usize) -> Self {
+        Self {
+            path,
+            book: None,
+            key: None,
+            bootstrap: None,
+            fallback: false,
+            job: None,
+            uca_job: None,
+            uca_sequence: None,
+            next: now,
+            quarantined: None,
+            lookup_turn: index * LOOKUPS_PER_EXCHANGE,
+        }
+    }
+
+    // A seed can be offline or know only a subset of the signed locators.
+    // Each must eventually query the entire pinned set, even if its sibling stalls.
+    fn next_lookups(&mut self, keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let count = keys.len().min(LOOKUPS_PER_EXCHANGE);
+        let batch = (0..count)
+            .map(|i| keys[(self.lookup_turn + i) % keys.len()].clone())
+            .collect();
+        self.lookup_turn = (self.lookup_turn + count) % keys.len();
+        batch
+    }
+
     fn dial_candidate(&mut self, wall: u64) -> Result<Option<DialCandidate>> {
         if self.quarantined.is_some() {
             return Ok(None);
@@ -184,7 +217,6 @@ pub(super) struct Discovery<'a> {
     revision: u64,
     seeds: Vec<Seed<'a>>,
     failures: Arc<NetworkFailures>,
-    lookup_turn: usize,
     cache_path: PathBuf,
     cached: Vec<PeerSignedRelayRecordV1>,
     recovery: Option<recovery::RecoveryPoll<'a>>,
@@ -259,21 +291,10 @@ impl<'a> Discovery<'a> {
             seeds: config
                 .discovery_seeds
                 .iter()
-                .map(|path| Seed {
-                    path: path.clone(),
-                    book: None,
-                    key: None,
-                    bootstrap: None,
-                    fallback: false,
-                    job: None,
-                    uca_job: None,
-                    uca_sequence: None,
-                    next: now,
-                    quarantined: None,
-                })
+                .enumerate()
+                .map(|(index, path)| Seed::new(path.clone(), now, index))
                 .collect(),
             failures,
-            lookup_turn: 0,
             cache_path,
             cached,
             recovery: None,
@@ -682,13 +703,7 @@ impl<'a> Discovery<'a> {
             let pins = self.pins;
             let own = Exchange::Publisher(local.clone());
 
-            let count = self.keys.len().min(28);
-            let lookups = (0..count)
-                .map(|i| self.keys[(self.lookup_turn + i) % self.keys.len()].clone())
-                .collect();
-            if count > 0 {
-                self.lookup_turn = (self.lookup_turn + count) % self.keys.len();
-            }
+            let lookups = seed.next_lookups(&self.keys);
             seed.job = Some(Box::pin(query(
                 scope,
                 identity,
@@ -1621,6 +1636,20 @@ mod tests {
     }
 
     #[test]
+    fn each_seed_covers_all_pinned_neighbors_even_when_the_other_stalls() {
+        let now = Instant::now();
+        let mut first = Seed::new(PathBuf::new(), now, 0);
+        let mut second = Seed::new(PathBuf::new(), now, 1);
+        let keys: Vec<_> = (0u8..56).map(|key| vec![key]).collect();
+        assert!(first.next_lookups(&[]).is_empty());
+        assert_eq!(first.next_lookups(&keys), keys[..28]);
+        assert_eq!(second.next_lookups(&keys), keys[28..]);
+        assert_eq!(first.next_lookups(&keys), keys[28..]);
+        assert_eq!(first.next_lookups(&keys), keys[..28]);
+        assert_eq!(second.next_lookups(&keys), keys[..28]);
+    }
+
+    #[test]
     fn bootstrap_rejects_bad_signature_domain_future_key_change_and_rollback() -> Result<()> {
         let (_, keys, domain, _) = separated_material()?;
         let pins = (domain.chain_id, domain.genesis, domain.protocol);
@@ -1644,18 +1673,7 @@ mod tests {
             now + 120_000,
             2,
         )?;
-        let empty = || Seed {
-            path: PathBuf::new(),
-            book: None,
-            key: None,
-            bootstrap: None,
-            fallback: false,
-            job: None,
-            uca_job: None,
-            uca_sequence: None,
-            next: Instant::now(),
-            quarantined: None,
-        };
+        let empty = || Seed::new(PathBuf::new(), Instant::now(), 0);
         let mut seed = empty();
         Discovery::update_seed(&mut seed, &record, pins, &keys[1], now)?;
         // The original signed record and sequence owner, not another parser or

@@ -566,18 +566,7 @@ fn private_only_latest_retains_public_hint_without_sequence_authority_or_revocat
         now + 120_000,
         12,
     )?;
-    let mut seed = Seed {
-        path: PathBuf::new(),
-        book: None,
-        key: None,
-        bootstrap: None,
-        fallback: false,
-        job: None,
-        uca_job: None,
-        uca_sequence: None,
-        next: Instant::now(),
-        quarantined: None,
-    };
+    let mut seed = Seed::new(PathBuf::new(), Instant::now(), 0);
     Discovery::update_seed(&mut seed, &root, pins, &keys[1], now)?;
     endpoint.address.direct = vec!["172.16.0.48:42050".parse()?];
     endpoint.address.relays.clear();
