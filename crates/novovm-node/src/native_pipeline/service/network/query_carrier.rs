@@ -183,6 +183,31 @@ mod admission_tests {
     use tokio::sync::oneshot::error::TryRecvError;
 
     #[test]
+    fn native_query_fallback_preserves_direct_and_private_routes() {
+        use std::net::IpAddr;
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let peer = "12.1.1.1:41050".parse().unwrap();
+        let lan = ip("192.168.1.9");
+        let tunnel = ip("198.18.0.1");
+        let sources = [
+            (false, ip("10.0.0.1")),
+            (true, ip("169.254.1.2")),
+            (true, ip("127.0.0.1")),
+            (true, ip("fe80::1")),
+            (true, ip("2606:4700::1")),
+            (true, lan),
+            (true, lan),
+        ];
+        assert_eq!(super::query_sources(peer, tunnel, sources), vec![lan]);
+        assert!(super::query_sources(peer, lan, sources).is_empty());
+        assert!(super::query_sources("192.168.1.2:1".parse().unwrap(), tunnel, sources).is_empty());
+        assert_eq!(
+            super::query_sources("[2606:4700::2]:1".parse().unwrap(), ip("fd00::1"), sources),
+            vec![ip("2606:4700::1")],
+        );
+    }
+
+    #[test]
     fn query_admission_reserves_one_identity_by_default() {
         let slots = QuerySlot::default();
         let first = slots.enter(vec![1]).unwrap();
@@ -468,6 +493,34 @@ pub(super) async fn prove_novonet_device_pair(
 pub(crate) struct QuerySession<'a> {
     client: NativeApplicationClient,
     pump: Option<NativeCarrierPump<'a>>,
+    initial_route: Option<Box<NativeQueryRoute>>,
+}
+
+struct NativeQueryRoute {
+    identity: TransportIdentity,
+    node: novovm_network::novorudp::endpoint::NativePeer,
+    domain: MessageDomain,
+}
+
+fn query_sources(
+    target: std::net::SocketAddr,
+    default: std::net::IpAddr,
+    interfaces: impl IntoIterator<Item = (bool, std::net::IpAddr)>,
+) -> Vec<std::net::IpAddr> {
+    use novovm_network::endpoint_observation::is_public_observed_endpoint_v2 as public;
+    use std::net::{IpAddr, SocketAddr};
+    if !public(target) { return Vec::new() }
+    let mut sources = Vec::new();
+    for (running, ip) in interfaces {
+        if ip == default { return Vec::new() }
+        if !running || ip.is_ipv4() != target.is_ipv4() || ip == target.ip() || sources.contains(&ip) {
+            continue;
+        }
+        if public(SocketAddr::new(ip, 1)) || matches!(ip, IpAddr::V4(v4) if v4.is_private()) {
+            sources.push(ip);
+        }
+    }
+    sources
 }
 
 impl QuerySession<'static> {
@@ -476,14 +529,25 @@ impl QuerySession<'static> {
         node: novovm_network::novorudp::endpoint::NativePeer,
         domain: MessageDomain,
     ) -> Result<Self> {
+        let bind = if node.address.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        // Only for the already selected direct native read path. Never alter
+        // explicit operator binds, LAN routes or attached privacy carriers.
+        let initial_route = (cfg!(any(windows, target_os = "linux"))
+            && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(node.address))
+            .then(|| Box::new(NativeQueryRoute {
+                identity: identity.clone(),
+                node: node.clone(),
+                domain: domain.clone(),
+            }));
         let client = NativeApplicationClient::connect_udp_query(
+            std::net::UdpSocket::bind(bind)?,
             identity,
             node,
             domain,
             policy(),
             wall_ms()?,
         )?;
-        Ok(Self { client, pump: None })
+        Ok(Self { client, pump: None, initial_route })
     }
 }
 
@@ -499,7 +563,55 @@ impl<'a> QuerySession<'a> {
         Ok(Self {
             client,
             pump: Some(pump),
+            initial_route: None,
         })
+    }
+
+    async fn begin_native_query(&mut self, route: NativeQueryRoute, deadline: Instant) -> Result<()> {
+        use std::net::{SocketAddr, UdpSocket};
+        let target = route.node.address;
+        // Give the default route several ordinary handshake retries. Only one
+        // endpoint is polled at a time; no read frame exists until selection ends.
+        let mut alternatives = None;
+        let mut next = Instant::now() + Duration::from_millis(250);
+        loop {
+            let now = Instant::now();
+            ensure!(now < deadline, "native query handshake deadline elapsed");
+            let progress = self.client.poll(wall_ms()?, now, 32)?;
+            // A matching continuation means the datagram path works. Let the
+            // existing client finish authentication on this socket. A challenge
+            // alone never authorizes a request or establishes a session.
+            if self.client.query_peer_authenticated() || progress.handshake_challenge_received {
+                return Ok(());
+            }
+            if now >= next {
+                if alternatives.is_none() {
+                    let scan = tokio::task::spawn_blocking(move || {
+                        // UDP connect resolves the kernel's selected source without
+                        // sending a packet. Never change system routes or adapters.
+                        let bind = if target.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+                        let probe = UdpSocket::bind(bind).ok()?;
+                        probe.connect(target).ok()?;
+                        let source = probe.local_addr().ok()?.ip();
+                        Some(query_sources(target, source, super::scan_native_publication_addresses()))
+                    });
+                    let Ok(Ok(Some(sources))) = tokio::time::timeout_at(deadline.into(), scan).await else {
+                        return Ok(());
+                    };
+                    alternatives = Some(sources.into_iter());
+                    // A reply can arrive while the interface snapshot is collected.
+                    continue;
+                }
+                let Some(source) = alternatives.as_mut().and_then(Iterator::next) else { return Ok(()) };
+                let Ok(socket) = UdpSocket::bind(SocketAddr::new(source, 0)) else { continue };
+                self.client = NativeApplicationClient::connect_udp_query(
+                    socket, route.identity.clone(), route.node.clone(), route.domain.clone(),
+                    policy(), wall_ms()?,
+                )?;
+                next = Instant::now() + Duration::from_millis(250);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     pub(crate) async fn query(&mut self, selector: wire::Query) -> Result<Answer> {
@@ -511,6 +623,9 @@ impl<'a> QuerySession<'a> {
         selector: wire::Query,
         deadline: Instant,
     ) -> Result<Answer> {
+        if let Some(route) = self.initial_route.take() {
+            self.begin_native_query(*route, deadline).await?;
+        }
         let request = self.client.prepare_query(selector)?;
         let mut sent = false;
         loop {

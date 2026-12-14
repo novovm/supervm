@@ -102,19 +102,15 @@ impl NativeApplicationClient {
 
     #[cfg(feature = "iroh-transport")]
     pub(crate) fn connect_udp_query(
+        socket: UdpSocket,
         identity: TransportIdentity,
         node: NativePeer,
         domain: MessageDomain,
         policy: NativeSendPolicy,
         wall_ms: u64,
     ) -> Result<Self> {
-        let bind = if node.address.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        };
         let endpoint = NativeEndpoint::connect_client(
-            UdpSocket::bind(bind)?,
+            socket,
             identity,
             node,
             NativeHandshakeBudget {
@@ -394,6 +390,11 @@ impl NativeApplicationClient {
 
     #[cfg(test)]
     pub(crate) fn has_native_session_for_test(&self) -> bool {
+        self.link.session_id(0).is_some()
+    }
+
+    #[cfg(feature = "iroh-transport")]
+    pub(super) fn query_peer_authenticated(&self) -> bool {
         self.link.session_id(0).is_some()
     }
 
