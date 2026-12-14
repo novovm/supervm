@@ -41,10 +41,18 @@ impl StateNodeReader for Nodes {
     }
 }
 
+// Only the authenticated enrollment path can construct binding writes.
+pub(super) struct FounderRecords(Vec<crate::native_pipeline::state::tree::StateChange>);
+impl FounderRecords {
+    pub(super) fn into_changes(self) -> Vec<crate::native_pipeline::state::tree::StateChange> {
+        self.0
+    }
+}
+
 pub struct AllocationReview {
     domain: Domain,
     founder: GenesisFounderAuthorityV1,
-    device: Option<Vec<u8>>,
+    device: Vec<u8>,
     treasury: AccountId,
     nodes: Nodes,
     root: NodeHash,
@@ -244,12 +252,19 @@ impl AllocationReview {
             founder_binding: private_nov_owner_reference(&account),
             treasury_binding: private_nov_owner_reference(&treasury),
         };
+        for row in &manifest.genesis.allocations {
+            ensure!(
+                row.amount.parse::<u128>()? == GENESIS_ALLOCATION_ATOMS,
+                "invalid genesis allocation"
+            );
+        }
         let pair = check_allocation(
             &domain,
             pair,
             domain.founder_binding,
             [GENESIS_ALLOCATION_ATOMS; 2],
         )?;
+        let expected = pair.each_ref().map(|item| item.output);
         let mut nodes = Nodes(BTreeMap::new());
         let [asset] = manifest.accounts.as_slice() else {
             anyhow::bail!("missing single founder asset controller")
@@ -274,13 +289,17 @@ impl AllocationReview {
             Some(&founder_controller),
         )?;
         nodes.0.extend(update.nodes().clone());
+        verify_initial_root(&domain, &founder_controller, &preview, &nodes, &expected)?;
         Ok((
             Self {
                 domain,
                 asset_keys: BTreeSet::from([founder.asset_key_ref]),
                 founder_controller,
                 founder,
-                device: manifest.founder_transport_public_key()?.map(Vec::from),
+                device: manifest
+                    .founder_transport_public_key()?
+                    .ok_or_else(|| anyhow::anyhow!("missing approved founder device"))?
+                    .to_vec(),
                 treasury,
                 nodes,
                 root: update.root(),
@@ -348,6 +367,7 @@ impl AllocationReview {
         runtime: &AoemExecFacade,
         parent: NodeHash,
         height: u64,
+        timestamp_unix_ms: u64,
         raw: &[u8],
         pair: Option<[LocallyOpenedIssue; 2]>,
     ) -> Result<Preview> {
@@ -381,6 +401,7 @@ impl AllocationReview {
             "invalid asset account"
         );
         let binding = private_nov_owner_reference(&account);
+        let mut records = Vec::new();
         let op = if height == 1 {
             ensure!(
                 pair.is_none()
@@ -389,10 +410,8 @@ impl AllocationReview {
                     && self.founder.identity == id.identity.as_str()
                     && self.founder.identity_key_ref == id.primary_key_ref
                     && signed_binding.receiving_key_ref == self.founder.asset_key_ref
-                    && self
-                        .device
-                        .as_deref()
-                        .map_or(true, |key| key == first.device_public_key())
+                    && self.last_height == 0
+                    && self.device == first.device_public_key()
                     && intent.device_scope
                         == ApplicationGrantSelectorV1::novonet_self_device(
                             self.domain.chain,
@@ -403,6 +422,36 @@ impl AllocationReview {
                     && intent.expires_at_height == APPLICATION_GRANT_NO_EXPIRY,
                 "incorrect founder binding"
             );
+            use crate::native_pipeline::business::{
+                uca_application::ApplicationGrantAccessV1,
+                uca_registration::{initial_identity_changes, origin_batch},
+            };
+            use novovm_adapter_api::unified_account::UcaKeyProofType;
+            records = initial_identity_changes(
+                id,
+                first.root_public_key(),
+                request,
+                UcaKeyProofType::NativeFirstEnrollmentV1,
+                timestamp_unix_ms,
+            )?;
+            let grants =
+                origin_batch::initial_device_grants(intent, first.device_public_key(), true, true)?;
+            if let Some((key, device)) = origin_batch::enrollment_phone_reference(
+                &grants,
+                intent,
+                first.device_public_key(),
+            )? {
+                records.push(crate::native_pipeline::state::tree::StateChange::Put {
+                    key,
+                    value: device.to_vec(),
+                });
+            }
+            for grant in grants {
+                records.extend(
+                    ApplicationGrantAccessV1::new(grant.selector.clone())?
+                        .initial_grant_changes(&grant)?,
+                );
+            }
             Issue::Founder { request, binding }
         } else {
             ensure!(
@@ -431,9 +480,14 @@ impl AllocationReview {
                 recovery_key_ref: None,
             }
         };
-        let (preview, update) =
-            self.domain
-                .plan_with_controller(&self.nodes, parent, height, op, Some(&controller))?;
+        let (preview, update) = self.domain.plan_with_binding(
+            &self.nodes,
+            parent,
+            height,
+            op,
+            Some(&controller),
+            (height == 1).then_some(FounderRecords(records)),
+        )?;
         self.asset_keys.insert(controller.management_key_ref);
         self.nodes.0.extend(update.nodes().clone());
         self.root = update.root();
@@ -441,6 +495,102 @@ impl AllocationReview {
         self.last_height = height;
         Ok(preview)
     }
+}
+
+// Independent local reconstruction from role-checked inputs. No planner call.
+fn verify_initial_root(
+    d: &Domain,
+    controller: &AssetAccountAuthorityV2,
+    p: &Preview,
+    nodes: &Nodes,
+    expected: &[novovm_protocol::private_nov::PrivateNovOutputV1; 2],
+) -> Result<()> {
+    use super::{
+        issued_recovery::{IssueRoleV1, IssueSourceV1},
+        private_economy::{stage_recovery, SUPPLY},
+    };
+    use crate::native_pipeline::{
+        business::uca_spend_state::account_record_changes,
+        state::tree::{stage_state_update, StateChange},
+    };
+    use novovm_protocol::{
+        native_economics::{INITIAL_SUPPLY_ATOMS, NOV_ATOMS_PER_NOV},
+        private_nov::private_note_state_key_v1,
+    };
+    let amount = 100_000_000u128 * NOV_ATOMS_PER_NOV;
+    ensure!(
+        controller.asset == NATIVE_NOV_ASSET
+            && controller.active
+            && controller.current_spend_epoch == 1
+            && private_nov_owner_reference(&AccountId::Bytes32(
+                controller.account.as_slice().try_into()?
+            )) == d.founder_binding
+            && amount * 2 == INITIAL_SUPPLY_ATOMS
+            && p.issued_atoms == amount * 2
+            && p.identity_fees_atoms == 0
+            && p.recovery_count() == 2,
+        "invalid genesis economics"
+    );
+    let domain = d.economic_domain()?;
+    let mut supply = vec![0; 41];
+    supply[9..25].copy_from_slice(&(amount * 2).to_be_bytes());
+    let mut h = Sha256::new()
+        .chain_update(b"NOV/private-economy/statement/v1\0")
+        .chain_update(domain)
+        .chain_update(empty_root())
+        .chain_update([0; 41])
+        .chain_update(d.founder_binding)
+        .chain_update(&supply)
+        .chain_update(b"NOV/private-economy/controller/v1\0")
+        .chain_update(Sha256::digest(postcard::to_allocvec(controller)?));
+    let mut writes = account_record_changes(d.chain, &d.signing_domain, controller)?;
+    writes.push(StateChange::Put {
+        key: [SUPPLY, &domain[..]].concat(),
+        value: supply,
+    });
+    for o in expected {
+        h.update(amount.to_be_bytes());
+        h.update(o.note_commitment);
+        h.update(o.recovery_ciphertext_digest);
+    }
+    let statement = h.clone().finalize().into();
+    let mut keys = BTreeSet::new();
+    for (i, o) in expected.iter().enumerate() {
+        let item = p.recovery_at(i, o)?;
+        check_envelope(item)?;
+        let key = private_note_state_key_v1(d.chain, &d.signing_domain, &o.note_commitment)?;
+        ensure!(keys.insert(key.clone()), "duplicate genesis output");
+        stage_recovery(
+            &key,
+            o,
+            &item.recovery_ciphertext,
+            IssueSourceV1 {
+                role: if i == 0 {
+                    IssueRoleV1::GenesisFounder
+                } else {
+                    IssueRoleV1::GenesisTreasury
+                },
+                parent_root: empty_root(),
+                height_or_day: 0,
+                index: i.try_into()?,
+                statement,
+            },
+            &mut keys,
+            &mut writes,
+        )?;
+        writes.push(StateChange::Put {
+            key,
+            value: o.recovery_ciphertext_digest.to_vec(),
+        });
+    }
+    let rebuilt = stage_state_update(&Nodes(BTreeMap::new()), empty_root(), &writes)?;
+    ensure!(
+        rebuilt.root() == p.proposed_root
+            && rebuilt.nodes() == &nodes.0
+            && NodeHash::from(h.chain_update(rebuilt.root()).finalize()) == p.statement,
+        "genesis reconstruction mismatch"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -767,3 +917,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "genesis3_tests.rs"]
+mod genesis3_tests;

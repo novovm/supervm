@@ -986,7 +986,7 @@ fn append(out: &mut Vec<u8>, field: &[u8]) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1019,7 +1019,7 @@ mod tests {
         protocol_commitment, GenesisAllocation, GenesisValidator,
     };
 
-    pub(super) fn manifest() -> UcaGenesisManifestV2 {
+    pub(crate) fn manifest() -> UcaGenesisManifestV2 {
         let accounts = (1u8..=2)
             .map(|i| {
                 let spend_public_key = vec![i + 20; MLDSA65_PUBLIC_KEY_BYTES];

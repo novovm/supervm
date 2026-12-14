@@ -376,7 +376,7 @@ pub(crate) fn first_enrollment_declarations(
     Ok(access)
 }
 
-fn enrollment_phone_reference(
+pub(crate) fn enrollment_phone_reference(
     grants: &[novovm_protocol::uca_application::ApplicationGrantIntentV1],
     intent: &UcaFirstEnrollmentIntentV1,
     device_public_key: &[u8],

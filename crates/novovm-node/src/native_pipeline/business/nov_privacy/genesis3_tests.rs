@@ -1,0 +1,298 @@
+use super::*;
+use crate::native_pipeline::service::config::{
+    phone_recovery_genesis_protocol_commitment, test_asset_genesis::approve_manifest,
+    uca_genesis::tests::manifest, GenesisAllocation,
+};
+use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
+use novovm_exec::{
+    pq_signature::MldsaKeyPair, uca_registration::registration_identity_from_key_ref,
+    AoemExecOpenOptions,
+};
+use novovm_protocol::{
+    native_economics::{ENROLLMENT_RECEIVING_CONTEXT, INITIAL_SUPPLY_ATOMS},
+    native_query::UcaIdentityIdV1,
+    uca_enrollment::{
+        SignedUcaFirstEnrollmentV1, UcaFirstEnrollmentIntentV1, FIRST_ENROLLMENT_DEVICE_CONTEXT,
+        FIRST_ENROLLMENT_ROOT_CONTEXT,
+    },
+    uca_registration::UcaRegistrationIntentV1,
+};
+use novovm_wallet::{
+    prepare_private_note, recover_private_note, ExpectedNovRecipientAuthority, NovNoteViewingKeyV1,
+    SignedNovViewingKey,
+};
+
+#[test]
+#[ignore = "isolated ML-DSA and Wallet SDK, no deployment"]
+fn genesis3_signed_pair_and_founder() -> Result<()> {
+    let lib = std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY").unwrap();
+    let runtime = AoemExecFacade::open(std::path::Path::new(&lib), AoemExecOpenOptions::default())?;
+    let s = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+    let sign = |k: &MldsaKeyPair, m: &[u8], c: &[u8]| -> Result<Vec<u8>> {
+        Ok(s.sign(&k.public_key, &k.expanded_secret_key, m, c)?)
+    };
+    let root = s.generate_keypair()?;
+    let wallet = s.generate_keypair()?;
+    let treasury = s.generate_keypair()?;
+    let device = s.generate_keypair()?;
+    let mut m = manifest();
+    let chain = m.genesis.chain_id;
+    let identity = |k: &MldsaKeyPair| {
+        derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &k.public_key)
+    };
+    let name = registration_identity_from_key_ref(&identity(&root));
+    m.genesis.protocol_commitment = phone_recovery_genesis_protocol_commitment();
+    m.genesis.validators[0].transport_public_key = device.public_key.clone();
+    m.identities.truncate(1);
+    m.identities[0].founder_transport_public_key = Some(device.public_key.clone());
+    m.identities[0].identity_public_key = root.public_key.clone();
+    m.identities[0].uca_id = name.clone();
+    m.accounts.truncate(1);
+    m.accounts[0].uca_id = name;
+    m.accounts[0].management_public_key = wallet.public_key.clone();
+    m.accounts[0].asset_account = vec![1; 32];
+    m.accounts[0].grants.clear();
+    m.accounts[0].recovery_public_key = None;
+    m.genesis.allocations = ["01", "02"]
+        .map(|v| GenesisAllocation {
+            account_hex: v.repeat(32),
+            amount: GENESIS_ALLOCATION_ATOMS.to_string(),
+        })
+        .to_vec();
+    let approvals = approve_manifest(
+        &runtime,
+        &m,
+        &[
+            (&root.public_key, &root.expanded_secret_key),
+            (&wallet.public_key, &wallet.expanded_secret_key),
+        ],
+    )?;
+    let pin = m.signing_domain()?;
+    let owners = [AccountId::Bytes32([1; 32]), AccountId::Bytes32([2; 32])];
+    let views = [
+        NovNoteViewingKeyV1::generate()?,
+        NovNoteViewingKeyV1::generate()?,
+    ];
+    let prepare = |i: usize, k: &MldsaKeyPair| {
+        let account = owners[i];
+        let claim = NovViewingKeyClaimV2 {
+            chain_id: chain,
+            genesis: pin,
+            account,
+            authorization_epoch: 1,
+            viewing_public_key: views[i].public_key(),
+            nullifier_key_commitment: views[i].nullifier_key_commitment(chain, &pin, &account)?,
+        };
+        let sig = sign(k, &claim.signing_bytes()?, NOV_VIEWING_KEY_CONTEXT_V2)?;
+        prepare_private_note(
+            &s,
+            &ExpectedNovRecipientAuthority {
+                chain_id: chain,
+                genesis: &pin,
+                account: &account,
+                active: true,
+                authorization_epoch: 1,
+                management_key_ref: spend_key_ref_v1(&k.public_key)?,
+            },
+            &SignedNovViewingKey {
+                claim: &claim,
+                controller_public_key: &k.public_key,
+                signature: &sig,
+            },
+            GENESIS_ALLOCATION_ATOMS,
+        )
+    };
+    let notes = [prepare(0, &wallet)?, prepare(1, &treasury)?];
+    let open = |i: usize| {
+        LocallyOpenedIssue::check(
+            chain,
+            pin,
+            IssueOutput {
+                output: notes[i].output,
+                recovery_ciphertext: notes[i].recovery_ciphertext.clone(),
+            },
+            notes[i].opening(),
+        )
+    };
+    let start = || AllocationReview::start(&m, 2, &runtime, pin, &approvals, [open(0)?, open(1)?]);
+    let (mut a, mut p) = start()?;
+    let (mut b, q) = start()?;
+    assert_eq!(
+        (p.proposed_root, p.statement),
+        (q.proposed_root, q.statement)
+    );
+    let expected = notes.each_ref().map(|n| n.output);
+    let mut wrong = expected;
+    wrong[0].note_commitment[0] ^= 1;
+    assert!(verify_initial_root(&a.domain, &a.founder_controller, &p, &a.nodes, &wrong).is_err());
+    let mut wrong_asset = a.founder_controller.clone();
+    wrong_asset.asset ^= 1;
+    assert!(verify_initial_root(&a.domain, &wrong_asset, &p, &a.nodes, &expected).is_err());
+    p.statement[0] ^= 1;
+    assert!(
+        verify_initial_root(&a.domain, &a.founder_controller, &p, &a.nodes, &expected).is_err()
+    );
+    assert!(
+        AllocationReview::start(&m, 2, &runtime, [9; 32], &approvals, [open(0)?, open(1)?])
+            .is_err()
+    );
+    assert!(
+        AllocationReview::start(&m, 2, &runtime, pin, &approvals, [open(0)?, open(0)?]).is_err()
+    );
+    let enroll = |r: &MldsaKeyPair, d: &MldsaKeyPair| -> Result<Vec<u8>> {
+        let key = identity(r);
+        let id = UcaIdentityIdV1::new(&registration_identity_from_key_ref(&key))
+            .map_err(anyhow::Error::msg)?;
+        let mut first = SignedUcaFirstEnrollmentV1 {
+            intent: UcaFirstEnrollmentIntentV1 {
+                registration: UcaRegistrationIntentV1 {
+                    chain_id: chain,
+                    genesis: pin,
+                    identity: id.clone(),
+                    primary_key_ref: key.as_slice().try_into()?,
+                    valid_from_height: 1,
+                    valid_until_height: 2,
+                },
+                device_scope: ApplicationGrantSelectorV1::novonet_self_device(
+                    chain,
+                    pin,
+                    id,
+                    &d.public_key,
+                ),
+                expires_at_height: APPLICATION_GRANT_NO_EXPIRY,
+            },
+            root_public_key: r.public_key.clone(),
+            device_public_key: d.public_key.clone(),
+            root_signature: vec![],
+            device_signature: vec![],
+        };
+        let binding =
+            SignedEconomicEnrollmentV1::binding(&first, &wallet.public_key, Some(owners[0]))?;
+        let msg = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, owners[1])?;
+        first.root_signature = sign(r, &msg, FIRST_ENROLLMENT_ROOT_CONTEXT)?;
+        first.device_signature = sign(d, &msg, FIRST_ENROLLMENT_DEVICE_CONTEXT)?;
+        Ok(SignedEconomicEnrollmentV1 {
+            first_enrollment: first.encode()?,
+            treasury_account: owners[1],
+            founder_asset_account: Some(owners[0]),
+            receiving_public_key: wallet.public_key.clone(),
+            receiving_signature: sign(
+                &wallet,
+                &binding.signing_bytes()?,
+                ENROLLMENT_RECEIVING_CONTEXT,
+            )?,
+            sponsor: None,
+        }
+        .encode()?)
+    };
+    let h0 = a.root;
+    let raw = enroll(&root, &device)?;
+    for bad in [enroll(&root, &treasury)?, enroll(&treasury, &device)?] {
+        assert!(a
+            .review_enrollment(&runtime, h0, 1, 124, &bad, None)
+            .is_err());
+        assert_eq!(a.root, h0);
+    }
+    let h = a.review_enrollment(&runtime, h0, 1, 124, &raw, None)?;
+    assert_eq!(
+        (h.issued_atoms, h.identity_fees_atoms, h.recovery_count()),
+        (INITIAL_SUPPLY_ATOMS, 0, 0)
+    );
+    assert_eq!(
+        h.proposed_root,
+        b.review_enrollment(&runtime, h0, 1, 124, &raw, None)?
+            .proposed_root
+    );
+    assert!(a
+        .review_enrollment(&runtime, a.root, 1, 124, &raw, None)
+        .is_err());
+    struct Disk(rocksdb::DB);
+    impl StateNodeReader for Disk {
+        fn read_node(&self, h: &NodeHash) -> Result<Option<Vec<u8>>> {
+            Ok(self.0.get(h)?)
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("nov-h1-{:032x}", rand::random::<u128>()));
+    std::fs::create_dir(&dir)?;
+    let db = rocksdb::DB::open_default(&dir)?;
+    let mut batch = rocksdb::WriteBatch::default();
+    for (key, value) in &a.nodes.0 {
+        batch.put(key, value);
+    }
+    batch.put(b"candidate-root", a.root);
+    db.write(batch)?;
+    drop(db);
+    let disk = Disk(rocksdb::DB::open_for_read_only(
+        &rocksdb::Options::default(),
+        &dir,
+        false,
+    )?);
+    ensure!(
+        disk.0.get(b"candidate-root")?.unwrap() == a.root,
+        "wrong persisted root"
+    );
+    let supply_key = [
+        super::super::private_economy::SUPPLY,
+        &a.domain.economic_domain()?[..],
+    ]
+    .concat();
+    let mut supply = vec![0; 41];
+    supply[9..25].copy_from_slice(&INITIAL_SUPPLY_ATOMS.to_be_bytes());
+    ensure!(
+        read_state_value(&disk, h0, &supply_key)? == Some(supply.clone()),
+        "incorrect H0"
+    );
+    supply[0] = 1;
+    ensure!(
+        read_state_value(&disk, a.root, &supply_key)? == Some(supply),
+        "incorrect H1"
+    );
+    use crate::native_pipeline::{
+        business::uca_application::ApplicationGrantAccessV1,
+        state::frontier::{CaptureBudget, OwnedStateInput},
+    };
+    let signed = SignedEconomicEnrollmentV1::decode(&raw)?;
+    let verified = runtime.verify_paid_first_enrollment(&signed, chain, pin, 1)?;
+    let grants = verified
+        .intent()
+        .economic_device_grants(verified.device_public_key(), true)?;
+    assert!(!grants.is_empty());
+    for grant in grants {
+        let access = ApplicationGrantAccessV1::new(grant.selector.clone())?;
+        let input = OwnedStateInput::capture(
+            &disk,
+            a.root,
+            access.declarations(),
+            CaptureBudget {
+                keys: access.declarations().len(),
+                nodes: a.nodes.0.len(),
+                bytes: a.nodes.0.values().map(Vec::len).sum(),
+            },
+        )?;
+        access.verify_first_enrollment_grant(&input, &grant, 1)?;
+    }
+    for i in 0..2 {
+        let stored = super::super::private_economy::read_issued_recovery_v1(
+            &disk,
+            a.root,
+            chain,
+            pin,
+            expected[i].note_commitment,
+        )?;
+        let decrypt = |v| {
+            recover_private_note(
+                chain,
+                &pin,
+                &owners[i],
+                v,
+                &stored.output,
+                &stored.recovery_ciphertext,
+            )
+        };
+        assert!(decrypt(&views[1 - i]).is_err());
+        assert_eq!(decrypt(&views[i])?.amount, GENESIS_ALLOCATION_ATOMS);
+    }
+    drop(disk);
+    rocksdb::DB::destroy(&rocksdb::Options::default(), &dir)?;
+    Ok(())
+}

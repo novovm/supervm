@@ -31,7 +31,7 @@ use novovm_protocol::{
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-const SUPPLY: &[u8] = b"novovm/private-economy/v1/supply/";
+pub(super) const SUPPLY: &[u8] = b"novovm/private-economy/v1/supply/";
 const SETTLEMENT: &[u8] = b"novovm/private-economy/v1/settlement/";
 const REQUEST: &[u8] = b"novovm/private-economy/v1/enrolled/";
 
@@ -169,7 +169,7 @@ pub enum Issue {
     },
 }
 
-fn stage_recovery(
+pub(super) fn stage_recovery(
     note_key: &[u8],
     output: &PrivateNovOutputV1,
     body: &[u8],
@@ -345,7 +345,7 @@ fn stage_private_issuance(
 }
 
 impl Domain {
-    fn economic_domain(&self) -> Result<NodeHash> {
+    pub(super) fn economic_domain(&self) -> Result<NodeHash> {
         ensure!(
             self.chain != 0
                 && self.signing_domain != [0; 32]
@@ -726,6 +726,18 @@ impl Domain {
         op: Issue,
         controller: Option<&AssetAccountAuthorityV2>,
     ) -> Result<(Preview, StagedStateUpdate)> {
+        self.plan_with_binding(reader, parent, height, op, controller, None)
+    }
+
+    pub(super) fn plan_with_binding(
+        &self,
+        reader: &dyn StateNodeReader,
+        parent: NodeHash,
+        height: u64,
+        op: Issue,
+        controller: Option<&AssetAccountAuthorityV2>,
+        binding_records: Option<super::private_allocations::FounderRecords>,
+    ) -> Result<(Preview, StagedStateUpdate)> {
         let domain = self.economic_domain()?;
         let key = [SUPPLY, domain.as_slice()].concat();
         let mut s = if matches!(op, Issue::Genesis(_)) {
@@ -825,6 +837,21 @@ impl Domain {
             // plaintext UCA-to-account index or balance key is created.
             h.update(b"NOV/private-economy/controller/v1\0");
             h.update(Sha256::digest(postcard::to_allocvec(record)?));
+        }
+        if let Some(binding_records) = binding_records {
+            ensure!(kind == 1 && controller.is_some(), "unexpected founder records");
+            for change in binding_records.into_changes() {
+                // Page codecs emit deletes for unused tails. Reserve them for
+                // the same parent absence check but never execute a delete.
+                let k = match &change {
+                    StateChange::Put { key, .. } | StateChange::Delete { key } => key,
+                };
+                ensure!(k != &key, "founder record collides with supply");
+                reserve_fresh(&mut keys, k)?;
+                if matches!(change, StateChange::Put { .. }) {
+                    writes.push(change);
+                }
+            }
         }
         if let Some(id) = request {
             ensure!(id != [0; 32], "empty registration digest");

@@ -46,6 +46,13 @@ impl ApplicationGrantAccessV1 {
             input.read_many(&keys)?.iter().all(Option::is_none),
             "first enrollment grant pages already exist"
         );
+        self.initial_grant_changes(intent)
+    }
+
+    pub(super) fn initial_grant_changes(
+        &self,
+        intent: &ApplicationGrantIntentV1,
+    ) -> Result<Vec<StateChange>> {
         let record = self.first_enrollment_record(intent)?;
         record_pages::record_changes(&self.prefix, &postcard::to_allocvec(&record)?, GRANT_BYTES)
     }
