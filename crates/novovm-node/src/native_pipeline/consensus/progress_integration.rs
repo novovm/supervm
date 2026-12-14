@@ -25,6 +25,8 @@ mod deadline;
 mod early_height;
 #[path = "native_early_vote_integration.rs"]
 mod early_vote;
+#[path = "native_grants_fixture.rs"]
+mod grants;
 #[path = "native_lifecycle_integration.rs"]
 mod lifecycle;
 #[path = "published_projection_integration.rs"]

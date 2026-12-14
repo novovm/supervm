@@ -2,11 +2,13 @@
 //! lifecycle test, or independently prepared follower inputs in the overlap test.
 //! They do not forward protocol messages, construct votes/QCs or register results.
 //! All remote body requests, native delivery and AOEM execution are node code.
+use super::grants::{config, grants, Grants};
 use super::*;
 use crate::native_pipeline::consensus::{
     bodies::{BodyLimits, CandidateBodies},
     native_lifecycle::{DeliveryLimits, NativeLifecycle},
 };
+use novovm_protocol::uca_application::{ApplicationGrantReceiptV1, SignedApplicationGrantV1};
 
 #[test]
 #[ignore = "real AOEM; four native sockets, exact-body retrieval and autonomous execution"]
@@ -190,6 +192,12 @@ fn follower_preparation(backend: ExecutionBackend) -> Result<()> {
 }
 
 fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
+    let Grants {
+        fixture,
+        limits,
+        context: initial_context,
+        batches,
+    } = grants(backend, 3, 2)?;
     let Fixture {
         paths,
         keys,
@@ -201,7 +209,7 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
         anchor,
         drivers,
         ..
-    } = fixture(backend)?;
+    } = fixture;
     let mut nodes = Vec::new();
     for (i, (driver, channel)) in drivers
         .into_iter()
@@ -210,9 +218,9 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
     {
         let bodies = CandidateBodies::new(
             &services.0[i],
-            batch_context(anchor.state_root),
+            initial_context,
             policy(),
-            codec(),
+            limits,
             BodyLimits {
                 bodies: 8,
                 bytes: 256 * 1024,
@@ -229,7 +237,7 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
                 bytes_per_peer: 512 * 1024,
             },
             policy(),
-            codec(),
+            limits,
         )?);
     }
     use novovm_protocol::native_query::{ProposalJournalAction, ProposalStep};
@@ -238,7 +246,8 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
     for height in 1..=3 {
         let parent = nodes[0].progress.parent();
         ensure!(parent.height == height - 1, "height did not advance");
-        let mut context = batch_context(parent.state_root);
+        let mut context = initial_context;
+        context.parent_state_root = parent.state_root;
         context.height = height;
         context.parent_height = parent.height;
         context.parent_block_hash = parent.block_hash;
@@ -246,27 +255,19 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
         context.parent_state_version = parent.state_version;
         context.slot = height - 1;
         context.timestamp_unix_ms += height;
-        let raw = super::super::chain_integration::raw_at(height)?;
-        let body = Arc::new(Message::ApflBody {
+        let raw = batches[(height - 1) as usize].clone();
+        let hash = SignedApplicationGrantV1::decode(&raw[0])?
+            .intent
+            .command_id()?;
+        let body = Arc::new(Message::Body {
             context,
-            batch: Arc::new(ApflTransferBatch::from_raw(
-                &raw,
-                ApflLimits {
-                    transactions: 8,
-                    transaction_bytes: 1024,
-                    body_bytes: 8192,
-                },
-            )?),
+            raw_transactions: raw.clone(),
         });
         let leader = ids
             .iter()
             .position(|id| *id == set.leader(height, 0).unwrap())
             .unwrap();
         let laggard = (leader + 1) % 4;
-        let Message::ApflBody { batch, .. } = body.as_ref() else {
-            unreachable!("fixture uses an APFL body")
-        };
-        let hash = batch.row(0)?.canonical_tx_hash()?;
         assert!(nodes[leader].current_local_proposal(hash)?.is_none());
         let initial_progress = nodes[leader].proposal_progress();
         assert_eq!(initial_progress.step, ProposalStep::Propose);
@@ -282,7 +283,7 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
                 &services.0[leader],
                 context,
                 policy(),
-                codec(),
+                limits,
                 BodyLimits {
                     bodies: 1,
                     bytes: 32768,
@@ -299,7 +300,7 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
                 bounded.offer(&body, true, &nodes[leader].progress)?,
                 "bounded first body rejected"
             );
-            let mut reversed = super::super::chain_integration::raw_at(height)?;
+            let mut reversed = raw.clone();
             reversed.reverse();
             let alternative = Arc::new(Message::Body {
                 context,
@@ -321,7 +322,7 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
                     && bounded.is_frozen(),
                 "foreign execution owner accepted"
             );
-            let mut invalid = super::super::chain_integration::raw_at(height)?;
+            let mut invalid = raw.clone();
             *invalid[0].last_mut().unwrap() ^= 1;
             ensure!(
                 nodes[leader].offer(&Arc::new(Message::Body {
@@ -512,7 +513,7 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
     drop(nodes);
     services.shutdown()?;
     for (i, path) in paths.iter().enumerate() {
-        let p = CandidatePipeline::start(pipeline_config(path)?, OpenMode::Existing)?;
+        let p = CandidatePipeline::start(config(path)?, OpenMode::Existing)?;
         services.0.push(p);
         let p = services.0.last().unwrap();
         let journal = open_journal(
@@ -520,50 +521,41 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
             p,
         )?;
         ensure!(journal.head() == Some(head), "cold published head differs");
-        let value =
-            super::super::chain_integration::value(p, head.state_root, balance_key(&account(2)))
-                .unwrap();
-        ensure!(
-            value == 350u128.to_le_bytes().to_vec(),
-            "cold balance differs"
-        );
-        for raw in super::super::chain_integration::raw_at(3)? {
-            let signed = crate::native_pipeline::ingress::authentication::authenticate_transfer_v3(
-                &raw, CHAIN, 1024,
-            )?;
-            let key = crate::native_pipeline::business::nov_transfer_batch::nonce_key(
-                &signed.nonce_identity(),
+        for height in 1..=3 {
+            let mut read = ArchiveRead::new(height, head, genesis, set.clone())?;
+            let deadline = Instant::now() + DEADLINE;
+            let archived = loop {
+                if let Some(block) = read.poll(p)? {
+                    break block.context("missing archived grant batch")?;
+                }
+                ensure!(Instant::now() < deadline, "archive deadline");
+                std::thread::yield_now();
+            };
+            ensure!(
+                archived.certificate().verify(&set)?.value() == Some(archived.point().block_hash),
+                "invalid cold QC"
             );
-            let nonce = super::super::chain_integration::value(p, head.state_root, key)?;
-            ensure!(nonce == 3u64.to_le_bytes(), "cold failure nonce differs");
-        }
-        let mut read = ArchiveRead::new(2, head, genesis, set.clone())?;
-        let deadline = Instant::now() + DEADLINE;
-        let archived = loop {
-            if let Some(block) = read.poll(p)? {
-                break block.context("missing archived failed batch")?;
+            ensure!(
+                archived.stored().receipt_bytes().len() == 2,
+                "receipt count differs"
+            );
+            for (receipt, raw) in archived
+                .stored()
+                .receipt_bytes()
+                .iter()
+                .zip(&batches[(height - 1) as usize])
+            {
+                let receipt = ApplicationGrantReceiptV1::decode(receipt)?;
+                let intent = SignedApplicationGrantV1::decode(raw)?.intent;
+                ensure!(
+                    receipt.command_id == intent.command_id()?
+                        && receipt.grant_id == intent.selector.grant_id()?
+                        && receipt.previous_revision == height - 1
+                        && !receipt.revoked,
+                    "cold grant receipt mismatch"
+                );
             }
-            ensure!(Instant::now() < deadline, "archive deadline");
-            std::thread::yield_now();
-        };
-        ensure!(
-            archived.certificate().verify(&set)?.value() == Some(archived.point().block_hash),
-            "invalid cold QC"
-        );
-        ensure!(
-            archived.stored().receipt_bytes().len() == 2,
-            "receipt count differs"
-        );
-        let successes = (0..2)
-            .map(|i| archived.stored().receipt_view(i))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .filter(|r| r.success)
-            .count();
-        ensure!(
-            successes == 1,
-            "failed business transfer counted as success"
-        );
+        }
     }
     services.shutdown()
 }
