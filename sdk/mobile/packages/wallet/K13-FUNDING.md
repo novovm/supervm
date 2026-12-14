@@ -1,4 +1,4 @@
-# Native UCA32 funding and recovery
+# UCA asset account funding and recovery
 
 Isolated development on ff15450d with AOEM 8c6811b9. No activation, signing
 of a production transfer, broadcasting, new account or test balance.
@@ -44,7 +44,7 @@ protocol review if the current parent exceeds the limit.
 Build verify-uca32 with NOV_K13_VERIFY_DOMAIN=v14-lab-781 for this chain only.
 The default executable retains its original domain. Both require a separately
 pinned parent for payment verification. VK preparation alone verifies no payment.
-The UCA32 combined_packed blank layout measured 7839 rows, 107 advice, 15
+The 32-byte Asset Account combined_packed blank layout measured 7839 rows, 107 advice, 15
 fixed, 1 instance, 22 gates, 312 gate polynomials, 37 permutation columns,
 876544 dense advice coefficients and FFT domains 8192 and 32768. No mobile
 MSM counts, actual transform counts or payment timings follow from this.

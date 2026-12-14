@@ -38,7 +38,7 @@ pub fn certify_viewing_key(
 ) -> Result<ViewingCredential> {
     ensure!(
         matches!(account, AccountId::Bytes32(_)),
-        "expected native UCA32 account"
+        "expected a 32-byte native asset account identifier"
     );
     let at = resolver.read_account(account)?;
     ensure!(
@@ -112,7 +112,7 @@ pub fn recover_holding(
 ) -> Result<RecoveredHolding> {
     ensure!(
         matches!(account, AccountId::Bytes32(_)),
-        "expected native UCA32 account"
+        "expected a 32-byte native asset account identifier"
     );
     let tx =
         PrivateNovTransactionV1::decode(source, PacketBudget::default().max_transaction_bytes)?;
@@ -155,7 +155,7 @@ pub fn recover_native_output(
 ) -> Result<RecoveredHolding> {
     ensure!(
         matches!(account, AccountId::Bytes32(_)),
-        "expected native UCA32 account"
+        "expected a 32-byte native asset account identifier"
     );
     ensure!(
         ciphertext.len() == crate::private_recovery::RECOVERY_BYTES,
@@ -241,7 +241,7 @@ pub fn recover_k13_inputs(
         slots
             .iter()
             .all(|slot| matches!(slot.account, AccountId::Bytes32(_))),
-        "expected native UCA32 accounts"
+        "expected 32-byte native asset account identifiers"
     );
     let tx =
         PrivateNovTransactionV1::decode(source, PacketBudget::default().max_transaction_bytes)?;
@@ -254,7 +254,7 @@ pub fn recover_k13_inputs(
         let item = recover_packet_slot(resolver, slot.account, slot.viewing, &tx, slot.index)?;
         ensure!(
             item.fits_uca32_input(),
-            "recovered output outside current UCA32 geometry"
+            "recovered output outside current UCA proof geometry"
         );
         // Packet decoding already rejects repeated commitments. Check identifiers
         // independently and reject a tip advance even for different local accounts.
@@ -298,7 +298,7 @@ fn checked_existing_view(
 ) -> Result<CertifiedNovRecipientAuthority> {
     ensure!(
         matches!(local.account, AccountId::Bytes32(_)),
-        "expected UCA32 account"
+        "expected a 32-byte asset account identifier"
     );
     let at = resolver.read_account(local.account)?;
     ensure!(
@@ -410,7 +410,7 @@ impl RecoveryDepths {
     }
 }
 
-/// Re-open each supplied output under one verified local UCA32 account and head.
+/// Re-open each supplied output under one verified local UCA asset account and head.
 /// Fail the entire read on any stale, missing, spent or repeated delivery. Never
 /// equate an error with zero funds. Excess path depth remains visible in the
 /// histogram; this read neither truncates a branch nor grants permission to pay.

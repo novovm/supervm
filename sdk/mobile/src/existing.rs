@@ -58,7 +58,7 @@ pub fn review_existing_novochat(
         default.position == locator.receiving()
             && default.number == locator.to_string()
             && matches!(default.account, AccountId::Bytes32(_)),
-        "invalid existing default UCA32 account"
+        "invalid default UCA asset account identifier (expected 32 bytes)"
     );
     Ok(ExistingNovochat {
         account: default.account,

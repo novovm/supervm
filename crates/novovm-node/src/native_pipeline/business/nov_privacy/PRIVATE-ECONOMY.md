@@ -57,7 +57,7 @@ so the wallet must read the final path independently.
 Only the recovery digest is stored in the native note leaf. The caller must
 retain the original encrypted bodies for the authenticated archive. No archive
 is published by this preview. A matching digest alone does not verify encryption,
-UCA32 recipient ownership, amount openings, finality, or unspent status.
+UCA asset account ownership, amount openings, finality, or unspent status.
 
 ## Required before any genesis proposal
 

@@ -255,7 +255,7 @@ pub fn prepare_private_note(
     })
 }
 
-/// Check delivery against an independently authenticated UCA32 controller.
+/// Check delivery against an independently authenticated UCA asset controller.
 /// This is recipient-side evidence only. It grants no authority to spend.
 pub fn recover_authorized_private_note(
     verifier: &MldsaRuntime,
@@ -291,7 +291,7 @@ pub(crate) fn check_local_view(
                     expected.genesis,
                     expected.account,
                 )?,
-        "NOV recovery key does not match the authenticated UCA32 grant"
+        "NOV recovery key does not match the authenticated UCA viewing grant"
     );
     Ok(())
 }

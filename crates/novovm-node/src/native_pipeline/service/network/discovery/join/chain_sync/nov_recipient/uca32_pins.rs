@@ -1,4 +1,4 @@
-//! Read-only pins for the isolated UCA32 verifiers. No payment input,
+//! Read-only pins for the isolated UCA payment verifiers. No payment input,
 //! account lookup, activation write, key file, RPC, or authorization decision.
 use super::{
     state_tip_readiness, wall_ms, BusinessActivationConfig, DirectNovFeePolicy,
@@ -54,7 +54,7 @@ impl InstalledNovRecipientState {
                 && profile.recipient_bytes == 32
                 && profile.outputs == 3
                 && profile.input_path_depths.as_slice() == [slots],
-            "UCA32 payment profile differs from requested verifier"
+            "UCA payment profile differs from requested verifier"
         );
         let rules = profile.payment_rules(policy)?;
         self.verify_private_payment_activation(&rules, activation)?;

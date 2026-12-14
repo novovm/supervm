@@ -382,7 +382,7 @@ fn require_uca32_geometry(
                 && geometry.recipient_bytes == 32
                 && geometry.outputs == 3
                 && geometry.input_path_depths == [MAX_PATH_DEPTH],
-            "authenticated UCA32 profile does not match the compiled wallet suite"
+            "authenticated UCA asset profile does not match the compiled wallet suite"
         );
     }
     Ok(())

@@ -1,4 +1,4 @@
-//! Offline UCA32 host binding. The host retains account state and keys.
+//! Offline Wallet SDK host binding for UCA asset accounts. The host retains account state and keys.
 //! No enrollment or QA key generator is linked through this module.
 use anyhow::{ensure, Result};
 use novovm_aoem_crypto::AoemCrypto;
@@ -14,7 +14,7 @@ fn bytes32(s: &[u8]) -> Result<[u8; 32]> {
     Ok(value)
 }
 
-/// Use the immutable application-owned directory from the UCA32 AAR.
+/// Use the immutable application-owned directory from the Wallet SDK AAR.
 pub fn open(dir: &Path) -> Result<AoemCrypto> {
     let dir = dir.canonicalize()?;
     let lib = dir.join("libaoem_ffi.so");
@@ -25,7 +25,7 @@ pub fn open(dir: &Path) -> Result<AoemCrypto> {
             && fs::metadata(&params)?.len() < 1024 * 1024
             && <[u8; 32]>::from(Sha256::digest(fs::read(params)?))
                 == bytes32(b"76ebe6b75b5281cb1dcc2eb04888968573758672b521522f62abedf6366bb876")?,
-        "invalid UCA32 runtime directory or parameters"
+        "invalid Wallet SDK runtime directory or parameters"
     );
     AoemCrypto::open(
         &lib,

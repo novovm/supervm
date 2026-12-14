@@ -345,12 +345,12 @@ use novovm_protocol::private_nov::{
     private_note_state_key_v1, private_nullifier_state_key_v1, PrivateNovTransactionV1,
 };
 
-// Public UCA32 packet + corresponding respend, pinned to independent verifier evidence.
+// Public UCA payment packet + corresponding respend, pinned to independent verifier evidence.
 // Planning is not cryptographic admission. No private inputs, state or prover in this fixture.
 fn private_packets() -> Result<Vec<(BatchContext, Vec<u8>)>> {
     let base = std::path::PathBuf::from(
         std::env::var_os("NOV_PRIVATE_BATCH_EVIDENCE")
-            .context("set NOV_PRIVATE_BATCH_EVIDENCE to the UCA32 offline-vector-pair directory")?,
+            .context("set NOV_PRIVATE_BATCH_EVIDENCE to the UCA offline-vector-pair directory")?,
     );
     let mut packets = Vec::new();
     for (file, hash) in [
@@ -366,7 +366,7 @@ fn private_packets() -> Result<Vec<(BatchContext, Vec<u8>)>> {
         let raw = std::fs::read(base.join(file))?;
         ensure!(
             format!("{:x}", Sha256::digest(&raw)) == hash,
-            "wrong UCA32 packet"
+            "wrong UCA payment packet"
         );
         let tx = PrivateNovTransactionV1::decode(&raw, raw.len())?;
         assert_eq!(tx.encode(raw.len())?, raw);

@@ -3,7 +3,7 @@ param([Parameter(Mandatory)][string]$Runtime,[Parameter(Mandatory)][string]$Para
 $ErrorActionPreference="Stop"
 $PSNativeCommandUseErrorActionPreference=$true
 $root=Split-Path $PSScriptRoot
-if ($Uca32.IsPresent -eq $Uca32SixResearch.IsPresent) { throw 'Choose exactly one UCA32 suite' }
+if ($Uca32.IsPresent -eq $Uca32SixResearch.IsPresent) { throw 'Choose exactly one Wallet SDK suite for 32-byte asset account identifiers' }
 if($Uca32SixResearch){
  $feature='k13-android-offline,k13-uca32-six-research'
  $pin='48003781731b7df836a1de53af21a913d7a7760814918f430cfe3817cdb1fbdf'

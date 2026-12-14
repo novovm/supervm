@@ -1,4 +1,4 @@
-//! Local reference relation for confidential UCA32 review. Do not send
+//! Local reference relation for confidential UCA asset review. Do not send
 //! openings to a node. This computes a binding, never an admission receipt.
 //! The caller must authenticate the state reader and controller, verify both
 //! signatures and validate recovery encryption inside the protected boundary.

@@ -27,8 +27,8 @@ pub use novovm_node::native_pipeline::service::network::{
 };
 pub use novovm_protocol::native_query::{Answer, AssetState, Balance, ReceiptState, Response};
 
-// The UCA32 wallet must not expose direct balance reads or a cleartext
-// submission fallback. Keep the pre-existing non-UCA32 ABI separate.
+// The Wallet SDK must not expose direct balance reads or a cleartext
+// submission fallback. Keep the historical 20-byte account ABI separate.
 #[cfg(not(feature = "k13-uca32"))]
 use {
     anyhow::anyhow,

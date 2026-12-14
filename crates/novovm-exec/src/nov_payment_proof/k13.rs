@@ -305,7 +305,7 @@ fn encode_path<'a>(
 }
 
 impl NovPaymentProofSession {
-    /// Separate local UCA32 review for the protected witness holder. The
+    /// Separate local UCA asset authorization review for the protected witness holder. The
     /// controller key/signature come from private approval, NOT the wire.
     /// The caller supplies a certified parent, its state reader and an
     /// authenticated AOEM runtime. Neither a proof nor its verdict can
@@ -330,7 +330,7 @@ impl NovPaymentProofSession {
             private_nov_k13::UCA32
                 && verifier.parameters() == AoemMldsaParameterSet::MlDsa65
                 && spend_key_ref_v1(controller_key)? == intent.spend_key_ref,
-            "UCA32 review requires the authorized controller and ML-DSA-65"
+            "UCA asset authorization review requires the authorized controller and ML-DSA-65"
         );
         let tx = PrivateNovTransactionV1::decode(packet, max_packet_bytes)?;
         let auth = Authorization::decode(tx.proof)?;

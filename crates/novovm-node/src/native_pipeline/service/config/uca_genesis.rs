@@ -701,7 +701,7 @@ impl UcaGenesisManifestV2 {
         let treasury = decode_hex(&treasury.account_hex)?;
         ensure!(founder.asset_account.len() == 32 && treasury.len() == 32
             && founder.asset_account != treasury && founder.asset_account != [0; 32]
-            && treasury != [0; 32], "private founder and treasury require distinct UCA32 accounts");
+            && treasury != [0; 32], "private founder and treasury require distinct 32-byte asset account identifiers");
         Ok((founder, treasury.as_slice().try_into()?))
     }
 

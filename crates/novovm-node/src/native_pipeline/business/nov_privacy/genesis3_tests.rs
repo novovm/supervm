@@ -32,7 +32,7 @@ fn genesis3_signed_pair_and_founder() -> Result<()> {
 #[test]
 #[ignore = "requires a pinned AOEM zero-input pair qualification DLL and ML-DSA runtime"]
 fn genesis3_public_pair_proof() -> Result<()> {
-    ensure!(novovm_protocol::private_nov_k13::UCA32, "UCA32 required");
+    ensure!(novovm_protocol::private_nov_k13::UCA32, "32-byte asset account identifiers required");
     signed_pair(true)
 }
 
@@ -600,7 +600,7 @@ fn signed_pair(prove_pair: bool) -> Result<()> {
                 a.review_initial_spend(&s, &pins, &req)
                     .unwrap_err()
                     .to_string(),
-                "native UCA32 suite required"
+                "native UCA suite for 32-byte asset account identifiers required"
             );
             continue;
         }
