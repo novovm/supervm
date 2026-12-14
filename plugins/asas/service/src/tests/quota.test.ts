@@ -4,6 +4,9 @@ import { mkdtemp, rm, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { PassThrough } from 'node:stream';
+import { createInterface } from 'node:readline';
+import { serveStdio } from '../stdio';
 import { AcodeAllowance, QuotaStore } from '../quota';
 import { quotaAdminRequest } from '../quota-admin';
 import { Application } from '../application';
@@ -272,4 +275,56 @@ test('unknown plan capacity permits three authenticated workers, keeps usage sep
   await reopened.admit('acode',b,randomUUID());
   await assert.rejects(reopened.touch('acode',node('e')), /three Acode devices/);
   await assert.rejects(reopened.admit('acode',node('e'),randomUUID()), /three Acode devices/);
+});
+
+test('ASAS assigns and pushes per-device plans without provider metadata, preserving quota history', {timeout:10000}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-tier-'));
+  t.after(() => rm(root, {recursive:true,force:true}));
+  const d = node('d');
+  const policy = AcodeAllowance.parse({devices:[
+    {peerId:'shared',nodeId:b,plan:'Pro'}, {peerId:'shared',nodeId:c,plan:'max'},
+    {peerId:'shared',nodeId:d,verifiedUltra:true},
+  ]});
+  const app = await Application.open(root,[{id:'shared',projects:[projectId],tokenSha256:'b'.repeat(64)}],
+    {claude:{models:['fixture'],allowance:policy,run:async()=>{throw Error('no inference')}}});
+  const input = new PassThrough(), output = new PassThrough();
+  const lines = createInterface({input:output});
+  const frames = lines[Symbol.asyncIterator]();
+  const next = async () => JSON.parse((await frames.next()).value);
+  const running = serveStdio(app,input,output);
+  let id = 0;
+  const read = async (nodeId:string) => {
+    input.write(JSON.stringify({id:++id,operation:'capabilities',nodeId,peerId:'shared',input:{subscribeChanges:1}})+'\n');
+    const response = await next();
+    assert.equal(response.id, id);
+    assert.equal(response.result.engines.claude.acodePlanSource, 'asas');
+    return response.result.engines.claude.claudePlan;
+  };
+  const assign = (plan:string|null) => quotaAdminRequest(root,{operation:'plan',peerId:'shared',nodeId:c,plan});
+  try {
+    assert.equal(await read(b),'Pro');
+    assert.equal(await read(c),'Max');
+    assert.equal(await read(d),'Ultra');
+    assert.equal(app.broker.meter.activity('shared',b).verifiedUltra,false);
+    assert.equal(app.broker.meter.activity('shared',d).verifiedUltra,true);
+    assert.equal(app.broker.meter.ultraBudget('shared',c),undefined);
+    assert.equal(app.broker.meter.acodePlan('other',c),undefined);
+    assert.equal(app.broker.meter.acodePlan('shared'),undefined);
+    await assert.rejects(assign('enterprise'));
+    await assert.rejects(quotaAdminRequest(root,{operation:'plan',peerId:'shared',nodeId:node('e'),plan:'Max'}));
+    for (const [value,expected] of [['Ultra','Ultra'],[null,'Max'],['Pro','Pro']] as const) {
+      assert.deepEqual(await assign(value),{acodePlan:expected});
+      assert.deepEqual(await next(),{nodeId:c,peerId:'shared',changed:2});
+      assert.equal(await read(c),expected);
+      assert.equal(!!app.broker.meter.ultraBudget('shared',c),expected==='Ultra');
+    }
+    const cycle = app.broker.meter.view('shared',c).cycleId;
+    await quotaAdminRequest(root,{operation:'reset',peerId:'shared',nodeId:c,expectedCycleId:cycle});
+    assert.equal(app.broker.meter.acodePlan('shared',c),'Pro');
+  } finally { input.end(); await running; lines.close(); output.end(); }
+  const reopened = new QuotaStore(root,policy);
+  await reopened.load();
+  assert.equal(reopened.acodePlan('shared',c),'Pro');
+  assert.equal(reopened.acodePlan('shared',d),'Ultra');
+  assert.equal(new QuotaStore(root,{...owner,windows:{week:{planTokens:500}}}).acodePlan('shared',b),undefined);
 });

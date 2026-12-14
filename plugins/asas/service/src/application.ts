@@ -54,9 +54,8 @@ export class Application {
           const admission = await engine.admissionControls?.();
           const controls = admission ? { ...metadata, ...admission } : metadata;
           if (controls) {
-            // Older desktops validate controls strictly. Send plan alongside controls.
-            const { claudePlan, ...verified } = EngineControls.parse(controls);
-            if (name === 'claude' && claudePlan) Object.assign(health.engines[name]!, { claudePlan });
+            // Never inherit the provider subscription from catalog metadata.
+            const { claudePlan: _ignored, ...verified } = EngineControls.parse(controls);
             // Earlier clients strictly validate the original two-value enum.
             if (input?.acceptEditsCapability !== 1) for (const model of Object.values(verified.models))
               model.permissionModes = model.permissionModes.filter(mode => mode !== 'acceptEdits');
@@ -75,6 +74,12 @@ export class Application {
         const allowed = (await engine.controls?.())?.models[model]?.efforts;
         if (effort != null && !allowed?.includes(effort)) throw Error('403 unsupported effort');
         selection = { projectId, sessionId, ...await engine.confirm(model, effort ?? undefined, ultracode) };
+      }
+      // Resolve after any catalog waits. Plans belong to the authenticated device
+      // and are available independently of provider discovery and inference.
+      if (engine) {
+        const claudePlan = this.broker.meter.acodePlan(peer.id, peer.nodeId);
+        Object.assign(health.engines.claude!, { acodePlanSource: 'asas', ...(claudePlan ? { claudePlan } : {}) });
       }
       return { ...health, ...(engine?.confirm ? { claudeSelectionVersion: 1 } : {}), ...(selection ? { claudeSelection: selection } : {}), peerId: peer.id, projects: peer.projects, ownUsage: ownUsage(), ultraBudget: this.broker.meter.ultraBudget(peer.id, peer.nodeId), acodeActivity: this.broker.meter.activity(peer.id, peer.nodeId), acodeShare: this.broker.meter.share(peer.id, peer.nodeId), ...(peer.nodeId ? { workerNodeId: peer.nodeId } : {}) };
     }

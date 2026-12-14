@@ -13,23 +13,22 @@ import { nativeLifecyclePrefix, projectLifecycleHooks } from '../claude-native-h
 import { SubagentEvents } from '../claude-subagents';
 import { modelHookPrefix, nativeModelHooks, readModelHooks, takeSkillModelHookUpdate } from '../claude-model-hooks';
 
-test('Claude capabilities only expose the recognized plan, outside strict controls', async () => {
+test('Claude catalog never requests account metadata or assigns a device plan', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-plan-'));
   const peer = { id:'B', projects:['a'.repeat(64)], tokenSha256:'b'.repeat(64) };
-  let subscriptionType = 'pro';
-  const controls = () => readClaudeControls({
-    accountInfo: async () => ({subscriptionType, email:'private@example.invalid'}),
+  let accountCalls = 0;
+  const stream = {
+    accountInfo: async () => { accountCalls++; return { subscriptionType: 'pro' }; },
     supportedModels: async () => [], setModel: async () => {}, setPermissionMode: async () => undefined,
-  }, []);
+  };
+  const controls = async () => ({ ...await readClaudeControls(stream, []), claudePlan: 'Ultra' as const });
   const app = await Application.open(root,[peer],{claude:{models:['fixture'],controls,run:async()=>{throw Error('no inference')}}});
   try {
-    for (const [raw,expected] of [['Claude Pro','Pro'],['Claude Max','Max'],['Claude Ultra','Ultra'],['pro','Pro'],[' MAX ','Max'],['Ultra','Ultra'],['team',undefined],['max20x',undefined]] as const) {
-      subscriptionType = raw;
-      const response = await app.dispatch('B','capabilities',{}) as any;
-      assert.equal(response.engines.claude.claudePlan,expected);
-      assert.ok(!('claudePlan' in response.engines.claude.controls));
-      assert.ok(!JSON.stringify(response).includes('private@example.invalid'));
-    }
+    const response = await app.dispatch('B','capabilities',{claudePlan:'Max'}) as any;
+    assert.equal(accountCalls, 0);
+    assert.equal(response.engines.claude.acodePlanSource, 'asas');
+    assert.ok(!('claudePlan' in response.engines.claude));
+    assert.ok(!('claudePlan' in response.engines.claude.controls));
   } finally { await app.close(); await rm(root,{recursive:true,force:true}); }
 });
 

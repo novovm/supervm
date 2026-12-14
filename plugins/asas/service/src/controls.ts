@@ -39,18 +39,9 @@ export const isolatedClaudeOptions = (cwd: string, executable?: string): Options
   managedSettings: { disableSkillShellExecution: true },
 });
 
-export async function readClaudeControls(stream: Pick<Query, 'supportedModels' | 'setModel' | 'setPermissionMode'> & Partial<Pick<Query, 'accountInfo'>>,
+export async function readClaudeControls(stream: Pick<Query, 'supportedModels' | 'setModel' | 'setPermissionMode'>,
   models: string[] | undefined): Promise<EngineControls> {
   const native = await stream.supportedModels(), result: EngineControls = { version: 1, models: {} };
-  // Use only the SDK's subscription metadata. Never forward account details.
-  try {
-    const account = await stream.accountInfo?.();
-    const type = (!account?.apiProvider || account.apiProvider === 'firstParty')
-      ? account?.subscriptionType?.trim().toLowerCase().replace(/^claude +/, '') : undefined;
-    if (type === 'pro') result.claudePlan = 'Pro';
-    if (type === 'max') result.claudePlan = 'Max';
-    if (type === 'ultra') result.claudePlan = 'Ultra';
-  } catch { /* Missing account metadata does not invalidate the model catalog. */ }
   const catalog: NonNullable<EngineControls['catalog']> = [];
   for (const model of models ?? [...new Set(native.map(item => item.value))]) {
     const row = native.find(row => row.value === model || row.resolvedModel === model);

@@ -202,3 +202,35 @@ Deploy the matching updated ACODE SDK before returning the new optional fields
 to old strict clients. Read-only metadata is cached for 60 seconds. No running
 service or current chain configuration is changed by building these sources.
 
+
+## Acode plans on ASAS
+
+The ASAS owner assigns each authenticated device its own Pro, Max or Ultra
+tier. Set `acodeAllowance.devices[].plan` for a specific `peerId` and
+`nodeId` pair. `acodeAllowance.plan` applies to the configured devices
+without their own tier. Single-device configurations continue to work.
+Lowercase values are accepted. An explicit legacy `verifiedUltra: true`
+also selects Ultra when no tier is present. A token limit alone assigns
+no tier.
+
+For a device already known to the running worker, use its private quota
+administration channel. The first command lists clients and their effective
+`acodePlan`. The last command removes the override.
+
+```sh
+node dist/main.js quota CONFIG
+node dist/main.js quota CONFIG plan PEER NODE Max
+node dist/main.js quota CONFIG plan PEER NODE default
+```
+
+The override survives restarts and quota resets. Changing a plan preserves
+usage and the separate local token cap. The existing Ultra weekly budgeting
+rule applies only to Ultra devices. Skipping the five-hour limit still
+requires an explicit `verifiedUltra` policy. Provider usage readings may
+supply window reset times but never assign tiers.
+
+The worker signals metadata changes to subscribed devices. Authenticated
+capabilities carry `engines.claude.acodePlanSource = "asas"` and the effective
+tier in the existing `engines.claude.claudePlan` field. An absent tier with
+this source means the device has no plan assigned. Provider account
+metadata and client input cannot set the tier.

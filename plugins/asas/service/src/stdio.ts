@@ -73,7 +73,11 @@ export async function serveStdio(app: Application, input: Readable, output: Writ
     let next = Infinity;
     for (const [node, peer] of devices) {
       const activity = meter.activity(peer, node);
-      const usage = JSON.stringify([meter.view(peer, node), activity, meter.share(peer, node), meter.ultraBudget(peer, node)]);
+      // The receipt timestamp changes on read. Compare the actual windows to avoid
+      // notifying other devices of a change to this device's plan.
+      const share = meter.share(peer, node);
+      const usage = JSON.stringify([meter.acodePlan(peer, node), meter.view(peer, node), activity,
+        share?.session, share?.week, meter.ultraBudget(peer, node)]);
       if (snapshots.has(node) && snapshots.get(node) !== usage) invalidate(node, 2);
       snapshots.set(node, usage);
       for (const window of [activity?.session, activity?.week]) {

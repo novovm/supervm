@@ -7,22 +7,26 @@ import { NodeId, OwnQuota, TokenCounts, id } from './protocol';
 
 const count = z.number().int().nonnegative().safe();
 const entitlement = z.object({ planTokens: count.positive(), resetAnchor: z.string().datetime().optional() }).strict();
+const tier = z.enum(['pro', 'max', 'ultra', 'Pro', 'Max', 'Ultra']);
+const label = { pro: 'Pro', max: 'Max', ultra: 'Ultra', Pro: 'Pro', Max: 'Max', Ultra: 'Ultra' } as const;
 const device = z.object({
+  plan: tier.optional(), verifiedUltra: z.literal(true).optional(),
   peerId: z.string().min(1).max(200), nodeId: NodeId,
 }).strict();
 const windows = z.object({ session: entitlement.optional(), week: entitlement }).strict().optional();
 const ultraWeekly = { total: Math.floor(1_900_000_000 / 3), output: Math.floor(11_000_000 / 3) };
 export const AcodeAllowance = z.union([
-  device.extend({ windows, plan: z.literal('ultra').optional(), verifiedUltra: z.literal(true).optional() }),
-  z.object({ plan: z.literal('ultra').optional(), verifiedUltra: z.literal(true).optional(), devices: z.array(device).min(1).max(3).refine(rows =>
+  device.extend({ windows }),
+  z.object({ plan: tier.optional(), verifiedUltra: z.literal(true).optional(), devices: z.array(device).min(1).max(3).refine(rows =>
     new Set(rows.map(row => row.nodeId)).size === rows.length, 'Duplicate Acode device'), windows }).strict(),
-]);
+]).refine(policy => [policy, ...('devices' in policy ? policy.devices : [])].every(item =>
+  !item.verifiedUltra || !item.plan || label[item.plan] === 'Ultra'), 'Only Ultra may be verifiedUltra');
 export type AcodeAllowance = z.infer<typeof AcodeAllowance>;
 export const allowanceDevices = (policy: AcodeAllowance) => 'devices' in policy ? policy.devices : [policy];
 const periods = { session: 5 * 3600000, week: 7 * 24 * 3600000 };
 const Identity = z.object({ peerId: z.string().min(1).max(200), nodeId: NodeId.nullable() }).strict();
 type Identity = z.infer<typeof Identity>;
-const Cycle = Identity.extend({ id, limit: count.nullable(), createdAt: z.string().datetime(), updatedAt: z.string().datetime(), lastSeenAt: z.string().datetime().nullable().default(null) }).strict();
+const Cycle = Identity.extend({ id, acodePlan: tier.optional(), limit: count.nullable(), createdAt: z.string().datetime(), updatedAt: z.string().datetime(), lastSeenAt: z.string().datetime().nullable().default(null) }).strict();
 const Entry = Identity.extend({ taskId: id, cycleId: id,
   charges: z.array(z.object({ at: count, tokens: count, output: count.optional() })).optional(), counts: TokenCounts, final: z.boolean(), active: z.boolean(), updatedAt: z.string().datetime() }).strict();
 const Window = z.object({ name: z.string().min(1).max(200), usedPercent: z.number().min(0).max(100).nullable(), resetsAt: z.string().nullable() }).strict();
@@ -35,6 +39,7 @@ const State = z.object({ version: z.literal(1), cycles: z.array(Cycle), entries:
   resets: z.object({session: resetObservation.optional(), week: resetObservation.optional()}).optional() }).strict();
 export const QuotaCommand = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('report') }).strict(),
+  Identity.extend({ operation: z.literal('plan'), nodeId: NodeId, plan: tier.nullable() }).strict(),
   Identity.extend({ operation: z.literal('set'), limitTokens: count.nullable() }).strict(),
   Identity.extend({ operation: z.literal('reset'), expectedCycleId: id }).strict(),
 ]);
@@ -52,10 +57,20 @@ export class QuotaStore {
   private queue: Promise<unknown> = Promise.resolve();
   private failed = false;
   constructor(private directory: string, private allowance?: AcodeAllowance, private now = Date.now) {}
-  private hasDevice(peerId: string, nodeId?: string) {
-    return this.allowance && allowanceDevices(this.allowance).some(row => row.peerId === peerId && row.nodeId === nodeId);
+  private policy(peerId: string, nodeId?: string) {
+    if (!nodeId) return;
+    const device = this.allowance && allowanceDevices(this.allowance).find(row => row.peerId === peerId && row.nodeId === nodeId);
+    const override = this.current({ peerId, nodeId })?.acodePlan;
+    if (!device && !override) return;
+    const raw = override ?? device?.plan ?? (device?.verifiedUltra ? 'Ultra' : this.allowance?.plan)
+      ?? (device && this.allowance?.verifiedUltra ? 'Ultra' : undefined);
+    const plan = raw && label[raw];
+    return { plan, windows: device ? this.allowance?.windows : undefined,
+      verifiedUltra: plan === 'Ultra' && !!device && !!(device.verifiedUltra || this.allowance?.verifiedUltra) };
   }
-  private get ultra() { return this.allowance?.plan === 'ultra' || this.allowance?.verifiedUltra === true; }
+  acodePlan(peerId: string, nodeId?: string) {
+    return this.policy(peerId, nodeId)?.plan;
+  }
   private bindWorker(state: z.infer<typeof State>, nodeId?: string) {
     if (!nodeId) return;
     const configured = this.allowance ? allowanceDevices(this.allowance).map(device => device.nodeId) : [];
@@ -66,14 +81,14 @@ export class QuotaStore {
     }
     state.workerNodes = nodes;
   }
-  private window(key: keyof typeof periods, now: number, entries: z.infer<typeof Entry>[], usePolicy = true) {
-    if (key === 'session' && this.allowance?.verifiedUltra) return;
-    const config = usePolicy ? this.allowance?.windows?.[key] : undefined;
+  private window(key: keyof typeof periods, now: number, entries: z.infer<typeof Entry>[], policy: ReturnType<QuotaStore['policy']>) {
+    if (key === 'session' && policy?.verifiedUltra) return;
+    const config = policy?.windows?.[key];
     const period = periods[key], anchor = this.state.resets?.[key]?.resetsAt ?? (config?.resetAnchor && Date.parse(config.resetAnchor));
     if (typeof anchor !== 'number') return;
     const start = anchor + Math.floor((now - anchor) / period) * period;
     const end = start + period;
-    const preset = usePolicy && key === 'week' && this.ultra;
+    const preset = key === 'week' && policy?.plan === 'Ultra';
     const limit = config ? Math.floor(config.planTokens / 3) : preset ? ultraWeekly.total : undefined;
     let used = 0, output = 0, outputKnown = true, unsettled = false;
     for (const entry of entries) {
@@ -96,9 +111,10 @@ export class QuotaStore {
     } };
   }
   private shareState(peerId: string, nodeId?: string) {
-    if (!this.hasDevice(peerId, nodeId) || (!this.allowance?.windows && !this.ultra)) return;
+    const policy = this.policy(peerId, nodeId);
+    if (!policy?.windows && policy?.plan !== 'Ultra') return;
     const entries = this.state.entries.filter(entry => entry.peerId === peerId && entry.nodeId === nodeId);
-    const now = this.now(), session = this.window('session', now, entries), week = this.window('week', now, entries);
+    const now = this.now(), session = this.window('session', now, entries, policy), week = this.window('week', now, entries, policy);
     return { session, week, active: entries.some(entry => entry.active), observedAt: new Date(now).toISOString() };
   }
   share(peerId: string, nodeId?: string) {
@@ -110,23 +126,24 @@ export class QuotaStore {
   activity(peerId: string, nodeId?: string) {
     const entries = this.state.entries.filter(entry => entry.peerId === peerId && entry.nodeId === (nodeId ?? null));
     const now = this.now();
+    const policy = this.policy(peerId, nodeId);
     const read = (key: keyof typeof periods) => {
-      const value = this.window(key, now, entries, !!this.hasDevice(peerId,nodeId));
+      const value = this.window(key, now, entries, policy);
       if (!value) return null;
       return {tokens: value.used, resetsAt: value.receipt.resetsAt,
-        usedPercent: this.hasDevice(peerId,nodeId) && !value.unsettled ? value.receipt.usedPercent : null};
+        usedPercent: policy && !value.unsettled ? value.receipt.usedPercent : null};
     };
-    return {session: read('session'), week: read('week'), verifiedUltra: this.allowance?.verifiedUltra === true};
+    return {session: read('session'), week: read('week'), verifiedUltra: policy?.verifiedUltra === true};
   }
   ultraBudget(peerId: string, nodeId?: string) {
-    if (!this.ultra || !this.hasDevice(peerId,nodeId)) return;
+    const policy = this.policy(peerId, nodeId);
+    if (policy?.plan !== 'Ultra') return;
     const week = this.shareState(peerId,nodeId)?.week;
-    const override = this.allowance?.windows?.week;
+    const override = policy.windows?.week;
     return {totalLimit: override ? Math.floor(override.planTokens / 3) : ultraWeekly.total,
       outputLimit: ultraWeekly.output, outputUsed: week?.outputKnown ? week.output : null};
   }
   assertShare(peerId: string, nodeId?: string, admitting = false) {
-    if (!this.hasDevice(peerId, nodeId)) return;
     const state = this.shareState(peerId, nodeId);
     if (state?.week?.exhausted || state?.session?.exhausted) throw Error('429 Acode plan allowance exhausted');
     if (admitting && state?.active) throw Error('429 Acode allocation has an active task');
@@ -237,21 +254,28 @@ export class QuotaStore {
         windows: plan.windows.map(window => ({ ...window, remainingPercent: window.usedPercent === null ? null : 100 - window.usedPercent,
           resetPending: window.resetsAt !== null && Date.parse(window.resetsAt) <= Date.now() })) } : null,
         clients: [...owners.values()].map(owner => ({ peerId: owner.peerId, nodeId: owner.nodeId, lastSeenAt: owner.lastSeenAt,
+          acodePlan: this.acodePlan(owner.peerId, owner.nodeId ?? undefined) ?? null,
           lifetimeUsedTokens: this.state.entries.filter(entry => same(entry, owner)).reduce((sum, entry) => sum + tokenTotal(entry.counts), 0),
           ...this.view(owner.peerId, owner.nodeId ?? undefined) })),
         history: structuredClone(this.state.cycles.slice(-100)), recentTasks: structuredClone(this.state.entries.slice(-100)) };
     }
     await this.mutate(state => {
       const owner = { peerId: input.peerId, nodeId: input.nodeId }, cycle = this.current(owner, state), now = new Date().toISOString();
-      if (input.operation === 'set') {
+      if (input.operation === 'plan') {
+        if (!cycle || !state.workerNodes?.includes(input.nodeId)) throw Error('409 unknown Acode device');
+        if (input.plan === null) delete cycle.acodePlan;
+        else cycle.acodePlan = label[input.plan];
+        cycle.updatedAt = now;
+      } else if (input.operation === 'set') {
         if (cycle) { cycle.limit = input.limitTokens; cycle.updatedAt = now; }
         else state.cycles.push({ ...owner, id: randomUUID(), limit: input.limitTokens, createdAt: now, updatedAt: now, lastSeenAt: null });
       } else {
         if (!cycle || cycle.id !== input.expectedCycleId) throw Error('409 quota cycle changed; reload before reset');
         if (state.entries.some(entry => entry.cycleId === cycle.id && entry.active)) throw Error('409 cannot reset an active allocation');
-        state.cycles.push({ ...owner, id: randomUUID(), limit: cycle.limit, createdAt: now, updatedAt: now, lastSeenAt: cycle.lastSeenAt });
+        state.cycles.push({ ...owner, id: randomUUID(), acodePlan: cycle.acodePlan, limit: cycle.limit, createdAt: now, updatedAt: now, lastSeenAt: cycle.lastSeenAt });
       }
     });
+    if (input.operation === 'plan') return { acodePlan: this.acodePlan(input.peerId, input.nodeId) ?? null };
     return this.view(input.peerId, input.nodeId ?? undefined);
   }
   async close() { await this.queue; }
