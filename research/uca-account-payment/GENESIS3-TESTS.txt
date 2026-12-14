@@ -728,3 +728,32 @@ test native_pipeline::business::nov_transfer_batch::body_tests::resident_complet
 test native_pipeline::business::nov_transfer_batch::uca_effects_tests::actual_mldsa_capture_uca_cpu_integer_atomic_effect_equivalence ... FAILED
 test native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_proportional_controller_fee_cpu_integer_and_replay ... FAILED
 test native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_mldsa_controller_cpu_integer_atomic_effect_equivalence ... FAILED
+
+2026-12-15 4a930270 · isolated UCA node qualification
+cargo test --locked --offline -p novovm-node --lib --features iroh-transport,genesis-pair-qualification --no-run
+NOV_H0_TEST_DLL and SHA256, NOV_PRIVATE_BATCH_EVIDENCE as in 2098f544. ML-DSA DLL as in UCA-INTEGRATION-20261215.md.
+--include-ignored: 3 startup + 21 nov_privacy::note_state + 4 private transfer plan tests. Joint rerun counts once.
+Prior debugging: transient rustc ICE on one build, access violation before keeping DLL loaded, then V14 profile mismatch and stalled HTTP rejection. No failed run counted as pass.
+D:\Temp\g3-pair-accept-ff58096781c34549922bcc5d2d56a952
+joint.log SHA256 fe0a890d8e808f5d4addf097934b53724cacaa23800d9cb60ac86ef725bc110d
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 1978 filtered out; finished in 22.66s
+legacy.log SHA256 b67ec03d0d2f0979783690cae7febc99ece2882572a0cb5af4ba1e38bc84ad52
+test result: FAILED. 0 passed; 12 failed; 0 ignored; 0 measured; 1994 filtered out; finished in 0.67s
+plan.log SHA256 17062e65f00e7cf6b14ca34cd60f5ea2e8a4742a7627a45f174b7f201ada29da
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 2002 filtered out; finished in 0.01s
+private.log SHA256 07702419aaf4c643b1ffab1bcaa42b530b86915463b9c181578ed93a072a906b
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 1985 filtered out; finished in 5.87s
+startup.log SHA256 c67f8b488bbdf8a2664587bef7d02bff232e6b040a25764c6e477790570e6a0d
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2003 filtered out; finished in 21.38s
+1 FAILED native_pipeline::business::nov_transfer_batch::body_tests::body_bind_and_compatibility_compile_match_original_plan_and_complete_effects
+2 FAILED native_pipeline::business::nov_transfer_batch::body_tests::each_parent_requires_new_exact_capture_and_nonce_is_not_preapproved
+3 FAILED native_pipeline::business::uca_registration::paid_enrollment::tests::funded_sponsor_and_scanned_voucher_debit_once_after_reward_cutoff
+4 FAILED native_pipeline::business::nov_transfer_batch::body_tests::native_body_capture_matches_original_compiler_for_each_exact_parent
+5 FAILED native_pipeline::business::nov_transfer_batch::body_tests::native_apfl_views_match_raw_execution_failures_fees_nonce_and_proof_input
+6 FAILED native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_mldsa_controller_cpu_atomic_effects
+7 FAILED native_pipeline::business::nov_transfer_batch::uca_effects_tests::actual_mldsa_capture_uca_cpu_atomic_effects
+8 FAILED native_pipeline::business::nov_transfer_batch::body_tests::resident_integer_matches_cpu_complete_effects_and_global_fee_dependency_repair
+9 FAILED native_pipeline::business::nov_transfer_batch::body_tests::resident_complete_plan_windows_diagnostics_and_capacity_edges
+10 FAILED native_pipeline::business::nov_transfer_batch::uca_effects_tests::actual_mldsa_capture_uca_cpu_integer_atomic_effect_equivalence
+11 FAILED native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_proportional_controller_fee_cpu_integer_and_replay
+12 FAILED native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_mldsa_controller_cpu_integer_atomic_effect_equivalence
