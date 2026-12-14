@@ -96,6 +96,9 @@ impl PaidEnrollment {
         first: &novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1,
         binding: EnrollmentAccountIntent,
     ) -> Result<Self> {
+        let (_, expected) = signed.check_shape()?;
+        ensure!(expected == binding, "enrollment binding differs from signed request");
+        binding.check_asset_roles(signed.treasury_account, signed.sponsor.as_ref().map(|s| s.intent))?;
         let intent = &first.intent().registration;
         let sponsor = signed
             .sponsor

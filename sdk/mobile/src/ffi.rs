@@ -306,10 +306,13 @@ mod tests {
                 "root_public_key": vec![1; MLDSA65_PUBLIC_KEY_BYTES],
                 "device_public_key": vec![2; MLDSA65_PUBLIC_KEY_BYTES],
                 "receiving_public_key": vec![3; MLDSA65_PUBLIC_KEY_BYTES],
-                "treasury_account": AccountId::Bytes20([8; 20]),
+                "treasury_account": AccountId::Bytes32([8; 32]),
                 "sponsor": fee,
             }
         });
+        let mut legacy = request.clone();
+        legacy["request"]["treasury_account"] = json!(crate::AccountId::Bytes20([8; 20]));
+        assert!(execute(&serde_json::to_vec(&legacy)?).is_err());
         let prepared: Value = serde_json::from_slice(&execute(&serde_json::to_vec(&request)?)?)?;
         assert_eq!(prepared["result"], "sign_paid_enrollment");
         assert_eq!(prepared["device"]["message"], prepared["root"]["message"]);
@@ -351,13 +354,16 @@ mod tests {
             "operation": "prepare_founder_enrollment",
             "request": {
                 "chain_id": 17, "genesis": vec![7; 32],
-                "receiving_account": crate::AccountId::Bytes20([8; 20]),
-                "treasury_account": crate::AccountId::Bytes20([9; 20]),
+                "receiving_account": crate::AccountId::Bytes32([8; 32]),
+                "treasury_account": crate::AccountId::Bytes32([9; 32]),
                 "receiving_public_key": vec![5; MLDSA65_PUBLIC_KEY_BYTES],
             },
             "root_public_key": vec![1; MLDSA65_PUBLIC_KEY_BYTES],
             "device_public_key": device_public_key
         });
+        let mut legacy = request.clone();
+        legacy["request"]["receiving_account"] = json!(crate::AccountId::Bytes20([8; 20]));
+        assert!(execute(&serde_json::to_vec(&legacy)?).is_err());
         let prepared: Value = serde_json::from_slice(&execute(&serde_json::to_vec(&request)?)?)?;
         assert_eq!(prepared["result"], "sign_paid_enrollment");
 
@@ -371,7 +377,7 @@ mod tests {
         let (signed, binding) = economic.check_shape()?;
         assert_eq!(
             economic.founder_asset_account,
-            Some(crate::AccountId::Bytes20([8; 20]))
+            Some(crate::AccountId::Bytes32([8; 32]))
         );
         assert!(economic.sponsor.is_none());
         let registration = &signed.intent.registration;

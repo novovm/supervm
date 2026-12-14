@@ -112,6 +112,34 @@ pub struct EnrollmentAccountIntent {
 }
 
 impl EnrollmentAccountIntent {
+    /// Shared live admission check before signing or accepting an enrollment.
+    /// Historical decoding and all signing transcripts remain unchanged.
+    /// This checks account roles only, never funding or spend authorization.
+    pub fn check_asset_roles(
+        &self,
+        treasury: AccountId,
+        sponsor: Option<EnrollmentSponsorIntent>,
+    ) -> Result<(), EnrollmentIntentError> {
+        let receiver = self.receiving_account()?;
+        if !matches!(receiver, AccountId::Bytes32(_))
+            || !matches!(treasury, AccountId::Bytes32(_))
+            || treasury.as_bytes().iter().all(|b| *b == 0)
+            || receiver == treasury
+        {
+            return Err(EnrollmentIntentError);
+        }
+        if let Some(payer) = sponsor {
+            if self.founder_asset_account.is_some()
+                || !matches!(payer.payer, AccountId::Bytes32(_))
+                || payer.payer == treasury
+            {
+                return Err(EnrollmentIntentError);
+            }
+            payer.signing_bytes(self)?;
+        }
+        Ok(())
+    }
+
     pub fn account_creation(&self) -> AssetAccountCreationV2 {
         AssetAccountCreationV2 {
             management_key_ref: self.receiving_key_ref,
@@ -358,6 +386,51 @@ impl SignedEconomicEnrollmentV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_enrollment_keeps_asset_roles_separate_without_changing_wire_decoding() {
+        let account = EnrollmentAccountIntent {
+            founder_asset_account: None,
+            chain_id: 1,
+            genesis: [2; 32],
+            enrollment_intent_digest: [3; 32],
+            receiving_key_ref: [4; 32],
+        };
+        let treasury = AccountId::Bytes32([5; 32]);
+        let payer = EnrollmentSponsorIntent::for_voucher(1, &[2; 32], [6; 32]).unwrap();
+        let direct = EnrollmentSponsorIntent {
+            kind: EnrollmentSponsorKind::Direct,
+            ..payer
+        };
+        for sponsor in [payer, direct] {
+            account.check_asset_roles(treasury, Some(sponsor)).unwrap();
+            assert!(account
+                .check_asset_roles(sponsor.payer, Some(sponsor))
+                .is_err());
+        }
+        for invalid in [
+            AccountId::Bytes20([5; 20]),
+            AccountId::Bytes32([0; 32]),
+            account.receiving_account().unwrap(),
+        ] {
+            assert!(account.check_asset_roles(invalid, None).is_err());
+            assert!(account
+                .check_asset_roles(
+                    treasury,
+                    Some(EnrollmentSponsorIntent {
+                        payer: invalid,
+                        ..direct
+                    })
+                )
+                .is_err());
+        }
+        let founder = EnrollmentAccountIntent {
+            founder_asset_account: Some(AccountId::Bytes32([7; 32])),
+            ..account
+        };
+        founder.check_asset_roles(treasury, None).unwrap();
+        assert!(founder.check_asset_roles(treasury, Some(direct)).is_err());
+    }
 
     #[test]
     fn signatures_commit_to_the_same_enrollment_receiving_account_and_sponsor_nonce() {

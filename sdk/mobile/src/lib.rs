@@ -314,6 +314,7 @@ pub fn prepare_paid_enrollment(
         &request.receiving_public_key,
         request.founder_asset_account,
     )?;
+    binding.check_asset_roles(request.treasury_account, request.sponsor)?;
     let command =
         SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, request.treasury_account)?;
     let sponsor = request

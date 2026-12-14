@@ -2,7 +2,7 @@
 use super::*;
 use crate::native_pipeline::{
     business::{
-        nov_transfer_batch::{balance_key, nonce_key},
+        nov_transfer_batch::balance_key,
         quoted_transfer::Account,
         record_pages,
         uca_application::{phone_recovery, ApplicationGrantAccessV1, ApplicationGrantObservationV1},
@@ -22,14 +22,14 @@ use novovm_protocol::{
     native_economics::{
         is_economic_enrollment, EnrollmentSponsorIntent, FounderReceivingRecordV1,
         NativeEconomicStateV1, SignedEconomicEnrollmentV1, FOUNDER_RECEIVING_POSITION,
-        FOUNDER_UCA_ORIGIN, UCA_FEE_ATOMS,
+        FOUNDER_UCA_ORIGIN,
     },
     native_query::{AccountId, ApplicationGrantStateV1, IdentityStatusV1, UcaIdentityIdV1},
     uca_application::{ApplicationGrantActionV1, ApplicationGrantIntentV1, ApplicationGrantSelectorV1, APPLICATION_GRANT_NO_EXPIRY},
     uca_enrollment::SignedUcaFirstEnrollmentV1,
     uca_number::{ProofPositionV2, UcaOriginV1},
     uca_receiving_number::UcaReceivingNumberV2,
-    uca_spend::{asset_spend_nonce_identity, spend_key_ref_v1, MLDSA65_PUBLIC_KEY_BYTES},
+    uca_spend::{spend_key_ref_v1, MLDSA65_PUBLIC_KEY_BYTES},
 };
 
 const MAGIC: &[u8; 8] = b"NVUCAE01";
@@ -530,13 +530,19 @@ impl InstalledUcaAuthority {
         })
     }
 
-    /// Check the exact voucher account against the latest independently
-    /// certified local state. Sync state before releasing the QR.
-    /// Neither the voucher seed nor a server balance is needed.
+    /// The public key alone cannot establish a private note's value or
+    /// unspent status. Keep the existing API fail-closed for older clients.
     pub fn verify_enrollment_voucher(
         &self,
         voucher_public_key: &[u8],
     ) -> Result<VerifiedEnrollmentVoucher> {
+        self.check_voucher_controller(voucher_public_key)?;
+        anyhow::bail!("private NOV funding and spend evidence required for enrollment voucher")
+    }
+
+    /// Check the controller at an authenticated head. This grants no spending
+    /// authority and must never be used to mark a voucher ready for release.
+    pub fn check_voucher_controller(&self, voucher_public_key: &[u8]) -> Result<()> {
         let (chain, genesis) = self.domain;
         let voucher = EnrollmentSponsorIntent::for_voucher(
             chain,
@@ -544,33 +550,18 @@ impl InstalledUcaAuthority {
             spend_key_ref_v1(voucher_public_key)?,
         )?;
         let (head, nodes) = self.current_economic_state()?;
-        let root = head.point.state_root;
         let account = Account::try_from(voucher.payer.as_bytes()).map_err(anyhow::Error::msg)?;
-        let read = |key: &[u8]| read_state_value(&nodes, root, key);
-        let authority = read_account_authority_with(chain, &genesis, &account, read)?;
-        let balance = read(&balance_key(&account))?.context("voucher funding is not finalized")?;
-        let nonce = read(&nonce_key(&asset_spend_nonce_identity(
-            chain,
-            &genesis,
-            voucher.payer.as_bytes(),
-        )))?
-        .context("voucher nonce is not initialized")?;
-        let nonce = u64::from_le_bytes(nonce.as_slice().try_into()?);
+        let authority = read_account_authority_with(chain, &genesis, &account, |key| {
+            read_state_value(&nodes, head.point.state_root, key)
+        })?;
         ensure!(
             authority.active
                 && authority.current_spend_epoch == voucher.authorization_epoch
                 && authority.management_key_ref == voucher.payer_key_ref
-                && authority.recovery_key_ref.is_none()
-                && nonce == voucher.nonce
-                && u128::from_le_bytes(balance.as_slice().try_into()?) == UCA_FEE_ATOMS,
-            "voucher must still be controlled by the original key and hold exactly one unspent NOV"
+                && authority.recovery_key_ref.is_none(),
+            "voucher original controller is no longer active"
         );
-        Ok(VerifiedEnrollmentVoucher {
-            account: voucher.payer,
-            certified_height: head.point.height,
-            block_hash: head.point.block_hash,
-            state_root: root,
-        })
+        Ok(())
     }
 
     pub fn prove_native_economics(&self, height: NonZeroU64) -> Result<Vec<u8>> {
