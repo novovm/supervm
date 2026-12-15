@@ -37,6 +37,8 @@ use std::{
 
 const MAX_ROWS: usize = 1024;
 mod authority;
+#[cfg(all(feature = "iroh-transport", feature = "consensus-qualification"))]
+pub mod online_nuap;
 pub(crate) mod receipt_proof;
 pub use authority::serve_authority;
 pub use receipt_proof::{activation_anchor, verified_receipt};
