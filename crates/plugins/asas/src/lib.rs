@@ -284,7 +284,10 @@ impl Worker {
         input: Value,
     ) -> Result<Value> {
         ensure!(
-            ["capabilities", "submit", "events", "result", "cancel"].contains(&operation),
+            matches!(
+                operation,
+                "capabilities" | "submit" | "events" | "result" | "cancel" | "claude_input"
+            ),
             "ASAS operation not supported"
         );
         ensure!(

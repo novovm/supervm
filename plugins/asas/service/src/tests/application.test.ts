@@ -13,6 +13,71 @@ const projectId = 'a'.repeat(64), peer = { id: 'B', tokenSha256: 'b'.repeat(64),
 const task = (engine: TaskInput['engine']): TaskInput => ({ id: randomUUID(), sessionId: randomUUID(), projectId,
   engine, prompt: 'Explicit protocol fixture; no model inference', model: 'fixture', mode: 'develop' });
 
+test('Claude live input binds owner and task, persists receipts and never resubmits', { timeout: 10000 }, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-receipt-'));
+  const node = 'novovm-mldsa65:' + '1'.repeat(64);
+  const peers = [peer, { ...peer, id: 'other' }];
+  const input = { ...task('claude'), workerNodeId: node, claudeLiveInput: 1 as const };
+  const request = { taskId: input.id, inputId: randomUUID(), text: 'Only once' };
+  const { text, ...lookup } = request;
+  function barrier() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  }
+  const ready = barrier(), received = barrier(), delivery = barrier(), finish = barrier();
+  const sent: string[] = [];
+  const run: Engine = async context => {
+    const unbind = context.bindClaudeInput!(async (id, body) => {
+      sent.push(body);
+      if (id !== request.inputId) throw Error('missing replay');
+      received.resolve();
+      await delivery.promise;
+    });
+    ready.resolve();
+    await finish.promise;
+    unbind();
+  };
+  const engines = { claude: { liveInput: true, models: ['fixture'], run } };
+  let app = await Application.open(root, peers, engines);
+  t.after(async () => { delivery.resolve(); finish.resolve(); await app.close(); await rm(root, { recursive: true, force: true }); });
+  const send = (data: unknown) => app.dispatch('B', 'claude_input', data, node);
+  await app.dispatch('B', 'submit', input, node);
+  await ready.promise;
+  await assert.rejects(app.dispatch('other', 'claude_input', request, node), /404/);
+  await assert.rejects(app.dispatch('B', 'claude_input', request, node.replace(/1$/, '2')), /404/);
+  await assert.rejects(send({ ...request, workerNodeId: node }));
+  await assert.rejects(send({ ...request, inputId: input.id }), /403/);
+  assert.deepEqual(await send(lookup), { ...lookup, status: 'missing' });
+  assert.deepEqual(await send(request), { ...lookup, status: 'pending' });
+  await received.promise;
+  assert.deepEqual(await send(request), { ...lookup, status: 'pending' });
+  await assert.rejects(send({ ...request, text: 'Changed' }), /409/);
+  await assert.rejects(send({ ...request, inputId: randomUUID() }), /409/);
+  delivery.resolve();
+  const wait = async (inputId: string, status: string) => {
+    let after = 0;
+    for (;;) {
+      const page = await app.broker.events({ ...peer, nodeId: node }, input.id, after, 250);
+      if (page.events.some(e => e.type === 'claude_input' && e.arguments?.inputId === inputId && e.arguments.status === status)) return;
+      assert.equal(page.status, 'running');
+      after += page.events.length;
+    }
+  };
+  await wait(request.inputId, 'received');
+  assert.deepEqual(await send(lookup), { ...lookup, status: 'received' });
+  const late = { ...request, text: 'No replay', inputId: randomUUID() };
+  await send(late);
+  await wait(late.inputId, 'unconfirmed');
+  finish.resolve();
+  await app.close();
+  app = await Application.open(root, peers, engines);
+  assert.deepEqual(await send(request), { ...lookup, status: 'received' });
+  assert.deepEqual(await send(late), { ...lookup, inputId: late.inputId, status: 'unconfirmed' });
+  await assert.rejects(send({ ...request, inputId: randomUUID() }), /409/);
+  assert.deepEqual(sent, [text, late.text]);
+});
+
 test('one host runs separate Codex/Claude fixture engines without cross-engine session reuse', { timeout: 10000 }, async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-engine-'));
   let claudeCalls = 0, codexCalls = 0, release!: () => void;

@@ -143,12 +143,21 @@ const TaskBody = z.object({
   mode: z.enum(['develop', 'plan']), context: z.string().max(250000).optional(), toolContract: ToolCapability.optional(), workerNodeId: NodeId.optional(),
   reasoningEffort: ReasoningEffort.optional(), enginePermissionMode: EnginePermissionMode.optional(),
   ultracode: z.boolean().optional(), claudeSubagents: z.literal(1).optional(),
-  claudeAgents: ClaudeAgentDefinitions.optional(),
+  claudeAgents: ClaudeAgentDefinitions.optional(), claudeLiveInput: z.literal(1).optional(),
 }).strict();
 export const TaskInput = TaskBody.extend({ attachments: ClaudeAttachments.optional() }).strict()
   .refine(task => task.prompt.length > 0 || !!task.attachments?.length, 'A task needs a prompt or attachments')
   .refine(task => task.engine === 'claude' || task.ultracode === undefined && !task.attachments && !task.claudeAgents, 'Attachments and agent definitions require Claude Code');
 export type TaskInput = z.infer<typeof TaskInput>;
+export const ClaudeInputRequest = z.object({
+  taskId: id, inputId: id.transform(value => value.toLowerCase()),
+  // A request without text only reads the original receipt.
+  text: z.string().max(250000).refine(value => !!value.trim()).optional(),
+}).strict();
+export const ClaudeInputReceipt = z.object({
+  taskId: id, inputId: id, status: z.enum(['missing', 'pending', 'received', 'unconfirmed']),
+}).strict();
+export type ClaudeInputReceipt = z.infer<typeof ClaudeInputReceipt>;
 export const ToolResult = z.object({ callId: id, ok: z.boolean(), output: z.string().max(240000) }).strict();
 export type ToolResult = z.infer<typeof ToolResult>;
 export const ClaudeSubagentTranscript = z.array(z.object({ id: z.string().min(1).max(200), text: z.string().min(1).max(2000) }).strict())
@@ -169,7 +178,7 @@ export const ClaudeFailureCode = z.enum(['authentication_failed', 'oauth_org_not
   'rate_limit', 'invalid_request', 'model_not_found', 'server_error', 'max_output_tokens', 'cloud_credential_error', 'unknown']);
 export type ClaudeFailureCode = z.infer<typeof ClaudeFailureCode>;
 export const Event = z.object({ sequence: z.number().int().positive(), taskId: id,
-  type: z.enum(['started', 'text', 'tool', 'tool_result', 'completed', 'failed', 'cancelled', 'needs_recovery', 'subagent']),
+  type: z.enum(['started', 'text', 'tool', 'tool_result', 'completed', 'failed', 'cancelled', 'needs_recovery', 'subagent', 'claude_input']),
   text: z.string().max(240000).optional(), callId: id.optional(), tool: ToolName.optional(), arguments: z.record(z.string(), z.unknown()).optional(),
   subagent: SubagentUpdate.omit({ models: true, progressSummary: true, completionSummary: true, message: true, transcript: true }).optional(),
 }).strict().refine(event => (event.type === 'subagent') === !!event.subagent, 'Invalid subagent event');

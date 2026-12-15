@@ -33,7 +33,7 @@ export function enginesFor(config: z.infer<typeof Configuration>): Engines {
   if (claude) {
     const controls = cachedControls(() => discoverClaudeControls(config.directory, claude.models, claude.executable));
     const resolveSettings = modelSettingsForCatalog(controls, confirmClaudeSelection);
-    engines.claude = { allowance: config.acodeAllowance, models: claude.models ?? [], run: claudeEngine(config.directory, claude.executable), controls,
+    engines.claude = { liveInput: true, allowance: config.acodeAllowance, models: claude.models ?? [], run: claudeEngine(config.directory, claude.executable), controls,
       offered: async () => Object.keys((await controls()).models),
       confirm: (model, effort, ultracode) => resolveSettings(config.directory, claude.executable, model, effort, ultracode) };
   }

@@ -1,5 +1,5 @@
 import type { Readable, Writable } from 'node:stream';
-import { UltraBudget, AcodeActivity, AcodeShare, Event, id, TaskInput, ToolResult, MAX_BYTES, VERSION, OwnUsage, EngineControls, type AgentEvent, type TaskStatus } from './protocol';
+import { ClaudeInputRequest, ClaudeInputReceipt, UltraBudget, AcodeActivity, AcodeShare, Event, id, TaskInput, ToolResult, MAX_BYTES, VERSION, OwnUsage, EngineControls, type AgentEvent, type TaskStatus } from './protocol';
 import { followTask } from './client';
 
 const IPC_TIMEOUT_MS = 35_000;
@@ -120,6 +120,12 @@ export class NativeClient {
     return { status: value.status, events: value.events.map((event: unknown) => Event.parse(event)), activeCallIds: value.activeCallIds };
   }
   async result(taskId: string, result: ToolResult, signal?: AbortSignal) { await this.request('result', { taskId: id.parse(taskId), result: ToolResult.parse(result) }, signal); }
+  async claudeInput(taskId: string, inputId: string, text?: string, signal?: AbortSignal) {
+    const request = ClaudeInputRequest.parse({ taskId, inputId, text });
+    const result = ClaudeInputReceipt.parse(await this.request('claude_input', request, signal));
+    if (result.taskId !== taskId || result.inputId !== request.inputId) throw Error('Mismatched Claude input receipt');
+    return result;
+  }
   async cancel(taskId: string) { await this.request('cancel', { taskId: id.parse(taskId) }); }
   follow(input: TaskInput, receiptFile: string, execute: (event: AgentEvent) => Promise<ToolResult>, receive: (event: AgentEvent) => unknown, signal: AbortSignal) {
     return followTask(this, input, receiptFile, execute, receive, signal);

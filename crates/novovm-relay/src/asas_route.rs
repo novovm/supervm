@@ -85,6 +85,7 @@ impl NativeApplicationHandlerV1 for Handler {
                     "events",
                     "result",
                     "cancel",
+                    "claude_input",
                     "login_begin",
                     "login_complete"
                 ]

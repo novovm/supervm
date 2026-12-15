@@ -1005,6 +1005,7 @@ impl<'a> ClientOwnerV1<'a> {
                 "events",
                 "result",
                 "cancel",
+                "claude_input",
                 "login_begin",
                 "login_complete"
             ]

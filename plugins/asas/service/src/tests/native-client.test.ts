@@ -20,6 +20,28 @@ test('B allocation schema rejects account totals and inconsistent remaining valu
   assert.throws(() => OwnUsage.parse({ claude: { ...quota, otherClients: [] } }));
 });
 
+test('Claude live input sends text once, queries by identity and rejects unrelated receipts', async () => {
+  const input = new PassThrough(), output = new PassThrough();
+  const client = new NetworkClient(input, output), frames: any[] = [];
+  const taskId = randomUUID(), inputId = randomUUID();
+  output.on('data', bytes => {
+    const frame = JSON.parse(bytes.toString()); frames.push(frame);
+    const result = { taskId, inputId: frames.length > 2 ? randomUUID() : inputId,
+      status: frames.length === 1 ? 'pending' : 'received' };
+    input.write(JSON.stringify({ id: frame.id, result }) + '\n');
+  });
+  try {
+    assert.equal((await client.claudeInput(taskId, inputId, 'Once')).status, 'pending');
+    assert.equal((await client.claudeInput(taskId, inputId)).status, 'received');
+    await assert.rejects(client.claudeInput(taskId, inputId), /Mismatched/);
+    assert.deepEqual(frames, [
+      { id: 0, operation: 'claude_input', input: { taskId, inputId, text: 'Once' } },
+      { id: 1, operation: 'claude_input', input: { taskId, inputId } },
+      { id: 2, operation: 'claude_input', input: { taskId, inputId } },
+    ]);
+  } finally { client.close(); input.end(); output.end(); }
+});
+
 test('B network frames contain no caller-supplied principal or A-worker commands', async () => {
   const input = new PassThrough(), output = new PassThrough();
   const client = new NetworkClient(input, output), frames: any[] = [];

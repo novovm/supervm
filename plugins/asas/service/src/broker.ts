@@ -7,7 +7,7 @@ import { saveJson } from './storage';
 import { QuotaStore, type PlanSnapshot } from './quota';
 import { ClaudeTaskFailure } from './claude';
 import type { ControlProvider } from './controls';
-import { TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, SubagentUpdate, ClaudeReportedModel, CLAUDE_MODEL_RECEIPT_LIMIT, type AgentEvent, type TaskState, type ClaudeAttachment } from './protocol';
+import { ClaudeInputRequest, ClaudeInputReceipt, TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, SubagentUpdate, ClaudeReportedModel, CLAUDE_MODEL_RECEIPT_LIMIT, type AgentEvent, type TaskState, type ClaudeAttachment } from './protocol';
 import { ClaudeQuestionResponse, ClaudeQuestions, claudeQuestionAnswers } from './protocol';
 
 export type Peer = { id: string; tokenSha256: string; projects: string[]; nodeId?: string };
@@ -26,6 +26,7 @@ export type EngineContext = { input: TaskInput; session: Session; signal: AbortS
   usage?: (counts: TokenCounts, final: boolean, cumulative?: TokenCounts, apiMs?: number) => Promise<void>; plan?: (snapshot: PlanSnapshot) => Promise<void> };
 export type Engine = (context: EngineContext) => Promise<void>;
 export type Engines = Partial<Record<EngineName, {
+  liveInput?: boolean;
   allowance?: import('./quota').AcodeAllowance; models: string[]; offered?: () => Promise<string[]>; confirm?: (model: string, effort?: 'low'|'medium'|'high'|'xhigh'|'max', ultracode?: boolean) => Promise<{ model: string; resolvedModel: string; effort: string | null; ultracode?: boolean; ultracodeAvailable?: boolean }>; run: Engine; controls?: ControlProvider; admissionControls?: () => Promise<EngineControls>;
 }>>;
 const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -40,6 +41,8 @@ export class Broker extends EventEmitter {
   private tasks = new Map<string, TaskState>();
   private sessions = new Map<string, Session>();
   private controllers = new Map<string, AbortController>();
+  private liveInputs = new Map<string, (id: string, text: string) => Promise<void>>();
+  private deliveries = new Map<string, Promise<void>>();
   private pending = new Map<string, { taskId: string; resolve: (result: ToolResult) => void; timer: ReturnType<typeof setTimeout> }>();
   private writes: Promise<void> = Promise.resolve();
   private admissions: Promise<unknown> = Promise.resolve();
@@ -98,6 +101,8 @@ export class Broker extends EventEmitter {
         if (fingerprint(original) !== fingerprint(input)) throw Error('409 task identity reused with different input');
         return prior;
       }
+      if (input.claudeLiveInput && (input.engine !== 'claude' || !engine.liveInput || !peer.nodeId))
+        throw Error('403 authenticated Claude live input unavailable');
       if (input.claudeAgents?.some(agent => agent.model && agent.model !== 'inherit' && !offered.includes(agent.model)))
         throw Error('403 requested Claude subagent model not authorized');
       const requestedMode = input.enginePermissionMode ?? 'default';
@@ -145,6 +150,10 @@ export class Broker extends EventEmitter {
     try {
       await this.append(task, { type: 'started' });
       await this.engines[task.engine]!.run({ input: attachments ? { ...task, attachments } : task, session, signal: controller.signal,
+        bindClaudeInput: task.claudeLiveInput ? send => {
+          this.liveInputs.set(task.id, send);
+          return () => { this.liveInputs.delete(task.id); };
+        } : undefined,
         completeModelHook: async (activation, key) => {
           controller.signal.throwIfAborted();
           if (task.engine !== 'claude' || session.active !== task.id) throw Error('Model hook is outside its active Claude session');
@@ -211,10 +220,14 @@ export class Broker extends EventEmitter {
           await this.append(task, { type: 'tool', callId, tool: name as AgentEvent['tool'], arguments: parsed });
           return result;
         } });
+      this.liveInputs.delete(task.id);
+      await this.deliveries.get(task.id);
       controller.signal.throwIfAborted();
       if ([...this.pending.values()].some(value => value.taskId === task.id)) throw Error('Engine returned with unresolved tool calls');
       await this.append(task, { type: 'completed', ...modelReceipt() }, 'completed');
     } catch (error) {
+      this.liveInputs.delete(task.id);
+      await this.deliveries.get(task.id)?.catch(() => { session.recovery = true; });
       const unresolved = session.recovery || [...this.pending.values()].some(value => value.taskId === task.id);
       const status = unresolved ? 'needs_recovery' : controller.signal.aborted ? 'cancelled' : 'failed';
       if (unresolved) session.recovery = true;
@@ -280,6 +293,42 @@ export class Broker extends EventEmitter {
     }
     return { status: after + events.length < task.events.length || this.controllers.has(task.id) ? 'running' : task.status, events,
       activeCallIds: [...this.pending].filter(([, value]) => value.taskId === id).map(([callId]) => callId) };
+  }
+  async claudeInput(peer: Peer, value: unknown): Promise<ClaudeInputReceipt> {
+    const { taskId, inputId, text } = ClaudeInputRequest.parse(value);
+    const task = this.get(peer, taskId);
+    if (!peer.nodeId || task.engine !== 'claude' || !task.claudeLiveInput || taskId.toLowerCase() === inputId)
+      throw Error('403 Claude live input not authorized');
+    const digest = text === undefined ? undefined : fingerprint(text);
+    const prior = task.events.slice().reverse().find(e => e.type === 'claude_input' && e.arguments?.inputId === inputId);
+    if (prior) {
+      if (digest && prior.arguments?.digest !== digest) throw Error('409 Claude input identity reused');
+      const recorded = prior.arguments?.status;
+      return ClaudeInputReceipt.parse({ taskId, inputId,
+        status: recorded === 'pending' && task.status !== 'running' ? 'unconfirmed' : recorded });
+    }
+    if (text === undefined) return { taskId, inputId, status: 'missing' };
+    if (this.storageFailed) throw Error('503 storage requires operator recovery');
+    const send = this.liveInputs.get(taskId);
+    if (!send || task.status !== 'running' || this.controllers.get(taskId)?.signal.aborted ||
+        this.deliveries.has(taskId) || this.sessions.get(task.sessionId)?.active !== taskId)
+      throw Error('409 Claude input unavailable');
+    const record = (status: 'pending' | 'received' | 'unconfirmed') =>
+      this.append(task, { type: 'claude_input', arguments: { inputId, digest, status } });
+    // Commit before SDK handoff. Never retry an ambiguous write, even across a restart.
+    const reserved = record('pending');
+    const delivery = reserved.then(async () => {
+      let received = false;
+      if (this.liveInputs.get(taskId) === send && !this.controllers.get(taskId)?.signal.aborted) {
+        try { await send(inputId, text); received = true; }
+        catch { /* A missing replay is not proof of non-delivery. */ }
+      }
+      await record(received ? 'received' : 'unconfirmed');
+    }).finally(() => { this.deliveries.delete(taskId); });
+    this.deliveries.set(taskId, delivery);
+    void delivery.catch(() => { this.controllers.get(taskId)?.abort(Error('Claude input persistence failed')); });
+    await reserved;
+    return { taskId, inputId, status: 'pending' };
   }
   async cancel(peer: Peer, id: string): Promise<void> { const task = this.get(peer, id); this.controllers.get(task.id)?.abort(Error('Cancelled by owning peer')); }
   async close(): Promise<void> { for (const controller of this.controllers.values()) controller.abort(Error('Service shutting down')); while (this.controllers.size) await new Promise(resolve => setTimeout(resolve, 10)); await this.writes; await this.meter.close(); }

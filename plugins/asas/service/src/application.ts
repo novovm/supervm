@@ -29,7 +29,7 @@ export class Application {
   health() { return { version: VERSION, toolContract: TOOL_CAPABILITY, engines: Object.fromEntries(Object.entries(this.engines).map(([name, value]) =>
     [name, { models: value!.models, inferenceVerified: false }])), remoteRouteReady: false,
     ...(this.engines.claude ? { claudeLifecycleHooks: 1, claudeLifecycleEvents: 3, claudeModelHookConditions: 1, claudeUserQuestions: 1,
-      claudeSkillModelHooks: 1, claudeAttachments: 1, claudeAttachmentOnly: 1, claudeSubagents: 1, claudeFileDelete: 1,
+      ...(this.engines.claude.liveInput ? { claudeLiveInput: 1 } : {}), claudeSkillModelHooks: 1, claudeAttachments: 1, claudeAttachmentOnly: 1, claudeSubagents: 1, claudeFileDelete: 1,
       claudeAgentToolPolicy: 1, claudeAgentModelSelection: 1, claudeSessionModelSelection: 1 } : {}) }; }
   // Only an authenticated transport owner may resolve this local principal.
   async dispatch(peerId: string, operation: string, input: any, nodeId?: string): Promise<unknown> {
@@ -83,6 +83,7 @@ export class Application {
       }
       return { ...health, ...(engine?.confirm ? { claudeSelectionVersion: 1 } : {}), ...(selection ? { claudeSelection: selection } : {}), peerId: peer.id, projects: peer.projects, ownUsage: ownUsage(), ultraBudget: this.broker.meter.ultraBudget(peer.id, peer.nodeId), acodeActivity: this.broker.meter.activity(peer.id, peer.nodeId), acodeShare: this.broker.meter.share(peer.id, peer.nodeId), ...(peer.nodeId ? { workerNodeId: peer.nodeId } : {}) };
     }
+    if (operation === 'claude_input') return this.broker.claudeInput(peer, input);
     if (operation === 'submit') { const task = await this.broker.submit(peer, input); return { id: task.id, status: task.status }; }
     const taskId = id.parse(input?.taskId);
     if (operation === 'events') return { ...await this.broker.events(peer, taskId, input.after, input.waitMs), ownUsage: ownUsage(), ultraBudget: this.broker.meter.ultraBudget(peer.id, peer.nodeId), acodeActivity: this.broker.meter.activity(peer.id, peer.nodeId), acodeShare: this.broker.meter.share(peer.id, peer.nodeId) };

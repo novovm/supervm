@@ -4,7 +4,7 @@ import { id, MAX_BYTES, NodeId } from './protocol';
 import type { Application } from './application';
 import type { Readable, Writable } from 'node:stream';
 
-const Request = z.object({ id: z.number().int().nonnegative().safe(), operation: z.enum(['health', 'capabilities', 'submit', 'events', 'result', 'cancel']),
+const Request = z.object({ id: z.number().int().nonnegative().safe(), operation: z.enum(['health', 'capabilities', 'submit', 'events', 'result', 'cancel', 'claude_input']),
   peerId: z.string().max(200).optional(), nodeId: NodeId.optional(), input: z.unknown().optional() }).strict();
 
 const admissionReasons = new Map([
