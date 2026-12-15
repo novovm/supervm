@@ -34,6 +34,13 @@ pub fn decode_registration_intake(
         ));
     }
     use crate::native_economics::{is_economic_enrollment, SignedEconomicEnrollmentV1};
+    let bytes = if crate::native_economics::reward::packet::is_packet(bytes) {
+        crate::native_economics::reward::packet::decode(bytes)
+            .map_err(|_| EnrollmentEncodingError)?
+            .request
+    } else {
+        bytes
+    };
     if is_economic_enrollment(bytes) {
         let signed =
             SignedEconomicEnrollmentV1::decode(bytes).map_err(|_| EnrollmentEncodingError)?;

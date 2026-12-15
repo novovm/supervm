@@ -249,8 +249,7 @@ pub(crate) fn supports_first_enrollment(context: &BatchContext) -> bool {
 
 pub(crate) fn permits_expanded_registration_row(context: &BatchContext, row: &[u8]) -> bool {
     (is_economic_enrollment_profile(context)
-        && novovm_protocol::native_economics::is_economic_enrollment(row)
-        && row.len() <= novovm_protocol::native_economics::MAX_ECONOMIC_ENROLLMENT_BYTES)
+        && novovm_protocol::native_economics::reward::packet::bounded_wire(row))
         || (supports_origin_registration(context)
         && novovm_protocol::uca_registration::is_origin_claim(row)
         && row.len() <= novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES)

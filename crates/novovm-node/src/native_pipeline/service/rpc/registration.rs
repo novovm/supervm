@@ -215,7 +215,7 @@ impl RpcLifecycle {
         let (intent, command) = decode_registration_intake(raw)?;
         ensure!(
             uca_registration::is_economic_enrollment_profile(&context)
-                == novovm_protocol::native_economics::is_economic_enrollment(raw),
+                == novovm_protocol::native_economics::reward::packet::is_economic_wire(raw),
             "paid enrollment requires the economic command under the active rules"
         );
         ensure!(

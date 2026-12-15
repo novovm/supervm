@@ -493,15 +493,14 @@ fn read_registration_command(path: &Path, codec: DecodeLimits) -> Result<Vec<u8>
     use novovm_protocol::native_economics;
     let maximum = legacy::MAX_ORIGIN_CLAIM_BYTES
         .max(enrollment::MAX_FIRST_ENROLLMENT_BYTES)
-        .max(native_economics::MAX_ECONOMIC_ENROLLMENT_BYTES);
+        .max(native_economics::reward::packet::MAX_PACKET);
     let raw = read_bounded(path, codec.body_bytes.min(maximum))?;
     ensure!(
         raw.len() <= codec.transaction_bytes
             || legacy::is_origin_claim(&raw) && raw.len() <= legacy::MAX_ORIGIN_CLAIM_BYTES
             || enrollment::is_first_enrollment(&raw)
                 && raw.len() <= enrollment::MAX_FIRST_ENROLLMENT_BYTES
-            || native_economics::is_economic_enrollment(&raw)
-                && raw.len() <= native_economics::MAX_ECONOMIC_ENROLLMENT_BYTES,
+            || native_economics::reward::packet::bounded_wire(&raw),
         "registration exceeds its command row limit"
     );
     enrollment::decode_registration_intake(&raw)?;

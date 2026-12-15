@@ -14,6 +14,7 @@ use novovm_protocol::{
     uca_number::{ProofPositionV2, UcaOriginV1},
 };
 use std::fs;
+use crate::native_pipeline::business::nov_privacy::note_state::private_allocations::view_authority::GenesisView as TreasuryGrant;
 
 pub(in super::super::super) fn run_founder(
     owner: &AoemExecFacade,
@@ -23,7 +24,11 @@ pub(in super::super::super) fn run_founder(
     mut clients: Vec<client::NativeApplicationClient>,
     client_identity: TransportIdentity,
     signed_founder: Option<Vec<u8>>,
-    founder_notes: Option<([novovm_wallet::PreparedPrivateNote; 2], [novovm_wallet::NovNoteViewingKeyV1; 2], novovm_wallet::PreparedPrivateNote)>,
+    founder_notes: Option<(
+        [novovm_wallet::PreparedPrivateNote; 2],
+        [novovm_wallet::NovNoteViewingKeyV1; 2],
+        TreasuryGrant,
+    )>,
 ) -> Result<()> {
     use novovm_protocol::native_economics::{
         SignedEconomicEnrollmentV1, ENROLLMENT_RECEIVING_CONTEXT, GENESIS_ALLOCATION_ATOMS,
@@ -268,7 +273,8 @@ pub(in super::super::super) fn run_founder(
         assert!(nodes[1].node.bootstrap_limited());
         println!("V14 restored its authorized founder device and refused a different genesis-approved device at the same H1 root");
     }
-    let (notes, views, fee_note) = founder_notes.context("private H0 recovery evidence required")?;
+    let (notes, views, treasury_grant) =
+        founder_notes.context("private H0 recovery evidence required")?;
     let state = authority_proof::read_certified_state(
         &mut nodes, receiving.state_root, Instant::now() + TIMEOUT,
     )?;
@@ -322,7 +328,15 @@ pub(in super::super::super) fn run_founder(
     }
     println!("H1 NVECON03 verified at the receiving root, wrong domain and mutated proofs rejected");
     run_first_paid_enrollment(
-        owner, &crypto, &serving_configs, &mut nodes, &mut clients, _offline_dir.path(), economic_pin, &fee_note, &views[1],
+        owner,
+        &crypto,
+        &serving_configs,
+        &mut nodes,
+        &mut clients,
+        _offline_dir.path(),
+        economic_pin,
+        &treasury_grant,
+        &views[1],
     )?;
     shutdown(nodes)
 }
@@ -344,7 +358,7 @@ fn run_first_paid_enrollment(
     clients: &mut [client::NativeApplicationClient],
     enrollment_state: &std::path::Path,
     economic_pin: [u8; 32],
-    fee_note: &novovm_wallet::PreparedPrivateNote,
+    treasury_grant: &TreasuryGrant,
     treasury_view: &novovm_wallet::NovNoteViewingKeyV1,
 ) -> Result<()> {
     use novovm_protocol::{
@@ -416,14 +430,117 @@ fn run_first_paid_enrollment(
         }
     };
     let (first, binding) = signed.check_shape()?;
-    // Retain only at the beneficiaries. The signed V1 command cannot carry
-    // the reward pair. Never inject these expectations into validator state.
     let user_view = novovm_wallet::NovNoteViewingKeyV1::generate()?;
-    let reward_note = crate::native_pipeline::service::config::uca_genesis::tests::prepare_allocation(
-        crypto, context.chain_id, context.genesis_config_commitment, binding.receiving_account()?,
-        &wallet_key, &user_view, 49 * NOV_ATOMS_PER_NOV,
-    )?;
-    let raw = signed.encode()?;
+    #[cfg(not(feature = "genesis-pair-qualification"))]
+    let (raw, [reward_note, fee_note]): (Vec<u8>, [novovm_wallet::PreparedPrivateNote; 2]) =
+        Err::<_, anyhow::Error>(anyhow::anyhow!(
+            "H2 requires a pinned reward prover and public encryption proof"
+        ))?;
+    #[cfg(feature = "genesis-pair-qualification")]
+    let (raw, [reward_note, fee_note]) = {
+        use novovm_protocol::{
+            native_economics::reward::{packet, RewardContext},
+            private_nov::{NovViewingKeyClaimV2, NOV_VIEWING_KEY_CONTEXT_V2},
+            uca_spend::spend_key_ref_v1,
+        };
+        use novovm_wallet::{
+            enrollment_reward::PreparedEnrollmentReward, ExpectedNovRecipientAuthority,
+            SignedNovViewingKey,
+        };
+        use sha2::{Digest, Sha256};
+        let request = signed.encode()?;
+        let chain = context.chain_id;
+        let genesis = context.genesis_config_commitment;
+        let account = binding.receiving_account()?;
+        let applicant = NovViewingKeyClaimV2 {
+            chain_id: chain,
+            genesis,
+            account,
+            authorization_epoch: 1,
+            viewing_public_key: user_view.public_key(),
+            nullifier_key_commitment: user_view
+                .nullifier_key_commitment(chain, &genesis, &account)?,
+        };
+        let vault = NovViewingKeyClaimV2 {
+            chain_id: chain,
+            genesis,
+            account: treasury,
+            authorization_epoch: 1,
+            viewing_public_key: treasury_grant.viewing_public,
+            nullifier_key_commitment: treasury_grant.nullifier_commitment,
+        };
+        let signature = sign(
+            crypto,
+            &wallet_key,
+            &applicant.signing_bytes()?,
+            NOV_VIEWING_KEY_CONTEXT_V2,
+        )?;
+        let claims = [&applicant, &vault];
+        let keys = [
+            wallet_key.public_key.as_slice(),
+            treasury_grant.controller.as_slice(),
+        ];
+        let signatures = [signature.as_slice(), treasury_grant.signature.as_slice()];
+        let authorities = [
+            ExpectedNovRecipientAuthority {
+                chain_id: chain,
+                genesis: &genesis,
+                account: &account,
+                active: true,
+                authorization_epoch: 1,
+                management_key_ref: binding.receiving_key_ref,
+            },
+            ExpectedNovRecipientAuthority {
+                chain_id: chain,
+                genesis: &genesis,
+                account: &treasury,
+                active: true,
+                authorization_epoch: 1,
+                management_key_ref: spend_key_ref_v1(keys[1])?,
+            },
+        ];
+        let certs: [_; 2] = std::array::from_fn(|i| SignedNovViewingKey {
+            claim: claims[i],
+            controller_public_key: keys[i],
+            signature: signatures[i],
+        });
+        let pins = RewardContext {
+            chain,
+            genesis,
+            parent: parent.state_root,
+            position: UcaOriginV1 {
+                height: 2,
+                index: 0,
+            },
+            prior_count: 0,
+            treasury,
+        };
+        let prepared = PreparedEnrollmentReward::prepare(
+            crypto,
+            &pins,
+            &request,
+            [(&authorities[0], &certs[0]), (&authorities[1], &certs[1])],
+        )?;
+        let prover = aoem_bindings::genesis_pair::Qualification::load()?;
+        let frame = prepared.with_local_witness(|public, epoch, witness| {
+            let mut proof = [0; 27968];
+            ensure!(
+                prover.prove_reward(public, epoch, witness, &mut proof)?,
+                "reward proof generation failed"
+            );
+            let mut frame = public.to_vec();
+            frame.extend(Sha256::digest(b"NOV-H2-pair-v1/qualification/k13"));
+            frame.extend((proof.len() as u32).to_be_bytes());
+            frame.extend(proof);
+            Ok(frame)
+        })?;
+        let raw = packet::encode(economic_pin, &request, &frame, claims, signatures, keys[1])?;
+        println!(
+            "H2 signed enrollment with NVRWD001, two outputs and grants: {} bytes",
+            raw.len()
+        );
+        (raw, prepared.into_notes())
+    };
     let mut corrupted = signed.clone();
     corrupted.receiving_signature[0] ^= 1;
     let replacement = crypto.generate_keypair()?;
@@ -461,6 +578,7 @@ fn run_first_paid_enrollment(
     if nodes[1].node.bootstrap_limited() {
         let rejected = nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default();
         submit(nodes, &mut clients[1], &raw)?;
+        println!("H2 bootstrap carrier delivered reward envelope");
         let deadline = Instant::now() + TIMEOUT;
         while nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default() == rejected {
             ensure!(Instant::now() < deadline, "bootstrap did not reject ordinary enrollment after genesis");
@@ -604,7 +722,7 @@ fn run_first_paid_enrollment(
     assert_eq!(ledger.state_root, paid_heads[0].state_root);
     for (note, account, view, amount) in [
         (&reward_note, wallet.account, &user_view, 49 * NOV_ATOMS_PER_NOV),
-        (fee_note, treasury, treasury_view, NOV_ATOMS_PER_NOV),
+        (&fee_note, treasury, treasury_view, NOV_ATOMS_PER_NOV),
     ] {
         let issued = crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_issued_recovery_v1(
             &state, ledger.state_root, context.chain_id, context.genesis_config_commitment,

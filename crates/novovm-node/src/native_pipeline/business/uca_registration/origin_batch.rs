@@ -20,7 +20,8 @@ use novovm_protocol::uca_enrollment::{
 };
 use novovm_protocol::{
     native_economics::{
-        is_economic_enrollment, EnrollmentAccountIntent, SignedEconomicEnrollmentV1,
+        reward::packet::{self as reward_packet, is_economic_wire as is_economic_enrollment},
+        EnrollmentAccountIntent, SignedEconomicEnrollmentV1,
     },
     native_query::{AccountId, IdentityStatusV1},
     uca_application::{ApplicationGrantSelectorV1, APPLICATION_GRANT_NO_EXPIRY},
@@ -145,11 +146,25 @@ impl OriginPlan {
         for (index, raw) in raws.iter().enumerate() {
             if is_first_enrollment(raw) || is_economic_enrollment(raw) {
                 ensure!(atomic, "first enrollment rules are not active");
+                let packet = reward_packet::is_packet(raw)
+                    .then(|| reward_packet::decode(raw))
+                    .transpose()?;
                 let (signed, payment) = if is_economic_enrollment(raw) {
-                    ensure!(paid || founder, "economic enrollment is unavailable under these rules");
-                    let economic = SignedEconomicEnrollmentV1::decode(raw)?;
-                    ensure!(economic.founder_asset_account.is_some() == founder,
-                        "founder receiving account mode differs from the active height");
+                    ensure!(
+                        paid || founder,
+                        "economic enrollment is unavailable under these rules"
+                    );
+                    if let Some(evidence) = &packet {
+                        ensure!(paid && !founder, "reward outside paid enrollment");
+                        paid_enrollment::check_reward_context(&context, index, evidence)?;
+                    }
+                    let economic = SignedEconomicEnrollmentV1::decode(
+                        packet.as_ref().map_or(raw.as_slice(), |v| v.request),
+                    )?;
+                    ensure!(
+                        economic.founder_asset_account.is_some() == founder,
+                        "founder receiving account mode differs from the active height"
+                    );
                     let (first, binding) = economic.check_shape()?;
                     (first, Some((economic, binding)))
                 } else {
@@ -190,10 +205,35 @@ impl OriginPlan {
                     if founder {
                         access.extend(founder_declarations(&context, &binding, signed.treasury_account, proof.intent_digest())?);
                     }
-                    if paid {
-                        access.extend(paid_enrollment::declarations(&context, &signed, &binding, origin)?);
+                    if let Some(packet) = &packet {
+                        let verified = PaidEnrollment::verify(owner, signed, &proof, binding)?;
+                        verified.check_reward_signatures(owner, packet)?;
+                        #[cfg(all(test, feature = "genesis-pair-qualification"))]
+                        {
+                            let verifier = aoem_bindings::genesis_pair::Qualification::load()?;
+                            ensure!(
+                                verifier.verify_reward(
+                                    packet.frame[..647].try_into()?,
+                                    packet.claims[1].authorization_epoch,
+                                    packet.frame[683..].try_into()?
+                                )?,
+                                "invalid NVRWD001 reward binding"
+                            );
+                            println!("H2 Prepare verified NVRWD001 binding and both signatures");
+                        }
+                        #[cfg(not(all(test, feature = "genesis-pair-qualification")))]
+                        anyhow::bail!("no active public reward proof suite");
+                        #[cfg(all(test, feature = "genesis-pair-qualification"))]
+                        {
+                            access.extend(paid_enrollment::reward_access(packet)?);
+                            Some(verified)
+                        }
+                    } else {
+                        if paid {
+                            access.extend(paid_enrollment::declarations(&context, &signed, &binding, origin)?);
+                        }
+                        Some(PaidEnrollment::verify(owner, signed, &proof, binding)?)
                     }
-                    Some(PaidEnrollment::verify(owner, signed, &proof, binding)?)
                 } else {
                     None
                 };
@@ -590,8 +630,22 @@ impl OriginInput {
                             *request_hash,
                             row.origin,
                         )?);
-                    } else if paid.is_some() {
-                        anyhow::bail!("paid enrollment requires private note effects");
+                    } else if let Some(payment) = paid {
+                        let raw = self
+                            .input
+                            .plan()
+                            .canonical_transaction(row.origin.index as usize)?;
+                        ensure!(
+                            NodeHash::from(Sha256::digest(&raw)) == *request_hash,
+                            "wrong captured enrollment"
+                        );
+                        let packet = reward_packet::decode(&raw)?;
+                        payment.check_reward_parent(context, &packet, |key| {
+                            Ok(self.input.read(key)?.map(|v| v.to_vec()))
+                        })?;
+                        anyhow::bail!(
+                            "reward parent and authorizations verified; public HPKE proof required"
+                        );
                     }
                     changes.extend(stage_new_identity(
                         intent,

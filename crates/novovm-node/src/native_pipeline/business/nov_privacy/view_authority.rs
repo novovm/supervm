@@ -22,12 +22,16 @@ pub struct VerifiedView {
 }
 
 fn key(d: &Domain, account: &AccountId) -> Result<Vec<u8>> {
-    Ok([
+    Ok(view_key(d.economic_domain()?, account))
+}
+
+pub(crate) fn view_key(pin: NodeHash, account: &AccountId) -> Vec<u8> {
+    [
         b"NOV/uca/view/v1/".as_slice(),
-        &d.economic_domain()?,
+        &pin,
         &private_nov_owner_reference(account),
     ]
-    .concat())
+    .concat()
 }
 
 fn record(spend: u64, view: u64, digest: NodeHash) -> Vec<u8> {
@@ -104,6 +108,10 @@ fn read(
 ) -> Result<(u64, u64, NodeHash)> {
     let data = read_state_value(nodes, root, &key(d, account)?)?
         .context("no current viewing authority")?;
+    decode_record(&data)
+}
+
+pub(crate) fn decode_record(data: &[u8]) -> Result<(u64, u64, NodeHash)> {
     ensure!(data.len() == 48, "invalid viewing record");
     let spend = u64::from_be_bytes(data[..8].try_into()?);
     let view = u64::from_be_bytes(data[8..16].try_into()?);

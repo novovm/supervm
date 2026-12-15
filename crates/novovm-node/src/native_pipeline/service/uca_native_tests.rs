@@ -873,12 +873,7 @@ fn run_native_uca_service_fixture_with_versioned(
         let material = config::uca_startup_tests::private_material_for_notes(
             &manifest, domain, approvals, &first, &notes, &views,
         )?;
-        let fee = config::uca_genesis::tests::prepare_allocation(
-            &signer, manifest.genesis.chain_id, domain,
-            novovm_protocol::native_query::AccountId::Bytes32([2; 32]),
-            &treasury_key, &views[1], novovm_protocol::native_economics::UCA_FEE_ATOMS,
-        )?;
-        (material, Some((notes.0, views, fee)))
+        (material, Some((notes.0, views, notes.1)))
     } else {
         let initial = if application_mode {
             manifest.compile_for_version(version, &runtime, domain, &approvals)?

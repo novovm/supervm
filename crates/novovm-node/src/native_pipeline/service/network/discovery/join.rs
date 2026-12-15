@@ -978,7 +978,7 @@ fn run_installed_uca_carrier_command(
     use std::io::Read as _;
     let mut raw = Vec::new();
     fs::File::open(signed)?
-        .take(novovm_protocol::native_economics::MAX_ECONOMIC_ENROLLMENT_BYTES as u64 + 1)
+        .take(novovm_protocol::native_economics::reward::packet::MAX_PACKET as u64 + 1)
         .read_to_end(&mut raw)?;
     let pins = (domain.chain_id, domain.genesis, domain.protocol);
     uca_write::command_query(&raw, application, pins)?;

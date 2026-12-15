@@ -427,7 +427,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                     identity: id.clone(),
                     primary_key_ref: key.as_slice().try_into()?,
                     valid_from_height: if founder { 1 } else { 2 },
-                    valid_until_height: if founder { 2 } else { 3 },
+                    valid_until_height: if founder { 2 } else { 4 },
                 },
                 device_scope: if !founder {
                     ApplicationGrantSelectorV1::novochat_self_device(chain, pin, id, &d.public_key)
@@ -941,13 +941,56 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                         .is_err());
                     assert_eq!((b.root, b.nodes.0.len()), (previous, before));
                 }
-                public_preview = Some(b.preview_reward_binding(
+                use novovm_protocol::native_economics::reward::packet;
+                let packet = packet::encode(
+                    b.domain.economic_domain()?,
+                    &request,
+                    &wire,
+                    [&claim, &treasury_claim],
+                    [&signature, &treasury_signature],
+                    &treasury_public,
+                )?;
+                let decoded_packet = packet::decode(&packet)?;
+                assert_eq!(decoded_packet.request, request);
+                assert_eq!(decoded_packet.outputs, [recipient.output, fee.output]);
+                novovm_protocol::uca_enrollment::decode_registration_intake(&packet)?;
+                for offset in [
+                    0,
+                    6,
+                    86,
+                    106,
+                    235,
+                    404,
+                    653,
+                    688,
+                    689,
+                    wire.len() + 14,
+                    wire.len() + 79,
+                    packet.len() - request.len() - 1,
+                    packet.len() - 1,
+                ] {
+                    let mut corrupt = packet.clone();
+                    corrupt[offset] ^= 1;
+                    assert!(b
+                        .preview_reward_packet(
+                            &runtime,
+                            &independent,
+                            previous,
+                            origin,
+                            125,
+                            &corrupt
+                        )
+                        .is_err());
+                }
+                assert!(packet::decode(&packet[..packet.len() - 1]).is_err());
+                assert!(packet::decode(&[packet.as_slice(), &[0]].concat()).is_err());
+                public_preview = Some(b.preview_reward_packet(
                     &runtime,
+                    &independent,
                     previous,
                     origin,
                     125,
-                    &request,
-                    evidence(),
+                    &packet,
                 )?);
                 assert_eq!((b.root, b.nodes.0.len()), (previous, before));
                 let mut forged = *decoded;
@@ -1302,6 +1345,239 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
     {
         let access = ApplicationGrantAccessV1::new(grant.selector.clone())?;
         access.verify_first_enrollment_grant(&capture_reward(access.declarations())?, &grant, 2)?;
+    }
+    // A received H0 and the first fee. Continue from that actual reward root,
+    // rotate only the viewing key and prove a second applicant's fee to B.
+    #[cfg(feature = "genesis-pair-qualification")]
+    if prove_pair {
+        use aoem_bindings::genesis_pair::Qualification;
+        use novovm_protocol::{
+            native_economics::reward::{Delivery, RewardContext},
+            uca_number::UcaOriginV1,
+        };
+        use novovm_wallet::enrollment_reward::PreparedEnrollmentReward;
+        let old_root = b.root;
+        let next_view = NovNoteViewingKeyV1::generate()?;
+        let next_claim = NovViewingKeyClaimV2 {
+            viewing_public_key: next_view.public_key(),
+            nullifier_key_commitment: next_view
+                .nullifier_key_commitment(chain, &pin, &owners[1])?,
+            ..treasury_claim
+        };
+        let next_sig = sign(
+            &treasury,
+            &next_claim.signing_bytes()?,
+            NOV_VIEWING_KEY_CONTEXT_V2,
+        )?;
+        let rotate = sign(
+            &treasury,
+            &view_authority::rotation_intent(old_root, verified.digest, 2, &next_claim)?,
+            view_authority::ROTATE,
+        )?;
+        let parent = b.rotate_view(
+            &runtime,
+            old_root,
+            &next_claim,
+            &treasury_public,
+            &next_sig,
+            &rotate,
+        )?;
+        let asset = s.generate_keypair()?;
+        let request = sign_enrollment(
+            &s.generate_keypair()?,
+            &s.generate_keypair()?,
+            &asset,
+            false,
+        )?;
+        let account = SignedEconomicEnrollmentV1::decode(&request)?
+            .check_shape()?
+            .1
+            .receiving_account()?;
+        let view = NovNoteViewingKeyV1::generate()?;
+        let claim = NovViewingKeyClaimV2 {
+            chain_id: chain,
+            genesis: pin,
+            account,
+            authorization_epoch: 1,
+            viewing_public_key: view.public_key(),
+            nullifier_key_commitment: view.nullifier_key_commitment(chain, &pin, &account)?,
+        };
+        let signature = sign(&asset, &claim.signing_bytes()?, NOV_VIEWING_KEY_CONTEXT_V2)?;
+        let origin = UcaOriginV1 {
+            height: 3,
+            index: 0,
+        };
+        let context = RewardContext {
+            chain,
+            genesis: pin,
+            position: origin,
+            parent,
+            prior_count: 1,
+            treasury: owners[1],
+        };
+        let applicant = ExpectedNovRecipientAuthority {
+            chain_id: chain,
+            genesis: &pin,
+            account: &account,
+            active: true,
+            authorization_epoch: 1,
+            management_key_ref: spend_key_ref_v1(&asset.public_key)?,
+        };
+        let vault = ExpectedNovRecipientAuthority {
+            account: &owners[1],
+            management_key_ref: treasury_ref,
+            ..applicant
+        };
+        let prepared = PreparedEnrollmentReward::prepare(
+            &s,
+            &context,
+            &request,
+            [
+                (
+                    &applicant,
+                    &SignedNovViewingKey {
+                        claim: &claim,
+                        controller_public_key: &asset.public_key,
+                        signature: &signature,
+                    },
+                ),
+                (
+                    &vault,
+                    &SignedNovViewingKey {
+                        claim: &next_claim,
+                        controller_public_key: &treasury_public,
+                        signature: &next_sig,
+                    },
+                ),
+            ],
+        )?;
+        let mut proof = vec![0u8; 27968];
+        prepared.with_local_witness(|public, epoch, witness| -> Result<()> {
+            ensure!(
+                epoch == 1
+                    && Qualification::load()?.prove_reward(
+                        public,
+                        epoch,
+                        witness,
+                        proof.as_mut_slice().try_into()?
+                    )?,
+                "rotated reward proving failed"
+            );
+            Ok(())
+        })?;
+        let notes = prepared.into_notes();
+        let claims = [&claim, &next_claim];
+        let statement = context.statement(
+            &request,
+            std::array::from_fn(|i| Delivery {
+                claim: claims[i],
+                output: &notes[i].output,
+                ciphertext: &notes[i].recovery_ciphertext,
+            }),
+        )?;
+        let frame = statement.frame(
+            Sha256::digest(b"NOV-H2-pair-v1/qualification/k13").into(),
+            &proof,
+        )?;
+        let verifier = Qualification::load()?;
+        let outputs = || {
+            notes.each_ref().map(|n| IssueOutput {
+                output: n.output,
+                recovery_ciphertext: n.recovery_ciphertext.clone(),
+            })
+        };
+        let evidence = || public_pair::RewardBinding {
+            verifier: &verifier,
+            claims,
+            signatures: [&signature, &next_sig],
+            treasury_controller: &treasury_public,
+            outputs: outputs(),
+            frame: &frame,
+        };
+        let stale = public_pair::RewardBinding {
+            claims: [&claim, &treasury_claim],
+            signatures: [&signature, &treasury_signature],
+            ..evidence()
+        };
+        let err = b
+            .preview_reward_binding(&runtime, parent, origin, 126, &request, stale)
+            .err()
+            .context("old view accepted after fee")?;
+        assert!(err.to_string().contains("superseded viewing credential"));
+        let public =
+            b.preview_reward_binding(&runtime, parent, origin, 126, &request, evidence())?;
+        assert_eq!(b.root, parent);
+        let [user, fee] = outputs();
+        let opened = super::OpenedEnrollmentReward {
+            claim: &claim,
+            signature: &signature,
+            outputs: [
+                LocallyOpenedIssue::check(chain, pin, user, notes[0].opening())?,
+                LocallyOpenedIssue::check(chain, pin, fee, notes[1].opening())?,
+            ],
+        };
+        let local =
+            b.review_enrollment_at(&runtime, parent, origin, 126, &request, Some(opened))?;
+        assert_eq!(public.proposed_root, local.proposed_root);
+        assert_eq!(local.issued_atoms, 200_000_100 * unit);
+        assert_eq!(local.identity_fees_atoms, 2 * unit);
+        drop(disk);
+        let db = rocksdb::DB::open_default(&dir)?;
+        let mut batch = rocksdb::WriteBatch::default();
+        for (k, v) in &b.nodes.0 {
+            batch.put(k, v);
+        }
+        batch.put(b"reward-root", b.root);
+        db.write(batch)?;
+        drop(db);
+        disk = Disk(rocksdb::DB::open_for_read_only(
+            &rocksdb::Options::default(),
+            &dir,
+            false,
+        )?);
+        b.nodes.0.clear();
+        b.root = disk
+            .0
+            .get(b"reward-root")?
+            .context("missing rotated root")?
+            .as_slice()
+            .try_into()?;
+        assert_eq!(b.root, public.proposed_root);
+        for item in disk.0.iterator(rocksdb::IteratorMode::Start) {
+            let (k, v) = item?;
+            if k.len() == 32 {
+                b.nodes.0.insert(k.as_ref().try_into()?, v.to_vec());
+            }
+        }
+        view_authority::require_current(&b, &next_claim)?;
+        assert!(view_authority::require_current(&b, &treasury_claim).is_err());
+        for (out, key, wrong, amount) in [
+            (expected[1], &views[1], &next_view, GENESIS_ALLOCATION_ATOMS),
+            (reward_notes[1], &views[1], &next_view, unit),
+            (notes[1].output, &next_view, &views[1], unit),
+        ] {
+            let stored = super::super::private_economy::read_issued_recovery_v1(
+                &disk,
+                b.root,
+                chain,
+                pin,
+                out.note_commitment,
+            )?;
+            assert_eq!(stored.output, out);
+            let decrypt = |k| {
+                recover_private_note(
+                    chain,
+                    &pin,
+                    &owners[1],
+                    k,
+                    &stored.output,
+                    &stored.recovery_ciphertext,
+                )
+            };
+            assert!(decrypt(wrong).is_err());
+            assert_eq!(decrypt(key)?.amount, amount);
+        }
+        println!("Treasury rotation: A and B fee proofs under spend epoch 1, reopened candidate recovered H0 and both fees, stale A rejected");
     }
     let signed = SignedEconomicEnrollmentV1::decode(&raw)?;
     let verified = runtime.verify_paid_first_enrollment(&signed, chain, pin, 1)?;

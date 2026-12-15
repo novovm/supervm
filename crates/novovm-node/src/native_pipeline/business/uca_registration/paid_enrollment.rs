@@ -276,3 +276,49 @@ pub(crate) fn read_current_credential(
         "revoked, stale or invalid receiving credential");
     Ok((record, public))
 }
+
+// Shared by live Prepare and archive decoding. Neither wire counts nor the
+// supplied controller establish a trusted state prefix or spending capability.
+pub(crate) fn check_reward_context(
+    context: &BatchContext,
+    index: usize,
+    packet: &novovm_protocol::native_economics::reward::packet::Packet<'_>,
+) -> Result<()> {
+    let pins = &packet.context;
+    ensure!(
+        pins.chain == context.chain_id
+            && pins.genesis == context.genesis_config_commitment
+            && pins.parent == context.parent_state_root
+            && pins.position.height == context.height
+            && pins.position.index == u32::try_from(index)?,
+        "reward differs from certified enrollment position or parent"
+    );
+    Ok(())
+}
+
+impl PaidEnrollment {
+    pub(super) fn check_reward_signatures(
+        &self,
+        owner: &AoemExecFacade,
+        packet: &novovm_protocol::native_economics::reward::packet::Packet<'_>,
+    ) -> Result<()> {
+        use novovm_protocol::private_nov::NOV_VIEWING_KEY_CONTEXT_V2;
+        let verifier =
+            owner.mldsa_runtime_v1(novovm_exec::pq_signature::AoemMldsaParameterSet::MlDsa65)?;
+        for (i, key) in [self.receiving_public_key.as_slice(), packet.controller]
+            .into_iter()
+            .enumerate()
+        {
+            verifier.verify(
+                key,
+                &packet.claims[i].signing_bytes()?,
+                NOV_VIEWING_KEY_CONTEXT_V2,
+                packet.signatures[i],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+mod reward_capture;
+pub(crate) use reward_capture::reward_access;

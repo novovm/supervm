@@ -196,3 +196,39 @@ impl RewardBinding<'_> {
         Ok(self.outputs)
     }
 }
+
+impl AllocationReview {
+    pub fn preview_reward_packet(
+        &mut self,
+        runtime: &AoemExecFacade,
+        verifier: &aoem_bindings::genesis_pair::Qualification,
+        parent: NodeHash,
+        position: novovm_protocol::uca_number::UcaOriginV1,
+        timestamp: u64,
+        raw: &[u8],
+    ) -> Result<Preview> {
+        let pkt = novovm_protocol::native_economics::reward::packet::decode(raw)?;
+        ensure!(
+            pkt.economic_pin == self.domain.economic_domain()?,
+            "wrong supply domain"
+        );
+        self.preview_reward_binding(
+            runtime,
+            parent,
+            position,
+            timestamp,
+            pkt.request,
+            RewardBinding {
+                verifier,
+                claims: [&pkt.claims[0], &pkt.claims[1]],
+                signatures: pkt.signatures,
+                treasury_controller: pkt.controller,
+                outputs: std::array::from_fn(|i| IssueOutput {
+                    output: pkt.outputs[i],
+                    recovery_ciphertext: pkt.ciphertexts[i].to_vec(),
+                }),
+                frame: pkt.frame,
+            },
+        )
+    }
+}

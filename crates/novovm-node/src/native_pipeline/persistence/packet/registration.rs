@@ -2,7 +2,10 @@
 use super::*;
 use crate::native_pipeline::business::uca_registration as business;
 use novovm_protocol::{
-    native_economics::{is_economic_enrollment, SignedEconomicEnrollmentV1},
+    native_economics::{
+        reward::packet::{self as reward_packet, is_economic_wire as is_economic_enrollment},
+        SignedEconomicEnrollmentV1,
+    },
     uca_enrollment::{is_first_enrollment, SignedUcaFirstEnrollmentV1},
     uca_number::UcaOriginV1,
     uca_registration::{RegistrationCommand, SignedUcaRegistrationV1},
@@ -78,8 +81,20 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
             );
             ensure!((paid || founder) == is_economic_enrollment(&raw), "incorrect enrollment wire for certified rules");
             let (signed, payment) = if paid || founder {
-                let economic = SignedEconomicEnrollmentV1::decode(&raw)?;
-                ensure!(economic.founder_asset_account.is_some() == founder, "archive founder payment mode differs");
+                let packet = reward_packet::is_packet(&raw)
+                    .then(|| reward_packet::decode(&raw))
+                    .transpose()?;
+                if let Some(evidence) = &packet {
+                    ensure!(paid && !founder, "reward outside paid enrollment");
+                    business::paid_enrollment::check_reward_context(context, index, evidence)?;
+                }
+                let economic = SignedEconomicEnrollmentV1::decode(
+                    packet.as_ref().map_or(raw.as_ref(), |v| v.request),
+                )?;
+                ensure!(
+                    economic.founder_asset_account.is_some() == founder,
+                    "archive founder payment mode differs"
+                );
                 let (first, binding) = economic.check_shape()?;
                 (first, Some((economic, binding)))
             } else {

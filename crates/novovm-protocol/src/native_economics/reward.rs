@@ -51,7 +51,7 @@ impl RewardContext {
             || self.genesis == [0; 32]
             || self.parent == [0; 32]
             || self.position.height < 2
-            || !(registration.valid_from_height..=registration.valid_until_height)
+            || !(registration.valid_from_height..registration.valid_until_height)
                 .contains(&self.position.height)
             || self.chain != binding.chain_id
             || self.genesis != binding.genesis
@@ -135,3 +135,5 @@ impl RewardStatement {
             .ok_or(Error)
     }
 }
+
+pub mod packet;

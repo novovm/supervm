@@ -6,7 +6,7 @@ use crate::native_pipeline::service::client::{
 };
 use novovm_network::transport_binding::BoundSecureChannelV1;
 use novovm_protocol::{
-    native_economics::MAX_ECONOMIC_ENROLLMENT_BYTES,
+    native_economics::reward::packet::MAX_PACKET,
     native_query::{Answer, ApplicationCommandStatusV1, Query, RegistrationStatusV1},
     uca_application::SignedApplicationGrantV1,
     uca_enrollment::decode_registration_intake,
@@ -17,7 +17,7 @@ pub(super) const ENTRY: &[u8; 8] = b"NVUCAWR1";
 const SELECTOR: &[u8; 8] = b"NUCAW001";
 const REF: u64 = u64::from_be_bytes(*SELECTOR);
 const CHUNK_BYTES: usize = 12 * 1024;
-const MAX_WIRE: usize = MAX_ECONOMIC_ENROLLMENT_BYTES;
+const MAX_WIRE: usize = MAX_PACKET;
 const SERVICE_DEADLINE: Duration = Duration::from_secs(8);
 
 #[derive(Clone)]
