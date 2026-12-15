@@ -25,17 +25,29 @@ struct Trust {
 /// A complete block is required: an isolated receipt cannot reconstruct the
 /// candidate ID or ordered receipt commitment. No submission or signer RPC.
 pub fn verify(path: &Path, sha256: &str, requests: &[PathBuf]) -> Result<Value> {
-    run(path, sha256, requests, false)
+    run(path, sha256, requests, false, false)
 }
 
 /// Verify a contiguous sequence of fresh authorizations in committed order.
 /// One independently authenticated header per block. Reconstruct every receipt
 /// from its signed input and reject any disagreement with the certified root.
 pub fn series(path: &Path, sha256: &str, requests: &[PathBuf]) -> Result<Value> {
-    run(path, sha256, requests, true)
+    run(path, sha256, requests, true, false)
 }
 
-fn run(path: &Path, sha256: &str, requests: &[PathBuf], series: bool) -> Result<Value> {
+/// Match a set of signed inputs to the node's untrusted order. Release no
+/// result until every block plan and ordered receipt root matches its QC.
+pub fn unordered(path: &Path, sha256: &str, requests: &[PathBuf]) -> Result<Value> {
+    run(path, sha256, requests, true, true)
+}
+
+fn run(
+    path: &Path,
+    sha256: &str,
+    requests: &[PathBuf],
+    series: bool,
+    discover: bool,
+) -> Result<Value> {
     let started = Instant::now();
     let path = path.canonicalize()?;
     let bytes = read_bounded(&path, MAX_CLIENT_CONFIG_BYTES)?;
@@ -80,6 +92,15 @@ fn run(path: &Path, sha256: &str, requests: &[PathBuf], series: bool) -> Result<
         );
     }
     let mut client = config.connect(identity, domain)?;
+    let mut expected = std::collections::HashSet::new();
+    if discover {
+        for file in requests {
+            let digest: [u8; 32] =
+                Sha256::digest(read_bounded(file, budget.transaction_bytes)?).into();
+            ensure!(expected.insert(digest), "duplicate input");
+        }
+    }
+    let mut timings = Vec::new();
     let mut rest = requests;
     let mut blocks = 0usize;
     let mut query_us = 0u128;
@@ -89,14 +110,18 @@ fn run(path: &Path, sha256: &str, requests: &[PathBuf], series: bool) -> Result<
             + Duration::from_millis(config.timeout_ms);
         let height = parent.height.checked_add(1).context("height overflow")?;
         let mut download = Download::header(height);
-        let header = loop {
+        let evidence = loop {
             ensure!(Instant::now() < deadline, "header verification deadline");
             let answer = authority::query_reply(&mut client, download.selector()?, deadline)?;
             if let Some(bytes) = download.accept(answer)? {
-                break verifier.verify_header(&bytes, &parent)?;
+                break bytes;
             }
             std::thread::sleep(Duration::from_millis(1));
         };
+        let fetch_us = begin.elapsed().as_micros();
+        let qc = Instant::now();
+        let header = verifier.verify_header(&evidence, &parent)?;
+        let qc_us = qc.elapsed().as_micros();
         let context = *header.execution_context();
         let point = header.point();
         query_us += begin.elapsed().as_micros();
@@ -112,13 +137,62 @@ fn run(path: &Path, sha256: &str, requests: &[PathBuf], series: bool) -> Result<
         let mut signed = Vec::new();
         let mut hashes = Vec::new();
         let mut remaining = budget.body_bytes;
+        let body_start = Instant::now();
+        let mut ordered = if discover {
+            use crate::native_pipeline::consensus::transport;
+            let limits = crate::native_pipeline::service::native_decode_limits(1, true);
+            let mut body = Download::body(height, limits.message_bytes);
+            let wire = loop {
+                ensure!(Instant::now() < deadline, "body verification deadline");
+                let reply = authority::query_reply(&mut client, body.selector()?, deadline)?;
+                let busy = matches!(&reply, Answer::Error(native_query::QueryError::Busy));
+                if let Some(bytes) = body.accept(reply)? {
+                    break bytes;
+                }
+                if busy {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            let transport::Message::Body {
+                context: actual,
+                raw_transactions,
+            } = transport::decode(&wire, limits)?
+            else {
+                anyhow::bail!("expected NUAP body")
+            };
+            ensure!(
+                actual == context && raw_transactions.len() == count,
+                "body context or count mismatch"
+            );
+            Some(raw_transactions.into_iter())
+        } else {
+            None
+        };
+        let body_us = body_start.elapsed().as_micros();
+        let execution = Instant::now();
         for file in block {
-            let raw = read_bounded(file, remaining.min(budget.transaction_bytes))?;
+            let raw = if let Some(rows) = &mut ordered {
+                let raw = rows.next().context("missing row")?;
+                ensure!(
+                    raw.len() <= remaining.min(budget.transaction_bytes),
+                    "NUAP size"
+                );
+                let digest: [u8; 32] = Sha256::digest(&raw).into();
+                ensure!(
+                    expected.remove(&digest),
+                    "unexpected or repeated signed input"
+                );
+                raw
+            } else {
+                read_bounded(file, remaining.min(budget.transaction_bytes))?
+            };
             remaining -= raw.len();
             let command = SignedApplicationGrantV1::decode(&raw)?;
             ensure!(command.encode()? == raw, "noncanonical input");
             signed.push(command);
-            hashes.push(format!("{:x}", Sha256::digest(raw)));
+            if !series {
+                hashes.push(format!("{:x}", Sha256::digest(raw)));
+            }
         }
         let facts = runtime
             .application_grant_verifier_v1()?
@@ -199,13 +273,15 @@ fn run(path: &Path, sha256: &str, requests: &[PathBuf], series: bool) -> Result<
         ensure!(Instant::now() < deadline, "verification deadline");
         blocks += 1;
         if series {
+            timings.push(json!({"height":height,"rows":count,"header_fetch_us":fetch_us,"qc_us":qc_us,"body_fetch_decode_us":body_us,"input_plan_receipts_us":execution.elapsed().as_micros()}));
             parent = point;
             rest = tail;
             if !rest.is_empty() {
                 continue;
             }
+            ensure!(expected.is_empty(), "unmatched signed inputs");
             return Ok(
-                json!({"kind":"certified_online_nuap_series","independently_verified_finality":true,"chain_id":genesis.chain_id,"point":parent,"blocks":blocks,"rows":requests.len(),"header_query_and_qc_us":query_us,"verify_process_us":started.elapsed().as_micros()}),
+                json!({"kind":"certified_online_nuap_series","order_from_body":discover,"per_block":timings,"independently_verified_finality":true,"chain_id":genesis.chain_id,"point":parent,"blocks":blocks,"rows":requests.len(),"header_query_and_qc_us":query_us,"verify_process_us":started.elapsed().as_micros()}),
             );
         }
         return Ok(

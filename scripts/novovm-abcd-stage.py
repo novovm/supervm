@@ -82,8 +82,10 @@ def run(a):
         raise TimeoutError('head observation')
     observed = time.monotonic_ns()
     mark('head')
-    proof = call('series', a.trust, a.trust_pin)
+    proof = call('unordered' if a.online_order else 'series', a.trust, a.trust_pin)
     end = time.monotonic_ns()
+    if a.online_order:
+        require(proof.get('order_from_body') is True, 'uncertified order')
     require(proof['independently_verified_finality'] is True and proof['rows'] == len(rows)
             and proof['chain_id'] == client['chain_id'] and proof['point'] == j['head']
             and proof['blocks'] == j['head']['height'] - trust['parent']['height']
@@ -101,5 +103,6 @@ if __name__ == '__main__':
     for name in ('exe', 'trust', 'client', 'index'):
         p.add_argument(name, type=Path)
         p.add_argument(name+'_pin')
+    p.add_argument('--online-order', action='store_true', help='requires authorized finalized body reads')
     p.add_argument('progress', type=Path)
     run(p.parse_args())

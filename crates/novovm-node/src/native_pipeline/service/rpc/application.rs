@@ -564,6 +564,15 @@ impl RpcLifecycle {
                 .min(ASSET_PLAN_ACCESS_KEYS)
                 .min(crate::native_pipeline::state::tree::MAX_BATCH_READ_KEYS);
             let hashes = selection_window(&self.order, &self.pending, self.batch_size, key_limit);
+            if crate::native_pipeline::profile::asset_enabled() {
+                self.record_selection_gate(
+                    "nuap_window",
+                    Some(position),
+                    hashes.len(),
+                    None,
+                    None,
+                );
+            }
             self.application_selection = Some(ApplicationSelection {
                 position,
                 hashes,
@@ -632,6 +641,15 @@ impl RpcLifecycle {
             raw_transactions: self.selected_application_raw(&selection.selected)?,
         });
         if self.node.controller.offer(&message)? {
+            if crate::native_pipeline::profile::asset_enabled() {
+                self.record_selection_gate(
+                    "nuap_offered",
+                    Some(position),
+                    selection.selected.len(),
+                    None,
+                    None,
+                );
+            }
             self.offer = Some(LocalOffer {
                 position,
                 message,

@@ -2,7 +2,7 @@
 fn main() -> anyhow::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let (mode, args) = match args.as_slice() {
-        [mode, tail @ ..] if matches!(mode.as_str(), "--submit" | "--series") => {
+        [mode, tail @ ..] if matches!(mode.as_str(), "--submit" | "--series" | "--unordered") => {
             (mode.as_str(), tail)
         }
         other => ("", other),
@@ -27,6 +27,7 @@ fn main() -> anyhow::Result<()> {
     let call = match mode {
         "--submit" => online_nuap::submit,
         "--series" => online_nuap::series,
+        "--unordered" => online_nuap::unordered,
         _ => online_nuap::verify,
     };
     let report = call(std::path::Path::new(path), pin, &requests)?;
