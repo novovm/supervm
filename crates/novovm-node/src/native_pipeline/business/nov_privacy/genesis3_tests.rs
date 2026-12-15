@@ -622,36 +622,84 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                 chain, genesis: pin, position: origin, parent: previous, prior_count: 0, treasury: owners[1],
             };
             let statement = ctx.statement(&request, slots())?;
-            // Codec boundary only. These bytes are deliberately not a proof.
-            let opaque = b"not-a-proof";
-            let suite = [1; 32];
-            let width = opaque.len() as u32;
-            let wire = statement.frame(suite, opaque)?;
-            assert_eq!(statement.unverified_proof(&wire, suite, width)?, opaque);
-            assert!(SignedEconomicEnrollmentV1::decode(&wire).is_err());
-            assert!(statement.unverified_proof(&wire, [2; 32], width).is_err());
-            assert!(statement.unverified_proof(&wire, suite, width + 1).is_err());
-            for len in 0..wire.len() {
-                assert!(statement.unverified_proof(&wire[..len], suite, width).is_err());
-            }
-            let mut extended = wire.clone();
-            extended.push(0);
-            assert!(statement.unverified_proof(&extended, suite, width).is_err());
-            let mut swapped = slots();
-            swapped.swap(0, 1);
-            assert!(ctx.statement(&request, swapped).is_err());
-            ctx.parent[0] ^= 1;
-            assert!(ctx.statement(&request, slots())?.unverified_proof(&wire, suite, width).is_err());
-            ctx.parent = previous;
-            ctx.position.index += 1;
-            assert!(ctx.statement(&request, slots())?.unverified_proof(&wire, suite, width).is_err());
-            ctx.position = origin;
-            for count in [99, 100, 499, 500, 4999, 5000, 9999] {
-                ctx.prior_count = count;
+            assert_eq!(statement.public_inputs().len(), 647);
+            #[cfg(feature = "genesis-pair-qualification")]
+            if prove_pair {
+                use aoem_bindings::genesis_pair::Qualification;
+                let suite: [u8; 32] = Sha256::digest(b"NOV-H2-pair-v1/qualification/k13").into();
+                let epoch = treasury_claim.authorization_epoch;
+                let public: &[u8; 647] = statement.public_inputs().try_into()?;
+                let mut secret = zeroize::Zeroizing::new([0u8; 256]);
+                for (index, (note, owner, viewing, credential, controller)) in [
+                    (&recipient, &account, &view, &claim, &asset),
+                    (&fee, &owners[1], &views[1], &treasury_claim, &treasury),
+                ].into_iter().enumerate() {
+                    let message = credential.signing_bytes()?;
+                    let sig = sign(controller, &message, NOV_VIEWING_KEY_CONTEXT_V2)?;
+                    s.verify(&controller.public_key, &message, NOV_VIEWING_KEY_CONTEXT_V2, &sig)?;
+                    let opened = recover_private_note(chain, &pin, owner, viewing, &note.output, &note.recovery_ciphertext)?;
+                    let part = &mut secret[index * 128..(index + 1) * 128];
+                    part[..32].copy_from_slice(owner.as_bytes());
+                    part[32..64].copy_from_slice(&credential.viewing_public_key);
+                    part[64..96].copy_from_slice(&opened.nullifier_key_commitment);
+                    part[96..].copy_from_slice(&opened.blinding);
+                }
+                let mut proof = [0u8; 27968];
+                let start = std::time::Instant::now();
+                ensure!(Qualification::load()?.prove_reward(public, epoch, &secret, &mut proof)?, "H2 proving failed");
+                let elapsed = start.elapsed();
+                drop(secret);
+                let wire = statement.frame(suite, &proof)?;
+                let rebuilt = ctx.statement(&request, slots())?;
+                let width = proof.len() as u32;
+                let decoded: &[u8; 27968] = rebuilt.unverified_proof(&wire, suite, width)?.try_into()?;
+                let independent = Qualification::load()?;
+                let start = std::time::Instant::now();
+                ensure!(independent.verify_reward(rebuilt.public_inputs().try_into()?, epoch, decoded)?, "H2 verification failed");
+                println!("H2 pair prove={elapsed:?} verify={:?} bytes={} frame={} proof_sha256={:X}",
+                    start.elapsed(), decoded.len(), wire.len(), Sha256::digest(decoded));
+                if let Some(path) = std::env::var_os("NOV_H2_PUBLIC_OUT") {
+                    use std::io::Write;
+                    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+                    out.write_all(&wire)?;
+                    out.sync_all()?;
+                    println!("H2 statement_sha256={:X} treasury_epoch={epoch}",
+                        Sha256::digest(rebuilt.public_inputs()));
+                }
+                let mut forged = *decoded;
+                forged[100] ^= 1;
+                assert!(!independent.verify_reward(public, epoch, &forged)?);
+                for offset in [48, 68, 80, 148, 149, 196, 229, 263, 398, 445] {
+                    let mut altered = *public;
+                    altered[offset] ^= 1;
+                    assert!(!independent.verify_reward(&altered, epoch, decoded)?, "H2 mutation {offset}");
+                }
+                assert!(!independent.verify_reward(public, epoch + 1, decoded)?);
+                assert!(SignedEconomicEnrollmentV1::decode(&wire).is_err());
+                assert!(statement.unverified_proof(&wire, [2; 32], width).is_err());
+                assert!(statement.unverified_proof(&wire, suite, width + 1).is_err());
+                for len in 0..wire.len() {
+                    assert!(statement.unverified_proof(&wire[..len], suite, width).is_err());
+                }
+                let mut extended = wire.clone();
+                extended.push(0);
+                assert!(statement.unverified_proof(&extended, suite, width).is_err());
+                let mut swapped = slots();
+                swapped.swap(0, 1);
+                assert!(ctx.statement(&request, swapped).is_err());
+                ctx.parent[0] ^= 1;
                 assert!(ctx.statement(&request, slots())?.unverified_proof(&wire, suite, width).is_err());
+                ctx.parent = previous;
+                ctx.position.index += 1;
+                assert!(ctx.statement(&request, slots())?.unverified_proof(&wire, suite, width).is_err());
+                ctx.position = origin;
+                for count in [99, 100, 499, 500, 4999, 5000, 9999] {
+                    ctx.prior_count = count;
+                    assert!(ctx.statement(&request, slots())?.unverified_proof(&wire, suite, width).is_err());
+                }
+                ctx.prior_count = 10_000;
+                assert!(ctx.statement(&request, slots()).is_err());
             }
-            ctx.prior_count = 10_000;
-            assert!(ctx.statement(&request, slots()).is_err());
         }
         let reward = |outputs| super::OpenedEnrollmentReward {
             outputs, claim: &claim, signature: &signature,

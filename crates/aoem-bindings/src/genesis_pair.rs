@@ -23,4 +23,16 @@ impl Qualification {
         // SAFETY: immutable fixed-width public input and proof only.
         unsafe { Ok(self.0.get::<Verify>(b"h0_pair_verify_v1")?(s, proof)) }
     }
+
+    pub fn prove_reward(&self, s: &[u8; 647], epoch: u64, w: &[u8; 256], proof: &mut [u8; 27968]) -> Result<bool> {
+        type Prove = unsafe extern "C" fn(&[u8; 647], u64, &[u8; 256], &mut [u8; 27968]) -> bool;
+        // SAFETY: fixed-width slices match the pinned H2 qualification ABI.
+        unsafe { Ok(self.0.get::<Prove>(b"h2_pair_prove_v1")?(s, epoch, w, proof)) }
+    }
+
+    pub fn verify_reward(&self, s: &[u8; 647], epoch: u64, proof: &[u8; 27968]) -> Result<bool> {
+        type Verify = unsafe extern "C" fn(&[u8; 647], u64, &[u8; 27968]) -> bool;
+        // SAFETY: only immutable public input and proof cross this boundary.
+        unsafe { Ok(self.0.get::<Verify>(b"h2_pair_verify_v1")?(s, epoch, proof)) }
+    }
 }
