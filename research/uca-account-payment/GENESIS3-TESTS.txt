@@ -1076,3 +1076,53 @@ Error: direct NOV genesis retired; manifest approval cannot issue notes
 Error: direct NOV genesis retired; manifest approval cannot issue notes
 Error: direct NOV genesis retired; manifest approval cannot issue notes
 test result: FAILED. 0 passed; 17 failed; 0 ignored; 0 measured; 2003 filtered out; finished in 0.72s
+
+2026-12-15 main 18bb677d base 5640bc09 Windows iroh-transport,genesis-pair-qualification
+exe SHA256 1C3A0A71F0CE13F787391A13F2BEA4A7BF5ACA4D59E70F43A7559DF8A938A9CD
+Same build, overlapping filters. Never add 5 to 27. No Rep4 or production H0 claim.
+genesis3_signed_pair_and_founder checks private candidate rollback, signed viewing authorization and cold recovery of 49 + 1. Four local services are separate.
+uca-main-760fa08ab4704203a12803c6933522f6.log SHA256 1e75bda0dff895ccfbdd3e619904616eba7fa893efa22a84f71aa30c84e4e2ce
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::issuance_boundaries_and_no_free_sponsor ... ok
+  test native_pipeline::business::uca_registration::paid_enrollment::tests::historical_uca_proof_preserves_signatures_without_live_admission ... ok
+  test native_pipeline::business::uca_registration::paid_enrollment::tests::private_sponsor_and_voucher_require_matching_uca_payment ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_allocations::genesis3_tests::genesis3_signed_pair_and_founder ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_allocations::genesis3_tests::genesis3_public_pair_proof ... ok
+  test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 2018 filtered out; finished in 6.62s
+uca-h1-2631daed0fd64ed9874f4183ff33f645.log SHA256 386fbc3af5bfa57f917cf5fccb5c33f10c451fc2feaca92c96a3a37130df53cc
+  test native_pipeline::business::nov_privacy::note_state::private_allocations::tests::envelope_shape_is_mandatory_for_both_slots ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::settlement_cursor_enforces_supply_and_allowance ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::source_record_omits_plaintext_role_rank_and_shared_statement ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_allocations::tests::opening_must_match_native_economic_roles_and_reward_split ... ok
+  test native_pipeline::business::nov_privacy::note_state::tests::wallet_paths_rebuild_the_state_tree_leaf_first ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::preview_recovery_rejects_relabelled_or_damaged_material ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_allocations::tests::contribution_opening_requires_exact_output_and_current_parent_authority ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::proposed_membership_requires_the_exact_native_note_and_body ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::genesis3_issuance_rejects_mixed_parent_and_writes ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::issuance_boundaries_and_no_free_sponsor ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::issued_note_and_body_without_matching_native_slot_are_rejected ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::proposed_controllers_and_issued_notes_share_one_immutable_prefix ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::atomic_genesis_founder_reward_and_reopen ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::contribution_replay_and_supply_share_one_root ... ok
+  test native_pipeline::business::nov_privacy::note_state::tests::genesis3_payment_profile_requires_three_uca32_roles ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::same_batch_and_persisted_nullifier_rejected ... ok
+  test native_pipeline::business::nov_transfer_batch::body_tests::private_compiler_owns_original_contract_and_proof_bytes_and_is_send ... ok
+  test native_pipeline::business::nov_transfer_batch::body_tests::plan_budget_boundaries_match_canonical_constructor_without_relaxation ... ok
+  test native_pipeline::business::nov_transfer_batch::body_tests::private_policy_mismatch_and_foreign_asset_wire_cannot_bind ... ok
+  test native_pipeline::business::nov_transfer_batch::body_tests::private_parent_is_fixed_and_remaining_context_changes_commitment ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_allocations::tests::aoem_mldsa65_contribution_recipient ... ok
+  test native_pipeline::business::uca_registration::paid_enrollment::tests::historical_uca_proof_preserves_signatures_without_live_admission ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::issued_recovery_strictly_requires_same_root_parts_and_digest ... ok
+  test native_pipeline::business::uca_registration::paid_enrollment::tests::private_sponsor_and_voucher_require_matching_uca_payment ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::reopen_native_tree_rejects_spent_identifier ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_allocations::genesis3_tests::genesis3_signed_pair_and_founder ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_allocations::genesis3_tests::genesis3_public_pair_proof ... ok
+  test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 1996 filtered out; finished in 6.47s
+uca-h2-8ff7f1aa534c4c5fbcd931138fa92741.log SHA256 6a4b7bb3c87e56f0dcefc5c21af23b6f317822c0acc42e3f9f92fa24549c7633
+  Founder block finalized on four validators with independent UCA and receiving proofs, two numbers, both authenticated private H0 notes recovered at H1
+  registration candidate rejected at 2: candidate pipeline Prepare failed (candidate None): direct NOV enrollment retired; require private allocation evidence: direct NOV enrollment retired; require private allocation evidence
+  registration candidate rejected at 2: candidate pipeline Prepare failed (candidate None): invalid AOEM ML-DSA signature: invalid AOEM ML-DSA signature
+  V14 bootstrap refused ordinary enrollment after founder activation at H1
+  registration candidate rejected at 2: candidate pipeline Prepare failed (candidate None): direct NOV enrollment retired; require private allocation evidence: direct NOV enrollment retired; require private allocation evidence
+  Error: H2 registration rejected before publication (RetryVerification, verified=false)
+  test native_pipeline::service::uca_native_tests::actual_economic_founder_first_block_and_receiving_proof ... FAILED
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2022 filtered out; finished in 18.32s
