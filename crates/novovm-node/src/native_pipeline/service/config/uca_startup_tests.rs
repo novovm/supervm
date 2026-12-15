@@ -24,17 +24,24 @@ pub(super) fn local_bootstrap(root: &std::path::Path) -> Result<PathBuf> {
 #[test]
 #[ignore = "requires trusted NOVOVM_AOEM_TEST_LIBRARY; actual fresh original service and reopen, not asset activation"]
 fn actual_uca_startup_three_pins_reopen_and_legacy_asset_rejection() -> Result<()> {
-    actual_uca_startup_with_custody()
+    actual_uca_startup_with_custody(false)
 }
 
 #[cfg(windows)]
 #[test]
 #[ignore = "requires trusted NOVOVM_AOEM_TEST_LIBRARY; real Windows DPAPI purpose custody through original fresh/reopen service, not deployment"]
 fn actual_uca_startup_protected_windows_keys_and_cold_reopen() -> Result<()> {
-    actual_uca_startup_with_custody()
+    actual_uca_startup_with_custody(false)
 }
 
-fn actual_uca_startup_with_custody() -> Result<()> {
+#[cfg(feature = "consensus-qualification")]
+#[test]
+#[ignore = "real AOEM and protected custody"]
+fn actual_identity_only_four_seat_reopen() -> Result<()> {
+    actual_uca_startup_with_custody(true)
+}
+
+fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
     let library = PathBuf::from(
         std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY")
             .context("explicit trusted NOVOVM_AOEM_TEST_LIBRARY required")?,
@@ -71,6 +78,11 @@ fn actual_uca_startup_with_custody() -> Result<()> {
     let transport_key = root.join("test-only-transport.key");
     let mut genesis = super::tests::genesis();
     use novovm_relay::purpose_keys::{self, PurposeV1, ValidatorKeyMaterialV2};
+    if identity_only {
+        genesis.chain_id = 7_875_411_804;
+        genesis.protocol_commitment = identity_only_protocol();
+        genesis.allocations.clear();
+    }
     let chain = genesis.chain_id;
     let generate_transport = |path: &Path| {
         purpose_keys::generate_mldsa(
@@ -124,8 +136,41 @@ fn actual_uca_startup_with_custody() -> Result<()> {
         (key.clone(), std::fs::read(&key)?),
         (transport_key.clone(), std::fs::read(&transport_key)?),
     ];
-    let (manifest, material) =
-        private_startup_material(&runtime, genesis, &identity, &management, &recovery)?;
+    let payment = || private_startup_material(&runtime, genesis.clone(), &identity, &management, &recovery);
+    #[cfg(not(feature = "consensus-qualification"))]
+    let (manifest, material) = payment()?;
+    #[cfg(feature = "consensus-qualification")]
+    let (manifest, material) = if identity_only {
+        use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, unified_account::UcaKeyAlgo};
+        let reference = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &identity.public_key);
+        let manifest = UcaGenesisManifestV2 {
+            genesis: genesis.clone(),
+            accounts: vec![],
+            identities: vec![UcaGenesisIdentityV2 {
+                uca_id: novovm_exec::uca_registration::registration_identity_from_key_ref(&reference),
+                identity_public_key: identity.public_key.clone(),
+                founder_transport_public_key: None,
+            }],
+        };
+        let plan = manifest.prepare_approvals_for_version(3)?;
+        let (subject, public) = plan.subjects().next().unwrap();
+        let approvals = vec![UcaGenesisApprovalV2 {
+            subject: subject.clone(),
+            signature: signer.sign(public, &identity.expanded_secret_key, &plan.signing_bytes(subject)?, plan.signing_context())?,
+        }];
+        let verified = manifest.verify_identity_only(&runtime, plan.domain(), &approvals)?;
+        let material = UcaInitializationConfigV2 {
+            version: 3, identities: manifest.identities.clone(), accounts: vec![],
+            approvals, pages: vec![], expected_signing_domain: plan.domain(),
+            expected_initial_root: verified.state().root(),
+            expected_final_commitment: verified.final_commitment(),
+            #[cfg(feature = "genesis-pair-qualification")]
+            qualification_pair: None,
+        };
+        (manifest, material)
+    } else {
+        payment()?
+    };
     let domain = material.expected_signing_domain;
     let expected_root = material.expected_initial_root;
     let mut genesis = manifest.genesis.clone();
@@ -197,6 +242,34 @@ fn actual_uca_startup_with_custody() -> Result<()> {
     assert!(serde_json::from_value::<ResidentConfig>(unknown).is_err());
     // Each rejection must precede CandidateStore::open: even its directory may
     // not appear. The same invalid materials also cannot repair an existing DB.
+    if identity_only {
+        for case in 0..8 {
+            let mut bad = config.clone();
+            let init = bad.uca_initialization.as_mut().unwrap();
+            match case {
+                0 => init.approvals[0].signature[0] ^= 1,
+                1 => init.expected_initial_root[0] ^= 1,
+                2 => init.expected_final_commitment[0] ^= 1,
+                3 => bad.genesis.chain_id = 71,
+                4 => bad.genesis.allocations.push(GenesisAllocation { account_hex: "01".into(), amount: "1".into() }),
+                5 => bad.genesis.validators[0].weight = 2,
+                6 => bad.genesis.protocol_commitment = protocol_commitment(),
+                _ => init.version = 2,
+            }
+            assert!(ResidentNode::start(bad, StartMode::CreateNew).is_err());
+            assert!(!config.database.exists());
+        }
+        for mode in [StartMode::CreateNew, StartMode::Existing] {
+            let node = ResidentNode::start(config.clone(), mode)?;
+            assert_eq!(node.template.parent_state_root, expected_root);
+            assert_eq!(node.template.business_program, crate::native_pipeline::business::uca_application::application_program_id_v1());
+            node.shutdown()?;
+        }
+        for (path, original) in original_key_files {
+            assert_eq!(std::fs::read(path)?, original);
+        }
+        return Ok(());
+    }
     let mut invalid = Vec::new();
     for case in 0..if cfg!(feature = "genesis-pair-qualification") { 17 } else { 13 } {
         let mut bad = config.clone();

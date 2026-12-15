@@ -277,6 +277,9 @@ pub(crate) struct QualificationPair {
     pub proof: Vec<u8>,
 }
 
+#[cfg(feature = "consensus-qualification")]
+pub mod identity_only;
+
 impl UcaInitializationConfigV2 {
     pub fn application_authority_enabled(&self) -> bool {
         self.version == 3
@@ -299,7 +302,7 @@ impl UcaInitializationConfigV2 {
                     .iter()
                     .all(|identity| identity.uca_id.len() <= MAX_UCA_ID_BYTES
                         && identity.identity_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES)
-                && !self.accounts.is_empty()
+                && (genesis.identity_only() || !self.accounts.is_empty())
                 && genesis.validators.len() <= 64
                 && self
                     .accounts
@@ -349,6 +352,18 @@ impl UcaInitializationConfigV2 {
         runtime: &AoemExecFacade,
     ) -> Result<VerifiedUcaGenesisV2> {
         let manifest = self.validate_manifest(genesis)?;
+        #[cfg(feature = "consensus-qualification")]
+        if genesis.identity_only() {
+            #[cfg(all(test, feature = "genesis-pair-qualification"))]
+            ensure!(self.qualification_pair.is_none(), "unexpected asset proof");
+            let verified = manifest.verify_identity_only(runtime, self.expected_signing_domain, &self.approvals)?;
+            ensure!(
+                verified.state().root() == self.expected_initial_root
+                    && verified.final_commitment() == self.expected_final_commitment,
+                "identity qualification root or final pin mismatch"
+            );
+            return Ok(verified);
+        }
         let compile = || manifest.compile_for_version(
             self.version,
             runtime,
@@ -488,12 +503,16 @@ impl UcaGenesisManifestV2 {
         ensure!(
             self.genesis.genesis_config_commitment == [0; 32]
                 && !self.identities.is_empty()
-                && !self.accounts.is_empty(),
+                && (self.genesis.identity_only() || !self.accounts.is_empty()),
             "UCA initialization manifest bounds/old genesis pin"
         );
         // Original validator, allocation, policy and overflow validation. This
         // pure preparation neither reads nor writes an existing database.
         let (validators, allocations) = self.genesis.validated_allocations()?;
+        if self.genesis.identity_only() {
+            ensure!(self.accounts.is_empty() && self.identities.len() == 1,
+                "qualification requires exactly one identity without assets");
+        }
         self.economic_founder_authority()?;
         let mut identities = BTreeMap::new();
         let mut identity_keys = BTreeSet::new();
@@ -658,6 +677,7 @@ impl UcaGenesisManifestV2 {
     /// that asset/identity manifest AND the composite application's V4 pins.
     pub fn canonical_bytes_for_version(&self, version: u32) -> Result<Vec<u8>> {
         validate_initialization_version(version)?;
+        ensure!(!self.genesis.identity_only() || version == 3, "qualification requires NUAP v3");
         let legacy = self.canonical_bytes()?;
         if version == 2 {
             return Ok(legacy);

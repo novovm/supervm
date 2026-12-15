@@ -9,7 +9,7 @@ use crate::{error::CtlError, output};
 use novovm_exec::{pq_signature::AoemMldsaParameterSet, AoemExecFacade, AoemExecOpenOptions};
 use novovm_node::native_pipeline::service::config::uca_genesis::{
     EconomicGenesisInputsV1, UcaGenesisApprovalSubjectV2, UcaGenesisApprovalV2, UcaGenesisManifestV2,
-    UcaInitializationConfigV2, INITIALIZATION_CONTEXT_V2,
+    UcaInitializationConfigV2,
 };
 use novovm_node::native_pipeline::service::config::MAX_STARTUP_DOCUMENT_BYTES;
 use novovm_relay::purpose_keys::{self, PurposeV1};
@@ -50,6 +50,17 @@ pub fn run(args: NativeGenesisArgs) -> Result<(), CtlError> {
         output::print_error_json(COMMAND, error);
     }
     result
+}
+
+fn approval_version(manifest: &UcaGenesisManifestV2) -> u32 {
+    if cfg!(feature = "consensus-qualification")
+        && manifest.genesis.protocol_commitment
+            == novovm_node::native_pipeline::service::config::identity_only_protocol()
+    {
+        3
+    } else {
+        2
+    }
 }
 
 fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
@@ -93,10 +104,10 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
         ));
     }
     let manifest = read_manifest(&input.manifest)?;
-    let canonical = manifest.canonical_bytes().map_err(|error| {
+    let canonical = manifest.canonical_bytes_for_version(approval_version(&manifest)).map_err(|error| {
         CtlError::InvalidArgument(format!("original manifest validation: {error:#}"))
     })?;
-    let plan = manifest.prepare_approvals().map_err(|error| {
+    let plan = manifest.prepare_approvals_for_version(approval_version(&manifest)).map_err(|error| {
         CtlError::InvalidArgument(format!("original signing domain: {error:#}"))
     })?;
     let domain = plan.domain();
@@ -123,7 +134,7 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
             })?;
             Some(
                 json!({"index": index, "subject": subject, "public_key_hex": hex(public_key),
-                "signing_domain": hex(&domain), "signing_context_hex": hex(INITIALIZATION_CONTEXT_V2),
+                "signing_domain": hex(&domain), "signing_context_hex": hex(plan.signing_context()),
                 "signing_message_hex": hex(&message), "signing_message_bytes": message.len()}),
             )
         }
@@ -140,10 +151,10 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
             "signing_algorithm": "ML-DSA-65",
             "signing_api": "AoemExecFacade::mldsa_signer_v1(MlDsa65).sign(public_key, expanded_secret_key, message, context)",
             "message_is_unframed": true,
-            "signing_context_hex": hex(INITIALIZATION_CONTEXT_V2),
+            "signing_context_hex": hex(plan.signing_context()),
             "canonical_manifest_hex": hex(&canonical),
             "canonical_manifest_bytes": canonical.len(),
-            "canonical_manifest_format": "v3-ordered-record-commitments",
+            "canonical_manifest_format": if approval_version(&manifest) == 3 { "v4-identity-only-qualification" } else { "v3-ordered-record-commitments" },
             "observed_signing_domain": hex(&domain),
             "required_approvals": required_approvals,
             "required_approvals_total": total,
@@ -260,7 +271,7 @@ fn read_manifest(path: &Path) -> Result<UcaGenesisManifestV2, CtlError> {
 
 fn approve(args: &ApproveArgs) -> Result<Review, CtlError> {
     let manifest = read_manifest(&args.manifest)?;
-    let plan = manifest.prepare_approvals().map_err(|error| {
+    let plan = manifest.prepare_approvals_for_version(approval_version(&manifest)).map_err(|error| {
         CtlError::InvalidArgument(format!("original signing domain: {error:#}"))
     })?;
     let domain = plan.domain();
@@ -411,8 +422,16 @@ fn verify(
         .map_err(|error| CtlError::IntegrationFailed(format!("original AOEM loader: {error:#}")))?;
     // Original compiler verifies independent identity/asset purpose signatures,
     // policy, initial effects and root. No second encoding/tree implementation.
-    let verified = manifest
-        .compile(&runtime, domain, &approvals)
+    let compile = || manifest.compile(&runtime, domain, &approvals);
+    #[cfg(feature = "consensus-qualification")]
+    let result = if approval_version(&manifest) == 3 {
+        manifest.verify_identity_only(&runtime, domain, &approvals)
+    } else {
+        compile()
+    };
+    #[cfg(not(feature = "consensus-qualification"))]
+    let result = compile();
+    let verified = result
         .map_err(|error| {
             CtlError::IntegrationFailed(format!("original genesis compiler: {error:#}"))
         })?;
@@ -422,7 +441,7 @@ fn verify(
         ));
     }
     let material = UcaInitializationConfigV2 {
-        version: 2,
+        version: approval_version(&manifest),
         pages: vec![],
         identities: manifest.identities.clone(),
         accounts: manifest.accounts.clone(),
@@ -437,7 +456,11 @@ fn verify(
         CtlError::IntegrationFailed(format!("original startup fragment validation: {error:#}"))
     })?;
     report.metadata["action"] = json!("verify-approvals");
-    report.metadata["identity_and_asset_approvals_verified"] = json!(true);
+    if approval_version(&manifest) == 3 {
+        report.metadata["identity_only_qualification_verified"] = json!(true);
+    } else {
+        report.metadata["identity_and_asset_approvals_verified"] = json!(true);
+    }
     report.metadata["expected_domain_verified"] = json!(true);
     report.metadata["aoem_library"] = json!(library);
     report.metadata["aoem_library_sha256"] = json!(hex(&expected_library));

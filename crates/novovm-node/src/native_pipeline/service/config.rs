@@ -426,6 +426,13 @@ impl ResidentConfig {
                 || (self.uca_initialization.is_some() && self.business_activation.is_none()),
             "economic genesis requires approved founder initialization and its native first-block rules"
         );
+        if self.genesis.identity_only() {
+            ensure!(
+                self.uca_initialization.as_ref().is_some_and(|i| i.version == 3)
+                    && self.business_activation.is_none(),
+                "identity-only qualification requires signed v3 initialization and no activation"
+            );
+        }
         if let Some(initialization) = &self.uca_initialization {
             initialization.validate_manifest(&self.genesis)?;
         } else {
@@ -476,7 +483,17 @@ pub(crate) fn native_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Separate domain for four-host qualification. Never a legacy or NOV issuance profile.
+pub fn identity_only_protocol() -> Hash {
+    Sha256::digest(b"NOVOVM/qualification/ml-dsa-65/nuap-only/v1").into()
+}
+
 impl GenesisConfig {
+    pub(crate) fn identity_only(&self) -> bool {
+        cfg!(feature = "consensus-qualification")
+            && self.protocol_commitment == identity_only_protocol()
+    }
+
     /// Call when authoring the genesis file, then independently distribute/pin
     /// this value on every node. The claimed genesis field is excluded from its
     /// own derivation; validator weights, policy and every allocation are bound.
@@ -568,7 +585,7 @@ impl GenesisConfig {
         &self,
     ) -> Result<(Arc<ValidatorSet>, ValidatedGenesisAllocations)> {
         let economic_genesis = is_economic_genesis_protocol(self.protocol_commitment);
-        ensure!(economic_genesis || self.protocol_commitment == protocol_commitment(), "resident protocol pin mismatch; old V3 and arbitrary protocol domains are not accepted");
+        ensure!(self.identity_only() || economic_genesis || self.protocol_commitment == protocol_commitment(), "resident protocol pin mismatch; old V3 and arbitrary protocol domains are not accepted");
         ensure!(
             self.chain_id != 0 && self.validator_epoch != 0 && self.timestamp_unix_ms > 0,
             "invalid resident genesis domain/time"
@@ -578,7 +595,7 @@ impl GenesisConfig {
             "resident profile requires 4..64 explicitly configured validators"
         );
         ensure!(
-            !self.allocations.is_empty(),
+            self.identity_only() || !self.allocations.is_empty(),
             "resident genesis allocations missing"
         );
         self.policy.validate()?;
@@ -592,6 +609,17 @@ impl GenesisConfig {
                 .collect::<Result<Vec<_>>>()?,
         )?);
         self.transport_bindings(&set)?;
+        if self.identity_only() {
+            ensure!(
+                (7_000_000_000..8_000_000_000).contains(&self.chain_id)
+                    && self.validator_epoch == 1
+                    && self.allocations.is_empty()
+                    && self.validators.len() == 4
+                    && self.validators.iter().all(|v| v.weight == 1),
+                "expected four equal qualification validators and zero allocations"
+            );
+            return Ok((set, Vec::new()));
+        }
         let mut allocations = Vec::with_capacity(self.allocations.len());
         let mut accounts = BTreeSet::new();
         let mut supply = 0u128;
