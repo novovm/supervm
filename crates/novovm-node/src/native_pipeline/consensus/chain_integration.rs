@@ -1,5 +1,6 @@
 //! Actual resident AOEM execution and four separate local ledgers. The fixture
 //! transports encoded messages in-process; elapsed test time is NOT block time.
+use super::progress_integration::grants;
 use super::*;
 use crate::native_pipeline::business::nov_transfer_batch::nonce_key;
 use crate::native_pipeline::consensus::chain::ChainRecord;
@@ -10,6 +11,7 @@ use crate::native_pipeline::ingress::authentication::authenticate_transfer_v3;
 use crate::native_pipeline::persistence::packet::marker_key;
 use crate::native_pipeline::pipeline::ExecutionBackend;
 use novovm_exec::resident::{StorageSession, StorageWrite};
+use novovm_protocol::uca_application::{ApplicationGrantReceiptV1, SignedApplicationGrantV1};
 
 pub(super) fn raw_at(height: u64) -> Result<Vec<Vec<u8>>> {
     [(1, if height == 2 { 2_000_000 } else { 100 }), (3, 50)]
@@ -44,8 +46,10 @@ fn execute_height(
     parent: ParentPoint,
     native: Option<&mut Mesh>,
     backend: ExecutionBackend,
+    grants: Option<&grants::Inputs>,
 ) -> Result<Vec<DurableCandidate>> {
-    let mut execution = batch_context(parent.state_root);
+    let mut execution =
+        grants.map_or_else(|| batch_context(parent.state_root), |input| input.context);
     execution.height = context.height;
     execution.parent_height = parent.height;
     execution.parent_block_hash = parent.block_hash;
@@ -89,7 +93,12 @@ fn execute_height(
             );
             BatchRequest::from_apfl(batch.clone(), *received_context, policy())?
         } else {
-            BatchRequest::new(raw_at(context.height)?, execution, policy())?
+            let input = grants.context("non-APFL archive needs signed NUAP")?;
+            BatchRequest::from_application(
+                input.batches[(context.height - 1) as usize].clone(),
+                execution,
+                policy(),
+            )?
         };
         let Submission::Accepted(ticket) = pipeline.try_submit(request)? else {
             bail!("empty resident pipeline rejected fixture admission");
@@ -169,6 +178,7 @@ fn check_archive_replay(
     set: Arc<ValidatorSet>,
     expected: &ReplayExpected,
     local: usize,
+    grants: Option<&grants::Inputs>,
 ) -> Result<()> {
     let record = &expected.records[local];
     let mut read = ArchiveRead::new(record.point().height, ceiling, context, set)?;
@@ -189,7 +199,11 @@ fn check_archive_replay(
             && wire::encode_quorum(block.certificate())? == expected.certificates[local],
         "archive replay changed local decided content or exact QC subset"
     );
-    let mut expected_context = batch_context(record.parent().state_root);
+    let mut expected_context = grants.map_or_else(
+        || batch_context(record.parent().state_root),
+        |input| input.context,
+    );
+    expected_context.parent_state_root = record.parent().state_root;
     expected_context.height = record.point().height;
     expected_context.parent_height = record.parent().height;
     expected_context.parent_block_hash = record.parent().block_hash;
@@ -197,7 +211,27 @@ fn check_archive_replay(
     expected_context.parent_state_version = record.parent().state_version;
     expected_context.slot = record.point().height - 1;
     expected_context.timestamp_unix_ms += record.point().height;
-    let expected_raw = raw_at(record.point().height)?;
+    let expected_raw = match grants {
+        Some(input) => {
+            let height = record.point().height;
+            let batch = &input.batches[(height - 1) as usize];
+            let receipts = block.stored().receipt_bytes();
+            ensure!(receipts.len() == batch.len() && batch.len() == 2);
+            for (raw, receipt) in batch.iter().zip(receipts) {
+                let intent = SignedApplicationGrantV1::decode(raw)?.intent;
+                let receipt = ApplicationGrantReceiptV1::decode(receipt)?;
+                ensure!(
+                    receipt.command_id == intent.command_id()?
+                        && receipt.grant_id == intent.selector.grant_id()?
+                        && receipt.previous_revision == height - 1
+                        && !receipt.revoked,
+                    "archived grant receipt differs"
+                );
+            }
+            batch.clone()
+        }
+        None => raw_at(record.point().height)?,
+    };
     ensure!(
         block.stored().context() == &expected_context
             && block.stored().raw_transactions() == expected_raw,
@@ -205,12 +239,7 @@ fn check_archive_replay(
     );
     // Full-body work deliberately happens AFTER ArchiveRead::poll, in this
     // fixture's assembly role. No transport work is added to the real reader.
-    let limits = transport::DecodeLimits {
-        transactions: 8,
-        transaction_bytes: 1024,
-        body_bytes: 8192,
-        message_bytes: 16_384,
-    };
+    let limits = archive_limits(grants.is_some());
     ensure!(
         transport::body_id(
             block.stored().context(),
@@ -219,6 +248,73 @@ fn check_archive_replay(
         )? == transport::body_id(&expected_context, &expected_raw, limits)?,
         "archive replay changed network body identity"
     );
+    Ok(())
+}
+
+fn archive_limits(application: bool) -> transport::DecodeLimits {
+    if application {
+        return transport::DecodeLimits {
+            transactions: 8,
+            transaction_bytes: 8192,
+            body_bytes: 65536,
+            message_bytes: 128 * 1024,
+        };
+    }
+    transport::DecodeLimits {
+        transactions: 8,
+        transaction_bytes: 1024,
+        body_bytes: 8192,
+        message_bytes: 16_384,
+    }
+}
+
+fn check_grant_state(
+    pipeline: &CandidatePipeline,
+    head: ParentPoint,
+    input: &grants::Inputs,
+) -> Result<()> {
+    use crate::native_pipeline::{
+        business::uca_application::ApplicationGrantAccessV1,
+        state::frontier::{BulkCapture, CaptureStep},
+    };
+    for raw in &input.batches[(head.height - 1) as usize] {
+        let access =
+            ApplicationGrantAccessV1::new(SignedApplicationGrantV1::decode(raw)?.intent.selector)?;
+        let mut capture = BulkCapture::new(
+            head.state_root,
+            access.declarations(),
+            pipeline.capture_budget(),
+        )?;
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            ensure!(Instant::now() < deadline, "grant state capture timed out");
+            match capture.advance(64)? {
+                CaptureStep::More => continue,
+                CaptureStep::Complete => break,
+                CaptureStep::NeedRead => {
+                    let hashes = capture
+                        .next_request()?
+                        .context("grant state nodes absent")?;
+                    let Some(mut ticket) = pipeline.try_read_state_nodes(hashes)? else {
+                        std::thread::yield_now();
+                        continue;
+                    };
+                    loop {
+                        ensure!(Instant::now() < deadline, "grant state read timed out");
+                        if let Some(nodes) = ticket.try_take()? {
+                            capture.accept(nodes)?;
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        }
+        let state = capture.finish()?;
+        access
+            .read(&state, head.state_root, head.height)?
+            .check_at_root(head.state_root, head.height, head.height)?;
+    }
     Ok(())
 }
 
@@ -299,6 +395,8 @@ fn reject_partial_rollback(
         vec![
             store.scoped_key(&MetaKey::ChainHead.relative_key()),
             store.scoped_key(&MetaKey::ConsensusState(validator).relative_key()),
+            store.scoped_key(&MetaKey::LocalSchedule(validator).relative_key()),
+            store.scoped_key(&MetaKey::LocalSchedulePin(validator).relative_key()),
         ]
     };
     let correct = {
@@ -336,7 +434,12 @@ fn reject_partial_rollback(
     );
     let read = read_metadata(
         pipeline,
-        vec![MetaKey::ChainHead, MetaKey::ConsensusState(validator)],
+        vec![
+            MetaKey::ChainHead,
+            MetaKey::ConsensusState(validator),
+            MetaKey::LocalSchedule(validator),
+            MetaKey::LocalSchedulePin(validator),
+        ],
     )?;
     ensure!(read == old, "failed recovery repaired metadata");
     services.shutdown()?;
@@ -420,10 +523,17 @@ fn three_heights(use_native: bool, backend: ExecutionBackend) -> Result<()> {
         })
         .transpose()?;
     let mut services = Services::default();
+    // Keep the existing APFL-specific backend probes distinct. The archive
+    // regression uses one signed grant corpus shared by all four stores.
+    let corpus = (!use_native).then(|| grants::inputs(3, 2)).transpose()?;
+    let grants = corpus.as_ref();
     let mut roots = Vec::new();
     for path in &paths {
-        roots.push(initialize(path)?);
-        let mut config = pipeline_config(path)?;
+        let (root, mut config) = match grants {
+            Some(input) => (input.install(path)?, grants::config(path)?),
+            None => (initialize(path)?, pipeline_config(path)?),
+        };
+        roots.push(root);
         config.execution_backend = backend;
         services
             .0
@@ -507,7 +617,8 @@ fn three_heights(use_native: bool, backend: ExecutionBackend) -> Result<()> {
                 );
             }
         }
-        let candidates = execute_height(&services, context, parent, native.as_mut(), backend)?;
+        let candidates =
+            execute_height(&services, context, parent, native.as_mut(), backend, grants)?;
         let block_hash =
             BlockStatement::from_executed(candidates[0].packet(), context, &set, &parent)?.hash();
         let leader = (0..4)
@@ -524,10 +635,18 @@ fn three_heights(use_native: bool, backend: ExecutionBackend) -> Result<()> {
         else {
             bail!("missing proposal");
         };
+        let raw = match grants {
+            Some(input) => input.batches[(height - 1) as usize].clone(),
+            None => raw_at(height)?,
+        };
         let body_id = transport::body_id(
             candidates[0].packet().context(),
-            &raw_at(height)?,
-            crate::native_pipeline::consensus::native::tests::codec(),
+            &raw,
+            if grants.is_some() {
+                archive_limits(true)
+            } else {
+                crate::native_pipeline::consensus::native::tests::codec()
+            },
         )?;
         let proposal_message = transport::Message::Proposal {
             proposal: proposal.clone(),
@@ -755,7 +874,12 @@ fn three_heights(use_native: bool, backend: ExecutionBackend) -> Result<()> {
                             .id();
                     rollback_snapshot = Some(read_metadata(
                         &services.0[i],
-                        vec![MetaKey::ChainHead, MetaKey::ConsensusState(validator)],
+                        vec![
+                            MetaKey::ChainHead,
+                            MetaKey::ConsensusState(validator),
+                            MetaKey::LocalSchedule(validator),
+                            MetaKey::LocalSchedulePin(validator),
+                        ],
                     )?);
                 }
             }
@@ -781,6 +905,7 @@ fn three_heights(use_native: bool, backend: ExecutionBackend) -> Result<()> {
             set.clone(),
             expected,
             0,
+            grants,
         )?;
     }
     ensure!(
@@ -826,7 +951,7 @@ fn three_heights(use_native: bool, backend: ExecutionBackend) -> Result<()> {
         );
         // Reopened resident session: replay reconstructs only read-only stored
         // content, never a DurableCandidate from the retired session.
-        for expected in [&replay_expected[0], &replay_expected[2]] {
+        for expected in &replay_expected {
             check_archive_replay(
                 pipeline,
                 journal.context(),
@@ -834,7 +959,12 @@ fn three_heights(use_native: bool, backend: ExecutionBackend) -> Result<()> {
                 set.clone(),
                 expected,
                 i,
+                grants,
             )?;
+        }
+        if let Some(input) = grants {
+            check_grant_state(pipeline, final_head, input)?;
+            continue;
         }
         ensure!(
             u128::from_le_bytes(
@@ -955,6 +1085,6 @@ fn three_heights(use_native: bool, backend: ExecutionBackend) -> Result<()> {
         );
     }
     services.shutdown()?;
-    println!("real AOEM four stores x three consecutive blocks: six distinct transactions / 24 executions, different QC subsets, global signer log, stale-head guard, lost decision/advance ACK, cold recovery, historical/latest archive replay before and after reopen, balance/nonces, partial rollback and four corruption rejections PASS; native_udp={use_native}, backend={backend:?}; same process, NOT independent node processes/TPS/proof; {}", directory.display());
+    println!("real AOEM four stores x three consecutive blocks: six distinct transactions / 24 executions, different QC subsets, global signer log, stale-head guard, lost decision/advance ACK, cold recovery, historical/latest archive replay before and after reopen, business state, partial rollback and four corruption rejections PASS; native_udp={use_native}, backend={backend:?}; same process, NOT independent node processes/TPS/proof; {}", directory.display());
     Ok(())
 }

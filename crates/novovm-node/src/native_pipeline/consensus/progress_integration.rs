@@ -219,9 +219,9 @@ fn native_nil_precommit_recovery_requires_quorum_and_advances_only_after_ack() -
     Ok(())
 }
 
-struct Fixture {
+struct Fixture<K = novovm_consensus::round_bft::test_vectors::FixtureSigningKey> {
     paths: Vec<PathBuf>,
-    keys: Vec<novovm_consensus::round_bft::test_vectors::FixtureSigningKey>,
+    keys: Vec<K>,
     ids: Vec<Hash>,
     set: Arc<ValidatorSet>,
     genesis: ConsensusContext,
@@ -258,16 +258,33 @@ fn fixture_at(
     initialize: impl Fn(&Path) -> Result<Hash>,
     configure: impl Fn(&Path) -> Result<PipelineConfig>,
 ) -> Result<Fixture> {
-    let paths: Vec<_> = (0..4)
-        .map(|i| directory.join(format!("node-{i}")))
-        .collect();
     let keys: Vec<_> = (0..4).map(component_validator_key).collect();
     let members: Vec<_> = keys
         .iter()
         .map(|key| Validator::new(key.verifying_key().to_bytes(), 1))
         .collect::<Result<_>>()?;
-    let ids: Vec<_> = members.iter().map(Validator::id).collect();
+
     let set = Arc::new(ValidatorSet::new_for_test(CHAIN, 1, 1, members)?);
+
+    keyed_fixture(directory, backend, codec, initialize, configure, keys, set)
+}
+
+fn keyed_fixture<K: novovm_consensus::round_bft::crypto::ConsensusSigner + Clone + 'static>(
+    directory: &Path,
+    backend: ExecutionBackend,
+    codec: transport::DecodeLimits,
+    initialize: impl Fn(&Path) -> Result<Hash>,
+    configure: impl Fn(&Path) -> Result<PipelineConfig>,
+    keys: Vec<K>,
+    set: Arc<ValidatorSet>,
+) -> Result<Fixture<K>> {
+    let ids: Vec<_> = keys
+        .iter()
+        .map(|key| Validator::new(key.public_key(), 1).map(|v| v.id()))
+        .collect::<Result<_>>()?;
+    let paths: Vec<_> = (0..4)
+        .map(|i| directory.join(format!("node-{i}")))
+        .collect();
     let genesis = ConsensusContext {
         chain_id: CHAIN,
         genesis_config_commitment: GENESIS,

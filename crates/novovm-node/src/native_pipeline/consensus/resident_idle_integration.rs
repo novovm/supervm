@@ -45,7 +45,7 @@ fn resident_idle_offline_proposer_r100000() -> Result<()> {
 }
 
 fn first_after_idle(round: u64, offline: bool) -> Result<()> {
-    run_case(round, offline, false, false)
+    run_case(round, offline, false, false, false)
 }
 
 // Retain the original leader-only body retrieval regression. This separate
@@ -53,24 +53,63 @@ fn first_after_idle(round: u64, offline: bool) -> Result<()> {
 #[test]
 #[ignore = "real AOEM; leader-only body fetch component"]
 fn resident_idle_leader_only_body_fetch() -> Result<()> {
-    run_case(444, false, true, false)
+    run_case(444, false, true, false, false)
 }
 
 #[test]
 #[ignore = "real AOEM; two unavailable voters, late successor"]
 fn resident_idle_partition_restores_quorum() -> Result<()> {
-    run_case(444, true, false, true)
+    run_case(444, true, false, true, false)
 }
 
-fn run_case(round: u64, offline: bool, leader_only: bool, partition: bool) -> Result<()> {
-    use super::grants::{config, grants, Grants};
-    let Grants {
-        fixture,
+#[test]
+#[ignore = "real AOEM; failed proposer and late next proposer"]
+fn resident_idle_two_failed_rounds() -> Result<()> {
+    run_case(444, true, false, false, true)
+}
+
+fn run_case(
+    round: u64,
+    offline: bool,
+    leader_only: bool,
+    partition: bool,
+    delayed: bool,
+) -> Result<()> {
+    use super::grants::{config, inputs};
+    use novovm_consensus::round_bft::crypto::ConsensusSigner;
+    let input = inputs(1, 1)?;
+    let limits = input.limits;
+    let context = input.context;
+    let raw = input.batches[0].clone();
+    let crypto = consensus_crypto()?;
+    let signing = (0..4)
+        .map(|_| crypto.signer(crypto.generate_test_key()?))
+        .collect::<Result<Vec<_>>>()?;
+    let members = signing
+        .iter()
+        .map(|key| Validator::new(key.public_key(), 1))
+        .collect::<Result<Vec<_>>>()?;
+    let validators = Arc::new(ValidatorSet::new_with_verifier(
+        CHAIN, 1, 1, members, crypto,
+    )?);
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/runtime-rebuild/consensus-tests")
+        .join(format!(
+            "signed-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+    let fixture = keyed_fixture(
+        &directory,
+        ExecutionBackend::CpuCallbacks,
         limits,
-        context,
-        mut batches,
-    } = grants(ExecutionBackend::CpuCallbacks, 1, 1)?;
-    let raw = batches.remove(0);
+        |p| input.install(p),
+        config,
+        signing,
+        validators,
+    )?;
+    let replay = directory.join("public-replay");
+    ensure!(input.install(&replay)? == fixture.anchor.state_root);
     let Fixture {
         keys,
         ids,
@@ -261,11 +300,12 @@ fn run_case(round: u64, offline: bool, leader_only: bool, partition: bool) -> Re
     use crate::native_pipeline::service::{resident_idle_fixture, rpc::hex};
     use novovm_protocol::uca_application::{ApplicationGrantReceiptV1, SignedApplicationGrantV1};
 
-    let expected_round = round + u64::from(offline);
+    let expected_round = round + u64::from(offline) + u64::from(delayed);
+    let successor = set.leader(1, round + 1)?;
     let next = set.leader(1, expected_round)?;
     let sender = ids
         .iter()
-        .position(|id| *id != proposer && *id != next)
+        .position(|id| *id != proposer && *id != next && (!delayed || *id != successor))
         .context("no non-proposer ingress")?;
     let mut owners = nodes
         .into_iter()
@@ -321,6 +361,14 @@ fn run_case(round: u64, offline: bool, leader_only: bool, partition: bool) -> Re
                     continue;
                 }
             }
+            // Stall the successor after its first precommit, without
+            // injecting votes, offers or manipulating consensus clocks.
+            if delayed
+                && ids[i] == successor
+                && (Duration::from_secs(8)..Duration::from_secs(22)).contains(&sent.elapsed())
+            {
+                continue;
+            }
             if !online(i) {
                 continue;
             }
@@ -354,8 +402,8 @@ fn run_case(round: u64, offline: bool, leader_only: bool, partition: bool) -> Re
                 );
                 if stage.0 == 1 && stage.1 != round {
                     ensure!(
-                        state["business_failures"] == 1,
-                        "takeover without k=1: {state}"
+                        state["business_failures"] == stage.1 - round,
+                        "unexpected backoff at takeover: {state}"
                     );
                 }
             }
@@ -388,6 +436,7 @@ fn run_case(round: u64, offline: bool, leader_only: bool, partition: bool) -> Re
         .context("missing durable head")?;
     ensure!(head.height == 1);
     let durable_ms = sent.elapsed().as_millis();
+    let mut evidence = None;
     // Independently read the committed archive from each online store, verify
     // its quorum against the original validator set and bind the exact NUAP.
     for (i, rpc) in owners.iter_mut().enumerate() {
@@ -403,7 +452,7 @@ fn run_case(round: u64, offline: bool, leader_only: bool, partition: bool) -> Re
         );
         ensure!(
             node.progress.head() == Some(head)
-                && (1..=1 + u64::from(offline)).contains(&node.executed())
+                && (1..=1 + u64::from(offline) + u64::from(delayed)).contains(&node.executed())
         );
         let mut read = ArchiveRead::new(1, head, genesis, set.clone())?;
         let archived = loop {
@@ -416,6 +465,11 @@ fn run_case(round: u64, offline: bool, leader_only: bool, partition: bool) -> Re
             std::thread::yield_now();
         };
         use sha2::{Digest, Sha256};
+        if i == sender {
+            evidence = Some(
+                crate::native_pipeline::consensus::statement::finalized_header::encode(&archived)?,
+            );
+        }
         archived.proposal().verify(&set)?;
         ensure!(
             archived.proposal().proposer_id == next
@@ -446,6 +500,43 @@ fn run_case(round: u64, offline: bool, leader_only: bool, partition: bool) -> Re
                 && !receipt.revoked
         );
     }
+    let witness = |path: &Path, encoded: Option<Vec<u8>>| -> Result<()> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let case = format!(
+            "{}::cold_archive_witness",
+            module_path!().split_once("::").unwrap().1
+        );
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["--ignored", "--exact", &case, "--nocapture"])
+            .env("NOVOVM_WITNESS_PATH", path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .context("witness pipe")?
+            .write_all(&postcard::to_allocvec(&(
+                &members,
+                genesis,
+                anchor,
+                head,
+                expected_round,
+                raw.clone(),
+                encoded,
+            ))?)?;
+        let result = child.wait_with_output()?;
+        let output = String::from_utf8(result.stdout)?;
+        ensure!(
+            result.status.success()
+                && output.contains("verified cold archive")
+                && output.contains("1 passed"),
+            "witness: {output}"
+        );
+        Ok(())
+    };
+    witness(&replay, Some(evidence.context("missing certified bytes")?))?;
     let verified = sent.elapsed();
     println!(
         "{}",
@@ -470,45 +561,22 @@ fn run_case(round: u64, offline: bool, leader_only: bool, partition: bool) -> Re
         ensure!(rpc.node.controller.progress.head() == Some(head));
         rpc.node.shutdown()?;
     }
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let case = format!(
-        "{}::cold_archive_witness",
-        module_path!().split_once("::").unwrap().1
-    );
-    let mut child = Command::new(std::env::current_exe()?)
-        .args(["--ignored", "--exact", &case, "--nocapture"])
-        .env("NOVOVM_WITNESS_PATH", &paths[sender])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .take()
-        .context("witness pipe")?
-        .write_all(&postcard::to_allocvec(&(
-            members,
-            genesis,
-            anchor,
-            head,
-            expected_round,
-            raw[0].clone(),
-        ))?)?;
-    let result = child.wait_with_output()?;
-    let output = String::from_utf8(result.stdout)?;
-    ensure!(
-        result.status.success()
-            && output.contains("verified cold archive")
-            && output.contains("1 passed"),
-        "witness: {output}"
-    );
+    witness(&paths[sender], None)?;
     let elapsed = sent.elapsed();
     println!(
-        "cold_verified round={round} offline={offline} partition={partition} total_us={}",
+        "cold_verified round={round} offline={offline} partition={partition} delayed={delayed} total_us={}",
         elapsed.as_micros()
     );
     ensure!(elapsed < gate, "cold verification missed 45s");
     Ok(())
+}
+
+fn consensus_crypto() -> Result<Arc<crate::native_pipeline::consensus::crypto::AoemConsensusCrypto>>
+{
+    let facade = novovm_exec::AoemExecFacade::open(&library()?, Default::default())?;
+    Ok(Arc::new(
+        crate::native_pipeline::consensus::crypto::AoemConsensusCrypto::new(&facade)?,
+    ))
 }
 
 // Only the test harness invokes this with public fixture inputs. No signer,
@@ -529,12 +597,15 @@ fn cold_archive_witness() -> Result<()> {
         ParentPoint,
         ParentPoint,
         u64,
-        Vec<u8>,
+        Vec<Vec<u8>>,
+        Option<Vec<u8>>,
     );
-    let (members, genesis, anchor, head, expected_round, raw): Input =
+    let (members, genesis, anchor, head, expected_round, rows, evidence): Input =
         postcard::from_bytes(&bytes)?;
     ensure!(members.len() == 4 && members.iter().all(|(_, w)| *w == 1));
-    let set = Arc::new(ValidatorSet::new_for_test(
+    ensure!(rows.len() == 1);
+    let raw = rows[0].clone();
+    let set = Arc::new(ValidatorSet::new_with_verifier(
         CHAIN,
         1,
         1,
@@ -542,6 +613,7 @@ fn cold_archive_witness() -> Result<()> {
             .into_iter()
             .map(|(pk, w)| Validator::new(pk, w))
             .collect::<Result<Vec<_>>>()?,
+        consensus_crypto()?,
     )?);
     ensure!(
         genesis.validator_set_hash == set.hash()
@@ -550,6 +622,25 @@ fn cold_archive_witness() -> Result<()> {
             && head.height == 1
     );
     let pipeline = CandidatePipeline::start(super::grants::config(&path)?, OpenMode::Existing)?;
+    if let Some(bytes) = evidence {
+        let (header, _) = finalized_header::verify_with_decision(&bytes, &set, genesis, &anchor)?;
+        ensure!(header.point() == head && header.transaction_count() == 1);
+        let request = BatchRequest::from_application(rows, *header.execution_context(), policy())?;
+        let deadline = Instant::now() + DEADLINE;
+        let mut ticket = submit_request(&pipeline, request, deadline)?;
+        loop {
+            ensure!(Instant::now() < deadline, "independent replay deadline");
+            if let Some(done) = ticket.try_take()? {
+                header.check_replayed_candidate(done.candidate().packet())?;
+                ensure!(!done.persisted.already_present);
+                break;
+            }
+            std::thread::yield_now();
+        }
+        pipeline.shutdown()?;
+        println!("verified cold archive by independent execution");
+        return Ok(());
+    }
     let mut read = ArchiveRead::new(1, head, genesis, set.clone())?;
     let deadline = Instant::now() + DEADLINE;
     let block = loop {

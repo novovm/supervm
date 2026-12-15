@@ -482,8 +482,8 @@ impl Mesh {
         Self::with_codec(keys, domain, codec())
     }
 
-    pub(crate) fn with_codec(
-        keys: &[FixtureSigningKey],
+    pub(crate) fn with_codec<K: novovm_consensus::round_bft::crypto::ConsensusSigner>(
+        keys: &[K],
         domain: MessageDomain,
         codec: transport::DecodeLimits,
     ) -> Result<Self> {
@@ -817,16 +817,16 @@ pub(crate) fn separated_material() -> Result<SeparatedMaterial> {
     ))
 }
 
-pub(crate) fn split_bindings(
+pub(crate) fn split_bindings<K: novovm_consensus::round_bft::crypto::ConsensusSigner>(
     domain: &MessageDomain,
-    signing: &[FixtureSigningKey],
+    signing: &[K],
     transport: &[TransportIdentity],
 ) -> Result<ValidatorTransportBindings> {
     ValidatorTransportBindings::new(
         &domain.validators,
         signing.iter().zip(transport).map(|(signing, transport)| {
             (
-                signing.verifying_key().to_bytes(),
+                signing.public_key().to_vec(),
                 transport.public_key().to_vec(),
             )
         }),

@@ -18,7 +18,7 @@ pub(super) struct Grants {
 
 pub(in crate::native_pipeline::consensus::tests) struct Inputs {
     initial: crate::native_pipeline::state::tree::StagedStateUpdate,
-    limits: transport::DecodeLimits,
+    pub(super) limits: transport::DecodeLimits,
     pub context: BatchContext,
     pub batches: Vec<Vec<Vec<u8>>>,
 }
