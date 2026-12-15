@@ -28,6 +28,10 @@ $productPaths = @(
     'crates/novovmctl',
     'crates/novovm-protocol',
     'crates/novovm-prover',
+    'sdk/mobile/packages/crypto',
+    'sdk/mobile/packages/mobile-ffi',
+    'sdk/mobile/packages/wallet',
+    'sdk/mobile/packages/wallet-cold',
     'vendor/web30-core'
 )
 $componentPaths = @('runtime/novovm-host', 'runtime/novovm-aoem', 'runtime/novovm-network')
@@ -102,7 +106,7 @@ $product = New-Metadata $productPaths
 $components = New-Metadata $componentPaths
 $location = (Get-Location).Path
 $output = @(Invoke-CheckerFixture $product $components)
-Assert-True ($output -contains 'PASS: Product has 23 approved members and no legacy dependency.') 'Product roster was not accepted'
+Assert-True ($output -contains 'PASS: Product has 27 approved members and no legacy dependency.') 'Product roster was not accepted'
 Assert-True ($output -contains 'PASS: Preserved components has 3 approved members and no legacy dependency.') 'Component roster was not accepted'
 Assert-True (($script:cargoCalls -join ',') -eq 'Cargo.toml,runtime/Cargo.toml') 'Both workspaces must be checked'
 Assert-True ((Get-Location).Path -eq $location) 'Success changed caller location'
@@ -117,12 +121,12 @@ $caseFeatures.Add('usb', @('feature-b'))
 $caseProduct = New-Metadata $productPaths
 $caseProduct.packages[0] | Add-Member -NotePropertyName features -NotePropertyValue $caseFeatures
 $caseOutput = @(Invoke-CheckerFixture $caseProduct $components)
-Assert-True ($caseOutput -contains 'PASS: Product has 23 approved members and no legacy dependency.') 'Valid case-distinct Cargo features were rejected'
+Assert-True ($caseOutput -contains 'PASS: Product has 27 approved members and no legacy dependency.') 'Valid case-distinct Cargo features were rejected'
 Assert-True ($caseOutput -contains 'PASS: Preserved components has 3 approved members and no legacy dependency.') 'Feature parsing skipped the component boundary'
 Write-Output 'PASS: valid metadata preserves case-distinct USB/usb Cargo features'
 
 # Transitive path dependencies are not workspace members and must still fail.
-foreach ($path in @('crates/unapproved-fixture', 'vendor/unapproved-fixture')) {
+foreach ($path in @('crates/unapproved-fixture', 'vendor/unapproved-fixture', 'sdk/mobile/packages/novonet')) {
     $product = New-Metadata $productPaths
     $package = New-LocalPackage $path
     $product.packages += $package
@@ -132,6 +136,13 @@ foreach ($path in @('crates/unapproved-fixture', 'vendor/unapproved-fixture')) {
 $product = New-Metadata $productPaths
 $product.packages += New-LocalPackage 'legacy/supervm-20261002/unapproved-fixture'
 Assert-Rejected $product $components 'Product dependency resolves to legacy: unapproved-fixture'
+
+# The SDK stays product-only even though its members are path dependencies.
+$components = New-Metadata $componentPaths
+$components.packages += New-LocalPackage 'sdk/mobile/packages/crypto'
+$sdkManifest = (New-LocalPackage 'sdk/mobile/packages/crypto').manifest_path
+Assert-Rejected (New-Metadata $productPaths) $components "Preserved components has an unapproved local dependency: $sdkManifest"
+$components = New-Metadata $componentPaths
 
 # Being present as a dependency is insufficient: it must remain a member too.
 $product = New-Metadata $productPaths
@@ -169,5 +180,5 @@ $components = New-Metadata $componentPaths
 Assert-Rejected $product $components 'Product Cargo metadata failed' 'Cargo.toml'
 Assert-True (($script:cargoCalls -join ',') -eq 'Cargo.toml') 'Failed product metadata must stop the checker'
 Assert-Rejected $product $components 'Preserved components Cargo metadata failed' 'runtime/Cargo.toml'
-Write-Output 'PASS: workspace isolation fixtures (2 accepted, 12 refused); no Cargo build invoked'
+Write-Output 'PASS: workspace isolation fixtures (2 accepted, 14 refused); no Cargo build invoked'
 exit 0

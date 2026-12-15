@@ -4,7 +4,8 @@ $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [
 $legacyPrefix = [IO.Path]::GetFullPath((Join-Path $repoRoot 'legacy')) + [IO.Path]::DirectorySeparatorChar
 
 # Explicit approved product members, including the native ASAS L3 host and the
-# existing EVM core path dependency automatically included by Cargo.
+# EVM core and four SDK paths automatically included by Cargo through
+# novovmctl and novovm-node. No other mobile workspace member is approved.
 $productMembers = @(
     'crates/aoem-bindings',
     'crates/novovm-adapter-api',
@@ -28,6 +29,10 @@ $productMembers = @(
     'crates/novovmctl',
     'crates/novovm-protocol',
     'crates/novovm-prover',
+    'sdk/mobile/packages/crypto',
+    'sdk/mobile/packages/mobile-ffi',
+    'sdk/mobile/packages/wallet',
+    'sdk/mobile/packages/wallet-cold',
     'vendor/web30-core'
 )
 $componentMembers = @('runtime/novovm-host', 'runtime/novovm-aoem', 'runtime/novovm-network')
