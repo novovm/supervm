@@ -29,6 +29,11 @@ test('Claude catalog never requests account metadata or assigns a device plan', 
     assert.equal(response.engines.claude.acodePlanSource, 'asas');
     assert.ok(!('claudePlan' in response.engines.claude));
     assert.ok(!('claudePlan' in response.engines.claude.controls));
+    const device = await app.dispatch('B','capabilities',{claudePlan:'Max'},'novovm-mldsa65:'+'a'.repeat(64)) as any;
+    assert.equal(device.engines.claude.claudePlan,'Ultra');
+    assert.equal(device.engines.claude.acodePlanSource,'asas');
+    assert.equal(device.acodeActivity.verifiedUltra,false);
+    assert.equal(accountCalls,0);
   } finally { await app.close(); await rm(root,{recursive:true,force:true}); }
 });
 

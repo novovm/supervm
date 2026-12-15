@@ -69,7 +69,7 @@ test('device period receipts keep token counts without a denominator and verifie
   t.after(() => rm(root,{recursive:true,force:true}));
   const hour = 3600000, start = Date.UTC(2026,11,7);
   let clock = start;
-  const meter = new QuotaStore(root,undefined,()=>clock);
+  const meter = new QuotaStore(root,{peerId:'shared',nodeId:b,plan:'Pro'},()=>clock);
   await meter.load();
   const stamp = (ms:number) => new Date(ms).toISOString();
   const sample = (name:string,end:number) => ({name,usedPercent:80,resetsAt:stamp(end)});
@@ -324,7 +324,11 @@ test('ASAS assigns and pushes per-device plans without provider metadata, preser
   } finally { input.end(); await running; lines.close(); output.end(); }
   const reopened = new QuotaStore(root,policy);
   await reopened.load();
+  const defaults = new QuotaStore(root);
+  assert.equal(defaults.acodePlan('shared',b),'Ultra');
+  assert.equal(defaults.activity('shared',b).verifiedUltra,false);
+  assert.ok(defaults.ultraBudget('shared',b));
   assert.equal(reopened.acodePlan('shared',c),'Pro');
   assert.equal(reopened.acodePlan('shared',d),'Ultra');
-  assert.equal(new QuotaStore(root,{...owner,windows:{week:{planTokens:500}}}).acodePlan('shared',b),undefined);
+  assert.equal(new QuotaStore(root,{...owner,windows:{week:{planTokens:500}}}).acodePlan('shared',b),'Ultra');
 });

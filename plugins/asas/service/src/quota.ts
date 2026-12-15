@@ -61,9 +61,9 @@ export class QuotaStore {
     if (!nodeId) return;
     const device = this.allowance && allowanceDevices(this.allowance).find(row => row.peerId === peerId && row.nodeId === nodeId);
     const override = this.current({ peerId, nodeId })?.acodePlan;
-    if (!device && !override) return;
+    if (this.allowance && !device && !override) return;
     const raw = override ?? device?.plan ?? (device?.verifiedUltra ? 'Ultra' : this.allowance?.plan)
-      ?? (device && this.allowance?.verifiedUltra ? 'Ultra' : undefined);
+      ?? 'Ultra';
     const plan = raw && label[raw];
     return { plan, windows: device ? this.allowance?.windows : undefined,
       verifiedUltra: plan === 'Ultra' && !!device && !!(device.verifiedUltra || this.allowance?.verifiedUltra) };

@@ -210,8 +210,7 @@ tier. Set `acodeAllowance.devices[].plan` for a specific `peerId` and
 `nodeId` pair. `acodeAllowance.plan` applies to the configured devices
 without their own tier. Single-device configurations continue to work.
 Lowercase values are accepted. An explicit legacy `verifiedUltra: true`
-also selects Ultra when no tier is present. A token limit alone assigns
-no tier.
+also selects Ultra when no tier is present. Token limits do not determine the tier.
 
 For a device already known to the running worker, use its private quota
 administration channel. The first command lists clients and their effective
@@ -223,6 +222,8 @@ node dist/main.js quota CONFIG plan PEER NODE Max
 node dist/main.js quota CONFIG plan PEER NODE default
 ```
 
+ASAS defaults authenticated Acode devices to Ultra when no tier is configured.
+The default does not confer verified status or authorize a device.
 The override survives restarts and quota resets. Changing a plan preserves
 usage and the separate local token cap. The existing Ultra weekly budgeting
 rule applies only to Ultra devices. Skipping the five-hour limit still
