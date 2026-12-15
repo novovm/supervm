@@ -1,3 +1,14 @@
+## 2026-12-16 / AOEM e71b05d1 / public recovery relation and H2 instance reconstruction
+
+**NO-GO.** A single-output public test vector now has a real Halo2 IPA proof including both X25519 ladders, KDF, encryption, authentication and the note opening relation. The verifier checks the public vector in a fresh process. This is a test circuit, not an activated verifier. No claim of device key possession or current authorization follows from the proof alone.
+
+H2 Execute now derives two ordered arrays of 13 field inputs from the existing signed packet after checking parent supply and treasury authority. The circuit and protocol agree on chain, genesis halves, spend epoch, atoms, owner reference, NVVK digest, note commitment and recovery digest. Current view is pinned by the authenticated record digest. This does not change the wire contract.
+
+Still required before any write:
+- Pass the actual sender ephemeral scalar and opening privately to the packaged prover for each recipient. Never serialize them into the request. Pin a reviewed circuit, parameter and VK identity for independent verification.
+- Carry both recovery proofs with explicit framing and versioned limits across RPC, plan, block and archive. Two separate 49,120 B proofs plus the observed 53,578 B request would require 151,818 B even before new framing. NUIR07 cannot carry that evidence. Do not silently extend it or accept bare NVRWD001.
+- Check both proofs against those same instances at admission and replay. Atomically commit the authorized writes, then require four-validator H2, cold restart, duplicate denial and holder recovery. The gate stays closed.
+
 ## 2026-12-16 / 7138004f + 64eced82 / H2 reaches Execute
 
 **NO-GO.** H1 finalized on four local validators. The original signed enrollment is carried byte-for-byte in the qualification NUIR07 envelope with NVRWD001, both outputs, viewing credentials, signatures, treasury controller and a supply lookup hint. No activation under the existing contract. Prepare checked the real pair proof and both signatures in the qualification build. Execute authenticated the H1 receiving record, supply count, active treasury controller and latest viewing credential, then refused the missing public HPKE proof. The registration test still fails. Archive decoding checks the carrier and context only. It cannot authorize or replay a reward yet.
