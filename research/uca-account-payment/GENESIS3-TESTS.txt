@@ -1190,3 +1190,10 @@ Fresh process accepted original and rejected same-length frame byte 783 XOR 1. R
 27 passed, 0 failed, 1997 filtered (44.34s). H2 27968 B, NVRWD001 28651 B, prove 3.6883644s verify 1.8714507s including initialization.
 proof SHA256 DB95D384CD4F4F32B9BF576BF16DE1D6752EEEABDE0FA19039C3863975921E49
 Wallet prepares both HPKE notes and local witness from two signed public credentials. Treasury credential prepared before H0. Rejected damaged signature, applicant credential substituted for treasury, inactive and changed epoch. Holder recovery performed separately after proof. One test harness owns keys for setup and recovery. No physical disconnection, live rotation, HPKE correctness proof or four-node H2 finality claimed.
+
+2026-12-16 f64b160e / a471166f. AOEM b9e1f584 qualification DLL as above.
+Windows node focused run with iroh-transport,genesis-pair-qualification 27/27, 1998 filtered, no Rep4. First compile E0616 in concurrent native_lifecycle changes, corrected by owning line before retry.
+H2 proof 27968 bytes SHA256 18E05AD968BBCDC95319A881ABD533B204EA117B8BA294A21A4C6AEAC725C920. Frame 28651. Concurrent build, no timing acceptance.
+Test-only treasury authority in H1 prefix. Public preview and holder plan agree on root, statement, issuance, fees, two deliveries. Bare H1, inactive, changed epoch, damaged signatures, substituted key and corrupted proof rejected. No public preview writes.
+Windows novovm-wallet --lib --features k13-uca32 -- --include-ignored 3/3 incl. HPKE sender replay with altered header, encapsulation, ciphertext, tag, amount, domain, blind, key and seed. No public HPKE proof.
+AssetDisplayTest passed via Android Runtime on PKL110. No NOVOCHAT app integration signoff. Scoped rustfmt check 9dcb6c11 after test run. No full CI claim.
