@@ -206,10 +206,10 @@ export function claudeEngine(directory: string, executable?: string,
     merge(lifecycle);
     const hookUsage = new Map<number, { counts: TokenCounts; final: boolean }>();
     let parentUsage = emptyUsage();
-    const reportUsage = async (final: boolean, cumulative?: TokenCounts) => {
+    const reportUsage = async (final: boolean, cumulative?: TokenCounts, apiMs?: number) => {
       const total = { ...parentUsage };
       for (const hook of hookUsage.values()) for (const key of Object.keys(total) as (keyof TokenCounts)[]) total[key] += hook.counts[key];
-      await context.usage?.(total, final && [...hookUsage.values()].every(hook => hook.final), cumulative);
+      await context.usage?.(total, final && [...hookUsage.values()].every(hook => hook.final), cumulative, apiMs);
     };
     if (hookDefinitions.length || dynamicEvents.size) {
       const read = new Set(['file_read', 'text_search', 'workspace_list']);
@@ -312,7 +312,7 @@ export function claudeEngine(directory: string, executable?: string,
           await subagents?.flushTranscripts();
           const value = usage.complete(message.usage, message.modelUsage, baseline);
           parentUsage = value.counts;
-          await reportUsage(value.final && (message.subtype === 'success' || tokenTotal(value.counts) > 0), value.cumulative);
+          await reportUsage(value.final && (message.subtype === 'success' || tokenTotal(value.counts) > 0), value.cumulative, message.duration_api_ms);
           if (context.plan) {
             const snapshot = await readClaudePlan(stream);
             if (snapshot.available || !planAvailable) await context.plan(snapshot);

@@ -22,7 +22,7 @@ export type EngineContext = { input: TaskInput; session: Session; signal: AbortS
   completeModelHook?: (activation: string, key: string) => Promise<void>;
   subagent?: (update: SubagentUpdate) => Promise<void>;
   observeClaudeModel?: (model: string) => void;
-  usage?: (counts: TokenCounts, final: boolean, cumulative?: TokenCounts) => Promise<void>; plan?: (snapshot: PlanSnapshot) => Promise<void> };
+  usage?: (counts: TokenCounts, final: boolean, cumulative?: TokenCounts, apiMs?: number) => Promise<void>; plan?: (snapshot: PlanSnapshot) => Promise<void> };
 export type Engine = (context: EngineContext) => Promise<void>;
 export type Engines = Partial<Record<EngineName, {
   allowance?: import('./quota').AcodeAllowance; models: string[]; offered?: () => Promise<string[]>; confirm?: (model: string, effort?: 'low'|'medium'|'high'|'xhigh'|'max', ultracode?: boolean) => Promise<{ model: string; resolvedModel: string; effort: string | null; ultracode?: boolean; ultracodeAvailable?: boolean }>; run: Engine; controls?: ControlProvider; admissionControls?: () => Promise<EngineControls>;
@@ -136,7 +136,11 @@ export class Broker extends EventEmitter {
   private async run(task: TaskState, session: Session, controller: AbortController, attachments?: ClaudeAttachment[]): Promise<void> {
     const models = new Set<string>();
     // Use the existing event payload field so older clients and workers can still read the same task ledger.
-    const modelReceipt = () => models.size ? { arguments: { claudeModels: [...models] } } : {};
+    let taskUsage: (TokenCounts & { apiMs?: number }) | undefined;
+    const modelReceipt = () => models.size || taskUsage ? { arguments: {
+      ...(models.size && { claudeModels: [...models] }),
+      ...(taskUsage && { claudeTaskUsage: taskUsage }),
+    } } : {};
     try {
       await this.append(task, { type: 'started' });
       await this.engines[task.engine]!.run({ input: attachments ? { ...task, attachments } : task, session, signal: controller.signal,
@@ -162,9 +166,12 @@ export class Broker extends EventEmitter {
           const observed = ClaudeReportedModel.safeParse(model);
           if (observed.success) models.add(observed.data);
         } } : {}),
-        usage: async (counts, final, cumulative) => {
+        usage: async (counts, final, cumulative, apiMs) => {
           if (task.engine !== 'claude') return;
           await this.meter.observe(task.id, counts, final);
+          // Only confirmed task deltas belong in the receipt, never the native session baseline.
+          taskUsage = final ? { ...TokenCounts.parse(counts),
+            ...(apiMs !== undefined && Number.isSafeInteger(apiMs) && apiMs >= 0 ? { apiMs } : {}) } : undefined;
           if (cumulative) { session.claudeUsageTotal = TokenCounts.parse(cumulative); await this.save('sessions', session.id, session); }
           if (!final) {
             try { this.meter.assertShare(task.peerId, task.workerNodeId); }

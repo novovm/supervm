@@ -732,7 +732,10 @@ test('ASAS sends image and PDF blocks through the Claude SDK without storing raw
       yield { type: 'assistant', parent_tool_use_id: parent, error,
         message: { id: randomUUID(), model, content: [], usage: { input_tokens: 0, output_tokens: 0 } } };
     }
-    yield { type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {} };
+    yield { type: 'result', subtype: 'success', is_error: false, duration_api_ms: 15300,
+      usage: { input_tokens: 2, output_tokens: 3 }, modelUsage: {
+        fixture: { inputTokens: 2, outputTokens: 3, cacheReadInputTokens: 12, cacheCreationInputTokens: 1 }
+      } };
   })(), { initializationResult: async () => ({}), mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
     supportedModels: async () => [{ value: 'fixture' }], close: () => {} }) as any);
   const engines = { claude: { models: ['fixture'], run } };
@@ -752,6 +755,8 @@ test('ASAS sends image and PDF blocks through the Claude SDK without storing raw
   await app.close();
   app = await Application.open(root, [peer], engines);
   const recovered = await app.broker.events(peer, request.id, 0);
+  assert.deepEqual(recovered.events.at(-1)?.arguments?.claudeTaskUsage,
+    { input: 2, output: 3, cacheRead: 12, cacheWrite: 1, apiMs: 15300 });
   assert.deepEqual(recovered.events.at(-1)?.arguments?.claudeModels, ['claude-response-fixture', 'claude-fallback-fixture']);
   assert.deepEqual(await app.dispatch('B', 'submit', request), { id: request.id, status: 'completed' });
   await assert.rejects(app.dispatch('B', 'submit', { ...request, attachments: request.attachments!.slice(1) }), /409/);
