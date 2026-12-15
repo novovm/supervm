@@ -42,6 +42,7 @@ pub(super) fn run(args: &NodeEnrollmentArgs) -> Result<Review, CtlError> {
                 device: &args.device_key_file,
                 receiving: &args.receiving_key_file,
             },
+            super::parse_digest(&args.treasury_account)?,
             args.valid_from_height,
             mode,
         )

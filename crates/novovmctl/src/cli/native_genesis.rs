@@ -140,6 +140,9 @@ pub struct FounderEnrollmentArgs {
 
 #[derive(Debug, Args)]
 pub struct NodeEnrollmentArgs {
+    /// Approved treasury asset account (64 lowercase hex digits). Checked against finalized supply.
+    #[arg(long)]
+    pub treasury_account: String,
     /// Verified installed discovery profile for the economic network.
     #[arg(long)]
     pub profile: PathBuf,

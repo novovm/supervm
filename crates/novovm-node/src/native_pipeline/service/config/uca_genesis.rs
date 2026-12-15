@@ -1087,54 +1087,56 @@ pub(crate) mod tests {
         wallet: &MldsaKeyPair,
         treasury: &MldsaKeyPair,
     ) -> Result<([PreparedPrivateNote; 2], [novovm_wallet::NovNoteViewingKeyV1; 2])> {
-        use novovm_protocol::{
-            native_economics::GENESIS_ALLOCATION_ATOMS,
-            native_query::AccountId,
-            private_nov::{NovViewingKeyClaimV2, NOV_VIEWING_KEY_CONTEXT_V2},
-        };
-        use novovm_wallet::{
-            prepare_private_note, ExpectedNovRecipientAuthority, NovNoteViewingKeyV1,
-            SignedNovViewingKey,
-        };
+        use novovm_protocol::{native_economics::GENESIS_ALLOCATION_ATOMS, native_query::AccountId};
+        let views = [novovm_wallet::NovNoteViewingKeyV1::generate()?, novovm_wallet::NovNoteViewingKeyV1::generate()?];
+        let first = prepare_allocation(signer, chain, domain, AccountId::Bytes32([1; 32]), wallet, &views[0], GENESIS_ALLOCATION_ATOMS)?;
+        let second = prepare_allocation(signer, chain, domain, AccountId::Bytes32([2; 32]), treasury, &views[1], GENESIS_ALLOCATION_ATOMS)?;
+        Ok(([first, second], views))
+    }
 
-        let issue = |account: AccountId, key: &MldsaKeyPair| -> Result<(PreparedPrivateNote, NovNoteViewingKeyV1)> {
-            let view = NovNoteViewingKeyV1::generate()?;
-            let claim = NovViewingKeyClaimV2 {
-                chain_id: chain,
-                genesis: domain,
-                account,
-                authorization_epoch: 1,
-                viewing_public_key: view.public_key(),
-                nullifier_key_commitment: view.nullifier_key_commitment(chain, &domain, &account)?,
-            };
-            let signature = signer.sign(
-                &key.public_key,
-                &key.expanded_secret_key,
-                &claim.signing_bytes()?,
-                NOV_VIEWING_KEY_CONTEXT_V2,
-            )?;
-            let note = prepare_private_note(
-                signer,
-                &ExpectedNovRecipientAuthority {
-                    chain_id: chain,
-                    genesis: &domain,
-                    account: &account,
-                    active: true,
-                    authorization_epoch: 1,
-                    management_key_ref: spend_key_ref_v1(&key.public_key)?,
-                },
-                &SignedNovViewingKey {
-                    claim: &claim,
-                    controller_public_key: &key.public_key,
-                    signature: &signature,
-                },
-                GENESIS_ALLOCATION_ATOMS,
-            )?;
-            Ok((note, view))
+    pub(crate) fn prepare_allocation(
+        signer: &MldsaRuntime,
+        chain: u64,
+        domain: NodeHash,
+        account: novovm_protocol::native_query::AccountId,
+        key: &MldsaKeyPair,
+        view: &novovm_wallet::NovNoteViewingKeyV1,
+        amount: u128,
+    ) -> Result<PreparedPrivateNote> {
+        use novovm_protocol::private_nov::{NovViewingKeyClaimV2, NOV_VIEWING_KEY_CONTEXT_V2};
+        use novovm_wallet::{prepare_private_note, ExpectedNovRecipientAuthority, SignedNovViewingKey};
+        let claim = NovViewingKeyClaimV2 {
+            chain_id: chain,
+            genesis: domain,
+            account,
+            authorization_epoch: 1,
+            viewing_public_key: view.public_key(),
+            nullifier_key_commitment: view.nullifier_key_commitment(chain, &domain, &account)?,
         };
-        let (first, f_view) = issue(AccountId::Bytes32([1; 32]), wallet)?;
-        let (second, t_view) = issue(AccountId::Bytes32([2; 32]), treasury)?;
-        Ok(([first, second], [f_view, t_view]))
+        let signature = signer.sign(
+            &key.public_key,
+            &key.expanded_secret_key,
+            &claim.signing_bytes()?,
+            NOV_VIEWING_KEY_CONTEXT_V2,
+        )?;
+        let note = prepare_private_note(
+            signer,
+            &ExpectedNovRecipientAuthority {
+                chain_id: chain,
+                genesis: &domain,
+                account: &account,
+                active: true,
+                authorization_epoch: 1,
+                management_key_ref: spend_key_ref_v1(&key.public_key)?,
+            },
+            &SignedNovViewingKey {
+                claim: &claim,
+                controller_public_key: &key.public_key,
+                signature: &signature,
+            },
+            amount,
+        )?;
+        Ok(note)
     }
 
     pub(crate) fn review_notes(

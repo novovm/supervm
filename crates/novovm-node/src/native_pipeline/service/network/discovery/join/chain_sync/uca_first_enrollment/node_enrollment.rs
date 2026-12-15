@@ -49,6 +49,7 @@ impl InstalledUcaAuthority {
     pub fn prepare_native_node_enrollment(
         &self,
         custody: NativeNodeEnrollmentCustody<'_>,
+        treasury_account: [u8; 32],
         requested_height: Option<u64>,
         mode: NativeNodeEnrollmentMode,
     ) -> Result<NativeNodeEnrollment> {
@@ -71,13 +72,23 @@ impl InstalledUcaAuthority {
             "node enrollment height is outside its authorized window"
         );
 
+        use novovm_protocol::private_nov::private_nov_owner_reference;
+        let treasury = AccountId::Bytes32(treasury_account);
+        let founder = self.read_receiving_position(&head, &nodes, FOUNDER_RECEIVING_POSITION)?;
+        ensure!(treasury_account != [0; 32] && founder.account != treasury, "invalid treasury");
+        let pin = private_economy::Domain {
+            chain: self.domain.0,
+            signing_domain: self.domain.1,
+            founder_binding: private_nov_owner_reference(&founder.account),
+            treasury_binding: private_nov_owner_reference(&treasury),
+        }.economic_domain()?;
         let state = OwnedStateInput::capture(
             &nodes,
             head.point.state_root,
-            &economic_declarations(),
+            &private_economy::economic_declarations(pin)?,
             BUDGET,
         )?;
-        let ledger = decode_economic_state(&state)?;
+        let ledger = verified_native_economics(head, pin, &state)?;
         let covered = match enrollment_amounts(ledger.nonfounder_count, EnrollmentFeeSource::Reward)
         {
             Ok(_) => true,
@@ -131,7 +142,7 @@ impl InstalledUcaAuthority {
         let mut result = NativeNodeEnrollment {
             identity,
             binding,
-            treasury_account: ledger.treasury,
+            treasury_account: treasury,
             valid_from_height: valid_from,
             valid_until_height: valid_until,
             verified_height: head.point.height,
@@ -166,7 +177,7 @@ impl InstalledUcaAuthority {
         }
 
         let message =
-            SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, ledger.treasury)?;
+            SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)?;
         let signer = self
             .facade
             .mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)?;
@@ -190,7 +201,7 @@ impl InstalledUcaAuthority {
         )?;
         let signed = SignedEconomicEnrollmentV1 {
             first_enrollment: first.encode()?,
-            treasury_account: ledger.treasury,
+            treasury_account: treasury,
             founder_asset_account: None,
             receiving_public_key: receiving.public_key,
             receiving_signature,

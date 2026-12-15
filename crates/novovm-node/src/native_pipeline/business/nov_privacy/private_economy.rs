@@ -366,8 +366,48 @@ mod sponsored;
 pub(crate) mod founder;
 pub use sponsored::PendingSponsoredEnrollment;
 
+/// Public aggregate proof keys. The caller pins the economic domain from
+/// approved roles independently of the witness. No account or note is read.
+pub(crate) fn supply_keys(pin: NodeHash) -> Result<[Vec<u8>; 3]> {
+    ensure!(pin != [0; 32], "missing private economic domain");
+    Ok([
+        [SUPPLY, &pin[..]].concat(),
+        [SETTLEMENT, &pin[..]].concat(),
+        novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY.to_vec(),
+    ])
+}
+
+pub(crate) fn economic_declarations(pin: [u8; 32]) -> Result<[crate::native_pipeline::state::frontier::DeclaredAccess; 3]> {
+    let mut access = supply_keys(pin)?.map(|key| crate::native_pipeline::state::frontier::DeclaredAccess {
+        key, may_put: false, may_delete: false,
+    });
+    access.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(access)
+}
+
+pub(crate) fn verified_supply(
+    pin: NodeHash,
+    mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
+) -> Result<(u64, u128, u128, u128)> {
+    let [supply, cursor, legacy] = supply_keys(pin)?;
+    ensure!(read(&legacy)?.is_none(), "conflicting legacy economic ledger");
+    let s = Supply::decode(&read(&supply)?.context("missing private supply")?)?;
+    ensure!(s.founder_bound, "founder not bound");
+    // The authenticated cursor supplies actual issuance only. This is
+    // not a policy approval or a price certificate.
+    let contribution = match read(&cursor)? {
+        None => 0,
+        Some(bytes) => {
+            let policy = bytes.get(..32).context("short settlement cursor")?.try_into()?;
+            Cursor::decode(&bytes, policy)?.actual
+        }
+    };
+    s.check_contribution(contribution)?;
+    Ok((s.count, s.issued, s.fees, contribution))
+}
+
 impl Domain {
-    pub(super) fn economic_domain(&self) -> Result<NodeHash> {
+    pub(crate) fn economic_domain(&self) -> Result<NodeHash> {
         ensure!(
             self.chain != 0
                 && self.signing_domain != [0; 32]

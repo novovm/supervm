@@ -2,7 +2,7 @@
 use super::*;
 use crate::native_pipeline::{
     business::{
-        nov_transfer_batch::balance_key,
+        nov_privacy::note_state::private_economy,
         quoted_transfer::Account,
         record_pages,
         uca_application::{phone_recovery, ApplicationGrantAccessV1, ApplicationGrantObservationV1},
@@ -21,7 +21,7 @@ use novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1;
 use novovm_protocol::{
     native_economics::{
         is_economic_enrollment, EnrollmentSponsorIntent, FounderReceivingRecordV1,
-        NativeEconomicStateV1, SignedEconomicEnrollmentV1, FOUNDER_RECEIVING_POSITION,
+        SignedEconomicEnrollmentV1, FOUNDER_RECEIVING_POSITION,
         FOUNDER_UCA_ORIGIN,
     },
     native_query::{AccountId, ApplicationGrantStateV1, IdentityStatusV1, UcaIdentityIdV1},
@@ -36,10 +36,7 @@ const MAGIC: &[u8; 8] = b"NVUCAE01";
 const IDENTITY_V2_MAGIC: &[u8; 8] = b"NVUCAE02";
 const RECEIVING_MAGIC: &[u8; 8] = b"NVUCAR03";
 const PAID_RECEIVING_MAGIC: &[u8; 8] = b"NVUCAR04";
-const ECONOMICS_MAGIC: &[u8; 8] = b"NVECON01";
-const TREASURY_MAGIC: &[u8; 8] = b"NVECON02";
-// Origin, address length and address with zero padding for a 20-byte address.
-const TREASURY_SELECTOR_BYTES: usize = 12 + 1 + 32;
+const ECONOMICS_MAGIC: &[u8; 8] = b"NVECON03";
 const BUDGET: CaptureBudget = CaptureBudget {
     keys: 41,
     nodes: 41 * 257,
@@ -48,12 +45,6 @@ const BUDGET: CaptureBudget = CaptureBudget {
 const MAX_WITNESS_WIRE_BYTES: usize = BUDGET.bytes + BUDGET.nodes * 34 + BUDGET.keys * 259 + 48;
 const MAX_ECONOMICS_PROOF_BYTES: usize =
     ECONOMICS_MAGIC.len() + 4 + 12 + finalized_header::MAX_BYTES + MAX_WITNESS_WIRE_BYTES;
-const MAX_TREASURY_PROOF_BYTES: usize = TREASURY_MAGIC.len()
-    + 4
-    + TREASURY_SELECTOR_BYTES
-    + finalized_header::MAX_BYTES
-    + MAX_WITNESS_WIRE_BYTES;
-
 /// An independently verified historical enrollment, with its permanent number.
 /// The initial device grant is verified at this root; current authority still
 /// follows the finalized revocation and replacement rules.
@@ -125,8 +116,11 @@ pub struct VerifiedNativeEconomics {
     pub height: u64,
     pub block_hash: [u8; 32],
     pub state_root: [u8; 32],
-    pub ledger: NativeEconomicStateV1,
-    pub novochat_monthly_atoms: u128,
+    pub economic_domain: [u8; 32],
+    pub nonfounder_count: u64,
+    pub issued_atoms: u128,
+    pub identity_fees_atoms: u128,
+    pub contribution_atoms: u128,
 }
 
 #[path = "uca_first_enrollment/device_revocation.rs"]
@@ -529,7 +523,7 @@ impl InstalledUcaAuthority {
         Ok(())
     }
 
-    pub fn prove_native_economics(&self, height: NonZeroU64) -> Result<Vec<u8>> {
+    pub fn prove_native_economics(&self, height: NonZeroU64, pin: [u8; 32]) -> Result<Vec<u8>> {
         self.require_economic_domain()?;
         let header = self.local_header(height)?;
         let head = self.certified_head(self.domain, height, EvidencePolicy::Historical, &header)?;
@@ -537,10 +531,10 @@ impl InstalledUcaAuthority {
         let state = OwnedStateInput::capture(
             &nodes,
             head.point.state_root,
-            &economic_declarations(),
+            &private_economy::economic_declarations(pin)?,
             BUDGET,
         )?;
-        decode_economic_state(&state)?;
+        verified_native_economics(head, pin, &state)?;
         encode_proof(
             ECONOMICS_MAGIC,
             UcaOriginV1 {
@@ -552,14 +546,15 @@ impl InstalledUcaAuthority {
         )
     }
 
-    /// Export an authenticated historical ledger without replacing an existing proof file.
+    /// Export an authenticated aggregate supply without replacing an existing proof file.
     pub fn export_native_economics_proof(
         &self,
         height: NonZeroU64,
+        pin: [u8; 32],
         output: &Path,
     ) -> Result<VerifiedNativeEconomics> {
-        let wire = self.prove_native_economics(height)?;
-        let verified = self.verify_native_economics(&wire)?;
+        let wire = self.prove_native_economics(height, pin)?;
+        let verified = self.verify_native_economics(&wire, pin)?;
         staged_proof_file(output, &wire)?.persist_noclobber(output)?;
         Ok(verified)
     }
@@ -568,15 +563,16 @@ impl InstalledUcaAuthority {
     pub fn verify_native_economics_file(
         &self,
         height: NonZeroU64,
+        pin: [u8; 32],
         proof: &Path,
     ) -> Result<VerifiedNativeEconomics> {
         let wire = read_cache_file(proof, MAX_ECONOMICS_PROOF_BYTES)?;
-        let verified = self.verify_native_economics(&wire)?;
+        let verified = self.verify_native_economics(&wire, pin)?;
         ensure!(verified.height == height.get(), "economic proof height mismatch");
         Ok(verified)
     }
 
-    pub fn verify_native_economics(&self, wire: &[u8]) -> Result<VerifiedNativeEconomics> {
+    pub fn verify_native_economics(&self, wire: &[u8], pin: [u8; 32]) -> Result<VerifiedNativeEconomics> {
         self.require_economic_domain()?;
         let (point, header, witness) = decode_proof(ECONOMICS_MAGIC, wire)?;
         ensure!(point.index == 0, "invalid economics proof selector");
@@ -584,103 +580,13 @@ impl InstalledUcaAuthority {
         let head = self.certified_head(self.domain, height, EvidencePolicy::Historical, header)?;
         let state = OwnedStateInput::from_witness(
             head.point.state_root,
-            &economic_declarations(),
+            &private_economy::economic_declarations(pin)?,
             witness,
             BUDGET,
         )?;
-        let ledger = decode_economic_state(&state)?;
+        let summary = verified_native_economics(head, pin, &state)?;
         self.confirm_fresh_head(head, EvidencePolicy::Historical, header)?;
-        verified_native_economics(head, ledger)
-    }
-
-    /// Export at the selected height and keep the prior NVECON01 format available.
-    pub fn export_native_treasury_proof(
-        &self,
-        height: NonZeroU64,
-        output: &Path,
-    ) -> Result<(VerifiedNativeEconomics, u128)> {
-        let wire = self.prove_native_treasury(height)?;
-        let verified = self.verify_native_treasury(&wire)?;
-        staged_proof_file(output, &wire)?.persist_noclobber(output)?;
-        Ok(verified)
-    }
-
-    /// Include the native economic ledger and its treasury's NOV balance in
-    /// one witness against the same finalized execution root.
-    pub fn prove_native_treasury(&self, height: NonZeroU64) -> Result<Vec<u8>> {
-        self.require_economic_domain()?;
-        let header = self.local_header(height)?;
-        let head = self.certified_head(self.domain, height, EvidencePolicy::Historical, &header)?;
-        let nodes = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
-        let root = head.point.state_root;
-        let value = read_state_value(&nodes, root, NativeEconomicStateV1::STATE_KEY)?
-            .context("missing native economic ledger")?;
-        let ledger = decode_economic_ledger(&value)?;
-        let state = OwnedStateInput::capture(
-            &nodes,
-            root,
-            &treasury_declarations(ledger.treasury)?,
-            BUDGET,
-        )?;
-        let origin = UcaOriginV1 {
-            height: height.get(),
-            index: 0,
-        };
-        let mut selector = [0; TREASURY_SELECTOR_BYTES];
-        selector[..12].copy_from_slice(&origin.to_bytes());
-        let account = ledger.treasury.as_bytes();
-        selector[12] = u8::try_from(account.len())?;
-        selector[13..13 + account.len()].copy_from_slice(account);
-        encode_proof_bytes(
-            TREASURY_MAGIC,
-            &selector,
-            &header,
-            &state.encode_witness(BUDGET)?,
-        )
-    }
-
-    pub fn verify_native_treasury_file(
-        &self,
-        height: NonZeroU64,
-        proof: &Path,
-    ) -> Result<(VerifiedNativeEconomics, u128)> {
-        let wire = read_cache_file(proof, MAX_TREASURY_PROOF_BYTES)?;
-        let verified = self.verify_native_treasury(&wire)?;
-        ensure!(
-            verified.0.height == height.get(),
-            "treasury proof height mismatch"
-        );
-        Ok(verified)
-    }
-
-    pub fn verify_native_treasury(&self, wire: &[u8]) -> Result<(VerifiedNativeEconomics, u128)> {
-        self.require_economic_domain()?;
-        let (selector, header, witness) =
-            decode_proof_bytes(TREASURY_MAGIC, wire, TREASURY_SELECTOR_BYTES)?;
-        let origin = UcaOriginV1::from_bytes(&selector[..12])?;
-        ensure!(origin.index == 0, "invalid treasury proof selector");
-        let height = NonZeroU64::new(origin.height).context("missing treasury finality height")?;
-        let account = match selector[12] {
-            20 if selector[33..].iter().all(|&byte| byte == 0) => {
-                AccountId::Bytes20(selector[13..33].try_into()?)
-            }
-            32 => AccountId::Bytes32(selector[13..].try_into()?),
-            _ => anyhow::bail!("invalid treasury account selector"),
-        };
-        let head = self.certified_head(self.domain, height, EvidencePolicy::Historical, header)?;
-        let access = treasury_declarations(account)?;
-        let state = OwnedStateInput::from_witness(head.point.state_root, &access, witness, BUDGET)?;
-        let ledger = decode_economic_state(&state)?;
-        ensure!(
-            ledger.treasury == account,
-            "treasury differs from the proven ledger"
-        );
-        let balance = match state.read(&access[1].key)? {
-            None => 0,
-            Some(value) => u128::from_le_bytes(value.as_slice().try_into()?),
-        };
-        self.confirm_fresh_head(head, EvidencePolicy::Historical, header)?;
-        Ok((verified_native_economics(head, ledger)?, balance))
+        Ok(summary)
     }
 
     pub fn uses_uca_proof_positions(&self) -> bool {
@@ -1002,54 +908,22 @@ impl InstalledUcaAuthority {
     }
 }
 
-fn economic_declarations() -> [DeclaredAccess; 1] {
-    [DeclaredAccess {
-        key: NativeEconomicStateV1::STATE_KEY.to_vec(),
-        may_put: false,
-        may_delete: false,
-    }]
-}
-
-fn treasury_declarations(account: AccountId) -> Result<[DeclaredAccess; 2]> {
-    let treasury = Account::try_from(account.as_bytes()).map_err(anyhow::Error::msg)?;
-    let [ledger] = economic_declarations();
-    Ok([
-        ledger,
-        DeclaredAccess {
-            key: balance_key(&treasury),
-            may_put: false,
-            may_delete: false,
-        },
-    ])
-}
-
 fn verified_native_economics(
     head: AcceptedHead,
-    ledger: NativeEconomicStateV1,
+    pin: [u8; 32],
+    state: &OwnedStateInput,
 ) -> Result<VerifiedNativeEconomics> {
+    let (nonfounder_count, issued_atoms, identity_fees_atoms, contribution_atoms) =
+        private_economy::verified_supply(pin, |key| Ok(state.read(key)?.map(Vec::from)))?;
+    ensure!(head.point.height != 1 || (nonfounder_count == 0 && contribution_atoms == 0),
+        "H1 must not issue additional NOV");
     Ok(VerifiedNativeEconomics {
         height: head.point.height,
         block_hash: head.point.block_hash,
         state_root: head.point.state_root,
-        ledger,
-        novochat_monthly_atoms: ledger.reference_price.novochat_monthly_atoms()?,
+        economic_domain: pin,
+        nonfounder_count, issued_atoms, identity_fees_atoms, contribution_atoms,
     })
-}
-
-fn decode_economic_state(state: &OwnedStateInput) -> Result<NativeEconomicStateV1> {
-    let value = state
-        .read(NativeEconomicStateV1::STATE_KEY)?
-        .context("missing native economic ledger")?;
-    decode_economic_ledger(&value)
-}
-
-fn decode_economic_ledger(value: &[u8]) -> Result<NativeEconomicStateV1> {
-    let ledger: NativeEconomicStateV1 = postcard::from_bytes(value)?;
-    ensure!(
-        postcard::to_allocvec(&ledger)? == value,
-        "noncanonical native economic ledger"
-    );
-    Ok(ledger)
 }
 
 fn decode_first_enrollment(raw: &[u8]) -> Result<SignedUcaFirstEnrollmentV1> {

@@ -865,14 +865,20 @@ fn run_native_uca_service_fixture_with_versioned(
         let management = novovm_exec::pq_signature::MldsaKeyPair {
             public_key: keys[0].0.clone(), expanded_secret_key: keys[0].1.clone(),
         };
+        let treasury_key = signer.generate_keypair()?;
         let (notes, views) = private_notes_with_views(
-            &signer, manifest.genesis.chain_id, domain, &management, &signer.generate_keypair()?,
+            &signer, manifest.genesis.chain_id, domain, &management, &treasury_key,
         )?;
         let (_, first) = review_notes(&manifest, version, &runtime, domain, &approvals, &notes)?;
         let material = config::uca_startup_tests::private_material_for_notes(
             &manifest, domain, approvals, &first, &notes, &views,
         )?;
-        (material, Some((notes, views)))
+        let fee = config::uca_genesis::tests::prepare_allocation(
+            &signer, manifest.genesis.chain_id, domain,
+            novovm_protocol::native_query::AccountId::Bytes32([2; 32]),
+            &treasury_key, &views[1], novovm_protocol::native_economics::UCA_FEE_ATOMS,
+        )?;
+        (material, Some((notes, views, fee)))
     } else {
         let initial = if application_mode {
             manifest.compile_for_version(version, &runtime, domain, &approvals)?

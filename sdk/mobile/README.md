@@ -133,32 +133,35 @@ enrollment.
 Use `native_client::verify_paid_credentials` to check both finalized
 credentials against the same state root. The verified receiving result
 returns the payment public key, numeric receiving reference and account.
-`InstalledUcaAuthority::verify_native_economics` independently checks the
-certified treasury ledger, supply, subscription quote, and UCA fee total.
-The native Client exposes this read path from an installed profile:
+The native client exports and verifies an NVECON03 aggregate proof.
+Pin the economic domain independently from approved genesis materials. It is
+the 32-byte digest returned by the private economy domain calculation over
+chain ID, signing domain and the ordered founder and treasury owner references.
+Using raw bytes, calculate each owner reference as
+`SHA256("NOVOVM/private-note-owner/v1\0" || 0x20 || account_bytes)`.
+The pin is `SHA256("NOV/private-economy/v1\0" || u64be(chain_id) || signing_domain || founder_ref || treasury_ref)`.
+Here `\0` denotes one zero byte. Pass the final digest as 64 hex digits.
+Never use a digest supplied solely by the proof publisher.
 
 ```text
-novovm-native-client <installed-profile.json> prove-native-economics <profile-sha256> <finalized-height> <proof-file>
-novovm-native-client <installed-profile.json> verify-native-economics <profile-sha256> <finalized-height> <proof-file>
+novovm-native-client <installed-profile.json> prove-native-economics <profile-sha256> <finalized-height> <proof-file> <economic-domain-hex>
+novovm-native-client <installed-profile.json> verify-native-economics <profile-sha256> <finalized-height> <proof-file> <economic-domain-hex>
 ```
 
-Export uses a synced local state snapshot. Verification checks the selected
-height and its certified root independently, offline. The reported quote and
-totals are for that height. Atomic monetary amounts are decimal strings.
+The verifier checks finality, the selected height, the private supply leaf,
+the settlement cursor or its absence, and absence of the retired economic
+ledger at that root. It reconciles issuance with genesis, the enrollment
+schedule and actual contribution issuance. Monetary totals are decimal
+strings. This proof does not certify subscription prices, treasury balances,
+view authority or ownership of any output. NVECON01 and NVECON02 cannot
+substitute for it. The public treasury balance commands are retired.
 
-For the treasury's actual NOV balance at the same certified height, export and
-verify the balance-inclusive witness:
-
-```text
-novovm-native-client <installed-profile.json> prove-native-treasury <profile-sha256> <finalized-height> <proof-file>
-novovm-native-client <installed-profile.json> verify-native-treasury <profile-sha256> <finalized-height> <proof-file>
-```
-
-The balance uses the treasury address authenticated by the native ledger in the
-same state root. The client reports it separately as `treasury_balance_atoms`.
-`InstalledUcaAuthority::verify_native_treasury` returns the same ledger and balance
-for Rust SDK consumers. Older ledger-only proofs retain their original format
-and verifier.
+For `novovmctl native-genesis node-enrollment`, pass
+`--treasury-account <64-lowercase-hex-digits>` from the approved manifest.
+The client combines it with the authenticated founder receiving account to
+locate supply before selecting the fee source. No private key is needed for
+the aggregate proof. Recover each delivery with the authorized wallet at the
+same certified root.
 
 The crypto SDK's `EnrollmentVoucherV1` generates the bearer QR, derives
 its unique funding target, parses the scanned payload against the installed

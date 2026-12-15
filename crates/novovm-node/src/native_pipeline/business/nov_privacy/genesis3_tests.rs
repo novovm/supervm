@@ -829,6 +829,20 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
             },
         )
     };
+    {
+        use super::super::private_economy::{economic_declarations, verified_supply};
+        let domain = b.domain.economic_domain()?;
+        let keys = economic_declarations(domain)?;
+        let budget = CaptureBudget { keys: 41, nodes: 41 * 257, bytes: 1024 * 1024 };
+        let wire = capture_reward(&keys)?.encode_witness(budget)?;
+        let independent = OwnedStateInput::from_witness(b.root, &keys, &wire, budget)?;
+        let stats = verified_supply(domain, |k| Ok(independent.read(k)?.map(Vec::from)))?;
+        assert_eq!(stats, (1, 200_000_050 * unit, unit, 0));
+        assert!(OwnedStateInput::from_witness(a.root, &keys, &wire, budget).is_err());
+        let mut corrupted = wire;
+        *corrupted.last_mut().unwrap() ^= 1;
+        assert!(OwnedStateInput::from_witness(b.root, &keys, &corrupted, budget).is_err());
+    }
     let identity = crate::native_pipeline::business::uca_identity::IdentityAccessV1::new(
         chain,
         &pin,

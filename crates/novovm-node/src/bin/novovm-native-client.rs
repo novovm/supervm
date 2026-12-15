@@ -11,8 +11,7 @@ fn main() -> Result<()> {
         println!("       novovm-native-client <installed-discovery-profile.json> submit-installed-application | installed-application-status <profile-sha256> <signed.nuap>");
         println!("       novovm-native-client <installed-discovery-profile.json> persistent-uca-device-grants <profile-sha256>");
         println!("       novovm-native-client <installed-discovery-profile.json> check-uca-network-device <profile-sha256> <uca-identity> <raw-transport-public-key>");
-        println!("       novovm-native-client <installed-discovery-profile.json> prove-native-economics or verify-native-economics <profile-sha256> <height> <proof-file>");
-        println!("       novovm-native-client <installed-discovery-profile.json> prove-native-treasury or verify-native-treasury <profile-sha256> <height> <proof-file>");
+        println!("       novovm-native-client <installed-discovery-profile.json> prove-native-economics or verify-native-economics <profile-sha256> <height> <proof-file> <approved-economic-domain-hex>");
         println!("       novovm-native-client <installed-discovery-profile.json> verify-enrollment-voucher <profile-sha256> <raw-voucher-public-key>");
         println!("       novovm-native-client <installed-discovery-profile.json> verify-node-enrollment <profile-sha256> <uca-number> <raw-device-public-key> <receiving-number>");
         println!("       novovm-native-client <installed-discovery-profile.json> run-native-uca-locator-publisher <profile-sha256> <signed-node-locator.json> <transport-custody-file> <uca-number>");
@@ -353,10 +352,9 @@ fn main() -> Result<()> {
             | "prove-native-treasury"
             | "verify-native-treasury"
     ) {
-        ensure!(
-            args.len() == 5,
-            "economic proof requires profile SHA-256, height and proof file"
-        );
+        ensure!(matches!(action, "prove-native-economics" | "verify-native-economics"),
+            "public treasury balances retired; recover authorized private notes");
+        ensure!(args.len() == 6, "economic proof requires profile SHA-256, height, proof file and approved economic domain");
         #[cfg(feature = "iroh-transport")]
         {
             use novovm_node::native_pipeline::service::{
@@ -369,39 +367,27 @@ fn main() -> Result<()> {
             )?;
             let height = args[3].to_str().context("finalized height")?.parse()?;
             let file = Path::new(&args[4]);
-            let (verified, treasury_balance) = match action {
-                "prove-native-economics" => {
-                    (authority.export_native_economics_proof(height, file)?, None)
-                }
-                "verify-native-economics" => {
-                    (authority.verify_native_economics_file(height, file)?, None)
-                }
-                "prove-native-treasury" => {
-                    let (economics, balance) =
-                        authority.export_native_treasury_proof(height, file)?;
-                    (economics, Some(balance))
-                }
-                _ => {
-                    let (economics, balance) =
-                        authority.verify_native_treasury_file(height, file)?;
-                    (economics, Some(balance))
-                }
+            let hex_pin = args[5].to_str().context("economic domain")?;
+            ensure!(hex_pin.len() == 64 && hex_pin.bytes().all(|b| b.is_ascii_hexdigit()), "invalid economic domain");
+            let mut pin = [0u8; 32];
+            for (i, byte) in pin.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&hex_pin[2*i..2*i+2], 16)?;
+            }
+            let verified = if action == "prove-native-economics" {
+                authority.export_native_economics_proof(height, pin, file)?
+            } else {
+                authority.verify_native_economics_file(height, pin, file)?
             };
-            let mut response = serde_json::json!({
+            serde_json::json!({
                 "height": verified.height,
                 "block_hash": hex(&verified.block_hash),
                 "state_root": hex(&verified.state_root),
-                "treasury_account": hex(verified.ledger.treasury.as_bytes()),
-                "nonfounder_count": verified.ledger.nonfounder_count,
-                "issued_atoms": verified.ledger.issued_atoms.to_string(),
-                "identity_fees_atoms": verified.ledger.identity_fees_atoms.to_string(),
-                "reference_price_effective_month": verified.ledger.reference_price.effective_month(),
-                "novochat_monthly_atoms": verified.novochat_monthly_atoms.to_string(),
-            });
-            if let Some(balance) = treasury_balance {
-                response["treasury_balance_atoms"] = serde_json::Value::String(balance.to_string());
-            }
-            response
+                "economic_domain": hex(&verified.economic_domain),
+                "nonfounder_count": verified.nonfounder_count,
+                "issued_atoms": verified.issued_atoms.to_string(),
+                "identity_fees_atoms": verified.identity_fees_atoms.to_string(),
+                "contribution_atoms": verified.contribution_atoms.to_string(),
+            })
         }
         #[cfg(not(feature = "iroh-transport"))]
         anyhow::bail!("native economics proofs require installed chain verification");

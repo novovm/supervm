@@ -23,7 +23,7 @@ pub(in super::super::super) fn run_founder(
     mut clients: Vec<client::NativeApplicationClient>,
     client_identity: TransportIdentity,
     signed_founder: Option<Vec<u8>>,
-    founder_notes: Option<([novovm_wallet::PreparedPrivateNote; 2], [novovm_wallet::NovNoteViewingKeyV1; 2])>,
+    founder_notes: Option<([novovm_wallet::PreparedPrivateNote; 2], [novovm_wallet::NovNoteViewingKeyV1; 2], novovm_wallet::PreparedPrivateNote)>,
 ) -> Result<()> {
     use novovm_protocol::native_economics::{
         SignedEconomicEnrollmentV1, ENROLLMENT_RECEIVING_CONTEXT, GENESIS_ALLOCATION_ATOMS,
@@ -268,7 +268,7 @@ pub(in super::super::super) fn run_founder(
         assert!(nodes[1].node.bootstrap_limited());
         println!("V14 restored its authorized founder device and refused a different genesis-approved device at the same H1 root");
     }
-    let (notes, views) = founder_notes.context("private H0 recovery evidence required")?;
+    let (notes, views, fee_note) = founder_notes.context("private H0 recovery evidence required")?;
     let state = authority_proof::read_certified_state(
         &mut nodes, receiving.state_root, Instant::now() + TIMEOUT,
     )?;
@@ -300,8 +300,29 @@ pub(in super::super::super) fn run_founder(
     assert!(verifier.verify_founder_receiving(&raw, &corrupted).is_err());
     assert_eq!(heads(&mut nodes, &mut clients, 1, 0)?, finalized);
     println!("Founder block finalized on four validators with independent UCA and receiving proofs, two numbers, both authenticated private H0 notes recovered at H1");
+    use novovm_protocol::private_nov::private_nov_owner_reference;
+    let economic_pin = crate::native_pipeline::business::nov_privacy::note_state::private_economy::Domain {
+        chain: context.chain_id,
+        signing_domain: context.genesis_config_commitment,
+        founder_binding: private_nov_owner_reference(&receiving.record.account),
+        treasury_binding: private_nov_owner_reference(&AccountId::Bytes32([2; 32])),
+    }.economic_domain()?;
+    let h1 = producer.prove_native_economics(std::num::NonZeroU64::MIN, economic_pin)?;
+    let checked = verifier.verify_native_economics(&h1, economic_pin)?;
+    assert_eq!(checked.state_root, receiving.state_root);
+    assert_eq!(checked.issued_atoms, total);
+    assert_eq!((checked.nonfounder_count, checked.identity_fees_atoms, checked.contribution_atoms), (0, 0, 0));
+    let mut wrong_pin = economic_pin;
+    wrong_pin[0] ^= 1;
+    assert!(verifier.verify_native_economics(&h1, wrong_pin).is_err());
+    for offset in [7, 23, h1.len() - 1] {
+        let mut corrupt = h1.clone();
+        corrupt[offset] ^= 1;
+        assert!(verifier.verify_native_economics(&corrupt, economic_pin).is_err());
+    }
+    println!("H1 NVECON03 verified at the receiving root, wrong domain and mutated proofs rejected");
     run_first_paid_enrollment(
-        owner, &crypto, &serving_configs, &mut nodes, &mut clients, _offline_dir.path(),
+        owner, &crypto, &serving_configs, &mut nodes, &mut clients, _offline_dir.path(), economic_pin, &fee_note, &views[1],
     )?;
     shutdown(nodes)
 }
@@ -322,6 +343,9 @@ fn run_first_paid_enrollment(
     nodes: &mut [rpc::RpcLifecycle],
     clients: &mut [client::NativeApplicationClient],
     enrollment_state: &std::path::Path,
+    economic_pin: [u8; 32],
+    fee_note: &novovm_wallet::PreparedPrivateNote,
+    treasury_view: &novovm_wallet::NovNoteViewingKeyV1,
 ) -> Result<()> {
     use novovm_protocol::{
         native_economics::{
@@ -391,7 +415,14 @@ fn run_first_paid_enrollment(
             sponsor: None,
         }
     };
-    let (first, _) = signed.check_shape()?;
+    let (first, binding) = signed.check_shape()?;
+    // Retain only at the beneficiaries. The signed V1 command cannot carry
+    // the reward pair. Never inject these expectations into validator state.
+    let user_view = novovm_wallet::NovNoteViewingKeyV1::generate()?;
+    let reward_note = crate::native_pipeline::service::config::uca_genesis::tests::prepare_allocation(
+        crypto, context.chain_id, context.genesis_config_commitment, binding.receiving_account()?,
+        &wallet_key, &user_view, 49 * NOV_ATOMS_PER_NOV,
+    )?;
     let raw = signed.encode()?;
     let mut corrupted = signed.clone();
     corrupted.receiving_signature[0] ^= 1;
@@ -551,82 +582,42 @@ fn run_first_paid_enrollment(
     let height = std::num::NonZeroU64::new(2).unwrap();
     let economics_dir = tempfile::tempdir()?;
     let economics = economics_dir.path().join("economics.nvec");
-    let exported = producer.export_native_economics_proof(height, &economics)?;
-    assert!(producer.export_native_economics_proof(height, &economics).is_err());
-    let ledger = verifier.verify_native_economics_file(height, &economics)?;
+    let exported = producer.export_native_economics_proof(height, economic_pin, &economics)?;
+    assert!(producer.export_native_economics_proof(height, economic_pin, &economics).is_err());
+    let ledger = verifier.verify_native_economics_file(height, economic_pin, &economics)?;
     assert_eq!(ledger.block_hash, exported.block_hash);
     assert!(verifier
-        .verify_native_economics_file(std::num::NonZeroU64::new(1).unwrap(), &economics)
+        .verify_native_economics_file(std::num::NonZeroU64::new(1).unwrap(), economic_pin, &economics)
         .is_err());
     let mut tampered = std::fs::read(&economics)?;
     *tampered.last_mut().context("empty economic proof")? ^= 1;
     std::fs::write(&economics, tampered)?;
-    assert!(verifier.verify_native_economics_file(height, &economics).is_err());
+    assert!(verifier.verify_native_economics_file(height, economic_pin, &economics).is_err());
     assert_eq!(ledger.state_root, identity.state_root);
-    assert_eq!(ledger.ledger.nonfounder_count, 1);
-    assert_eq!(ledger.ledger.identity_fees_atoms, NOV_ATOMS_PER_NOV);
+    assert_eq!(ledger.nonfounder_count, 1);
+    assert_eq!(ledger.identity_fees_atoms, NOV_ATOMS_PER_NOV);
     assert_eq!(
-        ledger.ledger.issued_atoms,
+        ledger.issued_atoms,
         2 * GENESIS_ALLOCATION_ATOMS + 50 * NOV_ATOMS_PER_NOV
     );
-    assert_eq!(ledger.novochat_monthly_atoms, 10 * NOV_ATOMS_PER_NOV);
-
-    // Cumulative identity fees and the native treasury account's live balance
-    // are distinct. Both must be verified against this certified H2 root.
-    let treasury_proof = economics_dir.path().join("treasury.nvec");
-    let (exported_treasury, exported_balance) =
-        producer.export_native_treasury_proof(height, &treasury_proof)?;
-    let (verified_treasury, treasury_balance) =
-        verifier.verify_native_treasury_file(height, &treasury_proof)?;
-    assert_eq!(exported_treasury.state_root, ledger.state_root);
-    assert_eq!(verified_treasury.block_hash, ledger.block_hash);
-    assert_eq!(verified_treasury.ledger, ledger.ledger);
-    assert_eq!(verified_treasury.state_root, identity.state_root);
-    assert_eq!(
-        treasury_balance,
-        GENESIS_ALLOCATION_ATOMS + NOV_ATOMS_PER_NOV
-    );
-    assert_eq!(exported_balance, treasury_balance);
-    assert!(producer
-        .export_native_treasury_proof(height, &treasury_proof)
-        .is_err());
-    assert!(verifier
-        .verify_native_treasury_file(std::num::NonZeroU64::new(1).unwrap(), &treasury_proof)
-        .is_err());
-    let archive = std::fs::read(&treasury_proof)?;
-    assert!(verifier.verify_native_economics(&archive).is_err());
-    assert!(verifier
-        .verify_native_treasury(&producer.prove_native_economics(height)?)
-        .is_err());
-    let mut altered_selector = archive.clone();
-    let account_selector = 8 + 4 + 12 + 1;
-    altered_selector[account_selector] ^= 1;
-    assert!(verifier.verify_native_treasury(&altered_selector).is_err());
-    let mut altered_witness = archive;
-    *altered_witness.last_mut().context("empty treasury proof")? ^= 1;
-    assert!(verifier.verify_native_treasury(&altered_witness).is_err());
-
-    for (account, expected) in [
-        (wallet.account, 49 * NOV_ATOMS_PER_NOV),
-        (treasury, GENESIS_ALLOCATION_ATOMS + NOV_ATOMS_PER_NOV),
+    assert_eq!(ledger.contribution_atoms, 0);
+    assert_eq!(ledger.state_root, paid_heads[0].state_root);
+    for (note, account, view, amount) in [
+        (&reward_note, wallet.account, &user_view, 49 * NOV_ATOMS_PER_NOV),
+        (fee_note, treasury, treasury_view, NOV_ATOMS_PER_NOV),
     ] {
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            ensure!(Instant::now() < deadline, "paid enrollment balance missing");
-            match query(nodes, &mut clients[0], Query::NovBalance { account })? {
-                Answer::NovBalance(None) => (),
-                Answer::NovBalance(Some(balance)) => {
-                    assert_eq!(balance.amount, expected);
-                    assert_eq!(balance.state_root, identity.state_root);
-                    break;
-                }
-                other => anyhow::bail!("unexpected paid enrollment balance {other:?}"),
-            }
-        }
+        let issued = crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_issued_recovery_v1(
+            &state, ledger.state_root, context.chain_id, context.genesis_config_commitment,
+            note.output.note_commitment,
+        )?;
+        assert_eq!(issued.output, note.output);
+        let restored = novovm_wallet::recover_private_note(
+            context.chain_id, &context.genesis_config_commitment, &account,
+            view, &issued.output, &issued.recovery_ciphertext,
+        )?;
+        assert_eq!(restored.amount, amount);
     }
-    println!(
-        "Ordinary H2 finalized both proofs, 49 NOV to the receiving account and 1 NOV to treasury"
-    );
+    println!("H2 finalized both proofs and both recipients recovered their private notes");
     let key = crypto.generate_keypair()?;
     assert!(producer.verify_enrollment_voucher(&key.public_key).is_err());
     let voucher_key_ref = spend_key_ref_v1(&key.public_key)?;
@@ -935,7 +926,7 @@ fn sign_ordinary_node_operator(
     }
     let command = || {
         let mut cmd = Command::new(ctl);
-        cmd.args(["native-genesis", "node-enrollment", "--profile"])
+        cmd.args(["native-genesis", "node-enrollment", "--treasury-account"]).arg("02".repeat(32)).arg("--profile")
             .arg(&profile).arg("--profile-sha256").arg(&pin)
             .arg("--state-dir").arg(state.join("producer"));
         for (flag, path) in &paths {
