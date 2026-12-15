@@ -698,12 +698,13 @@ test('Claude holds the prompt unless the connected MCP bridge matches its SDK re
     }
   } finally { await rm(root, { recursive: true, force: true }); }
 });
-test('ASAS sends image and PDF blocks through the Claude SDK without storing raw attachments or replaying a task', { timeout: 10000 }, async t => {
+for (const attachmentOnly of [false,true]) test(`ASAS sends image and PDF blocks ${attachmentOnly?'alone':'with text'} through the Claude SDK without storing raw attachments or replaying a task`, { timeout: 10000 }, async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-attachments-'));
   const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: ['a'.repeat(64)] };
   const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD1sAAAAASUVORK5CYII=';
   const pdf = Buffer.from('%PDF-1.7\n% ASAS attachment fixture\n%%EOF\n').toString('base64');
-  const request = TaskInput.parse({ ...input(), attachments: [
+  assert.equal(TaskInput.safeParse({ ...input(),prompt:'' }).success,false);
+  const request = TaskInput.parse({ ...input(), ...(attachmentOnly?{prompt:''}:{}), attachments: [
     { name: 'pixel.png', mediaType: 'image/png', data: image },
     { name: 'sample.pdf', mediaType: 'application/pdf', data: pdf },
   ] });
@@ -717,7 +718,7 @@ test('ASAS sends image and PDF blocks through the Claude SDK without storing raw
     for await (const message of prompt) {
       turns++;
       assert.deepEqual(message.message.content, [
-        { type: 'text', text: request.prompt },
+        ...(attachmentOnly?[]:[{ type: 'text', text: request.prompt }]),
         { type: 'image', source: { type: 'base64', media_type: 'image/png', data: image } },
         { type: 'document', title: 'sample.pdf', source: { type: 'base64', media_type: 'application/pdf', data: pdf } },
       ]);
@@ -742,6 +743,7 @@ test('ASAS sends image and PDF blocks through the Claude SDK without storing raw
   let app = await Application.open(root, [peer], engines);
   t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
   assert.equal(app.health().claudeAttachments, 1);
+  assert.equal(app.health().claudeAttachmentOnly, 1);
   await app.dispatch('B', 'submit', request);
   let after = 0;
   for (;;) {

@@ -139,13 +139,14 @@ export const ClaudeAttachments = z.array(Attachment).min(1).max(CLAUDE_ATTACHMEN
 }, 'Invalid attachment encoding, file type, or total byte limit');
 const TaskBody = z.object({
   id, sessionId: id, projectId: z.string().regex(/^[a-f0-9]{64}$/), engine: EngineName,
-  prompt: z.string().min(1).max(250000), model: z.string().min(1).max(200),
+  prompt: z.string().max(250000), model: z.string().min(1).max(200),
   mode: z.enum(['develop', 'plan']), context: z.string().max(250000).optional(), toolContract: ToolCapability.optional(), workerNodeId: NodeId.optional(),
   reasoningEffort: ReasoningEffort.optional(), enginePermissionMode: EnginePermissionMode.optional(),
   ultracode: z.boolean().optional(), claudeSubagents: z.literal(1).optional(),
   claudeAgents: ClaudeAgentDefinitions.optional(),
 }).strict();
 export const TaskInput = TaskBody.extend({ attachments: ClaudeAttachments.optional() }).strict()
+  .refine(task => task.prompt.length > 0 || !!task.attachments?.length, 'A task needs a prompt or attachments')
   .refine(task => task.engine === 'claude' || task.ultracode === undefined && !task.attachments && !task.claudeAgents, 'Attachments and agent definitions require Claude Code');
 export type TaskInput = z.infer<typeof TaskInput>;
 export const ToolResult = z.object({ callId: id, ok: z.boolean(), output: z.string().max(240000) }).strict();
@@ -176,7 +177,8 @@ export type AgentEvent = z.infer<typeof Event>;
 export type TaskStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'needs_recovery';
 export type TaskState = z.infer<typeof StoredTask>;
 export const StoredTask = TaskBody.extend({ attachmentSha256: sha256.optional(), peerId: z.string().min(1).max(200),
-  status: z.enum(['running', 'completed', 'failed', 'cancelled', 'needs_recovery']), events: z.array(Event).max(2048) }).strict();
+  status: z.enum(['running', 'completed', 'failed', 'cancelled', 'needs_recovery']), events: z.array(Event).max(2048) }).strict()
+  .refine(task => task.prompt.length > 0 || task.engine === 'claude' && !!task.attachmentSha256, 'Missing stored task input');
 export const ToolShapes = {
   workspace_list: { path: z.string().max(2000).default('.') },
   file_read: { path: z.string().min(1).max(2000), offset: z.number().int().min(0).max(2000000).default(0), limit: z.number().int().min(1).max(100000).default(20000) },

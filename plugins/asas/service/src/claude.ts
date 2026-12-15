@@ -186,7 +186,7 @@ export function claudeEngine(directory: string, executable?: string,
       await configured; abortController.signal.throwIfAborted();
       const attachments = context.input.attachments;
       const content: SDKUserMessage['message']['content'] = attachments ? [
-        { type: 'text', text: prompt },
+        ...(prompt ? [{ type: 'text' as const, text: prompt }] : []),
         ...attachments.map(({ name, mediaType, data }) => mediaType === 'application/pdf'
           ? { type: 'document' as const, title: name, source: { type: 'base64' as const, media_type: mediaType, data } }
           : { type: 'image' as const, source: { type: 'base64' as const, media_type: mediaType, data } }),
