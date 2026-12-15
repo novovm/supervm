@@ -422,12 +422,72 @@ pub fn diagnose_recovery_depths(
     genesis: &[u8; 32],
     deliveries: &[LocalRecoveryBody<'_>],
 ) -> Result<RecoveryDepths> {
+    inspect_inventory(resolver, account, viewing, chain_id, genesis, deliveries, None)
+        .map(|(stats, _)| stats)
+}
+
+/// Local UI projection of the supplied verified unspent notes only. Missing
+/// history cannot be treated as zero. Never persist as a spendable balance.
+pub struct ViewedInventory {
+    pub certified_height: u64,
+    pub state_root: [u8; 32],
+    pub note_count: usize,
+    pub verified_atoms: u128,
+}
+
+/// No identity secret, payment approval or signing callback is accepted.
+/// The host unlocks the account's view key and supplies its signed credential.
+pub fn view_existing_inventory(
+    resolver: &mut InstalledNovRecipientState,
+    verifier: &MldsaRuntime,
+    local: &ExistingAccountView<'_>,
+    deliveries: &[LocalRecoveryBody<'_>],
+) -> Result<ViewedInventory> {
+    let at = checked_existing_view(resolver, verifier, local)?;
+    let pinned = (at.height, at.block_hash, at.state_root, at.authorization_epoch, at.management_key_ref);
+    let (_, verified_atoms) = inspect_inventory(
+        resolver, local.account, local.viewing, local.chain_id, local.genesis, deliveries, Some(pinned),
+    )?;
+    Ok(ViewedInventory {
+        certified_height: at.height,
+        state_root: at.state_root,
+        note_count: deliveries.len(),
+        verified_atoms,
+    })
+}
+
+type InventoryHead = (u64, [u8; 32], [u8; 32], u64, [u8; 32]);
+
+#[derive(Default)]
+struct VerifiedTotals {
+    nullifiers: std::collections::BTreeSet<[u8; 32]>,
+    atoms: u128,
+}
+
+impl VerifiedTotals {
+    fn add(&mut self, nullifier: [u8; 32], amount: u128) -> Result<()> {
+        let next = self.atoms.checked_add(amount).context("NOV inventory amount overflow")?;
+        ensure!(self.nullifiers.insert(nullifier), "repeated local nullifier");
+        self.atoms = next;
+        Ok(())
+    }
+}
+
+fn inspect_inventory(
+    resolver: &mut InstalledNovRecipientState,
+    account: &AccountId,
+    viewing: &NovNoteViewingKeyV1,
+    chain_id: u64,
+    genesis: &[u8; 32],
+    deliveries: &[LocalRecoveryBody<'_>],
+    pinned: Option<InventoryHead>,
+) -> Result<(RecoveryDepths, u128)> {
     use std::collections::BTreeSet;
     ensure!(!deliveries.is_empty(), "no local recovery bodies supplied");
     let mut stats = RecoveryDepths::default();
-    let mut head = None;
+    let mut head = pinned;
+    let mut totals = VerifiedTotals::default();
     let mut commitments = BTreeSet::new();
-    let mut nullifiers = BTreeSet::new();
     for body in deliveries {
         ensure!(
             commitments.insert(body.output.note_commitment),
@@ -454,19 +514,27 @@ pub fn diagnose_recovery_depths(
             *head.get_or_insert(observed) == observed,
             "certified head changed during diagnostics"
         );
-        ensure!(
-            nullifiers.insert(recovered.nullifier),
-            "repeated local nullifier"
-        );
+        totals.add(recovered.nullifier, recovered.note.opening().amount)?;
         stats.certified_height = at.height;
         stats.record(recovered.path_depth, recovered.fits_uca32_input());
     }
-    Ok(stats)
+    Ok((stats, totals.atoms))
 }
 
 #[cfg(test)]
 mod tests {
     use super::validate_slots;
+
+    #[test]
+    fn viewing_totals_reject_replay_and_overflow_without_partial_addition() {
+        let mut totals = super::VerifiedTotals::default();
+        totals.add([1; 32], 49).unwrap();
+        assert!(totals.add([1; 32], 49).is_err());
+        assert!(totals.add([2; 32], u128::MAX).is_err());
+        totals.add([2; 32], 1).unwrap();
+        assert_eq!(totals.atoms, 50);
+        assert_eq!(totals.nullifiers.len(), 2);
+    }
 
     #[test]
     fn diagnostics_keep_full_depth_and_separate_geometry_counts() {
