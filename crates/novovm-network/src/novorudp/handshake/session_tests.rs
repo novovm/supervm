@@ -68,6 +68,8 @@ fn native_endpoint_first_contact_handles_clock_skew_and_jumps_without_os_sync() 
                 received = true;
             }
         }
+        let after = server.poll(0, Instant::now() + Duration::from_millis(50), 64)?;
+        assert_eq!(after.handshakes_sent, 0);
     }
     Ok(())
 }

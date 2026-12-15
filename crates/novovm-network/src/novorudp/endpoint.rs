@@ -276,7 +276,10 @@ impl NativeEndpoint {
             !self.traffic_started && self.configured.is_some() && self.recovery_authority.is_none(),
             "install recovery authority exactly once before traffic"
         );
-        let policy = self.configured.as_ref().context("configured peers missing")?;
+        let policy = self
+            .configured
+            .as_ref()
+            .context("configured peers missing")?;
         ensure!(
             policy.reconnect_v1 && !keys.is_empty(),
             "locator recovery requires configured reconnect peers"
@@ -294,7 +297,11 @@ impl NativeEndpoint {
         })
     }
 
-    fn current_recovery_locator(&self, peer: usize, wall_ms: u64) -> Option<NativeRecoveryLocatorV1> {
+    fn current_recovery_locator(
+        &self,
+        peer: usize,
+        wall_ms: u64,
+    ) -> Option<NativeRecoveryLocatorV1> {
         let key = self.peers.get(&peer)?.configured_key.as_deref()?;
         let (keys, authority) = self.recovery_authority.as_ref()?;
         if !keys.contains(key) {
@@ -309,7 +316,7 @@ impl NativeEndpoint {
             })
             && wall_ms < lease.expires_at_ms
             && NativeRoute::Udp(lease.address).validate().is_ok())
-            .then_some(lease)
+        .then_some(lease)
     }
 
     fn recovery_attempt_owner(&self, source: NativeRoute) -> Option<usize> {
@@ -1253,7 +1260,11 @@ impl NativeEndpoint {
         let mut result = NativePoll::default();
         // Refresh the outbound firewall mapping on the very same socket.
         // No response, peer allocation, liveness credit or application payload.
-        if self.return_paths.as_ref().is_some_and(|(_, _, until)| until.is_some_and(|end| now >= end)) {
+        if self
+            .return_paths
+            .as_ref()
+            .is_some_and(|(_, _, until)| until.is_some_and(|end| now >= end))
+        {
             self.return_paths = None;
         }
         if let Some((paths, due, _)) = &mut self.return_paths {
@@ -1351,10 +1362,19 @@ impl NativeEndpoint {
                         self.observe_udp_recovery(peer, event, now);
                     }
                 }
-                if self
-                    .receive_continuation(source, bytes, wall_ms, now, &mut result)
-                    .is_err()
-                {
+                let mut assembled = false;
+                if let Err(error) = self.receive_continuation(
+                    source,
+                    bytes,
+                    wall_ms,
+                    now,
+                    &mut result,
+                    &mut assembled,
+                ) {
+                    result
+                        .rejection_reasons
+                        .handshake
+                        .reject(&error, true, assembled);
                     if let Some(peer) = recovery_peer {
                         self.observe_udp_recovery(
                             peer,
@@ -1376,7 +1396,11 @@ impl NativeEndpoint {
                 if let Some(peer) = recovery_peer {
                     self.observe_udp_recovery(peer, UdpRecoveryEvent::HandshakeObserved, now);
                 }
-                if self.receive_handshake(source, bytes, wall_ms, now).is_err() {
+                if let Err(error) = self.receive_handshake(source, bytes, wall_ms, now) {
+                    result
+                        .rejection_reasons
+                        .handshake
+                        .reject(&error, false, false);
                     if let Some(peer) = recovery_peer {
                         self.observe_udp_recovery(peer, UdpRecoveryEvent::HandshakeRejected, now);
                     }
@@ -1416,6 +1440,9 @@ impl NativeEndpoint {
                             .as_ref()
                             .is_none_or(|streams| streams.contains(&frame.stream_id)) =>
                     {
+                        if let Some(handshake) = peer.handshake.as_mut() {
+                            handshake.confirm_peer_data(session.session_id());
+                        }
                         peer.last_authenticated = now;
                         result.frames.push(NativeReceivedFrame {
                             peer: index,
@@ -1539,7 +1566,9 @@ impl NativeEndpoint {
                 {
                     return true;
                 }
-                if let Some((_, reply)) = crate::endpoint_observation::observation_reply_v2(self, frame) {
+                if let Some((_, reply)) =
+                    crate::endpoint_observation::observation_reply_v2(self, frame)
+                {
                     // Only authenticated configured peers use this lane. The
                     // existing wire budget remains in force.
                     let _ = self.try_send(frame.peer(), &reply);
@@ -1557,8 +1586,14 @@ impl NativeEndpoint {
                 // A shared stream may carry business frames. Adding the probe
                 // stream to client admission must not grant it for other data.
                 if !crate::endpoint_observation::is_observation(frame.frame()) {
-                    return self.open.as_ref().is_some_and(|open| !open.observer_only_stream)
-                        || self.peers.get(&frame.peer).is_some_and(|p| p.configured_key.is_some());
+                    return self
+                        .open
+                        .as_ref()
+                        .is_some_and(|open| !open.observer_only_stream)
+                        || self
+                            .peers
+                            .get(&frame.peer)
+                            .is_some_and(|p| p.configured_key.is_some());
                 }
                 if remaining > 0 {
                     if let Some((_, reply)) =
@@ -1583,6 +1618,7 @@ impl NativeEndpoint {
         wall_ms: u64,
         now: Instant,
         result: &mut NativePoll,
+        assembled: &mut bool,
     ) -> Result<()> {
         let NativeRoute::Udp(address) = source else {
             anyhow::bail!("bound carriers must use their original Finished handshake");
@@ -1643,7 +1679,7 @@ impl NativeEndpoint {
                         })
                     })
                     .or_else(|| self.recovery_attempt_owner(source))
-                    .context("unsolicited continuation source")?;
+                    .context(crate::novorudp::diagnostics::HandshakeFailure::UnknownSource)?;
                 let peer = self.peers.get_mut(&index).context("unknown native peer")?;
                 if let Some(pending) = peer.reconnect.as_mut() {
                     if pending
@@ -1656,11 +1692,12 @@ impl NativeEndpoint {
                 }
                 peer.handshake
                     .as_mut()
-                    .context("no outgoing native handshake")?
+                    .context(crate::novorudp::diagnostics::HandshakeFailure::MissingAttempt)?
                     .receive_continuation_challenge(source, wire, now)?;
                 result.handshake_challenge_received = true;
             }
             ContinuationReceived::Complete(transcript) => {
+                *assembled = true;
                 // A valid cookie and digest do NOT authenticate a peer. Keep
                 // the same admission/replay/reconnect and signed expiry checks.
                 let recovery_peer = self.recovery_peer_for_source(source);
@@ -1839,10 +1876,10 @@ impl NativeEndpoint {
     }
 }
 
+mod configured_observation;
 #[cfg(test)]
 mod multiplex_tests;
 pub(crate) mod observer_refresh;
-mod configured_observation;
 pub use configured_observation::{ConfiguredUdpObservationsV1, ObservedUdpAddressV1};
 mod reconnect;
 #[cfg(test)]

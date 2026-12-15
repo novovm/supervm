@@ -38,6 +38,7 @@ pub struct NativeHandshake {
     pending_finished: Option<finished::Pending>,
     cached_finished: Option<Vec<u8>>,
     ready: bool,
+    awaiting_peer_data: Option<[u8; 16]>,
     session: Option<NativeUdpSession>,
 }
 
@@ -116,6 +117,7 @@ impl NativeHandshake {
             pending_finished: None,
             cached_finished: None,
             ready: false,
+            awaiting_peer_data: None,
             session: None,
         })
     }
@@ -224,7 +226,7 @@ impl NativeHandshake {
     ) -> Result<()> {
         ensure!(
             source == self.remote && now < self.deadline,
-            "unexpected/expired continuation challenge"
+            crate::novorudp::diagnostics::HandshakeFailure::ChallengeSourceOrExpiry
         );
         let newly_accepted = match self
             .continuation
@@ -423,9 +425,20 @@ impl NativeHandshake {
             self.ready = true;
             if self.is_initiator {
                 self.outgoing = None;
+            } else {
+                self.awaiting_peer_data = self.session.as_ref().map(NativeUdpSession::session_id);
             }
         }
         Ok(())
+    }
+    // The peer could only send an authenticated application frame after
+    // receiving our Finished. Keep the transcript and replay state intact.
+    pub(super) fn confirm_peer_data(&mut self, session: [u8; 16]) {
+        if self.awaiting_peer_data == Some(session) {
+            self.awaiting_peer_data = None;
+            // Keep the wire for delayed challenge correlation until its original expiry.
+            self.next_send = self.deadline;
+        }
     }
     pub fn take_session(&mut self) -> Option<NativeUdpSession> {
         self.session.take()

@@ -71,7 +71,7 @@ impl Counts {
                 link[format!("{reason:?}")] = json!(count);
             }
         }
-        json!({"total":total,"link_total":self.link_total,"link":link,"lifecycle":lifecycle,
+        json!({"total":total,"link_total":self.link_total,"link":link,"handshake_detail":self.transport.handshake,"lifecycle":lifecycle,
 "balanced":self.link_total==self.transport.total() && local.saturating_add(self.link_total)==total})
     }
 }

@@ -180,8 +180,15 @@ impl NativeEndpoint {
             return Ok(());
         }
         if let Some(index) = self.recovery_attempt_owner(source) {
-            if let Some(handshake) = self.peers.get_mut(&index).and_then(|peer| peer.handshake.as_mut()) {
-                if handshake.receive_route(source, wire, wall_ms, now, &mut self.replay).is_ok() {
+            if let Some(handshake) = self
+                .peers
+                .get_mut(&index)
+                .and_then(|peer| peer.handshake.as_mut())
+            {
+                if handshake
+                    .receive_route(source, wire, wall_ms, now, &mut self.replay)
+                    .is_ok()
+                {
                     return Ok(());
                 }
             }
@@ -218,14 +225,22 @@ impl NativeEndpoint {
         {
             use crate::product_overlay::handshake_wire::{decode, HandshakeMessage};
             if let HandshakeMessage::Offer(offer) = decode(wire)? {
-                if let Some(index) = self.peers.iter().find_map(|(&index, peer)| {
-                    (peer.configured_key.as_deref()
-                        == Some(offer.initiator_identity_public_key.as_slice()))
-                    .then_some(index)
-                }).filter(|&index| {
-                    self.requires_recovery_locator(index)
-                        || self.configured.as_ref().is_some_and(|p| p.route_learning_v1)
-                }) {
+                if let Some(index) = self
+                    .peers
+                    .iter()
+                    .find_map(|(&index, peer)| {
+                        (peer.configured_key.as_deref()
+                            == Some(offer.initiator_identity_public_key.as_slice()))
+                        .then_some(index)
+                    })
+                    .filter(|&index| {
+                        self.requires_recovery_locator(index)
+                            || self
+                                .configured
+                                .as_ref()
+                                .is_some_and(|p| p.route_learning_v1)
+                    })
+                {
                     // A NAT-only initiator may be either side of the key-order
                     // election. Its unknown source cannot receive our original
                     // configured offer; authenticate its responder flight instead.
@@ -248,12 +263,12 @@ impl NativeEndpoint {
     ) -> Result<()> {
         use crate::product_overlay::handshake_wire::{decode, HandshakeMessage};
         let HandshakeMessage::Offer(offer) = decode(wire)? else {
-            anyhow::bail!("no matching configured handshake response")
+            anyhow::bail!(crate::novorudp::diagnostics::HandshakeFailure::ResponseUnmatched)
         };
         let peer = &self.peers[&index];
         ensure!(
             peer.configured_key.as_deref() == Some(offer.initiator_identity_public_key.as_slice()),
-            "configured reconnect identity mismatch"
+            crate::novorudp::diagnostics::HandshakeFailure::IdentityMismatch
         );
         if peer.session.is_some() {
             return self.prepare_reconnect(index, source, wire, wall_ms, now);
@@ -299,13 +314,18 @@ impl NativeEndpoint {
         let recovery_locator = if self.requires_recovery_locator(index)
             && (peer.session.is_some() || self.sources.get(&source) != Some(&index))
         {
-            Some(self.current_recovery_locator(index, wall_ms)
-                .filter(|lease| NativeRoute::Udp(lease.address) == source)
-                .context("reconnect source has no current recovery locator")?)
+            Some(
+                self.current_recovery_locator(index, wall_ms)
+                    .filter(|lease| NativeRoute::Udp(lease.address) == source)
+                    .context("reconnect source has no current recovery locator")?,
+            )
         } else {
             None
         };
-        ensure!(!peer.observation_only, "observation peer cannot accept inbound work");
+        ensure!(
+            !peer.observation_only,
+            "observation peer cannot accept inbound work"
+        );
         let (identity, budget) = if peer.configured_key.is_some() {
             let policy = self
                 .configured
@@ -354,21 +374,21 @@ impl NativeEndpoint {
         }
         ensure!(
             !self.reconnect_source_in_use(source),
-            "source has a pending handshake"
+            crate::novorudp::diagnostics::HandshakeFailure::Pending
         );
         let HandshakeMessage::Offer(offer) = decode(wire)? else {
             anyhow::bail!("client must initiate")
         };
         ensure!(
             Some(offer.session_id) != self.session_id(index),
-            "reconnect reused a session"
+            crate::novorudp::diagnostics::HandshakeFailure::Reused
         );
         ensure!(
             self.peers[&index]
                 .configured_key
                 .as_deref()
                 .is_none_or(|key| { key == offer.initiator_identity_public_key.as_slice() }),
-            "configured reconnect identity mismatch"
+            crate::novorudp::diagnostics::HandshakeFailure::IdentityMismatch
         );
         ensure!(
             peer_id_from_mldsa65_public_key_v1(&offer.initiator_identity_public_key)
@@ -434,9 +454,10 @@ impl NativeEndpoint {
             return None;
         }
         let pending = self.peers.get(&index)?.reconnect.as_ref()?;
-        if pending.recovery_locator.is_some_and(|lease| {
-            self.current_recovery_locator(index, wall_ms) != Some(lease)
-        }) {
+        if pending
+            .recovery_locator
+            .is_some_and(|lease| self.current_recovery_locator(index, wall_ms) != Some(lease))
+        {
             self.peers.get_mut(&index)?.reconnect = None;
             return None;
         }
@@ -469,6 +490,7 @@ impl NativeEndpoint {
         let previous = peer.session.as_ref().map(NativeUdpSession::session_id);
         let session = pending.session.take()?;
         let current = session.session_id();
+        pending.handshake.confirm_peer_data(current);
         peer.last_authenticated = now;
         peer.session = Some(session);
         if let Some(previous) = peer.handshake.as_mut() {

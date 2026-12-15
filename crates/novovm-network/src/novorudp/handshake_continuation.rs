@@ -138,7 +138,7 @@ impl Sender {
         let packet = Packet::parse(wire)?;
         ensure!(
             packet.tag == CHALLENGE && packet.commitment == self.commitment,
-            "unsolicited handshake challenge"
+            crate::novorudp::diagnostics::HandshakeFailure::ChallengeMismatch
         );
         // Only an Init actually accepted by IO unlocks this state. Duplicate
         // challenges cannot rewind a flight or skip its owner's retry timer.
@@ -276,7 +276,7 @@ impl Receiver {
                 let expiry = if let Some(old) = self.pending.get(&flight) {
                     ensure!(
                         old.commitment == packet.commitment,
-                        "source already has a different handshake flight"
+                        crate::novorudp::diagnostics::HandshakeFailure::FlightConflict
                     );
                     old.expiry
                 } else {
@@ -292,7 +292,7 @@ impl Receiver {
                             } else {
                                 1
                             },
-                        "source handshake flight budget full"
+                        crate::novorudp::diagnostics::HandshakeFailure::FlightLimit
                     );
                     ticks
                         .checked_add(LIFETIME.as_millis() as u64)
@@ -313,11 +313,13 @@ impl Receiver {
             PART => {
                 ensure!(
                     ticks < packet.expiry && packet.expiry - ticks <= LIFETIME.as_millis() as u64,
-                    "handshake cookie expired"
+                    crate::novorudp::diagnostics::HandshakeFailure::ExpiredCookie
                 );
                 self.mac(source, &packet.commitment, packet.expiry)
                     .verify_slice(&packet.cookie)
-                    .map_err(|_| anyhow::anyhow!("invalid handshake cookie"))?;
+                    .map_err(|_| {
+                        anyhow::anyhow!(crate::novorudp::diagnostics::HandshakeFailure::WrongCookie)
+                    })?;
                 if self.completed.iter().any(|(address, commitment, expiry)| {
                     *address == source
                         && *commitment == packet.commitment
@@ -328,7 +330,7 @@ impl Receiver {
                 if let Some(old) = self.pending.get(&flight) {
                     ensure!(
                         old.commitment == packet.commitment && old.expiry == packet.expiry,
-                        "source already has a different handshake flight"
+                        crate::novorudp::diagnostics::HandshakeFailure::FlightConflict
                     );
                 } else {
                     let source_pending = self
@@ -343,7 +345,7 @@ impl Receiver {
                             } else {
                                 1
                             },
-                        "source handshake flight budget full"
+                        crate::novorudp::diagnostics::HandshakeFailure::FlightLimit
                     );
                     if self.reserved.contains(&source) {
                         ensure!(
@@ -363,7 +365,7 @@ impl Receiver {
                             .count();
                         ensure!(
                             anonymous_pending < MAX_ASSEMBLIES,
-                            "handshake continuation slots full"
+                            crate::novorudp::diagnostics::HandshakeFailure::AssemblyLimit
                         );
                         // Reserve the eventual tombstone too; never evict a
                         // still-valid cookie's record. Anonymous demand cannot

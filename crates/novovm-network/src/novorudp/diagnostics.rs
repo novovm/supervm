@@ -337,7 +337,117 @@ pub enum NativeRejectReasonV1 {
     ObjectFragment,
 }
 #[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct HandshakeRejectCounts {
+    pub expired_cookie: u64,
+    pub wrong_cookie: u64,
+    pub flight_conflict: u64,
+    pub flight_limit: u64,
+    pub assembly_limit: u64,
+    pub challenge_mismatch: u64,
+    pub challenge_source_or_expiry: u64,
+    pub response_unmatched: u64,
+    pub identity_mismatch: u64,
+    pub pending: u64,
+    pub reused: u64,
+    pub missing_attempt: u64,
+    pub unknown_source: u64,
+    pub first_static_context: Option<&'static str>,
+    pub direct_other: u64,
+    pub assembled_other: u64,
+    pub continuation_other: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum HandshakeFailure {
+    #[error("handshake cookie expired")]
+    ExpiredCookie,
+    #[error("invalid handshake cookie")]
+    WrongCookie,
+    #[error("source already has a different handshake flight")]
+    FlightConflict,
+    #[error("source handshake flight budget full")]
+    FlightLimit,
+    #[error("handshake continuation slots full")]
+    AssemblyLimit,
+    #[error("unsolicited handshake challenge")]
+    ChallengeMismatch,
+    #[error("unexpected/expired continuation challenge")]
+    ChallengeSourceOrExpiry,
+    #[error("no matching configured handshake response")]
+    ResponseUnmatched,
+    #[error("configured reconnect identity mismatch")]
+    IdentityMismatch,
+    #[error("source has a pending handshake")]
+    Pending,
+    #[error("reconnect reused a session")]
+    Reused,
+    #[error("no outgoing native handshake")]
+    MissingAttempt,
+    #[error("unsolicited continuation source")]
+    UnknownSource,
+}
+impl HandshakeRejectCounts {
+    fn merge(&mut self, other: Self) {
+        self.expired_cookie = self.expired_cookie.saturating_add(other.expired_cookie);
+        self.wrong_cookie = self.wrong_cookie.saturating_add(other.wrong_cookie);
+        self.flight_conflict = self.flight_conflict.saturating_add(other.flight_conflict);
+        self.flight_limit = self.flight_limit.saturating_add(other.flight_limit);
+        self.assembly_limit = self.assembly_limit.saturating_add(other.assembly_limit);
+        self.challenge_mismatch = self
+            .challenge_mismatch
+            .saturating_add(other.challenge_mismatch);
+        self.challenge_source_or_expiry = self
+            .challenge_source_or_expiry
+            .saturating_add(other.challenge_source_or_expiry);
+        self.response_unmatched = self
+            .response_unmatched
+            .saturating_add(other.response_unmatched);
+        self.identity_mismatch = self
+            .identity_mismatch
+            .saturating_add(other.identity_mismatch);
+        self.pending = self.pending.saturating_add(other.pending);
+        self.reused = self.reused.saturating_add(other.reused);
+        self.missing_attempt = self.missing_attempt.saturating_add(other.missing_attempt);
+        self.unknown_source = self.unknown_source.saturating_add(other.unknown_source);
+        self.first_static_context = self.first_static_context.or(other.first_static_context);
+        self.direct_other = self.direct_other.saturating_add(other.direct_other);
+        self.assembled_other = self.assembled_other.saturating_add(other.assembled_other);
+        self.continuation_other = self
+            .continuation_other
+            .saturating_add(other.continuation_other);
+    }
+
+    pub(super) fn reject(&mut self, error: &anyhow::Error, continuation: bool, assembled: bool) {
+        // Never retain a remote string, address, identity or formatted packet.
+        if self.first_static_context.is_none() {
+            self.first_static_context = error.downcast_ref::<&'static str>().copied();
+        }
+        let count = match error.downcast_ref::<HandshakeFailure>() {
+            Some(HandshakeFailure::ExpiredCookie) => &mut self.expired_cookie,
+            Some(HandshakeFailure::WrongCookie) => &mut self.wrong_cookie,
+            Some(HandshakeFailure::FlightConflict) => &mut self.flight_conflict,
+            Some(HandshakeFailure::FlightLimit) => &mut self.flight_limit,
+            Some(HandshakeFailure::AssemblyLimit) => &mut self.assembly_limit,
+            Some(HandshakeFailure::ChallengeMismatch) => &mut self.challenge_mismatch,
+            Some(HandshakeFailure::ChallengeSourceOrExpiry) => &mut self.challenge_source_or_expiry,
+            Some(HandshakeFailure::ResponseUnmatched) => &mut self.response_unmatched,
+            Some(HandshakeFailure::IdentityMismatch) => &mut self.identity_mismatch,
+            Some(HandshakeFailure::Pending) => &mut self.pending,
+            Some(HandshakeFailure::Reused) => &mut self.reused,
+            Some(HandshakeFailure::MissingAttempt) => &mut self.missing_attempt,
+            Some(HandshakeFailure::UnknownSource) => &mut self.unknown_source,
+            None if assembled => &mut self.assembled_other,
+            None if continuation => &mut self.continuation_other,
+            None => &mut self.direct_other,
+        };
+        *count = count.saturating_add(1);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct NativeRejectCountsV1 {
+    /// Subset of counts[Handshake], excluded from total().
+    pub handshake: HandshakeRejectCounts,
     pub counts: [u64; 16],
 }
 impl NativeRejectCountsV1 {
@@ -349,6 +459,7 @@ impl NativeRejectCountsV1 {
         self.counts.iter().fold(0u64, |a, b| a.saturating_add(*b))
     }
     pub fn merge(&mut self, other: Self) {
+        self.handshake.merge(other.handshake);
         for (a, b) in self.counts.iter_mut().zip(other.counts) {
             *a = a.saturating_add(b);
         }
@@ -1381,6 +1492,7 @@ mod tests {
     fn rejection_counts_saturate_and_do_not_change_category_order() {
         let mut counts = NativeRejectCountsV1 {
             counts: [u64::MAX; 16],
+            ..Default::default()
         };
         counts.record(NativeRejectReasonV1::ObjectAck);
         counts.merge(counts);

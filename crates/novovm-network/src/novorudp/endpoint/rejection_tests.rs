@@ -189,10 +189,16 @@ fn pre_session_and_handshake_rejections_do_not_claim_authentication() -> Result<
         poll_one(&mut b, b"not-a-session", source)?,
         NativeRejectReasonV1::NoSession,
     );
-    rejected(
-        poll_one(&mut b, b"NVHSHK02-invalid", source)?,
-        NativeRejectReasonV1::Handshake,
-    );
+    let direct = poll_one(&mut b, b"NVHSHK02-invalid", source)?;
+    assert_eq!(direct.rejection_reasons.handshake.direct_other, 1);
+    let part = poll_one(&mut b, b"NVHCONT1", source)?;
+    assert_eq!(part.rejection_reasons.handshake.continuation_other, 1);
+    let mut aggregate = direct.rejection_reasons;
+    aggregate.merge(part.rejection_reasons);
+    assert_eq!(aggregate.total(), 2);
+    assert_eq!(aggregate.handshake.continuation_other, 1);
+    rejected(direct, NativeRejectReasonV1::Handshake);
+    rejected(part, NativeRejectReasonV1::Handshake);
     assert!(b.session_id(0).is_none());
     Ok(())
 }
