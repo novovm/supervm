@@ -3,6 +3,7 @@ mod mobile;
 mod offline_k13;
 mod private_payment;
 mod private_recovery;
+pub mod enrollment_reward;
 
 pub use private_payment::{
     prove_local_private_payment, LocalPrivateNovWitness, PrivateNovPaymentApproval,

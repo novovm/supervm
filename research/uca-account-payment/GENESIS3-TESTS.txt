@@ -1185,3 +1185,8 @@ frame SHA256 99B7F8542B53862F862CC3514E467475A7FB2C5565258467F1B27CDA951E2655
 proof SHA256 C3E42E5C1E1FBEA72E748EC4132FA96157D296DD00C820AD3FE26637A384EA2C
 python -B research/uca-account-payment/verify_reward_pair.py <dll> <dll_sha256> <frame> F9D90690D0B48D9E7304167D820141AD89CFDB0D138F9F7DDB91FEAB55F47A44 1
 Fresh process accepted original and rejected same-length frame byte 783 XOR 1. Rust rejected altered parent, amounts, recipient binding, epoch, swapped slots, wrong suite, truncation and stale count. No HPKE correctness, finalized authorization, issuance or payment approval.
+
+2026-12-16 H2 sender-only generation. Same AOEM b9e1f584 qualification DLL and filters as 5fc9a140.
+27 passed, 0 failed, 1997 filtered (44.34s). H2 27968 B, NVRWD001 28651 B, prove 3.6883644s verify 1.8714507s including initialization.
+proof SHA256 DB95D384CD4F4F32B9BF576BF16DE1D6752EEEABDE0FA19039C3863975921E49
+Wallet prepares both HPKE notes and local witness from two signed public credentials. Treasury credential prepared before H0. Rejected damaged signature, applicant credential substituted for treasury, inactive and changed epoch. Holder recovery performed separately after proof. One test harness owns keys for setup and recovery. No physical disconnection, live rotation, HPKE correctness proof or four-node H2 finality claimed.

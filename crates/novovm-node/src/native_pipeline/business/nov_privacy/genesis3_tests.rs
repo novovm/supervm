@@ -132,6 +132,11 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
             amount,
         )
     };
+    // Provision once before H0. H2 only receives this public credential.
+    let treasury_claim = viewing_claim(1)?;
+    let treasury_ref = spend_key_ref_v1(&treasury.public_key)?;
+    let treasury_public = treasury.public_key.clone();
+    let treasury_signature = sign(&treasury, &treasury_claim.signing_bytes()?, NOV_VIEWING_KEY_CONTEXT_V2)?;
     let notes = [
         prepare(0, &wallet, GENESIS_ALLOCATION_ATOMS)?,
         prepare(1, &treasury, GENESIS_ALLOCATION_ATOMS)?,
@@ -574,24 +579,50 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         };
         let signature = sign(&asset, &claim.signing_bytes()?, NOV_VIEWING_KEY_CONTEXT_V2)?;
         let cost = enrollment_amounts(0, EnrollmentFeeSource::Reward)?;
-        let recipient = prepare_private_note(
-            &s,
-            &ExpectedNovRecipientAuthority {
-                chain_id: chain,
-                genesis: &pin,
-                account: &account,
-                active: true,
-                authorization_epoch: 1,
-                management_key_ref: binding.receiving_key_ref,
-            },
-            &SignedNovViewingKey {
-                claim: &claim,
-                controller_public_key: &asset.public_key,
-                signature: &signature,
-            },
-            cost.recipient_atoms,
-        )?;
-        let fee = prepare(1, &treasury, cost.treasury_atoms)?;
+        use novovm_protocol::native_economics::reward::{Delivery, RewardContext};
+        use novovm_wallet::enrollment_reward::PreparedEnrollmentReward;
+        let origin = UcaOriginV1 { height: 2, index: 3 };
+        let previous = b.root;
+        let mut ctx = RewardContext {
+            chain, genesis: pin, position: origin, parent: previous, prior_count: 0, treasury: owners[1],
+        };
+        let user_authority = ExpectedNovRecipientAuthority {
+            chain_id: chain, genesis: &pin, account: &account, active: true,
+            authorization_epoch: 1, management_key_ref: binding.receiving_key_ref,
+        };
+        let vault_authority = ExpectedNovRecipientAuthority {
+            chain_id: chain, genesis: &pin, account: &owners[1], active: true,
+            authorization_epoch: 1, management_key_ref: treasury_ref,
+        };
+        let applicant = SignedNovViewingKey {
+            claim: &claim, controller_public_key: &asset.public_key, signature: &signature,
+        };
+        let vault = SignedNovViewingKey {
+            claim: &treasury_claim, controller_public_key: &treasury_public, signature: &treasury_signature,
+        };
+        let build = |authority: &ExpectedNovRecipientAuthority<'_>, cert: &SignedNovViewingKey<'_>| {
+            PreparedEnrollmentReward::prepare(&s, &ctx, &request,
+                [(&user_authority, &applicant), (authority, cert)])
+        };
+        let mut invalid = treasury_signature.clone();
+        invalid[0] ^= 1;
+        assert!(build(&vault_authority, &SignedNovViewingKey { signature: &invalid, ..vault }).is_err());
+        assert!(build(&vault_authority, &applicant).is_err());
+        assert!(build(&ExpectedNovRecipientAuthority { active: false, ..vault_authority }, &vault).is_err());
+        assert!(build(&ExpectedNovRecipientAuthority { authorization_epoch: 2, ..vault_authority }, &vault).is_err());
+        let prepared = build(&vault_authority, &vault)?;
+        #[cfg(feature = "genesis-pair-qualification")]
+        let generated = if prove_pair {
+            let mut proof = [0u8; 27968];
+            let start = std::time::Instant::now();
+            prepared.with_local_witness(|public, epoch, secret| -> Result<()> {
+                ensure!(aoem_bindings::genesis_pair::Qualification::load()?.prove_reward(
+                    public, epoch, secret, &mut proof)?, "H2 proving failed");
+                Ok(())
+            })?;
+            Some((proof, start.elapsed()))
+        } else { None };
+        let [recipient, fee] = prepared.into_notes();
         let checked_pair = |payment: &novovm_wallet::PreparedPrivateNote, fee_note: &novovm_wallet::PreparedPrivateNote| -> Result<_> {
             let check = |n: &novovm_wallet::PreparedPrivateNote| {
                 LocallyOpenedIssue::check(
@@ -606,21 +637,11 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
             };
             Ok([check(payment)?, check(fee_note)?])
         };
-        let origin = UcaOriginV1 {
-            height: 2,
-            index: 3,
-        };
-        let previous = b.root;
         {
-            use novovm_protocol::native_economics::reward::{Delivery, RewardContext};
-            let treasury_claim = viewing_claim(1)?;
             let slots = || [
                 Delivery { claim: &claim, output: &recipient.output, ciphertext: &recipient.recovery_ciphertext },
                 Delivery { claim: &treasury_claim, output: &fee.output, ciphertext: &fee.recovery_ciphertext },
             ];
-            let mut ctx = RewardContext {
-                chain, genesis: pin, position: origin, parent: previous, prior_count: 0, treasury: owners[1],
-            };
             let statement = ctx.statement(&request, slots())?;
             assert_eq!(statement.public_inputs().len(), 647);
             #[cfg(feature = "genesis-pair-qualification")]
@@ -629,26 +650,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                 let suite: [u8; 32] = Sha256::digest(b"NOV-H2-pair-v1/qualification/k13").into();
                 let epoch = treasury_claim.authorization_epoch;
                 let public: &[u8; 647] = statement.public_inputs().try_into()?;
-                let mut secret = zeroize::Zeroizing::new([0u8; 256]);
-                for (index, (note, owner, viewing, credential, controller)) in [
-                    (&recipient, &account, &view, &claim, &asset),
-                    (&fee, &owners[1], &views[1], &treasury_claim, &treasury),
-                ].into_iter().enumerate() {
-                    let message = credential.signing_bytes()?;
-                    let sig = sign(controller, &message, NOV_VIEWING_KEY_CONTEXT_V2)?;
-                    s.verify(&controller.public_key, &message, NOV_VIEWING_KEY_CONTEXT_V2, &sig)?;
-                    let opened = recover_private_note(chain, &pin, owner, viewing, &note.output, &note.recovery_ciphertext)?;
-                    let part = &mut secret[index * 128..(index + 1) * 128];
-                    part[..32].copy_from_slice(owner.as_bytes());
-                    part[32..64].copy_from_slice(&credential.viewing_public_key);
-                    part[64..96].copy_from_slice(&opened.nullifier_key_commitment);
-                    part[96..].copy_from_slice(&opened.blinding);
-                }
-                let mut proof = [0u8; 27968];
-                let start = std::time::Instant::now();
-                ensure!(Qualification::load()?.prove_reward(public, epoch, &secret, &mut proof)?, "H2 proving failed");
-                let elapsed = start.elapsed();
-                drop(secret);
+                let (proof, elapsed) = generated.context("missing sender proof")?;
                 let wire = statement.frame(suite, &proof)?;
                 let rebuilt = ctx.statement(&request, slots())?;
                 let width = proof.len() as u32;
