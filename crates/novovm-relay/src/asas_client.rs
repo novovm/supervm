@@ -757,7 +757,9 @@ impl ClientOwnerV1<'static> {
             route,
             native_probe_budget(config.carrier_fallback),
             None,
-            true,
+            direct_hint_path(config, identity.public_key())
+                .and_then(|path| preferred_direct_hint(&path))
+                .is_none_or(|last| last.ip() == route.ip()),
         )
         .await
         {
@@ -804,8 +806,8 @@ impl ClientOwnerV1<'static> {
         {
             #[cfg(all(windows, feature = "iroh-transport"))]
             let source = if bind.ip().is_unspecified() {
-                // Stable source on cached reconnect. A freshly discovered endpoint
-                // still gets the OS privacy source if the cached attempt was silent.
+                // On a changed destination keep the source learned by the remote
+                // listener. Rotate only after silence from the same destination.
                 novovm_network::endpoint_observation::native_ipv6_source_preference(
                     address, temporary_first,
                 ).unwrap_or(bind.ip())
@@ -1079,13 +1081,19 @@ impl<'a> ClientOwnerV1<'a> {
             if let Some(route) = recovery {
                 let NativeRecovery { config: cfg, identity: key, address: addr, .. } = route;
                 if let (Some(uca), Some(login)) = (&cfg.uca, expected) {
-                    let mut wait = novovm_network::native_application::PULSE_INTERVAL;
+                    // A busy matching port can force an ephemeral socket. Rebind quickly
+                    // on silence, but never abandon a challenged handshake early.
+                    let pulse = novovm_network::native_application::PULSE_INTERVAL;
+                    let mut wait = pulse / 4;
+                    let started = Instant::now();
                     loop {
                         tokio::time::sleep(wait).await;
                         if !route.current()? { break; }
-                        match ClientOwnerV1::connect_native_transport(cfg, key.clone(), addr, Duration::from_secs(10)).await {
+                        match ClientOwnerV1::connect_native_transport(cfg, key.clone(), addr, pulse).await {
                             Err(e) if e.is::<NativePathUnavailable>() => {
-                                wait = (wait * 2).min(Duration::from_secs(60));
+                                if started.elapsed() >= pulse * 4 {
+                                    wait = (wait * 2).min(Duration::from_secs(60));
+                                }
                                 continue;
                             }
                             Err(e) => return Err(e),
