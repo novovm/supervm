@@ -441,7 +441,36 @@ fn run_first_paid_enrollment(
         submit(nodes, &mut clients[1], &raw)?;
     }
     submit(nodes, &mut clients[0], &raw)?;
+    // Transport success does not imply admission. Query the exact signed
+    // request, not the global pending count (other registrations may race).
+    let deadline = Instant::now() + TIMEOUT;
+    let mut received = false;
+    let mut verified = false;
+    let finalized_hash = loop {
+        ensure!(Instant::now() < deadline,
+            "H2 registration stalled before finality (received={received}, verified={verified})");
+        let Answer::UcaRegistration(status) = query(
+            nodes, &mut clients[0], client::uca_registration_status_query(&raw)?,
+        )? else {
+            anyhow::bail!("H2 registration status unavailable");
+        };
+        match status {
+            RegistrationStatusV1::NotRecent => {}
+            RegistrationStatusV1::Received => received = true,
+            RegistrationStatusV1::Verified => verified = true,
+            RegistrationStatusV1::Finalized { height, block_hash } => {
+                ensure!(height == 2, "unexpected reward enrollment height");
+                break block_hash;
+            }
+            failure => {
+                ensure!(nodes.iter().all(|n| n.node.controller.parent().height == 1),
+                    "H2 head changed despite registration rejection");
+                anyhow::bail!("H2 registration rejected before publication ({failure:?}, verified={verified})");
+            }
+        }
+    };
     let paid_heads = heads(nodes, clients, 2, 0)?;
+    assert_eq!(paid_heads[0].block_hash, finalized_hash);
     assert!(paid_heads.iter().all(|head| head == &paid_heads[0]));
     let state = authority_proof::read_certified_state(
         nodes,

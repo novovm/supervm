@@ -61,6 +61,13 @@ pub mod control;
 #[path = "genesis_pair_public.rs"]
 pub mod public_pair;
 
+/// Holder-side inputs only. Never encode the openings into registration RPC.
+pub struct OpenedEnrollmentReward<'a> {
+    pub outputs: [LocallyOpenedIssue; 2],
+    pub claim: &'a NovViewingKeyClaimV2,
+    pub signature: &'a [u8],
+}
+
 pub struct AllocationReview {
     initial: [novovm_protocol::private_nov::PrivateNovOutputV1; 2],
     reviewed: BTreeSet<NodeHash>,
@@ -401,9 +408,9 @@ impl AllocationReview {
         raw: &[u8],
         pair: Option<[LocallyOpenedIssue; 2]>,
     ) -> Result<Preview> {
-        ensure!(height == 1, "nonfounder requires actual enrollment position");
+        ensure!(height == 1 && pair.is_none(), "H1 binds without new issuance");
         self.review_enrollment_at(runtime, parent, novovm_protocol::native_economics::FOUNDER_UCA_ORIGIN,
-            timestamp_unix_ms, raw, pair)
+            timestamp_unix_ms, raw, None)
     }
 
     pub fn review_enrollment_at(
@@ -413,7 +420,7 @@ impl AllocationReview {
         origin: novovm_protocol::uca_number::UcaOriginV1,
         timestamp_unix_ms: u64,
         raw: &[u8],
-        pair: Option<[LocallyOpenedIssue; 2]>,
+        pair: Option<OpenedEnrollmentReward<'_>>,
     ) -> Result<Preview> {
         let height = origin.height;
         ensure!(
@@ -432,6 +439,24 @@ impl AllocationReview {
             self.domain.signing_domain,
             height,
         )?;
+        if let Some(reward) = &pair {
+            let claim = reward.claim;
+            ensure!(
+                height > 1
+                    && claim.chain_id == self.domain.chain
+                    && claim.genesis == self.domain.signing_domain
+                    && claim.authorization_epoch == 1
+                    && claim.account == signed_binding.receiving_account()?
+                    && claim.nullifier_key_commitment == reward.outputs[0].nullifier_key_commitment,
+                "wrong initial reward viewing credential"
+            );
+            runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?.verify(
+                &signed.receiving_public_key,
+                &claim.signing_bytes()?,
+                NOV_VIEWING_KEY_CONTEXT_V2,
+                reward.signature,
+            )?;
+        }
         let paid = PaidEnrollment::verify(runtime, signed, &first, signed_binding)?;
         let intent = first.intent();
         let id = &intent.registration;
@@ -476,7 +501,7 @@ impl AllocationReview {
                     && !self.asset_keys.contains(&signed_binding.receiving_key_ref),
                 "receiving key already registered"
             );
-            let outputs = pair.ok_or_else(|| anyhow::anyhow!("missing reward outputs"))?;
+            let outputs = pair.ok_or_else(|| anyhow::anyhow!("missing reward outputs"))?.outputs;
             let amounts = self.domain.next_reward_amounts(&self.nodes, parent)?;
             let outputs = check_allocation(&self.domain, outputs, binding, amounts)?;
             Issue::Reward {

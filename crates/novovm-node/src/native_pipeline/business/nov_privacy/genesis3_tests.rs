@@ -546,7 +546,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         .is_err());
     // Check the complete reward transition on the second verified prefix.
     // No note opening or private key leaves the holder.
-    let (reward_keys, reward_user, reward_device, reward_request) = {
+    let (reward_keys, reward_user, reward_device, reward_request, reward_notes, reward_view) = {
         use crate::native_pipeline::business::{
             uca_identity::IdentityAccessV1,
             uca_number::{identity_origin_key, origin_identity_key},
@@ -592,7 +592,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
             cost.recipient_atoms,
         )?;
         let fee = prepare(1, &treasury, cost.treasury_atoms)?;
-        let pair = || -> Result<_> {
+        let checked_pair = |payment: &novovm_wallet::PreparedPrivateNote, fee_note: &novovm_wallet::PreparedPrivateNote| -> Result<_> {
             let check = |n: &novovm_wallet::PreparedPrivateNote| {
                 LocallyOpenedIssue::check(
                     chain,
@@ -604,20 +604,44 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                     n.opening(),
                 )
             };
-            Ok([check(&recipient)?, check(&fee)?])
+            Ok([check(payment)?, check(fee_note)?])
         };
         let origin = UcaOriginV1 {
             height: 2,
             index: 3,
         };
         let previous = b.root;
+        let reward = |outputs| super::OpenedEnrollmentReward {
+            outputs, claim: &claim, signature: &signature,
+        };
+        let pair = || -> Result<_> { Ok(reward(checked_pair(&recipient, &fee)?)) };
+        let unit = novovm_protocol::native_economics::NOV_ATOMS_PER_NOV;
+        assert_eq!((cost.recipient_atoms, cost.treasury_atoms), (49 * unit, unit));
+        let wrong_amount = prepare(1, &treasury, unit + 1)?;
+        let redirected = prepare(1, &treasury, 49 * unit)?;
+        let forward = identity_origin_key(chain, &pin, who)?;
+        let before = b.nodes.0.len();
+        let mut bad_signature = signature.clone();
+        bad_signature[0] ^= 1;
+        let stale = NovViewingKeyClaimV2 { authorization_epoch: 2, ..claim };
+        let stale_signature = sign(&asset, &stale.signing_bytes()?, NOV_VIEWING_KEY_CONTEXT_V2)?;
+        for invalid in [
+            None,
+            Some(reward(checked_pair(&recipient, &wrong_amount)?)),
+            Some(reward(checked_pair(&redirected, &fee)?)),
+            Some(super::OpenedEnrollmentReward { signature: &bad_signature, ..pair()? }),
+            Some(super::OpenedEnrollmentReward { claim: &stale, signature: &stale_signature, ..pair()? }),
+        ] {
+            assert!(b.review_enrollment_at(&runtime, previous, origin, 125, &request, invalid).is_err());
+            assert_eq!((b.root, b.nodes.0.len()), (previous, before));
+            assert!(b.candidate_read(&forward)?.is_none());
+        }
         let mut reversed = pair()?;
-        reversed.swap(0, 1);
+        reversed.outputs.swap(0, 1);
         assert!(b
             .review_enrollment_at(&runtime, previous, origin, 125, &request, Some(reversed))
             .is_err());
         assert_eq!(b.root, previous);
-        let forward = identity_origin_key(chain, &pin, who)?;
         assert!(b.candidate_read(&forward)?.is_none());
         let post =
             b.review_enrollment_at(&runtime, previous, origin, 125, &request, Some(pair()?))?;
@@ -707,6 +731,8 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
             user.public_key.clone(),
             phone.public_key.clone(),
             request,
+            [recipient.output, fee.output],
+            view,
         )
     };
     struct Disk(rocksdb::DB);
@@ -765,7 +791,32 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         assert_eq!(read_state_value(&disk, b.root, key)?, Some(expected));
     }
     let command = SignedEconomicEnrollmentV1::decode(&reward_request)?;
-    let (registration, _) = command.check_shape()?;
+    let (registration, reward_binding) = command.check_shape()?;
+    // Derive the expected first reward independently of the planner, and
+    // actually decrypt both outputs from the reopened authenticated tree.
+    let unit = novovm_protocol::native_economics::NOV_ATOMS_PER_NOV;
+    let mut reward_supply = supply.clone();
+    reward_supply[1..9].copy_from_slice(&1u64.to_be_bytes());
+    reward_supply[9..25].copy_from_slice(&(200_000_050 * unit).to_be_bytes());
+    reward_supply[25..41].copy_from_slice(&unit.to_be_bytes());
+    assert_eq!(read_state_value(&disk, b.root, &supply_key)?, Some(reward_supply));
+    for (expected, owner, key, wrong, amount) in [
+        (reward_notes[0], reward_binding.receiving_account()?, &reward_view, &views[1], 49 * unit),
+        (reward_notes[1], owners[1], &views[1], &reward_view, unit),
+    ] {
+        assert!(super::super::private_economy::read_issued_recovery_v1(
+            &disk, a.root, chain, pin, expected.note_commitment,
+        ).is_err());
+        let restored = super::super::private_economy::read_issued_recovery_v1(
+            &disk, b.root, chain, pin, expected.note_commitment,
+        )?;
+        assert_eq!(restored.output, expected);
+        let decrypt = |view: &NovNoteViewingKeyV1| recover_private_note(
+            chain, &pin, &owner, view, &restored.output, &restored.recovery_ciphertext,
+        );
+        assert!(decrypt(wrong).is_err());
+        assert_eq!(decrypt(key)?.amount, amount);
+    }
     let capture_reward = |keys: &[crate::native_pipeline::state::frontier::DeclaredAccess]| {
         OwnedStateInput::capture(
             &disk,
