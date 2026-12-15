@@ -39,9 +39,19 @@ foreach ($item in $components) {
     $jni = Join-Path $stage 'jni/arm64-v8a'
     foreach ($path in @($classes, $jni)) { [void][IO.Directory]::CreateDirectory($path) }
 
-    & $javac --release 8 -Xlint:-options -d $classes (Join-Path $sdk "packages/$($item.dir)/android/$name.java")
+    $sources = @((Join-Path $sdk "packages/$($item.dir)/android/$name.java"))
+    $entries = @('-C', $classes, "$name.class")
+    $keep = @("-keep class $($item.java) { *; }")
+    if ($item.dir -eq 'wallet') {
+        $sources += Join-Path $sdk 'packages/wallet/android/org/novovm/wallet/AssetDisplay.java'
+        foreach ($suffix in @('', '$Read', '$State')) {
+            $entries += @('-C', $classes, "org/novovm/wallet/AssetDisplay$suffix.class")
+        }
+        $keep += '-keep class org.novovm.wallet.AssetDisplay** { *; }'
+    }
+    & $javac --release 8 -Xlint:-options -d $classes @sources
     if ($LASTEXITCODE) { throw 'Java compilation or JAR creation failed' }
-    & $jar --create --file (Join-Path $stage 'classes.jar') -C $classes "$name.class"
+    & $jar --create --file (Join-Path $stage 'classes.jar') @entries
     if ($LASTEXITCODE) { throw 'Java compilation or JAR creation failed' }
     Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR "$target/release/$($item.library)") -Destination $jni
     Set-Content -LiteralPath (Join-Path $stage 'AndroidManifest.xml') -Encoding utf8 -Value @"
@@ -49,7 +59,7 @@ foreach ($item in $components) {
   <uses-sdk android:minSdkVersion="24" />
 </manifest>
 "@
-    Set-Content -LiteralPath (Join-Path $stage 'proguard.txt') -Encoding utf8 -Value "-keep class $($item.java) { *; }"
+    Set-Content -LiteralPath (Join-Path $stage 'proguard.txt') -Encoding utf8 -Value $keep
     $package = Join-Path $output "$($item.package)-android-arm64-0.1.0.aar"
     & $jar --create --no-manifest --file "$package.pending" -C $stage AndroidManifest.xml -C $stage classes.jar -C $stage jni -C $stage proguard.txt
     if ($LASTEXITCODE) { throw 'AAR creation failed' }

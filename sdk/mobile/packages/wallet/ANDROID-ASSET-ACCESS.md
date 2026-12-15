@@ -22,3 +22,19 @@
 ## C 端本轮证据
 
 Windows novovm-wallet --lib，native-client,k13-uca32。使用 NOV_K13_EVIDENCE=D:/nov-k13-profile-03 执行 --include-ignored，8/8 通过，包括旧包拒绝、过期付款无法进入签名器、重复 Nullifier 及加法溢出拒绝。此项尚未使用手机真实认证状态测试完整票据清单。
+
+## NOVOCHAT Android 资产状态接入
+
+在 UI 线程上每个可见账户维护一个 org.novovm.wallet.AssetDisplay 实例。查看槽解锁后调用 beginRead()，本次读取的回调携带返回的 Read。切换账户、锁定、授权撤销或注销立即 lock() 并重绘。认证头变化必须重新读取。过期回调不能刷新其他账户。金额为十进制原子单位，界面按 10^9 换算 NOV，不使用浮点数。
+
+| 状态 | 触发条件 | 界面 |
+|---|---|---|
+| LOCKED | 初始或 lock() | 资产已锁定 |
+| SYNCING | beginRead 或 partial | 正在同步，有小计时显示已验证金额 |
+| UNAVAILABLE | failed 或非法金额 | 暂时无法获取资产 |
+| BALANCE | 有完整覆盖证据后 complete | 资产余额 |
+| EMPTY | 独立证实无资产后 confirmedEmpty | 0 NOV |
+
+view_existing_inventory 只能触发 partial。仅凭本地无记录无法调用 confirmedEmpty。完整覆盖证据尚未接通时保持同步提示。支付必须独立验权，不读取展示金额作为付款依据。
+
+2026-12-16 PKL110 Android Runtime 运行 AssetDisplayTest 通过。D8 包 SHA256 CBD3E1B5A257ADD0716030B4479E0DD66F6746DCB880E639D603322505703BD6。仅覆盖显示逻辑。尚无 NOVOCHAT UI、受保护查看槽、支付批准、撤销及换机联合回执。

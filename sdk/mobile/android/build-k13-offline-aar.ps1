@@ -25,10 +25,10 @@ Copy-Item $Params "$assets/params/pasta-ipa-k13.params"
 $source=Get-Content "$root/packages/wallet/android/org/novovm/wallet/WalletSdk.java" -Raw
 $methods="    public static native boolean verifyK13OfflineProof(String runtimeDirectory, byte[] transaction, byte[] policy);`n"
 $source.Insert($source.LastIndexOf('}'),$methods) | Set-Content "$stage/WalletSdk.java" -Encoding utf8NoBOM
-javac --release 8 -Xlint:-options -d "$stage/classes" "$stage/WalletSdk.java"
+javac --release 8 -Xlint:-options -d "$stage/classes" "$stage/WalletSdk.java" "$root/packages/wallet/android/org/novovm/wallet/AssetDisplay.java"
 jar --create --file "$aar/classes.jar" -C "$stage/classes" .
 '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.novovm.wallet"><uses-sdk android:minSdkVersion="24"/></manifest>' | Set-Content "$aar/AndroidManifest.xml"
-'-keep class org.novovm.wallet.WalletSdk { *; }' | Set-Content "$aar/proguard.txt"
+@('-keep class org.novovm.wallet.WalletSdk { *; }', '-keep class org.novovm.wallet.AssetDisplay** { *; }') | Set-Content "$aar/proguard.txt"
 if($Uca32SixResearch){$dest="$OutDir/novovm-wallet-k13-uca32-six-research-arm64.aar"}elseif($Uca32){$dest="$OutDir/novovm-wallet-k13-uca32-arm64.aar"}
 jar --create --no-manifest --file $dest -C $aar .
 Get-FileHash $dest
