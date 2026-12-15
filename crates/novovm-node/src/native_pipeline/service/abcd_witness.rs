@@ -123,9 +123,16 @@ pub fn verify(
                         && receipt.expires_at_height == expires_at_height,
                     "authorization receipt mismatch"
                 );
-                found = Some(
-                    serde_json::json!({"height":h,"index":i,"request_sha256":request_pin,"command_id":receipt.command_id,"point":header.point(),"round":block.certificate().verify(&set)?.round()}),
-                );
+                found = Some(serde_json::json!({
+                    "kind":"certified_nuap_archive",
+                    "chain_id":context.chain_id,
+                    "genesis":context.genesis_config_commitment,
+                    "protocol":context.protocol_commitment,
+                    "height":h, "index":i, "request_sha256":request_pin,
+                    "command_id":receipt.command_id, "receipt":receipt,
+                    "point":header.point(),
+                    "round":block.certificate().verify(&set)?.round()
+                }));
             }
             parent = header.point();
             context.height = h.checked_add(1).context("height overflow")?;
