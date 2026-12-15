@@ -48,10 +48,18 @@ def run(a):
     require(json.loads(a.progress.read_bytes())['head'] == trust['parent'], 'unexpected parent')
     save(base/'stage.attempt', a.index_pin.encode())
     start = time.monotonic_ns()
+    # Persist phase boundaries even when a later query or delivery fails.
+    def mark(phase):
+        save(base/(phase+'.ns'), str(time.monotonic_ns()-start).encode())
 
     def call(mode, config, pin):
-        proc = subprocess.run([a.exe, '--'+mode, config, pin, '-'], input=manifest,
-                              capture_output=True, timeout=max(.001, 45-(time.monotonic_ns()-start)/1e9))
+        remaining = 45 - (time.monotonic_ns()-start)/1e9
+        require(remaining > 0, 'stage deadline')
+        try:
+            proc = subprocess.run([a.exe, '--'+mode, config, pin, '-'], input=manifest,
+                                  capture_output=True, timeout=remaining)
+        finally:
+            mark(mode)
         save(base/(mode+'.json'), proc.stdout)
         if proc.returncode:
             save(base/(mode+'.err'), proc.stderr)
@@ -73,6 +81,7 @@ def run(a):
     else:
         raise TimeoutError('head observation')
     observed = time.monotonic_ns()
+    mark('head')
     proof = call('series', a.trust, a.trust_pin)
     end = time.monotonic_ns()
     require(proof['independently_verified_finality'] is True and proof['rows'] == len(rows)
