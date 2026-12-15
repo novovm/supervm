@@ -45,9 +45,12 @@ impl StateNodeReader for Nodes {
 pub(super) struct EnrollmentRecords(Vec<crate::native_pipeline::state::tree::StateChange>);
 impl EnrollmentRecords {
     fn genesis(pin: NodeHash) -> Self {
-        Self(vec![crate::native_pipeline::state::tree::StateChange::Put {
-            key: h1::PIN.to_vec(), value: pin.to_vec(),
-        }])
+        Self(vec![
+            crate::native_pipeline::state::tree::StateChange::Put {
+                key: h1::PIN.to_vec(),
+                value: pin.to_vec(),
+            },
+        ])
     }
     pub(super) fn into_changes(self) -> Vec<crate::native_pipeline::state::tree::StateChange> {
         self.0
@@ -268,7 +271,12 @@ impl AllocationReview {
     pub(crate) fn initial_roles(
         manifest: &UcaGenesisManifestV2,
         signing_domain: NodeHash,
-    ) -> Result<(Domain, AssetAccountAuthorityV2, GenesisFounderAuthorityV1, AccountId)> {
+    ) -> Result<(
+        Domain,
+        AssetAccountAuthorityV2,
+        GenesisFounderAuthorityV1,
+        AccountId,
+    )> {
         let (founder, treasury) = manifest.private_allocation_roles()?;
         let treasury = AccountId::Bytes32(treasury);
         let account = AccountId::Bytes32(founder.asset_account.as_slice().try_into()?);
@@ -322,7 +330,9 @@ impl AllocationReview {
         )?;
         let expected = pair.each_ref().map(|item| item.output);
         let mut nodes = Nodes(BTreeMap::new());
-        let device = manifest.founder_transport_public_key()?.context("missing approved founder device")?;
+        let device = manifest
+            .founder_transport_public_key()?
+            .context("missing approved founder device")?;
         let approval = h1::approval(&domain, &founder, device)?;
         let (preview, update) = domain.plan_with_binding(
             &nodes,
@@ -333,7 +343,14 @@ impl AllocationReview {
             Some(EnrollmentRecords::genesis(approval)),
         )?;
         nodes.0.extend(update.nodes().clone());
-        verify_initial_root(&domain, &founder_controller, approval, &preview, &nodes, &expected)?;
+        verify_initial_root(
+            &domain,
+            &founder_controller,
+            approval,
+            &preview,
+            &nodes,
+            &expected,
+        )?;
         Ok((
             Self {
                 domain,
@@ -414,9 +431,18 @@ impl AllocationReview {
         raw: &[u8],
         pair: Option<[LocallyOpenedIssue; 2]>,
     ) -> Result<Preview> {
-        ensure!(height == 1 && pair.is_none(), "H1 binds without new issuance");
-        self.review_enrollment_at(runtime, parent, novovm_protocol::native_economics::FOUNDER_UCA_ORIGIN,
-            timestamp_unix_ms, raw, None)
+        ensure!(
+            height == 1 && pair.is_none(),
+            "H1 binds without new issuance"
+        );
+        self.review_enrollment_at(
+            runtime,
+            parent,
+            novovm_protocol::native_economics::FOUNDER_UCA_ORIGIN,
+            timestamp_unix_ms,
+            raw,
+            None,
+        )
     }
 
     pub fn review_enrollment_at(
@@ -428,7 +454,14 @@ impl AllocationReview {
         raw: &[u8],
         pair: Option<OpenedEnrollmentReward<'_>>,
     ) -> Result<Preview> {
-        self.review_evidence(runtime, parent, origin, timestamp_unix_ms, raw, pair.map(RewardEvidence::Opened))
+        self.review_evidence(
+            runtime,
+            parent,
+            origin,
+            timestamp_unix_ms,
+            raw,
+            pair.map(RewardEvidence::Opened),
+        )
     }
 
     fn review_evidence(
@@ -470,12 +503,14 @@ impl AllocationReview {
                     && claim.nullifier_key_commitment == reward.outputs[0].nullifier_key_commitment,
                 "wrong initial reward viewing credential"
             );
-            runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?.verify(
-                &signed.receiving_public_key,
-                &claim.signing_bytes()?,
-                NOV_VIEWING_KEY_CONTEXT_V2,
-                reward.signature,
-            )?;
+            runtime
+                .mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?
+                .verify(
+                    &signed.receiving_public_key,
+                    &claim.signing_bytes()?,
+                    NOV_VIEWING_KEY_CONTEXT_V2,
+                    reward.signature,
+                )?;
         }
         let paid = PaidEnrollment::verify(runtime, signed, &first, signed_binding)?;
         let intent = first.intent();
@@ -512,8 +547,9 @@ impl AllocationReview {
                 "incorrect founder binding"
             );
             let approval = h1::approval(&self.domain, &self.founder, first.device_public_key())?;
-            h1::bind(&self.domain, request, origin, approval,
-                |k| read_state_value(&self.nodes, parent, k))?;
+            h1::bind(&self.domain, request, origin, approval, |k| {
+                read_state_value(&self.nodes, parent, k)
+            })?;
             Issue::Founder { request, binding }
         } else {
             ensure!(
@@ -527,9 +563,7 @@ impl AllocationReview {
                     check_allocation(&self.domain, local.outputs, binding, amounts)?
                 }
                 #[cfg(feature = "genesis-pair-qualification")]
-                RewardEvidence::Binding(evidence) => {
-                    evidence.verify(self, runtime, origin, raw)?
-                }
+                RewardEvidence::Binding(evidence) => evidence.verify(self, runtime, origin, raw)?,
             };
             Issue::Reward {
                 request,
@@ -549,11 +583,19 @@ impl AllocationReview {
                 recovery_key_ref: None,
             }
         };
-        use crate::native_pipeline::business::{uca_number::identity_number_key, uca_registration::origin_batch};
+        use crate::native_pipeline::business::{
+            uca_number::identity_number_key, uca_registration::origin_batch,
+        };
         let old_number = identity_number_key(id.chain_id, &id.genesis, id.identity.as_str())?;
-        ensure!(read_state_value(&self.nodes, parent, &old_number)?.is_none(), "identity already numbered");
+        ensure!(
+            read_state_value(&self.nodes, parent, &old_number)?.is_none(),
+            "identity already numbered"
+        );
         let mut records = origin_batch::private_enrollment_records(
-            &first, origin, Sha256::digest(raw).into(), timestamp_unix_ms,
+            &first,
+            origin,
+            Sha256::digest(raw).into(),
+            timestamp_unix_ms,
         )?;
         records.extend(paid.credential_changes(origin, Sha256::digest(raw).into())?);
         let (preview, update) = self.domain.plan_with_binding(
@@ -627,7 +669,10 @@ fn verify_initial_root(
         .chain_update(b"NOV/private-economy/controller/v1\0")
         .chain_update(Sha256::digest(postcard::to_allocvec(controller)?));
     let mut writes = account_record_changes(d.chain, &d.signing_domain, controller)?;
-    writes.push(StateChange::Put { key: h1::PIN.to_vec(), value: approval.to_vec() });
+    writes.push(StateChange::Put {
+        key: h1::PIN.to_vec(),
+        value: approval.to_vec(),
+    });
     writes.push(StateChange::Put {
         key: [SUPPLY, &domain[..]].concat(),
         value: supply,

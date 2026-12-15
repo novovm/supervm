@@ -317,7 +317,12 @@ fn checked_existing_view(
         authorization_epoch: at.authorization_epoch,
         management_key_ref: at.management_key_ref,
     };
-    crate::private_recovery::check_local_view(verifier, &expected, &local.credential, local.viewing)?;
+    crate::private_recovery::check_local_view(
+        verifier,
+        &expected,
+        &local.credential,
+        local.viewing,
+    )?;
     Ok(at)
 }
 
@@ -422,8 +427,10 @@ pub fn diagnose_recovery_depths(
     genesis: &[u8; 32],
     deliveries: &[LocalRecoveryBody<'_>],
 ) -> Result<RecoveryDepths> {
-    inspect_inventory(resolver, account, viewing, chain_id, genesis, deliveries, None)
-        .map(|(stats, _)| stats)
+    inspect_inventory(
+        resolver, account, viewing, chain_id, genesis, deliveries, None,
+    )
+    .map(|(stats, _)| stats)
 }
 
 /// Local UI projection of the supplied verified unspent notes only. Missing
@@ -444,9 +451,21 @@ pub fn view_existing_inventory(
     deliveries: &[LocalRecoveryBody<'_>],
 ) -> Result<ViewedInventory> {
     let at = checked_existing_view(resolver, verifier, local)?;
-    let pinned = (at.height, at.block_hash, at.state_root, at.authorization_epoch, at.management_key_ref);
+    let pinned = (
+        at.height,
+        at.block_hash,
+        at.state_root,
+        at.authorization_epoch,
+        at.management_key_ref,
+    );
     let (_, verified_atoms) = inspect_inventory(
-        resolver, local.account, local.viewing, local.chain_id, local.genesis, deliveries, Some(pinned),
+        resolver,
+        local.account,
+        local.viewing,
+        local.chain_id,
+        local.genesis,
+        deliveries,
+        Some(pinned),
     )?;
     Ok(ViewedInventory {
         certified_height: at.height,
@@ -466,8 +485,14 @@ struct VerifiedTotals {
 
 impl VerifiedTotals {
     fn add(&mut self, nullifier: [u8; 32], amount: u128) -> Result<()> {
-        let next = self.atoms.checked_add(amount).context("NOV inventory amount overflow")?;
-        ensure!(self.nullifiers.insert(nullifier), "repeated local nullifier");
+        let next = self
+            .atoms
+            .checked_add(amount)
+            .context("NOV inventory amount overflow")?;
+        ensure!(
+            self.nullifiers.insert(nullifier),
+            "repeated local nullifier"
+        );
         self.atoms = next;
         Ok(())
     }

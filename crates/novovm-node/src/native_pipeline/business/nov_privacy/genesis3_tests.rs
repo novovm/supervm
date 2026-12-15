@@ -136,7 +136,11 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
     let treasury_claim = viewing_claim(1)?;
     let treasury_ref = spend_key_ref_v1(&treasury.public_key)?;
     let treasury_public = treasury.public_key.clone();
-    let treasury_signature = sign(&treasury, &treasury_claim.signing_bytes()?, NOV_VIEWING_KEY_CONTEXT_V2)?;
+    let treasury_signature = sign(
+        &treasury,
+        &treasury_claim.signing_bytes()?,
+        NOV_VIEWING_KEY_CONTEXT_V2,
+    )?;
     let notes = [
         prepare(0, &wallet, GENESIS_ALLOCATION_ATOMS)?,
         prepare(1, &treasury, GENESIS_ALLOCATION_ATOMS)?,
@@ -581,7 +585,10 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         let cost = enrollment_amounts(0, EnrollmentFeeSource::Reward)?;
         use novovm_protocol::native_economics::reward::{Delivery, RewardContext};
         use novovm_wallet::enrollment_reward::PreparedEnrollmentReward;
-        let origin = UcaOriginV1 { height: 2, index: 3 };
+        let origin = UcaOriginV1 {
+            height: 2,
+            index: 3,
+        };
         #[cfg(feature = "genesis-pair-qualification")]
         let mut public_preview = None;
         // H0 has no approved treasury controller yet. Only this qualification
@@ -601,7 +608,9 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
             };
             let changes = account_record_changes(chain, &pin, &authority)?;
             let update = crate::native_pipeline::state::tree::stage_state_update(
-                &review.nodes, bare_h1, &changes,
+                &review.nodes,
+                bare_h1,
+                &changes,
             )?;
             review.nodes.0.extend(update.nodes().clone());
             Ok(update.root())
@@ -612,46 +621,96 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         }
         let previous = b.root;
         let mut ctx = RewardContext {
-            chain, genesis: pin, position: origin, parent: previous, prior_count: 0, treasury: owners[1],
+            chain,
+            genesis: pin,
+            position: origin,
+            parent: previous,
+            prior_count: 0,
+            treasury: owners[1],
         };
         let user_authority = ExpectedNovRecipientAuthority {
-            chain_id: chain, genesis: &pin, account: &account, active: true,
-            authorization_epoch: 1, management_key_ref: binding.receiving_key_ref,
+            chain_id: chain,
+            genesis: &pin,
+            account: &account,
+            active: true,
+            authorization_epoch: 1,
+            management_key_ref: binding.receiving_key_ref,
         };
         let vault_authority = ExpectedNovRecipientAuthority {
-            chain_id: chain, genesis: &pin, account: &owners[1], active: true,
-            authorization_epoch: 1, management_key_ref: treasury_ref,
+            chain_id: chain,
+            genesis: &pin,
+            account: &owners[1],
+            active: true,
+            authorization_epoch: 1,
+            management_key_ref: treasury_ref,
         };
         let applicant = SignedNovViewingKey {
-            claim: &claim, controller_public_key: &asset.public_key, signature: &signature,
+            claim: &claim,
+            controller_public_key: &asset.public_key,
+            signature: &signature,
         };
         let vault = SignedNovViewingKey {
-            claim: &treasury_claim, controller_public_key: &treasury_public, signature: &treasury_signature,
+            claim: &treasury_claim,
+            controller_public_key: &treasury_public,
+            signature: &treasury_signature,
         };
-        let build = |authority: &ExpectedNovRecipientAuthority<'_>, cert: &SignedNovViewingKey<'_>| {
-            PreparedEnrollmentReward::prepare(&s, &ctx, &request,
-                [(&user_authority, &applicant), (authority, cert)])
+        let build = |authority: &ExpectedNovRecipientAuthority<'_>,
+                     cert: &SignedNovViewingKey<'_>| {
+            PreparedEnrollmentReward::prepare(
+                &s,
+                &ctx,
+                &request,
+                [(&user_authority, &applicant), (authority, cert)],
+            )
         };
         let mut invalid = treasury_signature.clone();
         invalid[0] ^= 1;
-        assert!(build(&vault_authority, &SignedNovViewingKey { signature: &invalid, ..vault }).is_err());
+        assert!(build(
+            &vault_authority,
+            &SignedNovViewingKey {
+                signature: &invalid,
+                ..vault
+            }
+        )
+        .is_err());
         assert!(build(&vault_authority, &applicant).is_err());
-        assert!(build(&ExpectedNovRecipientAuthority { active: false, ..vault_authority }, &vault).is_err());
-        assert!(build(&ExpectedNovRecipientAuthority { authorization_epoch: 2, ..vault_authority }, &vault).is_err());
+        assert!(build(
+            &ExpectedNovRecipientAuthority {
+                active: false,
+                ..vault_authority
+            },
+            &vault
+        )
+        .is_err());
+        assert!(build(
+            &ExpectedNovRecipientAuthority {
+                authorization_epoch: 2,
+                ..vault_authority
+            },
+            &vault
+        )
+        .is_err());
         let prepared = build(&vault_authority, &vault)?;
         #[cfg(feature = "genesis-pair-qualification")]
         let generated = if prove_pair {
             let mut proof = [0u8; 27968];
             let start = std::time::Instant::now();
             prepared.with_local_witness(|public, epoch, secret| -> Result<()> {
-                ensure!(aoem_bindings::genesis_pair::Qualification::load()?.prove_reward(
-                    public, epoch, secret, &mut proof)?, "H2 proving failed");
+                ensure!(
+                    aoem_bindings::genesis_pair::Qualification::load()?
+                        .prove_reward(public, epoch, secret, &mut proof)?,
+                    "H2 proving failed"
+                );
                 Ok(())
             })?;
             Some((proof, start.elapsed()))
-        } else { None };
+        } else {
+            None
+        };
         let [recipient, fee] = prepared.into_notes();
-        let checked_pair = |payment: &novovm_wallet::PreparedPrivateNote, fee_note: &novovm_wallet::PreparedPrivateNote| -> Result<_> {
+        let checked_pair = |payment: &novovm_wallet::PreparedPrivateNote,
+                            fee_note: &novovm_wallet::PreparedPrivateNote|
+         -> Result<_> {
             let check = |n: &novovm_wallet::PreparedPrivateNote| {
                 LocallyOpenedIssue::check(
                     chain,
@@ -666,10 +725,20 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
             Ok([check(payment)?, check(fee_note)?])
         };
         {
-            let slots = || [
-                Delivery { claim: &claim, output: &recipient.output, ciphertext: &recipient.recovery_ciphertext },
-                Delivery { claim: &treasury_claim, output: &fee.output, ciphertext: &fee.recovery_ciphertext },
-            ];
+            let slots = || {
+                [
+                    Delivery {
+                        claim: &claim,
+                        output: &recipient.output,
+                        ciphertext: &recipient.recovery_ciphertext,
+                    },
+                    Delivery {
+                        claim: &treasury_claim,
+                        output: &fee.output,
+                        ciphertext: &fee.recovery_ciphertext,
+                    },
+                ]
+            };
             let statement = ctx.statement(&request, slots())?;
             assert_eq!(statement.public_inputs().len(), 647);
             #[cfg(feature = "genesis-pair-qualification")]
@@ -682,19 +751,37 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                 let wire = statement.frame(suite, &proof)?;
                 let rebuilt = ctx.statement(&request, slots())?;
                 let width = proof.len() as u32;
-                let decoded: &[u8; 27968] = rebuilt.unverified_proof(&wire, suite, width)?.try_into()?;
+                let decoded: &[u8; 27968] =
+                    rebuilt.unverified_proof(&wire, suite, width)?.try_into()?;
                 let independent = Qualification::load()?;
                 let start = std::time::Instant::now();
-                ensure!(independent.verify_reward(rebuilt.public_inputs().try_into()?, epoch, decoded)?, "H2 verification failed");
-                println!("H2 pair prove={elapsed:?} verify={:?} bytes={} frame={} proof_sha256={:X}",
-                    start.elapsed(), decoded.len(), wire.len(), Sha256::digest(decoded));
+                ensure!(
+                    independent.verify_reward(
+                        rebuilt.public_inputs().try_into()?,
+                        epoch,
+                        decoded
+                    )?,
+                    "H2 verification failed"
+                );
+                println!(
+                    "H2 pair prove={elapsed:?} verify={:?} bytes={} frame={} proof_sha256={:X}",
+                    start.elapsed(),
+                    decoded.len(),
+                    wire.len(),
+                    Sha256::digest(decoded)
+                );
                 if let Some(path) = std::env::var_os("NOV_H2_PUBLIC_OUT") {
                     use std::io::Write;
-                    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+                    let mut out = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)?;
                     out.write_all(&wire)?;
                     out.sync_all()?;
-                    println!("H2 statement_sha256={:X} treasury_epoch={epoch}",
-                        Sha256::digest(rebuilt.public_inputs()));
+                    println!(
+                        "H2 statement_sha256={:X} treasury_epoch={epoch}",
+                        Sha256::digest(rebuilt.public_inputs())
+                    );
                 }
                 let evidence = || public_pair::RewardBinding {
                     verifier: &independent,
@@ -707,11 +794,17 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                     }),
                     frame: &wire,
                 };
-                for root in [bare_h1, treasury_prefix(&mut b, 2, true)?, treasury_prefix(&mut b, 1, false)?] {
+                for root in [
+                    bare_h1,
+                    treasury_prefix(&mut b, 2, true)?,
+                    treasury_prefix(&mut b, 1, false)?,
+                ] {
                     b.root = root;
                     let before = b.nodes.0.len();
-                    let err = b.preview_reward_binding(&runtime, root, origin, 125, &request, evidence())
-                        .err().context("invalid authority accepted")?;
+                    let err = b
+                        .preview_reward_binding(&runtime, root, origin, 125, &request, evidence())
+                        .err()
+                        .context("invalid authority accepted")?;
                     if root != bare_h1 {
                         assert!(err.to_string().contains("stale treasury"));
                     }
@@ -722,15 +815,36 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                 let mut damaged = wire.clone();
                 damaged[783] ^= 1;
                 for bad in [
-                    public_pair::RewardBinding { signatures: [&signature, &invalid], ..evidence() },
-                    public_pair::RewardBinding { signatures: [&invalid, &treasury_signature], ..evidence() },
-                    public_pair::RewardBinding { treasury_controller: &asset.public_key, ..evidence() },
-                    public_pair::RewardBinding { frame: &damaged, ..evidence() },
+                    public_pair::RewardBinding {
+                        signatures: [&signature, &invalid],
+                        ..evidence()
+                    },
+                    public_pair::RewardBinding {
+                        signatures: [&invalid, &treasury_signature],
+                        ..evidence()
+                    },
+                    public_pair::RewardBinding {
+                        treasury_controller: &asset.public_key,
+                        ..evidence()
+                    },
+                    public_pair::RewardBinding {
+                        frame: &damaged,
+                        ..evidence()
+                    },
                 ] {
-                    assert!(b.preview_reward_binding(&runtime, previous, origin, 125, &request, bad).is_err());
+                    assert!(b
+                        .preview_reward_binding(&runtime, previous, origin, 125, &request, bad)
+                        .is_err());
                     assert_eq!((b.root, b.nodes.0.len()), (previous, before));
                 }
-                public_preview = Some(b.preview_reward_binding(&runtime, previous, origin, 125, &request, evidence())?);
+                public_preview = Some(b.preview_reward_binding(
+                    &runtime,
+                    previous,
+                    origin,
+                    125,
+                    &request,
+                    evidence(),
+                )?);
                 assert_eq!((b.root, b.nodes.0.len()), (previous, before));
                 let mut forged = *decoded;
                 forged[100] ^= 1;
@@ -738,14 +852,19 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                 for offset in [48, 68, 80, 148, 149, 196, 229, 263, 398, 445] {
                     let mut altered = *public;
                     altered[offset] ^= 1;
-                    assert!(!independent.verify_reward(&altered, epoch, decoded)?, "H2 mutation {offset}");
+                    assert!(
+                        !independent.verify_reward(&altered, epoch, decoded)?,
+                        "H2 mutation {offset}"
+                    );
                 }
                 assert!(!independent.verify_reward(public, epoch + 1, decoded)?);
                 assert!(SignedEconomicEnrollmentV1::decode(&wire).is_err());
                 assert!(statement.unverified_proof(&wire, [2; 32], width).is_err());
                 assert!(statement.unverified_proof(&wire, suite, width + 1).is_err());
                 for len in 0..wire.len() {
-                    assert!(statement.unverified_proof(&wire[..len], suite, width).is_err());
+                    assert!(statement
+                        .unverified_proof(&wire[..len], suite, width)
+                        .is_err());
                 }
                 let mut extended = wire.clone();
                 extended.push(0);
@@ -754,41 +873,67 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                 swapped.swap(0, 1);
                 assert!(ctx.statement(&request, swapped).is_err());
                 ctx.parent[0] ^= 1;
-                assert!(ctx.statement(&request, slots())?.unverified_proof(&wire, suite, width).is_err());
+                assert!(ctx
+                    .statement(&request, slots())?
+                    .unverified_proof(&wire, suite, width)
+                    .is_err());
                 ctx.parent = previous;
                 ctx.position.index += 1;
-                assert!(ctx.statement(&request, slots())?.unverified_proof(&wire, suite, width).is_err());
+                assert!(ctx
+                    .statement(&request, slots())?
+                    .unverified_proof(&wire, suite, width)
+                    .is_err());
                 ctx.position = origin;
                 for count in [99, 100, 499, 500, 4999, 5000, 9999] {
                     ctx.prior_count = count;
-                    assert!(ctx.statement(&request, slots())?.unverified_proof(&wire, suite, width).is_err());
+                    assert!(ctx
+                        .statement(&request, slots())?
+                        .unverified_proof(&wire, suite, width)
+                        .is_err());
                 }
                 ctx.prior_count = 10_000;
                 assert!(ctx.statement(&request, slots()).is_err());
             }
         }
         let reward = |outputs| super::OpenedEnrollmentReward {
-            outputs, claim: &claim, signature: &signature,
+            outputs,
+            claim: &claim,
+            signature: &signature,
         };
         let pair = || -> Result<_> { Ok(reward(checked_pair(&recipient, &fee)?)) };
         let unit = novovm_protocol::native_economics::NOV_ATOMS_PER_NOV;
-        assert_eq!((cost.recipient_atoms, cost.treasury_atoms), (49 * unit, unit));
+        assert_eq!(
+            (cost.recipient_atoms, cost.treasury_atoms),
+            (49 * unit, unit)
+        );
         let wrong_amount = prepare(1, &treasury, unit + 1)?;
         let redirected = prepare(1, &treasury, 49 * unit)?;
         let forward = identity_origin_key(chain, &pin, who)?;
         let before = b.nodes.0.len();
         let mut bad_signature = signature.clone();
         bad_signature[0] ^= 1;
-        let stale = NovViewingKeyClaimV2 { authorization_epoch: 2, ..claim };
+        let stale = NovViewingKeyClaimV2 {
+            authorization_epoch: 2,
+            ..claim
+        };
         let stale_signature = sign(&asset, &stale.signing_bytes()?, NOV_VIEWING_KEY_CONTEXT_V2)?;
         for invalid in [
             None,
             Some(reward(checked_pair(&recipient, &wrong_amount)?)),
             Some(reward(checked_pair(&redirected, &fee)?)),
-            Some(super::OpenedEnrollmentReward { signature: &bad_signature, ..pair()? }),
-            Some(super::OpenedEnrollmentReward { claim: &stale, signature: &stale_signature, ..pair()? }),
+            Some(super::OpenedEnrollmentReward {
+                signature: &bad_signature,
+                ..pair()?
+            }),
+            Some(super::OpenedEnrollmentReward {
+                claim: &stale,
+                signature: &stale_signature,
+                ..pair()?
+            }),
         ] {
-            assert!(b.review_enrollment_at(&runtime, previous, origin, 125, &request, invalid).is_err());
+            assert!(b
+                .review_enrollment_at(&runtime, previous, origin, 125, &request, invalid)
+                .is_err());
             assert_eq!((b.root, b.nodes.0.len()), (previous, before));
             assert!(b.candidate_read(&forward)?.is_none());
         }
@@ -963,21 +1108,46 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
     reward_supply[1..9].copy_from_slice(&1u64.to_be_bytes());
     reward_supply[9..25].copy_from_slice(&(200_000_050 * unit).to_be_bytes());
     reward_supply[25..41].copy_from_slice(&unit.to_be_bytes());
-    assert_eq!(read_state_value(&disk, b.root, &supply_key)?, Some(reward_supply));
+    assert_eq!(
+        read_state_value(&disk, b.root, &supply_key)?,
+        Some(reward_supply)
+    );
     for (expected, owner, key, wrong, amount) in [
-        (reward_notes[0], reward_binding.receiving_account()?, &reward_view, &views[1], 49 * unit),
+        (
+            reward_notes[0],
+            reward_binding.receiving_account()?,
+            &reward_view,
+            &views[1],
+            49 * unit,
+        ),
         (reward_notes[1], owners[1], &views[1], &reward_view, unit),
     ] {
         assert!(super::super::private_economy::read_issued_recovery_v1(
-            &disk, a.root, chain, pin, expected.note_commitment,
-        ).is_err());
+            &disk,
+            a.root,
+            chain,
+            pin,
+            expected.note_commitment,
+        )
+        .is_err());
         let restored = super::super::private_economy::read_issued_recovery_v1(
-            &disk, b.root, chain, pin, expected.note_commitment,
+            &disk,
+            b.root,
+            chain,
+            pin,
+            expected.note_commitment,
         )?;
         assert_eq!(restored.output, expected);
-        let decrypt = |view: &NovNoteViewingKeyV1| recover_private_note(
-            chain, &pin, &owner, view, &restored.output, &restored.recovery_ciphertext,
-        );
+        let decrypt = |view: &NovNoteViewingKeyV1| {
+            recover_private_note(
+                chain,
+                &pin,
+                &owner,
+                view,
+                &restored.output,
+                &restored.recovery_ciphertext,
+            )
+        };
         assert!(decrypt(wrong).is_err());
         assert_eq!(decrypt(key)?.amount, amount);
     }
@@ -997,7 +1167,11 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         use super::super::private_economy::{economic_declarations, verified_supply};
         let domain = b.domain.economic_domain()?;
         let keys = economic_declarations(domain)?;
-        let budget = CaptureBudget { keys: 41, nodes: 41 * 257, bytes: 1024 * 1024 };
+        let budget = CaptureBudget {
+            keys: 41,
+            nodes: 41 * 257,
+            bytes: 1024 * 1024,
+        };
         let wire = capture_reward(&keys)?.encode_witness(budget)?;
         let independent = OwnedStateInput::from_witness(b.root, &keys, &wire, budget)?;
         let stats = verified_supply(domain, |k| Ok(independent.read(k)?.map(Vec::from)))?;
