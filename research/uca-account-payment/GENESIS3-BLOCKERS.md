@@ -1,3 +1,13 @@
+## 2026-12-15 · main 205b613d · 隐私发行统计证明与开户容量
+
+**NO-GO**。NVECON03 在同一认证根核对 Supply、结算游标及旧经济账本缺席，按开户分档与实际贡献发行复算总额。经济域由独立批准的有序角色推导，不接受证明自报。H1 在本机四服务资格构建通过上述检查。H2 仅在冷重开的候选树通过独立见证复算，不能视为终局。正式 H0 尚未接入。
+
+- 客户端接口变化见 sdk/mobile/README.md。经济证明增加独立经济域参数，返回统计，不返回订阅报价、国库账户或余额。旧公开国库证明命令关闭，NVECON01/02 不作为新证明使用。节点开户准备使用 --treasury-account 与认证创始人收款位置核对 Supply。
+- H2 服务测试保留钱包准备的两张期望输出，按同一终局根的承诺读取密文并由各自查看钥恢复，已移除等待公开余额的循环。V1 请求尚不能携带二者，Prepare 仍拒绝，终局后的检查、四节点冷重开、重复领奖尚未运行。只有持有者侧真实签名与候选树结果，未证明公开加密正确性。
+- 容量复核。NUIR 06 41 上限为 6 + (8 + 640 + 2 × 5261) + 2 × 5261 + 160 = 21858 字节。27968 是 H0 资格证明长度，不能推定 H2 长度。严禁直接改旧上限，business/uca_registration.rs 将其计入协议承诺。
+- 待交付版本化奖励封装。独立版本标识与套件，规范编码原签名请求、认证父根、位置、序号、两份有效查看授权承诺、两张输出与恢复密文、奖励证明。证明须绑定链域、所有字段与分档规则。由验证端从同一父树重算序号、角色和金额。不得传开口。待 AOEM 明确套件后冻结独立总长、分段界限、拒绝尾随字节与溢出，禁止回退旧解码。
+- 同步验收点包括 sdk/mobile/src/ffi.rs、novovmctl 的 native_genesis/node_enrollment.rs、service/client/operator.rs、service/network/uca_write.rs 与 discovery/join.rs、service/rpc/registration.rs、business/uca_registration.rs、consensus/transport.rs、persistence/packet/registration.rs。需共同覆盖超长、截断、跨域、换序、并发重复、归档重放和冷启动。本轮没有改变线上开户编码或协议承诺。
+
 ## 2026-12-15 · main 18bb677d · H2 首笔奖励
 
 **NO-GO**。本机四服务到达 H1。H2 正确签名请求已送达，在 Prepare 的 paid_enrollment::declarations 因缺少隐私发行证据拒绝，RPC 返回 RetryVerification。未进入提案，未产生 H2 终局、发布或服务重开。保留超时、共识参数和旧入口禁用。损坏收款签名用例也可能先命中缺证拒绝，不能计为节点已单独验证该签名。

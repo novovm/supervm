@@ -1126,3 +1126,48 @@ uca-h2-8ff7f1aa534c4c5fbcd931138fa92741.log SHA256 6a4b7bb3c87e56f0dcefc5c21af23
   Error: H2 registration rejected before publication (RetryVerification, verified=false)
   test native_pipeline::service::uca_native_tests::actual_economic_founder_first_block_and_receiving_proof ... FAILED
   test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2022 filtered out; finished in 18.32s
+
+2026-12-15 205b613d Windows iroh-transport,genesis-pair-qualification. Overlapping suites, do not sum.
+exe SHA256 279A3E15FFD48AB9D34DA502A446AA66128F54B48E22350B0886F8B88206563F
+genesis3_signed_pair_and_founder verifies H2 candidate private supply after reopening, rejects wrong root and witness mutation. No H2 finality.
+CLI check only: novovm-native-client and novovmctl with iroh-transport.
+supply-18ea1e8e0466408ab24b05b1a06f8f7a.log SHA256 30d864e549370551d3583caf60fb1c38c48acd378f9773460df1de627263b102
+  test native_pipeline::business::nov_privacy::note_state::private_allocations::genesis3_tests::genesis3_signed_pair_and_founder ... ok
+  H1 NVECON03 verified at the receiving root, wrong domain and mutated proofs rejected
+  registration candidate rejected at 2: candidate pipeline Prepare failed (candidate None): direct NOV enrollment retired; require private allocation evidence: direct NOV enrollment retired; require private allocation evidence
+  registration candidate rejected at 2: candidate pipeline Prepare failed (candidate None): invalid AOEM ML-DSA signature: invalid AOEM ML-DSA signature
+  registration candidate rejected at 2: candidate pipeline Prepare failed (candidate None): direct NOV enrollment retired; require private allocation evidence: direct NOV enrollment retired; require private allocation evidence
+  Error: H2 registration rejected before publication (RetryVerification, verified=false)
+  test native_pipeline::service::uca_native_tests::actual_economic_founder_first_block_and_receiving_proof ... FAILED
+  test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 2022 filtered out; finished in 21.97s
+supply-regression-49c4f8691b9a431da31e7ee1336a31c7.log SHA256 c36262d8cef8758dffadcbd36904bfd96d84e1738b54735b8ec93d2dda3f92cf
+  test native_pipeline::business::nov_privacy::note_state::private_allocations::tests::envelope_shape_is_mandatory_for_both_slots ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_allocations::tests::contribution_opening_requires_exact_output_and_current_parent_authority ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::proposed_membership_requires_the_exact_native_note_and_body ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::settlement_cursor_enforces_supply_and_allowance ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::same_batch_and_persisted_nullifier_rejected ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::source_record_omits_plaintext_role_rank_and_shared_statement ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::genesis3_issuance_rejects_mixed_parent_and_writes ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::preview_recovery_rejects_relabelled_or_damaged_material ... ok
+  test native_pipeline::business::nov_privacy::note_state::tests::genesis3_payment_profile_requires_three_uca32_roles ... ok
+  test native_pipeline::business::nov_privacy::note_state::tests::wallet_paths_rebuild_the_state_tree_leaf_first ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_allocations::tests::opening_must_match_native_economic_roles_and_reward_split ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::issued_note_and_body_without_matching_native_slot_are_rejected ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::issuance_boundaries_and_no_free_sponsor ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::proposed_controllers_and_issued_notes_share_one_immutable_prefix ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::atomic_genesis_founder_reward_and_reopen ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::contribution_replay_and_supply_share_one_root ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_allocations::tests::aoem_mldsa65_contribution_recipient ... ok
+  test native_pipeline::business::uca_registration::paid_enrollment::tests::historical_uca_proof_preserves_signatures_without_live_admission ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::issued_recovery_strictly_requires_same_root_parts_and_digest ... ok
+  test native_pipeline::business::uca_registration::paid_enrollment::tests::private_sponsor_and_voucher_require_matching_uca_payment ... ok
+  test native_pipeline::business::nov_transfer_batch::body_tests::private_compiler_owns_original_contract_and_proof_bytes_and_is_send ... ok
+  test native_pipeline::business::nov_transfer_batch::body_tests::plan_budget_boundaries_match_canonical_constructor_without_relaxation ... ok
+  test native_pipeline::business::nov_transfer_batch::body_tests::private_policy_mismatch_and_foreign_asset_wire_cannot_bind ... ok
+  test native_pipeline::business::nov_transfer_batch::body_tests::private_parent_is_fixed_and_remaining_context_changes_commitment ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_economy::tests::reopen_native_tree_rejects_spent_identifier ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_allocations::genesis3_tests::genesis3_signed_pair_and_founder ... ok
+  test native_pipeline::business::nov_privacy::note_state::private_allocations::genesis3_tests::genesis3_public_pair_proof ... ok
+  test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 1997 filtered out; finished in 6.65s
+supply-cli-9f9b124a9d1642c5bed14c430ff6dab6.log SHA256 87b4eacb437669feecd9677bc31a98375751b23cfe70f9cd95009268878a2eaf
+  Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 41s
