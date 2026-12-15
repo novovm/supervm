@@ -67,6 +67,7 @@ pub fn verify(
     )?;
     let checked = (|| -> Result<serde_json::Value> {
         let mut found = None;
+        let mut ordered = Vec::new();
         for h in 1..=ceiling.height {
             let mut read = ArchiveRead::new(h, ceiling, context, set.clone())?;
             let deadline = Instant::now() + Duration::from_secs(45);
@@ -91,6 +92,12 @@ pub fn verify(
             let rows = block.stored().raw_transactions();
             let receipts = block.stored().receipt_bytes();
             ensure!(rows.len() == receipts.len(), "receipt count mismatch");
+            if h >= height {
+                ordered.push(serde_json::json!({
+                    "height": h,
+                    "requests": rows.iter().map(|raw| format!("{:x}", Sha256::digest(raw))).collect::<Vec<_>>()
+                }));
+            }
             for (i, raw) in rows.iter().enumerate() {
                 if Sha256::digest(raw)[..] != request_pin {
                     continue;
@@ -140,7 +147,9 @@ pub fn verify(
             context.parent_decision_hash = parent.decision_hash;
         }
         ensure!(parent == ceiling, "wrong head");
-        found.context("no matching signed request")
+        let mut report = found.context("no matching signed request")?;
+        report["certified_order"] = serde_json::Value::Array(ordered);
+        Ok(report)
     })();
     let drained = pipeline.shutdown();
     checked.and_then(|value| drained.map(|()| value))
