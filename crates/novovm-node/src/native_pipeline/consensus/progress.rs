@@ -480,6 +480,8 @@ impl RoundProgress {
         serde_json::json!({
             "height": self.context().height,
             "round": self.round(),
+            "business_active": self.journal.business_active(),
+            "business_failures": self.journal.business_failures(),
             "step": progress.step,
             "pending_journal": progress.pending_journal,
             "proposed_round": progress.proposed_round,
@@ -1021,6 +1023,20 @@ impl RoundProgress {
             return Ok(());
         }
         let result = (|| {
+            // Sample only acknowledged work. A new admission during a write
+            // belongs to the next poll, never to the already staged transition.
+            if !self.journal.is_pending() && self.journal.decided().is_none() {
+                let demand = self.resident_demand == Some((self.context().height, true));
+                if demand
+                    || self.journal.valid_certificate().is_some()
+                    || self.candidates.values().any(|body| body.local_round == Some(self.round()))
+                    || self.offers.values().any(|offer| {
+                        offer.proposal.proposal().round == self.round()
+                    })
+                {
+                    self.journal.observe_business_attempt();
+                }
+            }
             self.drive_consensus()?;
             // Idle time must not burn another empty round after a failed proposer.
             // Never disarm an active clock or delay journal I/O or peer evidence.

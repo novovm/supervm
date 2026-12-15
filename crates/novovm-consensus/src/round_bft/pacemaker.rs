@@ -11,42 +11,57 @@
 
 use super::{
     collector::VoteCollector,
-    journal::{JournalBackend, TimeoutStep, ValidatorJournal},
+    journal::{JournalBackend, PendingTransitionKind, TimeoutStep, ValidatorJournal},
     wire::{Context, Phase},
 };
 use anyhow::{ensure, Context as _, Result};
 use std::time::{Duration, Instant};
 
-/// Explicit local operating choices, never a default mainnet timing policy.
+/// Local backoff only. This value never identifies a proposal, vote or journal round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BusinessFailures(u64);
+
+/// Local failure deadlines. Valid evidence is always processed before expiry.
 #[derive(Clone, Copy, Debug)]
 pub struct TimeoutPolicy {
     pub propose: Duration,
     pub prevote: Duration,
     pub precommit: Duration,
-    pub round_increment: Duration,
+    pub propose_increment: Duration,
+    pub vote_increment: Duration,
 }
 
 impl TimeoutPolicy {
+    pub const fn production() -> Self {
+        Self {
+            propose: Duration::from_secs(5),
+            prevote: Duration::from_secs(5),
+            precommit: Duration::from_secs(5),
+            propose_increment: Duration::from_secs(5),
+            vote_increment: Duration::from_secs(1),
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             !self.propose.is_zero()
                 && !self.prevote.is_zero()
                 && !self.precommit.is_zero()
-                && !self.round_increment.is_zero(),
+                && !self.propose_increment.is_zero()
+                && !self.vote_increment.is_zero(),
             "zero consensus timeout"
         );
         Ok(())
     }
-    fn duration(&self, step: TimeoutStep, round: u64) -> Result<Duration> {
-        let base = match step {
-            TimeoutStep::Propose => self.propose,
-            TimeoutStep::Prevote => self.prevote,
-            TimeoutStep::Precommit => self.precommit,
+    fn duration(&self, step: TimeoutStep, failures: BusinessFailures) -> Result<Duration> {
+        let (base, increment) = match step {
+            TimeoutStep::Propose => (self.propose, self.propose_increment),
+            TimeoutStep::Prevote => (self.prevote, self.vote_increment),
+            TimeoutStep::Precommit => (self.precommit, self.vote_increment),
         };
-        let nanos = self
-            .round_increment
+        let nanos = increment
             .as_nanos()
-            .checked_mul(u128::from(round))
+            .checked_mul(u128::from(failures.0))
             .and_then(|increment| base.as_nanos().checked_add(increment))
             .context("consensus timeout overflow")?;
         Ok(Duration::new(
@@ -68,17 +83,25 @@ pub enum TimerAction {
 struct Timers {
     context: Context,
     round: u64,
+    failures: BusinessFailures,
     propose: Instant,
     prevote: Option<Instant>,
     precommit: Option<Instant>,
 }
 
 impl Timers {
-    fn new(context: Context, round: u64, now: Instant, policy: TimeoutPolicy) -> Result<Self> {
+    fn new(
+        context: Context,
+        round: u64,
+        failures: BusinessFailures,
+        now: Instant,
+        policy: TimeoutPolicy,
+    ) -> Result<Self> {
         Ok(Self {
             context,
             round,
-            propose: deadline(now, policy.duration(TimeoutStep::Propose, round)?)?,
+            failures,
+            propose: deadline(now, policy.duration(TimeoutStep::Propose, failures)?)?,
             prevote: None,
             precommit: None,
         })
@@ -95,7 +118,7 @@ impl Timers {
         if step == TimeoutStep::Prevote && prevotes && self.prevote.is_none() {
             self.prevote = Some(deadline(
                 now,
-                policy.duration(TimeoutStep::Prevote, self.round)?,
+                policy.duration(TimeoutStep::Prevote, self.failures)?,
             )?);
         }
         // Can start before our proposal/prevote arrives; does not require a
@@ -103,7 +126,7 @@ impl Timers {
         if precommits && self.precommit.is_none() {
             self.precommit = Some(deadline(
                 now,
-                policy.duration(TimeoutStep::Precommit, self.round)?,
+                policy.duration(TimeoutStep::Precommit, self.failures)?,
             )?);
         }
         Ok(())
@@ -187,9 +210,21 @@ impl Pacemaker {
         if self.timers.as_ref().is_none_or(|timers| {
             timers.context != journal.context() || timers.round != journal.round()
         }) {
+            // A staged advance already fixed its next schedule. Do not start
+            // another wait at the superseded position before its durable ACK.
+            if journal.pending_transition().is_some_and(|pending| {
+                matches!(
+                    pending.kind,
+                    PendingTransitionKind::AdvanceRound { .. }
+                        | PendingTransitionKind::AdvanceHeight { .. }
+                )
+            }) {
+                return Ok(TimerAction::Pending);
+            }
             self.timers = Some(Timers::new(
                 journal.context(),
                 journal.round(),
+                BusinessFailures(journal.business_failures()),
                 now,
                 self.policy,
             )?);
@@ -209,6 +244,9 @@ impl Pacemaker {
             journal.catch_up(&evidence)?;
             return Ok(TimerAction::CatchUp(evidence.round()));
         }
+        // An immediate catch-up does not count each skipped round as local
+        // participation. A wait without any latched business stays passive.
+        journal.observe_round_attempt();
         let Some(step) = timers.elapsed(now, journal.step()) else {
             return Ok(TimerAction::Idle);
         };

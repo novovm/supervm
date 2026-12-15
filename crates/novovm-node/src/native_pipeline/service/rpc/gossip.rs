@@ -175,6 +175,31 @@ impl RpcLifecycle {
         Ok(())
     }
 
+    /// A previous reservation does not establish that the new proposer still
+    /// holds the row. Reuse the original per-peer repair mask once per ACK.
+    pub(super) fn repair_application_leader(&mut self) -> Result<()> {
+        if self.pending.is_empty() || self.projection_error.is_some() {
+            return Ok(());
+        }
+        let Some(peer) = self.node.controller.current_leader_peer()? else {
+            return Ok(());
+        };
+        ensure!(peer < 64, "leader outside RPC repair mask");
+        let bit = 1_u64 << peer;
+        for (hash, entry) in &mut self.pending {
+            if matches!(entry.position, PendingPosition::Application(_))
+                && !self.gossip_queued.contains(hash)
+                && entry.gossip_missing & bit == 0
+            {
+                self.gossip_repair.replace(entry.gossip_missing, entry.gossip_missing | bit);
+                entry.gossip_missing |= bit;
+            }
+        }
+        self.gossip_repair.peer_turn = peer;
+        self.gossip_repair.prefer_repair = true;
+        Ok(())
+    }
+
     pub(super) fn poll_gossip(&mut self) -> Result<()> {
         if self.projection_error.is_some() {
             return Ok(());

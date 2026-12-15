@@ -1,17 +1,13 @@
 //! Real AOEM journal integration for quorum-qualified local timers. The fixture
 //! supplies remote signed messages in-process; it is not a network acceptance.
 
+use super::progress_integration::grants;
 use super::*;
 use crate::native_pipeline::consensus::collector::{CollectorLimits, VoteCollector};
 use crate::native_pipeline::consensus::pacemaker::{Pacemaker, TimeoutPolicy, TimerAction};
 
 fn timers() -> Result<Pacemaker> {
-    Pacemaker::new(TimeoutPolicy {
-        propose: Duration::from_millis(10),
-        prevote: Duration::from_millis(10),
-        precommit: Duration::from_millis(10),
-        round_increment: Duration::from_millis(1),
-    })
+    Pacemaker::new(TimeoutPolicy::production())
 }
 
 fn collector(
@@ -125,11 +121,15 @@ fn submit_without_ack(journal: &mut ValidatorJournal, pipeline: &CandidatePipeli
     Ok(())
 }
 
-fn execute(pipeline: &CandidatePipeline, root: Hash, slot: u64) -> Result<DurableCandidate> {
-    let mut context = batch_context(root);
+fn execute(
+    pipeline: &CandidatePipeline,
+    input: &grants::Inputs,
+    slot: u64,
+) -> Result<DurableCandidate> {
+    let mut context = input.context;
     context.slot = slot;
     context.timestamp_unix_ms += slot;
-    let mut request = BatchRequest::new(raw()?, context, policy())?;
+    let mut request = BatchRequest::from_application(input.batches[0].clone(), context, policy())?;
     let deadline = Instant::now() + DEADLINE;
     let mut ticket = loop {
         ensure!(
@@ -206,7 +206,8 @@ fn real_aoem_pacemaker_quorum_timers_ack_and_locked_catchup_recovery() -> Result
     let remote: Vec<_> = (0..4).filter(|index| *index != local).collect();
     let mut services = Services::default();
     let timer_path = directory.join("phase-timers");
-    let root = initialize(&timer_path)?;
+    let input = grants::inputs(1, 1)?;
+    let root = input.install(&timer_path)?;
     let parent = ParentPoint {
         height: 0,
         block_hash: [0; 32],
@@ -216,7 +217,7 @@ fn real_aoem_pacemaker_quorum_timers_ack_and_locked_catchup_recovery() -> Result
         decision_hash: [0; 32],
     };
     services.0.push(CandidatePipeline::start(
-        pipeline_config(&timer_path)?,
+        grants::config(&timer_path)?,
         OpenMode::Existing,
     )?);
     {
@@ -239,7 +240,7 @@ fn real_aoem_pacemaker_quorum_timers_ack_and_locked_catchup_recovery() -> Result
             TimerAction::Idle
         );
         assert_eq!(
-            pacemaker.poll(&mut journal, &votes, start + Duration::from_millis(10))?,
+            pacemaker.poll(&mut journal, &votes, start + Duration::from_millis(5_000))?,
             TimerAction::Timeout(TimeoutStep::Propose)
         );
         expect_vote(
@@ -282,18 +283,18 @@ fn real_aoem_pacemaker_quorum_timers_ack_and_locked_catchup_recovery() -> Result
             assert!(votes.quorum(0, Phase::Prevote, value)?.is_none());
         }
         assert_eq!(
-            pacemaker.poll(&mut journal, &votes, armed + Duration::from_millis(9))?,
+            pacemaker.poll(&mut journal, &votes, armed + Duration::from_millis(4_999))?,
             TimerAction::Idle
         );
         let before = message_bytes(journal.last_durable_message())?;
         assert_eq!(
-            pacemaker.poll(&mut journal, &votes, armed + Duration::from_millis(10))?,
+            pacemaker.poll(&mut journal, &votes, armed + Duration::from_millis(5_000))?,
             TimerAction::Timeout(TimeoutStep::Prevote)
         );
         assert_eq!(journal.step(), TimeoutStep::Prevote);
         assert_eq!(message_bytes(journal.last_durable_message())?, before);
         assert_eq!(
-            pacemaker.poll(&mut journal, &votes, armed + Duration::from_millis(11))?,
+            pacemaker.poll(&mut journal, &votes, armed + Duration::from_millis(5_001))?,
             TimerAction::Pending
         );
         submit_without_ack(&mut journal, pipeline)?;
@@ -314,7 +315,7 @@ fn real_aoem_pacemaker_quorum_timers_ack_and_locked_catchup_recovery() -> Result
                 value,
             )?)?;
         }
-        let round_armed = armed + Duration::from_millis(20);
+        let round_armed = armed + Duration::from_millis(10_000);
         assert_eq!(
             pacemaker.poll(&mut journal, &votes, round_armed)?,
             TimerAction::Idle
@@ -323,7 +324,7 @@ fn real_aoem_pacemaker_quorum_timers_ack_and_locked_catchup_recovery() -> Result
             pacemaker.poll(
                 &mut journal,
                 &votes,
-                round_armed + Duration::from_millis(10)
+                round_armed + Duration::from_millis(5_000)
             )?,
             TimerAction::Timeout(TimeoutStep::Precommit)
         );
@@ -340,11 +341,11 @@ fn real_aoem_pacemaker_quorum_timers_ack_and_locked_catchup_recovery() -> Result
     // up an intermediate local prevote/precommit.
     let locked_path = directory.join("locked-catchup");
     ensure!(
-        initialize(&locked_path)? == root,
+        input.install(&locked_path)? == root,
         "fixture genesis roots disagree"
     );
     services.0.push(CandidatePipeline::start(
-        pipeline_config(&locked_path)?,
+        grants::config(&locked_path)?,
         OpenMode::Existing,
     )?);
     let witness;
@@ -380,7 +381,7 @@ fn real_aoem_pacemaker_quorum_timers_ack_and_locked_catchup_recovery() -> Result
         );
         assert_eq!(journal.step(), TimeoutStep::Propose);
         assert_eq!(
-            pacemaker.poll(&mut journal, &votes, start + Duration::from_millis(10))?,
+            pacemaker.poll(&mut journal, &votes, start + Duration::from_millis(5_000))?,
             TimerAction::Timeout(TimeoutStep::Precommit)
         );
         assert_eq!(journal.step(), TimeoutStep::Propose);
@@ -390,7 +391,7 @@ fn real_aoem_pacemaker_quorum_timers_ack_and_locked_catchup_recovery() -> Result
         assert_eq!(journal.round(), 1);
         assert!(journal.last_durable_message().is_none());
         votes.advance_round(1)?;
-        let candidate = execute(pipeline, root, 0)?;
+        let candidate = execute(pipeline, &input, 0)?;
         journal.propose(&candidate, None)?;
         let staged = journal
             .pending_transition()
@@ -492,7 +493,7 @@ fn real_aoem_pacemaker_quorum_timers_ack_and_locked_catchup_recovery() -> Result
         )?)?;
         let before = message_bytes(journal.last_durable_message())?;
         assert_eq!(
-            pacemaker.poll(&mut journal, &votes, start + Duration::from_millis(20))?,
+            pacemaker.poll(&mut journal, &votes, start + Duration::from_millis(10_000))?,
             TimerAction::CatchUp(4)
         );
         assert_eq!(journal.round(), 1);
@@ -509,7 +510,7 @@ fn real_aoem_pacemaker_quorum_timers_ack_and_locked_catchup_recovery() -> Result
     }
     services.shutdown()?;
     services.0.push(CandidatePipeline::start(
-        pipeline_config(&locked_path)?,
+        grants::config(&locked_path)?,
         OpenMode::Existing,
     )?);
     {
@@ -534,7 +535,7 @@ fn real_aoem_pacemaker_quorum_timers_ack_and_locked_catchup_recovery() -> Result
         // Prove the LOCK, not merely the valid certificate, survived recovery:
         // a different genuinely executed value without a valid-round proof must
         // lead our real journal to nil, never a conflicting value prevote.
-        let other_candidate = execute(pipeline, root, 1)?;
+        let other_candidate = execute(pipeline, &input, 1)?;
         let other_value =
             BlockStatement::from_executed(other_candidate.packet(), context, &set, &parent)?.hash();
         assert_ne!(other_value, locked_value);

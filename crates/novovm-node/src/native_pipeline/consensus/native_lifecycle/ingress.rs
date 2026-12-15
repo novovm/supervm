@@ -190,6 +190,11 @@ impl NativeLifecycle {
         self.progress.is_local_proposer()
     }
 
+    pub(crate) fn current_leader_peer(&self) -> Result<Option<usize>> {
+        let leader = self.validators.leader(self.context().height, self.round())?;
+        Ok(self.peers.iter().position(|id| *id == leader))
+    }
+
     pub fn apfl_transactions_message(
         &mut self,
         batch: Arc<ApflTransferBatch>,

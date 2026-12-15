@@ -651,7 +651,17 @@ impl RpcLifecycle {
         let ready = self.indexed_height == parent.height
             && (!self.pending.is_empty() || self.registrations.verified_at(parent));
         self.node.controller.progress.observe_resident_demand(ready);
-        self.node.poll(now)
+        let before = self.node.controller.round();
+        self.node.poll(now)?;
+        // Only the journal ACK moves this cursor. Do not discard the signed
+        // pool rows or clear an in-flight delivery on a proposer change.
+        if self.node.controller.round() > before && self.node.controller.parent() == parent {
+            self.application_selection = None;
+            self.offer = None;
+            self.offered = None;
+            self.repair_application_leader()?;
+        }
+        Ok(())
     }
 
     pub fn poll(&mut self, now: Instant) -> Result<()> {

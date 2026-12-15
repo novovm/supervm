@@ -6,6 +6,8 @@ pub mod config;
 #[cfg(feature = "iroh-transport")]
 pub mod network;
 mod node_admission;
+#[cfg(test)]
+pub(crate) mod resident_idle_fixture;
 pub mod rpc;
 #[cfg(test)]
 mod tests;
@@ -867,12 +869,7 @@ fn open_native_progress(
                 max_votes: validators.members().len() * 7,
             },
         },
-        TimeoutPolicy {
-            propose: Duration::from_secs(5),
-            prevote: Duration::from_secs(5),
-            precommit: Duration::from_secs(5),
-            round_increment: Duration::from_secs(1),
-        },
+        TimeoutPolicy::production(),
     )
 }
 

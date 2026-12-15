@@ -52,12 +52,7 @@ fn progress(
                 max_votes: 44,
             },
         },
-        TimeoutPolicy {
-            propose: Duration::from_secs(5),
-            prevote: Duration::from_secs(5),
-            precommit: Duration::from_secs(5),
-            round_increment: Duration::from_secs(1),
-        },
+        TimeoutPolicy::production(),
     )
 }
 

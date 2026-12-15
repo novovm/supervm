@@ -7,6 +7,8 @@ pub struct JournalOpening<B: JournalBackend> {
     identity: Option<Identity>,
     initial: Option<B::ReadTicket>,
     loaded: Option<Option<Vec<u8>>>,
+    schedule: Option<Vec<u8>>,
+    pin: Option<Vec<u8>>,
     chain: Option<B::Recovery>,
     recovered_chain: Option<RecoveredChain<B::Record>>,
     recovered: Option<(Snapshot, Vec<u8>)>,
@@ -20,6 +22,8 @@ impl<B: JournalBackend> JournalOpening<B> {
             identity: Some(identity),
             initial: None,
             loaded: None,
+            schedule: None,
+            pin: None,
             chain: None,
             recovered_chain: None,
             recovered: None,
@@ -55,15 +59,19 @@ impl<B: JournalBackend> JournalOpening<B> {
                         sequence: 1,
                     },
                     MetaKey::ChainHead,
+                    MetaKey::LocalSchedule(identity.validator),
+                    MetaKey::LocalSchedulePin(identity.validator),
                 ])?;
             }
             let Some(mut reply) = take(&mut self.initial)? else {
                 return Ok(None);
             };
             ensure!(
-                reply.values.len() == 3,
+                reply.values.len() == 5,
                 "journal startup reply count mismatch"
             );
+            self.pin = reply.values.pop().unwrap();
+            self.schedule = reply.values.pop().unwrap();
             let head = reply.values.pop().unwrap();
             let first = reply.values.pop().unwrap();
             let saved = reply.values.pop().unwrap();
@@ -101,6 +109,10 @@ impl<B: JournalBackend> JournalOpening<B> {
                 chain.record.is_none(),
                 "cannot create signer over existing decided chain"
             );
+            ensure!(
+                self.schedule.is_none() && self.pin.is_none(),
+                "local schedule without signer state"
+            );
             let snapshot = Snapshot {
                 state: State::new(identity.context)?,
                 revision: 0,
@@ -112,6 +124,8 @@ impl<B: JournalBackend> JournalOpening<B> {
                 identity: self.identity.take().unwrap(),
                 snapshot,
                 saved: None,
+                schedule: Schedule::default(),
+                schedule_record: None,
                 last_message: None,
                 pending: None,
                 frozen: false,
@@ -233,12 +247,16 @@ impl<B: JournalBackend> JournalOpening<B> {
                 .map(|quorum| quorum.verify(&identity.set).map(Arc::new))
                 .transpose()?,
         };
+        let (schedule, schedule_record) =
+            ScheduleRecord::recover(snapshot, saved, self.schedule.take(), self.pin.take())?;
         let (snapshot, saved) = self.recovered.take().unwrap();
         let chain = self.recovered_chain.take().unwrap();
         Ok(Some(ValidatorJournal {
             identity: self.identity.take().unwrap(),
             snapshot,
             saved: Some(saved),
+            schedule,
+            schedule_record,
             last_message: message,
             pending: None,
             frozen: false,

@@ -106,12 +106,7 @@ fn published_projection_requires_local_ack_exact_head_and_matches_cold_receipts(
                 max_votes: 44,
             },
         },
-        TimeoutPolicy {
-            propose: Duration::from_secs(5),
-            prevote: Duration::from_secs(5),
-            precommit: Duration::from_secs(5),
-            round_increment: Duration::from_secs(1),
-        },
+        TimeoutPolicy::production(),
     )?;
     let mut previous = None;
     let mut final_projection = Vec::new();

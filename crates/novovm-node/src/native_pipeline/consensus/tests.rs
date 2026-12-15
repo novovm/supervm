@@ -250,7 +250,18 @@ fn initialize(directory: &Path) -> Result<Hash> {
 
 fn admit(pipeline: &CandidatePipeline, root: Hash) -> Result<PipelineTicket> {
     let deadline = Instant::now() + DEADLINE;
-    let mut request = BatchRequest::new(raw()?, batch_context(root), policy())?;
+    submit_request(
+        pipeline,
+        BatchRequest::new(raw()?, batch_context(root), policy())?,
+        deadline,
+    )
+}
+
+fn submit_request(
+    pipeline: &CandidatePipeline,
+    mut request: BatchRequest,
+    deadline: Instant,
+) -> Result<PipelineTicket> {
     loop {
         ensure!(
             Instant::now() < deadline,
@@ -452,17 +463,23 @@ fn real_four_validator_journals_persist_before_emit_recover_and_reject_stale() -
         parent_decision_hash: [0; 32],
     };
     let mut services = Services::default();
+    use progress_integration::grants;
+    let input = grants::inputs(1, 2)?;
     let mut tickets = Vec::new();
     let mut parent_root = None;
     for path in &paths {
-        let root = initialize(path)?;
+        let root = input.install(path)?;
         ensure!(
             parent_root.is_none_or(|expected| expected == root),
             "independent genesis trees differ"
         );
         parent_root = Some(root);
-        let pipeline = CandidatePipeline::start(pipeline_config(path)?, OpenMode::Existing)?;
-        tickets.push(Some(admit(&pipeline, root)?));
+        let pipeline = CandidatePipeline::start(grants::config(path)?, OpenMode::Existing)?;
+        tickets.push(Some(submit_request(
+            &pipeline,
+            BatchRequest::from_application(input.batches[0].clone(), input.context, policy())?,
+            Instant::now() + DEADLINE,
+        )?));
         services.0.push(pipeline);
     }
     let root = parent_root.unwrap();
@@ -646,7 +663,7 @@ fn real_four_validator_journals_persist_before_emit_recover_and_reject_stale() -
     drop(journals);
     services.shutdown()?;
     for (index, path) in paths.iter().enumerate() {
-        let pipeline = CandidatePipeline::start(pipeline_config(path)?, OpenMode::Existing)?;
+        let pipeline = CandidatePipeline::start(grants::config(path)?, OpenMode::Existing)?;
         services.0.push(pipeline);
         let pipeline = &services.0[index];
         let mut journal = open_journal(
@@ -713,10 +730,10 @@ fn real_four_validator_journals_persist_before_emit_recover_and_reject_stale() -
     // authority. Rejection must not copy/repair its candidate into this DB.
     let missing = directory.join("missing-local-candidate");
     ensure!(
-        initialize(&missing)? == root,
+        input.install(&missing)? == root,
         "missing-marker fixture parent differs"
     );
-    let pipeline = CandidatePipeline::start(pipeline_config(&missing)?, OpenMode::Existing)?;
+    let pipeline = CandidatePipeline::start(grants::config(&missing)?, OpenMode::Existing)?;
     services.0.push(pipeline);
     let pipeline = &services.0[0];
     let mut journal = open_journal(

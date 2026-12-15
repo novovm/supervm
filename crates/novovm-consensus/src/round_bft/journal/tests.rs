@@ -234,7 +234,7 @@ fn resident_round_gap_verified_witness_is_ack_gated_and_not_finality() -> Result
         pacemaker::{Pacemaker, TimeoutPolicy, TimerAction},
         wire::Phase,
     };
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let keys: Vec<_> = (1..=4).map(|i| SigningKey::from_bytes(&[i; 32])).collect();
     let (backend, context, parent, set) = fixture_with_keys(&keys);
@@ -251,12 +251,7 @@ fn resident_round_gap_verified_witness_is_ack_gated_and_not_finality() -> Result
             },
         )
     };
-    let policy = TimeoutPolicy {
-        propose: Duration::from_secs(5),
-        prevote: Duration::from_secs(5),
-        precommit: Duration::from_secs(5),
-        round_increment: Duration::from_secs(1),
-    };
+    let policy = TimeoutPolicy::production();
     let mut pacemaker = Pacemaker::new(policy)?;
     let now = Instant::now();
     let vote = |signer: usize, round| {
@@ -289,6 +284,8 @@ fn resident_round_gap_verified_witness_is_ack_gated_and_not_finality() -> Result
     );
     assert!(!journal.is_pending());
 
+    assert_eq!(journal.business_failures(), 0);
+    journal.observe_business_attempt();
     lagged.admit_verified_far_round_witness(&[a.verify(&set)?, b.verify(&set)?])?;
     assert_eq!(
         pacemaker.poll(&mut journal, &lagged, now)?,
@@ -304,6 +301,7 @@ fn resident_round_gap_verified_witness_is_ack_gated_and_not_finality() -> Result
     assert_eq!(journal.round(), 294);
     assert!(matches!(journal.poll(&backend)?, Some(None)));
     assert_eq!(journal.round(), 580);
+    assert_eq!(journal.business_failures(), 1);
     assert!(journal.last_durable_message().is_none());
     assert!(journal.decided().is_none());
     assert!(journal.head().is_none());
@@ -311,6 +309,7 @@ fn resident_round_gap_verified_witness_is_ack_gated_and_not_finality() -> Result
     drop(journal);
     let mut journal = open(&backend, context, parent, &set, &keys[2])?;
     assert_eq!(journal.round(), 580);
+    assert_eq!(journal.business_failures(), 1);
     assert!(journal.head().is_none());
     let mut votes = collector(580)?;
     votes.insert(&a)?;
@@ -357,7 +356,7 @@ fn pending_signature_is_released_only_after_its_exact_ack_and_once() {
     {
         let queued = backend.queued.borrow();
         let transition = &queued.front().unwrap().0;
-        assert_eq!(transition.changes().len(), 2);
+        assert_eq!(transition.changes().len(), 4);
         assert!(matches!(
             transition.changes()[0].key,
             MetaKey::ConsensusState(_)
@@ -502,7 +501,7 @@ fn exact_already_present_transition_is_replayed_but_stale_head_is_not() {
         panic!("expected votes")
     };
     assert_eq!(first, second);
-    assert_eq!(backend.values.borrow().len(), 2);
+    assert_eq!(backend.values.borrow().len(), 4);
 
     // Byte-identical signer changes must still obey the exact head guard.
     let (backend, context, parent, set, key) = fixture();
@@ -517,4 +516,76 @@ fn exact_already_present_transition_is_replayed_but_stale_head_is_not() {
     assert!(journal.poll(&backend).is_err());
     assert!(journal.is_frozen());
     assert!(journal.last_durable_message().is_none());
+}
+
+#[test]
+fn pacing_commits_once_and_recovers_after_lost_ack() -> Result<()> {
+    let (backend, context, parent, set, key) = fixture();
+    let mut journal = open(&backend, context, parent, &set, &key)?;
+    journal.observe_business_attempt();
+    journal.observe_business_attempt();
+    journal.round_wait_elapsed(0)?;
+    assert!(journal.enqueue_pending(&backend)?);
+    backend.complete(false);
+    assert_eq!(journal.business_failures(), 0);
+    assert!(matches!(journal.poll(&backend)?, Some(None)));
+    assert_eq!(journal.business_failures(), 1);
+    // No new local attempt in round one.
+    journal.round_wait_elapsed(1)?;
+    assert!(journal.enqueue_pending(&backend)?);
+    backend.complete(false);
+    assert!(matches!(journal.poll(&backend)?, Some(None)));
+    assert_eq!(journal.business_failures(), 1);
+    journal.observe_round_attempt();
+    journal.round_wait_elapsed(2)?;
+    assert!(journal.enqueue_pending(&backend)?);
+    backend.complete(true);
+    assert!(journal.poll(&backend).is_err());
+    assert!(journal.is_frozen());
+    assert_eq!(journal.business_failures(), 1);
+    drop(journal);
+    let journal = open(&backend, context, parent, &set, &key)?;
+    assert_eq!(journal.round(), 3);
+    assert!(journal.business_active());
+    assert_eq!(journal.business_failures(), 2);
+    Ok(())
+}
+
+#[test]
+fn pacing_legacy_migration_and_partial_corruption() -> Result<()> {
+    let (backend, context, parent, set, key) = fixture();
+    let mut journal = open(&backend, context, parent, &set, &key)?;
+    let data = MetaKey::LocalSchedule(journal.local_validator());
+    let pin = MetaKey::LocalSchedulePin(journal.local_validator());
+    journal.round_wait_elapsed(0)?;
+    assert!(journal.enqueue_pending(&backend)?);
+    backend.complete(false);
+    assert!(matches!(journal.poll(&backend)?, Some(None)));
+    drop(journal);
+    let old = backend.values.borrow_mut().remove(&data).unwrap();
+    assert!(open(&backend, context, parent, &set, &key).is_err());
+    backend.values.borrow_mut().remove(&pin).unwrap();
+    let mut journal = open(&backend, context, parent, &set, &key)?;
+    assert_eq!(journal.round(), 1);
+    assert!(!journal.business_active());
+    journal.round_wait_elapsed(1)?;
+    assert!(journal.enqueue_pending(&backend)?);
+    journal.observe_business_attempt();
+    backend.complete(false);
+    assert!(matches!(journal.poll(&backend)?, Some(None)));
+    assert!(journal.business_active());
+    assert_eq!(journal.business_failures(), 0);
+    journal.observe_round_attempt();
+    journal.round_wait_elapsed(2)?;
+    assert!(journal.enqueue_pending(&backend)?);
+    backend.complete(false);
+    assert!(matches!(journal.poll(&backend)?, Some(None)));
+    drop(journal);
+    assert_eq!(
+        open(&backend, context, parent, &set, &key)?.business_failures(),
+        1
+    );
+    backend.values.borrow_mut().insert(data, old);
+    assert!(open(&backend, context, parent, &set, &key).is_err());
+    Ok(())
 }

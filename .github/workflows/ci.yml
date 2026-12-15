@@ -389,7 +389,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$NOVOVM_AOEM_TEST_LIBRARY" = "$NOVOVM_AOEM_DLL"
-          for case in native_lifecycle_single_body_three_heights_cpu resident_idle_high_round_first_body_reaches_all_four; do
+          for case in native_lifecycle_single_body_three_heights_cpu resident_idle_high_round_first_body_reaches_all_four resident_idle_offline_proposer_r77 resident_idle_offline_proposer_r88 resident_idle_offline_proposer_r444 resident_idle_partition_restores_quorum; do
             cargo test -p novovm-node --lib --locked "$case" -- --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/$case.log"
             grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/$case.log"
           done

@@ -1,6 +1,6 @@
 //! Signed UCA application commands for the native lifecycle fixtures.
 use super::*;
-pub(super) fn config(path: &Path) -> Result<PipelineConfig> {
+pub(in crate::native_pipeline::consensus::tests) fn config(path: &Path) -> Result<PipelineConfig> {
     let mut c = pipeline_config(path)?;
     c.authentication.transaction_bytes = 8192;
     c.plan.transaction_bytes = 8192;
@@ -16,7 +16,25 @@ pub(super) struct Grants {
     pub batches: Vec<Vec<Vec<u8>>>,
 }
 
-pub(super) fn grants(backend: ExecutionBackend, heights: u64, width: u8) -> Result<Grants> {
+pub(in crate::native_pipeline::consensus::tests) struct Inputs {
+    initial: crate::native_pipeline::state::tree::StagedStateUpdate,
+    limits: transport::DecodeLimits,
+    pub context: BatchContext,
+    pub batches: Vec<Vec<Vec<u8>>>,
+}
+
+impl Inputs {
+    pub fn install(&self, path: &Path) -> Result<Hash> {
+        fs::create_dir_all(path)?;
+        let store = CandidateStore::open(store_config(path)?, OpenMode::CreateNew)?;
+        store.install_unpublished_state(&self.initial)?;
+        Ok(self.initial.root())
+    }
+}
+pub(in crate::native_pipeline::consensus::tests) fn inputs(
+    heights: u64,
+    width: u8,
+) -> Result<Inputs> {
     use crate::native_pipeline::business::{
         uca_application::*, uca_spend_state::identity_record_changes,
     };
@@ -97,26 +115,25 @@ pub(super) fn grants(backend: ExecutionBackend, heights: u64, width: u8) -> Resu
         }
         batches.push(batch);
     }
-    let fixture = fixture_with(
-        backend,
-        limits,
-        |path| {
-            fs::create_dir_all(path)?;
-            let store = CandidateStore::open(store_config(path)?, OpenMode::CreateNew)?;
-            store.install_unpublished_state(&initial)?;
-            Ok(initial.root())
-        },
-        config,
-    )?;
-    let mut context = batch_context(fixture.anchor.state_root);
+    let mut context = batch_context(initial.root());
     context.business_program = application_program_id_v1();
     context.semantic_version = APPLICATION_SEMANTIC_VERSION_V1;
     context.effect_contract = application_effect_contract_v1(&policy())?;
     context.receipt_codec = application_receipt_codec_v1();
-    Ok(Grants {
-        fixture,
+    Ok(Inputs {
+        initial,
         limits,
         context,
         batches,
+    })
+}
+pub(super) fn grants(backend: ExecutionBackend, heights: u64, width: u8) -> Result<Grants> {
+    let input = inputs(heights, width)?;
+    let fixture = fixture_with(backend, input.limits, |path| input.install(path), config)?;
+    Ok(Grants {
+        fixture,
+        limits: input.limits,
+        context: input.context,
+        batches: input.batches,
     })
 }

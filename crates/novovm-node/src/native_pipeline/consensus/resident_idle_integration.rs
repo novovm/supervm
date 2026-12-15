@@ -1,6 +1,6 @@
 //! High-round setup uses signed fixture history only. The new height's first
 //! proposal, body retrieval, voting, AOEM commits and publication all run through
-//! the four original socket owners. Consensus time advances locally in the test.
+//! the four original socket owners. Only the idle history uses a shifted clock.
 use super::*;
 use crate::native_pipeline::consensus::{
     bodies::{BodyLimits, CandidateBodies},
@@ -26,7 +26,43 @@ fn resident_idle_offline_proposer_r444() -> Result<()> {
     first_after_idle(444, true)
 }
 
+#[test]
+#[ignore = "real AOEM; measure 45 seconds with R88 proposer offline"]
+fn resident_idle_offline_proposer_r88() -> Result<()> {
+    first_after_idle(88, true)
+}
+
+#[test]
+#[ignore = "real AOEM; initial round offline"]
+fn resident_idle_offline_proposer_r0() -> Result<()> {
+    first_after_idle(0, true)
+}
+
+#[test]
+#[ignore = "real AOEM; far round offline"]
+fn resident_idle_offline_proposer_r100000() -> Result<()> {
+    first_after_idle(100_000, true)
+}
+
 fn first_after_idle(round: u64, offline: bool) -> Result<()> {
+    run_case(round, offline, false, false)
+}
+
+// Retain the original leader-only body retrieval regression. This separate
+// component case does not measure RPC admission or failover.
+#[test]
+#[ignore = "real AOEM; leader-only body fetch component"]
+fn resident_idle_leader_only_body_fetch() -> Result<()> {
+    run_case(444, false, true, false)
+}
+
+#[test]
+#[ignore = "real AOEM; two unavailable voters, late successor"]
+fn resident_idle_partition_restores_quorum() -> Result<()> {
+    run_case(444, true, false, true)
+}
+
+fn run_case(round: u64, offline: bool, leader_only: bool, partition: bool) -> Result<()> {
     use super::grants::{config, grants, Grants};
     let Grants {
         fixture,
@@ -48,8 +84,7 @@ fn first_after_idle(round: u64, offline: bool) -> Result<()> {
         ..
     } = fixture;
     let mut nodes = Vec::new();
-    let prev = round - 1;
-    let prior_wait = Duration::from_secs(5 + prev);
+    let prior_wait = Duration::from_secs(5);
     let start = Instant::now() - Duration::from_secs(3600) - prior_wait;
     let boundary = start + prior_wait;
     let wake = boundary + Duration::from_secs(3600);
@@ -57,26 +92,28 @@ fn first_after_idle(round: u64, offline: bool) -> Result<()> {
     for (i, (mut progress, channel)) in drivers.into_iter().zip(mesh.channels).enumerate() {
         let pipeline = &services.0[i];
         progress.observe_resident_demand(false);
-        let mut votes = keys
-            .iter()
-            .enumerate()
-            .filter(|(n, _)| *n != i)
-            .map(|(_, key)| sign_vote(genesis, prev, Phase::Precommit, None, &set, key))
-            .collect::<Result<Vec<_>>>()?;
-        votes.sort_by_key(|vote| vote.validator_id);
-        progress.receive(ids[(i + 1) % 4], &Message::FarRoundWitness(votes))?;
-        progress.poll_after_receive(pipeline, start)?;
-        while progress.round() != prev {
-            ensure!(Instant::now() < deadline, "catch-up ACK timeout");
-            progress.poll_acknowledgements(pipeline)?;
-        }
-        progress.poll_after_receive(pipeline, start)?;
-        let precommit = progress.consensus_diagnostic(start);
-        ensure!(precommit["precommit"]["remaining_us"] == prior_wait.as_micros() as u64);
-        progress.poll_after_receive(pipeline, boundary)?;
-        while progress.round() != round {
-            ensure!(Instant::now() < deadline, "round ACK timeout");
-            progress.poll_acknowledgements(pipeline)?;
+        if let Some(prev) = round.checked_sub(1) {
+            let mut votes = keys
+                .iter()
+                .enumerate()
+                .filter(|(n, _)| *n != i)
+                .map(|(_, key)| sign_vote(genesis, prev, Phase::Precommit, None, &set, key))
+                .collect::<Result<Vec<_>>>()?;
+            votes.sort_by_key(|vote| vote.validator_id);
+            progress.receive(ids[(i + 1) % 4], &Message::FarRoundWitness(votes))?;
+            progress.poll_after_receive(pipeline, start)?;
+            while progress.round() != prev {
+                ensure!(Instant::now() < deadline, "catch-up ACK timeout");
+                progress.poll_acknowledgements(pipeline)?;
+            }
+            progress.poll_after_receive(pipeline, start)?;
+            let precommit = progress.consensus_diagnostic(start);
+            ensure!(precommit["precommit"]["remaining_us"] == prior_wait.as_micros() as u64);
+            progress.poll_after_receive(pipeline, boundary)?;
+            while progress.round() != round {
+                ensure!(Instant::now() < deadline, "round ACK timeout");
+                progress.poll_acknowledgements(pipeline)?;
+            }
         }
         // Reopen one participant's actual store at the acknowledged round.
         // Retired nil votes must not start the successor timer on warm or cold paths.
@@ -108,6 +145,7 @@ fn first_after_idle(round: u64, offline: bool) -> Result<()> {
         for at in [boundary, wake] {
             progress.poll_after_receive(pipeline, at)?;
             let state = progress.consensus_diagnostic(at);
+            ensure!(state["business_failures"] == 0 && state["business_active"] == false);
             ensure!(state["propose"]["waiting_for_first_work"] == true);
             ensure!(state["propose"]["timer_armed"] == false);
             ensure!(state["pending_journal"].is_null() && progress.pending_message().is_none());
@@ -143,122 +181,404 @@ fn first_after_idle(round: u64, offline: bool) -> Result<()> {
         .position(|id| *id == proposer)
         .context("missing leader")?;
 
-    let sender = (leader + 1) % 4;
-    let sent = Instant::now();
-    let tx = nodes[sender].transactions_message(raw.clone())?;
-    let mask = nodes[sender].transactions_available_recipients();
-    ensure!(nodes[sender]
-        .try_submit_transactions_to(&tx, &mask)?
-        .is_some());
-    if offline {
-        // Simulate a stopped leader by withholding both its socket and lifecycle polls.
-        // Only the idle history uses a shifted clock. Measure the entire 45s with real time.
-        let mut have = [false; 4];
-        have[sender] = true;
-        let mut timers = [None; 4];
-        loop {
-            let now = Instant::now();
+    if leader_only {
+        let sender = (leader + 1) % 4;
+        let sent = Instant::now();
+        let tx = nodes[sender].transactions_message(raw.clone())?;
+        let mask = nodes[sender].transactions_available_recipients();
+        ensure!(nodes[sender]
+            .try_submit_transactions_to(&tx, &mask)?
+            .is_some());
+        let received = loop {
+            ensure!(sent.elapsed() < DEADLINE, "gossip timeout");
             for (i, node) in nodes.iter_mut().enumerate() {
-                if i == leader {
-                    continue;
-                }
-                node.poll_io(1000 + now.duration_since(sent).as_millis() as u64, now)?;
-                if !have[i] {
-                    if let Some(crate::native_pipeline::consensus::native_lifecycle::TransactionSource::Raw { message, .. }) = node.take_transactions() {
-                        ensure!(matches!(message.as_ref(), Message::Transactions { raw_transactions, .. } if raw_transactions == &raw));
-                        have[i] = true;
-                    }
-                }
-                node.progress.observe_resident_demand(have[i]);
-                node.poll(&services.0[i], now)?;
-                ensure!(!node.is_frozen() && node.rejected_execution() == 0);
-                if have[i] && timers[i].is_none() {
-                    let state = node.progress.consensus_diagnostic(now);
-                    timers[i] = state["propose"]["remaining_us"].as_u64();
+                node.poll_io(1000 + sent.elapsed().as_millis() as u64, Instant::now())?;
+                node.poll(&services.0[i], wake + sent.elapsed())?;
+            }
+            if let Some(
+                crate::native_pipeline::consensus::native_lifecycle::TransactionSource::Raw {
+                    message,
+                    ..
+                },
+            ) = nodes[leader].take_transactions()
+            {
+                let Message::Transactions {
+                    raw_transactions, ..
+                } = message.as_ref()
+                else {
+                    anyhow::bail!("unexpected gossip")
+                };
+                ensure!(raw_transactions == &raw);
+                break raw_transactions.clone();
+            }
+        };
+        let body = Arc::new(Message::Body {
+            context,
+            raw_transactions: received,
+        });
+        nodes[leader].progress.observe_resident_demand(true);
+        ensure!(nodes[leader].offer(&body)?);
+        loop {
+            ensure!(
+                sent.elapsed() < DEADLINE,
+                "first post-idle block did not finalize"
+            );
+            for (i, node) in nodes.iter_mut().enumerate() {
+                node.poll_io(1000 + sent.elapsed().as_millis() as u64, Instant::now())?;
+                node.poll(&services.0[i], wake + sent.elapsed())?;
+                ensure!(!node.is_frozen());
+                ensure!(
+                    node.rejected_execution() == 0,
+                    "candidate rejected by the active execution path at node {i}"
+                );
+                if node.progress.context().height == 1 {
+                    ensure!(node.progress.round() == round, "unexpected round change");
                 }
             }
-            if now.duration_since(sent) >= Duration::from_secs(45) {
+            if nodes.iter().all(|node| node.progress.context().height == 2) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::yield_now();
         }
-        // Characterize the unmodified production timeout. This records a release
-        // gate miss, not successful finality. Report any unrelated stall separately.
-        ensure!(!have[leader] && have.iter().filter(|&&v| v).count() == 3);
-        for (i, node) in nodes.iter().enumerate().filter(|(i, _)| *i != leader) {
-            let state = node.progress.consensus_diagnostic(Instant::now());
-            let remaining = state["propose"]["remaining_us"]
-                .as_u64()
-                .context("propose clock absent")?;
-            println!("offline_leader={leader} round={round} voter={i} elapsed_ms={} initial_us={:?} remaining_us={remaining} finalized={} gate_45s=miss", sent.elapsed().as_millis(), timers[i], node.progress.head().is_some());
-            ensure!(timers[i] == Some((round + 5) * 1_000_000));
-            ensure!(remaining > 0 && remaining <= (round + 5 - 45) * 1_000_000 + 1_000_000);
-            ensure!(node.progress.round() == round && node.progress.head().is_none());
-        }
+        ensure!(
+            sent.elapsed() < Duration::from_secs(45),
+            "first finality missed 45s"
+        );
+        let head = nodes[leader].progress.head().context("no durable head")?;
+        ensure!(head.height == 1);
+        ensure!(nodes
+            .iter()
+            .all(|node| node.progress.head() == Some(head) && node.executed() == 1));
+        ensure!(nodes.iter().map(|node| node.requested_bodies).sum::<u64>() >= 3);
+        println!(
+            "round={round} idle_seconds=3600 durable_heads=4 elapsed_ms={}",
+            sent.elapsed().as_millis()
+        );
+
         return Ok(());
     }
-    let received = loop {
-        ensure!(sent.elapsed() < DEADLINE, "gossip timeout");
-        for (i, node) in nodes.iter_mut().enumerate() {
-            node.poll_io(1000 + sent.elapsed().as_millis() as u64, Instant::now())?;
-            node.poll(&services.0[i], wake + sent.elapsed())?;
-        }
-        if let Some(crate::native_pipeline::consensus::native_lifecycle::TransactionSource::Raw {
-            message,
-            ..
-        }) = nodes[leader].take_transactions()
-        {
-            let Message::Transactions {
-                raw_transactions, ..
-            } = message.as_ref()
-            else {
-                anyhow::bail!("unexpected gossip")
-            };
-            ensure!(raw_transactions == &raw);
-            break raw_transactions.clone();
-        }
+    use crate::native_fresh_rpc::{DeferredRpcHandler, DeferredRpcReply};
+    use crate::native_pipeline::service::{resident_idle_fixture, rpc::hex};
+    use novovm_protocol::uca_application::{ApplicationGrantReceiptV1, SignedApplicationGrantV1};
+
+    let expected_round = round + u64::from(offline);
+    let next = set.leader(1, expected_round)?;
+    let sender = ids
+        .iter()
+        .position(|id| *id != proposer && *id != next)
+        .context("no non-proposer ingress")?;
+    let mut owners = nodes
+        .into_iter()
+        .zip(services.0.drain(..))
+        .enumerate()
+        .map(|(i, (controller, pipeline))| {
+            resident_idle_fixture::lifecycle(
+                controller,
+                pipeline,
+                context,
+                set.clone(),
+                component_transport_key(i),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let intent = SignedApplicationGrantV1::decode(&raw[0])?.intent;
+    let command = intent.command_id()?;
+    let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"nov_sendRawTransaction","params":[hex(&raw[0])]});
+    let online = |i: usize| !offline || i != leader;
+    let gate = Duration::from_secs(45);
+    let members: Vec<_> = set
+        .members()
+        .iter()
+        .map(|m| (m.public_key().to_vec(), m.weight()))
+        .collect();
+    let sent = Instant::now();
+    let token = match DeferredRpcHandler::start(&mut owners[sender], request) {
+        DeferredRpcReply::Pending(token) => token,
+        DeferredRpcReply::Ready(reply) => anyhow::bail!("admission failed: {reply}"),
     };
-    let body = Arc::new(Message::Body {
-        context,
-        raw_transactions: received,
-    });
-    nodes[leader].progress.observe_resident_demand(true);
-    ensure!(nodes[leader].offer(&body)?);
+    let mut accepted = false;
+    let mut switched = [None; 4];
+    let mut stages = [None; 4];
     loop {
-        ensure!(
-            sent.elapsed() < DEADLINE,
-            "first post-idle block did not finalize"
-        );
-        for (i, node) in nodes.iter_mut().enumerate() {
-            node.poll_io(1000 + sent.elapsed().as_millis() as u64, Instant::now())?;
-            node.poll(&services.0[i], wake + sent.elapsed())?;
-            ensure!(!node.is_frozen());
+        if sent.elapsed() >= gate {
+            for (i, rpc) in owners.iter_mut().enumerate() {
+                println!(
+                    "voter={i} state={}",
+                    rpc.node
+                        .controller
+                        .progress
+                        .consensus_diagnostic(Instant::now())
+                );
+            }
+            anyhow::bail!("R{round} proposer={leader} admission={accepted} missed 45s");
+        }
+        for (i, rpc) in owners.iter_mut().enumerate() {
+            // Initially only two voters can poll. The third resumes after
+            // the base proposal timeout. A minority must never finalize.
+            if partition && sent.elapsed() < Duration::from_secs(7) {
+                ensure!(rpc.node.controller.progress.head().is_none());
+                if ids[i] == next {
+                    continue;
+                }
+            }
+            if !online(i) {
+                continue;
+            }
+            rpc.poll(Instant::now())?;
+            if i == sender && !accepted {
+                if let Some(reply) = DeferredRpcHandler::poll(rpc, token) {
+                    ensure!(
+                        reply["result"]["tx_hash"] == hex(&command),
+                        "admission: {reply}"
+                    );
+                    accepted = true;
+                    println!("ingress={i} admitted_ms={}", sent.elapsed().as_millis());
+                }
+            }
+            let node = &rpc.node.controller;
             ensure!(
-                node.rejected_execution() == 0,
-                "candidate rejected by the active execution path at node {i}"
+                !node.is_frozen() && node.rejected_execution() == 0,
+                "node {i} execution failed"
             );
+            let stage = (
+                node.progress.context().height,
+                node.progress.round(),
+                node.progress.step(),
+            );
+            if stages[i] != Some(stage) {
+                stages[i] = Some(stage);
+                let state = node.progress.consensus_diagnostic(Instant::now());
+                println!(
+                    "{}",
+                    serde_json::json!({"event":"stage","node":i,"at_us":sent.elapsed().as_micros(),"state":state})
+                );
+                if stage.0 == 1 && stage.1 != round {
+                    ensure!(
+                        state["business_failures"] == 1,
+                        "takeover without k=1: {state}"
+                    );
+                }
+            }
             if node.progress.context().height == 1 {
-                ensure!(node.progress.round() == round, "unexpected round change");
+                let current = node.progress.round();
+                ensure!(
+                    (round..=expected_round).contains(&current),
+                    "unexpected R{current}"
+                );
+                if current != round && switched[i].is_none() {
+                    switched[i] = Some(sent.elapsed().as_millis());
+                }
             }
         }
-        if nodes.iter().all(|node| node.progress.context().height == 2) {
+        if accepted
+            && owners
+                .iter()
+                .enumerate()
+                .all(|(i, rpc)| !online(i) || rpc.node.controller.progress.context().height == 2)
+        {
             break;
         }
-        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(1));
     }
-    ensure!(
-        sent.elapsed() < Duration::from_secs(45),
-        "first finality missed 45s"
-    );
-    let head = nodes[leader].progress.head().context("no durable head")?;
+    let head = owners[sender]
+        .node
+        .controller
+        .progress
+        .head()
+        .context("missing durable head")?;
     ensure!(head.height == 1);
-    ensure!(nodes
-        .iter()
-        .all(|node| node.progress.head() == Some(head) && node.executed() == 1));
-    ensure!(nodes.iter().map(|node| node.requested_bodies).sum::<u64>() >= 3);
+    let durable_ms = sent.elapsed().as_millis();
+    // Independently read the committed archive from each online store, verify
+    // its quorum against the original validator set and bind the exact NUAP.
+    for (i, rpc) in owners.iter_mut().enumerate() {
+        let node = &rpc.node.controller;
+        if !online(i) {
+            ensure!(node.progress.head().is_none() && node.progress.round() == round);
+            continue;
+        }
+        println!(
+            "archive voter={i} speculative_executions={} requests={} durable_ms={durable_ms}",
+            node.executed(),
+            node.requested_bodies
+        );
+        ensure!(
+            node.progress.head() == Some(head)
+                && (1..=1 + u64::from(offline)).contains(&node.executed())
+        );
+        let mut read = ArchiveRead::new(1, head, genesis, set.clone())?;
+        let archived = loop {
+            ensure!(sent.elapsed() < gate, "archive deadline");
+            // Keep servicing the owner of the bounded projection read slot.
+            rpc.poll(Instant::now())?;
+            if let Some(block) = read.poll(&rpc.node.pipeline)? {
+                break block.context("missing archived grant")?;
+            }
+            std::thread::yield_now();
+        };
+        use sha2::{Digest, Sha256};
+        archived.proposal().verify(&set)?;
+        ensure!(
+            archived.proposal().proposer_id == next
+                && archived.proposal().round == expected_round
+                && archived.proposal().value == head.block_hash
+        );
+        let qc = archived.certificate().verify(&set)?;
+        let digest = Sha256::digest(novovm_consensus::round_bft::wire::encode_quorum(
+            archived.certificate(),
+        )?);
+        println!(
+            "{}",
+            serde_json::json!({"event":"archive","node":i,"qc_sha256":hex(&digest),"weight":qc.signed_weight(),"round":qc.round(),"proposer":hex(&next)})
+        );
+        ensure!(
+            qc.round() == expected_round
+                && qc.phase() == Phase::Precommit
+                && qc.value() == Some(head.block_hash)
+        );
+        ensure!(archived.point() == head && archived.stored().raw_transactions() == raw.as_slice());
+        let receipts = archived.stored().receipt_bytes();
+        ensure!(receipts.len() == 1);
+        let receipt = ApplicationGrantReceiptV1::decode(&receipts[0])?;
+        ensure!(
+            receipt.command_id == command
+                && receipt.grant_id == intent.selector.grant_id()?
+                && receipt.previous_revision == 0
+                && !receipt.revoked
+        );
+    }
+    let verified = sent.elapsed();
     println!(
-        "round={round} idle_seconds=3600 durable_heads=4 elapsed_ms={}",
-        sent.elapsed().as_millis()
+        "{}",
+        serde_json::json!({"event":"verified","round":round,"offline":offline,"proposer":leader,"sender":sender,"switched_ms":switched,"qc_round":expected_round,"durable_ms":durable_ms,"verified_us":verified.as_micros(),"command":hex(&command),"block":hex(&head.block_hash)})
     );
+    ensure!(verified < gate, "independent finality missed 45s");
+    if offline {
+        let rejoined = Instant::now();
+        while owners[leader].node.controller.progress.context().height == 1 {
+            ensure!(
+                rejoined.elapsed() < DEADLINE,
+                "offline proposer did not catch up"
+            );
+            for rpc in &mut owners {
+                rpc.poll(Instant::now())?;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        println!("rejoin_ms={}", rejoined.elapsed().as_millis());
+    }
+    for rpc in owners {
+        ensure!(rpc.node.controller.progress.head() == Some(head));
+        rpc.node.shutdown()?;
+    }
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let case = format!(
+        "{}::cold_archive_witness",
+        module_path!().split_once("::").unwrap().1
+    );
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["--ignored", "--exact", &case, "--nocapture"])
+        .env("NOVOVM_WITNESS_PATH", &paths[sender])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .context("witness pipe")?
+        .write_all(&postcard::to_allocvec(&(
+            members,
+            genesis,
+            anchor,
+            head,
+            expected_round,
+            raw[0].clone(),
+        ))?)?;
+    let result = child.wait_with_output()?;
+    let output = String::from_utf8(result.stdout)?;
+    ensure!(
+        result.status.success()
+            && output.contains("verified cold archive")
+            && output.contains("1 passed"),
+        "witness: {output}"
+    );
+    let elapsed = sent.elapsed();
+    println!(
+        "cold_verified round={round} offline={offline} partition={partition} total_us={}",
+        elapsed.as_micros()
+    );
+    ensure!(elapsed < gate, "cold verification missed 45s");
+    Ok(())
+}
+
+// Only the test harness invokes this with public fixture inputs. No signer,
+// signing journal or validator secret is required by this process.
+#[test]
+#[ignore = "child process for a closed qualification store"]
+fn cold_archive_witness() -> Result<()> {
+    use crate::native_pipeline::consensus::statement::finalized_header;
+    use novovm_protocol::uca_application::{ApplicationGrantReceiptV1, SignedApplicationGrantV1};
+    use std::io::Read;
+    let path =
+        PathBuf::from(std::env::var_os("NOVOVM_WITNESS_PATH").context("missing closed store")?);
+    let mut bytes = Vec::new();
+    std::io::stdin().take(65536).read_to_end(&mut bytes)?;
+    type Input = (
+        Vec<(Vec<u8>, u64)>,
+        ConsensusContext,
+        ParentPoint,
+        ParentPoint,
+        u64,
+        Vec<u8>,
+    );
+    let (members, genesis, anchor, head, expected_round, raw): Input =
+        postcard::from_bytes(&bytes)?;
+    ensure!(members.len() == 4 && members.iter().all(|(_, w)| *w == 1));
+    let set = Arc::new(ValidatorSet::new_for_test(
+        CHAIN,
+        1,
+        1,
+        members
+            .into_iter()
+            .map(|(pk, w)| Validator::new(pk, w))
+            .collect::<Result<Vec<_>>>()?,
+    )?);
+    ensure!(
+        genesis.validator_set_hash == set.hash()
+            && genesis.chain_id == CHAIN
+            && genesis.height == 1
+            && head.height == 1
+    );
+    let pipeline = CandidatePipeline::start(super::grants::config(&path)?, OpenMode::Existing)?;
+    let mut read = ArchiveRead::new(1, head, genesis, set.clone())?;
+    let deadline = Instant::now() + DEADLINE;
+    let block = loop {
+        ensure!(Instant::now() < deadline, "cold archive deadline");
+        if let Some(block) = read.poll(&pipeline)? {
+            break block.context("missing cold archive")?;
+        }
+        std::thread::yield_now();
+    };
+    let encoded = finalized_header::encode(&block)?;
+    let (header, _) = finalized_header::verify_with_decision(&encoded, &set, genesis, &anchor)?;
+    ensure!(header.point() == head && block.certificate().verify(&set)?.round() == expected_round);
+    #[cfg(feature = "iroh-transport")]
+    header.check_recovered_candidate(block.stored())?;
+    ensure!(block.stored().raw_transactions() == std::slice::from_ref(&raw));
+    let intent = SignedApplicationGrantV1::decode(&raw)?.intent;
+    let receipts = block.stored().receipt_bytes();
+    ensure!(receipts.len() == 1);
+    let receipt = ApplicationGrantReceiptV1::decode(&receipts[0])?;
+    ensure!(
+        receipt.command_id == intent.command_id()?
+            && receipt.grant_id == intent.selector.grant_id()?
+            && receipt.previous_revision == 0
+            && !receipt.revoked
+    );
+    let mut tampered = encoded;
+    *tampered.last_mut().context("empty header")? ^= 1;
+    ensure!(finalized_header::verify_with_decision(&tampered, &set, genesis, &anchor).is_err());
+    pipeline.shutdown()?;
+    println!("verified cold archive");
     Ok(())
 }

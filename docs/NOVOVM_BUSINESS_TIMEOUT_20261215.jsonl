@@ -1,0 +1,214 @@
+{"event":"stage","node":0,"at_us":1192,"height":1,"R":444,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":1,"at_us":1742,"height":1,"R":444,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":2,"at_us":2215,"height":1,"R":444,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":2669,"height":1,"R":444,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"line":"ingress=0 admitted_ms=71","event":"log"}
+{"event":"stage","node":2,"at_us":340843,"height":1,"R":444,"k":0,"step":"Prevote","proposal_remaining_us":4826256,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":341430,"height":1,"R":444,"k":0,"step":"Prevote","proposal_remaining_us":4825751,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":343461,"height":1,"R":444,"k":0,"step":"Prevote","proposal_remaining_us":4729367,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":1,"at_us":343963,"height":1,"R":444,"k":0,"step":"Prevote","proposal_remaining_us":4822996,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":409996,"height":1,"R":444,"k":0,"step":"Precommit","proposal_remaining_us":4662903,"prevote_weight":4,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":410510,"height":1,"R":444,"k":0,"step":"Precommit","proposal_remaining_us":4756480,"prevote_weight":4,"precommit_weight":1}
+{"event":"stage","node":2,"at_us":410973,"height":1,"R":444,"k":0,"step":"Precommit","proposal_remaining_us":4756132,"prevote_weight":4,"precommit_weight":1}
+{"event":"stage","node":3,"at_us":411616,"height":1,"R":444,"k":0,"step":"Precommit","proposal_remaining_us":4755611,"prevote_weight":4,"precommit_weight":1}
+{"event":"stage","node":2,"at_us":487304,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":505516,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":539474,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":1,"at_us":548489,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"line":"archive voter=0 speculative_executions=1 requests=0 durable_ms=554","event":"log"}
+{"event":"archive","node":0,"qc_sha256":"0x2d29bd186e2a836bc41ddfd76880e7d710311ed3fd03d6932b8572c0253387d2","weight":4,"round":444,"proposer":"0x12ccdaecb3db361fd6173084c6a9a4eb5f563cc9aa096fe10a9fe118e4137f61"}
+{"line":"archive voter=1 speculative_executions=1 requests=0 durable_ms=554","event":"log"}
+{"event":"archive","node":1,"qc_sha256":"0x2d29bd186e2a836bc41ddfd76880e7d710311ed3fd03d6932b8572c0253387d2","weight":4,"round":444,"proposer":"0x12ccdaecb3db361fd6173084c6a9a4eb5f563cc9aa096fe10a9fe118e4137f61"}
+{"line":"archive voter=2 speculative_executions=1 requests=0 durable_ms=554","event":"log"}
+{"event":"archive","node":2,"qc_sha256":"0x7e6c20561dc64b1b67d1c23c790f8b6b56c0b739ea080a28cabb8ec278acadf6","weight":3,"round":444,"proposer":"0x12ccdaecb3db361fd6173084c6a9a4eb5f563cc9aa096fe10a9fe118e4137f61"}
+{"line":"archive voter=3 speculative_executions=1 requests=0 durable_ms=554","event":"log"}
+{"event":"archive","node":3,"qc_sha256":"0x2d29bd186e2a836bc41ddfd76880e7d710311ed3fd03d6932b8572c0253387d2","weight":4,"round":444,"proposer":"0x12ccdaecb3db361fd6173084c6a9a4eb5f563cc9aa096fe10a9fe118e4137f61"}
+{"event":"verified","round":444,"offline":false,"proposer":2,"sender":0,"switched_ms":[null,null,null,null],"qc_round":444,"durable_ms":554,"verified_us":584155,"command":"0x7d442d5e8009be2e6cb98e79eb8924a575342dc1df7c8e13dac9ad0670fa2bdd","block":"0x61d1eafcb5dbd9271f523811f31eb6999aeec2d6ee52bdce2edee2af171a637a"}
+{"line":"cold_verified round=444 offline=false partition=false total_us=748372","event":"log"}
+{"event":"stage","node":0,"at_us":582,"height":1,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":1,"at_us":1549,"height":1,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":2041,"height":1,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"line":"ingress=1 admitted_ms=77","event":"log"}
+{"event":"stage","node":1,"at_us":5088231,"height":1,"R":0,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":5181320,"height":1,"R":0,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":5183948,"height":1,"R":0,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":5196189,"height":1,"R":0,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":0,"at_us":5208878,"height":1,"R":0,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":2}
+{"event":"stage","node":1,"at_us":5210497,"height":1,"R":0,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":2}
+{"event":"stage","node":1,"at_us":10225707,"height":1,"R":1,"k":1,"step":"Propose","proposal_remaining_us":9999526,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10228831,"height":1,"R":1,"k":1,"step":"Propose","proposal_remaining_us":9999548,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":10247398,"height":1,"R":1,"k":1,"step":"Propose","proposal_remaining_us":9998704,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":10309519,"height":1,"R":1,"k":1,"step":"Prevote","proposal_remaining_us":9936622,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":1,"at_us":10323249,"height":1,"R":1,"k":1,"step":"Prevote","proposal_remaining_us":9902022,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10325493,"height":1,"R":1,"k":1,"step":"Prevote","proposal_remaining_us":9902916,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10341902,"height":1,"R":1,"k":1,"step":"Precommit","proposal_remaining_us":9886548,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":0,"at_us":10345733,"height":1,"R":1,"k":1,"step":"Precommit","proposal_remaining_us":9900526,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":10346641,"height":1,"R":1,"k":1,"step":"Precommit","proposal_remaining_us":9878641,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":10405715,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10411508,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":10416089,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"line":"archive voter=0 speculative_executions=2 requests=0 durable_ms=10420","event":"log"}
+{"event":"archive","node":0,"qc_sha256":"0xdfe3b17529572d95dddc572b592f65990fd0fa9af421d9b479c314a78d77562b","weight":3,"round":1,"proposer":"0x40777b032390051015b87892fe1792b00f0cf2b2d1045cb76c512d614f9875aa"}
+{"line":"archive voter=1 speculative_executions=2 requests=0 durable_ms=10420","event":"log"}
+{"event":"archive","node":1,"qc_sha256":"0xdfe3b17529572d95dddc572b592f65990fd0fa9af421d9b479c314a78d77562b","weight":3,"round":1,"proposer":"0x40777b032390051015b87892fe1792b00f0cf2b2d1045cb76c512d614f9875aa"}
+{"line":"archive voter=3 speculative_executions=2 requests=0 durable_ms=10420","event":"log"}
+{"event":"archive","node":3,"qc_sha256":"0xdfe3b17529572d95dddc572b592f65990fd0fa9af421d9b479c314a78d77562b","weight":3,"round":1,"proposer":"0x40777b032390051015b87892fe1792b00f0cf2b2d1045cb76c512d614f9875aa"}
+{"event":"verified","round":0,"offline":true,"proposer":2,"sender":1,"switched_ms":[10247,10225,null,10228],"qc_round":1,"durable_ms":10420,"verified_us":10442221,"command":"0x27b42c2becc4ea5908f824db1c90139af742b4754c9249f33d1dc7cdf7b0c5f9","block":"0xa0c244bc2dd9a49b853ac8585592439837f8a9e2936e785c71a1ffd9d64a7192"}
+{"line":"rejoin_ms=175","event":"log"}
+{"line":"cold_verified round=0 offline=true partition=false total_us=10793374","event":"log"}
+{"event":"stage","node":0,"at_us":474,"height":1,"R":100000,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":1,"at_us":1372,"height":1,"R":100000,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":1832,"height":1,"R":100000,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"line":"ingress=1 admitted_ms=77","event":"log"}
+{"event":"stage","node":1,"at_us":5087627,"height":1,"R":100000,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":5185775,"height":1,"R":100000,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":5186276,"height":1,"R":100000,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":5202702,"height":1,"R":100000,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":0,"at_us":5208414,"height":1,"R":100000,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":5208974,"height":1,"R":100000,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":10226785,"height":1,"R":100001,"k":1,"step":"Propose","proposal_remaining_us":9999018,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10228891,"height":1,"R":100001,"k":1,"step":"Propose","proposal_remaining_us":9999663,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":10235227,"height":1,"R":100001,"k":1,"step":"Propose","proposal_remaining_us":9998181,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":10296023,"height":1,"R":100001,"k":1,"step":"Prevote","proposal_remaining_us":9937434,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":1,"at_us":10306955,"height":1,"R":100001,"k":1,"step":"Prevote","proposal_remaining_us":9918896,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10312794,"height":1,"R":100001,"k":1,"step":"Prevote","proposal_remaining_us":9915808,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10322908,"height":1,"R":100001,"k":1,"step":"Precommit","proposal_remaining_us":9905728,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":0,"at_us":10330623,"height":1,"R":100001,"k":1,"step":"Precommit","proposal_remaining_us":9902873,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":10336686,"height":1,"R":100001,"k":1,"step":"Precommit","proposal_remaining_us":9889186,"prevote_weight":3,"precommit_weight":2}
+{"event":"stage","node":1,"at_us":10373482,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10402356,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":10406850,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"line":"archive voter=0 speculative_executions=2 requests=0 durable_ms=10411","event":"log"}
+{"event":"archive","node":0,"qc_sha256":"0x6d00ff45222eb266adc8c3146554837fe0c9281f1765918a5233be7f04c38be0","weight":3,"round":100001,"proposer":"0x40777b032390051015b87892fe1792b00f0cf2b2d1045cb76c512d614f9875aa"}
+{"line":"archive voter=1 speculative_executions=2 requests=0 durable_ms=10411","event":"log"}
+{"event":"archive","node":1,"qc_sha256":"0x6d00ff45222eb266adc8c3146554837fe0c9281f1765918a5233be7f04c38be0","weight":3,"round":100001,"proposer":"0x40777b032390051015b87892fe1792b00f0cf2b2d1045cb76c512d614f9875aa"}
+{"line":"archive voter=3 speculative_executions=2 requests=0 durable_ms=10411","event":"log"}
+{"event":"archive","node":3,"qc_sha256":"0x6d00ff45222eb266adc8c3146554837fe0c9281f1765918a5233be7f04c38be0","weight":3,"round":100001,"proposer":"0x40777b032390051015b87892fe1792b00f0cf2b2d1045cb76c512d614f9875aa"}
+{"event":"verified","round":100000,"offline":true,"proposer":2,"sender":1,"switched_ms":[10235,10226,null,10228],"qc_round":100001,"durable_ms":10411,"verified_us":10432575,"command":"0x56475bd4ba450630e0237c50109fc83909d4181eda539c848325d1341188f93d","block":"0xa67396ba041e65b54bd6ae095da3efec0303f43538a8eb3d11a6806572c3152c"}
+{"line":"rejoin_ms=176","event":"log"}
+{"line":"cold_verified round=100000 offline=true partition=false total_us=10773301","event":"log"}
+{"event":"stage","node":0,"at_us":450,"height":1,"R":444,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":1,"at_us":1306,"height":1,"R":444,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":1732,"height":1,"R":444,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"line":"ingress=1 admitted_ms=74","event":"log"}
+{"event":"stage","node":1,"at_us":5083585,"height":1,"R":444,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":5173960,"height":1,"R":444,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":5175015,"height":1,"R":444,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":5188990,"height":1,"R":444,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":0,"at_us":5193728,"height":1,"R":444,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":5194109,"height":1,"R":444,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":10211739,"height":1,"R":445,"k":1,"step":"Propose","proposal_remaining_us":9998860,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10214858,"height":1,"R":445,"k":1,"step":"Propose","proposal_remaining_us":9998932,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":10221425,"height":1,"R":445,"k":1,"step":"Propose","proposal_remaining_us":9997355,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":10289247,"height":1,"R":445,"k":1,"step":"Prevote","proposal_remaining_us":9929575,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":1,"at_us":10298630,"height":1,"R":445,"k":1,"step":"Prevote","proposal_remaining_us":9912020,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10300585,"height":1,"R":445,"k":1,"step":"Prevote","proposal_remaining_us":9913220,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10318516,"height":1,"R":445,"k":1,"step":"Precommit","proposal_remaining_us":9895357,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":0,"at_us":10320422,"height":1,"R":445,"k":1,"step":"Precommit","proposal_remaining_us":9898407,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":10324317,"height":1,"R":445,"k":1,"step":"Precommit","proposal_remaining_us":9886344,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":10368101,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10396586,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":10400392,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"line":"archive voter=0 speculative_executions=2 requests=0 durable_ms=10404","event":"log"}
+{"event":"archive","node":0,"qc_sha256":"0x03b0b5e1ef10395f3d5ea495bb71853058a83e0ce0ef267cd8e02c716147882d","weight":3,"round":445,"proposer":"0x40777b032390051015b87892fe1792b00f0cf2b2d1045cb76c512d614f9875aa"}
+{"line":"archive voter=1 speculative_executions=2 requests=0 durable_ms=10404","event":"log"}
+{"event":"archive","node":1,"qc_sha256":"0x03b0b5e1ef10395f3d5ea495bb71853058a83e0ce0ef267cd8e02c716147882d","weight":3,"round":445,"proposer":"0x40777b032390051015b87892fe1792b00f0cf2b2d1045cb76c512d614f9875aa"}
+{"line":"archive voter=3 speculative_executions=2 requests=0 durable_ms=10404","event":"log"}
+{"event":"archive","node":3,"qc_sha256":"0x03b0b5e1ef10395f3d5ea495bb71853058a83e0ce0ef267cd8e02c716147882d","weight":3,"round":445,"proposer":"0x40777b032390051015b87892fe1792b00f0cf2b2d1045cb76c512d614f9875aa"}
+{"event":"verified","round":444,"offline":true,"proposer":2,"sender":1,"switched_ms":[10221,10211,null,10214],"qc_round":445,"durable_ms":10404,"verified_us":10417982,"command":"0x724ac76bcb543f29a445a40528d61b3ff3e70fc3ba0f17b2603bf04e5e8c6ce9","block":"0x2b53bae307b165ca4db1f298268a3185f5ff0633de364cc198b33ba2b282f91f"}
+{"line":"rejoin_ms=203","event":"log"}
+{"line":"cold_verified round=444 offline=true partition=false total_us=10780947","event":"log"}
+{"event":"stage","node":1,"at_us":1000,"height":1,"R":77,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":2,"at_us":1503,"height":1,"R":77,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":1964,"height":1,"R":77,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"line":"ingress=1 admitted_ms=80","event":"log"}
+{"event":"stage","node":1,"at_us":5087222,"height":1,"R":77,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":2,"at_us":5188598,"height":1,"R":77,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":5189074,"height":1,"R":77,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":5206042,"height":1,"R":77,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":5208571,"height":1,"R":77,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":2,"at_us":5212095,"height":1,"R":77,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":2,"at_us":10227213,"height":1,"R":78,"k":1,"step":"Propose","proposal_remaining_us":9999620,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10236039,"height":1,"R":78,"k":1,"step":"Propose","proposal_remaining_us":9997729,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":1,"at_us":10237691,"height":1,"R":78,"k":1,"step":"Propose","proposal_remaining_us":9999597,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10302046,"height":1,"R":78,"k":1,"step":"Prevote","proposal_remaining_us":9931748,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":1,"at_us":10313732,"height":1,"R":78,"k":1,"step":"Prevote","proposal_remaining_us":9923600,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":2,"at_us":10315687,"height":1,"R":78,"k":1,"step":"Prevote","proposal_remaining_us":9911165,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":2,"at_us":10331892,"height":1,"R":78,"k":1,"step":"Precommit","proposal_remaining_us":9895006,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":3,"at_us":10333116,"height":1,"R":78,"k":1,"step":"Precommit","proposal_remaining_us":9900694,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":10335357,"height":1,"R":78,"k":1,"step":"Precommit","proposal_remaining_us":9901993,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":10393732,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":2,"at_us":10398541,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10401782,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"line":"archive voter=1 speculative_executions=2 requests=0 durable_ms=10401","event":"log"}
+{"event":"archive","node":1,"qc_sha256":"0x9dc025a7e3abfb81c33553983bdee82b9e675218b5bb3ce4c13aaffce21fa7ac","weight":3,"round":78,"proposer":"0x4f6b4843db3f0c7c763beb05c0568d4989f59e20f1ca411a3869f870d4905e47"}
+{"line":"archive voter=2 speculative_executions=2 requests=0 durable_ms=10401","event":"log"}
+{"event":"archive","node":2,"qc_sha256":"0x9dc025a7e3abfb81c33553983bdee82b9e675218b5bb3ce4c13aaffce21fa7ac","weight":3,"round":78,"proposer":"0x4f6b4843db3f0c7c763beb05c0568d4989f59e20f1ca411a3869f870d4905e47"}
+{"line":"archive voter=3 speculative_executions=2 requests=0 durable_ms=10401","event":"log"}
+{"event":"archive","node":3,"qc_sha256":"0x9dc025a7e3abfb81c33553983bdee82b9e675218b5bb3ce4c13aaffce21fa7ac","weight":3,"round":78,"proposer":"0x4f6b4843db3f0c7c763beb05c0568d4989f59e20f1ca411a3869f870d4905e47"}
+{"event":"verified","round":77,"offline":true,"proposer":0,"sender":1,"switched_ms":[null,10237,10227,10236],"qc_round":78,"durable_ms":10401,"verified_us":10419064,"command":"0x321fca83a42344b11b30f6f841e8f2dfff9d946913a39c686b3f3a8eb26a2720","block":"0x67a63927ff698f24ac9308b8ff6b736fcec14caefc99a99ee131a3658dbb0466"}
+{"line":"rejoin_ms=168","event":"log"}
+{"line":"cold_verified round=77 offline=true partition=false total_us=10743810","event":"log"}
+{"event":"stage","node":0,"at_us":425,"height":1,"R":88,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":1,"at_us":1223,"height":1,"R":88,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":1625,"height":1,"R":88,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"line":"ingress=1 admitted_ms=74","event":"log"}
+{"event":"stage","node":1,"at_us":5081581,"height":1,"R":88,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":5174010,"height":1,"R":88,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":5174787,"height":1,"R":88,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":5191703,"height":1,"R":88,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":0,"at_us":5195689,"height":1,"R":88,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":5196098,"height":1,"R":88,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":10214023,"height":1,"R":89,"k":1,"step":"Propose","proposal_remaining_us":9999545,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10220421,"height":1,"R":89,"k":1,"step":"Propose","proposal_remaining_us":9999622,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":10223799,"height":1,"R":89,"k":1,"step":"Propose","proposal_remaining_us":9998379,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":10288799,"height":1,"R":89,"k":1,"step":"Prevote","proposal_remaining_us":9933435,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":1,"at_us":10301353,"height":1,"R":89,"k":1,"step":"Prevote","proposal_remaining_us":9912250,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10302690,"height":1,"R":89,"k":1,"step":"Prevote","proposal_remaining_us":9917382,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10318177,"height":1,"R":89,"k":1,"step":"Precommit","proposal_remaining_us":9901953,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":0,"at_us":10320805,"height":1,"R":89,"k":1,"step":"Precommit","proposal_remaining_us":9901430,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":10321514,"height":1,"R":89,"k":1,"step":"Precommit","proposal_remaining_us":9892091,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":10379373,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":10384167,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":10388382,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"line":"archive voter=0 speculative_executions=2 requests=0 durable_ms=10392","event":"log"}
+{"event":"archive","node":0,"qc_sha256":"0xec4ba38c9991075eae875b9a5acd9f5f74261e8baa95621e5d4db9ccfab5326e","weight":3,"round":89,"proposer":"0x40777b032390051015b87892fe1792b00f0cf2b2d1045cb76c512d614f9875aa"}
+{"line":"archive voter=1 speculative_executions=2 requests=0 durable_ms=10392","event":"log"}
+{"event":"archive","node":1,"qc_sha256":"0xec4ba38c9991075eae875b9a5acd9f5f74261e8baa95621e5d4db9ccfab5326e","weight":3,"round":89,"proposer":"0x40777b032390051015b87892fe1792b00f0cf2b2d1045cb76c512d614f9875aa"}
+{"line":"archive voter=3 speculative_executions=2 requests=0 durable_ms=10392","event":"log"}
+{"event":"archive","node":3,"qc_sha256":"0xec4ba38c9991075eae875b9a5acd9f5f74261e8baa95621e5d4db9ccfab5326e","weight":3,"round":89,"proposer":"0x40777b032390051015b87892fe1792b00f0cf2b2d1045cb76c512d614f9875aa"}
+{"event":"verified","round":88,"offline":true,"proposer":2,"sender":1,"switched_ms":[10223,10214,null,10220],"qc_round":89,"durable_ms":10392,"verified_us":10409371,"command":"0x8bc6b80b4cee1534b29de861cb9828aca3a847925d07bcd4f7d6ebc2bde08a5d","block":"0xa6f74559f90566206d4a298089232b69340929aac0b2e21ac3df6808b5c737eb"}
+{"line":"rejoin_ms=152","event":"log"}
+{"line":"cold_verified round=88 offline=true partition=false total_us=10719749","event":"log"}
+{"event":"stage","node":1,"at_us":918,"height":1,"R":444,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":1391,"height":1,"R":444,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"line":"ingress=1 admitted_ms=74","event":"log"}
+{"event":"stage","node":1,"at_us":5084047,"height":1,"R":444,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":5163567,"height":1,"R":444,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":7006264,"height":1,"R":444,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":12026032,"height":1,"R":444,"k":0,"step":"Prevote","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":12034920,"height":1,"R":444,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":12040350,"height":1,"R":444,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":3,"at_us":12048486,"height":1,"R":444,"k":0,"step":"Precommit","proposal_remaining_us":0,"prevote_weight":3,"precommit_weight":2}
+{"event":"stage","node":1,"at_us":17085949,"height":1,"R":445,"k":1,"step":"Propose","proposal_remaining_us":9999159,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":17086752,"height":1,"R":445,"k":1,"step":"Propose","proposal_remaining_us":9999325,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":17089174,"height":1,"R":445,"k":1,"step":"Propose","proposal_remaining_us":9998923,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":17152055,"height":1,"R":445,"k":1,"step":"Prevote","proposal_remaining_us":9936081,"prevote_weight":1,"precommit_weight":0}
+{"event":"stage","node":1,"at_us":17163941,"height":1,"R":445,"k":1,"step":"Prevote","proposal_remaining_us":9921190,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":17165238,"height":1,"R":445,"k":1,"step":"Prevote","proposal_remaining_us":9920867,"prevote_weight":2,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":17182161,"height":1,"R":445,"k":1,"step":"Precommit","proposal_remaining_us":9903987,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":0,"at_us":17184146,"height":1,"R":445,"k":1,"step":"Precommit","proposal_remaining_us":9904019,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":17187330,"height":1,"R":445,"k":1,"step":"Precommit","proposal_remaining_us":9897819,"prevote_weight":3,"precommit_weight":1}
+{"event":"stage","node":1,"at_us":17226997,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":3,"at_us":17245344,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"event":"stage","node":0,"at_us":17264494,"height":2,"R":0,"k":0,"step":"Propose","proposal_remaining_us":null,"prevote_weight":0,"precommit_weight":0}
+{"line":"archive voter=0 speculative_executions=2 requests=0 durable_ms=17267","event":"log"}
+{"event":"archive","node":0,"qc_sha256":"0x21ec319de951a69004ff4a348f598690f5aca30e020fbc5d40949c34259fd18b","weight":3,"round":445,"proposer":"0x40777b032390051015b87892fe1792b00f0cf2b2d1045cb76c512d614f9875aa"}
+{"line":"archive voter=1 speculative_executions=2 requests=0 durable_ms=17267","event":"log"}
+{"event":"archive","node":1,"qc_sha256":"0x21ec319de951a69004ff4a348f598690f5aca30e020fbc5d40949c34259fd18b","weight":3,"round":445,"proposer":"0x40777b032390051015b87892fe1792b00f0cf2b2d1045cb76c512d614f9875aa"}
+{"line":"archive voter=3 speculative_executions=2 requests=0 durable_ms=17267","event":"log"}
+{"event":"archive","node":3,"qc_sha256":"0x21ec319de951a69004ff4a348f598690f5aca30e020fbc5d40949c34259fd18b","weight":3,"round":445,"proposer":"0x40777b032390051015b87892fe1792b00f0cf2b2d1045cb76c512d614f9875aa"}
+{"event":"verified","round":444,"offline":true,"proposer":2,"sender":1,"switched_ms":[17089,17086,null,17086],"qc_round":445,"durable_ms":17267,"verified_us":17287578,"command":"0xa0160b5576b67526a0c483142291ea32ed576705dcb5c363f1314c544cb1ab6c","block":"0xc04d39abfad92e04d09f318999820ff7d33330885d9a94636b31d6a267c1349e"}
+{"line":"rejoin_ms=167","event":"log"}
+{"line":"cold_verified round=444 offline=true partition=true total_us=17598458","event":"log"}
+{"line":"test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 2006 filtered out; finished in 84.68s","event":"log"}

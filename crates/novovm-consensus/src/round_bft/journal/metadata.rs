@@ -18,6 +18,8 @@ const PREFIX: &[u8] = b"m/consensus/v2-mldsa65/";
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MetaKey {
     ConsensusState([u8; 32]),
+    LocalSchedule([u8; 32]),
+    LocalSchedulePin([u8; 32]),
     ConsensusOutbox { validator: [u8; 32], sequence: u64 },
     ChainHead,
     ChainBlock { height: u64 },
@@ -27,6 +29,8 @@ impl MetaKey {
     pub fn relative_key(&self) -> Vec<u8> {
         match self {
             Self::ConsensusState(validator) => [PREFIX, b"state/", validator.as_slice()].concat(),
+            Self::LocalSchedule(v) => [PREFIX, b"local-schedule/", v.as_slice()].concat(),
+            Self::LocalSchedulePin(v) => [PREFIX, b"local-schedule-pin/", v.as_slice()].concat(),
             Self::ConsensusOutbox {
                 validator,
                 sequence,

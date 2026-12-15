@@ -26,7 +26,7 @@ mod early_height;
 #[path = "native_early_vote_integration.rs"]
 mod early_vote;
 #[path = "native_grants_fixture.rs"]
-mod grants;
+pub(super) mod grants;
 #[path = "native_lifecycle_integration.rs"]
 mod lifecycle;
 #[path = "published_projection_integration.rs"]
@@ -56,12 +56,7 @@ pub(super) fn progress(
                 max_votes: 44,
             },
         },
-        TimeoutPolicy {
-            propose: Duration::from_secs(5),
-            prevote: Duration::from_secs(5),
-            precommit: Duration::from_secs(5),
-            round_increment: Duration::from_secs(1),
-        },
+        TimeoutPolicy::production(),
     )
 }
 
@@ -193,7 +188,7 @@ fn native_nil_precommit_recovery_requires_quorum_and_advances_only_after_ack() -
     let snapshot = journal.consensus_diagnostic(now);
     ensure!(snapshot["propose"]["timer_armed"] == true);
     ensure!(snapshot["propose"]["timer_elapsed"] == false);
-    let propose_wait = Duration::from_secs(5 + round);
+    let propose_wait = Duration::from_secs(5);
     ensure!(snapshot["propose"]["remaining_us"] == propose_wait.as_micros() as u64);
     let deadline_snapshot = journal.consensus_diagnostic(now + propose_wait);
     ensure!(deadline_snapshot["propose"]["timer_elapsed"] == true);

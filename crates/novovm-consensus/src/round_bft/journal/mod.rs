@@ -10,7 +10,9 @@ pub mod backend;
 pub mod codec;
 pub mod metadata;
 mod opening;
+mod schedule;
 pub use opening::JournalOpening;
+use schedule::{Schedule, ScheduleRecord};
 
 pub use self::backend::{
     JournalBackend, JournalRecord, JournalStatement, JournalTicket, ParentPoint,
@@ -191,6 +193,8 @@ impl Identity {
 }
 
 struct Pending<B: JournalBackend> {
+    schedule: Schedule,
+    schedule_record: ScheduleRecord,
     snapshot: Snapshot,
     saved: Vec<u8>,
     outbox: Vec<u8>,
@@ -206,6 +210,8 @@ struct Pending<B: JournalBackend> {
 /// Only one in-flight transition is permitted per signer. No public method
 /// exposes the pending message, raw private key or mutates the state in place.
 pub struct ValidatorJournal<B: JournalBackend> {
+    schedule: Schedule,
+    schedule_record: Option<ScheduleRecord>,
     identity: Identity,
     snapshot: Snapshot,
     saved: Option<Vec<u8>>,
@@ -323,6 +329,29 @@ impl<B: JournalBackend> ValidatorJournal<B> {
             None,
             Some((context, parent)),
         )
+    }
+
+    /// Local only. Never enters an election, signature or certificate.
+    pub fn business_failures(&self) -> u64 {
+        self.schedule.failures
+    }
+
+    pub fn business_active(&self) -> bool {
+        self.schedule.active
+    }
+
+    /// Latch verified demand. An already staged change keeps its exact bytes.
+    pub fn observe_business_attempt(&mut self) {
+        if !self.frozen && self.decided().is_none() {
+            self.schedule.active = true;
+            self.observe_round_attempt();
+        }
+    }
+
+    pub fn observe_round_attempt(&mut self) {
+        if self.schedule.active && !self.frozen && self.decided().is_none() {
+            self.schedule.attempted = true;
+        }
     }
 
     pub fn round(&self) -> u64 {
@@ -730,8 +759,18 @@ impl<B: JournalBackend> ValidatorJournal<B> {
             })
             .transpose()?;
         // Validate the COMPLETE conditional batch before accepting the action.
-        let _ = self.transition(&saved, &outbox, next.revision, publication.as_ref())?;
+        let schedule = self.schedule.stage(&self.snapshot, &next)?;
+        let schedule_record = ScheduleRecord::encode(schedule, &next, &saved)?;
+        let _ = self.transition(
+            &saved,
+            &outbox,
+            next.revision,
+            publication.as_ref(),
+            &schedule_record,
+        )?;
         self.pending = Some(Pending {
+            schedule,
+            schedule_record,
             snapshot: next,
             saved,
             outbox,
@@ -751,6 +790,7 @@ impl<B: JournalBackend> ValidatorJournal<B> {
         outbox: &[u8],
         revision: u64,
         publication: Option<&B::Record>,
+        schedule: &ScheduleRecord,
     ) -> Result<MetaTransition> {
         let mut changes = vec![
             MetaChange {
@@ -767,6 +807,11 @@ impl<B: JournalBackend> ValidatorJournal<B> {
                 value: outbox.to_vec(),
             },
         ];
+        schedule.append(
+            self.identity.validator,
+            self.schedule_record.as_ref(),
+            &mut changes,
+        );
         if let Some(record) = publication {
             changes.push(MetaChange {
                 key: MetaKey::ChainHead,
@@ -827,6 +872,17 @@ impl<B: JournalBackend> ValidatorJournal<B> {
             matches!(done, MetaOutcome::Applied | MetaOutcome::AlreadyPresent),
             "durable signing state changed; stale session cannot sign"
         );
+        // A transaction arriving during I/O cannot change an in-flight CAS
+        // or count the retiring round. Carry demand only within this height.
+        let mut schedule = pending.schedule;
+        if pending.next_identity.is_none() {
+            schedule.active |= self.schedule.active;
+            if pending.snapshot.state.round() == self.round() {
+                schedule.attempted |= self.schedule.attempted;
+            }
+        }
+        self.schedule = schedule;
+        self.schedule_record = Some(pending.schedule_record);
         self.snapshot = pending.snapshot;
         self.saved = Some(pending.saved);
         self.last_message = pending.message;
@@ -852,6 +908,7 @@ impl<B: JournalBackend> ValidatorJournal<B> {
                 &pending.outbox,
                 pending.snapshot.revision,
                 pending.publication.as_ref(),
+                &pending.schedule_record,
             )?)?;
         }
         Ok(())
