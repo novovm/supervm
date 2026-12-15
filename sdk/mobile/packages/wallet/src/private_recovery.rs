@@ -114,16 +114,16 @@ fn seal_note(
     viewing_key: [u8; 32],
     plaintext: &[u8; NOTE_BYTES],
     aad: &[u8; 40],
+    rng: &mut StdRng,
 ) -> Result<Vec<u8>> {
     let public = <KemSuite as Kem>::PublicKey::from_bytes(&viewing_key)?;
-    let mut rng = StdRng::try_from_os_rng()?;
     let (enc, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, KemSuite, _>(
         &hpke::OpModeS::Base,
         &public,
         INFO,
         plaintext,
         aad,
-        &mut rng,
+        rng,
     )?;
     let mut sealed = Vec::with_capacity(RECOVERY_BYTES);
     sealed.extend_from_slice(HEADER);
@@ -229,18 +229,83 @@ pub fn prepare_private_note(
     amount: u128,
 ) -> Result<PreparedPrivateNote> {
     let viewing_key = verify_receiving_viewing_key(verifier, expected, recipient)?;
-    let claim = recipient.claim;
+    let mut rng = StdRng::try_from_os_rng()?;
+    prepare_for_claim(recipient.claim, amount, |plaintext, aad| {
+        seal_note(viewing_key, plaintext, aad, &mut rng)
+    })
+}
+
+/// Only for issuance. Recompute the envelope from the actual opening and
+/// authenticated public inputs before discarding the ephemeral seed. This is
+/// a local sender consistency check, never evidence for public admission.
+pub(crate) fn prepare_reward_note(
+    verifier: &MldsaRuntime,
+    expected: &ExpectedNovRecipientAuthority<'_>,
+    recipient: &SignedNovViewingKey<'_>,
+    amount: u128,
+) -> Result<PreparedPrivateNote> {
+    let viewing_key = verify_receiving_viewing_key(verifier, expected, recipient)?;
+    let mut seed = Zeroizing::new([0u8; 32]);
+    OsRng.try_fill_bytes(seed.as_mut())?;
+    let note = prepare_for_claim(recipient.claim, amount, |plaintext, aad| {
+        seal_note(viewing_key, plaintext, aad, &mut StdRng::from_seed(*seed))
+    })?;
+    check_sender_seal(&note, recipient.claim, amount, &seed)?;
+    Ok(note)
+}
+
+fn check_sender_seal(
+    note: &PreparedPrivateNote,
+    claim: &NovViewingKeyClaimV2,
+    amount: u128,
+    seed: &[u8; 32],
+) -> Result<()> {
+    let opening = note.opening();
+    ensure!(
+        opening.owner == claim.account
+            && opening.amount == amount
+            && opening.nullifier_key_commitment == claim.nullifier_key_commitment,
+        "reward opening differs from recipient or amount"
+    );
     let aad = recovery_scope(claim.chain_id, &claim.genesis)?;
-    let mut blind = Zeroizing::new([0; 32]);
-    OsRng.try_fill_bytes(blind.as_mut())?;
+    let plaintext = encode_plaintext(&opening.owner, opening.amount, &opening.blinding);
+    let replay = seal_note(
+        claim.viewing_public_key,
+        &plaintext,
+        &aad,
+        &mut StdRng::from_seed(*seed),
+    )?;
+    ensure!(
+        note.recovery_ciphertext == replay,
+        "reward HPKE envelope mismatch"
+    );
+    Ok(())
+}
+
+fn encode_plaintext(
+    owner: &AccountId,
+    amount: u128,
+    blind: &[u8; 32],
+) -> Zeroizing<[u8; NOTE_BYTES]> {
     let mut plaintext = Zeroizing::new([0; NOTE_BYTES]);
-    let account = claim.account.as_bytes();
+    let account = owner.as_bytes();
     plaintext[0] = account.len() as u8;
     plaintext[1..1 + account.len()].copy_from_slice(account);
     plaintext[33..49].copy_from_slice(&amount.to_be_bytes());
-    plaintext[49..].copy_from_slice(blind.as_ref());
+    plaintext[49..].copy_from_slice(blind);
+    plaintext
+}
 
-    let recovery_ciphertext = seal_note(viewing_key, &plaintext, &aad)?;
+fn prepare_for_claim(
+    claim: &NovViewingKeyClaimV2,
+    amount: u128,
+    seal: impl FnOnce(&[u8; NOTE_BYTES], &[u8; 40]) -> Result<Vec<u8>>,
+) -> Result<PreparedPrivateNote> {
+    let aad = recovery_scope(claim.chain_id, &claim.genesis)?;
+    let mut blind = Zeroizing::new([0; 32]);
+    OsRng.try_fill_bytes(blind.as_mut())?;
+    let plaintext = encode_plaintext(&claim.account, amount, &blind);
+    let recovery_ciphertext = seal(&plaintext, &aad)?;
     let opening = PrivateNovNoteOpeningV2 {
         owner: claim.account.clone(),
         amount,
@@ -331,4 +396,50 @@ pub fn recover_private_note(
         return Err(error);
     }
     Ok(opening)
+}
+
+#[test]
+fn reward_sender_replays_exact_hpke_envelope_without_recipient_secret() -> Result<()> {
+    let view = NovNoteViewingKeyV1::generate()?;
+    let account = AccountId::Bytes32([3; 32]);
+    let mut claim = NovViewingKeyClaimV2 {
+        chain_id: 7,
+        genesis: [1; 32],
+        account,
+        authorization_epoch: 1,
+        viewing_public_key: view.public_key(),
+        nullifier_key_commitment: view.nullifier_key_commitment(7, &[1; 32], &account)?,
+    };
+    let mut seed = Zeroizing::new([0u8; 32]);
+    OsRng.try_fill_bytes(seed.as_mut())?;
+    let mut note = prepare_for_claim(&claim, 49, |plaintext, aad| {
+        seal_note(
+            claim.viewing_public_key,
+            plaintext,
+            aad,
+            &mut StdRng::from_seed(*seed),
+        )
+    })?;
+    drop(view);
+    assert_eq!(note.recovery_ciphertext.len(), RECOVERY_BYTES);
+    check_sender_seal(&note, &claim, 49, &seed)?;
+    assert!(check_sender_seal(&note, &claim, 50, &seed).is_err());
+    for offset in [0, HEADER.len(), ENCAPSULATION_END, RECOVERY_BYTES - 1] {
+        note.recovery_ciphertext[offset] ^= 1;
+        assert!(check_sender_seal(&note, &claim, 49, &seed).is_err());
+        note.recovery_ciphertext[offset] ^= 1;
+    }
+    claim.genesis[0] ^= 1;
+    assert!(check_sender_seal(&note, &claim, 49, &seed).is_err());
+    claim.genesis[0] ^= 1;
+    note.opening.blinding[0] ^= 1;
+    assert!(check_sender_seal(&note, &claim, 49, &seed).is_err());
+    note.opening.blinding[0] ^= 1;
+    let public = claim.viewing_public_key;
+    claim.viewing_public_key = NovNoteViewingKeyV1::generate()?.public_key();
+    assert!(check_sender_seal(&note, &claim, 49, &seed).is_err());
+    claim.viewing_public_key = public;
+    seed[0] ^= 1;
+    assert!(check_sender_seal(&note, &claim, 49, &seed).is_err());
+    Ok(())
 }

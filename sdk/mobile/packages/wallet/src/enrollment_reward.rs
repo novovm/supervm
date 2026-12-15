@@ -2,7 +2,8 @@
 //! The node must separately authenticate the ordered prefix, registration and
 //! current authorities. This helper cannot approve admission or issuance.
 use crate::{
-    prepare_private_note, ExpectedNovRecipientAuthority, PreparedPrivateNote, SignedNovViewingKey,
+    private_recovery::prepare_reward_note, ExpectedNovRecipientAuthority, PreparedPrivateNote,
+    SignedNovViewingKey,
 };
 use anyhow::{ensure, Result};
 use novovm_exec::pq_signature::MldsaRuntime;
@@ -32,8 +33,8 @@ impl PreparedEnrollmentReward {
         let cost = enrollment_amounts(context.prior_count, EnrollmentFeeSource::Reward)?;
         let [(user, applicant), (treasury, vault)] = recipients;
         let notes = [
-            prepare_private_note(verifier, user, applicant, cost.recipient_atoms)?,
-            prepare_private_note(verifier, treasury, vault, cost.treasury_atoms)?,
+            prepare_reward_note(verifier, user, applicant, cost.recipient_atoms)?,
+            prepare_reward_note(verifier, treasury, vault, cost.treasury_atoms)?,
         ];
         let deliveries = std::array::from_fn(|i| Delivery {
             claim: recipients[i].1.claim,

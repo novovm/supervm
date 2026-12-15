@@ -87,3 +87,106 @@ pub(crate) fn verified_update(
     ensure!(verifier.verify(public, proof)?, "H0 binding proof rejected");
     Ok(update)
 }
+
+/// Detached public material. No opening, signing key or payment capability.
+pub struct RewardBinding<'a> {
+    pub verifier: &'a aoem_bindings::genesis_pair::Qualification,
+    pub claims: [&'a NovViewingKeyClaimV2; 2],
+    pub signatures: [&'a [u8]; 2],
+    pub treasury_controller: &'a [u8],
+    pub outputs: [IssueOutput; 2],
+    pub frame: &'a [u8],
+}
+
+impl AllocationReview {
+    /// Compute the prospective atomic root, without installing it or returning
+    /// any state changes. Public HPKE correctness is still required for admission.
+    pub fn preview_reward_binding(
+        &mut self,
+        runtime: &AoemExecFacade,
+        parent: NodeHash,
+        position: novovm_protocol::uca_number::UcaOriginV1,
+        timestamp_unix_ms: u64,
+        raw: &[u8],
+        evidence: RewardBinding<'_>,
+    ) -> Result<Preview> {
+        self.review_evidence(
+            runtime,
+            parent,
+            position,
+            timestamp_unix_ms,
+            raw,
+            Some(RewardEvidence::Binding(evidence)),
+        )
+    }
+}
+
+impl RewardBinding<'_> {
+    pub(super) fn verify(
+        self,
+        review: &AllocationReview,
+        runtime: &AoemExecFacade,
+        position: novovm_protocol::uca_number::UcaOriginV1,
+        raw: &[u8],
+    ) -> Result<[IssueOutput; 2]> {
+        use novovm_protocol::native_economics::reward::{Delivery, RewardContext};
+        let domain = &review.domain;
+        let read = |key: &[u8]| read_state_value(&review.nodes, review.root, key);
+        let (prior_count, ..) =
+            super::super::private_economy::verified_supply(domain.economic_domain()?, read)?;
+        let account = Account::try_from(review.treasury.as_bytes()).map_err(anyhow::Error::msg)?;
+        let current =
+            read_account_authority_with(domain.chain, &domain.signing_domain, &account, read)?;
+        ensure!(
+            current.active
+                && current.asset == NATIVE_NOV_ASSET
+                && current.current_spend_epoch == self.claims[1].authorization_epoch
+                && current.management_key_ref == spend_key_ref_v1(self.treasury_controller)?
+                && private_nov_owner_reference(&review.treasury) == domain.treasury_binding,
+            "inactive or stale treasury viewing authority"
+        );
+        // The enclosing planner has already verified the signed registration,
+        // device and receiving controller under this same raw request.
+        let enrollment = SignedEconomicEnrollmentV1::decode(raw)?;
+        let keys = [
+            enrollment.receiving_public_key.as_slice(),
+            self.treasury_controller,
+        ];
+        let signatures = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+        for (i, key) in keys.into_iter().enumerate() {
+            signatures.verify(
+                key,
+                &self.claims[i].signing_bytes()?,
+                NOV_VIEWING_KEY_CONTEXT_V2,
+                self.signatures[i],
+            )?;
+        }
+        let context = RewardContext {
+            chain: domain.chain,
+            genesis: domain.signing_domain,
+            parent: review.root,
+            position,
+            prior_count,
+            treasury: review.treasury,
+        };
+        let statement = context.statement(
+            raw,
+            std::array::from_fn(|i| Delivery {
+                claim: self.claims[i],
+                output: &self.outputs[i].output,
+                ciphertext: &self.outputs[i].recovery_ciphertext,
+            }),
+        )?;
+        let suite = Sha256::digest(b"NOV-H2-pair-v1/qualification/k13").into();
+        let proof = statement.unverified_proof(self.frame, suite, 27968)?;
+        ensure!(
+            self.verifier.verify_reward(
+                statement.public_inputs().try_into()?,
+                current.current_spend_epoch,
+                proof.try_into()?
+            )?,
+            "H2 binding proof rejected"
+        );
+        Ok(self.outputs)
+    }
+}

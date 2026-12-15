@@ -68,6 +68,12 @@ pub struct OpenedEnrollmentReward<'a> {
     pub signature: &'a [u8],
 }
 
+enum RewardEvidence<'a> {
+    Opened(OpenedEnrollmentReward<'a>),
+    #[cfg(feature = "genesis-pair-qualification")]
+    Binding(public_pair::RewardBinding<'a>),
+}
+
 pub struct AllocationReview {
     initial: [novovm_protocol::private_nov::PrivateNovOutputV1; 2],
     reviewed: BTreeSet<NodeHash>,
@@ -422,6 +428,20 @@ impl AllocationReview {
         raw: &[u8],
         pair: Option<OpenedEnrollmentReward<'_>>,
     ) -> Result<Preview> {
+        self.review_evidence(runtime, parent, origin, timestamp_unix_ms, raw, pair.map(RewardEvidence::Opened))
+    }
+
+    fn review_evidence(
+        &mut self,
+        runtime: &AoemExecFacade,
+        parent: NodeHash,
+        origin: novovm_protocol::uca_number::UcaOriginV1,
+        timestamp_unix_ms: u64,
+        raw: &[u8],
+        pair: Option<RewardEvidence<'_>>,
+    ) -> Result<Preview> {
+        #[cfg(feature = "genesis-pair-qualification")]
+        let public_only = matches!(&pair, Some(RewardEvidence::Binding(_)));
         let height = origin.height;
         ensure!(
             parent == self.root && height > 0 && height >= self.last_height,
@@ -439,7 +459,7 @@ impl AllocationReview {
             self.domain.signing_domain,
             height,
         )?;
-        if let Some(reward) = &pair {
+        if let Some(RewardEvidence::Opened(reward)) = &pair {
             let claim = reward.claim;
             ensure!(
                 height > 1
@@ -501,9 +521,16 @@ impl AllocationReview {
                     && !self.asset_keys.contains(&signed_binding.receiving_key_ref),
                 "receiving key already registered"
             );
-            let outputs = pair.ok_or_else(|| anyhow::anyhow!("missing reward outputs"))?.outputs;
-            let amounts = self.domain.next_reward_amounts(&self.nodes, parent)?;
-            let outputs = check_allocation(&self.domain, outputs, binding, amounts)?;
+            let outputs = match pair.context("missing reward outputs")? {
+                RewardEvidence::Opened(local) => {
+                    let amounts = self.domain.next_reward_amounts(&self.nodes, parent)?;
+                    check_allocation(&self.domain, local.outputs, binding, amounts)?
+                }
+                #[cfg(feature = "genesis-pair-qualification")]
+                RewardEvidence::Binding(evidence) => {
+                    evidence.verify(self, runtime, origin, raw)?
+                }
+            };
             Issue::Reward {
                 request,
                 binding,
@@ -537,6 +564,12 @@ impl AllocationReview {
             Some(&controller),
             Some(EnrollmentRecords(records)),
         )?;
+        // Binding alone cannot establish correct HPKE delivery. Discard the
+        // entire staged tree, including registrations and economic counters.
+        #[cfg(feature = "genesis-pair-qualification")]
+        if public_only {
+            return Ok(preview);
+        }
         self.asset_keys.insert(controller.management_key_ref);
         self.nodes.0.extend(update.nodes().clone());
         self.root = update.root();

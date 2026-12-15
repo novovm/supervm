@@ -582,6 +582,34 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         use novovm_protocol::native_economics::reward::{Delivery, RewardContext};
         use novovm_wallet::enrollment_reward::PreparedEnrollmentReward;
         let origin = UcaOriginV1 { height: 2, index: 3 };
+        #[cfg(feature = "genesis-pair-qualification")]
+        let mut public_preview = None;
+        // H0 has no approved treasury controller yet. Only this qualification
+        // prefix provisions a test record. Never infer authority from the wire.
+        #[cfg(feature = "genesis-pair-qualification")]
+        let bare_h1 = b.root;
+        #[cfg(feature = "genesis-pair-qualification")]
+        let treasury_prefix = |review: &mut AllocationReview, epoch, active| -> Result<NodeHash> {
+            use crate::native_pipeline::business::uca_spend_state::account_record_changes;
+            let authority = AssetAccountAuthorityV2 {
+                account: owners[1].as_bytes().to_vec(),
+                asset: NATIVE_NOV_ASSET,
+                active,
+                current_spend_epoch: epoch,
+                management_key_ref: treasury_ref,
+                recovery_key_ref: None,
+            };
+            let changes = account_record_changes(chain, &pin, &authority)?;
+            let update = crate::native_pipeline::state::tree::stage_state_update(
+                &review.nodes, bare_h1, &changes,
+            )?;
+            review.nodes.0.extend(update.nodes().clone());
+            Ok(update.root())
+        };
+        #[cfg(feature = "genesis-pair-qualification")]
+        if prove_pair {
+            b.root = treasury_prefix(&mut b, 1, true)?;
+        }
         let previous = b.root;
         let mut ctx = RewardContext {
             chain, genesis: pin, position: origin, parent: previous, prior_count: 0, treasury: owners[1],
@@ -668,6 +696,42 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                     println!("H2 statement_sha256={:X} treasury_epoch={epoch}",
                         Sha256::digest(rebuilt.public_inputs()));
                 }
+                let evidence = || public_pair::RewardBinding {
+                    verifier: &independent,
+                    claims: [&claim, &treasury_claim],
+                    signatures: [&signature, &treasury_signature],
+                    treasury_controller: &treasury_public,
+                    outputs: [&recipient, &fee].map(|note| IssueOutput {
+                        output: note.output,
+                        recovery_ciphertext: note.recovery_ciphertext.clone(),
+                    }),
+                    frame: &wire,
+                };
+                for root in [bare_h1, treasury_prefix(&mut b, 2, true)?, treasury_prefix(&mut b, 1, false)?] {
+                    b.root = root;
+                    let before = b.nodes.0.len();
+                    let err = b.preview_reward_binding(&runtime, root, origin, 125, &request, evidence())
+                        .err().context("invalid authority accepted")?;
+                    if root != bare_h1 {
+                        assert!(err.to_string().contains("stale treasury"));
+                    }
+                    assert_eq!((b.root, b.nodes.0.len()), (root, before));
+                }
+                b.root = previous;
+                let before = b.nodes.0.len();
+                let mut damaged = wire.clone();
+                damaged[783] ^= 1;
+                for bad in [
+                    public_pair::RewardBinding { signatures: [&signature, &invalid], ..evidence() },
+                    public_pair::RewardBinding { signatures: [&invalid, &treasury_signature], ..evidence() },
+                    public_pair::RewardBinding { treasury_controller: &asset.public_key, ..evidence() },
+                    public_pair::RewardBinding { frame: &damaged, ..evidence() },
+                ] {
+                    assert!(b.preview_reward_binding(&runtime, previous, origin, 125, &request, bad).is_err());
+                    assert_eq!((b.root, b.nodes.0.len()), (previous, before));
+                }
+                public_preview = Some(b.preview_reward_binding(&runtime, previous, origin, 125, &request, evidence())?);
+                assert_eq!((b.root, b.nodes.0.len()), (previous, before));
                 let mut forged = *decoded;
                 forged[100] ^= 1;
                 assert!(!independent.verify_reward(public, epoch, &forged)?);
@@ -737,6 +801,14 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         assert!(b.candidate_read(&forward)?.is_none());
         let post =
             b.review_enrollment_at(&runtime, previous, origin, 125, &request, Some(pair()?))?;
+        #[cfg(feature = "genesis-pair-qualification")]
+        if let Some(public) = public_preview {
+            assert_eq!(public.proposed_root, post.proposed_root);
+            assert_eq!(public.statement, post.statement);
+            assert_eq!(public.issued_atoms, post.issued_atoms);
+            assert_eq!(public.identity_fees_atoms, post.identity_fees_atoms);
+            assert_eq!(public.recovery_count(), 2);
+        }
         assert_eq!(
             (
                 post.issued_atoms,
