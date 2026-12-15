@@ -1,5 +1,7 @@
 //! Original July node startup, reusing the reviewed genesis/store/RPC contracts.
 //! Native NovoRUDP owns transport; no Relay controller or alternate chain head.
+#[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
+pub mod abcd_witness;
 pub mod activation_replay;
 pub mod client;
 pub mod config;

@@ -30,3 +30,26 @@ Four-host public transport, authenticated client ingress, independent
 NUAP receipt proof, catch-up and strictly sub-45-second external
 verification remain open. The offline profile has no RPC listener.
 Do not substitute SSH reachability for native peer reachability.
+
+## Detached NUAP witness
+
+Build the abcd_witness example with consensus-qualification,iroh-transport
+and the same execution features as the nodes. Use a fresh detached copy
+of a drained qualification database. Supply independent configuration and
+runtime SHA-256 pins and the original request file SHA-256. Supply the
+ceiling ParentPoint JSON as one argument. Its ancestry is checked from
+the approved initial state through the ceiling, including the target height.
+
+    abcd_witness CONFIG CONFIG_SHA256 COPY LIBRARY_SHA256 HEAD_JSON HEIGHT REQUEST_SHA256
+
+The JSON result identifies the index and certified point of one signed
+Authorize command. Compare it across independent seats. A missing block,
+wrong height, duplicate request within the prefix or invalid certificate
+fails verification. The archive check authenticates committed results,
+does not reexecute all transactions and does not establish live latency.
+Never multiply the per-request scan across a throughput benchmark.
+Keep online verified TPS disabled until a batched proof path is qualified.
+
+The v2 abcd_nuap example requires two trailing arguments after the new
+output directory, smoke or load and the first valid execution height.
+Do not submit the old v1 smoke files. They collide with v1 load commands.
