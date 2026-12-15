@@ -640,9 +640,20 @@ impl OriginInput {
                             "wrong captured enrollment"
                         );
                         let packet = reward_packet::decode(&raw)?;
-                        payment.check_reward_parent(context, &packet, |key| {
+                        // Supply and current viewing credentials must be authenticated
+                        // before deriving either HPKE verifier instance. Never take
+                        // instance words directly from a prover or a transport hint.
+                        let instances = payment.check_reward_parent(context, &packet, |key| {
                             Ok(self.input.read(key)?.map(|v| v.to_vec()))
                         })?;
+                        ensure!(
+                            instances[0][0] == u128::from(context.chain_id)
+                                && instances[0][1..3] == instances[1][1..3]
+                                && instances[0][9..11] != instances[1][9..11],
+                            "inconsistent recovery domains or duplicate reward commitment"
+                        );
+                        #[cfg(all(test, feature = "genesis-pair-qualification"))]
+                        println!("H2 Execute rebuilt both HPKE instances from authenticated supply");
                         anyhow::bail!(
                             "reward parent and authorizations verified; public HPKE proof required"
                         );

@@ -951,6 +951,16 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                     &treasury_public,
                 )?;
                 let decoded_packet = packet::decode(&packet)?;
+                let instances = decoded_packet.recovery_instances(0)?;
+                assert_eq!(instances[0][4], 49_000_000_000);
+                assert_eq!(instances[1][4], 1_000_000_000);
+                assert!(decoded_packet.recovery_instances(1).is_err());
+                let mut swapped = packet::decode(&packet)?;
+                swapped.outputs.swap(0, 1);
+                assert!(swapped.recovery_instances(0).is_err());
+                let mut wrong_key = packet::decode(&packet)?;
+                wrong_key.claims[1].viewing_public_key[0] ^= 1;
+                assert!(wrong_key.recovery_instances(0).is_err());
                 assert_eq!(decoded_packet.request, request);
                 assert_eq!(decoded_packet.outputs, [recipient.output, fee.output]);
                 novovm_protocol::uca_enrollment::decode_registration_intake(&packet)?;

@@ -45,7 +45,7 @@ impl PaidEnrollment {
         ctx: &BatchContext,
         packet: &Packet<'_>,
         mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
-    ) -> Result<()> {
+    ) -> Result<[[u128; 13]; 2]> {
         let c = &packet.context;
         let bytes = read(&receiving_prefix(
             ctx.chain_id,
@@ -94,6 +94,6 @@ impl PaidEnrollment {
                 && digest == NodeHash::from(Sha256::digest(claim.signing_bytes()?)),
             "unauthorized or superseded treasury receiver"
         );
-        Ok(())
+        Ok(packet.recovery_instances(count)?)
     }
 }

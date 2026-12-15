@@ -161,3 +161,133 @@ pub fn decode(raw: &[u8]) -> Result<Packet<'_>, Error> {
         context,
     })
 }
+
+/// Public instance order for AOEM's single-output recovery circuit. Chunks
+/// are unsigned big-endian integers, never reduced modulo the field.
+fn recovery_instance(
+    chain: u64,
+    genesis: [u8; 32],
+    epoch: u64,
+    amount: u128,
+    digests: [[u8; 32]; 4],
+) -> [u128; 13] {
+    let mut out = [0; 13];
+    out[0] = chain.into();
+    out[3] = epoch.into();
+    out[4] = amount;
+    for (index, bytes) in [1, 5, 7, 9, 11]
+        .into_iter()
+        .zip(std::iter::once(genesis).chain(digests))
+    {
+        let mut hi = [0; 16];
+        let mut lo = [0; 16];
+        hi.copy_from_slice(&bytes[..16]);
+        lo.copy_from_slice(&bytes[16..]);
+        out[index] = u128::from_be_bytes(hi);
+        out[index + 1] = u128::from_be_bytes(lo);
+    }
+    out
+}
+
+impl Packet<'_> {
+    /// Reconstruct user then treasury from the exact signed enrollment and
+    /// reward frame. The caller must authenticate the parent, both credentials
+    /// and both proofs. This result confers no authority to write state.
+    pub fn recovery_instances(&self, authenticated_count: u64) -> Result<[[u128; 13]; 2], Error> {
+        if self.context.prior_count != authenticated_count {
+            return Err(Error);
+        }
+        let statement = self.context.statement(
+            self.request,
+            std::array::from_fn(|i| Delivery {
+                claim: &self.claims[i],
+                output: &self.outputs[i],
+                ciphertext: self.ciphertexts[i],
+            }),
+        )?;
+        if !self.frame.starts_with(statement.public_inputs()) {
+            return Err(Error);
+        }
+        let amounts = enrollment_amounts(authenticated_count, EnrollmentFeeSource::Reward)
+            .map_err(|_| Error)?;
+        let mut result = [[0; 13]; 2];
+        for (i, amount) in [amounts.recipient_atoms, amounts.treasury_atoms]
+            .into_iter()
+            .enumerate()
+        {
+            let claim = &self.claims[i];
+            let output = &self.outputs[i];
+            result[i] = recovery_instance(
+                self.context.chain,
+                self.context.genesis,
+                claim.authorization_epoch,
+                amount,
+                [
+                    private_nov_owner_reference(&claim.account),
+                    Sha256::digest(claim.signing_bytes().map_err(|_| Error)?).into(),
+                    output.note_commitment,
+                    output.recovery_ciphertext_digest,
+                ],
+            );
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recovery_matches_aoem_wallet_bound_recovery_real_ipa() {
+        let seq: [u8; 40] = std::array::from_fn(|i| i as u8);
+        let expected: [u128; 13] = [
+            0x0001020304050607,
+            0x08090a0b0c0d0e0f1011121314151617,
+            0x18191a1b1c1d1e1f2021222324252627,
+            1,
+            49_000_000_000,
+            0x34738d9c1df5df26dcca57a2a0854626,
+            0xa50fb0b3fc81a7ced4160f757e3276a3,
+            0x35a63d9b6463b0734811d8f4536f525b,
+            0xca814720a6ec39f0a424df31fbb2a621,
+            0x8adb667ac54efe49cdf54e9da348d795,
+            0xa57e64638f8478de6dd0e4f4e1dbd497,
+            0x4cef0d4464f3c1b4fd6f6367d87fba5f,
+            0x5f2cba041c85cc9b5b44bdb72fe9c8ae,
+        ];
+        let claim = NovViewingKeyClaimV2 {
+            chain_id: u64::from_be_bytes(seq[..8].try_into().unwrap()),
+            genesis: seq[8..].try_into().unwrap(),
+            account: AccountId::Bytes32(std::array::from_fn(|i| i as u8)),
+            authorization_epoch: 1,
+            viewing_public_key: [
+                220, 140, 67, 96, 171, 233, 117, 69, 232, 247, 143, 199, 146, 28, 14, 232, 37, 5,
+                167, 157, 50, 195, 241, 27, 109, 187, 163, 10, 192, 200, 158, 124,
+            ],
+            nullifier_key_commitment: [
+                7, 70, 94, 176, 41, 215, 23, 151, 95, 238, 56, 22, 241, 170, 4, 229, 38, 45, 223,
+                50, 165, 228, 6, 187, 44, 11, 10, 61, 193, 223, 49, 195,
+            ],
+        };
+        let amounts = enrollment_amounts(0, EnrollmentFeeSource::Reward).unwrap();
+        let actual = recovery_instance(
+            claim.chain_id,
+            claim.genesis,
+            claim.authorization_epoch,
+            amounts.recipient_atoms,
+            [
+                private_nov_owner_reference(&claim.account),
+                Sha256::digest(claim.signing_bytes().unwrap()).into(),
+                [
+                    138, 219, 102, 122, 197, 78, 254, 73, 205, 245, 78, 157, 163, 72, 215, 149,
+                    165, 126, 100, 99, 143, 132, 120, 222, 109, 208, 228, 244, 225, 219, 212, 151,
+                ],
+                [
+                    76, 239, 13, 68, 100, 243, 193, 180, 253, 111, 99, 103, 216, 127, 186, 95, 95,
+                    44, 186, 4, 28, 133, 204, 155, 91, 68, 189, 183, 47, 233, 200, 174,
+                ],
+            ],
+        );
+        assert_eq!(actual, expected);
+    }
+}
