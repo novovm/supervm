@@ -902,12 +902,7 @@ impl Domain {
         }
         if let Some(binding_records) = binding_records {
             ensure!(controller.is_some(), "unexpected enrollment records");
-            let records = binding_records.into_changes();
-            if kind == 0 {
-                ensure!(matches!(records.as_slice(), [StateChange::Put {key, value}]
-                    if key == founder::PIN && value.len() == 32 && value != &[0; 32]),
-                    "only the founder authorization commitment may accompany H0");
-            }
+            let records = binding_records.into_changes(kind == 0)?;
             for change in records {
                 // Page codecs emit deletes for unused tails. Reserve them for
                 // the same parent absence check but never execute a delete.

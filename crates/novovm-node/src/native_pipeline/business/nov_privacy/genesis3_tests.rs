@@ -206,9 +206,39 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
             notes[i].opening(),
         )
     };
-    let start = || AllocationReview::start(&m, 2, &runtime, pin, &approvals, [open(0)?, open(1)?]);
+    let grant = GenesisView {
+        account: [2; 32],
+        controller: treasury_public.clone(),
+        viewing_public: treasury_claim.viewing_public_key,
+        nullifier_commitment: treasury_claim.nullifier_key_commitment,
+        signature: treasury_signature.clone(),
+    };
+    let mut forged_grant = grant.clone();
+    forged_grant.signature[0] ^= 1;
+    assert!(AllocationReview::start(
+        &m,
+        2,
+        &runtime,
+        pin,
+        &approvals,
+        [open(0)?, open(1)?],
+        &forged_grant
+    )
+    .is_err());
+    let start = || {
+        AllocationReview::start(
+            &m,
+            2,
+            &runtime,
+            pin,
+            &approvals,
+            [open(0)?, open(1)?],
+            &grant,
+        )
+    };
     let (mut a, mut p) = start()?;
     let (mut b, q) = start()?;
+    let verified = grant.verify(&a.domain, &a.founder_controller, &runtime)?;
     assert_eq!(
         (p.proposed_root, p.statement),
         (q.proposed_root, q.statement)
@@ -255,6 +285,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
             &b.domain,
             &b.founder_controller,
             h1::approval(&b.domain, &b.founder, &b.device)?,
+            &verified,
             &q,
             &b.nodes,
             &expected,
@@ -274,6 +305,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                 &b.domain,
                 &b.founder_controller,
                 h1::approval(&b.domain, &b.founder, &b.device)?,
+                &verified,
                 grants,
                 bytes,
                 proof,
@@ -320,6 +352,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         &a.domain,
         &a.founder_controller,
         tampered,
+        &verified,
         &p,
         &a.nodes,
         &expected
@@ -329,6 +362,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         &a.domain,
         &a.founder_controller,
         approval,
+        &verified,
         &p,
         &a.nodes,
         &wrong
@@ -336,26 +370,47 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
     .is_err());
     let mut wrong_asset = a.founder_controller.clone();
     wrong_asset.asset ^= 1;
-    assert!(
-        verify_initial_root(&a.domain, &wrong_asset, approval, &p, &a.nodes, &expected).is_err()
-    );
-    p.statement[0] ^= 1;
     assert!(verify_initial_root(
         &a.domain,
-        &a.founder_controller,
+        &wrong_asset,
         approval,
+        &verified,
         &p,
         &a.nodes,
         &expected
     )
     .is_err());
-    assert!(
-        AllocationReview::start(&m, 2, &runtime, [9; 32], &approvals, [open(0)?, open(1)?])
-            .is_err()
-    );
-    assert!(
-        AllocationReview::start(&m, 2, &runtime, pin, &approvals, [open(0)?, open(0)?]).is_err()
-    );
+    p.statement[0] ^= 1;
+    assert!(verify_initial_root(
+        &a.domain,
+        &a.founder_controller,
+        approval,
+        &verified,
+        &p,
+        &a.nodes,
+        &expected
+    )
+    .is_err());
+    assert!(AllocationReview::start(
+        &m,
+        2,
+        &runtime,
+        [9; 32],
+        &approvals,
+        [open(0)?, open(1)?],
+        &grant
+    )
+    .is_err());
+    assert!(AllocationReview::start(
+        &m,
+        2,
+        &runtime,
+        pin,
+        &approvals,
+        [open(0)?, open(0)?],
+        &grant
+    )
+    .is_err());
     let sign_enrollment = |r: &MldsaKeyPair,
                            d: &MldsaKeyPair,
                            asset: &MldsaKeyPair,
@@ -591,10 +646,8 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         };
         #[cfg(feature = "genesis-pair-qualification")]
         let mut public_preview = None;
-        // H0 has no approved treasury controller yet. Only this qualification
-        // prefix provisions a test record. Never infer authority from the wire.
         #[cfg(feature = "genesis-pair-qualification")]
-        let bare_h1 = b.root;
+        let original_h1 = b.root;
         #[cfg(feature = "genesis-pair-qualification")]
         let treasury_prefix = |review: &mut AllocationReview, epoch, active| -> Result<NodeHash> {
             use crate::native_pipeline::business::uca_spend_state::account_record_changes;
@@ -609,16 +662,12 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
             let changes = account_record_changes(chain, &pin, &authority)?;
             let update = crate::native_pipeline::state::tree::stage_state_update(
                 &review.nodes,
-                bare_h1,
+                original_h1,
                 &changes,
             )?;
             review.nodes.0.extend(update.nodes().clone());
             Ok(update.root())
         };
-        #[cfg(feature = "genesis-pair-qualification")]
-        if prove_pair {
-            b.root = treasury_prefix(&mut b, 1, true)?;
-        }
         let previous = b.root;
         let mut ctx = RewardContext {
             chain,
@@ -794,8 +843,63 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                     }),
                     frame: &wire,
                 };
+                let new_view = NovNoteViewingKeyV1::generate()?;
+                let new_claim = NovViewingKeyClaimV2 {
+                    viewing_public_key: new_view.public_key(),
+                    nullifier_key_commitment: new_view
+                        .nullifier_key_commitment(chain, &pin, &owners[1])?,
+                    ..treasury_claim
+                };
+                let new_sig = sign(
+                    &treasury,
+                    &new_claim.signing_bytes()?,
+                    NOV_VIEWING_KEY_CONTEXT_V2,
+                )?;
+                let rotation = sign(
+                    &treasury,
+                    &view_authority::rotation_intent(previous, verified.digest, 2, &new_claim)?,
+                    view_authority::ROTATE,
+                )?;
+                assert!(b
+                    .rotate_view(
+                        &runtime,
+                        previous,
+                        &new_claim,
+                        &treasury_public,
+                        &new_sig,
+                        &new_sig
+                    )
+                    .is_err());
+                assert_eq!(b.root, previous);
+                let changed = b.rotate_view(
+                    &runtime,
+                    previous,
+                    &new_claim,
+                    &treasury_public,
+                    &new_sig,
+                    &rotation,
+                )?;
+                assert_ne!(changed, previous);
+                view_authority::require_current(&b, &new_claim)?;
+                assert!(view_authority::require_current(&b, &treasury_claim).is_err());
+                assert!(b
+                    .rotate_view(
+                        &runtime,
+                        previous,
+                        &new_claim,
+                        &treasury_public,
+                        &new_sig,
+                        &rotation
+                    )
+                    .is_err());
+                let stale = b
+                    .preview_reward_binding(&runtime, changed, origin, 125, &request, evidence())
+                    .err()
+                    .context("old view accepted")?;
+                assert!(stale.to_string().contains("superseded viewing credential"));
+                b.root = previous;
+                view_authority::require_current(&b, &treasury_claim)?;
                 for root in [
-                    bare_h1,
                     treasury_prefix(&mut b, 2, true)?,
                     treasury_prefix(&mut b, 1, false)?,
                 ] {
@@ -805,7 +909,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                         .preview_reward_binding(&runtime, root, origin, 125, &request, evidence())
                         .err()
                         .context("invalid authority accepted")?;
-                    if root != bare_h1 {
+                    {
                         assert!(err.to_string().contains("stale treasury"));
                     }
                     assert_eq!((b.root, b.nodes.0.len()), (root, before));
@@ -966,6 +1070,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                 2
             )
         );
+        view_authority::require_current(&b, &claim)?;
         assert_eq!(b.candidate_read(&forward)?.unwrap(), origin.to_bytes());
         assert_eq!(
             b.candidate_read(&origin_identity_key(chain, &pin, origin)?)?

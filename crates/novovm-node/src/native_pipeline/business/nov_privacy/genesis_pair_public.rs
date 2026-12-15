@@ -14,12 +14,13 @@ pub fn verify_binding(
     domain: &Domain,
     controller: &AssetAccountAuthorityV2,
     approval: NodeHash,
+    view: &VerifiedView,
     grants: [(NodeHash, u64); 2],
     public: &[u8; 603],
     proof: &[u8; 27968],
 ) -> Result<NodeHash> {
     Ok(verified_update(
-        verifier, domain, controller, approval, grants, public, proof,
+        verifier, domain, controller, approval, view, grants, public, proof,
     )?
     .root())
 }
@@ -29,6 +30,7 @@ pub(crate) fn verified_update(
     domain: &Domain,
     controller: &AssetAccountAuthorityV2,
     approval: NodeHash,
+    view: &VerifiedView,
     grants: [(NodeHash, u64); 2],
     public: &[u8; 603],
     proof: &[u8; 27968],
@@ -38,6 +40,7 @@ pub(crate) fn verified_update(
             && public[8..40] == domain.signing_domain
             && public[40] == NATIVE_NOV_ASSET
             && public[41..57] == INITIAL_SUPPLY_ATOMS.to_be_bytes()
+            && grants[1] == (view.digest, 1)
             && grants[0].0 != grants[1].0
             && grants[0].1 == controller.current_spend_epoch,
         "H0 header or approval mismatch"
@@ -76,14 +79,16 @@ pub(crate) fn verified_update(
         0,
         Issue::Genesis(pair),
         Some(controller),
-        Some(EnrollmentRecords::genesis(approval)),
+        Some(EnrollmentRecords::genesis(approval, domain, view)?),
     )?;
     ensure!(
         public[57..89] == preview.proposed_root && public[89..121] == preview.statement,
         "H0 root or statement mismatch"
     );
     nodes.0.extend(update.nodes().clone());
-    verify_initial_root(domain, controller, approval, &preview, &nodes, &outputs)?;
+    verify_initial_root(
+        domain, controller, approval, view, &preview, &nodes, &outputs,
+    )?;
     ensure!(verifier.verify(public, proof)?, "H0 binding proof rejected");
     Ok(update)
 }
@@ -145,6 +150,7 @@ impl RewardBinding<'_> {
                 && private_nov_owner_reference(&review.treasury) == domain.treasury_binding,
             "inactive or stale treasury viewing authority"
         );
+        view_authority::require_current(review, self.claims[1])?;
         // The enclosing planner has already verified the signed registration,
         // device and receiving controller under this same raw request.
         let enrollment = SignedEconomicEnrollmentV1::decode(raw)?;

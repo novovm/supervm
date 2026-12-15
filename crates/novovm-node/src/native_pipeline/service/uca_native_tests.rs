@@ -878,7 +878,7 @@ fn run_native_uca_service_fixture_with_versioned(
             novovm_protocol::native_query::AccountId::Bytes32([2; 32]),
             &treasury_key, &views[1], novovm_protocol::native_economics::UCA_FEE_ATOMS,
         )?;
-        (material, Some((notes, views, fee)))
+        (material, Some((notes.0, views, fee)))
     } else {
         let initial = if application_mode {
             manifest.compile_for_version(version, &runtime, domain, &approvals)?

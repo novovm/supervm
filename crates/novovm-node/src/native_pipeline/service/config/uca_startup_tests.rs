@@ -271,7 +271,7 @@ fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
         return Ok(());
     }
     let mut invalid = Vec::new();
-    for case in 0..if cfg!(feature = "genesis-pair-qualification") { 17 } else { 13 } {
+    for case in 0..if cfg!(feature = "genesis-pair-qualification") { 19 } else { 13 } {
         let mut bad = config.clone();
         let init = bad.uca_initialization.as_mut().unwrap();
         match case {
@@ -329,6 +329,10 @@ fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
             15 => init.qualification_pair.as_mut().unwrap().grants.swap(0, 1),
             #[cfg(feature = "genesis-pair-qualification")]
             16 => init.qualification_pair = None,
+            #[cfg(feature = "genesis-pair-qualification")]
+            17 => init.qualification_pair.as_mut().unwrap().treasury_view.signature[0] ^= 1,
+            #[cfg(feature = "genesis-pair-qualification")]
+            18 => init.qualification_pair.as_mut().unwrap().treasury_view.viewing_public[0] ^= 1,
             _ => unreachable!(),
         }
         invalid.push(bad.clone());
@@ -483,7 +487,7 @@ pub(in crate::native_pipeline::service) fn private_material_for_notes(
     domain: [u8; 32],
     approvals: Vec<UcaGenesisApprovalV2>,
     first: &crate::native_pipeline::business::nov_privacy::note_state::private_economy::Preview,
-    notes: &[novovm_wallet::PreparedPrivateNote; 2],
+    notes: &super::uca_genesis::tests::TestNotes,
     _views: &[novovm_wallet::NovNoteViewingKeyV1; 2],
 ) -> Result<UcaInitializationConfigV2> {
     #[cfg(not(feature = "genesis-pair-qualification"))]
@@ -508,7 +512,7 @@ pub(in crate::native_pipeline::service) fn private_material_for_notes(
         let mut witness = zeroize::Zeroizing::new([0u8; 256]);
         for (i, view) in _views.iter().enumerate() {
             let account = AccountId::Bytes32([(i+1) as u8; 32]);
-            let note = &notes[i];
+            let note = &notes.0[i];
             let opening = novovm_wallet::recover_private_note(
                 chain, &domain, &account, view, &note.output, &note.recovery_ciphertext,
             )?;
@@ -541,7 +545,7 @@ pub(in crate::native_pipeline::service) fn private_material_for_notes(
         ensure!(library.prove(
             public.as_slice().try_into()?, &witness, &mut proof,
         )?, "H0 qualification proving failed");
-        QualificationPair { public, grants, proof: proof.to_vec() }
+        QualificationPair { treasury_view:notes.1.clone(), public, grants, proof: proof.to_vec() }
     };
     let material = UcaInitializationConfigV2 {
         #[cfg(all(test, feature = "genesis-pair-qualification"))]

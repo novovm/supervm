@@ -42,18 +42,27 @@ impl StateNodeReader for Nodes {
 }
 
 // Only the authenticated enrollment path can construct binding writes.
-pub(super) struct EnrollmentRecords(Vec<crate::native_pipeline::state::tree::StateChange>);
+#[path = "view_authority.rs"]
+pub mod view_authority;
+use view_authority::{GenesisView, VerifiedView};
+
+pub(super) struct EnrollmentRecords(Vec<crate::native_pipeline::state::tree::StateChange>, bool);
 impl EnrollmentRecords {
-    fn genesis(pin: NodeHash) -> Self {
-        Self(vec![
-            crate::native_pipeline::state::tree::StateChange::Put {
-                key: h1::PIN.to_vec(),
-                value: pin.to_vec(),
-            },
-        ])
+    fn genesis(pin: NodeHash, d: &Domain, v: &VerifiedView) -> Result<Self> {
+        ensure!(pin != [0; 32], "empty founder approval");
+        let mut writes = v.changes(d)?;
+        writes.push(crate::native_pipeline::state::tree::StateChange::Put {
+            key: h1::PIN.to_vec(),
+            value: pin.to_vec(),
+        });
+        Ok(Self(writes, true))
     }
-    pub(super) fn into_changes(self) -> Vec<crate::native_pipeline::state::tree::StateChange> {
-        self.0
+    pub(super) fn into_changes(
+        self,
+        genesis: bool,
+    ) -> Result<Vec<crate::native_pipeline::state::tree::StateChange>> {
+        ensure!(self.1 == genesis, "incorrect registration phase");
+        Ok(self.0)
     }
 }
 
@@ -317,11 +326,17 @@ impl AllocationReview {
         pin: NodeHash,
         approvals: &[UcaGenesisApprovalV2],
         pair: [LocallyOpenedIssue; 2],
+        treasury_view: &GenesisView,
     ) -> Result<(Self, Preview)> {
         let signing_domain =
             manifest.verify_allocation_approvals(version, runtime, pin, approvals)?;
         let (domain, founder_controller, founder, treasury) =
             Self::initial_roles(manifest, signing_domain)?;
+        let verified_view = treasury_view.verify(&domain, &founder_controller, runtime)?;
+        ensure!(
+            pair[1].nullifier_key_commitment == treasury_view.nullifier_commitment,
+            "treasury note credential mismatch"
+        );
         let pair = check_allocation(
             &domain,
             pair,
@@ -340,13 +355,18 @@ impl AllocationReview {
             0,
             Issue::Genesis(pair),
             Some(&founder_controller),
-            Some(EnrollmentRecords::genesis(approval)),
+            Some(EnrollmentRecords::genesis(
+                approval,
+                &domain,
+                &verified_view,
+            )?),
         )?;
         nodes.0.extend(update.nodes().clone());
         verify_initial_root(
             &domain,
             &founder_controller,
             approval,
+            &verified_view,
             &preview,
             &nodes,
             &expected,
@@ -356,7 +376,10 @@ impl AllocationReview {
                 domain,
                 initial: expected,
                 reviewed: BTreeSet::new(),
-                asset_keys: BTreeSet::from([founder.asset_key_ref]),
+                asset_keys: BTreeSet::from([
+                    founder.asset_key_ref,
+                    spend_key_ref_v1(&treasury_view.controller)?,
+                ]),
                 founder_controller,
                 founder,
                 device: device.to_vec(),
@@ -492,6 +515,16 @@ impl AllocationReview {
             self.domain.signing_domain,
             height,
         )?;
+        let initial_view = match &pair {
+            None => None,
+            Some(RewardEvidence::Opened(r)) => {
+                Some(view_authority::initial(&self.domain, r.claim)?)
+            }
+            #[cfg(feature = "genesis-pair-qualification")]
+            Some(RewardEvidence::Binding(r)) => {
+                Some(view_authority::initial(&self.domain, r.claims[0])?)
+            }
+        };
         if let Some(RewardEvidence::Opened(reward)) = &pair {
             let claim = reward.claim;
             ensure!(
@@ -597,6 +630,7 @@ impl AllocationReview {
             Sha256::digest(raw).into(),
             timestamp_unix_ms,
         )?;
+        records.extend(initial_view);
         records.extend(paid.credential_changes(origin, Sha256::digest(raw).into())?);
         let (preview, update) = self.domain.plan_with_binding(
             &self.nodes,
@@ -604,7 +638,7 @@ impl AllocationReview {
             height,
             op,
             Some(&controller),
-            Some(EnrollmentRecords(records)),
+            Some(EnrollmentRecords(records, false)),
         )?;
         // Binding alone cannot establish correct HPKE delivery. Discard the
         // entire staged tree, including registrations and economic counters.
@@ -626,6 +660,7 @@ fn verify_initial_root(
     d: &Domain,
     controller: &AssetAccountAuthorityV2,
     approval: NodeHash,
+    view: &VerifiedView,
     p: &Preview,
     nodes: &Nodes,
     expected: &[novovm_protocol::private_nov::PrivateNovOutputV1; 2],
@@ -669,6 +704,7 @@ fn verify_initial_root(
         .chain_update(b"NOV/private-economy/controller/v1\0")
         .chain_update(Sha256::digest(postcard::to_allocvec(controller)?));
     let mut writes = account_record_changes(d.chain, &d.signing_domain, controller)?;
+    writes.extend(view.changes(d)?);
     writes.push(StateChange::Put {
         key: h1::PIN.to_vec(),
         value: approval.to_vec(),
