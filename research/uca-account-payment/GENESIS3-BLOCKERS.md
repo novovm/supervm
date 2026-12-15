@@ -1,3 +1,11 @@
+## 2026-12-16 / 310a20f4 / UCA treasury view authority
+
+**NO-GO.** Supersedes the earlier H1 test prefix. The qualification H0 input now supplies a signed treasury receiving claim under the existing UCA authority, with a separately pinned expected state root. The authenticated tree stores spend epoch, view epoch and claim digest. Candidate rotation authenticates the parent, prior digest, next epoch and new claim. This does not appoint a production controller or authorize treasury spending. Production rotation transport and historical wallet recovery after rotation remain open.
+
+H2 public review checks the current treasury claim and stages the initial user view record in the same candidate calculation. The four-validator service still submits enrollment without private allocation evidence. Prepare refuses it before publication. Carry the reward envelope, outputs and signed claims through admission, execution and replay. Require independent HPKE verification before committing the entire registration. No legacy fallback.
+
+AOEM f1236b71 covers the constrained key schedule in tests. Proving the DH computation, authenticated ciphertext and identical note opening remains open. No H2 finality, cold restart or replay acceptance yet.
+
 ## 2026-12-16 · f64b160e · H2 父树授权和原子候选根
 
 **NO-GO**。公开复算从相同父根读取 Supply 和国库资产控制记录。验证申请人的初始查看凭据、国库查看凭据的 ML-DSA-65 签名、控制键引用、启用状态及代次，再复算奖励声明和 Halo2 证明，复用开户写集规划器。公开路径仅返回候选结果，丢弃全部暂存写集。未接入正式提交。

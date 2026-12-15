@@ -1197,3 +1197,15 @@ H2 proof 27968 bytes SHA256 18E05AD968BBCDC95319A881ABD533B204EA117B8BA294A21A4C
 Test-only treasury authority in H1 prefix. Public preview and holder plan agree on root, statement, issuance, fees, two deliveries. Bare H1, inactive, changed epoch, damaged signatures, substituted key and corrupted proof rejected. No public preview writes.
 Windows novovm-wallet --lib --features k13-uca32 -- --include-ignored 3/3 incl. HPKE sender replay with altered header, encapsulation, ciphertext, tag, amount, domain, blind, key and seed. No public HPKE proof.
 AssetDisplayTest passed via Android Runtime on PKL110. No NOVOCHAT app integration signoff. Scoped rustfmt check 9dcb6c11 after test run. No full CI claim.
+
+2026-12-16 SUPERVM 310a20f4 / AOEM f1236b71
+Windows novovm-node --lib --features iroh-transport,genesis-pair-qualification --locked --offline
+29 passed, 0 failed, 1996 filtered. Includes actual_uca_startup_three_pins_reopen_and_legacy_asset_rejection,
+genesis3_signed_pair_and_founder and genesis3_public_pair_proof. Not a production activation test.
+H2 pair 27968 B, frame 28651 B, proof SHA256 62F055491800439C5B10EADB9B31C98A3AAE38F8AC8475FED2BE8360DAF3747B
+H0 signed treasury claim and pinned root, same spend epoch A->B, wrong rotation signature, stale A and replay rejection.
+AOEM focused Rust harness 1 passed. MockProver SHA-256 DHKEM and Base schedule vectors only. No public encryption proof.
+Separate actual_economic_founder_first_block_and_receiving_proof with NOVOVM_TEST_REGISTRATION_DIAGNOSTIC=1:
+FAILED twice. H1 finalized on four local validators, both notes recovered and NVECON03 verified.
+H2 Prepare: direct NOV enrollment retired; require private allocation evidence. RetryVerification, verified=false.
+E reports PCLM50 SDK display states; full NOVOCHAT protected payment and recovery not accepted.
