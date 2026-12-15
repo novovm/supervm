@@ -243,6 +243,9 @@ export function claudeEngine(directory: string, executable?: string,
       ...(context.subagent ? { forwardSubagentText: true } : {}),
       systemPrompt: { type: 'preset', preset: 'claude_code', append: `You are serving a remote project workspace. Use ${projectTool} tools for project operations. Report actual tool receipts. The engine workspace is separate from the user project.`
         + ` To delegate within this task, use Agent with subagent_type ${Object.keys(controls.agents ?? {}).join(' or ')} and run_in_background=false. The child uses its configured model and project tools.`
+        + (Array.isArray(controls.tools) && controls.tools.includes('AskUserQuestion')
+          ? ' When a new project request leaves materially different goals or audiences open, use AskUserQuestion before starting project operations. Offer distinct choices with short descriptions and wait for the user instead of listing choices in prose. Skip clarification when the intent is clear or the user asked you to choose. An unanswered question never grants permission.'
+          : '')
         + workerInstructions(context.input)
         + (context.input.mode === 'plan' ? ' Current task is plan mode: inspect and propose; do not modify files or execute IDE actions.' : ' Current task is development mode.') },
     } });

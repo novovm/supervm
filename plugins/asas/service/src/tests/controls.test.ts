@@ -488,11 +488,15 @@ test('Claude confirms Auto or Accept edits before releasing the prompt and rejec
       [false, 'Review the project', false, 'auto'], [true, 'Review the project', true, 'auto'],
       [true, 'Edit the project', true, 'acceptEdits'], [false, 'Edit the project', true, 'acceptEdits']] as const) {
       const order: string[] = []; let closed = false;
+      const interactive = mode === 'acceptEdits';
       const task = { ...input(), prompt: promptText, model: resumeDefault ? 'default' : 'fixture',
+        ...(interactive ? { toolContract: { version: 1 as const, tools: ['file_read' as const, 'user_question' as const] } } : {}),
         reasoningEffort: 'high' as const, enginePermissionMode: mode };
       const nativeSessionId = resumeDefault ? 'original-native-session' : undefined;
       const run = claudeEngine(root, undefined, ({ prompt, options }) => {
-        assert.equal(options.effort, 'high'); assert.deepEqual(options.tools, ['Agent']);
+        assert.equal(options.effort, 'high');
+        assert.deepEqual(options.tools, interactive ? ['Agent', 'AskUserQuestion'] : ['Agent']);
+        assert.equal(JSON.stringify(options.systemPrompt).includes('use AskUserQuestion before starting project operations'), interactive);
         assert.deepEqual(Object.keys(options.mcpServers ?? {}), ['project']);
         assert.doesNotMatch(JSON.stringify([options.systemPrompt, options.agents]), /acode/i);
         assert.match(JSON.stringify(options.systemPrompt), /mcp__project__/);
