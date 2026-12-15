@@ -884,3 +884,33 @@ fn missing_or_corrupt_source_is_not_authenticated_absence() {
         .capture(&corrupt, capture_budget())
         .is_err());
 }
+
+#[test]
+fn reward_guard_never_exposes_or_mutates_retired_ledger() -> Result<()> {
+    use crate::native_pipeline::business::uca_registration as reg;
+    let build = |root, extra: Option<DeclaredAccess>| {
+        let mut ctx = context(root);
+        ctx.protocol_commitment =
+            crate::native_pipeline::service::config::economic_genesis_protocol_commitment();
+        ctx.business_program = reg::founder_enrollment_program_id();
+        ctx.semantic_version = reg::FOUNDER_ENROLLMENT_SEMANTIC_VERSION;
+        ctx.receipt_codec = reg::founder_enrollment_receipt_codec();
+        let mut keys = accesses();
+        keys.extend(extra);
+        BatchPlan::new(ctx, vec![b"NUIR\x07\x41".to_vec()], keys, budget())
+    };
+    for (write, delete) in [(false, false), (true, false), (false, true), (true, true)] {
+        assert!(build(empty_root(), Some(access(RETIRED_LEDGER, write, delete))).is_err());
+    }
+    let (bad, root) = parent(&[put(RETIRED_LEDGER, b"conflict")]);
+    assert!(
+        error(build(root, None)?.capture(&bad, capture_budget())).contains("conflicting legacy")
+    );
+    let input = build(empty_root(), None)?.capture(&Memory::default(), capture_budget())?;
+    assert!(input.read(RETIRED_LEDGER)?.is_none());
+    let witness = input.encode_witness(capture_budget())?;
+    assert!(input.stage(&[put(RETIRED_LEDGER, b"x")]).is_err());
+    let imported = build(empty_root(), None)?.capture_witness(&witness, capture_budget())?;
+    assert!(imported.stage(&[delete(RETIRED_LEDGER)]).is_err());
+    Ok(())
+}

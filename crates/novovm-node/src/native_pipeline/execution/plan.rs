@@ -203,6 +203,22 @@ impl BatchPlan {
                 bail!("foreign program cannot mutate private NOV notes or nullifiers");
             }
         }
+        // Callers cannot declare a legacy key, even for reading. The plan
+        // itself binds a non-membership witness for reward issuance. Reject
+        // any existing record before handing the captured tree to business code.
+        if crate::native_pipeline::business::uca_registration::supports_paid_enrollment(&context)
+            && matches!(&source, BatchSource::Raw(rows) if rows.iter().any(|r|
+                novovm_protocol::native_economics::reward::packet::is_packet(r)))
+        {
+            if declared_access.len() >= budget.access_keys {
+                bail!("no room for reward non-membership guard");
+            }
+            declared_access.push(DeclaredAccess {
+                key: RETIRED_LEDGER.to_vec(),
+                may_put: false,
+                may_delete: false,
+            });
+        }
         declared_access.sort_by(|left, right| left.key.cmp(&right.key));
         if declared_access
             .windows(2)
@@ -309,7 +325,7 @@ impl BatchPlan {
             &self.declared_access,
             budget,
         )?;
-        Ok(OwnedBatchInput { plan: self, state })
+        OwnedBatchInput::checked(self, state)
     }
 
     /// Proof-only import still binds the witness to this exact compiled plan.
@@ -325,7 +341,7 @@ impl BatchPlan {
             wire,
             budget,
         )?;
-        Ok(OwnedBatchInput { plan: self, state })
+        OwnedBatchInput::checked(self, state)
     }
 
     /// Start incremental bulk capture bound to this exact plan. The returned
@@ -385,10 +401,7 @@ impl BoundBatchCapture {
         self.capture.accept(values)
     }
     pub fn finish(self) -> Result<OwnedBatchInput> {
-        Ok(OwnedBatchInput {
-            plan: self.plan,
-            state: self.capture.finish()?,
-        })
+        OwnedBatchInput::checked(self.plan, self.capture.finish()?)
     }
 }
 
@@ -399,7 +412,21 @@ pub struct OwnedBatchInput {
     state: OwnedStateInput,
 }
 
+const RETIRED_LEDGER: &[u8] = novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY;
+
 impl OwnedBatchInput {
+    fn checked(plan: BatchPlan, state: OwnedStateInput) -> Result<Self> {
+        if plan
+            .declared_access
+            .binary_search_by(|d| d.key.as_slice().cmp(RETIRED_LEDGER))
+            .is_ok()
+            && state.read(RETIRED_LEDGER)?.is_some()
+        {
+            bail!("conflicting legacy economic ledger");
+        }
+        Ok(Self { plan, state })
+    }
+
     pub(crate) fn state_input(&self) -> &OwnedStateInput {
         &self.state
     }

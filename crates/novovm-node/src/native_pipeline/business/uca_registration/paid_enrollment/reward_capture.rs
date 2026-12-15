@@ -6,6 +6,7 @@ use crate::native_pipeline::business::{
     quoted_transfer::Account as TreasuryAccount,
     uca_spend_state::{account_read_declarations, read_account_authority_with},
 };
+#[cfg(not(test))]
 use anyhow::Context as _;
 use novovm_protocol::{
     native_economics::{reward::packet::Packet, FOUNDER_UCA_ORIGIN},
@@ -18,7 +19,13 @@ pub(crate) fn reward_access(packet: &Packet<'_>) -> Result<Vec<DeclaredAccess>> 
     let c = &packet.context;
     let account = TreasuryAccount::try_from(c.treasury.as_bytes()).map_err(anyhow::Error::msg)?;
     let mut access = account_read_declarations(c.chain, &c.genesis, &account)?;
-    access.extend(private_economy::economic_declarations(packet.economic_pin)?);
+    // BatchPlan adds the third key as a mandatory absence proof internally.
+    let [supply, cursor, _] = private_economy::supply_keys(packet.economic_pin)?;
+    access.extend([supply, cursor].map(|key| DeclaredAccess {
+        key,
+        may_put: false,
+        may_delete: false,
+    }));
     for key in [
         receiving_prefix(c.chain, &c.genesis, FOUNDER_UCA_ORIGIN),
         view_authority::view_key(packet.economic_pin, &c.treasury),
