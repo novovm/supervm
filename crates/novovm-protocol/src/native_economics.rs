@@ -5,6 +5,7 @@
 
 pub mod contribution;
 mod enrollment;
+pub mod reward;
 pub use enrollment::*;
 use crate::native_query::AccountId;
 use serde::{Deserialize, Serialize};

@@ -611,6 +611,48 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
             index: 3,
         };
         let previous = b.root;
+        {
+            use novovm_protocol::native_economics::reward::{Delivery, RewardContext};
+            let treasury_claim = viewing_claim(1)?;
+            let slots = || [
+                Delivery { claim: &claim, output: &recipient.output, ciphertext: &recipient.recovery_ciphertext },
+                Delivery { claim: &treasury_claim, output: &fee.output, ciphertext: &fee.recovery_ciphertext },
+            ];
+            let mut ctx = RewardContext {
+                chain, genesis: pin, position: origin, parent: previous, prior_count: 0, treasury: owners[1],
+            };
+            let statement = ctx.statement(&request, slots())?;
+            // Codec boundary only. These bytes are deliberately not a proof.
+            let opaque = b"not-a-proof";
+            let suite = [1; 32];
+            let width = opaque.len() as u32;
+            let wire = statement.frame(suite, opaque)?;
+            assert_eq!(statement.unverified_proof(&wire, suite, width)?, opaque);
+            assert!(SignedEconomicEnrollmentV1::decode(&wire).is_err());
+            assert!(statement.unverified_proof(&wire, [2; 32], width).is_err());
+            assert!(statement.unverified_proof(&wire, suite, width + 1).is_err());
+            for len in 0..wire.len() {
+                assert!(statement.unverified_proof(&wire[..len], suite, width).is_err());
+            }
+            let mut extended = wire.clone();
+            extended.push(0);
+            assert!(statement.unverified_proof(&extended, suite, width).is_err());
+            let mut swapped = slots();
+            swapped.swap(0, 1);
+            assert!(ctx.statement(&request, swapped).is_err());
+            ctx.parent[0] ^= 1;
+            assert!(ctx.statement(&request, slots())?.unverified_proof(&wire, suite, width).is_err());
+            ctx.parent = previous;
+            ctx.position.index += 1;
+            assert!(ctx.statement(&request, slots())?.unverified_proof(&wire, suite, width).is_err());
+            ctx.position = origin;
+            for count in [99, 100, 499, 500, 4999, 5000, 9999] {
+                ctx.prior_count = count;
+                assert!(ctx.statement(&request, slots())?.unverified_proof(&wire, suite, width).is_err());
+            }
+            ctx.prior_count = 10_000;
+            assert!(ctx.statement(&request, slots()).is_err());
+        }
         let reward = |outputs| super::OpenedEnrollmentReward {
             outputs, claim: &claim, signature: &signature,
         };
