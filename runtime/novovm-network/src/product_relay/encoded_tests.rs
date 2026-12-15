@@ -525,10 +525,6 @@ async fn encoded_dispatch_delay_cannot_freeze_source_expiry_at_ingress() {
 
 #[tokio::test]
 async fn lookahead_and_encoded_send_guards_hold_shared_quota_across_replacement_and_shutdown() {
-    struct NoopWake;
-    impl std::task::Wake for NoopWake {
-        fn wake(self: Arc<Self>) {}
-    }
     let mut fixture = Fixture::new(ProductRelayRuntimeConfigV1 {
         session_queue_capacity: 2,
         active_queue_total: 2,
@@ -547,9 +543,7 @@ async fn lookahead_and_encoded_send_guards_hold_shared_quota_across_replacement_
             RelayForwardDispositionV1::Forwarded
         );
     }
-    fixture
-        .inbox
-        .arm_delivery_wake(&Waker::from(Arc::new(NoopWake)));
+    fixture.inbox.arm_delivery_wake(Waker::noop());
     assert!(fixture.inbox.ready_data.is_some());
     assert!(fixture.inbox.ready_control.is_some());
     assert_eq!(

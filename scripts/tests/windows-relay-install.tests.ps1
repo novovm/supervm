@@ -115,6 +115,19 @@ try {
         }, $true) | ForEach-Object { [scriptblock]::Create($_.Extent.Text) })
         Check ($guards.Count -eq 2) 'Original installer must retain version and qualified-purpose configuration guards'
         $selfOwned = $installer -eq 'rendezvous-user-install.ps1'
+        if ($selfOwned) {
+            # Load only the real guard dependency. Dot-sourcing the installer
+            # would also execute its Windows account and installation logic.
+            $helpers = @($sourceAst.EndBlock.Statements | Where-Object {
+                $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $_.Name -eq 'Test-FullyQualifiedWindowsPath'
+            })
+            Check ($helpers.Count -eq 1) 'Missing or ambiguous Windows path guard'
+            . ([scriptblock]::Create($helpers[0].Extent.Text))
+            Check (Test-FullyQualifiedWindowsPath '\\server\share\library.dll') 'UNC path rejected'
+            Check (-not (Test-FullyQualifiedWindowsPath 'C:library.dll')) 'Drive-relative path accepted'
+            Check (-not (Test-FullyQualifiedWindowsPath '\library.dll')) 'Current-drive root accepted'
+        }
         $config = if ($selfOwned) {
             [pscustomobject]@{ version=3;root=$testRoot;chain_id=47;library_sha256=('a'*64);
                 library=(Join-Path $testRoot 'aoem_ffi.dll');transport_identity_path=(Join-Path $testRoot 'transport.sealed') }

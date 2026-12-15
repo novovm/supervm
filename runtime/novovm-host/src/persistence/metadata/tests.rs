@@ -48,7 +48,7 @@ fn keys_are_closed_separated_and_sequence_is_fixed_width() {
     assert_eq!(encoded.len(), keys.len());
     for key in &encoded {
         assert!(key.starts_with(b"m/consensus/v1/"));
-        assert!(![b'n', b'd', b'c'].contains(&key[0]));
+        assert!(!b"ndc".contains(&key[0]));
     }
     assert_eq!(
         state(1).relative_key(),
