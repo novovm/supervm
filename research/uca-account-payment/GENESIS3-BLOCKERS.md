@@ -1,3 +1,14 @@
+## 2026-12-16 / 7138004f + 64eced82 / H2 reaches Execute
+
+**NO-GO.** H1 finalized on four local validators. The original signed enrollment is carried byte-for-byte in the qualification NUIR07 envelope with NVRWD001, both outputs, viewing credentials, signatures, treasury controller and a supply lookup hint. No activation under the existing contract. Prepare checked the real pair proof and both signatures in the qualification build. Execute authenticated the H1 receiving record, supply count, active treasury controller and latest viewing credential, then refused the missing public HPKE proof. The registration test still fails. Archive decoding checks the carrier and context only. It cannot authorize or replay a reward yet.
+
+The batch plan rejects all caller declarations for retired keys. Its internal non-membership check rejects a conflicting ledger before handing any input to execution. Reopening A/B notes and duplicate rejection in the candidate tree do not establish H2 finality.
+
+Next dependencies:
+- AOEM e42ad5c1 verifies only the recovery KDF and AEAD subrelation. Constrain DH and encapsulation with the same X25519 scalar, authenticate the receiver and tie the plaintext to the same note and blind. Bind both deliveries and the original request before any asset admission.
+- Pin a complete proof suite and verifier. Declare and stage all private effects and identity/device writes in one plan. Revalidate the same evidence on replay. Re-run four-validator H2, authenticated recovery, duplicate denial and cold restart.
+- E reported that preview 180 uses the Android display component but lacks the new Rust wallet integration. Device authorization and real app payment remain open.
+
 ## 2026-12-16 / 310a20f4 / UCA treasury view authority
 
 **NO-GO.** Supersedes the earlier H1 test prefix. The qualification H0 input now supplies a signed treasury receiving claim under the existing UCA authority, with a separately pinned expected state root. The authenticated tree stores spend epoch, view epoch and claim digest. Candidate rotation authenticates the parent, prior digest, next epoch and new claim. This does not appoint a production controller or authorize treasury spending. Production rotation transport and historical wallet recovery after rotation remain open.
