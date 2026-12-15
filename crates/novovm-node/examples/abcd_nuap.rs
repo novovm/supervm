@@ -26,13 +26,25 @@ fn main() -> anyhow::Result<()> {
         Ok(bytes)
     }
     let args = std::env::args().collect::<Vec<_>>();
-    let [_, config, config_sha, library_sha, identity_key, count, output] = args.as_slice() else {
+    let [_, config, config_sha, library_sha, identity_key, count, output, purpose, first_height] =
+        args.as_slice()
+    else {
         anyhow::bail!(
-            "config config_sha256 library_sha256 protected_identity_key count new_directory"
+            "config config_sha256 library_sha256 protected_identity_key count new_directory smoke|load first_valid_height"
         )
     };
     let count = count.parse::<u64>()?;
     ensure!(count > 0, "empty workload");
+    ensure!(
+        matches!(purpose.as_str(), "smoke" | "load"),
+        "invalid workload purpose"
+    );
+    let start = first_height.parse::<u64>()?;
+    ensure!(start > 0, "height zero is not a business height");
+    let end = start
+        .checked_add(MAX_COMMAND_WINDOW)
+        .context("height overflow")?;
+    let expiry = end.checked_add(1).context("grant expiry overflow")?;
     let config = ResidentConfig::load_pinned(Path::new(config), pin(config_sha)?)?;
     let genesis = &config.genesis;
     ensure!(
@@ -74,7 +86,9 @@ fn main() -> anyhow::Result<()> {
     for sequence in 0..count {
         let label = |kind: &[u8]| -> [u8; 32] {
             Sha256::new()
-                .chain_update(b"NOVOVM/qualification/NUAP/v1")
+                .chain_update(b"NOVOVM/qualification/NUAP/v2")
+                .chain_update(purpose.as_bytes())
+                .chain_update(start.to_be_bytes())
                 .chain_update(genesis.genesis_config_commitment)
                 .chain_update(kind)
                 .chain_update(sequence.to_be_bytes())
@@ -93,11 +107,11 @@ fn main() -> anyhow::Result<()> {
                 },
                 issuer_key_ref,
                 expected_revision: 0,
-                valid_from_height: 1,
-                valid_until_height: 1 + MAX_COMMAND_WINDOW,
+                valid_from_height: start,
+                valid_until_height: end,
                 action: ApplicationGrantActionV1::Authorize {
-                    not_before_height: 1,
-                    expires_at_height: 2 + MAX_COMMAND_WINDOW,
+                    not_before_height: start,
+                    expires_at_height: expiry,
                 },
             },
             &key.public_key,
