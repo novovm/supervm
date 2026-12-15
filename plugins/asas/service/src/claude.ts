@@ -182,6 +182,23 @@ export function claudeEngine(directory: string, executable?: string,
     const requestedMode = context.input.enginePermissionMode ?? 'default';
     let release!: () => void;
     const configured = new Promise<void>(resolve => { release = resolve; });
+    // A write to the SDK is not an acknowledgement. Only a matching top-level
+    // user replay can confirm receipt; never resubmit on end-of-stream.
+    let receive: ((message: SDKUserMessage | undefined) => void) | undefined;
+    let pending: { id: string; resolve: () => void; reject: (error: Error) => void } | undefined;
+    let unbind: (() => void) | undefined;
+    let ended = false;
+    const seen = new Set<string>();
+    let inputSession = context.session.nativeSessionId;
+    const endInput = () => {
+      if (ended) return;
+      ended = true;
+      receive?.(undefined);
+      receive = undefined;
+      pending?.reject(Error('Claude input ended without a receipt'));
+      pending = undefined;
+      unbind?.();
+    };
     async function* input() {
       await configured; abortController.signal.throwIfAborted();
       const attachments = context.input.attachments;
@@ -192,6 +209,30 @@ export function claudeEngine(directory: string, executable?: string,
           : { type: 'image' as const, source: { type: 'base64' as const, media_type: mediaType, data } }),
       ] : prompt;
       yield { type: 'user' as const, message: { role: 'user' as const, content }, parent_tool_use_id: null, session_id: context.session.nativeSessionId || '' };
+      if (!context.bindClaudeInput || ended || abortController.signal.aborted) return;
+      const submit = async (id: string, text: string) => {
+        const uuid = z.string().uuid().parse(id).toLowerCase() as NonNullable<SDKUserMessage['uuid']>;
+        const session_id = inputSession;
+        if (!session_id || ended || pending || !receive || abortController.signal.aborted) throw Error('Claude input unavailable');
+        if (seen.has(uuid) || uuid === context.input.id.toLowerCase()) throw Error('Duplicate Claude input');
+        if (!text.trim() || text.length > 250000) throw Error('Invalid Claude input');
+        const deliver = receive;
+        receive = undefined;
+        seen.add(uuid);
+        return new Promise<void>((resolve, reject) => {
+          pending = { id: uuid, resolve, reject };
+          deliver({ type: 'user', uuid, priority: 'now', client_composed: true,
+            message: { role: 'user', content: text }, parent_tool_use_id: null,
+            session_id });
+        });
+      };
+      while (!ended) {
+        const next = new Promise<SDKUserMessage | undefined>(resolve => { receive = resolve; });
+        unbind ??= context.bindClaudeInput(submit);
+        const message = await next;
+        if (!message || ended) return;
+        yield message;
+      }
     }
     const lifecycle = projectLifecycleHooks(context.input, context.call, context.text);
     const trackTasks = !!lifecycle.TaskCreated || !!lifecycle.TaskCompleted ||
@@ -237,6 +278,7 @@ export function claudeEngine(directory: string, executable?: string,
       ...(context.input.model === 'default' && !context.session.nativeSessionId ? {} : { model: context.input.model }),
       ...(context.session.nativeSessionId ? { resume: context.session.nativeSessionId } : {}),
       ...controls,
+      ...(context.bindClaudeInput && { extraArgs: { 'replay-user-messages': null } }),
       ...(context.input.ultracode && { settings: { disableAllHooks: true, enableWorkflows: true, ultracode: true } }),
       mcpServers: { [projectServer]: createSdkMcpServer({ name: projectServer, version: '0.1.0', tools }) },
       abortController, maxTurns: 100, maxBudgetUsd: 5, includePartialMessages: true,
@@ -297,8 +339,20 @@ export function claudeEngine(directory: string, executable?: string,
         if (permission?.mode !== requestedMode && (requestedMode === 'acceptEdits' || permission?.mode))
           throw Error('Native Claude did not confirm the requested permission mode');
       }
+      abortController.signal.addEventListener('abort', endInput, { once: true });
       release();
       for await (const message of stream) {
+        if (context.bindClaudeInput && message.type === 'system' && message.subtype === 'init') {
+          if (inputSession && inputSession !== message.session_id) throw Error('Claude input session changed');
+          inputSession = message.session_id;
+        }
+        if (message.type === 'result') endInput();
+        if (message.type === 'user' && 'isReplay' in message && message.isReplay && !('agent_id' in message && message.agent_id) &&
+            message.parent_tool_use_id === null && pending && message.uuid === pending.id &&
+            message.session_id === inputSession) {
+          pending.resolve();
+          pending = undefined;
+        }
         await subagents?.receive(message);
         if (requestedMode !== 'default' && message.type === 'system' && message.subtype === 'status' && message.permissionMode && message.permissionMode !== requestedMode)
           throw Error('Native Claude changed the requested permission mode');

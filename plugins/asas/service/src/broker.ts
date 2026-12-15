@@ -22,6 +22,7 @@ export type EngineContext = { input: TaskInput; session: Session; signal: AbortS
   completeModelHook?: (activation: string, key: string) => Promise<void>;
   subagent?: (update: SubagentUpdate) => Promise<void>;
   observeClaudeModel?: (model: string) => void;
+  bindClaudeInput?: (submit: (id: string, text: string) => Promise<void>) => () => void;
   usage?: (counts: TokenCounts, final: boolean, cumulative?: TokenCounts, apiMs?: number) => Promise<void>; plan?: (snapshot: PlanSnapshot) => Promise<void> };
 export type Engine = (context: EngineContext) => Promise<void>;
 export type Engines = Partial<Record<EngineName, {

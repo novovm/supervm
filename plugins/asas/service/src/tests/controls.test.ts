@@ -671,6 +671,58 @@ test('Claude does not put agent-ID-only child text and model in the parent respo
   assert.deepEqual(models, []);
 });
 
+test('Claude live input requires a matching native replay and closes without resending', { timeout: 5000 }, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-live-input-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const outcome of ['confirmed', 'ended', 'aborted']) {
+    const task = input(), controller = new AbortController(), session_id = randomUUID(), uuid = randomUUID();
+    let submit!: (id: string, text: string) => Promise<void>;
+    let unbound = 0;
+    const run = claudeEngine(root, undefined, ({ prompt, options }) => {
+      assert.equal(options.extraArgs?.['replay-user-messages'], null);
+      return Object.assign((async function* () {
+        const iterator = prompt[Symbol.asyncIterator]();
+        assert.equal((await iterator.next()).value.type, 'user');
+        const next = iterator.next();
+        yield { type: 'system', subtype: 'init', session_id };
+        await assert.rejects(submit(uuid, '  '), /Invalid/);
+        let confirmed = false;
+        const receipt = submit(uuid, '/help @file').then(() => { confirmed = true; });
+        const check = outcome === 'confirmed' ? receipt : assert.rejects(receipt, /without a receipt/);
+        assert.deepEqual((await next).value, { type: 'user', uuid, priority: 'now', client_composed: true,
+          message: { role: 'user', content: '/help @file' }, parent_tool_use_id: null, session_id });
+        const tail = iterator.next();
+        await assert.rejects(submit(randomUUID(), 'second'), /unavailable/);
+        const replay = { type: 'user', isReplay: true, session_id, parent_tool_use_id: null, uuid };
+        yield { ...replay, uuid: randomUUID() };
+        yield { ...replay, session_id: randomUUID() };
+        yield { ...replay, parent_tool_use_id: 'child' };
+        yield { ...replay, agent_id: 'child' };
+        assert.equal(confirmed, false);
+        if (outcome === 'confirmed') {
+          yield replay;
+          await check;
+          await assert.rejects(submit(uuid.toUpperCase(), 'again'), /Duplicate/);
+          await assert.rejects(submit(task.id, 'original'), /Duplicate/);
+        }
+        if (outcome === 'aborted') controller.abort();
+        else yield { type: 'result', subtype: 'success', is_error: false, session_id, usage: { input_tokens: 0, output_tokens: 0 } };
+        await check;
+        assert.equal((await tail).done, true);
+      })(), { initializationResult: async () => ({}), mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
+        close() {} }) as any;
+    });
+    const done = run({ input: task, session: { id: task.sessionId, peerId: 'B', projectId: task.projectId, engine: 'claude', model: task.model },
+      signal: controller.signal, text: async () => {}, checkpoint: async () => {},
+      bindClaudeInput: send => { submit = send; return () => { unbound++; }; },
+      call: async () => { throw Error('Unexpected tool'); } });
+    if (outcome === 'aborted') await assert.rejects(done, /without a successful result/);
+    else await done;
+    assert.equal(unbound, 1);
+    await assert.rejects(submit(randomUUID(), 'late'), /unavailable/);
+  }
+});
+
 test('Claude holds the prompt unless the connected MCP bridge matches its SDK registration', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-claude-mcp-'));
   try {
