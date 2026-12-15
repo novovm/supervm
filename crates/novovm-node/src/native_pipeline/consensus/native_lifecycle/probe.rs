@@ -476,7 +476,8 @@ impl NativeLifecycle {
         let transport = self.channel.probe_transport(peer);
         let validity = self.probe_time_check(peer, probe.issued_at_ms, probe.expires_at_ms);
         let Some(state) = &mut self.probe else {
-            self.rejected_messages += 1;
+            self.rejections
+                .record(&mut self.rejected_messages, |r| &mut r.probe_disabled);
             return;
         };
         state.received.retain(|(_, expiry)| now < *expiry);
@@ -567,7 +568,9 @@ impl NativeLifecycle {
                 | "probe_pending_time_boundary"
                 | "probe_pending_time_reference"
         ) {
-            self.rejected_messages += 1;
+            self.rejections.record(&mut self.rejected_messages, |r| {
+                &mut r.probe_integrity_or_time
+            });
         }
     }
     pub(super) fn poll_network_probe_time(&mut self, now: Instant) {
@@ -664,7 +667,8 @@ impl NativeLifecycle {
                 observation.peer_time_interval_ms,
             ) = (reason, interval);
             if reason.is_some() {
-                self.rejected_messages += 1;
+                self.rejections
+                    .record(&mut self.rejected_messages, |r| &mut r.peer_time);
             }
         }
     }

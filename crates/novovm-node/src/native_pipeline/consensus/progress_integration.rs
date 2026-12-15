@@ -477,51 +477,54 @@ pub(crate) fn with_published_archive_lifecycle_for_test(
         ConsensusContext,
     ) -> Result<()>,
 ) -> Result<()> {
-    with_delivery_nodes_for_test(|nodes, leader, _, pipelines| {
-        let now = Instant::now();
-        let deadline = now + DEADLINE;
-        // This fixture isolates archive work AFTER actual publication. Reuse
-        // the existing discovery deadline instead of starting and discarding
-        // setup archive reads/caches or fabricating a journal head.
-        for node in nodes.iter_mut() {
-            node.defer_archive_discovery_until_for_test(deadline);
-        }
-        let context = nodes[leader].progress.context();
-        let raw = super::chain_integration::raw_at(1)?;
-        let body = Arc::new(Message::ApflBody {
-            context: batch_context(nodes[leader].progress.parent().state_root),
-            batch: Arc::new(ApflTransferBatch::from_raw(
-                &raw,
-                ApflLimits {
-                    transactions: 8,
-                    transaction_bytes: 1024,
-                    body_bytes: 8192,
-                },
-            )?),
-        });
-        ensure!(nodes[leader].offer(&body)?, "archive fixture input full");
-        loop {
-            ensure!(Instant::now() < deadline, "archive fixture did not publish");
-            for (index, node) in nodes.iter_mut().enumerate() {
-                node.poll_io(1000 + now.elapsed().as_millis() as u64, Instant::now())?;
-                // This is not a deadline test: keep protocol time fixed while
-                // actual I/O/execution/journal work completes under the finite
-                // wall-clock guard, as in the existing preparation fixture.
-                node.poll(&pipelines[index], now)?;
-                ensure!(!node.is_frozen());
+    let grants::Grants {
+        fixture,
+        context: application,
+        limits,
+        mut batches,
+    } = grants::grants(ExecutionBackend::CpuCallbacks, 1, 1)?;
+    delivery_nodes_from_fixture(
+        fixture,
+        application,
+        limits,
+        |nodes, leader, _, pipelines| {
+            let now = Instant::now();
+            let deadline = now + DEADLINE;
+            // This fixture isolates archive work AFTER actual publication. Reuse
+            // the existing discovery deadline instead of starting and discarding
+            // setup archive reads/caches or fabricating a journal head.
+            for node in nodes.iter_mut() {
+                node.defer_archive_discovery_until_for_test(deadline);
             }
-            if nodes.iter().all(|node| {
-                node.progress.head().is_some_and(|head| head.height == 1)
-                    && node.pending_deliveries() == 0
-            }) {
-                break;
+            let context = nodes[leader].progress.context();
+            let body = Arc::new(Message::Body {
+                context: application,
+                raw_transactions: batches.pop().context("missing NUAP input")?,
+            });
+            ensure!(nodes[leader].offer(&body)?, "archive fixture input full");
+            loop {
+                ensure!(Instant::now() < deadline, "archive fixture did not publish");
+                for (index, node) in nodes.iter_mut().enumerate() {
+                    node.poll_io(1000 + now.elapsed().as_millis() as u64, Instant::now())?;
+                    // This is not a deadline test: keep protocol time fixed while
+                    // actual I/O/execution/journal work completes under the finite
+                    // wall-clock guard, as in the existing preparation fixture.
+                    node.poll(&pipelines[index], now)?;
+                    ensure!(!node.is_frozen());
+                }
+                if nodes.iter().all(|node| {
+                    node.progress.head().is_some_and(|head| head.height == 1)
+                        && node.pending_deliveries() == 0
+                }) {
+                    break;
+                }
+                std::thread::yield_now();
             }
-            std::thread::yield_now();
-        }
-        let head = nodes[leader].progress.head();
-        ensure!(nodes.iter().all(|node| node.progress.head() == head));
-        check(&mut nodes[leader], &pipelines[leader], context)
-    })
+            let head = nodes[leader].progress.head();
+            ensure!(nodes.iter().all(|node| node.progress.head() == head));
+            check(&mut nodes[leader], &pipelines[leader], context)
+        },
+    )
 }
 
 /// Expose only the original sender and its first configured peer, so retirement
@@ -552,6 +555,22 @@ pub(crate) fn with_delivery_nodes_for_test(
         &[CandidatePipeline],
     ) -> Result<()>,
 ) -> Result<()> {
+    let fixture = fixture(ExecutionBackend::CpuCallbacks)?;
+    let context = batch_context(fixture.anchor.state_root);
+    delivery_nodes_from_fixture(fixture, context, codec(), check)
+}
+
+fn delivery_nodes_from_fixture(
+    fixture: Fixture,
+    context: BatchContext,
+    limits: transport::DecodeLimits,
+    check: impl FnOnce(
+        &mut [crate::native_pipeline::consensus::native_lifecycle::NativeLifecycle],
+        usize,
+        Message,
+        &[CandidatePipeline],
+    ) -> Result<()>,
+) -> Result<()> {
     use crate::native_pipeline::consensus::{
         bodies::{BodyLimits, CandidateBodies},
         native_lifecycle::{DeliveryLimits, NativeLifecycle},
@@ -563,10 +582,9 @@ pub(crate) fn with_delivery_nodes_for_test(
         genesis,
         mut mesh,
         mut services,
-        anchor,
         drivers,
         ..
-    } = fixture(ExecutionBackend::CpuCallbacks)?;
+    } = fixture;
     let leader_id = set.leader(1, 0)?;
     let leader = ids
         .iter()
@@ -594,9 +612,9 @@ pub(crate) fn with_delivery_nodes_for_test(
             driver,
             CandidateBodies::new(
                 &services.0[i],
-                batch_context(anchor.state_root),
+                context,
                 policy(),
-                codec(),
+                limits,
                 BodyLimits {
                     bodies: 8,
                     bytes: 256 * 1024,
@@ -610,7 +628,7 @@ pub(crate) fn with_delivery_nodes_for_test(
                 bytes_per_peer: 512 * 1024,
             },
             policy(),
-            codec(),
+            limits,
         )?);
     }
     check(&mut nodes, leader, message, &services.0)?;

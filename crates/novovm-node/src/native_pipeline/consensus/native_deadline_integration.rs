@@ -20,26 +20,31 @@ fn native_lifecycle_second_ready_control_wins_deadline_without_disabling_timeout
 }
 
 fn deadline_ready_proposal(backlog: bool) -> Result<()> {
+    let grants::Grants {
+        fixture,
+        context,
+        limits,
+        batches,
+    } = grants::grants(ExecutionBackend::CpuCallbacks, 1, 1)?;
     let Fixture {
         ids,
         set,
         mut mesh,
         services,
-        anchor,
         mut drivers,
         ..
-    } = fixture(ExecutionBackend::CpuCallbacks)?;
+    } = fixture;
     let leader = ids
         .iter()
         .position(|id| *id == set.leader(1, 0).unwrap())
         .context("fixture leader missing")?;
     let ready = (leader + 1) % 4;
     let absent = (leader + 2) % 4;
-    let context = batch_context(anchor.state_root);
-    let body_id = transport::body_id(&context, &raw()?, codec())?;
+    let body_id = transport::body_id(&context, &batches[0], limits)?;
     for (i, driver) in drivers.iter_mut().enumerate() {
-        let mut ticket = admit(&services.0[i], anchor.state_root)?;
         let deadline = Instant::now() + DEADLINE;
+        let request = BatchRequest::from_application(batches[0].clone(), context, policy())?;
+        let mut ticket = submit_request(&services.0[i], request, deadline)?;
         let candidate = loop {
             ensure!(
                 Instant::now() < deadline,
@@ -138,7 +143,7 @@ fn deadline_ready_proposal(backlog: bool) -> Result<()> {
             &services.0[i],
             context,
             policy(),
-            codec(),
+            limits,
             BodyLimits {
                 bodies: 8,
                 bytes: 256 * 1024,
@@ -155,7 +160,7 @@ fn deadline_ready_proposal(backlog: bool) -> Result<()> {
                 bytes_per_peer: 512 * 1024,
             },
             policy(),
-            codec(),
+            limits,
         )?);
     }
     // The retained slot holds qualified evidence after transport custody.
@@ -168,7 +173,10 @@ fn deadline_ready_proposal(backlog: bool) -> Result<()> {
         nodes[i].poll(&services.0[i], expired)?;
         if i == ready && backlog {
             ensure!(
-                nodes[i].rejected_messages == 1,
+                nodes[i].rejected_messages == 1
+                    && nodes[i].consensus_diagnostic(expired)["rejections"]["lifecycle"]
+                        ["proposal"]
+                        == 1,
                 "control from a non-proposer peer was not rejected"
             );
         }

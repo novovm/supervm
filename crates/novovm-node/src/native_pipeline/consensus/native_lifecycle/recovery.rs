@@ -155,7 +155,8 @@ impl NativeLifecycle {
         // NativeChannel has checked the domain/set. Keep shape checking explicit
         // before remembering an untrusted peer's requested parent.
         if requested.validate(&self.validators).is_err() {
-            self.rejected_messages += 1;
+            self.rejections
+                .record(&mut self.rejected_messages, |r| &mut r.archive_context);
             return Ok(());
         }
         // Object delivery is not ordered: an admitted request from an older
@@ -235,7 +236,9 @@ impl NativeLifecycle {
                             // prefix. Never synthesize a response for it.
                             for state in &mut self.archives {
                                 if state.requested == Some(context) {
-                                    self.rejected_messages += 1;
+                                    self.rejections.record(&mut self.rejected_messages, |r| {
+                                        &mut r.archive_parent
+                                    });
                                     state.requested = None;
                                 }
                             }

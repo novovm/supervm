@@ -137,6 +137,7 @@ pub struct NativeLifecycle {
     frozen: bool,
     profile_last_io: Option<(Instant, Instant)>,
     pub rejected_messages: u64,
+    rejections: rejection::Counts,
     pub requested_bodies: u64,
     pub served_bodies: u64,
     pub expired_sends: u64,
@@ -289,6 +290,7 @@ impl NativeLifecycle {
             frozen: false,
             profile_last_io: None,
             rejected_messages: 0,
+            rejections: Default::default(),
             round_recovery_votes: [None, None],
             requested_bodies: 0,
             served_bodies: 0,
@@ -480,7 +482,8 @@ impl NativeLifecycle {
         // Both transports advance through this exclusive owner. There is no
         // reactor poll between the health check and the session mutation.
         if let Some(proof) = continuity {
-            self.channel.resume_bound_carrier_v1(peer, proof, replacement, now)?;
+            self.channel
+                .resume_bound_carrier_v1(peer, proof, replacement, now)?;
             return Ok(true);
         }
         let report = self
@@ -548,6 +551,7 @@ impl NativeLifecycle {
         json!({
             "local_progress": self.progress.consensus_diagnostic(now),
             "configured_peers": peers,
+            "rejections": self.rejections.snapshot(self.rejected_messages),
             "omitted_peers": peer_count.saturating_sub(PEER_LIMIT),
             "recovery_vote_fragments": {
                 "prevote": self.round_recovery_votes[0].as_ref().map(|vote| hex(&vote.fragment_id())),
@@ -596,7 +600,13 @@ impl NativeLifecycle {
         now: Instant,
     ) -> Result<()> {
         self.retire_network_time(now);
-        self.rejected_messages += report.rejected as u64;
+        if report.rejected != 0 {
+            self.rejections.link(
+                &mut self.rejected_messages,
+                report.rejected as u64,
+                report.rejection_reasons,
+            );
+        }
         if let Some(record) = self.proposal_dispatch.as_mut().filter(|record| {
             report.observed_initial_send == Some(record.fragment)
                 && record.state != ProposalDispatch::Delivered
@@ -929,7 +939,9 @@ impl NativeLifecycle {
                             origin: ingress::TransactionOrigin::Client,
                         })
                 }
-                Some(ReceiveEvent::Rejected { .. }) => self.rejected_messages += 1,
+                Some(ReceiveEvent::Rejected { .. }) => self
+                    .rejections
+                    .record(&mut self.rejected_messages, |r| &mut r.application_receive),
                 None => {}
             }
         }
@@ -960,7 +972,9 @@ impl NativeLifecycle {
                             }
                             if let Message::NetworkTime(time) = &message.message {
                                 if self.receive_network_time(peer, time).is_err() {
-                                    self.rejected_messages += 1;
+                                    self.rejections.record(&mut self.rejected_messages, |r| {
+                                        &mut r.network_time
+                                    });
                                 }
                                 continue;
                             }
@@ -993,7 +1007,8 @@ impl NativeLifecycle {
                             });
                         }
                         Some(ReceiveEvent::Rejected { .. }) => {
-                            self.rejected_messages += 1;
+                            self.rejections
+                                .record(&mut self.rejected_messages, |r| &mut r.peer_receive);
                             continue;
                         }
                         None => break,
@@ -1029,7 +1044,14 @@ impl NativeLifecycle {
                                     )?;
                                     self.requested.remove(&(self.peers[peer], id));
                                 }
-                                Ok(false) | Err(_) => self.rejected_messages += 1,
+                                Ok(false) => {
+                                    self.rejections.record(&mut self.rejected_messages, |r| {
+                                        &mut r.future_declined
+                                    })
+                                }
+                                Err(_) => self
+                                    .rejections
+                                    .record(&mut self.rejected_messages, |r| &mut r.future_invalid),
                             }
                         }
                         Message::Body { .. }
@@ -1063,7 +1085,9 @@ impl NativeLifecycle {
                                     }
                                 }
                                 Ok(false) => self.pending[lane] = Some(received),
-                                Err(_) => self.rejected_messages += 1,
+                                Err(_) => self
+                                    .rejections
+                                    .record(&mut self.rejected_messages, |r| &mut r.body_admission),
                             }
                         }
                         Message::RequestBody { body_id } => {
@@ -1080,7 +1104,8 @@ impl NativeLifecycle {
                             if self.channel.session_id(peer) == Some(*session) {
                                 self.asset_pull.peers[peer].remember(*session, now);
                             } else {
-                                self.rejected_messages += 1;
+                                self.rejections
+                                    .record(&mut self.rejected_messages, |r| &mut r.pull_session);
                             }
                         }
                         Message::Proposal { .. }
@@ -1093,7 +1118,14 @@ impl NativeLifecycle {
                                 received.evidence,
                             );
                             if result.is_err() {
-                                self.rejected_messages += 1;
+                                self.rejections.record(&mut self.rejected_messages, |r| {
+                                    match received.message.as_ref() {
+                                        Message::Proposal { .. } => &mut r.proposal,
+                                        Message::Vote(_) => &mut r.vote,
+                                        Message::Decision { .. } => &mut r.decision,
+                                        _ => &mut r.far_round_witness,
+                                    }
+                                });
                             }
                             if let (Message::Vote(vote), Some(fragment)) =
                                 (received.message.as_ref(), received.fragment)
@@ -1131,7 +1163,9 @@ impl NativeLifecycle {
                         }
                         // Unsupported optional announcement/credit extensions
                         // are not another consensus or execution entrance.
-                        _ => self.rejected_messages += 1,
+                        _ => self
+                            .rejections
+                            .record(&mut self.rejected_messages, |r| &mut r.unsupported),
                     }
                 }
                 if self.pending[lane].is_some() {
@@ -1224,6 +1258,7 @@ impl NativeLifecycle {
 mod asset_pull;
 mod ingress;
 mod recovery;
+mod rejection;
 mod successor;
 pub use successor::SuccessorSelection;
 
@@ -1242,9 +1277,8 @@ fn allows_carrier_handoff(
 ) -> bool {
     session.is_none()
         || bound
-        || last_authenticated.is_none_or(|last| {
-            now.saturating_duration_since(last) >= fallback_after
-        })
+        || last_authenticated
+            .is_none_or(|last| now.saturating_duration_since(last) >= fallback_after)
 }
 
 #[cfg(all(test, feature = "iroh-transport"))]
@@ -1257,5 +1291,11 @@ fn rejects_late_fallback_after_native_authentication() {
     let stale = now - window;
     assert!(allows_carrier_handoff(udp, false, Some(stale), now, window));
     assert!(allows_carrier_handoff(None, false, None, now, window));
-    assert!(allows_carrier_handoff(Some([2; 16]), true, Some(now), now, window));
+    assert!(allows_carrier_handoff(
+        Some([2; 16]),
+        true,
+        Some(now),
+        now,
+        window
+    ));
 }

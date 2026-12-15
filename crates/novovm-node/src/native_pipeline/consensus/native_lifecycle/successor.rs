@@ -83,13 +83,15 @@ impl NativeLifecycle {
             &self.progress,
             &self.validators,
         )? {
-            self.rejected_messages += 1;
+            self.rejections
+                .record(&mut self.rejected_messages, |r| &mut r.reference_admission);
             return Ok(None);
         }
         if self.requested.iter().any(|((_, id), claim)| {
             claim.is_some_and(|claim| claim.height == context.height) && *id != *body_id
         }) {
-            self.rejected_messages += 1;
+            self.rejections
+                .record(&mut self.rejected_messages, |r| &mut r.reference_conflict);
             return Ok(None);
         }
         Ok(Some((source, incoming.message)))
@@ -142,7 +144,8 @@ impl NativeLifecycle {
                     }
                     Ok(false) => {}
                     Err(_) => {
-                        self.rejected_messages += 1;
+                        self.rejections
+                            .record(&mut self.rejected_messages, |r| &mut r.reference_body);
                     }
                 }
                 return Ok(());

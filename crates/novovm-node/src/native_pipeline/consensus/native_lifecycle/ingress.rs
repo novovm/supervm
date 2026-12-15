@@ -66,7 +66,8 @@ impl NativeLifecycle {
         match self.channel.poll_query(now) {
             Ok(query) => query,
             Err(_) => {
-                self.rejected_messages += 1;
+                self.rejections
+                    .record(&mut self.rejected_messages, |r| &mut r.query_receive);
                 None
             }
         }
@@ -104,7 +105,6 @@ impl NativeLifecycle {
         });
         Ok(true)
     }
-
 
     /// Return to the SAME two-slot source queue. A full queue exchanges its
     /// oldest source into the caller's existing incoming/authority handoff.
@@ -191,7 +191,9 @@ impl NativeLifecycle {
     }
 
     pub(crate) fn current_leader_peer(&self) -> Result<Option<usize>> {
-        let leader = self.validators.leader(self.context().height, self.round())?;
+        let leader = self
+            .validators
+            .leader(self.context().height, self.round())?;
         Ok(self.peers.iter().position(|id| *id == leader))
     }
 
