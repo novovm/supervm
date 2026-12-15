@@ -5,7 +5,7 @@ import type { Application } from './application';
 import type { Readable, Writable } from 'node:stream';
 
 const Request = z.object({ id: z.number().int().nonnegative().safe(), operation: z.enum(['health', 'capabilities', 'submit', 'events', 'result', 'cancel', 'claude_input']),
-  peerId: z.string().max(200).optional(), nodeId: NodeId.optional(), input: z.unknown().optional() }).strict();
+  peerId: z.string().max(200).optional(), nodeId: NodeId.optional(), ucaAuthenticated: z.literal(true).optional(), input: z.unknown().optional() }).strict();
 
 const admissionReasons = new Map([
   ['503 storage requires operator recovery', 'storage_recovery'],
@@ -100,7 +100,7 @@ export async function serveStdio(app: Application, input: Readable, output: Writ
         active.add(request.id); inflight++;
         const job = (async () => {
           try { const result = request.operation === 'health' ? app.health()
-            : await app.dispatch(request.peerId || '', request.operation, request.input, request.nodeId);
+            : await app.dispatch(request.peerId || '', request.operation, request.input, request.nodeId, request.ucaAuthenticated);
             if (request.operation === 'capabilities' && request.nodeId && request.peerId &&
                 (request.input as any)?.subscribeChanges === 1 && result && typeof result === 'object') {
               devices.set(request.nodeId, request.peerId);

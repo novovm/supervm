@@ -257,3 +257,39 @@ test('one ASAS route keeps native sessions separate by authenticated device, con
     assert.deepEqual(observations.get(input.id), { ...original, resumed: original.native });
   }
 });
+
+test('native UCA device can open another folder without crossing session or task boundaries', { timeout:10000 }, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-uca-folder-'));
+  const node = 'novovm-mldsa65:' + '1'.repeat(64), other = 'novovm-mldsa65:' + '2'.repeat(64);
+  const grant = { ...peer, projects: [] };
+  const app = await Application.open(root, [grant], { claude: { models: ['fixture'], run: async () => {} } });
+  t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
+  const first = { ...task('claude'), workerNodeId: node };
+  const second = { ...task('claude'), workerNodeId: node, projectId: 'c'.repeat(64) };
+  await assert.rejects(app.dispatch('B','submit', first), /403/);
+  await assert.rejects(app.dispatch('unknown','submit', first, node, true), /403/);
+  await assert.rejects(app.dispatch('B','submit', first, other, true), /403/);
+  await assert.rejects(app.dispatch('B','submit', { ...first, ucaAuthenticated:true }, node), /403/);
+  const finished = new Promise<void>(resolve => {
+    const observe = () => {
+      if (app.broker.get({ ...grant, nodeId:node, ucaAuthenticated:true },first.id).status !== 'completed') return;
+      app.broker.off(first.id, observe);
+      app.broker.once(first.id, () => resolve()); // meter and session released
+    };
+    app.broker.on(first.id, observe);
+  });
+  await app.dispatch('B','submit', first, node, true);
+  await finished;
+  await assert.rejects(app.dispatch('B','submit', { ...second, sessionId:first.sessionId }, node, true), /session binding/);
+  await app.dispatch('B','submit', second, node, true);
+  await assert.rejects(app.dispatch('B','events', { taskId:second.id, after:0 }, other, true), /404/);
+  await assert.rejects(app.dispatch('B','submit', { ...second, projectId:first.projectId }, node, true), /identity reused/);
+  for (const input of [first,second]) {
+    let after=0, status='running';
+    while (status==='running') {
+      const page=await app.broker.events({ ...grant, nodeId:node, ucaAuthenticated:true },input.id,after,250);
+      status=page.status; after+=page.events.length;
+    }
+    assert.equal(status,'completed');
+  }
+});

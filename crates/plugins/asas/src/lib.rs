@@ -271,7 +271,7 @@ impl Worker {
     /// Local host API only. peer_id is resolved by the owning authenticated
     /// network handler, NEVER taken from an untrusted application envelope.
     pub async fn request(&mut self, peer_id: &str, operation: &str, input: Value) -> Result<Value> {
-        self.request_from_node(peer_id, None, operation, input)
+        self.request_from_node(peer_id, None, false, operation, input)
             .await
     }
 
@@ -280,6 +280,7 @@ impl Worker {
         &mut self,
         peer_id: &str,
         node_id: Option<&str>,
+        uca_authenticated: bool,
         operation: &str,
         input: Value,
     ) -> Result<Value> {
@@ -297,6 +298,9 @@ impl Worker {
         let mut request = json!({"peerId":peer_id,"operation":operation,"input":input});
         if let Some(node_id) = node_id {
             request["nodeId"] = node_id.into();
+            if uca_authenticated {
+                request["ucaAuthenticated"] = true.into();
+            }
         }
         self.exchange(request).await
     }

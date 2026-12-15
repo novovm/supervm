@@ -10,7 +10,7 @@ import type { ControlProvider } from './controls';
 import { ClaudeInputRequest, ClaudeInputReceipt, TaskInput, ToolResult, StoredTask, EngineName, ToolName, TOOL_POLICIES, toolNamesFor, NodeId, SkillListResult, SkillReadResult, TokenCounts, id, parseTool, EngineControls, SubagentUpdate, ClaudeReportedModel, CLAUDE_MODEL_RECEIPT_LIMIT, type AgentEvent, type TaskState, type ClaudeAttachment } from './protocol';
 import { ClaudeQuestionResponse, ClaudeQuestions, claudeQuestionAnswers } from './protocol';
 
-export type Peer = { id: string; tokenSha256: string; projects: string[]; nodeId?: string };
+export type Peer = { id: string; tokenSha256: string; projects: string[]; nodeId?: string; ucaAuthenticated?: boolean };
 const hookIdentity = z.string().regex(/^[a-f0-9]{64}$/);
 const SessionSchema = z.object({ id, peerId: z.string().min(1).max(200), projectId: z.string().regex(/^[a-f0-9]{64}$/),
   engine: EngineName, model: z.string().min(1).max(200), workerNodeId: NodeId.optional(), nativeSessionId: z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/).optional(),
@@ -81,7 +81,7 @@ export class Broker extends EventEmitter {
   }
   get(peer: Peer, id: string): TaskState {
     const task = this.tasks.get(id);
-    if (!task || task.peerId !== peer.id || task.workerNodeId !== peer.nodeId || !peer.projects.includes(task.projectId)) throw Error('404 task not found');
+    if (!task || task.peerId !== peer.id || task.workerNodeId !== peer.nodeId || (!peer.ucaAuthenticated && !peer.projects.includes(task.projectId))) throw Error('404 task not found');
     return task;
   }
   submit(peer: Peer, value: unknown): Promise<TaskState> {
@@ -91,7 +91,9 @@ export class Broker extends EventEmitter {
       const input = attachments ? { ...body, attachmentSha256: fingerprint(attachments) } : body;
       if (input.workerNodeId !== peer.nodeId || (input.toolContract?.tools.some(name => name.startsWith('skills_')) && !peer.nodeId)) throw Error('403 authenticated worker identity required; body cannot select another B node');
       const engine = this.engines[input.engine];
-      if (!peer.projects.includes(input.projectId) || !engine) throw Error('403 project or engine not authorized');
+      // Native grants belong to the authenticated device. Only the legacy
+      // bearer-token API has a folder scope. Never trust a node ID in the body.
+      if ((!peer.ucaAuthenticated && !peer.projects.includes(input.projectId)) || !engine) throw Error('403 project or engine not authorized');
       const offered = engine.offered ? await engine.offered() : engine.models;
       if (!offered.includes(input.model)) throw Error('403 project, engine or model not authorized');
       const prior = this.tasks.get(input.id);

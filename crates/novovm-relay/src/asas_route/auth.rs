@@ -290,7 +290,6 @@ struct Session {
     challenge: LoginChallengeV1,
     number: Option<String>,
     peer: AuthenticatedApplicationPeerV1,
-    until: Instant,
 }
 pub(super) struct LoginGate {
     authority: Box<dyn PublishedGrants>,
@@ -339,8 +338,7 @@ impl LoginGate {
         let now = Instant::now();
         self.pending
             .retain(|_, entry| entry.peer.is_current() && now < entry.until);
-        self.sessions
-            .retain(|_, entry| entry.peer.is_current() && now < entry.until);
+        self.sessions.retain(|_, entry| entry.peer.is_current());
         let binding = (peer.id().to_owned(), peer.session_id());
         if operation == "login_begin" {
             #[derive(Deserialize)]
@@ -445,7 +443,6 @@ impl LoginGate {
                     challenge: proof.challenge,
                     number: pending.number,
                     peer: peer.clone(),
-                    until: now + Duration::from_secs(900),
                 },
             );
             return Ok(Some(response));

@@ -15,7 +15,7 @@ export const Configuration = z.object({ directory: z.string().refine(path.isAbso
   host: z.string().default('127.0.0.1'), port: z.number().int().min(0).max(65535).default(7843),
   models: models.optional(), executable: z.string().optional(),
   peers: z.array(z.object({ id: z.string().min(1).max(200), tokenSha256: z.string().regex(/^[a-f0-9]{64}$/),
-    projects: z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(1).max(100) }).strict()).min(1).max(100),
+    projects: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(100).default([]) }).strict()).min(1).max(100),
   codex: CodexProfile.optional(), claude: z.object({ models: models.optional(), executable: z.string().optional() }).strict().optional(),
   tlsFiles: z.object({ cert: z.string(), key: z.string() }).strict().optional(),
 }).strict();

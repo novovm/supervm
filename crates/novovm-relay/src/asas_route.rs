@@ -252,6 +252,7 @@ impl RouteDriverV1 {
                     .request_from_node(
                         &work.principal,
                         Some(work.peer.id()),
+                        self.login.is_some(),
                         &operation,
                         input,
                     )
