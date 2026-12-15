@@ -656,7 +656,7 @@ pub(super) fn decode_hex(text: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 #[path = "config/uca_startup_tests.rs"]
-mod uca_startup_tests;
+pub(super) mod uca_startup_tests;
 
 #[cfg(test)]
 mod tests {

@@ -23,6 +23,7 @@ pub(in super::super::super) fn run_founder(
     mut clients: Vec<client::NativeApplicationClient>,
     client_identity: TransportIdentity,
     signed_founder: Option<Vec<u8>>,
+    founder_notes: Option<([novovm_wallet::PreparedPrivateNote; 2], [novovm_wallet::NovNoteViewingKeyV1; 2])>,
 ) -> Result<()> {
     use novovm_protocol::native_economics::{
         SignedEconomicEnrollmentV1, ENROLLMENT_RECEIVING_CONTEXT, GENESIS_ALLOCATION_ATOMS,
@@ -59,8 +60,8 @@ pub(in super::super::super) fn run_founder(
             expires_at_height: 0,
         };
         let asset = &keys[0];
-        let treasury = AccountId::Bytes20([0xfe; 20]);
-        let founder_asset_account = Some(AccountId::Bytes20(ADDRESSES[0]));
+        let treasury = AccountId::Bytes32([2; 32]);
+        let founder_asset_account = Some(AccountId::Bytes32([1; 32]));
         let mut first = SignedUcaFirstEnrollmentV1 {
             root_signature: Vec::new(),
             device_signature: Vec::new(),
@@ -136,7 +137,7 @@ pub(in super::super::super) fn run_founder(
             }
             let error = rows.finish(capture.finish()?).execute().err()
                 .context("H1 candidate executed with the wrong approved transport binding")?;
-            ensure!(error.to_string().contains("H1 device does not match the approved genesis"), "{error:#}");
+            ensure!(error.to_string().contains("founder identity, device or receiving credential differs from H0"), "{error:#}");
             assert!(nodes.iter().all(|node| node.node.controller.parent() == parent));
         }
         println!("The native H1 executor rejected valid signatures by both an unrelated device and another genesis validator device at the certified H0 root");
@@ -202,7 +203,7 @@ pub(in super::super::super) fn run_founder(
     assert_ne!(receiving.receiving_number, enrollment.number);
     assert_eq!(receiving.block_hash, enrollment.block_hash);
     assert_eq!(receiving.state_root, enrollment.state_root);
-    assert_eq!(receiving.record.account, AccountId::Bytes20(ADDRESSES[0]));
+    assert_eq!(receiving.record.account, AccountId::Bytes32([1; 32]));
     assert_eq!(receiving.asset_public_key, keys[0].0);
     let node_receiving = producer.verify_node_enrollment(
         &enrollment.number,
@@ -267,32 +268,38 @@ pub(in super::super::super) fn run_founder(
         assert!(nodes[1].node.bootstrap_limited());
         println!("V14 restored its authorized founder device and refused a different genesis-approved device at the same H1 root");
     }
-    for account in [
-        AccountId::Bytes20(ADDRESSES[0]),
-        AccountId::Bytes20([0xfe; 20]),
-    ] {
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            ensure!(
-                Instant::now() < deadline,
-                "founder balance observation timed out"
-            );
-            match query(&mut nodes, &mut clients[0], Query::NovBalance { account })? {
-                Answer::NovBalance(None) => (),
-                Answer::NovBalance(Some(balance)) => {
-                    assert_eq!(balance.amount, GENESIS_ALLOCATION_ATOMS);
-                    assert_eq!(balance.state_root, receiving.state_root);
-                    break;
-                }
-                other => anyhow::bail!("unexpected founder balance observation {other:?}"),
-            }
-        }
+    let (notes, views) = founder_notes.context("private H0 recovery evidence required")?;
+    let state = authority_proof::read_certified_state(
+        &mut nodes, receiving.state_root, Instant::now() + TIMEOUT,
+    )?;
+    let resolved = producer.resolve_receiving_number(&receiving.receiving_number)?;
+    assert_eq!(resolved.account, receiving.record.account);
+    assert_eq!(resolved.public_key, receiving.asset_public_key);
+    assert_eq!(resolved.state_root, receiving.state_root);
+    let mut total = 0u128;
+    for (i, account) in [receiving.record.account, AccountId::Bytes32([2; 32])].iter().enumerate() {
+        let issued = crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_issued_recovery_v1(
+            &state, receiving.state_root, context.chain_id, context.genesis_config_commitment,
+            notes[i].output.note_commitment,
+        )?;
+        assert_eq!(issued.output, notes[i].output);
+        let restored = novovm_wallet::recover_private_note(
+            context.chain_id, &context.genesis_config_commitment, account,
+            &views[i], &issued.output, &issued.recovery_ciphertext,
+        )?;
+        assert_eq!(restored.amount, GENESIS_ALLOCATION_ATOMS);
+        total = total.checked_add(restored.amount).context("H0 amount overflow")?;
+        assert!(novovm_wallet::recover_private_note(
+            context.chain_id, &context.genesis_config_commitment, account,
+            &views[1-i], &issued.output, &issued.recovery_ciphertext,
+        ).is_err());
     }
+    assert_eq!(total, novovm_protocol::native_economics::INITIAL_SUPPLY_ATOMS);
     let mut corrupted = receiving_proof;
     *corrupted.last_mut().context("empty receiving proof")? ^= 1;
     assert!(verifier.verify_founder_receiving(&raw, &corrupted).is_err());
     assert_eq!(heads(&mut nodes, &mut clients, 1, 0)?, finalized);
-    println!("Founder block finalized on four validators with independent UCA and receiving proofs, two numbers, unchanged founder and treasury balances");
+    println!("Founder block finalized on four validators with independent UCA and receiving proofs, two numbers, both authenticated private H0 notes recovered at H1");
     run_first_paid_enrollment(
         owner, &crypto, &serving_configs, &mut nodes, &mut clients, _offline_dir.path(),
     )?;
@@ -334,7 +341,7 @@ fn run_first_paid_enrollment(
         &novovm_exec::uca_registration::registration_identity_from_key_ref(&key_ref),
     )
     .map_err(anyhow::Error::msg)?;
-    let treasury = AccountId::Bytes20([0xfe; 20]);
+    let treasury = AccountId::Bytes32([2; 32]);
     let operator = std::env::var_os("NOVOVM_UCA_TEST_NODE_ENROLLMENT_CTL");
     let used_node_operator = operator.is_some();
     let signed = if let Some(ctl) = operator {

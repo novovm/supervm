@@ -447,10 +447,9 @@ impl InstalledUcaAuthority {
         let (chain, genesis) = self.domain;
         let root = head.point.state_root;
         let key = paid_enrollment::receiving_key_index(chain, &genesis, &key_ref);
-        let position = match read_state_value(&nodes, root, &key)? {
-            Some(bytes) => ProofPositionV2::from_bytes(&bytes)?,
-            None => FOUNDER_RECEIVING_POSITION,
-        };
+        let position = ProofPositionV2::from_bytes(
+            &read_state_value(&nodes, root, &key)?.context("no active receiving key index")?,
+        )?;
         let record = self.read_receiving_position(&head, &nodes, position)?;
         ensure!(
             record.public_key == public_key,
@@ -483,43 +482,9 @@ impl InstalledUcaAuthority {
         let (chain, genesis) = self.domain;
         let root = head.point.state_root;
         let read = |key: &[u8]| read_state_value(nodes, root, key);
-        let (account, key_ref, key_prefix) = if position == FOUNDER_RECEIVING_POSITION {
-            let bytes = read(&FounderReceivingRecordV1::state_key(chain, &genesis))?
-                .context("founder receiving record is missing")?;
-            let record = FounderReceivingRecordV1::from_state(&bytes)?;
-            (
-                record.account,
-                record.asset_key_ref,
-                GenesisFounderAuthorityV1::ASSET_KEY_PREFIX.to_vec(),
-            )
-        } else {
-            let key = paid_enrollment::receiving_prefix(chain, &genesis, position.transaction());
-            let bytes = read(&key)?.context("receiving record is missing")?;
-            let record: paid_enrollment::ReceivingRecord = postcard::from_bytes(&bytes)?;
-            ensure!(
-                read(&paid_enrollment::receiving_key_index(
-                    chain,
-                    &genesis,
-                    &record.key_ref
-                ))?
-                .as_deref()
-                    == Some(&position.to_bytes()),
-                "receiving key does not map back to the proven position"
-            );
-            (
-                record.account,
-                record.key_ref,
-                paid_enrollment::public_key_prefix(&key),
-            )
-        };
-        let public_key = record_pages::read_with(read, &key_prefix, MLDSA65_PUBLIC_KEY_BYTES)?;
-        ensure!(
-            spend_key_ref_v1(&public_key)? == key_ref,
-            "receiving record key commitment differs"
-        );
-        let asset = Account::try_from(account.as_bytes()).map_err(anyhow::Error::msg)?;
-        let authority = read_account_authority_with(chain, &genesis, &asset, read)?;
-        ensure!(authority.active, "receiving account is inactive");
+        let (record, public_key) =
+            paid_enrollment::read_current_credential(chain, &genesis, position, read)?;
+        let account = record.account;
         Ok(ResolvedReceivingV2 {
             position,
             number: UcaReceivingNumberV2::for_enrollment(position.transaction()).to_string(),
@@ -872,7 +837,7 @@ impl InstalledUcaAuthority {
     pub fn prove_founder_receiving(&self, raw: &[u8]) -> Result<Vec<u8>> {
         let header = self.local_header(NonZeroU64::MIN)?;
         let (accepted, signed) = self.checked_founder_enrollment(raw, &header)?;
-        let (key, declarations) = founder_receiving_declarations(signed.intent())?;
+        let (key, declarations) = founder_receiving_declarations(signed.intent(), raw)?;
         let nodes = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
         let state =
             OwnedStateInput::capture(&nodes, accepted.point.state_root, &declarations, BUDGET)?;
@@ -896,7 +861,7 @@ impl InstalledUcaAuthority {
             "incorrect founder receiving position"
         );
         let (accepted, signed) = self.checked_founder_enrollment(raw, header)?;
-        let (key, declarations) = founder_receiving_declarations(signed.intent())?;
+        let (key, declarations) = founder_receiving_declarations(signed.intent(), raw)?;
         let state = OwnedStateInput::from_witness(
             accepted.point.state_root,
             &declarations,
@@ -1126,7 +1091,24 @@ fn check_paid_receiving(
 
 fn founder_receiving_declarations(
     intent: &novovm_protocol::uca_enrollment::UcaFirstEnrollmentIntentV1,
+    raw: &[u8],
 ) -> Result<(Vec<u8>, Vec<DeclaredAccess>)> {
+    let command = SignedEconomicEnrollmentV1::decode(raw)?;
+    let (_, binding) = command.check_shape()?;
+    if let Some(account @ AccountId::Bytes32(_)) = binding.founder_asset_account {
+        let mut access = paid_enrollment::credential_access(&binding, FOUNDER_UCA_ORIGIN, false)?;
+        let address = Account::try_from(account.as_bytes()).map_err(anyhow::Error::msg)?;
+        access.extend(crate::native_pipeline::business::uca_spend_state::account_read_declarations(
+            binding.chain_id, &binding.genesis, &address,
+        )?);
+        return Ok((paid_enrollment::receiving_prefix(
+            binding.chain_id, &binding.genesis, FOUNDER_UCA_ORIGIN,
+        ), access));
+    }
+    // The signed historical format selects its own witness. Never retry
+    // missing or invalid private records against a legacy proof.
+    ensure!(matches!(binding.founder_asset_account, Some(AccountId::Bytes20(_))),
+        "missing signed founder account");
     let key = FounderReceivingRecordV1::state_key(
         intent.registration.chain_id,
         &intent.registration.genesis,
@@ -1149,6 +1131,21 @@ fn check_founder_receiving(
     key: &[u8],
     raw: &[u8],
 ) -> Result<(FounderReceivingRecordV1, Vec<u8>)> {
+    let signed = SignedEconomicEnrollmentV1::decode(raw)?;
+    let (_, binding) = signed.check_shape()?;
+    if let Some(account @ AccountId::Bytes32(_)) = binding.founder_asset_account {
+        let (record, public) = paid_enrollment::read_current_credential(
+            binding.chain_id, &binding.genesis, FOUNDER_RECEIVING_POSITION,
+            |k| Ok(state.read(k)?.map(|v| v.to_vec())),
+        )?;
+        ensure!(record.account == account && record.key_ref == binding.receiving_key_ref
+            && public == signed.receiving_public_key
+            && record.enrollment_hash == <[u8; 32]>::from(Sha256::digest(raw)),
+            "founder credential differs from signed enrollment");
+        return Ok((FounderReceivingRecordV1 {
+            account, asset_key_ref: record.key_ref, enrollment_request_hash: record.enrollment_hash,
+        }, public));
+    }
     let value = state
         .read(key)?
         .context("certified founder receiving credential is missing")?;

@@ -33,7 +33,7 @@ pub(crate) const ORIGIN_REGISTRATION_ROW_KEYS: usize = 36;
 pub(crate) const FIRST_ENROLLMENT_ROW_KEYS: usize = ORIGIN_REGISTRATION_ROW_KEYS + 2;
 // V14 also captures the second grant, phone recovery index, H0 pin,
 // private supply and the two replay markers. Include the phone key in RPC budgets.
-pub(crate) const FOUNDER_ENROLLMENT_ROW_KEYS: usize = FIRST_ENROLLMENT_ROW_KEYS + 2 + 1 + 4;
+pub(crate) const FOUNDER_ENROLLMENT_ROW_KEYS: usize = FIRST_ENROLLMENT_ROW_KEYS + 2 + 1 + 4 + paid_enrollment::RECEIVING_KEYS;
 pub(crate) const ECONOMIC_ENROLLMENT_ROW_KEYS: usize = FIRST_ENROLLMENT_ROW_KEYS + 4;
 
 pub(crate) struct OriginPlan {
@@ -293,9 +293,11 @@ pub(crate) fn founder_declarations(
     request: NodeHash,
 ) -> Result<Vec<DeclaredAccess>> {
     let domain = founder_domain(context, binding, treasury)?;
-    Ok(h1::keys(&domain, request)?.into_iter().map(|key| DeclaredAccess {
+    let mut access = paid_enrollment::credential_access(binding, FOUNDER_UCA_ORIGIN, true)?;
+    access.extend(h1::keys(&domain, request)?.into_iter().map(|key| DeclaredAccess {
         may_put: key != h1::PIN, key, may_delete: false,
-    }).collect())
+    }));
+    Ok(access)
 }
 
 fn stage_founder_receiving(
@@ -303,6 +305,7 @@ fn stage_founder_receiving(
     context: &BatchContext,
     proof: &VerifiedUcaFirstEnrollmentV1,
     payment: &PaidEnrollment,
+    request_hash: NodeHash,
     origin: UcaOriginV1,
 ) -> Result<Vec<StateChange>> {
     let domain = founder_domain(context, &payment.binding, payment.treasury)?;
@@ -314,8 +317,13 @@ fn stage_founder_receiving(
         asset_key_ref: payment.binding.receiving_key_ref,
     };
     let expected = h1::approval(&domain, &founder, proof.device_public_key())?;
-    h1::bind(&domain, proof.intent_digest(), origin, expected,
-        |key| Ok(input.read(key)?.map(|v| v.to_vec())))
+    let mut writes = h1::bind(&domain, proof.intent_digest(), origin, expected,
+        |key| Ok(input.read(key)?.map(|v| v.to_vec())))?;
+    for access in paid_enrollment::credential_access(&payment.binding, origin, true)? {
+        ensure!(input.read(&access.key)?.is_none(), "receiving credential already registered");
+    }
+    writes.extend(payment.credential_changes(origin, request_hash)?);
+    Ok(writes)
 }
 
 pub(crate) fn first_enrollment_declarations(
@@ -579,6 +587,7 @@ impl OriginInput {
                             context,
                             proof,
                             paid.as_ref().context("missing signed founder receiving proof")?,
+                            *request_hash,
                             row.origin,
                         )?);
                     } else if paid.is_some() {

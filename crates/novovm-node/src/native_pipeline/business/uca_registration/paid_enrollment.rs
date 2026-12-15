@@ -40,6 +40,7 @@ pub struct ReceivingRecord {
 }
 
 pub(crate) struct PaidEnrollment {
+    receiving_public_key: Vec<u8>,
     pub(super) treasury: AccountId,
     pub(super) binding: EnrollmentAccountIntent,
     sponsor: Option<novovm_protocol::native_economics::EnrollmentSponsorIntent>,
@@ -100,6 +101,7 @@ impl PaidEnrollment {
         let verified = verified_signatures(owner, &signed, first, binding)?;
         Ok(Self {
             sponsor: verified.sponsor(),
+            receiving_public_key: signed.receiving_public_key,
             treasury: signed.treasury_account,
             binding,
         })
@@ -208,4 +210,69 @@ pub(crate) fn merge_access(access: &mut Vec<DeclaredAccess>) {
         current.may_delete |= next.may_delete;
         true
     });
+}
+
+// ML-DSA receiving credential only. It is neither a note viewing key nor an
+// authorization to spend. Reuse the existing position codec for both roles.
+pub(crate) const RECEIVING_KEYS: usize = 3 + MLDSA65_PUBLIC_KEY_BYTES.div_ceil(256);
+
+pub(crate) fn credential_access(
+    binding: &EnrollmentAccountIntent,
+    origin: UcaOriginV1,
+    write: bool,
+) -> Result<Vec<DeclaredAccess>> {
+    let prefix = receiving_prefix(binding.chain_id, &binding.genesis, origin);
+    let index = receiving_key_index(binding.chain_id, &binding.genesis, &binding.receiving_key_ref);
+    let mut access = record_pages::declarations(&public_key_prefix(&prefix), RECEIVING_KEY_BYTES, write)?;
+    for key in [prefix, index] {
+        access.push(DeclaredAccess { key, may_put: write, may_delete: false });
+    }
+    Ok(access)
+}
+
+impl PaidEnrollment {
+    pub(crate) fn credential_changes(
+        &self, origin: UcaOriginV1, enrollment_hash: NodeHash,
+    ) -> Result<Vec<StateChange>> {
+        let binding = &self.binding;
+        ensure!(novovm_protocol::uca_spend::spend_key_ref_v1(&self.receiving_public_key)?
+            == binding.receiving_key_ref, "unbound receiving key");
+        let key = receiving_prefix(binding.chain_id, &binding.genesis, origin);
+        let mut writes = record_pages::record_changes(&public_key_prefix(&key),
+            &self.receiving_public_key, RECEIVING_KEY_BYTES)?;
+        writes.push(StateChange::Put {
+            key,
+            value: postcard::to_allocvec(&ReceivingRecord {
+                account: binding.receiving_account()?, key_ref: binding.receiving_key_ref, enrollment_hash,
+            })?,
+        });
+        writes.push(StateChange::Put {
+            key: receiving_key_index(binding.chain_id, &binding.genesis, &binding.receiving_key_ref),
+            value: ProofPositionV2::receiving(origin).to_bytes().to_vec(),
+        });
+        Ok(writes)
+    }
+}
+
+pub(crate) fn read_current_credential(
+    chain: u64, genesis: &NodeHash, position: ProofPositionV2,
+    mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
+) -> Result<(ReceivingRecord, Vec<u8>)> {
+    use crate::native_pipeline::business::{quoted_transfer::Account, uca_spend_state::read_account_authority_with};
+    use anyhow::Context;
+    ensure!(position.proof_index == ProofPositionV2::RECEIVING, "wrong receiving position");
+    let key = receiving_prefix(chain, genesis, position.transaction());
+    let encoded = read(&key)?.context("missing receiving credential")?;
+    let record: ReceivingRecord = postcard::from_bytes(&encoded)?;
+    ensure!(matches!(record.account, AccountId::Bytes32(_))
+        && postcard::to_allocvec(&record)? == encoded
+        && read(&receiving_key_index(chain, genesis, &record.key_ref))?.as_deref()
+            == Some(position.to_bytes().as_slice()), "invalid receiving credential or reverse index");
+    let public = record_pages::read_with(&mut read, &public_key_prefix(&key), RECEIVING_KEY_BYTES)?;
+    let account = Account::try_from(record.account.as_bytes()).map_err(anyhow::Error::msg)?;
+    let authority = read_account_authority_with(chain, genesis, &account, read)?;
+    ensure!(authority.active && authority.management_key_ref == record.key_ref
+        && novovm_protocol::uca_spend::spend_key_ref_v1(&public)? == record.key_ref,
+        "revoked, stale or invalid receiving credential");
+    Ok((record, public))
 }

@@ -89,7 +89,7 @@ impl Domain {
             origin.height,
         )?;
         let treasury = signed.treasury_account;
-        PaidEnrollment::verify(runtime, signed, &first, binding)?;
+        let paid = PaidEnrollment::verify(runtime, signed, &first, binding)?;
         let owner = binding.receiving_account()?;
         let beneficiary = private_nov_owner_reference(&owner);
         ensure!(
@@ -130,6 +130,7 @@ impl Domain {
             enrollment,
             ctx.timestamp_unix_ms,
         )?;
+        records.extend(paid.credential_changes(origin, enrollment)?);
         records.extend(account_record_changes(
             self.chain,
             &self.signing_domain,

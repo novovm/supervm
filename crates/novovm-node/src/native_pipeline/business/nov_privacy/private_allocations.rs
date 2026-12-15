@@ -432,7 +432,7 @@ impl AllocationReview {
             self.domain.signing_domain,
             height,
         )?;
-        PaidEnrollment::verify(runtime, signed, &first, signed_binding)?;
+        let paid = PaidEnrollment::verify(runtime, signed, &first, signed_binding)?;
         let intent = first.intent();
         let id = &intent.registration;
         ensure!(
@@ -500,9 +500,10 @@ impl AllocationReview {
         use crate::native_pipeline::business::{uca_number::identity_number_key, uca_registration::origin_batch};
         let old_number = identity_number_key(id.chain_id, &id.genesis, id.identity.as_str())?;
         ensure!(read_state_value(&self.nodes, parent, &old_number)?.is_none(), "identity already numbered");
-        let records = origin_batch::private_enrollment_records(
+        let mut records = origin_batch::private_enrollment_records(
             &first, origin, Sha256::digest(raw).into(), timestamp_unix_ms,
         )?;
+        records.extend(paid.credential_changes(origin, Sha256::digest(raw).into())?);
         let (preview, update) = self.domain.plan_with_binding(
             &self.nodes,
             parent,

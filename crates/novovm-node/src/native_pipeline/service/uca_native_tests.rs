@@ -655,7 +655,7 @@ fn run_native_uca_service_fixture_with_versioned(
     #[cfg(not(feature = "iroh-transport"))]
     let phone_replacement = false;
     #[cfg(feature = "iroh-transport")]
-    let phone_recovery = flow == FixtureFlow::PhoneRecovery;
+    let phone_recovery = matches!(flow, FixtureFlow::PhoneRecovery | FixtureFlow::FounderEnrollment);
     #[cfg(not(feature = "iroh-transport"))]
     let phone_recovery = false;
     let library = PathBuf::from(
@@ -812,6 +812,9 @@ fn run_native_uca_service_fixture_with_versioned(
         manifest.identities[0].uca_id =
             novovm_exec::uca_registration::registration_identity_from_key_ref(&key_ref);
         manifest.accounts.truncate(1);
+        manifest.accounts[0].asset_account = vec![1; 32];
+        manifest.genesis.allocations[0].account_hex = "01".repeat(32);
+        manifest.genesis.allocations[1].account_hex = "02".repeat(32);
         manifest.accounts[0].uca_id = manifest.identities[0].uca_id.clone();
         manifest.accounts[0].grants.clear();
     }
@@ -856,23 +859,43 @@ fn run_native_uca_service_fixture_with_versioned(
     } else {
         approve_manifest(&runtime, &manifest, &approval_keys)?
     };
-    let initial = if application_mode {
-        manifest.compile_for_version(version, &runtime, domain, &approvals)?
+    let (material, founder_notes) = if founder_enrollment && phone_recovery {
+        use config::uca_genesis::tests::{private_notes_with_views, review_notes};
+        let signer = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+        let management = novovm_exec::pq_signature::MldsaKeyPair {
+            public_key: keys[0].0.clone(), expanded_secret_key: keys[0].1.clone(),
+        };
+        let (notes, views) = private_notes_with_views(
+            &signer, manifest.genesis.chain_id, domain, &management, &signer.generate_keypair()?,
+        )?;
+        let (_, first) = review_notes(&manifest, version, &runtime, domain, &approvals, &notes)?;
+        let material = config::uca_startup_tests::private_material_for_notes(
+            &manifest, domain, approvals, &first, &notes, &views,
+        )?;
+        (material, Some((notes, views)))
     } else {
-        manifest.compile(&runtime, domain, &approvals)?
+        let initial = if application_mode {
+            manifest.compile_for_version(version, &runtime, domain, &approvals)?
+        } else {
+            manifest.compile(&runtime, domain, &approvals)?
+        };
+        let material = UcaInitializationConfigV2 {
+            #[cfg(all(test, feature = "genesis-pair-qualification"))]
+            qualification_pair: None,
+            version,
+            pages: vec![],
+            identities: manifest.identities.clone(),
+            accounts: manifest.accounts.clone(),
+            approvals,
+            expected_signing_domain: domain,
+            expected_initial_root: initial.state().root(),
+            expected_final_commitment: initial.final_commitment(),
+        };
+        (material, None)
     };
-    let material = UcaInitializationConfigV2 {
-        #[cfg(all(test, feature = "genesis-pair-qualification"))]
-        qualification_pair: None,
-        version,
-        pages: vec![],
-        identities: manifest.identities.clone(),
-        accounts: manifest.accounts.clone(),
-        approvals,
-        expected_signing_domain: domain,
-        expected_initial_root: initial.state().root(),
-        expected_final_commitment: initial.final_commitment(),
-    };
+    let initial_root = material.expected_initial_root;
+    #[cfg(not(feature = "iroh-transport"))]
+    let _ = founder_notes;
     let mut genesis = manifest.genesis;
     genesis.genesis_config_commitment = domain;
     println!(
@@ -982,7 +1005,7 @@ fn run_native_uca_service_fixture_with_versioned(
     if founder_enrollment {
         return application::run_founder(
             &runtime, &configs, &keys, nodes, clients, client_identity,
-            operator_material.map(|(_, signed)| signed),
+            operator_material.map(|(_, signed)| signed), founder_notes,
         );
     }
     if application_mode {
@@ -1039,14 +1062,14 @@ fn run_native_uca_service_fixture_with_versioned(
                         Answer::UcaIdentity(IdentityStateV1::Present(view)) if present => {
                             assert_eq!(view.primary_key_ref.as_slice(), expected_ref);
                             assert_eq!(view.status, IdentityStatusV1::Active);
-                            assert_eq!(view.state_root, initial.state().root());
+                            assert_eq!(view.state_root, initial_root);
                             assert_eq!(view.height, 0);
                             break;
                         }
                         Answer::UcaIdentity(IdentityStateV1::Missing { state_root, height })
                             if !present =>
                         {
-                            assert_eq!(state_root, initial.state().root());
+                            assert_eq!(state_root, initial_root);
                             assert_eq!(height, 0);
                             break;
                         }
@@ -1081,14 +1104,14 @@ fn run_native_uca_service_fixture_with_versioned(
                             state_root,
                             height,
                         }) if identity_present => {
-                            assert_eq!((state_root, height), (initial.state().root(), 0));
+                            assert_eq!((state_root, height), (initial_root, 0));
                             break;
                         }
                         Answer::UcaApplicationGrant(ApplicationGrantStateV1::IdentityMissing {
                             state_root,
                             height,
                         }) if !identity_present => {
-                            assert_eq!((state_root, height), (initial.state().root(), 0));
+                            assert_eq!((state_root, height), (initial_root, 0));
                             break;
                         }
                         other => anyhow::bail!("unexpected application observation {other:?}"),

@@ -401,6 +401,20 @@ pub(super) fn private_startup_material(
     let (_, second) = review_notes(&manifest, 2, runtime, domain, &approve()?, &notes)?;
     assert_eq!(first.proposed_root, second.proposed_root);
     assert_eq!(first.statement, second.statement);
+    let material = private_material_for_notes(&manifest, domain, approvals, &first, &notes, &_views)?;
+    Ok((manifest, material))
+}
+
+pub(in crate::native_pipeline::service) fn private_material_for_notes(
+    manifest: &UcaGenesisManifestV2,
+    domain: [u8; 32],
+    approvals: Vec<UcaGenesisApprovalV2>,
+    first: &crate::native_pipeline::business::nov_privacy::note_state::private_economy::Preview,
+    notes: &[novovm_wallet::PreparedPrivateNote; 2],
+    _views: &[novovm_wallet::NovNoteViewingKeyV1; 2],
+) -> Result<UcaInitializationConfigV2> {
+    #[cfg(not(feature = "genesis-pair-qualification"))]
+    let _ = notes;
     #[cfg(all(test, feature = "genesis-pair-qualification"))]
     let pair = {
         use novovm_protocol::{
@@ -468,5 +482,5 @@ pub(super) fn private_startup_material(
         expected_initial_root: first.proposed_root,
         expected_final_commitment: first.statement,
     };
-    Ok((manifest, material))
+    Ok(material)
 }

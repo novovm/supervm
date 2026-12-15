@@ -477,6 +477,60 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
     }
     let h = a.review_enrollment(&runtime, h0, 1, 124, &raw, None)?;
     assert_eq!(executed_root, h.proposed_root);
+    {
+        use crate::native_pipeline::business::{
+            uca_registration::paid_enrollment::{read_current_credential, receiving_key_index},
+            uca_spend_state::account_record_changes,
+        };
+        use novovm_protocol::{
+            native_economics::{FOUNDER_RECEIVING_POSITION, FOUNDER_UCA_ORIGIN},
+            uca_number::ProofPositionV2,
+            uca_receiving_number::UcaReceivingNumberV2,
+        };
+        let number = UcaReceivingNumberV2::for_enrollment(FOUNDER_UCA_ORIGIN).to_string();
+        let position = number.parse::<UcaReceivingNumberV2>()?.receiving();
+        assert_eq!(position, FOUNDER_RECEIVING_POSITION);
+        let (record, pk) = read_current_credential(chain, &pin, position, |k| a.candidate_read(k))?;
+        assert_eq!(record.account, owners[0]);
+        assert_eq!(pk, wallet.public_key);
+        assert_eq!(record.enrollment_hash, NodeHash::from(Sha256::digest(&raw)));
+        assert!(read_current_credential(
+            chain,
+            &pin,
+            ProofPositionV2::identity(FOUNDER_UCA_ORIGIN),
+            |k| a.candidate_read(k)
+        )
+        .is_err());
+        let reverse = receiving_key_index(chain, &pin, &record.key_ref);
+        assert!(read_current_credential(chain, &pin, position, |k| {
+            if k == reverse {
+                Ok(None)
+            } else {
+                a.candidate_read(k)
+            }
+        })
+        .is_err());
+        let mut rotated = a.founder_controller.clone();
+        rotated.current_spend_epoch += 1;
+        rotated.management_key_ref = spend_key_ref_v1(&treasury.public_key)?;
+        let delta = account_record_changes(chain, &pin, &rotated)?;
+        let stale = crate::native_pipeline::state::tree::stage_state_update(
+            &a.nodes,
+            executed_root,
+            &delta,
+        )?;
+        let mut updated = Nodes(a.nodes.0.clone());
+        updated.0.extend(stale.nodes().clone());
+        assert!(
+            read_current_credential(chain, &pin, position, |k| read_state_value(
+                &updated,
+                stale.root(),
+                k
+            ))
+            .is_err()
+        );
+    }
+
     assert!(execute_h1(&a.nodes, executed_root, &raw).is_err());
     assert_eq!(
         (h.issued_atoms, h.identity_fees_atoms, h.recovery_count()),
@@ -585,6 +639,11 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                 .unwrap(),
             who.as_bytes()
         );
+        let (credential, public) = crate::native_pipeline::business::uca_registration::paid_enrollment::read_current_credential(
+            chain, &pin, novovm_protocol::uca_number::ProofPositionV2::receiving(origin), |k| b.candidate_read(k),
+        )?;
+        assert_eq!(credential.account, account);
+        assert_eq!(public, asset.public_key);
         let capture = |keys: &[crate::native_pipeline::state::frontier::DeclaredAccess]| {
             OwnedStateInput::capture(
                 &b.nodes,
