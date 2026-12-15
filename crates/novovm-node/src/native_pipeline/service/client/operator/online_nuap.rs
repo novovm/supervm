@@ -100,6 +100,7 @@ fn run(
             ensure!(expected.insert(digest), "duplicate input");
         }
     }
+    let mut ahead = None;
     let mut timings = Vec::new();
     let mut rest = requests;
     let mut blocks = 0usize;
@@ -112,7 +113,12 @@ fn run(
         let mut download = Download::header(height);
         let evidence = loop {
             ensure!(Instant::now() < deadline, "header verification deadline");
-            let answer = authority::query_reply(&mut client, download.selector()?, deadline)?;
+            let answer = if let Some((target, request, sent, expires)) = ahead.take() {
+                ensure!(target == height, "prefetched height mismatch");
+                authority::finish_query(&mut client, request, sent, deadline.min(expires))?
+            } else {
+                authority::query_reply(&mut client, download.selector()?, deadline)?
+            };
             if let Some(bytes) = download.accept(answer)? {
                 break bytes;
             }
@@ -169,6 +175,21 @@ fn run(
             None
         };
         let body_us = body_start.elapsed().as_micros();
+        // The current body is complete. Overlap only the next header's
+        // first request with local verification. No parent advances here.
+        if series && !tail.is_empty() {
+            let target = height.checked_add(1).context("height overflow")?;
+            let request = client.prepare_query(Download::header(target).selector()?)?;
+            let now = Instant::now();
+            let sent = client.try_send_query(&request, now)?;
+            client.poll(wall_ms()?, Instant::now(), 64)?;
+            ahead = Some((
+                target,
+                request,
+                sent,
+                now + Duration::from_millis(config.timeout_ms),
+            ));
+        }
         let execution = Instant::now();
         for file in block {
             let raw = if let Some(rows) = &mut ordered {

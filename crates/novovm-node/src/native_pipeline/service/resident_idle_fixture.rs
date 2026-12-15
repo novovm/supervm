@@ -19,6 +19,7 @@ pub(crate) fn lifecycle(
             public_asset_receipt_proofs: false,
             public_finalized_bodies: false,
             scoped_finalized_body_reads: Default::default(),
+            qualification_body_read: None,
             public_state_sync: false,
             // No separate public client listener is started by this fixture.
             #[cfg(feature = "iroh-transport")]

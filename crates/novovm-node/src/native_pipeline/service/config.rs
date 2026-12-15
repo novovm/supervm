@@ -72,6 +72,9 @@ pub struct ResidentConfig {
     /// never affect NOVONET admission, discovery, voting or ordinary reads.
     #[serde(default)]
     pub scoped_finalized_body_reads: BTreeMap<u64, ScopedFinalizedBodyRead>,
+    /// Local disclosure restricted to the identity-only NUAP qualification domain.
+    #[serde(default)]
+    pub qualification_body_read: Option<QualificationBodyRead>,
     /// Enables export of raw native tree data reachable from the published state root.
     #[serde(default)]
     pub public_state_sync: bool,
@@ -112,18 +115,60 @@ impl ScopedFinalizedBodyRead {
             "scoped body disclosure requires an exact finalized block and recipients"
         );
         ensure!(
-            self.readers
-                .iter()
-                .all(|peer| peer
-                    .strip_prefix("novovm-mldsa65:")
-                    .is_some_and(|id| id.len() == 64
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))),
+            self.readers.iter().all(|peer| canonical_body_reader(peer)),
             "scoped body disclosure requires canonical ML-DSA-65 transport peer IDs"
         );
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QualificationBodyRead {
+    pub chain_id: u64,
+    pub genesis: Hash,
+    pub reader: String,
+    pub first_height: u64,
+    pub last_height: u64,
+    pub valid_from_ms: u64,
+    pub expires_ms: u64,
+}
+
+impl QualificationBodyRead {
+    fn validate(
+        &self,
+        domain: &GenesisConfig,
+        public: bool,
+        scoped: &BTreeMap<u64, ScopedFinalizedBodyRead>,
+    ) -> Result<()> {
+        ensure!(
+            domain.identity_only()
+                && domain.allocations.is_empty()
+                && domain.chain_id == self.chain_id
+                && domain.genesis_config_commitment == self.genesis
+                && !public
+                && self.first_height > 0
+                && self.last_height >= self.first_height
+                && self.valid_from_ms > 0
+                && self.expires_ms > self.valid_from_ms
+                && canonical_body_reader(&self.reader)
+                && scoped.range(self.first_height..=self.last_height).next().is_none(),
+            "invalid or overlapping NUAP qualification disclosure"
+        );
+        Ok(())
+    }
+
+    pub(super) fn permits(&self, peer: Option<&str>, height: u64, now_ms: u64) -> bool {
+        peer == Some(self.reader.as_str())
+            && (self.first_height..=self.last_height).contains(&height)
+            && (self.valid_from_ms..self.expires_ms).contains(&now_ms)
+    }
+}
+
+fn canonical_body_reader(peer: &str) -> bool {
+    peer.strip_prefix("novovm-mldsa65:").is_some_and(|id| {
+        id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    })
 }
 
 /// Test-driver input only; the running node reads the typed configuration,
@@ -339,6 +384,13 @@ impl ResidentConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(grant) = &self.qualification_body_read {
+            grant.validate(
+                &self.genesis,
+                self.public_finalized_bodies,
+                &self.scoped_finalized_body_reads,
+            )?;
+        }
         for (&height, access) in &self.scoped_finalized_body_reads {
             access.validate(height)?;
         }
@@ -689,6 +741,49 @@ pub(super) mod uca_startup_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "consensus-qualification")]
+    fn qualification_reads_are_domain_recipient_height_and_time_bound() {
+        let mut domain = genesis();
+        let reader = format!("novovm-mldsa65:{}", "a".repeat(64));
+        let grant = QualificationBodyRead {
+            chain_id: domain.chain_id,
+            genesis: domain.genesis_config_commitment,
+            reader: reader.clone(),
+            first_height: 137,
+            last_height: 140,
+            valid_from_ms: 100,
+            expires_ms: 200,
+        };
+        let mut scoped = BTreeMap::new();
+        assert!(grant.validate(&domain, false, &scoped).is_err());
+        domain.protocol_commitment = identity_only_protocol();
+        domain.allocations.clear();
+        assert!(grant.validate(&domain, false, &scoped).is_ok());
+        assert!(grant.validate(&domain, true, &scoped).is_err());
+        assert!(grant.permits(Some(&reader), 137, 100));
+        assert!(grant.permits(Some(&reader), 140, 199));
+        assert!(!grant.permits(None, 137, 100));
+        assert!(!grant.permits(Some("other"), 137, 100));
+        for (height, now) in [(136, 100), (141, 100), (137, 99), (137, 200)] {
+            assert!(!grant.permits(Some(&reader), height, now));
+        }
+        domain.chain_id ^= 1;
+        assert!(grant.validate(&domain, false, &scoped).is_err());
+        domain.chain_id ^= 1;
+        domain.genesis_config_commitment[0] ^= 1;
+        assert!(grant.validate(&domain, false, &scoped).is_err());
+        domain.genesis_config_commitment[0] ^= 1;
+        scoped.insert(
+            138,
+            ScopedFinalizedBodyRead {
+                block_hash: [1; 32],
+                readers: [reader].into_iter().collect(),
+            },
+        );
+        assert!(grant.validate(&domain, false, &scoped).is_err());
+    }
 
     pub(super) fn genesis() -> GenesisConfig {
         let policy = DirectNovFeePolicy {
@@ -1125,6 +1220,7 @@ mod tests {
             public_asset_receipt_proofs: false,
             public_finalized_bodies: false,
             scoped_finalized_body_reads: Default::default(),
+            qualification_body_read: None,
             public_state_sync: false,
             learn_authenticated_peer_routes: false,
             novonet_config_file: Some(uca_startup_tests::local_bootstrap(&root)?),

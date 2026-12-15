@@ -198,6 +198,7 @@ fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
         public_asset_receipt_proofs: false,
         public_finalized_bodies: false,
         scoped_finalized_body_reads: Default::default(),
+        qualification_body_read: None,
         public_state_sync: false,
         learn_authenticated_peer_routes: false,
         novonet_config_file: Some(local_bootstrap(&root)?),

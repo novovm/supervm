@@ -76,6 +76,7 @@ pub struct ResidentNode {
     v14_device_authority: Option<node_admission::V14DeviceAuthority>,
     public_asset_receipt_proofs: bool,
     public_finalized_bodies: bool,
+    qualification_body_read: Option<config::QualificationBodyRead>,
     scoped_finalized_body_reads: std::collections::BTreeMap<u64, config::ScopedFinalizedBodyRead>,
     public_state_sync: bool,
     #[cfg(feature = "iroh-transport")]
@@ -220,6 +221,7 @@ impl ResidentNode {
                 v14_device_authority,
                 public_asset_receipt_proofs: config.public_asset_receipt_proofs,
                 public_finalized_bodies: config.public_finalized_bodies,
+                qualification_body_read: config.qualification_body_read.clone(),
                 scoped_finalized_body_reads: config.scoped_finalized_body_reads.clone(),
                 public_state_sync: config.public_state_sync,
                 #[cfg(feature = "iroh-transport")]

@@ -106,6 +106,7 @@ fn config(size: usize) -> ResidentConfig {
         public_asset_receipt_proofs: false,
         public_finalized_bodies: false,
         scoped_finalized_body_reads: Default::default(),
+        qualification_body_read: None,
         public_state_sync: false,
         uca_initialization: None,
         business_activation: None,

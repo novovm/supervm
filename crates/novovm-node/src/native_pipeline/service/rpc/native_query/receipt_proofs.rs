@@ -36,6 +36,7 @@ pub(super) enum ProofKind {
     FinalizedHeader,
     FinalizedBody,
     ScopedFinalizedBody(Hash),
+    QualificationNuap,
     OriginMaterial,
 }
 
@@ -69,12 +70,25 @@ impl ArchiveQueries {
             {
                 return None;
             }
+            if *kind == ProofKind::QualificationNuap {
+                use crate::native_pipeline::business::uca_application::{
+                    application_program_id_v1, application_receipt_codec_v1,
+                    APPLICATION_SEMANTIC_VERSION_V1,
+                };
+                let context = block.stored().context();
+                if context.business_program != application_program_id_v1()
+                    || context.receipt_codec != application_receipt_codec_v1()
+                    || context.semantic_version != APPLICATION_SEMANTIC_VERSION_V1
+                {
+                    return None;
+                }
+            }
             let bytes = match kind {
                 ProofKind::AssetReceipt => {
                     ReceiptFinalityProof::from_archive(&block).and_then(|proof| proof.encode())
                 }
                 ProofKind::FinalizedHeader => finalized_header::encode(&block),
-                ProofKind::FinalizedBody | ProofKind::ScopedFinalizedBody(_) => {
+                ProofKind::FinalizedBody | ProofKind::ScopedFinalizedBody(_) | ProofKind::QualificationNuap => {
                     let limits = super::super::super::native_decode_limits(1, true);
                     transport::stored_body(block.stored(), limits)
                         .and_then(|body| transport::encode(&body, limits))
@@ -133,9 +147,9 @@ impl ArchiveQueries {
             return match kind {
                 ProofKind::AssetReceipt => Answer::ReceiptProof(chunk),
                 ProofKind::FinalizedHeader => Answer::FinalizedHeader(chunk),
-                ProofKind::FinalizedBody | ProofKind::ScopedFinalizedBody(_) => {
-                    Answer::FinalizedBody(chunk)
-                }
+                ProofKind::FinalizedBody
+                | ProofKind::ScopedFinalizedBody(_)
+                | ProofKind::QualificationNuap => Answer::FinalizedBody(chunk),
                 ProofKind::OriginMaterial => return unavailable,
             };
         }

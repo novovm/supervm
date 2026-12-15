@@ -211,6 +211,24 @@ impl RpcLifecycle {
         }
         let peer_id = peer_id.filter(|_| self.node.v14_node_startup.is_none());
         if let Query::FinalizedBody(selector) = query {
+            if let Some(grant) = &self.node.qualification_body_read {
+                let authorized = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+                    .is_some_and(|ms| grant.permits(peer_id, selector.height, ms));
+                if authorized
+                    && !self.node.controller.is_recovering()
+                    && self.projection_error.is_none()
+                    && selector.height <= self.node.controller.parent().height
+                {
+                    return Ok(self.archive_queries.answer(
+                        &self.node,
+                        *selector,
+                        ProofKind::QualificationNuap,
+                    ));
+                }
+            }
             let access = self.node.scoped_finalized_body_reads.get(&selector.height);
             if let Some(access) = access.filter(|access| {
                 !self.node.public_finalized_bodies

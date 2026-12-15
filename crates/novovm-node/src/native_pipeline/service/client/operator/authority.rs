@@ -190,7 +190,15 @@ pub(super) fn query_reply(
     deadline: Instant,
 ) -> Result<Answer> {
     let request = client.prepare_query(selector)?;
-    let mut sent = false;
+    finish_query(client, request, false, deadline)
+}
+
+pub(super) fn finish_query(
+    client: &mut NativeApplicationClient,
+    request: super::super::PreparedQuery,
+    mut sent: bool,
+    deadline: Instant,
+) -> Result<Answer> {
     loop {
         let now = Instant::now();
         if now >= deadline {
