@@ -1176,3 +1176,12 @@ supply-cli-9f9b124a9d1642c5bed14c430ff6dab6.log SHA256 87b4eacb437669feecd9677bc
 reward-c911480832e0401fba250360da7fe596.log SHA256 7AD104F1BDFC375CB8A402D6E6E3441C0DA94A851625A0D400D65A990FAFB186
 27 passed, 0 failed, 1997 filtered, 8.61s. Includes genesis3_signed_pair_and_founder.
 NVRWD001 codec only. Real signed request and wallet outputs, deliberately invalid opaque proof bytes. Truncation, trailing byte, wrong suite/width, parent, index, swapped outputs, reward tiers and cutoff. No H2 proof, service finality, MPC, load or mobile claim.
+
+2026-12-16 SUPERVM 5fc9a140 / AOEM b9e1f584 local Windows release qualification DLL
+novovm-node --lib features iroh-transport,genesis-pair-qualification; focused run including genesis3_public_pair_proof: 27 passed, 0 failed, 1997 filtered. genesis3_local_rep4_two_payments excluded. No four-validator H2 run.
+NVRWD001 647 + 32 + 4 + 27968 = 28651 bytes. H2 first tier 49 + 1. One cold call including setup prove 3.6425355 s verify 1.7776662 s.
+DLL SHA256 0FC4DE9929D0BC1FE23F7F3A3403CF8D568A277E90A73C337C8A66404622FD67
+frame SHA256 99B7F8542B53862F862CC3514E467475A7FB2C5565258467F1B27CDA951E2655
+proof SHA256 C3E42E5C1E1FBEA72E748EC4132FA96157D296DD00C820AD3FE26637A384EA2C
+python -B research/uca-account-payment/verify_reward_pair.py <dll> <dll_sha256> <frame> F9D90690D0B48D9E7304167D820141AD89CFDB0D138F9F7DDB91FEAB55F47A44 1
+Fresh process accepted original and rejected same-length frame byte 783 XOR 1. Rust rejected altered parent, amounts, recipient binding, epoch, swapped slots, wrong suite, truncation and stale count. No HPKE correctness, finalized authorization, issuance or payment approval.
