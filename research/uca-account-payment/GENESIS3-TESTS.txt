@@ -1171,3 +1171,8 @@ supply-regression-49c4f8691b9a431da31e7ee1336a31c7.log SHA256 c36262d8cef8758dff
   test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 1997 filtered out; finished in 6.65s
 supply-cli-9f9b124a9d1642c5bed14c430ff6dab6.log SHA256 87b4eacb437669feecd9677bc31a98375751b23cfe70f9cd95009268878a2eaf
   Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 41s
+
+2026-12-16 main a1af58cd Windows iroh-transport,genesis-pair-qualification
+reward-c911480832e0401fba250360da7fe596.log SHA256 7AD104F1BDFC375CB8A402D6E6E3441C0DA94A851625A0D400D65A990FAFB186
+27 passed, 0 failed, 1997 filtered, 8.61s. Includes genesis3_signed_pair_and_founder.
+NVRWD001 codec only. Real signed request and wallet outputs, deliberately invalid opaque proof bytes. Truncation, trailing byte, wrong suite/width, parent, index, swapped outputs, reward tiers and cutoff. No H2 proof, service finality, MPC, load or mobile claim.
