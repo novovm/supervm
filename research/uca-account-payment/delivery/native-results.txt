@@ -1,0 +1,11 @@
+native 32bd03b71238c6a050889b213d00880a45397e8c66f4b800e9b707009b29dd35 HPKE 24d40a64ef9de18e6796c93da30d85b6df56111b2041e4d03ed055d274b68e8e
+prove wall_ms 1594 peak_wset 85020672 bytes 5984 sha256 2475f681003b4a9b922b12a612b7284a0c35869413acb74d78e7e66d863cdd54
+verify wall_ms 1297 peak_wset 11767808 bytes 9 sha256 672eb8316fec83f94119a4193f9fc552513d56a147502f8be4830e017d817831
+misdeliver wall_ms 1609 peak_wset 84926464 bytes 9 sha256 3d99616c1ea0abcd3757c2f1d6b4ab7363336dd51bc29818f9e5686b41709e87
+native recovered=3 wrong_key=3 changed_cipher=3 public_negative=36 misdelivery=1
+prove wall_ms 55406 peak_wset 2664415232 bytes 147792 sha256 00d024731da1d9d7962fa0832c33edb39106e47036e1c6589016ab0fc4b34378
+cold verify_ms 8375.0
+warm verify_ms 125.0
+repeat verify_ms 125.0
+verify_peak_wset 81330176
+HPKE recovered=3 wrong_key=3 changed_digest=1

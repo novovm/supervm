@@ -1,0 +1,23 @@
+prepare_ms=891 prove_ms=664 proof_bytes=4544
+checked_us=675149
+verify_us=8511 elapsed_ms=932
+verify_us=9063 elapsed_ms=941
+verify_us=8762 elapsed_ms=950
+prepare_ms=917 prove_ms=653 proof_bytes=4544
+checked_us=661450
+delivery setup_us=8362925
+delivery keygen_pk_us=2212463
+delivery prove_us=17366865
+delivery prove_us=14809454
+delivery prove_us=14822779
+delivery setup_us=8227836
+delivery verify_us=44099
+delivery verify_us=42849
+delivery verify_us=42797
+delivery verify_us=42382
+delivery verify_us=42438
+delivery verify_us=43529
+delivery verify_us=42797
+delivery verify_us=41787
+delivery verify_us=42063
+delivery verify_us=42089
