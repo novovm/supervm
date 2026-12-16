@@ -251,7 +251,7 @@ impl Config {
         protocol: [u8; 32],
     ) -> Result<Option<novovm_protocol::uca_number::ProofPositionV2>> {
         use novovm_protocol::uca_number::ProofPositionV2;
-        let economic = super::config::is_economic_genesis_protocol(protocol);
+        let directory_supported = InstalledUcaAuthority::supports_directory_protocol(protocol);
         let requires_uca = protocol == super::config::phone_recovery_genesis_protocol_commitment();
         if self.uca_bootstrap_only {
             ensure!(
@@ -271,10 +271,10 @@ impl Config {
         let position: ProofPositionV2 = number.parse()?;
         ensure!(
             self.discovery && !self.discovery_seeds.is_empty()
-                && economic
+                && directory_supported
                 && position.proof_index == ProofPositionV2::IDENTITY
                 && position.block_height != 0,
-            "UCA locator requires the economic genesis, an identity number and discovery sources"
+            "UCA locator requires a supported directory protocol, an identity number and discovery sources"
         );
         Ok(Some(position))
     }

@@ -1480,7 +1480,7 @@ pub(super) fn resident_locator_authority(
     queries: query_carrier::Ingress,
     pins: Pins,
 ) -> Option<Arc<UcaLocatorAuthorityV2>> {
-    if !crate::native_pipeline::service::config::is_economic_genesis_protocol(pins.2) {
+    if !InstalledUcaAuthority::supports_directory_protocol(pins.2) {
         return None;
     }
     let authority: Arc<UcaLocatorAuthorityV2> = Arc::new(move |address, key| {
@@ -1496,8 +1496,8 @@ pub(super) fn followed_locator_authority(
     resources: Arc<ServiceConcurrencyV1>,
 ) -> Result<Arc<UcaLocatorAuthorityV2>> {
     ensure!(
-        crate::native_pipeline::service::config::is_economic_genesis_protocol(protocol),
-        "UCA locator authority requires the original UCA V2 genesis domain"
+        InstalledUcaAuthority::supports_directory_protocol(protocol),
+        "unsupported UCA directory protocol"
     );
     let profile = profile.canonicalize()?;
     ensure!(
@@ -1513,14 +1513,8 @@ pub(super) fn followed_locator_authority(
                 .context("UCA locator authority is busy; retry on a healthy directory")?;
             tokio::task::spawn_blocking(move || -> Result<()> {
                 let mut authority = InstalledUcaAuthority::open(&profile, &profile_sha256)?;
-                let resolved = authority.resolve_uca_address(&address.to_string())?;
-                let selector = novovm_protocol::uca_application::ApplicationGrantSelectorV1::novonet_self_device(
-                    chain, genesis, resolved.identity, &key,
-                );
-                let grant = authority.read_current_device_grant(selector.clone())?;
                 ensure!(
-                    grant.height == resolved.certified_height && grant.state_root == resolved.state_root
-                        && grant.permits_device_at_observed_height(&selector, grant.revision),
+                    authority.permits_uca_directory_device((chain, genesis, protocol), address, &key)?,
                     "publisher has no current UCA device grant at the certified address"
                 );
                 permit.completed();
@@ -1550,6 +1544,10 @@ async fn locator_device_grant(
         uca_application::ApplicationGrantSelectorV1,
     };
 
+    ensure!(
+        address.block_height != 0 && address.proof_index == ProofPositionV2::IDENTITY,
+        "expected a finalized directory identity position"
+    );
     let origin = address.transaction();
     let Answer::UcaOrigin(UcaOriginStateV1::Present {
         origin: actual, identity, height, state_root,

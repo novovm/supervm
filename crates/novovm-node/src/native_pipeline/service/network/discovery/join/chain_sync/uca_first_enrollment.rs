@@ -281,6 +281,23 @@ impl InstalledUcaAuthority {
         Ok(address)
     }
 
+    // Original UCA origins and economic identity positions share the same
+    // authenticated bidirectional mapping. Only directory device checks may
+    // interpret an original origin in the identity slot of a locator.
+    pub(crate) fn supports_directory_protocol(protocol: [u8; 32]) -> bool {
+        use crate::native_pipeline::service::config;
+        protocol == config::protocol_commitment() || config::is_economic_genesis_protocol(protocol)
+    }
+
+    fn check_directory_position(position: ProofPositionV2, height: u64) -> Result<()> {
+        ensure!(
+            position.proof_index == ProofPositionV2::IDENTITY
+                && (1..=height).contains(&position.block_height),
+            "expected a finalized directory identity position"
+        );
+        Ok(())
+    }
+
     /// Check a directory device at the locally verified finalized root before
     /// using its key to authenticate a new carrier session.
     pub fn permits_uca_directory_device(
@@ -292,7 +309,10 @@ impl InstalledUcaAuthority {
         let (chain, genesis) = self.domain;
         ensure!(pins == (chain, genesis, self.protocol), "UCA directory and certified state domains differ");
         ensure!(device_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES, "invalid locator device key");
-        let address = self.resolve_uca_address(&position.to_string())?;
+        ensure!(Self::supports_directory_protocol(self.protocol), "unsupported UCA directory protocol");
+        let (head, nodes) = self.current_certified_locator_state()?;
+        Self::check_directory_position(position, head.point.height)?;
+        let address = self.read_uca_position(&head, &nodes, position)?;
         let selector = ApplicationGrantSelectorV1::novonet_self_device(
             chain, genesis, address.identity, device_public_key,
         );
@@ -454,6 +474,10 @@ impl InstalledUcaAuthority {
 
     fn current_economic_state(&self) -> Result<(AcceptedHead, SnapshotNodes)> {
         self.require_economic_domain()?;
+        self.current_certified_locator_state()
+    }
+
+    fn current_certified_locator_state(&self) -> Result<(AcceptedHead, SnapshotNodes)> {
         let height = self.latest_cached_height()?;
         let header = self.local_header(height)?;
         let policy = EvidencePolicy::Current(None);
@@ -1227,4 +1251,37 @@ fn phone_grant_observation(
     let root = head.point.state_root;
     let input = OwnedStateInput::capture(nodes, root, access.declarations(), BUDGET)?;
     access.read_under_rules(&input, root, head.point.height, true)
+}
+
+#[cfg(test)]
+mod directory_domain_tests {
+    use super::{InstalledUcaAuthority, ProofPositionV2, UcaOriginV1};
+    use crate::native_pipeline::service::config;
+
+    #[test]
+    fn original_directory_support_does_not_reclassify_economic_domains() {
+        let original = config::protocol_commitment();
+        assert!(!config::is_economic_genesis_protocol(original));
+        for protocol in [
+            original,
+            config::economic_genesis_protocol_commitment(),
+            config::phone_replacement_genesis_protocol_commitment(),
+            config::phone_recovery_genesis_protocol_commitment(),
+        ] {
+            assert!(InstalledUcaAuthority::supports_directory_protocol(protocol));
+        }
+        let mut other = original;
+        other[0] ^= 1;
+        assert!(!InstalledUcaAuthority::supports_directory_protocol(other));
+    }
+
+    #[test]
+    fn locator_identity_requires_a_nonzero_finalized_origin() {
+        let origin = UcaOriginV1 { height: 5, index: 0 };
+        let check = InstalledUcaAuthority::check_directory_position;
+        assert!(check(ProofPositionV2::identity(origin), 5).is_ok());
+        assert!(check(ProofPositionV2::identity(origin), 4).is_err());
+        assert!(check(ProofPositionV2::receiving(origin), 5).is_err());
+        assert!(check(ProofPositionV2::identity(UcaOriginV1 { height: 0, index: 0 }), 5).is_err());
+    }
 }
