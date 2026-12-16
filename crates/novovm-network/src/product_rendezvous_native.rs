@@ -446,6 +446,14 @@ impl NativeMailboxListenerV7 {
         Ok(())
     }
 
+    /// Authenticated owner updates only supply expiring public UDP hints.
+    /// They never establish a session or change admission policy.
+    pub fn follow_return_paths(&mut self, updates: tokio::sync::watch::Receiver<Vec<(SocketAddr, u64)>>) -> Result<()> {
+        ensure!(self.bound_address.is_ipv6(), "return paths require IPv6");
+        self.link.return_updates = Some((updates, 0));
+        Ok(())
+    }
+
     /// Previously authenticated routes are only hints during startup. Normal
     /// session traffic keeps an established path open thereafter.
     pub fn resume_return_paths(&mut self, paths: Vec<SocketAddr>) -> Result<()> {

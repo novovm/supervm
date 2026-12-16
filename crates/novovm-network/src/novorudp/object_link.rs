@@ -252,6 +252,7 @@ pub struct NativeLinkPoll {
 }
 
 pub struct NativeObjectLink {
+    pub(crate) return_updates: Option<(tokio::sync::watch::Receiver<Vec<(std::net::SocketAddr, u64)>>, u64)>,
     endpoint: NativeEndpoint,
     lanes: BTreeMap<u64, Lane>,
     streams: Vec<u64>,
@@ -332,6 +333,7 @@ impl NativeObjectLink {
         }
         let streams = lanes.keys().copied().collect();
         Ok(Self {
+            return_updates: None,
             endpoint,
             lanes,
             streams,
@@ -959,6 +961,31 @@ impl NativeObjectLink {
         Ok(accepted)
     }
     pub fn poll(&mut self, wall_ms: u64, now: Instant, quantum: usize) -> Result<NativeLinkPoll> {
+        // Keep one socket and the endpoint's existing wire budget and cadence.
+        if let Some((updates, next_expiry)) = &mut self.return_updates {
+            match updates.has_changed() {
+                Err(_) => {
+                    self.endpoint.set_return_paths(Vec::new(), None);
+                    self.return_updates = None;
+                }
+                changed if matches!(changed, Ok(true)) || wall_ms >= *next_expiry => {
+                    let snapshot = updates.borrow_and_update();
+                    *next_expiry = u64::MAX;
+                    let mut paths = Vec::new();
+                    for &(addr, expiry) in snapshot.iter() {
+                        if expiry > wall_ms && addr.is_ipv6() && addr.port() >= 1024
+                            && crate::endpoint_observation::is_public_observed_endpoint_v2(addr) {
+                            *next_expiry = (*next_expiry).min(expiry);
+                            paths.push(addr);
+                        }
+                    }
+                    paths.sort_unstable();
+                    paths.dedup();
+                    self.endpoint.set_return_paths(paths, None);
+                }
+                _ => {}
+            }
+        }
         let received = self.endpoint.poll(wall_ms, now, quantum)?;
         self.process_poll(received, now, quantum)
     }

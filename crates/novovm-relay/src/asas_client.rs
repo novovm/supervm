@@ -371,6 +371,11 @@ fn challenge_fresh_at(now: u64, expires_at: u64) -> bool {
     // Tolerate the existing NOVONET clock skew only on the future plausibility bound.
     now < expires_at && expires_at <= now.saturating_add(30_000 + PRODUCT_OVERLAY_CLOCK_SKEW_MS_V1)
 }
+// The unchallenged cache deadline must allow retransmission of a lost offer.
+// The longer authenticated handshake lifetime is independent of this deadline.
+fn offer_retry(budget: Duration) -> Duration {
+    (budget / 3).clamp(Duration::from_millis(1), Duration::from_millis(800))
+}
 fn native_probe_budget(carrier_fallback: bool) -> Duration {
     Duration::from_secs(if carrier_fallback { 2 } else { 10 })
 }
@@ -921,10 +926,7 @@ impl ClientOwnerV1<'static> {
             }],
             NativeHandshakeBudget {
                 lifetime,
-                retry: (budget / 5)
-                    .max((lifetime / 5).min(Duration::from_millis(600)))
-                    .min(Duration::from_millis(800))
-                    .max(Duration::from_millis(1)),
+                retry: offer_retry(budget),
             },
             wall_ms()?,
             Instant::now(),
@@ -1431,6 +1433,12 @@ impl<'a> ClientOwnerV1<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cache_offer_retries_before_discovery() {
+        let budget = Duration::from_millis(600);
+        assert!(offer_retry(budget) * 2 < budget);
+        assert_eq!(offer_retry(Duration::from_secs(10)), Duration::from_millis(800));
+    }
     #[test]
     fn cached_locator_must_outlive_the_native_probe() {
         assert!(!locator_covers_probe(100, 90, true));

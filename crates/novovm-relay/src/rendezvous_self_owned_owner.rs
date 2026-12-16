@@ -490,6 +490,14 @@ impl AsasReturnHints {
         paths
     }
 
+    // Preserve the observation time across restarts. Retired coordinates
+    // only assist a handover, never persist for another full day of probes.
+    fn live_paths(&self, now: u64) -> Vec<(SocketAddr, u64)> {
+        let current = self.entries.values().map(|(_, addr, seen)| (*addr, seen.saturating_add(86_400_000)));
+        let prior = self.previous.values().map(|(_, addr, seen)| (*addr, seen.saturating_add(60_000)));
+        current.chain(prior).filter(|(_, expiry)| *expiry > now).collect()
+    }
+
     fn remember(&mut self, id: &str, principal: &str, addr: SocketAddr, now: u64) -> bool {
         if !Self::valid(addr) {
             return false;
@@ -1013,16 +1021,20 @@ impl Owner {
         let remote = !allowed.is_empty() && self.policy.native_listener.is_some();
         let remember = remote && authority.is_some()
             && self.policy.native_listener.as_ref().is_some_and(|cfg| cfg.listen.is_ipv6());
-        let mut resume = Vec::new();
+        let mut resume = None;
         if remember {
             let path = self.policy.config.root.join("asas-udp-hints.sealed");
             let mut hints: AsasReturnHints = read_custody(&path).ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
             let owner = novovm_network::product_overlay::peer_id_from_mldsa65_public_key_v1(self.key.public_key());
-            resume = hints.restore_and_prune(&path, owner, &allowed, now_ms()?);
+            let now = now_ms()?;
+            hints.restore_and_prune(&path, owner, &allowed, now);
+            let (tx, rx) = tokio::sync::watch::channel(hints.live_paths(now));
+            resume = Some(rx);
             driver.observe_udp_login(move |id, addr| {
                 let (Some(principal), Ok(now)) = (allowed.get(id), now_ms()) else { return };
                 if !hints.remember(id, principal, addr, now) { return; }
+                tx.send_replace(hints.live_paths(now));
                 if hints.persist(&path).is_err() {
                     eprintln!("ASAS native route hint unavailable");
                 }
@@ -1155,7 +1167,7 @@ impl Owner {
     }
 
     async fn run_inner(self, stop: Arc<AtomicBool>) -> Result<()> {
-        self.run_inner_with_application(stop, None, None, Vec::new(), None).await
+        self.run_inner_with_application(stop, None, None, None, None).await
     }
 
     async fn run_inner_with_application(
@@ -1163,7 +1175,7 @@ impl Owner {
         stop: Arc<AtomicBool>,
         application: Option<novovm_network::native_application::NativeApplicationRouteV1>,
         port: Option<Arc<std::sync::OnceLock<SocketAddr>>>,
-        resume: Vec<SocketAddr>,
+        resume: Option<tokio::sync::watch::Receiver<Vec<(SocketAddr, u64)>>>,
         observer_authority: Option<novovm_relay::asas_route::ObservationAuthority>,
     ) -> Result<()> {
         let _running_lock = self._lock.clone();
@@ -1267,7 +1279,7 @@ impl Owner {
                 Some(Ok(mut listener)) => {
                     novovm_network::native_application::timing::record("locator", format_args!("startup=udp_bound"));
                     if settings.return_paths.is_empty() {
-                        listener.resume_return_paths(resume)?;
+                        if let Some(rx) = resume { listener.follow_return_paths(rx)?; }
                     } else {
                         listener.set_return_paths(settings.return_paths.clone())?;
                     }
@@ -1960,6 +1972,9 @@ mod tests {
         let bytes = serde_json::to_vec(&hints).unwrap();
         let mut reopened: AsasReturnHints = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(reopened.restore("server".into(), &peers, 102), [old, new]);
+        assert_eq!(reopened.live_paths(102), [(new, 86_400_101), (old, 60_001)]);
+        assert_eq!(reopened.live_paths(60_001), [(new, 86_400_101)]);
+        assert!(reopened.live_paths(86_400_101).is_empty());
         assert_eq!(reopened.restore("server".into(), &peers, 86_400_001), [new]);
         assert!(hints.restore("server".into(), &Default::default(), 102).is_empty());
         assert!(hints.restore("server".into(), &peers, 103).is_empty());
