@@ -29,6 +29,7 @@ novovm-wallet-cold = { path = "../wallet-cold", optional = true }
 hpke = { version = "=0.13.0", default-features = false, features = ["std", "x25519"] }
 rand = "=0.9.3"
 zeroize = "1"
+x25519-dalek = { version = "=2.0.1", default-features = false }
 
 [dev-dependencies]
 novovm-wallet-cold = { path = "../wallet-cold" }

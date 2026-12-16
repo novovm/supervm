@@ -20,7 +20,7 @@ use crate::native_pipeline::{
 use novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1;
 use novovm_protocol::{
     native_economics::{
-        is_economic_enrollment, EnrollmentSponsorIntent, FounderReceivingRecordV1,
+        reward::packet as reward_packet, EnrollmentSponsorIntent, FounderReceivingRecordV1,
         SignedEconomicEnrollmentV1, FOUNDER_RECEIVING_POSITION,
         FOUNDER_UCA_ORIGIN,
     },
@@ -660,7 +660,7 @@ impl InstalledUcaAuthority {
     /// A pending enrollment has no proof bytes yet.
     pub fn prove_economic_enrollment(&self, raw: &[u8]) -> Result<Option<[Vec<u8>; 2]>> {
         self.require_economic_domain()?;
-        let signed = SignedEconomicEnrollmentV1::decode(raw)?;
+        let (signed, _) = economic_request(raw)?;
         let Some(origin) = self.first_enrollment_origin(raw)? else {
             return Ok(None);
         };
@@ -841,7 +841,7 @@ impl InstalledUcaAuthority {
     ) -> Result<(AcceptedHead, Vec<u8>, Vec<DeclaredAccess>)> {
         ensure!(origin.height > 1 && crate::native_pipeline::service::config::is_economic_genesis_protocol(self.protocol),
             "paid receiving proof requires the economic enrollment domain");
-        SignedEconomicEnrollmentV1::decode(raw)?;
+        ensure!(reward_packet::is_economic_wire(raw), "missing signed economic enrollment");
         let (head, signed) = self.checked_first_enrollment(raw, origin, header)?;
         let registration = &signed.intent().registration;
         let prefix =
@@ -888,9 +888,32 @@ impl InstalledUcaAuthority {
             accepted.first_enrollment && u64::from(origin.index) < accepted.transaction_count,
             "certified block does not admit the first enrollment position"
         );
-        let signed = if is_economic_enrollment(raw) {
+        let signed = if reward_packet::is_economic_wire(raw) {
             self.require_economic_domain()?;
-            let payment = SignedEconomicEnrollmentV1::decode(raw)?;
+            let (payment, packet) = economic_request(raw)?;
+            if let Some(packet) = packet {
+                ensure!(
+                    packet.context.position == origin
+                        && packet.context.parent == accepted.parent.state_root
+                        && packet.context.chain == chain
+                        && packet.context.genesis == genesis,
+                    "reward packet differs from the certified position or parent"
+                );
+                let verifier = self.facade.mldsa_runtime_v1(
+                    novovm_exec::pq_signature::AoemMldsaParameterSet::MlDsa65,
+                )?;
+                for (i, key) in [payment.receiving_public_key.as_slice(), packet.controller]
+                    .into_iter()
+                    .enumerate()
+                {
+                    verifier.verify(
+                        key,
+                        &packet.claims[i].signing_bytes()?,
+                        novovm_protocol::private_nov::NOV_VIEWING_KEY_CONTEXT_V2,
+                        packet.signatures[i],
+                    )?;
+                }
+            }
             ensure!(
                 payment.founder_asset_account.is_some() == (height.get() == 1),
                 "founder proof differs from economic enrollment mode"
@@ -926,9 +949,24 @@ fn verified_native_economics(
     })
 }
 
+/// The controller signs the embedded enrollment. The finalized identity and
+/// receiving records bind SHA256 of the entire wire, including both delivery
+/// proofs. This parser only supports historical lookup, never asset admission.
+fn economic_request(
+    raw: &[u8],
+) -> Result<(SignedEconomicEnrollmentV1, Option<reward_packet::Packet<'_>>)> {
+    if reward_packet::is_packet(raw) {
+        let packet = reward_packet::decode(raw)?;
+        ensure!(packet.recovery_proofs.is_some(), "missing reward delivery proofs");
+        Ok((SignedEconomicEnrollmentV1::decode(packet.request)?, Some(packet)))
+    } else {
+        Ok((SignedEconomicEnrollmentV1::decode(raw)?, None))
+    }
+}
+
 fn decode_first_enrollment(raw: &[u8]) -> Result<SignedUcaFirstEnrollmentV1> {
-    if is_economic_enrollment(raw) {
-        let (first, _) = SignedEconomicEnrollmentV1::decode(raw)?.check_shape()?;
+    if reward_packet::is_economic_wire(raw) {
+        let (first, _) = economic_request(raw)?.0.check_shape()?;
         Ok(first)
     } else {
         Ok(SignedUcaFirstEnrollmentV1::decode(raw)?)
@@ -944,7 +982,7 @@ fn check_paid_receiving(
         .read(prefix)?
         .context("certified receiving account is missing")?;
     let record: paid_enrollment::ReceivingRecord = postcard::from_bytes(&value)?;
-    let signed = SignedEconomicEnrollmentV1::decode(raw)?;
+    let (signed, _) = economic_request(raw)?;
     let (_, binding) = signed.check_shape()?;
     let public_key = record_pages::read_with(
         |key| state.read(key),

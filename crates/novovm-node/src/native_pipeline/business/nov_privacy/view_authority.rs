@@ -130,8 +130,13 @@ pub(super) fn initial(d: &Domain, claim: &NovViewingKeyClaimV2) -> Result<StateC
             && claim.genesis == d.signing_domain,
         "wrong initial viewing authority"
     );
+    initial_for_pin(d.economic_domain()?,claim)
+}
+
+pub(crate) fn initial_for_pin(pin:NodeHash,claim:&NovViewingKeyClaimV2)->Result<StateChange>{
+    ensure!(claim.authorization_epoch==1,"wrong initial view epoch");
     Ok(StateChange::Put {
-        key: key(d, &claim.account)?,
+        key: view_key(pin, &claim.account),
         value: record(1, 1, Sha256::digest(claim.signing_bytes()?).into()),
     })
 }

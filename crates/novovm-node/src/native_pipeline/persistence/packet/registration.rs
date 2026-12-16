@@ -133,7 +133,21 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
                 )?);
             }
             if let Some((payment, binding)) = payment.filter(|_| paid) {
-                expected.extend(business::paid_enrollment::declarations(context, &payment, &binding, origin)?);
+                if reward_packet::is_packet(&raw) {
+                    #[cfg(all(test, feature="genesis-pair-qualification"))]
+                    {
+                        let packet=reward_packet::decode(&raw)?;
+                        expected.extend(business::paid_enrollment::reward_access(&packet)?);
+                        expected.extend(business::paid_enrollment::reward_writes(&packet,&binding,Sha256::digest(&transcript).into())?);
+                        expected.push(crate::native_pipeline::state::frontier::DeclaredAccess{
+                            key:novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY.to_vec(),may_put:false,may_delete:false,
+                        });
+                    }
+                    #[cfg(not(all(test, feature="genesis-pair-qualification")))]
+                    anyhow::bail!("inactive reward archive suite");
+                } else {
+                    expected.extend(business::paid_enrollment::declarations(context, &payment, &binding, origin)?);
+                }
             }
             continue;
         }

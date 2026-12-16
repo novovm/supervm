@@ -331,6 +331,7 @@ pub(in super::super::super) fn run_founder(
         owner,
         &crypto,
         &serving_configs,
+        &client_identity,
         &mut nodes,
         &mut clients,
         _offline_dir.path(),
@@ -354,8 +355,9 @@ fn run_first_paid_enrollment(
     owner: &AoemExecFacade,
     crypto: &MldsaRuntime,
     configs: &[ResidentConfig],
-    nodes: &mut [rpc::RpcLifecycle],
-    clients: &mut [client::NativeApplicationClient],
+    client_identity: &TransportIdentity,
+    nodes: &mut Vec<rpc::RpcLifecycle>,
+    clients: &mut Vec<client::NativeApplicationClient>,
     enrollment_state: &std::path::Path,
     economic_pin: [u8; 32],
     treasury_grant: &TreasuryGrant,
@@ -515,11 +517,13 @@ fn run_first_paid_enrollment(
             prior_count: 0,
             treasury,
         };
-        let prepared = PreparedEnrollmentReward::prepare(
+        let recovery = aoem_bindings::genesis_pair::RecoveryQualification::load()?;
+        let (prepared, proofs) = PreparedEnrollmentReward::prepare_with_recovery(
             crypto,
             &pins,
             &request,
             [(&authorities[0], &certs[0]), (&authorities[1], &certs[1])],
+            |public, witness| recovery.prove_checked(public, witness),
         )?;
         let prover = aoem_bindings::genesis_pair::Qualification::load()?;
         let frame = prepared.with_local_witness(|public, epoch, witness| {
@@ -535,6 +539,17 @@ fn run_first_paid_enrollment(
             Ok(frame)
         })?;
         let raw = packet::encode(economic_pin, &request, &frame, claims, signatures, keys[1])?;
+        let raw = packet::encode_with_recovery(&raw, [&proofs[0], &proofs[1]])?;
+        let decoded = packet::decode(&raw)?;
+        let instances = decoded.recovery_instances(pins.prior_count)?;
+        let pair = decoded.recovery_proofs.context("missing proof pair")?;
+        for i in 0..2 {
+            ensure!(recovery.verify(&instances[i], pair[i])?, "proof failed round trip");
+            ensure!(!recovery.verify(&instances[i], pair[1-i])?, "accepted swapped proof");
+            let mut bad = pair[i].to_vec();
+            bad[0] ^= 1;
+            ensure!(!recovery.verify(&instances[i], &bad)?, "accepted corrupt proof");
+        }
         println!(
             "H2 signed enrollment with NVRWD001, two outputs and grants: {} bytes",
             raw.len()
@@ -621,6 +636,28 @@ fn run_first_paid_enrollment(
     let paid_heads = heads(nodes, clients, 2, 0)?;
     assert_eq!(paid_heads[0].block_hash, finalized_hash);
     assert!(paid_heads.iter().all(|head| head == &paid_heads[0]));
+    println!("H2 four validators finalized the same reward block");
+    clients.clear();
+    shutdown(std::mem::take(nodes))?;
+    (*nodes, *clients) = reopen(configs, client_identity)?;
+    assert_eq!(heads(nodes, clients, 2, 0)?, paid_heads);
+    println!("H2 four Existing stores reopened at the same certified heads");
+    // Replay the exact carrier at the new tip. A cached RPC success alone
+    // would not exercise the certified parent and position check.
+    let mut next = nodes[0].node.template;
+    next.parent_state_root = paid_heads[0].state_root;
+    next.height = 3;
+    let replay = crate::native_pipeline::business::uca_registration::origin_batch::OriginPlan::prepare(
+        vec![raw.clone()], next, &configs[0].genesis.policy,
+        crate::native_pipeline::execution::plan::PlanBudget {
+            transactions: 1, transaction_bytes: raw.len(), body_bytes: raw.len(),
+            access_keys: nodes[0].node.pipeline.capture_budget().keys,
+        }, owner, None,
+    ).err().context("duplicate H2 accepted at next tip")?;
+    ensure!(replay.to_string().contains("reward differs from certified enrollment position or parent"),
+        "unexpected duplicate denial: {replay}");
+    assert_eq!(heads(nodes, clients, 2, 0)?, paid_heads);
+    println!("H2 replay denied by certified parent and position");
     let state = authority_proof::read_certified_state(
         nodes,
         paid_heads[0].state_root,

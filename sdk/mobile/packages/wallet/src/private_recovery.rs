@@ -243,6 +243,7 @@ pub(crate) fn prepare_reward_note(
     expected: &ExpectedNovRecipientAuthority<'_>,
     recipient: &SignedNovViewingKey<'_>,
     amount: u128,
+    prove: impl FnOnce(&[u128; 13], &[u8; 241]) -> Result<()>,
 ) -> Result<PreparedPrivateNote> {
     let viewing_key = verify_receiving_viewing_key(verifier, expected, recipient)?;
     let mut seed = Zeroizing::new([0u8; 32]);
@@ -251,7 +252,48 @@ pub(crate) fn prepare_reward_note(
         seal_note(viewing_key, plaintext, aad, &mut StdRng::from_seed(*seed))
     })?;
     check_sender_seal(&note, recipient.claim, amount, &seed)?;
+    with_sender_witness(&note, recipient.claim, &seed, prove)?;
     Ok(note)
+}
+
+// Replay the KEM key generation, not just the raw RNG seed. The
+// encapsulation check fails closed if the HPKE implementation ever changes
+// its randomness consumption. No scalar is retained by PreparedPrivateNote.
+fn with_sender_witness(
+    note: &PreparedPrivateNote,
+    claim: &NovViewingKeyClaimV2,
+    seed: &[u8; 32],
+    prove: impl FnOnce(&[u128; 13], &[u8; 241]) -> Result<()>,
+) -> Result<()> {
+    use novovm_protocol::native_economics::reward::packet::delivery_instance;
+    let (sk, enc) = KemSuite::gen_keypair(&mut StdRng::from_seed(*seed));
+    ensure!(
+        note.recovery_ciphertext
+            .get(HEADER.len()..ENCAPSULATION_END)
+            == Some(enc.to_bytes().as_slice()),
+        "HPKE encapsulation mismatch"
+    );
+    let mut witness = Zeroizing::new([0u8; 241]);
+    let mut scalar = sk.to_bytes();
+    witness[209..].copy_from_slice(&scalar);
+    scalar.as_mut_slice().zeroize();
+    let dh = Zeroizing::new(x25519_dalek::x25519(
+        witness[209..].try_into()?,
+        claim.viewing_public_key,
+    ));
+    ensure!(*dh != [0; 32], "invalid DH");
+    let opening = note.opening();
+    witness[..81].copy_from_slice(&*encode_plaintext(
+        &opening.owner,
+        opening.amount,
+        &opening.blinding,
+    ));
+    witness[81..113].copy_from_slice(dh.as_ref());
+    witness[113..145].copy_from_slice(&enc.to_bytes());
+    witness[145..177].copy_from_slice(&claim.viewing_public_key);
+    witness[177..209].copy_from_slice(&claim.nullifier_key_commitment);
+    let public = delivery_instance(claim, &note.output, opening.amount)?;
+    prove(&public, &witness)
 }
 
 fn check_sender_seal(
@@ -423,6 +465,23 @@ fn reward_sender_replays_exact_hpke_envelope_without_recipient_secret() -> Resul
     drop(view);
     assert_eq!(note.recovery_ciphertext.len(), RECOVERY_BYTES);
     check_sender_seal(&note, &claim, 49, &seed)?;
+    with_sender_witness(&note, &claim, &seed, |instance, secret| {
+        ensure!(instance[4] == 49);
+        let scalar: [u8; 32] = secret[209..].try_into()?;
+        ensure!(
+            x25519_dalek::x25519(scalar, x25519_dalek::X25519_BASEPOINT_BYTES) == secret[113..145]
+        );
+        ensure!(x25519_dalek::x25519(scalar, claim.viewing_public_key) == secret[81..113]);
+        Ok(())
+    })?;
+    let mut wrong_seed = seed.clone();
+    wrong_seed[1] ^= 1;
+    assert!(
+        with_sender_witness(&note, &claim, &wrong_seed, |_, _| panic!(
+            "unexpected prover call"
+        ))
+        .is_err()
+    );
     assert!(check_sender_seal(&note, &claim, 50, &seed).is_err());
     for offset in [0, HEADER.len(), ENCAPSULATION_END, RECOVERY_BYTES - 1] {
         note.recovery_ciphertext[offset] ^= 1;
