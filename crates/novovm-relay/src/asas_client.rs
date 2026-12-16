@@ -520,9 +520,78 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
         }
     }
     eprintln!("route-ms discovery-start={}", started.elapsed().as_millis());
-    let endpoint = IrohEndpointOwnerV1::bind(discovery.carrier_config()?, || Ok(()))
-        .await
-        .context(ClientFailureStage::Discovery)?;
+    use novovm_network::discovery_control::{decode_node_locator_v1, encode_node_locator_v1};
+    // A signed locator is only a short-lived route hint. Never cache
+    // login, device grants or transport state. Consume once so a
+    // failed connection returns to discovery on the next attempt.
+    let hint = direct_hint_path(config, identity.public_key())
+        .map(|path| path.with_extension("locator"));
+    let prior = hint.as_ref().and_then(|path| {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let file = std::fs::File::open(path).ok()?;
+        file.take(MAX_WIRE_BYTES as u64).read_to_end(&mut bytes).ok()?;
+        std::fs::remove_file(path).ok()?;
+        let record = decode_node_locator_v1(&bytes, &config.server_key,
+            discovery.pins(), wall_ms().ok()?, &identity).ok()?;
+        discovery.validate_service_routes(&record).ok()?;
+        // Reuse a signed hint only if it can survive a silent UDP probe.
+        // A fresh lookup still races the prior authenticated endpoint.
+        let now = wall_ms().ok()?;
+        if !locator_covers_probe(now, record.expires_at_ms, config.carrier_fallback) {
+            eprintln!("ASAS signed cache too short for probe; remaining-ms={}", record.expires_at_ms.saturating_sub(now));
+            return None;
+        }
+        // A still-signed copy of the silent primary must not suppress
+        // the previous authenticated address and a fresh directory race.
+        let pinned = novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)
+            .ok()?.map(|route| route.address);
+        if cached.is_some() && pinned == cached
+            && carrier_fallback_route(config, &record).is_err()
+        {
+            return None;
+        }
+        Some(record)
+    });
+    let retry_addr = cached.map(|last| {
+        direct_hint_path(config, identity.public_key())
+            .and_then(|p| direct_hint(&p.with_extension("previous")))
+            .unwrap_or(last)
+    });
+    // Start the existing native retry before carrier initialization. Keep the
+    // same socket and handshake alive across bind, then race the directory read.
+    let found = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let probe_config = config.clone();
+    let probe_key = identity.clone();
+    let cancelled = found.clone();
+    let mut probe = Box::pin(async move {
+        let addr = retry_addr.context("missing cached route")?;
+        ClientOwnerV1::probe_native_transport(
+            &probe_config, probe_key, addr, Duration::from_secs(10), Some(&cancelled), false,
+        ).await
+    });
+    let mut ready = None;
+    let endpoint = {
+        let bind = IrohEndpointOwnerV1::bind(discovery.carrier_config()?, || Ok(()));
+        tokio::pin!(bind);
+        tokio::select! {
+            biased;
+            connected = &mut probe, if retry_addr.is_some() && prior.is_none() => {
+                match connected {
+                    Ok(mut client) => {
+                        client.login(config, config.uca.as_ref().context("cached route requires UCA")?, &identity).await?;
+                        remember_direct(config, identity.public_key(), retry_addr.context("missing route")?);
+                        eprintln!("ASAS B transport selected: native-udp (before carrier bind)");
+                        return client.serve_stdio().await;
+                    }
+                    Err(error) if error.is::<NativePathUnavailable>() => ready = Some(Err(error)),
+                    Err(error) => return Err(error.context(ClientFailureStage::Transport)),
+                }
+                bind.await
+            }
+            result = &mut bind => result,
+        }.context(ClientFailureStage::Discovery)?
+    };
     let discovery = discovery.clone();
     let config = config.clone();
     let result = endpoint
@@ -530,49 +599,10 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             || Ok(()),
             move |scope| {
                 Box::pin(async move {
-                    use novovm_network::discovery_control::{decode_node_locator_v1, encode_node_locator_v1};
-                    // A signed locator is only a short-lived route hint. Never cache
-                    // login, device grants or transport state. Consume once so a
-                    // failed connection returns to discovery on the next attempt.
-                    let hint = direct_hint_path(&config, identity.public_key())
-                        .map(|path| path.with_extension("locator"));
-                    let prior = hint.as_ref().and_then(|path| {
-                        use std::io::Read;
-                        let mut bytes = Vec::new();
-                        let file = std::fs::File::open(path).ok()?;
-                        file.take(MAX_WIRE_BYTES as u64).read_to_end(&mut bytes).ok()?;
-                        std::fs::remove_file(path).ok()?;
-                        let record = decode_node_locator_v1(&bytes, &config.server_key,
-                            discovery.pins(), wall_ms().ok()?, &identity).ok()?;
-                        discovery.validate_service_routes(&record).ok()?;
-                        // Reuse a signed hint only if it can survive a silent UDP probe.
-                        // A fresh lookup still races the prior authenticated endpoint.
-                        let now = wall_ms().ok()?;
-                        if !locator_covers_probe(now, record.expires_at_ms, config.carrier_fallback) {
-                            eprintln!("ASAS signed cache too short for probe; remaining-ms={}", record.expires_at_ms.saturating_sub(now));
-                            return None;
-                        }
-                        // A still-signed copy of the silent primary must not suppress
-                        // the previous authenticated address and a fresh directory race.
-                        let pinned = novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)
-                            .ok()?.map(|route| route.address);
-                        if cached.is_some() && pinned == cached
-                            && carrier_fallback_route(&config, &record).is_err()
-                        {
-                            return None;
-                        }
-                        Some(record)
-                    });
-                    let retry_addr = cached.map(|last| {
-                        direct_hint_path(&config, identity.public_key())
-                            .and_then(|p| direct_hint(&p.with_extension("previous")))
-                            .unwrap_or(last)
-                    });
                     let record = if let Some(record) = prior {
                         eprintln!("route-ms signed-cache={}", started.elapsed().as_millis());
                         record
                     } else {
-                        let probe_budget = Duration::from_secs(10);
                         let lookup = async {
                             let first = discovery.lookup_service(scope, &identity, &config.server_key, retry_addr.is_some()).await;
                             if first.is_ok() || retry_addr.is_none() {
@@ -592,10 +622,9 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             // The owner may resume on its last address before a fresh
                             // locator propagates. Race only transport work, never login
                             // or application IPC. Stop a silent probe on fresh discovery.
-                            let found = std::sync::atomic::AtomicBool::new(false);
-                            let probe = ClientOwnerV1::probe_native_transport(
-                                &config, identity.clone(), addr, probe_budget, Some(&found), false
-                            );
+                            let probe = async move {
+                                match ready { Some(result) => result, None => probe.await }
+                            };
                             tokio::pin!(probe);
                             let mut lookup = Box::pin(lookup);
                             let (result, resolved) = tokio::select! {
@@ -841,8 +870,23 @@ impl ClientOwnerV1<'static> {
             };
             #[cfg(not(all(windows, feature = "iroh-transport")))]
             let source = bind.ip();
-            UdpSocket::bind(SocketAddr::new(source, address.port()))
-                .or_else(|_| UdpSocket::bind(bind))
+            let primary = UdpSocket::bind(SocketAddr::new(source, address.port()));
+            // A local address can disappear between interface selection and
+            // bind. Prefer another public source on the same observed port.
+            #[cfg(all(windows, feature = "iroh-transport"))]
+            let primary = primary.or_else(|error| {
+                if bind.ip().is_unspecified() && matches!(error.kind(),
+                    std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::AddrInUse)
+                {
+                    if let Some(next) = novovm_network::endpoint_observation::native_ipv6_source_preference(
+                        address, !temporary_first,
+                    ).filter(|ip| *ip != source) {
+                        return UdpSocket::bind(SocketAddr::new(next, address.port()));
+                    }
+                }
+                Err(error)
+            });
+            primary.or_else(|_| UdpSocket::bind(bind))
         } else {
             UdpSocket::bind(bind)
         }
