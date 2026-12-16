@@ -5,10 +5,14 @@ from run_joint_local import run
 
 
 def main():
+    if sys.argv[2:] not in ([], ["h3_fee"]):
+        raise ValueError("unknown Rep4 profile")
+    profile = "h3_fee" if sys.argv[2:] else "hidden_query_joint"
+    width = 458 if sys.argv[2:] else 448
     lines = sys.stdin.read(65537).splitlines()
-    if len(lines) != 4 or any(len(s.split()) != 448 for s in lines):
+    if len(lines) != 4 or any(len(s.split()) != width for s in lines):
         raise ValueError("expected four fixed-size candidate inputs")
-    results = run(Path(sys.argv[1]).resolve(), lines, False, "hidden_query_joint")
+    results = run(Path(sys.argv[1]).resolve(), lines, False, profile)
     if len(results) != 4:
         raise RuntimeError("incomplete Rep4 result")
     for line in results:

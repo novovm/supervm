@@ -31,7 +31,7 @@ def loopback_port():
 
 
 def run(home, inputs, drop_last, program="hidden_joint"):
-    if program not in ("hidden_joint", "hidden_query_joint"):
+    if program not in ("hidden_joint", "hidden_query_joint", "h3_fee"):
         raise ValueError("unknown arithmetic program")
     for line in Path(__file__).with_name(program + ".sha256").read_text().splitlines():
         expected, name = line.split(maxsplit=1)

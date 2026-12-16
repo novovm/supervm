@@ -1,3 +1,14 @@
+## H3 ten-slot packet and policy-aware Rep4 arithmetic
+
+**NO-GO.** The H3 qualification now runs the same H2 reward through a ten-slot
+proof and the h3_fee loopback arithmetic program. This closes the fixed fee
+mismatch for that program only. See mpc/H3-FEE.md and H3-TEN.md.
+The original distributed U32Q adapter remains incompatible. Do not count
+locally supplied approval and state shares as independent asset admission.
+Production dispatch, authenticated per-seat policy selection, three private
+delivery proofs, broad path coverage, atomic H3 finality and H4 remain open.
+The H2 finality stall recurred once. No timeout or consensus changes.
+
 ## 2026-12-16 / Ten-slot proof from reopened H2 reward
 
 **NO-GO.** Supersedes the missing founder record and local proof items below.

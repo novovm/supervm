@@ -53,3 +53,48 @@ by choosing a suite per note. A future segmented proof would need to bind the
 same hidden leaf and key, consecutive private intermediate hashes and ordered
 branch indices to the certified root, with a uniform public transcript.
 No such long-path payment verifier is qualified here.
+
+## 2026-12-16 capacity decision record
+
+Reproduce with patricia_sample.py. The sample hashes deterministic lab keys
+with the native state-key domain and splits sorted intervals at the first
+differing bit. A second algorithm checks every path on the smallest sample.
+No production counts, database benchmark or payment proof throughput implied.
+
+| Lab leaves | Median | P99 | Maximum | Paths fitting 10 |
+|---:|---:|---:|---:|---:|
+|100|7|9|9|100|
+|500|9|12|13|450|
+|1000|10|13|14|593|
+|2000|11|14|15|436|
+|10000|14|16|17|1|
+|100000|17|19|22|0|
+|1000000|20|23|25|0|
+
+### Candidate comparison, no protocol selection
+
+- Fixed 256 branches covers every native path. Sibling hashes alone occupy
+  8192 bytes. The current ten-slot prover cannot establish its runtime cost.
+- Recursion over the current tree would require up to 26 groups of ten.
+  Group count must stay hidden. Intermediate values must link the same
+  private leaf, ordered bits and sibling paths up to the certified head.
+  Aggregation costs and available prover memory are unmeasured.
+- Prefer evaluating an append-only note commitment subtree first. With depth
+  40, sibling hashes occupy 1280 bytes. Capacity is 2^40 *outputs*, including
+  spent notes, fees and rewards. Even with no issuance and an empty tree,
+  three outputs per payment allow at most 366503875925 payments. Require an
+  approved expansion rule before activation. Forty hashes can still be
+  expensive; tree separation alone cannot make k13 fit.
+
+The parent root must authenticate the subtree version, count and root. Nodes
+can check this public link once at the parent. The hidden proof must bind
+the same chain, parent, subtree root, note commitment, recovery digest and
+nullifier secret. Keep one authoritative append order and one nullifier set.
+Issuance and payment must atomically append all outputs in consensus order,
+update the frontier and spent set, and commit the receipt at the same root.
+Do not introduce a second spendable path. Require the current parent until a
+historical-root rule is approved. Old proofs need fresh witnesses, never
+fresh nullifiers for the same note. Wallets should consume authenticated
+position-independent update batches, with restart replay from a verified
+checkpoint. Direct position-specific queries can disclose the note. No
+subtree implementation, migration or historical-root exception is enabled.

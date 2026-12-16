@@ -41,7 +41,7 @@ fn genesis3_public_pair_proof() -> Result<()> {
 }
 
 #[path = "rep4_candidate_tests.rs"]
-mod rep4_candidate;
+pub(crate) mod rep4_candidate;
 
 #[cfg(feature = "genesis-pair-qualification")]
 #[test]

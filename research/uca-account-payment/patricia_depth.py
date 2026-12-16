@@ -21,9 +21,9 @@ def probabilities(leaves):
 
 if __name__ == "__main__":
     assert probabilities(1)[0] == 1
-    print("total_leaves mean_depth p50 p95 p99")
-    for count in (10**4, 10**8, 10**9, 5 * 10**9):
+    print("total_leaves mean_depth p50 p95 p99 coverage_10_percent")
+    for count in (100, 500, 1000, 2000, 10**4, 10**8, 10**9, 5 * 10**9):
         mass = probabilities(count)
         quantiles = [next(i for i in range(257) if fsum(mass[:i+1]) >= q)
                      for q in (0.5, 0.95, 0.99)]
-        print(count, round(fsum(i*p for i, p in enumerate(mass)), 3), *quantiles)
+        print(count, round(fsum(i*p for i, p in enumerate(mass)), 3), *quantiles, format(100 * fsum(mass[:11]), ".8g") if any(mass[:11]) else "below-float-resolution")

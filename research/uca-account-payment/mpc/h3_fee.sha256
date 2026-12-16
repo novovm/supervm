@@ -1,0 +1,6 @@
+b8fe4ea6151d0c24bd60d6062f3e0ba9fc0501647bc78da9ac0eaf0029b10ad9  bin/Linux-adx/rep4-ring-party.x
+dc6229f49174843adece0875dc061a7941ba24e3f7249feae7eadcf3dbc68ccb  Programs/Bytecode/h3_fee-0.bc
+00cb0715c4c9b376650e1cffea737cfce28c4a319f1a7bb3e83808d2176dc395  Programs/Bytecode/h3_fee-BitDecRing(64)(1590)_64_64-1.bc
+ddf5908cfb2ec8a0ede0b658e8aa16ad480fb1241cffa645807e8b10038f2631  Programs/Bytecode/h3_fee-BitDecRing(64)(2)_64_64-4.bc
+4ddedfa6b7d30f99fe68bb5fc6dedf3ba2e145c6931b264e4e001b1716477293  Programs/Bytecode/h3_fee-BitDecRing(64)(4)_64_64-3.bc
+10215b4ae4535efd9307092b674991e5e5d639c15bfa7a43c0ef1977e31e7d37  Programs/Schedules/h3_fee.sch

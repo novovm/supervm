@@ -42,7 +42,7 @@ fn distribute(rows: &mut [Vec<u64>; 4], input: &[u64]) {
     }
 }
 
-fn run(rows: &[Vec<u64>; 4]) -> Result<bool> {
+fn run(rows: &[Vec<u64>; 4], h3: bool) -> Result<bool> {
     let home = std::env::var("NOV_REP4_HOME")?;
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../research/uca-account-payment/mpc/uca_candidate.py");
@@ -67,15 +67,21 @@ fn run(rows: &[Vec<u64>; 4]) -> Result<bool> {
         c.arg("-B").arg(script);
         c
     };
+    cmd.arg(home);
+    if h3 {
+        cmd.arg("h3_fee");
+    }
     let mut child = cmd
-        .arg(home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
     let mut pipe = child.stdin.take().context("missing input pipe")?;
     for row in rows {
-        ensure!(row.len() == 448, "unexpected share width");
+        ensure!(
+            row.len() == if h3 { 458 } else { 448 },
+            "unexpected share width"
+        );
         for &x in row {
             write!(pipe, "{} ", x as i64)?;
         }
@@ -115,6 +121,39 @@ pub(super) fn check(
     previous: &PrivateNovOutputV1,
     old_amount: u128,
 ) -> Result<()> {
+    exercise(
+        public,
+        witness,
+        intent,
+        statement,
+        controller_sig,
+        ephemeral_sig,
+        previous,
+        old_amount,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exercise(
+    public: &PrivateNovPublicInputsV1,
+    witness: &PrivateNovPaymentWitnessV1<'_>,
+    intent: &AssetSpendIntentV3,
+    statement: &[u8; 96],
+    controller_sig: &[u8],
+    ephemeral_sig: &[u8],
+    previous: &PrivateNovOutputV1,
+    old_amount: u128,
+    policy: Option<&novovm_protocol::private_nov::PrivateNovFeePolicyV1>,
+) -> Result<()> {
+    if let Some(policy) = policy {
+        policy.check_private_witness(intent, witness)?;
+        ensure!(
+            statement[32..64]
+                == policy.digest(public.chain_id, &public.genesis, &public.effect_contract)?,
+            "wrong fee policy digest"
+        );
+    }
     ensure!(
         public.outputs.len() == 3
             && witness.produced.len() == 3
@@ -144,14 +183,19 @@ pub(super) fn check(
         "inflation",
         "wrong-input",
         "wrong-approval",
+        "policy-disagreement",
+        "fee-shift",
         "valid",
     ] {
+        if policy.is_none() && matches!(case, "policy-disagreement" | "fee-shift") {
+            continue;
+        }
         let header = Sha512::new()
             .chain_update(rand::random::<[u8; 32]>())
             .chain_update(effect)
             .finalize();
         let mut rows = Zeroizing::new(std::array::from_fn(|_| {
-            let mut v = Vec::with_capacity(448);
+            let mut v = Vec::with_capacity(458);
             v.extend(words(&header));
             v.extend_from_slice(&tail);
             v
@@ -174,6 +218,14 @@ pub(super) fn check(
             proposal.extend(limbs(amount));
         }
         match case {
+            "fee-shift" => {
+                let change = witness.produced[1].opening.amount;
+                let charge = witness.produced[2].opening.amount;
+                proposal[20..24]
+                    .copy_from_slice(&limbs(change.checked_sub(1).context("no change")?));
+                proposal[24..28]
+                    .copy_from_slice(&limbs(charge.checked_add(1).context("fee overflow")?));
+            }
             "inflation" => proposal[20] ^= 1,
             "wrong-input" => proposal[0] ^= 1,
             _ => {}
@@ -192,7 +244,17 @@ pub(super) fn check(
             rows[3][index] ^= 1;
         }
         let start = std::time::Instant::now();
-        let accepted = run(&rows)?;
+        if let Some(p) = policy {
+            for row in rows.iter_mut() {
+                row.extend([u64::from(p.rate_bps), u64::from(p.round_up)]);
+                row.extend(limbs(p.minimum));
+                row.extend(limbs(p.maximum));
+            }
+            if case == "policy-disagreement" {
+                rows[2][448] ^= 1;
+            }
+        }
+        let accepted = run(&rows, policy.is_some())?;
         ensure!(accepted == (case == "valid"), "wrong Rep4 decision");
         eprintln!(
             "isolated Rep4 height={} case={} accept={} four matching results, wall_ms={}",

@@ -1090,4 +1090,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "genesis3_tests.rs"]
-mod genesis3_tests;
+pub(crate) mod genesis3_tests;

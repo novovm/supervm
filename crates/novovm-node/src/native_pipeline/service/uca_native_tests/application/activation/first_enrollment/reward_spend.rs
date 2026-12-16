@@ -382,6 +382,8 @@ pub(super) fn review(
         },
         &signature,
     )?;
+    let rep4 = std::env::var_os("NOV_H3_REP4").is_some();
+    ensure!(!rep4 || ten, "H3 Rep4 requires verified ten-slot packet");
     if ten {
         ten::prove(
             &statement,
@@ -394,6 +396,19 @@ pub(super) fn review(
             crypto,
             &ephemeral.public_key,
             &signature,
+        )?;
+    }
+    if rep4 {
+        note_state::private_allocations::genesis3_tests::rep4_candidate::exercise(
+            &public,
+            &witness,
+            &intent,
+            &statement,
+            &authorization,
+            &signature,
+            &source.output,
+            opening.amount,
+            Some(fee),
         )?;
     }
     for (n, who, v, value) in [
