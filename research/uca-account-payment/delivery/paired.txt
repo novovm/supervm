@@ -1,0 +1,43 @@
+compare_sha256 24d40a64ef9de18e6796c93da30d85b6df56111b2041e4d03ed055d274b68e8e
+public_sha256 128482c5e3a83b22c7665f11a6901784b21f800c51bf6d45ed87c4aafd86c012
+delivery setup_us=9013834
+delivery keygen_pk_us=2079074
+delivery prove_us=17353952
+delivery prove_us=14773792
+delivery prove_us=14693188
+prove wall_ms 55906 peak_wset 2664169472 bytes 147792 sha256 6d302cb97daf2f562c8c6ffd14a784841c63db700db081cc46373d58c9d17282
+delivery setup_us=9101827
+delivery verify_us=46897
+delivery verify_us=46906
+delivery verify_us=48182
+verify wall_ms 9281 peak_wset 81457152 bytes 9 sha256 672eb8316fec83f94119a4193f9fc552513d56a147502f8be4830e017d817831
+fixed_sha256 43ea8a5f59951bb31ac69a99d7b02a4a4cedce5c4ad254e77c13418e571a23f2
+delivery setup_us=8931314
+delivery keygen_pk_us=2428378
+delivery prove_us=19107039
+delivery prove_us=16846221
+delivery prove_us=16282929
+prove wall_ms 61375 peak_wset 2665181184 bytes 147792 sha256 a89d9edeb863e4679f5ac1b9ae6ab453180173ebe25152ebbc731d0377c5f7cb
+delivery setup_us=9971205
+delivery verify_us=52875
+delivery verify_us=47602
+delivery verify_us=46274
+verify wall_ms 10172 peak_wset 81219584 bytes 9 sha256 672eb8316fec83f94119a4193f9fc552513d56a147502f8be4830e017d817831
+setup_us=8628704
+delivery keygen_pk_us=2221342
+prove_checked_us=47316477
+bench-joint wall_ms 56031 peak_wset 6564737024 bytes 137232 sha256 1d4397979d16ea7e867d3f3466782a579c1e2d69624459610872bc226e680a85
+setup_us=8767127
+joint_verify_us 58128
+joint_verify_us 57177
+joint_verify_us 49640
+joint negatives=13
+setup_us=8356327
+delivery keygen_pk_us=2064397
+prove_checked_us=33268903
+bench-parallel wall_ms 41672 peak_wset 6572785664 bytes 147792 sha256 043ecd232771f776c8f6b9ff5749a00a657835a0ae70e3693926d13ddb040354
+delivery setup_us=8685422
+delivery verify_us=47679
+delivery verify_us=46491
+delivery verify_us=47944
+verify wall_ms 8860 peak_wset 81387520 bytes 9 sha256 672eb8316fec83f94119a4193f9fc552513d56a147502f8be4830e017d817831

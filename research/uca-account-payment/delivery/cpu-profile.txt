@@ -1,0 +1,97 @@
+delivery setup_us=8574932
+delivery keygen_pk_us=2285309
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=instances circuits=1 elapsed_us=17736
+[uca-plonk] stage=advice_synthesize elapsed_us=116522
+[uca-plonk] stage=advice_batch_invert elapsed_us=4
+[uca-plonk] stage=advice_blind elapsed_us=987
+[uca-plonk] stage=advice_commit_msm elapsed_us=1078901
+[uca-plonk] stage=advice_commit_transcript elapsed_us=113
+[uca-plonk] stage=advice_inverse_fft elapsed_us=503144
+[uca-plonk] stage=advice_coset_fft elapsed_us=2035922
+[uca-plonk] stage=advice circuits=1 elapsed_us=3735717
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=3060492
+[uca-plonk] stage=permutation_detail sets=50 fractions_us=139882 prefix_blind_us=44435 commit_us=1697460 ntt_transcript_us=1085702
+[uca-plonk] stage=permutation circuits=1 elapsed_us=2977054
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=2734733
+[uca-plonk] stage=quotient_plan elapsed_us=14523 rows=131072 polynomial_columns=457 rotated_inputs=1158 operations=6614 field_products=3276 scratch_tiles=132 instruction_bytes=32
+[uca-plonk] stage=quotient_field_evaluation backend=cpu fused_vanishing=true elapsed_us=1113602
+[uca-plonk] stage=quotient_evaluation elapsed_us=1129709
+[uca-plonk] stage=quotient_inverse_fft elapsed_us=23581
+[uca-plonk] stage=quotient_split_blind elapsed_us=1285
+[uca-plonk] stage=quotient_commit_transcript elapsed_us=133544
+[uca-plonk] stage=quotient circuits=1 elapsed_us=1337377
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=545856
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=1185592
+delivery prove_us=17954968
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=instances circuits=1 elapsed_us=19996
+[uca-plonk] stage=advice_synthesize elapsed_us=127159
+[uca-plonk] stage=advice_batch_invert elapsed_us=1
+[uca-plonk] stage=advice_blind elapsed_us=896
+[uca-plonk] stage=advice_commit_msm elapsed_us=970624
+[uca-plonk] stage=advice_commit_transcript elapsed_us=125
+[uca-plonk] stage=advice_inverse_fft elapsed_us=529899
+[uca-plonk] stage=advice_coset_fft elapsed_us=2249983
+[uca-plonk] stage=advice circuits=1 elapsed_us=3878801
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=3384801
+[uca-plonk] stage=permutation_detail sets=50 fractions_us=134474 prefix_blind_us=43163 commit_us=1637626 ntt_transcript_us=1038272
+[uca-plonk] stage=permutation circuits=1 elapsed_us=2863337
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=3002318
+[uca-plonk] stage=quotient_plan elapsed_us=14753 rows=131072 polynomial_columns=457 rotated_inputs=1158 operations=6614 field_products=3276 scratch_tiles=132 instruction_bytes=32
+[uca-plonk] stage=quotient_field_evaluation backend=cpu fused_vanishing=true elapsed_us=1171533
+[uca-plonk] stage=quotient_evaluation elapsed_us=1188121
+[uca-plonk] stage=quotient_inverse_fft elapsed_us=21194
+[uca-plonk] stage=quotient_split_blind elapsed_us=1159
+[uca-plonk] stage=quotient_commit_transcript elapsed_us=109206
+[uca-plonk] stage=quotient circuits=1 elapsed_us=1360406
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=552712
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=1320092
+delivery prove_us=16469783
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=instances circuits=1 elapsed_us=20606
+[uca-plonk] stage=advice_synthesize elapsed_us=141069
+[uca-plonk] stage=advice_batch_invert elapsed_us=1
+[uca-plonk] stage=advice_blind elapsed_us=1030
+[uca-plonk] stage=advice_commit_msm elapsed_us=953633
+[uca-plonk] stage=advice_commit_transcript elapsed_us=121
+[uca-plonk] stage=advice_inverse_fft elapsed_us=524464
+[uca-plonk] stage=advice_coset_fft elapsed_us=2166960
+[uca-plonk] stage=advice circuits=1 elapsed_us=3787396
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=3141824
+[uca-plonk] stage=permutation_detail sets=50 fractions_us=135640 prefix_blind_us=43201 commit_us=1661410 ntt_transcript_us=1078790
+[uca-plonk] stage=permutation circuits=1 elapsed_us=2927932
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=2663586
+[uca-plonk] stage=quotient_plan elapsed_us=12397 rows=131072 polynomial_columns=457 rotated_inputs=1158 operations=6614 field_products=3276 scratch_tiles=132 instruction_bytes=32
+[uca-plonk] stage=quotient_field_evaluation backend=cpu fused_vanishing=true elapsed_us=1084918
+[uca-plonk] stage=quotient_evaluation elapsed_us=1098804
+[uca-plonk] stage=quotient_inverse_fft elapsed_us=18877
+[uca-plonk] stage=quotient_split_blind elapsed_us=1116
+[uca-plonk] stage=quotient_commit_transcript elapsed_us=102555
+[uca-plonk] stage=quotient circuits=1 elapsed_us=1264845
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=505876
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=1140603
+delivery prove_us=15532597
+prover_ms 58640.0
+proof_bundle_digest f2cf8264ae4a3c3bc3f241878dd313ed27e5ccb49e6ec643bcbec1f951ae12b3
+delivery setup_us=8592166
+delivery verify_us=41067
+delivery verify_us=42204
+delivery verify_us=43090
+delivery setup_us=9289624
+delivery verify_us=43596
+delivery verify_us=47208
+delivery verify_us=48725
+cold 9438.0
+delivery verify_us=46988
+delivery verify_us=48140
+delivery verify_us=49277
+hot 140.0
+delivery verify_us=48129
+delivery verify_us=48332
+delivery verify_us=47876
+repeat 141.0
+delivery verify_us=48586
+delivery verify_us=50001
+stream mutation rejected
+3 deliveries verified; 4 mutations rejected

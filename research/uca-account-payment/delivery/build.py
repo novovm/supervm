@@ -2,12 +2,22 @@
 from pathlib import Path
 import subprocess
 import hashlib
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--compare', action='store_true')
+parser.add_argument('--fixed-context', action='store_true')
+options = parser.parse_args()
+compare = options.compare
+fixed = options.fixed_context
+if fixed and not compare:
+    parser.error("fixed context is a comparison profile only")
 
 root = Path(__file__).resolve().parent
 aoem = Path("D:/WEB3_AI/AOEM")
 base = aoem / "target-c-hpke-kdf-test"
 deps = Path("D:/nov-b2-minimal-target/release/build")
-work = base / "delivery-cached"
+work = base / ("delivery-fixed" if fixed else "delivery-compare" if compare else "delivery-cached")
 work.mkdir(exist_ok=True)
 rev = "286d6ea1aa0bc528cc12a16cf20633cb17b5fba8"
 
@@ -31,7 +41,23 @@ def put(name, text):
 
 for name in ("sha256", "sha256/word_rows", "sha256/compact", "hpke_x25519",
              "hpke_kdf", "hpke_poly1305"):
-    put(name, src(name))
+    source = src(name)
+    if fixed and name == "hpke_kdf":
+        # Both extract inputs are profile constants. No witness, DH or key
+        # material contributes to these digests. Bind them in the fixed columns.
+        import hmac
+        suite = b"HPKE-v1HPKE\x00\x20\x00\x01\x00\x03"
+        info = b"novovm.nov.private-note-recovery.v1\0"
+        hashes = b"".join(hmac.digest(b"", suite + part, "sha256")
+                          for part in (b"psk_id_hash", b"info_hash" + info))
+        begin = source.index("    for (label, suffix) in [")
+        end = source.index("    let message = SUITE\n        .iter()", begin)
+        source = source[:begin] + (
+            '    if info != b"novovm.nov.private-note-recovery.v1\\0" { return Err(Error::Synthesis); }\n'
+            f'    const FIXED_HASHES: [u8; 64] = {list(hashes)};\n'
+            '    context.extend(FIXED_HASHES.map(|b| sha.fixed_byte(b)));\n'
+        ) + source[end:]
+    put(name, source)
 
 chacha = swap(src("hpke_chacha"), "let mut out = Vec::with_capacity(13);",
               r'''let claim = hash(b"NOV/payment-view/v1\0", &[&claim, blind])?;
@@ -61,6 +87,17 @@ circuit = swap(circuit, "let pk = plonk::keygen_pk(&self.0.params, self.0.vk.clo
         }).as_ref().map_err(|_| Error::Synthesis)?;""")
 circuit = swap(circuit, "            &pk,", "            pk,")
 circuit = swap(circuit, "        drop(pk);\n", "")
+if compare:
+    # Generate the joint circuit instances from precisely the single-note
+    # constructor and the same pinned PK initializer.
+    constructor = circuit[circuit.index("        let inputs = instances(public)?;"):
+                          circuit.index("        let pk = self.0.pk")]
+    key = circuit[circuit.index("        let pk = self.0.pk"):
+                  circuit.index("        let mut t = Blake2bWrite")]
+    joint = (root / "joint.rs").read_text(encoding="utf8")
+    joint = swap(joint, "        // SINGLE_CONSTRUCTOR", constructor)
+    circuit += "\n" + swap(joint, "        // PINNED_KEY", key)
+    put("compare", (root / "compare.rs").read_text(encoding="utf8"))
 put("hpke_recovery", circuit)
 
 # Keep only the shared SHA config and exact private-note preimage helpers.
@@ -76,7 +113,14 @@ type Byte=[Bit;8];
 """ + next(x for x in private.splitlines() if x.startswith("const OWNER_DOMAIN:")) + "\n"
     + private[private.index("pub(super) fn owner_reference("):private.index("/// Authenticate the payer's input note")]
     + private[private.index("pub(super) fn assign_bytes<"):private.index("pub(super) fn assign_note(")])
-put("h3_delivery", (root / "driver.rs").read_text(encoding="utf8"))
+driver = (root / "driver.rs").read_text(encoding="utf8")
+if compare:
+    driver = swap(driver, "mod hpke_chacha;", "mod compare;\nmod hpke_chacha;")
+    driver = swap(driver, "    let width = match", """    if mode.starts_with("bench-") {
+        return compare::run(&mode);
+    }
+    let width = match""")
+put("h3_delivery", driver)
 args = ["--edition=2021", "-C", "opt-level=2"]
 for lib, pin in (("halo2_proofs", "379d111dc2ec36e5"), ("hex", "97b7c0e7bd051a41"),
                  ("rand_core", "c17440cfc40d743a")):
@@ -85,7 +129,7 @@ for directory in deps.glob("*/*/out"):
     args.extend(["-L", "dependency=" + str(directory)])
 for name in ("sha2", "zeroize"):
     args.extend(["--extern", name + "=" + str(sorted((deps / name).glob("*/out/*.rlib"))[0])])
-exe = base / "h3_delivery_cached.exe"
+exe = base / ("h3_delivery_fixed.exe" if fixed else "h3_delivery_compare.exe" if compare else "h3_delivery_cached.exe")
 args.extend(["h3_delivery.rs", "-o", str(exe)])
 (work / "build.args").write_bytes("\n".join(args).encode())
 subprocess.run(["rustc", "@build.args"], cwd=work, check=True)
