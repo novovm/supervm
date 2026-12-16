@@ -54,3 +54,31 @@ The Rep4 fee program checks no encryption. Require a privacy-preserving proof
 of the same openings, current receiver authorization, nullifier secret
 commitment and encryption for every ordered output before admitting payments.
 A hash of an arbitrary ciphertext does not demonstrate decryptability.
+
+## Physical seat transport (no admission)
+
+Run actual_private_reward_spend_review with NOV_H3_REP4 and both pinned
+NOV_TEN_EXE and NOV_H3_DELIVERY verifiers. For a separate physical run set
+NOV_H3_SEAL_TLS_SHA256 to the approved SHA-256 of P0..P3 PEMs concatenated
+in order. The coordinator's private ~/nov-h3-seats/public must contain the
+four corresponding fresh lab certificates. The valid case writes one
+authenticated CMS envelope per seat in a new sealed/ directory instead of
+running the valid case locally. Negative cases still run locally. Do not
+redistribute this directory. Send only the intended envelope to each seat,
+with its digest and the common session via an authenticated control path.
+Never use production keys or production shares.
+
+Each Linux non-root seat has its own private working directory, tls/ with
+the four pinned public certificates and only its own local key, and its own
+P<i>.cms. Use a verified kit with h3_seats.py, arithmetic_lab.py, peers.txt,
+h3_fee.sha256 and the files listed there. Run python3 -B kit/h3_seats.py
+PARTY TLS_SHA256 PEERS_SHA256 0 for preflight, then replace 0 with
+UNIX_START CMS_SHA256 SESSION_HEX for a single attempt. Each input is sealed in an inherited Linux memfd just before launch.
+Burn the session on any failure. Require four matching verified echoes and
+successful exits. A failed or absent player cannot authorize any writes.
+
+The session binds fresh randomness and the coordinator's digest of the
+certified parent block and state, ten-slot packet, ordered delivery frame,
+statement and two signatures. The arithmetic checks consistency of supplied
+shares. Remote seats do not yet reconstruct certified state, validate the
+packet themselves or certify the hidden viewing grant. No receipt is issued.

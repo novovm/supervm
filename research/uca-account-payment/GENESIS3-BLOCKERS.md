@@ -1,3 +1,26 @@
+## 2026-12-16 / H3 delivery and segmented witness qualification
+
+**NO-GO.** Three private payment delivery proofs now verify independently
+against the ordered commitments and ciphertext digests in qualification.
+The holder also checks the signed viewing claims at the certified parent.
+This does not let third parties verify hidden grant membership. The blinded
+claim still needs a proof of current authority under the same parent, with
+authorization, note and nullifier bound to the same hidden witness. Keep
+production dispatch closed. The payment packet and delivery frame are
+separate. Do not infer a new signed wire format from their combined size.
+
+The segmented index exercises append, rollover, restoration and witness
+refresh on H2 and proposed H3 notes. It does not contain all H0 notes or
+authorize spending. A production design must bind the authenticated directory
+and count to the native state transition, prove hidden membership, handle
+directory growth and preserve a single global spent set. No depth is frozen.
+
+All four physical h3_fee players returned bit=1 with admission=false.
+See mpc/H3-ABCD.txt. The result covers arithmetic only. Require independent
+state, fee and controller reconstruction at every seat, verification of the
+same packet and delivery evidence, and an authenticated admission receipt.
+No H3 mutation, finality, cold replay rejection or H4 spend of change yet.
+
 ## H3 ten-slot packet and policy-aware Rep4 arithmetic
 
 **NO-GO.** The H3 qualification now runs the same H2 reward through a ten-slot

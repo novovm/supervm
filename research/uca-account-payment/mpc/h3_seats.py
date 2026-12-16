@@ -1,5 +1,6 @@
 """One-shot H3 qualification. No admission, signatures or ledger access."""
 import os
+import fcntl
 from pathlib import Path
 import ipaddress
 import subprocess
@@ -55,6 +56,25 @@ def material(folder):
     return exe
 
 
+def sealed_input(data, party, payload):
+    # Per-process backing independent of WSL /dev/shm mount lifetimes.
+    stream = os.fdopen(os.memfd_create("h3-seat", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC), "w+b")
+    try:
+        stream.write(payload)
+        stream.flush()
+        stream.seek(0)
+        fd = stream.fileno()
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW |
+                    fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+        link = data / f"Input-P{party}-0"
+        link.symlink_to(f"/proc/self/fd/{fd}")
+        require(link.read_bytes() == payload, "inaccessible seat input")
+        return stream
+    except BaseException:
+        stream.close()
+        raise
+
+
 def play(party, tls_pin, peer_pin, start, sealed_pin=None, session=None):
     os.umask(0o077)
     root = Path.cwd()
@@ -72,10 +92,25 @@ def play(party, tls_pin, peer_pin, start, sealed_pin=None, session=None):
         hosts.append(host)
     # Only P3 can share P1's relay host. Each seat has a different pinned key.
     require(len(set(hosts[:3])) == 3 and hosts[3] not in (hosts[0], hosts[2]), "relay")
-    with tempfile.TemporaryDirectory(dir="/dev/shm") as ram, tempfile.TemporaryDirectory(dir=root) as tmp:
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
         work = Path(tmp)
         exe = material(work)
+        data = work / "Player-Data"
+        data.mkdir(mode=0o700)
+        for cert in certs:
+            (data / cert.name).write_bytes(cert.read_bytes())
+        require(digest(b"".join((data/c.name).read_bytes() for c in certs)) == tls_pin, "roster changed")
+        (data / key.name).symlink_to(key)
+        subprocess.run(["openssl", "rehash", str(data)], check=True)
+        subprocess.run(["openssl", "verify", "-CApath", "Player-Data",
+                        *(str(Path("Player-Data") / cert.name) for cert in certs)],
+                       cwd=work, env={}, check=True, stdout=subprocess.DEVNULL)
+        import ssl
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_cert_chain(data / certs[party].name, data / key.name)
         if not start:
+            with sealed_input(data, party, b""):
+                pass
             print("preflight OK", party)
             return
         sealed = Path(f"P{party}.cms").read_bytes()
@@ -86,23 +121,34 @@ def play(party, tls_pin, peer_pin, start, sealed_pin=None, session=None):
         require(header(line).hex() == session, "wrong session")
         with (root / ("used-" + session)).open("x"):
             pass
-        data = Path(ram)
-        (work / "Player-Data").symlink_to(data)
-        for cert in certs:
-            (data / cert.name).write_bytes(cert.read_bytes())
-        require(digest(b"".join((data/c.name).read_bytes() for c in certs)) == tls_pin, "roster changed")
-        (data / key.name).symlink_to(key)
-        subprocess.run(["openssl", "rehash", str(data)], check=True)
-        (data / f"Input-P{party}-0").write_bytes(line + b"\n")
         (work / "peers.txt").write_bytes(peers)
-        time.sleep(max(0, start - time.time()))
+        while (remaining := start - time.time()) > 0:
+            time.sleep(min(0.1, remaining))
         require(abs(time.time() - start) <= 5, "missed window")
         begin = time.monotonic()
-        result = subprocess.run([exe, str(party), "h3_fee", "-ip", "peers.txt", "-m", "empty", "-OF", "."],
-                                cwd=work, stdin=subprocess.DEVNULL, env={}, capture_output=True, timeout=120)
+        with sealed_input(data, party, line + b"\n") as fd:
+            result = subprocess.run([exe, str(party), "h3_fee", "-ip", "peers.txt", "-m", "empty", "-v", "-OF", "."],
+                                cwd=work, stdin=subprocess.DEVNULL, env={}, capture_output=True, timeout=120, pass_fds=(fd.fileno(),))
         expected = ["joint", "1", *line.decode().split()[:16]]
         replies = [s.split() for s in result.stdout.decode().splitlines() if s.startswith("joint ")]
-        require(result.returncode == 0 and replies == [expected], "no matching valid result")
+        if result.returncode or replies != [expected]:
+            hints = [w.decode() for w in (b"socket", b"bind", b"connect", b"stream", b"tls",
+                                          b"invalid", b"authentication", b"input", b"permission")
+                     if w in result.stderr.lower()]
+            # Classify player diagnostics locally. Never export raw stderr or shares.
+            known = ("error exception failed resolve unable invalid local remote fatal address server "
+                     "client tls ssl refused broken certificate authenticated denied port name peer "
+                     "already closed connection stream truncated party timeout failure reset read write "
+                     "listen bind missing wrong handshake unexpected end lost sent received system "
+                     "opening checksum mac protocol player memory bad host file directory not found").split()
+            for msg in result.stderr.lower().splitlines()[-8:]:
+                for p in range(4):
+                    for suffix in ("key", "pem"):
+                        if f"player-data/p{p}.{suffix}".encode() in msg:
+                            print("player path", p, suffix, "readable", os.access(data / f"P{p}.{suffix}", os.R_OK))
+                print("class:", *(word for word in known if word.encode() in msg))
+            print(f"P{party} failed rc={result.returncode} replies={len(replies)} hints={hints}")
+            raise ValueError("no matching valid result")
         print(f"P{party} H3 bit=1 session={session} wall={time.monotonic()-begin:.3f}s admission=false")
         for item in result.stderr.splitlines():
             if item.startswith((b"Time = ", b"Data sent = ", b"Global data sent = ")) and len(item) < 150:
