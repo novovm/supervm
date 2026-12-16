@@ -27,7 +27,7 @@ pub(super) fn prove(
     crypto: &MldsaRuntime,
     key: &[u8],
     signature: &[u8],
-) -> Result<()> {
+) -> Result<[u8; 32]> {
     ensure!(
         path.len() <= 10
             && w.consumed.len() == 1
@@ -162,5 +162,5 @@ pub(super) fn prove(
     );
     let result = run("verify", body)?;
     println!("H3 ten public {}", std::str::from_utf8(&result)?);
-    Ok(())
+    Ok(Sha256::digest(&bytes).into())
 }

@@ -1,10 +1,15 @@
-"""Local-only transport for isolated UCA candidate shares. No receipt or signing."""
+"""Local or sealed four-seat transport for isolated UCA candidate shares. No receipt or signing."""
 import sys
 from pathlib import Path
 from run_joint_local import run
 
 
 def main():
+    if len(sys.argv) == 5 and sys.argv[2:4] == ["h3_fee", "seal"]:
+        from h3_seats import seal
+        seal(sys.stdin.read(65537).splitlines(), sys.argv[4])
+        print("sealed")
+        return
     if sys.argv[2:] not in ([], ["h3_fee"]):
         raise ValueError("unknown Rep4 profile")
     profile = "h3_fee" if sys.argv[2:] else "hidden_query_joint"

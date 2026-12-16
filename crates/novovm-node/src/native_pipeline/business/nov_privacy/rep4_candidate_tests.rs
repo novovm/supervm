@@ -42,7 +42,7 @@ fn distribute(rows: &mut [Vec<u64>; 4], input: &[u64]) {
     }
 }
 
-fn run(rows: &[Vec<u64>; 4], h3: bool) -> Result<bool> {
+fn run(rows: &[Vec<u64>; 4], h3: bool, seal: Option<String>) -> Result<Option<bool>> {
     let home = std::env::var("NOV_REP4_HOME")?;
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../research/uca-account-payment/mpc/uca_candidate.py");
@@ -71,6 +71,9 @@ fn run(rows: &[Vec<u64>; 4], h3: bool) -> Result<bool> {
     if h3 {
         cmd.arg("h3_fee");
     }
+    if let Some(pin) = &seal {
+        cmd.args(["seal", pin]);
+    }
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -91,6 +94,10 @@ fn run(rows: &[Vec<u64>; 4], h3: bool) -> Result<bool> {
     let result = child.wait_with_output()?;
     ensure!(result.status.success(), "local Rep4 runner failed");
     let text = String::from_utf8(result.stdout)?;
+    if seal.is_some() {
+        ensure!(text == "sealed\n", "seat preparation failed");
+        return Ok(None);
+    }
     let mut decisions = Vec::new();
     for line in text.lines() {
         let mut fields = line.split_whitespace();
@@ -107,7 +114,7 @@ fn run(rows: &[Vec<u64>; 4], h3: bool) -> Result<bool> {
         decisions.len() == 4 && decisions.iter().all(|v| *v == decisions[0]),
         "no unanimity"
     );
-    Ok(decisions[0])
+    Ok(Some(decisions[0]))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -131,6 +138,7 @@ pub(super) fn check(
         previous,
         old_amount,
         None,
+        None,
     )
 }
 
@@ -145,6 +153,7 @@ pub(crate) fn exercise(
     previous: &PrivateNovOutputV1,
     old_amount: u128,
     policy: Option<&novovm_protocol::private_nov::PrivateNovFeePolicyV1>,
+    pins: Option<([u8; 32], [u8; 32])>,
 ) -> Result<()> {
     if let Some(policy) = policy {
         policy.check_private_witness(intent, witness)?;
@@ -166,8 +175,19 @@ pub(crate) fn exercise(
             && statement[..32] == public.digest()?,
         "invalid Rep4 binding"
     );
-    let effect = Sha512::new()
-        .chain_update(b"NOV/isolated-payment-review/v1")
+    let scope = match pins {
+        Some((payment, delivery)) => {
+            ensure!(policy.is_some(), "missing H3 policy");
+            Sha512::new()
+                .chain_update(b"NOV/H3/qualification/v2")
+                .chain_update(public.anchor_block_hash)
+                .chain_update(public.anchor_state_root)
+                .chain_update(payment)
+                .chain_update(delivery)
+        }
+        None => Sha512::new().chain_update(b"NOV/isolated-payment-review/v1"),
+    };
+    let effect = scope
         .chain_update(statement)
         .chain_update(controller_sig)
         .chain_update(ephemeral_sig)
@@ -254,7 +274,15 @@ pub(crate) fn exercise(
                 rows[2][448] ^= 1;
             }
         }
-        let accepted = run(&rows, policy.is_some())?;
+        let seal = if pins.is_some() && case == "valid" {
+            std::env::var("NOV_H3_SEAL_TLS_SHA256").ok()
+        } else {
+            None
+        };
+        let Some(accepted) = run(&rows, policy.is_some(), seal)? else {
+            eprintln!("H3 fresh four-seat input sealed. No local valid verdict or admission.");
+            continue;
+        };
         ensure!(accepted == (case == "valid"), "wrong Rep4 decision");
         eprintln!(
             "isolated Rep4 height={} case={} accept={} four matching results, wall_ms={}",

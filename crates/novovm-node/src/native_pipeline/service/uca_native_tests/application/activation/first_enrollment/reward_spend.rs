@@ -1,4 +1,5 @@
 //! Local wallet review over a reopened H2 head. Private openings never enter RPC.
+mod delivery;
 mod ten;
 use super::{sign, MldsaKeyPair, MldsaRuntime};
 use crate::native_pipeline::{
@@ -126,33 +127,46 @@ pub(super) fn review(
         .checked_sub(amount)
         .and_then(|n| n.checked_sub(charge))
         .context("insufficient reward")?;
-    let make = |claim: &NovViewingKeyClaimV2, controller: &[u8], signature: &[u8], value: u128| {
-        let a = authority(&claim.account)?;
-        ensure!(
-            a.active
-                && a.asset == NATIVE_NOV_ASSET
-                && a.management_key_ref == spend_key_ref_v1(controller)?,
-            "inactive or wrong controller"
-        );
-        view_authority::current_view_at(tree, root, pin, claim)?;
-        novovm_wallet::prepare_private_note(
-            crypto,
-            &ExpectedNovRecipientAuthority {
-                chain_id: chain,
-                genesis: &genesis,
-                account: &claim.account,
-                active: a.active,
-                authorization_epoch: a.current_spend_epoch,
-                management_key_ref: a.management_key_ref,
-            },
-            &SignedNovViewingKey {
-                claim,
-                controller_public_key: controller,
-                signature,
-            },
-            value,
-        )
-    };
+    let delivery = std::env::var_os("NOV_H3_DELIVERY").is_some();
+    ensure!(!delivery || ten, "delivery requires payment proof");
+    let mut inputs = Zeroizing::new(Vec::with_capacity(3 * 449));
+    let mut make =
+        |claim: &NovViewingKeyClaimV2, controller: &[u8], signature: &[u8], value: u128| {
+            let a = authority(&claim.account)?;
+            ensure!(
+                a.active
+                    && a.asset == NATIVE_NOV_ASSET
+                    && a.management_key_ref == spend_key_ref_v1(controller)?,
+                "inactive or wrong controller"
+            );
+            view_authority::current_view_at(tree, root, pin, claim)?;
+            novovm_wallet::prepare_delivery_candidate(
+                crypto,
+                &ExpectedNovRecipientAuthority {
+                    chain_id: chain,
+                    genesis: &genesis,
+                    account: &claim.account,
+                    active: a.active,
+                    authorization_epoch: a.current_spend_epoch,
+                    management_key_ref: a.management_key_ref,
+                },
+                &SignedNovViewingKey {
+                    claim,
+                    controller_public_key: controller,
+                    signature,
+                },
+                value,
+                |instance, secret| {
+                    if delivery && inputs.len() < 3 * 449 {
+                        for word in instance {
+                            inputs.extend(word.to_be_bytes());
+                        }
+                        inputs.extend(secret);
+                    }
+                    Ok(())
+                },
+            )
+        };
     let mut stale = NovViewingKeyClaimV2 { ..*user };
     stale.viewing_public_key[0] ^= 1;
     assert!(view_authority::current_view_at(tree, root, pin, &stale).is_err());
@@ -384,8 +398,8 @@ pub(super) fn review(
     )?;
     let rep4 = std::env::var_os("NOV_H3_REP4").is_some();
     ensure!(!rep4 || ten, "H3 Rep4 requires verified ten-slot packet");
-    if ten {
-        ten::prove(
+    let packet_hash = if ten {
+        Some(ten::prove(
             &statement,
             &public,
             &intent,
@@ -396,8 +410,35 @@ pub(super) fn review(
             crypto,
             &ephemeral.public_key,
             &signature,
-        )?;
+        )?)
+    } else {
+        None
+    };
+    let pins = if delivery {
+        let proof_hash = delivery::verify(&inputs, &public, [&grant, user, vault], &witness)?;
+        Some((packet_hash.context("missing packet")?, proof_hash))
+    } else {
+        None
+    };
+    drop(inputs);
+    // Force two rollovers with actual H2 and candidate H3 outputs. This
+    // qualification index is not a substitute for the certified parent.
+    let layout = segmented::Layout::new(chain, genesis, 1, 8)?;
+    let mut frontier = layout.start();
+    let mut old_path = frontier.append(&packet.outputs[0])?;
+    let mut follower = layout.restore(&frontier.checkpoint(), frontier.anchor())?;
+    let mut updates = vec![packet.outputs[1]];
+    updates.extend_from_slice(&public.outputs);
+    for output in &updates {
+        frontier.append(output)?;
     }
+    follower.refresh(&source.output, &mut old_path, &updates, frontier.anchor())?;
+    layout.verify(frontier.anchor(), &source.output, &old_path)?;
+    ensure!(
+        follower.checkpoint() == frontier.checkpoint(),
+        "index mismatch"
+    );
+    eprintln!("H3 segmented candidate H2+3 refresh verified");
     if rep4 {
         note_state::private_allocations::genesis3_tests::rep4_candidate::exercise(
             &public,
@@ -409,6 +450,7 @@ pub(super) fn review(
             &source.output,
             opening.amount,
             Some(fee),
+            pins,
         )?;
     }
     for (n, who, v, value) in [

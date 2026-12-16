@@ -3,6 +3,8 @@ mod mobile;
 mod offline_k13;
 mod private_payment;
 mod private_recovery;
+#[cfg(feature = "payment-delivery-qualification")]
+pub use private_recovery::prepare_reward_note as prepare_delivery_candidate;
 pub mod enrollment_reward;
 
 pub use private_payment::{

@@ -235,10 +235,10 @@ pub fn prepare_private_note(
     })
 }
 
-/// Only for issuance. Recompute the envelope from the actual opening and
+/// Protected local issuance or payment qualification only. Recompute the envelope from the actual opening and
 /// authenticated public inputs before discarding the ephemeral seed. This is
 /// a local sender consistency check, never evidence for public admission.
-pub(crate) fn prepare_reward_note(
+pub fn prepare_reward_note(
     verifier: &MldsaRuntime,
     expected: &ExpectedNovRecipientAuthority<'_>,
     recipient: &SignedNovViewingKey<'_>,
