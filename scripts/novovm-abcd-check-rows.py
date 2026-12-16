@@ -40,11 +40,11 @@ def analyze(ids, trace, status):
         kind = row["event"]
         require(key in ids, "unexpected command")
         require(kind in ("checked", "checked_pending", "checked_receipt",
-                         "bad_signature", "pending_copy"), "unknown event")
+                         "bad_signature", "pending_copy", "finalized_hint"), "unknown event")
         events[key][kind] += 1
         sources[row["source"], kind] += 1
         groups[row["height"], row["round"], row["source"], kind] += 1
-    hist = Counter(e.total()-e["pending_copy"] for e in (events[k] for k in ids))
+    hist = Counter(e.total()-e["pending_copy"]-e["finalized_hint"] for e in (events[k] for k in ids))
     checks = sum(k*v for k, v in hist.items())
     snapshot = json.loads(status.read_bytes())
     require(checks == snapshot["rpc_authentication"]["checked_rows"], "signature row count mismatch")

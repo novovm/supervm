@@ -1209,6 +1209,24 @@ impl RpcLifecycle {
                 (self.admission.incoming_origin, &input)
             {
                 if let Some(id) = nuap_id(raw) {
+                    // A durable local receipt is terminal for this intent.
+                    // Ignore the hint, never attest the peer signature.
+                    if matches!(
+                        self.application_receipts.get(&id),
+                        Some(ApplicationCommandStatusV1::Finalized { .. })
+                    ) {
+                        #[cfg(feature = "consensus-qualification")]
+                        if self.admission.trace.enabled() {
+                            self.admission.trace.record(
+                                self.node.controller.context().height,
+                                self.node.controller.round(),
+                                self.admission.incoming_origin,
+                                Some(id),
+                                "finalized_hint",
+                            );
+                        }
+                        continue;
+                    }
                     if self.pending.get(&id).is_some_and(|p| {
                         matches!(&p.input, AdmissionInput::Application(saved) if saved == raw)
                             && p.admitted.as_ref().is_some_and(|a| {

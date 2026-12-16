@@ -367,8 +367,8 @@ impl RpcLifecycle {
             return Ok(hash);
         }
         ensure!(
-            !self.pending.values().any(|entry| matches!(entry.position,
-            PendingPosition::Application(p) if p.grant_ids().any(|grant| key.grant_ids().any(|touched| touched == grant)))),
+            !key.grant_ids()
+                .any(|grant| self.pending_grants.contains(&grant)),
             "application grant already pending"
         );
         let canonical_len = input.encoded_len()?;
@@ -382,6 +382,7 @@ impl RpcLifecycle {
             admitted.retained_metadata_bytes(),
             MAX_POOL_BYTES,
         )?;
+        self.pending_grants.extend(key.grant_ids());
         self.pending_bytes += canonical_len;
         self.pending.insert(
             hash,
@@ -429,11 +430,7 @@ impl RpcLifecycle {
             return Ok(false);
         }
         let _timing = profile::span(NuapPhase::NuapSelectionPoll);
-        let has_application = self
-            .order
-            .iter()
-            .filter_map(|h| self.pending.get(h))
-            .any(|p| matches!(p.position, PendingPosition::Application(_)));
+        let has_application = !self.pending_grants.is_empty();
         if !has_application && self.application_selection.is_none() {
             return Ok(false);
         }
@@ -535,6 +532,9 @@ impl RpcLifecycle {
                     self.gossip_rejected += 1;
                 }
             }
+            // This row completed. Do not let the native tick park while
+            // advancing a ready prefix. A pending I/O ticket returns above.
+            self.admission.made_progress = true;
             selection.hashes.pop_front();
             if selection
                 .read
@@ -587,7 +587,13 @@ impl RpcLifecycle {
     pub(super) fn remove_application_pending(&mut self, hash: Hash) {
         if let Some(entry) = self.pending.remove(&hash) {
             self.application_journal.dirty = true;
-            debug_assert!(matches!(entry.position, PendingPosition::Application(_)));
+            if let PendingPosition::Application(key) = entry.position {
+                for grant in key.grant_ids() {
+                    self.pending_grants.remove(&grant);
+                }
+            } else {
+                unreachable!("not a pending application");
+            }
             self.gossip_repair.remove(entry.gossip_missing);
             self.pending_bytes -= entry.canonical_len;
             self.pending_retention

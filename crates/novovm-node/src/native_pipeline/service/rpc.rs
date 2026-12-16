@@ -466,6 +466,8 @@ pub struct RpcLifecycle {
     selection_diagnostic: Option<SelectionDiagnostic>,
     receipts: BTreeMap<Hash, ReceiptState>,
     // Same bounded recent-receipt projection, never application authority.
+    // Derived only from retained NUAP rows, rebuilt through normal admission.
+    pending_grants: BTreeSet<Hash>,
     application_receipts: BTreeMap<Hash, ApplicationCommandStatusV1>,
     recent: VecDeque<Hash>,
     indexed_height: u64,
@@ -591,6 +593,7 @@ impl RpcLifecycle {
             selection_wait: None,
             selection_diagnostic: None,
             receipts: BTreeMap::new(),
+            pending_grants: BTreeSet::new(),
             application_receipts: BTreeMap::new(),
             recent: VecDeque::new(),
             indexed_height: 0,
