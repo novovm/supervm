@@ -137,6 +137,7 @@ impl NumberPolicy {
         selector: ApplicationGrantSelectorV1,
         view: &ApplicationGrantViewV1,
         number: &str,
+        trace: &dyn Fn(&'static str),
     ) -> Result<crate::native_pipeline::proof::uca_authority::UcaAuthorityStatementV1> {
         use crate::native_pipeline::proof::uca_authority::UcaAuthorityClaimV1;
         use novovm_protocol::uca_number::parse_identity_number;
@@ -145,6 +146,7 @@ impl NumberPolicy {
             &self.proof_directory.join(format!("{origin}.proof")),
             1024 * 1024,
         )?;
+        trace("number_proof_read");
         let authority = match verifier.as_mut() {
             Some(open) => open,
             None => verifier.insert(InstalledUcaAuthority::open(
@@ -164,7 +166,10 @@ impl NumberPolicy {
                 revision: view.revision,
             },
         };
-        Ok(authority.verify_origin(&review, origin, &proof)?.authority)
+        trace("number_verifier_ready");
+        let verified = authority.verify_origin(&review, origin, &proof)?;
+        trace("number_proof_verified");
+        Ok(verified.authority)
     }
 }
 
@@ -356,12 +361,13 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         );
     }
     #[cfg(feature = "iroh-transport")]
-    let mut verifier = None;
-    #[cfg(feature = "iroh-transport")]
     let background_follow = local_state.as_ref().is_some_and(|state| state.background_follow);
     #[cfg(feature = "iroh-transport")]
     ensure!(!background_follow || signed_query_validator.is_none(),
         "background follow conflicts with a required live validator");
+    #[cfg(feature = "iroh-transport")]
+    let warm_path = local_state.as_ref().filter(|_| background_follow && number_policy.is_some())
+        .map(|state| state.state_dir.join(format!("asas-last-proof-{expected_sha256}.json")));
     #[cfg(feature = "iroh-transport")]
     let local_authority = local_state.map(|state| {
         ensure!(runtime.is_some() && state.profile.is_absolute() && state.state_dir.is_absolute(),
@@ -403,6 +409,43 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
     };
     writeln!(output, "{hello}")?;
     output.flush()?;
+    // Overlap the pinned SDK load with listener startup. A warm verifier
+    // carries no grant. On transient failure retry normally at first use.
+    #[cfg(feature = "iroh-transport")]
+    let mut verifier = number_policy.as_ref().and_then(|policy| {
+        timing(timing_until, 0, "number_verifier_open");
+        let loaded = InstalledUcaAuthority::open(&policy.profile, &policy.profile_sha256).ok();
+        timing(timing_until, 0, if loaded.is_some() { "number_verifier_loaded" } else { "number_verifier_retry" });
+        loaded
+    });
+    // A hint only supplies the last lookup key. Never persist a grant or a
+    // verification result. Normal requests always re-read the current head.
+    #[cfg(feature = "iroh-transport")]
+    let mut last_hint = None;
+    #[cfg(feature = "iroh-transport")]
+    if let (Some(path), Some(local), Some(policy), Some(_)) =
+        (&warm_path, &local_authority, &number_policy, &verifier)
+    {
+        let trace = |stage| timing(timing_until, 0, stage);
+        let result = (|| -> Result<_> {
+            let hint: (ApplicationGrantSelectorV1, String) =
+                serde_json::from_slice(&read_bounded(path, 4096)?)?;
+            let (selector, number) = &hint;
+            ensure!(selector.chain_id == config.chain_id && selector.genesis == config.genesis,
+                "warmup domain mismatch");
+            novovm_protocol::uca_number::parse_identity_number(number)?;
+            let view = local.borrow_mut().read_current_device_grant(selector.clone())?;
+            ensure!(view.permits_device_at_observed_height(selector, view.revision),
+                "no current device grant for warmup");
+            let proof = policy.verify(&mut verifier, selector.clone(), &view, number, &trace)?;
+            ensure!(proof.height == view.height && proof.state_root == view.state_root
+                && local.borrow().authenticated_grant_block_hash() == Some(proof.block_hash),
+                "warmup head changed");
+            Ok(hint)
+        })();
+        last_hint = result.ok();
+        trace(if last_hint.is_some() { "proof_warmed" } else { "proof_cold" });
+    }
     let mut input = std::io::stdin().lock();
     let mut previous = None;
     let mut observed = None;
@@ -544,7 +587,7 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                     "current V8 device grant unavailable"
                 );
                 let selector = request.selector.clone();
-                let proof = policy.verify(&mut verifier, request.selector, &view, number)?;
+                let proof = policy.verify(&mut verifier, request.selector.clone(), &view, number, &trace)?;
                 if background_follow {
                     let local = local_authority.as_ref().context("missing followed authority")?;
                     let mut local = local.borrow_mut();
@@ -598,6 +641,24 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         })();
         let reply = match result {
             Ok(view) => {
+                #[cfg(feature = "iroh-transport")]
+                if let (Some(path), Some(number)) = (&warm_path, request.uca_number.as_ref()) {
+                    let hint = (request.selector.clone(), number.clone());
+                    if last_hint.as_ref() != Some(&hint) {
+                        let saved = (|| -> Result<()> {
+                            let mut tmp = tempfile::NamedTempFile::new_in(
+                                path.parent().context("missing hint directory")?)?;
+                            serde_json::to_writer(tmp.as_file_mut(), &hint)?;
+                            tmp.persist(path)?;
+                            Ok(())
+                        })();
+                        if saved.is_ok() {
+                            last_hint = Some(hint);
+                        } else {
+                            trace("proof_hint_unavailable");
+                        }
+                    }
+                }
                 trace("success");
                 json!({"id":request.id,"result":view})
             }

@@ -19,6 +19,12 @@ C Acode 0.6.193-dev 使用 67b293c1，Y 沿用原 ASAS。备用连接订阅期�
 - NOVONET 负责动态会话反向候选和签名中继合并。Y 的 AsasReturnHints 保存当前与上一公网 IPv6，resume_return_paths 复用原套接字短时探测。NVRPATH1 不能证明对端身份。请在 listen_clients_with_io / connect_clients 原路径核对动态会话是否能复用 enable_configured_route_learning_v1，保留认证定位、抗重放、当前 UCA 设备授权及撤销校验。ASAS 不新增第二套寻址或打洞协议。
 - 首次 observed_current_grant 到 success 在第二轮为 1688 ms，跨越 authority.rs 的号码证明和最新终局复读。UCA 侧请分开计时，避免缓存授权结论。当前没有双端同时陌生地址自动回切的验收证据。
 
+## 2026-12-16 · ASAS 授权预热实网复核
+
+- Y 已启用编号证明预热。只记录上次成功查询的选择器和号码，按原有配置摘要隔离。首次无提示或提示无效时沿原请求正常验证。预热不签发凭证。每次请求仍读取设备授权、核对终局、号码映射、撤销及持钥条件。仅复用 SDK 内部相同证明摘要与声明对应的验真结果。
+- Y 实际运行验证器 SHA256 011ac447d17be9f3fe6051f668c917e9bdff522b84c59129419f9b27a8fb4e42。保留双端缓存，已知公网 IPv6 往返切换，预热耗时 2029 / 1941 ms，与网络准备重叠。首次请求验权 46 / 44 ms，号码证明各 7 ms。C 客户端启动至认证地址落盘 3443 / 4039 ms。Y 路由停止至首次能力返回 11054 / 12107 ms，含服务重启，首次能力处理 1974 / 2801 ms。历史任务九条、活动零。
+- C 留存 D:/Temp/udp-proof-report.json、udp-C-proof1/2.json、udp-Y-proof1/2.json。Y 服务 diagnostics/udp-proof1/2.json。此轮未证明双方同时换陌生地址的中继回切，未调整 NOVONET 编码及目录接口。仅有目录确认无法判定签名内容包含备用地址。
+
 ## 并行工作区
 
 | 会话 | 负责范围 | 先做什么 | 交付给另一端 |
