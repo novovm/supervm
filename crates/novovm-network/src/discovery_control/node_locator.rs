@@ -285,6 +285,24 @@ fn encode_locator(
     compact_wire(record, magic, endpoint.uri.as_bytes(), purpose.max_body())
 }
 
+// V4 encodes the endpoint list verbatim. Budget it before signing so a
+// long IPv6 address plus relay metadata cannot suppress both routes.
+pub(super) fn fit_application_routes(
+    routes: &mut Vec<RelayEndpointV1>,
+    uca: bool,
+) -> Result<()> {
+    if routes.len() == 2 && routes[0].transport == RelayTransportV1::IrohRendezvousV1
+        && routes[1].transport == RelayTransportV1::Udp
+    {
+        let budget = if uca { super::MAX_PUBLIC_READ_BODY } else { super::MAX_BODY };
+        let size = HEADER + serde_json::to_vec(routes)?.len() + MLDSA65_SIGNATURE_BYTES;
+        if size > budget {
+            routes.remove(0);
+        }
+    }
+    Ok(())
+}
+
 fn compact_wire(
     record: &PeerSignedRelayRecordV1,
     magic: &[u8; 8],
@@ -472,6 +490,12 @@ mod tests {
             max_connections: 17,
             max_bytes_per_minute: 67108864,
         };
+        let mut pair = vec![carrier.endpoint()?, native.endpoint()?];
+        fit_application_routes(&mut pair, false)?;
+        assert_eq!(pair.len(), 2);
+        pair[0].uri.push_str(&"x".repeat(super::super::MAX_BODY));
+        fit_application_routes(&mut pair, false)?;
+        assert_eq!(pair, vec![native.endpoint()?]);
         for endpoints in [
             vec![native.endpoint()?],
             vec![carrier.endpoint()?, native.endpoint()?],

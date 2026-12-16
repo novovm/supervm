@@ -482,7 +482,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             addr,
             // Start directory lookup sooner on a silent cached address.
             // A challenged handshake retains its full lifetime below.
-            Duration::from_millis(1200),
+            Duration::from_millis(600),
         )
         .await
         {
@@ -552,7 +552,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         let probe_budget = Duration::from_secs(10);
                         let probe_deadline = tokio::time::Instant::now() + probe_budget;
                         let lookup = async {
-                            let first = discovery.lookup(scope, &identity, &config.server_key).await;
+                            let first = discovery.lookup_service(scope, &identity, &config.server_key, retry_addr.is_some()).await;
                             if first.is_ok() || retry_addr.is_none() || tokio::time::Instant::now() >= probe_deadline {
                                 return first;
                             }

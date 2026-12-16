@@ -390,7 +390,7 @@ impl NativeLocatorDiscoveryV1 {
         scope: &IrohScopeV1,
         identity: &TransportIdentity,
         seed: &NativeLocatorSeedV1,
-        target: Option<&[u8]>,
+        target: Option<(&[u8], bool)>,
         publication: Option<&PeerSignedRelayRecordV1>,
         observers: Option<&ListenerObservers>,
         address: Option<ProofPositionV2>,
@@ -506,10 +506,16 @@ impl NativeLocatorDiscoveryV1 {
             }
             return Ok(None);
         }
-        let found = if let Some(key) = target {
-            client
-                .get_node_locator_v1(key)
-                .await?
+        let found = if let Some((key, recovering)) = target {
+            let sent = tokio::time::Instant::now();
+            let mut reply = client.get_node_locator_v1(key).await?;
+            // A listener may still be publishing after a move. Reuse this
+            // authenticated stream on MISSING only, inside the original deadline.
+            if recovering && reply.is_none() {
+                tokio::time::sleep(sent.elapsed()).await;
+                reply = client.get_node_locator_v1(key).await?;
+            }
+            reply
                 .map(|record| {
                     decode_node_locator_v1(
                         &record.ciphertext,
@@ -537,7 +543,18 @@ impl NativeLocatorDiscoveryV1 {
         identity: &TransportIdentity,
         target: &[u8],
     ) -> Result<PeerSignedRelayRecordV1> {
-        self.lookup_matching(scope, identity, target, |record| {
+        self.lookup_service(scope, identity, target, false).await
+    }
+
+    /// Only recovery after a silent peer may retry a missing publication.
+    pub async fn lookup_service(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        target: &[u8],
+        recovering: bool,
+    ) -> Result<PeerSignedRelayRecordV1> {
+        self.lookup_matching(scope, identity, target, recovering, |record| {
             self.validate_service_routes(record).map(|()| true)
         })
         .await
@@ -551,7 +568,7 @@ impl NativeLocatorDiscoveryV1 {
         target: &[u8],
     ) -> Result<SocketAddr> {
         let record = self
-            .lookup_matching(scope, identity, target, |record| {
+            .lookup_matching(scope, identity, target, false, |record| {
                 Ok(
                     super::native_chain_query_address(record)
                         .is_ok_and(|address| address.is_some()),
@@ -580,7 +597,7 @@ impl NativeLocatorDiscoveryV1 {
             .map(|seed| {
                 tokio::time::timeout(
                     Duration::from_secs(8),
-                    self.exchange(scope, identity, seed, Some(target), None, None, None),
+                    self.exchange(scope, identity, seed, Some((target, false)), None, None, None),
                 )
             })
             .collect::<FuturesUnordered<_>>();
@@ -601,6 +618,7 @@ impl NativeLocatorDiscoveryV1 {
         scope: &IrohScopeV1,
         identity: &TransportIdentity,
         target: &[u8],
+        recovering: bool,
         accepts: impl Fn(&PeerSignedRelayRecordV1) -> Result<bool>,
     ) -> Result<PeerSignedRelayRecordV1> {
         self.validate()?;
@@ -612,7 +630,7 @@ impl NativeLocatorDiscoveryV1 {
         let mut readers = self.seeds.iter().map(|seed| {
             tokio::time::timeout(
                 Duration::from_secs(8),
-                self.exchange(scope, identity, seed, Some(target), None, None, None),
+                self.exchange(scope, identity, seed, Some((target, recovering)), None, None, None),
             )
         }).collect::<FuturesUnordered<_>>();
         while let Some(reply) = readers.next().await {
@@ -736,7 +754,7 @@ impl NativeLocatorDiscoveryV1 {
             let current = scope.service_address()?;
             let now = now_ms()?;
             let native_lease = native.borrow_and_update().clone();
-            let (routes, expires) = self.publication_routes(
+            let (mut routes, expires) = self.publication_routes(
                 IrohServiceEndpointV1 {
                     instance,
                     address: current.clone(),
@@ -744,6 +762,12 @@ impl NativeLocatorDiscoveryV1 {
                 native_lease,
                 now,
             )?;
+            let count = routes.len();
+            super::node_locator::fit_application_routes(&mut routes, address.is_some())?;
+            if routes.len() != count {
+                crate::native_application::timing::record("locator",
+                    format_args!("publish generation={now} native-only=wire-budget"));
+            }
             if !routes.is_empty() {
                 sequence = now.max(
                     sequence
@@ -768,7 +792,18 @@ impl NativeLocatorDiscoveryV1 {
                     .await
                     {
                         Ok(Ok(_)) => "acknowledged",
-                        Ok(Err(_)) => "failed",
+                        Ok(Err(ref error)) => {
+                            let cause = match error.to_string().as_str() {
+                                "native locator exceeds original discovery budget" => "wire-budget",
+                                "canonical application locator routes required" => "route-format",
+                                "bounded application locator lease required" => "lease",
+                                "discovery receipt differs" => "receipt",
+                                _ => observer_cause(error),
+                            };
+                            crate::native_application::timing::record("locator",
+                                format_args!("publish seed={} sequence={sequence} cause={cause}", index + 1));
+                            "failed"
+                        },
                         Err(_) => "timed_out",
                     };
                     crate::native_application::timing::record(
