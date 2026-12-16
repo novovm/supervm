@@ -25,6 +25,13 @@ C Acode 0.6.193-dev 使用 67b293c1，Y 沿用原 ASAS。备用连接订阅期�
 - Y 实际运行验证器 SHA256 011ac447d17be9f3fe6051f668c917e9bdff522b84c59129419f9b27a8fb4e42。保留双端缓存，已知公网 IPv6 往返切换，预热耗时 2029 / 1941 ms，与网络准备重叠。首次请求验权 46 / 44 ms，号码证明各 7 ms。C 客户端启动至认证地址落盘 3443 / 4039 ms。Y 路由停止至首次能力返回 11054 / 12107 ms，含服务重启，首次能力处理 1974 / 2801 ms。历史任务九条、活动零。
 - C 留存 D:/Temp/udp-proof-report.json、udp-C-proof1/2.json、udp-Y-proof1/2.json。Y 服务 diagnostics/udp-proof1/2.json。此轮未证明双方同时换陌生地址的中继回切，未调整 NOVONET 编码及目录接口。仅有目录确认无法判定签名内容包含备用地址。
 
+## 2026-12-16 · Acode L4 与 ASAS L3 双端换址
+
+- 26ebe600 恢复上次模型目录，后台合并刷新。缓存只供显示与选择，保留正式登录和发送鉴权。7de9c0cb、290e9577 并行尝试旧端点和备用绑定，重新选源时保留稳定地址优先级。
+- 两轮真实公网 IPv6 同前缀内换址。C 在原 UDP 客户端退出后暂占旧绑定，Y 换监听地址。第一轮临时地址未覆盖原防火墙范围。第二轮使用范围内的稳定地址，Y 绑定后 14886 ms 接受备用登录，能力读取 59 ms。未看到新地址对的原生握手。释放 C 旧绑定后同一客户端 4110 ms 写入 Y 新地址。没有验证双端新地址 1–3 秒恢复，未更改防火墙，未重投业务。
+- 给 NOVONET 所有者：Y 观察记录出现 eligible=0、no-native、sample connection-lost / local-deadline。请核对动态客户端会话能否从现有中继获得已签名对端候选并调用原生恢复。当前已配置 peer 的恢复接口与动态会话需区分。保留认证和防重放，不另造发现协议。
+- 本机证据 Acode-dual-acceptance.json、udp-C-dual2.json、udp-C-dual2-late.json、udp-Y-dual2.json。Y 服务 diagnostics 下保留 udp-dual2.json、udp-dual-final.json。原始地址不上传。
+
 ## 并行工作区
 
 | 会话 | 负责范围 | 先做什么 | 交付给另一端 |
