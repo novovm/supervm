@@ -45,7 +45,7 @@ fn resident_idle_offline_proposer_r100000() -> Result<()> {
 }
 
 fn first_after_idle(round: u64, offline: bool) -> Result<()> {
-    run_case(round, offline, false, false, false)
+    run_case(round, offline, false, false, false, false)
 }
 
 // Retain the original leader-only body retrieval regression. This separate
@@ -53,19 +53,25 @@ fn first_after_idle(round: u64, offline: bool) -> Result<()> {
 #[test]
 #[ignore = "real AOEM; leader-only body fetch component"]
 fn resident_idle_leader_only_body_fetch() -> Result<()> {
-    run_case(444, false, true, false, false)
+    run_case(444, false, true, false, false, false)
 }
 
 #[test]
 #[ignore = "real AOEM; two unavailable voters, late successor"]
 fn resident_idle_partition_restores_quorum() -> Result<()> {
-    run_case(444, true, false, true, false)
+    run_case(444, true, false, true, false, false)
 }
 
 #[test]
 #[ignore = "real AOEM; failed proposer and late next proposer"]
 fn resident_idle_two_failed_rounds() -> Result<()> {
-    run_case(444, true, false, false, true)
+    run_case(444, true, false, false, true, false)
+}
+
+#[test]
+#[ignore = "real AOEM, four stores, rebuild ingress after durable NUAP admission"]
+fn resident_nuap_ingress_reopen() -> Result<()> {
+    run_case(0, false, false, false, false, true)
 }
 
 fn run_case(
@@ -74,6 +80,7 @@ fn run_case(
     leader_only: bool,
     partition: bool,
     delayed: bool,
+    reopen_ingress: bool,
 ) -> Result<()> {
     use super::grants::{config, inputs};
     use novovm_consensus::round_bft::crypto::ConsensusSigner;
@@ -318,6 +325,7 @@ fn run_case(
                 context,
                 set.clone(),
                 component_transport_key(i),
+                paths[i].to_path_buf(),
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -337,6 +345,30 @@ fn run_case(
         DeferredRpcReply::Ready(reply) => anyhow::bail!("admission failed: {reply}"),
     };
     let mut accepted = false;
+    if reopen_ingress {
+        // No peer polls, RPC retry or manual proposal. Drop all admission
+        // state while retaining the real controller, socket and AOEM owner.
+        loop {
+            ensure!(sent.elapsed() < gate, "admission deadline");
+            let ingress = &mut owners[sender];
+            ingress.poll(Instant::now())?;
+            if let Some(reply) = DeferredRpcHandler::poll(ingress, token) {
+                ensure!(reply["result"]["tx_hash"] == hex(&command));
+                ensure!(reply["result"]["admission_durable"] == true);
+                break;
+            }
+        }
+        let node = owners.remove(sender).node;
+        let mut fresh = crate::native_pipeline::service::rpc::RpcLifecycle::new(node, 8)?;
+        ensure!(fresh.status()["nuap_recovery_queued"] == 1);
+        while fresh.status()["nuap_recovery_active"] == true {
+            ensure!(sent.elapsed() < gate, "recovery deadline");
+            fresh.poll(Instant::now())?;
+        }
+        ensure!(fresh.status()["pending"] == 1);
+        owners.insert(sender, fresh);
+        accepted = true;
+    }
     let mut switched = [None; 4];
     let mut stages = [None; 4];
     loop {

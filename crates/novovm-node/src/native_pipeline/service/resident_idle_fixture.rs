@@ -8,12 +8,13 @@ pub(crate) fn lifecycle(
     template: BatchContext,
     validators: Arc<ValidatorSet>,
     identity: TransportIdentity,
+    database: std::path::PathBuf,
 ) -> Result<rpc::RpcLifecycle> {
     #[cfg(not(feature = "iroh-transport"))]
     let _ = identity;
     rpc::RpcLifecycle::new(
         ResidentNode {
-            application_store: None,
+            application_store: Some(database),
             profile: config::ORIGINAL_PROFILE.into(),
             v14_node_startup: None,
             v14_device_authority: None,
