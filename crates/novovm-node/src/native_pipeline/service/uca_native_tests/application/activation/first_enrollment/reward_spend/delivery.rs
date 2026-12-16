@@ -12,29 +12,11 @@ pub(super) fn verify(
     public: &PrivateNovPublicInputsV1,
     claims: [&NovViewingKeyClaimV2; 3],
     w: &PrivateNovPaymentWitnessV1<'_>,
-) -> Result<[u8; 32]> {
-    let exe = std::env::var("NOV_H3_DELIVERY")?;
-    ensure!(
-        format!("{:X}", Sha256::digest(std::fs::read(&exe)?))
-            == std::env::var("NOV_H3_DELIVERY_SHA256")?,
-        "untrusted delivery binary"
-    );
+) -> Result<Vec<u8>> {
     ensure!(
         inputs.len() == 3 * 449 && public.outputs.len() == 3 && w.produced.len() == 3,
         "wrong delivery shape"
     );
-    let invoke = |mode: &str, bytes: &[u8]| -> Result<_> {
-        let mut child = Command::new(&exe)
-            .arg(mode)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let written = child.stdin.take().context("missing pipe")?.write_all(bytes);
-        let result = child.wait_with_output()?;
-        written?;
-        ensure!(result.status.success(), "delivery {mode} failed");
-        Ok(result.stdout)
-    };
     let start = Instant::now();
     let frame = invoke("prove", inputs)?;
     ensure!(
@@ -93,5 +75,50 @@ pub(super) fn verify(
         "H3 delivery public verify_ms={} ordered=3",
         now.elapsed().as_millis()
     );
-    Ok(Sha256::digest(&frame).into())
+    Ok(frame)
+}
+
+fn invoke(mode: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    let exe = std::env::var("NOV_H3_DELIVERY")?;
+    ensure!(
+        format!("{:X}", Sha256::digest(std::fs::read(&exe)?))
+            == std::env::var("NOV_H3_DELIVERY_SHA256")?,
+        "untrusted delivery binary"
+    );
+    let mut child = Command::new(&exe)
+        .arg(mode)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let written = child.stdin.take().context("missing pipe")?.write_all(bytes);
+    let result = child.wait_with_output()?;
+    written?;
+    ensure!(result.status.success(), "delivery {mode} failed");
+    Ok(result.stdout)
+}
+
+// The blinded grant still requires an independent hidden authorization proof.
+pub(super) fn check_order(p: &PrivateNovPublicInputsV1, frame: &[u8]) -> Result<()> {
+    ensure!(
+        frame.len() == 3 * 49264 && p.outputs.len() == 3,
+        "delivery width"
+    );
+    for (output, row) in p.outputs.iter().zip(frame.chunks_exact(49264)) {
+        ensure!(
+            row[..16] == u128::from(p.chain_id).to_be_bytes()
+                && row[16..48] == p.genesis
+                && row[80..112] == output.note_commitment
+                && row[112..144] == output.recovery_ciphertext_digest,
+            "delivery scope/order"
+        );
+    }
+    Ok(())
+}
+pub(super) fn verify_public(p: &PrivateNovPublicInputsV1, frame: &[u8]) -> Result<()> {
+    check_order(p, frame)?;
+    ensure!(
+        invoke("verify", frame)? == b"verified\n",
+        "delivery verdict"
+    );
+    Ok(())
 }

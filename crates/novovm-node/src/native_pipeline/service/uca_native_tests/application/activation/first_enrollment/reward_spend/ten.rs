@@ -27,7 +27,7 @@ pub(super) fn prove(
     crypto: &MldsaRuntime,
     key: &[u8],
     signature: &[u8],
-) -> Result<[u8; 32]> {
+) -> Result<Vec<u8>> {
     ensure!(
         path.len() <= 10
             && w.consumed.len() == 1
@@ -38,43 +38,8 @@ pub(super) fn prove(
         "ten-slot shape"
     );
     fee.check_private_witness(i, w)?;
-    let exe = std::env::var("NOV_TEN_EXE")?;
-    ensure!(
-        format!("{:X}", Sha256::digest(std::fs::read(&exe)?)) == std::env::var("NOV_TEN_SHA256")?,
-        "untrusted bridge"
-    );
-    let params = std::fs::read(std::env::var("NOV_TEN_PARAMS")?)?;
-    ensure!(
-        format!("{:X}", Sha256::digest(&params))
-            == "76EBE6B75B5281CB1DCC2EB04888968573758672B521522F62ABEDF6366BB876",
-        "unexpected parameters"
-    );
-    let mut h = b"AONK1310".to_vec();
-    h.extend(1u64.to_le_bytes());
-    h.extend(statement);
-    h.extend(private_nov_k13::public_bytes(public)?);
-    h.extend(fee.vault);
-    h.extend(fee.rate_bps.to_be_bytes());
-    h.push(u8::from(fee.round_up));
-    h.extend(fee.minimum.to_be_bytes());
-    h.extend(fee.maximum.to_be_bytes());
-    ensure!(h.len() == 547, "bad public frame");
-    let run = |mode: &str, data: &[u8]| -> Result<Vec<u8>> {
-        let mut child = Command::new(&exe)
-            .arg(mode)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let mut pipe = child.stdin.take().context("stdin")?;
-        pipe.write_all(&u32::try_from(params.len())?.to_le_bytes())?;
-        pipe.write_all(&params)?;
-        pipe.write_all(&h)?;
-        pipe.write_all(data)?;
-        drop(pipe);
-        let result = child.wait_with_output()?;
-        ensure!(result.status.success(), "AOEM ten {mode} failed");
-        Ok(result.stdout)
-    };
+    let h = header(statement, public, fee)?;
+    let run = |mode: &str, data: &[u8]| bridge(&h, mode, data);
     let proof = {
         let mut b = Zeroizing::new(Vec::with_capacity(2048));
         b.extend(&i.payer);
@@ -162,5 +127,80 @@ pub(super) fn prove(
     );
     let result = run("verify", body)?;
     println!("H3 ten public {}", std::str::from_utf8(&result)?);
-    Ok(Sha256::digest(&bytes).into())
+    Ok(bytes)
+}
+
+fn header(
+    statement: &[u8; 96],
+    public: &PrivateNovPublicInputsV1,
+    fee: &PrivateNovFeePolicyV1,
+) -> Result<Vec<u8>> {
+    let mut h = b"AONK1310".to_vec();
+    h.extend(1u64.to_le_bytes());
+    h.extend(statement);
+    h.extend(private_nov_k13::public_bytes(public)?);
+    h.extend(fee.vault);
+    h.extend(fee.rate_bps.to_be_bytes());
+    h.push(u8::from(fee.round_up));
+    h.extend(fee.minimum.to_be_bytes());
+    h.extend(fee.maximum.to_be_bytes());
+    ensure!(h.len() == 547, "bad public frame");
+    Ok(h)
+}
+
+fn bridge(h: &[u8], mode: &str, data: &[u8]) -> Result<Vec<u8>> {
+    let exe = std::env::var("NOV_TEN_EXE")?;
+    ensure!(
+        format!("{:X}", Sha256::digest(std::fs::read(&exe)?)) == std::env::var("NOV_TEN_SHA256")?,
+        "untrusted bridge"
+    );
+    let params = std::fs::read(std::env::var("NOV_TEN_PARAMS")?)?;
+    ensure!(
+        format!("{:X}", Sha256::digest(&params))
+            == "76EBE6B75B5281CB1DCC2EB04888968573758672B521522F62ABEDF6366BB876",
+        "unexpected parameters"
+    );
+    let mut child = Command::new(&exe)
+        .arg(mode)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut pipe = child.stdin.take().context("stdin")?;
+    pipe.write_all(&u32::try_from(params.len())?.to_le_bytes())?;
+    pipe.write_all(&params)?;
+    pipe.write_all(&h)?;
+    pipe.write_all(data)?;
+    drop(pipe);
+    let result = child.wait_with_output()?;
+    ensure!(result.status.success(), "AOEM ten {mode} failed");
+    Ok(result.stdout)
+}
+
+pub(super) fn verify_packet(
+    tx: &PrivateNovTransactionV1<'_>,
+    fee: &PrivateNovFeePolicyV1,
+    crypto: &MldsaRuntime,
+) -> Result<()> {
+    use novovm_protocol::uca_spend::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
+    let payload = tx
+        .proof
+        .strip_prefix(b"NVK13A10")
+        .context("wrong ten-slot suite")?;
+    let (pk, rest) = payload
+        .split_at_checked(MLDSA65_PUBLIC_KEY_BYTES)
+        .context("short key")?;
+    let (sig, proof) = rest
+        .split_at_checked(MLDSA65_SIGNATURE_BYTES)
+        .context("short signature")?;
+    ensure!(proof.len() == 29408, "wrong ten-slot proof size");
+    let p = &tx.public;
+    let fee_hash = fee.digest(p.chain_id, &p.genesis, &p.effect_contract)?;
+    let statement = private_nov_k13::statement(p, &fee_hash, pk)?;
+    crypto.verify(pk, &statement, CONTEXT, sig)?;
+    let result = bridge(&header(&statement, p, fee)?, "verify", proof)?;
+    ensure!(
+        result.starts_with(b"verified_us="),
+        "no ten-slot verification result"
+    );
+    Ok(())
 }

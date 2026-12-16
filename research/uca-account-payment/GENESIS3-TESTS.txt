@@ -1298,3 +1298,19 @@ cargo test --locked --offline -p novovm-node --lib --features iroh-transport,gen
   D/P2 28.5543 / 45.057  2.61961  ~149
   B/P3 28.5440 / 44.815  1.73979  ~149
   Global 12.1322 MB. Single cold sample over restricted forwarding via C. No NOVONET transport claim, no per-seat independent packet verification or physical negative cases, no asset writes.
+
+2026-12-17 Windows CPU / four local Existing stores / admission=false
+- novovm-node --lib --features iroh-transport,genesis-pair-qualification -- --include-ignored --nocapture actual_private_reward_spend_review
+  Pins as H3-TEN.md and cached delivery bridge cd3aab2b (delivery/README.md). No Rep4 in this run.
+  PASS 1 / 251.17 s. Log SHA256 8061BC539D06E90266D57BEDCD4D70B6D3EC1CB600BAB24DB3A5FB3F4F070498.
+  H2 reopened 4/4, replay denied, reward and fee recovered. H3 depth 7, controllers 6/8.
+  49 = 1 + 47.999 + 0.001 NOV proposed. Ten-slot prove 2119266 us, proof 29408 B, verify 17982 us, negative=9.
+  Wire 35476 B SHA256 1760302DE1B27827CE18328F9C5CBA96A1FE3CE61352156E1F93E6D3046E5A26.
+  Separate ordered delivery 147792 B SHA256 99203EE186A9E850F8287DEFE707DE2189DE2C857DFDD2E0B1D81D4271B16BFC.
+  Three proofs including setup 63634 ms, separate public verify 8819 ms. Single sample.
+  Reopened validators 0/1/2/3 each checked parent, fee, signature, ten, delivery. Wrong parent block,
+  reordered frame and changed fee rejected. H0+H2 staged directory roots matched, corrupt checkpoint
+  rejected. Certified heads unchanged. No physical seats, H3 writes, consensus receipt or H4.
+- Same binary --include-ignored archived_reward_guard_requires_exact_read_only_access ::nov_privacy::note_state:: ::execution::plan::tests:: nov_transfer_batch::body_tests::private_ plan_budget_boundaries_match_canonical_constructor_without_relaxation private_sponsor_and_voucher_require_matching_uca_payment historical_uca_proof actual_uca_startup_three_pins economic_genesis_authenticates --skip genesis3_local_rep4_two_payments
+  PASS 52, 0 failed, 57.18 s. Log SHA256 086739FB45093D99A99DE2A89761E604C17A35BE495E39BB26DCEE0E5FA3A17B.
+- WSL Rep4 SIMD and independent negative lanes see mpc/h3_batch.md. h3_phase_test.py PASS on six verbose lines.

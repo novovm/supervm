@@ -41,7 +41,7 @@ pub(super) fn review(
     founder_key: &(Vec<u8>, Zeroizing<Vec<u8>>),
     founder_view: &NovNoteViewingKeyV1,
     treasury_view: &NovNoteViewingKeyV1,
-) -> Result<()> {
+) -> Result<Option<PublicReview>> {
     let packet = packet::decode(raw)?;
     ensure!(
         packet.economic_pin == pin && packet.recovery_proofs.is_some(),
@@ -398,7 +398,7 @@ pub(super) fn review(
     )?;
     let rep4 = std::env::var_os("NOV_H3_REP4").is_some();
     ensure!(!rep4 || ten, "H3 Rep4 requires verified ten-slot packet");
-    let packet_hash = if ten {
+    let wire = if ten {
         Some(ten::prove(
             &statement,
             &public,
@@ -414,9 +414,12 @@ pub(super) fn review(
     } else {
         None
     };
-    let pins = if delivery {
-        let proof_hash = delivery::verify(&inputs, &public, [&grant, user, vault], &witness)?;
-        Some((packet_hash.context("missing packet")?, proof_hash))
+    let bundle = if delivery {
+        let frame = delivery::verify(&inputs, &public, [&grant, user, vault], &witness)?;
+        Some(PublicReview {
+            wire: wire.context("missing packet")?,
+            frame,
+        })
     } else {
         None
     };
@@ -450,7 +453,7 @@ pub(super) fn review(
             &source.output,
             opening.amount,
             Some(fee),
-            pins,
+            bundle.as_ref().map(PublicReview::pins),
         )?;
     }
     for (n, who, v, value) in [
@@ -472,5 +475,164 @@ pub(super) fn review(
         "H3 local signed review: payment={} change={} fee={} atoms. No admission or writes.",
         amount, change, charge
     );
-    Ok(())
+    Ok(bundle)
+}
+
+/// Only public bytes cross the wallet/validator boundary.
+pub(super) struct PublicReview {
+    wire: Vec<u8>,
+    frame: Vec<u8>,
+}
+impl PublicReview {
+    fn pins(&self) -> ([u8; 32], [u8; 32]) {
+        use sha2::{Digest, Sha256};
+        (
+            Sha256::digest(&self.wire).into(),
+            Sha256::digest(&self.frame).into(),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_at(
+        &self,
+        crypto: &MldsaRuntime,
+        policy: &DirectNovFeePolicy,
+        treasury: &AccountId,
+        tree: &dyn StateNodeReader,
+        root: [u8; 32],
+        block: [u8; 32],
+        mut ctx: crate::native_pipeline::execution::plan::BatchContext,
+    ) -> Result<([u8; 32], [u8; 32])> {
+        let rules = note_state::PrivateNovPaymentRules::new(
+            policy,
+            treasury,
+            NovPaymentVerificationGeometry {
+                payer_bytes: 32,
+                recipient_bytes: 32,
+                input_path_depths: &[10],
+                outputs: 3,
+                controller_depths: [256; 2],
+            },
+        )?;
+        ctx.business_program = note_state::payment_program_id();
+        ctx.receipt_codec = note_state::payment_receipt_codec();
+        ctx.effect_contract = rules.effect_contract();
+        ctx.parent_height = 2;
+        ctx.parent_state_root = root;
+        ctx.parent_block_hash = block;
+        ctx.height = 3;
+        let tx = PrivateNovTransactionV1::decode(&self.wire, usize::from(u16::MAX))?;
+        let p = &tx.public;
+        note_state::check_private_nov_batch_parent(tree, &ctx, &[p], 4)?;
+        delivery::check_order(p, &self.frame)?;
+        let mut swapped = self.frame.clone();
+        swapped[..2 * 49264].rotate_left(49264);
+        ensure!(
+            delivery::check_order(p, &swapped).is_err(),
+            "accepted swapped frame"
+        );
+        let mut wrong = ctx;
+        wrong.parent_block_hash[0] ^= 1;
+        ensure!(
+            note_state::check_private_nov_batch_parent(tree, &wrong, &[p], 4).is_err(),
+            "wrong block"
+        );
+        let fee = rules.verifier_fee_policy();
+        let bad_fee = PrivateNovFeePolicyV1 {
+            rate_bps: fee.rate_bps ^ 1,
+            ..*fee
+        };
+        ensure!(
+            ten::verify_packet(&tx, &bad_fee, crypto).is_err(),
+            "accepted changed fee"
+        );
+        ten::verify_packet(&tx, fee, crypto)?;
+        delivery::verify_public(p, &self.frame)?;
+        Ok(self.pins())
+    }
+}
+
+// Reconstruct only the complete, known H0 through H2 qualification history.
+// No index leaf is published. A production anchor must enter the same
+// transition as issuance and cannot be inserted into an existing signed root.
+pub(super) fn preview_directory(
+    tree: &dyn StateNodeReader,
+    root: [u8; 32],
+    chain: u64,
+    genesis: [u8; 32],
+    ordered: [PrivateNovOutputV1; 4],
+) -> Result<[u8; 32]> {
+    use crate::native_pipeline::state::tree::{
+        read_state_membership_v1, stage_state_update, NodeHash, StagedStateUpdate, StateChange,
+    };
+    use sha2::{Digest, Sha256};
+    struct Overlay<'a>(&'a dyn StateNodeReader, &'a StagedStateUpdate);
+    impl StateNodeReader for Overlay<'_> {
+        fn read_node(&self, hash: &NodeHash) -> Result<Option<Vec<u8>>> {
+            match self.1.nodes().get(hash) {
+                Some(node) => Ok(Some(node.clone())),
+                None => self.0.read_node(hash),
+            }
+        }
+    }
+    let layout = segmented::Layout::new(chain, genesis, 1, 8)?;
+    let mut index = layout.start();
+    let mut seen = std::collections::BTreeSet::new();
+    for expected in ordered {
+        ensure!(
+            seen.insert(expected.note_commitment),
+            "duplicate indexed issuance"
+        );
+        let issued = note_state::private_economy::read_issued_recovery_v1(
+            tree,
+            root,
+            chain,
+            genesis,
+            expected.note_commitment,
+        )?;
+        ensure!(
+            issued.output == expected,
+            "different authenticated issuance"
+        );
+        index.append(&issued.output)?;
+    }
+    let key = Sha256::new()
+        .chain_update(b"NOV/H2/directory-preview/v1")
+        .chain_update(chain.to_be_bytes())
+        .chain_update(genesis)
+        .finalize()
+        .to_vec();
+    ensure!(
+        read_state_value(tree, root, &key)?.is_none(),
+        "existing preview"
+    );
+    let anchor = index.anchor();
+    let update = stage_state_update(
+        tree,
+        root,
+        &[StateChange::Put {
+            key: key.clone(),
+            value: anchor.to_vec(),
+        }],
+    )?;
+    let overlay = Overlay(tree, &update);
+    let saved: [u8; 32] = read_state_value(&overlay, update.root(), &key)?
+        .context("missing index")?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("wrong anchor length"))?;
+    read_state_membership_v1(&overlay, update.root(), &key, &saved)?.context("index path")?;
+    ensure!(
+        layout.restore(&index.checkpoint(), saved)?.anchor() == anchor,
+        "bad index"
+    );
+    let mut corrupt = index.checkpoint();
+    *corrupt.last_mut().context("empty index")? ^= 1;
+    ensure!(
+        layout.restore(&corrupt, saved).is_err(),
+        "accepted corrupt index"
+    );
+    ensure!(
+        read_state_value(tree, root, &key)?.is_none(),
+        "changed certified tree"
+    );
+    Ok(update.root())
 }

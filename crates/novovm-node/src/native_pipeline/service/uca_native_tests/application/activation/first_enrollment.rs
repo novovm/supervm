@@ -340,6 +340,7 @@ pub(in super::super::super) fn run_founder(
         _offline_dir.path(),
         economic_pin,
         &treasury_grant,
+        [notes[0].output, notes[1].output],
         &views[1],
         flow,
         receiving.record.account,
@@ -368,6 +369,7 @@ fn run_first_paid_enrollment(
     enrollment_state: &std::path::Path,
     economic_pin: [u8; 32],
     treasury_grant: &TreasuryGrant,
+    genesis_outputs: [novovm_protocol::private_nov::PrivateNovOutputV1; 2],
     treasury_view: &novovm_wallet::NovNoteViewingKeyV1,
     flow: FixtureFlow,
     founder: novovm_protocol::native_query::AccountId,
@@ -828,7 +830,27 @@ fn run_first_paid_enrollment(
             &wallet_key, &user_view, &device, founder, founder_key, founder_view, treasury_view,
         );
         assert_eq!(heads(nodes, clients, 2, 0)?, paid_heads);
-        return result;
+        if let Some(bundle) = result? {
+            let mut expected = None;
+            for (i, head) in paid_heads.iter().enumerate() {
+                let local = authority_proof::read_certified_state(
+                    &mut nodes[i..=i], head.state_root, Instant::now() + TIMEOUT,
+                )?;
+                let directory = reward_spend::preview_directory(
+                    &local, head.state_root, context.chain_id, context.genesis_config_commitment,
+                    [genesis_outputs[0], genesis_outputs[1], reward_note.output, fee_note.output],
+                )?;
+                let pins = (directory, bundle.verify_at(crypto, &configs[i].genesis.policy, &treasury,
+                    &local, head.state_root, head.block_hash, nodes[i].node.template)?);
+                if let Some(previous) = expected.replace(pins) {
+                    ensure!(previous == pins, "inconsistent H3 review");
+                }
+                println!("H3 reopened validator={i} directory+parent+fee+signature+ten+delivery verified admission=false");
+            }
+            ensure!(paid_heads.len() == 4, "expected four cold stores");
+            assert_eq!(heads(nodes, clients, 2, 0)?, paid_heads);
+        }
+        return Ok(());
     }
     if flow == FixtureFlow::RewardFinality {
         return Ok(());

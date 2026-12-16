@@ -1,3 +1,27 @@
+## 2026-12-17 / H3 cold parent review and batch fees
+
+**NO-GO.** The four local stores and the prior physical Rep4 run are
+different runs with different inputs. Do not combine them into approval.
+The new validator review takes public bytes only. It checks unspent keys,
+fee policy from local configuration, signature, ten-slot proof and ordered
+delivery evidence at the certified H2 parent. The directory preview stages
+all four issued outputs from H0 and H2 against that parent. No signed block
+contains this preview. Its tiny layout forces rollover for this check only.
+
+Before H3 writes, require independently authenticated policy and private
+authorization at each MPC seat, bound to the same note, parent, nullifier,
+packet and ordered delivery claims. Bind both evidence frames to a canonical
+signed transaction and authenticated admission receipt. The existing blinded
+view claims alone do not establish current grant membership. Integrate the
+directory transition into issuance and spending with hidden membership,
+directory expansion and a single global spent set. Require actual H3 finality,
+cold replay rejection and H4 spend of change before reporting circulation.
+
+See delivery/README.md and mpc/h3_batch.md. The cached verifier and loopback
+SIMD results are qualification only. The updated physical launcher reports
+numeric phase counters when available. It does not attribute setup to TLS,
+routing or process startup separately. No new physical latency claim.
+
 ## 2026-12-16 / H3 delivery and segmented witness qualification
 
 **NO-GO.** Three private payment delivery proofs now verify independently
