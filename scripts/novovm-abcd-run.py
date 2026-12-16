@@ -93,6 +93,8 @@ def execute(args):
                NOVOVM_NATIVE_EXECUTION_START="existing",
                NOVOVM_NATIVE_EXECUTION_RUN_MS=str(args.run_ms),
                NOVOVM_NATIVE_EXECUTION_PIPELINE_PROGRESS_REPORT_PATH=str(progress))
+    if args.profile_stages:
+        env["NOVOVM_PROFILE_STAGES"] = "1"
     subprocess.run([node], env=env, check=True)
 
 
@@ -107,4 +109,6 @@ if __name__ == "__main__":
     p.add_argument("--root", required=True, help="independently reviewed initial state root")
     p.add_argument("--run-ms", type=int)
     p.add_argument("--progress", type=Path)
+    p.add_argument("--profile-stages", action="store_true",
+                   help="enable existing bounded stage profiling for this run only")
     execute(p.parse_args())

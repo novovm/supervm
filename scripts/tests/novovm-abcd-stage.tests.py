@@ -57,6 +57,28 @@ class StageFaults(unittest.TestCase):
         self.assertFalse((self.root/'timing.json').exists())
 
     @patch('subprocess.run')
+    def test_handoff_is_one_shot_even_if_unconfirmed(self, call):
+        self.a.handoff = True
+        call.return_value = subprocess.CompletedProcess([], 1, b'', b'interrupted')
+        with self.assertRaisesRegex(ValueError, 'unknown delivery'):
+            stage(self.a)
+        with self.assertRaisesRegex(ValueError, 'previous attempt'):
+            stage(self.a)
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(call.call_args.args[0][1], '--submit')
+        self.assertFalse((self.root/'timing.json').exists())
+
+    @patch('subprocess.run')
+    def test_handoff_stops_at_transport(self, call):
+        self.a.handoff = True
+        delivery = dict(kind='transport_delivery_only', rows=2)
+        call.return_value = subprocess.CompletedProcess([], 0, json.dumps(delivery).encode(), b'')
+        stage(self.a)
+        self.assertEqual(call.call_count, 1)
+        self.assertTrue((self.root/'stage.attempt').exists())
+        self.assertFalse((self.root/'timing.json').exists())
+
+    @patch('subprocess.run')
     def test_index_does_not_override_command(self, call):
         rows = self.a.index.read_text().splitlines()
         changed = json.loads(rows[0])

@@ -109,6 +109,13 @@ def run(a):
     delivery = call('submit', a.client, a.client_pin)
     delivered = time.monotonic_ns()
     confirmed = delivery.get('kind') == 'transport_delivery_only' and delivery.get('rows') == len(rows)
+    if getattr(a, "handoff", False):
+        # Offline peers deliberately prevent quorum. Do not infer acceptance
+        # from delivery. The driver must check the synced journal separately.
+        print(json.dumps(dict(transport_confirmed=confirmed, finality="unknown",
+                              submitted_rows=len(rows), timed_score=False)))
+        require(confirmed, 'unknown delivery, keep original attempt')
+        return
     while time.monotonic_ns()-start < a.observe_seconds*1_000_000_000:
         try:
             j = json.loads(a.progress.read_bytes())
@@ -143,7 +150,10 @@ if __name__ == '__main__':
         p.add_argument(name, type=Path)
         p.add_argument(name+'_pin')
     p.add_argument('--observe-seconds', type=int, default=45, help='drain budget, pass gate always <45s')
-    p.add_argument('--reconcile', action='store_true', help='only verify the saved attempt, never submit')
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--handoff', action='store_true',
+                      help='exit after one delivery for restart testing, no TPS or finality claim')
+    mode.add_argument('--reconcile', action='store_true', help='only verify the saved attempt, never submit')
     p.add_argument('--online-order', action='store_true', help='requires authorized finalized body reads')
     p.add_argument('progress', type=Path)
     run(p.parse_args())
