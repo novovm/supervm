@@ -729,7 +729,7 @@ test native_pipeline::business::nov_transfer_batch::uca_effects_tests::actual_ml
 test native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_proportional_controller_fee_cpu_integer_and_replay ... FAILED
 test native_pipeline::business::nov_transfer_batch::uca_effects_tests::controller_tests::actual_mldsa_controller_cpu_integer_atomic_effect_equivalence ... FAILED
 
-2026-12-15 4a930270 · isolated UCA node qualification
+2026-12-15 4a930270 路 isolated UCA node qualification
 cargo test --locked --offline -p novovm-node --lib --features iroh-transport,genesis-pair-qualification --no-run
 NOV_H0_TEST_DLL and SHA256, NOV_PRIVATE_BATCH_EVIDENCE as in 2098f544. ML-DSA DLL as in UCA-INTEGRATION-20261215.md.
 --include-ignored: 3 startup + 21 nov_privacy::note_state + 4 private transfer plan tests. Joint rerun counts once.
@@ -1229,3 +1229,18 @@ wallet_bound_recovery_real_ipa passed at k15. Same clamped scalar for both ladde
 daily-rust.ps1 test novovm-protocol: 135 passed, 0 failed, including recovery_matches_aoem_wallet_bound_recovery_real_ipa (instance encoding, no proof verification in protocol crate).
 novovm-node same qualification features and filters as 7138004f above: 50 passed, 0 failed, 1976 filtered, 58.17 s. Real NVRWD001 pair proof 27968 B, 5.8747749 s / 2.0617209 s. Wrong count, swapped outputs, changed treasury view rejected. Treasury view A/B candidate recovery retained.
 Separate actual_economic_founder_first_block_and_receiving_proof with registration diagnostic FAILED 0/1, exit 101, 28.89 s. H1 NVECON03 verified. H2 53578 B delivered. Prepare verified pair and signatures. Execute rebuilt two HPKE instances from authenticated supply. RetryVerification before publication. No packaged HPKE verifier or recovery proofs in this request. H2 finality, archive replay, committed cold recovery and duplicate prevention not accepted.
+
+2026-12-16 SUPERVM 0cc7c7a4 / AOEM cbe1efca and 286d6ea1. Windows qualification only.
+- RecoveryIpa: cached Halo2 rustc harness wallet_bound_recovery_real_ipa 1/1, 49120 B, 28.8479772 s including proving key generation and self-check, 45.0828 ms separate verification, child verifier reconstructed public vector. Not a phone or end-to-end measurement.
+- Wallet SDK: daily-rust.ps1 test novovm-wallet, 2 unit and 2 integration passed, 3 ignored. The replayed HPKE KEM keypair must match the actual encapsulated key. Wrong seed cannot invoke the prover. Sender buffers use Zeroizing. This is not a whole-process memory wipe guarantee.
+- daily-rust.ps1 test novovm-protocol: 136/136; includes NUIR07/NUIR08 bounds and public input agreement. Node filters ::execution::plan::tests:: ::nov_privacy::note_state:: without ignored tests, skip genesis3_local_rep4_two_payments: 40 passed, 3 ignored. Includes exact reward leaf pair enforcement.
+- Node cargo test --locked --offline -p novovm-node --lib --features iroh-transport,genesis-pair-qualification -- --include-ignored --nocapture actual_economic_founder_first_block_and_receiving_proof
+  NOVOVM_TEST_REGISTRATION_DIAGNOSTIC=1. NOV_RECOVERY_TEST_DLL pinned SHA256 C9C9DAD5A983CB1C7192F8C9B2531FA09037035C75156D1070C7BAF96898815F (cached rustc bridge). NOV_H0_TEST_DLL original SHA256 0FC4DE9929D0BC1FE23F7F3A3403CF8D568A277E90A73C337C8A66404622FD67. Native ML-DSA and separate suite pins as before. No production activation.
+  Actual 151818 B signed H2 carrier, NVRWD001 plus 2 x 49120 B. Both wallet-generated recovery proofs verified after decode. Cross-slot substitution and bit flip rejected. H1 finalized. Bootstrap denied ordinary admission. Prepare checked the reward proof and both signatures; Execute authenticated supply and both recovery proofs.
+  Failed attempts (seconds include H1 and proof creation): 103.26 s missing write plan, 86.89 s unused UCA page deletion rejected, then 141.12 s verified=true but no registration finality before deadline, 91.44 s registration status unavailable. No timeout changes.
+
+2026-12-16 H2 archive and cold recovery. Shared Windows main, native test build with iroh-transport,genesis-pair-qualification.
+- Superseding pair.dll SHA256 5C9D7C10315CEF9E8F88C2B6D154FF016EF3FAD2831B08430F0D1742D2302C53 with public VK reuse. Same recovery DLL pin as above. No proof decision cache. No runtime loaded into a live node.
+- At 73.83 s the archive projection of a reward plan failed on the old ledger absence read. The archive decoder now requires exactly one read-only system guard in canonical reward declarations and lets BatchPlan rederive it. The caller ban on legacy access and the state absence check remain in force.
+- actual_economic_founder_first_block_and_receiving_proof: FAILED 127.82 s. H1/H2 reached four matching heads, all four Existing stores reopened, stale reward refused at the next parent, both notes recovered. Bootstrap refused three unauthorized asset inputs. H3 voucher funding publication timed out (client 0). No voucher settlement or H3 success inferred.
+- New focused test uses the same fixture through both H2 note recoveries. Original longer test still attempts H3 and later steps. Busy/Unavailable status reads only retry within the existing deadline. No submission retry.
