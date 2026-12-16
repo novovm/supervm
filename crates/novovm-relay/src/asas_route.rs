@@ -163,14 +163,24 @@ impl RouteDriverV1 {
             },
         )
     }
-    pub async fn with_uca(
-        worker: Worker,
-        peers: BTreeMap<String, String>,
-        config: &novovm_asas_plugin::UcaAuthorityConfigV1,
+    /// Start the two pinned subprocesses together. Neither route nor handler is
+    /// available until both the worker health check and authority hello succeed.
+    pub async fn start(
+        config: &novovm_asas_plugin::Config,
         identity: novovm_network::product_overlay::TransportIdentity,
     ) -> Result<(Self, NativeApplicationRouteV1)> {
-        let gate = auth::LoginGate::start(config, identity).await?;
-        let (mut driver, route) = Self::new(worker, peers);
+        config.validate()?;
+        let Some(authority) = &config.uca_authority else {
+            return Ok(Self::new(Worker::start(config).await?, config.network_peers.clone()));
+        };
+        // Worker::start checks the entry digest before its first await.
+        // Both child handles kill on drop if the other initialization fails.
+        let (worker, gate) = tokio::try_join!(
+            biased;
+            Worker::start(config),
+            auth::LoginGate::start(authority, identity),
+        )?;
+        let (mut driver, route) = Self::new(worker, config.network_peers.clone());
         driver.login = Some(gate);
         Ok((driver, route))
     }

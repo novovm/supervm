@@ -346,11 +346,12 @@ impl NativeLocatorDiscoveryV1 {
         seed: &NativeLocatorSeedV1,
         sequence: Option<u64>,
     ) -> Result<(CarrierStreamV1<'scope>, BoundSecureChannelV1, [u8; 32])> {
+        let index = self.seeds.iter().position(|s| std::ptr::eq(s, seed)).map_or(0, |i| i + 1);
         let phase = |stage| {
             if let Some(sequence) = sequence {
                 crate::native_application::timing::record(
                     "locator",
-                    format_args!("publish sequence={sequence} phase={stage}"),
+                    format_args!("publish sequence={sequence} phase={stage} seed={index}"),
                 );
             }
         };
@@ -360,7 +361,7 @@ impl NativeLocatorDiscoveryV1 {
                 if let Some(sequence) = sequence {
                     crate::native_application::timing::record(
                         "locator",
-                        format_args!("publish sequence={sequence} dial={progress:?}"),
+                        format_args!("publish sequence={sequence} dial={progress:?} seed={index}"),
                     );
                 }
             })
@@ -395,6 +396,7 @@ impl NativeLocatorDiscoveryV1 {
         observers: Option<&ListenerObservers>,
         address: Option<ProofPositionV2>,
     ) -> Result<Option<PeerSignedRelayRecordV1>> {
+        let seed_index = self.seeds.iter().position(|s| std::ptr::eq(s, seed)).map_or(0, |i| i + 1);
         let opened = tokio::time::Instant::now();
         let (mut stream, channel, instance) = self
             .open_directory(
@@ -409,7 +411,7 @@ impl NativeLocatorDiscoveryV1 {
         if let Some(record) = publication {
             crate::native_application::timing::record(
                 "locator",
-                format_args!("publish sequence={} phase=put", record.sequence),
+                format_args!("publish sequence={} phase=put seed={seed_index}", record.sequence),
             );
             if let Some(address) = address {
                 let ttl = record.expires_at_ms.saturating_sub(now_ms()?).min(30_000);
@@ -434,6 +436,10 @@ impl NativeLocatorDiscoveryV1 {
                     )
                     .await?;
             }
+            crate::native_application::timing::record(
+                "locator",
+                format_args!("publish sequence={} phase=put_ack seed={seed_index}", record.sequence),
+            );
         }
         // Optional NODE_GET on the already authenticated publication stream.
         // No new dial, timer loop or external source of transport keys. A
@@ -747,13 +753,14 @@ impl NativeLocatorDiscoveryV1 {
         self.validate()?;
         let instance = rand::random();
         let mut sequence = 0u64;
-        while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        'publish: while !stop.load(std::sync::atomic::Ordering::Acquire) {
             if let Some(pool) = &observers {
                 pool.refresh_grants().await;
             }
             let current = scope.service_address()?;
             let now = now_ms()?;
             let native_lease = native.borrow_and_update().clone();
+            let advertised = native_lease.clone();
             let (mut routes, expires) = self.publication_routes(
                 IrohServiceEndpointV1 {
                     instance,
@@ -812,7 +819,21 @@ impl NativeLocatorDiscoveryV1 {
                     );
                     }
                 }).collect::<FuturesUnordered<_>>();
-                while writes.next().await.is_some() {}
+                // A new UDP mapping invalidates the old publication even when
+                // a seed is still sampling observers. Lease-only renewals must
+                // not starve an in-flight write.
+                while !writes.is_empty() {
+                    tokio::select! {
+                        _ = writes.next() => {}
+                        changed = native.changed() => {
+                            changed?;
+                            let next = native.borrow_and_update().clone();
+                            if next.as_ref().map(|n| &n.0) != advertised.as_ref().map(|n| &n.0) {
+                                continue 'publish;
+                            }
+                        }
+                    }
+                }
             }
             tokio::select! {
                 changed = scope.service_address_changed(&current) => { changed?; },

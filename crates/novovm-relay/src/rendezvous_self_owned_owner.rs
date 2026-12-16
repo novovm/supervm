@@ -995,44 +995,24 @@ impl Owner {
         let start = async {
             let plugin: novovm_asas_plugin::Config =
                 serde_json::from_slice(&read_bounded(&path, 64 * 1024)?)?;
-            let worker = novovm_asas_plugin::Worker::start(&plugin).await?;
-            Ok::<_, anyhow::Error>((worker, plugin.network_peers, plugin.uca_authority))
+            novovm_network::native_application::timing::record("locator", format_args!("startup=workers"));
+            let route = novovm_relay::asas_route::RouteDriverV1::start(&plugin, self.key.clone()).await?;
+            Ok::<_, anyhow::Error>((route, plugin.network_peers, plugin.uca_authority))
         }
         .await;
-        let (worker, peers, authority) = match start {
+        let ((mut driver, route), allowed, authority) = match start {
             Ok(value) => value,
             Err(_) => {
-                // Application failure cannot take down unrelated L3 mailbox,
-                // node identity, or transport services.
+                // An ASAS failure must not stop unrelated mailbox services.
                 let _ = status("failed_closed");
                 return self.run_inner(stop).await;
             }
         };
-        // Application diagnostics are not node authority. A failed ASAS
-        // snapshot must not stop the unrelated transport/mailbox owner.
+        novovm_network::native_application::timing::record("locator", format_args!("startup=workers_ready"));
         let _ = status("local_worker_ready");
-        let remote = !peers.is_empty() && self.policy.native_listener.is_some();
+        let remote = !allowed.is_empty() && self.policy.native_listener.is_some();
         let remember = remote && authority.is_some()
             && self.policy.native_listener.as_ref().is_some_and(|cfg| cfg.listen.is_ipv6());
-        let allowed = peers.clone();
-        let route = if let Some(authority) = authority {
-            novovm_relay::asas_route::RouteDriverV1::with_uca(
-                worker,
-                peers,
-                &authority,
-                self.key.clone(),
-            )
-            .await
-        } else {
-            Ok(novovm_relay::asas_route::RouteDriverV1::new(worker, peers))
-        };
-        let (mut driver, route) = match route {
-            Ok(route) => route,
-            Err(_) => {
-                let _ = status("failed_closed");
-                return self.run_inner(stop).await;
-            }
-        };
         let mut resume = Vec::new();
         if remember {
             let path = self.policy.config.root.join("asas-udp-hints.sealed");
@@ -1285,6 +1265,7 @@ impl Owner {
             });
             let selected = match with_application {
                 Some(Ok(mut listener)) => {
+                    novovm_network::native_application::timing::record("locator", format_args!("startup=udp_bound"));
                     if settings.return_paths.is_empty() {
                         listener.resume_return_paths(resume)?;
                     } else {
