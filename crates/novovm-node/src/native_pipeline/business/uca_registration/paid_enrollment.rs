@@ -321,4 +321,6 @@ impl PaidEnrollment {
 }
 
 mod reward_capture;
+#[cfg(all(test, feature="genesis-pair-qualification"))]
+pub(crate) use reward_capture::reward_writes;
 pub(crate) use reward_capture::reward_access;

@@ -225,7 +225,9 @@ impl OriginPlan {
                         anyhow::bail!("no active public reward proof suite");
                         #[cfg(all(test, feature = "genesis-pair-qualification"))]
                         {
+                            ensure!(raws.len()==1, "first reward requires a single atomic registration");
                             access.extend(paid_enrollment::reward_access(packet)?);
+                            access.extend(paid_enrollment::reward_writes(packet,&verified.binding,proof.intent_digest())?);
                             Some(verified)
                         }
                     } else {
@@ -653,9 +655,19 @@ impl OriginInput {
                             "inconsistent recovery domains or duplicate reward commitment"
                         );
                         #[cfg(all(test, feature = "genesis-pair-qualification"))]
-                        println!("H2 Execute rebuilt both HPKE instances from authenticated supply");
+                        {
+                            let proofs = packet.recovery_proofs.context("missing H2 recovery proofs")?;
+                            let verifier = aoem_bindings::genesis_pair::RecoveryQualification::load()?;
+                            for (public, proof) in instances.iter().zip(proofs) {
+                                ensure!(verifier.verify(public, proof)?, "invalid recovery proof");
+                            }
+                            println!("H2 Execute verified both HPKE proofs against authenticated supply");
+                            changes.extend(payment.stage_first_reward(&packet,proof.intent_digest(),*request_hash,
+                                |key|Ok(self.input.read(key)?.map(|v|v.to_vec())))?);
+                        }
+                        #[cfg(not(all(test, feature="genesis-pair-qualification")))]
                         anyhow::bail!(
-                            "reward parent and authorizations verified; public HPKE proof required"
+                            "reward write plan not authorized"
                         );
                     }
                     changes.extend(stage_new_identity(

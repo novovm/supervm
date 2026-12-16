@@ -7,24 +7,30 @@ use crate::uca_spend::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
 // Route through the existing registration carrier. This version does not
 // activate a new economic contract or modify NUIR06 signing bytes.
 const TAG: &[u8; 6] = b"NUIR\x07\x41";
+const RECOVERY_TAG: &[u8; 6] = b"NUIR\x08\x41";
+pub const RECOVERY_PROOF_BYTES: usize = 49_120;
+const RECOVERY_PAIR: usize = 2 * RECOVERY_PROOF_BYTES;
 const PROOF: usize = 27968;
 const SLOT: usize = 32 + 16 + 32 + 32 + 137;
 const HEADER: usize = 8 + 8 + 32 + 32 + 12 + 8 + 32 + 1 + 16;
 const FRAME: usize = HEADER + 2 * SLOT + 32 + 4 + PROOF;
 const CLAIM: usize = 8 + 32 + 32 + MLDSA65_SIGNATURE_BYTES;
 const PREFIX: usize = FRAME + 2 * CLAIM + MLDSA65_PUBLIC_KEY_BYTES + 32;
-pub const MAX_PACKET: usize = TAG.len() + PREFIX + super::super::MAX_ECONOMIC_ENROLLMENT_BYTES;
+const MAX_V7: usize = TAG.len() + PREFIX + super::super::MAX_ECONOMIC_ENROLLMENT_BYTES;
+pub const MAX_PACKET: usize = MAX_V7 + RECOVERY_PAIR;
 
 pub fn is_packet(raw: &[u8]) -> bool {
-    raw.starts_with(TAG)
+    raw.starts_with(TAG) || raw.starts_with(RECOVERY_TAG)
 }
 
 pub fn is_economic_wire(raw: &[u8]) -> bool {
     super::super::is_economic_enrollment(raw) || is_packet(raw)
 }
 pub fn bounded_wire(raw: &[u8]) -> bool {
-    if is_packet(raw) {
-        raw.len() > TAG.len() + PREFIX && raw.len() <= MAX_PACKET
+    if raw.starts_with(RECOVERY_TAG) {
+        raw.len() > RECOVERY_TAG.len() + PREFIX + RECOVERY_PAIR && raw.len() <= MAX_PACKET
+    } else if raw.starts_with(TAG) {
+        raw.len() > TAG.len() + PREFIX && raw.len() <= MAX_V7
     } else {
         super::super::is_economic_enrollment(raw)
             && raw.len() <= super::super::MAX_ECONOMIC_ENROLLMENT_BYTES
@@ -43,6 +49,9 @@ pub struct Packet<'a> {
     pub controller: &'a [u8],
     pub outputs: [PrivateNovOutputV1; 2],
     pub ciphertexts: [&'a [u8]; 2],
+    /// Ordered applicant and treasury proofs. None denotes qualification-only
+    /// NUIR07 and must never satisfy a delivery-proof requirement.
+    pub recovery_proofs: Option<[&'a [u8]; 2]>,
     pub context: RewardContext,
 }
 
@@ -83,11 +92,38 @@ pub fn encode(
     Ok(bytes)
 }
 
+/// Upgrade an exact NUIR07 envelope without re-signing its request or
+/// changing its reward statement. The recipient order is applicant, treasury.
+/// Proof content must be verified by the executor against recovery_instances.
+pub fn encode_with_recovery(packet: &[u8], proofs: [&[u8]; 2]) -> Result<Vec<u8>, Error> {
+    if !packet.starts_with(TAG) || proofs.iter().any(|p| p.len() != RECOVERY_PROOF_BYTES) {
+        return Err(Error);
+    }
+    let decoded = decode(packet)?;
+    let mut bytes = Vec::with_capacity(packet.len() + RECOVERY_PAIR);
+    bytes.extend_from_slice(RECOVERY_TAG);
+    bytes.extend_from_slice(&packet[TAG.len()..TAG.len() + PREFIX]);
+    for proof in proofs {
+        bytes.extend_from_slice(proof);
+    }
+    bytes.extend_from_slice(decoded.request);
+    Ok(bytes)
+}
+
 pub fn decode(raw: &[u8]) -> Result<Packet<'_>, Error> {
     if !is_packet(raw) || !bounded_wire(raw) {
         return Err(Error);
     }
-    let (prefix, request) = raw[TAG.len()..].split_at(PREFIX);
+    // The checked version fixes all offsets. Never search for a signed
+    // request within malformed proof bytes or retry another version.
+    let (prefix, tail) = raw[TAG.len()..].split_at(PREFIX);
+    let (recovery_proofs, request) = if raw.starts_with(RECOVERY_TAG) {
+        let (proofs, request) = tail.split_at(RECOVERY_PAIR);
+        let (user, treasury) = proofs.split_at(RECOVERY_PROOF_BYTES);
+        (Some([user, treasury]), request)
+    } else {
+        (None, tail)
+    };
     let command = SignedEconomicEnrollmentV1::decode(request)?;
     let (_, binding) = command.check_shape()?;
     let accounts = [binding.receiving_account()?, command.treasury_account];
@@ -158,6 +194,7 @@ pub fn decode(raw: &[u8]) -> Result<Packet<'_>, Error> {
         controller: &prefix[FRAME + 2 * CLAIM..PREFIX - 32],
         outputs,
         ciphertexts,
+        recovery_proofs,
         context,
     })
 }
@@ -189,6 +226,34 @@ fn recovery_instance(
     out
 }
 
+/// Rebuild the public instance for one delivery, including the claim digest.
+/// The caller authenticates the claim and derives the amount from protocol rules.
+pub fn delivery_instance(
+    claim: &NovViewingKeyClaimV2,
+    output: &PrivateNovOutputV1,
+    amount: u128,
+) -> Result<[u128; 13], Error> {
+    if !matches!(claim.account, AccountId::Bytes32(_))
+        || amount == 0
+        || output.note_commitment == [0; 32]
+        || output.recovery_ciphertext_digest == [0; 32]
+    {
+        return Err(Error);
+    }
+    Ok(recovery_instance(
+        claim.chain_id,
+        claim.genesis,
+        claim.authorization_epoch,
+        amount,
+        [
+            private_nov_owner_reference(&claim.account),
+            Sha256::digest(claim.signing_bytes().map_err(|_| Error)?).into(),
+            output.note_commitment,
+            output.recovery_ciphertext_digest,
+        ],
+    ))
+}
+
 impl Packet<'_> {
     /// Reconstruct user then treasury from the exact signed enrollment and
     /// reward frame. The caller must authenticate the parent, both credentials
@@ -215,20 +280,7 @@ impl Packet<'_> {
             .into_iter()
             .enumerate()
         {
-            let claim = &self.claims[i];
-            let output = &self.outputs[i];
-            result[i] = recovery_instance(
-                self.context.chain,
-                self.context.genesis,
-                claim.authorization_epoch,
-                amount,
-                [
-                    private_nov_owner_reference(&claim.account),
-                    Sha256::digest(claim.signing_bytes().map_err(|_| Error)?).into(),
-                    output.note_commitment,
-                    output.recovery_ciphertext_digest,
-                ],
-            );
+            result[i] = delivery_instance(&self.claims[i], &self.outputs[i], amount)?;
         }
         Ok(result)
     }
@@ -270,24 +322,45 @@ mod tests {
             ],
         };
         let amounts = enrollment_amounts(0, EnrollmentFeeSource::Reward).unwrap();
-        let actual = recovery_instance(
-            claim.chain_id,
-            claim.genesis,
-            claim.authorization_epoch,
-            amounts.recipient_atoms,
-            [
-                private_nov_owner_reference(&claim.account),
-                Sha256::digest(claim.signing_bytes().unwrap()).into(),
-                [
-                    138, 219, 102, 122, 197, 78, 254, 73, 205, 245, 78, 157, 163, 72, 215, 149,
-                    165, 126, 100, 99, 143, 132, 120, 222, 109, 208, 228, 244, 225, 219, 212, 151,
-                ],
-                [
-                    76, 239, 13, 68, 100, 243, 193, 180, 253, 111, 99, 103, 216, 127, 186, 95, 95,
-                    44, 186, 4, 28, 133, 204, 155, 91, 68, 189, 183, 47, 233, 200, 174,
-                ],
+        let output = PrivateNovOutputV1 {
+            note_commitment: [
+                138, 219, 102, 122, 197, 78, 254, 73, 205, 245, 78, 157, 163, 72, 215, 149, 165,
+                126, 100, 99, 143, 132, 120, 222, 109, 208, 228, 244, 225, 219, 212, 151,
             ],
-        );
+            recovery_ciphertext_digest: [
+                76, 239, 13, 68, 100, 243, 193, 180, 253, 111, 99, 103, 216, 127, 186, 95, 95, 44,
+                186, 4, 28, 133, 204, 155, 91, 68, 189, 183, 47, 233, 200, 174,
+            ],
+        };
+        let actual = delivery_instance(&claim, &output, amounts.recipient_atoms).unwrap();
+        assert!(delivery_instance(&claim, &output, 0).is_err());
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn reward_version_limits_do_not_overlap() {
+        for (tag, extra) in [(TAG, 0), (RECOVERY_TAG, RECOVERY_PAIR)] {
+            let mut wire = tag.to_vec();
+            wire.resize(tag.len() + PREFIX + extra, 0);
+            assert!(is_packet(&wire));
+            assert!(!bounded_wire(&wire));
+            assert!(decode(&wire).is_err());
+            wire.push(0);
+            assert!(bounded_wire(&wire));
+            wire.resize(MAX_V7 + extra, 0);
+            assert!(bounded_wire(&wire));
+            wire.push(0);
+            assert!(!bounded_wire(&wire));
+            assert!(decode(&wire).is_err());
+        }
+        let mut retag = TAG.to_vec();
+        retag.resize(MAX_PACKET, 0);
+        assert!(!bounded_wire(&retag));
+        retag[..TAG.len()].copy_from_slice(RECOVERY_TAG);
+        retag.truncate(MAX_V7);
+        assert!(!bounded_wire(&retag));
+        retag[4] = 9;
+        assert!(!is_packet(&retag));
+        assert!(!bounded_wire(&retag));
     }
 }

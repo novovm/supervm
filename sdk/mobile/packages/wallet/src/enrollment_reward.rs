@@ -30,11 +30,52 @@ impl PreparedEnrollmentReward {
         request: &[u8],
         recipients: [(&ExpectedNovRecipientAuthority<'_>, &SignedNovViewingKey<'_>); 2],
     ) -> Result<Self> {
+        Self::prepare_inner(verifier, context, request, recipients, |_, _| Ok(()))
+    }
+
+    /// Local proof generation only. The callback must verify each proof
+    /// against the supplied public instance before returning. Neither secret
+    /// witness may escape the protected proving boundary.
+    pub fn prepare_with_recovery(
+        verifier: &MldsaRuntime,
+        context: &RewardContext,
+        request: &[u8],
+        recipients: [(&ExpectedNovRecipientAuthority<'_>, &SignedNovViewingKey<'_>); 2],
+        mut prove_and_verify: impl FnMut(&[u128; 13], &[u8; 241]) -> Result<Vec<u8>>,
+    ) -> Result<(Self, [Vec<u8>; 2])> {
+        let mut proofs = Vec::with_capacity(2);
+        let prepared = Self::prepare_inner(
+            verifier,
+            context,
+            request,
+            recipients,
+            |instance, witness| {
+                let proof = prove_and_verify(instance, witness)?;
+                ensure!(proof.len() == 49120, "invalid recovery proof width");
+                proofs.push(proof);
+                Ok(())
+            },
+        )?;
+        Ok((
+            prepared,
+            proofs
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("missing recovery proof"))?,
+        ))
+    }
+
+    fn prepare_inner(
+        verifier: &MldsaRuntime,
+        context: &RewardContext,
+        request: &[u8],
+        recipients: [(&ExpectedNovRecipientAuthority<'_>, &SignedNovViewingKey<'_>); 2],
+        mut prove: impl FnMut(&[u128; 13], &[u8; 241]) -> Result<()>,
+    ) -> Result<Self> {
         let cost = enrollment_amounts(context.prior_count, EnrollmentFeeSource::Reward)?;
         let [(user, applicant), (treasury, vault)] = recipients;
         let notes = [
-            prepare_reward_note(verifier, user, applicant, cost.recipient_atoms)?,
-            prepare_reward_note(verifier, treasury, vault, cost.treasury_atoms)?,
+            prepare_reward_note(verifier, user, applicant, cost.recipient_atoms, &mut prove)?,
+            prepare_reward_note(verifier, treasury, vault, cost.treasury_atoms, &mut prove)?,
         ];
         let deliveries = std::array::from_fn(|i| Delivery {
             claim: recipients[i].1.claim,

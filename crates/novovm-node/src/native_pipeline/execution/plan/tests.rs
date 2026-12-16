@@ -914,3 +914,32 @@ fn reward_guard_never_exposes_or_mutates_retired_ledger() -> Result<()> {
     assert!(imported.stage(&[delete(RETIRED_LEDGER)]).is_err());
     Ok(())
 }
+
+#[cfg(feature = "genesis-pair-qualification")]
+#[test]
+fn reward_writes_require_exactly_both_bound_notes_and_no_nullifier() -> Result<()> {
+    use novovm_protocol::private_nov::{private_note_state_key_v1, private_nullifier_state_key_v1};
+    let user = private_note_state_key_v1(7, &[1; 32], &[2; 32])?;
+    let vault = private_note_state_key_v1(7, &[1; 32], &[3; 32])?;
+    let extra = private_note_state_key_v1(7, &[1; 32], &[4; 32])?;
+    let foreign = private_note_state_key_v1(8, &[1; 32], &[2; 32])?;
+    let spent = private_nullifier_state_key_v1(7, &[1; 32], &[5; 32])?;
+    let pair = RewardLeaves([(user.clone(), [6; 32]), (vault.clone(), [7; 32])]);
+    let a = || put(&user, &[6; 32]);
+    let b = || put(&vault, &[7; 32]);
+    pair.check_writes(&[b(), put(b"identity", b"grant"), a()])?;
+    assert!(pair.check_writes(&[a()]).is_err());
+    assert!(pair.check_writes(&[a(), a()]).is_err());
+    for invalid in [
+        a(),
+        delete(&user),
+        put(&spent, &[1]),
+        put(&extra, &[6; 32]),
+        put(&foreign, &[6; 32]),
+        put(&user, &[7; 32]),
+    ] {
+        assert!(pair.check_writes(&[a(), b(), invalid]).is_err());
+    }
+    assert!(pair.check_writes(&[put(&user, &[7; 32]), b()]).is_err());
+    Ok(())
+}

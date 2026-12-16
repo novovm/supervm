@@ -377,6 +377,59 @@ pub(crate) fn supply_keys(pin: NodeHash) -> Result<[Vec<u8>; 3]> {
     ])
 }
 
+// Compile the first reward's keys and bytes with the same source transcript
+// as plan_with_binding. This function cannot authorize a write. The caller
+// must require the exact H1 supply, fresh keys, and verified proof pair.
+#[cfg(all(test, feature="genesis-pair-qualification"))]
+pub(crate) fn first_reward_effects(
+    packet: &novovm_protocol::native_economics::reward::packet::Packet<'_>,
+    request: NodeHash,
+    management_key_ref: NodeHash,
+) -> Result<Vec<StateChange>> {
+    use super::private_allocations::view_authority;
+    let ctx=&packet.context;
+    ensure!(ctx.prior_count==0 && ctx.position.height==2 && ctx.position.index==0
+        && request != [0;32] && packet.recovery_proofs.is_some(),"expected first reward after H1");
+    let mut supply=Supply{founder_bound:true,issued:INITIAL_SUPPLY_ATOMS,..Default::default()};
+    let amounts=supply.reward()?;
+    let domain=packet.economic_pin;
+    let owner=packet.claims[0].account;
+    let binding=private_nov_owner_reference(&owner);
+    let controller=AssetAccountAuthorityV2{
+        account:owner.as_bytes().to_vec(),asset:NATIVE_NOV_ASSET,active:true,current_spend_epoch:1,
+        management_key_ref,recovery_key_ref:None,
+    };
+    let mut writes=account_record_changes(ctx.chain,&ctx.genesis,&controller)?;
+    writes.push(view_authority::initial_for_pin(domain,&packet.claims[0])?);
+    for (tag,value) in [(0u8,request),(1,binding)] {
+        writes.push(StateChange::Put{key:founder::marker(domain,tag,value),value:vec![1]});
+    }
+    let mut h=Sha256::new().chain_update(b"NOV/private-economy/statement/v1\0")
+        .chain_update(domain).chain_update(ctx.parent).chain_update(ctx.position.height.to_be_bytes())
+        .chain_update([2]).chain_update(request).chain_update(binding).chain_update(supply.encode())
+        .chain_update(b"NOV/private-economy/controller/v1\0")
+        .chain_update(Sha256::digest(postcard::to_allocvec(&controller)?));
+    for (out,amount) in packet.outputs.iter().zip(amounts) {
+        h.update(amount.to_be_bytes());
+        h.update(out.note_commitment);
+        h.update(out.recovery_ciphertext_digest);
+    }
+    let statement:NodeHash=h.finalize().into();
+    let mut keys=BTreeSet::new();
+    for (i,out) in packet.outputs.iter().enumerate(){
+        let key=private_note_state_key_v1(ctx.chain,&ctx.genesis,&out.note_commitment)?;
+        reserve_fresh(&mut keys,&key)?;
+        let source=IssueSourceV1{
+            role:if i==0 {IssueRoleV1::EnrollmentReward} else {IssueRoleV1::EnrollmentTreasury},
+            parent_root:ctx.parent,height_or_day:ctx.position.height,index:i.try_into()?,statement,
+        };
+        stage_recovery(&key,out,packet.ciphertexts[i],source,&mut keys,&mut writes)?;
+        writes.push(StateChange::Put{key,value:out.recovery_ciphertext_digest.to_vec()});
+    }
+    writes.push(StateChange::Put{key:supply_keys(domain)?[0].clone(),value:supply.encode()});
+    Ok(writes)
+}
+
 pub(crate) fn economic_declarations(pin: [u8; 32]) -> Result<[crate::native_pipeline::state::frontier::DeclaredAccess; 3]> {
     let mut access = supply_keys(pin)?.map(|key| crate::native_pipeline::state::frontier::DeclaredAccess {
         key, may_put: false, may_delete: false,

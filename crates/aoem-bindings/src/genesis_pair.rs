@@ -36,3 +36,40 @@ impl Qualification {
         unsafe { Ok(self.0.get::<Verify>(b"h2_pair_verify_v1")?(s, epoch, proof)) }
     }
 }
+
+/// Separate fixed ABI for the two recovery proofs. Pin the bridge before
+/// calling into it and retain its public verifier cache for process lifetime.
+pub struct RecoveryQualification(libloading::Library);
+impl RecoveryQualification {
+    pub fn load() -> Result<&'static Self> {
+        static LIB: std::sync::OnceLock<RecoveryQualification> = std::sync::OnceLock::new();
+        if let Some(lib) = LIB.get() {
+            return Ok(lib);
+        }
+        let path = std::fs::canonicalize(std::env::var("NOV_RECOVERY_TEST_DLL")?)?;
+        let hash = Sha256::digest(std::fs::read(&path)?);
+        ensure!(format!("{hash:X}") == std::env::var("NOV_RECOVERY_TEST_SHA256")?,
+            "unexpected recovery qualification DLL");
+        // SAFETY: the local operator pins the example and the ABI below.
+        let lib = Self(unsafe { libloading::Library::new(path)? });
+        Ok(LIB.get_or_init(|| lib))
+    }
+
+    pub fn verify(&self, public: &[u128; 13], proof: &[u8]) -> Result<bool> {
+        type Verify = unsafe extern "C" fn(&[u128; 13], &[u8; 49120]) -> bool;
+        let proof = proof.try_into()?;
+        // SAFETY: both arrays have the exact ABI sizes. No secrets on this path.
+        unsafe { Ok(self.0.get::<Verify>(b"nov_recovery_verify_v1")?(public, proof)) }
+    }
+
+    pub fn prove_checked(&self, public: &[u128; 13], witness: &[u8; 241]) -> Result<Vec<u8>> {
+        type Prove = unsafe extern "C" fn(&[u128; 13], &[u8; 241], &mut [u8; 49120]) -> bool;
+        let mut proof = vec![0; 49120];
+        // SAFETY: fixed width buffers live for the call and do not alias.
+        let ok = unsafe {
+            self.0.get::<Prove>(b"nov_recovery_prove_v1")?(public, witness, proof.as_mut_slice().try_into()?)
+        };
+        ensure!(ok && self.verify(public, &proof)?, "invalid generated recovery proof");
+        Ok(proof)
+    }
+}

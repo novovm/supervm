@@ -119,6 +119,74 @@ pub struct BatchPlan {
     commitment: NodeHash,
 }
 
+// Qualification only. Pin the two possible writes to an immutable single-row
+// envelope. Business execution still authenticates the parent and proofs.
+#[cfg(all(test, feature = "genesis-pair-qualification"))]
+struct RewardLeaves([(Vec<u8>, NodeHash); 2]);
+
+#[cfg(all(test, feature = "genesis-pair-qualification"))]
+impl RewardLeaves {
+    fn from_source(context: &BatchContext, source: &BatchSource) -> Result<Option<Self>> {
+        use crate::native_pipeline::business::uca_registration as reg;
+        use novovm_protocol::{
+            native_economics::reward::packet, private_nov::private_note_state_key_v1,
+        };
+        let BatchSource::Raw(rows) = source else {
+            return Ok(None);
+        };
+        if rows.len() != 1
+            || !reg::supports_paid_enrollment(context)
+            || !rows[0].starts_with(b"NUIR\x08\x41")
+        {
+            return Ok(None);
+        }
+        let packet = packet::decode(&rows[0])?;
+        reg::paid_enrollment::check_reward_context(context, 0, &packet)?;
+        packet.recovery_proofs.context("missing H2 recovery pair")?;
+        let [user, treasury] = packet.outputs.map(|out| -> Result<_> {
+            let key = private_note_state_key_v1(
+                context.chain_id,
+                &context.genesis_config_commitment,
+                &out.note_commitment,
+            )?;
+            Ok((key, out.recovery_ciphertext_digest))
+        });
+        Ok(Some(Self([user?, treasury?])))
+    }
+
+    fn check_writes(&self, changes: &[StateChange]) -> Result<()> {
+        let mut seen = [false; 2];
+        for change in changes {
+            let (key, value) = match change {
+                StateChange::Put { key, value } => (key,value),
+                StateChange::Delete { key } => {
+                    if novovm_protocol::private_nov::is_private_nov_state_key(key) {
+                        bail!("reward issuance cannot delete private NOV state");
+                    }
+                    // UCA record pages clear unused slots. stage() independently
+                    // requires non-membership and enforces declaration permissions.
+                    continue;
+                }
+            };
+            if !novovm_protocol::private_nov::is_private_nov_state_key(key) {
+                continue;
+            }
+            let i = self
+                .0
+                .iter()
+                .position(|(k, d)| key == k && value.as_slice() == d)
+                .context("unexpected reward leaf or ciphertext digest")?;
+            if std::mem::replace(&mut seen[i], true) {
+                bail!("duplicate reward note");
+            }
+        }
+        if seen != [true; 2] {
+            bail!("incomplete reward note pair");
+        }
+        Ok(())
+    }
+}
+
 impl BatchPlan {
     pub fn new(
         context: BatchContext,
@@ -185,6 +253,8 @@ impl BatchPlan {
         }
         let private = context.business_program == note_state::payment_program_id()
             || context.receipt_codec == note_state::payment_receipt_codec();
+        #[cfg(all(test, feature = "genesis-pair-qualification"))]
+        let reward = RewardLeaves::from_source(&context, &source)?;
         for access in &declared_access {
             tree::state_key_hash(&access.key)?;
             if private {
@@ -200,7 +270,27 @@ impl BatchPlan {
             } else if (access.may_put || access.may_delete)
                 && novovm_protocol::private_nov::is_private_nov_state_key(&access.key)
             {
+                #[cfg(all(test, feature = "genesis-pair-qualification"))]
+                if access.may_put
+                    && !access.may_delete
+                    && reward
+                        .as_ref()
+                        .is_some_and(|leaves| leaves.0.iter().any(|(k, _)| *k == access.key))
+                {
+                    continue;
+                }
                 bail!("foreign program cannot mutate private NOV notes or nullifiers");
+            }
+        }
+        #[cfg(all(test, feature = "genesis-pair-qualification"))]
+        if let Some(leaves) = reward {
+            for (key, _) in leaves.0 {
+                if !declared_access
+                    .iter()
+                    .any(|a| a.key == key && a.may_put && !a.may_delete)
+                {
+                    bail!("missing reward note declaration");
+                }
             }
         }
         // Callers cannot declare a legacy key, even for reading. The plan
@@ -462,6 +552,22 @@ impl OwnedBatchInput {
                 };
                 if !note_state::payment_leaf(context, key, Some(value)) {
                     bail!("invalid private NOV leaf");
+                }
+            }
+        }
+        #[cfg(all(test, feature = "genesis-pair-qualification"))]
+        if let Some(leaves) = RewardLeaves::from_source(context, &self.plan.source)? {
+            leaves.check_writes(changes)?;
+            for change in changes {
+                if let StateChange::Delete { key } = change {
+                    if self.read(key)?.is_some() {
+                        bail!("reward enrollment cannot delete existing state");
+                    }
+                }
+            }
+            for (key, _) in leaves.0 {
+                if self.read(&key)?.is_some() {
+                    bail!("reward note already exists");
                 }
             }
         }
