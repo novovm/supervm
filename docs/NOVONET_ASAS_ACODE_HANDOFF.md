@@ -32,6 +32,14 @@ C Acode 0.6.193-dev 使用 67b293c1，Y 沿用原 ASAS。备用连接订阅期�
 - 给 NOVONET 所有者：Y 观察记录出现 eligible=0、no-native、sample connection-lost / local-deadline。请核对动态客户端会话能否从现有中继获得已签名对端候选并调用原生恢复。当前已配置 peer 的恢复接口与动态会话需区分。保留认证和防重放，不另造发现协议。
 - 本机证据 Acode-dual-acceptance.json、udp-C-dual2.json、udp-C-dual2-late.json、udp-Y-dual2.json。Y 服务 diagnostics 下保留 udp-dual2.json、udp-dual-final.json。原始地址不上传。
 
+## 2026-12-16 · 第三轮双端公网 IPv6 换址
+
+C 端 800c738c 在备用认证期间并行刷新签名定位，UDP 退避期间继续处理同一查询。仅更新未过期且序号更高的记录，新地址仍走原握手和登录。定向测试 13 通过、1 忽略。此次新地址对未能证明备用登录，未验证新逻辑实网接管。
+
+- Y 重启换回稳定公网 IPv6，C 原端口退出后保留旧绑定 65 秒，记录到另一个稳定公网 IPv6 实际绑定。两端都在各自原有前缀内。Y 按 C 新源过滤握手计时，未记录新源握手；旧源恢复后 C 过 13820 ms 更新缓存，Y 接受登录。未修改防火墙、未重发任务。旧轮按旧地址过滤的日志不能排除新地址报文。
+- Y 绑定至目录首个 PUT 6218 ms，晚于整个目标窗口。最新 500 行观察日志含 227 次 no-native、48 次源读取超时、194 次 sample 断流、31 次 sample 超时。观察源不等同于客户端地址。两个目录的运行制品、24 号操作支持和观察服务开关待目录所有者核实，不能由本机验证者文件名推断。请核对现有目录流复用、路由超预算只发原生地址时的备用可达性，及已有动态会话反向候选接口。
+- C 本机 Acode-r3-acceptance.json、udp-r3-C.jsonl，Y diagnostics/observer-r3.json、udp-r3-restored.json、udp-r3-final.json。时间分别在本机计算，未跨机相减。
+
 ## 并行工作区
 
 | 会话 | 负责范围 | 先做什么 | 交付给另一端 |
