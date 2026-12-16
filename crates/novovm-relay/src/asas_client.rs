@@ -307,6 +307,19 @@ fn renewed_native(
     Ok(NativeMailboxEndpointV7::from_record(record)?.map(|route| route.address))
 }
 
+// A failed, stale or duplicate lookup cannot invalidate a still-current hint.
+// A newer signed carrier-only record, however, withdraws its UDP candidate.
+fn recovery_update(
+    record: &novovm_network::product_directory::PeerSignedRelayRecordV1,
+    sequence: u64,
+    now: u64,
+) -> Result<Option<(u64, u64, Option<SocketAddr>)>> {
+    if record.sequence <= sequence || record.expires_at_ms <= now {
+        return Ok(None);
+    }
+    Ok(Some((record.sequence, record.expires_at_ms, renewed_native(record, sequence, now)?)))
+}
+
 impl NativeRecovery<'_> {
     fn current(&self) -> Result<bool> {
         match self.expires {
@@ -1155,38 +1168,114 @@ impl<'a> ClientOwnerV1<'a> {
                     let pulse = novovm_network::native_application::PULSE_INTERVAL;
                     let mut wait = pulse / 4;
                     let started = Instant::now();
+                    let discovery = cfg.discovery.as_ref().context(ClientFailureStage::Discovery)?;
+                    let scope = route.scope;
+                    let lookup = || Box::pin(discovery.lookup(scope, key, &cfg.server_key));
+                    // The native attempt was silent before carrier admission. A signed
+                    // record can still be valid while its owner has changed networks.
+                    // Keep one lookup across probe timeouts rather than restarting it.
+                    let mut pending = None;
+                    let mut refresh_at = started;
+                    let mut immediate = false;
                     loop {
-                        let sleep = match route.expires {
-                            Some(until) if route.address.is_some() => {
-                                wait.min(Duration::from_millis(until.saturating_sub(wall_ms()?)))
-                            }
-                            _ => wait,
-                        };
-                        tokio::time::sleep(sleep).await;
-                        // Keep the subscribed carrier alive during rediscovery. Only the
-                        // existing pinned directory can supply a new native destination.
-                        if route.address.is_none() || !route.current()? {
-                            let discovery = cfg.discovery.as_ref().context(ClientFailureStage::Discovery)?;
-                            let record = discovery.lookup(route.scope, key, &cfg.server_key).await;
-                            match record {
-                                Ok(record) if record.sequence > route.sequence => {
-                                    let next = renewed_native(&record, route.sequence, wall_ms()?)?;
-                                    if next.is_some() && next != route.address {
-                                        wait = pulse / 4;
-                                    }
-                                    route.sequence = record.sequence;
-                                    route.address = next;
-                                    route.expires = Some(record.expires_at_ms);
+                        if !immediate {
+                            let sleep = match route.expires {
+                                Some(until) if route.address.is_some() => {
+                                    wait.min(Duration::from_millis(until.saturating_sub(wall_ms()?)))
                                 }
-                                _ => route.address = None,
+                                _ => wait,
+                            };
+                            let delay = tokio::time::sleep(sleep);
+                            tokio::pin!(delay);
+                            // Keep the directory stream moving during UDP backoff. A
+                            // replacement must wake the probe before its old retry timer.
+                            if let Some(read) = pending.as_mut() {
+                                tokio::select! {
+                                    _ = &mut delay => {},
+                                    result = read => {
+                                        pending = None;
+                                        refresh_at = Instant::now() + pulse.max(wait);
+                                        let previous = route.address;
+                                        if let Ok(record) = result {
+                                            if let Some((sequence, until, next)) =
+                                                recovery_update(&record, route.sequence, wall_ms()?)?
+                                            {
+                                                route.sequence = sequence;
+                                                route.expires = Some(until);
+                                                route.address = next;
+                                            }
+                                        }
+                                        if route.address == previous || route.address.is_none() {
+                                            delay.await;
+                                        } else {
+                                            wait = pulse / 4;
+                                        }
+                                    }
+                                }
+                            } else {
+                                delay.await;
+                            }
+                        }
+                        immediate = false;
+                        if route.address.is_none() || !route.current()? {
+                            route.address = None;
+                            if let Ok(record) = pending.take().unwrap_or_else(lookup).await {
+                                if let Some((sequence, until, next)) =
+                                    recovery_update(&record, route.sequence, wall_ms()?)?
+                                {
+                                    route.sequence = sequence;
+                                    route.expires = Some(until);
+                                    route.address = next;
+                                }
                             }
                             if route.address.is_none() {
                                 wait = (wait * 2).min(Duration::from_secs(30));
                                 continue;
                             }
+                            wait = pulse / 4;
+                            refresh_at = Instant::now() + pulse;
                         }
                         let Some(addr) = route.address else { continue };
-                        match ClientOwnerV1::connect_native_transport(cfg, key.clone(), addr, pulse).await {
+                        let changed = std::sync::atomic::AtomicBool::new(false);
+                        let attempt = ClientOwnerV1::probe_native_transport(
+                            cfg, key.clone(), addr, pulse, Some(&changed), false,
+                        );
+                        tokio::pin!(attempt);
+                        let result = if pending.is_some() || Instant::now() >= refresh_at {
+                            let read = pending.get_or_insert_with(lookup);
+                            tokio::select! {
+                                result = &mut attempt => result,
+                                record = read => {
+                                    pending = None;
+                                    refresh_at = Instant::now() + pulse.max(wait);
+                                    if let Ok(record) = record {
+                                        if let Some((sequence, until, next)) =
+                                            recovery_update(&record, route.sequence, wall_ms()?)?
+                                        {
+                                            route.sequence = sequence;
+                                            route.expires = Some(until);
+                                            route.address = next;
+                                            if next != Some(addr) {
+                                                // Let a challenged flight finish. Do not log in
+                                                // to a superseded address or mask rejection.
+                                                changed.store(true, std::sync::atomic::Ordering::Release);
+                                                match attempt.await {
+                                                    Err(e) if !e.is::<NativePathUnavailable>() => return Err(e),
+                                                    _ => {}
+                                                }
+                                                wait = pulse / 4;
+                                                immediate = next.is_some();
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    attempt.await
+                                }
+                            }
+                        } else {
+                            attempt.await
+                        };
+                        match result {
                             Err(e) if e.is::<NativePathUnavailable>() => {
                                 if route.expires.is_none() {
                                     // A silent local hint cannot pin a carrier-only session.
@@ -1572,6 +1661,20 @@ mod tests {
         assert_eq!(renewed_native(&native_only, 1, now)?, None);
         assert_eq!(renewed_native(&native_only, 2, now)?, None);
         assert_eq!(renewed_native(&native_only, 0, native_only.expires_at_ms)?, None);
+        // Do not wait for an older, still-live record to expire before
+        // switching. Retries of that record cannot roll back the newer one.
+        let moved = NativeMailboxEndpointV7 { address: "127.0.0.1:10".parse()?, ..native };
+        let updated = novovm_network::product_directory::sign_relay_record_v1(
+            &key, "component-route", vec![moved.endpoint()?], now, now + 10000, 2,
+        )?;
+        assert_eq!(recovery_update(&updated, 1, now)?, Some((2, now + 10000, Some(moved.address))));
+        assert_eq!(recovery_update(&updated, 2, now)?, None);
+        assert_eq!(recovery_update(&native_only, 2, now)?, None);
+        assert_eq!(recovery_update(&updated, 1, now + 10000)?, None);
+        let revoked = novovm_network::product_directory::sign_relay_record_v1(
+            &key, "component-route", vec![carrier.endpoint()?], now, now + 10000, 3,
+        )?;
+        assert_eq!(recovery_update(&revoked, 2, now)?, Some((3, now + 10000, None)));
         let missing = carrier_fallback_route(&config, &native_only).err().expect("no carrier declared");
         assert_eq!(public_failure_stage(&missing), "discovery");
         Ok(())
