@@ -118,3 +118,98 @@ No CPU isolation or clock synchronization inferred.
 Local audit CSV SHA-256 5eb701a97a4f0952ebc795f0b471fa3d77ef28eb842ab2b614e04076aa6718d0
 Rounds d9f9fcd028c1a8d97044f0044913c44b8b2ebb3a002fab79fbd2043e97bc098f
 Timeline a2ed17cf5cba17b6258be245df7426ceb9ab97fd0bce1c7d520a39719b85f3c7
+
+## Follow-up da70df5b, H196¨C202
+
+After reconciling the first run, the node now signals selection progress only
+when an actual candidate row advances. Previously the native idle detector
+could park in the middle of a ready prefix. Pending grant conflict detection
+now uses a derived set of all primary and secondary grant IDs, updated at
+retention and removal and rebuilt via admission on recovery. The original
+signed row, revision and parent checks remain authoritative. A peer hint for
+a command with an existing local finalized receipt is discarded before
+signature work. A rejection or an unknown status does not qualify. A hint
+never establishes validity or success, and the client route is unchanged.
+
+Each platform again passed the ten targeted NUAP tests and the independent
+ingress/reopen test. The trace reader reproduced the original audit byte for
+byte and rejected altered copies with a nonzero dropped count, foreign ID,
+missing footer, extra signature result or unrecognized event.
+
+One new submission of 4096 independently generated NUAP permits, disjoint
+from earlier samples and H155, retained the verified H195 parent. Each input
+is 5513 bytes. Original signed bytes total 22581248. Even a single full copy
+at 10000/s needs 55.13 MB/s before framing. No payment or AOEM kernel TPS
+is inferred. The next measurements use the same 500 ms profiling configuration
+as d485ea89 but a different parent, proposer order and system conditions.
+
+|C observation|65fd220f|d485ea89|da70df5b|
+|---|---:|---:|---:|
+|Signature rows|12312|4096|4096|
+|NUAP state wait calls|224763|5233|5295|
+|NUAP state wait ms|20461|2247|1174|
+|Selection poll ms|17954|1273|1054|
+|Admission poll ms|21017|4606|4567|
+|Delivery ms|4609 (unknown)|2844|2671|
+|Observation ms|110672|60547|45860|
+|Independent verification ms|9672|9406|9687|
+|Total ms|124953|72797|58218|
+|Observed verified rows/s|32.78|56.27|70.36|
+|Strict gate|fail|fail|fail|
+
+Latest certified rows by height: 1, 1, 908, 908, 908, 908, 462. Body
+fetch/decode 8818.273 ms. Four C signature tasks (70.5 ms cumulative).
+C decision ACK intervals H197 to H198 18.810 s and H200 to H201 13.974 s.
+The strict gate includes independent verification but does not wait for all
+four hosts to catch up. B load average on two vCPUs went from 3.30 at startup
+to 4.66 during catch-up. No scheduling priority or other workloads changed by
+this test. No inference about uninstrumented performance.
+
+Plan bfcc0b45c79616e163aec1e20ae2374fb1c1e13ea58c4784d8ded966aa76577b
+Windows node fa08b61305b1b8e450d56bd11016dfa771febc5c0a30a0e0ca01953bac060c66
+Linux node 6eb742d6d3a7f4de1c2610df1ec27b00659dd3af9f606d7560b16a07787bb8f1
+
+### Four-host reconciliation
+
+All four test processes drained normally with H202 indexed, pending=0 and
+execution_failures=0. Identical full point, including block hash
+a401c263b6f341b612eba26e5cf8d5edf90625c78a0558146b71cfa97d866b63
+and state root 6ab6da0da7e1ddd8b0cc2a417b5628aa2bbffef5b01a02a54548a874c863cab5.
+All four trace footers and critical event drop counts were zero.
+
+|Seat|Checked once|Not seen in local admission|Checked twice or more|Pool copy|Finalized hint|H196 to H202 ACK span s|
+|---|---:|---:|---:|---:|---:|---:|
+|A|4096|0|0|2740|0|47.462|
+|B|353|3743|0|0|142|125.667|
+|C|4096|0|0|0|142|47.470|
+|D|4096|0|0|8330|157|47.465|
+
+B had one admission rejection after signature checking. No bad signature
+event was observed. Outcome counters do not identify that row. B and C
+reported six and eight expired sends by process end. Exact-set online
+verification covers all 4096 commands regardless of local gossip coverage.
+Neither a local check nor a suppressed hint constitutes a final receipt.
+
+H198 R0 A and C voted for the same proposal (see local event traces).
+B and D durably voted nil at +5.043 and +5.005 s respectively from their
+own H197 decision ACK. On D the proposal was recorded at +2.958 s and
+candidate execution at +5.227 s, 222 ms after its nil vote. No quorum
+of three for the value. D proposed in R1 and obtained finality.
+H201 R0: the scheduled B node was behind. On B the H200 durable decision
+arrived 48.341 s after its H198 decision, versus 8.444 s on C. A/C/D
+already went through a local nil vote and elected A in R1 without an R0
+proposal event. This is evidence of validator lag and local readiness
+missing the voting window, not proof that any one cause explains old H185.
+The immediate remaining bottlenecks include preparing and verifying a full
+candidate before a vote, B catching up, and re-fetching signed body bytes
+for independent verification. CPU vs transport vs storage within the
+candidate interval remains unresolved. No timer, quorum or security change.
+
+Local evidence SHA-256
+
+- audit.csv 74cca3fc89a35df0f9ea6bb409fe8e565d0781f4bde60fd0d92d281587a5f5ec
+- audit.rounds.csv 480645a55a8b3265fbf8db9ca8f108a8071905067a15015db01570b8146805b3
+- audit.timeline.csv 1c05ceb956b99c28116685be598f599a6f5fa04d13bc3ce038d8e5d009d4597d
+- index.jsonl b01cd0763addf708ef2444d1f03f924a08ab2d337445312871d89b28452830ab
+- timing.json 30584585ae9dc1a5be7ce87ac1ec28df06919044291c3a633d53c456203dace5
+- unordered.json 4cc2f3d14f7a87281dbcd3ec463a63efd49ad68316b26da47c512bc4564a16ae
