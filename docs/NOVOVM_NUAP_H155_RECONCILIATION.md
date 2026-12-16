@@ -58,3 +58,56 @@ Partial proof is unresolved. No submission retry is part of reconciliation.
   NOVOVM_PROFILE_STAGES=1 for nuap_admission_poll, nuap_selection_poll,
   nuap_state_wait and nuap_checkpoint. Ticket lifetime includes scheduling
   delays and interrupted reads. Timings overlap. No new TPS claim.
+
+## Component timing supplement
+
+The C scratch harness under
+`C:/Users/leadb/Documents/Codex/2026-11-28/c-uca-development/nuap-journal-check`
+compiled the exact file codec, load/replace methods and the tests with rustc -O.
+It left out the resident owner and added timestamps to the writer. Cached release
+dependencies included novovm_protocol-5c226e9a78334e78 and sha2-dd95d50f803f7147.
+These are not four-host Release node measurements. One child wrote the 1243
+originals to an empty temporary directory per trial, exited without destructors
+and the parent verified all returned IDs and bytes. No node or signer was involved.
+All five trials passed. Microseconds below include instrumentation overhead.
+Replace includes file creation. Reopen includes read, checksum, decode and index.
+
+| Trial | Body write | SHA-256 and footer | File sync | Close and rename | Replace | Reopen |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1851 | 3171 | 25789 | 434 | 31542 | 17826 |
+| 2 | 1726 | 3688 | 7851 | 517 | 14072 | 19562 |
+| 3 | 1680 | 3638 | 7889 | 452 | 13936 | 13062 |
+| 4 | 1685 | 3684 | 6536 | 441 | 12629 | 19704 |
+| 5 | 1656 | 3322 | 6734 | 384 | 12386 | 12557 |
+
+This new cost did not exist in the historical 30.52 TPS run. Reproduce the
+offline client guards with
+`python -B scripts/tests/novovm-abcd-stage.tests.py <abcd-195f5b95>`.
+Two fault tests and six existing metrics tests passed. Subprocess calls were
+intercepted before any network operation.
+
+## Release and resident recovery
+
+Release source 5e24684880e11b105c2d9248ab10b1c6039021ce. Test snapshots
+overlay only the two test files from 21c79518. No live installation.
+The resident test rebuilds the RPC owner before other peers poll. It retains
+the controller, socket and AOEM pipeline. Each platform uses four independent
+local stores and a fresh signed NUAP. Clocks below are cumulative from submission.
+
+Linux x64 (A) node SHA-256
+`46ba8a6cb8770a5917c61107db1a470897bb4b53b297871454b5cc712535919b`,
+abcd_online `2d1bbb32482953fa25a59f4ec9d4a98c83bd180d16fa5bce7ed361d043d8b216`.
+Eight targeted tests passed, two requiring external samples skipped.
+resident_nuap_ingress_reopen passed separately at R0. All durable heads at
+111 ms, independent verification at 224620 us and cold verification at 336839 us.
+QC weights 4/4/3/4. A log A-5e246848-linux-1797395280650/reopen.log
+SHA-256 `776d1e401c037bdd15952cf7eebbbdfd3f506d3b4fe5a87ff38bc2f2d270ed84`.
+
+Windows x64 (D) node SHA-256
+`1e6cf5b64cb41c4b0c88bccbb476e45d302b07ab535df12cc1c840030a23a477`,
+abcd_online `48c4d3152588d0d6b7f00c2f7857fada61f02a752cc71e9bbb57dea7349b2681`.
+Three other NUAP tests passed. resident_nuap_ingress_reopen passed separately
+at R0. All durable heads at 129 ms, independent verification at 226329 us and
+cold verification at 342369 us. D log D-5e246848/reopen.log. Test tree
+`406919eee5ccc04c1dc8849b8bba61042f091d02`. Both platforms used separate
+fresh commands, not a cross-machine end-to-end run. No scaling gate was opened.
