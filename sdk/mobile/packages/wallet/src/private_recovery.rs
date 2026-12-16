@@ -412,6 +412,43 @@ pub fn recover_private_note(
     output: &PrivateNovOutputV1,
     ciphertext: &[u8],
 ) -> Result<PrivateNovNoteOpeningV2> {
+    decode_note(
+        chain_id,
+        genesis,
+        Some(account),
+        viewing_key,
+        output,
+        ciphertext,
+    )
+}
+
+impl NovNoteViewingKeyV1 {
+    /// Discover a private account hint locally from a native 32-byte account note.
+    /// Authenticate the output against finalized state before scanning. This
+    /// checks the opening, not freshness, current authority or spendability.
+    /// Never publish the returned account or treat scan errors as zero balance.
+    pub fn discover_note_account(
+        &self,
+        chain_id: u64,
+        genesis: &[u8; 32],
+        output: &PrivateNovOutputV1,
+        ciphertext: &[u8],
+    ) -> Result<AccountId> {
+        let mut note = decode_note(chain_id, genesis, None, self, output, ciphertext)?;
+        note.blinding.zeroize();
+        note.amount.zeroize();
+        Ok(note.owner)
+    }
+}
+
+fn decode_note(
+    chain_id: u64,
+    genesis: &[u8; 32],
+    expected: Option<&AccountId>,
+    viewing_key: &NovNoteViewingKeyV1,
+    output: &PrivateNovOutputV1,
+    ciphertext: &[u8],
+) -> Result<PrivateNovNoteOpeningV2> {
     let aad = recovery_scope(chain_id, genesis)?;
     let plaintext = viewing_key.open_note(ciphertext, &aad)?;
     let &[size, ref bytes @ ..] = plaintext.as_slice() else {
@@ -419,10 +456,13 @@ pub fn recover_private_note(
     };
     let bytes: &[u8; 80] = bytes.try_into()?;
     let owner = match size {
-        20 if bytes[20..32] == [0; 12] => AccountId::Bytes20(bytes[..20].try_into()?),
+        20 if expected.is_some() && bytes[20..32] == [0; 12] => {
+            AccountId::Bytes20(bytes[..20].try_into()?)
+        }
         32 => AccountId::Bytes32(bytes[..32].try_into()?),
         _ => bail!("invalid NOV recovery account"),
     };
+    let account = expected.unwrap_or(&owner);
     let mut opening = PrivateNovNoteOpeningV2 {
         owner,
         amount: u128::from_be_bytes(bytes[32..48].try_into()?),
@@ -502,3 +542,7 @@ fn reward_sender_replays_exact_hpke_envelope_without_recipient_secret() -> Resul
     assert!(check_sender_seal(&note, &claim, 49, &seed).is_err());
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "recovery_scan_tests.rs"]
+mod recovery_scan_tests;

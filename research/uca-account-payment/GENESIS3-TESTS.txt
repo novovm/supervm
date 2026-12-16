@@ -1335,3 +1335,14 @@ cargo test --locked --offline -p novovm-node --lib --features iroh-transport,gen
   Payment 1753216 us, public verification 14226 us, nine negatives. Delivery prove
   56717 ms, cold verification 8274 ms. Log SHA256
   8AAF7F217E9736CECF56620BFCC1DB006EAED726401581CD1F7CCD3E85E3EB19.
+
+2026-12-17 / Wallet local recovery. daily-rust.ps1 test novovm-wallet
+- 4 unit + 2 integration passed, 3 ignored (approved AOEM runtime and original genesis pins required).
+  Log SHA256 704BC584F9C1FD91C317E9645414521F1D4DD81E17464377F90DADE876B2.
+- current_wire_discovery_preserves_account_checks recovered the local account hint
+  and 49 NOV from NVNREC01 after seed restoration. Wrong account, wrong key,
+  wrong chain and altered recovery digest rejected.
+- restored_view_scans_three_outputs_without_owner_hint exercised test-only exporter
+  recovery with fresh 1 / 47.999 / 0.001 NOV vectors. Three restored keys each
+  recognized only the intended output. No new production codec, ZK performance,
+  chain scan, payment or finality claim. See delivery/RECOVERY.md.
