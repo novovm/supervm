@@ -173,6 +173,13 @@ impl UcaCaptureTotals {
 }
 
 impl AdmissionState {
+    pub(super) fn application_idle(&self) -> bool {
+        !self
+            .work
+            .as_ref()
+            .is_some_and(|w| matches!(w.phase, Phase::Application(_)))
+    }
+
     pub(super) fn has_pending_native_admission(&self) -> bool {
         self.work.is_some() || self.uca.is_some()
     }
@@ -827,6 +834,13 @@ impl RpcLifecycle {
                     if self.poll_application_admission(&mut application, broadcast)? {
                         self.admission.rejected_rows +=
                             application.results.iter().filter(|r| r.is_err()).count() as u64;
+                        if self.application_journal.restoring
+                            && self.application_journal.replay.is_empty()
+                        {
+                            self.application_journal.restoring = false;
+                            self.application_journal.dirty = true;
+                        }
+                        self.checkpoint_applications()?;
                         self.finish_admission_results(work.target, application.results)?;
                     } else {
                         work.phase = Phase::Application(application);
@@ -862,6 +876,40 @@ impl RpcLifecycle {
         // Historical V3 remains single-stage. UCA alone may overlap its one
         // authority capture with one next job in the SAME compute/I/O owners.
         if self.admission.uca.is_some() && !self.is_uca() {
+            return Ok(());
+        }
+        if self.application_journal.restoring {
+            if self.node.controller.is_recovering()
+                || self.projection_error.is_some()
+                || self.node.controller.head().is_some_and(|h| self.indexed_height < h.height)
+            {
+                return Ok(());
+            }
+            ensure!(self.supports_application(), "pending NUAP profile unavailable");
+            let mut inputs = Vec::new();
+            while inputs.len() < self.batch_size.min(application::MAX_ROWS) {
+                let Some((id, raw)) = self.application_journal.replay.pop_front() else { break };
+                if !matches!(self.application_receipts.get(&id), Some(ApplicationCommandStatusV1::Finalized { .. })) {
+                    inputs.push(AdmissionInput::Application(raw));
+                }
+            }
+            if inputs.is_empty() {
+                self.application_journal.restoring = false;
+                self.application_journal.dirty = true;
+                return self.checkpoint_applications();
+            }
+            self.admission.work = Some(Work {
+                target: Target::Gossip {
+                    complete_body: true,
+                    detached_body: false,
+                    broadcast: true,
+                    origin: None,
+                },
+                rows: inputs.len(),
+                application: true,
+                phase: Phase::Queued(SignatureAdmissionRequest::new(inputs)?),
+            });
+            self.admission.made_progress = true;
             return Ok(());
         }
         // Alternate bounded sources; a continuous HTTP or peer stream cannot
@@ -1199,6 +1247,9 @@ impl RpcLifecycle {
                 });
             } else {
                 let error = output.err().expect("application signature failure");
+                if self.application_journal.restoring {
+                    return Err(error.context("NUAP recovery verification unavailable"));
+                }
                 let results = (0..rows)
                     .map(|_| Err(anyhow::anyhow!("signature owner failed: {error:#}")))
                     .collect();

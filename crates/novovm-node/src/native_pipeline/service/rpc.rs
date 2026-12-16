@@ -98,6 +98,7 @@ mod admission;
 #[cfg(test)]
 mod admitted_tests;
 mod application;
+mod application_journal;
 mod gossip;
 mod pending_recovery;
 mod registration;
@@ -446,6 +447,7 @@ struct StatusSections<Base, Probe, Io, Traffic, Polls, Receives, Queue, Tail> {
 }
 
 pub struct RpcLifecycle {
+    application_journal: application_journal::Journal,
     pub node: ResidentNode,
     startup_nil_precommit: Option<Value>,
     batch_size: usize,
@@ -573,6 +575,7 @@ impl RpcLifecycle {
             nonces.require_initialized_subjects();
         }
         Ok(Self {
+            application_journal: application_journal::Journal::open(&node)?,
             node,
             startup_nil_precommit: None,
             batch_size,
@@ -681,6 +684,12 @@ impl RpcLifecycle {
         // Optional historical queries must not stall current-height selection.
         self.history.poll(&self.node.pipeline);
         self.poll_admission()?;
+        if !self.application_journal.restoring
+            && self.application_journal.dirty
+            && self.admission.application_idle()
+        {
+            self.checkpoint_applications()?;
+        }
         self.poll_native_query(now)?;
         {
             let _span = crate::native_pipeline::profile::span(
@@ -1377,6 +1386,7 @@ impl RpcLifecycle {
         }) = self.pending.get(&hash)
         {
             return json!({"tx_hash":hex(&hash),"state":"received_application",
+                "admission_durable":self.application_journal.durable(&hash),
                 "signature_verified":true,"finalized":false,"proof_verified":false,
                 "grant_id":hex(&position.grant_id),"expected_revision":position.expected_revision});
         }
@@ -1460,6 +1470,8 @@ impl RpcLifecycle {
             gossip_repair: self.gossip_repair.status_snapshot(),gossip_verified_inputs: self.gossip_verified,
             gossip_rejected_inputs: self.gossip_rejected,authentication_cache_hits: self.authentication_cache_hits,
             rpc_authentication: self.admission.status_snapshot(),pending_survives_restart: false,
+            nuap_recovery_active: self.application_journal.restoring,
+            nuap_recovery_queued: self.application_journal.replay.len(),
             receipt_query_scope: "recent 65536 entries or explicit verified archive height",
             historical_receipt_queries: self.history.len(),
                 pending_retained_payload_bytes: self.pending_retention.bytes - self.pending_retention.metadata_bytes,

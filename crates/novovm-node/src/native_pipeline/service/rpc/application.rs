@@ -1,6 +1,7 @@
 //! NUAP consumes the existing signature permit, immutable-tree I/O and pool.
 //! No application executor, grant database, asset nonce or fee lives here.
 use super::*;
+use crate::native_pipeline::profile::{self, Phase as NuapPhase};
 use crate::native_pipeline::{
     business::{uca_application::{self, ApplicationGrantAccessV1}, uca_registration},
     execution::plan::BatchContext,
@@ -92,11 +93,22 @@ pub(super) fn finalized_status(
     }
 }
 
+// Keep an unavailable state reader distinct from a definitive grant rejection.
+#[derive(Debug)]
+struct StateReadFailed;
+
+impl std::fmt::Display for StateReadFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NUAP state capture unavailable")
+    }
+}
+
 /// One bounded read-only capture, always anchored by the controller, not input.
 pub(super) struct ApplicationRead {
     access: ApplicationGrantAccessV1,
     capture: Option<BulkCapture>,
     ticket: Option<IoTicket<NodeReadReply>>,
+    wait: Option<profile::Span>,
     parent: ParentPoint,
     native_registration: bool,
 }
@@ -160,6 +172,7 @@ impl ApplicationRead {
             access,
             capture: Some(capture),
             ticket: None,
+            wait: None,
             parent,
             native_registration: economic_genesis
                 || pipeline.business_schedule.as_ref().is_some_and(|schedule| {
@@ -179,24 +192,28 @@ impl ApplicationRead {
             .as_mut()
             .context("application capture consumed")?;
         if let Some(ticket) = self.ticket.as_mut() {
-            let Some(nodes) = ticket.try_take()? else {
+            let Some(nodes) = ticket.try_take().context(StateReadFailed)? else {
                 return Ok(None);
             };
-            capture.accept(nodes)?;
+            self.wait = None;
+            capture.accept(nodes).context(StateReadFailed)?;
             self.ticket = None;
             return Ok(None);
         }
-        match capture.advance(64)? {
+        match capture.advance(64).context(StateReadFailed)? {
             CaptureStep::More => Ok(None),
             CaptureStep::NeedRead => {
                 let nodes = capture
-                    .next_request()?
+                    .next_request().context(StateReadFailed)?
                     .context("application read nodes missing")?;
-                self.ticket = pipeline.try_read_state_nodes(nodes)?;
+                self.ticket = pipeline.try_read_state_nodes(nodes).context(StateReadFailed)?;
+                if self.ticket.is_some() {
+                    self.wait = Some(profile::span(NuapPhase::NuapStateWait));
+                }
                 Ok(None)
             }
             CaptureStep::Complete => {
-                let input_state = self.capture.take().expect("application capture").finish()?;
+                let input_state = self.capture.take().expect("application capture").finish().context(StateReadFailed)?;
                 let checked = reattach(input, admitted)?;
                 self.access.preflight(
                     &input_state,
@@ -332,6 +349,7 @@ impl RpcLifecycle {
         broadcast: bool,
     ) -> Result<bool> {
         let parent = self.node.controller.parent();
+        let _timing = profile::span(NuapPhase::NuapAdmissionPoll);
         if work.parent != Some(parent) {
             work.parent = Some(parent);
             work.read = None;
@@ -351,6 +369,9 @@ impl RpcLifecycle {
         }
         work.pool_wait = None;
         let result = match work.rows.front().expect("application row") {
+            Err(_) if self.application_journal.restoring => {
+                anyhow::bail!("NUAP journal signature could not be verified")
+            }
             Err(_) => Some(Err(anyhow::anyhow!("application signature rejected"))),
             Ok((input, admitted)) => {
                 let result = (|| {
@@ -386,6 +407,9 @@ impl RpcLifecycle {
                 match result {
                     Ok(None) => None,
                     Ok(Some(())) => Some(Ok(())),
+                    Err(e) if e.is::<StateReadFailed>() || self.projection_error.is_some() => {
+                        return Err(e);
+                    }
                     Err(e) => Some(Err(e)),
                 }
             }
@@ -408,6 +432,7 @@ impl RpcLifecycle {
                 .checked_add(metadata)
                 .is_none_or(|n| n > MAX_POOL_BYTES.saturating_sub(self.pending_retention.bytes))
             {
+                self.checkpoint_applications()?;
                 work.pool_wait = Some(pool);
                 self.ingress_batch_boundary = true;
                 return Ok(false);
@@ -482,6 +507,7 @@ impl RpcLifecycle {
                 gossip_missing: 0,
             },
         );
+        self.application_journal.dirty = true;
         if self.application_receipts.remove(&hash).is_some() {
             self.recent.retain(|previous| *previous != hash);
         }
@@ -516,6 +542,7 @@ impl RpcLifecycle {
         if !self.supports_application() {
             return Ok(false);
         }
+        let _timing = profile::span(NuapPhase::NuapSelectionPoll);
         let has_application = self
             .order
             .iter()
@@ -615,6 +642,7 @@ impl RpcLifecycle {
                     return Ok(true);
                 }
                 Ok(Some(())) => selection.selected.push(hash),
+                Err(e) if e.is::<StateReadFailed>() => return Err(e),
                 Err(_) => {
                     self.remove_application_pending(hash);
                     self.record_application_status(hash, ApplicationCommandStatusV1::Rejected);
@@ -666,6 +694,7 @@ impl RpcLifecycle {
 
     pub(super) fn remove_application_pending(&mut self, hash: Hash) {
         if let Some(entry) = self.pending.remove(&hash) {
+            self.application_journal.dirty = true;
             debug_assert!(matches!(entry.position, PendingPosition::Application(_)));
             self.gossip_repair.remove(entry.gossip_missing);
             self.pending_bytes -= entry.canonical_len;

@@ -71,6 +71,7 @@ pub enum StartMode {
 }
 
 pub struct ResidentNode {
+    application_store: Option<std::path::PathBuf>,
     pub profile: String,
     v14_node_startup: Option<node_admission::V14NodeStartup>,
     v14_device_authority: Option<node_admission::V14DeviceAuthority>,
@@ -216,6 +217,7 @@ impl ResidentNode {
         );
         match result {
             Ok((controller, v14_device_authority)) => Ok(Self {
+                application_store: Some(config.database.clone()),
                 profile: config.profile.clone(),
                 v14_node_startup,
                 v14_device_authority,

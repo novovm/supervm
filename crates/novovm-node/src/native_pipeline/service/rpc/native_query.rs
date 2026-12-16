@@ -296,9 +296,11 @@ impl RpcLifecycle {
                         .get(command_id)
                         .cloned()
                         .unwrap_or_else(|| {
-                            if self.pending.get(command_id).is_some_and(|entry| {
-                                matches!(entry.position, PendingPosition::Application(_))
-                            }) {
+                            if self.application_journal.received(command_id)
+                                && self.pending.get(command_id).is_some_and(|entry| {
+                                    matches!(entry.position, PendingPosition::Application(_))
+                                })
+                            {
                                 ApplicationCommandStatusV1::Received
                             } else {
                                 ApplicationCommandStatusV1::NotRecent

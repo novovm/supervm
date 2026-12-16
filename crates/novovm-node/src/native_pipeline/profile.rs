@@ -324,9 +324,13 @@ pub(crate) enum Phase {
     TickStatus,
     TickEncode,
     TickWrite,
+    NuapAdmissionPoll,
+    NuapSelectionPoll,
+    NuapCheckpoint,
+    NuapStateWait,
     TickOutput,
 }
-const NAMES: [&str; 43] = [
+const NAMES: [&str; 47] = [
     "admission",
     "authentication",
     "bind",
@@ -369,6 +373,10 @@ const NAMES: [&str; 43] = [
     "tick_status",
     "tick_encode",
     "tick_write",
+    "nuap_admission_poll",
+    "nuap_selection_poll",
+    "nuap_checkpoint",
+    "nuap_state_wait",
     "tick_output",
 ];
 struct Counter {

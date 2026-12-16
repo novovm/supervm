@@ -13,6 +13,7 @@ pub(crate) fn lifecycle(
     let _ = identity;
     rpc::RpcLifecycle::new(
         ResidentNode {
+            application_store: None,
             profile: config::ORIGINAL_PROFILE.into(),
             v14_node_startup: None,
             v14_device_authority: None,
