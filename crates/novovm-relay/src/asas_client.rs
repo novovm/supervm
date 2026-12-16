@@ -878,9 +878,9 @@ impl ClientOwnerV1<'static> {
                 if bind.ip().is_unspecified() && matches!(error.kind(),
                     std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::AddrInUse)
                 {
-                    if let Some(next) = novovm_network::endpoint_observation::native_ipv6_source_preference(
-                        address, !temporary_first,
-                    ).filter(|ip| *ip != source) {
+                    if let Some(next) = novovm_network::endpoint_observation::native_ipv6_source_excluding(
+                        address, temporary_first, Some(source),
+                    ) {
                         return UdpSocket::bind(SocketAddr::new(next, address.port()));
                     }
                 }

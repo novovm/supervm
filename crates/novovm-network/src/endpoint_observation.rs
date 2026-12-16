@@ -22,6 +22,17 @@ pub fn native_ipv6_source(remote: SocketAddr) -> Option<IpAddr> {
 /// Keep the same physical-interface and address eligibility checks for both.
 #[cfg(all(windows, feature = "iroh-transport"))]
 pub fn native_ipv6_source_preference(remote: SocketAddr, temporary_first: bool) -> Option<IpAddr> {
+    native_ipv6_source_excluding(remote, temporary_first, None)
+}
+
+/// Retry a failed local bind without changing the preferred address class.
+/// Keep the original multi-interface ambiguity check even when excluding an IP.
+#[cfg(all(windows, feature = "iroh-transport"))]
+pub fn native_ipv6_source_excluding(
+    remote: SocketAddr,
+    temporary_first: bool,
+    excluded: Option<IpAddr>,
+) -> Option<IpAddr> {
     if !remote.is_ipv6() || !is_public_observed_endpoint_v2(remote) {
         return None;
     }
@@ -32,10 +43,10 @@ pub fn native_ipv6_source_preference(remote: SocketAddr, temporary_first: bool) 
                 .filter(|(_, flags)| !flags.deprecated && !flags.tentative && !flags.duplicated)
                 .map(|(network, flags)| (flags.temporary, IpAddr::V6(network.addr())))
                 .filter(|(_, ip)| is_public_observed_endpoint_v2(SocketAddr::new(*ip, remote.port())))
-                .max_by_key(|(temporary, _)| *temporary == temporary_first)
+                .max_by_key(|(temporary, ip)| (Some(*ip) != excluded, *temporary == temporary_first))
         });
     let (_, source) = interfaces.next()?;
-    interfaces.next().is_none().then_some(source)
+    (interfaces.next().is_none() && Some(source) != excluded).then_some(source)
 }
 
 pub const ENDPOINT_OBSERVATION_STREAM: u64 = 1;
