@@ -90,7 +90,8 @@ def plan(root, revision, runtime_sha256=None):
         require(slot["relative_store"] == prefix + "db"
                 and slot["relative_identity"] == prefix + "custody", "unsafe storage layout")
         port = slot["test_port"]
-        require(type(port) is int and 45000 <= port < 50000 and port not in ports,
+        require(type(port) is int
+                and (45000 <= port < 50000 or (role == "B" and port == 43171)) and port not in ports,
                 "invalid or duplicate test port")
         ports.add(port)
         require(slot["rounds"] == [77, 88, 444] and slot["gate_ms"] == 45000

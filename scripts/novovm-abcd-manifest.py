@@ -130,7 +130,8 @@ def build(plan, slots, identity, policy, timestamp, ctl_pins):
         require(addr == canonical and "%" not in addr and not ip.is_multicast and not ip.is_loopback
                 and not ip.is_unspecified and not ip.is_link_local and not ip.is_reserved
                 and ip not in addresses and port == str(host["test_port"])
-                and uint(host["test_port"], 16) and 45000 <= host["test_port"] < 50000
+                and uint(host["test_port"], 16)
+                and (45000 <= host["test_port"] < 50000 or (role == "B" and host["test_port"] == 43171))
                 and port not in ports, "invalid or conflicting route")
         addresses.add(ip)
         ports.add(port)

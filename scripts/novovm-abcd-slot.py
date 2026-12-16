@@ -45,7 +45,8 @@ def main():
           and slot["platform"] == ("windows" if sys.platform == "win32" else "linux")
           and "consensus-qualification" in features
           and slot["weight"] == 1 and slot["gate_ms"] == 45000
-          and 45000 <= slot["test_port"] < 50000, "wrong qualification target")
+          and type(slot["test_port"]) is int
+          and (45000 <= slot["test_port"] < 50000 or (a.role == "B" and slot["test_port"] == 43171)), "wrong qualification target")
     check(not (a.ip.is_unspecified or a.ip.is_loopback or a.ip.is_multicast
                or a.ip.is_link_local), "invalid advertised IP")
     ctl, library = a.ctl.resolve(strict=True), a.library.resolve(strict=True)
