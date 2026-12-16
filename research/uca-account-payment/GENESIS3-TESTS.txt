@@ -1314,3 +1314,24 @@ cargo test --locked --offline -p novovm-node --lib --features iroh-transport,gen
 - Same binary --include-ignored archived_reward_guard_requires_exact_read_only_access ::nov_privacy::note_state:: ::execution::plan::tests:: nov_transfer_batch::body_tests::private_ plan_budget_boundaries_match_canonical_constructor_without_relaxation private_sponsor_and_voucher_require_matching_uca_payment historical_uca_proof actual_uca_startup_three_pins economic_genesis_authenticates --skip genesis3_local_rep4_two_payments
   PASS 52, 0 failed, 57.18 s. Log SHA256 086739FB45093D99A99DE2A89761E604C17A35BE495E39BB26DCEE0E5FA3A17B.
 - WSL Rep4 SIMD and independent negative lanes see mpc/h3_batch.md. h3_phase_test.py PASS on six verbose lines.
+
+2026-12-17 / Retire ordinary transfer MPC. Windows x64, novovm-node --lib
+--features iroh-transport,genesis-pair-qualification -- --include-ignored.
+- Removed node share-export runner, NOV_H3_REP4 hook and protocol Rep4 pins.
+  Historical worker tests and receipts are outside the payment gate.
+- First concurrent genesis3_signed_pair_and_founder + genesis3_whole_nov_two_payments
+  exited STATUS_ACCESS_VIOLATION after H0. Initial log SHA256
+  F24B8DDCDD720947220EAC74B6798B897C8671E34C04CD0328D1F434093E95D9.
+  Whole-unit case alone passed. Retained a pinned qualification DLL handle
+  through process exit following the startup tests. No pin check removed.
+  Same two together PASS 17.98 s. SHA256 BD8EDEA489CA9E053B39518C341701D5A81FA6DAE827C071B369096F764BCD3B.
+- Same regression filters as the prior 52, now without any skip. PASS 53
+  in 40.91 s including both above. Local review, persistence and respend
+  exercise only. SHA256 53C1C39D499776BA54D9FCC70ECC71B756C60D5531CE27F13CEA7427692A350D.
+- actual_private_reward_spend_review PASS 224.96 s with stale NOV_H3_REP4=1.
+  No node hook or share exporter remains. H2 finality, cold reopen and reward replay
+  rejection passed. Four local validators independently rechecked the public H3 packet
+  and delivery frame at H2. admission=false for all. No H3 settlement or H4 finality.
+  Payment 1753216 us, public verification 14226 us, nine negatives. Delivery prove
+  56717 ms, cold verification 8274 ms. Log SHA256
+  8AAF7F217E9736CECF56620BFCC1DB006EAED726401581CD1F7CCD3E85E3EB19.

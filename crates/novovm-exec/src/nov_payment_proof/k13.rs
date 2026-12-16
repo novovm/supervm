@@ -309,7 +309,7 @@ impl NovPaymentProofSession {
     /// controller key/signature come from private approval, NOT the wire.
     /// The caller supplies a certified parent, its state reader and an
     /// authenticated AOEM runtime. Neither a proof nor its verdict can
-    /// substitute for either signature. This does not issue an MPC receipt.
+    /// substitute for either signature. Local review alone cannot authorize node execution.
     #[allow(clippy::too_many_arguments)]
     pub fn review_k13_uca32_authorizations(
         verifier: &crate::pq_signature::MldsaRuntime,

@@ -49,7 +49,7 @@ pub(crate) struct PaidEnrollment {
 impl PaidEnrollment {
     /// Local protected review only. A matching sponsor is not a debit or
     /// admission. Consensus must authenticate the prefix, bind both intents
-    /// to one MPC decision and atomically consume the note and enrollment.
+    /// to one verified transaction and atomically consume the note and enrollment.
     pub(crate) fn check_private_sponsor(
         &self,
         expected_treasury: AccountId,

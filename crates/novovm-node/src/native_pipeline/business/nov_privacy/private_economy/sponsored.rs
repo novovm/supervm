@@ -1,4 +1,4 @@
-//! Join one proof-verified NOV payment to one signed enrollment before MPC.
+//! Join one proof-verified NOV payment to one signed enrollment before atomic execution.
 //! The payment token is consumed. No separate debit, receipt or commit API.
 use super::super::{payment_changes, reserve_payment, ExecutedPrivatePayments};
 use super::*;

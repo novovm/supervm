@@ -1,3 +1,7 @@
+> Historical qualification at or before 65fd220f. The payment share adapter and
+> Rep4 runner have been removed from the node and protocol. These commands
+> and worker requirements do not apply to current ordinary NOV payments.
+
 # 六槽离线包与 U32Q 独立材料核对
 
 仅用于隔离验收。运行 Python 3.11 或更高版本，使用本机受保护路径。

@@ -40,17 +40,14 @@ fn genesis3_public_pair_proof() -> Result<()> {
     signed_pair(true, false)
 }
 
-#[path = "rep4_candidate_tests.rs"]
-pub(crate) mod rep4_candidate;
-
 #[cfg(feature = "genesis-pair-qualification")]
 #[test]
-#[ignore = "requires pinned H0 DLL and local isolated Rep4 hidden_query_joint"]
-fn genesis3_local_rep4_two_payments() -> Result<()> {
+#[ignore = "requires pinned H0 DLL and ML-DSA runtime"]
+fn genesis3_whole_nov_two_payments() -> Result<()> {
     signed_pair(true, true)
 }
 
-fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
+fn signed_pair(prove_pair: bool, whole_nov: bool) -> Result<()> {
     let lib = std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY").unwrap();
     let runtime = AoemExecFacade::open(std::path::Path::new(&lib), AoemExecOpenOptions::default())?;
     let s = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
@@ -261,7 +258,14 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
     #[cfg(feature = "genesis-pair-qualification")]
     if prove_pair {
         use sha2::{Digest, Sha256};
+        // The DLL can keep native worker threads alive between H0 and H2.
+        // Retain its mapping, as in uca_startup_tests. Still check the pin on each load.
+        static KEEP_ALIVE: std::sync::OnceLock<aoem_bindings::genesis_pair::Qualification> =
+            std::sync::OnceLock::new();
         let library = aoem_bindings::genesis_pair::Qualification::load()?;
+        if KEEP_ALIVE.get().is_none() {
+            let _ = KEEP_ALIVE.set(aoem_bindings::genesis_pair::Qualification::load()?);
+        }
         let mut public = Vec::with_capacity(603);
         public.extend(chain.to_be_bytes());
         public.extend(pin);
@@ -1654,7 +1658,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         uca_spend::{AssetSpendAuthorityV3, AssetSpendIntentV3},
     };
     // Separate arithmetic profile. Never rescale or replace a received transaction.
-    let (amount, fee_atoms, ceiling) = if rep4 {
+    let (amount, fee_atoms, ceiling) = if whole_nov {
         let unit = novovm_protocol::native_economics::NOV_ATOMS_PER_NOV;
         (100 * unit, unit, unit)
     } else {
@@ -1969,23 +1973,11 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         a.review_initial_spend(&s, &pins, &req)?;
         assert!(a.review_initial_spend(&s, &pins, &req).is_err());
         assert_eq!(a.root, h.proposed_root);
-        if rep4 {
-            rep4_candidate::check(
-                &pubin,
-                &witness,
-                &intent,
-                &statement,
-                &auth,
-                &sig,
-                &expected[0],
-                GENESIS_ALLOCATION_ATOMS,
-            )?;
-        }
         reviewed = Some((pubin, out, intent));
     }
 
     // Use the actual local review and H1 RocksDB prefix. No consensus API,
-    // independent MPC admission, publication or finality is available here.
+    // node admission, publication or finality is available here.
     use super::super::{
         check_private_nov_parent, payment_changes, read_private_nov_input_paths, reserve_payment,
         verify_private_nov_persisted_writes,
@@ -2245,18 +2237,6 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         private_nov_k13::SPEND_CONTEXT,
         &signature,
     )?;
-    if rep4 {
-        rep4_candidate::check(
-            &second,
-            &next_witness,
-            &next_intent,
-            &statement,
-            &auth,
-            &signature,
-            &payment.outputs[1],
-            change.amount,
-        )?;
-    }
     let last = store(
         &disk,
         &second,

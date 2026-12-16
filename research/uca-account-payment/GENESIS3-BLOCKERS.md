@@ -1,3 +1,37 @@
+# Genesis III current ordinary NOV payment gate / 2026-12-17
+
+**NO-GO.** Ordinary private transfers have no MPC phase, secret-share export,
+worker selection, worker signature or external arithmetic verdict. No
+alternative for missing proof evidence is allowed. This supersedes every
+older payment requirement below. Validator consensus and independent
+verification remain mandatory. No live H3 settlement is enabled by this change.
+
+1. The wallet keeps openings, viewing material and spend authorization private.
+   Bind the one-time ML-DSA-65 signature to a canonical, versioned statement
+   covering the transaction and all ordered delivery claims. Freeze the suite
+   and its public inputs before enabling dispatch.
+2. Every validator must independently reconstruct the authenticated parent,
+   domain, current fee policy and authorization conditions. Verify a public
+   proof of active hidden spend authority, input membership, value ranges,
+   conservation, exact fee with bounds and rounding, nullifier derivation,
+   approved recipient grants and recovery ciphertexts for all outputs.
+   Bind these relations to the same hidden notes and public commitments.
+   Local wallet checks do not establish this for a third party.
+3. Recheck freshness and reject duplicate nullifiers and output commitments
+   across the whole batch. Atomically persist spends, outputs, fee, recovery
+   data and directory transition. Verify finality, archive replay, cold
+   double-spend rejection and a second payment from change.
+4. Production still needs scalable hidden membership and authenticated
+   directory growth. The staged directory and ten-slot test are limited.
+   A verifier accepting a false hidden statement is no longer assumed to
+   be caught by another secret computation. Repeating the same verifier
+   across validators does not supply that guarantee.
+
+## Historical evidence and superseded requirements
+
+The following dated entries preserve prior tests and open issues at the
+time of each run. Rep4 tools under mpc/ are archived research only.
+
 ## 2026-12-17 / H3 cold parent review and batch fees
 
 **NO-GO.** The four local stores and the prior physical Rep4 run are

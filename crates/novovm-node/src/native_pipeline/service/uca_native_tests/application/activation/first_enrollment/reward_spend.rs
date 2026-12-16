@@ -396,8 +396,6 @@ pub(super) fn review(
         },
         &signature,
     )?;
-    let rep4 = std::env::var_os("NOV_H3_REP4").is_some();
-    ensure!(!rep4 || ten, "H3 Rep4 requires verified ten-slot packet");
     let wire = if ten {
         Some(ten::prove(
             &statement,
@@ -442,20 +440,6 @@ pub(super) fn review(
         "index mismatch"
     );
     eprintln!("H3 segmented candidate H2+3 refresh verified");
-    if rep4 {
-        note_state::private_allocations::genesis3_tests::rep4_candidate::exercise(
-            &public,
-            &witness,
-            &intent,
-            &statement,
-            &authorization,
-            &signature,
-            &source.output,
-            opening.amount,
-            Some(fee),
-            bundle.as_ref().map(PublicReview::pins),
-        )?;
-    }
     for (n, who, v, value) in [
         (&out[0], founder, founder_view, amount),
         (&out[1], user.account, view, change),

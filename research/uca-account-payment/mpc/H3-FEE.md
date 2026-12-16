@@ -1,3 +1,7 @@
+> Historical qualification at or before 65fd220f. The payment share adapter and
+> Rep4 runner have been removed from the node and protocol. These commands
+> and worker requirements do not apply to current ordinary NOV payments.
+
 # H3 fee arithmetic qualification
 
 The original 448-word U32Q qualification stays pinned to its old bytecode.

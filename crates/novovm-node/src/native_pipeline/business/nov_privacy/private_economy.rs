@@ -1910,7 +1910,7 @@ mod tests {
         assert!(read_state_value(&reopened, root, &other)?.is_none());
         Ok(())
     }
-    // Persistence regression only. No finalized header or MPC verdict is made.
+    // Persistence regression only. No finalized header or admission decision is made.
     #[test]
     fn reopen_native_tree_rejects_spent_identifier() -> Result<()> {
         struct Disk(rocksdb::DB);
