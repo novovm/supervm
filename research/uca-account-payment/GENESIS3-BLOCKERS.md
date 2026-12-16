@@ -1,3 +1,11 @@
+## 2026-12-16 / NUIR08 reward finality on Windows / 0cc7c7a4 and a884d233
+
+**NO-GO.** First nonfounder reward only. The native qualification build verified the pair and two HPKE proofs and finalized enrollment on four local validator services. Same-root recovery, archive replay, cold reopen and denial at the next parent passed. See GENESIS3-TESTS.txt for exact filters and limits.
+
+- Formal H0/H2 runtime packaging, approved pins and non-test activation remain closed. Qualification DLLs and fixture authority material do not authorize production issuance.
+- H3 voucher funding via the original asset transfer timed out after H2. Replace that dependency with authorized private note consumption, independent MPC admission and atomic fee/change effects. Keep legacy transfers disabled. No claim for subsequent enrollment positions or the paid tier.
+- Android protected custody, updated NOVOCHAT APK, device recovery, multi-host finality and end-to-end latency remain unqualified.
+
 ## 2026-12-16 / AOEM e71b05d1 / public recovery relation and H2 instance reconstruction
 
 **NO-GO.** A single-output public test vector now has a real Halo2 IPA proof including both X25519 ladders, KDF, encryption, authentication and the note opening relation. The verifier checks the public vector in a fresh process. This is a test circuit, not an activated verifier. No claim of device key possession or current authorization follows from the proof alone.
