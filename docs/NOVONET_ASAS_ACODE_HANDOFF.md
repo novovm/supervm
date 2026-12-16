@@ -10,6 +10,15 @@ C 已采用 4d88e136 和 b221166d。原生客户端在缓存静默 600 ms 后启
 - UCA / NOVONET 请沿原目录所有者核对双端首次建流、握手复用、认证后域选择和写入可见时刻。原 authority 首次 observed_current_grant 到 success 约 1.67 s，含号码证明核验及最新终局复读，适合核对可预热的公开验证材料。保留实时授权、撤销和新鲜度检查。ASAS 端不另建发现或验权路径。
 - C 实机原始回执留在 D:/Temp/udp-speed-report.json 和同目录 udp-C-speed3/4、udp-Y-speed3/4 JSON。任务数九，活动零。未发送模型请求，未重启 C 发布。
 
+## 2026-12-16 · 保留双端缓存的公网 IPv6 往返
+
+C Acode 0.6.193-dev 使用 67b293c1，Y 沿用原 ASAS。备用连接订阅期间，签名地址到期或缺少原生端点时复用现有目录连接刷新，要求更高签名序号、同一服务和正式认证。缓存中的静默原生地址不再压住上一地址。此次未验证从活跃备用载体回切。
+
+- C 重开未换址，Y 首分片到 Finished 1127 ms、到登录通过 2086 ms、到首次能力返回 2523 ms。第二次能力请求单独耗时 8047 ms，需 ASAS 核对模型确认，不计入寻址。
+- 只重启 Y 路由，在同一公网前缀两个已知地址间往返。Y 监听至首分片 2065 / 3307 ms、至登录通过 6012 / 7582 ms、至首次能力返回 7544 / 8014 ms。目录轮次确认 9199 / 7721 ms。C 新客户端至认证缓存写入 5148 / 5446 ms。九条历史任务、活动零。原始数据在 C 的 D:/Temp/udp-renew-report.json、udp-{C,Y}-renew{1,2}.json 和 Y 服务 diagnostics/udp-renew{1,2}.json。未测跨网或双方同时换址。
+- NOVONET 负责动态会话反向候选和签名中继合并。Y 的 AsasReturnHints 保存当前与上一公网 IPv6，resume_return_paths 复用原套接字短时探测。NVRPATH1 不能证明对端身份。请在 listen_clients_with_io / connect_clients 原路径核对动态会话是否能复用 enable_configured_route_learning_v1，保留认证定位、抗重放、当前 UCA 设备授权及撤销校验。ASAS 不新增第二套寻址或打洞协议。
+- 首次 observed_current_grant 到 success 在第二轮为 1688 ms，跨越 authority.rs 的号码证明和最新终局复读。UCA 侧请分开计时，避免缓存授权结论。当前没有双端同时陌生地址自动回切的验收证据。
+
 ## 并行工作区
 
 | 会话 | 负责范围 | 先做什么 | 交付给另一端 |
