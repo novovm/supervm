@@ -3,7 +3,10 @@
 use super::*;
 use crate::native_pipeline::profile::{self, Phase as NuapPhase};
 use crate::native_pipeline::{
-    business::{uca_application::{self, ApplicationGrantAccessV1}, uca_registration},
+    business::{
+        uca_application::{self, ApplicationGrantAccessV1},
+        uca_registration,
+    },
     execution::plan::BatchContext,
     persistence::io::NodeReadReply,
     pipeline::{CandidatePipeline, ReadSeedLease, SignatureAdmissionOutput},
@@ -52,8 +55,9 @@ pub(super) fn position(admitted: &AdmittedTransfer) -> Result<ApplicationPositio
         .intent();
     let mut additional_grant_ids = [None; 3];
     for (index, effect) in intent.state_effects().skip(1).enumerate() {
-        *additional_grant_ids.get_mut(index).context("invalid number of application effects")? =
-            Some(effect.selector.grant_id()?);
+        *additional_grant_ids
+            .get_mut(index)
+            .context("invalid number of application effects")? = Some(effect.selector.grant_id()?);
     }
     Ok(ApplicationPosition {
         grant_id: intent.selector.grant_id()?,
@@ -103,151 +107,8 @@ impl std::fmt::Display for StateReadFailed {
     }
 }
 
-/// One bounded read-only capture, always anchored by the controller, not input.
-pub(super) struct ApplicationRead {
-    access: ApplicationGrantAccessV1,
-    capture: Option<BulkCapture>,
-    ticket: Option<IoTicket<NodeReadReply>>,
-    wait: Option<profile::Span>,
-    parent: ParentPoint,
-    context: BatchContext,
-    seed: Option<ReadSeedLease>,
-    native_registration: bool,
-}
-
-impl ApplicationRead {
-    pub(super) fn new(
-        pipeline: &CandidatePipeline,
-        parent: ParentPoint,
-        candidate: &BatchContext,
-        input: &AdmissionInput,
-        admitted: &AdmittedTransfer,
-    ) -> Result<Self> {
-        ensure!(
-            pipeline.owns_admitted(admitted),
-            "foreign application verifier owner"
-        );
-        let checked = reattach(input, admitted)?;
-        let access = ApplicationGrantAccessV1::new(checked.intent().selector.clone())?;
-        let economic_genesis = uca_registration::is_economic_enrollment_profile(candidate);
-        ensure!(
-            economic_genesis
-                || !checked.intent().action.is_device_replacement()
-                || pipeline.business_schedule.as_ref().is_some_and(|schedule| {
-                    schedule.supports_device_replacement_at(parent.height.saturating_add(1))
-                }),
-            "application device replacement is outside its activated business contract"
-        );
-        ensure!(
-            !checked.intent().action.is_phone_replacement()
-                || uca_registration::supports_phone_replacement(candidate),
-            "phone replacement is outside its activated business contract"
-        );
-        ensure!(
-            economic_genesis
-                || !checked.intent().action.creates_grant_without_expiry()
-                || pipeline.business_schedule.as_ref().is_some_and(|schedule| {
-                    schedule.supports_persistent_device_grants_at(parent.height.saturating_add(1))
-                }),
-            "persistent application device grant is outside its activated business contract"
-        );
-        let mut keys = std::collections::BTreeSet::new();
-        for effect in checked.intent().state_effects() {
-            let target = ApplicationGrantAccessV1::new(effect.selector.clone())?;
-            keys.extend(target.declarations().iter().map(|d| d.key.clone()));
-        }
-        let declarations: Vec<_> = keys
-            .into_iter()
-            .map(|key| DeclaredAccess {
-                key,
-                may_put: false,
-                may_delete: false,
-            })
-            .collect();
-        ensure!(
-            parent.state_root != [0; 32],
-            "published application root missing"
-        );
-        let capture =
-            BulkCapture::new(parent.state_root, &declarations, pipeline.capture_budget())?;
-        // Only authenticated tree nodes can be reused. Bind the template to
-        // the controller's exact published parent, as for native UCA reads.
-        let mut context = *candidate;
-        context.height = parent.height.checked_add(1).context("NUAP height overflow")?;
-        context.parent_height = parent.height;
-        context.parent_block_hash = parent.block_hash;
-        context.parent_state_root = parent.state_root;
-        context.parent_receipt_root = parent.receipt_batch_commitment;
-        context.parent_state_version = parent.state_version;
-        Ok(Self {
-            context,
-            seed: pipeline.capture_read_seed(context, parent),
-            access,
-            capture: Some(capture),
-            ticket: None,
-            wait: None,
-            parent,
-            native_registration: economic_genesis
-                || pipeline.business_schedule.as_ref().is_some_and(|schedule| {
-                    schedule.is_active_at(parent.height)
-                }),
-        })
-    }
-
-    pub(super) fn poll(
-        &mut self,
-        pipeline: &CandidatePipeline,
-        input: &AdmissionInput,
-        admitted: &AdmittedTransfer,
-    ) -> Result<Option<()>> {
-        let capture = self
-            .capture
-            .as_mut()
-            .context("application capture consumed")?;
-        if let Some(ticket) = self.ticket.as_mut() {
-            let Some(nodes) = ticket.try_take().context(StateReadFailed)? else {
-                return Ok(None);
-            };
-            self.wait = None;
-            capture.accept(nodes).context(StateReadFailed)?;
-            self.ticket = None;
-            // Resume the verified frontier in this turn. The single advance below
-            // still yields after at most one new nonblocking read request.
-        }
-        let seed = self.seed.as_ref().and_then(|lease| {
-            pipeline.read_seed_material(lease, &self.context, &self.parent)
-        });
-        match capture.advance_with_seed(64, seed).context(StateReadFailed)? {
-            CaptureStep::More => Ok(None),
-            CaptureStep::NeedRead => {
-                let nodes = capture
-                    .next_request().context(StateReadFailed)?
-                    .context("application read nodes missing")?;
-                self.ticket = pipeline.try_read_state_nodes(nodes).context(StateReadFailed)?;
-                if self.ticket.is_some() {
-                    self.wait = Some(profile::span(NuapPhase::NuapStateWait));
-                }
-                Ok(None)
-            }
-            CaptureStep::Complete => {
-                let input_state = self.capture.take().expect("application capture").finish().context(StateReadFailed)?;
-                let checked = reattach(input, admitted)?;
-                self.access.preflight(
-                    &input_state,
-                    &checked,
-                    self.parent.state_root,
-                    self.parent.height,
-                    self.native_registration,
-                )?;
-                self.seed = None;
-                pipeline
-                    .retain_capture_read_seed(input_state, self.context, self.parent)
-                    .context(StateReadFailed)?;
-                Ok(Some(()))
-            }
-        }
-    }
-}
+mod batch;
+use batch::ApplicationRead;
 
 fn reattach(
     input: &AdmissionInput,
@@ -415,8 +276,9 @@ impl RpcLifecycle {
                             &self.node.pipeline,
                             parent,
                             &self.node.business_context(parent.height.saturating_add(1)),
-                            input,
-                            admitted,
+                            work.rows.iter().map_while(|row| {
+                                row.as_ref().ok().map(|(input, admitted)| (input, admitted))
+                            }),
                         )?);
                     }
                     work.read.as_mut().expect("application read").poll(
@@ -438,7 +300,9 @@ impl RpcLifecycle {
         let Some(result) = result else {
             return Ok(false);
         };
-        work.read = None;
+        if result.is_err() || work.read.as_ref().is_some_and(ApplicationRead::exhausted) {
+            work.read = None;
+        }
         if result.is_ok() {
             let Ok((input, admitted)) = work.rows.front().expect("application row") else {
                 unreachable!()
@@ -453,6 +317,7 @@ impl RpcLifecycle {
                 .checked_add(metadata)
                 .is_none_or(|n| n > MAX_POOL_BYTES.saturating_sub(self.pending_retention.bytes))
             {
+                work.read = None;
                 self.checkpoint_applications()?;
                 work.pool_wait = Some(pool);
                 self.ingress_batch_boundary = true;
@@ -591,9 +456,12 @@ impl RpcLifecycle {
             parent,
             source: None,
         };
-        if proposal_time::enabled(&self.node.business_context(position.height))
-            && !self.node.controller.is_local_leader()?
-        {
+        // Only the current proposer needs a local NUAP body. Other validators
+        // still admit and gossip rows, authenticate the remote proposal and
+        // wake the timer. A durable round change rechecks leadership above
+        // the same signed pool, without a competing speculative execution.
+        if !self.node.controller.is_local_leader()? {
+            self.application_selection = None;
             return Ok(false);
         }
         if self.offered == Some(position) {
@@ -613,13 +481,7 @@ impl RpcLifecycle {
                 .min(crate::native_pipeline::state::tree::MAX_BATCH_READ_KEYS);
             let hashes = selection_window(&self.order, &self.pending, self.batch_size, key_limit);
             if crate::native_pipeline::profile::asset_enabled() {
-                self.record_selection_gate(
-                    "nuap_window",
-                    Some(position),
-                    hashes.len(),
-                    None,
-                    None,
-                );
+                self.record_selection_gate("nuap_window", Some(position), hashes.len(), None, None);
             }
             self.application_selection = Some(ApplicationSelection {
                 position,
@@ -647,8 +509,10 @@ impl RpcLifecycle {
                         &self.node.pipeline,
                         parent,
                         &self.node.business_context(parent.height.saturating_add(1)),
-                        &entry.input,
-                        admitted,
+                        selection.hashes.iter().map_while(|h| {
+                            let row = self.pending.get(h)?;
+                            Some((&row.input, row.admitted.as_ref()?))
+                        }),
                     )?);
                 }
                 selection
@@ -665,13 +529,20 @@ impl RpcLifecycle {
                 Ok(Some(())) => selection.selected.push(hash),
                 Err(e) if e.is::<StateReadFailed>() => return Err(e),
                 Err(_) => {
+                    selection.read = None;
                     self.remove_application_pending(hash);
                     self.record_application_status(hash, ApplicationCommandStatusV1::Rejected);
                     self.gossip_rejected += 1;
                 }
             }
             selection.hashes.pop_front();
-            selection.read = None;
+            if selection
+                .read
+                .as_ref()
+                .is_some_and(ApplicationRead::exhausted)
+            {
+                selection.read = None;
+            }
             self.application_selection = Some(selection);
             return Ok(true);
         }

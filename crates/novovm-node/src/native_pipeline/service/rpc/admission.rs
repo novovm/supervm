@@ -12,6 +12,17 @@ use crate::native_pipeline::pipeline::{
     SignatureAdmissionTicket,
 };
 
+#[cfg(feature = "consensus-qualification")]
+mod nuap_trace;
+
+fn nuap_id(raw: &[u8]) -> Option<Hash> {
+    novovm_protocol::uca_application::SignedApplicationGrantV1::decode(raw)
+        .ok()?
+        .intent
+        .command_id()
+        .ok()
+}
+
 const MAX_HTTP_WORK: usize = 8;
 
 struct HttpWork {
@@ -57,6 +68,8 @@ struct Work {
 
 #[derive(Default)]
 pub(super) struct AdmissionState {
+    #[cfg(feature = "consensus-qualification")]
+    trace: nuap_trace::Trace,
     pub(super) made_progress: bool,
     http: BTreeMap<u64, HttpWork>,
     next_token: u64,
@@ -881,15 +894,27 @@ impl RpcLifecycle {
         if self.application_journal.restoring {
             if self.node.controller.is_recovering()
                 || self.projection_error.is_some()
-                || self.node.controller.head().is_some_and(|h| self.indexed_height < h.height)
+                || self
+                    .node
+                    .controller
+                    .head()
+                    .is_some_and(|h| self.indexed_height < h.height)
             {
                 return Ok(());
             }
-            ensure!(self.supports_application(), "pending NUAP profile unavailable");
+            ensure!(
+                self.supports_application(),
+                "pending NUAP profile unavailable"
+            );
             let mut inputs = Vec::new();
             while inputs.len() < self.batch_size.min(application::MAX_ROWS) {
-                let Some((id, raw)) = self.application_journal.replay.pop_front() else { break };
-                if !matches!(self.application_receipts.get(&id), Some(ApplicationCommandStatusV1::Finalized { .. })) {
+                let Some((id, raw)) = self.application_journal.replay.pop_front() else {
+                    break;
+                };
+                if !matches!(
+                    self.application_receipts.get(&id),
+                    Some(ApplicationCommandStatusV1::Finalized { .. })
+                ) {
                     inputs.push(AdmissionInput::Application(raw));
                 }
             }
@@ -990,7 +1015,10 @@ impl RpcLifecycle {
                         // decoder while exceeding the entire HTTP body budget.
                         let limit = super::super::body_byte_limit(self.batch_size);
                         if raw.len() > limit {
-                            slots.push(ResponseSlot::Ready(error(id, "transaction exceeds admission body limit")));
+                            slots.push(ResponseSlot::Ready(error(
+                                id,
+                                "transaction exceeds admission body limit",
+                            )));
                             count += 1;
                             continue;
                         }
@@ -1174,6 +1202,34 @@ impl RpcLifecycle {
                 _ => unreachable!(),
             };
             index += 1;
+            // Round repair can deliver the same admitted bytes from every peer.
+            // Suppress only redundant peer hints. Never acknowledge a client or
+            // reuse parent authorization from an earlier selection here.
+            if let (Some(TransactionOrigin::Peer(_)), AdmissionInput::Application(raw)) =
+                (self.admission.incoming_origin, &input)
+            {
+                if let Some(id) = nuap_id(raw) {
+                    if self.pending.get(&id).is_some_and(|p| {
+                        matches!(&p.input, AdmissionInput::Application(saved) if saved == raw)
+                            && p.admitted.as_ref().is_some_and(|a| {
+                                self.node.pipeline.owns_admitted(a)
+                                    && a.checked_application().is_some()
+                            })
+                    }) {
+                        #[cfg(feature = "consensus-qualification")]
+                        if self.admission.trace.enabled() {
+                            self.admission.trace.record(
+                                self.node.controller.context().height,
+                                self.node.controller.round(),
+                                self.admission.incoming_origin,
+                                Some(id),
+                                "pending_copy",
+                            );
+                        }
+                        continue;
+                    }
+                }
+            }
             match self.cached_admission(&input, self.incoming_from_client) {
                 Ok(Some(_)) => self.gossip_verified += 1,
                 Err(_) => self.gossip_rejected += 1,
@@ -1238,6 +1294,32 @@ impl RpcLifecycle {
         }
         if application {
             if let Ok(output) = output {
+                #[cfg(feature = "consensus-qualification")]
+                if self.admission.trace.enabled() {
+                    let origin = match &target {
+                        Target::Gossip { origin, .. } => *origin,
+                        Target::Http { .. } => None,
+                    };
+                    for (raw, valid) in output.application_profile_rows() {
+                        let id = nuap_id(raw);
+                        let event = if !valid {
+                            "bad_signature"
+                        } else if id.is_some_and(|k| self.pending.contains_key(&k)) {
+                            "checked_pending"
+                        } else if id.is_some_and(|k| self.application_receipts.contains_key(&k)) {
+                            "checked_receipt"
+                        } else {
+                            "checked"
+                        };
+                        self.admission.trace.record(
+                            self.node.controller.context().height,
+                            self.node.controller.round(),
+                            origin,
+                            id,
+                            event,
+                        );
+                    }
+                }
                 self.admission.checked_rows += rows as u64;
                 self.admission.work = Some(Work {
                     target,
@@ -1592,7 +1674,8 @@ impl RpcLifecycle {
                 // and votes. Its unconfirmed transaction hints are pool input.
                 if self.node.bootstrap_limited()
                     && !super::super::node_admission::bootstrap_intake(
-                        self.node.controller.parent(), &message,
+                        self.node.controller.parent(),
+                        &message,
                     )
                 {
                     self.gossip_rejected = self.gossip_rejected.saturating_add(1);

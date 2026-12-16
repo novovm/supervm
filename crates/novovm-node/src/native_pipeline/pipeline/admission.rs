@@ -424,6 +424,14 @@ pub struct SignatureAdmissionOutput {
 }
 
 impl SignatureAdmissionOutput {
+    #[cfg(feature = "consensus-qualification")]
+    pub(crate) fn application_profile_rows(&self) -> impl Iterator<Item = (&[u8], bool)> {
+        self.rows.rows.iter().filter_map(|row| match &row.input {
+            AdmissionInput::Application(raw) => Some((raw.as_slice(), row.result.is_ok())),
+            _ => None,
+        })
+    }
+
     pub(crate) fn profile_event(&self, event: &'static str) {
         profile_admission_inputs(event, self.rows.rows.iter().map(|row| &row.input));
     }

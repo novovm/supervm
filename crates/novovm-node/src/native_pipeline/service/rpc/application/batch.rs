@@ -1,0 +1,356 @@
+//! Coalesce a contiguous authenticated prefix. Only immutable tree bytes are
+//! shared. Per-command authority, admission outcomes and grants stay separate.
+use super::*;
+use crate::native_pipeline::state::frontier::{CaptureBudget, OwnedStateInput};
+use std::collections::BTreeSet;
+
+fn union_limit(budget: CaptureBudget) -> usize {
+    // Patricia v1 read-only paths have at most one branch per hash bit and
+    // one leaf. No deletion sibling. See tree.rs and frontier/witness.rs.
+    let path = Hash::default().len() * u8::BITS as usize + 1;
+    let max_node_bytes = 35 + 256;
+    budget
+        .keys
+        .min(budget.nodes / path)
+        .min(budget.bytes / path / max_node_bytes)
+}
+
+fn extend_keys(keys: &mut BTreeSet<Vec<u8>>, row: BTreeSet<Vec<u8>>, limit: usize) -> bool {
+    // Always let the original capture validate one row under the actual
+    // budget, including small profiles where the conservative bound is zero.
+    if !keys.is_empty() && row.difference(keys).count() > limit.saturating_sub(keys.len()) {
+        return false;
+    }
+    keys.extend(row);
+    true
+}
+
+/// One bounded read-only capture, always anchored by the controller, not input.
+pub(super) struct ApplicationRead {
+    commands: VecDeque<Hash>,
+    state: Option<OwnedStateInput>,
+    capture: Option<BulkCapture>,
+    ticket: Option<IoTicket<NodeReadReply>>,
+    wait: Option<profile::Span>,
+    parent: ParentPoint,
+    context: BatchContext,
+    seed: Option<ReadSeedLease>,
+    native_registration: bool,
+}
+
+impl ApplicationRead {
+    fn prepare(
+        pipeline: &CandidatePipeline,
+        parent: ParentPoint,
+        candidate: &BatchContext,
+        input: &AdmissionInput,
+        admitted: &AdmittedTransfer,
+    ) -> Result<(Hash, BTreeSet<Vec<u8>>)> {
+        ensure!(
+            pipeline.owns_admitted(admitted),
+            "foreign application verifier owner"
+        );
+        let checked = reattach(input, admitted)?;
+        ensure!(
+            checked.intent().selector.chain_id == candidate.chain_id
+                && checked.intent().selector.genesis == candidate.genesis_config_commitment,
+            "application domain mismatch"
+        );
+        let economic_genesis = uca_registration::is_economic_enrollment_profile(candidate);
+        ensure!(
+            economic_genesis
+                || !checked.intent().action.is_device_replacement()
+                || pipeline.business_schedule.as_ref().is_some_and(|schedule| {
+                    schedule.supports_device_replacement_at(parent.height.saturating_add(1))
+                }),
+            "application device replacement is outside its activated business contract"
+        );
+        ensure!(
+            !checked.intent().action.is_phone_replacement()
+                || uca_registration::supports_phone_replacement(candidate),
+            "phone replacement is outside its activated business contract"
+        );
+        ensure!(
+            economic_genesis
+                || !checked.intent().action.creates_grant_without_expiry()
+                || pipeline.business_schedule.as_ref().is_some_and(|schedule| {
+                    schedule.supports_persistent_device_grants_at(parent.height.saturating_add(1))
+                }),
+            "persistent application device grant is outside its activated business contract"
+        );
+        let mut keys = std::collections::BTreeSet::new();
+        for effect in checked.intent().state_effects() {
+            let target = ApplicationGrantAccessV1::new(effect.selector.clone())?;
+            keys.extend(target.declarations().iter().map(|d| d.key.clone()));
+        }
+        Ok((checked.intent().command_id()?, keys))
+    }
+
+    pub(super) fn new<'a>(
+        pipeline: &CandidatePipeline,
+        parent: ParentPoint,
+        candidate: &BatchContext,
+        rows: impl Iterator<Item = (&'a AdmissionInput, &'a AdmittedTransfer)>,
+    ) -> Result<Self> {
+        let economic_genesis = uca_registration::is_economic_enrollment_profile(candidate);
+        let mut keys = BTreeSet::new();
+        let mut commands = VecDeque::new();
+        let limit = union_limit(pipeline.capture_budget());
+        let started = std::time::Instant::now();
+        for (input, admitted) in rows.take(MAX_ROWS) {
+            // Respect the existing native UCA local-turn latency budget.
+            if !commands.is_empty()
+                && (keys.len() >= limit
+                    || started.elapsed() >= std::time::Duration::from_micros(250))
+            {
+                break;
+            }
+            let (id, row) = match Self::prepare(pipeline, parent, candidate, input, admitted) {
+                Ok(pair) => pair,
+                Err(error) if commands.is_empty() => return Err(error),
+                // Leave this row at its original position for its own outcome.
+                Err(_) => break,
+            };
+            if !extend_keys(&mut keys, row, limit) {
+                break;
+            }
+            commands.push_back(id);
+        }
+        ensure!(!commands.is_empty(), "empty NUAP capture");
+        let declarations: Vec<_> = keys
+            .into_iter()
+            .map(|key| DeclaredAccess {
+                key,
+                may_put: false,
+                may_delete: false,
+            })
+            .collect();
+        ensure!(
+            parent.state_root != [0; 32],
+            "published application root missing"
+        );
+        let capture =
+            BulkCapture::new(parent.state_root, &declarations, pipeline.capture_budget())?;
+        // Only authenticated tree nodes can be reused. Bind the template to
+        // the controller's exact published parent, as for native UCA reads.
+        let mut context = *candidate;
+        context.height = parent
+            .height
+            .checked_add(1)
+            .context("NUAP height overflow")?;
+        context.parent_height = parent.height;
+        context.parent_block_hash = parent.block_hash;
+        context.parent_state_root = parent.state_root;
+        context.parent_receipt_root = parent.receipt_batch_commitment;
+        context.parent_state_version = parent.state_version;
+        Ok(Self {
+            context,
+            seed: pipeline.capture_read_seed(context, parent),
+            commands,
+            state: None,
+            capture: Some(capture),
+            ticket: None,
+            wait: None,
+            parent,
+            native_registration: economic_genesis
+                || pipeline
+                    .business_schedule
+                    .as_ref()
+                    .is_some_and(|schedule| schedule.is_active_at(parent.height)),
+        })
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        pipeline: &CandidatePipeline,
+        input: &AdmissionInput,
+        admitted: &AdmittedTransfer,
+    ) -> Result<Option<()>> {
+        if self.state.is_none() && !self.poll_capture(pipeline)? {
+            return Ok(None);
+        }
+        let checked = reattach(input, admitted)?;
+        ensure!(
+            pipeline.owns_admitted(admitted)
+                && self.commands.front() == Some(&checked.intent().command_id()?),
+            "application capture order mismatch"
+        );
+        ApplicationGrantAccessV1::new(checked.intent().selector.clone())?.preflight(
+            self.state.as_ref().context(StateReadFailed)?,
+            &checked,
+            self.parent.state_root,
+            self.parent.height,
+            self.native_registration,
+        )?;
+        self.commands.pop_front();
+        if self.commands.is_empty() {
+            pipeline
+                .retain_capture_read_seed(
+                    self.state.take().context(StateReadFailed)?,
+                    self.context,
+                    self.parent,
+                )
+                .context(StateReadFailed)?;
+        }
+        Ok(Some(()))
+    }
+
+    pub(super) fn exhausted(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    fn poll_capture(&mut self, pipeline: &CandidatePipeline) -> Result<bool> {
+        let capture = self
+            .capture
+            .as_mut()
+            .context("application capture consumed")?;
+        if let Some(ticket) = self.ticket.as_mut() {
+            let Some(nodes) = ticket.try_take().context(StateReadFailed)? else {
+                return Ok(false);
+            };
+            self.wait = None;
+            capture.accept(nodes).context(StateReadFailed)?;
+            self.ticket = None;
+            // Resume the verified frontier in this turn. The single advance below
+            // still yields after at most one new nonblocking read request.
+        }
+        let seed = self
+            .seed
+            .as_ref()
+            .and_then(|lease| pipeline.read_seed_material(lease, &self.context, &self.parent));
+        match capture
+            .advance_with_seed(64, seed)
+            .context(StateReadFailed)?
+        {
+            CaptureStep::More => Ok(false),
+            CaptureStep::NeedRead => {
+                let nodes = capture
+                    .next_request()
+                    .context(StateReadFailed)?
+                    .context("application read nodes missing")?;
+                self.ticket = pipeline
+                    .try_read_state_nodes(nodes)
+                    .context(StateReadFailed)?;
+                if self.ticket.is_some() {
+                    self.wait = Some(profile::span(NuapPhase::NuapStateWait));
+                }
+                Ok(false)
+            }
+            CaptureStep::Complete => {
+                self.state = Some(
+                    self.capture
+                        .take()
+                        .context(StateReadFailed)?
+                        .finish()
+                        .context(StateReadFailed)?,
+                );
+                self.seed = None;
+                Ok(true)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_pipeline::state::tree::{self, StateChange, StateNodeReader};
+
+    #[test]
+    fn nuap_union_preserves_whole_rows_and_small_profile_fallback() {
+        let mut keys = BTreeSet::new();
+        assert!(extend_keys(
+            &mut keys,
+            BTreeSet::from([vec![1], vec![2]]),
+            0
+        ));
+        let original = keys.clone();
+        assert!(!extend_keys(
+            &mut keys,
+            BTreeSet::from([vec![2], vec![3], vec![4]]),
+            3
+        ));
+        assert_eq!(keys, original);
+        assert!(extend_keys(
+            &mut keys,
+            BTreeSet::from([vec![2], vec![3]]),
+            3
+        ));
+        assert_eq!(keys.len(), 3);
+    }
+
+    struct Empty;
+    impl StateNodeReader for Empty {
+        fn read_node(&self, _: &Hash) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn nuap_union_fetches_shared_paths_once_and_authenticates_distinct_values() -> Result<()> {
+        let budget = CaptureBudget {
+            keys: 3,
+            nodes: 4096,
+            bytes: 1024 * 1024,
+        };
+        let limit = union_limit(budget);
+        assert_eq!(limit, 3);
+        assert_eq!(union_limit(CaptureBudget { bytes: 0, ..budget }), 0);
+        assert_eq!(union_limit(CaptureBudget { nodes: 0, ..budget }), 0);
+        let mut keys = BTreeSet::new();
+        for row in [1, 2] {
+            assert!(extend_keys(
+                &mut keys,
+                BTreeSet::from([vec![0], vec![row]]),
+                limit
+            ));
+        }
+        let staged = tree::stage_state_update(
+            &Empty,
+            tree::empty_root(),
+            &[
+                StateChange::Put {
+                    key: vec![0],
+                    value: vec![42],
+                },
+                StateChange::Put {
+                    key: vec![1],
+                    value: vec![17],
+                },
+            ],
+        )?;
+        let declarations = keys
+            .into_iter()
+            .map(|key| DeclaredAccess {
+                key,
+                may_put: false,
+                may_delete: false,
+            })
+            .collect::<Vec<_>>();
+        let mut capture = BulkCapture::new(staged.root(), &declarations, budget)?;
+        let mut seen = BTreeSet::new();
+        loop {
+            match capture.advance(1)? {
+                CaptureStep::More => continue,
+                CaptureStep::NeedRead => {
+                    let request = capture.next_request()?.unwrap();
+                    assert!(request.iter().all(|hash| seen.insert(*hash)));
+                    capture.accept(
+                        request
+                            .iter()
+                            .map(|hash| staged.nodes().get(hash).cloned())
+                            .collect(),
+                    )?;
+                }
+                CaptureStep::Complete => break,
+            }
+        }
+        let state = capture.finish()?;
+        assert!(seen.contains(&staged.root()));
+        assert_eq!(state.read(&[0])?, Some(vec![42]));
+        assert_eq!(state.read(&[1])?, Some(vec![17]));
+        assert_eq!(state.read(&[2])?, None);
+        assert!(state.read(&[3]).is_err());
+        Ok(())
+    }
+}
