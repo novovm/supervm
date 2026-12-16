@@ -44,12 +44,19 @@ def audit(a):
     require(chain == 7875411804 and outbox["index"] == a.index_sha256
             and before["head"] == parent and before["pending"] == len(rows)
             and fault["pending"] == fault["rows"] == len(rows) > 0, "pre-crash state")
-    # These runs were admitted in file order. Fail closed for a different order.
+    # A transport batch can arrive before an earlier batch. A supplied order
+    # must be a full permutation, and the original pinned journal must match.
+    order = range(len(rows))
+    if a.journal_order:
+        order = json.loads(a.journal_order.read_bytes())
+        require(isinstance(order, list) and len(order) == len(rows)
+                and all(type(i) is int for i in order)
+                and sorted(order) == list(range(len(rows))), "invalid journal permutation")
     h = hashlib.sha256(b"NOVOVM-NUAP-PENDING-1" + chain.to_bytes(8, "big")
                        + bytes(config["qualification_body_read"]["genesis"]))
     ids = {}
-    for i, line in enumerate(rows):
-        row = json.loads(line)
+    for i in order:
+        row = json.loads(rows[i])
         require(row["file"] == f"{i}.nuap", "unexpected path")
         raw = checked(base / row["file"], row["sha256"])
         size = int.from_bytes(raw[6:8], "big")
@@ -94,4 +101,5 @@ if __name__ == "__main__":
     parser.add_argument("journal_sha256")
     parser.add_argument("output", type=Path)
     parser.add_argument("progress", type=Path, nargs="+")
+    parser.add_argument("--journal-order", type=Path, help="JSON array of zero-based input indices")
     audit(parser.parse_args())
