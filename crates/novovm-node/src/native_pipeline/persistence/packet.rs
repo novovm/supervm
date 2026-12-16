@@ -1017,7 +1017,45 @@ fn decode_plan(input: &mut Reader<'_>, budget: PacketBudget) -> Result<BatchPlan
             may_delete: flags & 2 != 0,
         });
     }
+    // Archives carry the complete canonical plan, including the system
+    // non-membership read. Verify its exact permissions before letting
+    // BatchPlan rederive it. Never normalize a missing or writable guard.
+    if crate::native_pipeline::business::uca_registration::supports_paid_enrollment(&context)
+        && raw
+            .iter()
+            .any(|r| novovm_protocol::native_economics::reward::packet::is_packet(r))
+    {
+        take_reward_guard(&mut access)?;
+    }
     BatchPlan::new(context, raw, access, budget.plan())
+}
+
+fn take_reward_guard(access: &mut Vec<DeclaredAccess>) -> Result<()> {
+    let key = novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY;
+    let i = access
+        .binary_search_by(|d| d.key.as_slice().cmp(key))
+        .map_err(|_| anyhow::anyhow!("missing archived reward non-membership guard"))?;
+    ensure!(
+        !access[i].may_put && !access[i].may_delete,
+        "writable archived reward non-membership guard"
+    );
+    access.remove(i);
+    Ok(())
+}
+
+#[test]
+fn archived_reward_guard_requires_exact_read_only_access() {
+    let key = novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY;
+    for (may_put, may_delete) in [(true, false), (false, true), (true, true), (false, false)] {
+        let mut access = vec![DeclaredAccess {
+            key: key.to_vec(),
+            may_put,
+            may_delete,
+        }];
+        assert_eq!(take_reward_guard(&mut access).is_ok(), !may_put && !may_delete);
+        assert_eq!(access.is_empty(), !may_put && !may_delete);
+    }
+    assert!(take_reward_guard(&mut Vec::new()).is_err());
 }
 
 struct Decoded {

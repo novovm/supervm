@@ -29,6 +29,7 @@ pub(in super::super::super) fn run_founder(
         [novovm_wallet::NovNoteViewingKeyV1; 2],
         TreasuryGrant,
     )>,
+    through_reward_only: bool,
 ) -> Result<()> {
     use novovm_protocol::native_economics::{
         SignedEconomicEnrollmentV1, ENROLLMENT_RECEIVING_CONTEXT, GENESIS_ALLOCATION_ATOMS,
@@ -338,6 +339,7 @@ pub(in super::super::super) fn run_founder(
         economic_pin,
         &treasury_grant,
         &views[1],
+        through_reward_only,
     )?;
     shutdown(nodes)
 }
@@ -362,6 +364,7 @@ fn run_first_paid_enrollment(
     economic_pin: [u8; 32],
     treasury_grant: &TreasuryGrant,
     treasury_view: &novovm_wallet::NovNoteViewingKeyV1,
+    through_reward_only: bool,
 ) -> Result<()> {
     use novovm_protocol::{
         native_economics::{
@@ -604,6 +607,10 @@ fn run_first_paid_enrollment(
     } else {
         submit(nodes, &mut clients[1], &raw)?;
     }
+    let start = Instant::now();
+    for node in nodes.iter_mut() {
+        node.start_registration_load_trace(start);
+    }
     submit(nodes, &mut clients[0], &raw)?;
     // Transport success does not imply admission. Query the exact signed
     // request, not the global pending count (other registrations may race).
@@ -611,12 +618,27 @@ fn run_first_paid_enrollment(
     let mut received = false;
     let mut verified = false;
     let finalized_hash = loop {
-        ensure!(Instant::now() < deadline,
-            "H2 registration stalled before finality (received={received}, verified={verified})");
-        let Answer::UcaRegistration(status) = query(
+        if Instant::now() >= deadline {
+            for (i, node) in nodes.iter().enumerate() {
+                let controller = &node.node.controller;
+                eprintln!("H2 validator={i} height={} round={} leader={} bootstrap={} rejected={} phases_ms_height_round={:?}",
+                    controller.parent().height,controller.round(),controller.is_local_leader()?,
+                    node.node.bootstrap_limited(),node.status()["gossip_rejected_inputs"],
+                    node.registration_load_milestones());
+            }
+            anyhow::bail!("H2 registration stalled before finality (received={received}, verified={verified})");
+        }
+        let status = match query(
             nodes, &mut clients[0], client::uca_registration_status_query(&raw)?,
-        )? else {
-            anyhow::bail!("H2 registration status unavailable");
+        )? {
+            Answer::UcaRegistration(status) => status,
+            Answer::Error(novovm_protocol::native_query::QueryError::Busy
+                | novovm_protocol::native_query::QueryError::Unavailable) => {
+                // Retry only the read within the original deadline. Never resubmit.
+                tick(nodes)?;
+                continue;
+            }
+            _ => anyhow::bail!("unexpected H2 registration response"),
         };
         match status {
             RegistrationStatusV1::NotRecent => {}
@@ -636,7 +658,12 @@ fn run_first_paid_enrollment(
     let paid_heads = heads(nodes, clients, 2, 0)?;
     assert_eq!(paid_heads[0].block_hash, finalized_hash);
     assert!(paid_heads.iter().all(|head| head == &paid_heads[0]));
-    println!("H2 four validators finalized the same reward block");
+    println!("H2 four validators finalized the same reward block, root={:?}", paid_heads[0].state_root);
+    for (index, node) in nodes.iter().enumerate() {
+        let status = node.status();
+        println!("H2 validator={index} cumulative archive={} warm={}",
+            status["archive_projection_blocks"], status["warm_projection_blocks"]);
+    }
     clients.clear();
     shutdown(std::mem::take(nodes))?;
     (*nodes, *clients) = reopen(configs, client_identity)?;
@@ -773,6 +800,9 @@ fn run_first_paid_enrollment(
         assert_eq!(restored.amount, amount);
     }
     println!("H2 finalized both proofs and both recipients recovered their private notes");
+    if through_reward_only {
+        return Ok(());
+    }
     let key = crypto.generate_keypair()?;
     assert!(producer.verify_enrollment_voucher(&key.public_key).is_err());
     let voucher_key_ref = spend_key_ref_v1(&key.public_key)?;

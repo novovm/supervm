@@ -572,10 +572,21 @@ enum FixtureFlow {
     #[cfg(feature = "iroh-transport")]
     FounderEnrollment,
     #[cfg(feature = "iroh-transport")]
+    RewardFinality,
+    #[cfg(feature = "iroh-transport")]
     PhoneReplacement,
     #[cfg(feature = "iroh-transport")]
     PhoneRecovery,
     Pressure,
+}
+
+#[cfg(all(feature = "iroh-transport", feature = "genesis-pair-qualification"))]
+#[test]
+#[ignore = "requires pinned AOEM pair and recovery runtimes and four loopback validators"]
+fn actual_private_reward_finality_reopen_and_replay() -> Result<()> {
+    run_native_uca_service_fixture_with_versioned(
+        false, None, None, false, false, FixtureFlow::RewardFinality,
+    )
 }
 
 #[cfg(feature = "iroh-transport")]
@@ -646,7 +657,7 @@ fn run_native_uca_service_fixture_with_versioned(
     let application_mode = flow == FixtureFlow::ApplicationV3;
     #[cfg(feature = "iroh-transport")]
     let founder_enrollment = matches!(
-        flow, FixtureFlow::FounderEnrollment | FixtureFlow::PhoneReplacement | FixtureFlow::PhoneRecovery
+        flow, FixtureFlow::RewardFinality | FixtureFlow::FounderEnrollment | FixtureFlow::PhoneReplacement | FixtureFlow::PhoneRecovery
     );
     #[cfg(not(feature = "iroh-transport"))]
     let founder_enrollment = false;
@@ -655,7 +666,7 @@ fn run_native_uca_service_fixture_with_versioned(
     #[cfg(not(feature = "iroh-transport"))]
     let phone_replacement = false;
     #[cfg(feature = "iroh-transport")]
-    let phone_recovery = matches!(flow, FixtureFlow::PhoneRecovery | FixtureFlow::FounderEnrollment);
+    let phone_recovery = matches!(flow, FixtureFlow::PhoneRecovery | FixtureFlow::FounderEnrollment | FixtureFlow::RewardFinality);
     #[cfg(not(feature = "iroh-transport"))]
     let phone_recovery = false;
     let library = PathBuf::from(
@@ -1008,6 +1019,7 @@ fn run_native_uca_service_fixture_with_versioned(
         return application::run_founder(
             &runtime, &configs, &keys, nodes, clients, client_identity,
             operator_material.map(|(_, signed)| signed), founder_notes,
+            flow == FixtureFlow::RewardFinality,
         );
     }
     if application_mode {
