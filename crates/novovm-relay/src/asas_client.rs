@@ -550,23 +550,20 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         record
                     } else {
                         let probe_budget = Duration::from_secs(10);
-                        let probe_deadline = tokio::time::Instant::now() + probe_budget;
                         let lookup = async {
                             let first = discovery.lookup_service(scope, &identity, &config.server_key, retry_addr.is_some()).await;
-                            if first.is_ok() || retry_addr.is_none() || tokio::time::Instant::now() >= probe_deadline {
+                            if first.is_ok() || retry_addr.is_none() {
                                 return first;
                             }
-                            // Spend only the remaining old-address probe time on a second
-                            // signed read. Reuse the same endpoint, identity and target.
+                            // The directory already bounds each authenticated read. A slow
+                            // first directory must not leave the second only the tail of
+                            // the unrelated stale UDP probe's lifetime.
                             eprintln!("route-ms lookup-miss={}", started.elapsed().as_millis());
-                            match tokio::time::timeout_at(probe_deadline,
-                                discovery.lookup(scope, &identity, &config.server_key)).await {
-                                Ok(Ok(record)) => {
-                                    eprintln!("route-ms lookup-recovered={}", started.elapsed().as_millis());
-                                    Ok(record)
-                                }
-                                Ok(Err(_)) | Err(_) => first,
+                            let retry = discovery.lookup_service(scope, &identity, &config.server_key, true).await;
+                            if retry.is_ok() {
+                                eprintln!("route-ms lookup-recovered={}", started.elapsed().as_millis());
                             }
+                            retry
                         };
                         let record = if let Some(addr) = retry_addr {
                             // The owner may resume on its last address before a fresh
@@ -582,7 +579,10 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                 biased;
                                 result = &mut probe => (result, None),
                                 record = &mut lookup => {
-                                    found.store(record.is_ok(), std::sync::atomic::Ordering::Release);
+                                    // Once both reads have failed there is no reason to
+                                    // hold a silent stale socket until its full deadline.
+                                    // A challenged peer still completes its handshake.
+                                    found.store(true, std::sync::atomic::Ordering::Release);
                                     (probe.await, Some(record))
                                 }
                             };
