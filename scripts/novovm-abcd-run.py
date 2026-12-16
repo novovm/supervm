@@ -95,6 +95,9 @@ def execute(args):
                NOVOVM_NATIVE_EXECUTION_PIPELINE_PROGRESS_REPORT_PATH=str(progress))
     if args.profile_stages:
         env["NOVOVM_PROFILE_STAGES"] = "1"
+    if args.progress_interval_ms is not None:
+        require(args.progress_interval_ms > 0, "invalid progress interval")
+        env["NOVOVM_NATIVE_EXECUTION_PIPELINE_PROGRESS_REPORT_INTERVAL_MS"] = str(args.progress_interval_ms)
     subprocess.run([node], env=env, check=True)
 
 
@@ -111,4 +114,5 @@ if __name__ == "__main__":
     p.add_argument("--progress", type=Path)
     p.add_argument("--profile-stages", action="store_true",
                    help="enable existing bounded stage profiling for this run only")
+    p.add_argument("--progress-interval-ms", type=int, help="progress sampling only, not a consensus timer")
     execute(p.parse_args())
