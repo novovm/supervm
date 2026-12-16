@@ -60,6 +60,9 @@ fn control_reservation(
 }
 struct Delivery {
     prepared: PreparedMessage,
+    // Only exact, live recovery replies. Weak identity cannot retain the
+    // original transaction vectors after the candidate owner retires them.
+    reply_source: Option<std::sync::Weak<Message>>,
     admitted: bool,
     retiring: bool,
     // Independent obligations share ONE immutable payload and send handle.
@@ -140,6 +143,7 @@ pub struct NativeLifecycle {
     rejections: rejection::Counts,
     pub requested_bodies: u64,
     pub served_bodies: u64,
+    live_reply_encodes_saved: u64,
     pub expired_sends: u64,
     pub retired_sends: u64,
     pub archive_decisions: u64,
@@ -294,6 +298,7 @@ impl NativeLifecycle {
             round_recovery_votes: [None, None],
             requested_bodies: 0,
             served_bodies: 0,
+            live_reply_encodes_saved: 0,
             expired_sends: 0,
             retired_sends: 0,
             probe: None,
@@ -551,6 +556,7 @@ impl NativeLifecycle {
         json!({
             "local_progress": self.progress.consensus_diagnostic(now),
             "configured_peers": peers,
+            "live_reply_encodes_saved": self.live_reply_encodes_saved,
             "rejections": self.rejections.snapshot(self.rejected_messages),
             "omitted_peers": peer_count.saturating_sub(PEER_LIMIT),
             "recovery_vote_fragments": {
@@ -868,6 +874,7 @@ impl NativeLifecycle {
             let auxiliary = archive || !prepared.is_durable_control();
             self.deliveries[peer].push_back(Delivery {
                 prepared,
+                reply_source: None,
                 admitted: false,
                 retiring: false,
                 realtime: !archive,

@@ -230,6 +230,29 @@ impl RpcLifecycle {
         work: &mut ApplicationWork,
         broadcast: bool,
     ) -> Result<bool> {
+        // Drain only ready rows of this capture within the existing turn deadline.
+        let start = Instant::now();
+        loop {
+            let before = work.rows.len();
+            let done = self.poll_application_row(work, broadcast)?;
+            if done
+                || work.rows.len() == before
+                || !work
+                    .read
+                    .as_ref()
+                    .is_some_and(ApplicationRead::has_local_rows)
+                || start.elapsed() >= Duration::from_micros(250)
+            {
+                return Ok(done);
+            }
+        }
+    }
+
+    fn poll_application_row(
+        &mut self,
+        work: &mut ApplicationWork,
+        broadcast: bool,
+    ) -> Result<bool> {
         let parent = self.node.controller.parent();
         let _timing = profile::span(NuapPhase::NuapAdmissionPoll);
         if work.parent != Some(parent) {
@@ -491,7 +514,8 @@ impl RpcLifecycle {
             .application_selection
             .take()
             .expect("application selection");
-        if let Some(hash) = selection.hashes.front().copied() {
+        let start = Instant::now();
+        while let Some(hash) = selection.hashes.front().copied() {
             let result = (|| {
                 let entry = self
                     .pending
@@ -543,8 +567,15 @@ impl RpcLifecycle {
             {
                 selection.read = None;
             }
-            self.application_selection = Some(selection);
-            return Ok(true);
+            if !selection
+                .read
+                .as_ref()
+                .is_some_and(ApplicationRead::has_local_rows)
+                || start.elapsed() >= Duration::from_micros(250)
+            {
+                self.application_selection = Some(selection);
+                return Ok(true);
+            }
         }
         selection
             .selected

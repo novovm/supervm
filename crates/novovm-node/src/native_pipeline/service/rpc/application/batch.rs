@@ -195,6 +195,10 @@ impl ApplicationRead {
         Ok(Some(()))
     }
 
+    pub(super) fn has_local_rows(&self) -> bool {
+        self.state.is_some() && !self.commands.is_empty()
+    }
+
     pub(super) fn exhausted(&self) -> bool {
         self.commands.is_empty()
     }

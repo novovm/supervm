@@ -168,6 +168,26 @@ impl PreparedCandidate {
         batch: crate::native_pipeline::business::uca_application::ExecutedApplicationGrantBatchV1,
         budget: PacketBudget,
     ) -> Result<Self> {
+        Self::prepare_application(&batch, budget)
+    }
+
+    pub(crate) fn from_application_executed_with_seed(
+        batch: crate::native_pipeline::business::uca_application::ExecutedApplicationGrantBatchV1,
+        budget: PacketBudget,
+        capture: crate::native_pipeline::state::frontier::CaptureBudget,
+    ) -> Result<(
+        Self,
+        Option<crate::native_pipeline::state::frontier::StateReadSeed>,
+    )> {
+        let packet = Self::prepare_application(&batch, budget)?;
+        let seed = batch.into_poststate_seed(capture)?;
+        Ok((packet, seed))
+    }
+
+    fn prepare_application(
+        batch: &crate::native_pipeline::business::uca_application::ExecutedApplicationGrantBatchV1,
+        budget: PacketBudget,
+    ) -> Result<Self> {
         let effects = batch.effects();
         ensure!(
             effects.update().parent_root() == effects.context().parent_state_root,

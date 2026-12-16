@@ -579,7 +579,10 @@ pub(crate) fn report_snapshot() -> impl serde::Serialize + Send {
         None
     };
     let delivery_contended = DELIVERY_CONTENDED.load(Ordering::Relaxed);
-    let control = if enabled && critical_enabled {
+    // Keep vote events and phase counters independent of large work snapshots.
+    let control_enabled = enabled && critical_enabled
+        && std::env::var("NOVOVM_PROFILE_CONTROL_WORK").as_deref() != Ok("0");
+    let control = if control_enabled {
         CONTROL.try_lock().ok().map(|v| v.clone())
     } else {
         None
@@ -639,7 +642,7 @@ pub(crate) fn report_snapshot() -> impl serde::Serialize + Send {
         } else {
             json!({"enabled":false,"capacity":CRITICAL_EVENTS,"events":[]})
         };
-        let control = if enabled && critical_enabled {
+        let control = if control_enabled {
             control.as_ref().map(|buffer| json!({
             "enabled":true, "capacity":CRITICAL_EVENTS, "evicted":buffer.dropped,
             "scope":"latest synchronous work and IO intervals >=1ms; elapsed_ns is interval end; start=end-duration_ns; IO period includes IO, IO gap excludes previous IO; neither is CPU idle; fragment and body are distinct identifiers",

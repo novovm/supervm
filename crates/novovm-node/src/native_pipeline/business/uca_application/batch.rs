@@ -384,6 +384,13 @@ pub struct ExecutedApplicationGrantBatchV1 {
     statement_commitment: NodeHash,
 }
 impl ExecutedApplicationGrantBatchV1 {
+    pub(crate) fn into_poststate_seed(
+        self,
+        budget: CaptureBudget,
+    ) -> Result<Option<crate::native_pipeline::state::frontier::StateReadSeed>> {
+        self.effects.into_poststate_seed(budget)
+    }
+
     pub fn effects(&self) -> &UnpublishedBatchEffects {
         &self.effects
     }

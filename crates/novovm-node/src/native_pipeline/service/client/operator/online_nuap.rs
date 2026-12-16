@@ -10,6 +10,79 @@ use native_query::ApplicationCommandStatusV1;
 use novovm_protocol::uca_application::SignedApplicationGrantV1;
 use receipt_proof::{Download, FinalityVerifier};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
+
+/// A hint about order only. Even the first row can be in the middle of
+/// the caller's manifest. Never remove anything until the original exact
+/// set validator sees the completely decoded block.
+struct LocalRows<'a> {
+    paths: &'a [PathBuf],
+    by_hash: HashMap<[u8; 32], usize>,
+    remaining: BTreeSet<usize>,
+}
+
+impl LocalRows<'_> {
+    fn reconstruct(
+        &self,
+        chunk: &native_query::ArchiveChunk,
+        count: usize,
+        context: crate::native_pipeline::execution::plan::BatchContext,
+        limits: DecodeLimits,
+    ) -> Option<Vec<u8>> {
+        use crate::native_pipeline::consensus::transport;
+        // Only try this on a partial first reply. The selector, offset
+        // and reply were checked by the authenticated native client.
+        let total = chunk.total_bytes as usize;
+        if total <= chunk.data.len()
+            || total
+                > limits
+                    .message_bytes
+                    .min(native_query::MAX_ARCHIVE_PROOF_BYTES)
+        {
+            return None;
+        }
+        // A length-prefixed NUAP row in the first slice is a cheap hint.
+        // Any mismatch (even an unrelated NUAP prefix) falls back to the
+        // original ordered download. No wire offsets are assumed.
+        let start = chunk.data.windows(4).position(|w| w == b"NUAP")?;
+        let len = u32::from_be_bytes(
+            chunk
+                .data
+                .get(start.checked_sub(4)?..start)?
+                .try_into()
+                .ok()?,
+        ) as usize;
+        let first = chunk.data.get(start..start.checked_add(len)?)?;
+        let key: [u8; 32] = Sha256::digest(first).into();
+        let index = *self.by_hash.get(&key)?;
+        let mut raw_transactions = Vec::with_capacity(count);
+        let budget = native_asset_plan_budget();
+        let mut left = budget.body_bytes;
+        for &i in self
+            .remaining
+            .range(index..)
+            .chain(self.remaining.range(..index))
+            .take(count)
+        {
+            let raw = read_bounded(&self.paths[i], left.min(budget.transaction_bytes)).ok()?;
+            left -= raw.len();
+            raw_transactions.push(raw);
+        }
+        let bytes = transport::encode(
+            &transport::Message::Body {
+                context,
+                raw_transactions,
+            },
+            limits,
+        )
+        .ok()?;
+        if bytes.len() != total || !bytes.starts_with(&chunk.data) {
+            return None;
+        }
+        let observed: [u8; 32] = Sha256::digest(&bytes).into();
+        (observed == chunk.digest).then_some(bytes)
+    }
+}
 
 /// Caller pins this entire file out of band. Parent is a previously verified
 /// point, never the untrusted result of the node being queried.
@@ -92,12 +165,20 @@ fn run(
         );
     }
     let mut client = config.connect(identity, domain)?;
-    let mut expected = std::collections::HashSet::new();
+    let mut expected = LocalRows {
+        paths: requests,
+        by_hash: HashMap::new(),
+        remaining: BTreeSet::new(),
+    };
     if discover {
-        for file in requests {
+        for (i, file) in requests.iter().enumerate() {
             let digest: [u8; 32] =
                 Sha256::digest(read_bounded(file, budget.transaction_bytes)?).into();
-            ensure!(expected.insert(digest), "duplicate input");
+            ensure!(
+                expected.by_hash.insert(digest, i).is_none(),
+                "duplicate input"
+            );
+            expected.remaining.insert(i);
         }
     }
     let mut ahead = None;
@@ -144,6 +225,8 @@ fn run(
         let mut hashes = Vec::new();
         let mut remaining = budget.body_bytes;
         let body_start = Instant::now();
+        let mut chunks = 0usize;
+        let mut reconstructed = false;
         let mut ordered = if discover {
             use crate::native_pipeline::consensus::transport;
             let limits = crate::native_pipeline::service::native_decode_limits(1, true);
@@ -152,6 +235,15 @@ fn run(
                 ensure!(Instant::now() < deadline, "body verification deadline");
                 let reply = authority::query_reply(&mut client, body.selector()?, deadline)?;
                 let busy = matches!(&reply, Answer::Error(native_query::QueryError::Busy));
+                if let Answer::FinalizedBody(chunk) = &reply {
+                    chunks += 1;
+                    if body.offset() == 0 {
+                        if let Some(bytes) = expected.reconstruct(chunk, count, context, limits) {
+                            reconstructed = true;
+                            break bytes;
+                        }
+                    }
+                }
                 if let Some(bytes) = body.accept(reply)? {
                     break bytes;
                 }
@@ -182,7 +274,7 @@ fn run(
             let request = client.prepare_query(Download::header(target).selector()?)?;
             let now = Instant::now();
             let sent = client.try_send_query(&request, now)?;
-            client.poll(wall_ms()?, Instant::now(), 64)?;
+            let _ = client.poll(wall_ms()?, Instant::now(), 64)?;
             ahead = Some((
                 target,
                 request,
@@ -200,7 +292,10 @@ fn run(
                 );
                 let digest: [u8; 32] = Sha256::digest(&raw).into();
                 ensure!(
-                    expected.remove(&digest),
+                    expected
+                        .by_hash
+                        .remove(&digest)
+                        .is_some_and(|i| expected.remaining.remove(&i)),
                     "unexpected or repeated signed input"
                 );
                 raw
@@ -294,13 +389,16 @@ fn run(
         ensure!(Instant::now() < deadline, "verification deadline");
         blocks += 1;
         if series {
-            timings.push(json!({"height":height,"rows":count,"header_fetch_us":fetch_us,"qc_us":qc_us,"body_fetch_decode_us":body_us,"input_plan_receipts_us":execution.elapsed().as_micros()}));
+            timings.push(json!({"height":height,"rows":count,"header_fetch_us":fetch_us,"qc_us":qc_us,"body_fetch_decode_us":body_us,"body_chunks":chunks,"body_reconstructed":reconstructed,"input_plan_receipts_us":execution.elapsed().as_micros()}));
             parent = point;
             rest = tail;
             if !rest.is_empty() {
                 continue;
             }
-            ensure!(expected.is_empty(), "unmatched signed inputs");
+            ensure!(
+                expected.by_hash.is_empty() && expected.remaining.is_empty(),
+                "unmatched signed inputs"
+            );
             return Ok(
                 json!({"kind":"certified_online_nuap_series","order_from_body":discover,"per_block":timings,"independently_verified_finality":true,"chain_id":genesis.chain_id,"point":parent,"blocks":blocks,"rows":requests.len(),"header_query_and_qc_us":query_us,"verify_process_us":started.elapsed().as_micros()}),
             );

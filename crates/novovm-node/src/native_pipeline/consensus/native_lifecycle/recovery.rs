@@ -464,10 +464,30 @@ impl NativeLifecycle {
             .as_ref()
             .filter(|c| c.body_id == body_id && Some(c.context) == self.archives[peer].requested)
             .map(|c| c.body.clone());
+        let mut reply_source = None;
         let prepared = if let Some(prepared) = archive {
             prepared
         } else if let Some(body) = self.bodies.response(body_id, &self.progress) {
-            self.channel.prepare_recovery_reply(&body)?
+            // Several peers request the same full proposal independently.
+            // Require the live owner above on every request. Reuse only the
+            // recovery encoding for that exact immutable allocation on this
+            // channel, never a diagnostic digest or an unverified peer ID.
+            let source = Arc::downgrade(&body);
+            let shared = self.deliveries.iter().flatten().find_map(|delivery| {
+                delivery
+                    .reply_source
+                    .as_ref()
+                    .filter(|other| other.ptr_eq(&source))
+                    .map(|_| delivery.prepared.clone())
+            });
+            reply_source = Some(source);
+            match shared {
+                Some(prepared) => {
+                    self.live_reply_encodes_saved = self.live_reply_encodes_saved.saturating_add(1);
+                    prepared
+                }
+                None => self.channel.prepare_recovery_reply(&body)?,
+            }
         } else {
             if successor {
                 // A retired optional fork must not keep this peer's ordinary
@@ -479,7 +499,18 @@ impl NativeLifecycle {
         };
         // Purpose, not the source cache, owns the requested reply. Advancing
         // the local realtime height cannot cancel the peer's recovery work.
+        let fragment = prepared.fragment_id();
         if self.enqueue_kind(peer, prepared, true) {
+            // Acquiring a new peer still reserves all of its own bytes and
+            // credits, even if the backing object was already prepared.
+            if let Some(source) = reply_source {
+                if let Some(delivery) = self.deliveries[peer]
+                    .iter_mut()
+                    .find(|delivery| delivery.prepared.fragment_id() == fragment)
+                {
+                    delivery.reply_source = Some(source);
+                }
+            }
             if successor {
                 self.archives[peer].successor_body_request = None;
             } else {

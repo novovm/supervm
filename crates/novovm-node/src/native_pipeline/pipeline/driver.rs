@@ -331,7 +331,18 @@ fn advance(
         } => {
             if let Some(values) = ticket.try_take()? {
                 capture.accept(values)?;
-                Ok(pending(Stage::Capture(capture), true))
+                // A consumed reply has released its I/O permit. Resume just
+                // one bounded frontier quantum now, with no extra job rotation.
+                // Capture can enqueue a read, never poll it recursively.
+                advance(
+                    Stage::Capture(capture),
+                    (id, capture_observation, certified_replay),
+                    config,
+                    io,
+                    compute,
+                    identity,
+                    (cache, usage),
+                )
             } else {
                 Ok(pending(Stage::Reading { capture, ticket }, false))
             }

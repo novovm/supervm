@@ -100,6 +100,7 @@ def execute(args):
         require(not os.path.lexists(trace), "trace exists")
         env["NOVOVM_NUAP_TRACE"] = str(trace)
         env["NOVOVM_PROFILE_CRITICAL_PATH"] = "1"
+        env["NOVOVM_PROFILE_CONTROL_WORK"] = "0"
         env["NOVOVM_PROFILE_STAGES"] = "1"
     if args.progress_interval_ms is not None:
         require(args.progress_interval_ms > 0, "invalid progress interval")

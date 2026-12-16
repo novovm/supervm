@@ -1033,9 +1033,18 @@ fn execute(
     };
     if let NovCapturedInput::Application(input) = input {
         let rows = input.plan().transaction_count();
-        let executed = input.execute(session, config.timeout)?;
+        let executed = {
+            let _span = profile::span(profile::Phase::ExecuteCpu);
+            input.execute(session, config.timeout)?
+        };
+        let _span = profile::span(profile::Phase::Packet);
+        let (packet, seed) = PreparedCandidate::from_application_executed_with_seed(
+            executed,
+            config.packet,
+            config.capture,
+        )?;
         return Ok(ComputedCandidate {
-            packet: PreparedCandidate::from_application_executed(executed, config.packet)?,
+            packet,
             observation: ExecutionObservation {
                 apfl_view_transactions: 0,
                 components: 1,
@@ -1045,7 +1054,7 @@ fn execute(
                 gpu_waves: 0,
                 peak_callbacks: 1,
             },
-            seed: None,
+            seed,
         });
     }
     let input = {
