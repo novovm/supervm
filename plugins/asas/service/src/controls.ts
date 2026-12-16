@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { saveJson } from './storage';
 import { spawn } from 'node:child_process';
 import { readFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
@@ -6,18 +8,44 @@ import { EngineControls, ReasoningEffort, type ModelControls } from './protocol'
 
 export type ControlProvider = (() => Promise<EngineControls>) & { onChange?: () => void; snapshot?: () => EngineControls | undefined };
 
-export function cachedControls(load: () => Promise<EngineControls>): ControlProvider {
+// The disk snapshot is advisory only. Never restore a provider plan, quota,
+// active selection, or the live epoch used by admission and setting probes.
+export function claudeDisplayCache(directory: string, models?: string[], executable?: string) {
+  const file = path.join(directory, 'claude-catalog.json');
+  const scope = createHash('sha256').update(JSON.stringify([models, executable])).digest('hex');
+  const project = ({ version, models, catalog }: EngineControls) => ({ version, models, catalog });
+  return {
+    async read() {
+      const saved = JSON.parse(await readFile(file, 'utf8'));
+      if (saved.scope !== scope) return;
+      const view = project(EngineControls.parse(saved.view));
+      if (models && (Object.keys(view.models).some(m => !models.includes(m)) ||
+          view.catalog?.some(row => !models.includes(row.id)))) return;
+      return view;
+    },
+    write(value: EngineControls) { return saveJson(file, { scope, view: project(value) }); },
+  };
+}
+
+export function cachedControls(load: () => Promise<EngineControls>, display?: ReturnType<typeof claudeDisplayCache>): ControlProvider {
+  let restored: EngineControls | undefined;
+  if (display) void display.read().then(value => {
+    if (!cached) restored = value;
+  }).catch(() => { /* Missing or invalid advisory data must not affect live discovery. */ });
   let cached: EngineControls | undefined, expires = 0, pending: Promise<EngineControls> | undefined;
   const get: ControlProvider = () => {
     if (cached && Date.now() < expires) return Promise.resolve(cached);
     return pending ??= new Promise<void>(resolve => setImmediate(resolve)).then(load).then(value => {
       const next = EngineControls.parse(value);
       const changed = JSON.stringify(cached) !== JSON.stringify(next);
+      restored = undefined;
+      if (changed && display) void display.write(next).catch(() => { /* The live epoch is authoritative. */ });
       cached = next; expires = Date.now() + 60000;
       if (changed) get.onChange?.();
       return cached;
     }).catch(() => {
-      const previous = cached;
+      const previous = cached ?? restored;
+      restored = undefined;
       cached = { version: 1, models: {} }; expires = Date.now() + 15000;
       if (previous && JSON.stringify(previous) !== JSON.stringify(cached)) get.onChange?.();
       return cached;
@@ -28,7 +56,7 @@ export function cachedControls(load: () => Promise<EngineControls>): ControlProv
     void get();
     // Model controls remain advisory until submit verifies them. Rate limits
     // are time-sensitive, so withhold the old account snapshot during refresh.
-    return cached && { version: cached.version, models: cached.models, catalog: cached.catalog };
+    return cached ? { version: cached.version, models: cached.models, catalog: cached.catalog } : restored;
   } });
 }
 
@@ -50,16 +78,19 @@ export async function readClaudeControls(stream: Pick<Query, 'supportedModels' |
       description: row.description?.slice(0, 2000) || '' });
     const efforts = row.supportsEffort === true ? [...new Set(row.supportedEffortLevels || [])] : [];
     const controls: ModelControls = { efforts, permissionModes: ['default'] };
+    // Both probes use the same isolated query; resetting permission mode
+    // does not change the selected model.
+    result.models[model] = controls;
+    try { await stream.setModel(model); }
+    catch { continue; }
     for (const mode of ['acceptEdits', 'auto'] as const) {
       if (mode === 'auto' && row.supportsAutoMode !== true) continue;
       try {
-        await stream.setModel(model);
         const selected = await stream.setPermissionMode(mode);
         if (selected?.mode === mode || (mode === 'auto' && !selected?.mode)) controls.permissionModes.push(mode);
       } catch { /* Account/model restrictions take precedence over catalog hints. */ }
       finally { await stream.setPermissionMode('default'); }
     }
-    result.models[model] = controls;
   }
   return EngineControls.parse({ ...result, catalog });
 }

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { modelSettingsForCatalog, cachedControls, readClaudeControls, readCodexControls, isolatedClaudeOptions } from '../controls';
+import { claudeDisplayCache, modelSettingsForCatalog, cachedControls, readClaudeControls, readCodexControls, isolatedClaudeOptions } from '../controls';
 import { claudeTaskControls, claudeEngine } from '../claude';
 import { Application } from '../application';
 import { TaskInput, EngineControls, CLAUDE_ATTACHMENT_BYTES } from '../protocol';
@@ -272,15 +272,16 @@ test('unavailable project authorization denies native injected skill commands', 
 });
 test('native model controls preserve allowlists and expose only confirmed Accept edits and supported Auto', async () => {
   const requests: string[] = [];
+  let selected: string | undefined;
   const controls = await readClaudeControls({ supportedModels: async () => [
     { value: 'alias', resolvedModel: 'fixture', displayName: 'Fixture', description: 'Official model name', supportsEffort: true,
       supportedEffortLevels: ['low', 'xhigh'], supportsAutoMode: true },
     { value: 'blocked', displayName: '', description: '', supportsAutoMode: true },
     { value: 'downgraded', displayName: '', description: '', supportsAutoMode: true },
     { value: 'not-granted', displayName: '', description: '', supportsEffort: true, supportedEffortLevels: ['max'] },
-  ], setModel: async model => { requests.push(model!); }, setPermissionMode: async mode => {
-    if (mode !== 'default' && requests.at(-1) === 'blocked') throw Error('Native account restriction');
-    if (mode !== 'default' && requests.at(-1) === 'downgraded') return { mode: 'default' };
+  ], setModel: async model => { selected = model; requests.push(model!); }, setPermissionMode: async mode => {
+    if (mode !== 'default' && selected === 'blocked') throw Error('Native account restriction');
+    if (mode !== 'default' && selected === 'downgraded') return { mode: 'default' };
     requests.push(mode);
     return { mode };
   } }, ['fixture', 'blocked', 'downgraded', 'unknown']);
@@ -293,6 +294,7 @@ test('native model controls preserve allowlists and expose only confirmed Accept
     { id: 'blocked', label: 'blocked', description: '' },
     { id: 'downgraded', label: 'downgraded', description: '' },
   ]);
+  assert.deepEqual(requests.filter(item => ['fixture','blocked','downgraded'].includes(item)), ['fixture','blocked','downgraded']);
   assert.equal(requests.at(-1), 'default');
 });
 test('controls coalesce concurrent native initialization and reject malformed metadata', async () => {
@@ -929,4 +931,39 @@ test('subscribed Claude reconnect uses last catalog during refresh, selection st
     assert.equal(updates,1);
     assert.equal(calls,2);
   } finally { await app.close(); await rm(root,{recursive:true,force:true}); }
+});
+
+test('Claude service restart displays prior controls but never admits a stale selection', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'asas-control-restart-'));
+  const cache = claudeDisplayCache(root, undefined, 'provider');
+  const old: EngineControls = { version: 1, claudePlan: 'Pro',
+    models: { old: { permissionModes: ['default', 'auto'], efforts: ['low'] } },
+    rateLimits: { status:'unknown', observedAt:new Date().toISOString(), ordinaryUsageAllowed:null, windows:[] } };
+  const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: ['a'.repeat(64)] };
+  let resolve!: (v:EngineControls) => void;
+  const held = new Promise<EngineControls>(done => { resolve = done; });
+  try {
+    await cache.write(old);
+    assert.deepEqual(await cache.read(), { version:1, models:old.models, catalog:undefined });
+    assert.equal(await claudeDisplayCache(root, ['other'], 'provider').read(), undefined);
+    assert.equal(await claudeDisplayCache(root, undefined, 'different').read(), undefined);
+    const controls = cachedControls(() => held, { read: cache.read, write: async () => {} });
+    let pushes = 0;
+    controls.onChange = () => { pushes++; };
+    const app = await Application.open(root, [peer], { claude: { models: [], controls,
+      offered: async () => Object.keys((await controls()).models), confirm: async () => assert.fail('stale selection'), run: async () => {} } });
+    try {
+      for (let i=0; i<100 && !controls.snapshot!(); i++) await delay(5);
+      assert.deepEqual(controls.snapshot!()?.models, old.models);
+      const reply = await app.dispatch('B','capabilities',{subscribeChanges:1}) as any;
+      assert.deepEqual(reply.engines.claude.models,['old']);
+      assert.equal(reply.engines.claude.controls.rateLimits, undefined);
+      const selection = app.dispatch('B','capabilities',{subscribeChanges:1,claudeSelection:{
+        model:'old',projectId:peer.projects[0],sessionId:randomUUID()}});
+      resolve({ version:1, models:{ current:old.models.old } });
+      await assert.rejects(selection,/unauthorized selection/);
+      assert.equal(pushes,1);
+      assert.deepEqual(Object.keys(controls.snapshot!()!.models),['current']);
+    } finally { await app.close(); }
+  } finally { resolve(old); await rm(root, { recursive:true, force:true }); }
 });
