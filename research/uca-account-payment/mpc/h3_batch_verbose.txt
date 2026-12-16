@@ -1,0 +1,33 @@
+Spent 0.0579562 seconds (1.68577 MB, 115 rounds, 0.0804826 CPU seconds, 0.0311714 communication seconds) on the online phase and 0.0237416 seconds (2.64053 MB, 33 rounds, 0.0807034 CPU seconds, 0.0126655 communication seconds) on the preprocessing/offline phase.
+Time = 0.0839175 seconds
+Data sent = 4.3263 MB in ~149 rounds (party 0 only)
+Global data sent = 12.1322 MB (all parties)
+h3_fee 4/4 [1] wall=0.300635s
+Spent 0.061175 seconds (1.68577 MB, 115 rounds, 0.0854586 CPU seconds, 0.0305235 communication seconds) on the online phase and 0.0249708 seconds (2.64053 MB, 33 rounds, 0.0857227 CPU seconds, 0.0139983 communication seconds) on the preprocessing/offline phase.
+Time = 0.088844 seconds
+Data sent = 4.3263 MB in ~149 rounds (party 0 only)
+Global data sent = 12.1322 MB (all parties)
+h3_fee 4/4 [1] wall=0.306399s
+Spent 0.0640866 seconds (1.68577 MB, 115 rounds, 0.0820525 CPU seconds, 0.0349503 communication seconds) on the online phase and 0.0210395 seconds (2.64053 MB, 33 rounds, 0.0823081 CPU seconds, 0.0106308 communication seconds) on the preprocessing/offline phase.
+Time = 0.0877803 seconds
+Data sent = 4.3263 MB in ~149 rounds (party 0 only)
+Global data sent = 12.1322 MB (all parties)
+h3_fee 4/4 [1] wall=0.297460s
+Spent 0.125569 seconds (5.0476 MB, 115 rounds, 0.181345 CPU seconds, 0.0410676 communication seconds) on the online phase and 0.0614872 seconds (7.44149 MB, 93 rounds, 0.18156 CPU seconds, 0.0314349 communication seconds) on the preprocessing/offline phase.
+Time = 0.19037 seconds
+Time1 = 0.186501 seconds (12.4891 MB, 205 rounds, 0.180529 CPU seconds, 0.072096 communication seconds)
+Data sent = 12.4891 MB in ~209 rounds (party 0 only)
+Global data sent = 35.0639 MB (all parties)
+h3_batch3 4/4 [1, 1, 1] wall=0.408351s
+Spent 0.108173 seconds (5.0476 MB, 115 rounds, 0.161688 CPU seconds, 0.0406624 communication seconds) on the online phase and 0.0615075 seconds (7.44149 MB, 93 rounds, 0.161902 CPU seconds, 0.0308149 communication seconds) on the preprocessing/offline phase.
+Time = 0.17291 seconds
+Time1 = 0.1691 seconds (12.4891 MB, 205 rounds, 0.160869 CPU seconds, 0.0710638 communication seconds)
+Data sent = 12.4891 MB in ~209 rounds (party 0 only)
+Global data sent = 35.0639 MB (all parties)
+h3_batch3 4/4 [1, 0, 1] wall=0.386873s
+Spent 0.121411 seconds (5.0476 MB, 115 rounds, 0.167815 CPU seconds, 0.0454299 communication seconds) on the online phase and 0.0650463 seconds (7.44149 MB, 93 rounds, 0.168073 CPU seconds, 0.0352254 communication seconds) on the preprocessing/offline phase.
+Time = 0.190333 seconds
+Time1 = 0.184018 seconds (12.4891 MB, 205 rounds, 0.166675 CPU seconds, 0.0784044 communication seconds)
+Data sent = 12.4891 MB in ~209 rounds (party 0 only)
+Global data sent = 35.0639 MB (all parties)
+h3_batch3 4/4 [0, 1, 0] wall=0.398106s

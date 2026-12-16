@@ -25,47 +25,59 @@ fn run() -> Result<(), ()> {
     let mode = std::env::args().nth(1).ok_or(())?;
     let width = match mode.as_str() {
         "prove" => 449,
-        "verify" => 49264,
+        "verify" | "verify-stream" => 49264,
         _ => return Err(()),
     };
     let mut buf = Zeroizing::new(vec![0; 3 * width]);
     let mut stdin = std::io::stdin().lock();
     stdin.read_exact(&mut buf).map_err(|_| ())?;
-    if stdin.read(&mut [0]).map_err(|_| ())? != 0 {
+    if mode != "verify-stream" && stdin.read(&mut [0]).map_err(|_| ())? != 0 {
         return Err(());
     }
+    let start = std::time::Instant::now();
     let ipa = RecoveryIpa::new().map_err(|_| ())?;
+    eprintln!("delivery setup_us={}", start.elapsed().as_micros());
+    if mode == "verify-stream" {
+        loop {
+            verify_frame(&ipa, &buf)?;
+            let mut out = std::io::stdout().lock();
+            out.write_all(b"verified\n").map_err(|_| ())?;
+            out.flush().map_err(|_| ())?;
+            drop(out);
+            if stdin.read(&mut buf[..1]).map_err(|_| ())? == 0 {
+                return Ok(());
+            }
+            stdin.read_exact(&mut buf[1..]).map_err(|_| ())?;
+        }
+    }
+    if mode == "verify" {
+        verify_frame(&ipa, &buf)?;
+        return std::io::stdout().write_all(b"verified\n").map_err(|_| ());
+    }
     let mut output = Vec::new();
     let mut scope = None;
     let mut ids = std::collections::BTreeSet::new();
     for input in buf.chunks_exact(width) {
         let start = std::time::Instant::now();
         let mut encoded = [0; 144];
-        if mode == "prove" {
-            let secret: &[u8; 241] = input[208..].try_into().unwrap();
-            let epoch = u64::try_from(u128::from_be_bytes(input[48..64].try_into().unwrap()))
-                .map_err(|_| ())?;
-            if epoch == 0 || input[64..80] != secret[33..49] {
-                return Err(());
-            }
-            encoded[..48].copy_from_slice(&input[..48]);
-            encoded[48..80].copy_from_slice(
-                &Sha256::new()
-                    .chain_update(b"NOV/payment-view/v1\0")
-                    .chain_update(&input[112..144])
-                    .chain_update(&secret[49..81])
-                    .finalize(),
-            );
-            encoded[80..].copy_from_slice(&input[144..208]);
-            let proof = ipa.prove(&words(&encoded), epoch, secret).map_err(|_| ())?;
-            output.extend(encoded);
-            output.extend(proof);
-        } else {
-            encoded.copy_from_slice(&input[..144]);
-            if !ipa.verify(&words(&encoded), &input[144..]) {
-                return Err(());
-            }
+        let secret: &[u8; 241] = input[208..].try_into().unwrap();
+        let epoch = u64::try_from(u128::from_be_bytes(input[48..64].try_into().unwrap()))
+            .map_err(|_| ())?;
+        if epoch == 0 || input[64..80] != secret[33..49] {
+            return Err(());
         }
+        encoded[..48].copy_from_slice(&input[..48]);
+        encoded[48..80].copy_from_slice(
+            &Sha256::new()
+                .chain_update(b"NOV/payment-view/v1\0")
+                .chain_update(&input[112..144])
+                .chain_update(&secret[49..81])
+                .finalize(),
+        );
+        encoded[80..].copy_from_slice(&input[144..208]);
+        let proof = ipa.prove(&words(&encoded), epoch, secret).map_err(|_| ())?;
+        output.extend(encoded);
+        output.extend(proof);
         if scope
             .replace(&input[..48])
             .is_some_and(|prev| prev != &input[..48])
@@ -75,10 +87,24 @@ fn run() -> Result<(), ()> {
         }
         eprintln!("delivery {mode}_us={}", start.elapsed().as_micros());
     }
-    if mode == "verify" {
-        output.extend(b"verified\n")
-    }
     std::io::stdout().write_all(&output).map_err(|_| ())
+}
+// Each public frame is independently checked. A failure closes the stream,
+// so subsequent replies cannot be attributed to the wrong payment.
+fn verify_frame(ipa: &RecoveryIpa, frame: &[u8]) -> Result<(), ()> {
+    let mut ids = std::collections::BTreeSet::new();
+    for input in frame.chunks_exact(49264) {
+        let start = std::time::Instant::now();
+        let encoded = input[..144].try_into().unwrap();
+        if input[..48] != frame[..48]
+            || !ids.insert(&input[80..112])
+            || !ipa.verify(&words(encoded), &input[144..])
+        {
+            return Err(());
+        }
+        eprintln!("delivery verify_us={}", start.elapsed().as_micros());
+    }
+    Ok(())
 }
 fn words(data: &[u8; 144]) -> [u128; 9] {
     std::array::from_fn(|i| u128::from_be_bytes(data[i * 16..i * 16 + 16].try_into().unwrap()))

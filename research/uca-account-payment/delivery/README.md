@@ -52,7 +52,47 @@ Per-output prove plus self-check 17537839, 16918837, 19754659 us and verify
 41937, 42769, 43217 us. Excludes process startup and initial context creation.
 These are individual instrumented samples, not a throughput benchmark.
 
-The committed builder re-extracts the support helpers from pinned Git source
+The initial rebuild re-extracts the support helpers from pinned Git source
 instead of relying on the cached local harness source. Rebuilt executable
 SHA256 62ADDB6EB1C30B73F020BD853C3B617BBA2BC61CD5BD574E9AB8607FC5AE3C9E.
 Record any node fixture run separately under its actual executable pin.
+
+## Reused public keys and framing
+
+The cached build writes h3_delivery_cached.exe separately, preserving the
+original receiver and the three independent proof encodings. The pinned
+k15 relation, opening inputs, fresh proof randomness and per-proof self-check
+do not change. The prover now derives its circuit-only PK once per process
+instead of once per output. The verifier never constructs a PK. Do not
+parallelize three full circuits unconditionally on a memory-constrained
+device. This CPU qualification has no GPU or mobile performance claim.
+
+The existing prove and verify commands still require exactly one frame
+followed by EOF. For public verification only, verify-stream takes complete
+147792-byte frames over a pipe. Send one at a time, drain diagnostics
+separately and read one verified line per frame before sending more. Close
+and discard the pipe on missing response, malformed input or process failure.
+A valid frame followed by an invalid one returns only the first verdict.
+A frame never reuses the previous frame's acceptance, chain scope or note set.
+The caller still checks canonical order, authorization, signature and the
+certified parent, and handles replay. Never interpret repeated successful
+proof checks as permission to spend twice.
+
+Run python -B test_vectors.py <cached-exe> --stream. The hot checks verify
+the same public frame again to measure key reuse. There are no independent
+payments or throughput estimates here.
+
+
+Windows CPU, 2026-12-17, qualification vectors only. Executable SHA256
+34436A365AC6F3EC704DFC71FE53893960E60C7960A871A0F00716EDBD86090E.
+Log SHA256 a4e209a525af85b00757536f0dc0b0579e23f7fc6e1613ed82a0a39d1bb2bc53.
+Three outputs verified in an independent process. All four single-frame
+mutations and the final corrupted stream frame rejected. Fresh public bundle
+SHA256 92246dba3acfae4411bf60e6d981dfc7af7ee135756ce48a7c8f1a701e3b5345.
+The prover took 74078 ms including 11135490 us parameter/VK setup and
+3048168 us PK setup once. Three proof plus self-check times in us were
+22560542 (includes PK setup), 20681617 and 19514085. Observed process peak
+working set at least 2662334464 bytes. No matched prover speedup claim.
+The resident public verifier took 10906 ms on the first full frame and
+219 and 203 ms on subsequent full frames. This is initialization reuse
+on one test host, not a new algorithm or an end-to-end transaction metric.

@@ -4,6 +4,7 @@ import hmac
 import secrets
 import subprocess
 import sys
+from time import monotonic
 from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
@@ -54,11 +55,30 @@ if __name__ == "__main__":
     aad = secrets.token_bytes(40)
     cases = [vector(aad, v, i+1) for i, v in enumerate([10**9, 47999000000, 1000000])]
     payload = b"".join(x for x, _ in cases)
+    start = monotonic()
     data = subprocess.check_output([exe, "prove"], input=payload)
+    print("prover_ms", round(1000*(monotonic()-start), 3))
+    print("proof_bundle_digest", sha256(data).hexdigest())
     assert len(data) == 3 * 49264
     for i, (_, expected) in enumerate(cases):
         assert data[i*49264:i*49264+144] == expected
     assert subprocess.check_output([exe, "verify"], input=data) == b"verified\n"
+    if "--stream" in sys.argv[2:]:
+        with subprocess.Popen([exe, "verify-stream"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            for label in ("cold", "hot", "repeat"):
+                start = monotonic()
+                proc.stdin.write(data)
+                proc.stdin.flush()
+                if proc.stdout.readline() != b"verified\n":
+                    raise ValueError("missing verification response")
+                print(label, round(1000*(monotonic()-start), 3))
+            invalid = bytearray(data)
+            invalid[-1] ^= 1
+            proc.stdin.write(invalid)
+            proc.stdin.close()
+            if proc.stdout.read() or proc.wait(timeout=60) != 1:
+                raise ValueError("bad trailing frame accepted")
+            print("stream mutation rejected")
     for i in (48, 49264+80, 2*49264+112, 1000):
         bad = bytearray(data)
         bad[i] ^= 1

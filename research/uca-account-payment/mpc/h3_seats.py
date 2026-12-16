@@ -1,5 +1,6 @@
 """One-shot H3 qualification. No admission, signatures or ledger access."""
 import os
+import re
 import fcntl
 from pathlib import Path
 import ipaddress
@@ -11,6 +12,25 @@ import time
 from arithmetic_lab import PORTS, PRIVATE, digest, private, require, transport
 
 MANIFEST = "f927ff21be90f135ae760750fde4e444040344a57e88c8be6c4bf724d03edba1"
+
+
+# Export only numeric phase counters, never an arbitrary diagnostic tail.
+_NUMBER = rb"([0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?)"
+_PHASE = (_NUMBER + rb" seconds \(" + _NUMBER + rb" MB, ([0-9]+) rounds, "
+          + _NUMBER + rb" CPU seconds, " + _NUMBER + rb" communication seconds\)")
+_TIMING = re.compile(rb"Spent " + _PHASE + rb" on the online phase and "
+                     + _PHASE + rb" on the preprocessing/offline phase[.]")
+
+
+def phase_metrics(stderr):
+    reports = [m for line in stderr.splitlines() if len(line) <= 512
+               if (m := _TIMING.fullmatch(line))]
+    if len(reports) != 1:
+        return ["phase_metrics=unavailable"]
+    fields = reports[0].groups()
+    return ["phase={} elapsed_s={} MB={} rounds={} cpu_s={} communication_s={}".format(
+        name, *(v.decode("ascii") for v in fields[i:i + 5]))
+        for name, i in (("online", 0), ("preprocessing", 5))]
 
 
 def header(line):
@@ -150,6 +170,8 @@ def play(party, tls_pin, peer_pin, start, sealed_pin=None, session=None):
             print(f"P{party} failed rc={result.returncode} replies={len(replies)} hints={hints}")
             raise ValueError("no matching valid result")
         print(f"P{party} H3 bit=1 session={session} wall={time.monotonic()-begin:.3f}s admission=false")
+        for row in phase_metrics(result.stderr):
+            print(row)
         for item in result.stderr.splitlines():
             if item.startswith((b"Time = ", b"Data sent = ", b"Global data sent = ")) and len(item) < 150:
                 print(item.decode("ascii"))

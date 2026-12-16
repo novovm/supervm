@@ -7,7 +7,7 @@ root = Path(__file__).resolve().parent
 aoem = Path("D:/WEB3_AI/AOEM")
 base = aoem / "target-c-hpke-kdf-test"
 deps = Path("D:/nov-b2-minimal-target/release/build")
-work = base / "delivery"
+work = base / "delivery-cached"
 work.mkdir(exist_ok=True)
 rev = "286d6ea1aa0bc528cc12a16cf20633cb17b5fba8"
 
@@ -45,6 +45,22 @@ circuit = swap(circuit, """        || public[3] == 0
 """, "")
 circuit = swap(circuit, "secret: &[u8; 241]", "epoch: u64, secret: &[u8; 241]")
 circuit = swap(circuit, "(public[3] as u64).to_be_bytes()", "epoch.to_be_bytes()")
+# A verifier constructs the VK only. On the proving path reuse the PK
+# for exactly the same pinned circuit and IPA parameters, never the witness.
+circuit = swap(circuit, "    vk: plonk::VerifyingKey<EqAffine>,",
+               """    vk: plonk::VerifyingKey<EqAffine>,
+    pk: OnceLock<Result<plonk::ProvingKey<EqAffine>, ()>>,""")
+circuit = swap(circuit, "Ok(Context { params, vk })",
+               "Ok(Context { params, vk, pk: OnceLock::new() })")
+circuit = swap(circuit, "let pk = plonk::keygen_pk(&self.0.params, self.0.vk.clone(), &empty())?;",
+               """let pk = self.0.pk.get_or_init(|| {
+            let start = std::time::Instant::now();
+            let key = plonk::keygen_pk(&self.0.params, self.0.vk.clone(), &empty()).map_err(|_| ())?;
+            eprintln!("delivery keygen_pk_us={}", start.elapsed().as_micros());
+            Ok(key)
+        }).as_ref().map_err(|_| Error::Synthesis)?;""")
+circuit = swap(circuit, "            &pk,", "            pk,")
+circuit = swap(circuit, "        drop(pk);\n", "")
 put("hpke_recovery", circuit)
 
 # Keep only the shared SHA config and exact private-note preimage helpers.
@@ -69,7 +85,7 @@ for directory in deps.glob("*/*/out"):
     args.extend(["-L", "dependency=" + str(directory)])
 for name in ("sha2", "zeroize"):
     args.extend(["--extern", name + "=" + str(sorted((deps / name).glob("*/out/*.rlib"))[0])])
-exe = base / "h3_delivery_rebuilt.exe"
+exe = base / "h3_delivery_cached.exe"
 args.extend(["h3_delivery.rs", "-o", str(exe)])
 (work / "build.args").write_bytes("\n".join(args).encode())
 subprocess.run(["rustc", "@build.args"], cwd=work, check=True)
