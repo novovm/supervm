@@ -7,7 +7,10 @@ import argparse
 parser = argparse.ArgumentParser()
 parser.add_argument('--compare', action='store_true')
 parser.add_argument('--fixed-context', action='store_true')
+parser.add_argument('--exporter', action='store_true')
 options = parser.parse_args()
+if options.exporter and (not options.compare or options.fixed_context):
+    parser.error("use --compare --exporter without --fixed-context")
 compare = options.compare
 fixed = options.fixed_context
 if fixed and not compare:
@@ -18,6 +21,8 @@ aoem = Path("D:/WEB3_AI/AOEM")
 base = aoem / "target-c-hpke-kdf-test"
 deps = Path("D:/nov-b2-minimal-target/release/build")
 work = base / ("delivery-fixed" if fixed else "delivery-compare" if compare else "delivery-cached")
+if options.exporter:
+    work = base / "delivery-exporter"
 work.mkdir(exist_ok=True)
 rev = "286d6ea1aa0bc528cc12a16cf20633cb17b5fba8"
 
@@ -34,6 +39,9 @@ def swap(text, old, new):
 
 
 def put(name, text):
+    if options.exporter:
+        from exporter_circuit import adapt
+        text = adapt(name, text, swap)
     path = work / (name + ".rs")
     path.parent.mkdir(exist_ok=True)
     path.write_bytes(text.encode())
@@ -130,6 +138,8 @@ for directory in deps.glob("*/*/out"):
 for name in ("sha2", "zeroize"):
     args.extend(["--extern", name + "=" + str(sorted((deps / name).glob("*/out/*.rlib"))[0])])
 exe = base / ("h3_delivery_fixed.exe" if fixed else "h3_delivery_compare.exe" if compare else "h3_delivery_cached.exe")
+if options.exporter:
+    exe = base / "h3_delivery_exporter.exe"
 args.extend(["h3_delivery.rs", "-o", str(exe)])
 (work / "build.args").write_bytes("\n".join(args).encode())
 subprocess.run(["rustc", "@build.args"], cwd=work, check=True)

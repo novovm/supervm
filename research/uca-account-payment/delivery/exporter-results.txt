@@ -1,0 +1,211 @@
+shared_inputs_digest 1c78f3607c7abd2b16b6b2e53cc4cad0007d0b98356620897284cfa6724e86da
+profile NVNREC01 sha256 24d40a64ef9de18e6796c93da30d85b6df56111b2041e4d03ed055d274b68e8e
+delivery setup_us=8268977
+delivery keygen_pk_us=2220399
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=instances circuits=1 elapsed_us=18487
+[uca-plonk] stage=advice circuits=1 elapsed_us=3475915
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=3110610
+[uca-plonk] stage=permutation circuits=1 elapsed_us=2669655
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=2711589
+[uca-plonk] stage=quotient circuits=1 elapsed_us=1361633
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=578942
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=1227614
+delivery prove_us=17460352
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=instances circuits=1 elapsed_us=22681
+[uca-plonk] stage=advice circuits=1 elapsed_us=3431818
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=3074491
+[uca-plonk] stage=permutation circuits=1 elapsed_us=2848666
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=2808500
+[uca-plonk] stage=quotient circuits=1 elapsed_us=1416525
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=519134
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=1165718
+delivery prove_us=15373667
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=instances circuits=1 elapsed_us=21427
+[uca-plonk] stage=advice circuits=1 elapsed_us=3615688
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=3010557
+[uca-plonk] stage=permutation circuits=1 elapsed_us=2670233
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=2875483
+[uca-plonk] stage=quotient circuits=1 elapsed_us=1282454
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=487022
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=1225391
+delivery prove_us=15266958
+prove wall_ms 56422 peak_wset 2664144896 bytes 147792 sha256 e9f0f43eebc508831c3234925a615d9ec86938f1646a83b0f73ace492081d702
+delivery setup_us=8588389
+delivery verify_us=45309
+delivery verify_us=45162
+delivery verify_us=45536
+cold verify_ms 8718.0
+delivery verify_us=44351
+delivery verify_us=43672
+delivery verify_us=44315
+warm verify_ms 141.0
+delivery verify_us=43824
+delivery verify_us=43940
+delivery verify_us=45014
+repeat verify_ms 125.0
+verify_peak_wset 81354752
+delivery verify_us=44170
+offline_recovery=3 wrong_key_rejections=3 changed_digest_rejected=1
+setup_us=8458640
+delivery keygen_pk_us=2007618
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=instances circuits=1 elapsed_us=21860
+[uca-plonk] stage=instances circuits=1 elapsed_us=25095
+[uca-plonk] stage=instances circuits=1 elapsed_us=25932
+[uca-plonk] stage=advice circuits=1 elapsed_us=6273578
+[uca-plonk] stage=advice circuits=1 elapsed_us=6291293
+[uca-plonk] stage=advice circuits=1 elapsed_us=6375374
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=4997841
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=5041534
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=5147764
+[uca-plonk] stage=permutation circuits=1 elapsed_us=6103029
+[uca-plonk] stage=permutation circuits=1 elapsed_us=6363228
+[uca-plonk] stage=permutation circuits=1 elapsed_us=6545131
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=6274892
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=6270399
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=8600970
+[uca-plonk] stage=quotient circuits=1 elapsed_us=3713120
+[uca-plonk] stage=quotient circuits=1 elapsed_us=4161559
+[uca-plonk] stage=quotient circuits=1 elapsed_us=1746433
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=936600
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=715030
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=665256
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=2127552
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=2414549
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=2401237
+prove_checked_us=33419823
+bench-parallel wall_ms 41953 peak_wset 6587985920 bytes 147792 sha256 5eb04fd9dc0202b88dad1e142c2d2d437dac2324b53a49bc8f4dc62da46025d0
+delivery setup_us=8527503
+delivery verify_us=40864
+delivery verify_us=41509
+delivery verify_us=41334
+cold verify_ms 8656.0
+delivery verify_us=41544
+delivery verify_us=41133
+delivery verify_us=41443
+warm verify_ms 125.0
+delivery verify_us=41533
+delivery verify_us=41564
+delivery verify_us=41565
+repeat verify_ms 125.0
+verify_peak_wset 81555456
+delivery verify_us=41642
+profile TESTSCAN sha256 9b0314fccc2fe188491f6eaaecd6dde824cb8962808069353b4e34064a428082
+delivery setup_us=8515525
+delivery keygen_pk_us=2133118
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=instances circuits=1 elapsed_us=16789
+[uca-plonk] stage=advice circuits=1 elapsed_us=3569957
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=3215240
+[uca-plonk] stage=permutation circuits=1 elapsed_us=2621871
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=2661910
+[uca-plonk] stage=quotient circuits=1 elapsed_us=1225840
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=462181
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=1109787
+delivery prove_us=17098091
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=instances circuits=1 elapsed_us=19975
+[uca-plonk] stage=advice circuits=1 elapsed_us=3324955
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=3081609
+[uca-plonk] stage=permutation circuits=1 elapsed_us=2662590
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=2757418
+[uca-plonk] stage=quotient circuits=1 elapsed_us=1336110
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=455051
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=1073154
+delivery prove_us=14783921
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=instances circuits=1 elapsed_us=18096
+[uca-plonk] stage=advice circuits=1 elapsed_us=3378545
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=2959990
+[uca-plonk] stage=permutation circuits=1 elapsed_us=2798714
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=2683040
+[uca-plonk] stage=quotient circuits=1 elapsed_us=1365597
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=557050
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=1144832
+delivery prove_us=14983747
+prove wall_ms 55546 peak_wset 2665209856 bytes 147792 sha256 b763955ca0a2b6dc7beced6edd5a367020864ed29a059e8c558ef059719a933b
+delivery setup_us=8537057
+delivery verify_us=40100
+delivery verify_us=40188
+delivery verify_us=41260
+cold verify_ms 8672.0
+delivery verify_us=41532
+delivery verify_us=42482
+delivery verify_us=43831
+warm verify_ms 125.0
+delivery verify_us=43788
+delivery verify_us=43298
+delivery verify_us=43491
+repeat verify_ms 125.0
+verify_peak_wset 81481728
+delivery verify_us=43484
+offline_recovery=3 wrong_key_rejections=3 changed_digest_rejected=1
+setup_us=8384149
+delivery keygen_pk_us=2142217
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=instances circuits=1 elapsed_us=21263
+[uca-plonk] stage=instances circuits=1 elapsed_us=24947
+[uca-plonk] stage=instances circuits=1 elapsed_us=26669
+[uca-plonk] stage=advice circuits=1 elapsed_us=5945013
+[uca-plonk] stage=advice circuits=1 elapsed_us=5983818
+[uca-plonk] stage=advice circuits=1 elapsed_us=6032899
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=4980397
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=4995039
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=5146367
+[uca-plonk] stage=permutation circuits=1 elapsed_us=5986985
+[uca-plonk] stage=permutation circuits=1 elapsed_us=6463399
+[uca-plonk] stage=permutation circuits=1 elapsed_us=7009473
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=6206657
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=6900257
+[uca-plonk] stage=quotient circuits=1 elapsed_us=2584329
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=8013359
+[uca-plonk] stage=quotient circuits=1 elapsed_us=1495091
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=1200140
+[uca-plonk] stage=quotient circuits=1 elapsed_us=1420223
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=1953682
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=862322
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=1741232
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=2063175
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=1979064
+prove_checked_us=32510192
+bench-parallel wall_ms 40969 peak_wset 6539026432 bytes 147792 sha256 047df86784a4e1b731cbaeb32bed6c218e1bfc651309dfd59d51bb0651b81279
+delivery setup_us=8381404
+delivery verify_us=40460
+delivery verify_us=41655
+delivery verify_us=42384
+cold verify_ms 8500.0
+delivery verify_us=44428
+delivery verify_us=45859
+delivery verify_us=45324
+warm verify_ms 141.0
+delivery verify_us=45347
+delivery verify_us=44575
+delivery verify_us=43988
+repeat verify_ms 141.0
+verify_peak_wset 81444864
+delivery verify_us=44294
+delivery setup_us=8464115
+delivery setup_us=8294837
+cross_suite_rejections=2
+delivery setup_us=8795724
+delivery keygen_pk_us=2014561
+[uca-plonk] stage=layout k=15 advice_columns=149 permutation_columns=100 inactive_rows=11
+[uca-plonk] stage=instances circuits=1 elapsed_us=16176
+[uca-plonk] stage=advice circuits=1 elapsed_us=3671331
+[uca-plonk] stage=lookup_prepare circuits=1 elapsed_us=3012341
+[uca-plonk] stage=permutation circuits=1 elapsed_us=2868495
+[uca-plonk] stage=quotient_prepare circuits=1 elapsed_us=2657516
+[uca-plonk] stage=quotient circuits=1 elapsed_us=1346128
+[uca-plonk] stage=evaluations circuits=1 elapsed_us=461031
+[uca-plonk] stage=ipa_opening circuits=1 elapsed_us=1171764
+inconsistent_blind_rejected=1
+profile TESTSCAN 9b0314fccc2fe188491f6eaaecd6dde824cb8962808069353b4e34064a428082
+wrong_encryption_key_for_fixed_claim rejected
+bad_tag_with_recomputed_commitments rejected
