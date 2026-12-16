@@ -272,6 +272,7 @@ pub struct UcaInitializationConfigV2 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct QualificationPair {
+    pub founder_view: crate::native_pipeline::business::nov_privacy::note_state::private_allocations::view_authority::GenesisView,
     pub treasury_view: crate::native_pipeline::business::nov_privacy::note_state::private_allocations::view_authority::GenesisView,
     pub grants: [(NodeHash, u64); 2],
     pub public: Vec<u8>,
@@ -390,7 +391,7 @@ impl UcaInitializationConfigV2 {
             let public: &[u8; 603] = pair.public.as_slice().try_into()?;
             let state = public_pair::verified_update(
                 &aoem_bindings::genesis_pair::Qualification::load()?,
-                &domain, &controller, approval, &pair.treasury_view.verify(&domain,&controller,runtime)?, pair.grants, public, pair.proof.as_slice().try_into()?,
+                &domain, &controller, approval, &pair.treasury_view.verify(&domain,&controller,runtime,&pair.founder_view)?, pair.grants, public, pair.proof.as_slice().try_into()?,
             )?;
             VerifiedUcaGenesisV2 {
                 signing_domain,
@@ -1091,7 +1092,7 @@ pub(crate) mod tests {
     use novovm_exec::pq_signature::{MldsaKeyPair, MldsaRuntime};
     use novovm_wallet::PreparedPrivateNote;
 
-    pub(crate) type TestNotes=([PreparedPrivateNote;2],crate::native_pipeline::business::nov_privacy::note_state::private_allocations::view_authority::GenesisView);
+    pub(crate) type TestNotes=([PreparedPrivateNote;2],crate::native_pipeline::business::nov_privacy::note_state::private_allocations::view_authority::GenesisView,crate::native_pipeline::business::nov_privacy::note_state::private_allocations::view_authority::GenesisView);
     pub(crate) fn private_notes(
         signer: &MldsaRuntime,
         chain: u64,
@@ -1122,7 +1123,20 @@ pub(crate) mod tests {
             nullifier_commitment:claim.nullifier_key_commitment,
             signature:signer.sign(&treasury.public_key,&treasury.expanded_secret_key,&claim.signing_bytes()?,NOV_VIEWING_KEY_CONTEXT_V2)?,
         };
-        Ok((([first, second],grant), views))
+        let account = AccountId::Bytes32([1; 32]);
+        let claim = NovViewingKeyClaimV2 {
+            chain_id: chain, genesis: domain, account, authorization_epoch: 1,
+            viewing_public_key: views[0].public_key(),
+            nullifier_key_commitment: views[0].nullifier_key_commitment(chain, &domain, &account)?,
+        };
+        let founder_view = crate::native_pipeline::business::nov_privacy::note_state::private_allocations::view_authority::GenesisView {
+            account: [1; 32], controller: wallet.public_key.clone(),
+            viewing_public: claim.viewing_public_key,
+            nullifier_commitment: claim.nullifier_key_commitment,
+            signature: signer.sign(&wallet.public_key, &wallet.expanded_secret_key,
+                &claim.signing_bytes()?, NOV_VIEWING_KEY_CONTEXT_V2)?,
+        };
+        Ok((([first, second],grant,founder_view), views))
     }
 
     pub(crate) fn prepare_allocation(
@@ -1195,7 +1209,7 @@ pub(crate) mod tests {
             runtime,
             domain,
             approvals,
-            [open(&notes.0[0])?, open(&notes.0[1])?], &notes.1,
+            [open(&notes.0[0])?, open(&notes.0[1])?], &notes.1, &notes.2,
         )
     }
 

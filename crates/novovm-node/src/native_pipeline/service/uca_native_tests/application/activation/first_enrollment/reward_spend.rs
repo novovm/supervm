@@ -1,4 +1,5 @@
 //! Local wallet review over a reopened H2 head. Private openings never enter RPC.
+mod ten;
 use super::{sign, MldsaKeyPair, MldsaRuntime};
 use crate::native_pipeline::{
     business::{
@@ -72,13 +73,19 @@ pub(super) fn review(
         &grant.signing_bytes()?,
         NOV_VIEWING_KEY_CONTEXT_V2,
     )?;
+    let ten = std::env::var_os("NOV_TEN_EXE").is_some();
+    let slots = [if ten {
+        10
+    } else {
+        private_nov_k13::MAX_PATH_DEPTH
+    }];
     let rules = note_state::PrivateNovPaymentRules::new(
         policy,
         &vault.account,
         NovPaymentVerificationGeometry {
             payer_bytes: 32,
             recipient_bytes: 32,
-            input_path_depths: &[private_nov_k13::MAX_PATH_DEPTH],
+            input_path_depths: &slots,
             outputs: 3,
             // The offline B2 proof embeds only the note path. The independent
             // controller check reads full paths up to the tree key width.
@@ -127,16 +134,7 @@ pub(super) fn review(
                 && a.management_key_ref == spend_key_ref_v1(controller)?,
             "inactive or wrong controller"
         );
-        if claim.account != founder || read(&view_authority::view_key(pin, &founder))?.is_some() {
-            view_authority::current_view_at(tree, root, pin, claim)?;
-        } else {
-            // Only the original H1 recipient is checked by its H0 binding
-            // and live signature here. No production view fallback.
-            ensure!(
-                claim.account == founder && claim.signing_bytes()? == grant.signing_bytes()?,
-                "missing reward view"
-            );
-        }
+        view_authority::current_view_at(tree, root, pin, claim)?;
         novovm_wallet::prepare_private_note(
             crypto,
             &ExpectedNovRecipientAuthority {
@@ -263,7 +261,7 @@ pub(super) fn review(
         "H3 wallet input depth={} controller depths={:?} compiled depth={}",
         paths[0].len(),
         controller_depths,
-        private_nov_k13::MAX_PATH_DEPTH
+        slots[0]
     );
     // Diagnostic only. No activation, staging, or admission receipt.
     batch.business_program = note_state::payment_program_id();
@@ -303,7 +301,7 @@ pub(super) fn review(
         witness.consumed,
         geometry,
     );
-    if paths[0].len() > usize::from(private_nov_k13::MAX_PATH_DEPTH) {
+    if !ten && paths[0].len() > usize::from(private_nov_k13::MAX_PATH_DEPTH) {
         let failure = full_paths.err().context("truncated proof path")?;
         ensure!(
             failure.to_string().contains("exceeds the proof profile"),
@@ -319,16 +317,20 @@ pub(super) fn review(
                 verified.controller_page.iter().flatten().count()
             ]
         );
-        let seed = view.protected_seed();
-        novovm_exec::nov_payment_proof::NovPaymentProofSession::check_k13_wallet_shape(
-            &intent,
-            ephemeral.public_key.as_slice().try_into()?,
-            &witness,
-            &novovm_exec::nov_payment_proof::NovWalletInputPath {
-                nullifier_seed: &seed,
-                state_path: &verified.notes[0],
-            },
-        )?;
+        if ten {
+            ensure!(verified.notes[0].len() == 10, "wrong depth");
+        } else {
+            let seed = view.protected_seed();
+            novovm_exec::nov_payment_proof::NovPaymentProofSession::check_k13_wallet_shape(
+                &intent,
+                ephemeral.public_key.as_slice().try_into()?,
+                &witness,
+                &novovm_exec::nov_payment_proof::NovWalletInputPath {
+                    nullifier_seed: &seed,
+                    state_path: &verified.notes[0],
+                },
+            )?;
+        }
         println!("H3 paths fit selected profile");
     }
     let mut bad = public.clone();
@@ -364,14 +366,36 @@ pub(super) fn review(
         crypto,
         &ephemeral,
         &statement,
-        private_nov_k13::SPEND_CONTEXT,
+        if ten {
+            ten::CONTEXT
+        } else {
+            private_nov_k13::SPEND_CONTEXT
+        },
     )?;
     crypto.verify(
         &ephemeral.public_key,
         &statement,
-        private_nov_k13::SPEND_CONTEXT,
+        if ten {
+            ten::CONTEXT
+        } else {
+            private_nov_k13::SPEND_CONTEXT
+        },
         &signature,
     )?;
+    if ten {
+        ten::prove(
+            &statement,
+            &public,
+            &intent,
+            &witness,
+            &fee,
+            &view.protected_seed(),
+            &paths[0],
+            crypto,
+            &ephemeral.public_key,
+            &signature,
+        )?;
+    }
     for (n, who, v, value) in [
         (&out[0], founder, founder_view, amount),
         (&out[1], user.account, view, change),

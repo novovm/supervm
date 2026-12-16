@@ -327,12 +327,17 @@ impl AllocationReview {
         approvals: &[UcaGenesisApprovalV2],
         pair: [LocallyOpenedIssue; 2],
         treasury_view: &GenesisView,
+        founder_view: &GenesisView,
     ) -> Result<(Self, Preview)> {
         let signing_domain =
             manifest.verify_allocation_approvals(version, runtime, pin, approvals)?;
         let (domain, founder_controller, founder, treasury) =
             Self::initial_roles(manifest, signing_domain)?;
-        let verified_view = treasury_view.verify(&domain, &founder_controller, runtime)?;
+        let verified_view = treasury_view.verify(&domain, &founder_controller, runtime, founder_view)?;
+        ensure!(
+            pair[0].nullifier_key_commitment == founder_view.nullifier_commitment,
+            "founder note credential mismatch"
+        );
         ensure!(
             pair[1].nullifier_key_commitment == treasury_view.nullifier_commitment,
             "treasury note credential mismatch"

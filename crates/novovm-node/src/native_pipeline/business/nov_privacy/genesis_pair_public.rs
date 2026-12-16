@@ -42,7 +42,7 @@ pub(crate) fn verified_update(
             && public[41..57] == INITIAL_SUPPLY_ATOMS.to_be_bytes()
             && grants[1] == (view.digest, 1)
             && grants[0].0 != grants[1].0
-            && grants[0].1 == controller.current_spend_epoch,
+            && grants[0] == (view.founder_digest, controller.current_spend_epoch),
         "H0 header or approval mismatch"
     );
     let slot = |index: usize, owner: NodeHash| -> Result<IssueOutput> {

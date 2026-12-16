@@ -1,3 +1,23 @@
+## 2026-12-16 / Ten-slot proof from reopened H2 reward
+
+**NO-GO.** Supersedes the missing founder record and local proof items below.
+Both signed initial viewing claims now contribute to the same H0 candidate
+root. H3 checks all three current viewing records under the reopened H2 root.
+Windows qualification only. See H3-TEN.md for reproduction and capacity.
+The signature domain and envelope are distinct from the installed five-slot ABI.
+
+- No ten-slot production dispatch, certified payment profile or SDK release.
+  No proven general solution above ten actual branches. Do not truncate.
+- independent.rs rep4_qualification_pins decodes the legacy k13 envelope and
+  requires one whole NOV in fees. mpc/hidden_query_joint.mpc likewise fixes
+  FEE=1000000000 atoms. H3 requires 1000000 atoms for the tested transfer.
+  Bind independently authenticated policy, rounding, bounds, hidden input,
+  controller, nullifier and all outputs to the same statement at every seat.
+  Do not let a prover choose the fee or reinterpret the old envelope.
+- Still no H3 receipt, post-consumption replay test, H4 spend of change,
+  three-output verifiable delivery, voucher funding or multi-machine acceptance.
+  Investigate intermittent H2 stall before claiming stable qualification.
+
 ## 2026-12-16 / H3 private note wallet review after cold H2
 
 **NO-GO.** No H3 receipt, issuance, nullifier write or transfer. The first reward can be recovered from H2 and checked locally for a proposed payment. A signed wallet review is not a proof-bearing transaction. Keep the original H3 voucher timeout open.

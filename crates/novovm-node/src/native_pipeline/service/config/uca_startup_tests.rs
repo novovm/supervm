@@ -272,7 +272,7 @@ fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
         return Ok(());
     }
     let mut invalid = Vec::new();
-    for case in 0..if cfg!(feature = "genesis-pair-qualification") { 19 } else { 13 } {
+    for case in 0..if cfg!(feature = "genesis-pair-qualification") { 21 } else { 13 } {
         let mut bad = config.clone();
         let init = bad.uca_initialization.as_mut().unwrap();
         match case {
@@ -334,6 +334,10 @@ fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
             17 => init.qualification_pair.as_mut().unwrap().treasury_view.signature[0] ^= 1,
             #[cfg(feature = "genesis-pair-qualification")]
             18 => init.qualification_pair.as_mut().unwrap().treasury_view.viewing_public[0] ^= 1,
+            #[cfg(feature = "genesis-pair-qualification")]
+            19 => init.qualification_pair.as_mut().unwrap().founder_view.signature[0] ^= 1,
+            #[cfg(feature = "genesis-pair-qualification")]
+            20 => init.qualification_pair.as_mut().unwrap().founder_view.viewing_public[0] ^= 1,
             _ => unreachable!(),
         }
         invalid.push(bad.clone());
@@ -546,7 +550,7 @@ pub(in crate::native_pipeline::service) fn private_material_for_notes(
         ensure!(library.prove(
             public.as_slice().try_into()?, &witness, &mut proof,
         )?, "H0 qualification proving failed");
-        QualificationPair { treasury_view:notes.1.clone(), public, grants, proof: proof.to_vec() }
+        QualificationPair { founder_view:notes.2.clone(), treasury_view:notes.1.clone(), public, grants, proof: proof.to_vec() }
     };
     let material = UcaInitializationConfigV2 {
         #[cfg(all(test, feature = "genesis-pair-qualification"))]

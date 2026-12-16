@@ -17,6 +17,8 @@ pub struct GenesisView {
 }
 
 pub struct VerifiedView {
+    founder_account: AccountId,
+    pub(super) founder_digest: NodeHash,
     controller: AssetAccountAuthorityV2,
     pub(super) digest: NodeHash,
 }
@@ -44,6 +46,7 @@ impl GenesisView {
         d: &Domain,
         founder: &AssetAccountAuthorityV2,
         runtime: &AoemExecFacade,
+        receiver: &GenesisView,
     ) -> Result<VerifiedView> {
         let account = AccountId::Bytes32(self.account);
         let management_key_ref = spend_key_ref_v1(&self.controller)?;
@@ -54,10 +57,35 @@ impl GenesisView {
                 && Some(management_key_ref) != founder.recovery_key_ref,
             "invalid treasury receiver"
         );
+        let founder_account = AccountId::Bytes32(receiver.account);
+        ensure!(
+            founder.active && founder.asset == NATIVE_NOV_ASSET
+                && founder.current_spend_epoch == 1
+                && founder.account.as_slice() == receiver.account
+                && private_nov_owner_reference(&founder_account) == d.founder_binding
+                && spend_key_ref_v1(&receiver.controller)? == founder.management_key_ref
+                && receiver.viewing_public != self.viewing_public,
+            "invalid founder receiver"
+        );
+        Ok(VerifiedView {
+            founder_account,
+            founder_digest: receiver.verify_claim(d, runtime)?,
+            digest: self.verify_claim(d, runtime)?,
+            controller: AssetAccountAuthorityV2 {
+                account: self.account.to_vec(),
+                asset: NATIVE_NOV_ASSET,
+                active: true,
+                current_spend_epoch: 1,
+                management_key_ref,
+                recovery_key_ref: None,
+            },
+        })
+    }
+    fn verify_claim(&self, d: &Domain, runtime: &AoemExecFacade) -> Result<NodeHash> {
         let claim = NovViewingKeyClaimV2 {
             chain_id: d.chain,
             genesis: d.signing_domain,
-            account,
+            account: AccountId::Bytes32(self.account),
             authorization_epoch: 1,
             viewing_public_key: self.viewing_public,
             nullifier_key_commitment: self.nullifier_commitment,
@@ -71,17 +99,7 @@ impl GenesisView {
                 NOV_VIEWING_KEY_CONTEXT_V2,
                 &self.signature,
             )?;
-        Ok(VerifiedView {
-            controller: AssetAccountAuthorityV2 {
-                account: self.account.to_vec(),
-                asset: NATIVE_NOV_ASSET,
-                active: true,
-                current_spend_epoch: 1,
-                management_key_ref,
-                recovery_key_ref: None,
-            },
-            digest: Sha256::digest(msg).into(),
-        })
+        Ok(Sha256::digest(msg).into())
     }
 }
 impl VerifiedView {
@@ -95,6 +113,11 @@ impl VerifiedView {
         writes.push(StateChange::Put {
             key: key(d, &account)?,
             value: record(1, 1, self.digest),
+        });
+        ensure!(private_nov_owner_reference(&self.founder_account) == d.founder_binding, "wrong founder");
+        writes.push(StateChange::Put {
+            key: key(d, &self.founder_account)?,
+            value: record(1, 1, self.founder_digest),
         });
         Ok(writes)
     }

@@ -213,6 +213,14 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         nullifier_commitment: treasury_claim.nullifier_key_commitment,
         signature: treasury_signature.clone(),
     };
+    let founder_claim = viewing_claim(0)?;
+    let founder_grant = GenesisView {
+        account: [1; 32],
+        controller: wallet.public_key.clone(),
+        viewing_public: founder_claim.viewing_public_key,
+        nullifier_commitment: founder_claim.nullifier_key_commitment,
+        signature: sign(&wallet, &founder_claim.signing_bytes()?, NOV_VIEWING_KEY_CONTEXT_V2)?,
+    };
     let mut forged_grant = grant.clone();
     forged_grant.signature[0] ^= 1;
     assert!(AllocationReview::start(
@@ -222,7 +230,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         pin,
         &approvals,
         [open(0)?, open(1)?],
-        &forged_grant
+        &forged_grant, &founder_grant
     )
     .is_err());
     let start = || {
@@ -233,12 +241,16 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
             pin,
             &approvals,
             [open(0)?, open(1)?],
-            &grant,
+            &grant, &founder_grant,
         )
     };
     let (mut a, mut p) = start()?;
     let (mut b, q) = start()?;
-    let verified = grant.verify(&a.domain, &a.founder_controller, &runtime)?;
+    let verified = grant.verify(&a.domain, &a.founder_controller, &runtime, &founder_grant)?;
+    let mut tampered = founder_grant.clone();
+    tampered.signature[0] ^= 1;
+    assert!(grant.verify(&a.domain, &a.founder_controller, &runtime, &tampered).is_err());
+    assert!(grant.verify(&a.domain, &a.founder_controller, &runtime, &grant).is_err());
     assert_eq!(
         (p.proposed_root, p.statement),
         (q.proposed_root, q.statement)
@@ -398,7 +410,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         [9; 32],
         &approvals,
         [open(0)?, open(1)?],
-        &grant
+        &grant, &founder_grant
     )
     .is_err());
     assert!(AllocationReview::start(
@@ -408,7 +420,7 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
         pin,
         &approvals,
         [open(0)?, open(0)?],
-        &grant
+        &grant, &founder_grant
     )
     .is_err());
     let sign_enrollment = |r: &MldsaKeyPair,
