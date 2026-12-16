@@ -897,6 +897,10 @@ fn signed_pair(prove_pair: bool, rep4: bool) -> Result<()> {
                     .err()
                     .context("old view accepted")?;
                 assert!(stale.to_string().contains("superseded viewing credential"));
+                let pin = b.domain.economic_domain()?;
+                assert!(view_authority::current_view_at(&b.nodes, changed, pin, &treasury_claim).is_err());
+                assert_eq!(view_authority::current_view_at(&b.nodes, changed, pin, &new_claim)?.0, 2);
+                assert_eq!(view_authority::current_view_at(&b.nodes, previous, pin, &treasury_claim)?.0, 1);
                 b.root = previous;
                 view_authority::require_current(&b, &treasury_claim)?;
                 for root in [

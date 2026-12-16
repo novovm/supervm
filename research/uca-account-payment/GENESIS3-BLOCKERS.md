@@ -1,3 +1,12 @@
+## 2026-12-16 / H3 private note wallet review after cold H2
+
+**NO-GO.** No H3 receipt, issuance, nullifier write or transfer. The first reward can be recovered from H2 and checked locally for a proposed payment. A signed wallet review is not a proof-bearing transaction. Keep the original H3 voucher timeout open.
+
+- Wallet native-client: verify_current_view_at checks the expected account, pinned state root, economic supply, current view record, controller and ML-DSA signature. Result is (view epoch, claim SHA-256). Thread the approved economic pin into certified_k13::prepare_recipient, and that pin and expected root into prepare_private_note_from_installed_state. No change to historical recovery or JNI. A missing or superseded record must block new receipts. Do not infer zero balance.
+- The test uses the H1 founder as recipient and an explicit fresh controller-signed grant for the H0 viewing material. A signed grant alone does not provide current-view membership. H1 needs its own authenticated initial view record before this recipient is usable via the strict installed-state SDK.
+- Payment proof profile: input path slots apply to the note. The independent controller check must read both entire control paths. The qualification geometry uses the existing tree-key bound for controller paths. Never resize by observed depth, select another suite or infer activation from these tests.
+- Pending: bind an approved payment profile to the certified boundary, generate and independently verify a matching spend proof, authenticate the same hidden witness via MPC, persist fees, change and nullifier atomically, replay across validators and reject respend after restart. H3 must not use the retired direct transfer.
+
 ## 2026-12-16 / NUIR08 reward finality on Windows / 0cc7c7a4 and a884d233
 
 **NO-GO.** First nonfounder reward only. The native qualification build verified the pair and two HPKE proofs and finalized enrollment on four local validator services. Same-root recovery, archive replay, cold reopen and denial at the next parent passed. See GENESIS3-TESTS.txt for exact filters and limits.

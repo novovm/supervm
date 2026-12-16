@@ -123,6 +123,27 @@ pub(crate) fn decode_record(data: &[u8]) -> Result<(u64, u64, NodeHash)> {
     Ok((spend, view, digest))
 }
 
+/// Check a signed-claim payload against the current private supply tree.
+/// The caller must also authenticate the root, controller and signature.
+pub(crate) fn current_view_at(
+    tree: &dyn StateNodeReader,
+    root: NodeHash,
+    economic_pin: NodeHash,
+    claim: &NovViewingKeyClaimV2,
+) -> Result<(u64, NodeHash)> {
+    let read = |k: &[u8]| read_state_value(tree, root, k);
+    super::super::private_economy::verified_supply(economic_pin, read)?;
+    let bytes = read(&view_key(economic_pin, &claim.account))?
+        .context("missing current NOV viewing record")?;
+    let (spend, view, digest) = decode_record(&bytes)?;
+    ensure!(
+        spend == claim.authorization_epoch
+            && digest == NodeHash::from(Sha256::digest(claim.signing_bytes()?)),
+        "superseded NOV viewing credential"
+    );
+    Ok((view, digest))
+}
+
 pub(super) fn initial(d: &Domain, claim: &NovViewingKeyClaimV2) -> Result<StateChange> {
     ensure!(
         claim.authorization_epoch == 1

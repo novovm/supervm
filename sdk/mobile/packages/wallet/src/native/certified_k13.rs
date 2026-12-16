@@ -35,6 +35,7 @@ pub fn prepare_recipient(
     resolver: &mut InstalledNovRecipientState,
     verifier: &MldsaRuntime,
     parent: &PrivateNovPublicInputsV1,
+    economic_pin: [u8; 32],
     number: &str,
     recipient: &crate::SignedNovViewingKey<'_>,
     amount: u128,
@@ -44,7 +45,9 @@ pub fn prepare_recipient(
         opening.account.as_bytes().len() == novovm_protocol::private_nov_k13::RECIPIENT_BYTES,
         "NOV receiving account cannot be represented by the selected K13 suite"
     );
-    let current = resolver.read_account(&opening.account)?;
+    ensure!(recipient.claim.account == opening.account, "different receiving account");
+    let (current, _, _) =
+        resolver.current_view_at(economic_pin, parent.anchor_state_root, recipient.claim)?;
     ensure!(
         current.chain_id == parent.chain_id
             && current.genesis == parent.genesis

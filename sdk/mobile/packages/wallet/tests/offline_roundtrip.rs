@@ -845,9 +845,26 @@ fn original_chain_recipient_authority_is_read_from_certified_state() -> Result<(
         controller_public_key: &other_controller.public_key,
         signature: &signature,
     };
+    // Preserve the wrong-controller test independently of this older
+    // snapshot's lack of an authenticated private view record.
+    assert!(novovm_wallet::verify_receiving_viewing_key(
+        &verifier,
+        &novovm_wallet::ExpectedNovRecipientAuthority {
+            chain_id: authority.chain_id,
+            genesis: &authority.genesis,
+            account: &account,
+            active: authority.active,
+            authorization_epoch: authority.authorization_epoch,
+            management_key_ref: authority.management_key_ref,
+        },
+        &signed,
+    ).is_err());
+    let missing_pin = [0; 32];
     assert!(prepare_private_note_from_installed_state(
         &mut resolver,
         &verifier,
+        missing_pin,
+        authority.state_root,
         &claim.account,
         &signed,
         1
@@ -855,7 +872,7 @@ fn original_chain_recipient_authority_is_read_from_certified_state() -> Result<(
     .is_err());
     let unrelated = AccountId::Bytes20([0xfd; 20]);
     let error =
-        prepare_private_note_from_installed_state(&mut resolver, &verifier, &unrelated, &signed, 1)
+        prepare_private_note_from_installed_state(&mut resolver, &verifier, missing_pin, authority.state_root, &unrelated, &signed, 1)
             .err()
             .context("wallet must reject a descriptor swapped for a different account")?;
     assert!(error.to_string().contains("different receiving account"));

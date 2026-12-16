@@ -1,3 +1,5 @@
+#[cfg(feature = "genesis-pair-qualification")]
+mod reward_spend;
 use super::*;
 use crate::native_pipeline::{
     business::uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION,
@@ -29,7 +31,7 @@ pub(in super::super::super) fn run_founder(
         [novovm_wallet::NovNoteViewingKeyV1; 2],
         TreasuryGrant,
     )>,
-    through_reward_only: bool,
+    flow: FixtureFlow,
 ) -> Result<()> {
     use novovm_protocol::native_economics::{
         SignedEconomicEnrollmentV1, ENROLLMENT_RECEIVING_CONTEXT, GENESIS_ALLOCATION_ATOMS,
@@ -339,7 +341,10 @@ pub(in super::super::super) fn run_founder(
         economic_pin,
         &treasury_grant,
         &views[1],
-        through_reward_only,
+        flow,
+        receiving.record.account,
+        &keys[0],
+        &views[0],
     )?;
     shutdown(nodes)
 }
@@ -364,7 +369,10 @@ fn run_first_paid_enrollment(
     economic_pin: [u8; 32],
     treasury_grant: &TreasuryGrant,
     treasury_view: &novovm_wallet::NovNoteViewingKeyV1,
-    through_reward_only: bool,
+    flow: FixtureFlow,
+    founder: novovm_protocol::native_query::AccountId,
+    founder_key: &(Vec<u8>, zeroize::Zeroizing<Vec<u8>>),
+    founder_view: &novovm_wallet::NovNoteViewingKeyV1,
 ) -> Result<()> {
     use novovm_protocol::{
         native_economics::{
@@ -376,6 +384,7 @@ fn run_first_paid_enrollment(
     let parent = nodes[0].node.controller.parent();
     assert_eq!(parent.height, 1);
     let context = nodes[0].node.controller.context();
+    let enrollment_started = Instant::now();
     let root = crypto.generate_keypair()?;
     let device = crypto.generate_keypair()?;
     let wallet_key = crypto.generate_keypair()?;
@@ -526,9 +535,15 @@ fn run_first_paid_enrollment(
             &pins,
             &request,
             [(&authorities[0], &certs[0]), (&authorities[1], &certs[1])],
-            |public, witness| recovery.prove_checked(public, witness),
+            |public, witness| {
+                let start = Instant::now();
+                let proof = recovery.prove_checked(public, witness)?;
+                println!("H2 serial HPKE prove_checked_us={}", start.elapsed().as_micros());
+                Ok(proof)
+            },
         )?;
         let prover = aoem_bindings::genesis_pair::Qualification::load()?;
+        let pair_start = Instant::now();
         let frame = prepared.with_local_witness(|public, epoch, witness| {
             let mut proof = [0; 27968];
             ensure!(
@@ -541,13 +556,17 @@ fn run_first_paid_enrollment(
             frame.extend(proof);
             Ok(frame)
         })?;
+        println!("H2 pair_prove_frame_us={}", pair_start.elapsed().as_micros());
         let raw = packet::encode(economic_pin, &request, &frame, claims, signatures, keys[1])?;
         let raw = packet::encode_with_recovery(&raw, [&proofs[0], &proofs[1]])?;
         let decoded = packet::decode(&raw)?;
         let instances = decoded.recovery_instances(pins.prior_count)?;
         let pair = decoded.recovery_proofs.context("missing proof pair")?;
+        println!("H2 enrollment_prepare_us={}", enrollment_started.elapsed().as_micros());
         for i in 0..2 {
+            let start = Instant::now();
             ensure!(recovery.verify(&instances[i], pair[i])?, "proof failed round trip");
+            println!("H2 resident_verify_us={}", start.elapsed().as_micros());
             ensure!(!recovery.verify(&instances[i], pair[1-i])?, "accepted swapped proof");
             let mut bad = pair[i].to_vec();
             bad[0] ^= 1;
@@ -658,6 +677,7 @@ fn run_first_paid_enrollment(
     let paid_heads = heads(nodes, clients, 2, 0)?;
     assert_eq!(paid_heads[0].block_hash, finalized_hash);
     assert!(paid_heads.iter().all(|head| head == &paid_heads[0]));
+    println!("H2 accepted_submit_through_heads_us={}", start.elapsed().as_micros());
     println!("H2 four validators finalized the same reward block, root={:?}", paid_heads[0].state_root);
     for (index, node) in nodes.iter().enumerate() {
         let status = node.status();
@@ -800,7 +820,17 @@ fn run_first_paid_enrollment(
         assert_eq!(restored.amount, amount);
     }
     println!("H2 finalized both proofs and both recipients recovered their private notes");
-    if through_reward_only {
+    #[cfg(feature = "genesis-pair-qualification")]
+    if flow == FixtureFlow::RewardSpendReview {
+        let result = reward_spend::review(
+            crypto, &configs[0].genesis.policy, &state, economic_pin,
+            ledger.state_root, ledger.block_hash, nodes[0].node.template, &raw,
+            &wallet_key, &user_view, &device, founder, founder_key, founder_view, treasury_view,
+        );
+        assert_eq!(heads(nodes, clients, 2, 0)?, paid_heads);
+        return result;
+    }
+    if flow == FixtureFlow::RewardFinality {
         return Ok(());
     }
     let key = crypto.generate_keypair()?;

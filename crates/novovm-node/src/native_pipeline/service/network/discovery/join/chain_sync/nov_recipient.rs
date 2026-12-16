@@ -742,6 +742,27 @@ impl InstalledNovRecipientState {
         Ok(())
     }
 
+    /// Resolve the current view generation locally at an independently
+    /// pinned root. Does not grant spending authority or authorize a signature.
+    pub fn current_view_at(
+        &mut self,
+        economic_pin: [u8; 32],
+        expected_root: [u8; 32],
+        claim: &novovm_protocol::private_nov::NovViewingKeyClaimV2,
+    ) -> Result<(CertifiedNovRecipientAuthority, u64, [u8; 32])> {
+        use crate::native_pipeline::business::nov_privacy::note_state::private_allocations::view_authority;
+        let at = self.read_account(&claim.account)?;
+        ensure!(
+            at.chain_id == claim.chain_id && at.genesis == claim.genesis
+                && at.state_root == expected_root && at.active
+                && at.authorization_epoch == claim.authorization_epoch,
+            "view credential differs from current account or certified root"
+        );
+        let (epoch, digest) =
+            view_authority::current_view_at(&self.nodes, at.state_root, economic_pin, claim)?;
+        Ok((at, epoch, digest))
+    }
+
     pub fn read_account(&mut self, account: &AccountId) -> Result<CertifiedNovRecipientAuthority> {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;

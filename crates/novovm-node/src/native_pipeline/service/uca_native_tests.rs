@@ -48,6 +48,30 @@ fn wall_ms() -> Result<u64> {
 
 // Identical development economics to the existing UCA publication fixture.
 // Not an approved production distribution or new fee rule.
+fn proportional_fixture_policy() -> DirectNovFeePolicy {
+    use crate::native_pipeline::business::direct_nov_fee::{
+        FeeRoundingV2, ProportionalFeeV3, SplitRemainderV2,
+    };
+    let mut p = policy();
+    p.policy_version = 3;
+    p.reserve_share_bps = 0;
+    p.fee_share_bps = 0;
+    p.risk_buffer_share_bps = 0;
+    p.min_risk_buffer_nov = 0;
+    p.redeem_paused = true;
+    p.clearing_enabled = false;
+    p.amount_fee_v3 = Some(ProportionalFeeV3 {
+        minimum_fee_units: 0,
+        maximum_fee_units: u128::MAX,
+        rate_bps: 10,
+        rounding: FeeRoundingV2::Ceil,
+        service_share_bps: 6234,
+        network_share_bps: 3766,
+        split_remainder: SplitRemainderV2::Service,
+    });
+    p
+}
+
 fn policy() -> DirectNovFeePolicy {
     DirectNovFeePolicy {
         amount_fee_v3: None,
@@ -484,26 +508,7 @@ fn actual_uca_registration_target_rate() -> Result<()> {
 #[test]
 #[ignore = "qualified AOEM; real four-service proportional-fee publication/replay and original RocksDB cold recovery"]
 fn actual_native_proportional_fee_respend_and_cold_recovery() -> Result<()> {
-    use crate::native_pipeline::business::direct_nov_fee::{
-        FeeRoundingV2, ProportionalFeeV3, SplitRemainderV2,
-    };
-    let mut p = policy();
-    p.policy_version = 3;
-    p.reserve_share_bps = 0;
-    p.fee_share_bps = 0;
-    p.risk_buffer_share_bps = 0;
-    p.min_risk_buffer_nov = 0;
-    p.redeem_paused = true;
-    p.clearing_enabled = false;
-    p.amount_fee_v3 = Some(ProportionalFeeV3 {
-        minimum_fee_units: 0,
-        maximum_fee_units: u128::MAX,
-        rate_bps: 10,
-        rounding: FeeRoundingV2::Ceil,
-        service_share_bps: 6234,
-        network_share_bps: 3766,
-        split_remainder: SplitRemainderV2::Service,
-    });
+    let mut p = proportional_fixture_policy();
     run_native_uca_service_fixture_with(false, None, Some(p.clone()), false, false)?;
     // Small explicit bounds keep this original funded fixture valid; candidate
     // commercial units are independently checked in the arithmetic table.
@@ -574,10 +579,22 @@ enum FixtureFlow {
     #[cfg(feature = "iroh-transport")]
     RewardFinality,
     #[cfg(feature = "iroh-transport")]
+    RewardSpendReview,
+    #[cfg(feature = "iroh-transport")]
     PhoneReplacement,
     #[cfg(feature = "iroh-transport")]
     PhoneRecovery,
     Pressure,
+}
+
+#[cfg(all(feature = "iroh-transport", feature = "genesis-pair-qualification"))]
+#[test]
+#[ignore = "requires real H2 finality and pinned AOEM runtimes"]
+fn actual_private_reward_spend_review() -> Result<()> {
+    run_native_uca_service_fixture_with_versioned(
+        false, None, Some(proportional_fixture_policy()), false, false,
+        FixtureFlow::RewardSpendReview,
+    )
 }
 
 #[cfg(all(feature = "iroh-transport", feature = "genesis-pair-qualification"))]
@@ -657,7 +674,7 @@ fn run_native_uca_service_fixture_with_versioned(
     let application_mode = flow == FixtureFlow::ApplicationV3;
     #[cfg(feature = "iroh-transport")]
     let founder_enrollment = matches!(
-        flow, FixtureFlow::RewardFinality | FixtureFlow::FounderEnrollment | FixtureFlow::PhoneReplacement | FixtureFlow::PhoneRecovery
+        flow, FixtureFlow::RewardSpendReview | FixtureFlow::RewardFinality | FixtureFlow::FounderEnrollment | FixtureFlow::PhoneReplacement | FixtureFlow::PhoneRecovery
     );
     #[cfg(not(feature = "iroh-transport"))]
     let founder_enrollment = false;
@@ -666,7 +683,7 @@ fn run_native_uca_service_fixture_with_versioned(
     #[cfg(not(feature = "iroh-transport"))]
     let phone_replacement = false;
     #[cfg(feature = "iroh-transport")]
-    let phone_recovery = matches!(flow, FixtureFlow::PhoneRecovery | FixtureFlow::FounderEnrollment | FixtureFlow::RewardFinality);
+    let phone_recovery = matches!(flow, FixtureFlow::PhoneRecovery | FixtureFlow::FounderEnrollment | FixtureFlow::RewardFinality | FixtureFlow::RewardSpendReview);
     #[cfg(not(feature = "iroh-transport"))]
     let phone_recovery = false;
     let library = PathBuf::from(
@@ -1019,7 +1036,7 @@ fn run_native_uca_service_fixture_with_versioned(
         return application::run_founder(
             &runtime, &configs, &keys, nodes, clients, client_identity,
             operator_material.map(|(_, signed)| signed), founder_notes,
-            flow == FixtureFlow::RewardFinality,
+            flow,
         );
     }
     if application_mode {

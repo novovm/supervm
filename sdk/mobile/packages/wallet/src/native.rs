@@ -99,11 +99,42 @@ pub fn prepare_private_payment_submission(
     })
 }
 
+/// Authenticate a receiving credential at the pinned economic snapshot.
+/// Returns the view epoch and public claim digest, never a signing handle.
+/// Use for new receipts, not for decrypting historical notes after rotation.
+pub fn verify_current_view_at(
+    resolver: &mut InstalledNovRecipientState,
+    verifier: &novovm_exec::pq_signature::MldsaRuntime,
+    economic_pin: [u8; 32],
+    expected_root: [u8; 32],
+    selected_account: &AccountId,
+    recipient: &crate::SignedNovViewingKey<'_>,
+) -> Result<(u64, [u8; 32])> {
+    anyhow::ensure!(recipient.claim.account == *selected_account, "wrong view recipient");
+    let (at, epoch, digest) =
+        resolver.current_view_at(economic_pin, expected_root, recipient.claim)?;
+    crate::verify_receiving_viewing_key(
+        verifier,
+        &crate::ExpectedNovRecipientAuthority {
+            chain_id: at.chain_id,
+            genesis: &at.genesis,
+            account: selected_account,
+            active: at.active,
+            authorization_epoch: at.authorization_epoch,
+            management_key_ref: at.management_key_ref,
+        },
+        recipient,
+    )?;
+    Ok((epoch, digest))
+}
+
 /// Prepare encrypted recovery data using the controller record authenticated by
 /// the existing installed chain follower. This lookup stays local.
 pub fn prepare_private_note_from_installed_state(
     resolver: &mut InstalledNovRecipientState,
     verifier: &novovm_exec::pq_signature::MldsaRuntime,
+    economic_pin: [u8; 32],
+    expected_root: [u8; 32],
     selected_account: &AccountId,
     recipient: &crate::SignedNovViewingKey<'_>,
     amount: u128,
@@ -112,7 +143,8 @@ pub fn prepare_private_note_from_installed_state(
         &recipient.claim.account == selected_account,
         "NOV viewing claim is for a different receiving account"
     );
-    let authority = resolver.read_account(selected_account)?;
+    let (authority, _, _) =
+        resolver.current_view_at(economic_pin, expected_root, recipient.claim)?;
     let expected = crate::ExpectedNovRecipientAuthority {
         chain_id: authority.chain_id,
         genesis: &authority.genesis,
