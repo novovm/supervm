@@ -6,7 +6,7 @@ use crate::native_pipeline::{
     business::{uca_application::{self, ApplicationGrantAccessV1}, uca_registration},
     execution::plan::BatchContext,
     persistence::io::NodeReadReply,
-    pipeline::{CandidatePipeline, SignatureAdmissionOutput},
+    pipeline::{CandidatePipeline, ReadSeedLease, SignatureAdmissionOutput},
     state::frontier::{BulkCapture, CaptureStep, DeclaredAccess},
 };
 use novovm_protocol::uca_application::SignedApplicationGrantV1;
@@ -110,6 +110,8 @@ pub(super) struct ApplicationRead {
     ticket: Option<IoTicket<NodeReadReply>>,
     wait: Option<profile::Span>,
     parent: ParentPoint,
+    context: BatchContext,
+    seed: Option<ReadSeedLease>,
     native_registration: bool,
 }
 
@@ -168,7 +170,18 @@ impl ApplicationRead {
         );
         let capture =
             BulkCapture::new(parent.state_root, &declarations, pipeline.capture_budget())?;
+        // Only authenticated tree nodes can be reused. Bind the template to
+        // the controller's exact published parent, as for native UCA reads.
+        let mut context = *candidate;
+        context.height = parent.height.checked_add(1).context("NUAP height overflow")?;
+        context.parent_height = parent.height;
+        context.parent_block_hash = parent.block_hash;
+        context.parent_state_root = parent.state_root;
+        context.parent_receipt_root = parent.receipt_batch_commitment;
+        context.parent_state_version = parent.state_version;
         Ok(Self {
+            context,
+            seed: pipeline.capture_read_seed(context, parent),
             access,
             capture: Some(capture),
             ticket: None,
@@ -198,9 +211,13 @@ impl ApplicationRead {
             self.wait = None;
             capture.accept(nodes).context(StateReadFailed)?;
             self.ticket = None;
-            return Ok(None);
+            // Resume the verified frontier in this turn. The single advance below
+            // still yields after at most one new nonblocking read request.
         }
-        match capture.advance(64).context(StateReadFailed)? {
+        let seed = self.seed.as_ref().and_then(|lease| {
+            pipeline.read_seed_material(lease, &self.context, &self.parent)
+        });
+        match capture.advance_with_seed(64, seed).context(StateReadFailed)? {
             CaptureStep::More => Ok(None),
             CaptureStep::NeedRead => {
                 let nodes = capture
@@ -222,6 +239,10 @@ impl ApplicationRead {
                     self.parent.height,
                     self.native_registration,
                 )?;
+                self.seed = None;
+                pipeline
+                    .retain_capture_read_seed(input_state, self.context, self.parent)
+                    .context(StateReadFailed)?;
                 Ok(Some(()))
             }
         }
