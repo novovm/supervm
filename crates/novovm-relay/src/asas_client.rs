@@ -289,8 +289,22 @@ fn pulse_deadline(period: Option<u64>) -> Duration {
 struct NativeRecovery<'a> {
     config: &'a ClientConfigV1,
     identity: &'a novovm_network::product_overlay::TransportIdentity,
-    address: SocketAddr,
+    scope: &'a novovm_network::iroh_transport::IrohScopeV1,
+    address: Option<SocketAddr>,
     expires: Option<u64>,
+    sequence: u64,
+}
+
+fn renewed_native(
+    record: &novovm_network::product_directory::PeerSignedRelayRecordV1,
+    sequence: u64,
+    now: u64,
+) -> Result<Option<SocketAddr>> {
+    use novovm_network::product_service_lease::NativeMailboxEndpointV7;
+    if record.sequence <= sequence || record.expires_at_ms <= now {
+        return Ok(None);
+    }
+    Ok(NativeMailboxEndpointV7::from_record(record)?.map(|route| route.address))
 }
 
 impl NativeRecovery<'_> {
@@ -538,6 +552,15 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             eprintln!("ASAS signed cache too short for probe; remaining-ms={}", record.expires_at_ms.saturating_sub(now));
                             return None;
                         }
+                        // A still-signed copy of the silent primary must not suppress
+                        // the previous authenticated address and a fresh directory race.
+                        let pinned = novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)
+                            .ok()?.map(|route| route.address);
+                        if cached.is_some() && pinned == cached
+                            && carrier_fallback_route(&config, &record).is_err()
+                        {
+                            return None;
+                        }
                         Some(record)
                     });
                     let retry_addr = cached.map(|last| {
@@ -689,11 +712,13 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     tokio::select! {
                         result = client.serve_io_upgrading(
                             BufReader::new(tokio::io::stdin()), tokio::io::stdout(),
-                            native.as_ref().map(|n| n.address).or(cached).map(|address| NativeRecovery {
+                            Some(NativeRecovery {
                                 config: &config,
                                 identity: &identity,
-                                address,
-                                expires: (Some(address) != cached).then_some(record.expires_at_ms),
+                                scope,
+                                address: native.as_ref().map(|n| n.address).or(cached),
+                                expires: native.as_ref().map(|_| record.expires_at_ms),
+                                sequence: record.sequence,
                             }),
                         ) => result.context(ClientFailureStage::Stdio),
                         _ = observe => unreachable!(),
@@ -1078,8 +1103,8 @@ impl<'a> ClientOwnerV1<'a> {
         // No caller-supplied address and no business operation on the candidate.
         let expected = self.login.clone();
         let promote = async {
-            if let Some(route) = recovery {
-                let NativeRecovery { config: cfg, identity: key, address: addr, .. } = route;
+            if let Some(mut route) = recovery {
+                let NativeRecovery { config: cfg, identity: key, .. } = route;
                 if let (Some(uca), Some(login)) = (&cfg.uca, expected) {
                     // A busy matching port can force an ephemeral socket. Rebind quickly
                     // on silence, but never abandon a challenged handshake early.
@@ -1087,10 +1112,42 @@ impl<'a> ClientOwnerV1<'a> {
                     let mut wait = pulse / 4;
                     let started = Instant::now();
                     loop {
-                        tokio::time::sleep(wait).await;
-                        if !route.current()? { break; }
+                        let sleep = match route.expires {
+                            Some(until) if route.address.is_some() => {
+                                wait.min(Duration::from_millis(until.saturating_sub(wall_ms()?)))
+                            }
+                            _ => wait,
+                        };
+                        tokio::time::sleep(sleep).await;
+                        // Keep the subscribed carrier alive during rediscovery. Only the
+                        // existing pinned directory can supply a new native destination.
+                        if route.address.is_none() || !route.current()? {
+                            let discovery = cfg.discovery.as_ref().context(ClientFailureStage::Discovery)?;
+                            let record = discovery.lookup(route.scope, key, &cfg.server_key).await;
+                            match record {
+                                Ok(record) if record.sequence > route.sequence => {
+                                    let next = renewed_native(&record, route.sequence, wall_ms()?)?;
+                                    if next.is_some() && next != route.address {
+                                        wait = pulse / 4;
+                                    }
+                                    route.sequence = record.sequence;
+                                    route.address = next;
+                                    route.expires = Some(record.expires_at_ms);
+                                }
+                                _ => route.address = None,
+                            }
+                            if route.address.is_none() {
+                                wait = (wait * 2).min(Duration::from_secs(30));
+                                continue;
+                            }
+                        }
+                        let Some(addr) = route.address else { continue };
                         match ClientOwnerV1::connect_native_transport(cfg, key.clone(), addr, pulse).await {
                             Err(e) if e.is::<NativePathUnavailable>() => {
+                                if route.expires.is_none() {
+                                    // A silent local hint cannot pin a carrier-only session.
+                                    route.address = None;
+                                }
                                 if started.elapsed() >= pulse * 4 {
                                     wait = (wait * 2).min(Duration::from_secs(60));
                                 }
@@ -1098,7 +1155,7 @@ impl<'a> ClientOwnerV1<'a> {
                             }
                             Err(e) => return Err(e),
                             Ok(mut direct) => {
-                                ensure!(route.current()?, ClientFailureStage::Discovery);
+                                if !route.current()? { continue; }
                                 direct.login(cfg, uca, key).await?;
                                 ensure!(direct.login.as_ref() == Some(&login), ClientFailureStage::CompletionBinding);
                                 let health = direct.request("capabilities", json!({
@@ -1106,6 +1163,7 @@ impl<'a> ClientOwnerV1<'a> {
                                 })).await?;
                                 ensure!(health["remoteRouteReady"] == true && health["changeStream"] == 1
                                     && direct.pulse_timeout.is_some(), "native subscription not confirmed");
+                                if !route.current()? { continue; }
                                 return Ok((direct, health["workerNodeId"].clone(), addr));
                             }
                         }
@@ -1449,6 +1507,7 @@ mod tests {
             carrier_fallback_route(&config, &record)?,
             carrier.iroh.address
         );
+        assert_eq!(renewed_native(&record, 1, now)?, None);
         let mut expired = record;
         expired.expires_at_ms = now.saturating_sub(1);
         assert!(carrier_fallback_route(&config, &expired).is_err());
@@ -1465,6 +1524,10 @@ mod tests {
             now + 10000,
             1,
         )?;
+        assert_eq!(renewed_native(&native_only, 0, now)?, Some(native.address));
+        assert_eq!(renewed_native(&native_only, 1, now)?, None);
+        assert_eq!(renewed_native(&native_only, 2, now)?, None);
+        assert_eq!(renewed_native(&native_only, 0, native_only.expires_at_ms)?, None);
         let missing = carrier_fallback_route(&config, &native_only).err().expect("no carrier declared");
         assert_eq!(public_failure_stage(&missing), "discovery");
         Ok(())
