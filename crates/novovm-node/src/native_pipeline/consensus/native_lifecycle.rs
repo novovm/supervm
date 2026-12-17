@@ -1244,7 +1244,13 @@ impl NativeLifecycle {
         self.poll_archives(pipeline)?;
         self.poll_round_recovery_reply(now);
         self.request_decisions(now)?;
-        let missing = self.bodies.requests(&self.progress);
+        let mut missing = self.bodies.requests(&self.progress);
+        // Proposal and decision may demand the same peer/body in this poll.
+        // One resolution turn must cover both, without suppressing other peers.
+        if missing.len() > 1 {
+            let mut seen = std::collections::BTreeSet::new();
+            missing.retain(|entry| seen.insert(*entry));
+        }
         self.requested
             .retain(|key, claim| claim.is_some() || missing.contains(key));
         for (source, id) in missing {
