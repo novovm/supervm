@@ -362,3 +362,8 @@ H0 创始人、国库各 1 亿，创始人无额外锁仓。H1 仅绑定，零�
 4. 计算标准任务及费率、存储字节秒费率、分发净字节费率、精度、质量与分工系数、闲置可用和业务重叠、独立取回与真实交付验真、跨类去重和激活门槛。
 5. 认证成本样本、区域与机房成本分摊、预言机独立来源数量、聚合规则、异常阈值、有效期与价格失效处理。
 6. 新链签名域、独立五机身份、创世清单与授权签署安排。另列 MPC 动态组、恶意阈值与会话失效策略，实验四席不自动成为生产委员会。
+
+Checkpoint profile supersedes phone-side per-income merging as a candidate.
+See delivery/CHECKPOINT.md. BLOCKED on general amount and debit restoration,
+private routing beyond the public cohort, trusted consensus pin, UCA signing,
+native concurrent commit and sub-second device proving. No payment activation.

@@ -92,6 +92,7 @@ if account:
     if cycle:
         exe = work / "cycle.exe"
         source = work / "cycle_main.rs"
+        shutil.copyfile("checkpoint.rs", work / "checkpoint.rs")
         shutil.copyfile("cycle.rs", work / "cycle.rs")
         base = base[: base.index("fn main()")] + "mod cycle; fn main(){cycle::run()}"
     source.write_bytes((core + base).encode())

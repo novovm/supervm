@@ -1346,3 +1346,8 @@ cargo test --locked --offline -p novovm-node --lib --features iroh-transport,gen
   recovery with fresh 1 / 47.999 / 0.001 NOV vectors. Three restored keys each
   recognized only the intended output. No new production codec, ZK performance,
   chain scan, payment or finality claim. See delivery/RECOVERY.md.
+
+2026-12-17 checkpoint profile: delivery/CHECKPOINT.md. PKL110 100000-row
+fixture -> one merchant proof 2239665 us, zero phone merges. Three-payment
+cycle repeated on phone. Separate Windows cold public replay and stale serial
+checks passed. No production admission or finality.

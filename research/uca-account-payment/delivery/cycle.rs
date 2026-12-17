@@ -1,6 +1,8 @@
 // Continuous payment qualification, not a consensus suite.
 // Debit and credit reconciliation use the SAME account serial namespace.
 use super::*;
+#[path = "checkpoint.rs"]
+mod checkpoint;
 const DEPTH: usize = 4;
 const DIRECTORY: usize = 2;
 type Statement = [F; 12];
@@ -349,6 +351,7 @@ pub(super) fn run() {
             }
             totals.map(u128::to_be_bytes).concat()
         }
+        "checkpoint" => checkpoint::run(&args[2], &b),
         "pay" => proof::<false>(&args[2], &b),
         "merge" => proof::<true>(&args[2], &b),
         _ => panic!("mode"),
