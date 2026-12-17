@@ -1,7 +1,7 @@
 """Use the identical Halo2 and optimization flags as build.py --compare."""
 from pathlib import Path
 import subprocess
-import hashlib
+import hashlib, sys, shutil
 
 work = Path("D:/WEB3_AI/AOEM/target-c-hpke-kdf-test/delivery-native")
 work.mkdir(exist_ok=True)
@@ -18,6 +18,48 @@ for lib, pin in [
     )
 
 
+android = "--android" in sys.argv
+if android:
+    assert "--bridge" in sys.argv
+    target = "aarch64-linux-android"
+    deps = Path("D:/nov-b2-minimal-target-android") / target / "release/build"
+    work = work.parent / "delivery-native-android"
+    work.mkdir(exist_ok=True)
+    linker = Path(
+        "D:/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android26-clang.cmd"
+    )
+    args = [
+        "--edition=2021",
+        "-C",
+        "opt-level=2",
+        "--target",
+        target,
+        "-C",
+        f"linker={linker}",
+    ]
+    for folder in [
+        *deps.glob("*/*/out"),
+        *Path("D:/nov-b2-minimal-target-android/release/build").glob("*/*/out"),
+    ]:
+        args.extend(["-L", "dependency=" + str(folder)])
+    for lib, pin in [
+        ("ff", "f852ba58a7042b89"),
+        ("group", "f980aad09350c5be"),
+        ("bitvec", "bd1818b704e2dbd6"),
+        ("pasta_curves", "2e59418890eeae43"),
+        ("sha2", "caf5093bae0d1db9"),
+        ("rand_core", "4990ceade8d0a58d"),
+        ("zeroize", "08e9ace7d12ca2f3"),
+        ("halo2_proofs", "77fc1b7ba9b3b49d"),
+    ]:
+        args.extend(
+            [
+                "--extern",
+                f"{lib}=" + str(deps / lib / pin / "out" / f"lib{lib}-{pin}.rlib"),
+            ]
+        )
+
+
 def compile_rust(extra):
     (work / "native.args").write_bytes("\n".join(args + extra).encode())
     subprocess.run(["rustc", "@native.args"], cwd=work, check=True)
@@ -28,11 +70,27 @@ src = next(
 )
 compile_rust(["--crate-name", "halo2_poseidon", "--crate-type", "rlib", str(src)])
 exe = work / "native.exe"
+source = Path("native.rs").resolve()
+if "--bridge" in sys.argv:
+    exe = work / "bound.exe"
+    args.extend(["--cfg", "bridge", "-A", "dead_code", "-A", "unused_imports"])
+    for name in [
+        "sha256.rs",
+        "sha256/compact.rs",
+        "sha256/word_rows.rs",
+        "private_value.rs",
+        "mldsa65_signature.rs",
+    ]:
+        (work / name).parent.mkdir(exist_ok=True)
+        shutil.copyfile(work.parent / "delivery-compare" / name, work / name)
+    for name in ["native.rs", "bridge.rs"]:
+        shutil.copyfile(name, work / name)
+    source = work / "native.rs"
 compile_rust(
     [
         "--extern",
         "halo2_poseidon=libhalo2_poseidon.rlib",
-        str(Path("native.rs").resolve()),
+        str(source),
         "-o",
         str(exe),
     ]

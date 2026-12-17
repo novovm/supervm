@@ -1,4 +1,12 @@
 //! Qualification only. Separate suite, no node acceptance or stable wire format.
+#[cfg(bridge)]
+mod bridge;
+#[cfg(bridge)]
+mod mldsa65_signature;
+#[cfg(bridge)]
+mod private_value;
+#[cfg(bridge)]
+mod sha256;
 use ff::{Field, FromUniformBytes, PrimeField};
 use group::{Curve, Group};
 use halo2_poseidon::{ConstantLength, Hash, P128Pow5T3 as P, Spec};
@@ -22,7 +30,7 @@ use std::{
 };
 
 const K: u32 = 12;
-const WIDTH: usize = 15;
+const WIDTH: usize = if cfg!(bridge) { 19 } else { 15 };
 type Row = [F; WIDTH];
 type E = Expression<F>;
 fn sq(a: E) -> E {
@@ -33,12 +41,14 @@ fn fifth(a: E) -> E {
 }
 #[derive(Clone)]
 struct Config {
+    #[cfg(bridge)]
+    sha: sha256::Sha256Config,
     a: [Column<Advice>; 7],
     rc: [Column<Fixed>; 3],
     i: Column<Instance>,
     q: [Selector; 8],
 }
-fn gates(m: &mut ConstraintSystem<F>) -> Config {
+fn gates(m: &mut ConstraintSystem<F>, #[cfg(bridge)] sha: sha256::Sha256Config) -> Config {
     let a = from_fn(|_| m.advice_column());
     let rc = from_fn(|_| m.fixed_column());
     let i = m.instance_column();
@@ -110,7 +120,14 @@ fn gates(m: &mut ConstraintSystem<F>) -> Config {
                 .collect::<Vec<_>>()
         });
     }
-    Config { a, rc, i, q }
+    Config {
+        a,
+        rc,
+        i,
+        q,
+        #[cfg(bridge)]
+        sha,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -287,6 +304,7 @@ struct Ticket {
     plain: [F; 5],
     bits: [bool; 253],
 }
+#[cfg(not(bridge))]
 impl Circuit<F> for Ticket {
     type Config = Config;
     type FloorPlanner = SimpleFloorPlanner;
@@ -297,7 +315,33 @@ impl Circuit<F> for Ticket {
         Self::dummy()
     }
     fn synthesize(&self, c: Config, mut l: impl Layouter<F>) -> Result<(), Error> {
-        let public = l.assign_region(
+        self.assign(c, l)
+    }
+}
+#[cfg(bridge)]
+#[derive(Clone)]
+struct Triple([Ticket; 3]);
+#[cfg(bridge)]
+impl Circuit<F> for Triple {
+    type Config = [Config; 3];
+    type FloorPlanner = SimpleFloorPlanner;
+    fn without_witnesses(&self) -> Self {
+        Self(from_fn(|_| Ticket::dummy()))
+    }
+    fn configure(m: &mut ConstraintSystem<F>) -> Self::Config {
+        let sha = sha256::Sha256Config::configure_layout(m, sha256::Layout::Word);
+        from_fn(|_| gates(m, sha.clone()))
+    }
+    fn synthesize(&self, cs: Self::Config, mut l: impl Layouter<F>) -> Result<(), Error> {
+        for (t, c) in self.0.iter().zip(cs) {
+            t.assign(c, l.namespace(|| "output"))?
+        }
+        Ok(())
+    }
+}
+impl Ticket {
+    fn assign(&self, c: Config, mut l: impl Layouter<F>) -> Result<(), Error> {
+        let (public, _opening) = l.assign_region(
             || "one delivery",
             |mut r| {
                 let mut h = Chip {
@@ -343,11 +387,26 @@ impl Circuit<F> for Ticket {
                         s[0], s[1], s[2], p[0], p[1], p[2], p[3], p[4], n[0], n[1], rec,
                     ],
                 );
-                Ok([
-                    s[0], s[1], s[2], s[3], x, y, a, b, t, d, f, tag, grant, note, rec,
-                ])
+                Ok((
+                    [
+                        s[0], s[1], s[2], s[3], x, y, a, b, t, d, f, tag, grant, note, rec,
+                    ],
+                    [s[0], s[1], s[2], p[0], p[1], p[2], p[3], p[4], n[0], n[1]],
+                ))
             },
         )?;
+        #[cfg(bridge)]
+        {
+            let mut row = [F::ZERO; WIDTH];
+            row[..15].copy_from_slice(&public.map(|v| v.0));
+            bridge::constrain(
+                l.namespace(|| "SHA"),
+                &c.sha,
+                c.i,
+                _opening,
+                &bridge::recovery(&row),
+            )?;
+        }
         for (i, x) in public.iter().enumerate() {
             l.constrain_instance(x.1, c.i, i)?
         }
@@ -434,9 +493,13 @@ impl Ticket {
             n[1],
             rec,
         ]);
-        [
+        let mut row = [F::ZERO; WIDTH];
+        row[..15].copy_from_slice(&[
             s[0], s[1], s[2], s[3], r[0], r[1], a, b, t, d, f, tag, grant, note, rec,
-        ]
+        ]);
+        #[cfg(bridge)]
+        bridge::append(&mut row, p, n);
+        row
     }
 }
 fn scalar(seed: &[u8]) -> Scalar {
@@ -520,6 +583,12 @@ fn recover(seed: &[u8], epoch: F, row: Row) -> Vec<u8> {
                 p[4]
             ])
     );
+    #[cfg(bridge)]
+    {
+        let mut expected = row;
+        bridge::append(&mut expected, p, n);
+        assert!(row == expected);
+    }
     msg
 }
 fn verify(
@@ -529,6 +598,10 @@ fn verify(
     mut proof: &[u8],
 ) -> bool {
     for (i, r) in rows.iter().enumerate() {
+        #[cfg(bridge)]
+        if !bridge::wire_matches(r) {
+            return false;
+        }
         if r[..3] != rows[0][..3]
             || r[3] != F::from(i as u64)
             || rows[..i].iter().any(|x| x[4] == r[4] || x[13] == r[13])
@@ -536,13 +609,33 @@ fn verify(
             return false;
         }
     }
+    #[cfg(bridge)]
+    let cols = rows.each_ref().map(|r| r.as_slice());
+    #[cfg(bridge)]
+    let instances = [cols.as_slice()];
+    #[cfg(not(bridge))]
     let cols = rows.each_ref().map(|r| [r.as_slice()]);
+    #[cfg(not(bridge))]
     let instances = cols.each_ref().map(|c| c.as_slice());
     let mut t = Blake2bRead::<_, EqAffine, Challenge255<_>>::init(&mut proof);
     verify_proof(params, vk, SingleVerifier::new(params), &instances, &mut t).is_ok()
         && proof.is_empty()
 }
+#[cfg(target_os = "android")]
+struct Peak;
+#[cfg(target_os = "android")]
+impl Drop for Peak {
+    fn drop(&mut self) {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        eprintln!(
+            "{}",
+            status.lines().find(|s| s.starts_with("VmHWM:")).unwrap()
+        );
+    }
+}
 fn main() {
+    #[cfg(target_os = "android")]
+    let _peak = Peak;
     let mode = std::env::args().nth(1).unwrap();
     let mut buf = zeroize::Zeroizing::new(Vec::new());
     io::stdin().read_to_end(&mut buf).unwrap();
@@ -589,7 +682,11 @@ fn main() {
     }
     let start = Instant::now();
     let params = Params::<EqAffine>::new(K);
-    let vk = keygen_vk(&params, &Ticket::dummy()).unwrap();
+    #[cfg(bridge)]
+    let empty = Triple(from_fn(|_| Ticket::dummy()));
+    #[cfg(not(bridge))]
+    let empty = Ticket::dummy();
+    let vk = keygen_vk(&params, &empty).unwrap();
     if mode == "verify" {
         let (expected, buf) = buf.split_at(96);
         let rows: [Row; 3] = from_fn(|j| {
@@ -634,7 +731,7 @@ fn main() {
     }
     assert!(mode == "prove" || mode == "misdeliver");
     assert!(buf.len() == 40 + 3 * 192);
-    let pk = keygen_pk(&params, vk, &Ticket::dummy()).unwrap();
+    let pk = keygen_pk(&params, vk, &empty).unwrap();
     let mut tickets: [Ticket; 3] = from_fn(|i| {
         let data = &buf[40 + 192 * i..];
         let mut random = [0u8; 32];
@@ -662,9 +759,17 @@ fn main() {
         rows[0] = tickets[0].row();
         rows[0][12] = expected;
     }
+    #[cfg(bridge)]
+    let cols = rows.each_ref().map(|r| r.as_slice());
+    #[cfg(bridge)]
+    let instances = [cols.as_slice()];
+    #[cfg(not(bridge))]
     let cols = rows.each_ref().map(|r| [r.as_slice()]);
+    #[cfg(not(bridge))]
     let instances = cols.each_ref().map(|c| c.as_slice());
     let mut t = Blake2bWrite::<_, EqAffine, Challenge255<_>>::init(Vec::new());
+    #[cfg(bridge)]
+    let tickets = [Triple(tickets)];
     let now = Instant::now();
     create_proof(&params, &pk, &tickets, &instances, OsRng, &mut t).unwrap();
     let proof = t.finalize();
