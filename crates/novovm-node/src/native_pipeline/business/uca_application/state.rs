@@ -71,11 +71,9 @@ impl ApplicationGrantAccessV1 {
         height: u64,
         native_registration: bool,
     ) -> Result<ApplicationGrantObservationV1> {
-        let identity = self.identity.read(input, parent_root, height)?;
-        if identity.is_some() {
+        let identity =
             self.identity
-                .require_original_binding(input, native_registration)?;
-        }
+                .read_original(input, parent_root, height, native_registration)?;
         let keys: Vec<_> = self
             .grant_declarations()
             .iter()
@@ -89,7 +87,7 @@ impl ApplicationGrantAccessV1 {
             );
             None
         } else {
-            let bytes = record_pages::read_with(|key| input.read(key), &self.prefix, GRANT_BYTES)?;
+            let bytes = record_pages::decode_pages(&keys, values, &self.prefix, GRANT_BYTES)?;
             let (record, tail): (GrantRecordV1, _) = postcard::take_from_bytes(&bytes)?;
             ensure!(
                 tail.is_empty() && postcard::to_allocvec(&record)? == bytes,

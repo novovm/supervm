@@ -65,6 +65,29 @@ pub(crate) fn declarations(
     Ok(access)
 }
 
+/// Decode one complete ordered read from the immutable parent. Check every
+/// page key against the codec, including absent tail pages.
+pub(super) fn decode_pages(
+    declared: &[Vec<u8>],
+    values: Vec<Option<Vec<u8>>>,
+    prefix: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    ensure!(declared.len() == values.len(), "record page count mismatch");
+    let mut rows = declared.iter().zip(values);
+    let bytes = read_with(
+        |key| {
+            let (expected, value) = rows.next().context("missing record page key")?;
+            ensure!(expected.as_slice() == key, "record page key mismatch");
+            Ok(value)
+        },
+        prefix,
+        max_bytes,
+    )?;
+    ensure!(rows.next().is_none(), "unexpected record page key");
+    Ok(bytes)
+}
+
 pub(crate) fn read_with(
     mut read_value: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
     prefix: &[u8],
@@ -406,6 +429,18 @@ mod tests {
             read_with(|key| final_input.read(key), PREFIX, 1024).unwrap(),
             new
         );
+        let mut ordered: Vec<_> = access.iter().map(|d| d.key.clone()).collect();
+        let values = final_input.read_many(&ordered).unwrap();
+        assert_eq!(
+            decode_pages(&ordered, values.clone(), PREFIX, 1024).unwrap(),
+            new
+        );
+        let mut dirty = values.clone();
+        *dirty.last_mut().unwrap() = Some(vec![0]);
+        assert!(decode_pages(&ordered, dirty, PREFIX, 1024).is_err());
+        assert!(decode_pages(&ordered, values[..2].to_vec(), PREFIX, 1024).is_err());
+        ordered.swap(1, 2);
+        assert!(decode_pages(&ordered, values, PREFIX, 1024).is_err());
         let (_, pages) = keys(PREFIX, 1024).unwrap();
         assert!(final_input.read(&pages[2]).unwrap().is_none());
         assert!(final_input.read(&pages[3]).unwrap().is_none());

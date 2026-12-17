@@ -33,13 +33,14 @@ impl IdentityAccessV1 {
     /// Application authority currently has no published monotonic identity
     /// generation. Reject rotated bindings until that owner exists; timestamps
     /// and a repeated public key must not stand in for a generation counter.
-    pub(super) fn require_original_binding(
+    pub(super) fn read_original(
         &self,
         input: &OwnedStateInput,
+        root: NodeHash,
+        height: u64,
         native_registration: bool,
-    ) -> Result<()> {
-        self.original_binding(input, native_registration)
-            .map(|_| ())
+    ) -> Result<Option<UcaIdentityViewV1>> {
+        self.read_checked(input, root, height, Some(native_registration))
     }
 
     pub(crate) fn registration_intent_digest(&self, input: &OwnedStateInput) -> Result<NodeHash> {
@@ -90,6 +91,13 @@ impl IdentityAccessV1 {
     ) -> Result<novovm_adapter_api::unified_account::UcaPrimaryKeyBinding> {
         let bytes = record_pages::read_with(|key| input.read(key), &self.prefix, 8192)?;
         let record: UcaAccount = postcard::from_bytes(&bytes)?;
+        Self::validate_original(record, native_registration)
+    }
+
+    fn validate_original(
+        record: UcaAccount,
+        native_registration: bool,
+    ) -> Result<novovm_adapter_api::unified_account::UcaPrimaryKeyBinding> {
         let binding = record
             .primary_key_binding
             .context("identity binding missing")?;
@@ -135,6 +143,16 @@ impl IdentityAccessV1 {
         root: NodeHash,
         height: u64,
     ) -> Result<Option<UcaIdentityViewV1>> {
+        self.read_checked(input, root, height, None)
+    }
+
+    fn read_checked(
+        &self,
+        input: &OwnedStateInput,
+        root: NodeHash,
+        height: u64,
+        original_policy: Option<bool>,
+    ) -> Result<Option<UcaIdentityViewV1>> {
         ensure!(
             root != [0; 32] && input.parent_root() == root,
             "identity parent mismatch"
@@ -149,7 +167,7 @@ impl IdentityAccessV1 {
             );
             return Ok(None);
         }
-        let bytes = record_pages::read_with(|key| input.read(key), &self.prefix, 8192)?;
+        let bytes = record_pages::decode_pages(&keys, values, &self.prefix, 8192)?;
         let (record, tail): (UcaAccount, _) = postcard::take_from_bytes(&bytes)?;
         ensure!(
             tail.is_empty() && postcard::to_allocvec(&record)? == bytes,
@@ -172,7 +190,7 @@ impl IdentityAccessV1 {
             record.primary_key_ref == reference,
             "identity key reference mismatch"
         );
-        Ok(Some(UcaIdentityViewV1 {
+        let view = UcaIdentityViewV1 {
             state_root: root,
             height,
             primary_key_ref: reference.as_slice().try_into()?,
@@ -184,7 +202,11 @@ impl IdentityAccessV1 {
             },
             created_at_ms: record.created_at,
             updated_at_ms: record.updated_at,
-        }))
+        };
+        if let Some(native) = original_policy {
+            Self::validate_original(record, native)?;
+        }
+        Ok(Some(view))
     }
 }
 
