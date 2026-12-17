@@ -72,6 +72,12 @@ def execute(args):
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith(("NOVOVM_", "AOEM_"))}
     env["NOVOVM_AOEM_DLL"] = str(library)
+    if args.nuap_reference:
+        require(args.action == "existing" and config["genesis"]["chain_id"] == 7875411804
+                and args.trace_nuap and args.nuap_reference == plan["source"]
+                and re.fullmatch("[0-9a-f]{40}", args.nuap_reference),
+                "ordered references require the exact reviewed ABCD source and trace")
+        env["NOVOVM_ABCD_NUAP_REFERENCE"] = "1"
     config_path = str(args.config.resolve(strict=True))
     if args.action == "init":
         result = subprocess.run([ctl, "native-genesis", "initialize", "--config", config_path,
@@ -126,6 +132,8 @@ if __name__ == "__main__":
     p.add_argument("--run-ms", type=int)
     p.add_argument("--progress", type=Path)
     p.add_argument("--trace-nuap", action="store_true")
+    p.add_argument("--nuap-reference", metavar="SOURCE_SHA",
+                   help="enable only on four compatible ABCD qualification peers")
     p.add_argument("--profile-stages", action="store_true",
                    help="enable existing bounded stage profiling for this run only")
     p.add_argument("--progress-interval-ms", type=int, help="progress sampling only, not a consensus timer")
