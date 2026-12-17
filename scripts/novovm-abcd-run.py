@@ -95,6 +95,12 @@ def execute(args):
                NOVOVM_NATIVE_EXECUTION_PIPELINE_PROGRESS_REPORT_PATH=str(progress))
     if args.profile_stages:
         env["NOVOVM_PROFILE_STAGES"] = "1"
+    if args.trace_nuap and "NOVOVM_ABCD_ORDER_HINT" in os.environ:
+        hint = Path(os.environ["NOVOVM_ABCD_ORDER_HINT"])
+        require(hint.is_absolute() and hint.resolve().parent == root and
+                not os.path.lexists(hint), "need fresh local hint directory")
+        hint.mkdir()
+        env["NOVOVM_ABCD_ORDER_HINT"] = str(hint)
     if args.trace_nuap:
         trace = progress.with_suffix(".nuap.csv")
         require(not os.path.lexists(trace), "trace exists")

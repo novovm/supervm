@@ -30,6 +30,15 @@ impl ApplicationPosition {
     }
 }
 
+pub(super) fn skip_nonce_selection(
+    pending: usize,
+    application_rows: usize,
+    reading_nonces: bool,
+    prepared_asset: bool,
+) -> bool {
+    application_rows != 0 && pending == application_rows && !reading_nonces && !prepared_asset
+}
+
 pub(crate) fn is_application_context(
     context: &crate::native_pipeline::execution::plan::BatchContext,
 ) -> bool {
@@ -406,6 +415,7 @@ impl RpcLifecycle {
             MAX_POOL_BYTES,
         )?;
         self.pending_grants.extend(key.grant_ids());
+        self.application_rows += 1;
         self.pending_bytes += canonical_len;
         self.pending.insert(
             hash,
@@ -459,10 +469,7 @@ impl RpcLifecycle {
         }
         if self.application_selection.is_none()
             && !self.prefer_application
-            && self
-                .pending
-                .values()
-                .any(|entry| entry.asset_position().is_some())
+            && self.pending.len() != self.application_rows
         {
             return Ok(false);
         }
@@ -552,7 +559,9 @@ impl RpcLifecycle {
                 Err(e) if e.is::<StateReadFailed>() => return Err(e),
                 Err(_) => {
                     selection.read = None;
-                    self.remove_application_pending(hash);
+                    self.detach_application_pending(hash);
+                    self.order.retain(|h| *h != hash);
+                    self.gossip_order.retain(|h| *h != hash);
                     self.record_application_status(hash, ApplicationCommandStatusV1::Rejected);
                     self.gossip_rejected += 1;
                 }
@@ -617,9 +626,11 @@ impl RpcLifecycle {
         Ok(true)
     }
 
-    pub(super) fn remove_application_pending(&mut self, hash: Hash) {
+    /// Caller prunes order queues before returning control to gossip or selection.
+    pub(super) fn detach_application_pending(&mut self, hash: Hash) {
         if let Some(entry) = self.pending.remove(&hash) {
             self.application_journal.dirty = true;
+            self.application_rows -= 1;
             if let PendingPosition::Application(key) = entry.position {
                 for grant in key.grant_ids() {
                     self.pending_grants.remove(&grant);
@@ -633,8 +644,6 @@ impl RpcLifecycle {
                 .release(&entry.input, entry.retained_metadata_bytes());
             self.pool_revision = self.pool_revision.wrapping_add(1);
         }
-        self.order.retain(|h| *h != hash);
-        self.gossip_order.retain(|h| *h != hash);
         self.gossip_queued.remove(&hash);
     }
 }

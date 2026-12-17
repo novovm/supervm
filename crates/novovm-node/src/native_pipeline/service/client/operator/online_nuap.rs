@@ -22,6 +22,57 @@ struct LocalRows<'a> {
 }
 
 impl LocalRows<'_> {
+    // A local trace can suggest the permutation, never its validity. Accept
+    // only after an authorized first slice, matching the complete wire hash.
+    // The original decoder, exact-set, QC, signatures, plan and receipts still run.
+    fn hinted_body(
+        &self,
+        height: u64,
+        prefix: &[u8],
+        total: usize,
+        digest: [u8; 32],
+        count: usize,
+        context: crate::native_pipeline::execution::plan::BatchContext,
+    ) -> Option<Vec<u8>> {
+        use crate::native_pipeline::consensus::transport;
+        let dir = PathBuf::from(std::env::var_os("NOVOVM_ABCD_ORDER_HINT")?);
+        if !dir.is_absolute() {
+            return None;
+        }
+        let size = count.checked_mul(32)?;
+        let hint = read_bounded(&dir.join(format!("{height}.sha256")), size).ok()?;
+        if hint.len() != size {
+            return None;
+        }
+        let mut raw_transactions = Vec::with_capacity(count);
+        let budget = native_asset_plan_budget();
+        let mut left = budget.body_bytes;
+        let mut seen = BTreeSet::new();
+        for hash in hint.chunks_exact(32) {
+            let index = *self.by_hash.get(hash)?;
+            if !self.remaining.contains(&index) || !seen.insert(index) {
+                return None;
+            }
+            let raw = read_bounded(&self.paths[index], left.min(budget.transaction_bytes)).ok()?;
+            left -= raw.len();
+            raw_transactions.push(raw);
+        }
+        let limits = crate::native_pipeline::service::native_decode_limits(1, true);
+        let bytes = transport::encode(
+            &transport::Message::Body {
+                context,
+                raw_transactions,
+            },
+            limits,
+        )
+        .ok()?;
+        if bytes.len() != total || !bytes.starts_with(prefix) {
+            return None;
+        }
+        let observed: [u8; 32] = Sha256::digest(&bytes).into();
+        (observed == digest).then_some(bytes)
+    }
+
     fn reconstruct(
         &self,
         prefix: &[u8],
@@ -232,6 +283,7 @@ fn run(
         let body_start = Instant::now();
         let mut chunks = 0usize;
         let mut reconstructed = false;
+        let mut hinted = false;
         let mut ordered = if discover {
             use crate::native_pipeline::consensus::transport;
             let limits = crate::native_pipeline::service::native_decode_limits(1, true);
@@ -259,6 +311,15 @@ fn run(
                     break bytes;
                 }
                 if let Some((total, digest)) = hint {
+                    if chunks == 1 {
+                        if let Some(bytes) =
+                            expected.hinted_body(height, &prefix, total, digest, count, context)
+                        {
+                            hinted = true;
+                            reconstructed = true;
+                            break bytes;
+                        }
+                    }
                     if let Some(bytes) =
                         expected.reconstruct(&prefix, total, digest, count, context, limits)
                     {
@@ -408,7 +469,7 @@ fn run(
         ensure!(Instant::now() < deadline, "verification deadline");
         blocks += 1;
         if series {
-            timings.push(json!({"height":height,"rows":count,"header_fetch_us":fetch_us,"qc_us":qc_us,"body_fetch_decode_us":body_us,"body_chunks":chunks,"body_reconstructed":reconstructed,"input_plan_receipts_us":execution.elapsed().as_micros()}));
+            timings.push(json!({"height":height,"rows":count,"header_fetch_us":fetch_us,"qc_us":qc_us,"body_fetch_decode_us":body_us,"body_chunks":chunks,"body_reconstructed":reconstructed,"local_order_hint":hinted,"input_plan_receipts_us":execution.elapsed().as_micros()}));
             parent = point;
             rest = tail;
             if !rest.is_empty() {
@@ -446,52 +507,166 @@ pub fn submit(path: &Path, pin: &str, requests: &[PathBuf]) -> Result<Value> {
     let (id, domain) = config.identity(path.parent().context("config directory")?)?;
     let mut client = config.connect(id, domain)?;
     let budget = native_asset_plan_budget();
-    let mut pending = std::collections::HashSet::new();
-    let mut batches = requests.chunks(budget.transactions);
-    let mut next = None;
-    let mut done = false;
-    let start = Instant::now();
-    let deadline = start + Duration::from_millis(config.timeout_ms);
+    use crate::native_pipeline::{
+        ingress::batch::CheckedAdmission, pipeline::AdmittedTransfer, service::rpc::MAX_POOL_BYTES,
+    };
+    use novovm_exec::uca_application::ApplicationGrantSignatureFactV1;
+    use std::mem::size_of;
+    use std::sync::mpsc::{sync_channel, TryRecvError};
+
     ensure!(!requests.is_empty(), "empty submission");
-    loop {
-        let now = Instant::now();
-        ensure!(now < deadline, "delivery deadline, outcome unknown");
-        // NativeEndpoint accepts at most 64 datagrams per poll, independently
-        // of batch length. The existing link owns in-flight backpressure.
-        let poll = client.poll(wall_ms()?, now, requests.len().min(64))?;
-        for d in poll.completed {
-            ensure!(
-                pending.remove(&d.body.id()) && d.state == ObjectSendState::Delivered,
-                "incomplete delivery"
-            );
-        }
-        if next.is_none() && !done {
-            if let Some(batch) = batches.next() {
-                let mut remaining = budget.body_bytes;
-                let mut raw = Vec::new();
-                for f in batch {
-                    let bytes = read_bounded(f, remaining.min(budget.transaction_bytes))?;
-                    remaining -= bytes.len();
-                    raw.push(bytes);
+    let start = Instant::now();
+    let ttl = Duration::from_millis(config.timeout_ms);
+    let mut pending = HashMap::new();
+    let mut next = None;
+    let mut sent = 0;
+    let mut delivered = 0;
+    let mut done = false;
+    let mut blocked = 0u64;
+    let mut credit_wait = Duration::ZERO;
+    let mut outstanding = HashMap::<[u8; 32], usize>::new();
+    let mut retained = 0usize;
+    let hints = std::env::var_os("NOVOVM_ABCD_ORDER_HINT").map(PathBuf::from);
+    let mut height = if hints.is_some() {
+        std::env::var("NOVOVM_ABCD_FIRST_HEIGHT")?.parse::<u64>()?
+    } else {
+        0
+    };
+    let track = hints.is_some();
+    let batch_size = budget.transactions;
+    let (tx, rx) = sync_channel(0);
+    std::thread::scope(|scope| -> Result<()> {
+        scope.spawn(move || {
+            for batch in requests.chunks(batch_size) {
+                let result = (|| -> Result<_> {
+                    let mut remaining = budget.body_bytes;
+                    let mut raw = Vec::with_capacity(batch.len());
+                    let mut charges = Vec::with_capacity(batch.len());
+                    for f in batch {
+                        let bytes = read_bounded(f, remaining.min(budget.transaction_bytes))?;
+                        remaining -= bytes.len();
+                        if track {
+                            ensure!(bytes.len() >= 8, "short grant");
+                            // Upper bound the variable selector by its enclosing intent.
+                            // The server independently enforces its actual retained size.
+                            let charge = bytes.len()
+                                + size_of::<AdmittedTransfer>()
+                                + size_of::<CheckedAdmission>()
+                                + 2 * size_of::<usize>()
+                                + size_of::<ApplicationGrantSignatureFactV1>()
+                                + usize::from(u16::from_be_bytes([bytes[6], bytes[7]]));
+                            charges.push((<[u8; 32]>::from(Sha256::digest(&bytes)), charge));
+                        }
+                        raw.push(bytes);
+                    }
+                    Ok((raw, charges))
+                })();
+                if tx.send(result).is_err() {
+                    break;
                 }
-                next = Some(client.prepare_application_grants(raw)?);
-            } else {
-                done = true;
             }
-        }
-        if let Some(input) = &next {
-            if client.try_send(input, Instant::now())? {
-                ensure!(pending.insert(input.id()), "duplicate input");
-                next = None;
-                continue;
+        });
+        // Drop the receiver on every error path before joining a blocked reader.
+        let rx = rx;
+        let mut waiting = Instant::now();
+        loop {
+            let now = Instant::now();
+            for d in client
+                .poll(wall_ms()?, now, requests.len().min(64))?
+                .completed
+            {
+                let (offset, count, at): (usize, usize, Instant) = pending
+                    .remove(&d.body.id())
+                    .context("unexpected delivery")?;
+                eprintln!(
+                    "NUAP offset={offset} rows={count} end_us={} state={:?}",
+                    start.elapsed().as_micros(),
+                    d.state
+                );
+                ensure!(
+                    d.state == ObjectSendState::Delivered && now.duration_since(at) < ttl,
+                    "incomplete delivery at {offset}"
+                );
+                delivered += count;
             }
+            ensure!(
+                pending
+                    .values()
+                    .all(|(_, _, at)| now.duration_since(*at) < ttl),
+                "delivery deadline sent={sent} delivered={delivered} unknown"
+            );
+            if next.is_none() && !done {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        let (raw, charges) = result?;
+                        let count = raw.len();
+                        let charge = charges.iter().map(|(_, n)| *n).sum::<usize>();
+                        ensure!(charge <= MAX_POOL_BYTES, "batch exceeds pool");
+                        next = Some((
+                            client.prepare_application_grants(raw)?,
+                            count,
+                            charges,
+                            charge,
+                        ));
+                        waiting = Instant::now();
+                    }
+                    Err(TryRecvError::Disconnected) => done = true,
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+            if let Some((input, count, charges, charge)) = &next {
+                if *charge > MAX_POOL_BYTES - retained {
+                    let path = hints
+                        .as_ref()
+                        .context("credit source")?
+                        .join(format!("{height}.sha256"));
+                    if path.exists() {
+                        let rows = read_bounded(&path, batch_size * 32)?;
+                        ensure!(
+                            !rows.is_empty() && rows.len() % 32 == 0,
+                            "invalid order trace"
+                        );
+                        for hash in rows.chunks_exact(32) {
+                            retained -= outstanding
+                                .remove(hash)
+                                .context("unexpected projected row")?;
+                        }
+                        height = height.checked_add(1).context("height overflow")?;
+                        credit_wait += waiting.elapsed();
+                        waiting = Instant::now();
+                    } else if pending.is_empty() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                } else if client.try_send(input, Instant::now())? {
+                    ensure!(
+                        pending
+                            .insert(input.id(), (sent, *count, Instant::now()))
+                            .is_none(),
+                        "duplicate input"
+                    );
+                    eprintln!("NUAP offset={sent} rows={count} start_us={} link_busy={blocked} retained={retained}",start.elapsed().as_micros());
+                    for &(hash, n) in charges {
+                        ensure!(outstanding.insert(hash, n).is_none(), "duplicate grant");
+                    }
+                    retained += charge;
+                    sent += count;
+                    next = None;
+                    blocked = 0;
+                    continue;
+                } else {
+                    blocked += 1;
+                }
+                ensure!(waiting.elapsed()<ttl,"no submission progress sent={sent} delivered={delivered} retained={retained} link_busy={blocked}");
+            }
+            if done && pending.is_empty() {
+                break;
+            }
+            std::thread::yield_now();
         }
-        if done && pending.is_empty() {
-            break;
-        }
-        std::thread::yield_now();
-    }
+        ensure!(delivered == requests.len(), "incomplete manifest");
+        Ok(())
+    })?;
     Ok(
-        json!({"kind":"transport_delivery_only","rows":requests.len(),"delivery_us":start.elapsed().as_micros()}),
+        json!({"kind":"transport_delivery_only","rows":delivered,"delivery_us":start.elapsed().as_micros(),"credit_wait_us":credit_wait.as_micros()}),
     )
 }

@@ -179,3 +179,13 @@ fn application_selection_access_bound_matches_original_grant_compiler() -> Resul
     assert_eq!(access.declarations().len(), ACCESS_KEYS_PER_ROW);
     Ok(())
 }
+
+#[test]
+fn nuap_nonce_scan_skips_only_pure_application_pool_without_asset_work() {
+    assert!(skip_nonce_selection(4096, 4096, false, false));
+    assert!(!skip_nonce_selection(4096, 4095, false, false));
+    assert!(!skip_nonce_selection(4096, 0, false, false));
+    assert!(!skip_nonce_selection(0, 0, false, false));
+    assert!(!skip_nonce_selection(4096, 4096, true, false));
+    assert!(!skip_nonce_selection(4096, 4096, false, true));
+}

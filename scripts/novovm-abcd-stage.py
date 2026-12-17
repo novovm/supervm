@@ -99,6 +99,8 @@ def run(a):
         finally:
             mark(mode)
         save(base/(mode+'.json'), proc.stdout)
+        if mode == "submit" and proc.stderr:
+            save(base/"delivery.log", proc.stderr)
         if proc.returncode:
             save(base/(mode+'.err'), proc.stderr)
             if mode == 'submit':
@@ -106,6 +108,8 @@ def run(a):
             raise ValueError(proc.stderr[:300])
         return json.loads(proc.stdout)
 
+    if 'NOVOVM_ABCD_ORDER_HINT' in os.environ:
+        os.environ['NOVOVM_ABCD_FIRST_HEIGHT'] = str(trust['parent']['height'] + 1)
     delivery = call('submit', a.client, a.client_pin)
     delivered = time.monotonic_ns()
     confirmed = delivery.get('kind') == 'transport_delivery_only' and delivery.get('rows') == len(rows)

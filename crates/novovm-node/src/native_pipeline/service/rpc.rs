@@ -32,12 +32,47 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_POOL: usize = 65_536;
-const MAX_POOL_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_POOL_BYTES: usize = 64 * 1024 * 1024;
 const RECENT_RECEIPTS: usize = 65_536;
 // Cache working set, not a lifetime limit on chain accounts/nonce subjects.
 const NONCE_CACHE_ENTRIES: usize = MAX_POOL;
 // The SAME original plan/capture budget used by service::pipeline_config.
 pub(super) const ASSET_PLAN_ACCESS_KEYS: usize = 31 * super::NATIVE_ASSET_MAX_ROWS + 42;
+
+/// A local, non-authoritative projection trace for the identity-only profile.
+/// Its presence never replaces authorization or any network evidence.
+#[cfg(feature = "consensus-qualification")]
+fn record_order_hint(
+    grant: &super::config::QualificationBodyRead,
+    height: u64,
+    rows: &[Vec<u8>],
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let Some(dir) = std::env::var_os("NOVOVM_ABCD_ORDER_HINT") else {
+        return Ok(());
+    };
+    let dir = Path::new(&dir);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    if !dir.is_absolute()
+        || !(grant.first_height..=grant.last_height).contains(&height)
+        || !(grant.valid_from_ms..grant.expires_ms).contains(&u64::try_from(now.as_millis())?)
+    {
+        return Ok(());
+    }
+    let path = dir.join(format!("{height}.sha256"));
+    let tmp = path.with_extension("partial");
+    let mut file = std::io::BufWriter::new(std::fs::File::create_new(&tmp)?);
+    for row in rows {
+        file.write_all(&Sha256::digest(row))?;
+    }
+    file.flush()?;
+    drop(file);
+    std::fs::hard_link(&tmp, path)?;
+    std::fs::remove_file(tmp)?;
+    Ok(())
+}
 
 /// The original binary tick shares the node's opt-in stage counters.
 pub enum TickStage {
@@ -467,6 +502,9 @@ pub struct RpcLifecycle {
     receipts: BTreeMap<Hash, ReceiptState>,
     // Same bounded recent-receipt projection, never application authority.
     // Derived only from retained NUAP rows, rebuilt through normal admission.
+    // One command may reserve several grant IDs. Count rows, not grants,
+    // so even a mixed pool can decide whether nonce selection has work.
+    application_rows: usize,
     pending_grants: BTreeSet<Hash>,
     application_receipts: BTreeMap<Hash, ApplicationCommandStatusV1>,
     recent: VecDeque<Hash>,
@@ -593,6 +631,7 @@ impl RpcLifecycle {
             selection_wait: None,
             selection_diagnostic: None,
             receipts: BTreeMap::new(),
+            application_rows: 0,
             pending_grants: BTreeSet::new(),
             application_receipts: BTreeMap::new(),
             recent: VecDeque::new(),
@@ -722,6 +761,19 @@ impl RpcLifecycle {
             return Ok(());
         }
         if self.poll_registration(now)? || self.poll_application_selection()? {
+            return Ok(());
+        }
+        // Followers already serviced admission, gossip and the controller.
+        // Avoid scanning every grant for an asset nonce on each tick. Preserve
+        // the original owner for outstanding reads and prepared asset offers.
+        if application::skip_nonce_selection(
+            self.pending.len(),
+            self.application_rows,
+            self.nonces.has_pending_reads(),
+            self.offer
+                .as_ref()
+                .is_some_and(|offer| !matches!(offer.message.as_ref(), Message::Body { .. })),
+        ) {
             return Ok(());
         }
         let awaiting_admission = self.incoming.is_some()
@@ -1203,13 +1255,27 @@ impl RpcLifecycle {
             .as_ref()
             .filter(|block| block.stored().is_application_grant())
         {
+            let before = self.pending.len();
             for index in 0..block.stored().receipt_bytes().len() {
                 let receipt = block.stored().application_receipt(index)?;
-                self.remove_application_pending(receipt.command_id);
+                self.detach_application_pending(receipt.command_id);
                 self.record_application_status(
                     receipt.command_id,
                     application::finalized_status(receipt, point),
                 );
+            }
+            // Local qualification telemetry only. No RPC is served here.
+            #[cfg(feature = "consensus-qualification")]
+            if let Some(grant) = self.node.qualification_body_read.as_ref() {
+                if let Err(error) =
+                    record_order_hint(grant, point.height, block.stored().raw_transactions())
+                {
+                    eprintln!("local NUAP order hint unavailable: {error}");
+                }
+            }
+            // No admission or gossip interleaves within this projection.
+            if self.pending.len() != before {
+                self.retain_pending_order();
             }
             self.indexed_height = point.height;
             self.archive_projection_blocks = self.archive_projection_blocks.saturating_add(1);
@@ -1359,6 +1425,10 @@ impl RpcLifecycle {
             self.recent.push_back(hash);
         }
         self.trim_recent_receipts();
+        self.retain_pending_order();
+    }
+
+    fn retain_pending_order(&mut self) {
         self.order.retain(|hash| self.pending.contains_key(hash));
         self.gossip_order
             .retain(|hash| self.pending.contains_key(hash));
