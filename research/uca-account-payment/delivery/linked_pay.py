@@ -1,4 +1,6 @@
 """Paillier/Halo2 equality qualification. Fresh ephemeral inputs, no real wallet."""
+import ctypes as ct
+from math import lcm
 from cycle_pair import local, tree, word, U, exe, arm
 from bound_pair import adb, pair, shell, require, swap
 from secrets import token_bytes, token_hex
@@ -18,21 +20,55 @@ def amounts(x, y):
 
 
 def main():
-    keys = [generate_paillier_keypair(n_length=3072) for _ in range(2)]
-    ns = b"".join(pub.n.to_bytes(384, "big") for pub, _ in keys)
-    scope = sha256(b"NOV/qual/chain/account/v1").digest()[:31] + b"\0"
-    state = (
-        scope
-        + token_bytes(31)
-        + b"\0"
-        + local("view", token_bytes(32))[64:]
-        + word(49 * U)
-        + bytes(96)
+    ffi = ct.CDLL(str(Path("../../../aoem/windows/core/bin/aoem_ffi.dll").resolve()))
+    pk, sk = ct.c_void_p(), ct.c_void_p()
+    pn, sn = ct.c_size_t(), ct.c_size_t()
+    require(
+        ffi.aoem_mldsa_keygen_v1(
+            65, ct.byref(pk), ct.byref(pn), ct.byref(sk), ct.byref(sn)
+        )
+        == 0
     )
+    require((pn.value, sn.value) == (1952, 4032))
+    public, secret = ct.string_at(pk, pn.value), ct.string_at(sk, sn.value)
+    ffi.aoem_free(pk, pn)
+    ffi.aoem_free(sk, sn)
+
+    def signed(raw, sig):
+        ctx = b"NOVOVM/asset/NOV-private-spend/v1"
+        msg = bytes([0, len(ctx)]) + ctx + b"NOV/linked/qualification/2\0" + raw
+        valid = ct.c_uint32()
+        return (
+            ffi.aoem_mldsa_verify(
+                65, public, len(public), msg, len(msg), sig, len(sig), ct.byref(valid)
+            )
+            == 0
+            and valid.value == 1
+        )
+
+    keys = [generate_paillier_keypair(n_length=3072) for _ in range(3)]
+    ns = b"".join(pub.n.to_bytes(384, "big") for pub, _ in keys)
+    pub, key = keys[2]
+    view = pow(pub.n, -1, lcm(key.p - 1, key.q - 1)).to_bytes(384, "big")
+    rows = b"".join(pub.raw_encrypt(x * U).to_bytes(768, "big") for x in [20, 29])
+    cp = run(
+        [exe.parent / "income_state.exe"],
+        input=ns[768:] + rows,
+        capture_output=True,
+        check=True,
+    ).stdout
+    require(len(cp) == 768)
+    scope = sha256(b"NOV/qual/chain/account/v1").digest()[:31] + b"\0"
+    grant = sha256(b"novovm-uca-spend-key/mldsa65/v1\0" + public).digest()
+    # Qualification account directory binds the current spend and income keys.
+    grant = sha256(b"NOV/qual/grant" + grant + ns[768:]).digest()[:31] + b"\0"
+    state = scope + token_bytes(31) + b"\0" + grant + bytes(128)
     root, path = tree([local("leaf", state)], 16)
-    pin = scope + root + ns
+    policy = (10).to_bytes(2, "big") + bytes([1]) + amounts(1, 2 * U)
+    tail = ns + policy + cp
+    pin = scope + root + tail
     tax = U // 1000
-    data = state + path + amounts(U, tax) + ns
+    data = state + path + amounts(U, tax) + tail + view
     expected = local("leaf", state[:128] + word(U + tax) + word(1) + word(0))
     seen = set()
 
@@ -40,11 +76,11 @@ def main():
         require(local("linked", pin + f, "verify") == b"ok")
         require(f[96:128] == expected)
         for j, (_, key) in enumerate(keys):
-            p = 928 + 1536 * j
+            p = 1347 + 1536 * j
             c = f[p : p + 768]
             require(
-                c not in seen
-                and key.raw_decrypt(int.from_bytes(c, "big")) == [U, tax][j]
+                (j == 2 or c not in seen)
+                and key.raw_decrypt(int.from_bytes(c, "big")) == [U, tax, 49 * U][j]
             )
             seen.add(c)
 
@@ -54,16 +90,39 @@ def main():
 
     f = local("linked", data, "prove")
     verify(f)
-    for j in [32, 96, 128, 160, 544, 928, 2464, 4048, len(f) - 1]:
+    for j in [32, 96, 128, 160, 544, 928, 2883, 6003, len(f) - 1]:
         reject(f[:j] + bytes([f[j] ^ 1]) + f[j + 1 :], b"halo or pin")
-    for j in [4049, 4482]:
+    for j in [6004, 6437]:
         reject(f[:j] + bytes([f[j] ^ 1]) + f[j + 1 :], b"equality")
     reject(local("linked", data, "mismatch"), b"equality")
     for x, y in [(U - 1, tax + 1), (49 * U, 49 * tax)]:
         reject(
-            local("linked", state + path + amounts(x, y) + ns, "prove"), b"halo or pin"
+            local("linked", state + path + amounts(x, y) + tail + view, "prove"),
+            b"halo or pin",
         )
-    print("14 negatives passed")
+    for j in [1312, 1314, 1347 + 3072, 6870]:
+        reject(
+            f[:j] + bytes([f[j] ^ 1]) + f[j + 1 :],
+            b"equality" if j == 6870 else b"halo or pin",
+        )
+    for rate, up, lo, hi, x, fee in [
+        (13, 1, 1, U, U + 1, 1300001),
+        (13, 0, 1, U, U + 1, 1300000),
+        (1, 0, 100, 200, 1, 100),
+        (10000, 1, 1, 200, U, 200),
+        (2, 1, 17, 17, 2 * U, 17),
+    ]:
+        policy = rate.to_bytes(2, "big") + bytes([up]) + amounts(lo, hi)
+        alt = ns + policy + cp
+        frame = local("linked", state + path + amounts(x, fee) + alt + view, "prove")
+        require(local("linked", scope + root + alt + frame, "verify") == b"ok")
+        require(frame[64:96] == f[64:96])
+        require(
+            frame[96:128]
+            == local("leaf", state[:128] + word(x + fee) + word(1) + word(0))
+        )
+        require(keys[1][1].raw_decrypt(int.from_bytes(frame[2883:3651], "big")) == fee)
+    print("18 negatives and 5 fee variants passed")
     if "--android" not in sys.argv:
         return
 
@@ -71,7 +130,7 @@ def main():
     pack = local("linked", b"", "bundle")
     require(
         sha256(pack).hexdigest()
-        == "9838864146e67c04b8b58464cb7494f642292d1f47f19f93ddfc1bbd5bfbd165"
+        == "e86c333a56977779e00a196d0fa0172b8269a8eee73939fb6b5d9850f8b0ad7a"
     )
     print(
         "Windows",
@@ -79,11 +138,12 @@ def main():
         "Android",
         sha256(arm.read_bytes()).hexdigest(),
     )
-    # Android skips one MSM callback. Check its independently generated pack pin.
-    android_pack = pack[: 131140 + 8 * 64] + pack[131140 + 9 * 64 :]
+    lib = Path(
+        "D:/aouca38e4-android/qualification/aoem-crypto-android-arm64-0.1.0/jni/arm64-v8a/libaoem_ffi.so"
+    )
     require(
-        sha256(android_pack).hexdigest()
-        == "2e0f6031c7a463af3f6c6bdbf83c7c050ccccedb452a8879a5964fd7d28cfc41"
+        sha256(lib.read_bytes()).hexdigest()
+        == "2ae05756c6bb9109af2774c62b57249979eeea895944fe0b1da1e58cd8d8648a"
     )
     folder = "/data/local/tmp/novpay-" + token_hex(10)
     shell("mkdir", "-m", "700", folder)
@@ -91,9 +151,12 @@ def main():
     params = folder + "/public"
     proofs = []
     try:
-        with TemporaryDirectory() as d:
+        with TemporaryDirectory(dir=Path.home()) as d:
             src = Path(d) / "public"
-            src.write_bytes(android_pack)
+            from wallet_pack import android_pack
+
+            src.write_bytes(android_pack(pack))
+            run([adb, "push", lib, folder + "/libaoem_ffi.so"], check=True)
             run([adb, "push", str(arm), path], check=True)
             run([adb, "push", str(src), params], check=True)
             shell("chmod", "500", path)
@@ -112,22 +175,31 @@ def main():
             before = swap()
             print("PKL110", mode, flush=True)
             result = shell(
-                f"set -o pipefail; base64 -d | {path} linked {mode} {params} | base64",
-                data=b64encode(data) + b"\n",
+                f"set -o pipefail; base64 -d | LD_LIBRARY_PATH={folder} {path} linked {mode} {params} | base64",
+                data=b64encode(data + secret) + b"\n",
             )
             delta = [b - a for a, b in zip(before, swap())]
             print("swap", delta, flush=True)
             require(len(delta) == 2 and min(delta) >= 0 and sum(delta) <= 8192)
             raw = b64decode(b"".join(result.split()), validate=True)
-            require(len(raw) == len(f) * (2 if mode == "warm" else 1))
-            for i in range(0, len(raw), len(f)):
+            size = len(f) + 3309
+            require(len(raw) == size * (2 if mode == "warm" else 1))
+            for i in range(0, len(raw), size):
                 frame = raw[i : i + len(f)]
+                sig = raw[i + len(f) : i + size]
+                require(
+                    signed(frame, sig)
+                    and not signed(frame[:-1] + bytes([frame[-1] ^ 1]), sig)
+                )
                 require(frame[:128] == f[:128])
                 verify(frame)
                 proofs.append(frame)
-        print("PKL110 dual decryption and independent verification", len(proofs))
+        print(
+            "PKL110 signature, income and dual decryption and independent verification",
+            len(proofs),
+        )
     finally:
-        shell("rm", "-f", params, path)
+        shell("rm", "-f", params, path, folder + "/libaoem_ffi.so")
         shell("rmdir", folder)
 
 

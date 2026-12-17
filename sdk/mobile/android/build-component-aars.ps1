@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory)][string]$NdkRoot,
     [Parameter(Mandatory)][string]$JdkRoot,
     [Parameter(Mandatory)][string]$OutputDir,
+    [string]$LinkedWalletProducer,
     [switch]$Offline
 )
 
@@ -61,7 +62,16 @@ foreach ($item in $components) {
 "@
     Set-Content -LiteralPath (Join-Path $stage 'proguard.txt') -Encoding utf8 -Value $keep
     $package = Join-Path $output "$($item.package)-android-arm64-0.1.0.aar"
-    & $jar --create --no-manifest --file "$package.pending" -C $stage AndroidManifest.xml -C $stage classes.jar -C $stage jni -C $stage proguard.txt
+    $walletAssets = @()
+    if ($item.dir -eq 'wallet' -and $LinkedWalletProducer) {
+        # Package only the pinned public circuit asset. No wallet or transaction inputs.
+        $asset = 'assets/novovm/linked-v2-arm64.bin'
+        $producer = (Get-Item -LiteralPath $LinkedWalletProducer).FullName
+        & python -B (Join-Path $sdk '../../research/uca-account-payment/delivery/wallet_pack.py') $producer (Join-Path $stage $asset)
+        if ($LASTEXITCODE) { throw 'Wallet proving asset generation failed' }
+        $walletAssets = @('-C', $stage, $asset)
+    }
+    & $jar --create --no-manifest --file "$package.pending" -C $stage AndroidManifest.xml -C $stage classes.jar -C $stage jni -C $stage proguard.txt @walletAssets
     if ($LASTEXITCODE) { throw 'AAR creation failed' }
     & "$PSScriptRoot/verify-aar.ps1" $package (Join-Path $jni $item.library)
     Get-FileHash -Algorithm SHA256 -LiteralPath $package

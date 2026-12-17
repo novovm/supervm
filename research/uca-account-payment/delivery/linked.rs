@@ -1,26 +1,27 @@
-//! Qualification only. No chain admission, signing or key registration.
+//! Qualification only. No chain admission or key registration.
 use super::*;
 use num_bigint::BigUint as B;
 const LOG: u32 = 11;
 #[cfg(target_os = "android")]
 const BUNDLE_SHA256: [u8; 32] = [
-    46, 15, 96, 49, 199, 164, 99, 175, 63, 108, 107, 219, 248, 60, 124, 5, 12, 204, 206, 219, 69,
-    42, 136, 121, 165, 150, 79, 215, 210, 140, 252, 65,
+    183, 106, 190, 131, 85, 204, 128, 53, 29, 5, 45, 182, 54, 142, 58, 231, 67, 61, 66, 226, 202,
+    39, 175, 63, 87, 198, 149, 160, 237, 51, 28, 97,
 ];
 #[cfg(not(target_os = "android"))]
 const BUNDLE_SHA256: [u8; 32] = [
-    152, 56, 134, 65, 70, 230, 124, 4, 184, 181, 132, 100, 203, 116, 148, 246, 66, 41, 45, 31, 71,
-    241, 159, 147, 221, 252, 27, 189, 91, 251, 209, 101,
+    232, 108, 51, 58, 86, 151, 119, 121, 224, 10, 25, 109, 15, 160, 23, 43, 130, 105, 168, 238,
+    231, 57, 57, 251, 107, 93, 152, 80, 248, 176, 173, 122,
 ];
 #[derive(Clone)]
 struct Pay {
     state: [F; 7],
     path: Path<DEPTH>,
-    x: [u128; 2],
+    policy: [F; 4],
+    x: [u128; 3],
     salt: F,
-    m: [[F; 3]; 2],
+    m: [[F; 3]; 3],
     e: F,
-    y: [[F; 4]; 2],
+    y: [[F; 4]; 3],
 }
 impl Pay {
     fn empty() -> Self {
@@ -30,23 +31,39 @@ impl Pay {
                 index: 0,
                 peers: [F::ZERO; DEPTH],
             },
-            x: [0; 2],
+            policy: [F::ZERO; 4],
+            x: [0; 3],
             salt: F::ZERO,
-            m: [[F::ZERO; 3]; 2],
+            m: [[F::ZERO; 3]; 3],
             e: F::ZERO,
-            y: [[F::ZERO; 4]; 2],
+            y: [[F::ZERO; 4]; 3],
         }
     }
     fn prefix(&self) -> Vec<u8> {
         let [d, s, g, c, u, v, i] = self.state;
-        let [a, b] = self.x.map(F::from_u128);
-        let [[j, k, l], [p, q, r]] = self.m;
+        let [a, b, income] = self.x.map(F::from_u128);
+        let [[j, k, l], [p, q, r], [w, y, z]] = self.m;
         bytes(&[
             d,
             self.path.compute(210, leaf(self.state)),
             hash([F::from(204), d, s, v]),
             leaf([d, s, g, c, u + a + b, v + F::ONE, i]),
-            hash([F::from(301), self.salt, a, b, j, k, l, p, q, r]),
+            hash([
+                F::from(302),
+                self.salt,
+                a,
+                b,
+                income,
+                j,
+                k,
+                l,
+                p,
+                q,
+                r,
+                w,
+                y,
+                z,
+            ]),
         ])
     }
 }
@@ -60,7 +77,7 @@ fn product(h: &mut Chip, q: Selector, a: V, b: V) -> V {
 }
 // Keep the exact bit width, including the partially filled high row.
 fn bounded(h: &mut Chip, q: Selector, x: V, width: usize) {
-    assert!(width % 2 == 0 && width <= 132);
+    assert!(width % 2 == 0 && width <= 144);
     let mut acc = F::ZERO;
     let raw = x.0.to_repr();
     let rows = width.div_ceil(12);
@@ -84,8 +101,98 @@ fn bounded(h: &mut Chip, q: Selector, x: V, width: usize) {
     h.copy(0, x);
     h.n += 1;
 }
+// Two sequential partial rounds on one row. The intermediate state is
+// constrained in advice columns 3..6, so the S-box degree stays five.
+#[derive(Clone)]
+struct DoubleRound {
+    q: Selector,
+    rc: [Column<Fixed>; 3],
+}
+impl DoubleRound {
+    fn configure(m: &mut ConstraintSystem<F>, c: &Config) -> Self {
+        let q = m.selector();
+        let rc = from_fn(|_| m.fixed_column());
+        let (_, mds, _) = <P as Spec<F, 3, 2>>::constants();
+        m.create_gate("two partial Poseidon rounds", |v| {
+            let mut rules = vec![];
+            for j in 0..2 {
+                let w: [E; 3] = from_fn(|i| {
+                    let u = v.query_advice(c.a[3 * j + i], Rotation::cur())
+                        + v.query_fixed(if j == 0 { c.rc[i] } else { rc[i] });
+                    if i == 0 {
+                        fifth(u)
+                    } else {
+                        u
+                    }
+                });
+                for i in 0..3 {
+                    let dest = if j == 0 {
+                        v.query_advice(c.a[3 + i], Rotation::cur())
+                    } else {
+                        v.query_advice(c.a[i], Rotation::next())
+                    };
+                    let sum =
+                        (0..3).fold(E::Constant(F::ZERO), |z, k| z + w[k].clone() * mds[i][k]);
+                    rules.push(v.query_selector(q) * (sum - dest));
+                }
+            }
+            rules
+        });
+        Self { q, rc }
+    }
+    fn hash(&self, h: &mut Chip, domain: u64, words: &[V]) -> V {
+        let d = h.k(F::from(domain));
+        let zero = h.k(F::ZERO);
+        let mut state = [
+            zero,
+            zero,
+            h.k(F::from_u128(((words.len() + 1) as u128) << 64)),
+        ];
+        let (rc, mds, _) = <P as Spec<F, 3, 2>>::constants();
+        for pair in [&[d][..], words].concat().chunks(2) {
+            for (i, &x) in pair.iter().enumerate() {
+                state[i] = h.add(state[i], x)
+            }
+            let mut w = state.map(|x| x.0);
+            for (j, cs) in rc.iter().enumerate() {
+                let full = !(4..60).contains(&j);
+                let second = !full && j % 2 == 1;
+                if full {
+                    h.enable(6)
+                } else if !second {
+                    self.q.enable(h.r, h.n).unwrap()
+                }
+                for i in 0..3 {
+                    if j == 0 {
+                        h.copy(i, state[i]);
+                    } else {
+                        h.put(if second { 3 + i } else { i }, w[i]);
+                    }
+                    h.r.assign_fixed(
+                        || "rc",
+                        if second { self.rc[i] } else { h.c.rc[i] },
+                        h.n,
+                        || Value::known(cs[i]),
+                    )
+                    .unwrap();
+                    w[i] += cs[i];
+                    if full || i == 0 {
+                        w[i] *= w[i].square().square()
+                    }
+                }
+                w = from_fn(|i| (0..3).map(|k| w[k] * mds[i][k]).sum());
+                if full || second {
+                    h.n += 1
+                }
+            }
+            state = from_fn(|i| h.put(i, w[i]));
+            h.n += 1;
+        }
+        state[0]
+    }
+}
 impl Circuit<F> for Pay {
-    type Config = (Config, Selector, Selector, Selector);
+    type Config = (Config, Selector, Selector, Selector, DoubleRound);
     type FloorPlanner = SimpleFloorPlanner;
     fn without_witnesses(&self) -> Self {
         Self::empty()
@@ -112,11 +219,11 @@ impl Circuit<F> for Pay {
                 .push(v.query_selector(radix) * (z - v.query_advice(c.a[0], Rotation::next())));
             constraints
         });
-        (c, q, t, radix)
+        (c.clone(), q, t, radix, DoubleRound::configure(m, &c))
     }
     fn synthesize(
         &self,
-        (cfg, q, t, radix): Self::Config,
+        (cfg, q, t, radix, dbl): Self::Config,
         mut l: impl Layouter<F>,
     ) -> Result<(), Error> {
         let public = l.assign_region(
@@ -138,9 +245,9 @@ impl Circuit<F> for Pay {
                 let one = h.k(F::ONE);
                 let nv = h.add(v, one);
                 bounded(&mut h, radix, nv, 64);
-                let old = h.hash(200, &state);
+                let old = dbl.hash(&mut h, 200, &state);
                 let parent = self.path.constrain(&mut h, q, 210, old);
-                let serial = h.hash(204, &[d, s, v]);
+                let serial = dbl.hash(&mut h, 204, &[d, s, v]);
                 let scale = h.k(F::from_u128(1 << 64));
                 let wide = h.k(scale.0.square());
                 let e = h.load(self.e);
@@ -153,7 +260,7 @@ impl Circuit<F> for Pay {
                 });
                 let mut amounts = vec![];
                 let mut ys = vec![];
-                for j in 0..2 {
+                for j in 0..3 {
                     let [lo, hi] = [self.x[j] as u64, (self.x[j] >> 64) as u64].map(|a| {
                         let b = h.load(F::from(a));
                         bounded(&mut h, radix, b, 64);
@@ -186,22 +293,52 @@ impl Circuit<F> for Pay {
                 let a = amounts[0];
                 let b = amounts[1];
                 h.nonzero(a);
-                let rate = h.k(F::from(1000));
-                let scaled = product(&mut h, t, b, rate);
-                h.r.constrain_equal(a.1, scaled.1)?;
+                // PrivateNovFeePolicyV1 parameters parsed and pinned by the verifier.
+                let [rate, round, min, max] = self.policy.map(|f| h.load(f));
+                let income = amounts[2];
+                let numerator = product(&mut h, t, a, rate);
+                let dividend = h.add(numerator, round);
+                let base = h.k(F::from(10_000));
+                let multiple = product(&mut h, t, b, base);
+                let minus = h.k(-F::ONE);
+                let diff = |h: &mut Chip, x: V, y: V| {
+                    let neg = product(h, t, y, minus);
+                    h.add(x, neg)
+                };
+                let lower = diff(&mut h, b, min);
+                let upper = diff(&mut h, max, b);
+                let l = diff(&mut h, dividend, multiple);
+                let next = h.add(multiple, base);
+                let last = h.add(next, minus);
+                let r = diff(&mut h, last, dividend);
+                for (gap, slack) in [(lower, l), (upper, r)] {
+                    bounded(&mut h, radix, gap, 128);
+                    // if gap != 0 then active must equal one.
+                    let active = h.load(F::from((gap.0 != F::ZERO) as u64));
+                    let test = product(&mut h, t, active, gap);
+                    h.r.constrain_equal(test.1, gap.1)?;
+                    let check = product(&mut h, t, active, slack);
+                    bounded(&mut h, radix, check, 144);
+                }
+                let capacity = h.add(c, income);
                 let cost = h.add(a, b);
                 let used = h.add(u, cost);
                 bounded(&mut h, radix, used, 128);
-                let left = h.load(c.0 - used.0);
+                let left = h.load(capacity.0 - used.0);
                 bounded(&mut h, radix, left, 128);
                 let sum = h.add(left, used);
-                h.r.constrain_equal(sum.1, c.1)?;
-                let after = h.hash(200, &[d, s, g, c, used, nv, i]);
+                h.r.constrain_equal(sum.1, capacity.1)?;
+                let after = dbl.hash(&mut h, 200, &[d, s, g, c, used, nv, i]);
                 let salt = h.load(self.salt);
-                let [[j, k, l], [p, q, r]] = masks;
-                let bind = h.hash(301, &[salt, a, b, j, k, l, p, q, r]);
+                let [[j, k, l], [p, q, r], [w, y, z]] = masks;
+                let bind = dbl.hash(
+                    &mut h,
+                    302,
+                    &[salt, a, b, income, j, k, l, p, q, r, w, y, z],
+                );
                 let mut out = vec![d, parent, serial, after, bind, e];
                 out.extend(ys);
+                out.extend([rate, round, min, max]);
                 Ok(out)
             },
         )?;
@@ -243,7 +380,7 @@ fn enc(n: &B, x: B) -> (B, B) {
 fn challenge(raw: &[u8]) -> u128 {
     u128::from_be_bytes(
         Sha256::new()
-            .chain_update(b"NOV/Paillier/Halo2/qualification/1")
+            .chain_update(b"NOV/Paillier/Halo2/qualification/2")
             .chain_update(raw)
             .finalize()[..16]
             .try_into()
@@ -256,8 +393,16 @@ fn as_f(b: &[u8]) -> F {
     a.reverse();
     field(&a)
 }
-const FIRST: usize = 4000;
-const END: usize = 4866;
+const CREDITS: usize = 1347;
+const FIRST: usize = CREDITS + 3 * 1536;
+fn fee(b: &[u8]) -> [F; 4] {
+    let rate = u16::from_be_bytes(b[..2].try_into().unwrap());
+    let min = word(&b[3..19]);
+    let max = word(&b[19..35]);
+    assert!((1..=10000).contains(&rate) && b[2] <= 1 && min <= max && max != F::ZERO);
+    [F::from(rate as u64), F::from(b[2] as u64 * 9999), min, max]
+}
+const END: usize = FIRST + 3 * 433;
 fn statement(b: &[u8]) -> Vec<F> {
     let mut s = fields::<5>(&b[..160]).to_vec();
     s.push(F::from_u128(challenge(&b[..FIRST])));
@@ -269,6 +414,7 @@ fn statement(b: &[u8]) -> Vec<F> {
             as_f(&z[..17]),
         ]);
     }
+    s.extend(fee(&b[1312..CREDITS]));
     s
 }
 fn check(b: &[u8]) -> bool {
@@ -279,7 +425,7 @@ fn check(b: &[u8]) -> bool {
     let verify_output = |j: usize| {
         let n = B::from_bytes_be(&b[160 + 384 * j..544 + 384 * j]);
         let nn = &n * &n;
-        let p = 928 + j * 1536;
+        let p = CREDITS + j * 1536;
         let c = B::from_bytes_be(&b[p..p + 768]);
         let a = B::from_bytes_be(&b[p + 768..p + 1536]);
         let p = FIRST + j * 433;
@@ -299,131 +445,42 @@ fn check(b: &[u8]) -> bool {
     };
     std::thread::scope(|scope| {
         let recipient = scope.spawn(|| verify_output(0));
-        let treasury = verify_output(1);
-        recipient.join().unwrap() && treasury
+        let treasury = scope.spawn(|| verify_output(1));
+        let income = verify_output(2);
+        recipient.join().unwrap() && treasury.join().unwrap() && income
     })
 }
 pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
     let start = Instant::now();
     use group::GroupEncoding;
     const PARAM_BYTES: usize = 4 + (2 * (1 << LOG) + 2) * 32;
+    const LIMIT: usize = 32 << 20;
     let cached = matches!(mode, "cached" | "warm");
-    let pack = if cached {
-        let mut f = std::fs::File::open(std::env::args().nth(3).unwrap()).unwrap();
-        let mut data = Vec::new();
-        std::io::Read::by_ref(&mut f)
-            .take((PARAM_BYTES + 4096) as u64)
-            .read_to_end(&mut data)
-            .unwrap();
-        if data.len() <= PARAM_BYTES || Sha256::digest(&data)[..] != BUNDLE_SHA256 {
-            eprintln!("invalid pinned public parameters");
-            std::process::exit(2)
-        }
-        data
-    } else {
-        vec![]
-    };
-    let params = if cached {
-        Params::<EqAffine>::read_exact_bytes(&pack[..PARAM_BYTES]).unwrap()
-    } else {
-        Params::<EqAffine>::new(LOG)
-    };
-    let vk_start = Instant::now();
-    let mut generated = Vec::new();
-    let mut entries: Vec<_> = if cached {
-        pack[PARAM_BYTES..].chunks_exact(64).collect()
-    } else {
-        Vec::new()
-    };
-    let vk = if cached || mode == "bundle" {
-        // Only fixed and permutation columns of the empty circuit enter this callback.
-        keygen_vk_with_msm(&params, &Pay::empty(), |scalars, bases| {
-            let mut digest = Sha256::new()
-                .chain_update(b"NOV/Linked/k11/v1")
-                .chain_update((scalars.len() as u64).to_le_bytes());
-            for x in scalars {
-                digest.update(x.to_repr());
-            }
-            let key = digest.finalize();
-            if cached {
-                let i = entries
-                    .iter()
-                    .position(|row| row[..32] == key[..])
-                    .expect("uncached VK column");
-                let raw: [u8; 32] = entries.swap_remove(i)[32..].try_into().unwrap();
-                Ok(EqAffine::from_bytes(&raw).unwrap().into())
-            } else {
-                let result = halo2_proofs::arithmetic::best_multiexp(scalars, bases);
-                generated.extend_from_slice(&key);
-                generated.extend_from_slice(&result.to_affine().to_bytes());
-                Ok(result)
-            }
-        })
-        .unwrap()
-    } else {
-        keygen_vk(&params, &Pay::empty()).unwrap()
-    };
-    if mode == "bundle" {
-        let mut out = Vec::new();
-        params.write(&mut out).unwrap();
-        assert_eq!(out.len(), PARAM_BYTES);
-        out.extend(generated);
-        return out;
-    }
-    if cached {
-        assert!(entries.is_empty());
-    }
-    let pk_start = Instant::now();
-    let verify = |vk: &VerifyingKey<EqAffine>, s: &[F], mut data: &[u8]| {
-        let mut tx = Blake2bRead::<_, EqAffine, Challenge255<_>>::init(&mut data);
-        verify_proof(&params, vk, SingleVerifier::new(&params), &[&[s]], &mut tx).is_ok()
-            && data.is_empty()
-    };
-    if mode == "verify" {
-        let (pin, b) = b.split_at(832);
-        let now = Instant::now();
-        if b.len() <= END
-            || pin[..64] != b[..64]
-            || pin[64..] != b[160..928]
-            || !verify(&vk, &statement(b), &b[END..])
-        {
-            eprintln!("halo or pin");
-            std::process::exit(1)
-        }
-        let eq = Instant::now();
-        if !check(b) {
-            eprintln!("equality");
-            std::process::exit(1)
-        }
-        eprintln!(
-            "halo_verify_us={} equality_us={} verify_us={}",
-            eq.duration_since(now).as_micros(),
-            eq.elapsed().as_micros(),
-            now.elapsed().as_micros()
-        );
-        return b"ok".to_vec();
-    }
-    assert!(mode == "prove" || mode == "mismatch" || cached);
-    // Only overlap local work after the public bundle has been authenticated.
     let prepare = || {
         let now = Instant::now();
-        assert_eq!(b.len(), 1152);
+        let b = &b[..2723];
         let mut a = Pay::empty();
         a.state = fields(&b[..224]);
         a.path.peers = fields(&b[224..352]);
-        a.x = from_fn(|j| u128::from_be_bytes(b[352 + j * 16..368 + j * 16].try_into().unwrap()));
-        let ns: [B; 2] = from_fn(|j| B::from_bytes_be(&b[384 + 384 * j..768 + 384 * j]));
+        a.policy = fee(&b[1536..1571]);
+        a.x = from_fn(|j| {
+            if j == 2 {
+                0
+            } else {
+                u128::from_be_bytes(b[352 + j * 16..368 + j * 16].try_into().unwrap())
+            }
+        });
+        let ns: [B; 3] = from_fn(|j| B::from_bytes_be(&b[384 + 384 * j..768 + 384 * j]));
         assert!(ns[0] != ns[1] && ns.iter().all(|n| n.bits() == 3072 && n.bit(0)));
         a.salt = F::random(OsRng);
-        let mut masks = [[0u8; 48]; 2];
+        let mut masks = [[0u8; 48]; 3];
         for (j, m) in masks.iter_mut().enumerate() {
             OsRng.fill_bytes(m);
             a.m[j] = from_fn(|k| as_f(&m[32 - 16 * k..48 - 16 * k]));
         }
-        let mut out = a.prefix();
-        out.extend(&b[384..]);
+
         let prep = Instant::now();
-        let jobs = (0..4)
+        let jobs = (0..6)
             .map(|j| {
                 let x = if j % 2 == 0 {
                     B::from(a.x[j / 2]) + u32::from(j == 0 && mode == "mismatch")
@@ -436,7 +493,34 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         let results = std::thread::scope(|s| {
             let pending: Vec<_> = jobs
                 .into_iter()
-                .map(|(n, x)| s.spawn(move || enc(n, x)))
+                .enumerate()
+                .map(|(idx, (n, x))| {
+                    s.spawn(move || {
+                        if idx == 4 {
+                            let c = B::from_bytes_be(&b[1571..2339]);
+                            let nn = n * n;
+                            assert!(unit(&c, &nn));
+                            // Qualification view key for g=1+n: d=n^-1 modulo lambda(n).
+                            let d = B::from_bytes_be(&b[2339..2723]);
+                            let r = c.modpow(&d, n);
+                            let residue = r.modpow(n, &nn);
+                            // (C - r^n)/n multiplied by the inverse of C modulo n.
+                            let delta = (&c + &nn - residue) / n;
+                            let inv = (&c % n).modinv(n).unwrap();
+                            let value = delta * inv % n;
+                            let digits = value.to_u64_digits();
+                            assert!(digits.len() <= 2);
+                            let amount = digits
+                                .into_iter()
+                                .rev()
+                                .fold(0u128, |v, l| (v << 64) + l as u128);
+                            (c, r, amount)
+                        } else {
+                            let (c, r) = enc(n, x);
+                            (c, r, 0)
+                        }
+                    })
+                })
                 .collect();
             pending
                 .into_iter()
@@ -444,13 +528,16 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
                 .collect::<Vec<_>>()
         });
         let encrypted = Instant::now();
-        for (c, _) in &results {
+        a.x[2] = results[4].2;
+        let mut out = a.prefix();
+        out.extend(&b[384..1571]);
+        for (c, _, _) in &results {
             fill(&mut out, c, 768)
         }
         assert_eq!(out.len(), FIRST);
         let e = challenge(&out);
         assert_ne!(e, 0);
-        for j in 0..2 {
+        for j in 0..3 {
             let y = B::from_bytes_be(&masks[j]) + B::from(e) * a.x[j];
             let v = &results[2 * j + 1].1 * results[2 * j].1.modpow(&B::from(e), &ns[j]) % &ns[j];
             fill(&mut out, &y, 49);
@@ -461,45 +548,242 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         a.y = from_fn(|j| from_fn(|k| s[6 + j * 4 + k]));
         let finished = Instant::now();
         eprintln!(
-            "encrypt4_us={} response_us={} linked_input_us={}",
+            "credits_and_recovery_us={} response_us={} linked_input_us={}",
             encrypted.duration_since(prep).as_micros(),
             finished.duration_since(encrypted).as_micros(),
             finished.duration_since(now).as_micros()
         );
         (a, s, out)
     };
-    let (pk, mut first, pk_time) = std::thread::scope(|scope| {
-        let job = scope.spawn(prepare);
-        let pk = keygen_pk(&params, vk, &Pay::empty()).unwrap();
-        let elapsed = pk_start.elapsed();
-        (pk, Some(job.join().unwrap()), elapsed)
-    });
-    let ready = Instant::now();
-    eprintln!(
-        "params_us={} vk_us={} pk_us={} parallel_ready_us={}",
-        vk_start.duration_since(start).as_micros(),
-        pk_start.duration_since(vk_start).as_micros(),
-        pk_time.as_micros(),
-        ready.duration_since(start).as_micros()
-    );
-    let mut frames = Vec::new();
-    for iteration in 0..if mode == "warm" { 2 } else { 1 } {
-        let now = Instant::now();
-        let (a, s, mut out) = first.take().unwrap_or_else(prepare);
-        let halo = Instant::now();
-        let mut tx = Blake2bWrite::<_, EqAffine, Challenge255<_>>::init(Vec::new());
-        create_proof(&params, &pk, &[a], &[&[&s]], OsRng, &mut tx).unwrap();
-        out.extend(tx.finalize());
-        let done = Instant::now();
+    // No unverified asset bytes enter the transaction job. Only the pinned
+    // public circuit data can reach key assembly, proving and signing.
+    std::thread::scope(|scope| {
+        let job = (cached && b.len() >= 2723).then(|| scope.spawn(prepare));
+        let pack = if cached {
+            let mut f = std::fs::File::open(std::env::args().nth(3).unwrap()).unwrap();
+            let mut data = Vec::new();
+            std::io::Read::by_ref(&mut f)
+                .take((LIMIT + 1) as u64)
+                .read_to_end(&mut data)
+                .unwrap();
+            if data.len() > LIMIT
+                || data.len() <= PARAM_BYTES + 4
+                || Sha256::digest(&data)[..] != BUNDLE_SHA256
+            {
+                eprintln!("invalid pinned public parameters");
+                std::process::exit(2)
+            }
+            data
+        } else {
+            vec![]
+        };
+        let params = if cached {
+            Params::<EqAffine>::read_exact_bytes(&pack[..PARAM_BYTES]).unwrap()
+        } else {
+            Params::<EqAffine>::new(LOG)
+        };
+        let vk_start = Instant::now();
+        let mut generated = Vec::new();
+        let pk_offset = if cached {
+            PARAM_BYTES
+                + 4
+                + u32::from_le_bytes(pack[PARAM_BYTES..PARAM_BYTES + 4].try_into().unwrap())
+                    as usize
+        } else {
+            0
+        };
+        let mut entries: Vec<_> = if cached {
+            pack[PARAM_BYTES + 4..pk_offset].chunks_exact(64).collect()
+        } else {
+            Vec::new()
+        };
+        let vk = if cached || mode == "bundle" {
+            // Only fixed and permutation columns of the empty circuit enter this callback.
+            keygen_vk_with_msm(&params, &Pay::empty(), |scalars, bases| {
+                let mut digest = Sha256::new()
+                    .chain_update(b"NOV/Linked/k11/v1")
+                    .chain_update((scalars.len() as u64).to_le_bytes());
+                for x in scalars {
+                    digest.update(x.to_repr());
+                }
+                let key = digest.finalize();
+                if cached {
+                    let i = entries
+                        .iter()
+                        .position(|row| row[..32] == key[..])
+                        .expect("uncached VK column");
+                    let raw: [u8; 32] = entries.swap_remove(i)[32..].try_into().unwrap();
+                    Ok(EqAffine::from_bytes(&raw).unwrap().into())
+                } else {
+                    let result = halo2_proofs::arithmetic::best_multiexp(scalars, bases);
+                    generated.extend_from_slice(&key);
+                    generated.extend_from_slice(&result.to_affine().to_bytes());
+                    Ok(result)
+                }
+            })
+            .unwrap()
+        } else {
+            keygen_vk(&params, &Pay::empty()).unwrap()
+        };
+        // Public fixed/permutation FFTs only. Each row is bound to its input, root and domain.
+        let make_pk = |vk, store: &mut Vec<u8>| {
+            let mut pos = pk_offset;
+            let pk = keygen_pk_with_fft(&params, vk, &Pay::empty(), |values, omega, k| {
+                let mut digest = Sha256::new()
+                    .chain_update(b"NOV/Linked/PK/v2")
+                    .chain_update(k.to_le_bytes())
+                    .chain_update(omega.to_repr());
+                for x in values.iter() {
+                    digest.update(x.to_repr());
+                }
+                let key = digest.finalize();
+                if cached {
+                    assert_eq!(pack[pos..pos + 32], key[..]);
+                    pos += 32;
+                    for x in values.iter_mut() {
+                        *x = field(&pack[pos..pos + 32]);
+                        pos += 32;
+                    }
+                } else {
+                    store.extend(key);
+                    halo2_proofs::arithmetic::best_fft(values, omega, k);
+                    for x in values.iter() {
+                        store.extend(x.to_repr());
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            if cached {
+                assert_eq!(pos, pack.len());
+            }
+            pk
+        };
+        if mode == "bundle" {
+            let mut out = Vec::new();
+            params.write(&mut out).unwrap();
+            assert_eq!(out.len(), PARAM_BYTES);
+            out.extend((generated.len() as u32).to_le_bytes());
+            out.extend(generated);
+            drop(make_pk(vk, &mut out));
+            assert!(out.len() <= LIMIT);
+            return out;
+        }
+        // Android can elide a fixed MSM. Every requested entry must match the pinned input.
+        let pk_start = Instant::now();
+        let verify = |vk: &VerifyingKey<EqAffine>, s: &[F], mut data: &[u8]| {
+            let mut tx = Blake2bRead::<_, EqAffine, Challenge255<_>>::init(&mut data);
+            verify_proof(&params, vk, SingleVerifier::new(&params), &[&[s]], &mut tx).is_ok()
+                && data.is_empty()
+        };
+        if mode == "verify" {
+            let (pin, b) = b.split_at(2019);
+            let now = Instant::now();
+            if b.len() <= END
+                || pin[..64] != b[..64]
+                || pin[64..1251] != b[160..CREDITS]
+                || pin[1251..] != b[CREDITS + 3072..CREDITS + 3840]
+                || !verify(&vk, &statement(b), &b[END..])
+            {
+                eprintln!("halo or pin");
+                std::process::exit(1)
+            }
+            let eq = Instant::now();
+            if !check(b) {
+                eprintln!("equality");
+                std::process::exit(1)
+            }
+            eprintln!(
+                "halo_verify_us={} equality_us={} verify_us={}",
+                eq.duration_since(now).as_micros(),
+                eq.elapsed().as_micros(),
+                now.elapsed().as_micros()
+            );
+            return b"ok".to_vec();
+        }
+        assert!(mode == "prove" || mode == "mismatch" || cached);
+        #[cfg(target_os = "android")]
+        let sk = &b[2723..];
+        let job = job.unwrap_or_else(|| scope.spawn(prepare));
+        let pk = if cached {
+            make_pk(vk, &mut vec![])
+        } else {
+            keygen_pk(&params, vk, &Pay::empty()).unwrap()
+        };
+        let pk_time = pk_start.elapsed();
+        let mut first = Some(job.join().unwrap());
+        let ready = Instant::now();
         eprintln!(
-            "iteration={} halo_us={} through_proof_us={} bytes={}",
-            iteration,
-            done.duration_since(halo).as_micros(),
-            done.duration_since(if iteration == 0 { start } else { now })
-                .as_micros(),
-            out.len()
+            "params_us={} vk_us={} pk_us={} parallel_ready_us={}",
+            vk_start.duration_since(start).as_micros(),
+            pk_start.duration_since(vk_start).as_micros(),
+            pk_time.as_micros(),
+            ready.duration_since(start).as_micros()
         );
-        frames.extend(out);
+        let mut frames = Vec::new();
+        for iteration in 0..if mode == "warm" { 2 } else { 1 } {
+            let now = Instant::now();
+            let (a, s, mut out) = first.take().unwrap_or_else(prepare);
+            let halo = Instant::now();
+            let mut tx = Blake2bWrite::<_, EqAffine, Challenge255<_>>::init(Vec::new());
+            create_proof(&params, &pk, &[a], &[&[&s]], OsRng, &mut tx).unwrap();
+            out.extend(tx.finalize());
+            let signed = Instant::now();
+            #[cfg(target_os = "android")]
+            sign(sk, &mut out);
+            let done = Instant::now();
+            eprintln!("sign_us={}", done.duration_since(signed).as_micros());
+            eprintln!(
+                "iteration={} halo_us={} through_proof_us={} bytes={}",
+                iteration,
+                signed.duration_since(halo).as_micros(),
+                done.duration_since(if iteration == 0 { start } else { now })
+                    .as_micros(),
+                out.len()
+            );
+            frames.extend(out);
+        }
+        frames
+    })
+}
+#[cfg(target_os = "android")]
+fn sign(sk: &[u8], out: &mut Vec<u8>) {
+    // Ephemeral qualification key only. Never load an enrolled device key here.
+    #[link(name = "aoem_ffi")]
+    extern "C" {
+        fn aoem_mldsa_sign_v1(
+            level: u32,
+            sk: *const u8,
+            sz: usize,
+            msg: *const u8,
+            len: usize,
+            sig: *mut *mut u8,
+            n: *mut usize,
+        ) -> i32;
+        fn aoem_free(ptr: *mut u8, n: usize);
     }
-    frames
+    let context = b"NOVOVM/asset/NOV-private-spend/v1";
+    let mut msg = vec![0, context.len() as u8];
+    msg.extend(context);
+    msg.extend(b"NOV/linked/qualification/2\0");
+    msg.extend(&*out);
+    let mut ptr = std::ptr::null_mut();
+    let mut n = 0;
+    unsafe {
+        assert_eq!(
+            aoem_mldsa_sign_v1(
+                65,
+                sk.as_ptr(),
+                sk.len(),
+                msg.as_ptr(),
+                msg.len(),
+                &mut ptr,
+                &mut n
+            ),
+            0
+        );
+        assert!(!ptr.is_null() && n == 3309);
+        out.extend_from_slice(std::slice::from_raw_parts(ptr, n));
+        aoem_free(ptr, n);
+    }
 }

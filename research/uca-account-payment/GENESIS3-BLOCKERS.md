@@ -383,3 +383,5 @@ Pinned process cold 1.184 / 1.228 s, hot 1.188 s, before app and authorization.
 Review the composite proof, key validation, private routing, authenticated
 income spending, UCA signing, fee policy and persistent serial enforcement
 before considering admission. The debit fixture does not authorize issuance.
+
+Linked v2 qualification (delivery/LINKED-V2.md): nonzero cumulative income, fee clamp and test ML-DSA-65 framing passed. NO-GO. Still need finalized checkpoint and grant pinning, protected signing, private routing, review, atomic execution, AAR and app qualification. Packed cold >1s.

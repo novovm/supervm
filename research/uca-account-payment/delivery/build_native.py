@@ -90,6 +90,13 @@ if account:
     source = work / "account.rs"
     base = Path("account.rs").read_text()
     if cycle:
+        if android:
+            args.extend(
+                [
+                    "-L",
+                    "native=D:/aouca38e4-android/qualification/aoem-crypto-android-arm64-0.1.0/jni/arm64-v8a",
+                ]
+            )
         pin = "761089d6488a3ce8" if android else "2b813714130e36b5"
         args.extend(
             [

@@ -1369,3 +1369,5 @@ PKL110 Paillier x Halo2 qualification (delivery/LINKED.md). One funded
 dual decryption 4/4 phone frames, 14 negative tests and 3 pack rejects.
 Generated cold 3383037 us, pinned cold 1184157 / 1227753 us, hot 1187839 us.
 No production signing, submission or settlement.
+
+PKL110 linked v2, delivery/LINKED-V2.md: 4/4 signed proof frames verified, 18 negatives, 5 fee variants, 3 pack rejections. Generated 3441457 us, packed cold 1250428 and 1289331 us, hot 1223489 us. Test income 20 + 29, no ledger submission.
