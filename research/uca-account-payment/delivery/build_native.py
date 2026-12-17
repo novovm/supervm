@@ -18,9 +18,10 @@ for lib, pin in [
     )
 
 
+account = "--account" in sys.argv
 android = "--android" in sys.argv
 if android:
-    assert "--bridge" in sys.argv
+    assert "--bridge" in sys.argv or account
     target = "aarch64-linux-android"
     deps = Path("D:/nov-b2-minimal-target-android") / target / "release/build"
     work = work.parent / "delivery-native-android"
@@ -71,7 +72,23 @@ src = next(
 compile_rust(["--crate-name", "halo2_poseidon", "--crate-type", "rlib", str(src)])
 exe = work / "native.exe"
 source = Path("native.rs").resolve()
-if "--bridge" in sys.argv:
+if account:
+    assert "--bridge" not in sys.argv
+    exe = work / "account.exe"
+    args.extend(["-A", "dead_code", "-A", "unused_imports"])
+    code = source.read_text()
+    # Reuse the exact field, range, EC, Poseidon and profiler code without
+    # compiling the note circuit, recovery wire, or HPKE.
+    core = code[: code.index("#[derive(Clone)]\nstruct Ticket")]
+    for first, last in [
+        ("fn hash<const", "fn key("),
+        ("fn scalar(", "fn recover("),
+        ('#[cfg(target_os = "android")]\nstruct Peak', "fn main()"),
+    ]:
+        core += code[code.index(first) : code.index(last, code.index(first))]
+    source = work / "account.rs"
+    source.write_bytes((core + Path("account.rs").read_text()).encode())
+elif "--bridge" in sys.argv:
     exe = work / "bound.exe"
     args.extend(["--cfg", "bridge", "-A", "dead_code", "-A", "unused_imports"])
     for name in [
