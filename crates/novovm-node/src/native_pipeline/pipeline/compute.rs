@@ -57,6 +57,10 @@ pub(crate) enum CandidateInput {
     },
     Application {
         source: BatchSource,
+        admitted: Option<(
+            Arc<()>,
+            Vec<novovm_exec::uca_application::ApplicationGrantSignatureFactV1>,
+        )>,
     },
     Registration(BatchSource),
     PrivatePayment {
@@ -71,7 +75,7 @@ impl CandidateInput {
             Self::Unverified(source) => source,
             Self::Admitted(batch) => batch.source(),
             Self::Uca { source, .. }
-            | Self::Application { source }
+            | Self::Application { source, .. }
             | Self::Registration(source)
             | Self::PrivatePayment { source, .. } => source,
         }
@@ -80,9 +84,19 @@ impl CandidateInput {
         match self {
             Self::Unverified(_)
             | Self::Uca { .. }
-            | Self::Application { .. }
+            | Self::Application { admitted: None, .. }
             | Self::Registration(_)
             | Self::PrivatePayment { .. } => Ok(()),
+            Self::Application {
+                admitted: Some((origin, _)),
+                ..
+            } => {
+                ensure!(
+                    Arc::ptr_eq(origin, owner),
+                    "foreign application verifier owner"
+                );
+                Ok(())
+            }
             Self::Admitted(batch) => batch.ensure_owner(owner),
         }
     }
@@ -598,33 +612,46 @@ fn authenticate(
         CandidateInput::PrivatePayment { .. } => {
             anyhow::bail!("private NOV payment requires a certified context")
         }
-        CandidateInput::Application { source } => {
+        CandidateInput::Application { source, admitted } => {
+            use crate::native_pipeline::business::uca_application::ApplicationGrantBodyV1;
             let BatchSource::Raw(raw) = source else {
                 anyhow::bail!("application body requires its own raw command contract");
             };
-            let rows = admit_application_rows(
-                application_facade,
-                config,
-                raw.into_iter().map(AdmissionInput::Application).collect(),
-            )?;
-            let mut signed = Vec::with_capacity(rows.rows.len());
-            let mut facts = Vec::with_capacity(rows.rows.len());
-            for row in rows.rows {
-                let checked = row.result?;
-                facts.push(
-                    checked
-                        .application()
-                        .context("application signature fact missing")?
-                        .clone(),
+            let inputs: Vec<_> = raw.into_iter().map(AdmissionInput::Application).collect();
+            let commands = if let Some((_, facts)) = admitted {
+                check_application_budget(config, &inputs)?;
+                ensure!(
+                    inputs.len() == facts.len(),
+                    "application evidence count mismatch"
                 );
-                signed.push(
-                    novovm_protocol::uca_application::SignedApplicationGrantV1::decode(
-                        &row.input.into_raw()?,
-                    )?,
-                );
-            }
-            return crate::native_pipeline::business::uca_application::ApplicationGrantBodyV1::prepare(
-                signed, &facts, &request.policy, config.plan).map(NovTransferBody::Application);
+                inputs
+                    .into_iter()
+                    .zip(facts)
+                    .map(|(input, fact)| {
+                        let signed =
+                            novovm_protocol::uca_application::SignedApplicationGrantV1::decode(
+                                &input.into_raw()?,
+                            )?;
+                        ensure!(
+                            signed.intent.selector.chain_id == config.domain.chain_id
+                                && signed.intent.selector.genesis
+                                    == config.domain.genesis_config_commitment,
+                            "application authentication domain mismatch"
+                        );
+                        fact.reattach(signed)
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                verify_application_rows(application_facade, config, &inputs)?
+                    .into_iter()
+                    .collect::<Result<Vec<_>>>()?
+            };
+            return ApplicationGrantBodyV1::prepare_verified(
+                commands,
+                &request.policy,
+                config.plan,
+            )
+            .map(NovTransferBody::Application);
         }
         CandidateInput::Uca { source } => {
             let (bytes, max) = source.sizes()?;
@@ -855,15 +882,34 @@ fn admit_application_rows(
     config: &ComputeConfig,
     inputs: Vec<AdmissionInput>,
 ) -> Result<AdmissionRows> {
-    use novovm_protocol::uca_application::SignedApplicationGrantV1;
-    let (bytes, max) = admission_sizes(&inputs)?;
+    let verified = verify_application_rows(facade, config, &inputs)?;
+    let rows = inputs
+        .into_iter()
+        .zip(verified)
+        .map(|(input, checked)| {
+            let result = checked.and_then(|row| {
+                Ok(CheckedAdmission::Application(Box::new(
+                    row.into_signature_fact()?,
+                )))
+            });
+            AdmissionRow { input, result }
+        })
+        .collect();
+    Ok(AdmissionRows {
+        rows,
+        peak_callbacks: 0,
+    })
+}
+
+fn check_application_budget(config: &ComputeConfig, inputs: &[AdmissionInput]) -> Result<()> {
+    let (bytes, max) = admission_sizes(inputs)?;
     ensure!(
         !inputs.is_empty()
             && inputs.len() <= config.authentication.transactions
             && inputs.len() <= novovm_exec::pq_signature::MLDSA_VERIFY_BATCH_MAX_ITEMS
             && max <= config.authentication.transaction_bytes
             && bytes <= config.authentication.body_bytes
-            && admission_retained_bytes(&inputs)? <= config.authentication.body_bytes,
+            && admission_retained_bytes(inputs)? <= config.authentication.body_bytes,
         "application signature admission exceeds input budget"
     );
     ensure!(
@@ -872,11 +918,21 @@ fn admit_application_rows(
             .all(|input| matches!(input, AdmissionInput::Application(_))),
         "application signature admission requires application rows only"
     );
+    Ok(())
+}
+
+fn verify_application_rows(
+    facade: &mut Option<novovm_exec::uca_application::ApplicationGrantVerifierV1>,
+    config: &ComputeConfig,
+    inputs: &[AdmissionInput],
+) -> Result<Vec<Result<novovm_exec::uca_application::CheckedApplicationGrantV1>>> {
+    use novovm_protocol::uca_application::SignedApplicationGrantV1;
+    check_application_budget(config, inputs)?;
     // Keep malformed/wrong-domain rows in place. Only eligible commands reach
     // the original AOEM batch owner, without scalar retries on rejected rows.
     let mut errors = Vec::with_capacity(inputs.len());
     let mut signed = Vec::with_capacity(inputs.len());
-    for input in &inputs {
+    for input in inputs {
         let decoded: Result<_> = (|| {
             let AdmissionInput::Application(raw) = input else {
                 unreachable!("checked contract");
@@ -928,33 +984,27 @@ fn admit_application_rows(
         "application batch verification result count"
     );
     let mut verified = verified.into_iter();
-    let mut rows = std::collections::VecDeque::with_capacity(inputs.len());
-    for (input, error) in inputs.into_iter().zip(errors) {
-        let result = if let Some(error) = error {
-            Err(error)
-        } else {
-            verified
+    let mut rows = Vec::with_capacity(inputs.len());
+    for error in errors {
+        let result = match error {
+            Some(error) => Err(error),
+            None => verified
                 .next()
-                .context("application verification row missing")?
-                .and_then(|checked| {
-                    let fact = checked.into_signature_fact()?;
-                    config
-                        .signatures
-                        .strict_verified
-                        .fetch_add(1, Ordering::Relaxed);
-                    Ok(CheckedAdmission::Application(Box::new(fact)))
-                })
+                .context("application verification row missing")?,
         };
-        rows.push_back(AdmissionRow { input, result });
+        if result.is_ok() {
+            config
+                .signatures
+                .strict_verified
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        rows.push(result);
     }
     ensure!(
         verified.next().is_none(),
         "extra application verification row"
     );
-    Ok(AdmissionRows {
-        rows,
-        peak_callbacks: 0,
-    })
+    Ok(rows)
 }
 
 fn registration_result(
@@ -1032,11 +1082,11 @@ fn execute(
         other => other,
     };
     if let NovCapturedInput::Application(input) = input {
-        let rows = input.plan().transaction_count();
-        let executed = {
+        let (executed, peak_callbacks) = {
             let _span = profile::span(profile::Phase::ExecuteCpu);
-            input.execute(session, config.timeout)?
+            input.execute_observed(session, config.timeout)?
         };
+        let rows = executed.receipts().len();
         let _span = profile::span(profile::Phase::Packet);
         let (packet, seed) = PreparedCandidate::from_application_executed_with_seed(
             executed,
@@ -1052,7 +1102,7 @@ fn execute(
                 recomputed_transactions: rows,
                 gpu_rows: 0,
                 gpu_waves: 0,
-                peak_callbacks: 1,
+                peak_callbacks,
             },
             seed,
         });

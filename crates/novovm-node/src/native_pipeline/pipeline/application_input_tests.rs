@@ -181,7 +181,36 @@ fn actual_mldsa_application_admission_rejects_rows_without_asset_authority() -> 
             } else {
                 revoked.clone()
             };
-            assert_eq!(fact.reattach(original)?.intent(), fact.intent());
+            let mut candidate = BatchRequest::from_application(
+                vec![expected.clone()],
+                compute::tests::context([1; 32]),
+                compute::tests::policy(),
+            )?;
+            assert!(candidate
+                .attach_application_admission(&foreign, &[&checked])
+                .is_err());
+            assert!(candidate
+                .attach_application_admission(&pipeline, &[])
+                .is_err());
+            assert_eq!(
+                candidate.attach_application_admission(&pipeline, &[&checked])?,
+                checked.retained_metadata_bytes()
+            );
+            assert!(candidate
+                .attach_application_admission(&pipeline, &[&checked])
+                .is_err());
+            candidate
+                .request
+                .raw_transactions
+                .ensure_owner(&pipeline.identity)?;
+            assert!(candidate
+                .request
+                .raw_transactions
+                .ensure_owner(&foreign.identity)
+                .is_err());
+            let bound = fact.reattach(original)?;
+            assert_eq!(bound.canonical_bytes()?, expected);
+            assert_eq!(bound.intent(), fact.intent());
             assert!(fact.reattach(bad.clone()).is_err());
             assert!(checked.retained_metadata_bytes() < expected.len());
             let apfl = Arc::new(

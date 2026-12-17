@@ -81,6 +81,11 @@ pub struct CheckedApplicationGrantV1 {
     signed: SignedApplicationGrantV1,
 }
 impl CheckedApplicationGrantV1 {
+    /// Canonical encoding of the same owned command that passed ML-DSA verification.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
+        Ok(self.signed.encode()?)
+    }
+
     /// Release owned crypto buffers while the original input owner retains
     /// the exact bytes needed for later reconstruction.
     pub fn into_signature_fact(self) -> Result<ApplicationGrantSignatureFactV1> {

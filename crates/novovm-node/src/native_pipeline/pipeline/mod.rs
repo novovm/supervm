@@ -193,10 +193,47 @@ impl BatchRequest {
         Self::from_input(
             compute::CandidateInput::Application {
                 source: BatchSource::Raw(raw_transactions),
+                admitted: None,
             },
             context,
             policy,
         )
+    }
+
+    /// Keep signature evidence on this node only. The worker still binds
+    /// every ordered signed row before it can construct a plan.
+    pub(crate) fn attach_application_admission(
+        &mut self,
+        pipeline: &CandidatePipeline,
+        rows: &[&AdmittedTransfer],
+    ) -> Result<usize> {
+        let compute::CandidateInput::Application { source, admitted } =
+            &mut self.request.raw_transactions
+        else {
+            anyhow::bail!("admission attached to non-application body")
+        };
+        ensure!(
+            source.len() == rows.len() && admitted.is_none(),
+            "wrong application admission count or duplicate attachment"
+        );
+        let mut charge = 0usize;
+        let mut facts = Vec::with_capacity(rows.len());
+        for row in rows {
+            ensure!(
+                pipeline.owns_admitted(row),
+                "foreign application verifier owner"
+            );
+            charge = charge
+                .checked_add(row.retained_metadata_bytes())
+                .context("application evidence charge overflow")?;
+            facts.push(
+                row.checked_application()
+                    .context("missing application signature fact")?
+                    .clone(),
+            );
+        }
+        *admitted = Some((pipeline.identity.clone(), facts));
+        Ok(charge)
     }
     /// Preserve the immutable structural batch until the resident verifier
     /// consumes each canonical row, including its signed asset accounts.

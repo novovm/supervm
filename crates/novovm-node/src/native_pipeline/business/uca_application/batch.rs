@@ -63,15 +63,33 @@ impl ApplicationGrantBodyV1 {
                 && signed.len() == facts.len(),
             "application body count exceeds budget or facts"
         );
-        let mut checked = Vec::with_capacity(signed.len());
-        let mut raw = Vec::with_capacity(signed.len());
-        let mut accesses = Vec::with_capacity(signed.len());
+        let commands = signed
+            .into_iter()
+            .zip(facts)
+            .map(|(signed, fact)| fact.reattach(signed))
+            .collect::<Result<Vec<_>>>()?;
+        Self::prepare_verified(commands, policy, budget)
+    }
+
+    pub(crate) fn prepare_verified(
+        checked: Vec<CheckedApplicationGrantV1>,
+        policy: &DirectNovFeePolicy,
+        budget: PlanBudget,
+    ) -> Result<Self> {
+        ensure!(
+            !checked.is_empty()
+                && checked.len() <= budget.transactions
+                && checked.len() <= novovm_exec::pq_signature::MLDSA_VERIFY_BATCH_MAX_ITEMS,
+            "application body count exceeds budget or facts"
+        );
+        let mut raw = Vec::with_capacity(checked.len());
+        let mut accesses = Vec::with_capacity(checked.len());
         // Own each key once while merging the per-effect write permissions.
         let mut declarations = BTreeMap::<Vec<u8>, (bool, bool)>::new();
         let mut grants = BTreeSet::new();
         let mut bytes = 0usize;
-        for (signed, fact) in signed.into_iter().zip(facts) {
-            let encoded = signed.encode()?;
+        for command in &checked {
+            let encoded = command.canonical_bytes()?;
             bytes = bytes
                 .checked_add(encoded.len())
                 .context("application body bytes overflow")?;
@@ -79,7 +97,6 @@ impl ApplicationGrantBodyV1 {
                 encoded.len() <= budget.transaction_bytes && bytes <= budget.body_bytes,
                 "application body byte budget exceeded"
             );
-            let command = fact.reattach(signed)?;
             let access = ApplicationGrantAccessV1::new(command.intent().selector.clone())?;
             for effect in command.intent().state_effects() {
                 let other;
@@ -107,7 +124,6 @@ impl ApplicationGrantBodyV1 {
                 "application access budget exceeded"
             );
             raw.push(encoded);
-            checked.push(command);
             accesses.push(access);
         }
         Ok(Self {
@@ -271,6 +287,17 @@ impl ApplicationGrantInputV1 {
         session: &mut ComputeSession,
         timeout: Duration,
     ) -> Result<ExecutedApplicationGrantBatchV1> {
+        self.execute_observed(session, timeout)
+            .map(|(batch, _)| batch)
+    }
+
+    // Report actual callback concurrency. This is still Host transition work,
+    // never a count of algebraic operators or hardware dispatches.
+    pub(crate) fn execute_observed(
+        self,
+        session: &mut ComputeSession,
+        timeout: Duration,
+    ) -> Result<(ExecutedApplicationGrantBatchV1, usize)> {
         let commitment = self.input.plan().commitment();
         let mut rejection = Sha256::new();
         rejection.update(b"novovm/uca/application-execution-rejected/v1\0");
@@ -297,7 +324,10 @@ impl ApplicationGrantInputV1 {
             .take()
             .context("application execution produced no result")?;
         ensure!(
-            report.processed == 1 && report.failed == 0 && report.outputs.len() == 1,
+            report.processed == 1
+                && report.succeeded == 1
+                && report.failed == 0
+                && report.outputs.len() == 1,
             "application AOEM output/plan commitment mismatch"
         );
         match result {
@@ -307,7 +337,7 @@ impl ApplicationGrantInputV1 {
                         && result.effects.plan_commitment() == commitment,
                     "application executed output commitment mismatch"
                 );
-                Ok(result)
+                Ok((result, report.peak_inflight))
             }
             Err(error) => {
                 ensure!(

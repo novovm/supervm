@@ -549,7 +549,9 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
     }
     let original = fixture.memory.0.clone();
     let mut session = ComputeSession::open(&fixture.library, 4)?;
-    let executed = incremental_capture(plan, &fixture.memory)?.execute(&mut session, TIMEOUT)?;
+    let (executed, peak) =
+        incremental_capture(plan, &fixture.memory)?.execute_observed(&mut session, TIMEOUT)?;
+    assert_eq!(peak, 1);
     assert_eq!(executed.effects().plan_commitment(), plan_commitment);
     assert_execution(&fixture, &fixture.memory, context, &signed, &executed)?;
     assert_eq!(

@@ -285,7 +285,15 @@ impl CandidateBodies {
             return Ok(false);
         }
         let request = match message.as_ref() {
-            Message::Body { .. } => transport::candidate_request(message, &self.policy)?,
+            Message::Body { .. } => {
+                let mut request = transport::candidate_request(message, &self.policy)?;
+                if let Some((pipeline, rows)) = admitted {
+                    charge = charge
+                        .checked_add(request.attach_application_admission(pipeline, rows)?)
+                        .context("admitted application body charge overflow")?;
+                }
+                request
+            }
             Message::ApflBody { batch, .. } => match admitted {
                 Some((pipeline, rows)) => {
                     let checked = pipeline.rebind_admitted_apfl(batch.clone(), rows)?;

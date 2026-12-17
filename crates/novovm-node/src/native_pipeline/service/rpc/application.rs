@@ -601,7 +601,21 @@ impl RpcLifecycle {
             context,
             raw_transactions: self.selected_application_raw(&selection.selected)?,
         });
-        if self.node.controller.offer(&message)? {
+        let admitted = selection
+            .selected
+            .iter()
+            .map(|hash| {
+                self.pending
+                    .get(hash)
+                    .and_then(|entry| entry.admitted.as_ref())
+                    .context("selected application missing signature evidence")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if self
+            .node
+            .controller
+            .offer_admitted(&message, &admitted, &self.node.pipeline)?
+        {
             crate::native_pipeline::profile::application_stage("nuap_offered", position.height);
             if crate::native_pipeline::profile::asset_enabled() {
                 self.record_selection_gate(

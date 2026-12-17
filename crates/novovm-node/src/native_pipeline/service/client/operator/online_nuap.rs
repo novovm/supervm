@@ -469,7 +469,7 @@ fn run(
         ensure!(Instant::now() < deadline, "verification deadline");
         blocks += 1;
         if series {
-            timings.push(json!({"height":height,"rows":count,"header_fetch_us":fetch_us,"qc_us":qc_us,"body_fetch_decode_us":body_us,"body_chunks":chunks,"body_reconstructed":reconstructed,"local_order_hint":hinted,"input_plan_receipts_us":execution.elapsed().as_micros()}));
+            timings.push(json!({"height":height,"point":point,"plan_commitment":plan.plan().commitment(),"rows":count,"header_fetch_us":fetch_us,"qc_us":qc_us,"body_fetch_decode_us":body_us,"body_chunks":chunks,"body_reconstructed":reconstructed,"local_order_hint":hinted,"input_plan_receipts_us":execution.elapsed().as_micros()}));
             parent = point;
             rest = tail;
             if !rest.is_empty() {
