@@ -6,7 +6,7 @@ use novovm_relay::asas_client::{
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == "--client-contract" {
-        println!("{{\"version\":1,\"role\":\"asas-b-client\",\"transport\":\"novorudp\",\"startsAgent\":false,\"ucaLogin\":1,\"ucaOriginLogin\":1,\"credentialDirectory\":1,\"ucaRootMatch\":1,\"offlineUcaSigning\":1,\"automaticDiscovery\":1,\"nativeDiscovery\":1}}");
+        println!("{{\"version\":1,\"role\":\"asas-b-client\",\"transport\":\"novorudp\",\"startsAgent\":false,\"ucaLogin\":1,\"ucaOriginLogin\":1,\"credentialDirectory\":1,\"ucaRootMatch\":1,\"offlineUcaSigning\":1,\"automaticDiscovery\":1,\"nativeDiscovery\":1,\"discoveryPark\":1}}");
         return Ok(());
     }
     ensure!(
@@ -73,7 +73,22 @@ fn run() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(serve_client(&config));
+    // The desktop waits for the preflight response before writing any IPC.
+    // Never retry a stream once application frames may have been consumed.
+    let park = std::env::var_os("ASAS_DISCOVERY_PARK_V1").as_deref()
+        == Some(std::ffi::OsStr::new("1"));
+    let result = loop {
+        let attempt = runtime.block_on(serve_client(&config));
+        if !park || !matches!(&attempt, Err(e) if public_failure_stage(e) == "discovery") {
+            break attempt;
+        }
+        eprintln!("ASAS discovery idle v1");
+        let mut next = [0u8];
+        if std::io::Read::read_exact(&mut std::io::stdin(), &mut next).is_err() {
+            break Ok(());
+        }
+        ensure!(next == [b'R'], "unexpected discovery control");
+    };
     // A remote close can leave Tokio's blocking stdin reader waiting for
     // Acode, which itself waits for this process to exit before reconnecting.
     // The connection owner has finished and closed the endpoint at this point.

@@ -1161,6 +1161,11 @@ impl<'a> ClientOwnerV1<'a> {
         mut output: W,
         recovery: Option<NativeRecovery<'_>>,
     ) -> Result<()> {
+        if std::env::var_os("ASAS_DISCOVERY_PARK_V1").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            eprintln!("ASAS discovery ready v1");
+        }
         // Only a previously authenticated hint or a still-current signed locator.
         // No caller-supplied address and no business operation on the candidate.
         let expected = self.login.clone();
