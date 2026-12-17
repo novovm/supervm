@@ -211,18 +211,22 @@ impl ClientConfigV1 {
                 && self.server_key.iter().any(|&b| b != 0),
             "pinned A node key required"
         );
-        if self.discovery.is_none() {
-            let address = self
-                .server_address
-                .context("A endpoint or automatic discovery required")?;
+        ensure!(
+            self.discovery.is_some() || self.server_address.is_some(),
+            "A endpoint or automatic discovery required"
+        );
+        if let Some(address) = self.server_address {
+            let ip = address.ip().to_canonical();
             ensure!(
                 address.port() != 0
-                    && !address.ip().is_unspecified()
-                    && !address.ip().is_multicast(),
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && ip != std::net::Ipv4Addr::BROADCAST,
                 "explicit A endpoint required"
             );
             ensure!(
-                address.is_ipv4() == self.bind_address.is_ipv4(),
+                self.bind_address.ip().is_unspecified()
+                    || address.is_ipv4() == self.bind_address.is_ipv4(),
                 "address family mismatch"
             );
         }
@@ -507,8 +511,11 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     };
     let identity = config.identity().context(ClientFailureStage::Identity)?;
     let started = Instant::now();
-    let cached = direct_hint_path(config, identity.public_key()).and_then(|p| preferred_direct_hint(&p));
-    if let Some(addr) = cached {
+    // A manual endpoint is a dial hint only. Try it ahead of the authenticated
+    // cache, with the same pinned transport identity and mandatory UCA login.
+    let last = direct_hint_path(config, identity.public_key()).and_then(|p| preferred_direct_hint(&p));
+    let cached = last.or(config.server_address);
+    for addr in config.server_address.into_iter().chain(last.filter(|a| Some(*a) != config.server_address)) {
         match ClientOwnerV1::connect_native_transport(
             config,
             identity.clone(),
@@ -527,11 +534,15 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     .await?;
                 // Repair a missing primary only after the fallback passed login.
                 remember_direct(config, identity.public_key(), addr);
-                eprintln!("ASAS B transport selected: native-udp (cached authenticated route)");
+                if Some(addr) == config.server_address {
+                    eprintln!("ASAS B transport selected: native-udp (explicit authenticated route)");
+                } else {
+                    eprintln!("ASAS B transport selected: native-udp (cached authenticated route)");
+                }
                 return client.serve_stdio().await;
             }
             Err(error) if error.is::<NativePathUnavailable>() => {
-                eprintln!("ASAS cached route unavailable; preparing recovery");
+                eprintln!("ASAS direct route unavailable; preparing recovery");
             }
             Err(error) => return Err(error.context(ClientFailureStage::Transport)),
         }
@@ -1575,6 +1586,17 @@ mod tests {
             "QUIC data fallback must be explicitly authorized"
         );
         let original = config.server_id();
+        for invalid in ["0.0.0.0:10", "224.0.0.1:22", "[::ffff:0.0.0.0]:55", "127.0.0.1:0", "255.255.255.255:99"] {
+            config.server_address = Some(invalid.parse()?);
+            assert!(config.validate().is_err());
+        }
+        config.server_address = Some("[::1]:12345".parse()?);
+        config.validate()?;
+        assert_eq!(config.server_id(), original);
+        config.bind_address = "127.0.0.1:0".parse()?;
+        assert!(config.validate().is_err());
+        config.bind_address = "0.0.0.0:0".parse()?;
+        config.server_address = None;
         config.discovery.as_mut().unwrap().chain_id = 8;
         assert!(config.validate().is_err());
         assert_eq!(config.server_id(), original);

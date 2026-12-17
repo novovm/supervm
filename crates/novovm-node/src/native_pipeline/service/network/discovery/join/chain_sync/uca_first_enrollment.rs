@@ -298,6 +298,16 @@ impl InstalledUcaAuthority {
         Ok(())
     }
 
+    /// Resolve only identity positions and authenticate the supplied transport
+    /// key with the installed profile's certified directory domain.
+    pub fn permits_uca_peer(&mut self, number: &str, device_public_key: &[u8]) -> Result<bool> {
+        self.permits_uca_directory_device(
+            (self.domain.0, self.domain.1, self.protocol),
+            number.parse()?,
+            device_public_key,
+        )
+    }
+
     /// Check a directory device at the locally verified finalized root before
     /// using its key to authenticate a new carrier session.
     pub fn permits_uca_directory_device(

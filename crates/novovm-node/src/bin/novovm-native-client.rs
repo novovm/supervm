@@ -11,6 +11,7 @@ fn main() -> Result<()> {
         println!("       novovm-native-client <installed-discovery-profile.json> submit-installed-application | installed-application-status <profile-sha256> <signed.nuap>");
         println!("       novovm-native-client <installed-discovery-profile.json> persistent-uca-device-grants <profile-sha256>");
         println!("       novovm-native-client <installed-discovery-profile.json> check-uca-network-device <profile-sha256> <uca-identity> <raw-transport-public-key>");
+        println!("       novovm-native-client <installed-discovery-profile.json> check-uca-peer <profile-sha256> <uca-number> <raw-transport-public-key>");
         println!("       novovm-native-client <installed-discovery-profile.json> prove-native-economics or verify-native-economics <profile-sha256> <height> <proof-file> <approved-economic-domain-hex>");
         println!("       novovm-native-client <installed-discovery-profile.json> verify-enrollment-voucher <profile-sha256> <raw-voucher-public-key>");
         println!("       novovm-native-client <installed-discovery-profile.json> verify-node-enrollment <profile-sha256> <uca-number> <raw-device-public-key> <receiving-number>");
@@ -406,6 +407,29 @@ fn main() -> Result<()> {
         }
         #[cfg(not(feature = "iroh-transport"))]
         anyhow::bail!("voucher funding checks require installed chain verification");
+    } else if action == "check-uca-peer" {
+        ensure!(args.len() == 5, "expected profile digest, UCA number and raw transport public key file");
+        #[cfg(feature = "iroh-transport")]
+        {
+            use novovm_node::native_pipeline::service::network::InstalledUcaAuthority;
+            use sha2::{Digest, Sha256};
+
+            let number = args[3].to_str().context("UCA number")?;
+            let key = read_mldsa_public_key(Path::new(&args[4]))?;
+            ensure!(key.iter().any(|b| *b != 0), "invalid device public key");
+            let mut authority = InstalledUcaAuthority::open(
+                config,
+                args[2].to_str().context("profile SHA-256")?,
+            )?;
+            ensure!(authority.permits_uca_peer(number, &key)?, "UCA peer device not authorized");
+            serde_json::json!({
+                "uca_number": number,
+                "authorized": true,
+                "device_sha256": format!("{:x}", Sha256::digest(&key)),
+            })
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("UCA peer checks require installed chain verification");
     } else if action == "check-uca-network-device" {
         ensure!(args.len() == 5,
             "usage: novovm-native-client <installed-profile.json> check-uca-network-device <profile-sha256> <uca-identity> <raw-transport-public-key>");
