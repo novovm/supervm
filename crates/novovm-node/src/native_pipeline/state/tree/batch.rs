@@ -63,11 +63,11 @@ impl Planner<'_> {
         // branch. Sorting/new siblings must not hide a missing or corrupt root.
         // Cache hits do not replace the validation of this particular edge.
         let node = self.load(&current)?;
-        node.validate_path(&first.key, minimum_bit)?;
-        node.validate_path(&last.key, minimum_bit)?;
+        let mut common = node.validate_path(&first.key, minimum_bit)?;
+        if puts.len() > 1 {
+            common = common.min(node.validate_path(&last.key, minimum_bit)?);
+        }
         let representative = node.representative();
-        let common = common_prefix(&representative, &first.key)
-            .min(common_prefix(&representative, &last.key));
         let node_bit = match &node {
             Node::Leaf { .. } => 256,
             Node::Branch { bit, .. } => *bit,

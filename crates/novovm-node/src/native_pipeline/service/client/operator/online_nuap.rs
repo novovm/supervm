@@ -24,45 +24,50 @@ struct LocalRows<'a> {
 impl LocalRows<'_> {
     fn reconstruct(
         &self,
-        chunk: &native_query::ArchiveChunk,
+        prefix: &[u8],
+        total: usize,
+        digest: [u8; 32],
         count: usize,
         context: crate::native_pipeline::execution::plan::BatchContext,
         limits: DecodeLimits,
     ) -> Option<Vec<u8>> {
         use crate::native_pipeline::consensus::transport;
-        // Only try this on a partial first reply. The selector, offset
-        // and reply were checked by the authenticated native client.
-        let total = chunk.total_bytes as usize;
-        if total <= chunk.data.len()
-            || total
-                > limits
-                    .message_bytes
-                    .min(native_query::MAX_ARCHIVE_PROOF_BYTES)
-        {
-            return None;
-        }
-        // A length-prefixed NUAP row in the first slice is a cheap hint.
-        // Any mismatch (even an unrelated NUAP prefix) falls back to the
-        // original ordered download. No wire offsets are assumed.
-        let start = chunk.data.windows(4).position(|w| w == b"NUAP")?;
-        let len = u32::from_be_bytes(
-            chunk
-                .data
-                .get(start.checked_sub(4)?..start)?
-                .try_into()
-                .ok()?,
-        ) as usize;
-        let first = chunk.data.get(start..start.checked_add(len)?)?;
-        let key: [u8; 32] = Sha256::digest(first).into();
-        let index = *self.by_hash.get(&key)?;
+        // Download has validated the consecutive slices, size and stable
+        // digest. Use every complete row, including rows spanning slices.
+        // A partial final row is covered by the full prefix comparison.
+        let start = prefix.windows(4).position(|w| w == b"NUAP")?;
+        let mut cursor = start.checked_sub(4)?;
+        let mut seen = BTreeSet::new();
+        let mut last = None;
         let mut raw_transactions = Vec::with_capacity(count);
         let budget = native_asset_plan_budget();
         let mut left = budget.body_bytes;
+        while let Some(size) = prefix.get(cursor..cursor.checked_add(4)?) {
+            let len = u32::from_be_bytes(size.try_into().ok()?) as usize;
+            if len == 0 || len > left.min(budget.transaction_bytes) || seen.len() == count {
+                return None;
+            }
+            cursor += 4;
+            let Some(raw) = prefix.get(cursor..cursor.checked_add(len)?) else {
+                break;
+            };
+            let key: [u8; 32] = Sha256::digest(raw).into();
+            let index = *self.by_hash.get(&key)?;
+            if !self.remaining.contains(&index) || !seen.insert(index) {
+                return None;
+            }
+            last = Some(index);
+            raw_transactions.push(raw.to_vec());
+            left -= len;
+            cursor += len;
+        }
+        let index = last?;
         for &i in self
             .remaining
             .range(index..)
             .chain(self.remaining.range(..index))
-            .take(count)
+            .filter(|&i| !seen.contains(i))
+            .take(count - seen.len())
         {
             let raw = read_bounded(&self.paths[i], left.min(budget.transaction_bytes)).ok()?;
             left -= raw.len();
@@ -76,11 +81,11 @@ impl LocalRows<'_> {
             limits,
         )
         .ok()?;
-        if bytes.len() != total || !bytes.starts_with(&chunk.data) {
+        if bytes.len() != total || !bytes.starts_with(prefix) {
             return None;
         }
         let observed: [u8; 32] = Sha256::digest(&bytes).into();
-        (observed == chunk.digest).then_some(bytes)
+        (observed == digest).then_some(bytes)
     }
 }
 
@@ -231,21 +236,35 @@ fn run(
             use crate::native_pipeline::consensus::transport;
             let limits = crate::native_pipeline::service::native_decode_limits(1, true);
             let mut body = Download::body(height, limits.message_bytes);
+            // Bound speculative work to the first slice and one retry with
+            // its successor. Never restart the download on a failed guess.
+            let mut prefix = Vec::new();
             let wire = loop {
                 ensure!(Instant::now() < deadline, "body verification deadline");
                 let reply = authority::query_reply(&mut client, body.selector()?, deadline)?;
                 let busy = matches!(&reply, Answer::Error(native_query::QueryError::Busy));
-                if let Answer::FinalizedBody(chunk) = &reply {
+                let hint = if let Answer::FinalizedBody(chunk) = &reply {
                     chunks += 1;
-                    if body.offset() == 0 {
-                        if let Some(bytes) = expected.reconstruct(chunk, count, context, limits) {
-                            reconstructed = true;
-                            break bytes;
-                        }
+                    let total = chunk.total_bytes as usize;
+                    if chunks <= 2 && body.offset() + chunk.data.len() < total {
+                        prefix.extend_from_slice(&chunk.data);
+                        Some((total, chunk.digest))
+                    } else {
+                        None
                     }
-                }
+                } else {
+                    None
+                };
                 if let Some(bytes) = body.accept(reply)? {
                     break bytes;
+                }
+                if let Some((total, digest)) = hint {
+                    if let Some(bytes) =
+                        expected.reconstruct(&prefix, total, digest, count, context, limits)
+                    {
+                        reconstructed = true;
+                        break bytes;
+                    }
                 }
                 if busy {
                     std::thread::sleep(Duration::from_millis(1));

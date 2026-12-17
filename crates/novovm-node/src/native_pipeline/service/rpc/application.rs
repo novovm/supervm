@@ -499,6 +499,7 @@ impl RpcLifecycle {
                 .keys
                 .min(ASSET_PLAN_ACCESS_KEYS)
                 .min(crate::native_pipeline::state::tree::MAX_BATCH_READ_KEYS);
+            crate::native_pipeline::profile::application_stage("nuap_window", position.height);
             let hashes = selection_window(&self.order, &self.pending, self.batch_size, key_limit);
             if crate::native_pipeline::profile::asset_enabled() {
                 self.record_selection_gate("nuap_window", Some(position), hashes.len(), None, None);
@@ -592,6 +593,7 @@ impl RpcLifecycle {
             raw_transactions: self.selected_application_raw(&selection.selected)?,
         });
         if self.node.controller.offer(&message)? {
+            crate::native_pipeline::profile::application_stage("nuap_offered", position.height);
             if crate::native_pipeline::profile::asset_enabled() {
                 self.record_selection_gate(
                     "nuap_offered",

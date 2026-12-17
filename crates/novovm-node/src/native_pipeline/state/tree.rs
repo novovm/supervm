@@ -231,8 +231,10 @@ fn bit_at(key: &NodeHash, bit: u16) -> bool {
 
 fn prefix_of(key: &NodeHash, length: u16) -> NodeHash {
     let mut result = *key;
-    for bit in length..256 {
-        result[usize::from(bit / 8)] &= !(0x80 >> (bit % 8));
+    if let Some((first, rest)) = result[usize::from(length.min(256) / 8)..].split_first_mut() {
+        // Prefix bits are MSB-first. At a byte boundary the entire suffix is zero.
+        *first &= !(u8::MAX >> (length % 8));
+        rest.fill(0);
     }
     result
 }
@@ -316,13 +318,12 @@ impl Node {
         }
     }
 
-    fn validate_path(&self, key: &NodeHash, minimum_bit: u16) -> Result<()> {
-        if common_prefix(&self.representative(), key) < minimum_bit
-            || matches!(self, Self::Branch { bit, .. } if *bit < minimum_bit)
-        {
+    fn validate_path(&self, key: &NodeHash, minimum_bit: u16) -> Result<u16> {
+        let common = common_prefix(&self.representative(), key);
+        if common < minimum_bit || matches!(self, Self::Branch { bit, .. } if *bit < minimum_bit) {
             bail!("state node violates its authenticated parent path");
         }
-        Ok(())
+        Ok(common)
     }
 }
 
@@ -380,7 +381,7 @@ impl<'a> Planner<'a> {
         }
         let bytes = node.encode();
         let hash = digest_node(&bytes);
-        if !self.nodes.contains_key(&hash) && self.nodes.len() >= MAX_STAGED_NODES {
+        if self.nodes.len() >= MAX_STAGED_NODES && !self.nodes.contains_key(&hash) {
             bail!("state update exceeds staged-node budget");
         }
         self.nodes.insert(hash, bytes);
@@ -404,9 +405,7 @@ impl<'a> Planner<'a> {
             };
         }
         let node = self.load(&current)?;
-        node.validate_path(&key, minimum_bit)?;
-        let representative = node.representative();
-        let common = common_prefix(&key, &representative);
+        let common = node.validate_path(&key, minimum_bit)?;
         let node_bit = match &node {
             Node::Leaf { .. } => 256,
             Node::Branch { bit, .. } => *bit,
@@ -872,6 +871,19 @@ pub fn visit_state_leaves(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_mask_matches_bitwise_definition_at_every_depth() {
+        for key in [[0xff; 32], [0xa5; 32], [0x5a; 32]] {
+            let mut expected = key;
+            for length in (0u16..=256).rev() {
+                if length < 256 {
+                    expected[usize::from(length / 8)] &= !(0x80 >> (length % 8));
+                }
+                assert_eq!(prefix_of(&key, length), expected);
+            }
+        }
+    }
 
     #[derive(Default)]
     struct Memory(BTreeMap<NodeHash, Vec<u8>>);

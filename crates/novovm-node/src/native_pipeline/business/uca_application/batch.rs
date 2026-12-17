@@ -66,7 +66,8 @@ impl ApplicationGrantBodyV1 {
         let mut checked = Vec::with_capacity(signed.len());
         let mut raw = Vec::with_capacity(signed.len());
         let mut accesses = Vec::with_capacity(signed.len());
-        let mut declarations = BTreeMap::<Vec<u8>, DeclaredAccess>::new();
+        // Own each key once while merging the per-effect write permissions.
+        let mut declarations = BTreeMap::<Vec<u8>, (bool, bool)>::new();
         let mut grants = BTreeSet::new();
         let mut bytes = 0usize;
         for (signed, fact) in signed.into_iter().zip(facts) {
@@ -81,19 +82,22 @@ impl ApplicationGrantBodyV1 {
             let command = fact.reattach(signed)?;
             let access = ApplicationGrantAccessV1::new(command.intent().selector.clone())?;
             for effect in command.intent().state_effects() {
-                let target = ApplicationGrantAccessV1::new(effect.selector.clone())?;
+                let other;
+                let target = if effect.selector == access.selector {
+                    &access
+                } else {
+                    other = ApplicationGrantAccessV1::new(effect.selector.clone())?;
+                    &other
+                };
                 ensure!(
                     grants.insert(target.selector.grant_id()?),
                     "application batch contains repeated grant selector"
                 );
                 for declaration in target.declarations() {
-                    declarations
-                        .entry(declaration.key.clone())
-                        .and_modify(|existing| {
-                            existing.may_put |= declaration.may_put;
-                            existing.may_delete |= declaration.may_delete;
-                        })
-                        .or_insert_with(|| declaration.clone());
+                    let (may_put, may_delete) =
+                        declarations.entry(declaration.key.clone()).or_default();
+                    *may_put |= declaration.may_put;
+                    *may_delete |= declaration.may_delete;
                 }
             }
             ensure!(
@@ -110,7 +114,14 @@ impl ApplicationGrantBodyV1 {
             checked,
             raw,
             accesses,
-            declarations: declarations.into_values().collect(),
+            declarations: declarations
+                .into_iter()
+                .map(|(key, (may_put, may_delete))| DeclaredAccess {
+                    key,
+                    may_put,
+                    may_delete,
+                })
+                .collect(),
             policy: policy.clone(),
             budget,
         })
@@ -130,12 +141,18 @@ impl ApplicationGrantBodyV1 {
         );
         ensure!(
             uca_registration::supports_device_replacement(&context)
-                || self.checked.iter().all(|checked| !checked.intent().action.is_device_replacement()),
+                || self
+                    .checked
+                    .iter()
+                    .all(|checked| !checked.intent().action.is_device_replacement()),
             "application device replacement is outside its activated business contract"
         );
         ensure!(
             uca_registration::supports_phone_replacement(&context)
-                || self.checked.iter().all(|checked| !checked.intent().action.is_phone_replacement()),
+                || self
+                    .checked
+                    .iter()
+                    .all(|checked| !checked.intent().action.is_phone_replacement()),
             "phone replacement is outside its activated business contract"
         );
         ensure!(
@@ -304,22 +321,35 @@ impl ApplicationGrantInputV1 {
 
     fn finish(self) -> Result<ExecutedApplicationGrantBatchV1> {
         let context = *self.input.plan().context();
+        crate::native_pipeline::profile::application_stage("nuap_callback", context.height);
         let mut changes = Vec::new();
         let mut receipts = Vec::with_capacity(self.checked.len());
         for (access, checked) in self.accesses.iter().zip(&self.checked) {
-            let mut rows = access.checked_transitions(
-                self.input.state_input(), checked, context.parent_state_root,
-                context.parent_height, context.height, uca_registration::is_profile(&context),
-            )?.into_iter();
-            let (primary, previous_revision, record) = rows.next().context("application effect missing")?;
+            let mut rows = access
+                .checked_transitions(
+                    self.input.state_input(),
+                    checked,
+                    context.parent_state_root,
+                    context.parent_height,
+                    context.height,
+                    uca_registration::is_profile(&context),
+                )?
+                .into_iter();
+            let (primary, previous_revision, record) =
+                rows.next().context("application effect missing")?;
             // Keep the original successor-before-primary update order.
             for (access, _, successor) in rows {
                 changes.extend(record_pages::record_changes(
-                    &access.prefix, &postcard::to_allocvec(&successor)?, GRANT_BYTES,
+                    &access.prefix,
+                    &postcard::to_allocvec(&successor)?,
+                    GRANT_BYTES,
                 )?);
             }
             if uca_registration::supports_phone_recovery(&context) {
-                changes.extend(phone_recovery::stage_replacement(self.input.state_input(), checked.intent())?);
+                changes.extend(phone_recovery::stage_replacement(
+                    self.input.state_input(),
+                    checked.intent(),
+                )?);
             }
             let receipt = ApplicationGrantReceiptV1 {
                 command_id: application_command_id(checked.intent())?,
@@ -344,7 +374,9 @@ impl ApplicationGrantInputV1 {
             .map(ApplicationGrantReceiptV1::encode)
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let receipt_batch_commitment = ordered_receipt_commitment(context.receipt_codec, &encoded);
+        crate::native_pipeline::profile::application_stage("nuap_tree_begin", context.height);
         let effects = self.input.stage(&changes)?;
+        crate::native_pipeline::profile::application_stage("nuap_tree_done", context.height);
         let statement_commitment = executed_statement_commitment(
             effects.plan_commitment(),
             effects.update().root(),

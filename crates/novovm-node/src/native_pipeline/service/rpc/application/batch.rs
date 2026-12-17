@@ -18,7 +18,9 @@ fn union_limit(budget: CaptureBudget) -> usize {
 fn extend_keys(keys: &mut BTreeSet<Vec<u8>>, row: BTreeSet<Vec<u8>>, limit: usize) -> bool {
     // Always let the original capture validate one row under the actual
     // budget, including small profiles where the conservative bound is zero.
-    if !keys.is_empty() && row.difference(keys).count() > limit.saturating_sub(keys.len()) {
+    // Only inspect overlap when distinct keys could overflow the budget.
+    let remaining = limit.saturating_sub(keys.len());
+    if !keys.is_empty() && row.len() > remaining && row.difference(keys).nth(remaining).is_some() {
         return false;
     }
     keys.extend(row);
@@ -281,6 +283,15 @@ mod tests {
             3
         ));
         assert_eq!(keys.len(), 3);
+        assert!(extend_keys(
+            &mut keys,
+            BTreeSet::from([vec![4], vec![5]]),
+            5
+        ));
+        assert_eq!(keys.len(), 5);
+        assert!(extend_keys(&mut keys, BTreeSet::from([vec![5]]), 5));
+        assert!(!extend_keys(&mut keys, BTreeSet::from([vec![6]]), 5));
+        assert_eq!(keys.len(), 5);
     }
 
     struct Empty;

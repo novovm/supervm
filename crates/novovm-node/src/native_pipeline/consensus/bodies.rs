@@ -523,6 +523,10 @@ impl CandidateBodies {
                 .context("body request lost on backpressure")?;
             match pipeline.try_submit_owned(owned) {
                 Ok(Submission::Accepted(ticket)) => {
+                    crate::native_pipeline::profile::application_stage(
+                        "body_submitted",
+                        body.context.height,
+                    );
                     body.work = Work::Running(ticket);
                     running += 1;
                 }

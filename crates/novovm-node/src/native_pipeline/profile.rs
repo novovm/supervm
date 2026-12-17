@@ -218,6 +218,27 @@ fn critical_enabled() -> bool {
     })
 }
 
+pub(crate) fn application_stage(event: &'static str, height: u64) {
+    if !critical_enabled() {
+        return;
+    }
+    let started = CRITICAL_START.get_or_init(Instant::now);
+    if let Ok(mut buffer) = CRITICAL.lock() {
+        buffer.push(CriticalRecord {
+            seq: 0,
+            elapsed_ns: started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+            wall_unix_us: wall_unix_us(),
+            event,
+            height,
+            round: None,
+            value: None,
+            body: None,
+            duration_ns: None,
+            fragment: None,
+        });
+    }
+}
+
 pub(crate) fn critical_event(
     event: CriticalEvent,
     height: u64,
@@ -580,7 +601,8 @@ pub(crate) fn report_snapshot() -> impl serde::Serialize + Send {
     };
     let delivery_contended = DELIVERY_CONTENDED.load(Ordering::Relaxed);
     // Keep vote events and phase counters independent of large work snapshots.
-    let control_enabled = enabled && critical_enabled
+    let control_enabled = enabled
+        && critical_enabled
         && std::env::var("NOVOVM_PROFILE_CONTROL_WORK").as_deref() != Ok("0");
     let control = if control_enabled {
         CONTROL.try_lock().ok().map(|v| v.clone())

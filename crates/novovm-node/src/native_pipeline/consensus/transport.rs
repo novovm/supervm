@@ -195,15 +195,30 @@ pub fn body_id(
     limits: DecodeLimits,
 ) -> Result<Hash> {
     limits.validate()?;
-    let mut bytes = Vec::new();
-    append_body(&mut bytes, context, raw_transactions, limits)?;
-    Ok(raw_body_hash(&bytes))
+    // Hash the same canonical envelope without copying the entire block.
+    let len = checked_payload_len(context, raw_transactions, limits)?;
+    let mut header = Vec::with_capacity(CONTEXT_BYTES + 4);
+    append_context(&mut header, context);
+    header.extend_from_slice(&u32::try_from(raw_transactions.len())?.to_be_bytes());
+    let mut digest = raw_body_hasher(len);
+    digest.update(header);
+    for row in raw_transactions {
+        digest.update(u32::try_from(row.len())?.to_be_bytes());
+        digest.update(row);
+    }
+    Ok(digest.finalize().into())
 }
 
-fn raw_body_hash(payload: &[u8]) -> Hash {
+fn raw_body_hasher(len: usize) -> Sha256 {
     let mut digest = Sha256::new();
     digest.update(b"novovm-round-bft-transport/v1/body\0");
-    digest.update((payload.len() as u64).to_be_bytes());
+    digest.update((len as u64).to_be_bytes());
+    digest
+}
+
+#[cfg(feature = "iroh-transport")]
+fn raw_body_hash(payload: &[u8]) -> Hash {
+    let mut digest = raw_body_hasher(payload.len());
     digest.update(payload);
     digest.finalize().into()
 }
@@ -574,12 +589,11 @@ fn body_row_fits(row: &[u8], context: &BatchContext, limits: DecodeLimits) -> bo
     }
 }
 
-fn append_body(
-    out: &mut Vec<u8>,
+fn checked_payload_len(
     context: &BatchContext,
     raw: &[Vec<u8>],
     limits: DecodeLimits,
-) -> Result<()> {
+) -> Result<usize> {
     ensure!(
         !raw.is_empty() && raw.len() <= limits.transactions,
         "transaction count exceeds budget or empty"
@@ -602,6 +616,16 @@ fn append_body(
         size <= limits.message_bytes,
         "body envelope exceeds message budget"
     );
+    Ok(size - PREFIX_BYTES)
+}
+
+fn append_body(
+    out: &mut Vec<u8>,
+    context: &BatchContext,
+    raw: &[Vec<u8>],
+    limits: DecodeLimits,
+) -> Result<()> {
+    out.reserve(checked_payload_len(context, raw, limits)?);
     append_context(out, context);
     out.extend_from_slice(&u32::try_from(raw.len())?.to_be_bytes());
     for tx in raw {
