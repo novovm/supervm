@@ -117,10 +117,10 @@ fn nuap_reference_is_bounded_ordered_and_never_an_executable_body() -> Result<()
     let bytes = encode(&hint, f.limits)?;
     assert_eq!(bytes[10], 25);
     assert_eq!(message_lane(&bytes)?, 1);
-    assert_eq!(decode(&bytes, f.limits)?, hint);
+    assert_eq!(super::super::decode(&bytes, f.limits)?, hint);
     assert!(candidate_request(&hint, &f.policy).is_err());
     assert!(candidate_body_id(&hint, f.limits).is_err());
-    assert!(decode(&bytes[..bytes.len() - 1], f.limits).is_err());
+    assert!(super::super::decode(&bytes[..bytes.len() - 1], f.limits).is_err());
     let mut wrong = hint.clone();
     if let Message::ApplicationBodyReference { context, .. } = &mut wrong {
         *context = f.context;
@@ -129,7 +129,7 @@ fn nuap_reference_is_bounded_ordered_and_never_an_executable_body() -> Result<()
     let mut limits = f.limits;
     limits.transactions = 1;
     assert!(encode(&hint, limits).is_err());
-    assert!(decode(&bytes, limits).is_err());
+    assert!(super::super::decode(&bytes, limits).is_err());
     Ok(())
 }
 
