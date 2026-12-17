@@ -16,6 +16,7 @@ use zeroize::Zeroize;
 pub mod classic_privacy;
 #[cfg(feature="genesis-pair-qualification")]
 pub mod genesis_pair;
+mod public_product;
 mod portable_receipt;
 pub mod resident;
 

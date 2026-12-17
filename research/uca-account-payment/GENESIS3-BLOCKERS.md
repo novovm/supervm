@@ -367,3 +367,9 @@ Checkpoint profile supersedes phone-side per-income merging as a candidate.
 See delivery/CHECKPOINT.md. BLOCKED on general amount and debit restoration,
 private routing beyond the public cohort, trusted consensus pin, UCA signing,
 native concurrent commit and sub-second device proving. No payment activation.
+
+Income operator AOEM bf5eccdc and NVICPF01 pending integration. NO-GO.
+The amount decoder passed selected full-width values. Hidden routing, proof
+of the same authorized amount and recovery, current certified checkpoint
+on a live validator set and atomic durable payment execution are missing.
+The old three-slot proof cannot authenticate this profile. See delivery/INCOME.md.

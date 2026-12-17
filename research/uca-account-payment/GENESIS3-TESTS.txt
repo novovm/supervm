@@ -1351,3 +1351,9 @@ cargo test --locked --offline -p novovm-node --lib --features iroh-transport,gen
 fixture -> one merchant proof 2239665 us, zero phone merges. Three-payment
 cycle repeated on phone. Separate Windows cold public replay and stale serial
 checks passed. No production admission or finality.
+
+2026-12-17 delivery/INCOME.md: Windows operator + native staged witness,
+PKL110 offline test-only decryption 7/7, 150455-150570 us. 100000 public
+residues 173565 us, native staged load 2451 ms with 35 planner calls,
+late replay rejected. No signed payments, finalized checkpoint, or phone
+payment proof claimed. AOEM bf5eccdc no-default-features and node checked.

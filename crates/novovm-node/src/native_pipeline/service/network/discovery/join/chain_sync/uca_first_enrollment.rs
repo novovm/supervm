@@ -32,6 +32,8 @@ use novovm_protocol::{
     uca_spend::{spend_key_ref_v1, MLDSA65_PUBLIC_KEY_BYTES},
 };
 
+#[path = "income_proof.rs"]
+mod income_proof;
 const MAGIC: &[u8; 8] = b"NVUCAE01";
 const IDENTITY_V2_MAGIC: &[u8; 8] = b"NVUCAE02";
 const RECEIVING_MAGIC: &[u8; 8] = b"NVUCAR03";

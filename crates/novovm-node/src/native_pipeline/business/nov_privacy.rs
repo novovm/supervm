@@ -20,6 +20,7 @@ use novovm_exec::AoemExecFacade;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod income_checkpoint;
 pub mod note_state;
 mod sealed_fee;
 pub use sealed_fee::{
@@ -1008,5 +1009,21 @@ mod tests {
             matches!(SpendPlan::new(context(), vec![unordered], plan_budget()),
             Err(error) if error.to_string().contains("must strictly increase"))
         );
+    }
+}
+
+impl income_checkpoint::Route<'_> {
+    pub(crate) fn aoem_changes(
+        &self,
+        input: &crate::native_pipeline::state::frontier::OwnedStateInput,
+        parent: NodeHash,
+        serials: &[NodeHash],
+        credits: &[u8],
+        sequence: u64,
+        aoem: &aoem_bindings::AoemSharedHandle,
+    ) -> Result<Vec<StateChange>> {
+        self.changes(input, parent, serials, credits, |n, rows| {
+            aoem.public_product_n2(sequence, n, rows)
+        })
     }
 }
