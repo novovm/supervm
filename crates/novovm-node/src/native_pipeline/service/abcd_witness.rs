@@ -97,10 +97,11 @@ pub fn verify(
             if h == height && std::env::var_os("NOVOVM_ABCD_GRANT_V7").is_some() {
                 differential = Some(predicates::compare(
                     &runtime,
-                    header.execution_context(),
+                    &pipeline,
+                    &config.genesis,
+                    &header,
                     rows,
                     receipts,
-                    header.point().receipt_batch_commitment,
                 )?);
             }
             if h >= height {

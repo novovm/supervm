@@ -280,6 +280,79 @@ impl ApplicationGrantInputV1 {
         self.input.plan()
     }
 
+    #[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
+    pub(crate) fn witness_inputs(&self) -> Result<Vec<(&CheckedApplicationGrantV1, u64)>> {
+        let ctx = self.plan().context();
+        ensure!(
+            self.checked.len() == self.accesses.len(),
+            "wrong access count"
+        );
+        self.checked
+            .iter()
+            .zip(&self.accesses)
+            .map(|(command, access)| {
+                let intent = command.intent();
+                ensure!(
+                    matches!(intent.action, ApplicationGrantActionV1::Authorize { .. })
+                        && intent.selector == access.selector,
+                    "authorization only"
+                );
+                let state = access.read_under_rules(
+                    self.input.state_input(),
+                    ctx.parent_state_root,
+                    ctx.parent_height,
+                    uca_registration::is_profile(ctx),
+                )?;
+                let identity = state.current_identity(ctx.parent_state_root)?;
+                ensure!(
+                    identity.height == ctx.parent_height
+                        && identity.primary_key_ref == intent.issuer_key_ref
+                        && intent.issuer_key_ref != intent.selector.device,
+                    "issuer mismatch"
+                );
+                Ok((command, state.revision()))
+            })
+            .collect()
+    }
+
+    /// Encode only the verified authorization outputs for the detached tree.
+    #[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
+    pub(crate) fn witness_root(
+        &self,
+        runtime: &novovm_exec::AoemExecFacade,
+        records: &[ApplicationGrantReceiptV1],
+    ) -> Result<(NodeHash, usize)> {
+        ensure!(
+            records.len() == self.accesses.len(),
+            "incorrect output count"
+        );
+        let mut changes = Vec::new();
+        for (access, row) in self.accesses.iter().zip(records) {
+            ensure!(
+                row.grant_id == access.selector.grant_id()? && !row.revoked,
+                "incorrect grant binding"
+            );
+            let record = GrantRecordV1 {
+                grant_id: row.grant_id,
+                issuer_key_ref: row.issuer_key_ref,
+                revision: row.revision,
+                revoked: row.revoked,
+                not_before_height: row.not_before_height,
+                expires_at_height: row.expires_at_height,
+            };
+            changes.extend(record_pages::record_changes(
+                &access.prefix,
+                &postcard::to_allocvec(&record)?,
+                GRANT_BYTES,
+            )?);
+        }
+        let tree = self
+            .input
+            .state_input()
+            .stage_on_runtime(&changes, runtime)?;
+        Ok((tree.root(), tree.nodes().len()))
+    }
+
     /// Execute inside the original AOEM callback owner, not the control loop.
     /// A rejected row returns no executed capability and stages no partial effects.
     pub fn execute(

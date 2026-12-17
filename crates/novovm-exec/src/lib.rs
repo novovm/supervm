@@ -2064,6 +2064,11 @@ impl AoemCapabilityContract {
 }
 
 impl AoemExecFacade {
+    /// Hash canonical protocol bytes on this exact loaded library, with no fallback.
+    pub fn sha256_v1(&self, data: &[u8]) -> anyhow::Result<[u8; 32]> {
+        self.dynlib.sha256_v1(data)
+    }
+
     /// Extract bounded locations from the canonical wallet bytes for parent capture.
     pub fn inspect_classic_spend_locations(
         &self,

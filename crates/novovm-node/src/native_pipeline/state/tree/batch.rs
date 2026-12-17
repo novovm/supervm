@@ -14,7 +14,15 @@ pub(super) struct Put<'a> {
 /// Only a supplied run of distinct digests may use shared construction. Deletes
 /// and duplicate digests are returned to the ordered dispatcher, including any
 /// intermediate resource use. Values remain borrowed from the bounded batch.
+#[cfg(test)]
 pub(super) fn unique_puts(changes: &[StateChange]) -> Result<Option<Vec<Put<'_>>>> {
+    unique_puts_with(changes, digest_key)
+}
+
+pub(super) fn unique_puts_with(
+    changes: &[StateChange],
+    digest: impl Fn(&[u8]) -> Result<NodeHash>,
+) -> Result<Option<Vec<Put<'_>>>> {
     if changes
         .iter()
         .any(|change| matches!(change, StateChange::Delete { .. }))
@@ -30,7 +38,7 @@ pub(super) fn unique_puts(changes: &[StateChange]) -> Result<Option<Vec<Put<'_>>
             bail!("state leaf value exceeds 256 bytes");
         }
         puts.push(Put {
-            key: digest_key(key)?,
+            key: digest(key)?,
             value,
         });
     }

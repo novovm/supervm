@@ -158,7 +158,7 @@ impl RewardLeaves {
         let mut seen = [false; 2];
         for change in changes {
             let (key, value) = match change {
-                StateChange::Put { key, value } => (key,value),
+                StateChange::Put { key, value } => (key, value),
                 StateChange::Delete { key } => {
                     if novovm_protocol::private_nov::is_private_nov_state_key(key) {
                         bail!("reward issuance cannot delete private NOV state");
@@ -623,14 +623,21 @@ fn framed(digest: &mut Sha256, bytes: &[u8]) -> Result<()> {
 
 pub(crate) fn ordered_receipt_commitment(codec: NodeHash, receipts: &[Vec<u8>]) -> NodeHash {
     let mut digest = Sha256::new();
-    digest.update(b"novovm/replacement/nov-receipt-batch/v1\0");
-    digest.update(codec);
-    digest.update((receipts.len() as u64).to_be_bytes());
-    for receipt in receipts {
-        digest.update((receipt.len() as u64).to_be_bytes());
-        digest.update(receipt);
-    }
+    encode_ordered_receipts(codec, receipts, |piece| digest.update(piece));
     digest.finalize().into()
+}
+pub(crate) fn encode_ordered_receipts(
+    codec: NodeHash,
+    receipts: &[Vec<u8>],
+    mut emit: impl FnMut(&[u8]),
+) {
+    emit(b"novovm/replacement/nov-receipt-batch/v1\0");
+    emit(&codec);
+    emit(&(receipts.len() as u64).to_be_bytes());
+    for receipt in receipts {
+        emit(&(receipt.len() as u64).to_be_bytes());
+        emit(receipt);
+    }
 }
 
 pub(crate) fn executed_statement_commitment(

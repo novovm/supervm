@@ -328,6 +328,8 @@ impl Node {
 }
 
 struct Planner<'a> {
+    #[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
+    runtime: Option<&'a novovm_exec::AoemExecFacade>,
     reader: &'a dyn StateNodeReader,
     nodes: BTreeMap<NodeHash, Vec<u8>>,
     cache: BTreeMap<NodeHash, Node>,
@@ -342,6 +344,8 @@ impl<'a> Planner<'a> {
     fn new(reader: &'a dyn StateNodeReader) -> Self {
         Self {
             reader,
+            #[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
+            runtime: None,
             nodes: BTreeMap::new(),
             cache: BTreeMap::new(),
             loaded_nodes: 0,
@@ -374,13 +378,38 @@ impl<'a> Planner<'a> {
         Ok(node)
     }
 
+    fn key_digest(&self, key: &[u8]) -> Result<NodeHash> {
+        #[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
+        if let Some(runtime) = self.runtime {
+            if key.is_empty() || key.len() > MAX_KEY_BYTES {
+                bail!("invalid state key length");
+            }
+            return runtime.sha256_v1(
+                &[
+                    b"novovm-state-patricia-v1:key\0".as_slice(),
+                    &(key.len() as u64).to_be_bytes(),
+                    key,
+                ]
+                .concat(),
+            );
+        }
+        digest_key(key)
+    }
+    fn node_digest(&self, bytes: &[u8]) -> Result<NodeHash> {
+        #[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
+        if let Some(runtime) = self.runtime {
+            return runtime
+                .sha256_v1(&[b"novovm-state-patricia-v1:node\0".as_slice(), bytes].concat());
+        }
+        Ok(digest_node(bytes))
+    }
     fn stage(&mut self, node: Node) -> Result<NodeHash> {
         #[cfg(test)]
         {
             self.staged_calls += 1;
         }
         let bytes = node.encode();
-        let hash = digest_node(&bytes);
+        let hash = self.node_digest(&bytes)?;
         if self.nodes.len() >= MAX_STAGED_NODES && !self.nodes.contains_key(&hash) {
             bail!("state update exceeds staged-node budget");
         }
@@ -520,10 +549,29 @@ pub fn stage_state_update(
     parent_root: NodeHash,
     changes: &[StateChange],
 ) -> Result<StagedStateUpdate> {
+    stage_planned(Planner::new(reader), parent_root, changes)
+}
+
+#[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
+pub(super) fn stage_on_runtime(
+    reader: &dyn StateNodeReader,
+    parent_root: NodeHash,
+    changes: &[StateChange],
+    runtime: &novovm_exec::AoemExecFacade,
+) -> Result<StagedStateUpdate> {
+    let mut planner = Planner::new(reader);
+    planner.runtime = Some(runtime);
+    stage_planned(planner, parent_root, changes)
+}
+
+fn stage_planned(
+    mut planner: Planner<'_>,
+    parent_root: NodeHash,
+    changes: &[StateChange],
+) -> Result<StagedStateUpdate> {
     if changes.len() > MAX_BATCH_CHANGES {
         bail!("too many state changes");
     }
-    let mut planner = Planner::new(reader);
     let mut root = parent_root;
     let mut remaining = changes;
     let mut final_put_tree = false;
@@ -536,12 +584,12 @@ pub fn stage_state_update(
             let StateChange::Delete { key } = &remaining[0] else {
                 unreachable!("a non-put change is a delete");
             };
-            root = planner.change(root, digest_key(key)?, None, 0)?;
+            root = planner.change(root, planner.key_digest(key)?, None, 0)?;
             remaining = &remaining[1..];
             continue;
         }
         let (run, rest) = remaining.split_at(run_len);
-        if let Some(puts) = batch::unique_puts(run)? {
+        if let Some(puts) = batch::unique_puts_with(run, |key| planner.key_digest(key))? {
             // One distinct-put run builds each changed subtree only once from
             // its final children. Every staged node is reachable by construction;
             // there are no intermediate versions to prune. Ordered duplicates,
@@ -563,7 +611,7 @@ pub fn stage_state_update(
                     }
                     StateChange::Delete { key } => (key.as_slice(), None),
                 };
-                root = planner.change(root, digest_key(key)?, value, 0)?;
+                root = planner.change(root, planner.key_digest(key)?, value, 0)?;
             }
         }
         remaining = rest;

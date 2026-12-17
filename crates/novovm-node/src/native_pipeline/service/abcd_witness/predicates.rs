@@ -1,18 +1,20 @@
 //! Compare just the numerical fragment against certified authorization receipts.
-//! A receipt witnesses the old revision. It cannot replace a parent-state proof.
+//! Only the authenticated parent supplies state inputs. Compare archived outputs last.
 use super::*;
 use crate::native_pipeline::{
     business::nov_transfer_batch::checked_integer_asset::grant_predicates,
-    execution::plan::{ordered_receipt_commitment, BatchContext},
+    business::uca_application::ApplicationGrantBodyV1, execution::plan::encode_ordered_receipts,
+    state::frontier::CaptureStep,
 };
 use novovm_exec::resident::{AoemInteger1024V1, AoemIntegerOutcomeKindV1};
 
 pub(super) fn compare(
     runtime: &novovm_exec::AoemExecFacade,
-    ctx: &BatchContext,
+    pipeline: &CandidatePipeline,
+    genesis: &config::GenesisConfig,
+    header: &finalized_header::VerifiedHeader,
     rows: &[Vec<u8>],
     archived: &[Vec<u8>],
-    commitment: [u8; 32],
 ) -> Result<serde_json::Value> {
     ensure!(
         !rows.is_empty() && rows.len() == archived.len(),
@@ -30,11 +32,52 @@ pub(super) fn compare(
         .collect::<Result<Vec<_>>>()?;
     let signature_us = start.elapsed().as_micros();
     ensure!(checked.len() == rows.len(), "signature count mismatch");
+    let ctx = header.execution_context();
+    let plan = ApplicationGrantBodyV1::prepare_verified(
+        checked,
+        &genesis.policy,
+        native_asset_plan_budget(),
+    )?
+    .bind(*ctx)?;
+    header.bind_execution_plan(plan.plan())?;
+    let mut capture = plan.begin_capture(pipeline.capture_budget())?;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let start = Instant::now();
+    loop {
+        ensure!(Instant::now() < deadline, "parent capture timeout");
+        match capture.advance(rows.len())? {
+            CaptureStep::More => continue,
+            CaptureStep::Complete => break,
+            CaptureStep::NeedRead => {
+                let mut ticket = loop {
+                    ensure!(Instant::now() < deadline, "parent read queue timeout");
+                    let keys = capture
+                        .next_request()?
+                        .context("missing frontier request")?;
+                    if let Some(ticket) = pipeline.try_read_state_nodes(keys)? {
+                        break ticket;
+                    }
+                    std::thread::yield_now();
+                };
+                loop {
+                    ensure!(Instant::now() < deadline, "parent read timeout");
+                    if let Some(nodes) = ticket.try_take()? {
+                        capture.accept(nodes)?;
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+    let input = capture.finish()?;
+    let observations = input.witness_inputs()?;
+    let parent_us = start.elapsed().as_micros();
     let mut order = Sha256::new();
     let mut ids = std::collections::BTreeSet::new();
     let mut inputs = Vec::with_capacity(rows.len());
     let mut projected = Vec::with_capacity(rows.len());
-    for (i, grant) in checked.iter().enumerate() {
+    for (i, (grant, previous_revision)) in observations.into_iter().enumerate() {
         ensure!(
             grant.canonical_bytes()? == rows[i],
             "canonical input mismatch at {i}"
@@ -55,7 +98,7 @@ pub(super) fn compare(
                 && ids.insert(command_id),
             "wrong domain or duplicate at {i}"
         );
-        let previous_revision = ApplicationGrantReceiptV1::decode(&archived[i])?.previous_revision;
+
         inputs.push(
             [
                 intent.expected_revision,
@@ -144,16 +187,30 @@ pub(super) fn compare(
         };
         projected[i].revision = u64::try_from(*next)?;
         let bytes = projected[i].encode()?;
-        ensure!(bytes == archived[i], "receipt mismatch at {i}");
+
         encoded.push(bytes);
     }
+    let start = Instant::now();
+    let (root, nodes) = input.witness_root(runtime, &projected)?;
+    let tree_us = start.elapsed().as_micros();
+    let mut wire = Vec::new();
+    encode_ordered_receipts(ctx.receipt_codec, &encoded, |part| {
+        wire.extend_from_slice(part)
+    });
+    let commitment = runtime.sha256_v1(&wire)?;
     ensure!(
-        ordered_receipt_commitment(ctx.receipt_codec, &encoded) == commitment,
+        root == header.point().state_root,
+        "derived state root mismatch"
+    );
+    ensure!(
+        commitment == header.point().receipt_batch_commitment,
         "receipt commitment mismatch"
     );
+    ensure!(encoded == archived, "archived receipt bytes differ");
     Ok(
         serde_json::json!({"rows":rows.len(),"ordered_sha256":format!("{:x}",order.finalize()),
         "program_sha256":format!("{:x}",Sha256::digest(program)),"signature_batch_us":signature_us,
-        "v7_run_us":run_us,"previous_revision_source":"certified_receipt","state_root_recomputed":false}),
+        "v7_run_us":run_us,"previous_revision_source":"authenticated_parent","parent_height":ctx.parent_height,"parent_root":ctx.parent_state_root,
+        "parent_us":parent_us,"tree_us":tree_us,"nodes":nodes,"state_root_recomputed":true,"root":root,"receipt_commitment":commitment}),
     )
 }

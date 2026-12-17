@@ -138,6 +138,21 @@ impl OwnedStateInput {
     /// Callers must persist and independently verify completion later; this
     /// function does not write storage, receipts, finality or an authority head.
     pub fn stage(&self, changes: &[StateChange]) -> Result<StagedStateUpdate> {
+        self.validate_changes(changes)?;
+        stage_state_update(&OwnedNodeReader(self), self.root, changes)
+    }
+
+    #[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
+    pub(crate) fn stage_on_runtime(
+        &self,
+        changes: &[StateChange],
+        runtime: &novovm_exec::AoemExecFacade,
+    ) -> Result<StagedStateUpdate> {
+        self.validate_changes(changes)?;
+        super::tree::stage_on_runtime(&OwnedNodeReader(self), self.root, changes, runtime)
+    }
+
+    fn validate_changes(&self, changes: &[StateChange]) -> Result<()> {
         for change in changes {
             let (key, put) = match change {
                 StateChange::Put { key, .. } => (key, true),
@@ -151,7 +166,7 @@ impl OwnedStateInput {
                 bail!("execution change exceeds declared permission");
             }
         }
-        stage_state_update(&OwnedNodeReader(self), self.root, changes)
+        Ok(())
     }
 }
 
