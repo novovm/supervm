@@ -141,3 +141,35 @@ at 12:33:59.521 with a Blackwell TDR report and WATCHDOG-20261217-1233.dmp.
 No WHEA, 117 or Display 4101 was reported in the surrounding five minutes.
 Hardware, driver and workload causation remain unresolved. No device
 retry, TDR changes, deadline changes or Host substitution were made.
+
+### A Linux result, numerical and receipt differential passed
+
+A built the same 77371be8 Release witness under WSL. The only enumerated
+Vulkan device was llvmpipe. This is software Vulkan correctness evidence,
+not a hardware GPU performance measurement. The original H267 point matched
+in all six fields. The Linux qualification configuration changed only paths.
+The 23 cold-copy files matched individually. One invocation exited 0.
+
+| Check | Result |
+|---|---|
+| Whole witness including archive through H267 | 9.567315 s |
+| H249 R1, state version 62407 | 908 canonical signed authorizations |
+| ML-DSA batch including verifier creation | 16.571 ms |
+| Checked V7 run including wire exchange, excluding resource setup | 19.596 ms |
+| Ordered SHA-256 | matches C b4e93ddc above |
+| Canonical receipts and ordered commitment | 908 matched, commitment matched |
+| Separate predicate boundary probes | 5 matched expected failure columns |
+| Recomputed state root | No |
+
+    Linux AOEM  d73e4a2f1ec42f75e7b2356c10779330b1dc902113d290275042d3bf8a06bc33
+    program     fd511da27d8e202c44bd8509ee28b77ad543a4341be49e7f5528f77d77cb68af
+    block       2cb94539f2512edbe95071dc0754766d41c6452f092ba432c6631053cbe25341
+    state root  8f6c01579a7a8dbcded3f0afe865c9563bf19c58c1f6db777f6a31474e2bd69f
+    receipts    d78d21f560197e7e907ff25bec75b20b16b6ccab564270b67caed63e50ec7d8c
+    decision    5c6a9ed6174f75a77430cfd3febf0d98818426bf6972604c370b03d230e243b4
+    result.json 5c7644b130e50d8011bfb21119a753fe9046e9844d658b8753e6ac626fb81ddd
+
+Evidence on A under A-witness-1797482194150/result.json. The root above
+is the authenticated header field. The numeric graph did not read parent
+grant records or derive a new tree. No end-to-end TPS or recovery gate is
+awarded from this offline comparison.
