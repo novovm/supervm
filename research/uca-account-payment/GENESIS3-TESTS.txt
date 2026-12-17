@@ -1357,3 +1357,9 @@ PKL110 offline test-only decryption 7/7, 150455-150570 us. 100000 public
 residues 173565 us, native staged load 2451 ms with 35 planner calls,
 late replay rejected. No signed payments, finalized checkpoint, or phone
 payment proof claimed. AOEM bf5eccdc no-default-features and node checked.
+
+PKL110 process-cold qualification: delivery/COLD-PAY.md. Fixed-cohort Pay
+generation 10605497 us vs pinned cold 3564557 and 3541899 us through proof.
+Hot prove 2270949 us. Four independent Windows verifies, three negative pack
+cases and Windows replay regression passed. Separate Paillier parallel sender
+168316/151722 us for two encryptions only. No cross-scheme proof.

@@ -347,8 +347,69 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         _ => (),
     }
     let start = Instant::now();
-    let params = Params::<EqAffine>::new(13);
-    let vk = keygen_vk(&params, &Pay::empty()).unwrap();
+    use group::GroupEncoding;
+    const PARAM_BYTES: usize = 4 + (2 * 8192 + 2) * 32;
+    let cached = matches!(mode, "cached" | "warm");
+    let pack = if cached {
+        let mut f = std::fs::File::open(std::env::args().nth(3).unwrap()).unwrap();
+        let mut data = Vec::new();
+        std::io::Read::by_ref(&mut f)
+            .take((PARAM_BYTES + 4096) as u64)
+            .read_to_end(&mut data)
+            .unwrap();
+        if data.len() <= PARAM_BYTES || Sha256::digest(&data)[..] != BUNDLE_SHA256 {
+            eprintln!("invalid pinned public parameters");
+            std::process::exit(2)
+        }
+        data
+    } else {
+        vec![]
+    };
+    let params = if cached {
+        Params::<EqAffine>::read_exact_bytes(&pack[..PARAM_BYTES]).unwrap()
+    } else {
+        Params::<EqAffine>::new(13)
+    };
+    let vk_start = Instant::now();
+    let mut generated = Vec::new();
+    let mut offset = PARAM_BYTES;
+    let vk = if cached || mode == "bundle" {
+        // Only fixed and permutation columns of the empty circuit enter this callback.
+        keygen_vk_with_msm(&params, &Pay::empty(), |scalars, bases| {
+            let mut digest = Sha256::new()
+                .chain_update(b"NOV/Pay/k13/v1")
+                .chain_update((scalars.len() as u64).to_le_bytes());
+            for x in scalars {
+                digest.update(x.to_repr());
+            }
+            let key = digest.finalize();
+            if cached {
+                assert_eq!(key[..], pack[offset..offset + 32]);
+                let raw: [u8; 32] = pack[offset + 32..offset + 64].try_into().unwrap();
+                offset += 64;
+                Ok(EqAffine::from_bytes(&raw).unwrap().into())
+            } else {
+                let result = halo2_proofs::arithmetic::best_multiexp(scalars, bases);
+                generated.extend_from_slice(&key);
+                generated.extend_from_slice(&result.to_affine().to_bytes());
+                Ok(result)
+            }
+        })
+        .unwrap()
+    } else {
+        keygen_vk(&params, &Pay::empty()).unwrap()
+    };
+    if mode == "bundle" {
+        let mut out = Vec::new();
+        params.write(&mut out).unwrap();
+        assert_eq!(out.len(), PARAM_BYTES);
+        out.extend(generated);
+        return out;
+    }
+    if cached {
+        assert_eq!(offset, pack.len());
+    }
+    let pk_start = Instant::now();
     let verify = |vk: &VerifyingKey<EqAffine>, s: &[F], mut data: &[u8]| {
         let mut tx = Blake2bRead::<_, EqAffine, Challenge255<_>>::init(&mut data);
         verify_proof(&params, vk, SingleVerifier::new(&params), &[&[s]], &mut tx).is_ok()
@@ -363,45 +424,78 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         eprintln!("verify_us={}", now.elapsed().as_micros());
         return b"ok".to_vec();
     }
-    assert!(mode == "prove" || mode == "reject");
+    assert!(mode == "prove" || mode == "reject" || cached);
     let pk = keygen_pk(&params, vk, &Pay::empty()).unwrap();
-    let now = Instant::now();
-    let mut a = Pay::read(&b[..987]);
-    if mode == "prove" {
-        // Qualification trust input: pinned by the independent replay, not a finality certificate.
-        assert_eq!(b.len(), 1051);
-        let root = a.path.compute(210, leaf(a.state));
-        let expected = Sha256::new()
-            .chain_update(b"NOV/checkpoint/test/1")
-            .chain_update(a.state[0].to_repr())
-            .chain_update(root.to_repr())
-            .chain_update(&b[352..928])
-            .chain_update(&b[987..1019])
-            .finalize();
-        assert_eq!(&expected[..], &b[1019..]);
-        assert_eq!(a.income, 0);
-        let j = 672 + 64 * a.payer;
-        let mut input = zeroize::Zeroizing::new([0u8; 160]);
-        input[..32].copy_from_slice(&b[928..960]);
-        input[32..96].copy_from_slice(&b[608..672]);
-        input[96..].copy_from_slice(&b[j..j + 64]);
-        a.income = recover(&input[..]);
-        eprintln!("pin_recovery_us={}", now.elapsed().as_micros());
-    }
-    let s = a.public();
-    let mut tx = Blake2bWrite::<_, EqAffine, Challenge255<_>>::init(Vec::new());
-    create_proof(&params, &pk, &[a], &[&[&s]], OsRng, &mut tx).unwrap();
-    let proof = tx.finalize();
+    let ready = Instant::now();
     eprintln!(
-        "prep_ms={} prove_us={} proof_bytes={}",
-        now.duration_since(start).as_millis(),
-        now.elapsed().as_micros(),
-        proof.len()
+        "params_us={} vk_us={} pk_us={} ready_us={}",
+        vk_start.duration_since(start).as_micros(),
+        pk_start.duration_since(vk_start).as_micros(),
+        ready.duration_since(pk_start).as_micros(),
+        ready.duration_since(start).as_micros()
     );
-    let valid = verify(pk.get_vk(), &s, &proof);
-    assert_eq!(valid, mode == "prove");
-    if !valid {
-        return vec![];
+    let mut frames = Vec::new();
+    for iteration in 0..if mode == "warm" { 2 } else { 1 } {
+        let now = Instant::now();
+        let mut a = Pay::read(&b[..987]);
+        if mode == "prove" || cached {
+            // Qualification trust input: pinned by the independent replay, not a finality certificate.
+            assert_eq!(b.len(), 1051);
+            let root = a.path.compute(210, leaf(a.state));
+            let expected = Sha256::new()
+                .chain_update(b"NOV/checkpoint/test/1")
+                .chain_update(a.state[0].to_repr())
+                .chain_update(root.to_repr())
+                .chain_update(&b[352..928])
+                .chain_update(&b[987..1019])
+                .finalize();
+            assert_eq!(&expected[..], &b[1019..]);
+            assert_eq!(a.income, 0);
+            let j = 672 + 64 * a.payer;
+            let mut input = zeroize::Zeroizing::new([0u8; 160]);
+            input[..32].copy_from_slice(&b[928..960]);
+            input[32..96].copy_from_slice(&b[608..672]);
+            input[96..].copy_from_slice(&b[j..j + 64]);
+            a.income = recover(&input[..]);
+            eprintln!("pin_recovery_us={}", now.elapsed().as_micros());
+        }
+        let s = a.public();
+        let mut tx = Blake2bWrite::<_, EqAffine, Challenge255<_>>::init(Vec::new());
+        create_proof(&params, &pk, &[a], &[&[&s]], OsRng, &mut tx).unwrap();
+        let proof = tx.finalize();
+        eprintln!(
+            "prep_ms={} prove_us={} proof_bytes={}",
+            if iteration == 0 {
+                ready.duration_since(start).as_millis()
+            } else {
+                0
+            },
+            now.elapsed().as_micros(),
+            proof.len()
+        );
+        let elapsed = now.elapsed();
+        let check = Instant::now();
+        let valid = verify(pk.get_vk(), &s, &proof);
+        eprintln!(
+            "iteration={} self_verify_us={} setup_plus_prove_us={}",
+            iteration,
+            check.elapsed().as_micros(),
+            if iteration == 0 {
+                (now.duration_since(start) + elapsed).as_micros()
+            } else {
+                elapsed.as_micros()
+            }
+        );
+        assert_eq!(valid, mode != "reject");
+        if !valid {
+            return vec![];
+        }
+        frames.extend(bytes(&s));
+        frames.extend(proof);
     }
-    [bytes(&s), proof].concat()
+    frames
 }
+const BUNDLE_SHA256: [u8; 32] = [
+    128, 176, 44, 69, 187, 105, 108, 156, 54, 51, 229, 77, 41, 245, 146, 168, 247, 34, 109, 25,
+    112, 90, 162, 195, 108, 213, 215, 35, 203, 125, 37, 94,
+];

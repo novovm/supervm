@@ -147,6 +147,11 @@ initial = (bulk if "--bulk" in sys.argv else cp("init", keys)) + b"".join(
     local("leaf", state(i, 0, 0)) for i in indices
 )
 chain = Replay(initial)
+if "--cold-pay" in sys.argv:
+    from cold_pay import compare
+
+    compare(payload(0, 1, U))
+    sys.exit()
 if "--bulk" in sys.argv:
     data = payload(1, 2, U)
     payment = mobile("checkpoint", data) if "--phone" in sys.argv else cp("prove", data)

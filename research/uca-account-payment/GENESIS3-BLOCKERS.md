@@ -373,3 +373,7 @@ The amount decoder passed selected full-width values. Hidden routing, proof
 of the same authorized amount and recovery, current certified checkpoint
 on a live validator set and atomic durable payment execution are missing.
 The old three-slot proof cannot authenticate this profile. See delivery/INCOME.md.
+
+Cold preparation is the primary device gate. Fixed Pay pinned setup still
+1266-1281 ms, above 200 ms. No Paillier equality proof or full cold app payment.
+Never combine distinct profiles into a payment time. See delivery/COLD-PAY.md.
