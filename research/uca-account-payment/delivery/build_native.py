@@ -18,7 +18,8 @@ for lib, pin in [
     )
 
 
-account = "--account" in sys.argv
+cycle = "--cycle" in sys.argv
+account = cycle or "--account" in sys.argv
 android = "--android" in sys.argv
 if android:
     assert "--bridge" in sys.argv or account
@@ -87,7 +88,13 @@ if account:
     ]:
         core += code[code.index(first) : code.index(last, code.index(first))]
     source = work / "account.rs"
-    source.write_bytes((core + Path("account.rs").read_text()).encode())
+    base = Path("account.rs").read_text()
+    if cycle:
+        exe = work / "cycle.exe"
+        source = work / "cycle_main.rs"
+        shutil.copyfile("cycle.rs", work / "cycle.rs")
+        base = base[: base.index("fn main()")] + "mod cycle; fn main(){cycle::run()}"
+    source.write_bytes((core + base).encode())
 elif "--bridge" in sys.argv:
     exe = work / "bound.exe"
     args.extend(["--cfg", "bridge", "-A", "dead_code", "-A", "unused_imports"])
