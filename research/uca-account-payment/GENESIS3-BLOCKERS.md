@@ -377,3 +377,9 @@ The old three-slot proof cannot authenticate this profile. See delivery/INCOME.m
 Cold preparation is the primary device gate. Fixed Pay pinned setup still
 1266-1281 ms, above 200 ms. No Paillier equality proof or full cold app payment.
 Never combine distinct profiles into a payment time. See delivery/COLD-PAY.md.
+
+Paillier equality candidate measured in delivery/LINKED.md. NO-GO.
+Pinned process cold 1.184 / 1.228 s, hot 1.188 s, before app and authorization.
+Review the composite proof, key validation, private routing, authenticated
+income spending, UCA signing, fee policy and persistent serial enforcement
+before considering admission. The debit fixture does not authorize issuance.

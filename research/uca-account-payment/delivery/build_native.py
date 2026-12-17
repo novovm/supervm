@@ -33,7 +33,7 @@ if android:
     args = [
         "--edition=2021",
         "-C",
-        "opt-level=2",
+        "opt-level=3" if "--linked-opt" in sys.argv else "opt-level=2",
         "--target",
         target,
         "-C",
@@ -90,6 +90,15 @@ if account:
     source = work / "account.rs"
     base = Path("account.rs").read_text()
     if cycle:
+        pin = "761089d6488a3ce8" if android else "2b813714130e36b5"
+        args.extend(
+            [
+                "--extern",
+                "num_bigint="
+                + str(deps / "num-bigint" / pin / "out" / f"libnum_bigint-{pin}.rlib"),
+            ]
+        )
+        shutil.copyfile("linked.rs", work / "linked.rs")
         exe = work / "cycle.exe"
         source = work / "cycle_main.rs"
         shutil.copyfile("checkpoint.rs", work / "checkpoint.rs")

@@ -3,6 +3,8 @@
 use super::*;
 #[path = "checkpoint.rs"]
 mod checkpoint;
+#[path = "linked.rs"]
+mod linked;
 const DEPTH: usize = 4;
 const DIRECTORY: usize = 2;
 type Statement = [F; 12];
@@ -351,6 +353,7 @@ pub(super) fn run() {
             }
             totals.map(u128::to_be_bytes).concat()
         }
+        "linked" => linked::run(&args[2], &b),
         "checkpoint" => checkpoint::run(&args[2], &b),
         "pay" => proof::<false>(&args[2], &b),
         "merge" => proof::<true>(&args[2], &b),

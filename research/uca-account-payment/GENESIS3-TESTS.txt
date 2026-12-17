@@ -1363,3 +1363,9 @@ generation 10605497 us vs pinned cold 3564557 and 3541899 us through proof.
 Hot prove 2270949 us. Four independent Windows verifies, three negative pack
 cases and Windows replay regression passed. Separate Paillier parallel sender
 168316/151722 us for two encryptions only. No cross-scheme proof.
+
+PKL110 Paillier x Halo2 qualification (delivery/LINKED.md). One funded
+49 NOV debit, 1 NOV recipient and 0.001 NOV treasury. Windows replay and
+dual decryption 4/4 phone frames, 14 negative tests and 3 pack rejects.
+Generated cold 3383037 us, pinned cold 1184157 / 1227753 us, hot 1187839 us.
+No production signing, submission or settlement.
