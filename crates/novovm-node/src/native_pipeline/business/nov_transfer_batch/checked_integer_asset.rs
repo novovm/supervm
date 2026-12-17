@@ -101,7 +101,13 @@ pub(crate) fn grant_predicates() -> Vec<u8> {
     let perpetual = b.op(8, 5, b.constant(0));
     let unexpired = b.op(9, 3, 5);
     let live = b.select(perpetual, b.constant(1), unexpired);
-    b.encode(&[matching, next, fits, started, before_end, live])
+    let mut graph = Graph::new(6);
+    let outputs = graph.call(
+        b,
+        (0..6).collect(),
+        &[matching, next, fits, started, before_end, live],
+    );
+    pure_asset(6, outputs.len(), graph.encode(&outputs))
 }
 
 pub(super) struct Graph {

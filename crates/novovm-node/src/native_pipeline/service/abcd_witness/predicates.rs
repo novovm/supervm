@@ -20,7 +20,7 @@ pub(super) fn compare(
     );
     let signed = rows
         .iter()
-        .map(|row| SignedApplicationGrantV1::decode(row))
+        .map(|row| SignedApplicationGrantV1::decode(row).map_err(anyhow::Error::from))
         .collect::<Result<Vec<_>>>()?;
     let start = Instant::now();
     let checked = runtime
@@ -87,6 +87,43 @@ pub(super) fn compare(
     let batch = session.run(&handle, &inputs)?;
     let run_us = start.elapsed().as_micros();
     session.close(&handle)?;
+    // Separate boundary vectors, never signed, stored or counted as transactions.
+    let cases = [
+        ([0, 1, 1, 1, 2, 0], 0),
+        ([u64::MAX, u64::MAX, 1, 1, 2, 0], 2),
+        ([0, 0, 2, 1, 3, 0], 3),
+        ([0, 0, 1, 2, 2, 0], 4),
+        ([0, 0, 1, 2, 3, 2], 5),
+    ];
+    let bounds = cases
+        .iter()
+        .map(|(input, _)| {
+            input
+                .iter()
+                .map(|&n| AoemInteger1024V1::from_u128(n.into()))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let controls = session.open(&program, 6, 6, bounds.len())?;
+    let results = session.run(&controls, &bounds)?;
+    session.close(&controls)?;
+    ensure!(results.rows.len() == cases.len(), "missing boundary result");
+    for (row, (_, failed)) in results.rows.iter().zip(cases) {
+        ensure!(
+            row.outcome == AoemIntegerOutcomeKindV1::Value
+                && row.fault == 0
+                && row.component.is_none()
+                && row.failed_instruction.is_none()
+                && row.values.len() == 6,
+            "boundary probe fault"
+        );
+        for index in [0usize, 2, 3, 4, 5] {
+            ensure!(
+                row.values[index].try_to_u128()? == u128::from(index != failed),
+                "wrong predicate for boundary {failed}"
+            );
+        }
+    }
     ensure!(batch.rows.len() == rows.len(), "V7 row count mismatch");
     let mut encoded = Vec::with_capacity(rows.len());
     for (i, row) in batch.rows.iter().enumerate() {
