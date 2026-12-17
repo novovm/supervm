@@ -407,6 +407,28 @@ fn main() -> Result<()> {
         }
         #[cfg(not(feature = "iroh-transport"))]
         anyhow::bail!("voucher funding checks require installed chain verification");
+    } else if action == "check-asas-scope" {
+        ensure!(args.len() == 4, "expected profile digest and ASAS scope file");
+        #[cfg(feature = "iroh-transport")]
+        {
+            use novovm_node::native_pipeline::service::network::InstalledUcaAuthority;
+            use novovm_protocol::uca_application::ApplicationGrantSelectorV1;
+            let file = Path::new(&args[3]);
+            ensure!(file.is_file() && file.metadata()?.len() <= 16384, "invalid ASAS scope");
+            let selector: ApplicationGrantSelectorV1 = serde_json::from_slice(&std::fs::read(file)?)?;
+            ensure!(selector.application == novovm_protocol::asas_login::application_id(), "expected ASAS grant");
+            let mut authority = InstalledUcaAuthority::open(
+                config,
+                args[2].to_str().context("profile SHA-256")?,
+            )?;
+            let grant = authority.read_current_device_grant(selector.clone())?;
+            serde_json::json!({
+                "scope": "asas", "height": grant.height, "revision": grant.revision,
+                "authorized": grant.permits_device_at_observed_height(&selector, grant.revision),
+            })
+        }
+        #[cfg(not(feature = "iroh-transport"))]
+        anyhow::bail!("ASAS scope checks require installed chain verification");
     } else if action == "check-uca-peer" {
         ensure!(args.len() == 5, "expected profile digest, UCA number and raw transport public key file");
         #[cfg(feature = "iroh-transport")]

@@ -11,8 +11,8 @@ fn run() -> Result<()> {
     }
     ensure!(
         (args.len() == 4
-            || args.len() == 5 && args[4] == "--uca-scope"
-            || args.len() == 6 && args[4] == "--uca-root-match"
+            || args.len() == 5 && (args[4] == "--uca-scope" || args[4] == "--public-asas-device")
+            || args.len() == 6 && (args[4] == "--uca-root-match" || args[4] == "--lookup-uca-candidates")
             || args.len() == 12
                 && (args[4] == "--sign-registration"
                     || args[4] == "--sign-number-claim"
@@ -34,6 +34,17 @@ fn run() -> Result<()> {
     if let Some(directory) = &config.credentials_directory {
         // Main is still single-threaded: bind the original custody before AOEM/Tokio starts.
         std::env::set_var("CREDENTIALS_DIRECTORY", directory);
+    }
+    if args.len() == 6 && args[4] == "--lookup-uca-candidates" {
+        let number = args[5].to_str().context("invalid number")?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let candidates = runtime.block_on(config.directory_candidates(number))?;
+        println!("{}", serde_json::to_string(&candidates)?);
+        return Ok(());
+    }
+    if args.len() == 5 && args[4] == "--public-asas-device" {
+        println!("{}", serde_json::to_string(&config.public_asas_device()?)?);
+        return Ok(());
     }
     if args.len() == 5 {
         println!("{}", serde_json::to_string_pretty(&config.uca_selector()?)?);

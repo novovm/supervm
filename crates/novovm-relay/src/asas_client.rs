@@ -105,6 +105,54 @@ pub struct ClientUcaV1 {
     pub uca_number: Option<String>,
 }
 impl ClientConfigV1 {
+    /// Public enrollment details for the exact transport key used at ASAS login.
+    pub fn public_asas_device(&self) -> Result<Value> {
+        self.validate()?;
+        let device = self.identity()?;
+        let key = device.public_key();
+        let uca = self.uca.as_ref().context("UCA required")?;
+        let cached = direct_hint_path(self, key).and_then(|path| preferred_direct_hint(&path));
+        Ok(json!({
+            "kind": "acode-asas-public-device-v1",
+            "uca_number": uca.uca_number,
+            "chain_id": self.chain_id.to_string(),
+            "genesis": uca.genesis,
+            "device_public_key": key,
+            "device_sha256": format!("{:x}", Sha256::digest(key)),
+            "cached_server_address": cached,
+        }))
+    }
+
+    /// Retrieve a signed directory candidate only. It cannot authorize a service.
+    /// Acode must check the key against the certified UCA position before use.
+    pub async fn directory_candidates(&self, number: &str) -> Result<Vec<Vec<u8>>> {
+        use novovm_protocol::uca_number::{parse_identity_number, ProofPositionV2};
+        self.validate()?;
+        let position = ProofPositionV2::identity(parse_identity_number(number)?);
+        let discovery = self.discovery.clone().context("directory profile required")?;
+        let identity = self.identity()?;
+        let endpoint = IrohEndpointOwnerV1::bind(discovery.carrier_config()?, || Ok(())).await?;
+        let candidate = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let output = candidate.clone();
+        let result = endpoint.with_continuous_service_v4(|| Ok(()), move |scope| {
+            Box::pin(async move {
+                // Collect only the signed public key. Never dial the returned
+                // record here. The installed authority separately verifies it.
+                let _ = discovery.lookup_uca_device(scope, &identity, position, |key| {
+                    let mut keys = output.lock().map_err(|_| anyhow::anyhow!("directory lock"))?;
+                    if keys.len() < IPC_LIMIT / (MLDSA65_PUBLIC_KEY_BYTES * 4 + 2) { keys.insert(key.to_vec()); }
+                    Ok(false)
+                }).await;
+                Ok(())
+            })
+        }).await;
+        let closed = endpoint.close().await;
+        result?;
+        closed?;
+        let keys = candidate.lock().map_err(|_| anyhow::anyhow!("directory lock"))?;
+        Ok(keys.iter().cloned().collect())
+    }
+
     fn identity(&self) -> Result<novovm_network::product_overlay::TransportIdentity> {
         self.check_custody_environment()?;
         crate::transport_identity::load_transport_identity(
