@@ -124,6 +124,13 @@ pub enum Message {
     PullPendingAssets {
         session: [u8; 16],
     },
+    /// Optional current-proposer NUAP pool keys (tag 25). The full original
+    /// body remains available under RequestBody. No authority or votes here.
+    ApplicationBodyReference {
+        context: BatchContext,
+        body_id: Hash,
+        transactions: Vec<Hash>,
+    },
     /// Ordered pool locators for an exact v2 body (tag 20), not a candidate or
     /// signature proof. Reconstructed rows must match the full body commitment.
     AssetBodyReference {
@@ -258,6 +265,7 @@ pub fn encode(message: &Message, limits: DecodeLimits) -> Result<Vec<u8>> {
         Message::AssetBody { .. } => 14,
         Message::AssetTransactions { .. } => 15,
         Message::AssetBodyReference { .. } => 20,
+        Message::ApplicationBodyReference { .. } => 25,
         Message::NetworkProbe(_) => 21,
         Message::NetworkTime(_) => 22,
         Message::FarRoundWitness(_) => 23,
@@ -360,6 +368,11 @@ pub fn encode(message: &Message, limits: DecodeLimits) -> Result<Vec<u8>> {
         }
         Message::NetworkProbe(probe) => probe.append(&mut out)?,
         Message::NetworkTime(time) => out.extend_from_slice(&time.encode()?),
+        Message::ApplicationBodyReference {
+            context,
+            body_id,
+            transactions,
+        } => uca::append_application_reference(&mut out, context, body_id, transactions, limits)?,
         Message::AssetBodyReference {
             context,
             body_id,
@@ -406,7 +419,7 @@ pub(crate) fn message_lane(bytes: &[u8]) -> Result<usize> {
         "host network protocol/version mismatch"
     );
     match bytes[10] {
-        1 | 7 | 11 | 12 | 14 | 17..=20 => Ok(1),
+        1 | 7 | 11 | 12 | 14 | 17..=20 | 25 => Ok(1),
         2..=6 | 8 | 10 | 16 | 21..=23 => Ok(0),
         9 | 13 | 15 | 24 => Ok(2),
         _ => anyhow::bail!("unknown host network message kind"),
@@ -511,6 +524,7 @@ pub fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<Message> {
         14 => uca::decode(&mut reader, limits)?,
         15 => uca::decode_transactions(&mut reader, limits)?,
         20 => uca::decode_reference(&mut reader, limits)?,
+        25 => uca::decode_application_reference(&mut reader, limits)?,
         21 => Message::NetworkProbe(NetworkProbe::read(&mut reader)?),
         22 => Message::NetworkTime(
             novovm_network::network_time::coordination::TimeExchangeV1::decode(

@@ -100,6 +100,40 @@ fn fixture() -> Result<Fixture> {
 }
 
 #[test]
+fn nuap_reference_is_bounded_ordered_and_never_an_executable_body() -> Result<()> {
+    let f = fixture()?;
+    let context = BatchContext {
+        business_program: application_program_id_v1(),
+        semantic_version: APPLICATION_SEMANTIC_VERSION_V1,
+        receipt_codec: application_receipt_codec_v1(),
+        effect_contract: application_effect_contract_v1(&f.policy)?,
+        ..f.context
+    };
+    let hint = Message::ApplicationBodyReference {
+        context,
+        body_id: [4; 32],
+        transactions: vec![[2; 32], [1; 32]],
+    };
+    let bytes = encode(&hint, f.limits)?;
+    assert_eq!(bytes[10], 25);
+    assert_eq!(message_lane(&bytes)?, 1);
+    assert_eq!(decode(&bytes, f.limits)?, hint);
+    assert!(candidate_request(&hint, &f.policy).is_err());
+    assert!(candidate_body_id(&hint, f.limits).is_err());
+    assert!(decode(&bytes[..bytes.len() - 1], f.limits).is_err());
+    let mut wrong = hint.clone();
+    if let Message::ApplicationBodyReference { context, .. } = &mut wrong {
+        *context = f.context;
+    }
+    assert!(encode(&wrong, f.limits).is_err());
+    let mut limits = f.limits;
+    limits.transactions = 1;
+    assert!(encode(&hint, limits).is_err());
+    assert!(decode(&bytes, limits).is_err());
+    Ok(())
+}
+
+#[test]
 fn native_v4_routes_asset_and_application_bodies_without_relabeling_legacy() -> Result<()> {
     let f = fixture()?;
     let context = BatchContext {

@@ -616,6 +616,9 @@ impl RpcLifecycle {
             .controller
             .offer_admitted(&message, &admitted, &self.node.pipeline)?
         {
+            self.node
+                .controller
+                .announce_application(&message, &selection.selected);
             crate::native_pipeline::profile::application_stage("nuap_offered", position.height);
             if crate::native_pipeline::profile::asset_enabled() {
                 self.record_selection_gate(

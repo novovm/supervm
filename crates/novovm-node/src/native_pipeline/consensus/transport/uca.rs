@@ -136,6 +136,25 @@ fn reference_size(count: usize, limits: DecodeLimits) -> Result<usize> {
     Ok(size)
 }
 
+fn application_reference_profile(context: &BatchContext) -> Result<()> {
+    ensure!(
+        native_v4(context) || uca_registration::is_profile(context),
+        "wrong application reference profile"
+    );
+    Ok(())
+}
+
+pub(super) fn append_application_reference(
+    out: &mut Vec<u8>,
+    context: &BatchContext,
+    body_id: &Hash,
+    transactions: &[Hash],
+    limits: DecodeLimits,
+) -> Result<()> {
+    application_reference_profile(context)?;
+    append_reference_fields(out, context, body_id, transactions, limits)
+}
+
 pub(super) fn append_reference(
     out: &mut Vec<u8>,
     context: &BatchContext,
@@ -144,6 +163,16 @@ pub(super) fn append_reference(
     limits: DecodeLimits,
 ) -> Result<()> {
     uca_profile(context)?;
+    append_reference_fields(out, context, body_id, transactions, limits)
+}
+
+fn append_reference_fields(
+    out: &mut Vec<u8>,
+    context: &BatchContext,
+    body_id: &Hash,
+    transactions: &[Hash],
+    limits: DecodeLimits,
+) -> Result<()> {
     reference_size(transactions.len(), limits)?;
     out.extend_from_slice(&VERSION.to_be_bytes());
     append_context(out, context);
@@ -156,12 +185,38 @@ pub(super) fn append_reference(
 }
 
 pub(super) fn decode_reference(reader: &mut Reader<'_>, limits: DecodeLimits) -> Result<Message> {
+    let (context, body_id, transactions) = decode_reference_fields(reader, limits, uca_profile)?;
+    Ok(Message::AssetBodyReference {
+        context,
+        body_id,
+        transactions,
+    })
+}
+
+pub(super) fn decode_application_reference(
+    reader: &mut Reader<'_>,
+    limits: DecodeLimits,
+) -> Result<Message> {
+    let (context, body_id, transactions) =
+        decode_reference_fields(reader, limits, application_reference_profile)?;
+    Ok(Message::ApplicationBodyReference {
+        context,
+        body_id,
+        transactions,
+    })
+}
+
+fn decode_reference_fields(
+    reader: &mut Reader<'_>,
+    limits: DecodeLimits,
+    profile: fn(&BatchContext) -> Result<()>,
+) -> Result<(BatchContext, Hash, Vec<Hash>)> {
     ensure!(
         reader.u16()? == VERSION,
         "NUAS reference payload version mismatch"
     );
     let context = read_context(reader)?;
-    uca_profile(&context)?;
+    profile(&context)?;
     let body_id = reader.hash()?;
     let count = reader.u32()? as usize;
     reference_size(count, limits)?;
@@ -172,11 +227,7 @@ pub(super) fn decode_reference(reader: &mut Reader<'_>, limits: DecodeLimits) ->
     let transactions = (0..count)
         .map(|_| reader.hash())
         .collect::<Result<Vec<_>>>()?;
-    Ok(Message::AssetBodyReference {
-        context,
-        body_id,
-        transactions,
-    })
+    Ok((context, body_id, transactions))
 }
 
 fn uca_body_id_and_wire_len(

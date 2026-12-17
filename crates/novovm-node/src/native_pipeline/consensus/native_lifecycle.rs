@@ -116,6 +116,8 @@ pub struct NativeLifecycle {
     bytes: Vec<usize>,
     send_turn: usize,
     pending: [Option<Incoming>; 3],
+    application_hint: Option<(u64, Incoming)>,
+    application_deferred: Option<(u64, u64)>,
     transactions: Vec<VecDeque<ingress::TransactionSource>>,
     client_transactions: VecDeque<ingress::TransactionSource>,
     transaction_turn: usize,
@@ -152,6 +154,9 @@ pub struct NativeLifecycle {
     /// Logical early-body delivery obligations accepted, not wire/retransmit bytes.
     pub successor_body_enqueued: u64,
     pub successor_body_bytes: u64,
+    pub application_references_sent: u64,
+    pub application_references_received: u64,
+    pub application_references_reused: u64,
     pub body_references_received: u64,
     pub body_references_reused: u64,
     pub body_reference_full_requests: u64,
@@ -270,6 +275,8 @@ impl NativeLifecycle {
             bytes: vec![0; count],
             send_turn: 0,
             pending: std::array::from_fn(|_| None),
+            application_hint: None,
+            application_deferred: None,
             transactions: (0..count).map(|_| VecDeque::new()).collect(),
             client_transactions: VecDeque::new(),
             transaction_turn: 0,
@@ -310,6 +317,9 @@ impl NativeLifecycle {
             archive_cache_reused: 0,
             successor_body_enqueued: 0,
             successor_body_bytes: 0,
+            application_references_sent: 0,
+            application_references_received: 0,
+            application_references_reused: 0,
             body_references_received: 0,
             body_references_reused: 0,
             body_reference_full_requests: 0,
@@ -996,6 +1006,7 @@ impl NativeLifecycle {
                                 Message::Body { context, .. }
                                 | Message::ApflBody { context, .. }
                                 | Message::AssetBody { context, .. }
+                                | Message::ApplicationBodyReference { context, .. }
                                 | Message::AssetBodyReference { context, .. } => context.height,
                                 _ => 0,
                             };
@@ -1027,6 +1038,15 @@ impl NativeLifecycle {
                         // RPC resolves this original single-slot handoff from
                         // its bounded pool before the next node poll. A miss
                         // releases the lane for the original full-body reply.
+                        Message::ApplicationBodyReference { context, .. } => {
+                            if self.application_hints_enabled()
+                                && context.height == self.context().height
+                                && self.current_leader_peer()? == Some(peer)
+                            {
+                                self.application_references_received += 1;
+                                self.application_hint = Some((self.round(), received));
+                            }
+                        }
                         Message::AssetBodyReference { .. } => self.pending[lane] = Some(received),
                         Message::AssetBody { context, .. }
                             if context.height > self.progress.context().height =>
@@ -1228,7 +1248,9 @@ impl NativeLifecycle {
         self.requested
             .retain(|key, claim| claim.is_some() || missing.contains(key));
         for (source, id) in missing {
-            if self.requested.contains_key(&(source, id)) {
+            if self.requested.contains_key(&(source, id))
+                || self.defer_application_request(source, id)
+            {
                 continue;
             }
             let Some(peer) = self.peers.iter().position(|p| *p == source) else {
@@ -1262,6 +1284,7 @@ impl NativeLifecycle {
     }
 }
 
+mod application_reference;
 mod asset_pull;
 mod ingress;
 mod recovery;

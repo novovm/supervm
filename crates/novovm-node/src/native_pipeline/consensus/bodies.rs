@@ -152,7 +152,7 @@ impl CandidateBodies {
         local: bool,
         progress: &RoundProgress,
     ) -> Result<bool> {
-        self.offer_inner(message, local, progress, None, false)
+        self.offer_inner(message, local, progress, None, false, None)
     }
 
     pub(super) fn offer_requested_asset(
@@ -164,7 +164,7 @@ impl CandidateBodies {
             matches!(message.as_ref(), Message::AssetBody { .. }),
             "requested asset input required"
         );
-        self.offer_inner(message, false, progress, None, true)
+        self.offer_inner(message, false, progress, None, true, None)
     }
 
     /// Local, process-only signature evidence. Remote bodies never carry these
@@ -180,7 +180,41 @@ impl CandidateBodies {
             Arc::ptr_eq(&self.owner, &pipeline.owner_identity()),
             "admitted body execution owner changed"
         );
-        self.offer_inner(message, true, progress, Some((pipeline, admitted)), false)
+        self.offer_inner(
+            message,
+            true,
+            progress,
+            Some((pipeline, admitted)),
+            false,
+            None,
+        )
+    }
+
+    pub(super) fn retained_id(&self, message: &Arc<Message>) -> Option<Hash> {
+        self.bodies
+            .iter()
+            .find_map(|(id, body)| Arc::ptr_eq(message, &body.message).then_some(*id))
+    }
+    pub(super) fn offer_application_reference(
+        &mut self,
+        message: &Arc<Message>,
+        id: Hash,
+        progress: &RoundProgress,
+        pipeline: &CandidatePipeline,
+        rows: &[&AdmittedTransfer],
+    ) -> Result<bool> {
+        ensure!(
+            Arc::ptr_eq(&self.owner, &pipeline.owner_identity()),
+            "wrong owner"
+        );
+        self.offer_inner(
+            message,
+            false,
+            progress,
+            Some((pipeline, rows)),
+            false,
+            Some(id),
+        )
     }
 
     fn offer_inner(
@@ -190,6 +224,7 @@ impl CandidateBodies {
         progress: &RoundProgress,
         admitted: Option<(&CandidatePipeline, &[&AdmittedTransfer])>,
         requested: bool,
+        reference: Option<Hash>,
     ) -> Result<bool> {
         ensure!(!self.frozen, "body owner frozen");
         ensure!(!progress.is_frozen(), "consensus owner frozen");
@@ -237,6 +272,10 @@ impl CandidateBodies {
             Some(id),
             None,
         );
+        if reference.is_some_and(|expected| expected != id) {
+            // A pool ID does not identify the exact randomized signature.
+            return Ok(false);
+        }
         ensure!(
             local || requested || progress.missing_bodies().any(|(_, wanted)| wanted == id),
             "unsolicited body or different ordered input"

@@ -231,6 +231,7 @@ pub fn verify(message: &Message, config: &MessageDomain) -> Result<VerifiedEvide
         Message::Body { context, .. }
         | Message::ApflBody { context, .. }
         | Message::AssetBody { context, .. }
+        | Message::ApplicationBodyReference { context, .. }
         | Message::AssetBodyReference { context, .. } => {
             ensure!(
                 context.chain_id == config.chain_id

@@ -95,6 +95,7 @@ fn message_window(message: &transport::Message) -> Option<(u64, Option<u64>)> {
         transport::Message::Body { context, .. }
         | transport::Message::ApflBody { context, .. }
         | transport::Message::AssetBody { context, .. }
+        | transport::Message::ApplicationBodyReference { context, .. }
         | transport::Message::AssetBodyReference { context, .. } => Some((context.height, None)),
         transport::Message::RequestDecision { context } => Some((context.height, None)),
         _ => None,
@@ -794,7 +795,9 @@ impl NativeChannel {
         now: Instant,
     ) -> Result<()> {
         match &mut self.link {
-            ChannelLink::Original(link) => link.resume_bound_carrier_v1(peer, proof, replacement, now),
+            ChannelLink::Original(link) => {
+                link.resume_bound_carrier_v1(peer, proof, replacement, now)
+            }
             #[cfg(test)]
             ChannelLink::Objects(link) => {
                 link.resume_bound_carrier_v1(peer, proof, replacement, now, || Ok(()))

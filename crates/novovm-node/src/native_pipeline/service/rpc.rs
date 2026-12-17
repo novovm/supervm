@@ -668,6 +668,49 @@ impl RpcLifecycle {
     }
 
     fn poll_consensus(&mut self, now: Instant) -> Result<()> {
+        if let Some(reference) = self.node.controller.take_application_hint() {
+            let Message::ApplicationBodyReference {
+                context,
+                body_id,
+                transactions,
+            } = reference.as_ref()
+            else {
+                unreachable!()
+            };
+            // A missing row or budget mismatch leaves ordinary RequestBody intact.
+            let mut size = 0usize;
+            let mut seen = BTreeSet::new();
+            let mut originals = Vec::new();
+            let mut facts = Vec::new();
+            for id in transactions {
+                let Some(entry) = self.pending.get(id) else {
+                    break;
+                };
+                let (AdmissionInput::Application(raw), Some(fact)) =
+                    (&entry.input, entry.admitted.as_ref())
+                else {
+                    break;
+                };
+                size = size.saturating_add(raw.len());
+                if !seen.insert(id) || size > self.node.controller.application_reference_budget() {
+                    break;
+                }
+                originals.push(raw.clone());
+                facts.push(fact);
+            }
+            if originals.len() == transactions.len() {
+                let body = Arc::new(Message::Body {
+                    context: *context,
+                    raw_transactions: originals,
+                });
+                self.node.controller.resolve_application_hint(
+                    &body,
+                    *body_id,
+                    &self.node.pipeline,
+                    &facts,
+                );
+            }
+        }
         if let Some((source, reference)) = self.node.controller.take_asset_body_reference()? {
             let Message::AssetBodyReference { transactions, .. } = reference.as_ref() else {
                 unreachable!("typed asset reference handoff");
@@ -1581,6 +1624,11 @@ impl RpcLifecycle {
             early_body_enqueued_peer_obligations: core.successor_body_enqueued,
             early_body_enqueued_bytes: core.successor_body_bytes,
             scope: "same local-or-remote successor owner; early body counters are logical peer enqueue obligations/bytes, not wire delivery or retransmission"},
+                application_body_references: record! {
+                    enqueued: core.application_references_sent,
+                    received: core.application_references_received,
+                    exact_body_reused: core.application_references_reused,
+                },
                 asset_body_references: record! {
             received: core.body_references_received,
             exact_body_reused: core.body_references_reused,
