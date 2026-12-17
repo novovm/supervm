@@ -8,6 +8,7 @@ use novovm_protocol::uca_application::{
 };
 use sha2::{Digest, Sha256};
 use std::path::Path;
+mod predicates;
 
 pub fn verify(
     mut config: ResidentConfig,
@@ -68,6 +69,7 @@ pub fn verify(
     let checked = (|| -> Result<serde_json::Value> {
         let mut found = None;
         let mut ordered = Vec::new();
+        let mut differential = None;
         for h in 1..=ceiling.height {
             let mut read = ArchiveRead::new(h, ceiling, context, set.clone())?;
             let deadline = Instant::now() + Duration::from_secs(45);
@@ -92,6 +94,15 @@ pub fn verify(
             let rows = block.stored().raw_transactions();
             let receipts = block.stored().receipt_bytes();
             ensure!(rows.len() == receipts.len(), "receipt count mismatch");
+            if h == height && std::env::var_os("NOVOVM_ABCD_GRANT_V7").is_some() {
+                differential = Some(predicates::compare(
+                    &runtime,
+                    header.execution_context(),
+                    rows,
+                    receipts,
+                    header.point().receipt_batch_commitment,
+                )?);
+            }
             if h >= height {
                 ordered.push(serde_json::json!({
                     "height": h,
@@ -148,6 +159,9 @@ pub fn verify(
         }
         ensure!(parent == ceiling, "wrong head");
         let mut report = found.context("no matching signed request")?;
+        if let Some(result) = differential {
+            report["grant_predicates_v7"] = result;
+        }
         report["certified_order"] = serde_json::Value::Array(ordered);
         Ok(report)
     })();

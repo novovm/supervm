@@ -88,6 +88,22 @@ impl Bank {
     }
 }
 
+/// Detached qualification only. Register inputs are expected and witnessed
+/// revision, first height, execution height, exclusive end, and grant expiry.
+#[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
+pub(crate) fn grant_predicates() -> Vec<u8> {
+    let mut b = Bank::new(6);
+    let matching = b.op(8, 0, 1);
+    let next = b.op(0, 1, b.constant(1));
+    let fits = b.op(10, next, b.constant(8));
+    let started = b.op(10, 2, 3);
+    let before_end = b.op(9, 3, 4);
+    let perpetual = b.op(8, 5, b.constant(0));
+    let unexpired = b.op(9, 3, 5);
+    let live = b.select(perpetual, b.constant(1), unexpired);
+    b.encode(&[matching, next, fits, started, before_end, live])
+}
+
 pub(super) struct Graph {
     inputs: usize,
     published: usize,
