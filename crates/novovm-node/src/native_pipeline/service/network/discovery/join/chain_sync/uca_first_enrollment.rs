@@ -303,7 +303,11 @@ impl InstalledUcaAuthority {
     pub fn permits_uca_peer(&mut self, number: &str, device_public_key: &[u8]) -> Result<bool> {
         self.permits_uca_directory_device(
             (self.domain.0, self.domain.1, self.protocol),
-            number.parse()?,
+            if self.uses_uca_proof_positions() {
+                number.parse()?
+            } else {
+                ProofPositionV2::identity(number.parse::<UcaOriginV1>()?)
+            },
             device_public_key,
         )
     }
