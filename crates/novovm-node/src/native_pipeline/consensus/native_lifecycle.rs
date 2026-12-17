@@ -1243,7 +1243,7 @@ impl NativeLifecycle {
         }
         self.poll_archives(pipeline)?;
         self.poll_round_recovery_reply(now);
-        self.request_decisions(now)?;
+        let repair_due = self.request_decisions(now)?;
         let mut missing = self.bodies.requests(&self.progress);
         // Proposal and decision may demand the same peer/body in this poll.
         // One resolution turn must cover both, without suppressing other peers.
@@ -1253,21 +1253,44 @@ impl NativeLifecycle {
         }
         self.requested
             .retain(|key, claim| claim.is_some() || missing.contains(key));
-        for (source, id) in missing {
-            if self.requested.contains_key(&(source, id))
-                || self.defer_application_request(source, id)
-            {
-                continue;
+        if !missing.is_empty() {
+            let shared = self.application_hints_enabled();
+            let pulls = body_pull::schedule(&missing, &self.requested, shared, repair_due);
+            if repair_due {
+                self.requested.retain(|_, claim| claim.is_some());
             }
-            let Some(peer) = self.peers.iter().position(|p| *p == source) else {
-                continue;
-            };
-            let request = self
-                .channel
-                .prepare(&Message::RequestBody { body_id: id })?;
-            if self.enqueue(peer, request) {
-                self.requested.insert((source, id), None);
-                self.requested_bodies += 1;
+            for (id, sources) in pulls {
+                if sources
+                    .iter()
+                    .any(|source| self.defer_application_request(*source, id))
+                {
+                    continue;
+                }
+                let request = self
+                    .channel
+                    .prepare(&Message::RequestBody { body_id: id })?;
+                for source in sources {
+                    let Some(peer) = self.peers.iter().position(|p| *p == source) else {
+                        continue;
+                    };
+                    if shared
+                        && self.deliveries[peer].iter().any(|d| {
+                            !d.retiring
+                                && d.realtime
+                                && d.prepared.fragment_id() == request.fragment_id()
+                        })
+                    {
+                        // Already owned by this exact transport queue. Keep
+                        // the repair cursor without accounting a new send.
+                        self.requested.insert((source, id), None);
+                        break;
+                    }
+                    if self.enqueue(peer, request.clone()) {
+                        self.requested.insert((source, id), None);
+                        self.requested_bodies += 1;
+                        break;
+                    }
+                }
             }
         }
         self.fanout_successor()?;
@@ -1292,6 +1315,7 @@ impl NativeLifecycle {
 
 mod application_reference;
 mod asset_pull;
+mod body_pull;
 mod ingress;
 mod recovery;
 mod rejection;

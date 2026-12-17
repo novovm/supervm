@@ -129,9 +129,9 @@ impl NativeLifecycle {
         Ok(())
     }
 
-    pub(super) fn request_decisions(&mut self, now: Instant) -> Result<()> {
+    pub(super) fn request_decisions(&mut self, now: Instant) -> Result<bool> {
         if self.progress.is_recovering() || self.decision_due.is_some_and(|due| now < due) {
-            return Ok(());
+            return Ok(false);
         }
         self.decision_due = Some(
             now.checked_add(Duration::from_millis(250))
@@ -147,8 +147,8 @@ impl NativeLifecycle {
         }
         // A transport DONE may precede the server's archive readiness. Repeat
         // exact missing-body requests under the same bounded periodic budget.
-        self.requested.retain(|_, claim| claim.is_some());
-        Ok(())
+        // The caller rotates sources before releasing the previous requests.
+        Ok(true)
     }
 
     pub(super) fn request_archive(&mut self, peer: usize, requested: VoteContext) -> Result<()> {
