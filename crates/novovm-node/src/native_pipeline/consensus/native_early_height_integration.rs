@@ -73,7 +73,7 @@ fn early_height(decision: bool, wrong_parent: bool) -> Result<()> {
                 body_id,
                 transactions: raw
                     .iter()
-                    .map(|row| SignedApplicationGrantV1::decode(row)?.intent.command_id())
+                    .map(|row| Ok(SignedApplicationGrantV1::decode(row)?.intent.command_id()?))
                     .collect::<Result<_>>()?,
             }));
         }
