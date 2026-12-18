@@ -56,10 +56,6 @@ impl Route<'_> {
         );
         Ok((count, record[48..].to_vec()))
     }
-    // Never include a checkpoint, route, key epoch or height in the debit conflict key.
-    fn conflict(&self, serial: &NodeHash) -> Vec<u8> {
-        [b"nov/account/debit/v1/".as_slice(), &self.domain, serial].concat()
-    }
     pub(crate) fn accesses(&self, serials: &[NodeHash]) -> Result<Vec<DeclaredAccess>> {
         let mut seen = BTreeSet::new();
         let mut access = self.declarations(true)?;
@@ -74,7 +70,7 @@ impl Route<'_> {
                 "duplicate or missing debit serial"
             );
             access.push(DeclaredAccess {
-                key: self.conflict(serial),
+                key: debit_key(&self.domain, serial),
                 may_put: true,
                 may_delete: false,
             });
@@ -378,5 +374,81 @@ impl ProjectionRecord {
             .chain_update(projection)
             .finalize()
             .into())
+    }
+}
+
+// Never include a checkpoint, route, key epoch or height in the debit conflict key.
+fn debit_key(domain: &NodeHash, serial: &NodeHash) -> Vec<u8> {
+    [b"nov/account/debit/v1/".as_slice(), domain, serial].concat()
+}
+
+/// After independent proof and authorization checks only. No wire admission.
+/// Bundle the new debit commitment, ephemeral point and both authenticated
+/// ciphertexts into the existing spent marker. No recipient address or
+/// secondary balance index is needed to stage these effects.
+pub(crate) struct AppendBatch<'a> {
+    pub domain: NodeHash,
+    pub projection: NodeHash,
+    pub anchor: NodeHash,
+    pub statements: &'a [[u8; 544]],
+}
+impl AppendBatch<'_> {
+    pub(crate) fn accesses(&self) -> Result<Vec<DeclaredAccess>> {
+        ensure!(
+            !self.statements.is_empty()
+                && self.statements.len() < crate::native_pipeline::state::tree::MAX_BATCH_READ_KEYS
+                && self.anchor != [0; 32],
+            "invalid append batch"
+        );
+        let mut access = vec![ProjectionRecord(self.domain).access(true)?];
+        let mut seen = BTreeSet::new();
+        for row in self.statements {
+            let serial: NodeHash = row[128..160].try_into()?;
+            ensure!(
+                row[..32] == self.domain
+                    && row[32..64] == self.projection
+                    && row[512..] == self.anchor
+                    && row[64..128] == self.statements[0][64..128]
+                    && row[384..512] == self.statements[0][384..512],
+                "mixed append context"
+            );
+            ensure!(serial != [0; 32] && seen.insert(serial), "duplicate debit");
+            access.push(DeclaredAccess {
+                key: debit_key(&self.domain, &serial),
+                may_put: true,
+                may_delete: false,
+            });
+        }
+        Ok(access)
+    }
+
+    // The executor supplies the authenticated append operation, never a
+    // caller-selected post-root. Nothing is published by this operation.
+    pub(crate) fn stage(
+        &self,
+        input: &OwnedStateInput,
+        parent: NodeHash,
+        runtime: &novovm_exec::AoemExecFacade,
+        append: impl FnOnce(NodeHash, &[NodeHash]) -> Result<NodeHash>,
+    ) -> Result<crate::native_pipeline::state::tree::StagedStateUpdate> {
+        let access = self.accesses()?;
+        let record = ProjectionRecord(self.domain);
+        ensure!(
+            input.parent_root() == parent && record.read(input)? == self.projection,
+            "stale append parent"
+        );
+        let mut leaves = Vec::with_capacity(self.statements.len());
+        let mut writes = Vec::with_capacity(access.len());
+        for (entry, row) in access.into_iter().skip(1).zip(self.statements) {
+            ensure!(input.read(&entry.key)?.is_none(), "debit already consumed");
+            leaves.push(row[160..192].try_into()?);
+            writes.push(StateChange::Put {
+                key: entry.key,
+                value: row[160..384].to_vec(),
+            });
+        }
+        let next = append(self.projection, &leaves)?;
+        writes.push(record.replace(input, parent, self.projection, next)?);
+        input.stage_on_runtime(&writes, runtime)
     }
 }

@@ -90,6 +90,17 @@ def phone(req=None):
         shell("rmdir", folder)
 
 
+def native(data, *args, replay=False):
+    result = subprocess.run([work / "income_state.exe", "append", *args],
+                            input=data, capture_output=True)
+    if replay:
+        require(result.returncode == 1 and not result.stdout
+                and b"debit already consumed" in result.stderr)
+    elif result.returncode:
+        raise RuntimeError(result.stderr[-500:])
+    return result.stdout
+
+
 def main():
     if "--export" in sys.argv:
         phone()
@@ -123,9 +134,16 @@ def main():
 
     rows = [fresh() for _ in range(23)] + [call("leaf", state(0))]
     first = None
+    snapshot = None
+    stage = "--stage" in sys.argv
     for v in range(2):
         anchor = fresh()
         root, witness = path(rows, len(rows) - 1)
+        if stage:
+            if snapshot is None:
+                snapshot = native(domain + root)
+            anchor = snapshot[:31] + bytes(1)
+            prefix = len(rows).to_bytes(8, "big") + b"".join(rows)
         pins = domain + root + directory + tv[64:] + anchor + policy
         req = (state(v) + witness + route + word(unit) + word(unit // 1000)
                + rv[:64] + tv[:64] + policy + anchor)
@@ -175,7 +193,25 @@ def main():
             duplicate = call(prove, update + state(0) + old_path + req[224 + len(witness):])
             require(call("verify", pins + duplicate) == b"ok")
             require(duplicate[128:160] == first[128:160])
-            print("re-proved old state authenticates; same serial, durable conflict check required")
+            if stage:
+                native(domain + duplicate[:544] + prefix + snapshot, replay=True)
+                print("fresh old-state proof rejected by reopened serial")
+            else:
+                print("re-proved old state authenticates; same serial, durable conflict check required")
+        if stage:
+            # Separate processes reopen the full authenticated node snapshot.
+            # Only test data flows to this unsigned qualification executable.
+            head = domain + frame[:544] + prefix
+            post = native(head + snapshot)
+            require(post[:32] != snapshot[:32])
+            require(native(head + snapshot) == post)
+            effects = native(head + post, "read")
+            require(effects == frame[160:384])
+            recovered = frame[:160] + effects + frame[384:544]
+            for j, seed, value in ((0, recv, unit), (1, vault, unit // 1000)):
+                require(call("recover", seed + bytes([j]) + recovered) == word(value))
+            snapshot = post
+            print("AOEM staged and reopened", v, post[:32].hex())
         rows.append(frame[160:192])
         print("version", v, "credit+fee recovery passed")
 

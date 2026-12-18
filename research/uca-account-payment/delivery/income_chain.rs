@@ -216,3 +216,97 @@ pub(super) fn execute(b: &[u8]) -> Result<()> {
     out.write_all(&t)?;
     save(&db, new)
 }
+
+// Only invoked on statements already checked by private_append.py. This
+// qualification has no signer or consensus entry point.
+pub(super) fn append_state(b: &[u8]) -> Result<()> {
+    use anyhow::Context;
+    use native_pipeline::business::nov_privacy::income_checkpoint::AppendBatch;
+    let runtime = novovm_exec::AoemExecFacade::open(
+        std::path::Path::new("../../../aoem/windows/core/bin/aoem_ffi.dll"),
+        Default::default(),
+    )?;
+    let domain: NodeHash = b[..32].try_into()?;
+    let record = ProjectionRecord(domain);
+    let entry = record.access(true)?;
+    let budget = CaptureBudget {
+        keys: 2,
+        nodes: 514,
+        bytes: 1024 * 1024,
+    };
+    if b.len() == 64 {
+        let mut db = Nodes(BTreeMap::new());
+        let input = OwnedStateInput::capture(&db, empty_root(), &[entry.clone()], budget)?;
+        let change = StateChange::Put {
+            key: entry.key,
+            value: [b"NVPD0003".as_slice(), &domain, &b[32..]].concat(),
+        };
+        let update = input.stage_on_runtime(&[change], &runtime)?;
+        db.0.extend(update.nodes().clone());
+        return save(&db, update.root());
+    }
+    let row: [u8; 544] = b[32..576].try_into()?;
+    let count = usize::try_from(u64::from_be_bytes(b[576..584].try_into()?))?;
+    let (prefix, snapshot) = b[584..].split_at(count.checked_mul(32).context("prefix overflow")?);
+    let root: NodeHash = snapshot[..32].try_into()?;
+    let mut db = reopen(&snapshot[32..])?;
+    let projection = row[32..64].try_into()?;
+    let mut anchor = root;
+    anchor[31] = 0; // test field encoding only
+    let read = std::env::args().nth(2).as_deref() == Some("read");
+    let batch = AppendBatch {
+        domain,
+        projection,
+        anchor: if read { row[512..].try_into()? } else { anchor },
+        statements: &[row],
+    };
+    let access = batch.accesses()?;
+    let state = OwnedStateInput::capture(&db, root, &access, budget)?;
+    if read {
+        let data = state
+            .read(&access[1].key)?
+            .context("missing stored credit pair")?;
+        ensure!(data == &row[160..384], "different credit pair");
+        std::io::stdout().write_all(&data)?;
+        return Ok(());
+    }
+    let two = [row, row];
+    assert!(AppendBatch {
+        statements: &two,
+        ..batch
+    }
+    .accesses()
+    .is_err());
+    let apply = |old, leaves: &[NodeHash]| {
+        let mut tree = projection::AppendProjection::<Fp, 63>::empty(Fp::from(0), merge);
+        let values = prefix
+            .chunks_exact(32)
+            .map(field)
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            tree.append(tree.head(), &values, merge)
+                .context("invalid prefix")?
+                .0
+                .to_repr()
+                == old,
+            "different prefix"
+        );
+        let additions = leaves
+            .iter()
+            .map(|x| field(x))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(tree
+            .append(tree.head(), &additions, merge)
+            .context("append failed")?
+            .0
+            .to_repr())
+    };
+    assert!(batch
+        .stage(&state, root, &runtime, |_, _| anyhow::bail!(
+            "aborted projection"
+        ))
+        .is_err());
+    let update = batch.stage(&state, root, &runtime, apply)?;
+    db.0.extend(update.nodes().clone());
+    save(&db, update.root())
+}

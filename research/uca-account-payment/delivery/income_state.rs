@@ -105,6 +105,9 @@ mod linked_transport;
 fn main() -> Result<()> {
     let mut b = vec![];
     std::io::stdin().read_to_end(&mut b)?;
+    if std::env::args().nth(1).as_deref() == Some("append") {
+        return income_chain::append_state(&b);
+    }
     if matches!(std::env::args().nth(1).as_deref(), Some("pack" | "restore")) {
         ensure!(b.len() >= 2019, "short pins");
         let (p, body) = b.split_at(2019);

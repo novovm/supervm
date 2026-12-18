@@ -135,3 +135,53 @@ re-spend or durable conflict enforcement. All timing columns in microseconds.
 |---|---:|---:|---:|---:|---:|---:|---:|
 |0|504022|2602747|2221168|27918/34160|15516/14308|137548|13/7632|
 |1|498127|2649450|2136211|27901/29480|15117/17176|137880|11/2342|
+
+## Native state staging with the AOEM Windows runtime
+
+Run from this directory after the private-append builds above, with AOEM
+047bc38e and the existing Windows caches:
+
+    python build_income.py $env:AOEM_MOBILE_SRC
+    python private_append.py --stage --adversarial
+    python private_append.py --stage --android --packed
+
+The Windows host independently checks Halo2 before extracting the public
+statement. AppendBatch in the node consumes post-verification statements only.
+It cannot authorize a transaction. It stages a single directory replacement
+and one existing domain/serial key per payment using OwnedStateInput and
+stage_on_runtime. Each 224-byte marker contains the new debit commitment,
+ephemeral point and two ciphertext/tag pairs. The native write addresses
+do not use a receiver key, receiver slot or Paillier modulus. The serial
+links the pair within this payment. No secondary balance or route index
+is maintained. Stage does not publish the update.
+
+AOEM DLL SHA256 ebbfd9923b547c9291507986728db72c3acacdbf2f8377b948b57e9c5e91220b
+was used for Patricia key and node hashing. Poseidon append uses source-linked
+AOEM and a full prefix reference rebuild in the Windows harness. The test
+anchor uses the first 31 bytes of a local parent root and a high zero byte.
+No authenticated chain head, grant or UCA signature is provided. No RPC
+or consensus dispatch was enabled.
+
+Both commands passed. Each staged the same inputs twice against the same
+parent and compared the entire native snapshot byte for byte. A new process
+checked node hashes, read the spent marker and returned its encrypted effects.
+The host used the known serial and test view keys to recover 1 and 0.001 NOV.
+Both versions use the same payer with 49 initial test capacity. The Windows
+adversarial run also rejected an invalid fee, overdraft, duplicate serial
+within a batch and a newly proved old debit on the updated root (valid proof,
+already consumed serial). An injected projection failure returned no stage.
+No node database restart, finality or recipient re-spend was tested.
+
+PKL110 unsigned CLI timings in microseconds. Cold includes proving key load.
+Windows verification excludes initialization. No GPU dispatch.
+
+|version|cold|warm|Windows warm/cold verify|VmHWM KiB|system swap in/out|native staged root|
+|---|---:|---:|---:|---:|---:|---|
+|0|2626458|2144674|21591/17830|137736|8/2327|8da847c76a03acb9b9df491696bfc173f8856ee8711617360479eeefdfe09b1c|
+|1|2593824|2128272|14876/14936|137764|3/332|d849b5ef5da9c6f5898f3ea73b8efe278d7bd1a46935baf50d50a6340723e50d|
+
+**Routing remains blocked.** Hiding storage positions does not implement a
+private sum. The current additive pads are independent hashes of event-specific
+DH secrets. Adding ciphertexts leaves a sum of pads that the receiver cannot
+derive from a single aggregate point. Grouping by a stable token would expose
+the very relation to be hidden. No phone scan or stable grouping fallback.
