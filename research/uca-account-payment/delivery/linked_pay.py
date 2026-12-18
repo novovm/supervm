@@ -21,6 +21,10 @@ def amounts(x, y):
 
 def main():
     vk = "--mobile-vk" in sys.argv
+    runs = 0
+    if "--dense-runs" in sys.argv:
+        runs = int(sys.argv[sys.argv.index("--dense-runs") + 1])
+        require(runs > 0 and vk and "--android" in sys.argv)
     binary = arm.with_name("cycle_vk.exe") if vk else arm
     shader = arm.with_name("libnov_pasta_vk.so")
     ffi = ct.CDLL(str(Path("../../../aoem/windows/core/bin/aoem_ffi.dll").resolve()))
@@ -158,7 +162,15 @@ def main():
             src = Path(d) / "public"
             from wallet_pack import android_pack
 
-            src.write_bytes(android_pack(pack))
+            if runs:
+                pk_pack = arm.with_name("linked-k11-public.pk").read_bytes()
+                require(
+                    sha256(pk_pack).hexdigest()
+                    == "9c7fe098f93861a451ce39b8fc1abe2bc6df6315bb77b8a8db4438742cadf7f5"
+                )
+                src.write_bytes(pk_pack)
+            else:
+                src.write_bytes(android_pack(pack))
             run([adb, "push", lib, folder + "/libaoem_ffi.so"], check=True)
             if vk:
                 run(
@@ -180,6 +192,29 @@ def main():
                 shell("sha256sum", path).split()[0].decode()
                 == sha256(binary.read_bytes()).hexdigest()
             )
+            if runs:
+                for bad in [
+                    pk_pack[:-1],
+                    pk_pack[:-1] + bytes([pk_pack[-1] ^ 1]),
+                    pk_pack + b"0",
+                ]:
+                    src.write_bytes(bad)
+                    run([adb, "push", src, params], check=True)
+                    test = run(
+                        [
+                            adb,
+                            "shell",
+                            f"LD_LIBRARY_PATH={folder} {path} linked dense {params} fold </dev/null",
+                        ],
+                        capture_output=True,
+                    )
+                    require(
+                        test.returncode == 2
+                        and b"invalid pinned" in test.stdout + test.stderr
+                    )
+                src.write_bytes(pk_pack)
+                run([adb, "push", src, params], check=True)
+                print("Android dense PK truncated, modified and appended rejected")
             for bad in [pack[:-1], bytes([pack[0] ^ 1]) + pack[1:], pack + bytes(1)]:
                 src.write_bytes(bad)
                 p = run([exe, "linked", "cached", src], input=b"", capture_output=True)
@@ -198,6 +233,8 @@ def main():
                 cases = [("warm", m) for m in ("cpu", "batch", "direct", "arm")]
             if "--ipa" in sys.argv:
                 cases = [("warm", m) for m in ("arm", "fold", "prefetch", "basis")]
+            if runs:
+                cases = [("dense", "fold")] * runs
             if "--reverse" in sys.argv:
                 start = int(cases[0][0] == "bench")
                 cases[start:] = reversed(cases[start:])
@@ -220,7 +257,7 @@ def main():
                 continue
             raw = b64decode(b"".join(result.split()), validate=True)
             size = len(f) + 3309
-            require(len(raw) == size * (2 if mode == "warm" else 1))
+            require(len(raw) == size * (2 if mode in ("warm", "dense") else 1))
             for i in range(0, len(raw), size):
                 frame = raw[i : i + len(f)]
                 sig = raw[i + len(f) : i + size]

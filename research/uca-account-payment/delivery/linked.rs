@@ -515,8 +515,36 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
     }
     use group::GroupEncoding;
     const PARAM_BYTES: usize = 4 + (2 * (1 << LOG) + 2) * 32;
+    const AFFINE_BYTES: usize = 4 + (2 * (1 << LOG) + 2) * 64;
     const LIMIT: usize = 32 << 20;
-    let cached = matches!(mode, "cached" | "warm");
+    #[cfg(mobile_key)]
+    if mode == "exportpk" {
+        assert!(b.is_empty());
+        let params = Params::<EqAffine>::new(LOG);
+        let vk = keygen_vk(&params, &Pay::empty()).unwrap();
+        let pk = keygen_pk(&params, vk, &Pay::empty()).unwrap();
+        let mut out = params.mobile_affine_bytes().unwrap();
+        let decoded = Params::<EqAffine>::read_mobile_affine(LOG, &out).unwrap();
+        assert_eq!(decoded.mobile_affine_bytes().unwrap(), out);
+        assert_eq!(out.len(), AFFINE_BYTES);
+        out.extend(pk.dense_public_bytes().unwrap());
+        assert!(out.len() <= LIMIT);
+        let restored =
+            ProvingKey::from_authenticated_dense(&params, &Pay::empty(), &out[AFFINE_BYTES..])
+                .unwrap();
+        assert_eq!(restored.dense_public_bytes().unwrap(), &out[AFFINE_BYTES..]);
+        return out;
+    }
+    let dense = cfg!(mobile_key) && mode == "dense";
+    let cached = dense || matches!(mode, "cached" | "warm");
+    let pin = if dense {
+        [
+            156, 127, 224, 152, 249, 56, 97, 164, 81, 206, 57, 184, 252, 26, 190, 43, 198, 223, 99,
+            21, 187, 119, 184, 168, 219, 68, 56, 116, 44, 173, 247, 245,
+        ]
+    } else {
+        BUNDLE_SHA256
+    };
     #[cfg(arm_fast)]
     let fast = matches!(
         backend.mode.as_str(),
@@ -652,7 +680,7 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
                 .unwrap();
             if data.len() > LIMIT
                 || data.len() <= PARAM_BYTES + 4
-                || pack_digest(&data, fast) != BUNDLE_SHA256
+                || pack_digest(&data, fast) != pin
             {
                 eprintln!("invalid pinned public parameters");
                 std::process::exit(2)
@@ -661,7 +689,7 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         } else {
             vec![]
         };
-        let pk_offset = if cached {
+        let pk_offset = if cached && !dense {
             PARAM_BYTES
                 + 4
                 + u32::from_le_bytes(pack[PARAM_BYTES..PARAM_BYTES + 4].try_into().unwrap())
@@ -670,6 +698,10 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
             0
         };
         let load_params = || {
+            #[cfg(mobile_key)]
+            if dense {
+                return Params::<EqAffine>::read_mobile_affine(LOG, &pack[..AFFINE_BYTES]).unwrap();
+            }
             if cached {
                 Params::<EqAffine>::read_exact_bytes(&pack[..PARAM_BYTES]).unwrap()
             } else {
@@ -708,12 +740,27 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         let params = load_params();
         let vk_start = Instant::now();
         let mut generated = Vec::new();
-        let mut entries: Vec<_> = if cached {
+        let mut entries: Vec<_> = if cached && !dense {
             pack[PARAM_BYTES + 4..pk_offset].chunks_exact(64).collect()
         } else {
             Vec::new()
         };
-        let vk = if cached || mode == "bundle" {
+        #[cfg(mobile_key)]
+        let loaded = if dense {
+            let now = Instant::now();
+            let key =
+                ProvingKey::from_authenticated_dense(&params, &Pay::empty(), &pack[AFFINE_BYTES..])
+                    .unwrap();
+            eprintln!("dense_load_us={}", now.elapsed().as_micros());
+            Some(key)
+        } else {
+            None
+        };
+        #[cfg(not(mobile_key))]
+        let loaded: Option<ProvingKey<EqAffine>> = None;
+        let vk = if let Some(key) = &loaded {
+            key.get_vk().clone()
+        } else if cached || mode == "bundle" {
             // Only fixed and permutation columns of the empty circuit enter this callback.
             keygen_vk_with_msm(&params, &Pay::empty(), |scalars, bases| {
                 let mut digest = Sha256::new()
@@ -857,7 +904,9 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         #[cfg(target_os = "android")]
         let sk = &b[2723..];
         let job = job.unwrap_or_else(|| scope.spawn(prepare));
-        let pk = if cached {
+        let pk = if let Some(key) = loaded {
+            key
+        } else if cached {
             make_pk(vk, &mut vec![])
         } else {
             keygen_pk(&params, vk, &Pay::empty()).unwrap()
@@ -873,7 +922,7 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
             ready.duration_since(start).as_micros()
         );
         let mut frames = Vec::new();
-        for iteration in 0..if mode == "warm" { 2 } else { 1 } {
+        for iteration in 0..if dense || mode == "warm" { 2 } else { 1 } {
             let now = Instant::now();
             let (a, s, mut out) = first.take().unwrap_or_else(prepare);
             let halo = Instant::now();

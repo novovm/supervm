@@ -71,6 +71,44 @@ def compile_rust(extra):
 src = next(
     (Path.home() / ".cargo/registry/src").glob("*/halo2_poseidon-0.1.0/src/lib.rs")
 )
+if "--mobile-key" in sys.argv:
+    import os
+
+    assert android and "--arm-fast" in sys.argv and "--mobile-vk" in sys.argv
+    root = Path(os.environ["AOEM_MOBILE_SRC"]) / "third_party/halo2_proofs/src/lib.rs"
+    if not args[-1].startswith("halo2_proofs=") or args[-2] != "--extern":
+        raise RuntimeError("expected cached Halo2 dependency")
+    del args[-2:]
+    if "--pkl110" in sys.argv:
+        args += ["-C", "target-cpu=cortex-a76"]
+    extra = [
+        "--crate-name",
+        "halo2_proofs",
+        "--crate-type",
+        "rlib",
+        "--cfg",
+        'feature="mobile-pk"',
+        "--cfg",
+        'feature="multicore"',
+        "--cfg",
+        'feature="batch"',
+        "-C",
+        "target-feature=+aes,+sha2,+lse",
+    ]
+    for dep, pin in [
+        ("maybe-rayon", "9087554c59790d2d"),
+        ("indexmap", "c2ae7094fd5a3ce7"),
+        ("tracing", "6b9ba8583a3c59c5"),
+        ("blake2b_simd", "9764d4e3a2850621"),
+        ("num-bigint", "761089d6488a3ce8"),
+    ]:
+        name = dep.replace("-", "_")
+        extra += [
+            "--extern",
+            name + "=" + str(deps / dep / pin / "out" / f"lib{name}-{pin}.rlib"),
+        ]
+    compile_rust(extra + [str(root), "-o", "libhalo2_mobile.rlib"])
+    args += ["--cfg", "mobile_key", "--extern", "halo2_proofs=libhalo2_mobile.rlib"]
 compile_rust(["--crate-name", "halo2_poseidon", "--crate-type", "rlib", str(src)])
 exe = work / "native.exe"
 source = Path("native.rs").resolve()

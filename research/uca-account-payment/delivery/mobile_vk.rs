@@ -491,7 +491,14 @@ impl Device {
                     host += 1;
                     #[cfg(arm_fast)]
                     if fold {
-                        arm64_msm::shared_msm(x, p)
+                        #[cfg(mobile_key)]
+                        {
+                            halo2_proofs::arithmetic::best_multiexp(x, p)
+                        }
+                        #[cfg(not(mobile_key))]
+                        {
+                            arm64_msm::shared_msm(x, p)
+                        }
                     } else {
                         best_multiexp(x, p)
                     }
