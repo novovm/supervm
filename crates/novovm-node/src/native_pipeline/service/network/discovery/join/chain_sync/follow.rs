@@ -36,8 +36,25 @@ pub(super) fn signed_followed_query_locators(
 
 const FOLLOW_STACK_BYTES: usize = 8 * 1024 * 1024;
 
+enum Enrollment {
+    Headers,
+    Paths(u64, PathBuf),
+}
+
+pub fn follow_installed_registration(
+    path: &Path,
+    pin: &str,
+    target: Option<(u64, &Path)>,
+) -> Result<()> {
+    let mode = match target {
+        None => Enrollment::Headers,
+        Some((height, request)) => Enrollment::Paths(height, request.to_owned()),
+    };
+    follow_on_stack(path, Some(pin), None, None, Some(mode))
+}
+
 pub fn follow_installed_state(path: &Path, profile_sha256: Option<&str>) -> Result<()> {
-    follow_on_stack(path, profile_sha256, None, None)
+    follow_on_stack(path, profile_sha256, None, None, None)
 }
 
 pub fn follow_and_serve_installed_state(
@@ -55,6 +72,7 @@ pub fn follow_and_serve_installed_state(
             max_state_nodes,
             stop_file,
         }),
+        None,
         None,
     )
 }
@@ -76,6 +94,7 @@ pub fn follow_installed_execution(
             stop_file,
         }),
         Some(original_config),
+        None,
     )
 }
 
@@ -84,6 +103,7 @@ fn follow_on_stack(
     profile_sha256: Option<&str>,
     public: Option<FollowedRead<'_>>,
     original_config: Option<&Path>,
+    enrollment: Option<Enrollment>,
 ) -> Result<()> {
     // Discovery refresh runs while the state-query carrier is still on the
     // call stack. Reserve the worker stack explicitly, including on Windows.
@@ -92,7 +112,7 @@ fn follow_on_stack(
             .name("novovm-follow-state".into())
             .stack_size(FOLLOW_STACK_BYTES)
             .spawn_scoped(scope, || {
-                follow_on_worker(path, profile_sha256, public, original_config)
+                follow_on_worker(path, profile_sha256, public, original_config, enrollment)
             })
             .context("start native state follower")?
             .join()
@@ -105,6 +125,7 @@ fn follow_on_worker(
     profile_sha256: Option<&str>,
     public: Option<FollowedRead<'_>>,
     original_config: Option<&Path>,
+    enrollment: Option<Enrollment>,
 ) -> Result<()> {
     let (mut profile, domain, anchor) = installed_chain_profile(path, profile_sha256)?;
     if original_config.is_some() {
@@ -144,6 +165,7 @@ fn follow_on_worker(
         (execution.is_none() && chain.tip.height > anchor.height).then_some(chain.tip.height),
     );
     let mut follower = Follower {
+        enrollment,
         base: profile_base(path)?.to_owned(),
         profile: Arc::new(profile),
         identity,
@@ -184,6 +206,7 @@ fn follow_on_worker(
 }
 
 struct Follower {
+    enrollment: Option<Enrollment>,
     base: PathBuf,
     profile: Arc<Profile>,
     identity: TransportIdentity,
@@ -688,6 +711,42 @@ impl Follower {
             return Err(reason.into());
         }
         self.waiting_finality = None;
+        if let Some(mode) = &self.enrollment {
+            let mut point = tip;
+            let event = match mode {
+                Enrollment::Headers => "verified_headers",
+                Enrollment::Paths(height, _) if tip.height < *height => return Ok(None),
+                Enrollment::Paths(height, request) => {
+                    if tip.height > *height {
+                        // A later block can arrive before the caller reads its receipt.
+                        point = self.profile.verification_domain()?.1;
+                        for (&h, path) in cached_header_paths(&self.chain.root)?.range(..=*height) {
+                            point = verify_cached_header(
+                                &self.chain.verifier,
+                                point,
+                                h,
+                                path,
+                                self.chain.minimum,
+                            )?;
+                        }
+                        ensure!(point.height == *height, "registration header unavailable");
+                    }
+                    uca_registration_evidence::fetch_paths(
+                        &mut self.cache,
+                        session,
+                        point,
+                        &self.domain,
+                        request,
+                    )
+                    .await?;
+                    "registration_paths"
+                }
+            };
+            self.chain.state_readiness(wall_ms()?)?;
+            self.emit(serde_json::json!({"event":event,"height":point.height,
+                "block_hash":super::super::super::super::super::rpc::hex(&point.block_hash)}))?;
+            return Ok(None);
+        }
         self.advance_execution(Some(session)).await?;
         if let Some((verified, state)) = self.snapshot.filter(|(verified, _)| *verified == tip) {
             debug_assert_eq!(verified, tip);

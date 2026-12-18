@@ -48,6 +48,47 @@ impl StateCache {
         store_checkpoint(&self.path(hash), bytes)
     }
 
+    pub(super) async fn lookup(
+        &mut self,
+        session: &mut QuerySession<'_>,
+        tip: ParentPoint,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        use crate::native_pipeline::state::tree::{lookup_child, read_state_value};
+        let mut hash = tip.state_root;
+        let mut ancestry = Vec::new();
+        while hash != empty_root() {
+            ensure!(
+                ancestry.len() <= 256 * STATE_BRANCH_BYTES,
+                "registration path too deep"
+            );
+            let bytes = match self.read_node(&hash)? {
+                Some(bytes) => bytes,
+                None => {
+                    let StateNodePayload(bytes) = fetch_node(
+                        session,
+                        StateNodeSelector {
+                            height: tip.height,
+                            root: tip.state_root,
+                            hash,
+                            ancestry: ancestry.clone(),
+                        },
+                    )
+                    .await?;
+                    self.store_executed_node(&hash, &bytes)?;
+                    self.downloaded += 1;
+                    bytes
+                }
+            };
+            let Some(child) = lookup_child(&hash, &bytes, key)? else {
+                break;
+            };
+            ancestry.extend(bytes);
+            hash = child;
+        }
+        read_state_value(self, tip.state_root, key)
+    }
+
     pub(super) async fn sync(
         &mut self,
         session: &mut QuerySession<'_>,

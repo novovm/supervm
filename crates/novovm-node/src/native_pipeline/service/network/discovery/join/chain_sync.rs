@@ -24,7 +24,7 @@ mod uca_authority;
 pub(crate) mod uca_network_admission;
 mod uca_registration_evidence;
 pub use follow::{
-    follow_and_serve_installed_state, follow_installed_execution, follow_installed_state,
+    follow_and_serve_installed_state, follow_installed_execution, follow_installed_registration, follow_installed_state,
 };
 pub use nov_recipient::{
     replay_discovered_private_payment_body, replay_installed_private_payment_body,

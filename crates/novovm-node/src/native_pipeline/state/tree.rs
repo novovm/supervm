@@ -170,6 +170,22 @@ pub(crate) fn state_node_children(hash: &NodeHash, bytes: &[u8]) -> Result<Optio
     })
 }
 
+/// Select only the authenticated child on a single key's lookup path.
+pub(crate) fn lookup_child(hash: &NodeHash, bytes: &[u8], key: &[u8]) -> Result<Option<NodeHash>> {
+    let key = digest_key(key)?;
+    Ok(match decode_state_node(hash, bytes)? {
+        Node::Branch {
+            bit,
+            prefix,
+            left,
+            right,
+        } if common_prefix(&key, &prefix) >= bit => {
+            Some(if bit_at(&key, bit) { right } else { left })
+        }
+        _ => None,
+    })
+}
+
 /// Authorize a raw node read by its canonical path from a published state root.
 pub(crate) fn verify_state_node_ancestry(
     root: NodeHash,

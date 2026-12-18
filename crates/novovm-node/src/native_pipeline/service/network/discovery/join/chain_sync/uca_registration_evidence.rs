@@ -30,6 +30,35 @@ const IDENTITY_BUDGET: CaptureBudget = CaptureBudget {
     bytes: 2 * 1024 * 1024,
 };
 
+// Prefetch only. The normal signed request and dual inclusion verifiers
+// remain the sole authorities for registration and number publication.
+pub(super) async fn fetch_paths(
+    cache: &mut StateCache,
+    session: &mut QuerySession<'_>,
+    tip: ParentPoint,
+    domain: &MessageDomain,
+    request: &Path,
+) -> Result<()> {
+    let (signed, command) =
+        SignedUcaRegistrationV1::decode_command(&read_cache_file(request, REQUEST_BYTES)?)?;
+    ensure!(
+        command == RegistrationCommand::Register,
+        "expected registration"
+    );
+    let id = signed.intent.identity.as_str();
+    let access = IdentityAccessV1::new(domain.chain_id, &domain.genesis, id)?;
+    let forward = identity_origin_key(domain.chain_id, &domain.genesis, id)?;
+    if let Some(bytes) = cache.lookup(session, tip, &forward).await? {
+        let origin = UcaOriginV1::from_bytes(&bytes)?;
+        let reverse = origin_identity_key(domain.chain_id, &domain.genesis, origin)?;
+        cache.lookup(session, tip, &reverse).await?;
+        for item in access.declarations() {
+            cache.lookup(session, tip, &item.key).await?;
+        }
+    }
+    Ok(())
+}
+
 pub fn verify_installed_registration_evidence(
     profile_path: &Path,
     profile_sha256: &str,

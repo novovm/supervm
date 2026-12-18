@@ -55,6 +55,7 @@ fn advancing_route_requires_the_state_root_on_the_authenticated_path() -> Result
         "test must begin at the certified predecessor"
     );
     let mut follower = Follower {
+        enrollment: None,
         base: fixture,
         chain,
         cache: StateCache::open(scratch.path().join("nodes"))?,

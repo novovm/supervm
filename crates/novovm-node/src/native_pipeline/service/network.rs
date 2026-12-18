@@ -42,7 +42,7 @@ pub use discovery::{
     discover_installed_from_profile, discover_uca_command_routes, discover_verified_receipt,
     discover_verified_receipt_at, discover_verified_receipt_from_profile, export_activation_parent,
     export_discovered_receipt_proof, follow_and_serve_installed_state, follow_installed_execution,
-    follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
+    follow_installed_registration, follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
     run_installed_native_locator_publisher, run_installed_native_uca_locator_publisher,
     run_installed_public_read_archive,
     run_installed_public_read_snapshot, run_installed_uca_application,

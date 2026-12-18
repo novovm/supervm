@@ -29,7 +29,7 @@ pub use genesis_profile::write_economic_genesis_discovery_profile;
 mod read_snapshot_service;
 pub use chain_sync::{
     export_activation_parent, follow_and_serve_installed_state, follow_installed_execution,
-    follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
+    follow_installed_registration, follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
     sync_installed_chain, sync_installed_chain_observed, sync_installed_chain_with_identity,
     sync_installed_state, sync_installed_state_from_validator, sync_installed_state_with_identity,
     uca_number_proof, verify_installed_registration_evidence, verify_installed_uca_authority,
