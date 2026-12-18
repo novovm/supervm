@@ -118,14 +118,14 @@ fn advancing_route_requires_the_state_root_on_the_authenticated_path() -> Result
             ensure!(proof == expected, "qualified route returned a different proof");
             println!("certified H42 proof rejected without state, accepted after the same authenticated peer served the root");
             follower.chain.append(&proof)?;
-            let state = follower.sync(&mut session).await?.context("certified snapshot not ready")?;
-            ensure!(state.nodes == 19 && state.leaves == 10, "cache did not verify the original H42 state");
             let route = Route {
                 carrier: Carrier::Iroh,
                 peer: fingerprint(&provider_key),
                 native_address: None,
                 locator_sequence: None,
             };
+            let state = follower.sync(&mut session, &route).await?.0.context("certified snapshot not ready")?;
+            ensure!(state.nodes == 19 && state.leaves == 10, "cache did not verify the original H42 state");
             serves_state.store(false, Ordering::Release);
             let denied = follower.run_route(&mut session, route.clone(), None, path).await;
             ensure!(

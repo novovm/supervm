@@ -302,8 +302,6 @@ fn native_registration_creates_one_original_identity_without_overwriting() -> Re
         raw_transactions: vec![grant.encode()?],
     };
     transport::candidate_request(&request, &policy)?;
-    let mut session =
-        novovm_exec::resident::ComputeSession::open(std::path::Path::new(&library), 2)?;
     let executed = ApplicationGrantBodyV1::prepare(
         vec![grant],
         &[fact],
@@ -315,7 +313,7 @@ fn native_registration_creates_one_original_identity_without_overwriting() -> Re
     )?
     .bind(grant_context)?
     .capture(&reader, grant_capture)?
-    .execute(&mut session, std::time::Duration::from_secs(30))?;
+    .execute(&owner)?;
     let grant_packet =
         PreparedCandidate::from_application_executed(executed, PacketBudget::default())?;
     let archive = StoredCandidate::load(
