@@ -19,6 +19,7 @@ extern "C" {
         extra: usize,
         out: *mut u8,
         len: usize,
+        id: u32,
     ) -> u64;
 }
 fn mont<T: Field>(mut x: T) -> T {
@@ -34,6 +35,7 @@ fn submit(
     a: &[[u8; 32]],
     aux: &[u8],
     count: usize,
+    id: u32,
 ) -> (Vec<[u8; 32]>, u64) {
     let mut out = vec![[0u8; 32]; count];
     let ns = unsafe {
@@ -47,6 +49,7 @@ fn submit(
             aux.len(),
             out.as_mut_ptr().cast(),
             count * 32,
+            id,
         )
     };
     (out, ns)
@@ -62,7 +65,7 @@ fn fft(x: &mut [F], omega: F, k: u32) -> u64 {
         r *= omega
     }
     let a: Vec<_> = x.iter().map(|x| x.to_repr()).collect();
-    let (out, ns) = submit(0, n, k, &a, &roots, n);
+    let (out, ns) = submit(0, n, k, &a, &roots, n, 0);
     for (x, v) in x.iter_mut().zip(out) {
         *x = F::from_repr(v).unwrap()
     }
@@ -94,7 +97,7 @@ fn msm(x: &[F], p: &[EqAffine]) -> (Eq, u64) {
     }
     pos[n] = pos.len().try_into().unwrap();
     let index: Vec<_> = pos.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let (out, ns) = submit(1, p.len(), n as u32, &bases, &index, 3 * n);
+    let (out, ns) = submit(1, p.len(), n as u32, &bases, &index, 3 * n, 0);
     let mut sum = Eq::identity();
     for window in out.chunks_exact(255 * 3).rev() {
         for _ in 0..8 {
@@ -113,18 +116,112 @@ fn msm(x: &[F], p: &[EqAffine]) -> (Eq, u64) {
     }
     (sum, ns)
 }
+use halo2_proofs::plonk::{
+    create_proof_with_batched_msm, AdviceFftColumns, AdviceFftDomain, Error, ProverFft,
+};
+// Public roots only. IDs are scoped to this device, never derived from witnesses.
+type Tables = std::collections::BTreeMap<(u32, [u8; 32]), (u32, Vec<u8>)>;
+#[derive(Default)]
+struct Stats {
+    cols: usize,
+    calls: usize,
+    ns: u64,
+    wall: u128,
+}
+struct Batch<'a> {
+    tables: &'a mut Tables,
+    stats: &'a mut Stats,
+}
+impl Batch<'_> {
+    fn run(&mut self, rows: &mut [&mut [F]], omega: F, k: u32) {
+        if rows.is_empty() {
+            return;
+        }
+        let t = Instant::now();
+        assert!((1..=21).contains(&k));
+        let n = 1usize << k;
+        let id = u32::try_from(self.tables.len() + 1).unwrap();
+        let (id, roots) = self.tables.entry((k, omega.to_repr())).or_insert_with(|| {
+            let mut r = mont(F::ONE);
+            let mut roots = Vec::with_capacity(n * 16);
+            for _ in 0..n / 2 {
+                roots.extend(r.to_repr());
+                r *= omega;
+            }
+            (id, roots)
+        });
+        let mut a = Vec::with_capacity(rows.len() * n);
+        for row in rows.iter() {
+            assert_eq!(row.len(), n);
+            a.extend(row.iter().map(|v| v.to_repr()));
+        }
+        let (out, ns) = submit(0, n, k, &a, roots, a.len(), *id);
+        for (row, result) in rows.iter_mut().zip(out.chunks_exact(n)) {
+            for (x, v) in row.iter_mut().zip(result) {
+                *x = F::from_repr(*v).unwrap();
+            }
+        }
+        self.stats.cols += rows.len();
+        self.stats.calls += 1;
+        self.stats.ns += ns;
+        self.stats.wall += t.elapsed().as_micros();
+    }
+}
+impl ProverFft<F> for Batch<'_> {
+    fn transform(&mut self, x: &mut [F], w: F, k: u32) -> Result<(), Error> {
+        self.run(&mut [x], w, k);
+        Ok(())
+    }
+    fn transform_columns(&mut self, x: &mut [Vec<F>], w: F, k: u32) -> Result<(), Error> {
+        self.run(
+            &mut x.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>(),
+            w,
+            k,
+        );
+        Ok(())
+    }
+    fn advice_columns(
+        &mut self,
+        rows: &[&[F]],
+        d: AdviceFftDomain<F>,
+    ) -> Option<Result<AdviceFftColumns<F>, Error>> {
+        let mut coeff: Vec<_> = rows.iter().map(|v| v.to_vec()).collect();
+        self.transform_columns(&mut coeff, d.roots[0], d.log_sizes[0])
+            .unwrap();
+        let powers = [F::ONE, d.zeta, d.zeta.square()];
+        let mut ext = Vec::new();
+        for col in &mut coeff {
+            let mut dst = vec![F::ZERO; 1usize << d.log_sizes[1]];
+            for (i, v) in col.iter_mut().enumerate() {
+                *v *= d.divisor;
+                dst[i] = *v * powers[i % 3];
+            }
+            ext.push(dst);
+        }
+        self.transform_columns(&mut ext, d.roots[1], d.log_sizes[1])
+            .unwrap();
+        Some(Ok(coeff.into_iter().zip(ext).collect()))
+    }
+}
 pub(super) struct Device {
     pub mode: String,
+    tables: std::cell::RefCell<Tables>,
 }
 impl Device {
     pub fn new(mode: String) -> Self {
-        assert!(matches!(mode.as_str(), "gpu" | "mixed" | "cpu" | "bench"));
+        assert!(matches!(
+            mode.as_str(),
+            "gpu" | "mixed" | "cpu" | "bench" | "batch"
+        ));
         let t = Instant::now();
         if mode != "cpu" {
             unsafe { nv_open() }
         }
         eprintln!("backend={} open_us={}", mode, t.elapsed().as_micros());
-        Self { mode }
+        Self {
+            mode,
+            tables: Default::default(),
+        }
     }
     pub fn bench(&self) {
         for k in 9..=13 {
@@ -171,6 +268,36 @@ impl Device {
         s: &[F],
         tx: &mut Blake2bWrite<Vec<u8>, EqAffine, Challenge255<EqAffine>>,
     ) {
+        if self.mode == "batch" {
+            let mut st = Stats::default();
+            let mut host = 0;
+            let mut wall = 0;
+            let mut tables = self.tables.borrow_mut();
+            create_proof_with_batched_msm(
+                params,
+                pk,
+                &[a],
+                &[&[s]],
+                OsRng,
+                tx,
+                Batch {
+                    tables: &mut tables,
+                    stats: &mut st,
+                },
+                |x: &[F], p: &[EqAffine]| {
+                    let t = Instant::now();
+                    let r = best_multiexp(x, p);
+                    host += 1;
+                    wall += t.elapsed().as_micros();
+                    Ok(r)
+                },
+                false,
+            )
+            .unwrap();
+            eprintln!("gpu_fft={} submissions={} tables={} gpu_msm=0 host_msm={host} fft_ns={} fft_wall_us={} msm_wall_us={wall} fallback=0",st.cols,st.calls,tables.len(),st.ns,st.wall);
+            assert!(st.cols > 0);
+            return;
+        }
         let mut ff = 0;
         let mut mm = 0;
         let mut host = 0;

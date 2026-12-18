@@ -192,8 +192,11 @@ def main():
             cases = [("bench", "bench")] + [
                 ("warm", m) for m in ("cpu", "mixed", "gpu")
             ]
+            if "--batch-fft" in sys.argv:
+                cases = [("warm", m) for m in ("cpu", "mixed", "batch")]
             if "--reverse" in sys.argv:
-                cases[1:] = reversed(cases[1:])
+                start = int(cases[0][0] == "bench")
+                cases[start:] = reversed(cases[start:])
         for mode, backend in cases:
             before = swap()
             print("PKL110", mode, backend, flush=True)

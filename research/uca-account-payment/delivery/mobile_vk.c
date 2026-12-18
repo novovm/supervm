@@ -27,6 +27,7 @@ static VkDescriptorSet set;
 static VkQueryPool queries;
 static uint32_t bits;
 static float period;
+static VkPhysicalDeviceLimits limits;
 typedef struct {
   VkBuffer buf;
   VkDeviceMemory mem;
@@ -81,6 +82,7 @@ void nv_open(void) {
     abort();
   VkPhysicalDeviceProperties props;
   vkGetPhysicalDeviceProperties(gpu, &props);
+  limits = props.limits;
   period = props.limits.timestampPeriod;
   VkPhysicalDeviceFeatures features;
   vkGetPhysicalDeviceFeatures(gpu, &features);
@@ -171,11 +173,12 @@ static void pipeline(unsigned op) {
   VK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp, NULL, pipes + op));
   vkDestroyShaderModule(dev, shader, NULL);
 }
-static void dispatch(uint32_t n, uint32_t arg, uint32_t op, uint32_t groups) {
+static void dispatch(uint32_t n, uint32_t arg, uint32_t op, uint32_t groups,
+                     uint32_t columns) {
   uint32_t words[] = {n, arg, op};
   vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12,
                      words);
-  vkCmdDispatch(cmd, groups, 1, 1);
+  vkCmdDispatch(cmd, groups, columns, 1);
   VkMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
                        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
@@ -186,17 +189,54 @@ static void dispatch(uint32_t n, uint32_t arg, uint32_t op, uint32_t groups) {
                            VK_PIPELINE_STAGE_HOST_BIT,
                        0, 1, &b, 0, NULL, 0, NULL);
 }
+typedef struct Roots {
+  Slot buffer;
+  unsigned id;
+  struct Roots *next;
+} Roots;
+static Roots *cache;
 uint64_t nv_run(uint32_t op, uint32_t n, uint32_t k, void *data, size_t bytes,
-                void *aux, size_t extra, void *out, size_t len) {
+                void *aux, size_t extra, void *out, size_t len, unsigned id) {
+  if (!n || op > 1 || bytes > limits.maxStorageBufferRange ||
+      extra > limits.maxStorageBufferRange ||
+      len > limits.maxStorageBufferRange)
+    abort();
+  uint32_t cols = op ? 1 : bytes / (32ull * n);
+  if (!cols || cols > limits.maxComputeWorkGroupCount[1] ||
+      (!op &&
+       (len != bytes || bytes != 32ull * n * cols || extra != 16ull * n)) ||
+      (op && id))
+    abort();
   if (!pipes[op])
     pipeline(op);
   reserve(slots, bytes);
-  reserve(slots + 1, extra);
-  reserve(slots + 2, len);
+  Slot *table = slots + 1;
+  if (id) {
+    Roots *r = cache;
+    while (r && r->id != id)
+      r = r->next;
+    if (!r) {
+      r = calloc(1, sizeof(*r));
+      if (!r)
+        abort();
+      r->id = id;
+      r->next = cache;
+      cache = r;
+      reserve(&r->buffer, extra);
+      memcpy(r->buffer.host, aux, extra);
+    }
+    table = &r->buffer;
+    if (table->size != extra)
+      abort();
+  } else {
+    reserve(table, extra);
+    memcpy(table->host, aux, extra);
+  }
+  reserve(slots + 2, op ? len : 4);
   memcpy(slots[0].host, data, bytes);
-  memcpy(slots[1].host, aux, extra);
   for (unsigned i = 0; i < 3; i++) {
-    VkDescriptorBufferInfo db = {slots[i].buf, 0, slots[i].size};
+    Slot *slot = i == 1 ? table : slots + i;
+    VkDescriptorBufferInfo db = {slot->buf, 0, slot->size};
     VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                               .dstSet = set,
                               .dstBinding = i,
@@ -219,13 +259,13 @@ uint64_t nv_run(uint32_t op, uint32_t n, uint32_t k, void *data, size_t bytes,
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1,
                           &set, 0, NULL);
   if (op)
-    dispatch(n, k, 8, (k + 63) / 64);
+    dispatch(n, k, 8, (k + 63) / 64, cols);
   else {
-    dispatch(n, k, 0, (n + 63) / 64);
+    dispatch(n, k, 0, (n + 63) / 64, cols);
     unsigned tile = k < 7 ? k : 7;
-    dispatch(n, tile, 1, n >> tile);
+    dispatch(n, tile, 1, n >> tile, cols);
     for (unsigned j = tile + 1; j <= k; j++)
-      dispatch(n, j, 2, (n + 127) / 128);
+      dispatch(n, j, 2, (n + 127) / 128, cols);
   }
   if (bits)
     vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 1);
@@ -245,6 +285,12 @@ uint64_t nv_run(uint32_t op, uint32_t n, uint32_t k, void *data, size_t bytes,
                     (double)period);
 }
 void nv_close(void) {
+  while (cache) {
+    Roots *r = cache;
+    cache = r->next;
+    clear(&r->buffer);
+    free(r);
+  }
   for (int i = 0; i < 3; i++)
     clear(slots + i);
   for (int i = 0; i < 2; i++)
