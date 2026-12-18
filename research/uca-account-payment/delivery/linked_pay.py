@@ -91,6 +91,33 @@ def main():
             )
             seen.add(c)
 
+    if "--profile-verifier" in sys.argv:
+        import os
+
+        f = local("linked", data, "prove")
+        verify(f)
+        verifier = Path(sys.argv[sys.argv.index("--profile-verifier") + 1])
+        profile = run(
+            [verifier, "linked", "verify"],
+            input=pin + f,
+            capture_output=True,
+            env=dict(
+                os.environ,
+                NOV_LINKED_VERIFY_PROFILE=sys.argv[
+                    sys.argv.index("--profile-verifier") + 2
+                ],
+            ),
+        )
+        require(profile.returncode == 0 and profile.stdout == b"ok")
+        print(profile.stderr.decode())
+        return
+
+    if "--sdk-dir" in sys.argv:
+        from sdk_pair import exercise
+
+        exercise(Path(sys.argv[sys.argv.index("--sdk-dir") + 1]), data, verify, pin)
+        return
+
     def reject(pkt, reason):
         p = run([exe, "linked", "verify"], input=pin + pkt, capture_output=True)
         require(p.returncode == 1 and reason in p.stderr and not p.stdout)

@@ -1,0 +1,76 @@
+# Wallet SDK Android handoff to NOVOCHAT (E)
+
+Status is qualification only. Acknowledgement from E is pending. The remote
+NOVOCHAT main checked here was 306a2afd with SUPERVM 9caf6f80. Do not replace
+an existing user's credentials or submit this frame. No APK was installed.
+
+## Android
+
+AOEM 29f8bf17. From this directory use the MOBILE-PK.md toolchain and environment.
+Build with the additional --wallet-jni switch after exporting the pinned public
+pack with the CLI. Run the following with the same JBR as the Android build.
+
+    python build_native.py --cycle --android --linked-opt --mobile-vk --arm-fast --mobile-key --pkl110 --wallet-jni
+    python ../../../sdk/mobile/packages/wallet/android/build-linked.py <native-dir> <jdk-root> <output-dir>
+
+The companion AAR is specific to PKL110 (ARM64, API 26 minimum). Do not ship
+it as a general Android library. The builder rejects unknown native or pack
+hashes. Exact binaries may depend on build paths and compiler.
+SHA-256 of novovm-wallet-linked-pkl110-qualification.aar
+0b7db396ecbddfde56c91061ec11e327d5da84aa6aa2e32841fca9549242eede
+
+LinkedProver.proveUnsigned receives a private qualification witness and a
+stream opened on LinkedProver.ASSET. The stream remains caller owned.
+Never use a payment private key as input. No signing or broadcast API is
+exported. Always require independent verification of the 10070-byte result.
+The Java caller buffer is cleared on return. This is not a claim that all
+temporary bigint allocations are zeroized. Branches and bucket indexing in
+the research prover still need a side-channel review for protected use.
+
+Extract the AAR, compile android-tests/LinkedProverTest.java with classes.jar
+on the classpath and dex both with d8 --min-api 26. From this directory run
+python linked_pay.py --sdk-dir <extracted-dir>. This executes the packaged
+Java and JNI code under dalvikvm with a 20 + 29 NOV qualification checkpoint,
+a 1 NOV payment, 0.001 test fee and expected 47.999 remaining. No debit occurs.
+
+WALLET-JNI.csv records 3 fresh ART processes, 2 calls each. First calls took
+980594 / 958258 / 972058 us. Second calls took 970060 / 972675 / 963660 us.
+Both read and decode the asset. Timers exclude VM launch, signing, finality
+and network. The through_proof_us field is unsigned in this run. Windows
+independently accepted all six, rejected six mutated frames and checked
+decryption and the expected state commitment. Corrupt asset rejected in
+all three processes. System swap deltas were [0,5514], [0,1394], [0,0].
+An earlier full Java array version failed the 8192-page guard [46,11291].
+The current version streams through a 64 KiB Java buffer. No causal claim
+about other processes or system swap.
+
+## Current income and missing production gates
+
+InstalledUcaAuthority.export_head_income and verify_head_income require a
+current independently authenticated UCA head. Wallet native::verify_head_income
+returns an opaque HeadIncome after chain verification and comparison of height,
+block hash and root. The caller must obtain the domain, route and modulus from
+independently authenticated policy. The inclusion proof does not attest route
+ownership or spend authority. This reader is not a new balance source.
+
+Before authorizing payment, bind the account directory to that same finalized
+root. The test directory has 16 leaves and its local grant and signing domain
+are qualification-only. No authenticated production routing policy or finalized
+49 NOV account input was available. The node has no linked account admission
+and AOEM atomic transition for debit serial, recipient, fee and receipt.
+Do not sign the qualification frame with enrolled keys. E should report the
+actual pinned SDK, AAR and APK hashes, view-only signing count, cancellation
+and locked-key rejection, then cold confirm-to-final receipt latency and a
+second spend from the recipient once these gates exist. Never export secrets.
+
+## Windows
+
+Use linked_pay.py --profile-verifier <instrumented-cycle.exe> 64.
+The original Windows verifier first checks the same frame. The profiled
+build repeats full verification after key setup, without caching verdicts.
+WINDOWS-EQUALITY.csv contains 64 repetitions, lane wall times and Windows
+thread cycle counts. Median total 123832 us, median equality 114654 us.
+Maximum total 181312 us, of which 168415 us was equality and the slowest
+lane was income at 168195 us. The previous >500 ms observations did not
+recur here. Their specific cause is unresolved. No stable 500 ms proving
+or three-second application settlement claim. Genesis III remains NO-GO.

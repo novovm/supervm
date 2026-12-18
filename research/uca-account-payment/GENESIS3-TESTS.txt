@@ -1381,3 +1381,5 @@ PKL110 linked v2 ARM64 and Vulkan profile, delivery/ARM-VK-PROFILE.md. 16/16 sig
 PKL110 ARM IPA qualification, delivery/ARM-IPA.md, AOEM f0ad77c0. Same-build paired orders, 16/16 signed frames verified. Predecode cold 1121614 and 1127421 us, hot 992914 and 1040799 us. One hot sample below 1 s only. No SDK promotion or settlement. NO-GO.
 
 PKL110 linked v2 mobile PK, AOEM 29f8bf17, delivery/MOBILE-PK.md and MOBILE-PK.csv. Final build two independent suites of five pairs. Cold 10/10 under 1 s (908683..969882 us), hot 10/10 (913777..973736 us), 20/20 independent Windows checks. Initial harness signature failure retained in report. CLI qualification only, no production keys, transaction submission or settlement. NO-GO.
+
+Wallet Android linked qualification, delivery/WALLET-JNI.md. PKL110 ART 6 unsigned JVM/JNI calls 958258..980594 us. Windows independently accepted 6 and rejected 6 mutations. Full-array attempt exceeded swap guard. Streamed replacement passed. Node daily check passed. Wallet native-client check interrupted by critical disk pressure after correcting stale lock dependency. No protected signature, live checkpoint, payment or finality. NO-GO.

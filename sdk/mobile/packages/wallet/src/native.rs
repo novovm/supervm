@@ -306,5 +306,37 @@ pub fn prove_private_payment_from_installed_state(
     )
 }
 
+/// Opaque encrypted record authenticated at the current UCA head.
+/// No debit or signing capability. Routing policy must be independently pinned.
+pub struct HeadIncome {
+    height: u64,
+    block_hash: [u8; 32],
+    state_root: [u8; 32],
+    count: u64,
+    ciphertext: [u8; 768],
+}
+
+impl HeadIncome {
+    pub fn position(&self) -> (u64, [u8; 32], [u8; 32], u64) {
+        (self.height, self.block_hash, self.state_root, self.count)
+    }
+
+    pub fn ciphertext(&self) -> &[u8; 768] {
+        &self.ciphertext
+    }
+}
+
+pub fn verify_head_income(
+    directory: &novovm_node::native_pipeline::service::network::InstalledUcaAuthority,
+    route_domain: [u8; 32],
+    routing_commitment: [u8; 32],
+    modulus: &[u8; 384],
+    proof: &[u8],
+) -> Result<HeadIncome> {
+    let (height, block_hash, state_root, count, ciphertext) =
+        directory.verify_head_income(route_domain, routing_commitment, modulus, proof)?;
+    Ok(HeadIncome { height, block_hash, state_root, count, ciphertext })
+}
+
 pub mod certified_k13;
 pub mod funding;

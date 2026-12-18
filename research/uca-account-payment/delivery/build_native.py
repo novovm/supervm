@@ -173,6 +173,31 @@ elif "--bridge" in sys.argv:
     for name in ["native.rs", "bridge.rs"]:
         shutil.copyfile(name, work / name)
     source = work / "native.rs"
+if "--wallet-jni" in sys.argv:
+    if not (
+        cycle and android and "--mobile-key" in sys.argv and "--pkl110" in sys.argv
+    ):
+        raise ValueError("Wallet JNI requires PKL110 mobile key build")
+    wallet = Path("../../../sdk/mobile/packages/wallet/android").resolve()
+    shutil.copyfile(wallet / "linked_jni.rs", work / "linked_jni.rs")
+    obj = work / "linked_jni.o"
+    subprocess.run(
+        [str(linker), "-fPIC", "-O3", "-c", wallet / "linked_jni.c", "-o", obj],
+        check=True,
+    )
+    args.extend(
+        [
+            "--cfg",
+            "wallet_jni",
+            "--crate-type",
+            "cdylib",
+            "-C",
+            f"link-arg={obj}",
+            "-C",
+            "link-arg=-Wl,-z,max-page-size=16384",
+        ]
+    )
+    exe = work / "libnov_wallet_linked.so"
 compile_rust(
     [
         "--extern",

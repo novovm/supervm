@@ -471,12 +471,27 @@ fn statement(b: &[u8]) -> Vec<F> {
     s.extend(fee(&b[1312..CREDITS]));
     s
 }
+#[cfg(windows)]
+fn cycles() -> u64 {
+    extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn QueryThreadCycleTime(handle: *mut std::ffi::c_void, out: *mut u64) -> i32;
+    }
+    let mut n = 0;
+    unsafe {
+        assert_ne!(QueryThreadCycleTime(GetCurrentThread(), &mut n), 0);
+    }
+    n
+}
 fn check(b: &[u8]) -> bool {
     let e = challenge(&b[..FIRST]);
     if e == 0 {
         return false;
     }
     let verify_output = |j: usize| {
+        #[cfg(windows)]
+        let timing =
+            std::env::var_os("NOV_LINKED_VERIFY_PROFILE").map(|_| (Instant::now(), cycles()));
         let n = B::from_bytes_be(&b[160 + 384 * j..544 + 384 * j]);
         let nn = &n * &n;
         let p = CREDITS + j * 1536;
@@ -495,6 +510,12 @@ fn check(b: &[u8]) -> bool {
         {
             return false;
         }
+        #[cfg(windows)]
+        if let Some((start, before)) = timing {
+            let elapsed = start.elapsed().as_micros();
+            let count = cycles() - before;
+            eprintln!("eq_lane={j} elapsed_us={elapsed} cycles={count}");
+        }
         true
     };
     std::thread::scope(|scope| {
@@ -504,10 +525,21 @@ fn check(b: &[u8]) -> bool {
         recipient.join().unwrap() && treasury.join().unwrap() && income
     })
 }
+#[cfg(wallet_jni)]
+#[path = "linked_jni.rs"]
+mod linked_jni;
 pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
+    prove_inner(mode, b, None)
+}
+fn prove_inner(mode: &str, b: &[u8], asset: Option<Vec<u8>>) -> Vec<u8> {
+    let sdk = asset.is_some();
     let start = Instant::now();
     #[cfg(mobile_vk)]
-    let backend = mobile_vk::Device::new(std::env::args().nth(4).unwrap_or_else(|| "cpu".into()));
+    let backend = mobile_vk::Device::new(if sdk {
+        "fold".into()
+    } else {
+        std::env::args().nth(4).unwrap_or_else(|| "cpu".into())
+    });
     #[cfg(mobile_vk)]
     if mode == "bench" {
         backend.bench();
@@ -670,18 +702,24 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
     // No unverified asset bytes enter the transaction job. Only the pinned
     // public circuit data can reach key assembly, proving and signing.
     std::thread::scope(|scope| {
-        let job = (cached && b.len() >= 2723).then(|| scope.spawn(prepare));
+        let job = (cached && !sdk && b.len() >= 2723).then(|| scope.spawn(prepare));
         let pack = if cached {
-            let mut f = std::fs::File::open(std::env::args().nth(3).unwrap()).unwrap();
-            let mut data = Vec::new();
-            std::io::Read::by_ref(&mut f)
-                .take((LIMIT + 1) as u64)
-                .read_to_end(&mut data)
-                .unwrap();
+            let data = asset.unwrap_or_else(|| {
+                let mut f = std::fs::File::open(std::env::args().nth(3).unwrap()).unwrap();
+                let mut data = Vec::new();
+                std::io::Read::by_ref(&mut f)
+                    .take((LIMIT + 1) as u64)
+                    .read_to_end(&mut data)
+                    .unwrap();
+                data
+            });
             if data.len() > LIMIT
                 || data.len() <= PARAM_BYTES + 4
                 || pack_digest(&data, fast) != pin
             {
+                if sdk {
+                    return Vec::new();
+                }
                 eprintln!("invalid pinned public parameters");
                 std::process::exit(2)
             }
@@ -689,6 +727,7 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         } else {
             vec![]
         };
+        let job = if sdk { Some(scope.spawn(prepare)) } else { job };
         let pk_offset = if cached && !dense {
             PARAM_BYTES
                 + 4
@@ -877,31 +916,40 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         };
         if mode == "verify" {
             let (pin, b) = b.split_at(2019);
-            let now = Instant::now();
-            if b.len() <= END
-                || pin[..64] != b[..64]
-                || pin[64..1251] != b[160..CREDITS]
-                || pin[1251..] != b[CREDITS + 3072..CREDITS + 3840]
-                || !verify(&vk, &statement(b), &b[END..])
-            {
-                eprintln!("halo or pin");
-                std::process::exit(1)
+            #[cfg(windows)]
+            let repeats = std::env::var("NOV_LINKED_VERIFY_PROFILE")
+                .map(|s| s.parse::<std::num::NonZeroUsize>().unwrap().get())
+                .unwrap_or(1);
+            #[cfg(not(windows))]
+            let repeats = 1;
+            for _ in 0..repeats {
+                let now = Instant::now();
+                if b.len() <= END
+                    || pin[..64] != b[..64]
+                    || pin[64..1251] != b[160..CREDITS]
+                    || pin[1251..] != b[CREDITS + 3072..CREDITS + 3840]
+                    || !verify(&vk, &statement(b), &b[END..])
+                {
+                    eprintln!("halo or pin");
+                    std::process::exit(1)
+                }
+                let eq = Instant::now();
+                if !check(b) {
+                    eprintln!("equality");
+                    std::process::exit(1)
+                }
+                eprintln!(
+                    "halo_verify_us={} equality_us={} verify_us={}",
+                    eq.duration_since(now).as_micros(),
+                    eq.elapsed().as_micros(),
+                    now.elapsed().as_micros()
+                );
             }
-            let eq = Instant::now();
-            if !check(b) {
-                eprintln!("equality");
-                std::process::exit(1)
-            }
-            eprintln!(
-                "halo_verify_us={} equality_us={} verify_us={}",
-                eq.duration_since(now).as_micros(),
-                eq.elapsed().as_micros(),
-                now.elapsed().as_micros()
-            );
             return b"ok".to_vec();
         }
         assert!(mode == "prove" || mode == "mismatch" || cached);
         #[cfg(target_os = "android")]
+        #[cfg(not(wallet_jni))]
         let sk = &b[2723..];
         let job = job.unwrap_or_else(|| scope.spawn(prepare));
         let pk = if let Some(key) = loaded {
@@ -922,7 +970,11 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
             ready.duration_since(start).as_micros()
         );
         let mut frames = Vec::new();
-        for iteration in 0..if dense || mode == "warm" { 2 } else { 1 } {
+        for iteration in 0..if !sdk && (dense || mode == "warm") {
+            2
+        } else {
+            1
+        } {
             let now = Instant::now();
             let (a, s, mut out) = first.take().unwrap_or_else(prepare);
             let halo = Instant::now();
@@ -934,6 +986,7 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
             out.extend(tx.finalize());
             let signed = Instant::now();
             #[cfg(target_os = "android")]
+            #[cfg(not(wallet_jni))]
             sign(sk, &mut out);
             let done = Instant::now();
             eprintln!("sign_us={}", done.duration_since(signed).as_micros());
@@ -951,6 +1004,7 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
     })
 }
 #[cfg(target_os = "android")]
+#[cfg(not(wallet_jni))]
 fn sign(sk: &[u8], out: &mut Vec<u8>) {
     // Ephemeral qualification key only. Never load an enrolled device key here.
     #[link(name = "aoem_ffi")]

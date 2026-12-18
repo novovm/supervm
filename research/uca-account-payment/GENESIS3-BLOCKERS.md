@@ -385,3 +385,13 @@ income spending, UCA signing, fee policy and persistent serial enforcement
 before considering admission. The debit fixture does not authorize issuance.
 
 Linked v2 qualification (delivery/LINKED-V2.md): nonzero cumulative income, fee clamp and test ML-DSA-65 framing passed. NO-GO. Still need finalized checkpoint and grant pinning, protected signing, private routing, review, atomic execution, AAR and app qualification. Packed cold >1s.
+
+## Wallet SDK and E handoff, 2026-12-18
+
+See [WALLET-JNI](delivery/WALLET-JNI.md). The SDK Android qualification
+companion produces unsigned linked frames only. Native head-income inclusion
+does not certify the route owner or bind the 16-leaf qualification directory.
+Require a consensus-authenticated directory and routing policy, protected
+spend authorization and a single AOEM debit/credit/fee/serial transition
+before enabling submission. No new asset or second balance path. E device
+acceptance is pending. No network settlement evidence. NO-GO.
