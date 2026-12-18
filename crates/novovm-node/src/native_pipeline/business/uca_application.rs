@@ -158,27 +158,17 @@ impl ApplicationGrantAccessV1 {
                     parent_height,
                     native_registration,
                 )?;
-                if replacing {
-                    match effect.action {
-                        ApplicationGrantActionV1::Authorize {
-                            not_before_height, ..
-                        } => ensure!(
-                            not_before_height <= execution_height,
-                            "replacement device must be active at execution height"
-                        ),
-                        ApplicationGrantActionV1::Revoke
-                            if intent.action.is_phone_replacement() =>
-                        {
-                            previous.check_at_root(
-                                parent_root,
-                                parent_height,
-                                effect.expected_revision,
-                            )?;
-                        }
-                        _ => {}
-                    }
+                if intent.action.is_phone_replacement()
+                    && matches!(effect.action, ApplicationGrantActionV1::Revoke)
+                {
+                    previous.check_at_root(parent_root, parent_height, effect.expected_revision)?;
                 }
-                access.execution_row(&previous, &effect, parent_root, execution_height)
+                let mut row =
+                    access.execution_row(&previous, &effect, parent_root, execution_height)?;
+                if replacing && !row.record.revoked {
+                    row.action = 2;
+                }
+                Ok(row)
             })
             .collect()
     }
@@ -198,6 +188,10 @@ impl ApplicationGrantAccessV1 {
             execution_height,
         )?;
         row.check_admission()?;
+        if row.record.revoked {
+            row.record.not_before_height = row.previous.0;
+            row.record.expires_at_height = row.previous.1;
+        }
         row.record.revision = row.input[1]
             .checked_add(1)
             .context("application revision overflow")?;
@@ -230,12 +224,11 @@ impl ApplicationGrantAccessV1 {
                 expires_at_height,
             } => (not_before_height, expires_at_height, false),
             ApplicationGrantActionV1::Revoke => {
-                let previous = state
-                    .record
-                    .as_ref()
-                    .context("cannot revoke missing application grant")?;
-                ensure!(!previous.revoked, "application grant already revoked");
-                (previous.not_before_height, previous.expires_at_height, true)
+                ensure!(
+                    state.record.is_some(),
+                    "cannot revoke missing application grant"
+                );
+                (0, 0, true)
             }
             ApplicationGrantActionV1::ReplaceDevice { .. }
             | ApplicationGrantActionV1::ReplacePhoneDevice { .. } => {
@@ -243,6 +236,12 @@ impl ApplicationGrantAccessV1 {
             }
         };
         Ok(GrantRow {
+            action: u64::from(revoked),
+            previous: state
+                .record
+                .as_ref()
+                .map(|r| (r.not_before_height, r.expires_at_height, r.revoked))
+                .unwrap_or_default(),
             input: [
                 intent.expected_revision,
                 state.revision(),
@@ -266,6 +265,8 @@ impl ApplicationGrantAccessV1 {
 
 // A protocol projection, never a publishable record. Only AOEM fills revision.
 struct GrantRow {
+    action: u64,
+    previous: (u64, u64, bool),
     input: [u64; 6],
     record: GrantRecordV1,
     access: ApplicationGrantAccessV1,
@@ -275,6 +276,14 @@ impl GrantRow {
     // Early pool rejection only. Execution independently checks all predicates.
     fn check_admission(&self) -> Result<()> {
         let [expected, previous, start, height, end, expiry] = self.input;
+        ensure!(
+            self.action != 2 || self.record.not_before_height <= height,
+            "replacement device must be active at execution height"
+        );
+        ensure!(
+            self.action != 1 || !self.previous.2,
+            "application grant already revoked"
+        );
         ensure!(
             start <= height && height < end,
             "application command expired or not yet valid"

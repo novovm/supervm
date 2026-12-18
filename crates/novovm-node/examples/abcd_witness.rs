@@ -1,6 +1,6 @@
 #[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
 fn main() -> anyhow::Result<()> {
-    use novovm_node::native_pipeline::service::{abcd_witness, config::ResidentConfig};
+    use novovm_node::native_pipeline::service::abcd_witness;
     use std::path::Path;
     fn pin(s: &str) -> anyhow::Result<[u8; 32]> {
         anyhow::ensure!(s.len() == 64 && s.is_ascii(), "expected sha256");
@@ -14,8 +14,9 @@ fn main() -> anyhow::Result<()> {
     let [_, config, hash, copy, lib, head, height, request] = args.as_slice() else {
         anyhow::bail!("config config_sha256 detached_copy library_sha256 head_json height signed_request_sha256")
     };
-    let result = abcd_witness::verify(
-        ResidentConfig::load_pinned(Path::new(config), pin(hash)?)?,
+    let result = abcd_witness::verify_pinned(
+        Path::new(config),
+        pin(hash)?,
         Path::new(copy),
         pin(lib)?,
         serde_json::from_str(head)?,

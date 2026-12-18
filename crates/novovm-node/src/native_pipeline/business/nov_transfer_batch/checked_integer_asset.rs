@@ -91,6 +91,12 @@ impl Bank {
 /// NUAP execution and independent replay. Register inputs are expected and witnessed
 /// revision, first height, execution height, exclusive end, and grant expiry.
 pub(crate) fn grant_predicates() -> Vec<u8> {
+    let mut graph = Graph::new(6);
+    let outputs = grant_checks(&mut graph);
+    pure_asset(6, outputs.len(), graph.encode(&outputs))
+}
+
+fn grant_checks(graph: &mut Graph) -> Vec<u32> {
     let mut b = Bank::new(6);
     let matching = b.op(8, 0, 1);
     let next = b.op(0, 1, b.constant(1));
@@ -100,13 +106,66 @@ pub(crate) fn grant_predicates() -> Vec<u8> {
     let perpetual = b.op(8, 5, b.constant(0));
     let unexpired = b.op(9, 3, 5);
     let live = b.select(perpetual, b.constant(1), unexpired);
-    let mut graph = Graph::new(6);
-    let outputs = graph.call(
+    graph.call(
         b,
         (0..6).collect(),
         &[matching, next, fits, started, before_end, live],
+    )
+}
+
+// The first six registers are identical to the detached verifier. The remaining
+// inputs are the action (grant, revoke, replacement successor), authenticated
+// old bounds, requested start and the previous tombstone bit.
+pub(crate) fn grant_effects() -> Vec<u8> {
+    let mut graph = Graph::new(11);
+    let checks = grant_checks(&mut graph);
+    let mut b = Bank::new(7);
+    let revoke = b.op(8, 0, b.constant(1));
+    let successor = b.op(8, 0, b.constant(2));
+    let active = b.op(10, 3, 6);
+    let activation_ok = b.select(successor, active, b.constant(1));
+    let clean = b.op(8, 4, b.constant(0));
+    let can_revoke = b.select(revoke, clean, b.constant(1));
+    let from = b.select(revoke, 1, 3);
+    let until = b.select(revoke, 2, 5);
+    let effect = graph.call(
+        b,
+        vec![6, 7, 8, 9, 10, 5, 3],
+        &[revoke, from, until, activation_ok, can_revoke],
     );
-    pure_asset(6, outputs.len(), graph.encode(&outputs))
+    let mut b = Bank::new(7);
+    let window = b.op(2, 2, 3);
+    let mut status = b.select(6, b.constant(0), b.constant(6));
+    for (check, code) in [(5, 5), (4, 4), (window, 3), (1, 2), (0, 1)] {
+        status = b.select(check, status, b.constant(code));
+    }
+    let result = graph.call(
+        b,
+        vec![
+            checks[0], checks[2], checks[3], checks[4], checks[5], effect[3], effect[4],
+        ],
+        &[status],
+    );
+    pure_asset(
+        11,
+        5,
+        graph.encode(&[result[0], checks[1], effect[0], effect[1], effect[2]]),
+    )
+}
+
+// Compare both halves of the full phone reference and select the successor.
+// A missing reference is an explicit absence, never a match.
+pub(crate) fn phone_lineage() -> Vec<u8> {
+    let mut graph = Graph::new(7);
+    let mut b = Bank::new(7);
+    let lo = b.op(8, 0, 2);
+    let hi = b.op(8, 1, 3);
+    let same = b.op(2, lo, hi);
+    let change = b.op(2, same, 6);
+    let low = b.select(change, 4, 0);
+    let high = b.select(change, 5, 1);
+    let out = graph.call(b, (0..7).collect(), &[change, low, high]);
+    pure_asset(7, 3, graph.encode(&out))
 }
 
 pub(super) struct Graph {

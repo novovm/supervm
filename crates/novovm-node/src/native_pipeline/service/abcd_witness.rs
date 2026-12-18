@@ -10,16 +10,17 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 mod predicates;
 
-pub fn verify(
-    mut config: ResidentConfig,
+pub fn verify_pinned(
+    config_path: &Path,
+    config_pin: [u8; 32],
     copy: &Path,
     library_pin: [u8; 32],
     ceiling: ParentPoint,
     height: u64,
     request_pin: [u8; 32],
 ) -> Result<serde_json::Value> {
-    config.normalize_native_paths();
-    config.validate()?;
+    let mut config = ResidentConfig::read_config_with_pin(config_path, Some(config_pin))?;
+    config.validate_manifest()?;
     ensure!(
         config.genesis.protocol_commitment == config::identity_only_protocol()
             && config.genesis.allocations.is_empty()

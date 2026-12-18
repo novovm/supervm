@@ -152,7 +152,10 @@ impl QualificationBodyRead {
                 && self.valid_from_ms > 0
                 && self.expires_ms > self.valid_from_ms
                 && canonical_body_reader(&self.reader)
-                && scoped.range(self.first_height..=self.last_height).next().is_none(),
+                && scoped
+                    .range(self.first_height..=self.last_height)
+                    .next()
+                    .is_none(),
             "invalid or overlapping NUAP qualification disclosure"
         );
         Ok(())
@@ -167,7 +170,10 @@ impl QualificationBodyRead {
 
 fn canonical_body_reader(peer: &str) -> bool {
     peer.strip_prefix("novovm-mldsa65:").is_some_and(|id| {
-        id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        id.len() == 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
     })
 }
 
@@ -303,7 +309,7 @@ impl ResidentConfig {
         Ok(config)
     }
 
-    fn read_config_with_pin(path: &Path, sha256: Option<[u8; 32]>) -> Result<Self> {
+    pub(super) fn read_config_with_pin(path: &Path, sha256: Option<[u8; 32]>) -> Result<Self> {
         let path = path
             .canonicalize()
             .context("resolve resident configuration")?;
@@ -373,17 +379,33 @@ impl ResidentConfig {
         #[cfg(feature = "iroh-transport")]
         {
             use super::node_admission::V14NodeStartup;
-            let network = self.novonet_config_file.as_deref()
+            let network = self
+                .novonet_config_file
+                .as_deref()
                 .context("V14 requires NOVONET identity or bootstrap configuration")?;
             let network = super::network::Config::load(network)?;
             let address = network.publication_uca(self.genesis.protocol_commitment)?;
-            Ok(Some(address.map_or(V14NodeStartup::Bootstrap, V14NodeStartup::Authorized)))
+            Ok(Some(address.map_or(
+                V14NodeStartup::Bootstrap,
+                V14NodeStartup::Authorized,
+            )))
         }
         #[cfg(not(feature = "iroh-transport"))]
         anyhow::bail!("V14 requires the NOVONET transport feature");
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_manifest()?;
+        ensure!(
+            self.signing_key_file.is_file() && self.transport_key_file.is_file(),
+            "explicit AOEM library or purpose-key file missing"
+        );
+        Ok(())
+    }
+
+    // A detached certificate verifier has no signer. All node/initializer
+    // entry points additionally require the two protected custody files.
+    pub(super) fn validate_manifest(&self) -> Result<()> {
         if let Some(grant) = &self.qualification_body_read {
             grant.validate(
                 &self.genesis,
@@ -420,9 +442,7 @@ impl ResidentConfig {
             "resident worker/batch limits out of range"
         );
         ensure!(
-            self.library.is_file()
-                && self.signing_key_file.is_file()
-                && self.transport_key_file.is_file(),
+            self.library.is_file(),
             "explicit AOEM library or purpose-key file missing"
         );
         ensure!(
@@ -480,7 +500,9 @@ impl ResidentConfig {
         );
         if self.genesis.identity_only() {
             ensure!(
-                self.uca_initialization.as_ref().is_some_and(|i| i.version == 3)
+                self.uca_initialization
+                    .as_ref()
+                    .is_some_and(|i| i.version == 3)
                     && self.business_activation.is_none(),
                 "identity-only qualification requires signed v3 initialization and no activation"
             );
@@ -586,7 +608,8 @@ impl GenesisConfig {
 
     // No historical commitment can authorize a fresh balance tree.
     pub(super) fn prepare(&self) -> Result<(Arc<ValidatorSet>, StagedStateUpdate)> {
-        self.validated_allocations().context("direct NOV allocations forbidden on invalid manifest")?;
+        self.validated_allocations()
+            .context("direct NOV allocations forbidden on invalid manifest")?;
         anyhow::bail!("direct NOV allocations forbidden; private genesis proof required")
     }
 
@@ -613,7 +636,9 @@ impl GenesisConfig {
         }))
     }
 
-    pub fn economic_treasury_account(&self) -> Result<Option<novovm_protocol::native_query::AccountId>> {
+    pub fn economic_treasury_account(
+        &self,
+    ) -> Result<Option<novovm_protocol::native_query::AccountId>> {
         use novovm_protocol::native_query::AccountId;
 
         if !is_economic_genesis_protocol(self.protocol_commitment) {
@@ -844,7 +869,12 @@ mod tests {
     fn genesis3_unknown_protocol_cannot_use_direct_allocations() {
         let mut g = genesis();
         g.protocol_commitment = [255; 32];
-        assert!(g.prepare().err().unwrap().to_string().contains("direct NOV allocations forbidden"));
+        assert!(g
+            .prepare()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("direct NOV allocations forbidden"));
     }
 
     #[test]

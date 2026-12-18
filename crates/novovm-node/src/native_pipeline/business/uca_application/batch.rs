@@ -276,6 +276,12 @@ pub struct ApplicationGrantInputV1 {
 /// shape survive a call. Inputs, results and authenticated observations never do.
 #[derive(Default)]
 pub(crate) struct GrantResources {
+    effects: ProgramSlot,
+    lineage: ProgramSlot,
+}
+
+#[derive(Default)]
+pub(super) struct ProgramSlot {
     active: Option<(
         novovm_exec::AoemIntegerResourceSessionV7,
         novovm_exec::AoemIntegerResourceV7,
@@ -283,7 +289,7 @@ pub(crate) struct GrantResources {
     )>,
 }
 
-impl Drop for GrantResources {
+impl Drop for ProgramSlot {
     fn drop(&mut self) {
         if let Some((mut session, handle, _)) = self.active.take() {
             // Session destruction also releases resources on teardown failure.
@@ -292,12 +298,14 @@ impl Drop for GrantResources {
     }
 }
 
-impl GrantResources {
-    fn run(
+impl ProgramSlot {
+    pub(super) fn run(
         &mut self,
         runtime: &novovm_exec::AoemExecFacade,
         inputs: &[Vec<AoemInteger1024V1>],
         height: u64,
+        asset: fn() -> Vec<u8>,
+        shape: (usize, usize),
     ) -> Result<novovm_exec::AoemIntegerOutcomeBatchV1> {
         use crate::native_pipeline::profile::application_stage;
         // Take ownership across every fallible operation. A failed wire or
@@ -316,8 +324,8 @@ impl GrantResources {
                     None => runtime.create_integer_resource_session_v7("novovm/nuap")?,
                 };
                 application_stage("nuap_v7_open", height);
-                let program = nov_transfer_batch::checked_integer_asset::grant_predicates();
-                let handle = session.open(&program, 6, 6, inputs.len())?;
+                let program = asset();
+                let handle = session.open(&program, shape.0, shape.1, inputs.len())?;
                 (session, handle)
             }
         };
@@ -454,13 +462,26 @@ impl ApplicationGrantInputV1 {
             .map(|row| {
                 row.input
                     .into_iter()
+                    .chain([
+                        row.action,
+                        row.previous.0,
+                        row.previous.1,
+                        row.record.not_before_height,
+                        u64::from(row.previous.2),
+                    ])
                     .map(|v| AoemInteger1024V1::from_u128(v.into()))
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
         ensure!(!inputs.is_empty(), "missing application effects");
         application_stage("nuap_v7_begin", context.height);
-        let batch = resources.run(runtime, &inputs, context.height)?;
+        let batch = resources.effects.run(
+            runtime,
+            &inputs,
+            context.height,
+            nov_transfer_batch::checked_integer_asset::grant_effects,
+            (11, 5),
+        )?;
         for (effect, result) in groups.iter_mut().flatten().zip(batch.rows) {
             ensure!(
                 result.outcome == AoemIntegerOutcomeKindV1::Value
@@ -469,29 +490,44 @@ impl ApplicationGrantInputV1 {
                     && result.failed_instruction.is_none(),
                 "application V7 execution fault"
             );
-            let [matching, next, fits, started, before_end, live] = result.values.as_slice() else {
+            let [status, next, revoked, from, until] = result.values.as_slice() else {
                 anyhow::bail!("invalid application V7 output shape")
             };
-            ensure!(
-                matching.try_to_u128()? == 1,
-                "application grant revision mismatch"
-            );
-            ensure!(fits.try_to_u128()? == 1, "application revision overflow");
-            ensure!(
-                started.try_to_u128()? == 1 && before_end.try_to_u128()? == 1,
-                "application command expired or not yet valid"
-            );
-            ensure!(
-                live.try_to_u128()? == 1,
-                "application grant already expired"
-            );
+            match status.try_to_u128()? {
+                0 => {}
+                1 => anyhow::bail!("application grant revision mismatch"),
+                2 => anyhow::bail!("application revision overflow"),
+                3 => anyhow::bail!("application command expired or not yet valid"),
+                4 => anyhow::bail!("application grant already expired"),
+                5 => anyhow::bail!("replacement device must be active at execution height"),
+                6 => anyhow::bail!("application grant already revoked"),
+                _ => anyhow::bail!("invalid application V7 status"),
+            }
+            effect.record.revoked = match revoked.try_to_u128()? {
+                0 => false,
+                1 => true,
+                _ => anyhow::bail!("invalid grant tombstone"),
+            };
+            effect.record.not_before_height = u64::try_from(from.try_to_u128()?)?;
+            effect.record.expires_at_height = u64::try_from(until.try_to_u128()?)?;
             effect.record.revision = u64::try_from(next.try_to_u128()?)?;
             ensure!(effect.record.revision != 0, "invalid application revision");
         }
         application_stage("nuap_v7_done", context.height);
         let mut changes = Vec::new();
         let mut receipts = Vec::with_capacity(self.checked.len());
-        for (group, checked) in groups.into_iter().zip(&self.checked) {
+        let mut replacements = if uca_registration::supports_phone_recovery(&context) {
+            phone_recovery::execute(
+                self.input.state_input(),
+                &self.checked,
+                runtime,
+                &mut resources.lineage,
+                context.height,
+            )?
+        } else {
+            BTreeMap::new()
+        };
+        for (index, (group, checked)) in groups.into_iter().zip(&self.checked).enumerate() {
             let mut rows = group
                 .into_iter()
                 .map(|row| (row.access, row.input[1], row.record));
@@ -505,12 +541,7 @@ impl ApplicationGrantInputV1 {
                     GRANT_BYTES,
                 )?);
             }
-            if uca_registration::supports_phone_recovery(&context) {
-                changes.extend(phone_recovery::stage_replacement(
-                    self.input.state_input(),
-                    checked.intent(),
-                )?);
-            }
+            changes.extend(replacements.remove(&index));
             let receipt = ApplicationGrantReceiptV1 {
                 command_id: application_command_id(checked.intent())?,
                 grant_id: record.grant_id,
