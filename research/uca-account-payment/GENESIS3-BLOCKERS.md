@@ -430,3 +430,5 @@ and restart replay are blocked. No MPC, ticket or balance fallback.
 2026-12-18 NO-GO. Linked qualification replaces the 16-leaf witness. Production certified reader requires NVPD0003, but no consensus publisher, protected grant binding, private routing or live atomic settlement is qualified. PKL110 500 ms and final receipt within 3 s unverified. See delivery/PROJECTION-V3.md.
 
 2026-12-18 NO-GO. Consecutive qualification spends do not grant consensus admission. Hidden slot-to-debit binding, private routing, live projection writes, protected owner, finalized restart and end-to-end timing are still pending. See delivery/LINKED-CONTINUITY.md.
+
+2026-12-19 NO-GO. Linked v4 binds local debit slot and grant, but does not hide the update from the execution owner or provide live controller certification, finalized writes, NOVOCHAT protected authorization or node restart evidence. See delivery/LINKED-TARGET-V4.md.

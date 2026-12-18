@@ -53,7 +53,7 @@ pub(super) fn execute(b: &[u8]) -> Result<()> {
     ensure!(b.len() > END, "short transition");
     let parent = b[..32].try_into()?;
     let domain = b[32..64].try_into()?;
-    let projection = b[64..96].try_into()?;
+    let projection: NodeHash = b[64..96].try_into()?;
     let serial = b[96..128].try_into()?;
     let after = &b[128..160];
     let record = ProjectionRecord(domain);
@@ -68,7 +68,12 @@ pub(super) fn execute(b: &[u8]) -> Result<()> {
     };
     let routes = [route(0)?, route(1)?, route(2)?];
     let [payer, to, fee] = &routes;
-    let mut db = reopen(&b[END..])?;
+    ensure!(
+        b.len() >= END + 1952 + 13379,
+        "missing linked authorization"
+    );
+    let (approval, snapshot) = b[END..].split_at(1952 + 13379);
+    let mut db = reopen(snapshot)?;
     let mut access = to.paired_accesses(fee, &[serial])?;
     access.extend(payer.declarations(false)?);
     access.push(record.access(true)?);
@@ -116,6 +121,37 @@ pub(super) fn execute(b: &[u8]) -> Result<()> {
         std::io::stdout().write_all(&incomes.concat())?;
         return Ok(());
     }
+    // Verify the exact post-admission data again at the execution boundary.
+    // Never use an externally supplied "verified" flag or independent grant.
+    let owner = novovm_exec::AoemExecFacade::open(
+        std::path::Path::new("../../../aoem/windows/core/bin/aoem_ffi.dll"),
+        novovm_exec::AoemExecOpenOptions::default(),
+    )?;
+    let verifier =
+        owner.mldsa_verifier_v1(novovm_exec::pq_signature::AoemMldsaParameterSet::MlDsa65)?;
+    // Local qualification parameters, identical to the handset's test profile.
+    let policy = [
+        10u16.to_be_bytes().as_slice(),
+        &[1],
+        &1u128.to_be_bytes(),
+        &2000000000u128.to_be_bytes(),
+    ]
+    .concat();
+    let verify_linked = |statement: &[u8]| -> Result<()> {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(std::env::current_exe()?.with_file_name("cycle.exe"))
+            .args(["linked", "verify"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(statement)?;
+        let verified = child.wait_with_output()?;
+        ensure!(
+            verified.status.success() && verified.stdout == b"ok",
+            "invalid linked debit target"
+        );
+        Ok(())
+    };
     let mut expected = None;
     let changes = payer.projected_payment(
         to,
@@ -124,11 +160,22 @@ pub(super) fn execute(b: &[u8]) -> Result<()> {
         parent,
         projection,
         &incomes[0],
+        rows[..36].try_into()?,
+        approval[..1952].try_into()?,
+        anchor,
+        policy.as_slice().try_into()?,
+        &approval[1952..],
+        &verifier,
+        verify_linked,
         serial,
         &b[END - 1536..END - 768],
         &b[END - 768..END],
         product,
-        |root, credit, tax| {
+        |root, target, proven_after, credit, tax| {
+            ensure!(
+                target == &rows[..36] && proven_after == after,
+                "substituted debit update"
+            );
             let mut updates = vec![];
             for (i, row) in rows.chunks_exact(ROW).enumerate() {
                 let slot = u32::from_be_bytes(row[..4].try_into()?) as u64;

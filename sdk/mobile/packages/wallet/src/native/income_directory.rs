@@ -165,7 +165,7 @@ impl IncomeDirectory<'_> {
         let restored = pins.restore(wire)?;
         ensure!(restored == reviewed_frame, "changed protected payment");
         let transcript = zeroize::Zeroizing::new(
-            [b"NOV/linked/qualification/3\0".as_slice(), &restored].concat(),
+            [b"NOV/linked/qualification/4\0".as_slice(), &restored].concat(),
         );
         self.verifier.verify(
             payer.0.view.controller_public_key,

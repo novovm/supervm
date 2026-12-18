@@ -121,3 +121,17 @@ linked_pay.py --stage-pair --controller-member <wallet-test-exe> --sdk-dir
 its digest and the test controller reference to the 64-account fixture.
 Only qualification inputs are allowed. No enrolled secrets are needed.
 See GENESIS3-TESTS.txt for the exact scope, timings and negative cases.
+
+## 2026-12-19 E handoff, linked v4
+
+See LINKED-TARGET-V4.md. NOVOCHAT remote main 306a2afd pins SUPERVM
+9caf6f80. No E acknowledgement or protected signing run was obtained.
+AAR SHA-256 6dfba865f4ef0c1e0830feab7c2add151cf43c23b05c950f3a3cd23c6c92c330
+JNI SHA-256 6764872859d946f38f99086d25b75e3646390157ea8b0011c3f157c0324378d3
+Dense PK SHA-256 68f4b34c16ad5aef91681b963621d5502ba0205905a1345cbdda3dc9b23fbc99
+The unsigned producer keeps its 3655-byte request and 10070-byte output.
+Keep the enrolled key outside this qualification ABI. A future protected
+owner must bind approval to the reviewed amount, recipient, fee, certified
+head and current controller before signature and reject lock, cancellation,
+rotation and stale approval. Return APK and SDK pins and separate the
+app cold time, protected authorization and terminal receipt measurements.

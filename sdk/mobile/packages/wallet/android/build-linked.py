@@ -9,9 +9,9 @@ from tempfile import TemporaryDirectory
 here = Path(__file__).resolve().parent
 native, jdk, output = map(Path, sys.argv[1:])
 pins = {
-    "linked-k11-public.pk": "e4a3c4fbfad1eaa4df852d5e557dd47d9435fe05b327b7fb55702c425b421ae4",
+    "linked-k11-public.pk": "68f4b34c16ad5aef91681b963621d5502ba0205905a1345cbdda3dc9b23fbc99",
     "libnov_pasta_vk.so": "8d4a155bc622a30b9f9f557a2dff788487996cad50d311a98c175732132226ae",
-    "libnov_wallet_linked.so": "552635ccb6d52301b5963e937938a1a4ac36dd2132940b99290a73428db8afb0",
+    "libnov_wallet_linked.so": "6764872859d946f38f99086d25b75e3646390157ea8b0011c3f157c0324378d3",
 }
 output.mkdir(exist_ok=True, parents=True)
 with TemporaryDirectory(dir=output) as tmp:

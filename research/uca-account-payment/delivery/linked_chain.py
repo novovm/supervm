@@ -101,7 +101,8 @@ def execute(folder, work):
             changed[64] ^= 1
             require(not check(state("restore", changed + packed), sig))
             require(check(f, sig) and not signers[j][2](f, sig))
-            require(local("linked", pin + f, "verify") == b"ok")
+            target = witnesses[i][:36] + openings[i][64:96]
+            require(local("linked", target + pin + f, "verify") == b"ok")
         require(frames[:128] == f[:128])
         new_opening = openings[i][:128] + word(x + fee) + word(1) + word(0)
         require(f[96:128] == local("leaf", new_opening))
@@ -116,8 +117,22 @@ def execute(folder, work):
             + witnesses[2]
             + f[1347:2115]
             + f[2883:3651]
+            + signers[i][0]
+            + f
+            + sig
         )
         request = snapshot[:32] + body + snapshot[32:]
+        for index, reason in (
+            (192, b"invalid linked debit target"),
+            (192 + 4, b"invalid linked debit target"),
+            (96, b"substituted payment effects"),
+            (192 + 3 * 1444, b"substituted payment effects"),
+            (192 + 3 * 1444 + 1536, b"invalid payment signature"),
+        ):
+            bad = bytearray(request)
+            bad[index] ^= 1
+            state("chain", bad, reason)
+        print("wrong slot, prior commitment, serial, credit and signing key rejected")
         bad = bytearray(request)
         bad[192 + 420] ^= 1
         state("chain", bad, b"bad prior paths")
@@ -167,11 +182,11 @@ def main():
     assets = {
         "pay": (
             arm.with_name("cycle_vk.exe"),
-            "41362e4a8486bf6a9e82908ee52e7c48301d6494e127eedf0a6170f3465b84d2",
+            "c3770bca4d095b59af1263db4ef340aab347aaf64850ce7701e36b3be2de09a3",
         ),
         "public": (
             arm.with_name("linked-k11-public.pk"),
-            "e4a3c4fbfad1eaa4df852d5e557dd47d9435fe05b327b7fb55702c425b421ae4",
+            "68f4b34c16ad5aef91681b963621d5502ba0205905a1345cbdda3dc9b23fbc99",
         ),
         "libnov_pasta_vk.so": (
             arm.with_name("libnov_pasta_vk.so"),

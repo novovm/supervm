@@ -36,7 +36,7 @@ def qualification_signer():
 
     def signed(raw, sig):
         ctx = b"NOVOVM/asset/NOV-private-spend/v1"
-        msg = bytes([0, len(ctx)]) + ctx + b"NOV/linked/qualification/3\0" + raw
+        msg = bytes([0, len(ctx)]) + ctx + b"NOV/linked/qualification/4\0" + raw
         valid = ct.c_uint32()
         return (
             ffi.aoem_mldsa_verify(
@@ -105,7 +105,8 @@ def main():
     path = directory[32:] + slot + anchor
     policy = (10).to_bytes(2, "big") + bytes([1]) + amounts(1, 2 * U)
     tail = ns + policy + cp
-    pin = anchor + scope + root + tail
+    target = slot + local("leaf", state) + grant
+    pin = target + anchor + scope + root + tail
     tax = U // 1000
     data = state + path + amounts(U, tax) + tail + view
     expected = local("leaf", state[:128] + word(U + tax) + word(1) + word(0))
@@ -188,7 +189,13 @@ def main():
     f = local("linked", data, "prove")
     verify(f)
     # Rebinding a proof to another head or changing the hidden direction must fail.
-    bad_head = bytes([pin[0] ^ 1]) + pin[1:]
+    for index in (0,4,36):
+        bad = bytearray(pin)
+        bad[index] ^= 1
+        result = run([exe, "linked", "verify"], input=bad + f, capture_output=True)
+        require(result.returncode == 1 and b"halo or pin" in result.stderr and not result.stdout)
+    print("wrong update slot, old debit and controller grant rejected")
+    bad_head = pin[:68] + bytes([pin[68] ^ 1]) + pin[69:]
     checked = run([exe, "linked", "verify"], input=bad_head + f, capture_output=True)
     require(checked.returncode == 1 and not checked.stdout)
     bad_slot = bytearray(data)
@@ -219,7 +226,7 @@ def main():
         policy = rate.to_bytes(2, "big") + bytes([up]) + amounts(lo, hi)
         alt = ns + policy + cp
         frame = local("linked", state + path + amounts(x, fee) + alt + view, "prove")
-        require(local("linked", anchor + scope + root + alt + frame, "verify") == b"ok")
+        require(local("linked", target + anchor + scope + root + alt + frame, "verify") == b"ok")
         require(frame[64:96] == f[64:96])
         require(
             frame[96:128]
@@ -238,7 +245,7 @@ def main():
                capture_output=True, check=True).stdout
     require(head[32:] == cp and new_root != root and head[:32] != anchor)
     policy = tail[1152:1187]
-    fresh_pin = head[:32] + scope + new_root + ns + policy + cp
+    fresh_pin = target + head[:32] + scope + new_root + ns + policy + cp
     fresh = local("linked", state + refreshed[32:] + slot + head[:32]
                   + amounts(U, tax) + ns + policy + cp + view, "prove")
     require(local("linked", fresh_pin + fresh, "verify") == b"ok")
@@ -253,7 +260,7 @@ def main():
     pack = local("linked", b"", "bundle")
     require(
         sha256(pack).hexdigest()
-        == "11b95ed9a3a3b510fb11b63436a8c963c380ca7d9e0368e3384b64168883940d"
+        == "749ece6c367012fd1612cd8c37f7352b8e281babc70013608b43d0119d4e966b"
     )
     print(
         "Windows",
@@ -282,7 +289,7 @@ def main():
                 pk_pack = arm.with_name("linked-k11-public.pk").read_bytes()
                 require(
                     sha256(pk_pack).hexdigest()
-                    == "e4a3c4fbfad1eaa4df852d5e557dd47d9435fe05b327b7fb55702c425b421ae4"
+                    == "68f4b34c16ad5aef91681b963621d5502ba0205905a1345cbdda3dc9b23fbc99"
                 )
                 src.write_bytes(pk_pack)
             else:

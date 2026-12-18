@@ -4,8 +4,8 @@ from pathlib import Path
 from subprocess import run
 import sys
 
-CPU = "11b95ed9a3a3b510fb11b63436a8c963c380ca7d9e0368e3384b64168883940d"
-ARM = "b6945ad4ffc9c7c62c05bd61c96b3c6703bfec554880e2485f6bff8f25a7f875"
+CPU = "749ece6c367012fd1612cd8c37f7352b8e281babc70013608b43d0119d4e966b"
+ARM = "38f1f20e452d89d1bc3599268658baa115c77480fe28ce62bc8627dcae628827"
 
 
 def android_pack(pack):

@@ -154,7 +154,10 @@ impl Route<'_> {
         Ok(writes)
     }
 
-    /// Post-admission execution. The projector is supplied by the executor,
+    /// Linked v4 qualification boundary, not a production activation.
+    /// The local target and controller must come from the same trusted parent.
+    /// Neither the target nor its grant is a field of the public payment.
+    /// The projector is supplied by the executor,
     /// never decoded from a payment. Project the actual reduced ciphertexts,
     /// including any prior receipts. Return only the complete write set.
     pub(crate) fn projected_payment(
@@ -165,11 +168,18 @@ impl Route<'_> {
         parent: NodeHash,
         projection: NodeHash,
         income: &[u8],
+        target: &[u8; 36],
+        controller: &[u8; 1952],
+        anchor: NodeHash,
+        policy: &[u8; 35],
+        signed: &[u8],
+        verifier: &novovm_exec::pq_signature::MldsaVerifier<'_>,
+        verify_linked: impl FnOnce(&[u8]) -> Result<()>,
         serial: NodeHash,
         receipt: &[u8],
         fees: &[u8],
         mut product: impl FnMut(&[u8], &[u8]) -> Result<Vec<u8>>,
-        project: impl FnOnce(NodeHash, &[u8], &[u8]) -> Result<NodeHash>,
+        project: impl FnOnce(NodeHash, &[u8; 36], NodeHash, &[u8], &[u8]) -> Result<NodeHash>,
     ) -> Result<Vec<StateChange>> {
         let record = ProjectionRecord(self.domain);
         ensure!(
@@ -185,6 +195,53 @@ impl Route<'_> {
             "invalid payment routes"
         );
         ensure!(self.read(input)?.1 == income, "stale payer income");
+        ensure!(
+            signed.len() == 10070 + 3309 && anchor != [0; 32],
+            "invalid linked approval"
+        );
+        let (frame, signature) = signed.split_at(10070);
+        let key_ref = novovm_protocol::uca_spend::spend_key_ref_v1(controller)
+            .map_err(|_| anyhow::anyhow!("invalid controller"))?;
+        let mut grant: NodeHash = Sha256::new()
+            .chain_update(b"NOV/qual/grant")
+            .chain_update(key_ref)
+            .chain_update(self.modulus)
+            .finalize()
+            .into();
+        grant[31] = 0;
+        let message = [b"NOV/linked/qualification/4\0".as_slice(), frame].concat();
+        verifier
+            .verify(
+                controller,
+                &message,
+                b"NOVOVM/asset/NOV-private-spend/v1",
+                signature,
+            )
+            .map_err(|_| anyhow::anyhow!("invalid payment signature"))?;
+        ensure!(
+            frame[..32] == self.domain
+                && frame[32..64] == projection
+                && frame[64..96] == serial
+                && &frame[1347..2115] == receipt
+                && &frame[2883..3651] == fees,
+            "substituted payment effects"
+        );
+        let statement = [
+            target.as_slice(),
+            &grant,
+            &anchor,
+            &self.domain,
+            &projection,
+            recipient.modulus,
+            treasury.modulus,
+            self.modulus,
+            policy,
+            income,
+            frame,
+        ]
+        .concat();
+        verify_linked(&statement)?;
+        let after: NodeHash = frame[96..128].try_into()?;
         let mut reduced = Vec::new();
         let mut writes = recipient.paired_changes(
             treasury,
@@ -202,7 +259,7 @@ impl Route<'_> {
         let [credit, fee] = reduced.as_slice() else {
             anyhow::bail!("missing reduction")
         };
-        let next = project(projection, credit, fee)?;
+        let next = project(projection, target, after, credit, fee)?;
         writes.push(record.replace(input, parent, projection, next)?);
         Ok(writes)
     }

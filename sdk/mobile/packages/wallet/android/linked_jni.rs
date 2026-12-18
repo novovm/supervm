@@ -1,4 +1,4 @@
-// No signing ABI. Only a linked v3 qualification frame can leave this boundary.
+// No signing ABI. Only a linked v4 qualification frame can leave this boundary.
 use std::ffi::c_void;
 type Handle = *mut c_void;
 extern "C" {

@@ -58,13 +58,13 @@ pub(super) fn directory(b: &[u8]) -> Vec<u8> {
 }
 #[cfg(target_os = "android")]
 const BUNDLE_SHA256: [u8; 32] = [
-    182, 148, 90, 212, 255, 201, 199, 198, 44, 5, 189, 97, 201, 107, 60, 103, 3, 191, 236, 85, 72,
-    128, 226, 72, 95, 107, 255, 143, 37, 167, 248, 117,
+    56, 241, 242, 14, 69, 45, 137, 209, 188, 53, 153, 38, 134, 88, 186, 161, 21, 199, 116, 128,
+    254, 40, 206, 98, 188, 134, 39, 220, 174, 98, 136, 39,
 ];
 #[cfg(not(target_os = "android"))]
 const BUNDLE_SHA256: [u8; 32] = [
-    17, 185, 94, 217, 163, 163, 181, 16, 251, 17, 182, 52, 54, 168, 201, 99, 195, 128, 202, 125,
-    158, 3, 104, 227, 56, 75, 100, 22, 136, 131, 148, 13,
+    116, 158, 206, 108, 54, 112, 18, 253, 22, 18, 205, 140, 55, 247, 53, 43, 142, 40, 27, 171, 199,
+    0, 19, 96, 139, 67, 208, 17, 157, 78, 150, 107,
 ];
 #[derive(Clone)]
 struct Pay {
@@ -299,12 +299,13 @@ impl Circuit<F> for Pay {
                 let old = dbl.hash(&mut h, 200, &state);
                 let checkpoint = h.load(self.checkpoint);
                 let mut parent = dbl.sponge(&mut h, &[old, checkpoint]);
+                let mut directions = Vec::with_capacity(LEVELS);
                 for (j, &peer) in self.path.peers.iter().enumerate() {
                     q.enable(h.r, h.n)?;
                     h.copy(0, parent);
                     h.put(1, peer);
                     let bit = F::from(((self.path.index >> j) & 1) as u64);
-                    h.put(2, bit);
+                    directions.push(h.put(2, bit));
                     let delta = bit * (peer - parent.0);
                     let l = h.put(3, parent.0 + delta);
                     let r = h.put(4, peer - delta);
@@ -312,6 +313,14 @@ impl Circuit<F> for Pay {
                     parent = dbl.sponge(&mut h, &[l, r]);
                 }
                 let serial = dbl.hash(&mut h, 204, &[d, s, v]);
+                // Reuse the exact constrained direction cells. A new, unrelated
+                // slot witness would not prove which account gets debited.
+                let mut slot = directions.pop().unwrap();
+                for bit in directions.into_iter().rev() {
+                    slot = h.add(slot, slot);
+                    slot = h.add(slot, bit);
+                }
+                let target = dbl.hash(&mut h, 303, &[old, g, slot, serial]);
                 let scale = h.k(F::from_u128(1 << 64));
                 let wide = h.k(scale.0.square());
                 let e = h.load(self.e);
@@ -402,7 +411,7 @@ impl Circuit<F> for Pay {
                 );
                 let mut out = vec![d, parent, serial, after, bind, e];
                 out.extend(ys);
-                out.extend([rate, round, min, max, checkpoint]);
+                out.extend([rate, round, min, max, checkpoint, target]);
                 if std::env::var_os("AOEM_UCA_LAYOUT_PROFILE").is_some() {
                     eprintln!("pay_rows={}", h.n);
                 }
@@ -498,7 +507,7 @@ fn enc(n: &B, x: B, fast: bool) -> (B, B) {
 fn challenge(anchor: &[u8], raw: &[u8]) -> u128 {
     u128::from_be_bytes(
         Sha256::new()
-            .chain_update(b"NOV/Paillier/Halo2/qualification/3")
+            .chain_update(b"NOV/Paillier/Halo2/qualification/4")
             .chain_update(anchor)
             .chain_update(raw)
             .finalize()[..16]
@@ -522,7 +531,7 @@ fn fee(b: &[u8]) -> [F; 4] {
     [F::from(rate as u64), F::from(b[2] as u64 * 9999), min, max]
 }
 const END: usize = FIRST + 3 * 433;
-fn statement(anchor: &[u8], b: &[u8]) -> Vec<F> {
+fn statement(anchor: &[u8], b: &[u8], old: F, grant: F, slot: u32) -> Vec<F> {
     let mut s = fields::<5>(&b[..160]).to_vec();
     s.push(F::from_u128(challenge(anchor, &b[..FIRST])));
     for z in b[FIRST..END].chunks_exact(433) {
@@ -538,6 +547,7 @@ fn statement(anchor: &[u8], b: &[u8]) -> Vec<F> {
         &b[928..1312],
         &b[CREDITS + 3072..CREDITS + 3840],
     ));
+    s.push(hash([F::from(303), old, grant, F::from(slot as u64), s[2]]));
     s
 }
 #[cfg(windows)]
@@ -640,8 +650,8 @@ fn prove_inner(mode: &str, b: &[u8], asset: Option<Vec<u8>>) -> Vec<u8> {
     let cached = dense || matches!(mode, "cached" | "warm");
     let pin = if dense {
         [
-            228, 163, 196, 251, 250, 209, 234, 164, 223, 133, 45, 94, 85, 125, 212, 125, 148, 53,
-            254, 5, 179, 39, 183, 251, 85, 112, 44, 66, 91, 66, 26, 228,
+            104, 244, 179, 76, 22, 173, 90, 239, 145, 104, 27, 150, 54, 33, 213, 80, 43, 160, 32,
+            89, 5, 161, 52, 92, 189, 218, 61, 201, 178, 63, 188, 153,
         ]
     } else {
         BUNDLE_SHA256
@@ -761,7 +771,7 @@ fn prove_inner(mode: &str, b: &[u8], asset: Option<Vec<u8>>) -> Vec<u8> {
             fill(&mut out, &y, 49);
             fill(&mut out, &v, 384);
         }
-        let s = statement(anchor, &out);
+        let s = statement(anchor, &out, leaf(a.state), a.state[2], a.path.index as u32);
         a.e = s[5];
         a.y = from_fn(|j| from_fn(|k| s[6 + j * 4 + k]));
         let finished = Instant::now();
@@ -989,6 +999,14 @@ fn prove_inner(mode: &str, b: &[u8], asset: Option<Vec<u8>>) -> Vec<u8> {
                 && data.is_empty()
         };
         if mode == "verify" {
+            // Locally authenticated execution inputs, never payment-supplied.
+            if b.len() != 68 + 32 + 2019 + 10070 {
+                std::process::exit(1);
+            }
+            let (target, b) = b.split_at(68);
+            let slot = u32::from_be_bytes(target[..4].try_into().unwrap());
+            let old = field(&target[4..36]);
+            let grant = field(&target[36..]);
             let (anchor, b) = b.split_at(32);
             if anchor == [0; 32] {
                 std::process::exit(1);
@@ -1006,7 +1024,7 @@ fn prove_inner(mode: &str, b: &[u8], asset: Option<Vec<u8>>) -> Vec<u8> {
                     || pin[..64] != b[..64]
                     || pin[64..1251] != b[160..CREDITS]
                     || pin[1251..] != b[CREDITS + 3072..CREDITS + 3840]
-                    || !verify(&vk, &statement(anchor, b), &b[END..])
+                    || !verify(&vk, &statement(anchor, b, old, grant, slot), &b[END..])
                 {
                     eprintln!("halo or pin");
                     std::process::exit(1)
@@ -1101,7 +1119,7 @@ fn sign(sk: &[u8], out: &mut Vec<u8>) {
     let context = b"NOVOVM/asset/NOV-private-spend/v1";
     let mut msg = vec![0, context.len() as u8];
     msg.extend(context);
-    msg.extend(b"NOV/linked/qualification/3\0");
+    msg.extend(b"NOV/linked/qualification/4\0");
     msg.extend(&*out);
     let mut ptr = std::ptr::null_mut();
     let mut n = 0;
