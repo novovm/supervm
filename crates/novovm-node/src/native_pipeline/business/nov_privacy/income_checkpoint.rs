@@ -113,19 +113,68 @@ impl Route<'_> {
                 value: vec![1],
             })
             .collect();
+        writes.extend(self.credit_pages(input, serials.len(), credits, product)?);
+        Ok(writes)
+    }
+
+    pub(crate) fn paired_accesses(
+        &self,
+        fee: &Route<'_>,
+        serials: &[NodeHash],
+    ) -> Result<Vec<DeclaredAccess>> {
+        ensure!(
+            self.domain == fee.domain && self.id()? != fee.id()?,
+            "invalid fee route"
+        );
+        let mut accesses = self.accesses(serials)?;
+        accesses.extend(fee.declarations(true)?);
+        ensure!(
+            accesses.len() <= crate::native_pipeline::state::tree::MAX_BATCH_READ_KEYS,
+            "paired income batch too large"
+        );
+        Ok(accesses)
+    }
+
+    // One consumed debit per pair of credits. Never publish the first reduction
+    // until the second reduction and the enclosing debit transition succeed.
+    pub(crate) fn paired_changes(
+        &self,
+        fee: &Route<'_>,
+        input: &OwnedStateInput,
+        parent: NodeHash,
+        serials: &[NodeHash],
+        credits: &[u8],
+        fees: &[u8],
+        mut product: impl FnMut(&[u8], &[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Vec<StateChange>> {
+        self.paired_accesses(fee, serials)?;
+        ensure!(fees.len() == credits.len(), "unpaired fee rows");
+        let mut writes = self.changes(input, parent, serials, credits, &mut product)?;
+        writes.extend(fee.credit_pages(input, serials.len(), fees, product)?);
+        Ok(writes)
+    }
+
+    fn credit_pages(
+        &self,
+        input: &OwnedStateInput,
+        added: usize,
+        credits: &[u8],
+        product: impl FnOnce(&[u8], &[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Vec<StateChange>> {
+        let access = self.declarations(true)?;
         let mut rows = Vec::new();
         let old = if input.read(&access[0].key)?.is_some() {
             let (count, row) = self.read(input)?;
             rows.extend(row);
             count
         } else {
-            for page in &access[1..access.len() - serials.len()] {
+            for page in &access[1..] {
                 ensure!(input.read(&page.key)?.is_none(), "orphan income page");
             }
             0
         };
         let count = old
-            .checked_add(u64::try_from(serials.len())?)
+            .checked_add(u64::try_from(added)?)
             .context("income count exhausted")?;
         rows.extend_from_slice(credits);
         let encrypted = product(self.modulus, &rows)?;
@@ -140,7 +189,6 @@ impl Route<'_> {
             &encrypted,
         ]
         .concat();
-        writes.extend(record_pages::record_changes(&self.prefix()?, &bytes, SIZE)?);
-        Ok(writes)
+        record_pages::record_changes(&self.prefix()?, &bytes, SIZE)
     }
 }

@@ -1013,6 +1013,24 @@ mod tests {
 }
 
 impl income_checkpoint::Route<'_> {
+    pub(crate) fn aoem_paired_changes(
+        &self,
+        fee: &income_checkpoint::Route<'_>,
+        input: &crate::native_pipeline::state::frontier::OwnedStateInput,
+        parent: NodeHash,
+        serials: &[NodeHash],
+        credits: &[u8],
+        fees: &[u8],
+        sequences: [u64; 2],
+        aoem: &aoem_bindings::AoemSharedHandle,
+    ) -> Result<Vec<StateChange>> {
+        ensure!(sequences[0] != sequences[1], "duplicate AOEM request sequence");
+        let mut ids = sequences.into_iter();
+        self.paired_changes(fee, input, parent, serials, credits, fees, |n, rows| {
+            aoem.public_product_n2(ids.next().context("missing AOEM request sequence")?, n, rows)
+        })
+    }
+
     pub(crate) fn aoem_changes(
         &self,
         input: &crate::native_pipeline::state::frontier::OwnedStateInput,

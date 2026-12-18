@@ -82,6 +82,13 @@ def main():
     def verify(f):
         require(local("linked", pin + f, "verify") == b"ok")
         require(f[96:128] == expected)
+        if "--stage-pair" in sys.argv:
+            run(
+                [exe.parent / "income_state.exe", "pair"],
+                input=f[:32] + f[64:96] + ns[:768] + f[1347:2115] + f[2883:3651],
+                check=True,
+            )
+            print("paired credits staged, witness restored, replay rejected")
         for j, (_, key) in enumerate(keys):
             p = 1347 + 1536 * j
             c = f[p : p + 768]

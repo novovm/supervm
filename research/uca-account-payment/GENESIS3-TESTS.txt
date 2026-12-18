@@ -1383,3 +1383,15 @@ PKL110 ARM IPA qualification, delivery/ARM-IPA.md, AOEM f0ad77c0. Same-build pai
 PKL110 linked v2 mobile PK, AOEM 29f8bf17, delivery/MOBILE-PK.md and MOBILE-PK.csv. Final build two independent suites of five pairs. Cold 10/10 under 1 s (908683..969882 us), hot 10/10 (913777..973736 us), 20/20 independent Windows checks. Initial harness signature failure retained in report. CLI qualification only, no production keys, transaction submission or settlement. NO-GO.
 
 Wallet Android linked qualification, delivery/WALLET-JNI.md. PKL110 ART 6 unsigned JVM/JNI calls 958258..980594 us. Windows independently accepted 6 and rejected 6 mutations. Full-array attempt exceeded swap guard. Streamed replacement passed. Node daily check passed. Wallet native-client check interrupted by critical disk pressure after correcting stale lock dependency. No protected signature, live checkpoint, payment or finality. NO-GO.
+
+2026-12-18 Wallet SDK native-client, paired checkpoint qualification
+Windows locked offline native-client check 22.19s, dev rlib 39.47s, 9 library tests passed, 0 failed. Node emitted 36 warnings.
+Shared runtime-rebuild cache, static RocksDB 8.10.0, MSVC Rpcrt4.lib Shlwapi.lib, debug info off for build/tests.
+Native-client rlib SHA256 71953ee89d06c9bb729a8a9975dab5695a247b8c94ea35768ca81759fe10bc3d
+AOEM public_product canonical units 1 pass. income_product.py Windows 7 recovered, 5 invalid inputs rejected.
+PKL110 totals matched 7/7, decrypt us 152823 150232 150196 150213 150212 150408 150336.
+linked_pay.py --stage-pair --sdk-dir with PKL110 qualification AAR. 49 NOV, 1 payment, 0.001 fee, 20+29 qualification credits.
+JNI first/repeat us 981455/952249 983714/979141 963382/992114. Unsigned. Clock starts inside the Java test.
+Windows verification us 67561 60946 64389 62249 69924 69732. 6 passed and 6 modified proofs rejected.
+6 paired state stages, invalid second reduction rejected, two ciphertexts restored and serial replay rejected after witness reconstruction.
+Separate empty staging parent. No enrolled keys, live head fixture, authenticated debit, actual receipt, second payment or finality.

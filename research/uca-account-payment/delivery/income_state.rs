@@ -32,9 +32,61 @@ impl StateNodeReader for Nodes {
         Ok(self.0.get(k).cloned())
     }
 }
+// Feed only public fields extracted after independent verification. The
+// qualification parent below tests staging, not the linked circuit's root.
+fn verified_pair(b: &[u8]) -> Result<()> {
+    ensure!(b.len() == 64 + 2 * (384 + 768), "wrong pair size");
+    let route = |offset: usize| Route {
+        domain: b[..32].try_into().unwrap(),
+        routing_commitment: Sha256::digest(&b[offset..offset + 384]).into(),
+        modulus: b[offset..offset + 384].try_into().unwrap(),
+    };
+    let recipient = route(64);
+    let treasury = route(448);
+    let serials = [b[32..64].try_into()?];
+    let access = recipient.paired_accesses(&treasury, &serials)?;
+    let budget = CaptureBudget {
+        keys: access.len(),
+        nodes: access.len() * 257,
+        bytes: 1024 * 1024,
+    };
+    let mut db = Nodes(BTreeMap::new());
+    let parent = empty_root();
+    let input = OwnedStateInput::capture(&db, parent, &access, budget)?;
+    let apply = |state: &OwnedStateInput, fees: &[u8]| {
+        recipient.paired_changes(
+            &treasury,
+            state,
+            state.parent_root(),
+            &serials,
+            &b[832..1600],
+            fees,
+            product,
+        )
+    };
+    assert!(apply(&input, &[0; 768]).is_err());
+    let changes = apply(&input, &b[1600..])?;
+    let update = input.stage(&changes)?;
+    db.0.extend(update.nodes().clone());
+    let root = update.root();
+    let wire = OwnedStateInput::capture(&db, root, &access, budget)?.encode_witness(budget)?;
+    drop(db);
+    let restored = OwnedStateInput::from_witness(root, &access, &wire, budget)?;
+    assert_eq!(recipient.read(&restored)?, (1, b[832..1600].to_vec()));
+    assert_eq!(treasury.read(&restored)?, (1, b[1600..].to_vec()));
+    assert!(apply(&restored, &b[1600..])
+        .unwrap_err()
+        .to_string()
+        .contains("already consumed"));
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut b = vec![];
     std::io::stdin().read_to_end(&mut b)?;
+    if std::env::args().nth(1).as_deref() == Some("pair") {
+        return verified_pair(&b);
+    }
     if std::env::args().nth(1).as_deref() == Some("product") {
         ensure!(b.len() >= 384, "missing modulus");
         let t = std::time::Instant::now();
@@ -107,6 +159,26 @@ fn main() -> Result<()> {
         .unwrap_err()
         .to_string()
         .contains("already consumed"));
+    let both = route.paired_accesses(&changed, &serials)?;
+    let empty = OwnedStateInput::capture(&db, parent, &both, budget)?;
+    let paired = |state: &OwnedStateInput, root, fees: &[u8]| {
+        route.paired_changes(&changed, state, root, &serials, rows, fees, product)
+    };
+    assert!(route.paired_accesses(&route, &serials).is_err());
+    assert!(paired(&empty, parent, &rows[..768]).is_err());
+    assert!(paired(&empty, parent, &vec![0; rows.len()]).is_err());
+    let fee_rows = [rows[..768].to_vec(), rows[..768].to_vec()].concat();
+    let combined = empty.stage(&paired(&empty, parent, &fee_rows)?)?;
+    db.0.extend(combined.nodes().clone());
+    let accepted = OwnedStateInput::capture(&db, combined.root(), &both, budget)?;
+    let witness = accepted.encode_witness(budget)?;
+    let reopened = OwnedStateInput::from_witness(combined.root(), &both, &witness, budget)?;
+    assert_eq!(route.read(&reopened)?, route.read(&post)?);
+    assert_eq!(
+        changed.read(&reopened)?,
+        (2, product(route.modulus, &fee_rows)?)
+    );
+    assert!(paired(&reopened, combined.root(), &fee_rows).is_err());
     let read = route.declarations(false)?;
     let wire = OwnedStateInput::capture(&db, root, &read, budget)?.encode_witness(budget)?;
     drop(db);

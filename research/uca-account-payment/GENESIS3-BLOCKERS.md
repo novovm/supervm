@@ -395,3 +395,17 @@ Require a consensus-authenticated directory and routing policy, protected
 spend authorization and a single AOEM debit/credit/fee/serial transition
 before enabling submission. No new asset or second balance path. E device
 acceptance is pending. No network settlement evidence. NO-GO.
+
+## 2026-12-18 Wallet SDK and paired income staging (NO-GO)
+
+Native-client UCA directory and head preflight compiled. A real certified
+payer income record and current modulus policy for each role, including
+the treasury, are still required. Same-epoch route selection and hidden
+membership remain open. The Android circuit still uses the qualification
+directory. No conversion of H2 notes into an independent account balance.
+AOEM paired income staging shares one serial across recipient and fee.
+The production executor still needs the verified debit transition, protected
+signature bound to the complete proof and policy, both credits and receipt
+under one parent. No public RPC for unverified credits. No signed device
+payment, durable double-spend test, second spend or finalized latency yet.
+See delivery/WALLET-JNI.md for E handoff.

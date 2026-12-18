@@ -74,3 +74,31 @@ Maximum total 181312 us, of which 168415 us was equality and the slowest
 lane was income at 168195 us. The previous >500 ms observations did not
 recur here. Their specific cause is unresolved. No stable 500 ms proving
 or three-second application settlement claim. Genesis III remains NO-GO.
+
+## 2026-12-18 native-client and E handoff
+
+Windows native-client now exposes native::income_directory::IncomeDirectory.
+Use the installed directory and resolver for the same economic domain.
+verify_payment_routes checks both current receiving numbers, their controller
+keys, view epochs and signed modulus grants against the payer's certified
+head. certify_route asks a protected controller callback for a route grant
+only. It does not sign payments. Keep all directory inputs local. A valid
+controller grant alone cannot select among multiple same-epoch grants,
+prove modulus construction, or replace an authenticated route policy.
+
+The PKL110 qualification AAR digest above was reproduced. Its internal
+four-level spend-state path still needs a proof binding to the authenticated
+account directory. Do not substitute a public account identifier, send
+private witnesses to a node, or authorize this frame using enrolled keys.
+The new Windows Rust preflight is not exposed through the qualification AAR.
+NOVOCHAT remote main checked at 306a2afd. E acknowledgement still pending.
+
+Rebuild the state harness with python build_income.py <AOEM checkout>.
+Run python linked_pay.py --stage-pair --sdk-dir <extracted AAR with test dex>.
+This feeds the two verified ciphertexts and a common serial into native
+state staging with the statically linked AOEM operator. The empty staging
+root differs from the proof parent. Reopening a witness does not exercise
+node restart or finalization. E should retain the existing installation
+and verify SDK pin, cancellation, lock and view-only zero signing first.
+Only after authenticated account admission and a protected spend context
+exist, capture both final receipts and the next spend with no secret logs.
