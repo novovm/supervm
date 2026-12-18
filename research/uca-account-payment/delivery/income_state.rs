@@ -5,6 +5,9 @@ mod native_pipeline {
     pub mod state {
         pub mod frontier;
         pub mod tree;
+        pub(crate) fn check(hash: &tree::NodeHash, body: &[u8]) -> anyhow::Result<()> {
+            tree::decode_state_node(hash, body).map(|_| ())
+        }
     }
     pub mod business {
         pub mod record_pages;
@@ -96,9 +99,35 @@ fn verified_pair(
     Ok(())
 }
 
+mod income_chain;
+#[path = "../../../sdk/mobile/packages/wallet/src/native/linked_transport.rs"]
+mod linked_transport;
 fn main() -> Result<()> {
     let mut b = vec![];
     std::io::stdin().read_to_end(&mut b)?;
+    if matches!(std::env::args().nth(1).as_deref(), Some("pack" | "restore")) {
+        ensure!(b.len() >= 2019, "short pins");
+        let (p, body) = b.split_at(2019);
+        let pins = linked_transport::Pins {
+            domain: p[..32].try_into()?,
+            root: p[32..64].try_into()?,
+            recipient: p[64..448].try_into()?,
+            treasury: p[448..832].try_into()?,
+            payer: p[832..1216].try_into()?,
+            policy: p[1216..1251].try_into()?,
+            income: p[1251..].try_into()?,
+        };
+        let out = if std::env::args().nth(1).as_deref() == Some("pack") {
+            pins.pack(body)?
+        } else {
+            pins.restore(body)?
+        };
+        std::io::stdout().write_all(&out)?;
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("chain") {
+        return income_chain::execute(&b);
+    }
     let settle = std::env::args().nth(1).as_deref() == Some("pair");
     if settle || std::env::args().nth(1).as_deref() == Some("projection") {
         ensure!(b.len() >= 1984, "short projection input");
@@ -151,6 +180,9 @@ fn main() -> Result<()> {
         }
         std::io::stdout().write_all(&anchor)?;
         std::io::stdout().write_all(&cp)?;
+        if std::env::args().nth(2).as_deref() == Some("save") {
+            income_chain::save(&db, root)?;
+        }
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("product") {

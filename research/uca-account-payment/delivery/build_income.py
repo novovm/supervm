@@ -39,17 +39,25 @@ build("operator-test.args", op + ["--test", "-o", root / "product_test.exe"])
 run([root / "product_test.exe"], check=True)
 lib = root / "libpublic_product.rlib"
 build("operator.args", op + ["--crate-type=rlib", "-o", lib])
+projection = Path(sys.argv[1]) / "crates/optional/zkvm-executor/src/halo2_backend/projection.rs"
+build("projection.args", common + ["--crate-type=rlib", projection, "-o", root / "libprojection.rlib"])
 build(
     "income-state.args",
     common
     + search(debug)
     + links("anyhow", "0184fb9b0e53a96b", debug)
     + links("sha2", "a97299e68d0573b5")
+    + links("ff", "cb11ba6d245d85db")
+    + links("pasta_curves", "8dcd664cf5f1d2a6")
     + links("novovm-exec", "1f8d75180e874ac9", debug)
     + links("novovm-protocol", "01be9d0d6003b6a1", debug)
     + [
         "--extern",
         "public_product=" + str(lib),
+        "--extern",
+        "halo2_poseidon=" + str(root / "libhalo2_poseidon.rlib"),
+        "--extern",
+        "projection=" + str(root / "libprojection.rlib"),
         "income_state.rs",
         "-o",
         root / "income_state.exe",

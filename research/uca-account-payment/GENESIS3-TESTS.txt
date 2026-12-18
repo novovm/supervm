@@ -1407,3 +1407,5 @@ First verified frame SHA-256 and ephemeral controller key reference passed to th
 Test head, not a finalized chain. Payment circuit still uses the 16-leaf qualification tree. A digest does not prove shared private witnesses. No spend authorization, actual debit, second spend, restart or confirmation latency.
 
 2026-12-18 PKL110 v3 10 signed frames verified. Cold median 957841 us, warm 972693 us. Windows 20 negatives and five fee variants plus serial stability across income refresh. Six JNI unsigned proofs and six corruptions tested separately. Wallet native-client 10 passed. See delivery/PROJECTION-V3.md.
+
+2026-12-18 PKL110 A to B and B to A with independent Windows proof checks, verified AOEM paths, paired reductions and native snapshot process reopen. Retry cold 959622 / 971779 us. Previous compact attempt hit swap gate. Wallet 11 passed. See delivery/LINKED-CONTINUITY.md.

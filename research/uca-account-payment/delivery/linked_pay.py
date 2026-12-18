@@ -19,14 +19,7 @@ def amounts(x, y):
     return b"".join(i.to_bytes(16, "big") for i in (x, y))
 
 
-def main():
-    vk = "--mobile-vk" in sys.argv
-    runs = 0
-    if "--dense-runs" in sys.argv:
-        runs = int(sys.argv[sys.argv.index("--dense-runs") + 1])
-        require(runs > 0 and vk and "--android" in sys.argv)
-    binary = arm.with_name("cycle_vk.exe") if vk else arm
-    shader = arm.with_name("libnov_pasta_vk.so")
+def qualification_signer():
     ffi = ct.CDLL(str(Path("../../../aoem/windows/core/bin/aoem_ffi.dll").resolve()))
     pk, sk = ct.c_void_p(), ct.c_void_p()
     pn, sn = ct.c_size_t(), ct.c_size_t()
@@ -53,6 +46,18 @@ def main():
             and valid.value == 1
         )
 
+    return public, secret, signed
+
+
+def main():
+    vk = "--mobile-vk" in sys.argv
+    runs = 0
+    if "--dense-runs" in sys.argv:
+        runs = int(sys.argv[sys.argv.index("--dense-runs") + 1])
+        require(runs > 0 and vk and "--android" in sys.argv)
+    binary = arm.with_name("cycle_vk.exe") if vk else arm
+    shader = arm.with_name("libnov_pasta_vk.so")
+    public, secret, signed = qualification_signer()
     keys = [generate_paillier_keypair(n_length=3072) for _ in range(3)]
     ns = b"".join(pub.n.to_bytes(384, "big") for pub, _ in keys)
     pub, key = keys[2]

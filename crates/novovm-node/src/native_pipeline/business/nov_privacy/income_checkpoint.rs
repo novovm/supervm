@@ -154,6 +154,58 @@ impl Route<'_> {
         Ok(writes)
     }
 
+    /// Post-admission execution. The projector is supplied by the executor,
+    /// never decoded from a payment. Project the actual reduced ciphertexts,
+    /// including any prior receipts. Return only the complete write set.
+    pub(crate) fn projected_payment(
+        &self,
+        recipient: &Route<'_>,
+        treasury: &Route<'_>,
+        input: &OwnedStateInput,
+        parent: NodeHash,
+        projection: NodeHash,
+        income: &[u8],
+        serial: NodeHash,
+        receipt: &[u8],
+        fees: &[u8],
+        mut product: impl FnMut(&[u8], &[u8]) -> Result<Vec<u8>>,
+        project: impl FnOnce(NodeHash, &[u8], &[u8]) -> Result<NodeHash>,
+    ) -> Result<Vec<StateChange>> {
+        let record = ProjectionRecord(self.domain);
+        ensure!(
+            input.parent_root() == parent && record.read(input)? == projection,
+            "different payment parent"
+        );
+        ensure!(
+            self.domain == recipient.domain
+                && self.domain == treasury.domain
+                && self.modulus != recipient.modulus
+                && self.modulus != treasury.modulus
+                && recipient.modulus != treasury.modulus,
+            "invalid payment routes"
+        );
+        ensure!(self.read(input)?.1 == income, "stale payer income");
+        let mut reduced = Vec::new();
+        let mut writes = recipient.paired_changes(
+            treasury,
+            input,
+            parent,
+            &[serial],
+            receipt,
+            fees,
+            |n, rows| {
+                let row = product(n, rows)?;
+                reduced.push(row.clone());
+                Ok(row)
+            },
+        )?;
+        let [credit, fee] = reduced.as_slice() else {
+            anyhow::bail!("missing reduction")
+        };
+        let next = project(projection, credit, fee)?;
+        writes.push(record.replace(input, parent, projection, next)?);
+        Ok(writes)
+    }
     fn credit_pages(
         &self,
         input: &OwnedStateInput,
