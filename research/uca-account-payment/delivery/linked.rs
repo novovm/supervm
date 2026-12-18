@@ -32,6 +32,38 @@ fn checkpoint(modulus: &[u8], ciphertext: &[u8]) -> F {
     as_f(&digest[..31])
 }
 
+// Local qualification input only. Never send update positions or paths to RPC.
+#[cfg(hidden_debit)]
+pub(super) fn refresh(b: &[u8]) -> Vec<u8> {
+    const ROW: usize = 1188;
+    const SIZE: usize = ROW * 2 + LEVELS * 32;
+    let (parent, rows) = b.split_at(32);
+    assert_eq!(rows.len() % SIZE, 0);
+    let mut changes = Vec::new();
+    for row in rows.chunks_exact(SIZE) {
+        let (old, tail) = row.split_at(ROW);
+        let (new, path) = tail.split_at(ROW);
+        assert_eq!(old[..4], new[..4]);
+        let index = u32::from_be_bytes(old[..4].try_into().unwrap()) as u64;
+        let value = |r: &[u8]| {
+            let debit = field(&r[4..36]);
+            assert_ne!(debit, F::ZERO);
+            pair(debit, checkpoint(&r[36..420], &r[420..]))
+        };
+        changes.push((index, value(old), value(new), fields::<LEVELS>(path)));
+    }
+    let Some((root, paths)) = projection::transition_with_paths(field(parent), &changes, pair)
+    else {
+        eprintln!("invalid refresh");
+        std::process::exit(1);
+    };
+    let mut out = bytes(&[root]);
+    for path in paths {
+        out.extend(bytes(&path));
+    }
+    out
+}
+
 // Qualification driver only. No path, account index or controller record
 // belongs in the public frame. Nodes must authenticate the projection root.
 pub(super) fn directory(b: &[u8]) -> Vec<u8> {

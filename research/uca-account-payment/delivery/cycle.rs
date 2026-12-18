@@ -308,6 +308,8 @@ pub(super) fn run() {
     let mut b = zeroize::Zeroizing::new(Vec::new());
     io::stdin().read_to_end(&mut b).unwrap();
     let out = match args[1].as_str() {
+        #[cfg(hidden_debit)]
+        "refresh" => linked::refresh(&b),
         "directory" => linked::directory(&b),
         "leaf" => bytes(&[leaf(fields(&b))]),
         "view" => {

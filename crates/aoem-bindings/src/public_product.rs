@@ -121,3 +121,28 @@ fn real_encrypted_income_product() -> Result<()> {
     assert_eq!(ctx.public_product_n2(5, n, &tail)?, expected);
     Ok(())
 }
+
+/// Qualification bridge for the linked proof driver. Ciphertexts only.
+/// Never overwrite a prior result or report success on an empty batch.
+#[test]
+#[ignore = "requires installed AOEM and verified public income inputs"]
+fn linked_credit_products() -> Result<()> {
+    use std::{env, fs, io::Write, sync::Arc};
+    let library = fs::canonicalize(env::var("NOVOVM_AOEM_TEST_LIBRARY")?)?;
+    let dir = fs::canonicalize(env::var("NOVOVM_PRODUCT_DIRECTORY")?)?;
+    let data = fs::read(dir.join("credits.bin"))?;
+    const ROW: usize = 384 + 2 * 768;
+    ensure!(
+        !data.is_empty() && data.len() % ROW == 0,
+        "invalid credit inputs"
+    );
+    let dll = Arc::new(unsafe { super::AoemDyn::load(library)? });
+    let ctx = super::AoemDyn::create_shared_handle_with_ingress_workers(dll, None)?;
+    let mut products = Vec::new();
+    for (seq, row) in data.chunks_exact(ROW).enumerate() {
+        let (n, ciphertexts) = row.split_at(384);
+        products.extend(ctx.public_product_n2(u64::try_from(seq)? + 1, n, ciphertexts)?);
+    }
+    fs::File::create_new(dir.join("products.bin"))?.write_all(&products)?;
+    Ok(())
+}
