@@ -79,9 +79,39 @@ void main(){
         / "toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android26-clang.cmd"
     )
     import sys
+    import os
 
     extra = []
     if "--arm-fast" in sys.argv:
+        rel = "crates/optional/zkvm-executor/src/halo2_backend/arm64_msm.rs"
+        if "AOEM_MOBILE_SRC" in os.environ:
+            source = (Path(os.environ["AOEM_MOBILE_SRC"]) / rel).read_text().encode()
+        else:
+            # A local checkout may have unrelated work. Read the pinned main
+            # object without changing its branch, index or files.
+            source = run(
+                [
+                    "git",
+                    "-C",
+                    "D:/WEB3_AI/AOEM",
+                    "show",
+                    f"f0ad77c0cc9946d5f0f628ac49c07efbc27734e0:{rel}",
+                ],
+                check=True,
+                capture_output=True,
+            ).stdout.replace(b"\r\n", b"\n")
+        if (
+            hashlib.sha256(source).hexdigest()
+            != "b7bbe95dd6e825042905b01cde269e51fa7e6b5c2fbb9cc7b04eec2f9511266a"
+        ):
+            raise RuntimeError("unexpected AOEM ARM64 MSM source")
+        (work / "arm64_msm.rs").write_bytes(source)
+        args.extend(
+            [
+                "--extern",
+                "rayon=D:/nov-b2-minimal-target-android/aarch64-linux-android/release/build/rayon/342007112ec59fd1/out/librayon-342007112ec59fd1.rlib",
+            ]
+        )
         # Same pinned crate as the local Android build cache, with ARM64 assembly.
         registry = Path.home() / ".cargo/registry"
         crate = next((registry / "cache").glob("*/aws-lc-sys-0.47.0.crate"))
@@ -130,6 +160,8 @@ void main(){
                 "arm_fast",
                 "-C",
                 "target-feature=+aes,+sha2,+lse",
+                "-C",
+                "codegen-units=8",
             ]
         )
     out = work / "libnov_pasta_vk.so"

@@ -518,7 +518,12 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
     const LIMIT: usize = 32 << 20;
     let cached = matches!(mode, "cached" | "warm");
     #[cfg(arm_fast)]
-    let fast = matches!(backend.mode.as_str(), "arm" | "direct");
+    let fast = matches!(
+        backend.mode.as_str(),
+        "arm" | "direct" | "fold" | "basis" | "prefetch"
+    );
+    #[cfg(arm_fast)]
+    let optimized = matches!(backend.mode.as_str(), "fold" | "basis" | "prefetch");
     #[cfg(not(arm_fast))]
     let fast = false;
     let prepare = || {
@@ -602,11 +607,23 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         assert_eq!(out.len(), FIRST);
         let e = challenge(&out);
         assert_ne!(e, 0);
-        for j in 0..3 {
+        let response = |j: usize| {
             let y = B::from_bytes_be(&masks[j]) + B::from(e) * a.x[j];
             let v = &results[2 * j + 1].1
                 * power(&results[2 * j].1, &B::from(e), &ns[j], fast, true)
                 % &ns[j];
+            (y, v)
+        };
+        #[cfg(arm_fast)]
+        let responses: Vec<_> = if optimized {
+            use rayon::prelude::*;
+            (0..3usize).into_par_iter().map(response).collect()
+        } else {
+            (0..3).map(response).collect()
+        };
+        #[cfg(not(arm_fast))]
+        let responses = (0..3).map(response);
+        for (y, v) in responses {
             fill(&mut out, &y, 49);
             fill(&mut out, &v, 384);
         }
@@ -644,13 +661,6 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         } else {
             vec![]
         };
-        let params = if cached {
-            Params::<EqAffine>::read_exact_bytes(&pack[..PARAM_BYTES]).unwrap()
-        } else {
-            Params::<EqAffine>::new(LOG)
-        };
-        let vk_start = Instant::now();
-        let mut generated = Vec::new();
         let pk_offset = if cached {
             PARAM_BYTES
                 + 4
@@ -659,6 +669,45 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         } else {
             0
         };
+        let load_params = || {
+            if cached {
+                Params::<EqAffine>::read_exact_bytes(&pack[..PARAM_BYTES]).unwrap()
+            } else {
+                Params::<EqAffine>::new(LOG)
+            }
+        };
+        #[cfg(arm_fast)]
+        let prefetch = cached && backend.mode == "prefetch";
+        #[cfg(arm_fast)]
+        let (params, columns) = if prefetch {
+            // BUNDLE_SHA256 already authenticated the entire byte stream. The
+            // interleaved SHA words need not be canonical fields. Require every
+            // actual element to be canonical when consuming the ordered slices.
+            use rayon::prelude::*;
+            assert_eq!((pack.len() - pk_offset) % 32, 0);
+            rayon::join(
+                || Params::<EqAffine>::read_exact_bytes(&pack[..PARAM_BYTES]).unwrap(),
+                || {
+                    let t = Instant::now();
+                    let cols = pack[pk_offset..]
+                        .par_chunks_exact(32)
+                        .map(|x| Option::<F>::from(F::from_repr(x.try_into().unwrap())))
+                        .collect::<Vec<_>>();
+                    eprintln!(
+                        "pk_predecode_us={} scratch_bytes={}",
+                        t.elapsed().as_micros(),
+                        std::mem::size_of_val(cols.as_slice())
+                    );
+                    Some(cols)
+                },
+            )
+        } else {
+            (load_params(), None)
+        };
+        #[cfg(not(arm_fast))]
+        let params = load_params();
+        let vk_start = Instant::now();
+        let mut generated = Vec::new();
         let mut entries: Vec<_> = if cached {
             pack[PARAM_BYTES + 4..pk_offset].chunks_exact(64).collect()
         } else {
@@ -696,6 +745,42 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         let make_pk = |vk, store: &mut Vec<u8>| {
             let mut pos = pk_offset;
             let pk = keygen_pk_with_fft(&params, vk, &Pay::empty(), |values, omega, k| {
+                #[cfg(arm_fast)]
+                if optimized && cached {
+                    use rayon::prelude::*;
+                    let (expected, rest) = pack[pos..].split_at(32);
+                    let raw = &rest[..values.len() * 32];
+                    // Keep the ordered per-column binding in addition to the pinned pack.
+                    let hash_input = || {
+                        let mut buf = Vec::with_capacity(values.len() * 32 + 64);
+                        buf.extend(b"NOV/Linked/PK/v2");
+                        buf.extend(k.to_le_bytes());
+                        buf.extend(omega.to_repr());
+                        let start = buf.len();
+                        buf.resize(start + values.len() * 32, 0);
+                        buf[start..]
+                            .par_chunks_exact_mut(32)
+                            .zip(values.par_iter())
+                            .for_each(|(dst, v)| dst.copy_from_slice(&v.to_repr()));
+                        pack_digest(&buf, true)
+                    };
+                    if let Some(cols) = &columns {
+                        assert_eq!(expected, hash_input());
+                        let first = (pos - pk_offset) / 32 + 1;
+                        let slice = &cols[first..first + values.len()];
+                        for (v, x) in values.iter_mut().zip(slice) {
+                            *v = x.expect("invalid cached field");
+                        }
+                    } else {
+                        let (actual, decoded) = rayon::join(hash_input, || {
+                            raw.par_chunks_exact(32).map(field).collect::<Vec<_>>()
+                        });
+                        assert_eq!(expected, actual);
+                        values.copy_from_slice(&decoded);
+                    }
+                    pos += 32 + raw.len();
+                    return Ok(());
+                }
                 let mut digest = Sha256::new()
                     .chain_update(b"NOV/Linked/PK/v2")
                     .chain_update(k.to_le_bytes())

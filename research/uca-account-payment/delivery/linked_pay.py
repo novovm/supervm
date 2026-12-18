@@ -196,14 +196,21 @@ def main():
                 cases = [("warm", m) for m in ("cpu", "mixed", "batch")]
             if "--profile-arm" in sys.argv:
                 cases = [("warm", m) for m in ("cpu", "batch", "direct", "arm")]
+            if "--ipa" in sys.argv:
+                cases = [("warm", m) for m in ("arm", "fold", "prefetch", "basis")]
             if "--reverse" in sys.argv:
                 start = int(cases[0][0] == "bench")
                 cases[start:] = reversed(cases[start:])
         for mode, backend in cases:
             before = swap()
             print("PKL110", mode, backend, flush=True)
+            profile = (
+                "AOEM_HALO2_IPA_PROFILE=1 AOEM_HALO2_GPU_PROFILE=1 "
+                if "--ipa" in sys.argv
+                else ""
+            )
             result = shell(
-                f"set -o pipefail; base64 -d | LD_LIBRARY_PATH={folder} {path} linked {mode} {params} {backend} | base64",
+                f"set -o pipefail; base64 -d | {profile}LD_LIBRARY_PATH={folder} {path} linked {mode} {params} {backend} | base64",
                 data=b64encode(b"" if mode == "bench" else data + secret) + b"\n",
             )
             delta = [b - a for a, b in zip(before, swap())]

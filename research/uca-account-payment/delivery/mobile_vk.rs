@@ -1,5 +1,56 @@
 //! Single-device instrumented AOEM mobile shader qualification.
 use super::*;
+
+// Proof-local read-ahead only. Never share bytes between frames or threads.
+struct ProofEntropy {
+    buf: zeroize::Zeroizing<Vec<u8>>,
+    cursor: usize,
+}
+impl ProofEntropy {
+    fn new(buffer: bool) -> Self {
+        let len = if buffer {
+            (1usize << LOG) * std::mem::size_of::<F>()
+        } else {
+            0
+        };
+        Self {
+            buf: zeroize::Zeroizing::new(vec![0; len]),
+            cursor: len,
+        }
+    }
+}
+impl rand_core::CryptoRng for ProofEntropy {}
+impl RngCore for ProofEntropy {
+    fn next_u32(&mut self) -> u32 {
+        rand_core::impls::next_u32_via_fill(self)
+    }
+    fn next_u64(&mut self) -> u64 {
+        rand_core::impls::next_u64_via_fill(self)
+    }
+    fn fill_bytes(&mut self, out: &mut [u8]) {
+        self.try_fill_bytes(out).expect("OS entropy")
+    }
+    fn try_fill_bytes(&mut self, mut out: &mut [u8]) -> Result<(), rand_core::Error> {
+        if self.buf.is_empty() {
+            return OsRng.try_fill_bytes(out);
+        }
+        while !out.is_empty() {
+            if self.cursor == self.buf.len() {
+                OsRng.try_fill_bytes(&mut self.buf)?;
+                self.cursor = 0;
+            }
+            let n = out.len().min(self.buf.len() - self.cursor);
+            out[..n].copy_from_slice(&self.buf[self.cursor..self.cursor + n]);
+            self.cursor += n;
+            out = &mut out[n..];
+        }
+        Ok(())
+    }
+}
+
+#[cfg(arm_fast)]
+#[path = "arm64_msm.rs"]
+mod arm64_msm;
 use halo2_proofs::{
     arithmetic::{best_fft, best_multiexp, CurveExt},
     pasta::{Eq, Fq},
@@ -253,11 +304,23 @@ impl Device {
     pub fn new(mode: String) -> Self {
         assert!(matches!(
             mode.as_str(),
-            "gpu" | "mixed" | "cpu" | "bench" | "batch" | "direct" | "arm"
+            "gpu"
+                | "mixed"
+                | "cpu"
+                | "bench"
+                | "batch"
+                | "direct"
+                | "arm"
+                | "fold"
+                | "basis"
+                | "prefetch"
         ));
         let t = Instant::now();
         if !cfg!(arm_fast) {
-            assert!(!matches!(mode.as_str(), "arm" | "direct"));
+            assert!(!matches!(
+                mode.as_str(),
+                "arm" | "direct" | "fold" | "basis" | "prefetch"
+            ));
         }
         let init = if mode == "direct" {
             Some(std::thread::spawn(|| unsafe {
@@ -267,7 +330,10 @@ impl Device {
         } else {
             None
         };
-        if !matches!(mode.as_str(), "cpu" | "arm" | "direct") {
+        if !matches!(
+            mode.as_str(),
+            "cpu" | "arm" | "fold" | "basis" | "prefetch" | "direct"
+        ) {
             unsafe { nv_open() }
         }
         eprintln!("backend={} open_us={}", mode, t.elapsed().as_micros());
@@ -369,20 +435,24 @@ impl Device {
         let mut msm_ns = 0;
         let mut fft_wall = 0;
         let mut msm_wall = 0;
-        create_proof_with_arithmetic(
+        let fold = matches!(self.mode.as_str(), "fold" | "basis" | "prefetch");
+        create_proof_with_batched_msm(
             params,
             pk,
             &[a],
             &[&[s]],
-            OsRng,
+            ProofEntropy::new(fold),
             tx,
-            |x, w, k| {
+            |x: &mut [F], w: F, k: u32| {
                 let t = Instant::now();
-                if !matches!(self.mode.as_str(), "cpu" | "arm") {
+                if !matches!(
+                    self.mode.as_str(),
+                    "cpu" | "arm" | "fold" | "basis" | "prefetch"
+                ) {
                     fft_ns += fft(x, w, k);
                     ff += 1
                 } else {
-                    if self.mode == "arm" {
+                    if matches!(self.mode.as_str(), "arm" | "fold" | "basis" | "prefetch") {
                         let n = x.len();
                         assert!(k > 0 && n == 1usize << k);
                         let mut cache = self.cpu_roots.borrow_mut();
@@ -410,7 +480,7 @@ impl Device {
                 fft_wall += t.elapsed().as_micros();
                 Ok(())
             },
-            |x, p| {
+            |x: &[F], p: &[EqAffine]| {
                 let t = Instant::now();
                 let r = if self.mode == "gpu" {
                     let (r, ns) = msm(x, p);
@@ -419,15 +489,26 @@ impl Device {
                     r
                 } else {
                     host += 1;
+                    #[cfg(arm_fast)]
+                    if fold {
+                        arm64_msm::shared_msm(x, p)
+                    } else {
+                        best_multiexp(x, p)
+                    }
+                    #[cfg(not(arm_fast))]
                     best_multiexp(x, p)
                 };
                 msm_wall += t.elapsed().as_micros();
                 Ok(r)
             },
+            self.mode == "basis",
         )
         .unwrap();
         eprintln!("gpu_fft={ff} gpu_msm={mm} host_msm={host} fft_ns={fft_ns} msm_ns={msm_ns} fft_wall_us={fft_wall} msm_wall_us={msm_wall} fallback=0");
-        if !matches!(self.mode.as_str(), "cpu" | "arm") {
+        if !matches!(
+            self.mode.as_str(),
+            "cpu" | "arm" | "fold" | "basis" | "prefetch"
+        ) {
             assert!(ff > 0)
         }
         if self.mode == "gpu" {
@@ -440,7 +521,10 @@ impl Drop for Device {
         if let Some(init) = self.init.borrow_mut().take() {
             init.join().unwrap();
         }
-        if !matches!(self.mode.as_str(), "cpu" | "arm") {
+        if !matches!(
+            self.mode.as_str(),
+            "cpu" | "arm" | "fold" | "basis" | "prefetch"
+        ) {
             unsafe { nv_close() }
         }
     }
