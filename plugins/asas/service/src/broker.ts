@@ -213,7 +213,19 @@ export class Broker extends EventEmitter {
           const callId = randomUUID();
           const result = new Promise<ToolResult>((resolve, reject) => {
             const abort = () => { session.recovery = true; clearTimeout(timer); this.pending.delete(callId); reject(controller.signal.reason || Error('Task cancelled')); };
-            const timer = setTimeout(() => { session.recovery = true; controller.signal.removeEventListener('abort', abort); this.pending.delete(callId); reject(Error('Worker response timeout; tool execution state may be unknown')); }, policy.responseTimeoutMs);
+            const timer = setTimeout(() => {
+              controller.signal.removeEventListener('abort', abort);
+              this.pending.delete(callId);
+              // A late observation must not be delivered, but it cannot have
+              // clicked or typed. Never clear an existing recovery obligation.
+              const request = key === 'ide_execute' ? parsed.request as Record<string, unknown> : undefined;
+              if (request?.tool === 'desktop_windows' || request?.tool === 'desktop_observe') {
+                resolve({ callId, ok: false, output: 'Window review expired. No observation shared. Wait for user instructions.' });
+                return;
+              }
+              session.recovery = true;
+              reject(Error('Worker response timeout; tool execution state may be unknown'));
+            }, policy.responseTimeoutMs);
             controller.signal.addEventListener('abort', abort, { once: true });
             this.pending.set(callId, { taskId: task.id, timer, resolve: value => { controller.signal.removeEventListener('abort', abort); resolve(value); } });
           });
