@@ -10,6 +10,7 @@ struct Cached {
     body: PreparedMessage,
     decision: PreparedMessage,
     precommitters: Arc<[Hash]>,
+    pull_only: bool,
     body_pending: bool,
 }
 impl Cached {
@@ -26,8 +27,8 @@ impl Cached {
             body: self.body.clone(),
             decision: self.decision.clone(),
             precommitters: self.precommitters.clone(),
-            // Immutable checked wire bytes are shared, never delivery credit.
-            // Only THIS peer's actual decision completion arms its body.
+            pull_only: self.pull_only,
+            // Immutable checked wire bytes are shared, never peer demand or credit.
             body_pending: false,
         }
     }
@@ -303,6 +304,8 @@ impl NativeLifecycle {
                                     .map(|vote| vote.validator_id)
                                     .collect::<Vec<_>>()
                                     .into(),
+                                pull_only: block.stored().is_application_grant()
+                                    && self.application_hints_enabled(),
                                 body_pending: false,
                             };
                             // One cache per peer has a separate, explicit bound
@@ -424,6 +427,21 @@ impl NativeLifecycle {
     }
 
     pub(super) fn remember_body_request(&mut self, peer: usize, body_id: Hash) {
+        // Keep an exact archive pull on its checked owner even under queue
+        // pressure. An unrelated later hint cannot overwrite this demand.
+        let state = &mut self.archives[peer];
+        if let Some(cached) = &mut state.cached {
+            if cached.pull_only
+                && cached.body_id == body_id
+                && state.requested == Some(cached.context)
+            {
+                cached.body_pending = true;
+                if state.body_request == Some(body_id) {
+                    state.body_request = None;
+                }
+                return;
+            }
+        }
         // A hint is not an accepted transaction or durable evidence. Repeated
         // requests coalesce at one exact ID per configured peer; older missing
         // hints can be repeated by the requester's existing bounded retry.
@@ -439,9 +457,10 @@ impl NativeLifecycle {
     }
 
     // Called ONLY for the original sender's actual Delivered completion.
-    // The exact checked archive already owns both objects. Once the decision
-    // reached the peer, continue its body under the SAME bounded owner rather
-    // than rely on an identical RequestBody escaping transport dedup again.
+    // A periodic RequestDecision reaches every peer. Its DONE acknowledges
+    // the decision alone. In reference mode only the receiver knows whether
+    // the signed inputs reconstructed its NUAP body. Its existing missing-body
+    // owner pulls from an authenticated source and rotates on failed repair.
     pub(super) fn archive_delivery_completed(&mut self, peer: usize, fragment: Hash) {
         let session = self.channel.session_id(peer);
         let state = &mut self.archives[peer];
@@ -455,6 +474,10 @@ impl NativeLifecycle {
             state.continuation.delivered(session);
             cached.body_pending = false;
         } else if fragment == cached.decision.fragment_id() {
+            if cached.pull_only {
+                // Do not arm a speculative copy or clear an explicit pull.
+                return;
+            }
             // This exact checked PRECOMMIT proves the peer already persisted
             // the candidate before voting. Decision delivery alone proves no
             // such possession. Explicit RequestBody still serves full bytes,
@@ -495,7 +518,12 @@ impl NativeLifecycle {
                 // to a pre-existing send. Never credit such a send as fresh.
                 if self.deliveries[peer].len() > before {
                     self.served_bodies += 1;
-                    if self.application_hints_enabled() {
+                    if !self.archives[peer]
+                        .cached
+                        .as_ref()
+                        .is_some_and(|c| c.pull_only)
+                        && self.application_hints_enabled()
+                    {
                         if let Some(session) = self.channel.session_id(peer) {
                             self.archives[peer].continuation = Continuation::Sending(session);
                         }

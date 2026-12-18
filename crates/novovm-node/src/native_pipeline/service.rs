@@ -200,6 +200,11 @@ impl ResidentNode {
             initial,
         )?;
         pipeline.business_schedule = schedule;
+        if mode == StartMode::Existing {
+            pipeline.startup_projection = Some(Box::new(std::sync::Mutex::new(
+                rpc::StartupProjection::new(config.qualification_body_read.as_ref()),
+            )));
+        }
         if super::business::uca_registration::supports_founder_enrollment(&template) {
             pipeline.native_genesis_timestamp_ms = Some(config.genesis.timestamp_unix_ms);
         }

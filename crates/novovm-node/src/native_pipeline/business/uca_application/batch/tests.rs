@@ -547,8 +547,14 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
     }
     let original = fixture.memory.0.clone();
     let mut resources = super::GrantResources::default();
-    let executed = incremental_capture(plan, &fixture.memory)?
-        .execute_resident(&fixture.facade, &mut resources)?;
+    let input = incremental_capture(plan, &fixture.memory)?;
+    let (calls, keys) = crate::native_pipeline::state::tree::read_batch_stats_for_test();
+    let executed = input.execute_resident(&fixture.facade, &mut resources)?;
+    assert_eq!(
+        crate::native_pipeline::state::tree::read_batch_stats_for_test(),
+        (calls + 3, keys + identity_keys.len() + 4),
+        "read the original identity once and both grants independently"
+    );
     assert_eq!(executed.effects().plan_commitment(), plan_commitment);
     assert_execution(&fixture, &fixture.memory, context, &signed, &executed)?;
     assert_eq!(
@@ -1118,46 +1124,73 @@ fn phone_device_replacement_changes_four_authorizations_under_one_root() -> Resu
 }
 
 #[test]
+fn grant_v7_capacity_respects_plan_wire_and_legacy_exact_rows() -> Result<()> {
+    let plan = PlanBudget {
+        transactions: 908,
+        ..budget()
+    };
+    let resources = super::GrantResources::for_plan(plan);
+    let effects = &resources.effects;
+    assert!(effects.active.is_none());
+    assert_eq!(effects.open_rows(1, true)?, plan.transactions);
+    assert_eq!(effects.open_rows(908, true)?, plan.transactions);
+    assert_eq!(effects.open_rows(909, true)?, 1024);
+    assert_eq!(effects.open_rows(1, false)?, 1);
+    assert_eq!(effects.open_rows(909, false)?, 909);
+    assert_eq!(resources.lineage.open_rows(1, true)?, 1);
+    let limit = super::AoemIntegerResourceSessionV7::ROW_LIMIT;
+    for dynamic in [false, true] {
+        assert!(effects.open_rows(0, dynamic).is_err());
+        assert_eq!(effects.open_rows(limit, dynamic)?, limit);
+        assert!(effects.open_rows(limit + 1, dynamic).is_err());
+    }
+    let oversized = super::GrantResources::for_plan(PlanBudget {
+        transactions: usize::MAX,
+        ..plan
+    });
+    assert_eq!(
+        oversized.effects.open_rows(1, true)?,
+        novovm_exec::pq_signature::MLDSA_VERIFY_BATCH_MAX_ITEMS.min(limit)
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires qualified AOEM V7 runtime"]
 fn grant_program_authenticated_bounds_and_full_width_recovery() -> Result<()> {
     use super::{AoemInteger1024V1 as Word, AoemIntegerOutcomeKindV1, ProgramSlot};
-    use crate::native_pipeline::business::nov_transfer_batch::checked_integer_asset::{
-        grant_effects, phone_lineage,
-    };
     let fixture = Fixture::new()?;
-    let mut slot = ProgramSlot::default();
-    let run = |slot: &mut ProgramSlot,
-               asset: fn() -> Vec<u8>,
-               inputs: &[Vec<u128>],
-               expected: &[Vec<u128>]|
-     -> Result<()> {
-        let rows = inputs
-            .iter()
-            .map(|row| row.iter().copied().map(Word::from_u128).collect())
-            .collect::<Vec<Vec<_>>>();
-        let results = slot.run(
-            &fixture.facade,
-            &rows,
-            1,
-            asset,
-            (inputs[0].len(), expected[0].len()),
-        )?;
-        assert_eq!(results.rows.len(), expected.len());
-        for (r, e) in results.rows.iter().zip(expected) {
-            assert_eq!(r.outcome, AoemIntegerOutcomeKindV1::Value);
-            assert_eq!(r.fault, 0);
-            let values = r
-                .values
+    let mut resources = super::GrantResources::for_plan(budget());
+    let slot = &mut resources.effects;
+    let run =
+        |slot: &mut ProgramSlot, inputs: &[Vec<u128>], expected: &[Vec<u128>]| -> Result<()> {
+            let rows = inputs
                 .iter()
-                .map(|x| x.try_to_u128())
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            assert_eq!(&values, e);
-        }
-        Ok(())
-    };
+                .map(|row| row.iter().copied().map(Word::from_u128).collect())
+                .collect::<Vec<Vec<_>>>();
+            let results = slot.run(&fixture.facade, &rows, 1)?;
+            assert_eq!(results.rows.len(), expected.len());
+            for (r, e) in results.rows.iter().zip(expected) {
+                assert_eq!(r.outcome, AoemIntegerOutcomeKindV1::Value);
+                assert_eq!(r.fault, 0);
+                let values = r
+                    .values
+                    .iter()
+                    .map(|x| x.try_to_u128())
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                assert_eq!(&values, e);
+            }
+            Ok(())
+        };
     run(
-        &mut slot,
-        grant_effects,
+        slot,
+        &[vec![3, 3, 1, 8, 9, 0, 1, 2, 6, 0, 0]],
+        &[vec![0, 4, 1, 2, 6]],
+    )?;
+    let dynamic = slot.active.as_ref().unwrap().0.supports_dataflow_v1();
+    assert_eq!(slot.active.as_ref().unwrap().2, if dynamic { 4 } else { 1 });
+    run(
+        slot,
         &[
             vec![7, 7, 1, 8, 9, 0, 1, 2, 6, 0, 0],
             vec![7, 7, 1, 8, 9, 0, 1, 2, 6, 0, 1],
@@ -1173,11 +1206,9 @@ fn grant_program_authenticated_bounds_and_full_width_recovery() -> Result<()> {
     )?;
     let (_, _, capacity) = slot.active.as_ref().unwrap();
     let capacity = *capacity;
-    let dynamic = slot.active.as_ref().unwrap().0.supports_dataflow_v1();
     for n in [1, 2, capacity] {
         run(
-            &mut slot,
-            grant_effects,
+            slot,
             &vec![vec![3, 3, 1, 8, 9, 0, 1, 2, 6, 0, 0]; n],
             &vec![vec![0, 4, 1, 2, 6]; n],
         )?;
@@ -1186,12 +1217,16 @@ fn grant_program_authenticated_bounds_and_full_width_recovery() -> Result<()> {
             if dynamic { capacity } else { n }
         );
     }
-    let mut phone = ProgramSlot::default();
+    assert_eq!(slot.opens, if dynamic { 1 } else { 5 });
+    assert!(slot
+        .run(&fixture.facade, &[vec![Word::from_u128(0); 7]], 1)
+        .is_err());
+    assert!(slot.active.is_none());
+    let phone = &mut resources.lineage;
     let max = u128::MAX;
     for old in [max, 1] {
         run(
-            &mut phone,
-            phone_lineage,
+            phone,
             &[
                 vec![old, max, old, max, 2, 3, 1],
                 vec![old, max, old, 0, 2, 3, 1],
@@ -1206,5 +1241,9 @@ fn grant_program_authenticated_bounds_and_full_width_recovery() -> Result<()> {
             ],
         )?;
     }
+    let other = AoemExecFacade::open(&fixture.library, AoemExecOpenOptions::default())?;
+    let changed = phone.run(&other, &[vec![Word::from_u128(0); 7]], 1);
+    assert!(changed.unwrap_err().to_string().contains("runtime changed"));
+    assert!(phone.active.is_none());
     Ok(())
 }

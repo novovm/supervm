@@ -763,6 +763,15 @@ impl ChainRecovery {
                 );
                 if record.point.height == head.height {
                     head.verify_record(&record)?;
+                }
+                // Reuse this checked candidate before dropping it. No projection
+                // is visible until the final head and signer rechecks succeed.
+                if let Some(slot) = &pipeline.startup_projection {
+                    if let Ok(mut projection) = slot.lock() {
+                        projection.observe(self.current_parent, record.point, &stored);
+                    }
+                }
+                if record.point.height == head.height {
                     self.stage = RecoveryStage::Head {
                         record,
                         ticket: None,

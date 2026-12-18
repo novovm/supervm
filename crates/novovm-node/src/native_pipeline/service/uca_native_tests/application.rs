@@ -564,11 +564,42 @@ pub(super) fn run(
     assets_unchanged(&spent.assets, &revoked.assets);
     queued_asset(&mut nodes, &mut clients, &future)?;
 
+    let mut before_reopen = Vec::new();
+    for (command, head) in [
+        (&grant, &first_heads[0]),
+        (&second_grant, &active.heads[0]),
+        (&revoke, &revoked.heads[0]),
+    ] {
+        let command_id = command.intent.command_id()?;
+        let answer = query(
+            &mut nodes,
+            &mut clients[0],
+            Query::UcaApplicationCommand { command_id },
+        )?;
+        assert!(matches!(
+            &answer,
+            Answer::UcaApplicationCommand(
+                novovm_protocol::native_query::ApplicationCommandStatusV1::Finalized {
+                    receipt, height, block_hash, state_root
+                }
+            ) if receipt.command_id == command_id && *height == head.height
+                && *block_hash == head.block_hash && *state_root == head.state_root
+        ));
+        before_reopen.push((command_id, answer));
+    }
     drop(clients);
     for node in nodes {
         node.node.shutdown()?;
     }
     let mut nodes = start(configs, StartMode::Existing)?;
+    for node in &nodes {
+        // No lifecycle poll yet. H1–2 are grants, H3 is an asset and must
+        // still use the original reader, as must the subsequent H4 revoke.
+        let status = node.status();
+        assert_eq!(status["rpc_indexed_height"], 2);
+        assert_eq!(status["archive_projection_blocks"], 2);
+        assert_eq!(status["warm_projection_blocks"], 0);
+    }
     let mut clients = configs
         .iter()
         .map(|config| connect(config, validators.clone(), client_identity.clone()))
@@ -580,6 +611,16 @@ pub(super) fn run(
     );
     for client in &mut clients {
         assert_eq!(receipt(&mut nodes, client, &spend)?, spend_receipt);
+        for &(command_id, ref expected) in &before_reopen {
+            assert_eq!(
+                &query(
+                    &mut nodes,
+                    client,
+                    Query::UcaApplicationCommand { command_id }
+                )?,
+                expected,
+            );
+        }
     }
 
     // The recovered tombstone must reject the exact old grant, stale revision,

@@ -10,6 +10,7 @@ use crate::native_pipeline::business::native_business::{
 };
 use crate::native_pipeline::ingress::batch::AdmissionRows;
 use crate::native_pipeline::persistence::io::NodeReadReply;
+use crate::native_pipeline::profile::application_stage;
 use crate::native_pipeline::state::frontier::CaptureStep;
 use crate::native_pipeline::state::frontier::StateReadSeed;
 use std::collections::VecDeque;
@@ -275,6 +276,9 @@ fn advance(
                         "prepared block body differs from the certified candidate"
                     );
                 }
+                if let NovTransferPlan::Application(application) = &plan {
+                    application_stage("nuap_plan_ready", application.plan().context().height);
+                }
                 Ok(pending(
                     Stage::Capture(Box::new(plan.begin_capture(config.capture)?)),
                     true,
@@ -306,6 +310,9 @@ fn advance(
                         "capture belongs to another prepared plan"
                     );
                     *id = Some(captured_id);
+                    if let NovCapturedInput::Application(application) = &input {
+                        application_stage("nuap_capture_done", application.plan().context().height);
+                    }
                     Ok(pending(Stage::Execute(Box::new(input)), true))
                 }
                 CaptureStep::NeedRead => {

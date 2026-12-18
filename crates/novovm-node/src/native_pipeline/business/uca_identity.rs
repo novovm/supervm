@@ -137,6 +137,10 @@ impl IdentityAccessV1 {
         &self.declarations
     }
 
+    pub(super) fn prefix(&self) -> &[u8] {
+        &self.prefix
+    }
+
     pub(crate) fn read(
         &self,
         input: &OwnedStateInput,

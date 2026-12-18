@@ -694,6 +694,9 @@ pub struct CandidatePipeline {
     pub(crate) business_schedule:
         Option<Arc<super::consensus::business_activation::BusinessSchedule>>,
     pub(super) native_genesis_timestamp_ms: Option<u64>,
+    // Installed only for resident reopen. The RPC owner takes this once after
+    // the original journal has finished checking the complete local prefix.
+    pub(super) startup_projection: Option<Box<Mutex<super::service::rpc::StartupProjection>>>,
     sender: Option<mpsc::SyncSender<DriverMessage>>,
     worker: Option<JoinHandle<Result<()>>>,
     io: Option<Arc<IoService>>,
@@ -800,6 +803,7 @@ impl CandidatePipeline {
             config,
             business_schedule: None,
             native_genesis_timestamp_ms: None,
+            startup_projection: None,
             origin_trust: None,
             sender: Some(sender),
             worker: Some(worker),

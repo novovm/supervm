@@ -11,7 +11,9 @@ use crate::native_pipeline::{
         tree::StateNodeReader,
     },
 };
-use novovm_exec::resident::{AoemInteger1024V1, AoemIntegerOutcomeKindV1};
+use novovm_exec::resident::{
+    AoemInteger1024V1, AoemIntegerOutcomeKindV1, AoemIntegerResourceSessionV7,
+};
 use novovm_protocol::uca_application::ApplicationGrantReceiptV1;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -272,18 +274,46 @@ pub struct ApplicationGrantInputV1 {
     accesses: Vec<ApplicationGrantAccessV1>,
 }
 
-/// Owned by one compute thread. Only the compiled program and its exact row
-/// shape survive a call. Inputs, results and authenticated observations never do.
-#[derive(Default)]
+/// One compute owner. Only the pinned programs and their AOEM capacity
+/// survive a call. No authenticated observations or row results are reused.
 pub(crate) struct GrantResources {
     effects: ProgramSlot,
     lineage: ProgramSlot,
 }
 
-#[derive(Default)]
+impl Default for GrantResources {
+    fn default() -> Self {
+        use nov_transfer_batch::checked_integer_asset::{grant_effects, phone_lineage};
+        Self {
+            effects: ProgramSlot::new(grant_effects, 11, 5),
+            lineage: ProgramSlot::new(phone_lineage, 7, 3),
+        }
+    }
+}
+
+impl GrantResources {
+    /// Reserve the owner's admitted one-effect workload on the first real call.
+    /// Replacement successors can need more rows. Lineage remains demand-only.
+    pub(crate) fn for_plan(plan: PlanBudget) -> Self {
+        let mut resources = Self::default();
+        resources.effects.reserve = plan
+            .transactions
+            .min(novovm_exec::pq_signature::MLDSA_VERIFY_BATCH_MAX_ITEMS)
+            .min(AoemIntegerResourceSessionV7::ROW_LIMIT);
+        resources
+    }
+}
+
+// A slot cannot be asked to run a different program on a still-live handle.
 pub(super) struct ProgramSlot {
+    asset: fn() -> Vec<u8>,
+    inputs: usize,
+    outputs: usize,
+    reserve: usize,
+    #[cfg(test)]
+    opens: usize,
     active: Option<(
-        novovm_exec::AoemIntegerResourceSessionV7,
+        AoemIntegerResourceSessionV7,
         novovm_exec::AoemIntegerResourceV7,
         usize,
     )>,
@@ -299,19 +329,55 @@ impl Drop for ProgramSlot {
 }
 
 impl ProgramSlot {
+    fn new(asset: fn() -> Vec<u8>, inputs: usize, outputs: usize) -> Self {
+        Self {
+            asset,
+            inputs,
+            outputs,
+            reserve: 0,
+            #[cfg(test)]
+            opens: 0,
+            active: None,
+        }
+    }
+
+    fn open_rows(&self, rows: usize, dataflow: bool) -> Result<usize> {
+        let limit = AoemIntegerResourceSessionV7::ROW_LIMIT;
+        ensure!((1..=limit).contains(&rows), "application V7 row bound");
+        if !dataflow {
+            return Ok(rows);
+        }
+        // Grow past the one-effect reservation only in response to real demand.
+        // No padding or splitting of the signed input occurs in NOVOVM.
+        Ok(if rows <= self.reserve {
+            self.reserve
+        } else {
+            rows.next_power_of_two().min(limit)
+        })
+    }
+
     pub(super) fn run(
         &mut self,
         runtime: &novovm_exec::AoemExecFacade,
         inputs: &[Vec<AoemInteger1024V1>],
         height: u64,
-        asset: fn() -> Vec<u8>,
-        shape: (usize, usize),
     ) -> Result<novovm_exec::AoemIntegerOutcomeBatchV1> {
         use crate::native_pipeline::profile::application_stage;
         // Take ownership across every fallible operation. A failed wire or
         // invalid shape discards the session rather than replaying the call.
+        let previous = self.active.take();
         ensure!(!inputs.is_empty(), "missing grant rows");
-        let (mut session, handle, capacity) = match self.active.take() {
+        ensure!(
+            inputs.iter().all(|row| row.len() == self.inputs),
+            "application V7 input width mismatch"
+        );
+        if let Some((session, _, _)) = &previous {
+            ensure!(
+                session.belongs_to(runtime),
+                "application V7 runtime changed"
+            );
+        }
+        let (mut session, handle, capacity) = match previous {
             Some((session, handle, rows))
                 if rows == inputs.len()
                     || (rows > inputs.len() && session.supports_dataflow_v1()) =>
@@ -328,14 +394,23 @@ impl ProgramSlot {
                     None => runtime.create_integer_resource_session_v7("novovm/nuap")?,
                 };
                 application_stage("nuap_v7_open", height);
-                let program = asset();
-                let handle = session.open(&program, shape.0, shape.1, inputs.len())?;
-                (session, handle, inputs.len())
+                let capacity = self.open_rows(inputs.len(), session.supports_dataflow_v1())?;
+                let program = (self.asset)();
+                let handle = session.open(&program, self.inputs, self.outputs, capacity)?;
+                #[cfg(test)]
+                {
+                    self.opens += 1;
+                }
+                (session, handle, capacity)
             }
         };
         application_stage("nuap_v7_run", height);
         let result = if inputs.len() == capacity {
-            session.run(&handle, inputs)?
+            if session.supports_binary_result_v1() {
+                session.run_binary_v1(&handle, inputs)?
+            } else {
+                session.run(&handle, inputs)?
+            }
         } else {
             // AOEM owns unused lanes. Only real rows enter the result or the ledger.
             let rows = inputs
@@ -459,21 +534,27 @@ impl ApplicationGrantInputV1 {
             "application plan row mismatch"
         );
         application_stage("nuap_projection", context.height);
+        let mut parent = state::GrantParent::new(
+            self.input.state_input(),
+            context.parent_state_root,
+            context.parent_height,
+            uca_registration::is_profile(&context),
+        )
+        .share_identities();
         let mut groups = self
             .accesses
             .iter()
             .zip(&self.checked)
             .map(|(access, checked)| {
                 access.execution_rows(
-                    self.input.state_input(),
+                    &mut parent,
                     checked,
-                    (context.parent_state_root, context.parent_height),
                     context.height,
-                    uca_registration::is_profile(&context),
                     state::GrantIdSource::Execution(runtime),
                 )
             })
             .collect::<Result<Vec<_>>>()?;
+        drop(parent);
         let inputs = groups
             .iter()
             .flatten()
@@ -493,13 +574,7 @@ impl ApplicationGrantInputV1 {
             .collect::<Vec<_>>();
         ensure!(!inputs.is_empty(), "missing application effects");
         application_stage("nuap_v7_begin", context.height);
-        let batch = resources.effects.run(
-            runtime,
-            &inputs,
-            context.height,
-            nov_transfer_batch::checked_integer_asset::grant_effects,
-            (11, 5),
-        )?;
+        let batch = resources.effects.run(runtime, &inputs, context.height)?;
         for (effect, result) in groups.iter_mut().flatten().zip(batch.rows) {
             ensure!(
                 result.outcome == AoemIntegerOutcomeKindV1::Value

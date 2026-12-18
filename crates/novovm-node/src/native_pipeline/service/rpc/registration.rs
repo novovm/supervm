@@ -108,14 +108,14 @@ struct RegistrationIntake {
 }
 
 impl RegistrationQueue {
-    pub(super) fn new(workers: usize, byte_budget: usize) -> Self {
+    pub(super) fn with_budget(self, workers: usize, byte_budget: usize) -> Self {
         Self {
             byte_budget,
             feedback: RegistrationBatchFeedback {
                 target_rows: workers.max(2),
                 last_full_batch: None,
             },
-            ..Self::default()
+            ..self
         }
     }
 

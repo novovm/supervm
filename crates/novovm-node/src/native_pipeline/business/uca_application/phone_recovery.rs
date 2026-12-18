@@ -85,13 +85,7 @@ pub(super) fn execute(
     if inputs.is_empty() {
         return Ok(changes);
     }
-    let result = slot.run(
-        runtime,
-        &inputs,
-        height,
-        crate::native_pipeline::business::nov_transfer_batch::checked_integer_asset::phone_lineage,
-        (7, 3),
-    )?;
+    let result = slot.run(runtime, &inputs, height)?;
     for ((i, key), row) in keys.into_iter().zip(result.rows) {
         ensure!(
             row.outcome == AoemIntegerOutcomeKindV1::Value

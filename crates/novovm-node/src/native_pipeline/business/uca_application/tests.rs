@@ -76,6 +76,54 @@ fn read(
 }
 
 #[test]
+fn batch_identity_reads_are_scoped_to_one_parent_and_domain() -> Result<()> {
+    use crate::native_pipeline::state::tree::read_batch_stats_for_test;
+
+    let mut memory = Memory::default();
+    let root = update(
+        &mut memory,
+        empty_root(),
+        &identity_record_changes(7, &[1; 32], &account(&vec![7; 1952]))?,
+    )?;
+    let first = ApplicationGrantAccessV1::new(selector())?;
+    let mut other = selector();
+    other.device[0] ^= 1;
+    let second = ApplicationGrantAccessV1::new(other.clone())?;
+    other.chain_id += 1;
+    let foreign = ApplicationGrantAccessV1::new(other)?;
+    let mut declarations = first.declarations().to_vec();
+    declarations.extend_from_slice(second.grant_declarations());
+    declarations.extend_from_slice(foreign.declarations());
+    let input = OwnedStateInput::capture(
+        &memory,
+        root,
+        &declarations,
+        CaptureBudget {
+            keys: declarations.len(),
+            nodes: 4096,
+            bytes: 4 * 1024 * 1024,
+        },
+    )?;
+    let mut parent = state::GrantParent::new(&input, root, 10, false).share_identities();
+    let (calls, keys) = read_batch_stats_for_test();
+    first.read_parent(&mut parent)?.current_identity(root)?;
+    second.read_parent(&mut parent)?.current_identity(root)?;
+    assert_eq!(read_batch_stats_for_test(), (calls + 3, keys + 33 + 2 + 2));
+    assert!(foreign
+        .read_parent(&mut parent)?
+        .current_identity(root)
+        .is_err());
+    let mut undeclared = selector();
+    undeclared.application[0] ^= 1;
+    assert!(ApplicationGrantAccessV1::new(undeclared)?
+        .read_parent(&mut parent)
+        .is_err());
+    let mut wrong = state::GrantParent::new(&input, empty_root(), 10, false).share_identities();
+    assert!(first.read_parent(&mut wrong).is_err());
+    Ok(())
+}
+
+#[test]
 fn application_state_missing_corrupt_and_orphan_records_never_authorize() -> Result<()> {
     let access = ApplicationGrantAccessV1::new(selector())?;
     assert_eq!(access.declarations().len(), 35);

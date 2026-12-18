@@ -1103,12 +1103,14 @@ fn execute(
             )?
         };
         let rows = executed.receipts().len();
+        profile::application_stage("nuap_packet_begin", executed.effects().context().height);
         let _span = profile::span(profile::Phase::Packet);
         let (packet, seed) = PreparedCandidate::from_application_executed_with_seed(
             executed,
             config.packet,
             config.capture,
         )?;
+        profile::application_stage("nuap_packet_ready", packet.context().height);
         return Ok(ComputedCandidate {
             packet,
             observation: ExecutionObservation {
@@ -1159,7 +1161,8 @@ fn run_owner(
 ) {
     let mut application_facade = None;
     let mut registration_facade = None;
-    let mut grants = Default::default();
+    let mut grants =
+        crate::native_pipeline::business::uca_application::GrantResources::for_plan(config.plan);
     let mut private_verifier = None;
     // The required verifier was qualified on this same owner before ready.
     // Reference-only pipelines retain lazy qualification if a test submits UCA.

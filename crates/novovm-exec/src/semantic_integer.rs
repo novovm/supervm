@@ -13,6 +13,7 @@ use aoem_bindings::AoemExecV2Result;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 const MAX_ROWS: usize = 4096;
 const MAX_PROGRAM_BYTES: usize = 4 * 1024 * 1024;
@@ -490,6 +491,7 @@ pub struct AoemIntegerResourceV7 {
 /// ```
 pub struct AoemIntegerResourceSessionV7 {
     inner: ResourceOwner<AoemExecSession>,
+    library: Arc<aoem_bindings::AoemDyn>,
     profile_supported: bool,
     binary_supported: bool,
     dataflow_supported: bool,
@@ -564,6 +566,7 @@ impl AoemExecFacade {
             })
             .map_err(|_| anyhow::anyhow!("integer resource owner sequence exhausted"))?;
         Ok(AoemIntegerResourceSessionV7 {
+            library: Arc::clone(&self.dynlib),
             composition_supported: self.capabilities_json()?
                 ["compute_checked_integer_composition_v1"]
                 == true,
@@ -588,6 +591,14 @@ impl AoemExecFacade {
 }
 
 impl AoemIntegerResourceSessionV7 {
+    /// AOIP wire bound, independent of local admission or scheduling.
+    pub const ROW_LIMIT: usize = MAX_ROWS;
+
+    /// Pin reuse to the same loaded instance, even when paths or versions agree.
+    pub fn belongs_to(&self, facade: &AoemExecFacade) -> bool {
+        Arc::ptr_eq(&self.library, &facade.dynlib)
+    }
+
     pub fn supports_composition_v1(&self) -> bool {
         self.binary_supported && self.composition_supported
     }

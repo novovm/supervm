@@ -311,6 +311,7 @@ fn install_cache(
         // This delivery-only fixture has no verified ArchiveRead. Its signed
         // Decision is not an executed block and grants no possession credit.
         precommitters: Arc::from([]),
+        pull_only: false,
         body_pending: false,
     };
     ensure!(cached.charge() <= node.codec.message_bytes.saturating_mul(2));
@@ -324,6 +325,56 @@ fn pending(node: &NativeLifecycle) -> bool {
         .cached
         .as_ref()
         .is_some_and(|cached| cached.body_pending)
+}
+
+#[test]
+#[ignore = "real AOEM published grant, archive demand and recovery ownership"]
+fn native_archive_reference_decision_waits_for_exact_pull_and_preserves_repair() -> Result<()> {
+    with_published_archive_lifecycle_for_test(|node, pipeline, context| {
+        require_fresh_published_archive_fixture(node)?;
+        node.request_archive(0, context)?;
+        poll_archives_until(node, pipeline, |n| n.archives[0].cached.is_some())?;
+        // Exercise nonvoter delivery policy on the verified archive without
+        // changing the signed certificate or enabling hints on a live chain.
+        let cached = node.archives[0].cached.as_mut().unwrap();
+        cached.precommitters = Arc::from([]);
+        cached.pull_only = true;
+        let decision = cached.decision.fragment_id();
+        let id = cached.body_id;
+        let fragment = cached.body.fragment_id();
+        let served = node.served_bodies;
+        for _ in 0..2 {
+            node.request_archive(0, context)?;
+            node.archive_delivery_completed(0, decision);
+            node.poll_archive_body(0);
+            ensure!(!pending(node) && node.served_bodies == served);
+        }
+        node.remember_body_request(0, id);
+        node.remember_body_request(0, [0xdb; 32]);
+        node.archive_delivery_completed(0, decision);
+        ensure!(pending(node));
+        node.poll_archive_body(0);
+        ensure!(!pending(node) && node.served_bodies == served + 1);
+        node.remember_body_request(0, id);
+        node.poll_archive_body(0);
+        ensure!(node.served_bodies == served + 1);
+        ensure!(
+            node.deliveries[0]
+                .iter()
+                .filter(|d| d.archive && d.prepared.fragment_id() == fragment)
+                .count()
+                == 1
+        );
+        ensure!(
+            !node.archives[0]
+                .cached
+                .as_ref()
+                .unwrap()
+                .for_peer()
+                .body_pending
+        );
+        Ok(())
+    })
 }
 
 #[test]

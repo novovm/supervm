@@ -201,30 +201,54 @@ fn selection_window(
     hashes
 }
 
+pub(super) fn remember_status(
+    receipts: &mut BTreeMap<Hash, ApplicationCommandStatusV1>,
+    recent: &mut VecDeque<Hash>,
+    hash: Hash,
+    status: ApplicationCommandStatusV1,
+) {
+    if matches!(
+        receipts.get(&hash),
+        Some(ApplicationCommandStatusV1::Finalized { .. })
+    ) {
+        return;
+    }
+    if receipts.insert(hash, status).is_none() {
+        recent.push_back(hash);
+    }
+}
+
+pub(super) fn trim_recent(
+    receipts: &mut BTreeMap<Hash, ApplicationCommandStatusV1>,
+    recent: &mut VecDeque<Hash>,
+    mut evict_asset: impl FnMut(&Hash),
+) {
+    while recent.len() > RECENT_RECEIPTS {
+        let hash = recent.pop_front().expect("recent receipt");
+        evict_asset(&hash);
+        receipts.remove(&hash);
+    }
+}
+
 impl RpcLifecycle {
     pub(super) fn record_application_status(
         &mut self,
         hash: Hash,
         status: ApplicationCommandStatusV1,
     ) {
-        if matches!(
-            self.application_receipts.get(&hash),
-            Some(ApplicationCommandStatusV1::Finalized { .. })
-        ) {
-            return;
-        }
-        if self.application_receipts.insert(hash, status).is_none() {
-            self.recent.push_back(hash);
-        }
+        remember_status(
+            &mut self.application_receipts,
+            &mut self.recent,
+            hash,
+            status,
+        );
         self.trim_recent_receipts();
     }
 
     pub(super) fn trim_recent_receipts(&mut self) {
-        while self.recent.len() > RECENT_RECEIPTS {
-            let hash = self.recent.pop_front().expect("recent receipt");
-            self.receipts.remove(&hash);
-            self.application_receipts.remove(&hash);
-        }
+        trim_recent(&mut self.application_receipts, &mut self.recent, |hash| {
+            self.receipts.remove(hash);
+        });
     }
     pub(crate) fn supports_application(&self) -> bool {
         is_application_context(

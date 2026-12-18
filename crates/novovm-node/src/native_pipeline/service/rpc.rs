@@ -146,9 +146,11 @@ mod nonce_cache;
 mod query_slot_snapshot;
 #[cfg(test)]
 mod selection_budget_tests;
+mod startup_projection;
 mod uca;
 use nonce_cache::NonceCache;
 use novovm_protocol::native_query::ReceiptState;
+pub(in crate::native_pipeline) use startup_projection::StartupProjection;
 
 struct Pending {
     input: AdmissionInput,
@@ -602,7 +604,7 @@ impl RpcLifecycle {
     pub fn admission_progress(&self) -> bool {
         self.admission.made_progress
     }
-    pub fn new(node: ResidentNode, batch_size: usize) -> Result<Self> {
+    pub fn new(mut node: ResidentNode, batch_size: usize) -> Result<Self> {
         ensure!((1..=1024).contains(&batch_size), "invalid RPC batch limit");
         let (registration_workers, registration_bytes) = node
             .pipeline
@@ -614,8 +616,23 @@ impl RpcLifecycle {
         {
             nonces.require_initialized_subjects();
         }
+        let application_journal = application_journal::Journal::open(&node)?;
+        let projection = node
+            .pipeline
+            .startup_projection
+            .take()
+            .and_then(|slot| slot.into_inner().ok())
+            .and_then(|projection| projection.finish(node.controller.head()))
+            .unwrap_or_default();
+        let indexed_height = projection.indexed.map_or(0, |point| point.height);
+        if let Some(point) = projection.indexed {
+            crate::native_pipeline::profile::critical_projection_visible(
+                point.height,
+                point.block_hash,
+            );
+        }
         Ok(Self {
-            application_journal: application_journal::Journal::open(&node)?,
+            application_journal,
             node,
             startup_nil_precommit: None,
             batch_size,
@@ -633,11 +650,11 @@ impl RpcLifecycle {
             receipts: BTreeMap::new(),
             application_rows: 0,
             pending_grants: BTreeSet::new(),
-            application_receipts: BTreeMap::new(),
-            recent: VecDeque::new(),
-            indexed_height: 0,
+            application_receipts: projection.receipts,
+            recent: projection.recent,
+            indexed_height,
             warm_projection_blocks: 0,
-            archive_projection_blocks: 0,
+            archive_projection_blocks: indexed_height,
             archive: None,
             offer: None,
             offered: None,
@@ -660,10 +677,9 @@ impl RpcLifecycle {
             state_node_queries: native_query::StateNodeQueries::default(),
             application_selection: None,
             prefer_application: true,
-            registrations: registration::RegistrationQueue::new(
-                registration_workers,
-                registration_bytes,
-            ),
+            registrations: projection
+                .registrations
+                .with_budget(registration_workers, registration_bytes),
         })
     }
 

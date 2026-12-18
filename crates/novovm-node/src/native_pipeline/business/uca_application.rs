@@ -121,11 +121,9 @@ impl ApplicationGrantAccessV1 {
             .checked_add(1)
             .context("application height exhausted")?;
         for row in self.execution_rows(
-            state,
+            &mut state::GrantParent::new(state, parent_root, parent_height, native_registration),
             checked,
-            (parent_root, parent_height),
             height,
-            native_registration,
             state::GrantIdSource::Declaration,
         )? {
             row.check_admission()?;
@@ -135,13 +133,12 @@ impl ApplicationGrantAccessV1 {
 
     fn execution_rows(
         &self,
-        state: &OwnedStateInput,
+        parent: &mut state::GrantParent<'_>,
         checked: &CheckedApplicationGrantV1,
-        (parent_root, parent_height): (NodeHash, u64),
         execution_height: u64,
-        native_registration: bool,
         source: state::GrantIdSource<'_>,
     ) -> Result<Vec<GrantRow>> {
+        let (parent_root, parent_height) = parent.point();
         let intent = checked.intent();
         ensure!(
             self.selector == intent.selector,
@@ -152,12 +149,7 @@ impl ApplicationGrantAccessV1 {
             .state_effects()
             .map(|effect| {
                 let access = Self::project(effect.selector.clone(), source)?;
-                let previous = access.read_under_rules(
-                    state,
-                    parent_root,
-                    parent_height,
-                    native_registration,
-                )?;
+                let previous = access.read_parent(parent)?;
                 if intent.action.is_phone_replacement()
                     && matches!(effect.action, ApplicationGrantActionV1::Revoke)
                 {

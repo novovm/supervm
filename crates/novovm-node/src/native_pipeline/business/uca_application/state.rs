@@ -12,6 +12,7 @@ use novovm_protocol::{
     uca_application::ApplicationGrantSelectorV1,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub(super) const GRANT_BYTES: usize = 256;
 
@@ -36,6 +37,42 @@ pub struct ApplicationGrantAccessV1 {
 pub(super) enum GrantIdSource<'a> {
     Declaration,
     Execution(&'a novovm_exec::AoemExecFacade),
+}
+
+/// A batch may share original identity reads only within this immutable input,
+/// parent and rule set. Grant pages and each effect's authorization stay distinct.
+pub(super) struct GrantParent<'a> {
+    input: &'a OwnedStateInput,
+    root: NodeHash,
+    height: u64,
+    native_registration: bool,
+    identities: Option<BTreeMap<Vec<u8>, UcaIdentityViewV1>>,
+}
+
+impl<'a> GrantParent<'a> {
+    pub(super) fn new(
+        input: &'a OwnedStateInput,
+        root: NodeHash,
+        height: u64,
+        native_registration: bool,
+    ) -> Self {
+        Self {
+            input,
+            root,
+            height,
+            native_registration,
+            identities: None,
+        }
+    }
+
+    pub(super) fn share_identities(mut self) -> Self {
+        self.identities = Some(BTreeMap::new());
+        self
+    }
+
+    pub(super) fn point(&self) -> (NodeHash, u64) {
+        (self.root, self.height)
+    }
 }
 
 impl ApplicationGrantAccessV1 {
@@ -89,9 +126,37 @@ impl ApplicationGrantAccessV1 {
         height: u64,
         native_registration: bool,
     ) -> Result<ApplicationGrantObservationV1> {
-        let identity =
-            self.identity
-                .read_original(input, parent_root, height, native_registration)?;
+        self.read_parent(&mut GrantParent::new(
+            input,
+            parent_root,
+            height,
+            native_registration,
+        ))
+    }
+
+    pub(super) fn read_parent(
+        &self,
+        parent: &mut GrantParent<'_>,
+    ) -> Result<ApplicationGrantObservationV1> {
+        let (parent_root, height) = parent.point();
+        let input = parent.input;
+        // The original prefix includes chain, genesis and the complete UCA ID.
+        let key = self.identity.prefix();
+        let identity = match parent.identities.as_ref().and_then(|map| map.get(key)) {
+            Some(view) => Some(*view),
+            None => {
+                let view = self.identity.read_original(
+                    input,
+                    parent_root,
+                    height,
+                    parent.native_registration,
+                )?;
+                if let (Some(map), Some(view)) = (&mut parent.identities, view) {
+                    map.insert(key.to_vec(), view);
+                }
+                view
+            }
+        };
         let keys: Vec<_> = self
             .grant_declarations()
             .iter()
