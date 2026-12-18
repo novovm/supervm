@@ -46,23 +46,99 @@ impl NativeLifecycle {
         }
     }
 
-    fn hint_key(&self) -> Option<(Hash, Hash)> {
-        let (round, incoming) = self.application_hint.as_ref()?;
+    // Only untrusted ID lists are kept here. The existing offers/future_offers
+    // own every verified proposal and its promotion. Never infer a round from
+    // packet arrival. One locator per authenticated peer and height, all ID
+    // lists together share the decoder's single body budget.
+    pub(in crate::native_pipeline::consensus) fn retain_application_hint(
+        &mut self,
+        source: Hash,
+        message: Arc<Message>,
+    ) {
+        let Message::ApplicationBodyReference {
+            context,
+            body_id,
+            transactions,
+        } = message.as_ref()
+        else {
+            return;
+        };
+        let height = self.context().height;
+        if !matches!(context.height.checked_sub(height), Some(0 | 1)) {
+            return;
+        }
+        self.retire_application_hints(height);
+        let mut used = transactions.len();
+        let mut replace = None;
+        for (i, (peer, held)) in self.application_hints.iter().enumerate() {
+            let Message::ApplicationBodyReference {
+                context: old,
+                body_id: id,
+                transactions: rows,
+            } = held.as_ref()
+            else {
+                unreachable!()
+            };
+            if *peer == source && old.height == context.height {
+                if old.height == height && self.progress.wants_application_body(source, *id) {
+                    return;
+                }
+                replace = Some(i);
+            } else {
+                used = used.saturating_add(rows.len());
+            }
+        }
+        if used > self.codec.body_bytes / std::mem::size_of::<Hash>() {
+            return;
+        }
+        crate::native_pipeline::profile::delivery_event(
+            if context.height > height {
+                "nuap_next_hint"
+            } else {
+                "nuap_current_hint"
+            },
+            context.height,
+            source,
+            *body_id,
+            0,
+        );
+        self.application_references_received += 1;
+        if let Some(i) = replace {
+            self.application_hints[i] = (source, message);
+        } else {
+            self.application_hints.push((source, message));
+        }
+    }
+
+    fn retire_application_hints(&mut self, height: u64) {
+        self.application_hints.retain(|(_, hint)| {
+            matches!(hint.as_ref(),
+            Message::ApplicationBodyReference { context, .. } if context.height >= height)
+        });
+    }
+
+    fn ready_hint(&self, source: Hash, hint: &Message) -> Option<Hash> {
         let Message::ApplicationBodyReference {
             context, body_id, ..
-        } = incoming.message.as_ref()
+        } = hint
         else {
             return None;
         };
-        (*round == self.round() && context.height == self.context().height)
-            .then_some((self.peers[incoming.peer], *body_id))
+        (context.height == self.context().height
+            && self.progress.wants_application_body(source, *body_id))
+        .then_some(*body_id)
     }
 
     // Permit at most one RPC resolution turn per height/round, even with
     // repeated hostile locators. Do not defer any other peer's recovery.
     pub(super) fn defer_application_request(&mut self, source: Hash, id: Hash) -> bool {
         let position = (self.context().height, self.round());
-        if self.application_deferred == Some(position) || self.hint_key() != Some((source, id)) {
+        if self.application_deferred == Some(position)
+            || !self
+                .application_hints
+                .iter()
+                .any(|(peer, hint)| *peer == source && self.ready_hint(source, hint) == Some(id))
+        {
             return false;
         }
         self.application_deferred = Some(position);
@@ -70,22 +146,28 @@ impl NativeLifecycle {
     }
 
     pub(crate) fn take_application_hint(&mut self) -> Option<Arc<Message>> {
-        let Some((source, id)) = self.hint_key() else {
-            self.application_hint = None;
-            return None;
-        };
-        if !self
-            .progress
-            .missing_bodies()
-            .any(|key| key == (source, id))
-        {
+        if self.application_hints.is_empty() {
             return None;
         }
-        let (_, incoming) = self.application_hint.take()?;
+        let height = self.context().height;
+        self.retire_application_hints(height);
+        let (index, id) = self
+            .application_hints
+            .iter()
+            .enumerate()
+            .find_map(|(i, (peer, hint))| self.ready_hint(*peer, hint).map(|id| (i, id)))?;
+        let (source, hint) = self.application_hints.swap_remove(index);
         if self.bodies.response(id, &self.progress).is_some() {
             return None;
         }
-        Some(incoming.message)
+        crate::native_pipeline::profile::delivery_event(
+            "nuap_hint_selected",
+            height,
+            source,
+            id,
+            0,
+        );
+        Some(hint)
     }
 
     pub(crate) fn resolve_application_hint(

@@ -101,6 +101,7 @@ def execute(args):
                NOVOVM_NATIVE_EXECUTION_PIPELINE_PROGRESS_REPORT_PATH=str(progress))
     if args.trace_delivery:
         env["NOVOVM_PROFILE_NATIVE_DELIVERY"] = "1"
+        env["NOVOVM_PROFILE_NATIVE_IO"] = "1"
     if args.profile_stages or args.trace_delivery:
         env["NOVOVM_PROFILE_STAGES"] = "1"
     if args.trace_nuap and "NOVOVM_ABCD_ORDER_HINT" in os.environ:

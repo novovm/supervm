@@ -2,6 +2,11 @@
 //! come from the original durable drivers. Only message delivery/persistence
 //! polling order is controlled; no fabricated QC, ACK or alternate state owner.
 use super::*;
+use crate::native_pipeline::consensus::{
+    bodies::{BodyLimits, CandidateBodies},
+    native_lifecycle::{DeliveryLimits, NativeLifecycle},
+};
+use novovm_protocol::uca_application::SignedApplicationGrantV1;
 
 #[test]
 #[ignore = "real AOEM; early next-height proposal survives original parent publication"]
@@ -22,6 +27,12 @@ fn native_progress_early_height_wrong_parent_is_not_promoted() -> Result<()> {
 }
 
 fn early_height(decision: bool, wrong_parent: bool) -> Result<()> {
+    let grants::Grants {
+        fixture,
+        limits,
+        context,
+        batches,
+    } = grants::grants(ExecutionBackend::AoemIntegerV7, 2, 2)?;
     let Fixture {
         keys,
         ids,
@@ -31,7 +42,7 @@ fn early_height(decision: bool, wrong_parent: bool) -> Result<()> {
         anchor,
         mut drivers,
         ..
-    } = fixture(ExecutionBackend::CpuCallbacks)?;
+    } = fixture;
     let laggard = (0..4)
         .find(|&i| ids[i] != set.leader(1, 0).unwrap() && ids[i] != set.leader(2, 0).unwrap())
         .context("no non-leader laggard")?;
@@ -40,10 +51,11 @@ fn early_height(decision: bool, wrong_parent: bool) -> Result<()> {
     let mut child_proposal = None;
     let mut child_decision = None;
     let mut child_body = None;
+    let mut reference = None;
 
     for height in 1..=2 {
         let parent = drivers[healthy[0]].parent();
-        let mut execution = batch_context(parent.state_root);
+        let mut execution = context;
         execution.height = height;
         execution.parent_height = parent.height;
         execution.parent_block_hash = parent.block_hash;
@@ -52,10 +64,18 @@ fn early_height(decision: bool, wrong_parent: bool) -> Result<()> {
         execution.parent_state_version = parent.state_version;
         execution.slot = height - 1;
         execution.timestamp_unix_ms += height;
-        let raw = super::super::chain_integration::raw_at(height)?;
-        let body_id = transport::body_id(&execution, &raw, codec())?;
+        let raw = batches[(height - 1) as usize].clone();
+        let body_id = transport::body_id(&execution, &raw, limits)?;
         if height == 2 {
             child_body = Some(body_id);
+            reference = Some(Arc::new(Message::ApplicationBodyReference {
+                context: execution,
+                body_id,
+                transactions: raw
+                    .iter()
+                    .map(|row| SignedApplicationGrantV1::decode(row)?.intent.command_id())
+                    .collect::<Result<_>>()?,
+            }));
         }
         // Each owner independently executes its own exact-parent input. The
         // laggard has only height-one work; no speculative child is registered.
@@ -63,8 +83,9 @@ fn early_height(decision: bool, wrong_parent: bool) -> Result<()> {
             if height == 2 && i == laggard {
                 continue;
             }
-            let Submission::Accepted(mut ticket) =
-                services.0[i].try_submit(BatchRequest::new(raw.clone(), execution, policy())?)?
+            let Submission::Accepted(mut ticket) = services.0[i].try_submit(
+                BatchRequest::from_application(raw.clone(), execution, policy())?,
+            )?
             else {
                 bail!("early-height fixture submission full");
             };
@@ -145,26 +166,54 @@ fn early_height(decision: bool, wrong_parent: bool) -> Result<()> {
         )?;
     }
     let delivered = mesh.broadcast(source, &message)?;
-    drivers[laggard].receive(ids[source], &delivered[laggard])?;
+    let mut node = NativeLifecycle::new(
+        drivers.swap_remove(laggard),
+        CandidateBodies::new(
+            &services.0[laggard],
+            context,
+            policy(),
+            limits,
+            BodyLimits {
+                bodies: 8,
+                bytes: 256 * 1024,
+                inflight: 2,
+            },
+        )?,
+        mesh.channels.swap_remove(laggard),
+        &set,
+        DeliveryLimits {
+            messages_per_peer: 32,
+            bytes_per_peer: 512 * 1024,
+        },
+        policy(),
+        limits,
+    )?;
+    let hint = reference.context("missing child reference")?;
+    if !decision {
+        node.retain_application_hint(ids[source], hint.clone());
+        ensure!(node.take_application_hint().is_none());
+    }
+    node.progress.receive(ids[source], &delivered[laggard])?;
+    ensure!(node.take_application_hint().is_none());
     ensure!(
-        drivers[laggard].context().height == 1
-            && drivers[laggard].parent() == anchor
-            && drivers[laggard].head().is_none()
-            && drivers[laggard].pending_message().is_none()
-            && drivers[laggard].missing_bodies().next().is_none(),
+        node.progress.context().height == 1
+            && node.progress.parent() == anchor
+            && node.progress.head().is_none()
+            && node.progress.pending_message().is_none()
+            && node.progress.missing_bodies().next().is_none(),
         "early evidence changed parent, signed, published or demanded child before ACK"
     );
     let (source, parent_message) = parent_decision.context("no real parent decision")?;
-    drivers[laggard].receive(ids[source], &parent_message)?;
+    node.progress.receive(ids[source], &parent_message)?;
     let deadline = Instant::now() + DEADLINE;
-    while drivers[laggard].context().height == 1 {
+    while node.progress.context().height == 1 {
         ensure!(
             Instant::now() < deadline,
             "laggard parent publication timeout"
         );
-        drivers[laggard].poll(&services.0[laggard], Instant::now())?;
+        node.progress.poll(&services.0[laggard], Instant::now())?;
         // Consume its real parent outbox only; no signed child is permitted.
-        if let Some(message) = drivers[laggard].take_message() {
+        if let Some(message) = node.progress.take_message() {
             let height = match message {
                 Message::Proposal { proposal, .. } | Message::Decision { proposal, .. } => {
                     proposal.context.height
@@ -177,11 +226,11 @@ fn early_height(decision: bool, wrong_parent: bool) -> Result<()> {
         std::thread::yield_now();
     }
     ensure!(
-        drivers[laggard].context().height == 2
-            && drivers[laggard].head().is_some_and(|head| head.height == 1),
+        node.progress.context().height == 2
+            && node.progress.head().is_some_and(|head| head.height == 1),
         "child published without independently executing its body"
     );
-    let demands: Vec<_> = drivers[laggard].missing_bodies().collect();
+    let demands: Vec<_> = node.progress.missing_bodies().collect();
     if wrong_parent {
         ensure!(
             demands.is_empty(),
@@ -193,6 +242,16 @@ fn early_height(decision: bool, wrong_parent: bool) -> Result<()> {
             "early next-height evidence lost after original parent ACK; no retransmission supplied"
         );
     }
+    if !decision {
+        let selected = node.take_application_hint();
+        if wrong_parent {
+            ensure!(selected.is_none());
+        } else {
+            ensure!(selected.as_deref() == Some(hint.as_ref()));
+            ensure!(node.take_application_hint().is_none());
+        }
+    }
+    drop(node);
     drop(drivers);
     services.shutdown()?;
     Ok(())

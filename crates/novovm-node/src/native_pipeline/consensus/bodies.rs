@@ -370,6 +370,12 @@ impl CandidateBodies {
             },
         );
         self.bytes += charge;
+        if reference.is_some() {
+            crate::native_pipeline::profile::application_stage(
+                "nuap_reference_rebuilt",
+                context.height,
+            );
+        }
         Ok(true)
     }
 

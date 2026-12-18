@@ -592,6 +592,21 @@ impl RoundProgress {
     pub fn recovery_candidates(&self) -> impl Iterator<Item = &CandidateLocator> {
         self.recovery_roots.values()
     }
+    // A reference has no signed round. Join it only to an activated offer.
+    // In particular a relayed decision does not make its sender the proposer.
+    pub(super) fn wants_application_body(&self, source: Hash, id: Hash) -> bool {
+        [false, true].into_iter().any(|decided| {
+            self.offers.get(&(source, decided)).is_some_and(|offer| {
+                let proposal = offer.proposal.proposal();
+                offer.body_id == id
+                    && proposal.proposer_id == source
+                    && proposal.context == self.context()
+                    && (decided || proposal.round == self.round())
+                    && !self.candidates.contains_key(&proposal.value)
+            })
+        })
+    }
+
     /// Exact unsigned hints, bounded to two per configured validator. Fetching
     /// one grants no vote: the returned body must independently execute.
     pub fn missing_bodies(&self) -> impl Iterator<Item = (Hash, Hash)> + '_ {
@@ -886,6 +901,17 @@ impl RoundProgress {
             .get(&key)
             .is_none_or(|old| old.proposal.proposal().round <= proposal.round)
         {
+            crate::native_pipeline::profile::delivery_event(
+                if key.2 {
+                    "future_decision"
+                } else {
+                    "future_proposal"
+                },
+                key.0,
+                peer,
+                offer.body_id,
+                0,
+            );
             self.future_offers.insert(key, offer);
         }
     }
@@ -900,6 +926,17 @@ impl RoundProgress {
             let proposal = offer.proposal.proposal();
             if proposal.context == context {
                 if offer.decision.is_some() || proposal.round == round {
+                    crate::native_pipeline::profile::delivery_event(
+                        if key.2 {
+                            "promoted_decision"
+                        } else {
+                            "promoted_proposal"
+                        },
+                        key.0,
+                        key.1,
+                        offer.body_id,
+                        0,
+                    );
                     self.offers.insert((key.1, key.2), offer);
                 } else if proposal.round > round {
                     self.future_offers.insert(key, offer);
@@ -1029,10 +1066,14 @@ impl RoundProgress {
                 let demand = self.resident_demand == Some((self.context().height, true));
                 if demand
                     || self.journal.valid_certificate().is_some()
-                    || self.candidates.values().any(|body| body.local_round == Some(self.round()))
-                    || self.offers.values().any(|offer| {
-                        offer.proposal.proposal().round == self.round()
-                    })
+                    || self
+                        .candidates
+                        .values()
+                        .any(|body| body.local_round == Some(self.round()))
+                    || self
+                        .offers
+                        .values()
+                        .any(|offer| offer.proposal.proposal().round == self.round())
                 {
                     self.journal.observe_business_attempt();
                 }

@@ -116,7 +116,7 @@ pub struct NativeLifecycle {
     bytes: Vec<usize>,
     send_turn: usize,
     pending: [Option<Incoming>; 3],
-    application_hint: Option<(u64, Incoming)>,
+    application_hints: Vec<(Hash, Arc<Message>)>,
     application_deferred: Option<(u64, u64)>,
     transactions: Vec<VecDeque<ingress::TransactionSource>>,
     client_transactions: VecDeque<ingress::TransactionSource>,
@@ -275,7 +275,7 @@ impl NativeLifecycle {
             bytes: vec![0; count],
             send_turn: 0,
             pending: std::array::from_fn(|_| None),
-            application_hint: None,
+            application_hints: Vec::new(),
             application_deferred: None,
             transactions: (0..count).map(|_| VecDeque::new()).collect(),
             client_transactions: VecDeque::new(),
@@ -1038,13 +1038,9 @@ impl NativeLifecycle {
                         // RPC resolves this original single-slot handoff from
                         // its bounded pool before the next node poll. A miss
                         // releases the lane for the original full-body reply.
-                        Message::ApplicationBodyReference { context, .. } => {
-                            if self.application_hints_enabled()
-                                && context.height == self.context().height
-                                && self.current_leader_peer()? == Some(peer)
-                            {
-                                self.application_references_received += 1;
-                                self.application_hint = Some((self.round(), received));
+                        Message::ApplicationBodyReference { .. } => {
+                            if self.application_hints_enabled() {
+                                self.retain_application_hint(self.peers[peer], received.message);
                             }
                         }
                         Message::AssetBodyReference { .. } => self.pending[lane] = Some(received),

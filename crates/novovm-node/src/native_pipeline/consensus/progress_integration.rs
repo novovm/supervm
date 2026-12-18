@@ -128,7 +128,7 @@ fn native_nil_precommit_recovery_requires_quorum_and_advances_only_after_ack() -
     };
     use novovm_consensus::round_bft::{test_vectors::sign_vote, wire::Quorum};
 
-    let mut f = fixture(ExecutionBackend::CpuCallbacks)?;
+    let mut f = grants::grants(ExecutionBackend::AoemIntegerV7, 1, 1)?.fixture;
     let journal = &mut f.drivers[0];
     let pipeline = &f.services.0[0];
     let round = journal.round();
@@ -169,6 +169,27 @@ fn native_nil_precommit_recovery_requires_quorum_and_advances_only_after_ack() -
         )
     };
     let exact = certificate(round)?;
+    let leader = f.set.leader(f.genesis.height, round + 1)?;
+    let signer = f
+        .ids
+        .iter()
+        .position(|id| *id == leader)
+        .context("leader")?;
+    let future_id = [0x42; 32];
+    let proposal = Message::Proposal {
+        proposal: novovm_consensus::round_bft::test_vectors::sign_proposal(
+            f.genesis,
+            round + 1,
+            [0x43; 32],
+            None,
+            &f.set,
+            &f.keys[signer],
+        )?,
+        valid_quorum: None,
+        body_id: future_id,
+    };
+    journal.receive(leader, &proposal)?;
+    ensure!(!journal.wants_application_body(leader, future_id));
     ensure!(journal
         .recover_nil_precommit(&certificate(round + 1)?)
         .is_err());
@@ -207,6 +228,9 @@ fn native_nil_precommit_recovery_requires_quorum_and_advances_only_after_ack() -
         std::thread::yield_now();
     }
     ensure!(journal.round() == round + 1 && journal.head().is_none());
+    ensure!(journal.wants_application_body(leader, future_id));
+    ensure!(!journal.wants_application_body(f.ids[(signer + 1) % f.ids.len()], future_id));
+    ensure!(!journal.wants_application_body(leader, [0x44; 32]));
     ensure!(receive(journal, &current).is_err());
     ensure!(journal.vote_rejection_event(&current) == "vote_rejected_retired_round");
     let next_round = journal.consensus_diagnostic(now + Duration::from_secs(6));
