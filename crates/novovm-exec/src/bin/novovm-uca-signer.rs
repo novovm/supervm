@@ -4,6 +4,13 @@ fn main() {
 }
 
 #[cfg(windows)]
+#[path = "../../../../sdk/mobile/packages/crypto/src/recovery_core.rs"]
+mod recovery_core;
+#[cfg(windows)]
+#[path = "uca_ui/mod.rs"]
+mod uca_ui;
+
+#[cfg(windows)]
 mod signer {
     use anyhow::{anyhow, ensure, Context, Result};
     use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, UcaKeyAlgo};
@@ -32,6 +39,9 @@ mod signer {
         genesis: [u8; 32],
         runtime_sha256: String,
         probe_ports: [u16; 2],
+        #[serde(default)]
+        confirm_backup: bool,
+        recovery_identity: Option<String>,
         review: Option<Review>,
         device_review: Option<DeviceReview>,
     }
@@ -134,23 +144,68 @@ mod signer {
         let scope = [DOMAIN, &request.chain_id.to_be_bytes(), &request.genesis].concat();
 
         // Keep the recovered key in zeroizing memory. No secret leaves the worker.
+        let recovering = request.recovery_identity.as_deref();
+        ensure!(
+            recovering.is_none() || (request.review.is_none() && request.device_review.is_none()),
+            "recovery cannot request a signature"
+        );
         let unseal = |path: &Path| -> Result<Zeroizing<Vec<u8>>> {
             let key = novovm_exec::windows_custody::unprotect(&read(path, STORAGE_LIMIT)?)?;
             ensure!(
-                key.len() == scope.len() + PUBLIC_BYTES + SECRET_BYTES && key.starts_with(&scope),
+                key.starts_with(&scope)
+                    && (key.len() == scope.len() + PUBLIC_BYTES + SECRET_BYTES
+                        || (key.len() == scope.len() + PUBLIC_BYTES + 33
+                            && matches!(key.last(), Some(0 | 1)))),
                 "invalid vault binding"
             );
             Ok(key)
         };
         if request.review.is_none() && request.device_review.is_none() && !key_path.try_exists()? {
             if backup_path.try_exists()? {
-                let _ = unseal(&backup_path).context("recovering encrypted backup")?;
+                let backup = unseal(&backup_path).context("recovering encrypted backup")?;
+                if let Some(expected) = recovering {
+                    let (public, secret) = backup[scope.len()..].split_at(PUBLIC_BYTES);
+                    let fingerprint =
+                        derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, public);
+                    ensure!(
+                        secret.len() == 33
+                            && secret[32] == 1
+                            && expected == format!("uca:{}", hex(&fingerprint)),
+                        "another identity already exists"
+                    );
+                }
                 write_new(&key_path, &read(&backup_path, STORAGE_LIMIT)?)?;
             } else {
-                let pair = runtime.generate_keypair().map_err(|e| anyhow!("{e}"))?;
+                use super::recovery_core::UcaRecoveryPhraseV1;
+                let phrase = if recovering.is_some() {
+                    let input = super::uca_ui::read_phrase()?;
+                    UcaRecoveryPhraseV1::parse(input.trim())?
+                } else {
+                    ensure!(
+                        request.confirm_backup,
+                        "explicit backup confirmation required"
+                    );
+                    UcaRecoveryPhraseV1::generate()?
+                };
+                let seed = phrase.derive_mldsa65_seed()?;
+                let mut session = facade.mldsa65_recovery_session()?;
+                let public = session.public_key(&seed)?;
+                ensure!(public.len() == PUBLIC_BYTES, "invalid derived public key");
+                if let Some(expected) = recovering {
+                    let fingerprint =
+                        derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &public);
+                    ensure!(
+                        expected == format!("uca:{}", hex(&fingerprint)),
+                        "recovered identity differs"
+                    );
+                } else {
+                    super::uca_ui::confirm_backup(&phrase.words().collect::<Vec<_>>())?;
+                }
                 let mut material = Zeroizing::new(scope.clone());
-                material.extend_from_slice(&pair.public_key);
-                material.extend_from_slice(&pair.expanded_secret_key);
+                material.extend_from_slice(&public);
+                material.extend_from_slice(seed.as_ref());
+                // Protected origin tag. Imported identities must never register again.
+                material.push(u8::from(recovering.is_some()));
                 write_new(
                     &backup_path,
                     &novovm_exec::windows_custody::protect(&material)?,
@@ -168,28 +223,59 @@ mod signer {
         ensure!(restored_public == public, "recovered public key differs");
         let challenge = digest(&directory.join("request.json"))?;
         let context = b"NOVOVM/Acode/UCA/backup-check/v1";
-        let signature = runtime
-            .sign(
-                restored_public,
-                restored_secret,
-                challenge.as_bytes(),
-                context,
-            )
-            .map_err(|e| anyhow!("{e}"))?;
+        let imported = secret.len() == 33 && secret[32] == 1;
+        ensure!(restored_secret == secret, "backup mismatch");
+        let sign = |material: &[u8], message: &[u8], context: &[u8]| -> Result<Vec<u8>> {
+            if material.len() == SECRET_BYTES {
+                return runtime
+                    .sign(public, material, message, context)
+                    .map_err(|e| anyhow!("{e}"));
+            }
+            let seed: &[u8; 32] = material[..32].try_into()?;
+            facade
+                .mldsa65_recovery_session()?
+                .sign(seed, public, message, context)
+        };
+        let signature = sign(restored_secret, challenge.as_bytes(), context)?;
         runtime
             .verify(public, challenge.as_bytes(), context, &signature)
             .map_err(|e| anyhow!("{e}"))?;
         let fingerprint = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, public);
         let identity = format!("uca:{}", hex(&fingerprint));
+        if let Some(expected) = recovering {
+            ensure!(
+                imported && expected == identity,
+                "another identity already exists"
+            );
+        }
+        ensure!(
+            !imported || recovering.is_some() || request.device_review.is_some(),
+            "restored identity cannot register"
+        );
         if let Some(review) = request.review {
             ensure!(
                 review.version == 1 && review.intent.identity.as_str() == identity,
                 "wrong identity in signing request"
             );
-            let signed = facade.sign_uca_registration_v1(
-                review.intent,
-                public,
-                secret,
+            use novovm_protocol::uca_registration::{RegistrationCommand, SignedUcaRegistrationV1};
+            let command = RegistrationCommand::Register;
+            let mut signed = SignedUcaRegistrationV1 {
+                intent: review.intent,
+                public_key: public.to_vec(),
+                signature: Vec::new(),
+                origin_claim: None,
+            };
+            let message = novovm_exec::uca_registration::registration_command_transcript(
+                command,
+                &signed,
+                request.chain_id,
+                request.genesis,
+                review.execution_height,
+            )?;
+            signed.signature = sign(secret, &message, command.signature_context())?;
+            facade.verify_registration_command(
+                command,
+                signed.clone(),
                 request.chain_id,
                 request.genesis,
                 review.execution_height,
@@ -217,9 +303,7 @@ mod signer {
                 "wrong owner, action, or NOVONET device scope"
             );
             let message = intent.signing_bytes()?;
-            let signature = runtime
-                .sign(public, secret, &message, APPLICATION_CONTEXT_V1)
-                .map_err(|error| anyhow!("{error}"))?;
+            let signature = sign(secret, &message, APPLICATION_CONTEXT_V1)?;
             runtime
                 .verify(public, &message, APPLICATION_CONTEXT_V1, &signature)
                 .map_err(|error| anyhow!("{error}"))?;
@@ -231,7 +315,7 @@ mod signer {
             write_new(&directory.join("signed.nuap"), &signed.encode()?)?;
         }
         Ok(
-            json!({"identity":identity,"public_key_hex":hex(public),"backup_verified":true,
+            json!({"identity":identity,"restored":imported,"public_key_hex":hex(public),"backup_verified":true,
             "appcontainer":true,"network_blocked":true}),
         )
     }

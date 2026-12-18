@@ -16,6 +16,8 @@ sha3 = "0.10"
 zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
+bip39 = { version = "=2.2.2", default-features = false, features = ["zeroize"] }
+getrandom = "0.2"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading"] }
 
 [features]
