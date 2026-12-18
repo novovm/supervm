@@ -310,6 +310,8 @@ pub(super) fn run() {
     let out = match args[1].as_str() {
         #[cfg(hidden_debit)]
         "refresh" => linked::refresh(&b),
+        #[cfg(private_append)]
+        "append" => linked::append::run(&args[2], &b),
         "directory" => linked::directory(&b),
         "leaf" => bytes(&[leaf(fields(&b))]),
         "view" => {

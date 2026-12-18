@@ -153,6 +153,12 @@ if account:
         shutil.copyfile(projection.with_name("poseidon_rows.rs"), work / "poseidon_rows.rs")
         shutil.copyfile("linked.rs", work / "linked.rs")
         exe = work / "cycle.exe"
+        if "--private-append" in sys.argv:
+            if any(x in sys.argv for x in ("--wallet-jni", "--hidden-debit")):
+                raise ValueError("private append uses a distinct unsigned proof ABI")
+            args.extend(["--cfg", "private_append"])
+            shutil.copyfile("private_append.rs", work / "private_append.rs")
+            exe = work / "cycle_append.exe"
         if "--hidden-debit" in sys.argv:
             if "--wallet-jni" in sys.argv:
                 raise ValueError("hidden debit is unsigned and must not enter the v4 JNI ABI")
@@ -164,7 +170,8 @@ if account:
 
             build_mobile_vk.build(work, args)
             shutil.copyfile("mobile_vk.rs", work / "mobile_vk.rs")
-            exe = work / ("cycle_hidden.exe" if "--hidden-debit" in sys.argv else "cycle_vk.exe")
+            if "--private-append" not in sys.argv:
+                exe = work / ("cycle_hidden.exe" if "--hidden-debit" in sys.argv else "cycle_vk.exe")
         source = work / "cycle_main.rs"
         shutil.copyfile("checkpoint.rs", work / "checkpoint.rs")
         shutil.copyfile("cycle.rs", work / "cycle.rs")

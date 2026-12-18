@@ -385,7 +385,7 @@ impl Device {
         &self,
         params: &Params<EqAffine>,
         pk: &ProvingKey<EqAffine>,
-        a: Pay,
+        a: impl Circuit<F> + Clone,
         s: &[F],
         tx: &mut Blake2bWrite<Vec<u8>, EqAffine, Challenge255<EqAffine>>,
     ) {

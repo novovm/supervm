@@ -417,30 +417,7 @@ impl Circuit<F> for Pay {
                 // PrivateNovFeePolicyV1 parameters parsed and pinned by the verifier.
                 let [rate, round, min, max] = self.policy.map(|f| h.load(f));
                 let income = amounts[2];
-                let numerator = product(&mut h, t, a, rate);
-                let dividend = h.add(numerator, round);
-                let base = h.k(F::from(10_000));
-                let multiple = product(&mut h, t, b, base);
-                let minus = h.k(-F::ONE);
-                let diff = |h: &mut Chip, x: V, y: V| {
-                    let neg = product(h, t, y, minus);
-                    h.add(x, neg)
-                };
-                let lower = diff(&mut h, b, min);
-                let upper = diff(&mut h, max, b);
-                let l = diff(&mut h, dividend, multiple);
-                let next = h.add(multiple, base);
-                let last = h.add(next, minus);
-                let r = diff(&mut h, last, dividend);
-                for (gap, slack) in [(lower, l), (upper, r)] {
-                    bounded(&mut h, radix, gap, 128);
-                    // if gap != 0 then active must equal one.
-                    let active = h.load(F::from((gap.0 != F::ZERO) as u64));
-                    let test = product(&mut h, t, active, gap);
-                    h.r.constrain_equal(test.1, gap.1)?;
-                    let check = product(&mut h, t, active, slack);
-                    bounded(&mut h, radix, check, 144);
-                }
+                enforce_fee(&mut h, t, radix, a, b, [rate, round, min, max])?;
                 let capacity = h.add(c, income);
                 let cost = h.add(a, b);
                 let used = h.add(u, cost);
@@ -1246,3 +1223,41 @@ fn sign(sk: &[u8], out: &mut Vec<u8>) {
         aoem_free(ptr, n);
     }
 }
+
+fn enforce_fee(
+    h: &mut Chip,
+    t: Selector,
+    radix: Selector,
+    a: V,
+    b: V,
+    [rate, round, min, max]: [V; 4],
+) -> Result<(), Error> {
+    let numerator = product(h, t, a, rate);
+    let dividend = h.add(numerator, round);
+    let base = h.k(F::from(10_000));
+    let multiple = product(h, t, b, base);
+    let minus = h.k(-F::ONE);
+    let diff = |h: &mut Chip, x: V, y: V| {
+        let neg = product(h, t, y, minus);
+        h.add(x, neg)
+    };
+    let lower = diff(h, b, min);
+    let upper = diff(h, max, b);
+    let l = diff(h, dividend, multiple);
+    let next = h.add(multiple, base);
+    let last = h.add(next, minus);
+    let r = diff(h, last, dividend);
+    for (gap, slack) in [(lower, l), (upper, r)] {
+        bounded(h, radix, gap, 128);
+        // if gap != 0 then active must equal one.
+        let active = h.load(F::from((gap.0 != F::ZERO) as u64));
+        let test = product(h, t, active, gap);
+        h.r.constrain_equal(test.1, gap.1)?;
+        let check = product(h, t, active, slack);
+        bounded(h, radix, check, 144);
+    }
+    Ok(())
+}
+#[cfg(private_append)]
+#[path = "private_append.rs"]
+pub(super) mod append;
