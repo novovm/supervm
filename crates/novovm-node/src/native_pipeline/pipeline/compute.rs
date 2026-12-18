@@ -1037,6 +1037,7 @@ fn execute(
     config: &ComputeConfig,
     input: NovCapturedInput,
     wire: &mut Option<novovm_exec::AoemExecFacade>,
+    grants: &mut crate::native_pipeline::business::uca_application::GrantResources,
     private_verifier: &mut Option<PrivatePaymentVerifier>,
 ) -> Result<ComputedCandidate> {
     domain_matches(config.domain, input.plan().context())?;
@@ -1096,7 +1097,10 @@ fn execute(
                     .open_wire_facade()?,
                 );
             }
-            input.execute(wire.as_ref().context("missing AOEM execution facade")?)?
+            input.execute_resident(
+                wire.as_ref().context("missing AOEM execution facade")?,
+                grants,
+            )?
         };
         let rows = executed.receipts().len();
         let _span = profile::span(profile::Phase::Packet);
@@ -1155,6 +1159,7 @@ fn run_owner(
 ) {
     let mut application_facade = None;
     let mut registration_facade = None;
+    let mut grants = Default::default();
     let mut private_verifier = None;
     // The required verifier was qualified on this same owner before ready.
     // Reference-only pipelines retain lazy qualification if a test submits UCA.
@@ -1266,6 +1271,7 @@ fn run_owner(
                         config,
                         *input,
                         &mut registration_facade,
+                        &mut grants,
                         &mut private_verifier,
                     )
                 });

@@ -16,7 +16,7 @@ use novovm_protocol::uca_application::{
 
 mod batch;
 pub(crate) mod phone_recovery;
-pub(crate) use batch::application_command_id;
+pub(crate) use batch::{application_command_id, GrantResources};
 pub use batch::{
     application_effect_contract_v1, application_program_id_v1, application_receipt_codec_v1,
     ApplicationGrantBodyV1, ApplicationGrantCaptureV1, ApplicationGrantInputV1,

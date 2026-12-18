@@ -271,6 +271,67 @@ pub struct ApplicationGrantInputV1 {
     checked: Vec<CheckedApplicationGrantV1>,
     accesses: Vec<ApplicationGrantAccessV1>,
 }
+
+/// Owned by one compute thread. Only the compiled program and its exact row
+/// shape survive a call. Inputs, results and authenticated observations never do.
+#[derive(Default)]
+pub(crate) struct GrantResources {
+    active: Option<(
+        novovm_exec::AoemIntegerResourceSessionV7,
+        novovm_exec::AoemIntegerResourceV7,
+        usize,
+    )>,
+}
+
+impl Drop for GrantResources {
+    fn drop(&mut self) {
+        if let Some((mut session, handle, _)) = self.active.take() {
+            // Session destruction also releases resources on teardown failure.
+            let _ = session.close(&handle);
+        }
+    }
+}
+
+impl GrantResources {
+    fn run(
+        &mut self,
+        runtime: &novovm_exec::AoemExecFacade,
+        inputs: &[Vec<AoemInteger1024V1>],
+        height: u64,
+    ) -> Result<novovm_exec::AoemIntegerOutcomeBatchV1> {
+        use crate::native_pipeline::profile::application_stage;
+        // Take ownership across every fallible operation. A failed wire or
+        // invalid shape discards the session rather than replaying the call.
+        let (mut session, handle) = match self.active.take() {
+            Some((session, handle, rows)) if rows == inputs.len() => {
+                application_stage("nuap_v7_reuse", height);
+                (session, handle)
+            }
+            previous => {
+                let mut session = match previous {
+                    Some((mut session, handle, _)) => {
+                        session.close(&handle)?;
+                        session
+                    }
+                    None => runtime.create_integer_resource_session_v7("novovm/nuap")?,
+                };
+                application_stage("nuap_v7_open", height);
+                let program = nov_transfer_batch::checked_integer_asset::grant_predicates();
+                let handle = session.open(&program, 6, 6, inputs.len())?;
+                (session, handle)
+            }
+        };
+        application_stage("nuap_v7_run", height);
+        let result = session.run(&handle, inputs)?;
+        ensure!(
+            result.rows.len() == inputs.len(),
+            "application V7 result count mismatch"
+        );
+        self.active = Some((session, handle, inputs.len()));
+        Ok(result)
+    }
+}
+
 impl ApplicationGrantInputV1 {
     pub fn plan(&self) -> &BatchPlan {
         self.input.plan()
@@ -355,6 +416,14 @@ impl ApplicationGrantInputV1 {
         self,
         runtime: &novovm_exec::AoemExecFacade,
     ) -> Result<ExecutedApplicationGrantBatchV1> {
+        self.execute_resident(runtime, &mut GrantResources::default())
+    }
+
+    pub(crate) fn execute_resident(
+        self,
+        runtime: &novovm_exec::AoemExecFacade,
+        resources: &mut GrantResources,
+    ) -> Result<ExecutedApplicationGrantBatchV1> {
         use crate::native_pipeline::profile::application_stage;
         let context = *self.input.plan().context();
         ensure!(
@@ -391,17 +460,7 @@ impl ApplicationGrantInputV1 {
             .collect::<Vec<_>>();
         ensure!(!inputs.is_empty(), "missing application effects");
         application_stage("nuap_v7_begin", context.height);
-        let mut session = runtime.create_integer_resource_session_v7("novovm/nuap")?;
-        let program = nov_transfer_batch::checked_integer_asset::grant_predicates();
-        let handle = session.open(&program, 6, 6, inputs.len())?;
-        let result = session.run(&handle, &inputs);
-        let closed = session.close(&handle);
-        let batch = result?;
-        closed?;
-        ensure!(
-            batch.rows.len() == inputs.len(),
-            "application V7 result count mismatch"
-        );
+        let batch = resources.run(runtime, &inputs, context.height)?;
         for (effect, result) in groups.iter_mut().flatten().zip(batch.rows) {
             ensure!(
                 result.outcome == AoemIntegerOutcomeKindV1::Value

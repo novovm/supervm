@@ -3,7 +3,8 @@
 use super::*;
 use crate::native_pipeline::{
     business::nov_transfer_batch::checked_integer_asset::grant_predicates,
-    business::uca_application::ApplicationGrantBodyV1, execution::plan::encode_ordered_receipts,
+    business::uca_application::{ApplicationGrantBodyV1, ApplicationGrantInputV1, GrantResources},
+    execution::plan::encode_ordered_receipts,
     state::frontier::CaptureStep,
 };
 use novovm_exec::resident::{AoemInteger1024V1, AoemIntegerOutcomeKindV1};
@@ -20,57 +21,61 @@ pub(super) fn compare(
         !rows.is_empty() && rows.len() == archived.len(),
         "invalid grant count"
     );
-    let signed = rows
-        .iter()
-        .map(|row| SignedApplicationGrantV1::decode(row).map_err(anyhow::Error::from))
-        .collect::<Result<Vec<_>>>()?;
-    let start = Instant::now();
-    let checked = runtime
-        .application_grant_verifier_v1()?
-        .verify_batch(signed)?
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
-    let signature_us = start.elapsed().as_micros();
-    ensure!(checked.len() == rows.len(), "signature count mismatch");
     let ctx = header.execution_context();
-    let plan = ApplicationGrantBodyV1::prepare_verified(
-        checked,
-        &genesis.policy,
-        native_asset_plan_budget(),
-    )?
-    .bind(*ctx)?;
-    header.bind_execution_plan(plan.plan())?;
-    let mut capture = plan.begin_capture(pipeline.capture_budget())?;
-    let deadline = Instant::now() + Duration::from_secs(45);
-    let start = Instant::now();
-    loop {
-        ensure!(Instant::now() < deadline, "parent capture timeout");
-        match capture.advance(rows.len())? {
-            CaptureStep::More => continue,
-            CaptureStep::Complete => break,
-            CaptureStep::NeedRead => {
-                let mut ticket = loop {
-                    ensure!(Instant::now() < deadline, "parent read queue timeout");
-                    let keys = capture
-                        .next_request()?
-                        .context("missing frontier request")?;
-                    if let Some(ticket) = pipeline.try_read_state_nodes(keys)? {
-                        break ticket;
+    let capture_input = || -> Result<_> {
+        let signed = rows
+            .iter()
+            .map(|row| SignedApplicationGrantV1::decode(row).map_err(anyhow::Error::from))
+            .collect::<Result<Vec<_>>>()?;
+        let start = Instant::now();
+        let checked = runtime
+            .application_grant_verifier_v1()?
+            .verify_batch(signed)?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let signature_us = start.elapsed().as_micros();
+        ensure!(checked.len() == rows.len(), "signature count mismatch");
+        let plan = ApplicationGrantBodyV1::prepare_verified(
+            checked,
+            &genesis.policy,
+            native_asset_plan_budget(),
+        )?
+        .bind(*ctx)?;
+        header.bind_execution_plan(plan.plan())?;
+        let mut capture = plan.begin_capture(pipeline.capture_budget())?;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let start = Instant::now();
+        loop {
+            ensure!(Instant::now() < deadline, "parent capture timeout");
+            match capture.advance(rows.len())? {
+                CaptureStep::More => continue,
+                CaptureStep::Complete => break,
+                CaptureStep::NeedRead => {
+                    let mut ticket = loop {
+                        ensure!(Instant::now() < deadline, "parent read queue timeout");
+                        let keys = capture
+                            .next_request()?
+                            .context("missing frontier request")?;
+                        if let Some(ticket) = pipeline.try_read_state_nodes(keys)? {
+                            break ticket;
+                        }
+                        std::thread::yield_now();
+                    };
+                    loop {
+                        ensure!(Instant::now() < deadline, "parent read timeout");
+                        if let Some(nodes) = ticket.try_take()? {
+                            capture.accept(nodes)?;
+                            break;
+                        }
+                        std::thread::yield_now();
                     }
-                    std::thread::yield_now();
-                };
-                loop {
-                    ensure!(Instant::now() < deadline, "parent read timeout");
-                    if let Some(nodes) = ticket.try_take()? {
-                        capture.accept(nodes)?;
-                        break;
-                    }
-                    std::thread::yield_now();
                 }
             }
         }
-    }
-    let input = capture.finish()?;
+        let input = capture.finish()?;
+        Ok((input, signature_us, start))
+    };
+    let (input, signature_us, start) = capture_input()?;
     let observations = input.witness_inputs()?;
     let parent_us = start.elapsed().as_micros();
     let mut order = Sha256::new();
@@ -209,26 +214,34 @@ pub(super) fn compare(
     // Consume the exact authenticated capture via the production executor.
     // No receipt or projected state enters the execution interface.
     drop(session);
-    let started = Instant::now();
-    let executed = input.execute(runtime)?;
-    let production_us = started.elapsed().as_micros();
-    ensure!(
-        executed.effects().update().root() == root
-            && executed.receipt_batch_commitment() == commitment
-            && executed.receipts().len() == encoded.len(),
-        "production grant execution disagrees with detached replay"
-    );
-    for (i, (receipt, expected)) in executed.receipts().iter().zip(&encoded).enumerate() {
+    let mut resources = GrantResources::default();
+    let mut measure = |input: ApplicationGrantInputV1| -> Result<u128> {
+        let started = Instant::now();
+        let executed = input.execute_resident(runtime, &mut resources)?;
+        let production_us = started.elapsed().as_micros();
         ensure!(
-            receipt.encode()?.as_slice() == expected.as_slice(),
-            "production receipt mismatch at {i}"
+            executed.effects().update().root() == root
+                && executed.receipt_batch_commitment() == commitment
+                && executed.receipts().len() == encoded.len(),
+            "production grant execution disagrees with detached replay"
         );
-    }
+        for (i, (receipt, expected)) in executed.receipts().iter().zip(&encoded).enumerate() {
+            ensure!(
+                receipt.encode()?.as_slice() == expected.as_slice(),
+                "production receipt mismatch at {i}"
+            );
+        }
+        Ok(production_us)
+    };
+    let production_us = measure(input)?;
+    // Reverify all inputs and recapture the certified parent. Only the V7
+    // resource survives. Neither pass publishes state or submits a transaction.
+    let resident_us = measure(capture_input()?.0)?;
     ensure!(encoded == archived, "archived receipt bytes differ");
     Ok(
         serde_json::json!({"rows":rows.len(),"ordered_sha256":format!("{:x}",order.finalize()),
         "program_sha256":format!("{:x}",Sha256::digest(program)),"signature_batch_us":signature_us,
-        "production_us":production_us,"v7_run_us":run_us,"previous_revision_source":"authenticated_parent","parent_height":ctx.parent_height,"parent_root":ctx.parent_state_root,
+        "resident_us":resident_us,"production_us":production_us,"v7_run_us":run_us,"previous_revision_source":"authenticated_parent","parent_height":ctx.parent_height,"parent_root":ctx.parent_state_root,
         "parent_us":parent_us,"tree_us":tree_us,"nodes":nodes,"state_root_recomputed":true,"root":root,"receipt_commitment":commitment}),
     )
 }

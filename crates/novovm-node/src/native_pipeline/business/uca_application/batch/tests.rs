@@ -546,7 +546,9 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
         }
     }
     let original = fixture.memory.0.clone();
-    let executed = incremental_capture(plan, &fixture.memory)?.execute(&fixture.facade)?;
+    let mut resources = super::GrantResources::default();
+    let executed = incremental_capture(plan, &fixture.memory)?
+        .execute_resident(&fixture.facade, &mut resources)?;
     assert_eq!(executed.effects().plan_commitment(), plan_commitment);
     assert_execution(&fixture, &fixture.memory, context, &signed, &executed)?;
     assert_eq!(
@@ -563,7 +565,7 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
     missing.selector.identity = UcaIdentityIdV1::new("uca:missing").map_err(anyhow::Error::msg)?;
     let mixed = vec![good.clone(), fixture.sign(missing)?];
     let rejected = incremental_capture(fixture.plan(&mixed, context)?, &fixture.memory)?
-        .execute(&fixture.facade);
+        .execute_resident(&fixture.facade, &mut resources);
     assert!(
         rejected.is_err(),
         "one missing identity rejects the entire batch without output"
@@ -577,7 +579,7 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
     let repeated = fixture
         .plan(&signed, context)?
         .capture(&fixture.memory, capture_budget())?
-        .execute(&fixture.facade)?;
+        .execute_resident(&fixture.facade, &mut resources)?;
     assert_same_execution(&executed, &repeated);
     assert_eq!(
         fixture.memory.0, original,
@@ -621,7 +623,7 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
     };
     let before_failed_replacement = memory.0.clone();
     assert!(incremental_capture(fixture.plan(&stale, next)?, &memory)?
-        .execute(&fixture.facade)
+        .execute_resident(&fixture.facade, &mut resources)
         .is_err());
     assert_eq!(memory.0, before_failed_replacement);
     observe(&memory, active_root, 1, &access)?.check_at_root(active_root, 1, 1)?;
@@ -632,8 +634,8 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
     let replacement_access = ApplicationGrantAccessV1::new(replacement.selector.clone())?;
     let revoke = vec![fixture.sign(command)?];
     let before_revoke = memory.0.clone();
-    let revoked =
-        incremental_capture(fixture.plan(&revoke, next)?, &memory)?.execute(&fixture.facade)?;
+    let revoked = incremental_capture(fixture.plan(&revoke, next)?, &memory)?
+        .execute_resident(&fixture.facade, &mut resources)?;
     assert_eq!(revoked.receipts().len(), 1);
     assert_eq!(memory.0, before_revoke);
     let revoked_root = revoked.effects().update().root();
@@ -666,7 +668,7 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
         assert!(fixture
             .plan(replay, replay_context)?
             .capture(&memory, capture_budget())?
-            .execute(&fixture.facade)
+            .execute_resident(&fixture.facade, &mut resources)
             .is_err());
     }
     assert_eq!(memory.0, before_failures);
@@ -686,7 +688,7 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
         assert!(fixture
             .plan(&expired, next)?
             .capture(&memory, capture_budget())?
-            .execute(&fixture.facade)
+            .execute_resident(&fixture.facade, &mut resources)
             .is_err());
     }
     for status in [
@@ -711,7 +713,7 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
         assert!(fixture
             .plan(&signed, inactive_context)?
             .capture(&inactive, capture_budget())?
-            .execute(&fixture.facade)
+            .execute_resident(&fixture.facade, &mut resources)
             .is_err());
         assert_eq!(inactive.0, before);
     }
@@ -733,12 +735,12 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
         fixture
             .plan(&impostor, context)?
             .capture(&fixture.memory, capture_budget())?
-            .execute(&fixture.facade)
+            .execute_resident(&fixture.facade, &mut resources)
             .is_err(),
         "a valid foreign signature is not alice's identity authority"
     );
     let final_good = incremental_capture(fixture.plan(&signed, context)?, &fixture.memory)?
-        .execute(&fixture.facade)?;
+        .execute_resident(&fixture.facade, &mut resources)?;
     assert_same_execution(&executed, &final_good);
     assert_eq!(fixture.memory.0, original);
     assert_cold_recovery(&fixture, &signed, executed, revoked)?;
