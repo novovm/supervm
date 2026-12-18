@@ -198,6 +198,13 @@ pub(crate) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         )]);
     }
     let start = Instant::now();
+    let (mode, update, b) = if let Some(op) = mode.strip_prefix("refresh-") {
+        assert!(matches!(op, "pair" | "packed" | "prove"));
+        let (update, req) = b.split_at(80 + 32 * (1 + D));
+        (op, Some(update), req)
+    } else {
+        (mode, None, b)
+    };
     if mode == "verify" {
         let params = Params::<EqAffine>::new(K);
         let vk = keygen_vk(&params, &Send::empty()).unwrap();
@@ -290,7 +297,7 @@ pub(crate) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         let (old, b) = b.split_at(PATH);
         let (receiver, b) = b.split_at(PATH);
         assert_eq!(b.len(), 192 + 35 + 32);
-        let send = Send {
+        let mut send = Send {
             state: fields(state),
             old: path(old),
             receiver: path(receiver),
@@ -299,6 +306,26 @@ pub(crate) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
             anchor: field(&b[227..]),
             bits: from_fn(|j| random[j / 8] >> (j % 8) & 1 == 1),
         };
+        if let Some(data) = update {
+            let head = |offset| {
+                (
+                    field(&data[offset..offset + 32]),
+                    u64::from_be_bytes(data[offset + 32..offset + 40].try_into().unwrap()),
+                )
+            };
+            send.receiver.peers = projection::refresh_append_path(
+                head(0),
+                head(40),
+                send.receiver.index as u64,
+                grant([send.data[2], send.data[3]]),
+                &send.receiver.peers,
+                (field(&data[80..112]), &fields(&data[112..])),
+                F::ZERO,
+                pair,
+            )
+            .unwrap_or_else(|| std::process::exit(1));
+            eprintln!("refresh_us={}", now.elapsed().as_micros());
+        }
         let public = send.public();
         let mut tx = Blake2bWrite::<_, EqAffine, Challenge255<_>>::init(Vec::new());
         #[cfg(mobile_vk)]

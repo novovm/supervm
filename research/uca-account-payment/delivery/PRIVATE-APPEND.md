@@ -99,3 +99,39 @@ proof is not a Wallet SDK transaction, nor has it been signed on the phone.
 
 After extracting the shared fee constraints, the Windows V5 hidden_debit.py
 regression passed both versions and 20 rejection cases.
+
+## Append-only receiver witness refresh (AOEM 047bc38e)
+
+A wallet holding an earlier opening can update it using one common message
+for the old and new checkpoints. Open the last leaf of the old prefix in
+the new tree. Below the fork of the local and boundary paths the local
+siblings are unchanged. At the fork use the reconstructed boundary subtree.
+Above it use the boundary siblings. Replacing each right sibling of the
+boundary with an empty subtree when ascending from a left child must recover
+the old root. Check the old local opening, new boundary and refreshed local
+opening too. A rewritten prefix fails even with two individually valid openings.
+
+At depth 63 the common input is 2128 bytes (two root/count pairs and 64
+field elements), independent of the number of intervening appends. The
+wallet consumes no intervening events. The host builds a reference tree
+for test data only. This requires an initial private opening and independently
+finalized heads. Serving a unique checkpoint pair per wallet could reveal
+synchronization history. Use common broadcast checkpoints. This cannot
+authenticate revocations by itself or discover/aggregate incoming payments.
+Do not use this as evidence for an anonymous credit router. The earlier
+sparse decoy scheme is retired. No change to the circuit, signer or consensus.
+
+With the builds above using AOEM 047bc38e, run
+`python private_append.py --refresh --adversarial` and
+`python private_append.py --refresh --android --packed`.
+Windows rejected six corrupt update inputs, excess fee and overdraft.
+Reproving an old debit still gave the same serial. AOEM projection tests
+passed 4/4 including every old member for all prefix lengths up to 32.
+The Windows verifier accepted all four PKL110 proofs. Recipient and treasury
+event recovery passed. Same unsigned payer scenario as above. No recipient
+re-spend or durable conflict enforcement. All timing columns in microseconds.
+
+| version | ready | cold incl refresh | warm incl refresh | refresh cold/warm | Windows verify warm/cold | VmHWM KiB | system swap in/out |
+|---|---:|---:|---:|---:|---:|---:|---:|
+|0|504022|2602747|2221168|27918/34160|15516/14308|137548|13/7632|
+|1|498127|2649450|2136211|27901/29480|15117/17176|137880|11/2342|

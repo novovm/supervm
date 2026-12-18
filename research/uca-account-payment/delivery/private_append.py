@@ -74,6 +74,8 @@ def phone(req=None):
             subprocess.run([adb, "push", str(pack), dest], check=True)
             require(shell("sha256sum", dest).split()[0].decode() == sha256(pack.read_bytes()).hexdigest())
             mode = "packed " + dest
+        if "--refresh" in sys.argv:
+            mode = "refresh-" + mode
         cmd = (f"set -o pipefail; base64 -d | LD_LIBRARY_PATH={folder} "
                f"{paths[0]} append {mode} | base64")
         data = b64decode(b"".join(shell(cmd, data=b64encode(req)).split()), validate=True)
@@ -98,8 +100,22 @@ def main():
     recv, vault = secrets.token_bytes(32), secrets.token_bytes(32)
     rv, tv = call("view", recv), call("view", vault)
     others = [call("view", secrets.token_bytes(32))[64:] for _ in range(19)]
-    addresses = others + [rv[64:]]
-    directory, route = path(addresses, len(others))
+    update = b""
+    prove = "prove"
+    if "--refresh" in sys.argv:
+        # Local reference tree only. Neither the old path nor the target
+        # index are arguments to the common checkpoint update.
+        old_count = 15
+        old = others[:5] + [rv[64:]] + others[5:old_count-1]
+        old_root, route = path(old, 5)
+        extended = old + others[old_count-1:]
+        directory, edge = path(extended, old_count-1)
+        update = (old_root + old_count.to_bytes(8, "big") + directory
+                  + len(extended).to_bytes(8, "big") + old[-1] + edge[8:])
+        require(len(update) == 2128)
+        prove = "refresh-prove"
+    else:
+        directory, route = path(others + [rv[64:]], len(others))
 
     def state(v):
         return (domain + secret + grant + word(49 * unit) + word(v * 1001000000)
@@ -114,13 +130,19 @@ def main():
         req = (state(v) + witness + route + word(unit) + word(unit // 1000)
                + rv[:64] + tv[:64] + policy + anchor)
         if "--android" in sys.argv:
-            frame, warm = phone(req)
+            frame, warm = phone(update + req)
             require(warm[:192] == frame[:192] and warm[192:256] != frame[192:256])
             require(call("verify", pins + warm) == b"ok")
             for j, seed, value in ((0, recv, unit), (1, vault, unit // 1000)):
                 require(call("recover", seed + bytes([j]) + warm[:544]) == word(value))
         else:
-            frame = call("prove", req)
+            frame = call(prove, update + req)
+        if update and v == 0:
+            for offset in (0, 39, 40, 80, 112, len(update)-32):
+                bad = bytearray(update)
+                bad[offset] ^= 1
+                call(prove, bad + req, reject=True)
+            print("common boundary verified, six malformed updates rejected")
         require(call("verify", pins + frame) == b"ok")
         require(frame[160:192] == call("leaf", state(v+1)))
         require(all(k not in frame for k in (secret, grant, recv, vault, rv[:32], rv[32:64],
@@ -143,14 +165,14 @@ def main():
             for value, fee in [(unit, unit // 1000 + 1), (49 * unit, 49 * unit // 1000)]:
                 wrong = (state(v) + witness + route + word(value) + word(fee)
                          + rv[:64] + tv[:64] + policy + anchor)
-                call("verify", pins + call("prove", wrong), reject=True)
+                call("verify", pins + call(prove, update + wrong), reject=True)
             print("fee and overdraft rejected")
         if v == 1 and "--adversarial" in sys.argv:
             # The original commitment is still a member. The verifier alone
             # cannot reject a new proof against it. The serial must be stable.
             old_root, old_path = path(rows, len(rows) - 2)
             require(old_root == root)
-            duplicate = call("prove", state(0) + old_path + req[224 + len(witness):])
+            duplicate = call(prove, update + state(0) + old_path + req[224 + len(witness):])
             require(call("verify", pins + duplicate) == b"ok")
             require(duplicate[128:160] == first[128:160])
             print("re-proved old state authenticates; same serial, durable conflict check required")
