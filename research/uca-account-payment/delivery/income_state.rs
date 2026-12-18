@@ -15,7 +15,7 @@ mod native_pipeline {
 }
 use anyhow::{ensure, Result};
 use native_pipeline::{
-    business::nov_privacy::income_checkpoint::Route,
+    business::nov_privacy::income_checkpoint::{ProjectionRecord, Route},
     state::{frontier::*, tree::*},
 };
 use sha2::{Digest, Sha256};
@@ -33,8 +33,21 @@ impl StateNodeReader for Nodes {
     }
 }
 // Feed only public fields extracted after independent verification. The
-// qualification parent below tests staging, not the linked circuit's root.
-fn verified_pair(b: &[u8]) -> Result<()> {
+// caller reconstructs the post-projection with AOEM. No public submit API.
+fn verified_pair(
+    b: &[u8],
+    mut db: Nodes,
+    parent: NodeHash,
+    record: ProjectionRecord,
+    old: NodeHash,
+    anchor: NodeHash,
+) -> Result<()> {
+    ensure!(
+        b.len() == 64 + 64 + 2 * (384 + 768) && b[..32] == anchor && b[64..96] == record.0,
+        "wrong verified parent"
+    );
+    let next: NodeHash = b[32..64].try_into()?;
+    let b = &b[64..];
     ensure!(b.len() == 64 + 2 * (384 + 768), "wrong pair size");
     let route = |offset: usize| Route {
         domain: b[..32].try_into().unwrap(),
@@ -44,14 +57,13 @@ fn verified_pair(b: &[u8]) -> Result<()> {
     let recipient = route(64);
     let treasury = route(448);
     let serials = [b[32..64].try_into()?];
-    let access = recipient.paired_accesses(&treasury, &serials)?;
+    let mut access = recipient.paired_accesses(&treasury, &serials)?;
+    access.push(record.access(true)?);
     let budget = CaptureBudget {
         keys: access.len(),
         nodes: access.len() * 257,
         bytes: 1024 * 1024,
     };
-    let mut db = Nodes(BTreeMap::new());
-    let parent = empty_root();
     let input = OwnedStateInput::capture(&db, parent, &access, budget)?;
     let apply = |state: &OwnedStateInput, fees: &[u8]| {
         recipient.paired_changes(
@@ -65,13 +77,16 @@ fn verified_pair(b: &[u8]) -> Result<()> {
         )
     };
     assert!(apply(&input, &[0; 768]).is_err());
-    let changes = apply(&input, &b[1600..])?;
+    let mut changes = apply(&input, &b[1600..])?;
+    changes.push(record.replace(&input, parent, old, next)?);
     let update = input.stage(&changes)?;
     db.0.extend(update.nodes().clone());
     let root = update.root();
     let wire = OwnedStateInput::capture(&db, root, &access, budget)?.encode_witness(budget)?;
     drop(db);
     let restored = OwnedStateInput::from_witness(root, &access, &wire, budget)?;
+    assert_eq!(record.read(&restored)?, next);
+    assert!(record.replace(&restored, root, old, next).is_err());
     assert_eq!(recipient.read(&restored)?, (1, b[832..1600].to_vec()));
     assert_eq!(treasury.read(&restored)?, (1, b[1600..].to_vec()));
     assert!(apply(&restored, &b[1600..])
@@ -84,8 +99,59 @@ fn verified_pair(b: &[u8]) -> Result<()> {
 fn main() -> Result<()> {
     let mut b = vec![];
     std::io::stdin().read_to_end(&mut b)?;
-    if std::env::args().nth(1).as_deref() == Some("pair") {
-        return verified_pair(&b);
+    let settle = std::env::args().nth(1).as_deref() == Some("pair");
+    if settle || std::env::args().nth(1).as_deref() == Some("projection") {
+        ensure!(b.len() >= 1984, "short projection input");
+        let (b, extra) = b.split_at(1984);
+        ensure!(settle || extra.is_empty(), "trailing projection input");
+        ensure!(b.len() == 64 + 384 + 1536, "bad directory input");
+        let record = ProjectionRecord(b[..32].try_into()?);
+        let projection: NodeHash = b[32..64].try_into()?;
+        let route = Route {
+            domain: record.0,
+            routing_commitment: Sha256::digest(&b[64..448]).into(),
+            modulus: b[64..448].try_into()?,
+        };
+        let rows = &b[448..];
+        let serials: [NodeHash; 2] =
+            std::array::from_fn(|i| Sha256::digest(&rows[i * 768..(i + 1) * 768]).into());
+        let mut access = route.accesses(&serials)?;
+        let entry = record.access(true)?;
+        access.push(entry.clone());
+        let budget = CaptureBudget {
+            keys: 41,
+            nodes: 41 * 257,
+            bytes: 1024 * 1024,
+        };
+        let mut db = Nodes(BTreeMap::new());
+        let parent = empty_root();
+        let input = OwnedStateInput::capture(&db, parent, &access, budget)?;
+        assert!(record.read(&input).is_err());
+        let mut changes = route.changes(&input, parent, &serials, rows, product)?;
+        // Initial record only for this qualification parent.
+        changes.push(StateChange::Put {
+            key: entry.key,
+            value: [b"NVPD0003".as_slice(), &record.0, &projection].concat(),
+        });
+        let staged = input.stage(&changes)?;
+        let root = staged.root();
+        db.0.extend(staged.nodes().clone());
+        let wire = OwnedStateInput::capture(&db, root, &access, budget)?.encode_witness(budget)?;
+        assert!(OwnedStateInput::from_witness(parent, &access, &wire, budget).is_err());
+        let post = OwnedStateInput::from_witness(root, &access, &wire, budget)?;
+        assert_eq!(record.read(&post)?, projection);
+        assert!(record.replace(&post, parent, projection, [2; 32]).is_err());
+        assert!(record.replace(&post, root, [1; 32], [2; 32]).is_err());
+        assert!(route.changes(&post, root, &serials, rows, product).is_err());
+        let (count, cp) = route.read(&post)?;
+        assert_eq!(count, 2);
+        let anchor = record.anchor(7, [0x51; 32], 2, [0x19; 32], root, record.read(&post)?)?;
+        if settle {
+            return verified_pair(extra, db, root, record, projection, anchor);
+        }
+        std::io::stdout().write_all(&anchor)?;
+        std::io::stdout().write_all(&cp)?;
+        return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("product") {
         ensure!(b.len() >= 384, "missing modulus");

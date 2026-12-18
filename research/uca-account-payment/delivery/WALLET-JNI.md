@@ -54,7 +54,8 @@ independently authenticated policy. The inclusion proof does not attest route
 ownership or spend authority. This reader is not a new balance source.
 
 Before authorizing payment, bind the account directory to that same finalized
-root. The test directory has 16 leaves and its local grant and signing domain
+root. Version 3 replaces the 16-leaf linked directory with a sparse 32-level path.
+See PROJECTION-V3.md for the current pins. The local grant and signing domain
 are qualification-only. No authenticated production routing policy or finalized
 49 NOV account input was available. The node has no linked account admission
 and AOEM atomic transition for debit serial, recipient, fee and receipt.

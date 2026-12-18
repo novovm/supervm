@@ -18,7 +18,7 @@ public final class LinkedProver {
     public static synchronized byte[] proveUnsigned(byte[] witness, InputStream pack)
             throws IOException {
         try {
-            if (witness.length != 2723) throw new IllegalArgumentException("Invalid witness size");
+            if (witness.length != 3655) throw new IllegalArgumentException("Invalid witness size");
             byte[] result = nativeProve(witness, Objects.requireNonNull(pack));
             if (result == null || result.length != 10070)
                 throw new IOException("Rejected proving material");

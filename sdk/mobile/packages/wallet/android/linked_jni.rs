@@ -1,4 +1,4 @@
-// No signing ABI. Only a linked v2 qualification frame can leave this boundary.
+// No signing ABI. Only a linked v3 qualification frame can leave this boundary.
 use std::ffi::c_void;
 type Handle = *mut c_void;
 extern "C" {
@@ -15,7 +15,7 @@ pub unsafe extern "system" fn Java_org_novovm_wallet_LinkedProver_nativeProve(
 ) -> Handle {
     std::panic::catch_unwind(|| {
         let mut pack = vec![0u8; 14_877_962];
-        let mut data = zeroize::Zeroizing::new([0u8; 2723]);
+        let mut data = zeroize::Zeroizing::new([0u8; 3655]);
         if nv_wallet_read(env, asset, pack.as_mut_ptr(), pack.len() as i32) == 0
             || nv_wallet_copy(env, request, data.as_mut_ptr(), data.len() as i32) == 0
         {

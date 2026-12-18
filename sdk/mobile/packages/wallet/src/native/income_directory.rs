@@ -107,6 +107,22 @@ impl IncomeDirectory<'_> {
         Ok(signature)
     }
 
+    /// The compact proof uses this authenticated root and transcript anchor.
+    /// A missing projection must never fall back to a wallet-built directory.
+    pub fn current_payment_projection(
+        &mut self,
+        payer: (&IncomeRoute<'_>, &[u8; MLDSA65_SIGNATURE_BYTES]),
+        recipient: (&IncomeRoute<'_>, &[u8; MLDSA65_SIGNATURE_BYTES]),
+        income_proof: &[u8],
+    ) -> Result<(HeadIncome, [u8; 32], [u8; 32])> {
+        let head = self.verify_payment_routes(payer, recipient, income_proof)?;
+        let (root, anchor) = self.directory.head_payment_projection(
+            self.economic_pin,
+            (head.height, head.block_hash, head.state_root),
+        )?;
+        Ok((head, root, anchor))
+    }
+
     /// Return only local prover material. The position comes from the
     /// installed follower, never from a caller-supplied root or tree index.
     pub fn payment_membership(

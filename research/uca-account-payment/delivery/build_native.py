@@ -144,6 +144,13 @@ if account:
                 + str(deps / "num-bigint" / pin / "out" / f"libnum_bigint-{pin}.rlib"),
             ]
         )
+        import os
+        projection = (
+            Path(os.environ["AOEM_MOBILE_SRC"])
+            / "crates/optional/zkvm-executor/src/halo2_backend/projection.rs"
+        )
+        shutil.copyfile(projection, work / "projection.rs")
+        shutil.copyfile(projection.with_name("poseidon_rows.rs"), work / "poseidon_rows.rs")
         shutil.copyfile("linked.rs", work / "linked.rs")
         exe = work / "cycle.exe"
         if "--mobile-vk" in sys.argv:

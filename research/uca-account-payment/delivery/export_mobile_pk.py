@@ -35,7 +35,7 @@ try:
         run([adb, "pull", f + "/export", candidate], check=True)
         require(
             sha256(candidate.read_bytes()).hexdigest()
-            == "9c7fe098f93861a451ce39b8fc1abe2bc6df6315bb77b8a8db4438742cadf7f5"
+            == "e4a3c4fbfad1eaa4df852d5e557dd47d9435fe05b327b7fb55702c425b421ae4"
         )
         candidate.replace(dest)
     print(dest.stat().st_size, sha256(dest.read_bytes()).hexdigest())

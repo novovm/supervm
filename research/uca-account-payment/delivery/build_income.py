@@ -43,8 +43,9 @@ build(
     "income-state.args",
     common
     + search(debug)
-    + links("anyhow", "968c133033ede2eb")
+    + links("anyhow", "0184fb9b0e53a96b", debug)
     + links("sha2", "a97299e68d0573b5")
+    + links("novovm-exec", "1f8d75180e874ac9", debug)
     + links("novovm-protocol", "01be9d0d6003b6a1", debug)
     + [
         "--extern",

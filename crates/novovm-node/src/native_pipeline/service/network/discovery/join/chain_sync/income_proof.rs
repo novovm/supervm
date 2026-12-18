@@ -5,6 +5,47 @@ use crate::native_pipeline::business::nov_privacy::income_checkpoint::Route;
 const INCOME_MAGIC: &[u8; 8] = b"NVICPF01";
 
 impl InstalledUcaAuthority {
+    /// The transaction cannot select the root. Read the authenticated
+    /// projection locally at the same certified block as the income proof.
+    pub fn head_payment_projection(
+        &self,
+        economic_pin: [u8; 32],
+        expected: (u64, [u8; 32], [u8; 32]),
+    ) -> Result<([u8; 32], [u8; 32])> {
+        use crate::native_pipeline::business::nov_privacy::income_checkpoint::ProjectionRecord;
+        self.require_economic_domain()?;
+        let accepted = self
+            .last_accepted
+            .context("missing authenticated UCA head")?;
+        let height = self.latest_cached_height()?;
+        ensure!(
+            expected
+                == (
+                    accepted.point.height,
+                    accepted.point.block_hash,
+                    accepted.point.state_root
+                )
+                && height.get() == expected.0,
+            "refresh payment head"
+        );
+        let header = self.local_header(height)?;
+        let policy = EvidencePolicy::Current(None);
+        let head = self.certified_head(self.domain, height, policy, &header)?;
+        ensure!(
+            head.point.state_root == expected.2 && head.point.block_hash == expected.1,
+            "payment directory and income heads differ"
+        );
+        let directory = ProjectionRecord(economic_pin);
+        let nodes = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
+        let input =
+            OwnedStateInput::capture(&nodes, expected.2, &[directory.access(false)?], BUDGET)?;
+        let root = directory.read(&input)?;
+        let (chain, genesis) = self.domain;
+        let anchor = directory.anchor(chain, genesis, expected.0, expected.1, expected.2, root)?;
+        self.confirm_fresh_head(head, policy, &header)?;
+        Ok((root, anchor))
+    }
+
     /// Export the encrypted record at the installed UCA head. Never
     /// select the route from a payment or accept an unverified remote head.
     pub fn export_head_income(

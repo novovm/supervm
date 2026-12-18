@@ -192,3 +192,82 @@ impl Route<'_> {
         record_pages::record_changes(&self.prefix()?, &bytes, SIZE)
     }
 }
+
+// One projection root per economic domain. This is derived state, never a
+// second spending authority. Only a verified AOEM transition may supply next.
+pub(crate) struct ProjectionRecord(pub NodeHash);
+impl ProjectionRecord {
+    const TAG: &'static [u8; 8] = b"NVPD0003";
+    fn key(&self) -> Result<Vec<u8>> {
+        ensure!(self.0 != [0; 32], "empty directory domain");
+        Ok([b"nov/account/directory/v3/".as_slice(), &self.0].concat())
+    }
+    pub(crate) fn access(&self, write: bool) -> Result<DeclaredAccess> {
+        Ok(DeclaredAccess {
+            key: self.key()?,
+            may_put: write,
+            may_delete: false,
+        })
+    }
+    pub(crate) fn read(&self, input: &OwnedStateInput) -> Result<NodeHash> {
+        let raw = input
+            .read(&self.key()?)?
+            .context("missing certified account directory")?;
+        ensure!(
+            raw.len() == 72 && raw.starts_with(Self::TAG) && raw[8..40] == self.0,
+            "invalid directory record"
+        );
+        let root: NodeHash = raw[40..].try_into()?;
+        ensure!(root != [0; 32], "empty projection");
+        Ok(root)
+    }
+    pub(crate) fn replace(
+        &self,
+        input: &OwnedStateInput,
+        parent: NodeHash,
+        old: NodeHash,
+        next: NodeHash,
+    ) -> Result<StateChange> {
+        ensure!(
+            input.parent_root() == parent
+                && self.read(input)? == old
+                && next != old
+                && next != [0; 32],
+            "stale directory transition"
+        );
+        Ok(StateChange::Put {
+            key: self.key()?,
+            value: [Self::TAG.as_slice(), &self.0, &next].concat(),
+        })
+    }
+
+    pub(crate) fn anchor(
+        &self,
+        chain: u64,
+        genesis: NodeHash,
+        height: u64,
+        block: NodeHash,
+        state: NodeHash,
+        projection: NodeHash,
+    ) -> Result<NodeHash> {
+        ensure!(
+            chain != 0
+                && height != 0
+                && [genesis, block, state, projection, self.0]
+                    .iter()
+                    .all(|x| *x != [0; 32]),
+            "invalid projection head"
+        );
+        Ok(Sha256::new()
+            .chain_update(Self::TAG)
+            .chain_update(chain.to_be_bytes())
+            .chain_update(genesis)
+            .chain_update(self.0)
+            .chain_update(height.to_be_bytes())
+            .chain_update(block)
+            .chain_update(state)
+            .chain_update(projection)
+            .finalize()
+            .into())
+    }
+}

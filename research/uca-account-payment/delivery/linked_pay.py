@@ -1,7 +1,7 @@
 """Paillier/Halo2 equality qualification. Fresh ephemeral inputs, no real wallet."""
 import ctypes as ct
 from math import lcm
-from cycle_pair import local, tree, word, U, exe, arm
+from cycle_pair import local, word, U, exe, arm
 from bound_pair import adb, pair, shell, require, swap
 from secrets import token_bytes, token_hex
 from hashlib import sha256
@@ -43,7 +43,7 @@ def main():
 
     def signed(raw, sig):
         ctx = b"NOVOVM/asset/NOV-private-spend/v1"
-        msg = bytes([0, len(ctx)]) + ctx + b"NOV/linked/qualification/2\0" + raw
+        msg = bytes([0, len(ctx)]) + ctx + b"NOV/linked/qualification/3\0" + raw
         valid = ct.c_uint32()
         return (
             ffi.aoem_mldsa_verify(
@@ -70,10 +70,37 @@ def main():
     # Qualification account directory binds the current spend and income keys.
     grant = sha256(b"NOV/qual/grant" + grant + ns[768:]).digest()[:31] + b"\0"
     state = scope + token_bytes(31) + b"\0" + grant + bytes(128)
-    root, path = tree([local("leaf", state)], 16)
+    # Sparse, non-zero high slot. Only the holder gets its siblings.
+    slot = (0x80010021).to_bytes(4, "big")
+    # Independent recipient and treasury slots exercise shared and distant paths.
+    owners = [
+        local("leaf", scope + token_bytes(31) + b"\0" + token_bytes(31) + b"\0" + bytes(128))
+        for _ in range(2)
+    ]
+
+    def project(debit, receipt, fee):
+        return local(
+            "directory",
+            slot + slot + debit + ns[768:] + cp
+            + (33).to_bytes(4, "big") + owners[0] + ns[:384] + receipt
+            + (0x80010020).to_bytes(4, "big") + owners[1] + ns[384:768] + fee,
+        )
+
+    directory = project(local("leaf", state), bytes(768), bytes(768))
+    require(len(directory) == 33 * 32)
+    root = directory[:32]
+    certified = run(
+        [exe.parent / "income_state.exe", "projection"],
+        input=scope + root + ns[768:] + rows,
+        capture_output=True,
+        check=True,
+    ).stdout
+    require(len(certified) == 800 and certified[32:] == cp)
+    anchor = certified[:32]
+    path = directory[32:] + slot + anchor
     policy = (10).to_bytes(2, "big") + bytes([1]) + amounts(1, 2 * U)
     tail = ns + policy + cp
-    pin = scope + root + tail
+    pin = anchor + scope + root + tail
     tax = U // 1000
     data = state + path + amounts(U, tax) + tail + view
     expected = local("leaf", state[:128] + word(U + tax) + word(1) + word(0))
@@ -88,7 +115,9 @@ def main():
         if "--stage-pair" in sys.argv:
             run(
                 [exe.parent / "income_state.exe", "pair"],
-                input=f[:32] + f[64:96] + ns[:768] + f[1347:2115] + f[2883:3651],
+                input=scope + root + ns[768:] + rows + anchor
+                + project(expected, f[1347:2115], f[2883:3651])[:32]
+                + f[:32] + f[64:96] + ns[:768] + f[1347:2115] + f[2883:3651],
                 check=True,
             )
             print("paired credits staged, witness restored, replay rejected")
@@ -153,6 +182,13 @@ def main():
 
     f = local("linked", data, "prove")
     verify(f)
+    # Rebinding a proof to another head or changing the hidden direction must fail.
+    bad_head = bytes([pin[0] ^ 1]) + pin[1:]
+    checked = run([exe, "linked", "verify"], input=bad_head + f, capture_output=True)
+    require(checked.returncode == 1 and not checked.stdout)
+    bad_slot = bytearray(data)
+    bad_slot[224 + 32 * 32] ^= 128
+    reject(local("linked", bad_slot, "prove"), b"halo or pin")
     for j in [32, 96, 128, 160, 544, 928, 2883, 6003, len(f) - 1]:
         reject(f[:j] + bytes([f[j] ^ 1]) + f[j + 1 :], b"halo or pin")
     for j in [6004, 6437]:
@@ -178,14 +214,33 @@ def main():
         policy = rate.to_bytes(2, "big") + bytes([up]) + amounts(lo, hi)
         alt = ns + policy + cp
         frame = local("linked", state + path + amounts(x, fee) + alt + view, "prove")
-        require(local("linked", scope + root + alt + frame, "verify") == b"ok")
+        require(local("linked", anchor + scope + root + alt + frame, "verify") == b"ok")
         require(frame[64:96] == f[64:96])
         require(
             frame[96:128]
             == local("leaf", state[:128] + word(x + fee) + word(1) + word(0))
         )
         require(keys[1][1].raw_decrypt(int.from_bytes(frame[2883:3651], "big")) == fee)
-    print("18 negatives and 5 fee variants passed")
+    print("20 negatives and 5 fee variants passed")
+    # Changing certified income must not refresh the debit serial.
+    newer = rows[:768] + pub.raw_encrypt(30 * U).to_bytes(768, "big")
+    cp = run([exe.parent / "income_state.exe"], input=ns[768:] + newer,
+             capture_output=True, check=True).stdout
+    refreshed = project(local("leaf", state), bytes(768), bytes(768))
+    new_root = refreshed[:32]
+    head = run([exe.parent / "income_state.exe", "projection"],
+               input=scope + new_root + ns[768:] + newer,
+               capture_output=True, check=True).stdout
+    require(head[32:] == cp and new_root != root and head[:32] != anchor)
+    policy = tail[1152:1187]
+    fresh_pin = head[:32] + scope + new_root + ns + policy + cp
+    fresh = local("linked", state + refreshed[32:] + slot + head[:32]
+                  + amounts(U, tax) + ns + policy + cp + view, "prove")
+    require(local("linked", fresh_pin + fresh, "verify") == b"ok")
+    require(fresh[64:96] == f[64:96])
+    reject(fresh, b"halo or pin")
+    print("income refresh preserves serial and rejects stale pin")
+    cp = tail[-768:]
     if "--android" not in sys.argv:
         return
 
@@ -193,7 +248,7 @@ def main():
     pack = local("linked", b"", "bundle")
     require(
         sha256(pack).hexdigest()
-        == "e86c333a56977779e00a196d0fa0172b8269a8eee73939fb6b5d9850f8b0ad7a"
+        == "11b95ed9a3a3b510fb11b63436a8c963c380ca7d9e0368e3384b64168883940d"
     )
     print(
         "Windows",
@@ -222,7 +277,7 @@ def main():
                 pk_pack = arm.with_name("linked-k11-public.pk").read_bytes()
                 require(
                     sha256(pk_pack).hexdigest()
-                    == "9c7fe098f93861a451ce39b8fc1abe2bc6df6315bb77b8a8db4438742cadf7f5"
+                    == "e4a3c4fbfad1eaa4df852d5e557dd47d9435fe05b327b7fb55702c425b421ae4"
                 )
                 src.write_bytes(pk_pack)
             else:

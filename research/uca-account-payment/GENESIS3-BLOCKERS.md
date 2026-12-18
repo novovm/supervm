@@ -426,3 +426,5 @@ No live payer income checkpoint or account debit record was used. The
 paired credit staging helper still needs an authenticated transition and
 one AOEM commit with debit and receipt. Actual receipt, subsequent spend
 and restart replay are blocked. No MPC, ticket or balance fallback.
+
+2026-12-18 NO-GO. Linked qualification replaces the 16-leaf witness. Production certified reader requires NVPD0003, but no consensus publisher, protected grant binding, private routing or live atomic settlement is qualified. PKL110 500 ms and final receipt within 3 s unverified. See delivery/PROJECTION-V3.md.
