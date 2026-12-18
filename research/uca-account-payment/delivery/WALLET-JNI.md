@@ -179,3 +179,14 @@ INCOME.md. This changes no Android runtime or signing ABI. NOVOCHAT remote
 306a2afd still pins SUPERVM 9caf6f80 and accepts AssetSpendIntentV3.
 Keep enrolled payment credentials out of the linked qualification frame.
 No E acknowledgement or protected PKL110 transaction was obtained.
+
+## NOVOCHAT / E integration boundary for root transitions
+
+LINKED-ROOT-V5.md uses an unsigned, incompatible statement. Do not sign its
+bytes under AssetSpendIntentV3 or V4. The JNI build rejects --hidden-debit.
+Before enabling the protected signer, agree on a single versioned payment
+encoding with the node verifier. Require the finalized anchor, current UCA
+spend authority and policy, transition roots, replay serial, credit bindings
+and proof under that encoding. Cancel, lock, revoke and account switch must
+invalidate outstanding prompts. Report APK and SDK revisions and finalized
+receipts for payment and re-spend separately. No E acknowledgement yet.

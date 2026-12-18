@@ -4,7 +4,9 @@ use super::*;
 #[path = "mobile_vk.rs"]
 mod mobile_vk;
 use num_bigint::BigUint as B;
-const LOG: u32 = 11;
+// v5 is a different statement and key. Never load a v4 proving asset.
+const HIDDEN_DEBIT: bool = cfg!(hidden_debit);
+const LOG: u32 = if HIDDEN_DEBIT { 12 } else { 11 };
 #[path = "projection.rs"]
 mod projection;
 const LEVELS: usize = 32;
@@ -95,24 +97,35 @@ impl Pay {
             y: [[F::ZERO; 4]; 3],
         }
     }
+    fn projected_root(&self, debit: F) -> F {
+        self.path
+            .peers
+            .iter()
+            .enumerate()
+            .fold(pair(debit, self.checkpoint), |x, (j, &p)| {
+                if self.path.index >> j & 1 == 0 {
+                    pair(x, p)
+                } else {
+                    pair(p, x)
+                }
+            })
+    }
     fn prefix(&self) -> Vec<u8> {
         let [d, s, g, c, u, v, i] = self.state;
         let [a, b, income] = self.x.map(F::from_u128);
         let [[j, k, l], [p, q, r], [w, y, z]] = self.m;
         bytes(&[
             d,
-            self.path.peers.iter().enumerate().fold(
-                pair(leaf(self.state), self.checkpoint),
-                |x, (j, &p)| {
-                    if self.path.index >> j & 1 == 0 {
-                        pair(x, p)
-                    } else {
-                        pair(p, x)
-                    }
-                },
-            ),
+            self.projected_root(leaf(self.state)),
             hash([F::from(204), d, s, v]),
-            leaf([d, s, g, c, u + a + b, v + F::ONE, i]),
+            {
+                let next = leaf([d, s, g, c, u + a + b, v + F::ONE, i]);
+                if HIDDEN_DEBIT {
+                    self.projected_root(next)
+                } else {
+                    next
+                }
+            },
             hash([
                 F::from(302),
                 self.salt,
@@ -303,9 +316,9 @@ impl Circuit<F> for Pay {
                 for (j, &peer) in self.path.peers.iter().enumerate() {
                     q.enable(h.r, h.n)?;
                     h.copy(0, parent);
-                    h.put(1, peer);
+                    let sibling = h.put(1, peer);
                     let bit = F::from(((self.path.index >> j) & 1) as u64);
-                    directions.push(h.put(2, bit));
+                    directions.push((h.put(2, bit), sibling));
                     let delta = bit * (peer - parent.0);
                     let l = h.put(3, parent.0 + delta);
                     let r = h.put(4, peer - delta);
@@ -313,14 +326,17 @@ impl Circuit<F> for Pay {
                     parent = dbl.sponge(&mut h, &[l, r]);
                 }
                 let serial = dbl.hash(&mut h, 204, &[d, s, v]);
-                // Reuse the exact constrained direction cells. A new, unrelated
-                // slot witness would not prove which account gets debited.
-                let mut slot = directions.pop().unwrap();
-                for bit in directions.into_iter().rev() {
-                    slot = h.add(slot, slot);
-                    slot = h.add(slot, bit);
-                }
-                let target = dbl.hash(&mut h, 303, &[old, g, slot, serial]);
+                let target = if HIDDEN_DEBIT {
+                    dbl.hash(&mut h, 304, &[g, serial])
+                } else {
+                    let mut bits = directions.iter().rev().map(|&(bit, _)| bit);
+                    let mut slot = bits.next().unwrap();
+                    for bit in bits {
+                        slot = h.add(slot, slot);
+                        slot = h.add(slot, bit);
+                    }
+                    dbl.hash(&mut h, 303, &[old, g, slot, serial])
+                };
                 let scale = h.k(F::from_u128(1 << 64));
                 let wide = h.k(scale.0.square());
                 let e = h.load(self.e);
@@ -402,6 +418,25 @@ impl Circuit<F> for Pay {
                 let sum = h.add(left, used);
                 h.r.constrain_equal(sum.1, capacity.1)?;
                 let after = dbl.hash(&mut h, 200, &[d, s, g, c, used, nv, i]);
+                // Recompute the debit-only post-root with the very same
+                // constrained path and checkpoint. No second witness path.
+                let after = if HIDDEN_DEBIT {
+                    let mut next = dbl.sponge(&mut h, &[after, checkpoint]);
+                    for (bit, sibling) in directions {
+                        q.enable(h.r, h.n)?;
+                        h.copy(0, next);
+                        h.copy(1, sibling);
+                        h.copy(2, bit);
+                        let delta = bit.0 * (sibling.0 - next.0);
+                        let left = h.put(3, next.0 + delta);
+                        let right = h.put(4, sibling.0 - delta);
+                        h.n += 1;
+                        next = dbl.sponge(&mut h, &[left, right]);
+                    }
+                    next
+                } else {
+                    after
+                };
                 let salt = h.load(self.salt);
                 let [[j, k, l], [p, q, r], [w, y, z]] = masks;
                 let bind = dbl.hash(
@@ -507,7 +542,11 @@ fn enc(n: &B, x: B, fast: bool) -> (B, B) {
 fn challenge(anchor: &[u8], raw: &[u8]) -> u128 {
     u128::from_be_bytes(
         Sha256::new()
-            .chain_update(b"NOV/Paillier/Halo2/qualification/4")
+            .chain_update(if HIDDEN_DEBIT {
+                b"NOV/Paillier/Halo2/qualification/5"
+            } else {
+                b"NOV/Paillier/Halo2/qualification/4"
+            })
             .chain_update(anchor)
             .chain_update(raw)
             .finalize()[..16]
@@ -531,7 +570,7 @@ fn fee(b: &[u8]) -> [F; 4] {
     [F::from(rate as u64), F::from(b[2] as u64 * 9999), min, max]
 }
 const END: usize = FIRST + 3 * 433;
-fn statement(anchor: &[u8], b: &[u8], old: F, grant: F, slot: u32) -> Vec<F> {
+fn statement(anchor: &[u8], b: &[u8], grant: F, legacy: Option<(F, u32)>) -> Vec<F> {
     let mut s = fields::<5>(&b[..160]).to_vec();
     s.push(F::from_u128(challenge(anchor, &b[..FIRST])));
     for z in b[FIRST..END].chunks_exact(433) {
@@ -547,7 +586,12 @@ fn statement(anchor: &[u8], b: &[u8], old: F, grant: F, slot: u32) -> Vec<F> {
         &b[928..1312],
         &b[CREDITS + 3072..CREDITS + 3840],
     ));
-    s.push(hash([F::from(303), old, grant, F::from(slot as u64), s[2]]));
+    s.push(if HIDDEN_DEBIT {
+        hash([F::from(304), grant, s[2]])
+    } else {
+        let (old, slot) = legacy.expect("v4 verifier requires debit target");
+        hash([F::from(303), old, grant, F::from(slot as u64), s[2]])
+    });
     s
 }
 #[cfg(windows)]
@@ -612,6 +656,9 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
 }
 fn prove_inner(mode: &str, b: &[u8], asset: Option<Vec<u8>>) -> Vec<u8> {
     let sdk = asset.is_some();
+    if HIDDEN_DEBIT && (sdk || !matches!(mode, "prove" | "verify" | "exportpk" | "dense")) {
+        return Vec::new();
+    }
     let start = Instant::now();
     #[cfg(mobile_vk)]
     let backend = mobile_vk::Device::new(if sdk {
@@ -648,7 +695,12 @@ fn prove_inner(mode: &str, b: &[u8], asset: Option<Vec<u8>>) -> Vec<u8> {
     }
     let dense = cfg!(mobile_key) && mode == "dense";
     let cached = dense || matches!(mode, "cached" | "warm");
-    let pin = if dense {
+    let pin = if HIDDEN_DEBIT {
+        [
+            187, 133, 39, 7, 224, 201, 27, 140, 246, 112, 81, 209, 96, 232, 115, 18, 190, 100, 38,
+            108, 47, 109, 155, 242, 91, 74, 192, 155, 215, 245, 228, 215,
+        ]
+    } else if dense {
         [
             104, 244, 179, 76, 22, 173, 90, 239, 145, 104, 27, 150, 54, 33, 213, 80, 43, 160, 32,
             89, 5, 161, 52, 92, 189, 218, 61, 201, 178, 63, 188, 153,
@@ -771,7 +823,16 @@ fn prove_inner(mode: &str, b: &[u8], asset: Option<Vec<u8>>) -> Vec<u8> {
             fill(&mut out, &y, 49);
             fill(&mut out, &v, 384);
         }
-        let s = statement(anchor, &out, leaf(a.state), a.state[2], a.path.index as u32);
+        let s = statement(
+            anchor,
+            &out,
+            a.state[2],
+            if HIDDEN_DEBIT {
+                None
+            } else {
+                Some((leaf(a.state), a.path.index as u32))
+            },
+        );
         a.e = s[5];
         a.y = from_fn(|j| from_fn(|k| s[6 + j * 4 + k]));
         let finished = Instant::now();
@@ -1000,13 +1061,18 @@ fn prove_inner(mode: &str, b: &[u8], asset: Option<Vec<u8>>) -> Vec<u8> {
         };
         if mode == "verify" {
             // Locally authenticated execution inputs, never payment-supplied.
-            if b.len() != 68 + 32 + 2019 + 10070 {
+            let prefix = if HIDDEN_DEBIT { 32 } else { 68 };
+            let frame_bytes = if HIDDEN_DEBIT { 10134 } else { 10070 };
+            if b.len() != prefix + 32 + 2019 + frame_bytes {
                 std::process::exit(1);
             }
-            let (target, b) = b.split_at(68);
-            let slot = u32::from_be_bytes(target[..4].try_into().unwrap());
-            let old = field(&target[4..36]);
-            let grant = field(&target[36..]);
+            let (target, b) = b.split_at(prefix);
+            let (grant, legacy) = if HIDDEN_DEBIT {
+                (field(target), None)
+            } else {
+                let slot = u32::from_be_bytes(target[..4].try_into().unwrap());
+                (field(&target[36..]), Some((field(&target[4..36]), slot)))
+            };
             let (anchor, b) = b.split_at(32);
             if anchor == [0; 32] {
                 std::process::exit(1);
@@ -1024,7 +1090,7 @@ fn prove_inner(mode: &str, b: &[u8], asset: Option<Vec<u8>>) -> Vec<u8> {
                     || pin[..64] != b[..64]
                     || pin[64..1251] != b[160..CREDITS]
                     || pin[1251..] != b[CREDITS + 3072..CREDITS + 3840]
-                    || !verify(&vk, &statement(anchor, b, old, grant, slot), &b[END..])
+                    || !verify(&vk, &statement(anchor, b, grant, legacy), &b[END..])
                 {
                     eprintln!("halo or pin");
                     std::process::exit(1)
@@ -1047,6 +1113,9 @@ fn prove_inner(mode: &str, b: &[u8], asset: Option<Vec<u8>>) -> Vec<u8> {
         #[cfg(target_os = "android")]
         #[cfg(not(wallet_jni))]
         let sk = &b[WITNESS..];
+        if HIDDEN_DEBIT && b.len() != WITNESS {
+            return Vec::new();
+        }
         let job = job.unwrap_or_else(|| scope.spawn(prepare));
         let pk = if let Some(key) = loaded {
             key
@@ -1083,9 +1152,13 @@ fn prove_inner(mode: &str, b: &[u8], asset: Option<Vec<u8>>) -> Vec<u8> {
             let signed = Instant::now();
             #[cfg(target_os = "android")]
             #[cfg(not(wallet_jni))]
-            sign(sk, &mut out);
+            if !HIDDEN_DEBIT {
+                sign(sk, &mut out);
+            }
             let done = Instant::now();
-            eprintln!("sign_us={}", done.duration_since(signed).as_micros());
+            if !HIDDEN_DEBIT {
+                eprintln!("sign_us={}", done.duration_since(signed).as_micros());
+            }
             eprintln!(
                 "iteration={} halo_us={} through_proof_us={} bytes={}",
                 iteration,
