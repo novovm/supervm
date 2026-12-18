@@ -212,14 +212,15 @@ export class Broker extends EventEmitter {
           if (task.mode === 'plan' && !policy.planAllowed) return { callId: randomUUID(), ok: false, output: 'Plan mode denies mutating tools' };
           const callId = randomUUID();
           const result = new Promise<ToolResult>((resolve, reject) => {
-            const abort = () => { session.recovery = true; clearTimeout(timer); this.pending.delete(callId); reject(controller.signal.reason || Error('Task cancelled')); };
+            const desktopTool = key === 'ide_execute' ? (parsed.request as Record<string, unknown>)?.tool : undefined;
+            const observationOnly = desktopTool === 'desktop_windows' || desktopTool === 'desktop_observe';
+            const abort = () => { if (!observationOnly) session.recovery = true; clearTimeout(timer); this.pending.delete(callId); reject(controller.signal.reason || Error('Task cancelled')); };
             const timer = setTimeout(() => {
               controller.signal.removeEventListener('abort', abort);
               this.pending.delete(callId);
               // A late observation must not be delivered, but it cannot have
               // clicked or typed. Never clear an existing recovery obligation.
-              const request = key === 'ide_execute' ? parsed.request as Record<string, unknown> : undefined;
-              if (request?.tool === 'desktop_windows' || request?.tool === 'desktop_observe') {
+              if (observationOnly) {
                 resolve({ callId, ok: false, output: 'Window review expired. No observation shared. Wait for user instructions.' });
                 return;
               }

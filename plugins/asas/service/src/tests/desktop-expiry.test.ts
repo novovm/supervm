@@ -7,13 +7,13 @@ import path from 'node:path';
 import { Application } from '../application';
 import { TOOL_CAPABILITY, TOOL_POLICIES, type TaskInput } from '../protocol';
 
-for (const tool of ['desktop_windows', 'desktop_observe', 'desktop_action']) {
-  test('expiry preserves effect safety for ' + tool, async t => {
+for (const cancel of [false, true]) for (const tool of ['desktop_windows', 'desktop_observe', 'desktop_action']) {
+  test((cancel ? 'cancellation' : 'expiry') + ' preserves effect safety for ' + tool, async t => {
     const directory = await mkdtemp(path.join(tmpdir(), 'asas-expiry-'));
     const projectId = 'a'.repeat(64);
     const peer = { id: 'B', tokenSha256: 'b'.repeat(64), projects: [projectId], nodeId: 'novovm-mldsa65:' + 'c'.repeat(64) };
     const original = TOOL_POLICIES.ide_execute.responseTimeoutMs;
-    Object.assign(TOOL_POLICIES.ide_execute, { responseTimeoutMs: 50 });
+    Object.assign(TOOL_POLICIES.ide_execute, { responseTimeoutMs: cancel ? 3000 : 50 });
     t.after(() => { Object.assign(TOOL_POLICIES.ide_execute, { responseTimeoutMs: original }); });
     let runs = 0;
     const engine = { models: ['fixture'], run: async (ctx: Parameters<import('../broker').Engine>[0]) => {
@@ -32,9 +32,12 @@ for (const tool of ['desktop_windows', 'desktop_observe', 'desktop_action']) {
     for (;;) {
       const page = await app.broker.events(peer, input.id, after);
       after += page.events.length;
-      if (page.status === 'running') continue;
+      if (page.status === 'running') {
+        if (cancel && page.activeCallIds.length) await app.broker.cancel(peer, input.id);
+        continue;
+      }
       assert.deepEqual(page.activeCallIds, []);
-      assert.equal(page.status, tool === 'desktop_action' ? 'needs_recovery' : 'completed');
+      assert.equal(page.status, tool === 'desktop_action' ? 'needs_recovery' : cancel ? 'cancelled' : 'completed');
       break;
     }
     await app.close();
