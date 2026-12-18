@@ -1035,9 +1035,9 @@ impl NativeLifecycle {
                 if let Some(received) = self.pending[lane].take() {
                     let peer = received.peer;
                     match received.message.as_ref() {
-                        // RPC resolves this original single-slot handoff from
-                        // its bounded pool before the next node poll. A miss
-                        // releases the lane for the original full-body reply.
+                        // Release the lane now. RPC can use the locator only
+                        // after its verified offer becomes active. A miss
+                        // leaves the original full-body recovery path intact.
                         Message::ApplicationBodyReference { .. } => {
                             if self.application_hints_enabled() {
                                 self.retain_application_hint(self.peers[peer], received.message);
