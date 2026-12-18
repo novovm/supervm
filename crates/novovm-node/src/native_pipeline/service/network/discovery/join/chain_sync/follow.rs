@@ -537,7 +537,7 @@ impl Follower {
         let mut observed_path = None;
         let mut route_checked = false;
         loop {
-            let progress = match self.sync(session).await {
+            let (progress, caught_up) = match self.sync(session, &route).await {
                 Ok(progress) => progress,
                 Err(error) => {
                     if let Some(body) = error.downcast_ref::<BodySourceUnavailable>() {
@@ -617,7 +617,7 @@ impl Follower {
                         }
                     }
                     // Finish verifying the current advertised tip before leaving a usable route.
-                    if progress.is_some() {
+                    if caught_up {
                         if let Some(candidate) = boxed_read(|| {
                             self.probe_iroh_successor(scope, &route, &mut alternate_cursor)
                         })
@@ -694,13 +694,17 @@ impl Follower {
         Ok(Some(candidate))
     }
 
-    async fn sync(&mut self, session: &mut QuerySession<'_>) -> Result<Option<StateProgress>> {
+    async fn sync(
+        &mut self,
+        session: &mut QuerySession<'_>,
+        route: &Route,
+    ) -> Result<(Option<StateProgress>, bool)> {
         let advertised = peer_status(session, self.chain.tip).await?;
         let cap = self.chain.tip.height.saturating_add(MAX_HEADERS_PER_PASS);
         sync_headers(session, &mut self.chain, cap, &advertised).await?;
         let tip = self.chain.tip;
         if tip.height != advertised.height {
-            return Ok(None);
+            return Ok((None, false));
         }
         if let Err(reason) = self.chain.state_readiness(wall_ms()?) {
             if self.waiting_finality != Some(reason) {
@@ -715,7 +719,7 @@ impl Follower {
             let mut point = tip;
             let event = match mode {
                 Enrollment::Headers => "verified_headers",
-                Enrollment::Paths(height, _) if tip.height < *height => return Ok(None),
+                Enrollment::Paths(height, _) if tip.height < *height => return Ok((None, true)),
                 Enrollment::Paths(height, request) => {
                     if tip.height > *height {
                         // A later block can arrive before the caller reads its receipt.
@@ -744,13 +748,16 @@ impl Follower {
             };
             self.chain.state_readiness(wall_ms()?)?;
             self.emit(serde_json::json!({"event":event,"height":point.height,
+                "peer_transport_sha256":route.peer,"locator_sequence":route.locator_sequence,
+                "transport":match route.carrier { Carrier::Native => "native_novorudp", Carrier::Iroh => "iroh" },
                 "block_hash":super::super::super::super::super::rpc::hex(&point.block_hash)}))?;
-            return Ok(None);
+            // Enrollment never builds a snapshot. A caught-up but stale relay still needs successor probes.
+            return Ok((None, true));
         }
         self.advance_execution(Some(session)).await?;
         if let Some((verified, state)) = self.snapshot.filter(|(verified, _)| *verified == tip) {
             debug_assert_eq!(verified, tip);
-            return Ok(Some(state));
+            return Ok((Some(state), true));
         }
         let state = self.cache.sync(session, tip).await?;
         self.chain.state_readiness(wall_ms()?)?;
@@ -758,7 +765,7 @@ impl Follower {
         if let Some(height) = &self.publication_height {
             height.send_replace(Some(tip.height));
         }
-        Ok(Some(state))
+        Ok((Some(state), true))
     }
 
     async fn advance_execution(
