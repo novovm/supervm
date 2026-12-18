@@ -199,12 +199,17 @@ static void pipeline(unsigned op) {
   VK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp, NULL, pipes + op));
   vkDestroyShaderModule(dev, shader, NULL);
 }
+// This CLI has one serialized queue. Count actual commands separately
+// from FFT columns and submissions; report only after the queue completes.
+static uint64_t dispatch_count;
+uint64_t nv_dispatch_count(void) { return dispatch_count; }
 static void dispatch(uint32_t n, uint32_t arg, uint32_t op, uint32_t groups,
                      uint32_t columns) {
   uint32_t words[] = {n, arg, op};
   vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12,
                      words);
   vkCmdDispatch(cmd, groups, columns, 1);
+  ++dispatch_count;
   VkMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
                        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT |

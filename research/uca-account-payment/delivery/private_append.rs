@@ -137,15 +137,22 @@ impl Circuit<F> for Send {
                 let total = h.add(used, left);
                 h.r.constrain_equal(total.1, c.1)?;
                 let old = dbl.hash(&mut h, 200, &state);
+                let payer_start = h.n;
                 let parent = member(&mut h, q, &dbl, self.old, old);
+                let payer_rows = h.n - payer_start;
                 let payee = dbl.hash(&mut h, 101, &[x, y]);
+                let receiver_start = h.n;
                 let directory = member(&mut h, q, &dbl, self.receiver, payee);
+                let receiver_rows = h.n - receiver_start;
                 let vault = dbl.hash(&mut h, 101, &[z, w]);
                 let serial = dbl.hash(&mut h, 204, &[d, s, v]);
                 let after = dbl.hash(&mut h, 200, &[d, s, g, c, used, nv, i]);
                 let generator = xy(Point::generator()).map(|x| h.k(x));
                 let mut shared = vec![];
+                let generator_start = h.n;
                 let [rx, ry] = h.mul(generator, &self.bits, &mut shared);
+                let generator_rows = h.n - generator_start;
+                let payee_dh_start = h.n;
                 let mut credit = |j: u64, p: [V; 2], value: V| {
                     let [dx, dy] = h.mul(p, &self.bits, &mut shared);
                     let key = dbl.hash(&mut h, 110 + j, &[d, serial, rx, ry, dx, dy]);
@@ -159,7 +166,7 @@ impl Circuit<F> for Send {
                 h.nonzero(anchor);
                 let [rate, round, min, max] = policy;
                 if std::env::var_os("AOEM_UCA_LAYOUT_PROFILE").is_some() {
-                    eprintln!("append_rows={}", h.n);
+                    eprintln!("append_rows={} payer_path={payer_rows} receiver_path={receiver_rows} generator={generator_rows} both_deliveries={}", h.n, h.n-payee_dh_start);
                 }
                 Ok([
                     d, parent, directory, vault, serial, after, rx, ry, m, tag, n, ft, rate, round,
@@ -278,7 +285,11 @@ pub(crate) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         create()
     };
     #[cfg(mobile_vk)]
-    let backend = mobile_vk::Device::new("fold".into());
+    let backend = {
+        let backend = std::env::var("NOV_APPEND_BACKEND").unwrap_or_else(|_| "fold".into());
+        assert!(matches!(backend.as_str(), "fold" | "direct" | "gpu"));
+        mobile_vk::Device::new(backend)
+    };
     let ready = Instant::now();
     let path = |p: &[u8]| {
         let index = u64::from_be_bytes(p[..8].try_into().unwrap());
@@ -329,7 +340,13 @@ pub(crate) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         let public = send.public();
         let mut tx = Blake2bWrite::<_, EqAffine, Challenge255<_>>::init(Vec::new());
         #[cfg(mobile_vk)]
-        backend.prove(&params, &pk, send, &public, &mut tx);
+        {
+            let before = backend.dispatches();
+            backend.prove(&params, &pk, send, &public, &mut tx);
+            let calls = backend.dispatches() - before;
+            assert_eq!(calls == 0, backend.mode == "fold");
+            eprintln!("vk_dispatches={calls}");
+        }
         #[cfg(not(mobile_vk))]
         create_proof(&params, &pk, &[send], &[&[&public]], OsRng, &mut tx).unwrap();
         let frame = [bytes(&public), tx.finalize()].concat();

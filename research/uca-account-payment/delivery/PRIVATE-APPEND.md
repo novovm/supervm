@@ -185,3 +185,67 @@ private sum. The current additive pads are independent hashes of event-specific
 DH secrets. Adding ciphertexts leaves a sum of pads that the receiver cannot
 derive from a single aggregate point. Grouping by a stable token would expose
 the very relation to be hidden. No phone scan or stable grouping fallback.
+
+## Paired PKL110 Vulkan run, append circuit only
+
+Use the Android and Windows builds above with AOEM 047bc38e, including
+the rebuilt libnov_pasta_vk.so (new dispatch counter). Run from delivery:
+
+    python private_append.py --android --packed --refresh --compare-vk --stage --adversarial
+
+Within each payer version the exact same private request goes to both
+backends. Order reverses on version one. Each backend starts a fresh CLI,
+loads the same pinned public pack, refreshes the witness, then proves twice
+with independent randomness. The clock starts inside the CLI after stdin.
+It includes key loading, device setup, witness refresh and proving through
+serialization. It excludes ADB, app launch, protected signing, network,
+state execution and finality. Cold does not imply clearing OS caches.
+Only the cold hybrid proof is selected for staging. The alternatives share
+a serial and cannot count as additional payments.
+
+Device Mali-G57 MC2, driver 159387648, shaderInt64=0. The 32-bit shader
+adapter and secret-handling restrictions from MOBILE-VK.md still apply.
+The command counter increments at vkCmdDispatch. Queue completion and
+timestamps precede reporting. A requested GPU path with zero commands
+aborts. Host MSM in the hybrid mode is intentional. The fold and direct
+modes also use different CPU scheduling, so differences are end-to-end
+backend costs, not isolated shader speedups.
+
+Layout counts from this run: 5974 rows, of which the two private 63-level
+paths each take 1764 (28 per level). Generator multiplication uses 508.
+Both deliveries together use 1384 including variable-base multiplication,
+mask/tag hashing and additions. The other 554 include the anchor. These
+are layout row counts, not timing shares. Eliminating wallet refresh alone
+does not remove the two membership constraints.
+
+Failed attempts retained: first CPU run exceeded the 8192 system swap
+guard (89 in, 9801 out). With --gpu-msm added, the GPU FFT + MSM attempt
+also exceeded it (554 in, 8013 out). Each proof dispatched 236 times for
+23 FFT and 16 MSM callbacks, zero host MSM callbacks, zero fallback.
+Cold 25199283 us, warm 23011007 us, VmHWM 432048 KiB. GPU timestamp MSM
+alone took 19949510752 / 20331493385 ns. The guard stopped this comparison
+before independent verification. Do not treat these samples as verified.
+
+Paired CPU and hybrid results in microseconds. Four CLI processes with
+independent Windows verification for all eight frames. No fallback.
+Per hybrid proof: 23 FFT columns in 11 submissions, 106 Vulkan dispatches,
+16 host MSM callbacks. CPU dispatched zero GPU commands.
+
+| version | mode | ready | cold | warm | verify cold/warm | peak KiB | swap in/out |
+|---|---|---:|---:|---:|---:|---:|---:|
+|0|fold|506669|2674242|2124210|16354/18505|137864|0/0|
+|0|direct|505122|3011098|2417167|17838/16753|169708|6/0|
+|1|direct|501284|3034977|2346435|14823/19099|170188|48/0|
+|1|fold|503771|2648086|2173363|14279/16160|137980|3/0|
+
+Cold direct waits for pipeline setup took 130829 and 139873 us inside
+proving. Cold FFT callback wall times were 453960 and 450471 us including
+223684389 and 212412004 ns of device work. Swapping order did not reverse
+the slowdown. Keep fold as the qualification default.
+
+The selected hybrid statements produced snapshot roots
+33976075fc44f02cd1ab4ff4b1f0ad4c9bf0a8124883dfd17c83bbc4da2b7c25 and
+3b342687006147151a3c691708907ccf36bf867b007dc6b97087c8818a6f23fe.
+Both reopened with credit and fee recovery. The six boundary mutations,
+wrong fee, overdraft and fresh proof of an already staged serial were
+rejected. Same payer twice. No income reduction or recipient spending.

@@ -27,7 +27,7 @@ def path(rows, i):
     return p[:32], idx + p[32:]
 
 
-def phone(req=None):
+def phone(req=None, modes=("fold",)):
     from bound_pair import adb, shell, swap
     from base64 import b64encode, b64decode
     from hashlib import sha256
@@ -76,14 +76,21 @@ def phone(req=None):
             mode = "packed " + dest
         if "--refresh" in sys.argv:
             mode = "refresh-" + mode
-        cmd = (f"set -o pipefail; base64 -d | LD_LIBRARY_PATH={folder} "
-               f"{paths[0]} append {mode} | base64")
-        data = b64decode(b"".join(shell(cmd, data=b64encode(req)).split()), validate=True)
-        delta = [b - a for a, b in zip(before, swap())]
-        print("swap", delta)
-        require(min(delta) >= 0 and sum(delta) <= 8192)
-        require(len(data) == 2 * 3488)
-        return data[:3488], data[3488:]
+        results = {}
+        for backend in modes:
+            require(backend in ("fold", "direct", "gpu"))
+            print("phone_backend", backend, flush=True)
+            cmd = (f"set -o pipefail; base64 -d | NOV_APPEND_BACKEND={backend} "
+                   f"AOEM_UCA_LAYOUT_PROFILE=1 LD_LIBRARY_PATH={folder} "
+                   f"{paths[0]} append {mode} | base64")
+            data = b64decode(b"".join(shell(cmd, data=b64encode(req)).split()), validate=True)
+            delta = [b - a for a, b in zip(before, swap())]
+            print("swap", delta)
+            require(min(delta) >= 0 and sum(delta) <= 8192)
+            require(len(data) == 2 * 3488)
+            results[backend] = data[:3488], data[3488:]
+            before = swap()
+        return results
     finally:
         for path_name in paths:
             shell("rm", "-f", path_name)
@@ -102,6 +109,10 @@ def native(data, *args, replay=False):
 
 
 def main():
+    if "--gpu-msm" in sys.argv:
+        require("--compare-vk" in sys.argv)
+    if "--compare-vk" in sys.argv:
+        require("--android" in sys.argv and "--packed" in sys.argv)
     if "--export" in sys.argv:
         phone()
         return
@@ -148,11 +159,29 @@ def main():
         req = (state(v) + witness + route + word(unit) + word(unit // 1000)
                + rv[:64] + tv[:64] + policy + anchor)
         if "--android" in sys.argv:
-            frame, warm = phone(update + req)
-            require(warm[:192] == frame[:192] and warm[192:256] != frame[192:256])
-            require(call("verify", pins + warm) == b"ok")
-            for j, seed, value in ((0, recv, unit), (1, vault, unit // 1000)):
-                require(call("recover", seed + bytes([j]) + warm[:544]) == word(value))
+            modes = ["fold"]
+            if "--compare-vk" in sys.argv:
+                require("--packed" in sys.argv)
+                modes = ["fold", "direct"]
+                if "--gpu-msm" in sys.argv:
+                    modes.append("gpu")
+                if v:
+                    modes.reverse()
+            alternatives = {}
+            ephemerals = set()
+            for backend, (cold, warm) in phone(update + req, modes).items():
+                for proof in (cold, warm):
+                    require(proof[:192] == cold[:192] and proof[384:544] == cold[384:544])
+                    require(proof[192:256] not in ephemerals)
+                    ephemerals.add(proof[192:256])
+                    require(call("verify", pins + proof) == b"ok")
+                    for j, seed, value in ((0, recv, unit), (1, vault, unit // 1000)):
+                        require(call("recover", seed + bytes([j]) + proof[:544]) == word(value))
+                alternatives[backend] = cold
+                print("verified cold and warm", backend, flush=True)
+            frame = alternatives["direct" if "--compare-vk" in sys.argv else "fold"]
+            require(all(x[:192] == frame[:192] and x[384:544] == frame[384:544]
+                        for x in alternatives.values()))
         else:
             frame = call(prove, update + req)
         if update and v == 0:
@@ -161,7 +190,8 @@ def main():
                 bad[offset] ^= 1
                 call(prove, bad + req, reject=True)
             print("common boundary verified, six malformed updates rejected")
-        require(call("verify", pins + frame) == b"ok")
+        if "--android" not in sys.argv:
+            require(call("verify", pins + frame) == b"ok")
         require(frame[160:192] == call("leaf", state(v+1)))
         require(all(k not in frame for k in (secret, grant, recv, vault, rv[:32], rv[32:64],
                                                rv[64:], rows[-1], witness, route)))

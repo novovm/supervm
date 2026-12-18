@@ -62,6 +62,7 @@ extern "C" {
     fn nv_warm();
     fn nv_stage(bytes: usize) -> *mut u8;
     fn nv_profile(out: *mut u64);
+    fn nv_dispatch_count() -> u64;
     fn nv_close();
     fn nv_run(
         op: u32,
@@ -301,6 +302,9 @@ pub(super) struct Device {
     tables: std::cell::RefCell<Tables>,
 }
 impl Device {
+    pub fn dispatches(&self) -> u64 {
+        unsafe { nv_dispatch_count() }
+    }
     pub fn new(mode: String) -> Self {
         assert!(matches!(
             mode.as_str(),
