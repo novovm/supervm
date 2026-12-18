@@ -22,7 +22,7 @@ cycle = "--cycle" in sys.argv
 account = cycle or "--account" in sys.argv
 android = "--android" in sys.argv
 if android:
-    assert "--bridge" in sys.argv or account
+    assert "--bridge" in sys.argv or account or "--columns" in sys.argv
     target = "aarch64-linux-android"
     deps = Path("D:/nov-b2-minimal-target-android") / target / "release/build"
     work = work.parent / "delivery-native-android"
@@ -67,6 +67,20 @@ def compile_rust(extra):
     (work / "native.args").write_bytes("\n".join(args + extra).encode())
     subprocess.run(["rustc", "@native.args"], cwd=work, check=True)
 
+
+if "--columns" in sys.argv:
+    import os
+    if set(sys.argv[1:]) - {"--columns", "--android", "--linked-opt"}:
+        raise ValueError("column qualification is standalone and unsigned")
+    kernel = (Path(os.environ["AOEM_MOBILE_SRC"])
+              / "crates/optional/zkvm-executor/src/halo2_backend/encrypted_columns.rs")
+    shutil.copyfile(kernel, work / kernel.name)
+    shutil.copyfile(kernel.with_name("projection.rs"), work / "projection.rs")
+    shutil.copyfile("columns.rs", work / "columns.rs")
+    exe = work / "columns.exe"
+    compile_rust(["columns.rs", "-o", str(exe)])
+    print(exe, hashlib.sha256(exe.read_bytes()).hexdigest())
+    sys.exit(0)
 
 src = next(
     (Path.home() / ".cargo/registry/src").glob("*/halo2_poseidon-0.1.0/src/lib.rs")
