@@ -135,3 +135,39 @@ owner must bind approval to the reviewed amount, recipient, fee, certified
 head and current controller before signature and reject lock, cancellation,
 rotation and stale approval. Return APK and SDK pins and separate the
 app cold time, protected authorization and terminal receipt measurements.
+
+## Linked account review and E integration
+
+Wallet native-client exposes IncomeDirectory::review_linked_frame for local
+pin checks only. Supply payer, recipient and treasury in that order, the
+income proof, certified anchor, independently authenticated fee policy and
+the reviewed frame. The 35 arithmetic bytes alone do not authenticate the
+vault. check_linked_response now takes the typed policy and repeats these
+checks. Neither API validates the entire proof or enables submission.
+
+E must keep the enrolled key out of NOV/linked/qualification/4. The existing
+Android AssetSpendIntentV3 parser cannot approve this transcript. Do not
+add a raw signing endpoint. The protected owner needs a production intent
+with independently checked amount, destination, fee, current authority,
+certified parent, serial and exact effect commitment. Invalidate approvals
+on cancellation, lock, rotation or parent change. Return APK and SDK pins,
+protected confirmation result and independently verified incoming receipt.
+PKL110 reported org.novochat.app.dev 0.1.2 (146). No acknowledgement,
+protected payment, app timing or funded account was verified.
+
+Windows regression on SUPERVM main with base 346d3c77
+- novovm-protocol 140 passed. Reserved income, debit and directory keys
+  and checked treasury identity, role and fee encoding.
+- novovm-wallet native-client lib 11 passed. No live route test.
+- aoem-bindings 41 unit and 3 doc tests passed. Eight ignored by default.
+  Three of those eight resident::storage::tests::real_ cases passed when
+  explicitly run against aoem/windows/core/bin/aoem_ffi.dll, including
+  cold reopen and bad acknowledgement. Five compute tests remain ignored.
+- SHA256 31306037D7E764BD93E493FF61D4C69952ED1FFC18C2663B5D2C806D815E8947
+  aoem_capabilities_json omitted compute_public_product_n2_v1_opcode.
+  Require opcode 103 and result lifecycle before dispatch. No fallback.
+
+Block release. Route::prefix still identifies a stable group and the
+executor receives the target. Removing modulus bytes from local transport
+does not hide the state access trace. No production account settlement,
+second spend, chain restart replay result or end-to-end performance claim.

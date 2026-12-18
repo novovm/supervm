@@ -52,9 +52,23 @@ pub enum PrivateNovInputError {
     FeePolicy,
 }
 
+/// Account state is reserved even before the corresponding payment program
+/// is active. A malformed page or a foreign domain must not evade ownership.
+pub const INCOME_PREFIX: &[u8] = b"nov/income/v1/";
+pub const DEBIT_PREFIX: &[u8] = b"nov/account/debit/v1/";
+pub const DIRECTORY_PREFIX: &[u8] = b"nov/account/directory/v3/";
+
+pub fn is_private_account_state_key(key: &[u8]) -> bool {
+    [INCOME_PREFIX, DEBIT_PREFIX, DIRECTORY_PREFIX]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
 /// Reserved even when a foreign program supplies a malformed or cross-domain key.
 pub fn is_private_nov_state_key(key: &[u8]) -> bool {
-    key.starts_with(NOTE_STATE_KEY_V1) || key.starts_with(SPENT_STATE_KEY_V1)
+    key.starts_with(NOTE_STATE_KEY_V1)
+        || key.starts_with(SPENT_STATE_KEY_V1)
+        || is_private_account_state_key(key)
 }
 
 fn private_state_key(
@@ -219,6 +233,28 @@ impl PrivateNovFeePolicyV1 {
             return Err(PrivateNovInputError::FeePolicy);
         }
         Ok(())
+    }
+
+    /// Canonical linked-circuit policy inputs. The vault is authenticated
+    /// separately because the 35-byte arithmetic statement omits its identity.
+    pub fn linked_policy(
+        &self,
+        payer: &AccountId,
+        treasury: &AccountId,
+    ) -> Result<[u8; 35], PrivateNovInputError> {
+        self.validate()?;
+        if !matches!((payer, treasury), (AccountId::Bytes32(_), AccountId::Bytes32(_)))
+            || private_nov_owner_reference(treasury) != self.vault
+            || private_nov_owner_reference(payer) == self.vault
+        {
+            return Err(PrivateNovInputError::FeePolicy);
+        }
+        let mut bytes = [0; 35];
+        bytes[..2].copy_from_slice(&self.rate_bps.to_be_bytes());
+        bytes[2] = u8::from(self.round_up);
+        bytes[3..19].copy_from_slice(&self.minimum.to_be_bytes());
+        bytes[19..].copy_from_slice(&self.maximum.to_be_bytes());
+        Ok(bytes)
     }
 
     /// The authenticated NOV vault may receive fees but cannot spend into
@@ -606,8 +642,44 @@ impl PrivateNovPublicInputsV1 {
     }
 }
 
+#[test]
+fn reserve_all_private_account_pages_and_malformed_suffixes() {
+    for prefix in [INCOME_PREFIX, DEBIT_PREFIX, DIRECTORY_PREFIX] {
+        for suffix in [b"".as_slice(), &[0; 32], &[0xff; 64], b"/len", b"/page/\0\x01"] {
+            let key = [prefix, suffix].concat();
+            assert!(is_private_nov_state_key(&key));
+            assert!(is_private_account_state_key(&key));
+        }
+    }
+    assert!(!is_private_nov_state_key(b"nov/account/other/"));
+    assert!(is_private_nov_state_key(NOTE_STATE_KEY_V1));
+    assert!(is_private_nov_state_key(SPENT_STATE_KEY_V1));
+}
+
 #[cfg(test)]
 mod fee_policy_tests {
+    #[test]
+    fn linked_fee_binds_actual_vault_and_excludes_vault_spending() {
+        let payer = AccountId::Bytes32([1; 32]);
+        let vault = AccountId::Bytes32([2; 32]);
+        let mut p = PrivateNovFeePolicyV1 {
+            vault: private_nov_owner_reference(&vault),
+            rate_bps: 2570,
+            round_up: true,
+            minimum: 260,
+            maximum: u128::MAX,
+        };
+        let bytes = p.linked_policy(&payer, &vault).unwrap();
+        assert_eq!(&bytes[..3], &[10, 10, 1]);
+        assert_eq!(&bytes[3..17], &[0; 14]);
+        assert_eq!(&bytes[17..19], &[1, 4]);
+        assert_eq!(&bytes[19..], &[255; 16]);
+        assert!(p.linked_policy(&payer, &payer).is_err());
+        assert!(p.linked_policy(&vault, &vault).is_err());
+        p.maximum = 259;
+        assert!(p.linked_policy(&payer, &vault).is_err());
+    }
+
     use super::*;
 
     #[test]

@@ -123,26 +123,46 @@ impl IncomeDirectory<'_> {
         Ok((head, root, anchor))
     }
 
-    /// Local response check only. No signing oracle or network dispatch.
-    /// The protected owner must have independently approved the exact frame.
-    /// The caller still has to verify the Halo2 and Paillier relations.
-    pub fn check_linked_response(
+    /// Preflight before local review and again after the protected response.
+    /// The caller must obtain fee from authenticated chain policy, never the
+    /// proposed frame. This checks pins only and grants no signing authority.
+    pub fn review_linked_frame(
         &mut self,
         routes: [(&IncomeRoute<'_>, &[u8; MLDSA65_SIGNATURE_BYTES]); 3],
         income_proof: &[u8],
         expected_anchor: [u8; 32],
-        policy: &[u8; 35],
+        fee: &novovm_protocol::private_nov::PrivateNovFeePolicyV1,
         reviewed_frame: &[u8],
-        response: &[u8],
     ) -> Result<()> {
-        use super::linked_transport::{Pins, PACKED};
-        ensure!(
-            response.len() == PACKED + MLDSA65_SIGNATURE_BYTES,
-            "bad linked response size"
-        );
+        self.checked_local_frame(routes, income_proof, expected_anchor, fee, reviewed_frame)?;
+        Ok(())
+    }
+
+    // Never return a compact qualification frame to the app for broadcast.
+    fn checked_local_frame(
+        &mut self,
+        routes: [(&IncomeRoute<'_>, &[u8; MLDSA65_SIGNATURE_BYTES]); 3],
+        income_proof: &[u8],
+        expected_anchor: [u8; 32],
+        fee: &novovm_protocol::private_nov::PrivateNovFeePolicyV1,
+        reviewed_frame: &[u8],
+    ) -> Result<Vec<u8>> {
+        use super::linked_transport::Pins;
         let [payer, recipient, treasury] = routes;
-        let (head, root, anchor) =
-            self.current_payment_projection(payer, recipient, income_proof)?;
+        let policy = fee
+            .linked_policy(&payer.0.view.claim.account, &treasury.0.view.claim.account)
+            .map_err(|_| anyhow::anyhow!("invalid fee policy or treasury authority"))?;
+        let (head, _) = self.payment_membership(payer, recipient, income_proof)?;
+        let (root, anchor) = self.directory.head_payment_projection(
+            self.economic_pin,
+            (head.height, head.block_hash, head.state_root),
+        )?;
+        ensure!(
+            payer.0.modulus != recipient.0.modulus
+                && payer.0.modulus != treasury.0.modulus
+                && recipient.0.modulus != treasury.0.modulus,
+            "overlapping linked payment routes"
+        );
         ensure!(anchor == expected_anchor, "expired payment review");
         let message = self.binding(treasury.0, &head)?;
         self.verifier.verify(
@@ -151,7 +171,6 @@ impl IncomeDirectory<'_> {
             ROUTE_CONTEXT,
             treasury.1,
         )?;
-        self.payment_membership(payer, recipient, income_proof)?;
         let pins = Pins {
             domain: &self.economic_pin,
             root: &root,
@@ -159,13 +178,44 @@ impl IncomeDirectory<'_> {
             treasury: treasury.0.modulus,
             payer: payer.0.modulus,
             income: head.ciphertext(),
-            policy,
+            policy: &policy,
         };
+        let packed = pins.pack(reviewed_frame)?;
+        ensure!(
+            self.directory.head_payment_projection(
+                self.economic_pin,
+                (head.height, head.block_hash, head.state_root),
+            )? == (root, anchor),
+            "head changed during payment review"
+        );
+        Ok(packed)
+    }
+
+    /// Local response check only. No signing oracle or network dispatch.
+    /// The protected owner must have independently approved the exact frame.
+    /// The caller still has to verify the Halo2 and Paillier relations.
+    pub fn check_linked_response(
+        &mut self,
+        routes: [(&IncomeRoute<'_>, &[u8; MLDSA65_SIGNATURE_BYTES]); 3],
+        income_proof: &[u8],
+        expected_anchor: [u8; 32],
+        fee: &novovm_protocol::private_nov::PrivateNovFeePolicyV1,
+        reviewed_frame: &[u8],
+        response: &[u8],
+    ) -> Result<()> {
+        use super::linked_transport::PACKED;
+        ensure!(
+            response.len() == PACKED + MLDSA65_SIGNATURE_BYTES,
+            "bad linked response size"
+        );
+        let payer = routes[0];
         let (wire, sig) = response.split_at(PACKED);
-        let restored = pins.restore(wire)?;
-        ensure!(restored == reviewed_frame, "changed protected payment");
+        ensure!(
+            reviewed_frame.len() == super::linked_transport::FRAME,
+            "wrong frame size"
+        );
         let transcript = zeroize::Zeroizing::new(
-            [b"NOV/linked/qualification/4\0".as_slice(), &restored].concat(),
+            [b"NOV/linked/qualification/4\0".as_slice(), reviewed_frame].concat(),
         );
         self.verifier.verify(
             payer.0.view.controller_public_key,
@@ -173,14 +223,9 @@ impl IncomeDirectory<'_> {
             b"NOVOVM/asset/NOV-private-spend/v1",
             sig,
         )?;
-        let latest = self.directory.head_payment_projection(
-            self.economic_pin,
-            (head.height, head.block_hash, head.state_root),
-        )?;
-        ensure!(
-            latest == (root, anchor),
-            "head changed during payment authorization"
-        );
+        let packed =
+            self.checked_local_frame(routes, income_proof, expected_anchor, fee, reviewed_frame)?;
+        ensure!(wire == packed, "changed protected payment");
         Ok(())
     }
 
