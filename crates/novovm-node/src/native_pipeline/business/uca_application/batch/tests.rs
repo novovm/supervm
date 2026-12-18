@@ -1116,3 +1116,80 @@ fn phone_device_replacement_changes_four_authorizations_under_one_root() -> Resu
         .is_err());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires qualified AOEM V7 runtime"]
+fn grant_program_authenticated_bounds_and_full_width_recovery() -> Result<()> {
+    use super::{AoemInteger1024V1 as Word, AoemIntegerOutcomeKindV1, ProgramSlot};
+    use crate::native_pipeline::business::nov_transfer_batch::checked_integer_asset::{
+        grant_effects, phone_lineage,
+    };
+    let fixture = Fixture::new()?;
+    let mut slot = ProgramSlot::default();
+    let run = |slot: &mut ProgramSlot,
+               asset: fn() -> Vec<u8>,
+               inputs: &[Vec<u128>],
+               expected: &[Vec<u128>]|
+     -> Result<()> {
+        let rows = inputs
+            .iter()
+            .map(|row| row.iter().copied().map(Word::from_u128).collect())
+            .collect::<Vec<Vec<_>>>();
+        let results = slot.run(
+            &fixture.facade,
+            &rows,
+            1,
+            asset,
+            (inputs[0].len(), expected[0].len()),
+        )?;
+        assert_eq!(results.rows.len(), expected.len());
+        for (r, e) in results.rows.iter().zip(expected) {
+            assert_eq!(r.outcome, AoemIntegerOutcomeKindV1::Value);
+            assert_eq!(r.fault, 0);
+            let values = r
+                .values
+                .iter()
+                .map(|x| x.try_to_u128())
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            assert_eq!(&values, e);
+        }
+        Ok(())
+    };
+    run(
+        &mut slot,
+        grant_effects,
+        &[
+            vec![7, 7, 1, 8, 9, 0, 1, 2, 6, 0, 0],
+            vec![7, 7, 1, 8, 9, 0, 1, 2, 6, 0, 1],
+            vec![0, 0, 1, 8, 9, 10, 2, 0, 0, 9, 0],
+            vec![7, 7, 1, 8, 9, 0, 0, 2, 6, 9, 1],
+        ],
+        &[
+            vec![0, 8, 1, 2, 6],
+            vec![6, 8, 1, 2, 6],
+            vec![5, 1, 0, 9, 10],
+            vec![0, 8, 0, 9, 0],
+        ],
+    )?;
+    let mut phone = ProgramSlot::default();
+    let max = u128::MAX;
+    for old in [max, 1] {
+        run(
+            &mut phone,
+            phone_lineage,
+            &[
+                vec![old, max, old, max, 2, 3, 1],
+                vec![old, max, old, 0, 2, 3, 1],
+                vec![old, max, 0, max, 2, 3, 1],
+                vec![0, 0, 0, 0, 2, 3, 0],
+            ],
+            &[
+                vec![1, 2, 3],
+                vec![0, old, max],
+                vec![0, old, max],
+                vec![0, 0, 0],
+            ],
+        )?;
+    }
+    Ok(())
+}
