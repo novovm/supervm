@@ -171,3 +171,11 @@ Block release. Route::prefix still identifies a stable group and the
 executor receives the target. Removing modulus bytes from local transport
 does not hide the state access trace. No production account settlement,
 second spend, chain restart replay result or end-to-end performance claim.
+
+## E handoff after Windows opcode 103 integration
+
+Windows product dispatch now passes via the installed FullMax core, see
+INCOME.md. This changes no Android runtime or signing ABI. NOVOCHAT remote
+306a2afd still pins SUPERVM 9caf6f80 and accepts AssetSpendIntentV3.
+Keep enrolled payment credentials out of the linked qualification frame.
+No E acknowledgement or protected PKL110 transaction was obtained.

@@ -2,8 +2,8 @@
   "package": "aoem-fullmax-supervm-host",
   "layout": "single_layer_fullmax_package",
   "runtime_baseline": {
-    "id": "AOEM FULLMAX Windows resident integer exchange 2026-10-14",
-    "stage": "windows_core_only_scoped_validation",
+    "id": "AOEM FullMax Windows public ciphertext reduction c452939a",
+    "stage": "windows_scoped_validation",
     "document": "RUNTIME-BASELINE.md",
     "macos_pending_not_bundled": true
   },
@@ -14,15 +14,16 @@
   "public_ffi_abi_changed": true,
   "source_artifacts": {
     "source_layout": "mixed_component_provenance",
-    "windows_core_and_header_commit": "aab3f8bb8cf5c685b8314a08378e8763fbbe83ab",
-    "windows_sidecars_commit": "1377cd1e7c1d43a4bf81cb16a169319772cf3e84",
+    "windows_core_and_header_commit": "c452939a71604fa84786b6298ca64f83dfb751d7",
+    "windows_sidecars_commit": "c452939a71604fa84786b6298ca64f83dfb751d7",
     "linux_bundle_commit": "1377cd1e7c1d43a4bf81cb16a169319772cf3e84",
     "retained_component_provenance": "platform_manifests_and_historical_runtime_baseline",
     "windows_fullmax_bundle": "windows/manifest.json",
     "linux_fullmax_bundle": "linux/manifest.json",
     "proof_engine_host_integration": "host-integration/",
     "linux_fullmax_status": "included",
-    "macos_fullmax_status": "pending_rebuild_not_bundled"
+    "macos_fullmax_status": "pending_rebuild_not_bundled",
+    "windows_retained_sidecars_commit": "1377cd1e7c1d43a4bf81cb16a169319772cf3e84"
   },
   "entries": [
     {
@@ -41,8 +42,8 @@
       "name": "core",
       "platform": "windows-x86_64",
       "dll": "windows/core/bin/aoem_ffi.dll",
-      "sha256": "31306037d7e764bd93e493ff61d4c69952ed1ffc18c2663b5d2c806d815e8947",
-      "source_commit": "aab3f8bb8cf5c685b8314a08378e8763fbbe83ab",
+      "sha256": "ebbfd9923b547c9291507986728db72c3acacdbf2f8377b948b57e9c5e91220b",
+      "source_commit": "c452939a71604fa84786b6298ca64f83dfb751d7",
       "abi_expected": 1,
       "capabilities_required": {
         "execute_ops_v2": true,
@@ -60,8 +61,9 @@
       "status": "included",
       "source_bundle": "windows/manifest.json",
       "checked_integer_resources_v7": true,
-      "current_update": "core_and_header_only_retained_sidecars",
-      "checked_integer_resource_profile_v1": true
+      "current_update": "core_header_persistence_wasmtime_mldsa",
+      "checked_integer_resource_profile_v1": true,
+      "compute_public_product_n2_v1_opcode": 103
     },
     "linux-x86_64": {
       "status": "included",

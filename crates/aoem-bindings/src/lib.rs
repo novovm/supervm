@@ -530,6 +530,7 @@ pub struct AoemDyn {
     version_string: AoemVersionString,
     global_init: Option<AoemGlobalInit>,
     capabilities_json: AoemCapabilitiesJson,
+    public_product_abi: OnceLock<()>,
     recommend_parallelism: Option<AoemRecommendParallelism>,
     zkvm_supported: Option<AoemZkvmSupported>,
     zkvm_prove_verify_v1: Option<AoemZkvmProveVerifyV1>,
@@ -1152,6 +1153,7 @@ impl AoemDyn {
             state_read_v1,
             integer_result_take_v1,
             compute_result_take_v1,
+            public_product_abi: OnceLock::new(),
             state_snapshot_v1,
             last_error,
         };

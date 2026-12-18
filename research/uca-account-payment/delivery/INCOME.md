@@ -95,3 +95,32 @@ A cumulative income decoder is not full wallet restoration. Key rollover,
 authorized spend state recovery, authenticated policy, proof review, atomic
 durability, node restart, platform security and end-to-end device latency
 remain open. This arithmetic profile has no post-quantum qualification.
+
+## Windows FullMax runtime update, AOEM c452939a
+
+The arithmetic-only static linkage described above is superseded for product
+acceptance. The runtime test loads the SUPERVM Windows DLL via AoemDyn,
+creates a shared handle and dispatches opcode 103 via aoem_execute_ops_wire_v1.
+The DLL digest is ebbfd9923b547c9291507986728db72c3acacdbf2f8377b948b57e9c5e91220b.
+The earlier 31306037 DLL failed with unavailable product result lifecycle.
+The official Windows FullMax packager checked 90 symbols, six plugins,
+the hosted C compute smoke test and checksums. The host retains previous
+KMS, HSM and zkVM plugins. No running node was replaced.
+
+Run daily-rust.ps1 test aoem-bindings then use the reported unit-test
+executable as the first argument to verify_product_runtime.py and
+aoem/windows/core/bin/aoem_ffi.dll as the second. Python cryptography
+generates an independent 3072-bit modulus for randomized ciphertexts.
+Only the modulus, three ciphertexts and expected product reach the test.
+The decrypted reference total is 2^128 - 1. This is an arithmetic vector,
+never an authorized UCA payment or an issued balance.
+
+Passed from the installed path: single and split reductions equal the
+independent product, invalid zero and non-unit inputs leave no result,
+a successful result cannot be taken twice. Also passed all eight resident
+tests with NOVOVM_AOEM_TEST_LIBRARY set to the same absolute DLL path
+(5 compute, 3 storage). 41 other unit tests and 3 doc tests passed.
+
+The stable route-derived page key and fixed modulus remain linkable.
+No confidential consensus transition, certified reward account conversion,
+protected Android approval, live transfer or chain restart is claimed.

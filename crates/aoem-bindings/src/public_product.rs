@@ -44,11 +44,17 @@ fn check_product_capability(caps: &serde_json::Value) -> Result<()> {
 impl AoemSharedHandle {
     /// Check both ends before submitting a sequence-consuming operation.
     pub fn require_public_product_n2(&self) -> Result<()> {
-        ensure!(
-            self.dynlib.compute_result_take_v1.is_some() && self.dynlib.free.is_some(),
-            "AOEM public product result lifecycle unavailable"
-        );
-        check_product_capability(&self.dynlib.capabilities()?)
+        // Cache only the immutable ABI of this loaded library. Every
+        // dispatch still checks the current privacy entitlement in AOEM.
+        if self.dynlib.public_product_abi.get().is_none() {
+            ensure!(
+                self.dynlib.supports_compute_result_take_v1(),
+                "AOEM public product result lifecycle unavailable"
+            );
+            check_product_capability(&self.dynlib.capabilities()?)?;
+            let _ = self.dynlib.public_product_abi.set(());
+        }
+        Ok(())
     }
 
     /// The handle owner allocates sequences in the same order as all other compute requests.
@@ -79,4 +85,39 @@ fn product_requires_exact_runtime_contract() {
         );
     }
     assert!(check_product_capability(&json!({"compute_public_product_n2_v1_opcode": 103})).is_ok());
+}
+
+/// Use the shipped dynamic library and only public ciphertexts. A valid
+/// reduction must succeed first so missing opcodes cannot pass negatives.
+#[test]
+#[ignore = "requires NOVOVM_AOEM_TEST_LIBRARY and NOVOVM_PRODUCT_VECTOR"]
+fn real_encrypted_income_product() -> Result<()> {
+    use std::{env, fs, sync::Arc};
+    let library = fs::canonicalize(env::var("NOVOVM_AOEM_TEST_LIBRARY")?)?;
+    let data = fs::read(env::var("NOVOVM_PRODUCT_VECTOR")?)?;
+    ensure!(data.len() == 384 + 4 * 768, "wrong product vector length");
+    let (n, payload) = data.split_at(384);
+    let (rows, expected) = payload.split_at(3 * 768);
+    let dll = Arc::new(unsafe { super::AoemDyn::load(library)? });
+    let ctx = super::AoemDyn::create_shared_handle_with_ingress_workers(dll, None)?;
+    let product = ctx.public_product_n2(1, n, rows)?;
+    assert_eq!(product, expected);
+    assert!(ctx
+        .compute_result_take_v1("public-product-n2-v1", 1, 768)
+        .is_err());
+    let mut bad = rows.to_vec();
+    bad[768..1536].fill(0);
+    assert!(ctx.public_product_n2(2, n, &bad).is_err());
+    assert!(ctx
+        .compute_result_take_v1("public-product-n2-v1", 2, 768)
+        .is_err());
+    bad[1152..1536].copy_from_slice(n);
+    assert!(ctx.public_product_n2(3, n, &bad).is_err());
+    assert!(ctx
+        .compute_result_take_v1("public-product-n2-v1", 3, 768)
+        .is_err());
+    let first = ctx.public_product_n2(4, n, &rows[..1536])?;
+    let tail = [first.as_slice(), &rows[1536..]].concat();
+    assert_eq!(ctx.public_product_n2(5, n, &tail)?, expected);
+    Ok(())
 }

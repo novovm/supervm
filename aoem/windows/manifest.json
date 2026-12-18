@@ -1,14 +1,14 @@
 {
-  "stamp": "20261014-integer-exchange-core-aab3f8bb",
-  "release_version": "1.5.0+aab3f8bb-windows-core-integer-exchange",
-  "source_commit": "aab3f8bb8cf5c685b8314a08378e8763fbbe83ab",
-  "source_commit_scope": "core_and_public_header_only",
+  "stamp": "20261219-042926-core",
+  "release_version": "Beta 0.9+c452939a-windows-core",
+  "source_commit": "c452939a71604fa84786b6298ca64f83dfb751d7",
+  "source_commit_scope": "core_header_persistence_wasmtime_mldsa",
   "platform": "windows",
   "profile": "fullmax",
   "bundle_dir": ".",
   "core_dll": "core/bin/aoem_ffi.dll",
-  "core_sha256": "31306037d7e764bd93e493ff61d4c69952ed1ffc18c2663b5d2c806d815e8947",
-  "core_bytes": 44705792,
+  "core_sha256": "ebbfd9923b547c9291507986728db72c3acacdbf2f8377b948b57e9c5e91220b",
+  "core_bytes": 138255872,
   "integer_composition_v1": {
     "capability_flag": "compute_checked_integer_composition_v1",
     "execution": "aoem_execute_ops_wire_v1/opcode113/AOIP0-v10",
@@ -37,7 +37,14 @@
     "source_commit": "1377cd1e7c1d43a4bf81cb16a169319772cf3e84",
     "source_bundle_stamp": "20261004-120246",
     "paths": [
-      "core/plugins/",
+      "core/plugins/aoem_ffi_crypto_hsm.dll",
+      "core/plugins/aoem_ffi_crypto_kms.dll",
+      "core/plugins/aoem_ffi_hsm.dll",
+      "core/plugins/aoem_ffi_kms.dll",
+      "core/plugins/aoem_ffi_zkvm.dll",
+      "core/plugins/aoem_ffi_zkvm_executor.dll",
+      "core/plugins/aoem_hsm_plugin.dll",
+      "core/plugins/aoem_kms_plugin.dll",
       "kms-hsm-plugin/"
     ],
     "status": "unchanged_from_previous_fullmax_bundle",
@@ -45,8 +52,8 @@
     "provenance": "previous_windows_manifest_and_runtime_baseline"
   },
   "previous_core": {
-    "source_commit": "5e555e1ab17f849a1a877fd09e24769eba06cddf",
-    "sha256": "3c65bd83fa22e50c50d2a5c1615f17d22bd47bcfe00d9da630cabb14f8936f43",
+    "source_commit": "aab3f8bb8cf5c685b8314a08378e8763fbbe83ab",
+    "sha256": "31306037d7e764bd93e493ff61d4c69952ed1ffc18c2663b5d2c806d815e8947",
     "baseline": "../RUNTIME-BASELINE.md"
   },
   "plugins": [
@@ -65,7 +72,7 @@
     "aoem_hsm_plugin.dll",
     "aoem_kms_plugin.dll"
   ],
-  "features": "apfl-model-session,rocksdb-persistence,wasmtime-runtime,privacy-verify,mldsa,zkvm-executor,risc0,sp1,halo2",
+  "features": "checked-compute,rocksdb-persistence,wasmtime-runtime,privacy-verify,classic-privacy-cuda,classic-privacy-vulkan,mldsa,native-uca-cuda,native-uca-vulkan",
   "storage_provider": {
     "entry": "aoem_storage_provider_wire_v1",
     "wire": "binary",
@@ -131,7 +138,7 @@
     "business_semantics": false,
     "novovm_specific_logic": false,
     "new_wire_op": false,
-    "new_compute_op": false,
+    "new_compute_op": true,
     "cross_device_pass": false,
     "global_production_ready": false,
     "production_performance_claim": false,
@@ -139,22 +146,7 @@
     "runtime_canon_changed": true
   },
   "checksums": "CHECKSUMS.sha256",
-  "notes": "Windows FULLMAX core/header advanced to 6cedc1e3. Integer numeric results use versioned binary handoff through the existing execution owner. v7 compatibility/profile schemas unchanged. No NOV policy in AOEM; no complete plan or TPS signoff. Sidecars/Linux unchanged. Current scoped validation is in RUNTIME-BASELINE.md; historical validation below is not current qualification.",
-  "previous_update_validation": {
-    "bound_resource_driver_identity": "NVIDIA GeForce RTX 5090 Laptop GPU; vendor 0x10de; device 0x2c58; discrete type 2; queue 0",
-    "device_timestamp": "64 valid bits; 1 ns/tick; 64 completed samples per original node in diagnostic workload",
-    "generic_fullmax_integer_tests": "19 passed; 1 benchmark ignored",
-    "original_node_four_process_load": "passed; two CPU and two integer formal runs; 65536 successes each; all-four final receipts and cold economics",
-    "original_node_failures_aab_offline_restart": "passed; local controlled processes, not physical multi-machine",
-    "packaged_pq_regression": "passed_90_pinned_applicable_vectors",
-    "cpu_combined_successful_tps": 9735.91392891131,
-    "integer_combined_successful_tps": 7959.32456746161,
-    "performance_sample_scope": "two interleaved pairs each, profiling off; integer improves 9.5148 percent versus old integer, still below CPU; not stable maximum capacity",
-    "all_sidecar_requalification": false,
-    "whole_product_requalified": false,
-    "evidence_directory": "../../artifacts/audit/resident-integer-device-20261013/",
-    "no_new_proof_or_privacy_qualification": true
-  },
+  "notes": "FullMax core and header refresh. KMS, HSM and zkVM plugins retained. See RUNTIME-BASELINE.md for validation scope.",
   "semantic_batch": {
     "entry": "aoem_execute_semantic_batch_v1",
     "nonblocking_entry": "aoem_submit_semantic_batch_v1",
@@ -175,20 +167,117 @@
     "public_profiles": "envelope_integrity_only_not_zk",
     "cryptographic_private_proof_restored": false
   },
-  "previous_update_validation": {
-    "generic_v7_real_rtx_5090": "passed",
-    "original_node_four_process_cold_recovery": "passed",
-    "retired_private_profile_rejection": "passed",
-    "packaged_pq_regression": "passed_90_pinned_applicable_vectors",
-    "resident_bindings_regression": "passed_32_including_pure_and_mock_cases_not_proof_qualification",
-    "cpu_load_regression": "passed_65536_success_with_cache_eviction_and_two_cold_restarts",
-    "cpu_load_new_core_tps": 8474.3275,
-    "cpu_load_previous_core_tps": 8712.032,
-    "performance_sample_scope": "one_run_per_dll_same_existing_node_and_test_executables_no_stable_speedup_claim",
-    "new_core_retained_sidecar_combination": "all_modes_probe_timed_out_new_and_previous_core_not_qualified",
-    "all_sidecar_requalification": false,
-    "whole_product_requalified": false,
-    "evidence_scope": "../RUNTIME-BASELINE.md",
-    "evidence_directory": "../../artifacts/audit/aoem-integer-resource-v7-20261013/"
+  "updated_plugins": [
+    "aoem_ffi_crypto_mldsa.dll",
+    "aoem_ffi_mldsa.dll",
+    "aoem_ffi_persist.dll",
+    "aoem_ffi_persist_rocksdb.dll",
+    "aoem_ffi_runtime_wasm_wasmtime.dll",
+    "aoem_ffi_wasm.dll"
+  ],
+  "component_features": {
+    "core": {
+      "requested": [
+        "checked-compute",
+        "rocksdb-persistence",
+        "wasmtime-runtime",
+        "privacy-verify",
+        "classic-privacy-cuda",
+        "classic-privacy-vulkan",
+        "mldsa",
+        "native-uca-cuda",
+        "native-uca-vulkan"
+      ],
+      "effective_ffi": [
+        "adaptive-gpu",
+        "checked-compute",
+        "classic-privacy-cuda",
+        "classic-privacy-vulkan",
+        "default",
+        "mldsa",
+        "native-uca",
+        "native-uca-cuda",
+        "native-uca-vulkan",
+        "privacy-verify",
+        "rocksdb-persistence",
+        "wasmtime-runtime",
+        "word256-gpu-forward-production"
+      ]
+    },
+    "persist": {
+      "requested": [
+        "rocksdb-persistence",
+        "persist-plugin-sidecar"
+      ],
+      "effective_ffi": [
+        "adaptive-gpu",
+        "checked-compute",
+        "default",
+        "persist-plugin-sidecar",
+        "rocksdb-persistence",
+        "word256-gpu-forward-production"
+      ]
+    },
+    "wasm": {
+      "requested": [
+        "wasmtime-runtime",
+        "wasm-plugin-sidecar"
+      ],
+      "effective_ffi": [
+        "adaptive-gpu",
+        "checked-compute",
+        "default",
+        "wasm-plugin-sidecar",
+        "wasmtime-runtime",
+        "word256-gpu-forward-production"
+      ]
+    },
+    "mldsa": {
+      "requested": [
+        "mldsa",
+        "mldsa-plugin-sidecar"
+      ],
+      "effective_ffi": [
+        "adaptive-gpu",
+        "checked-compute",
+        "default",
+        "mldsa",
+        "mldsa-plugin-sidecar",
+        "word256-gpu-forward-production"
+      ]
+    }
+  },
+  "fullmax_validation": {
+    "native_load_and_exports": "passed",
+    "core_header_symbols": 90,
+    "c_examples_syntax": "passed",
+    "unified_compute_smoke": "passed",
+    "full_product_gpu_and_proof_acceptance": "not_run_by_packager"
+  },
+  "default_features": [
+    "checked-compute",
+    "word256-gpu-forward-production",
+    "adaptive-gpu"
+  ],
+  "proof_scope": "native-uca-v1",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.1\nLLVM version: 23.1.5",
+  "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+  "cargo_lock_sha256": "86d3a7531314cd535be2e650974c739e212b844f2b600d0a1012217c635d1896",
+  "uca_ipa_parameters_sha256": {
+    "pasta-ipa-k12.params": "1b97b06da453b9efb1ae18b9ba77c3d870f22dc72898297d5707e340c3f44865",
+    "pasta-ipa-k13.params": "76ebe6b75b5281cb1dcc2eb04888968573758672b521522f62abedf6366bb876",
+    "pasta-ipa-k14.params": "1cb278fe4d9cf5325e5cbc710d863c0deca3e961e1b8f6c8736890c43345c461",
+    "pasta-ipa-k15.params": "e1fb29749c7bd0870768044d5329b4e293cb2d44dae24db2554605427b19d0dd",
+    "pasta-ipa-k16.params": "174780f80c577d968d10bc3f0a8f819e55a96b9e882ffe73c15d55e9f94053e2",
+    "pasta-ipa-k18.params": "50645fa7a51508a3fe9e34b5b34ee31bfe6a19891364b682d801b3ca265afe33",
+    "pasta-ipa-k19.params": "99e0ead628c6dd379468845cdbb9379f839856d502f122edae91059cd2a78ab5"
+  },
+  "uca_vesta_cuda_msm_compiled": true,
+  "classic_confidential_cuda_verify_v1_compiled": true,
+  "public_product_n2_v1": {
+    "opcode": 103,
+    "entry": "aoem_execute_ops_wire_v1",
+    "result": "aoem_compute_result_take_v1",
+    "scope": "public ciphertext reduction only"
   }
 }

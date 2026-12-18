@@ -1,6 +1,15 @@
 # AOEM FULLMAX Runtime Baseline
 
-## Current: 2026-10-14 Windows resident integer exchange
+## Current Windows FullMax core c452939a
+
+Core, public header and six persistence, Wasmtime and ML-DSA plugin files from AOEM c452939a71604fa84786b6298ca64f83dfb751d7.
+138255872 bytes, SHA256 `ebbfd9923b547c9291507986728db72c3acacdbf2f8377b948b57e9c5e91220b`.
+Windows only. KMS, HSM and zkVM plugins retained. Public product opcode 103 uses
+the unified execution entry and single-use compute result API. See
+`../research/uca-account-payment/delivery/INCOME.md` for actual tests.
+No chain settlement, payment authorization or relationship privacy claim.
+
+## Previous: 2026-10-14 Windows resident integer exchange
 
 AOEM `aab3f8bb8cf5c685b8314a08378e8763fbbe83ab`, same FULLMAX features;
 44,705,792 bytes, SHA256 `31306037d7e764bd93e493ff61d4c69952ed1ffc18c2663b5d2c806d815e8947`.

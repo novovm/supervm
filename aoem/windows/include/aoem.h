@@ -28,13 +28,20 @@ extern "C" {
 // - Feature ABI: optional advanced capabilities guarded by Cargo features or plugin probes.
 // - Internal/experimental ABI: diagnostics, probes, and compatibility shims. These may remain
 //   exported for binary compatibility, but they are not default product commitments.
+// Use the header and library from the same fixed-source package build. A header
+// declaration or ABI version alone does not establish optional/compatibility
+// symbol availability in an older library; check actual exports and capabilities.
 
 typedef struct aoem_create_options_v1 {
   uint32_t abi_version;   // must be 1
   uint32_t struct_size;   // sizeof(aoem_create_options_v1)
   uint32_t ingress_workers; // 0 => keep default
-  uint32_t flags;         // reserved, must be 0
+  uint32_t flags;         // AOEM_CREATE_FLAG_* bitset
 } aoem_create_options_v1;
+
+// Do not construct the context-local semantic graph scheduler or worker set.
+// Execution, state, and storage APIs remain available.
+#define AOEM_CREATE_FLAG_DISABLE_SEMANTIC_GRAPH_V2 (1u << 0)
 
 // Domain-neutral opaque semantic task. Input and output buffers remain owned
 // by the embedding host for the complete synchronous batch call.
@@ -94,6 +101,7 @@ typedef int32_t (*aoem_semantic_graph_callback_v1)(
 #define AOEM_SEMANTIC_GRAPH_ABI_V2 2u
 #define AOEM_SEMANTIC_GRAPH_ABI_V3 3u
 #define AOEM_ATOMIC_WRITE_ABI_V1 1u
+#define AOEM_ATOMIC_WRITE_ABI_V2 2u
 #define AOEM_STATUS_OK 0
 #define AOEM_STATUS_WOULD_BLOCK 1
 #define AOEM_ERROR_INVALID_ARGUMENT (-1)
@@ -107,6 +115,449 @@ typedef int32_t (*aoem_semantic_graph_callback_v1)(
 #define AOEM_ERROR_GRAPH_FAULTED (-9)
 #define AOEM_ERROR_STATE_WRITE_FAILED (-10)
 #define AOEM_ERROR_CALLBACK_PANICKED (-11)
+#define AOEM_ERROR_ATOMIC_WRITE_VALUE_TOO_LARGE (-12)
+#define AOEM_ERROR_ATOMIC_WRITE_SET_TOO_LARGE (-13)
+
+// Domain-neutral forward column program. Word256 limbs are little-endian.
+// Program registration copies and validates all descriptor data. Submission
+// copies every input column before returning and begins execution immediately,
+// including one-row and partially filled submissions.
+#define AOEM_FORWARD_PROGRAM_ABI_V1 1u
+#define AOEM_FORWARD_PROGRAM_GPU_ABI_V2 2u
+#define AOEM_FORWARD_PROGRAM_GPU_ABI_V3 3u
+#define AOEM_FORWARD_PROGRAM_GPU_MAX_RESIDENT_LANES_V3 64u
+#define AOEM_FORWARD_ADJACENCY_REQUEST_ABI_V2 2u
+// Existing adjacency versions; descriptor versions are not inferred from the
+// submit suffix. Submit V9/V10 both still use the V8 descriptor (abi_version=8).
+#define AOEM_FORWARD_ADJACENCY_REQUEST_ABI_V3 3u
+#define AOEM_FORWARD_ADJACENCY_REQUEST_ABI_V4 4u
+#define AOEM_FORWARD_ADJACENCY_REQUEST_ABI_V5 5u
+#define AOEM_FORWARD_ADJACENCY_DEFERRED_ABI_V6 6u
+#define AOEM_FORWARD_ADJACENCY_DEFERRED_ABI_V7 7u
+#define AOEM_FORWARD_ADJACENCY_DEFERRED_ABI_V8 8u
+#define AOEM_FORWARD_PROGRAM_GPU_TWO_LANES_V2 1u
+#define AOEM_FORWARD_PROGRAM_GPU_SUPPRESS_OFFSET_BINARY_NON_POSITIVE_CALLBACKS_V2 2u
+#define AOEM_FORWARD_PROGRAM_GPU_LAYERED_PREFIX_V2 4u
+#define AOEM_FORWARD_LAYER_STAGE_TERMINAL_V2 UINT64_C(0x100)
+#define AOEM_FORWARD_LAYER_STAGE_CARRY_V2 UINT64_C(0x200)
+#define AOEM_FORWARD_ADJACENCY_EXPAND_CYCLIC_ROTATIONS_V3 1u
+#define AOEM_FORWARD_ADJACENCY_REQUIRE_UNIQUE_EDGE_ATTRIBUTE_V3 2u
+#define AOEM_FORWARD_ADJACENCY_REQUIRE_ALL_EDGES_NONZERO_V5 8u
+#define AOEM_FORWARD_ADJACENCY_PRUNE_INELIGIBLE_EDGES_V5 16u
+#define AOEM_FORWARD_ADJACENCY_PARALLEL_ROW_CALLBACKS_V5 32u
+#define AOEM_FORWARD_ADJACENCY_CLUSTER_PATH_EDGE_ATTRIBUTE_V5 64u
+// Pruning flags retain their existing packed-column contracts; see the
+// corresponding constants in forward_program_v1.rs. Missing evidence must not
+// become a rejection; bounded refinement rejects certified-concave screening.
+#define AOEM_FORWARD_ADJACENCY_PRUNE_PATH_PRODUCT_LE_ONE_V5 128u
+#define AOEM_FORWARD_ADJACENCY_PRUNE_VARIANT_DOMAIN_DELTA_V5 256u
+#define AOEM_FORWARD_ADJACENCY_PRUNE_VARIANT_DOMAIN_CAPPED_DELTA_V5 512u
+#define AOEM_FORWARD_ADJACENCY_PRUNE_CERTIFIED_CONCAVE_DOMAIN_DELTA_V5 1024u
+// Deferred descriptor flags (separate from request_v3.flags).
+#define AOEM_FORWARD_ADJACENCY_GPU_REQUIRED_V6 1u
+#define AOEM_FORWARD_ADJACENCY_SEARCH_BUDGET_V10 2u
+#define AOEM_FORWARD_ADJACENCY_TERMINAL_OK_V6 0
+#define AOEM_FORWARD_ADJACENCY_TERMINAL_PREPARE_FAILED_V6 (-1)
+#define AOEM_FORWARD_ADJACENCY_TERMINAL_CANCELLED_V6 (-2)
+#define AOEM_FORWARD_ADJACENCY_TERMINAL_REQUEST_INVALID_V6 (-3)
+#define AOEM_FORWARD_ADJACENCY_TERMINAL_CAPACITY_V6 (-4)
+#define AOEM_FORWARD_ADJACENCY_TERMINAL_GPU_UNAVAILABLE_V6 (-5)
+#define AOEM_FORWARD_ADJACENCY_TERMINAL_GPU_EXECUTION_FAILED_V6 (-6)
+#define AOEM_FORWARD_ADJACENCY_TERMINAL_SEARCH_BUDGET_V10 (-7)
+// Flags in the embedded request_v3.flags of the adaptive V5 request family.
+// Capture requires one-pass sampling. It appends (opaque Word256 key, status
+// metadata Word256) pairs and a footer to the unchanged row output. Status
+// metadata is [uint32 terminal_status_bits, 0, 0, 0]; the footer limbs are
+// [MAGIC_V1, 1, pair_count, original_output_word_count]. Status may be inherited
+// from a parent layer; no failing instruction, stage or execution origin is given.
+#define AOEM_FORWARD_ADJACENCY_ONE_PASS_SAMPLING_V5 4u
+#define AOEM_FORWARD_ADJACENCY_CAPTURE_PROBE_STATUSES_V5 2048u
+#define AOEM_FORWARD_PROBE_STATUSES_MAGIC_V1 UINT64_C(0x3153544154534250)
+// Opt-in extension of ONE_PASS_SAMPLING. Without this flag its original
+// single-round sample-count contract is unchanged. With it, exact_scan_span=N
+// selects at most N initial keys and at most 2*N total unique executed keys.
+// Combining it with PRUNE_CERTIFIED_CONCAVE_DOMAIN_DELTA_V5 is rejected;
+// the separately requested certified screen must never be silently skipped.
+// Refinement uses strict midpoints beside the best successful tested key; failed
+// keys remain tested and never imply monotonic failure or a smaller domain.
+// The ordinary output is followed by eight Word256 summary words:
+// domain lower, domain upper, active bracket lower, active bracket upper,
+// first untested key, last untested key,
+// [executed_unique, executed_refinement, stop_reason, flags],
+// [BOUNDED_REFINEMENT_MAGIC_V1, 1, 8, ordinary_output_word_count].
+// flags: bit0 winner first executed during refinement; bit1 every domain
+// integer tested; bit2 valid bracket; bit3 valid domain; bits8..63 gap count.
+// The first/last untested keys enclose all gaps, not one contiguous gap.
+// No gaps use zero/zero. No best means an invalid zero/zero bracket.
+// An invalid domain clears summary words 0..5; valid declared bounds persist.
+// stop_reason: 0 continue, 1 total probe budget, 2 shared deadline,
+// 3 no strict local midpoint, 4 no successful best, 5 invalid domain,
+// 6 cancellation. No stop reason certifies a global objective optimum.
+// Optional probe-status pairs/footer follow this summary; their original
+// output-word count includes the eight summary words. Unexecuted keys are
+// never fabricated as failed probes. No struct size or entry point is added.
+#define AOEM_FORWARD_ADJACENCY_BOUNDED_REFINEMENT_V5 4096u
+#define AOEM_FORWARD_BOUNDED_REFINEMENT_MAGIC_V1 UINT64_C(0x3156464552444e42)
+#define AOEM_FORWARD_OP_LOAD_INPUT_V1 0u
+#define AOEM_FORWARD_OP_LOAD_CONSTANT_V1 1u
+#define AOEM_FORWARD_OP_MOVE_V1 2u
+#define AOEM_FORWARD_OP_ADD_CHECKED_V1 3u
+#define AOEM_FORWARD_OP_SUB_CHECKED_V1 4u
+#define AOEM_FORWARD_OP_MUL_CHECKED_V1 5u
+#define AOEM_FORWARD_OP_DIV_FLOOR_V1 6u
+#define AOEM_FORWARD_OP_DIV_CEIL_V1 7u
+#define AOEM_FORWARD_OP_MUL_DIV_FLOOR_V1 8u
+#define AOEM_FORWARD_OP_MUL_DIV_CEIL_V1 9u
+#define AOEM_FORWARD_OP_REMAINDER_V1 10u
+#define AOEM_FORWARD_OP_SHIFT_LEFT_V1 11u
+#define AOEM_FORWARD_OP_SHIFT_RIGHT_V1 12u
+#define AOEM_FORWARD_OP_MIN_V1 13u
+#define AOEM_FORWARD_OP_MAX_V1 14u
+#define AOEM_FORWARD_OP_EQUAL_V1 15u
+#define AOEM_FORWARD_OP_LESS_THAN_V1 16u
+#define AOEM_FORWARD_OP_LESS_OR_EQUAL_V1 17u
+#define AOEM_FORWARD_OP_GREATER_THAN_V1 18u
+#define AOEM_FORWARD_OP_GREATER_OR_EQUAL_V1 19u
+#define AOEM_FORWARD_OP_SELECT_V1 20u
+#define AOEM_FORWARD_OP_IS_ZERO_V1 21u
+#define AOEM_FORWARD_OP_JUMP_IF_ZERO_V1 22u
+#define AOEM_FORWARD_OP_JUMP_V1 23u
+#define AOEM_FORWARD_OP_TERMINATE_IF_ZERO_V1 24u
+#define AOEM_FORWARD_OP_TERMINATE_IF_NON_ZERO_V1 25u
+#define AOEM_FORWARD_OP_TERMINATE_SUCCESS_V1 26u
+#define AOEM_FORWARD_OP_LOAD_SEGMENT_LENGTH_V1 27u
+#define AOEM_FORWARD_OP_LOAD_SEGMENT_VALUE_V1 28u
+#define AOEM_FORWARD_OP_TRY_ADD_V1 29u
+#define AOEM_FORWARD_OP_TRY_MUL_V1 30u
+#define AOEM_FORWARD_OP_DECIMAL18_POW_LOG_EXP_V1 31u
+// Begins one non-nested row-local arithmetic recovery region. `dst` receives
+// zero on entry or the absolute arithmetic error code on recovery; `aux` is
+// the recovery instruction address. Program/index/step errors are never caught.
+#define AOEM_FORWARD_OP_TRY_ARITHMETIC_BEGIN_V1 32u
+// Closes the active arithmetic recovery region and writes zero to `dst`.
+#define AOEM_FORWARD_OP_TRY_ARITHMETIC_END_V1 33u
+
+typedef struct aoem_word256_v1 {
+  uint64_t limbs[4];
+} aoem_word256_v1;
+
+typedef struct aoem_forward_instruction_v1 {
+  uint8_t opcode;
+  uint8_t flags;
+  uint16_t dst;
+  uint16_t lhs;
+  uint16_t rhs;
+  uint16_t aux;
+} aoem_forward_instruction_v1;
+
+typedef struct aoem_forward_program_descriptor_v1 {
+  uint16_t abi_version;
+  uint16_t flags;
+  uint32_t register_count;
+  uint32_t input_count;
+  uint32_t output_count;
+  uint32_t instruction_count;
+  uint32_t constant_count;
+  // Hard per-row instruction budget. It must cover the straight-line program;
+  // backward jumps remain row-local and fail only that row when exhausted.
+  uint32_t max_steps_per_row;
+  const aoem_forward_instruction_v1* instructions_ptr;
+  const aoem_word256_v1* constants_ptr;
+  const uint16_t* output_registers_ptr;
+} aoem_forward_program_descriptor_v1;
+
+// Registers one exact Word256 program together with process-resident GPU
+// capacity. Success means the device, shader, pipeline and reusable buffers
+// are ready before any submission can reference the returned program id.
+typedef struct aoem_forward_program_gpu_descriptor_v2 {
+  aoem_forward_program_descriptor_v1 program_v1;
+  uint16_t abi_version;
+  uint16_t flags;
+  uint32_t maximum_rows;
+  uint32_t maximum_objective_segments;
+  uint32_t maximum_segment_values;
+  uint32_t objective_output_index;
+} aoem_forward_program_gpu_descriptor_v2;
+
+// V3 replaces the fixed one/two-lane V2 flag with an explicit bounded
+// process-resident GPU dispatch capacity. `reserved` must be zero.
+typedef struct aoem_forward_program_gpu_descriptor_v3 {
+  aoem_forward_program_descriptor_v1 program_v1;
+  uint16_t abi_version;
+  uint16_t flags;
+  uint32_t maximum_rows;
+  uint32_t maximum_objective_segments;
+  uint32_t maximum_segment_values;
+  uint32_t objective_output_index;
+  uint32_t resident_lane_count;
+  uint32_t reserved;
+} aoem_forward_program_gpu_descriptor_v3;
+
+typedef struct aoem_forward_column_v1 {
+  const aoem_word256_v1* values_ptr;
+  uint32_t value_count;
+  uint32_t reserved;
+} aoem_forward_column_v1;
+
+typedef struct aoem_forward_segmented_column_v1 {
+  const uint32_t* offsets_ptr;
+  const aoem_word256_v1* values_ptr;
+  uint32_t value_count;
+  uint32_t reserved;
+} aoem_forward_segmented_column_v1;
+
+typedef struct aoem_forward_submit_v1 {
+  uint16_t abi_version;
+  uint16_t flags;
+  uint64_t program_id;
+  uint32_t row_count;
+  uint32_t input_count;
+  const aoem_forward_column_v1* columns_ptr;
+} aoem_forward_submit_v1;
+
+// Immutable resident CSR adjacency generation. Registration copies topology
+// and edge attributes once; hot submissions refer to the returned id.
+typedef struct aoem_forward_adjacency_descriptor_v1 {
+  uint16_t abi_version;
+  uint16_t flags;
+  uint32_t node_count;
+  uint32_t edge_count;
+  uint32_t edge_attribute_count;
+  uint32_t edge_segmented_attribute_count;
+  uint32_t reserved;
+  const uint32_t* node_offsets_ptr;
+  const uint32_t* edge_targets_ptr;
+  const uint64_t* edge_ids_ptr;
+  const aoem_forward_column_v1* edge_attribute_columns_ptr;
+  const aoem_forward_segmented_column_v1* edge_segmented_attribute_columns_ptr;
+} aoem_forward_adjacency_descriptor_v1;
+
+// Compact hot submission over a registered adjacency generation. AOEM
+// enumerates simple closed paths from directed seed edge ordinals and streams
+// them directly into the registered program. Submission values occupy the
+// first inputs and are broadcast to every generated row. The next input is
+// path length. Each max_depth slot contains edge id followed by the
+// generation's edge attributes; unused slots are zero. Lane width never
+// truncates total paths.
+typedef struct aoem_forward_adjacency_request_v1 {
+  uint16_t abi_version;
+  uint16_t flags;
+  uint64_t program_id;
+  uint64_t adjacency_id;
+  uint32_t seed_count;
+  uint16_t min_depth;
+  uint16_t max_depth;
+  uint32_t submission_value_count;
+  uint32_t reserved;
+  const uint32_t* seed_edge_ordinals_ptr;
+  const aoem_word256_v1* submission_values_ptr;
+} aoem_forward_adjacency_request_v1;
+
+// Sparse immutable-row replacement for one hot V2 submission. Counts must
+// exactly match the resident adjacency generation. AOEM copies all values.
+typedef struct aoem_forward_adjacency_edge_override_v2 {
+  uint32_t edge_ordinal;
+  uint32_t scalar_value_count;
+  uint32_t segmented_value_count;
+  uint32_t reserved;
+  const aoem_word256_v1* scalar_values_ptr;
+  const aoem_forward_column_v1* segmented_values_ptr;
+} aoem_forward_adjacency_edge_override_v2;
+
+typedef struct aoem_forward_adjacency_request_v2 {
+  uint16_t abi_version;
+  uint16_t flags;
+  uint64_t program_id;
+  uint64_t adjacency_id;
+  uint32_t seed_count;
+  uint16_t min_depth;
+  uint16_t max_depth;
+  uint32_t submission_value_count;
+  uint32_t override_count;
+  const uint32_t* seed_edge_ordinals_ptr;
+  const aoem_word256_v1* submission_values_ptr;
+  const aoem_forward_adjacency_edge_override_v2* overrides_ptr;
+} aoem_forward_adjacency_request_v2;
+
+// Existing versioned adjacency contracts, declared here to match the exported
+// Rust ABI. Their product tier and actual package availability remain separate
+// from these source declarations. No new executor or authorization is added.
+// V3 input order: shared submission values, variant id, variant values, path
+// length, then edge slots. Variant values form a row-major count*width matrix.
+typedef struct aoem_forward_adjacency_request_v3 {
+  uint16_t abi_version;
+  uint16_t flags;
+  uint64_t program_id;
+  uint64_t adjacency_id;
+  uint32_t seed_count;
+  uint16_t min_depth;
+  uint16_t max_depth;
+  uint32_t submission_value_count;
+  uint32_t override_count;
+  uint32_t variant_count;
+  uint32_t variant_value_count;
+  // UINT32_MAX applies every variant; otherwise selects the scalar edge column.
+  uint32_t variant_match_edge_attribute_index;
+  // Unique-edge column, or packed high predicate / low unique column with V5
+  // all-edges-nonzero. Other packed-column flags keep their source contracts.
+  uint32_t reserved;
+  const uint32_t* seed_edge_ordinals_ptr;
+  const aoem_word256_v1* submission_values_ptr;
+  const aoem_forward_adjacency_edge_override_v2* overrides_ptr;
+  const uint64_t* variant_ids_ptr;
+  const aoem_word256_v1* variant_keys_ptr;
+  const aoem_word256_v1* variant_values_ptr;
+} aoem_forward_adjacency_request_v3;
+
+// request_v3.abi_version=4. Emits each path's maximum unsigned Word256
+// objective; equal objectives select the smallest variant id. Completion
+// counts still describe all executed variant rows. reserved must be zero.
+typedef struct aoem_forward_adjacency_request_v4 {
+  aoem_forward_adjacency_request_v3 request_v3;
+  uint32_t objective_output_index;
+  uint32_t reserved;
+} aoem_forward_adjacency_request_v4;
+
+// request_v3.abi_version=5. Callback output is the winning program output
+// followed by eleven words: best probe, effective upper, baseline probe/two
+// evidence values, lower probe/two evidence values, upper probe/two evidence
+// values. Zero neighbor probe means absent. Optional summaries follow these.
+typedef struct aoem_forward_adjacency_request_v5 {
+  aoem_forward_adjacency_request_v3 request_v3;
+  uint32_t probe_variant_value_index;
+  uint32_t lower_bound_variant_value_index;
+  uint32_t upper_bound_variant_value_index;
+  uint32_t upper_bound_first_edge_attribute_index; // UINT32_MAX disables clamp.
+  uint32_t baseline_first_edge_attribute_index; // UINT32_MAX uses lower bound.
+  uint32_t objective_output_index;
+  uint32_t evidence_output_index_0;
+  uint32_t evidence_output_index_1;
+  // Exact inclusive scan width, or initial one-pass sample budget. Bounded
+  // refinement permits at most twice this many unique executed keys.
+  uint32_t exact_scan_span;
+} aoem_forward_adjacency_request_v5;
+
+// Submit V6/V7 use this layout with abi_version=6/7 respectively.
+typedef struct aoem_forward_adjacency_deferred_v6 {
+  uint16_t abi_version;
+  uint16_t flags;
+  uint32_t reserved; // Zero.
+} aoem_forward_adjacency_deferred_v6;
+
+// Submit V8/V9/V10 all use abi_version=8 and require GPU_REQUIRED_V6.
+// V8/V9 require reserved=0. V10 permits SEARCH_BUDGET_V10 with a nonzero
+// millisecond budget in reserved; without that flag reserved must be zero.
+typedef struct aoem_forward_adjacency_deferred_v8 {
+  uint16_t abi_version;
+  uint16_t flags;
+  uint32_t reserved;
+  uint64_t program_id;
+} aoem_forward_adjacency_deferred_v8;
+
+typedef struct aoem_forward_adjacency_metrics_v7 {
+  uint64_t objective_count;
+  uint64_t dispatch_count;
+  uint64_t expansion_ns;
+  uint64_t input_pack_ns;
+  uint64_t device_execute_ns;
+  uint64_t result_reduce_ns;
+  uint64_t host_callback_ns;
+  uint64_t execution_ns;
+} aoem_forward_adjacency_metrics_v7;
+
+typedef struct aoem_forward_adjacency_metrics_v8 {
+  aoem_forward_adjacency_metrics_v7 v7;
+  uint64_t positive_at_or_below_delta_threshold_count;
+} aoem_forward_adjacency_metrics_v8;
+
+// Ratios are millionths of each opaque caller-provided delta threshold.
+typedef struct aoem_forward_adjacency_metrics_v9 {
+  aoem_forward_adjacency_metrics_v8 v8;
+  uint64_t threshold_ratio_le_250000_count;
+  uint64_t threshold_ratio_250001_to_500000_count;
+  uint64_t threshold_ratio_500001_to_750000_count;
+  uint64_t threshold_ratio_750001_to_1000000_count;
+  uint64_t threshold_ratio_max_ppm;
+} aoem_forward_adjacency_metrics_v9;
+
+typedef void (*aoem_forward_row_callback_v1)(
+  uint64_t submission_id,
+  uint32_t row_index,
+  int32_t status,
+  const aoem_word256_v1* outputs_ptr,
+  uint32_t output_count,
+  void* user_data
+);
+
+typedef void (*aoem_forward_completion_callback_v1)(
+  uint64_t submission_id,
+  uint32_t row_count,
+  uint32_t succeeded,
+  uint32_t failed,
+  void* user_data
+);
+
+typedef void (*aoem_forward_adjacency_row_callback_v1)(
+  uint64_t submission_id,
+  uint64_t row_index,
+  int32_t status,
+  const uint64_t* path_edge_ids_ptr,
+  uint16_t path_length,
+  const aoem_word256_v1* outputs_ptr,
+  uint32_t output_count,
+  void* user_data
+);
+
+typedef void (*aoem_forward_adjacency_completion_callback_v1)(
+  uint64_t submission_id,
+  uint64_t row_count,
+  uint64_t succeeded,
+  uint64_t failed,
+  void* user_data
+);
+
+typedef void (*aoem_forward_adjacency_row_callback_v3)(
+  uint64_t submission_id,
+  uint64_t row_index,
+  uint64_t variant_id,
+  int32_t status,
+  const uint64_t* path_edge_ids_ptr,
+  uint16_t path_length,
+  const aoem_word256_v1* outputs_ptr,
+  uint32_t output_count,
+  void* user_data
+);
+typedef aoem_forward_adjacency_row_callback_v3 aoem_forward_adjacency_row_callback_v4;
+typedef aoem_forward_adjacency_row_callback_v3 aoem_forward_adjacency_row_callback_v5;
+typedef aoem_forward_adjacency_row_callback_v3 aoem_forward_adjacency_row_callback_v6;
+
+// Return 0 after filling the complete V5 request. Its pointed arrays must
+// outlive this callback and remain valid until terminal completion: AOEM copies
+// them after prepare returns. Returning an error terminates this lifecycle.
+typedef int32_t (*aoem_forward_adjacency_prepare_callback_v6)(
+  uint64_t submission_id,
+  aoem_forward_adjacency_request_v5* request_out,
+  void* user_data
+);
+typedef void (*aoem_forward_adjacency_completion_callback_v6)(
+  uint64_t submission_id, uint64_t row_count, uint64_t succeeded, uint64_t failed,
+  int32_t terminal_status, void* user_data
+);
+typedef void (*aoem_forward_adjacency_completion_callback_v7)(
+  uint64_t submission_id, uint64_t row_count, uint64_t succeeded, uint64_t failed,
+  int32_t terminal_status, const aoem_forward_adjacency_metrics_v7* metrics,
+  void* user_data
+);
+typedef void (*aoem_forward_adjacency_completion_callback_v8)(
+  uint64_t submission_id, uint64_t row_count, uint64_t succeeded, uint64_t failed,
+  int32_t terminal_status, const aoem_forward_adjacency_metrics_v8* metrics,
+  void* user_data
+);
+typedef void (*aoem_forward_adjacency_completion_callback_v9)(
+  uint64_t submission_id, uint64_t row_count, uint64_t succeeded, uint64_t failed,
+  int32_t terminal_status, const aoem_forward_adjacency_metrics_v9* metrics,
+  void* user_data
+);
 
 #define AOEM_STEP_HAS_CONTINUATION (1u << 0)
 #define AOEM_STEP_HAS_EMITTED_TASK (1u << 1)
@@ -114,6 +565,10 @@ typedef int32_t (*aoem_semantic_graph_callback_v1)(
 #define AOEM_STEP_HAS_ATOMIC_WRITE_SET (1u << 3)
 #define AOEM_ATOMIC_WRITE_PUT_V1 1u
 #define AOEM_ATOMIC_WRITE_DELETE_V1 2u
+#define AOEM_ATOMIC_WRITE_PUT_BORROWED_V2 3u
+#define AOEM_ATOMIC_WRITE_BORROWED_DESCRIPTOR_SIZE_V2 16u
+#define AOEM_ATOMIC_WRITE_BORROWED_VALUE_CAPACITY_V2 65535u
+#define AOEM_ATOMIC_WRITE_TOTAL_VALUE_CAPACITY_V2 262140u
 #define AOEM_GRAPH_HAS_ADMISSION_WRITE_SET_V3 (1u << 0)
 
 typedef struct aoem_task_descriptor_v2 {
@@ -218,6 +673,13 @@ typedef struct aoem_atomic_write_set_v1 {
   uint64_t sequence;
   aoem_atomic_write_record_v1 writes[4];
 } aoem_atomic_write_set_v1;
+
+typedef void (*aoem_atomic_write_completion_callback_v1)(
+  uint64_t stream_id,
+  uint64_t sequence,
+  int32_t status,
+  void* user_data
+);
 
 typedef struct aoem_task_step_output_v3 {
   uint32_t flags;
@@ -954,8 +1416,10 @@ AOEM_API int32_t aoem_ringct_prove_batch_v1(
 // are Edwards-curve canonical encodings, NOT the legacy Ristretto profile.
 // v2 rejects unknown/duplicate fields at every level. Limits: JSON <=16 MiB,
 // 1..32 transactions, binary tx <=128 KiB, 1..32 input rings, exactly 16 members.
-// Omitted backend defaults to Auto; Cpu/Auto verify on CPU. FullGpu is rejected
-// explicitly, never silently downgraded. No private wallet witness is accepted.
+// Auto (the default) tries CUDA, then hardware Vulkan (discrete preferred),
+// then the reference CPU verifier. FullGpu requires a GPU verifier.
+// When available, verification_device names the adapter that evaluated the batch.
+// Backend failure is returned explicitly. No private wallet witness is accepted.
 // v2 responses set version=2, profile, accepted, proof_verified, status, errors,
 // backend_used, route_id and tx_results. Each accepted item includes verification:
 // {transaction_hash:[32 bytes],domain:[32 bytes],exact_fee:u64,key_images:[[32 bytes]],
@@ -974,12 +1438,101 @@ AOEM_API int32_t aoem_ringct_prove_batch_v1(
 // plus a non-accepted response. Infrastructure failure (including unavailable
 // entropy) or a caught internal panic returns -4/status=Failed, fail-closed.
 // Inspect response.accepted, not only the C return code. Feature-not-built is -5.
+// The v2 operation "InspectSpendLocations" takes expected_domain and an array
+// of transaction_hex strings. The v2 operation "InspectFeeSealedSpendLocations"
+// takes expected_domain and transactions containing transaction_hex,
+// fee_statement and fee_proof_hex. Each fee_statement contains 32-byte arrays
+// spend_binding, transfer_amount, rounded_quote, charged_fee, authorized_cap,
+// service_budget and network_budget. Fee proof bytes use the canonical AOEMFEE1
+// frame and the transaction and proof hex must be lowercase and unprefixed.
+// Inspection returns the requested operation and ordered locations with
+// proof_verified=false. A sealed transaction must carry zero explicit fee and
+// one exact trailing attachment seal. Fee equations, signatures, treasury
+// recipients and input membership require separate validation.
 // Output memory is allocated by AOEM and must be released with aoem_free.
 AOEM_API int32_t aoem_privacy_execute_v1(
   const uint8_t* request_ptr,
   size_t request_len,
   uint8_t** out_response_ptr,
   size_t* out_response_len
+);
+/* Local wallet compute, single AOV2 operation opcode 116 with key
+ * "compute.crypto.classic_wallet_build_transfer_v1". All integers are LE.
+ * Value: "AOWV0001", sequence:u64, id_len:u16, input_count:u8,
+ * payment_count:u8, domain[32], spend_key[32], view_key[32], exact_fee:u64,
+ * id[id_len], then each input: signer_index:u8, private_record_len:u16,
+ * AOEMWO01[private_record_len], and 16 ring members of (output_index:u64,
+ * public_key[32], commitment[32]), then each payment: public_spend_key[32],
+ * public_view_key[32], amount:u64. All private inputs stay in the local process.
+ * Consume via aoem_compute_result_take_v1 on the same context, id and sequence.
+ * Result: "AOWR0001", backend:u32, device_name_len:u16, tx_len:u32,
+ * UTF-8 device_name[device_name_len], signed_tx[tx_len].
+ * "AOWV0002" replaces exact_fee with rate_bps:u16, rounding:u8 (0 floor,
+ * 1 ceil), minimum:u128, maximum:u128, service_share_bps:u16,
+ * split_remainder:u8 (0 service, 1 network), authorized_cap:u64,
+ * transfer_ordinal:u8, service_ordinal:u8, network_ordinal:u8. It takes
+ * three distinct caller payments plus the existing wallet change.
+ * "AOWR0002" adds proof_len:u16 and seven 32-byte fields after tx_len:
+ * spend_binding, transfer_amount, rounded_quote, charged_fee, authorized_cap,
+ * service_budget, network_budget. After the name and tx, proof[proof_len]
+ * carries the signed fee attachment. The caller must erase the input frame.
+ *
+ * Public sealed fee verification uses opcode 117 and key
+ * "compute.crypto.classic_privacy_verify_v1". Value: "AOPV0001",
+ * sequence:u64, id_len:u16, id[id_len], then v2 JSON with profile,
+ * operation "VerifyFeeSealedTransfers", optional backend, fee_policy and
+ * transactions. Each transaction has transaction_hex, context, fee_statement,
+ * and fee_proof_hex. Fee policy has rate_bps, rounding ("Floor" or "Ceil"),
+ * minimum and maximum (canonical decimal strings), service_share_bps, and
+ * split_remainder ("Service" or "Network"). The result is public JSON.
+ * The caller independently authenticates ring context and which outputs
+ * fulfill the payment and fee roles before ledger admission. */
+
+/* Compatibility local wallet ABI. New callers use the compute semantic above.
+ * Builds a classic CLSAG/Bulletproofs+ transaction with an exact fee.
+ * Run in the wallet process. Caller owns and erases all private input buffers.
+ * Ring membership, domain and fee come from the authenticated host context.
+ * private_record is the wallet's encoded AOEMWO01 record for the owned output.
+ * A successful call returns signed public bytes; release once with aoem_free.
+ * backend identifies the selected wallet implementation: 1 CPU, 2 CUDA, 3 Vulkan.
+ * Backend ID alone does not attest which individual stages run on that device.
+ * No network submission. Status: 0 success, -2 invalid input or witness,
+ * -4 execution failed, -5 feature absent, -6 entitlement unavailable.
+ * All arrays must be valid and aligned. Output slots must not overlap any input. */
+typedef struct {
+    uint64_t output_index;
+    uint8_t public_key[32];
+    uint8_t commitment[32];
+} AoemWalletRingMemberV1;
+typedef struct {
+    const uint8_t* private_record;
+    size_t private_record_len;
+    const AoemWalletRingMemberV1* members;
+    size_t member_count;
+    uint32_t signer_index;
+} AoemWalletSpendV1;
+typedef struct {
+    uint8_t public_spend_key[32];
+    uint8_t public_view_key[32];
+    uint64_t amount;
+} AoemWalletPaymentV1;
+typedef struct {
+    uint8_t domain[32];
+    const uint8_t* spend_key; /* 32 canonical scalar bytes */
+    const uint8_t* view_key; /* 32 canonical scalar bytes */
+    const AoemWalletSpendV1* inputs;
+    size_t input_count;
+    const AoemWalletPaymentV1* payments;
+    size_t payment_count;
+    uint64_t exact_fee;
+} AoemClassicWalletRequestV1;
+typedef struct {
+    uint32_t backend;
+    uint8_t device_name[256]; /* NUL-terminated UTF-8, empty for CPU or unavailable name */
+} AoemWalletRouteV1;
+AOEM_API int32_t aoem_classic_wallet_build_transfer_v1(
+    const AoemClassicWalletRequestV1* request, uint8_t** out_transaction,
+    size_t* out_len, AoemWalletRouteV1* out_route
 );
 // KMS/HSM sign baseline ABI (host integration hook).
 // Mode selection:
@@ -1104,6 +1657,26 @@ AOEM_API int32_t aoem_bind_semantic_atomic_writer_v1(
   uint32_t queue_capacity,
   uint32_t max_batch_sets
 );
+// Generic nonblocking submission to the process-bound atomic writer.
+// AOEM invokes completion exactly once for accepted sets and never invokes it
+// when this call returns a synchronous error or AOEM_STATUS_WOULD_BLOCK.
+// ABI V1 remains inline-only. ABI V2 additionally accepts PUT_BORROWED_V2:
+// value_len must be 16; value[0..8] holds the address as uint64 little-endian,
+// and value[8..16] the byte length as uint64 little-endian. The address must be
+// non-null even for an empty PUT. Reserved bytes, unused key bytes and value
+// bytes after the descriptor must be zero. Each borrowed value is at most
+// 65535 bytes; all active values combined are at most 262140 bytes in four slots.
+// The host keeps these ranges readable and immutable until this call returns.
+// AOEM validates all descriptors, then copies the ranges into kernel-owned
+// storage before return; accepted asynchronous writes retain no host pointer.
+// A WOULD_BLOCK retry supplies valid ranges again. Borrowed ABI V2 is accepted
+// only here, never in semantic-graph admission/task/completion write sets.
+AOEM_API int32_t aoem_submit_atomic_write_v1(
+  void* handle,
+  const aoem_atomic_write_set_v1* write_set,
+  aoem_atomic_write_completion_callback_v1 completion,
+  void* user_data
+);
 AOEM_API int32_t aoem_submit_semantic_graph_v3(
   void* handle,
   const aoem_task_descriptor_v2* seeds_ptr,
@@ -1116,6 +1689,143 @@ AOEM_API int32_t aoem_cancel_semantic_graph_v2(
   uint64_t graph_id
 );
 AOEM_API uint64_t aoem_semantic_graph_v2_active_count(void* handle);
+// Production ABI: immutable domain-neutral Word256 forward column programs.
+// digest_out must point to 32 writable bytes. Submission is nonblocking;
+// callbacks may run concurrently and their output pointers are callback-local.
+AOEM_API int32_t aoem_forward_program_register_v1(
+  void* handle,
+  const aoem_forward_program_descriptor_v1* descriptor,
+  uint64_t* program_id_out,
+  uint8_t* digest_out
+);
+// Unregister one immutable program. Already-admitted submissions retain their
+// owners; new submissions using this id fail. Resident device resources are
+// reclaimed after the final admitted owner exits.
+AOEM_API int32_t aoem_forward_program_release_v1(
+  void* handle,
+  uint64_t program_id
+);
+AOEM_API int32_t aoem_forward_program_gpu_register_v2(
+  void* handle,
+  const aoem_forward_program_gpu_descriptor_v2* descriptor,
+  uint64_t* program_id_out,
+  uint8_t* digest_out
+);
+AOEM_API int32_t aoem_forward_program_gpu_register_v3(
+  void* handle,
+  const aoem_forward_program_gpu_descriptor_v3* descriptor,
+  uint64_t* program_id_out,
+  uint8_t* digest_out
+);
+AOEM_API int32_t aoem_forward_program_submit_v1(
+  void* handle,
+  const aoem_forward_submit_v1* submit,
+  aoem_forward_row_callback_v1 row_callback,
+  aoem_forward_completion_callback_v1 completion_callback,
+  void* user_data,
+  uint64_t* submission_id_out
+);
+AOEM_API int32_t aoem_forward_adjacency_register_v1(
+  void* handle,
+  const aoem_forward_adjacency_descriptor_v1* descriptor,
+  uint64_t* adjacency_id_out,
+  uint8_t* digest_out
+);
+AOEM_API int32_t aoem_forward_adjacency_release_v1(
+  void* handle,
+  uint64_t adjacency_id
+);
+// Cooperative cancellation for one admitted forward-adjacency submission.
+// Completion is still invoked exactly once after active bounded lanes exit.
+AOEM_API int32_t aoem_forward_adjacency_cancel_v1(
+  void* handle,
+  uint64_t submission_id
+);
+AOEM_API int32_t aoem_forward_adjacency_submit_v1(
+  void* handle,
+  const aoem_forward_adjacency_request_v1* request,
+  aoem_forward_adjacency_row_callback_v1 row_callback,
+  aoem_forward_adjacency_completion_callback_v1 completion_callback,
+  void* user_data,
+  uint64_t* submission_id_out
+);
+AOEM_API int32_t aoem_forward_adjacency_submit_v2(
+  void* handle,
+  const aoem_forward_adjacency_request_v2* request,
+  aoem_forward_adjacency_row_callback_v1 row_callback,
+  aoem_forward_adjacency_completion_callback_v1 completion_callback,
+  void* user_data,
+  uint64_t* submission_id_out
+);
+// Existing adjacency V3-V10 exports: source/header alignment only, not a new
+// product promotion. Resolve actual binary symbols and capability/build scope.
+// New third-party computation integration still follows aoem_execute_ops_wire_v1.
+//
+// V3-V5 copy request arrays before return. All versions retain the original
+// AoemCtx runtime; accepted submissions keep callbacks/user_data/context live
+// through the final completion callback. Callbacks may start before submit
+// returns and run on AOEM worker threads; synchronize shared data and never
+// unwind or destroy the context from a callback. Path/output/metrics pointers
+// are borrowed for that callback only. Cancellation does not release storage
+// before completion; admitted work/callbacks drain under the existing owner.
+AOEM_API int32_t aoem_forward_adjacency_submit_v3(
+  void* handle, const aoem_forward_adjacency_request_v3* request,
+  aoem_forward_adjacency_row_callback_v3 row_callback,
+  aoem_forward_adjacency_completion_callback_v1 completion_callback,
+  void* user_data, uint64_t* submission_id_out
+);
+AOEM_API int32_t aoem_forward_adjacency_submit_v4(
+  void* handle, const aoem_forward_adjacency_request_v4* request,
+  aoem_forward_adjacency_row_callback_v4 row_callback,
+  aoem_forward_adjacency_completion_callback_v1 completion_callback,
+  void* user_data, uint64_t* submission_id_out
+);
+AOEM_API int32_t aoem_forward_adjacency_submit_v5(
+  void* handle, const aoem_forward_adjacency_request_v5* request,
+  aoem_forward_adjacency_row_callback_v5 row_callback,
+  aoem_forward_adjacency_completion_callback_v1 completion_callback,
+  void* user_data, uint64_t* submission_id_out
+);
+// Deferred versions require all three callbacks. prepare fills a V5 request
+// inside the same submission id. See prepare_callback_v6's array lifetime.
+AOEM_API int32_t aoem_forward_adjacency_submit_v6(
+  void* handle, const aoem_forward_adjacency_deferred_v6* descriptor,
+  aoem_forward_adjacency_prepare_callback_v6 prepare_callback,
+  aoem_forward_adjacency_row_callback_v6 row_callback,
+  aoem_forward_adjacency_completion_callback_v6 completion_callback,
+  void* user_data, uint64_t* submission_id_out
+);
+AOEM_API int32_t aoem_forward_adjacency_submit_v7(
+  void* handle, const aoem_forward_adjacency_deferred_v6* descriptor,
+  aoem_forward_adjacency_prepare_callback_v6 prepare_callback,
+  aoem_forward_adjacency_row_callback_v6 row_callback,
+  aoem_forward_adjacency_completion_callback_v7 completion_callback,
+  void* user_data, uint64_t* submission_id_out
+);
+AOEM_API int32_t aoem_forward_adjacency_submit_v8(
+  void* handle, const aoem_forward_adjacency_deferred_v8* descriptor,
+  aoem_forward_adjacency_prepare_callback_v6 prepare_callback,
+  aoem_forward_adjacency_row_callback_v6 row_callback,
+  aoem_forward_adjacency_completion_callback_v7 completion_callback,
+  void* user_data, uint64_t* submission_id_out
+);
+AOEM_API int32_t aoem_forward_adjacency_submit_v9(
+  void* handle, const aoem_forward_adjacency_deferred_v8* descriptor,
+  aoem_forward_adjacency_prepare_callback_v6 prepare_callback,
+  aoem_forward_adjacency_row_callback_v6 row_callback,
+  aoem_forward_adjacency_completion_callback_v8 completion_callback,
+  void* user_data, uint64_t* submission_id_out
+);
+// V10 budget expiration reports terminal -7 after admitted operations and
+// callbacks drain. Missing rows do not prove exhaustive search or a negative
+// objective. This is cooperative stopping, not hard-real-time preemption.
+AOEM_API int32_t aoem_forward_adjacency_submit_v10(
+  void* handle, const aoem_forward_adjacency_deferred_v8* descriptor,
+  aoem_forward_adjacency_prepare_callback_v6 prepare_callback,
+  aoem_forward_adjacency_row_callback_v6 row_callback,
+  aoem_forward_adjacency_completion_callback_v9 completion_callback,
+  void* user_data, uint64_t* submission_id_out
+);
 // Expert ABI: trusted-host typed operation execution.
 // This is the highest-throughput struct-array fast path for in-process/C/C++/Rust
 // integrations and performance baselines. Prefer aoem_execute_ops_wire_v1 as the
@@ -1149,60 +1859,46 @@ AOEM_API int32_t aoem_execute_ops_wire_v1(
   aoem_exec_v2_result* out_result
 );
 
-// AOAI v2 resident causal-sequence protocol carried only as the value of
-// compute.ai.sgm_infer_v1 in aoem_execute_ops_wire_v1. Training and inference
-// execute through AOEM Vulkan/SPIR-V; no AOEM implementation type crosses this
-// boundary. Existing TrainStep remains update + post-commit evaluation.
-// SetTrainingWorkspace explicitly seals the resident token-row capacity before
-// any training or inference. The default is 1024 and the public maximum is
-// 8192; AOEM never changes it through hardware detection or hidden fallback.
-// TrainUpdate performs BPTT + AdamW without a second metrics forward pass.
-// EvaluateBatch performs metrics-only forward execution without changing the
-// parameter version or optimizer step. Both batch commands use the same body as
-// TrainStep. These are research/training controls and must be recorded in model
-// provenance; they do not create a second released-model inference mode.
-// SetBaseTrainingLearningRateScale seals a finite scale in [1e-6, 1] before any
-// training or inference starts. It applies only to base causal-language AdamW
-// updates; typed, semantic, and cognition-language updates retain their sealed
-// optimizer rate.
-// APFLSEQ14 output-adapter language training freezes the causal core and both
-// distinct vocabulary Banks, updates only the package's existing output-adapter
-// tensor, and exports by replacing only that tensor. Train/evaluate carry
-// expected_parameter_version:u64, expected_optimizer_step:u64, three u32 counts,
-// reserved:u32, input tokens, target tokens, and a byte supervision mask. Export
-// carries both expected versions followed by path_len:u32, reserved:u32, and the
-// UTF-8 destination path. These commands do not add an inference mode.
-#define AOEM_AI_CAUSAL_SEQUENCE_WIRE_VERSION_V2 2u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_OPEN_V2 1u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_TRAIN_STEP_V2 2u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_PREFILL_V2 3u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_DECODE_V2 4u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_RESET_V2 5u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_EXPORT_V2 6u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_CLOSE_V2 7u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_QUERY_INFO_V2 8u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_SET_TRAINING_SCOPE_V2 9u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_POINTER_TRAIN_STEP_V2 10u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_INSPECT_OPERATOR_BANK_V2 11u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_SET_TRAINING_WORKSPACE_V2 12u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_TRAIN_UPDATE_V2 13u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_EVALUATE_BATCH_V2 14u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_EXECUTE_TYPED_PROGRAM_V2 15u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_TRAIN_TYPED_PROGRAM_V2 16u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_EXECUTE_SEMANTIC_PROGRAM_V2 17u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_TRAIN_SEMANTIC_PROGRAM_V2 18u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_TRAIN_COGNITION_LANGUAGE_V2 19u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_EVALUATE_COGNITION_LANGUAGE_V2 20u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_SET_BASE_TRAINING_LEARNING_RATE_SCALE_V2 21u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_CAPTURE_MATRIX_TRAJECTORY_V2 22u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_TRAIN_OUTPUT_ADAPTER_LANGUAGE_V2 23u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_EVALUATE_OUTPUT_ADAPTER_LANGUAGE_V2 24u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_EXPORT_OUTPUT_ADAPTER_LANGUAGE_V2 25u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_TRAIN_LANGUAGE_RESIDUAL_V2 26u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_EVALUATE_LANGUAGE_RESIDUAL_V2 27u
-#define AOEM_AI_CAUSAL_SEQUENCE_COMMAND_EXPORT_LANGUAGE_RESIDUAL_V2 28u
-#define AOEM_AI_CAUSAL_SEQUENCE_DEFAULT_TRAINING_TOKEN_ROWS_V2 1024u
-#define AOEM_AI_CAUSAL_SEQUENCE_MAX_TRAINING_TOKEN_ROWS_V2 8192u
+// Unified semantic ML-DSA verification, carried as exactly one opcode 115
+// operation in aoem_execute_ops_wire_v1. Batch/vector shape belongs to the
+// payload rather than the semantic name. The operation key is the exact UTF-8
+// schema "compute.crypto.mldsa_verify_v1". Its binary value is:
+// - magic: "AOMV0001" (8 bytes)
+// - request_sequence:u64 (nonzero and strictly increasing per AOEM context)
+// - request_id_len:u32 (1..128), item_count:u32 (1..4096)
+// - flags:u32, reserved:u32 (must be 0)
+//   0 = auto, 1 = CPU, 2 = GPU required (other values reject)
+// - request_id UTF-8 bytes (ASCII alphanumeric, '-', '_' and '.' only)
+// - repeated item_count times:
+//   level:u32, pubkey_len:u32, message_len:u32, signature_len:u32,
+//   pubkey bytes, message bytes, signature bytes
+// The complete request is bounded to 32 MiB. Malformed rows reject the whole
+// request; well-formed invalid signatures yield a zero result byte for that row.
+// Full typed results never enter the JSON state surface. A small non-authoritative
+// summary is written to aoem.compute.output/{request_id}/metadata.
+//
+// aoem_compute_result_take_v1 is a domain-neutral bounded binary channel. It
+// consumes the result matching this AOEM context, request_id, and sequence
+// exactly once, and can be reused by other compute semantics.
+// Result wire:
+// - magic: "AOMR0001" (8 bytes)
+// - request_sequence:u64, item_count:u32, valid_count:u32
+// - backend_kind:u32 (1 = CPU production,
+//   4 = raw-input GPU preparation/ExpandA/reconstruction/final predicate),
+//   flags:u32 (1 = byte-per-item)
+// - item_count validity bytes (each 0 or 1)
+// Returned memory must be released with aoem_free.
+// AOEM_MLDSA_VERIFY_BACKEND selects auto, cpu, or gpu-required. A required GPU
+// failure is returned as an error and never silently converted to a CPU result.
+// Parameter-set GPU availability is reported by aoem_capabilities_json().
+AOEM_API int32_t aoem_compute_result_take_v1(
+  void* handle,
+  const uint8_t* request_id_ptr,
+  size_t request_id_len,
+  uint64_t request_sequence,
+  uint8_t** output_ptr,
+  size_t* output_len
+);
 
 // Typed-relation resident training session protocol carried only as the value
 // of compute.ai.sgm_infer_v1 in aoem_execute_ops_wire_v1. All integers and FP32
@@ -1293,1494 +1989,6 @@ AOEM_API int32_t aoem_state_snapshot_v1(
   size_t* out_len
 );
 
-#define AOEM_APFL_MODEL_PACKAGE_VERSION_CAUSAL_SEQUENCE_V1 3u
-#define AOEM_APFL_MODEL_ARCHITECTURE_CAUSAL_SEQUENCE_V1 2u
-#define AOEM_APFL_DTYPE_BF16 1u
-#define AOEM_APFL_DTYPE_Q4_BLOCK64 2u
-#define AOEM_APFL_DTYPE_F32 7u
-#define AOEM_APFL_DTYPE_CAUSAL_SEQUENCE_PROGRAM 8u
-#define AOEM_APFL_CAUSAL_SEQUENCE_PROGRAM_TENSOR_ID 4u
-#define AOEM_APFL_CAUSAL_SEQUENCE_PROGRAM_HEADER_SIZE 256u
-#define AOEM_APFL_CAUSAL_SEQUENCE_PROGRAM_VERSION_V1 1u
-#define AOEM_APFL_CAUSAL_SEQUENCE_PROGRAM_VERSION_V2 2u
-#define AOEM_APFL_CAUSAL_SEQUENCE_PROGRAM_VERSION_V3 3u
-#define AOEM_APFL_CAUSAL_SEQUENCE_PROGRAM_VERSION_V4 4u
-#define AOEM_APFL_CAUSAL_SEQUENCE_PROGRAM_VERSION_V5 5u
-#define AOEM_APFL_CAUSAL_SEQUENCE_PROGRAM_VERSION_V6 6u
-#define AOEM_APFL_CAUSAL_SEQUENCE_PROGRAM_VERSION_V7 7u
-#define AOEM_APFL_CAUSAL_SEQUENCE_PROGRAM_VERSION_V8 8u
-#define AOEM_APFL_CAUSAL_SEQUENCE_REQUIRED_FLAGS_V1 0x1fu
-#define AOEM_APFL_CAUSAL_SEQUENCE_REQUIRED_FLAGS_V2 0x3fu
-#define AOEM_APFL_CAUSAL_SEQUENCE_REQUIRED_FLAGS_V3 0x3fu
-#define AOEM_APFL_CAUSAL_SEQUENCE_REQUIRED_FLAGS_V4 0x7fu
-#define AOEM_APFL_CAUSAL_SEQUENCE_REQUIRED_FLAGS_V5 0xffu
-#define AOEM_APFL_CAUSAL_SEQUENCE_REQUIRED_FLAGS_V6 0x1ffu
-#define AOEM_APFL_CAUSAL_SEQUENCE_REQUIRED_FLAGS_V7 0x3ffu
-#define AOEM_APFL_CAUSAL_SEQUENCE_REQUIRED_FLAGS_V8 0x7ffu
-#define AOEM_APFL_CAUSAL_SEQUENCE_VOCABULARY_MEMORY_NONE 0u
-#define AOEM_APFL_CAUSAL_SEQUENCE_VOCABULARY_MEMORY_CAUSAL_UNIQUE_TOKEN_GATE_V1 1u
-#define AOEM_APFL_CAUSAL_SEQUENCE_VOCABULARY_MEMORY_CONTENT_ADDRESSED_TOKEN_POINTER_V1 2u
-#define AOEM_APFL_CAUSAL_SEQUENCE_MEMORY_CONTINUOUS_RELATIONAL_MEMORY_V1 3u
-#define AOEM_APFL_CAUSAL_SEQUENCE_MEMORY_CONTENT_INDUCED_RECURRENT_OPERATOR_BANK_V1 4u
-#define AOEM_APFL_CAUSAL_SEQUENCE_MEMORY_ROLE_SLOT_RECURRENT_OPERATOR_BANK_V1 5u
-#define AOEM_APFL_CAUSAL_SEQUENCE_MEMORY_CONTENT_UNIT_ROLE_OPERATOR_BANK_V1 6u
-#define AOEM_APFL_CAUSAL_SEQUENCE_MEMORY_EXCHANGEABLE_CONTENT_SET_OPERATOR_BANK_V1 7u
-#define AOEM_APFL_CAUSAL_SEQUENCE_CONTINUOUS_RELATIONAL_MEMORY_ADDRESS_WIDTH_V1 64u
-#define AOEM_APFL_CAUSAL_SEQUENCE_CONTINUOUS_RELATIONAL_MEMORY_VALUE_WIDTH_V1 128u
-#define AOEM_APFL_CAUSAL_SEQUENCE_CONTINUOUS_RELATIONAL_MEMORY_COMPOSITION_STEPS_V1 2u
-#define AOEM_APFL_CAUSAL_SEQUENCE_CONTINUOUS_RELATIONAL_MEMORY_TENSOR_BASE_ID_V1 13u
-#define AOEM_APFL_CAUSAL_SEQUENCE_OPERATOR_BANK_ADDRESS_WIDTH_V1 64u
-#define AOEM_APFL_CAUSAL_SEQUENCE_OPERATOR_BANK_COMPOSITION_STEPS_V1 4u
-#define AOEM_APFL_CAUSAL_SEQUENCE_OPERATOR_BANK_EQUATION_V1 1u
-#define AOEM_APFL_CAUSAL_SEQUENCE_OPERATOR_BANK_TENSOR_BASE_ID_V1 13u
-#define AOEM_APFL_CAUSAL_SEQUENCE_ROLE_SLOT_OPERATOR_BANK_SLOT_COUNT_V1 8u
-#define AOEM_APFL_CAUSAL_SEQUENCE_ROLE_SLOT_OPERATOR_BANK_EQUATION_V1 1u
-#define AOEM_APFL_CAUSAL_SEQUENCE_ROLE_SLOT_OPERATOR_BANK_SLOT_WEIGHT_TENSOR_ID_V1 26u
-#define AOEM_APFL_CAUSAL_SEQUENCE_ROLE_SLOT_OPERATOR_BANK_SLOT_BIAS_TENSOR_ID_V1 27u
-#define AOEM_APFL_CAUSAL_SEQUENCE_CONTENT_UNIT_ROLE_OPERATOR_BANK_CONTENT_WIDTH_V1 192u
-#define AOEM_APFL_CAUSAL_SEQUENCE_CONTENT_UNIT_ROLE_OPERATOR_BANK_SLOT_COUNT_V1 8u
-#define AOEM_APFL_CAUSAL_SEQUENCE_CONTENT_UNIT_ROLE_OPERATOR_BANK_EQUATION_V1 1u
-#define AOEM_APFL_CAUSAL_SEQUENCE_CONTENT_UNIT_ROLE_OPERATOR_BANK_RETAIN_STATE_TENSOR_ID_V1 26u
-#define AOEM_APFL_CAUSAL_SEQUENCE_CONTENT_UNIT_ROLE_OPERATOR_BANK_RETAIN_UNIT_TENSOR_ID_V1 27u
-#define AOEM_APFL_CAUSAL_SEQUENCE_CONTENT_UNIT_ROLE_OPERATOR_BANK_RETAIN_BIAS_TENSOR_ID_V1 28u
-#define AOEM_APFL_CAUSAL_SEQUENCE_CONTENT_UNIT_ROLE_OPERATOR_BANK_WRITE_UNIT_TENSOR_ID_V1 29u
-#define AOEM_APFL_CAUSAL_SEQUENCE_CONTENT_UNIT_ROLE_OPERATOR_BANK_ROLE_WEIGHT_TENSOR_ID_V1 30u
-#define AOEM_APFL_CAUSAL_SEQUENCE_CONTENT_UNIT_ROLE_OPERATOR_BANK_ROLE_BIAS_TENSOR_ID_V1 31u
-#define AOEM_APFL_CAUSAL_SEQUENCE_EXCHANGEABLE_CONTENT_SET_CONTENT_WIDTH_V1 192u
-#define AOEM_APFL_CAUSAL_SEQUENCE_EXCHANGEABLE_CONTENT_SET_CONTENT_SLOT_COUNT_V1 8u
-#define AOEM_APFL_CAUSAL_SEQUENCE_EXCHANGEABLE_CONTENT_SET_ROLE_SLOT_COUNT_V1 8u
-#define AOEM_APFL_CAUSAL_SEQUENCE_EXCHANGEABLE_CONTENT_SET_EQUATION_V1 1u
-#define AOEM_APFL_CAUSAL_SEQUENCE_EXCHANGEABLE_CONTENT_SET_ASSIGNMENT_WEIGHT_TENSOR_ID_V1 32u
-#define AOEM_APFL_CAUSAL_SEQUENCE_EXCHANGEABLE_CONTENT_SET_ASSIGNMENT_BIAS_TENSOR_ID_V1 33u
-#define AOEM_APFL_CAUSAL_SEQUENCE_PARAMETER_LAYOUT_VERSION_V1 1u
-#define AOEM_APFL_CAUSAL_SEQUENCE_LAYER_TENSOR_STRIDE_V1 16u
-#define AOEM_AI_CAUSAL_SEQUENCE_PROGRAM_INFO_VERSION_V1 1u
-#define AOEM_AI_CAUSAL_SEQUENCE_PACKAGE_INFO_VERSION_V1 1u
-#define AOEM_AI_CAUSAL_SEQUENCE_PROGRAM_INFO_VERSION_V2 2u
-#define AOEM_AI_CAUSAL_SEQUENCE_PACKAGE_INFO_VERSION_V2 2u
-#define AOEM_AI_CAUSAL_SEQUENCE_PROGRAM_INFO_VERSION_V3 3u
-#define AOEM_AI_CAUSAL_SEQUENCE_PACKAGE_INFO_VERSION_V3 3u
-#define AOEM_AI_CAUSAL_SEQUENCE_PROGRAM_INFO_VERSION_V4 4u
-#define AOEM_AI_CAUSAL_SEQUENCE_PACKAGE_INFO_VERSION_V4 4u
-#define AOEM_AI_CAUSAL_SEQUENCE_PROGRAM_INFO_VERSION_V5 5u
-#define AOEM_AI_CAUSAL_SEQUENCE_PACKAGE_INFO_VERSION_V5 5u
-#define AOEM_AI_CAUSAL_SEQUENCE_PROGRAM_INFO_VERSION_V6 6u
-#define AOEM_AI_CAUSAL_SEQUENCE_PACKAGE_INFO_VERSION_V6 6u
-#define AOEM_AI_CAUSAL_SEQUENCE_PROGRAM_INFO_VERSION_V7 7u
-#define AOEM_AI_CAUSAL_SEQUENCE_PACKAGE_INFO_VERSION_V7 7u
-#define AOEM_AI_CAUSAL_SEQUENCE_PROGRAM_INFO_VERSION_V8 8u
-#define AOEM_AI_CAUSAL_SEQUENCE_PACKAGE_INFO_VERSION_V8 8u
-
-// Validate the canonical APFLSEQ1 program tensor before opening a future
-// resident sequence-training or inference session. V1 has one model semantic:
-// causal multi-head attention, pre-RMSNorm, RoPE, SwiGLU, and resident KV cache.
-// The program is metadata inside the final APFL package; model parameters remain
-// independent package tensors. Callers initialize struct_size and version.
-typedef struct aoem_ai_causal_sequence_program_info_v1 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint64_t flags;
-  uint32_t layer_count;
-  uint32_t model_width;
-  uint32_t attention_heads;
-  uint32_t key_value_heads;
-  uint32_t head_dim;
-  uint32_t ffn_width;
-  uint32_t vocabulary_width;
-  uint32_t max_sequence_length;
-  float rms_norm_epsilon;
-  float rope_theta;
-  float attention_scale;
-  float final_logit_softcap;
-  uint64_t parameter_count;
-  uint64_t initialization_seed;
-  uint32_t vocabulary_bank_tensor_id;
-  uint32_t input_adapter_tensor_id;
-  uint32_t final_norm_tensor_id;
-  uint32_t output_adapter_tensor_id;
-  uint32_t layer_tensor_id_base;
-  uint32_t layer_tensor_id_stride;
-  uint32_t parameter_tensor_count;
-  uint32_t reserved0;
-  uint8_t tokenizer_digest[32];
-  uint8_t vocabulary_bank_digest[32];
-  uint8_t contract_digest[32];
-} aoem_ai_causal_sequence_program_info_v1;
-
-// Package-level result after validating APFLSEQ1, the fixed Q4 vocabulary Bank,
-// all parameter tensor records and payload digests, tokenizer identity, model
-// header identity, and one uniform F32-training or BF16-product storage mode.
-typedef struct aoem_ai_causal_sequence_package_info_v1 {
-  uint32_t struct_size;
-  uint32_t version;
-  aoem_ai_causal_sequence_program_info_v1 program;
-  uint32_t package_version;
-  uint32_t architecture;
-  uint32_t parameter_storage_dtype;
-  uint32_t package_tensor_count;
-  uint32_t vocabulary_size;
-  uint32_t reserved0;
-  uint8_t model_root[32];
-} aoem_ai_causal_sequence_package_info_v1;
-
-AOEM_API const char* aoem_ai_causal_sequence_last_error_v1(void);
-AOEM_API int32_t aoem_ai_causal_sequence_program_validate_v1(
-  const uint8_t* program_ptr,
-  size_t program_len,
-  aoem_ai_causal_sequence_program_info_v1* out_info
-);
-AOEM_API int32_t aoem_ai_causal_sequence_package_validate_v1(
-  const uint8_t* package_path_utf8_ptr,
-  size_t package_path_utf8_len,
-  aoem_ai_causal_sequence_package_info_v1* out_info
-);
-
-// V2 reports the exact APFLSEQ program sub-contract and the learned causal
-// vocabulary-Memory parameter bindings. The V1 validation ABI intentionally
-// rejects contracts it cannot fully describe.
-typedef struct aoem_ai_causal_sequence_program_info_v2 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint64_t flags;
-  uint32_t layer_count;
-  uint32_t model_width;
-  uint32_t attention_heads;
-  uint32_t key_value_heads;
-  uint32_t head_dim;
-  uint32_t ffn_width;
-  uint32_t vocabulary_width;
-  uint32_t max_sequence_length;
-  float rms_norm_epsilon;
-  float rope_theta;
-  float attention_scale;
-  float final_logit_softcap;
-  uint64_t parameter_count;
-  uint64_t initialization_seed;
-  uint32_t vocabulary_bank_tensor_id;
-  uint32_t input_adapter_tensor_id;
-  uint32_t final_norm_tensor_id;
-  uint32_t output_adapter_tensor_id;
-  uint32_t layer_tensor_id_base;
-  uint32_t layer_tensor_id_stride;
-  uint32_t parameter_tensor_count;
-  uint32_t reserved0;
-  uint8_t tokenizer_digest[32];
-  uint8_t vocabulary_bank_digest[32];
-  uint8_t contract_digest[32];
-  uint32_t program_contract_version;
-  uint32_t vocabulary_memory_kind;
-  uint32_t vocabulary_memory_gate_weight_tensor_id;
-  uint32_t vocabulary_memory_gate_bias_tensor_id;
-} aoem_ai_causal_sequence_program_info_v2;
-
-typedef struct aoem_ai_causal_sequence_package_info_v2 {
-  uint32_t struct_size;
-  uint32_t version;
-  aoem_ai_causal_sequence_program_info_v2 program;
-  uint32_t package_version;
-  uint32_t architecture;
-  uint32_t parameter_storage_dtype;
-  uint32_t package_tensor_count;
-  uint32_t vocabulary_size;
-  uint32_t reserved0;
-  uint8_t model_root[32];
-} aoem_ai_causal_sequence_package_info_v2;
-
-AOEM_API int32_t aoem_ai_causal_sequence_program_validate_v2(
-  const uint8_t* program_ptr,
-  size_t program_len,
-  aoem_ai_causal_sequence_program_info_v2* out_info
-);
-AOEM_API int32_t aoem_ai_causal_sequence_package_validate_v2(
-  const uint8_t* package_path_utf8_ptr,
-  size_t package_path_utf8_len,
-  aoem_ai_causal_sequence_package_info_v2* out_info
-);
-
-// V3 adds the complete learned content-addressed token-pointer Memory contract.
-// Query and Key are projected from APFL semantic states, relative-position bias
-// selects a causal history position, and the selected historical token identity
-// is scattered into the vocabulary logits. V1/V2 validation ABIs reject V3
-// because they cannot fully describe these model parameters.
-typedef struct aoem_ai_causal_sequence_program_info_v3 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint64_t flags;
-  uint32_t layer_count;
-  uint32_t model_width;
-  uint32_t attention_heads;
-  uint32_t key_value_heads;
-  uint32_t head_dim;
-  uint32_t ffn_width;
-  uint32_t vocabulary_width;
-  uint32_t max_sequence_length;
-  float rms_norm_epsilon;
-  float rope_theta;
-  float attention_scale;
-  float final_logit_softcap;
-  uint64_t parameter_count;
-  uint64_t initialization_seed;
-  uint32_t vocabulary_bank_tensor_id;
-  uint32_t input_adapter_tensor_id;
-  uint32_t final_norm_tensor_id;
-  uint32_t output_adapter_tensor_id;
-  uint32_t layer_tensor_id_base;
-  uint32_t layer_tensor_id_stride;
-  uint32_t parameter_tensor_count;
-  uint32_t reserved0;
-  uint8_t tokenizer_digest[32];
-  uint8_t vocabulary_bank_digest[32];
-  uint8_t contract_digest[32];
-  uint32_t program_contract_version;
-  uint32_t vocabulary_memory_kind;
-  uint32_t vocabulary_memory_gate_weight_tensor_id;
-  uint32_t vocabulary_memory_gate_bias_tensor_id;
-  uint32_t vocabulary_memory_query_weight_tensor_id;
-  uint32_t vocabulary_memory_key_weight_tensor_id;
-  uint32_t vocabulary_memory_relative_position_bias_tensor_id;
-  uint32_t vocabulary_memory_address_width;
-} aoem_ai_causal_sequence_program_info_v3;
-
-typedef struct aoem_ai_causal_sequence_package_info_v3 {
-  uint32_t struct_size;
-  uint32_t version;
-  aoem_ai_causal_sequence_program_info_v3 program;
-  uint32_t package_version;
-  uint32_t architecture;
-  uint32_t parameter_storage_dtype;
-  uint32_t package_tensor_count;
-  uint32_t vocabulary_size;
-  uint32_t reserved0;
-  uint8_t model_root[32];
-} aoem_ai_causal_sequence_package_info_v3;
-
-AOEM_API int32_t aoem_ai_causal_sequence_program_validate_v3(
-  const uint8_t* program_ptr,
-  size_t program_len,
-  aoem_ai_causal_sequence_program_info_v3* out_info
-);
-AOEM_API int32_t aoem_ai_causal_sequence_package_validate_v3(
-  const uint8_t* package_path_utf8_ptr,
-  size_t package_path_utf8_len,
-  aoem_ai_causal_sequence_package_info_v3* out_info
-);
-
-// V4 is the fixed APFLSEQ4 continuous relational Memory contract. The package
-// seals a 64-wide address projection, a learned 128-wide continuous Value, one
-// shared relation projection, exactly two resident causal composition reads,
-// and a gated residual back into the language state. Tensor ids are derived
-// from the program's byte-140 base in the fixed order reported below. V3 and
-// older validators reject this contract rather than silently treating it as a
-// token-pointer Memory.
-typedef struct aoem_ai_causal_sequence_program_info_v4 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint64_t flags;
-  uint32_t layer_count;
-  uint32_t model_width;
-  uint32_t attention_heads;
-  uint32_t key_value_heads;
-  uint32_t head_dim;
-  uint32_t ffn_width;
-  uint32_t vocabulary_width;
-  uint32_t max_sequence_length;
-  float rms_norm_epsilon;
-  float rope_theta;
-  float attention_scale;
-  float final_logit_softcap;
-  uint64_t parameter_count;
-  uint64_t initialization_seed;
-  uint32_t vocabulary_bank_tensor_id;
-  uint32_t input_adapter_tensor_id;
-  uint32_t final_norm_tensor_id;
-  uint32_t output_adapter_tensor_id;
-  uint32_t layer_tensor_id_base;
-  uint32_t layer_tensor_id_stride;
-  uint32_t parameter_tensor_count;
-  uint32_t reserved0;
-  uint8_t tokenizer_digest[32];
-  uint8_t vocabulary_bank_digest[32];
-  uint8_t contract_digest[32];
-  uint32_t program_contract_version;
-  uint32_t memory_kind;
-  uint32_t continuous_memory_tensor_id_base;
-  uint32_t continuous_memory_query_weight_tensor_id;
-  uint32_t continuous_memory_key_weight_tensor_id;
-  uint32_t continuous_memory_value_weight_tensor_id;
-  uint32_t continuous_memory_relation_weight_tensor_id;
-  uint32_t continuous_memory_output_weight_tensor_id;
-  uint32_t continuous_memory_relative_position_bias_tensor_id;
-  uint32_t continuous_memory_gate_state_weight_tensor_id;
-  uint32_t continuous_memory_gate_value_weight_tensor_id;
-  uint32_t continuous_memory_gate_bias_tensor_id;
-  uint32_t continuous_memory_address_width;
-  uint32_t continuous_memory_value_width;
-  uint32_t continuous_memory_composition_steps;
-  uint32_t reserved1;
-} aoem_ai_causal_sequence_program_info_v4;
-
-typedef struct aoem_ai_causal_sequence_package_info_v4 {
-  uint32_t struct_size;
-  uint32_t version;
-  aoem_ai_causal_sequence_program_info_v4 program;
-  uint32_t package_version;
-  uint32_t architecture;
-  uint32_t parameter_storage_dtype;
-  uint32_t package_tensor_count;
-  uint32_t vocabulary_size;
-  uint32_t reserved0;
-  uint8_t model_root[32];
-} aoem_ai_causal_sequence_package_info_v4;
-
-AOEM_API int32_t aoem_ai_causal_sequence_program_validate_v4(
-  const uint8_t* program_ptr,
-  size_t program_len,
-  aoem_ai_causal_sequence_program_info_v4* out_info
-);
-AOEM_API int32_t aoem_ai_causal_sequence_package_validate_v4(
-  const uint8_t* package_path_utf8_ptr,
-  size_t package_path_utf8_len,
-  aoem_ai_causal_sequence_package_info_v4* out_info
-);
-
-// V5 seals a strict-causal content-induced recurrent OperatorBank. Earlier
-// states write learned Key/Value outer products into a resident 64x64 Bank;
-// the current Query applies the same learned update exactly four times before
-// a gated residual returns to the canonical vocabulary surface. V4 and older
-// validators reject this contract rather than substituting an older Memory
-// equation.
-typedef struct aoem_ai_causal_sequence_program_info_v5 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint64_t flags;
-  uint32_t layer_count;
-  uint32_t model_width;
-  uint32_t attention_heads;
-  uint32_t key_value_heads;
-  uint32_t head_dim;
-  uint32_t ffn_width;
-  uint32_t vocabulary_width;
-  uint32_t max_sequence_length;
-  float rms_norm_epsilon;
-  float rope_theta;
-  float attention_scale;
-  float final_logit_softcap;
-  uint64_t parameter_count;
-  uint64_t initialization_seed;
-  uint32_t vocabulary_bank_tensor_id;
-  uint32_t input_adapter_tensor_id;
-  uint32_t final_norm_tensor_id;
-  uint32_t output_adapter_tensor_id;
-  uint32_t layer_tensor_id_base;
-  uint32_t layer_tensor_id_stride;
-  uint32_t parameter_tensor_count;
-  uint32_t reserved0;
-  uint8_t tokenizer_digest[32];
-  uint8_t vocabulary_bank_digest[32];
-  uint8_t contract_digest[32];
-  uint32_t program_contract_version;
-  uint32_t operator_bank_kind;
-  uint32_t operator_bank_tensor_id_base;
-  uint32_t operator_bank_query_weight_tensor_id;
-  uint32_t operator_bank_key_weight_tensor_id;
-  uint32_t operator_bank_value_weight_tensor_id;
-  uint32_t operator_bank_output_weight_tensor_id;
-  uint32_t operator_bank_write_gate_state_weight_tensor_id;
-  uint32_t operator_bank_write_gate_bias_tensor_id;
-  uint32_t operator_bank_compose_query_weight_tensor_id;
-  uint32_t operator_bank_compose_value_weight_tensor_id;
-  uint32_t operator_bank_compose_state_weight_tensor_id;
-  uint32_t operator_bank_compose_bias_tensor_id;
-  uint32_t operator_bank_output_gate_state_weight_tensor_id;
-  uint32_t operator_bank_output_gate_value_weight_tensor_id;
-  uint32_t operator_bank_output_gate_bias_tensor_id;
-  uint32_t operator_bank_address_width;
-  uint32_t operator_bank_composition_steps;
-  uint32_t operator_bank_equation;
-  uint32_t reserved1;
-} aoem_ai_causal_sequence_program_info_v5;
-
-typedef struct aoem_ai_causal_sequence_package_info_v5 {
-  uint32_t struct_size;
-  uint32_t version;
-  aoem_ai_causal_sequence_program_info_v5 program;
-  uint32_t package_version;
-  uint32_t architecture;
-  uint32_t parameter_storage_dtype;
-  uint32_t package_tensor_count;
-  uint32_t vocabulary_size;
-  uint32_t reserved0;
-  uint8_t model_root[32];
-} aoem_ai_causal_sequence_package_info_v5;
-
-AOEM_API int32_t aoem_ai_causal_sequence_program_validate_v5(
-  const uint8_t* program_ptr,
-  size_t program_len,
-  aoem_ai_causal_sequence_program_info_v5* out_info
-);
-AOEM_API int32_t aoem_ai_causal_sequence_package_validate_v5(
-  const uint8_t* package_path_utf8_ptr,
-  size_t package_path_utf8_len,
-  aoem_ai_causal_sequence_package_info_v5* out_info
-);
-
-// V6 preserves the V5 recurrent OperatorBank and splits its strict-causal
-// prefix Bank into eight anonymous competitive role slots. Slot assignment is
-// learned from content; no slot has a handwritten language or task identity.
-// V5 and older validators reject this contract rather than collapsing the
-// learned role dimension into a single Bank.
-typedef struct aoem_ai_causal_sequence_program_info_v6 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint64_t flags;
-  uint32_t layer_count;
-  uint32_t model_width;
-  uint32_t attention_heads;
-  uint32_t key_value_heads;
-  uint32_t head_dim;
-  uint32_t ffn_width;
-  uint32_t vocabulary_width;
-  uint32_t max_sequence_length;
-  float rms_norm_epsilon;
-  float rope_theta;
-  float attention_scale;
-  float final_logit_softcap;
-  uint64_t parameter_count;
-  uint64_t initialization_seed;
-  uint32_t vocabulary_bank_tensor_id;
-  uint32_t input_adapter_tensor_id;
-  uint32_t final_norm_tensor_id;
-  uint32_t output_adapter_tensor_id;
-  uint32_t layer_tensor_id_base;
-  uint32_t layer_tensor_id_stride;
-  uint32_t parameter_tensor_count;
-  uint32_t reserved0;
-  uint8_t tokenizer_digest[32];
-  uint8_t vocabulary_bank_digest[32];
-  uint8_t contract_digest[32];
-  uint32_t program_contract_version;
-  uint32_t operator_bank_kind;
-  uint32_t operator_bank_tensor_id_base;
-  uint32_t operator_bank_query_weight_tensor_id;
-  uint32_t operator_bank_key_weight_tensor_id;
-  uint32_t operator_bank_value_weight_tensor_id;
-  uint32_t operator_bank_output_weight_tensor_id;
-  uint32_t operator_bank_write_gate_state_weight_tensor_id;
-  uint32_t operator_bank_write_gate_bias_tensor_id;
-  uint32_t operator_bank_compose_query_weight_tensor_id;
-  uint32_t operator_bank_compose_value_weight_tensor_id;
-  uint32_t operator_bank_compose_state_weight_tensor_id;
-  uint32_t operator_bank_compose_bias_tensor_id;
-  uint32_t operator_bank_output_gate_state_weight_tensor_id;
-  uint32_t operator_bank_output_gate_value_weight_tensor_id;
-  uint32_t operator_bank_output_gate_bias_tensor_id;
-  uint32_t operator_bank_slot_weight_tensor_id;
-  uint32_t operator_bank_slot_bias_tensor_id;
-  uint32_t operator_bank_address_width;
-  uint32_t operator_bank_slot_count;
-  uint32_t operator_bank_composition_steps;
-  uint32_t operator_bank_equation;
-  uint32_t reserved1;
-} aoem_ai_causal_sequence_program_info_v6;
-
-typedef struct aoem_ai_causal_sequence_package_info_v6 {
-  uint32_t struct_size;
-  uint32_t version;
-  aoem_ai_causal_sequence_program_info_v6 program;
-  uint32_t package_version;
-  uint32_t architecture;
-  uint32_t parameter_storage_dtype;
-  uint32_t package_tensor_count;
-  uint32_t vocabulary_size;
-  uint32_t reserved0;
-  uint8_t model_root[32];
-} aoem_ai_causal_sequence_package_info_v6;
-
-AOEM_API int32_t aoem_ai_causal_sequence_program_validate_v6(
-  const uint8_t* program_ptr,
-  size_t program_len,
-  aoem_ai_causal_sequence_program_info_v6* out_info
-);
-AOEM_API int32_t aoem_ai_causal_sequence_package_validate_v6(
-  const uint8_t* package_path_utf8_ptr,
-  size_t package_path_utf8_len,
-  aoem_ai_causal_sequence_package_info_v6* out_info
-);
-
-// V7 replaces V6's per-token direct role selection with three persistent,
-// strictly causal content units (query/key/value). A learned retain gate carries
-// each content unit across tokens; normalized content jointly controls Bank
-// writes and eight anonymous role slots. No role has a host-authored identity.
-// V6 and older validators reject this contract.
-typedef struct aoem_ai_causal_sequence_program_info_v7 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint64_t flags;
-  uint32_t layer_count;
-  uint32_t model_width;
-  uint32_t attention_heads;
-  uint32_t key_value_heads;
-  uint32_t head_dim;
-  uint32_t ffn_width;
-  uint32_t vocabulary_width;
-  uint32_t max_sequence_length;
-  float rms_norm_epsilon;
-  float rope_theta;
-  float attention_scale;
-  float final_logit_softcap;
-  uint64_t parameter_count;
-  uint64_t initialization_seed;
-  uint32_t vocabulary_bank_tensor_id;
-  uint32_t input_adapter_tensor_id;
-  uint32_t final_norm_tensor_id;
-  uint32_t output_adapter_tensor_id;
-  uint32_t layer_tensor_id_base;
-  uint32_t layer_tensor_id_stride;
-  uint32_t parameter_tensor_count;
-  uint32_t reserved0;
-  uint8_t tokenizer_digest[32];
-  uint8_t vocabulary_bank_digest[32];
-  uint8_t contract_digest[32];
-  uint32_t program_contract_version;
-  uint32_t operator_bank_kind;
-  uint32_t operator_bank_tensor_id_base;
-  uint32_t operator_bank_query_weight_tensor_id;
-  uint32_t operator_bank_key_weight_tensor_id;
-  uint32_t operator_bank_value_weight_tensor_id;
-  uint32_t operator_bank_output_weight_tensor_id;
-  uint32_t operator_bank_write_gate_state_weight_tensor_id;
-  uint32_t operator_bank_write_gate_bias_tensor_id;
-  uint32_t operator_bank_compose_query_weight_tensor_id;
-  uint32_t operator_bank_compose_value_weight_tensor_id;
-  uint32_t operator_bank_compose_state_weight_tensor_id;
-  uint32_t operator_bank_compose_bias_tensor_id;
-  uint32_t operator_bank_output_gate_state_weight_tensor_id;
-  uint32_t operator_bank_output_gate_value_weight_tensor_id;
-  uint32_t operator_bank_output_gate_bias_tensor_id;
-  uint32_t operator_bank_content_retain_state_weight_tensor_id;
-  uint32_t operator_bank_content_retain_unit_weight_tensor_id;
-  uint32_t operator_bank_content_retain_bias_tensor_id;
-  uint32_t operator_bank_content_write_unit_weight_tensor_id;
-  uint32_t operator_bank_content_role_weight_tensor_id;
-  uint32_t operator_bank_content_role_bias_tensor_id;
-  uint32_t operator_bank_address_width;
-  uint32_t operator_bank_content_width;
-  uint32_t operator_bank_slot_count;
-  uint32_t operator_bank_composition_steps;
-  uint32_t operator_bank_equation;
-  uint32_t reserved1;
-} aoem_ai_causal_sequence_program_info_v7;
-
-typedef struct aoem_ai_causal_sequence_package_info_v7 {
-  uint32_t struct_size;
-  uint32_t version;
-  aoem_ai_causal_sequence_program_info_v7 program;
-  uint32_t package_version;
-  uint32_t architecture;
-  uint32_t parameter_storage_dtype;
-  uint32_t package_tensor_count;
-  uint32_t vocabulary_size;
-  uint32_t reserved0;
-  uint8_t model_root[32];
-} aoem_ai_causal_sequence_package_info_v7;
-
-AOEM_API int32_t aoem_ai_causal_sequence_program_validate_v7(
-  const uint8_t* program_ptr,
-  size_t program_len,
-  aoem_ai_causal_sequence_program_info_v7* out_info
-);
-AOEM_API int32_t aoem_ai_causal_sequence_package_validate_v7(
-  const uint8_t* package_path_utf8_ptr,
-  size_t package_path_utf8_len,
-  aoem_ai_causal_sequence_package_info_v7* out_info
-);
-
-// V8 replaces V7's single recurrent content unit with eight anonymous,
-// exchangeable content slots. Learned assignment and strict-causal content
-// addressing select which persistent slot is updated and read. V7 and older
-// validators reject this contract rather than collapsing the set to one unit.
-typedef struct aoem_ai_causal_sequence_program_info_v8 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint64_t flags;
-  uint32_t layer_count;
-  uint32_t model_width;
-  uint32_t attention_heads;
-  uint32_t key_value_heads;
-  uint32_t head_dim;
-  uint32_t ffn_width;
-  uint32_t vocabulary_width;
-  uint32_t max_sequence_length;
-  float rms_norm_epsilon;
-  float rope_theta;
-  float attention_scale;
-  float final_logit_softcap;
-  uint64_t parameter_count;
-  uint64_t initialization_seed;
-  uint32_t vocabulary_bank_tensor_id;
-  uint32_t input_adapter_tensor_id;
-  uint32_t final_norm_tensor_id;
-  uint32_t output_adapter_tensor_id;
-  uint32_t layer_tensor_id_base;
-  uint32_t layer_tensor_id_stride;
-  uint32_t parameter_tensor_count;
-  uint32_t reserved0;
-  uint8_t tokenizer_digest[32];
-  uint8_t vocabulary_bank_digest[32];
-  uint8_t contract_digest[32];
-  uint32_t program_contract_version;
-  uint32_t operator_bank_kind;
-  uint32_t operator_bank_tensor_id_base;
-  uint32_t operator_bank_query_weight_tensor_id;
-  uint32_t operator_bank_key_weight_tensor_id;
-  uint32_t operator_bank_value_weight_tensor_id;
-  uint32_t operator_bank_output_weight_tensor_id;
-  uint32_t operator_bank_write_gate_state_weight_tensor_id;
-  uint32_t operator_bank_write_gate_bias_tensor_id;
-  uint32_t operator_bank_compose_query_weight_tensor_id;
-  uint32_t operator_bank_compose_value_weight_tensor_id;
-  uint32_t operator_bank_compose_state_weight_tensor_id;
-  uint32_t operator_bank_compose_bias_tensor_id;
-  uint32_t operator_bank_output_gate_state_weight_tensor_id;
-  uint32_t operator_bank_output_gate_value_weight_tensor_id;
-  uint32_t operator_bank_output_gate_bias_tensor_id;
-  uint32_t operator_bank_content_retain_state_weight_tensor_id;
-  uint32_t operator_bank_content_retain_unit_weight_tensor_id;
-  uint32_t operator_bank_content_retain_bias_tensor_id;
-  uint32_t operator_bank_content_write_unit_weight_tensor_id;
-  uint32_t operator_bank_content_role_weight_tensor_id;
-  uint32_t operator_bank_content_role_bias_tensor_id;
-  uint32_t operator_bank_content_assignment_weight_tensor_id;
-  uint32_t operator_bank_content_assignment_bias_tensor_id;
-  uint32_t operator_bank_address_width;
-  uint32_t operator_bank_content_width;
-  uint32_t operator_bank_content_slot_count;
-  uint32_t operator_bank_slot_count;
-  uint32_t operator_bank_composition_steps;
-  uint32_t operator_bank_equation;
-  uint32_t reserved1;
-} aoem_ai_causal_sequence_program_info_v8;
-
-typedef struct aoem_ai_causal_sequence_package_info_v8 {
-  uint32_t struct_size;
-  uint32_t version;
-  aoem_ai_causal_sequence_program_info_v8 program;
-  uint32_t package_version;
-  uint32_t architecture;
-  uint32_t parameter_storage_dtype;
-  uint32_t package_tensor_count;
-  uint32_t vocabulary_size;
-  uint32_t reserved0;
-  uint8_t model_root[32];
-} aoem_ai_causal_sequence_package_info_v8;
-
-AOEM_API int32_t aoem_ai_causal_sequence_program_validate_v8(
-  const uint8_t* program_ptr,
-  size_t program_len,
-  aoem_ai_causal_sequence_program_info_v8* out_info
-);
-AOEM_API int32_t aoem_ai_causal_sequence_package_validate_v8(
-  const uint8_t* package_path_utf8_ptr,
-  size_t package_path_utf8_len,
-  aoem_ai_causal_sequence_package_info_v8* out_info
-);
-
-// V9 preserves V8's parameter and slot contracts while replacing per-slot
-// post-write RMS normalization with amplitude-preserving convex content
-// updates. The sealed program equation distinguishes V8 and V9 semantics.
-typedef aoem_ai_causal_sequence_program_info_v8
-  aoem_ai_causal_sequence_program_info_v9;
-typedef aoem_ai_causal_sequence_package_info_v8
-  aoem_ai_causal_sequence_package_info_v9;
-
-AOEM_API int32_t aoem_ai_causal_sequence_program_validate_v9(
-  const uint8_t* program_ptr,
-  size_t program_len,
-  aoem_ai_causal_sequence_program_info_v9* out_info
-);
-AOEM_API int32_t aoem_ai_causal_sequence_package_validate_v9(
-  const uint8_t* package_path_utf8_ptr,
-  size_t package_path_utf8_len,
-  aoem_ai_causal_sequence_package_info_v9* out_info
-);
-
-#define AOEM_AI_SGM_HIERARCHICAL_TRAINING_RUNTIME_IDENTITY_VERSION_V1 1u
-#define AOEM_AI_SGM_HIERARCHICAL_TRAINING_RUNTIME_BACKEND_VULKAN 1u
-
-// Read the exact Vulkan physical-device and driver identity owned by an active
-// hierarchical training session. Callers initialize struct_size and version.
-// This is provenance only: it does not dispatch work or change session state.
-typedef struct aoem_ai_sgm_hierarchical_training_runtime_identity_v1 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint32_t backend_kind;
-  uint32_t flags;
-  uint32_t api_version;
-  uint32_t driver_version;
-  uint32_t vendor_id;
-  uint32_t device_id;
-  uint32_t device_type;
-  uint32_t queue_family_index;
-  uint32_t reserved0;
-  uint32_t reserved1;
-  uint8_t device_uuid[16];
-  uint8_t driver_uuid[16];
-  uint8_t pipeline_cache_uuid[16];
-} aoem_ai_sgm_hierarchical_training_runtime_identity_v1;
-
-AOEM_API int32_t aoem_ai_sgm_hierarchical_train_get_runtime_identity_v1(
-  uint64_t session_id,
-  aoem_ai_sgm_hierarchical_training_runtime_identity_v1* out_identity
-);
-
-#define AOEM_AI_SGM_MODEL_SESSION_RUNTIME_IDENTITY_VERSION_V1 1u
-#define AOEM_AI_SGM_MODEL_SESSION_RUNTIME_BACKEND_VULKAN 1u
-
-// Read the exact Vulkan physical-device and driver identity owned by an active
-// resident APFL model session opened through compute.ai.sgm_infer_v1. Callers
-// initialize struct_size and version. This query is provenance-only.
-typedef struct aoem_ai_sgm_model_session_runtime_identity_v1 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint32_t backend_kind;
-  uint32_t flags;
-  uint32_t api_version;
-  uint32_t driver_version;
-  uint32_t vendor_id;
-  uint32_t device_id;
-  uint32_t device_type;
-  uint32_t queue_family_index;
-  uint32_t reserved0;
-  uint32_t reserved1;
-  uint8_t device_uuid[16];
-  uint8_t driver_uuid[16];
-  uint8_t pipeline_cache_uuid[16];
-} aoem_ai_sgm_model_session_runtime_identity_v1;
-
-AOEM_API int32_t aoem_ai_sgm_model_session_get_runtime_identity_v1(
-  uint64_t session_id,
-  aoem_ai_sgm_model_session_runtime_identity_v1* out_identity
-);
-// Observe newly generated token IDs during the existing synchronous wire call.
-// Token memory is borrowed only for the callback. Return 0 to continue, nonzero
-// to abort generation. Events are provisional, not conversation/Memory commits.
-// Callback and user_data must remain valid until unregistered (callback=NULL),
-// or session close. Do not call AOEM or unwind across C from the callback.
-// Calls for one session must be serialized, including registration/unregister.
-// Generation with an observer must run on the registering thread.
-// Returns 0 on success, -3 for unsupported/inactive session, -4 if already set.
-typedef int32_t (*aoem_model_token_observer_v1)(
-  const uint32_t* tokens, size_t token_count, void* user_data);
-AOEM_API int32_t aoem_ai_sgm_model_session_set_token_observer_v1(
-  uint64_t session_id, aoem_model_token_observer_v1 callback, void* user_data);
-// AI SGM training ABI: hard-token forward with a differentiable sparse top-k
-// surrogate backward path. The session must already own a Q4 vocabulary and
-// this policy must be selected before the first optimizer step.
-AOEM_API int32_t aoem_ai_sgm_hierarchical_train_set_straight_through_token_feedback_v1(
-  uint64_t session_id,
-  uint32_t top_k,
-  float temperature
-);
-
-#define AOEM_AI_SGM_OPTIMIZER_UPDATE_SCOPE_CONFIG_VERSION_V1 1u
-#define AOEM_AI_SGM_OPTIMIZER_UPDATE_SCOPE_CONFIG_FLAGS_V1 0u
-// These family IDs are also the exact values returned in the family field of
-// aoem_ai_sgm_group_common_descent_metrics_v1/v2/v3.
-#define AOEM_AI_SGM_PARAMETER_FAMILY_COARSE_INPUT_V1 0u
-#define AOEM_AI_SGM_PARAMETER_FAMILY_COARSE_RECURRENT_V1 1u
-#define AOEM_AI_SGM_PARAMETER_FAMILY_GENERATOR_INPUT_V1 2u
-#define AOEM_AI_SGM_PARAMETER_FAMILY_GENERATOR_RECURRENT_V1 3u
-#define AOEM_AI_SGM_PARAMETER_FAMILY_SEMANTIC_READOUT_V1 4u
-#define AOEM_AI_SGM_PARAMETER_FAMILY_ROUTER_CONTROL_V1 5u
-#define AOEM_AI_SGM_PARAMETER_FAMILY_STAGE_MIX_V1 6u
-#define AOEM_AI_SGM_PARAMETER_FAMILY_MEMORY_GATE_V1 7u
-#define AOEM_AI_SGM_PARAMETER_FAMILY_MEMORY_OUTPUT_V1 8u
-#define AOEM_AI_SGM_PARAMETER_FAMILY_LANGUAGE_SEMANTIC_V1 9u
-#define AOEM_AI_SGM_PARAMETER_FAMILY_LANGUAGE_LEXICAL_V1 10u
-#define AOEM_AI_SGM_PARAMETER_FAMILY_LANGUAGE_CONTROL_V1 11u
-#define AOEM_AI_SGM_PARAMETER_FAMILY_CONDITIONAL_TRANSITION_V1 12u
-#define AOEM_AI_SGM_PARAMETER_FAMILY_BIT_V1(family) \
-  (UINT64_C(1) << (family))
-#define AOEM_AI_SGM_OPTIMIZER_UPDATE_SCOPE_STAGE_FAMILY_MASK_V1 \
-  UINT64_C(0x11ff)
-#define AOEM_AI_SGM_OPTIMIZER_UPDATE_SCOPE_LANGUAGE_MANIFOLD_FAMILY_MASK_V1 \
-  UINT64_C(0x0e00)
-
-// Permanent per-parameter-family optimizer update scope. A set family bit is
-// update-enabled; a clear family bit is frozen. stage_family_update_masks must
-// contain exactly one mask for every configured computation stage and may use
-// only AOEM_AI_SGM_OPTIMIZER_UPDATE_SCOPE_STAGE_FAMILY_MASK_V1 bits. The
-// language-manifold mask uses the same global family-bit positions and may use
-// only AOEM_AI_SGM_OPTIMIZER_UPDATE_SCOPE_LANGUAGE_MANIFOLD_FAMILY_MASK_V1.
-// Zero is a valid mask and freezes every family in that scope.
-typedef struct aoem_ai_sgm_optimizer_update_scope_config_v1 {
-  uint32_t struct_size;
-  uint32_t version;
-  // Must equal AOEM_AI_SGM_OPTIMIZER_UPDATE_SCOPE_CONFIG_FLAGS_V1.
-  uint32_t flags;
-  uint32_t reserved0;
-  const uint64_t* stage_family_update_masks;
-  size_t stage_family_update_mask_count;
-  uint64_t language_manifold_family_update_mask;
-  uint64_t reserved1;
-} aoem_ai_sgm_optimizer_update_scope_config_v1;
-
-// Configure only while the session is at optimizer step zero, before any
-// optimizer attempt or accumulated training microbatch. Without this call all
-// existing and subsequently attached families are update-enabled, preserving
-// prior behavior. Configuration may be replaced while these preconditions
-// still hold; the masks become immutable once optimization starts.
-//
-// A frozen family receives no ordinary AdamW parameter or moment write and no
-// decoupled weight decay. The same physical no-write contract applies to
-// optimizer-aware group-common-descent and exact-forward transactions:
-// parameters and AdamW first/second moments remain bitwise unchanged. Training
-// may still compute gradients and pre-optimizer common-descent metrics for a
-// frozen family, and global optimizer attempt/step scheduling still advances
-// when the containing transaction otherwise commits.
-AOEM_API int32_t aoem_ai_sgm_hierarchical_train_set_optimizer_update_scope_v1(
-  uint64_t session_id,
-  const aoem_ai_sgm_optimizer_update_scope_config_v1* config
-);
-
-#define AOEM_AI_SGM_PAIRED_SEQUENCE_PREFERENCE_CONFIG_VERSION_V1 1u
-#define AOEM_AI_SGM_PAIRED_SEQUENCE_PREFERENCE_STATS_VERSION_V1 1u
-
-// Versioned, domain-neutral paired hard-trajectory sequence preference objective.
-// Lanes are adjacent pairs: lane 2p is chosen and lane 2p+1 is rejected.
-// A pair contributes only when both lanes have at least one vocabulary-supervised token.
-// The optimized objective is:
-//   chosen_ce_scale * mean_pair(mean_token_ce_chosen)
-//   + loss_scale * mean_pair(softplus(-beta * (chosen-rejected))).
-// Disabled is canonical only when beta, loss_scale, and chosen_ce_scale are all zero.
-typedef struct aoem_ai_sgm_paired_sequence_preference_config_v1 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint32_t enabled;
-  uint32_t flags;
-  float beta;
-  float loss_scale;
-  float chosen_ce_scale;
-  uint32_t reserved0;
-} aoem_ai_sgm_paired_sequence_preference_config_v1;
-
-typedef struct aoem_ai_sgm_paired_sequence_preference_stats_v1 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint64_t optimizer_step;
-  uint64_t pair_count;
-  uint64_t reserved0;
-  double mean_margin;
-  double mean_loss;
-  double mean_chosen_score;
-  double mean_rejected_score;
-} aoem_ai_sgm_paired_sequence_preference_stats_v1;
-
-// Configure after Q4 vocabulary attachment and before the first optimizer step.
-// The batch size must be even and is capped at 256 by the hierarchical trainer;
-// one 256-lane reduction workgroup therefore covers all adjacent pairs.
-// When enabled, beta and loss_scale must be positive, chosen_ce_scale must be
-// finite and nonnegative, and flags and all reserved fields must be zero.
-AOEM_API int32_t aoem_ai_sgm_hierarchical_train_set_paired_sequence_preference_v1(
-  uint64_t session_id,
-  const aoem_ai_sgm_paired_sequence_preference_config_v1* config
-);
-
-// Query callers initialize struct_size and version before calling.
-AOEM_API int32_t aoem_ai_sgm_hierarchical_train_get_paired_sequence_preference_config_v1(
-  uint64_t session_id,
-  aoem_ai_sgm_paired_sequence_preference_config_v1* out_config
-);
-
-// Statistics are means over valid pairs from the most recent paired training sequence.
-// Validation calls with update_weights=false do not replace the last training statistics.
-// mean_loss is the configured weighted total objective, evaluated per pair before averaging.
-AOEM_API int32_t aoem_ai_sgm_hierarchical_train_get_paired_sequence_preference_stats_v1(
-  uint64_t session_id,
-  aoem_ai_sgm_paired_sequence_preference_stats_v1* out_stats
-);
-
-// Score the configured adjacent chosen/rejected lane pairs without BPTT,
-// optimizer updates, parameter changes, or sequence-carry changes. The
-// paired training mode must have been enabled through the setter above. The
-// response-only vocabulary mask may have different valid lengths per lane.
-// Results are returned directly and do not replace the most recent paired
-// training statistics queried above. Callers initialize out_stats struct_size
-// and version before calling.
-AOEM_API int32_t aoem_ai_sgm_hierarchical_evaluate_paired_sequence_preference_v1(
-  uint64_t session_id,
-  const float* input,
-  size_t input_len,
-  const float* target,
-  size_t target_len,
-  const uint32_t* target_token_ids,
-  size_t target_token_ids_len,
-  const uint32_t* state_supervision_mask,
-  size_t state_supervision_mask_len,
-  const uint32_t* vocabulary_supervision_mask,
-  size_t vocabulary_supervision_mask_len,
-  aoem_ai_sgm_paired_sequence_preference_stats_v1* out_stats
-);
-
-// Score adjacent chosen/rejected lane pairs with the supplied objective
-// equation without enabling or changing the session's paired training mode.
-// This evaluation-only entry is valid at any optimizer boundary, including
-// after completed optimizer steps. It does not run BPTT, update parameters,
-// change sequence carry, or replace paired training statistics. config must be
-// canonically enabled; callers initialize out_stats struct_size and version.
-AOEM_API int32_t aoem_ai_sgm_hierarchical_evaluate_paired_sequence_preference_with_config_v1(
-  uint64_t session_id,
-  const aoem_ai_sgm_paired_sequence_preference_config_v1* config,
-  const float* input,
-  size_t input_len,
-  const float* target,
-  size_t target_len,
-  const uint32_t* target_token_ids,
-  size_t target_token_ids_len,
-  const uint32_t* state_supervision_mask,
-  size_t state_supervision_mask_len,
-  const uint32_t* vocabulary_supervision_mask,
-  size_t vocabulary_supervision_mask_len,
-  aoem_ai_sgm_paired_sequence_preference_stats_v1* out_stats
-);
-
-#define AOEM_AI_SGM_OBJECTIVE_ROLE_BATCH_VERSION_V1 1u
-#define AOEM_AI_SGM_OBJECTIVE_ROLE_TRANSACTION_CONFIG_VERSION_V1 1u
-#define AOEM_AI_SGM_OBJECTIVE_ROLE_TRANSACTION_RESULT_VERSION_V1 1u
-#define AOEM_AI_SGM_GROUP_COMMON_DESCENT_CONFIG_VERSION_V1 1u
-#define AOEM_AI_SGM_GROUP_COMMON_DESCENT_RESULT_VERSION_V1 1u
-#define AOEM_AI_SGM_GROUP_COMMON_DESCENT_RESULT_VERSION_V2 2u
-#define AOEM_AI_SGM_GROUP_COMMON_DESCENT_GROUP_RESULT_VERSION_V1 1u
-#define AOEM_AI_SGM_GROUP_OBJECTIVE_VERSION_V2 2u
-#define AOEM_AI_SGM_GROUP_COMMON_DESCENT_GROUP_RESULT_VERSION_V2 2u
-#define AOEM_AI_SGM_GROUP_OBJECTIVE_STANDARD_STATE_SEQUENCE_V2 1u
-#define AOEM_AI_SGM_GROUP_OBJECTIVE_PAIRED_SEQUENCE_PREFERENCE_V2 2u
-#define AOEM_AI_SGM_EXACT_FORWARD_PROTECTION_CONFIG_VERSION_V1 1u
-#define AOEM_AI_SGM_EXACT_FORWARD_PROTECTION_CANDIDATE_ACCEPTED_V2 (1ull << 0)
-#define AOEM_AI_SGM_EXACT_FORWARD_PROTECTION_ROLLBACK_APPLIED_V2 (1ull << 1)
-#define AOEM_AI_SGM_EXACT_FORWARD_PROTECTION_CANDIDATE_OPTIMIZER_BLOCKS_APPLIED_FOR_EXACT_REPLAY_V2 (1ull << 2)
-#define AOEM_AI_SGM_EXACT_FORWARD_PROTECTION_TRANSACTION_COMMITTED_V2 (1ull << 3)
-#define AOEM_AI_SGM_EXACT_FORWARD_PROTECTION_FLAGS_V2 \
-  (AOEM_AI_SGM_EXACT_FORWARD_PROTECTION_CANDIDATE_ACCEPTED_V2 | \
-   AOEM_AI_SGM_EXACT_FORWARD_PROTECTION_ROLLBACK_APPLIED_V2 | \
-   AOEM_AI_SGM_EXACT_FORWARD_PROTECTION_CANDIDATE_OPTIMIZER_BLOCKS_APPLIED_FOR_EXACT_REPLAY_V2 | \
-   AOEM_AI_SGM_EXACT_FORWARD_PROTECTION_TRANSACTION_COMMITTED_V2)
-#define AOEM_AI_SGM_GROUP_COMMON_DESCENT_METRICS_VERSION_V1 1u
-#define AOEM_AI_SGM_GROUP_COMMON_DESCENT_METRICS_VERSION_V2 2u
-#define AOEM_AI_SGM_GROUP_COMMON_DESCENT_METRICS_VERSION_V3 3u
-#define AOEM_AI_SGM_GROUP_COMMON_DESCENT_OPTIMIZER_ACTUAL_F32_PARAMETER_DISPLACEMENT_V3 (1ull << 0)
-#define AOEM_AI_SGM_GROUP_COMMON_DESCENT_OPTIMIZER_GLOBAL_STEP_CONDITIONAL_COMMIT_V3 (1ull << 1)
-#define AOEM_AI_SGM_GROUP_COMMON_DESCENT_OPTIMIZER_TWO_PHASE_GPU_TRANSACTION_V3 (1ull << 2)
-#define AOEM_AI_SGM_GROUP_COMMON_DESCENT_OPTIMIZER_UPDATE_DISABLED_V3 (1ull << 3)
-#define AOEM_AI_SGM_GROUP_COMMON_DESCENT_OPTIMIZER_FLAGS_V3 \
-  (AOEM_AI_SGM_GROUP_COMMON_DESCENT_OPTIMIZER_ACTUAL_F32_PARAMETER_DISPLACEMENT_V3 | \
-   AOEM_AI_SGM_GROUP_COMMON_DESCENT_OPTIMIZER_GLOBAL_STEP_CONDITIONAL_COMMIT_V3 | \
-   AOEM_AI_SGM_GROUP_COMMON_DESCENT_OPTIMIZER_TWO_PHASE_GPU_TRANSACTION_V3)
-#define AOEM_AI_SGM_GROUP_COMMON_DESCENT_OPTIMIZER_KNOWN_FLAGS_V3 \
-  (AOEM_AI_SGM_GROUP_COMMON_DESCENT_OPTIMIZER_FLAGS_V3 | \
-   AOEM_AI_SGM_GROUP_COMMON_DESCENT_OPTIMIZER_UPDATE_DISABLED_V3)
-#define AOEM_AI_SGM_GROUP_COMMON_DESCENT_MAX_AUXILIARY_GROUPS_V1 8u
-
-// One token-major objective-role microbatch. lane_count may be smaller than the
-// sealed trainer batch size; AOEM pads the remaining physical lanes with zero
-// input, target, masks, and continuation. Every pointer length is compact:
-// state arrays are sequence_length * lane_count * hidden_size, token masks and
-// ids are sequence_length * lane_count, and continuation is lane_count.
-// flags must be zero. A lane contributes only through nonzero supervision masks.
-typedef struct aoem_ai_sgm_objective_role_batch_v1 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint32_t lane_count;
-  uint32_t flags;
-  const float* input;
-  size_t input_len;
-  const float* target;
-  size_t target_len;
-  const uint32_t* target_token_ids;
-  size_t target_token_ids_len;
-  // Mandatory compact teacher-forcing/feedback selection mask. AOEM preserves
-  // it exactly for ordinary truth-history forward/backward semantics.
-  const uint32_t* feedback_mask;
-  size_t feedback_mask_len;
-  const uint32_t* state_supervision_mask;
-  size_t state_supervision_mask_len;
-  const uint32_t* vocabulary_supervision_mask;
-  size_t vocabulary_supervision_mask_len;
-  // Mandatory compact endpoint mask. Its loss uses the trainer's sealed
-  // prompt-endpoint geometry scale; zero entries do not select an endpoint.
-  const uint32_t* prompt_endpoint_mask;
-  size_t prompt_endpoint_mask_len;
-  const uint32_t* continuation_mask;
-  size_t continuation_mask_len;
-} aoem_ai_sgm_objective_role_batch_v1;
-
-// Typed v2 auxiliary group descriptor. kind must be one of the
-// AOEM_AI_SGM_GROUP_OBJECTIVE_*_V2 constants and flags must be zero.
-typedef struct aoem_ai_sgm_group_objective_v2 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint32_t kind;
-  uint32_t flags;
-  aoem_ai_sgm_objective_role_batch_v1 batch;
-} aoem_ai_sgm_group_objective_v2;
-
-typedef struct aoem_ai_sgm_objective_role_transaction_config_v1 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint32_t flags;
-  uint32_t reserved0;
-  float maximum_auxiliary_norm_ratio;
-  float paired_preference_beta;
-  float paired_preference_loss_scale;
-  float paired_preference_chosen_ce_scale;
-  uint64_t reserved2;
-} aoem_ai_sgm_objective_role_transaction_config_v1;
-
-typedef struct aoem_ai_sgm_objective_role_transaction_result_v1 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint64_t optimizer_step;
-  uint64_t primary_microbatch_count;
-  // Sum of compact lane_count over all primary microbatches.
-  uint64_t primary_lane_count;
-  uint64_t primary_supervised_token_count;
-  uint64_t primary_prompt_endpoint_count;
-  uint64_t auxiliary_lane_count;
-  uint64_t auxiliary_valid_pair_count;
-  double primary_vocabulary_cross_entropy;
-  double primary_target_token_top1_accuracy;
-  double primary_top1_context_transition_rate;
-  double primary_target_token_mean_rank;
-  double primary_target_token_top8_accuracy;
-  double primary_target_token_top32_accuracy;
-  double primary_target_token_top128_accuracy;
-  double primary_target_token_mean_margin;
-  double auxiliary_mean_margin;
-  double auxiliary_mean_loss;
-  double auxiliary_mean_chosen_score;
-  double auxiliary_mean_rejected_score;
-} aoem_ai_sgm_objective_role_transaction_result_v1;
-
-// Versioned atomic primary/auxiliary objective transaction.
-//
-// primary_batch_count must equal the session's sealed
-// gradient_accumulation_steps. AOEM executes every primary descriptor exactly
-// once, retaining its feedback, prompt-endpoint, continuation, and carry
-// semantics without updating weights. Primary next-token CE and state/endpoint
-// objectives are normalized over their corresponding supervised counts across
-// the complete primary descriptor array.
-//
-// The single auxiliary descriptor uses the configured paired sequence
-// preference objective. Adjacent lanes are chosen/rejected; a pair is valid
-// only when both lanes contain a vocabulary-supervised token. The existing
-// paired_preference_beta, paired_preference_loss_scale, and
-// paired_preference_chosen_ce_scale are sealed by this transaction config, and
-// the pair gradient is normalized by the valid-pair count. For a 32-lane trainer,
-// six real pairs occupy lanes 0..11 once; lanes 12..31 use zero supervision
-// masks. AOEM never repeats valid pairs to fill physical lanes. The auxiliary
-// state_supervision_mask and prompt_endpoint_mask must be entirely zero: this
-// descriptor is a pure paired-preference objective and cannot inject state,
-// endpoint, or temporal losses into the auxiliary parameter gradient.
-//
-// AOEM writes primary and auxiliary parameter gradients separately, applies
-// the existing 4096-element block projection and norm cap, and submits exactly
-// one AdamW update. Primary and auxiliary carry state remain isolated. Parameter
-// state, optimizer moments, carry state, preference stats, and the output
-// result are committed only after the complete transaction succeeds. A failure
-// before Vulkan submission leaves the session reusable. If Vulkan reports an
-// indeterminate failure after submission, AOEM fail-stops the affected runtime:
-// no later dispatch, readback, export, or retry is permitted through that
-// runtime, and the caller must destroy the session and restore its last durable
-// model checkpoint. Partially submitted state is therefore never observable as
-// a valid transaction result.
-// All flags and reserved fields must be zero. Callers initialize out_result's
-// struct_size and version before calling.
-AOEM_API int32_t aoem_ai_sgm_hierarchical_train_objective_role_transaction_v1(
-  uint64_t session_id,
-  const aoem_ai_sgm_objective_role_transaction_config_v1* config,
-  const aoem_ai_sgm_objective_role_batch_v1* primary_batches,
-  size_t primary_batch_count,
-  const aoem_ai_sgm_objective_role_batch_v1* auxiliary_batch,
-  aoem_ai_sgm_objective_role_transaction_result_v1* out_result
-);
-
-// Versioned atomic objective-role transaction with an optional auxiliary role.
-//
-// Primary descriptor, normalization, carry, optimizer, and failure semantics
-// are identical to v1. auxiliary_batch_count must be 0 or 1. For 0, callers
-// pass auxiliary_batches=NULL; AOEM performs no auxiliary BPTT or parameter
-// gradient merge and reports zero auxiliary lanes, pairs, and statistics. For
-// 1, the descriptor and paired-preference semantics are identical to v1.
-// Every successful call submits exactly one AdamW update. The v1 config and
-// result wire structures are deliberately reused; the v2 symbol makes optional
-// auxiliary support fail-fast discoverable without changing v1 behavior.
-AOEM_API int32_t aoem_ai_sgm_hierarchical_train_objective_role_transaction_v2(
-  uint64_t session_id,
-  const aoem_ai_sgm_objective_role_transaction_config_v1* config,
-  const aoem_ai_sgm_objective_role_batch_v1* primary_batches,
-  size_t primary_batch_count,
-  const aoem_ai_sgm_objective_role_batch_v1* auxiliary_batches,
-  size_t auxiliary_batch_count,
-  aoem_ai_sgm_objective_role_transaction_result_v1* out_result
-);
-
-// Canonical training-group common-descent transaction.
-//
-// Each auxiliary descriptor is one independent training group and must contain
-// only paired-preference supervision. Groups are evaluated from the same
-// pre-update parameter state, keep separate full-BPTT parameter gradients, and
-// never consume held-out material. AOEM combines the primary gradient and all
-// nonzero group gradients with the fixed normalized minimum-norm convex-hull
-// solver, and certifies every 4096-element block against every participating
-// pre-optimizer gradient with a normalized cosine lower tolerance of -1e-5.
-// It then submits exactly one optimizer update. Conflicting blocks shrink
-// toward zero; uncertified or non-finite blocks are zeroed.
-//
-// This contract certifies the merged gradient before AdamW. It does not claim
-// that optimizer moments, diagonal preconditioning, or weight decay preserve
-// the same per-group first-order geometry. Product promotion remains a caller
-// decision based on physically isolated held-out evaluation.
-//
-// auxiliary_group_count must be in 1..=8. Group descriptors are ordered by a
-// caller-stable canonical group order; every continuation mask must be zero, so
-// no group can inherit or commit another group's carry state. All descriptors,
-// config fields, and output capacities are validated before GPU dispatch.
-typedef struct aoem_ai_sgm_group_common_descent_config_v1 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint32_t flags;
-  uint32_t reserved0;
-  float paired_preference_beta;
-  float paired_preference_loss_scale;
-  float paired_preference_chosen_ce_scale;
-  uint32_t reserved1;
-} aoem_ai_sgm_group_common_descent_config_v1;
-
-typedef struct aoem_ai_sgm_exact_forward_protection_config_v1 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint32_t flags;
-  uint32_t reserved0;
-  double maximum_state_rmse_relative_increase;
-  double maximum_state_cosine_decrease;
-} aoem_ai_sgm_exact_forward_protection_config_v1;
-
-typedef struct aoem_ai_sgm_group_common_descent_result_v1 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint64_t optimizer_step;
-  uint64_t primary_microbatch_count;
-  uint64_t primary_lane_count;
-  uint64_t primary_supervised_token_count;
-  uint64_t primary_prompt_endpoint_count;
-  uint64_t auxiliary_group_count;
-  uint64_t auxiliary_lane_count;
-  uint64_t auxiliary_valid_pair_count;
-  double primary_vocabulary_cross_entropy;
-  double primary_target_token_top1_accuracy;
-  double primary_top1_context_transition_rate;
-  double primary_target_token_mean_rank;
-  double primary_target_token_top8_accuracy;
-  double primary_target_token_top32_accuracy;
-  double primary_target_token_top128_accuracy;
-  double primary_target_token_mean_margin;
-} aoem_ai_sgm_group_common_descent_result_v1;
-
-// The complete aggregate field prefix after struct_size/version is identical
-// to result_v1. optimizer_step is the candidate optimizer step and equals
-// candidate_optimizer_step. protection_flags uses only the
-// AOEM_AI_SGM_EXACT_FORWARD_PROTECTION_*_V2 bits.
-typedef struct aoem_ai_sgm_group_common_descent_result_v2 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint64_t optimizer_step;
-  uint64_t primary_microbatch_count;
-  uint64_t primary_lane_count;
-  uint64_t primary_supervised_token_count;
-  uint64_t primary_prompt_endpoint_count;
-  uint64_t auxiliary_group_count;
-  uint64_t auxiliary_lane_count;
-  uint64_t auxiliary_valid_pair_count;
-  double primary_vocabulary_cross_entropy;
-  double primary_target_token_top1_accuracy;
-  double primary_top1_context_transition_rate;
-  double primary_target_token_mean_rank;
-  double primary_target_token_top8_accuracy;
-  double primary_target_token_top32_accuracy;
-  double primary_target_token_top128_accuracy;
-  double primary_target_token_mean_margin;
-  uint64_t optimizer_attempt_step;
-  uint64_t committed_optimizer_step;
-  uint64_t candidate_optimizer_step;
-  uint64_t protection_flags;
-  uint64_t standard_state_group_count;
-  uint64_t state_supervised_token_count;
-  double baseline_root_mean_square_error;
-  double candidate_root_mean_square_error;
-  double baseline_mean_cosine_similarity;
-  double candidate_mean_cosine_similarity;
-  double maximum_group_rmse_relative_increase;
-  double maximum_group_cosine_decrease;
-} aoem_ai_sgm_group_common_descent_result_v2;
-
-typedef struct aoem_ai_sgm_group_common_descent_group_result_v1 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint32_t group_index;
-  uint32_t flags;
-  uint64_t lane_count;
-  uint64_t valid_pair_count;
-  double mean_margin;
-  double mean_loss;
-  double mean_chosen_score;
-  double mean_rejected_score;
-} aoem_ai_sgm_group_common_descent_group_result_v1;
-
-typedef struct aoem_ai_sgm_group_common_descent_group_result_v2 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint32_t group_index;
-  uint32_t kind;
-  uint32_t flags;
-  uint32_t reserved0;
-  uint64_t lane_count;
-  uint64_t state_supervised_token_count;
-  uint64_t vocabulary_supervised_token_count;
-  uint64_t prompt_endpoint_count;
-  uint64_t valid_pair_count;
-  double mean_margin;
-  double mean_loss;
-  double mean_chosen_score;
-  double mean_rejected_score;
-} aoem_ai_sgm_group_common_descent_group_result_v2;
-
-typedef struct aoem_ai_sgm_group_common_descent_metrics_v1 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint64_t optimizer_step;
-  uint32_t stage;
-  uint32_t family;
-  uint64_t block_count;
-  uint64_t nonzero_block_count;
-  uint64_t certified_block_count;
-  uint64_t stalled_block_count;
-  uint64_t nonfinite_block_count;
-  double primary_gradient_l2_sum;
-  double group_gradient_l2_sum;
-  double final_gradient_l2_sum;
-  double minimum_final_group_cosine;
-  double mean_final_group_cosine;
-  double mean_frank_wolfe_gap;
-  double mean_solver_iterations;
-} aoem_ai_sgm_group_common_descent_metrics_v1;
-
-typedef struct aoem_ai_sgm_group_common_descent_metrics_v2 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint64_t optimizer_step;
-  uint32_t stage;
-  uint32_t family;
-  uint64_t block_count;
-  uint64_t nonzero_block_count;
-  uint64_t certified_block_count;
-  uint64_t stalled_block_count;
-  uint64_t nonfinite_block_count;
-  double primary_gradient_l2_sum;
-  double group_gradient_l2_sum;
-  double final_gradient_l2_sum;
-  double minimum_final_group_cosine;
-  double mean_final_group_cosine;
-  double mean_frank_wolfe_gap;
-  double mean_solver_iterations;
-  uint32_t auxiliary_group_count;
-  uint32_t reserved0;
-  double group_gradient_l2_sums[AOEM_AI_SGM_GROUP_COMMON_DESCENT_MAX_AUXILIARY_GROUPS_V1];
-} aoem_ai_sgm_group_common_descent_metrics_v2;
-
-typedef struct aoem_ai_sgm_group_common_descent_metrics_v3 {
-  uint32_t struct_size;
-  uint32_t version;
-  uint64_t optimizer_step;
-  uint32_t stage;
-  uint32_t family;
-  uint64_t block_count;
-  uint64_t nonzero_block_count;
-  uint64_t certified_block_count;
-  uint64_t stalled_block_count;
-  uint64_t nonfinite_block_count;
-  double primary_gradient_l2_sum;
-  double group_gradient_l2_sum;
-  double final_gradient_l2_sum;
-  double minimum_final_group_cosine;
-  double mean_final_group_cosine;
-  double mean_frank_wolfe_gap;
-  double mean_solver_iterations;
-  uint32_t auxiliary_group_count;
-  uint32_t reserved0;
-  double group_gradient_l2_sums[AOEM_AI_SGM_GROUP_COMMON_DESCENT_MAX_AUXILIARY_GROUPS_V1];
-  uint64_t optimizer_certified_block_count;
-  uint64_t optimizer_stalled_block_count;
-  uint64_t optimizer_nonfinite_block_count;
-  uint64_t optimizer_applied_block_count;
-  double optimizer_delta_l2_sum;
-  double minimum_optimizer_group_cosine;
-  double mean_optimizer_group_cosine;
-  uint64_t optimizer_certificate_flags;
-} aoem_ai_sgm_group_common_descent_metrics_v3;
-
-AOEM_API int32_t aoem_ai_sgm_hierarchical_train_group_common_descent_transaction_v1(
-  uint64_t session_id,
-  const aoem_ai_sgm_group_common_descent_config_v1* config,
-  const aoem_ai_sgm_objective_role_batch_v1* primary_batches,
-  size_t primary_batch_count,
-  const aoem_ai_sgm_objective_role_batch_v1* auxiliary_groups,
-  size_t auxiliary_group_count,
-  aoem_ai_sgm_group_common_descent_result_v1* out_result,
-  aoem_ai_sgm_group_common_descent_group_result_v1* out_group_results,
-  size_t group_result_capacity
-);
-
-// Typed group common-descent transaction. Aggregate config/result semantics,
-// group limit, normalized 4096-element common-descent merge, pre-AdamW
-// certificate, failure semantics, and single AdamW commit are identical to v1.
-//
-// STANDARD_STATE_SEQUENCE groups require at least one state-supervised token
-// and require vocabulary, feedback, prompt-endpoint, and continuation masks to
-// be entirely zero. They run ordinary state-residual BPTT into their own group
-// gradient set and report exact state/vocabulary/endpoint supervision counts;
-// valid_pair_count and every preference statistic are exactly zero.
-//
-// PAIRED_SEQUENCE_PREFERENCE groups preserve the v1 adjacent-lane preference
-// contract and statistics. Both kinds may appear in any caller-stable order.
-AOEM_API int32_t aoem_ai_sgm_hierarchical_train_group_common_descent_transaction_v2(
-  uint64_t session_id,
-  const aoem_ai_sgm_group_common_descent_config_v1* config,
-  const aoem_ai_sgm_objective_role_batch_v1* primary_batches,
-  size_t primary_batch_count,
-  const aoem_ai_sgm_group_objective_v2* auxiliary_groups,
-  size_t auxiliary_group_count,
-  aoem_ai_sgm_group_common_descent_result_v1* out_result,
-  aoem_ai_sgm_group_common_descent_group_result_v2* out_group_results,
-  size_t group_result_capacity
-);
-
-// v3 preserves the typed objective contract from v2 and implements a two-phase
-// GPU transaction. Certification writes only the merged primary gradient and
-// metrics. Each 4096-parameter block is certified against the actual finite-
-// precision FP32 parameter displacement old - fl(old - nominal_delta), not the
-// nominal AdamW delta. Only after every family certificate and every commit
-// operation are prepared does one ordered Vulkan submission conditionally
-// commit all certified parameter, first-moment, second-moment, and carry writes.
-//
-// optimizer_step is the global AdamW bias-correction step scheduled for this
-// transaction. It advances after a successful final submission even when an
-// individual block stalls or is rejected. Such a block leaves its parameters,
-// first moment, and second moment bitwise unchanged. The resulting path is
-// globally scheduled, conditionally committed AdamW parameter displacement; it
-// is not claimed to be trajectory-equivalent to ordinary AdamW across stalls.
-// A final submission failure terminates the training session.
-AOEM_API int32_t aoem_ai_sgm_hierarchical_train_group_common_descent_transaction_v3(
-  uint64_t session_id,
-  const aoem_ai_sgm_group_common_descent_config_v1* config,
-  const aoem_ai_sgm_objective_role_batch_v1* primary_batches,
-  size_t primary_batch_count,
-  const aoem_ai_sgm_group_objective_v2* auxiliary_groups,
-  size_t auxiliary_group_count,
-  aoem_ai_sgm_group_common_descent_result_v1* out_result,
-  aoem_ai_sgm_group_common_descent_group_result_v2* out_group_results,
-  size_t group_result_capacity
-);
-
-// v4 preserves the typed group_objective_v2/group_result_v2 contract and the
-// optimizer-displacement certificate from v3, and adds exact-forward
-// protection over every STANDARD_STATE_SEQUENCE group. At least one such group
-// is mandatory. Both protection thresholds must be finite and non-negative;
-// config flags and reserved fields must be zero.
-//
-// AOEM snapshots optimizer state, physically applies the certified candidate
-// optimizer blocks, and evaluates every STANDARD_STATE_SEQUENCE group through
-// the same finite-precision state-forward graph used for its baseline. This
-// gate uses the typed group's required zero feedback, vocabulary, prompt,
-// continuation, and initial carried-state contract. It does not cover a full
-// autoregressive product rollout, vocabulary ranking, sampling, or EOS.
-// Every successful v4 call sets
-// CANDIDATE_OPTIMIZER_BLOCKS_APPLIED_FOR_EXACT_REPLAY in protection_flags. This
-// bit means that optimizer_applied_block_count from a following metrics_v3
-// query describes blocks physically applied to the replay candidate. It does
-// not mean those blocks remain in the final model.
-//
-// An accepted candidate additionally sets CANDIDATE_ACCEPTED and
-// TRANSACTION_COMMITTED, leaves ROLLBACK_APPLIED clear, and reports
-// committed_optimizer_step == candidate_optimizer_step. A rejected candidate
-// sets ROLLBACK_APPLIED, leaves CANDIDATE_ACCEPTED and TRANSACTION_COMMITTED
-// clear, restores the optimizer state, and reports committed_optimizer_step <
-// candidate_optimizer_step. Rejection is a successful, session-preserving
-// transaction outcome. A runtime execution error invalidates the session.
-AOEM_API int32_t aoem_ai_sgm_hierarchical_train_group_common_descent_transaction_v4(
-  uint64_t session_id,
-  const aoem_ai_sgm_group_common_descent_config_v1* config,
-  const aoem_ai_sgm_exact_forward_protection_config_v1* protection_config,
-  const aoem_ai_sgm_objective_role_batch_v1* primary_batches,
-  size_t primary_batch_count,
-  const aoem_ai_sgm_group_objective_v2* auxiliary_groups,
-  size_t auxiliary_group_count,
-  aoem_ai_sgm_group_common_descent_result_v2* out_result,
-  aoem_ai_sgm_group_common_descent_group_result_v2* out_group_results,
-  size_t group_result_capacity
-);
-
-// Query the per-stage/per-parameter-family metrics from the last successful
-// group common-descent transaction. Pass metrics=NULL and metrics_capacity=0
-// to query the required count. out_metric_count is mandatory.
-AOEM_API int32_t aoem_ai_sgm_hierarchical_train_get_group_common_descent_metrics_v1(
-  uint64_t session_id,
-  aoem_ai_sgm_group_common_descent_metrics_v1* metrics,
-  size_t metrics_capacity,
-  size_t* out_metric_count
-);
-
-// v2 preserves every v1 metric and adds the exact internal per-group gradient
-// L2 sums. auxiliary_group_count is in 1..=8 for every returned row. Entries
-// below that count are finite and non-negative; every unused tail entry is
-// positive zero. Query and capacity semantics are identical to v1.
-AOEM_API int32_t aoem_ai_sgm_hierarchical_train_get_group_common_descent_metrics_v2(
-  uint64_t session_id,
-  aoem_ai_sgm_group_common_descent_metrics_v2* metrics,
-  size_t metrics_capacity,
-  size_t* out_metric_count
-);
-
-// v3 is valid after a successful optimizer-aware v3 or exact-forward protected
-// v4 transaction. Its complete v2 prefix retains the exact v1/v2 gradient-
-// metric semantics. The appended optimizer fields form an independent
-// partition. For an update-enabled family, certified + stalled + nonfinite
-// equals the v2 certified block count, and applied equals optimizer certified
-// after the optimizer submission. optimizer_certificate_flags equals
-// AOEM_AI_SGM_GROUP_COMMON_DESCENT_OPTIMIZER_FLAGS_V3.
-//
-// For an update-disabled family, optimizer_certificate_flags additionally has
-// AOEM_AI_SGM_GROUP_COMMON_DESCENT_OPTIMIZER_UPDATE_DISABLED_V3 set. All four
-// optimizer block counts, optimizer_delta_l2_sum, and both optimizer cosine
-// fields are exactly positive zero. Such a family is neither applied nor
-// stalled: every parameter and first/second-moment buffer is physically
-// unchanged, including decoupled weight decay. Its v2 certified_block_count
-// still describes the pre-optimizer gradient certificate, but the optimizer
-// partition is intentionally empty; callers must not require optimizer
-// certified + stalled + nonfinite to equal that gradient count. Flags never
-// contain bits outside AOEM_AI_SGM_GROUP_COMMON_DESCENT_OPTIMIZER_KNOWN_FLAGS_V3.
-//
-// After v4, optimizer_applied_block_count is evidence about blocks physically
-// applied to the exact-replay candidate. Callers must inspect result_v2
-// protection_flags before interpreting it as final model state. It represents
-// a committed model update only when TRANSACTION_COMMITTED is set. When
-// ROLLBACK_APPLIED is set, the same count is retained as candidate evidence,
-// but every candidate optimizer-state write has been restored.
-AOEM_API int32_t aoem_ai_sgm_hierarchical_train_get_group_common_descent_metrics_v3(
-  uint64_t session_id,
-  aoem_ai_sgm_group_common_descent_metrics_v3* metrics,
-  size_t metrics_capacity,
-  size_t* out_metric_count
-);
 // Feature ABI: generic primitive execution (domain-agnostic; for AI/crypto/etc workloads).
 // primitive_kind values:
 //   0=sort, 1=scan, 2=scatter, 3=fft, 4=merkle, 5=ntt, 6=gemm
@@ -2915,10 +2123,42 @@ AOEM_API const char* aoem_last_error(void* handle);
 // before computation; false or faulted refutations are unestablished, not vetoes.
 // Computation and all original postconditions must succeed before returning value.
 // Local Bank failure claims1/2 are not promoted: primitive faults2..7 stay faults.
-// AOIP0 version=5 executes only APFLOU01 version=2, with one extra LE u32
+// AOIP0 version=5 executes APFLOU01 version=2, with one extra LE u32
 // numeric_bits=1024 after postcondition_count. Embedded graph constants remain
 // signed i128 and are sign-extended; all registers, operations and results use
 // checked signed i1024. Inputs are 32 LE u32 two's-complement limbs per value.
+// Standalone version=5 accepts selector 2 in the reserved word at byte 20
+// for explicit CUDA execution of the same outcome asset. Selector 0 keeps
+// the Vulkan path. A missing CUDA outcome symbol is an error without fallback.
+// The CUDA response reports backend=aoem_cuda. Session-bound forms are unchanged.
+// For selector 2 only, APFLOU01 asset version=3 adds LE u32 stage_count2..256
+// after numeric_bits. Replace the single computation graph with stage_count
+// ordered APFLCG01 graphs. The first takes original inputs; each later graph
+// takes the preceding graph's ordered outputs. The last returns output_count.
+// One CUDA stream dispatches the stages with device-resident handoff and a
+// single final receipt. Original domain/refutation graphs run before any
+// stage and postconditions read original inputs plus the final stage values.
+// All stages share a single computation component in the result. A primitive
+// fault there reports its index across all stages and hides all partial values.
+// A version=3 asset cannot open a Vulkan resource or attach to a model session.
+// Selector 2 also accepts APFLOU01 asset version=4. The v2 header's last
+// numeric_bits word is followed by pool_slot_count and output_count bindings.
+// A binding is a LE u32, with bit 31 selecting original inputs and the lower
+// 31 bits their index. An untagged binding selects the indicated device slot.
+// Then come the ordered domain components, sufficient refutations, body,
+// and assertion components. Each domain/body/assertion component begins
+// with a frame_count word. A frame comprises a size-prefixed APFLCG01 graph,
+// followed by input_count read bindings and output_count untagged write slots.
+// Domain/assertion components end in a single Boolean read binding. Each
+// refutation uses one graph and its read bindings, with no wrapper or writes.
+// Domains can read original inputs and writes made in that component. The
+// body starts with the same availability, assertions add the committed body
+// result bindings as read-only values. Each graph retains its physical ports.
+// Slot availability and unique destinations are checked before device work.
+// The stream keeps slot values across bounded batches; final results are
+// copied only after all frames finish. Failure components count logical
+// predicates plus one body, and their instruction offsets span their frames.
+// v4 uses the existing 4 MiB AOIP asset envelope and explicit CUDA only.
 // JSON result version=5, numeric_contract=checked_i1024_le_limbs_v1; each value
 // is exactly 32 u32 limbs, least significant first. All other outcome fields,
 // checks and fault semantics match version4. Precision is sealed by the asset,
@@ -2942,7 +2182,7 @@ AOEM_API const char* aoem_last_error(void* handle);
 // versions1..5 remain supported and their result schema is unchanged.
 
 // AOIP0 version=7 retains a generic checked outcome program in its AOEM context.
-// Capability: compute_checked_integer_resources_v7 (requires apfl-model-session).
+// Capability: compute_checked_integer_resources_v7 (requires checked-compute).
 // Optional command 4 (same fields as Run): RunProfiled, explicitly gated by
 // compute_checked_integer_resource_profile_v1. Returns a strict five-field
 // integer_resource.profiled_result v1 envelope: kind, version,
@@ -3064,6 +2304,8 @@ AOEM_API const char* aoem_last_error(void* handle);
 
 // Sparse conditional policy training: same AOIS magic and unified entry,
 // version=4, queries=1, asset_bytes<=16777216, reserved=0, APFLST01 asset only.
+// APFLST01 inner version 1 or 2, up to8192 coefficients. Inner version 2
+// appends frozen_prefix (0..P); scoring includes it, only the suffix is updated.
 // The asset seals initial F32 weights, sparse candidate features, categorical
 // targets, explicit update order, learning rate and per-example L2 norm bound.
 // Cross-entropy, gradient clipping and sequential SGD execute resident on Vulkan.
