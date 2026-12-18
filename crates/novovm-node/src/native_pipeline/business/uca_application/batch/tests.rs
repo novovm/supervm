@@ -1171,6 +1171,21 @@ fn grant_program_authenticated_bounds_and_full_width_recovery() -> Result<()> {
             vec![0, 8, 0, 9, 0],
         ],
     )?;
+    let (_, _, capacity) = slot.active.as_ref().unwrap();
+    let capacity = *capacity;
+    let dynamic = slot.active.as_ref().unwrap().0.supports_dataflow_v1();
+    for n in [1, 2, capacity] {
+        run(
+            &mut slot,
+            grant_effects,
+            &vec![vec![3, 3, 1, 8, 9, 0, 1, 2, 6, 0, 0]; n],
+            &vec![vec![0, 4, 1, 2, 6]; n],
+        )?;
+        assert_eq!(
+            slot.active.as_ref().unwrap().2,
+            if dynamic { capacity } else { n }
+        );
+    }
     let mut phone = ProgramSlot::default();
     let max = u128::MAX;
     for old in [max, 1] {

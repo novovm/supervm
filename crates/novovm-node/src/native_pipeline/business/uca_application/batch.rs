@@ -310,10 +310,14 @@ impl ProgramSlot {
         use crate::native_pipeline::profile::application_stage;
         // Take ownership across every fallible operation. A failed wire or
         // invalid shape discards the session rather than replaying the call.
-        let (mut session, handle) = match self.active.take() {
-            Some((session, handle, rows)) if rows == inputs.len() => {
+        ensure!(!inputs.is_empty(), "missing grant rows");
+        let (mut session, handle, capacity) = match self.active.take() {
+            Some((session, handle, rows))
+                if rows == inputs.len()
+                    || (rows > inputs.len() && session.supports_dataflow_v1()) =>
+            {
                 application_stage("nuap_v7_reuse", height);
-                (session, handle)
+                (session, handle, rows)
             }
             previous => {
                 let mut session = match previous {
@@ -326,16 +330,30 @@ impl ProgramSlot {
                 application_stage("nuap_v7_open", height);
                 let program = asset();
                 let handle = session.open(&program, shape.0, shape.1, inputs.len())?;
-                (session, handle)
+                (session, handle, inputs.len())
             }
         };
         application_stage("nuap_v7_run", height);
-        let result = session.run(&handle, inputs)?;
+        let result = if inputs.len() == capacity {
+            session.run(&handle, inputs)?
+        } else {
+            // AOEM owns unused lanes. Only real rows enter the result or the ledger.
+            let rows = inputs
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .copied()
+                        .map(novovm_exec::AoemIntegerInputV1::Literal)
+                        .collect()
+                })
+                .collect::<Vec<_>>();
+            session.run_dataflow_v1(&handle, &rows)?
+        };
         ensure!(
             result.rows.len() == inputs.len(),
             "application V7 result count mismatch"
         );
-        self.active = Some((session, handle, inputs.len()));
+        self.active = Some((session, handle, capacity));
         Ok(result)
     }
 }
