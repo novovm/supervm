@@ -103,7 +103,7 @@ impl ApplicationGrantBodyV1 {
                     &other
                 };
                 ensure!(
-                    grants.insert(target.selector.grant_id()?),
+                    grants.insert(target.grant_id),
                     "application batch contains repeated grant selector"
                 );
                 for declaration in target.declarations() {
@@ -449,10 +449,10 @@ impl ApplicationGrantInputV1 {
                 access.execution_rows(
                     self.input.state_input(),
                     checked,
-                    context.parent_state_root,
-                    context.parent_height,
+                    (context.parent_state_root, context.parent_height),
                     context.height,
                     uca_registration::is_profile(&context),
+                    state::GrantIdSource::Execution(runtime),
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -543,7 +543,7 @@ impl ApplicationGrantInputV1 {
             }
             changes.extend(replacements.remove(&index));
             let receipt = ApplicationGrantReceiptV1 {
-                command_id: application_command_id(checked.intent())?,
+                command_id: runtime.sha256_v1(&checked.intent().command_id_bytes()?)?,
                 grant_id: record.grant_id,
                 issuer_key_ref: record.issuer_key_ref,
                 previous_revision,

@@ -518,6 +518,7 @@ pub fn submit(path: &Path, pin: &str, requests: &[PathBuf]) -> Result<Value> {
     let start = Instant::now();
     let ttl = Duration::from_millis(config.timeout_ms);
     let mut pending = HashMap::new();
+    let mut staged = None;
     let mut next = None;
     let mut sent = 0;
     let mut delivered = 0;
@@ -595,49 +596,70 @@ pub fn submit(path: &Path, pin: &str, requests: &[PathBuf]) -> Result<Value> {
                     .all(|(_, _, at)| now.duration_since(*at) < ttl),
                 "delivery deadline sent={sent} delivered={delivered} unknown"
             );
-            if next.is_none() && !done {
+            if staged.is_none() && next.is_none() && !done {
                 match rx.try_recv() {
                     Ok(result) => {
-                        let (raw, charges) = result?;
-                        let count = raw.len();
-                        let charge = charges.iter().map(|(_, n)| *n).sum::<usize>();
-                        ensure!(charge <= MAX_POOL_BYTES, "batch exceeds pool");
-                        next = Some((
-                            client.prepare_application_grants(raw)?,
-                            count,
-                            charges,
-                            charge,
-                        ));
+                        staged = Some(result?);
                         waiting = Instant::now();
                     }
                     Err(TryRecvError::Disconnected) => done = true,
                     Err(TryRecvError::Empty) => {}
                 }
             }
-            if let Some((input, count, charges, charge)) = &next {
-                if *charge > MAX_POOL_BYTES - retained {
-                    let path = hints
-                        .as_ref()
-                        .context("credit source")?
-                        .join(format!("{height}.sha256"));
-                    if path.exists() {
-                        let rows = read_bounded(&path, batch_size * 32)?;
-                        ensure!(
-                            !rows.is_empty() && rows.len() % 32 == 0,
-                            "invalid order trace"
-                        );
-                        for hash in rows.chunks_exact(32) {
-                            retained -= outstanding
-                                .remove(hash)
-                                .context("unexpected projected row")?;
+            if next.is_none() {
+                if let Some((mut raw, mut charges)) = staged.take() {
+                    // Release only projected exact inputs. Consume available credits before
+                    // sizing a new object, never split an object already given to transport.
+                    if let Some(dir) = &hints {
+                        while charges.iter().map(|(_, n)| *n).sum::<usize>()
+                            > MAX_POOL_BYTES - retained
+                        {
+                            let path = dir.join(format!("{height}.sha256"));
+                            if !path.try_exists()? {
+                                break;
+                            }
+                            let rows = read_bounded(&path, batch_size * 32)?;
+                            ensure!(
+                                !rows.is_empty() && rows.len() % 32 == 0,
+                                "invalid order trace"
+                            );
+                            for hash in rows.chunks_exact(32) {
+                                retained -= outstanding
+                                    .remove(hash)
+                                    .context("unexpected projected row")?;
+                            }
+                            height = height.checked_add(1).context("height overflow")?;
+                            credit_wait += waiting.elapsed();
+                            waiting = Instant::now();
                         }
-                        height = height.checked_add(1).context("height overflow")?;
-                        credit_wait += waiting.elapsed();
-                        waiting = Instant::now();
-                    } else if pending.is_empty() {
-                        std::thread::sleep(Duration::from_millis(1));
+                        let fit = credit_prefix(&charges, MAX_POOL_BYTES - retained);
+                        if fit == 0 {
+                            ensure!(charges[0].1 <= MAX_POOL_BYTES, "grant exceeds pool");
+                            ensure!(waiting.elapsed()<ttl,"no credit progress sent={sent} delivered={delivered} retained={retained}");
+                            staged = Some((raw, charges));
+                            if pending.is_empty() {
+                                std::thread::sleep(Duration::from_millis(1));
+                            } else {
+                                std::thread::yield_now();
+                            }
+                            continue;
+                        }
+                        if fit < raw.len() {
+                            staged = Some((raw.split_off(fit), charges.split_off(fit)));
+                        }
                     }
-                } else if client.try_send(input, Instant::now())? {
+                    let count = raw.len();
+                    let charge = charges.iter().map(|(_, n)| *n).sum::<usize>();
+                    next = Some((
+                        client.prepare_application_grants(raw)?,
+                        count,
+                        charges,
+                        charge,
+                    ));
+                }
+            }
+            if let Some((input, count, charges, charge)) = &next {
+                if client.try_send(input, Instant::now())? {
                     ensure!(
                         pending
                             .insert(input.id(), (sent, *count, Instant::now()))
@@ -650,6 +672,7 @@ pub fn submit(path: &Path, pin: &str, requests: &[PathBuf]) -> Result<Value> {
                     }
                     retained += charge;
                     sent += count;
+                    waiting = Instant::now();
                     next = None;
                     blocked = 0;
                     continue;
@@ -669,4 +692,27 @@ pub fn submit(path: &Path, pin: &str, requests: &[PathBuf]) -> Result<Value> {
     Ok(
         json!({"kind":"transport_delivery_only","rows":delivered,"delivery_us":start.elapsed().as_micros(),"credit_wait_us":credit_wait.as_micros()}),
     )
+}
+
+fn credit_prefix(charges: &[([u8; 32], usize)], mut available: usize) -> usize {
+    for (i, (_, charge)) in charges.iter().enumerate() {
+        let Some(rest) = available.checked_sub(*charge) else {
+            return i;
+        };
+        available = rest;
+    }
+    charges.len()
+}
+
+#[test]
+fn grant_credit_uses_largest_ordered_prefix() {
+    let charges = [([1; 32], 6565), ([2; 32], 6565), ([3; 32], 1)];
+    assert_eq!(credit_prefix(&charges, 6564), 0);
+    assert_eq!(credit_prefix(&charges, 6566), 1);
+    assert_eq!(credit_prefix(&charges, 13130), 2);
+    assert_eq!(credit_prefix(&charges, 13131), 3);
+    assert_eq!(
+        credit_prefix(&[([0; 32], 6565); 1024], 67108864 - 62032685),
+        773
+    );
 }

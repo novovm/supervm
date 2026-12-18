@@ -109,11 +109,15 @@ impl ApplicationGrantSelectorV1 {
         Ok(())
     }
     pub fn grant_id(&self) -> Result<[u8; 32]> {
+        Ok(Sha256::digest(self.grant_id_bytes()?).into())
+    }
+
+    /// Canonical, domain-separated input for the execution runtime.
+    pub fn grant_id_bytes(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let mut hash = Sha256::new();
-        hash.update(b"NOVOVM/UCA/application-grant-id/v1\0");
-        hash.update(postcard::to_allocvec(self).map_err(|_| ApplicationEncodingError)?);
-        Ok(hash.finalize().into())
+        let mut bytes = b"NOVOVM/UCA/application-grant-id/v1\0".to_vec();
+        bytes.extend(postcard::to_allocvec(self).map_err(|_| ApplicationEncodingError)?);
+        Ok(bytes)
     }
 }
 
@@ -350,10 +354,14 @@ impl ApplicationGrantIntentV1 {
     }
 
     pub fn command_id(&self) -> Result<[u8; 32]> {
-        let mut digest = Sha256::new();
-        digest.update(b"novovm/uca/application-command/v1\0");
-        digest.update(self.signing_bytes()?);
-        Ok(digest.finalize().into())
+        Ok(Sha256::digest(self.command_id_bytes()?).into())
+    }
+
+    /// Includes the signing domain as well as the command domain.
+    pub fn command_id_bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = b"novovm/uca/application-command/v1\0".to_vec();
+        bytes.extend(self.signing_bytes()?);
+        Ok(bytes)
     }
 }
 

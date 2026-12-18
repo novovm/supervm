@@ -123,10 +123,10 @@ impl ApplicationGrantAccessV1 {
         for row in self.execution_rows(
             state,
             checked,
-            parent_root,
-            parent_height,
+            (parent_root, parent_height),
             height,
             native_registration,
+            state::GrantIdSource::Declaration,
         )? {
             row.check_admission()?;
         }
@@ -137,10 +137,10 @@ impl ApplicationGrantAccessV1 {
         &self,
         state: &OwnedStateInput,
         checked: &CheckedApplicationGrantV1,
-        parent_root: NodeHash,
-        parent_height: u64,
+        (parent_root, parent_height): (NodeHash, u64),
         execution_height: u64,
         native_registration: bool,
+        source: state::GrantIdSource<'_>,
     ) -> Result<Vec<GrantRow>> {
         let intent = checked.intent();
         ensure!(
@@ -151,7 +151,7 @@ impl ApplicationGrantAccessV1 {
         intent
             .state_effects()
             .map(|effect| {
-                let access = Self::new(effect.selector.clone())?;
+                let access = Self::project(effect.selector.clone(), source)?;
                 let previous = access.read_under_rules(
                     state,
                     parent_root,
@@ -251,7 +251,7 @@ impl ApplicationGrantAccessV1 {
                 if revoked { 0 } else { expires_at_height },
             ],
             record: GrantRecordV1 {
-                grant_id: self.selector.grant_id()?,
+                grant_id: self.grant_id,
                 issuer_key_ref: intent.issuer_key_ref,
                 revision: 0,
                 revoked,

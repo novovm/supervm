@@ -26,14 +26,31 @@ pub(super) struct GrantRecordV1 {
 }
 
 pub struct ApplicationGrantAccessV1 {
+    pub(super) grant_id: NodeHash,
     pub(super) selector: ApplicationGrantSelectorV1,
     identity: IdentityAccessV1,
     pub(super) prefix: Vec<u8>,
     declarations: Vec<DeclaredAccess>,
 }
+#[derive(Clone, Copy)]
+pub(super) enum GrantIdSource<'a> {
+    Declaration,
+    Execution(&'a novovm_exec::AoemExecFacade),
+}
+
 impl ApplicationGrantAccessV1 {
     pub fn new(selector: ApplicationGrantSelectorV1) -> Result<Self> {
-        let grant_id = selector.grant_id()?;
+        Self::project(selector, GrantIdSource::Declaration)
+    }
+
+    pub(super) fn project(
+        selector: ApplicationGrantSelectorV1,
+        source: GrantIdSource<'_>,
+    ) -> Result<Self> {
+        let grant_id = match source {
+            GrantIdSource::Declaration => selector.grant_id()?,
+            GrantIdSource::Execution(runtime) => runtime.sha256_v1(&selector.grant_id_bytes()?)?,
+        };
         let prefix = [b"novovm/uca/application-grant/v1/".as_slice(), &grant_id].concat();
         let identity = IdentityAccessV1::new(
             selector.chain_id,
@@ -44,6 +61,7 @@ impl ApplicationGrantAccessV1 {
         declarations.extend(record_pages::declarations(&prefix, GRANT_BYTES, true)?);
         Ok(Self {
             selector,
+            grant_id,
             identity,
             prefix,
             declarations,
@@ -94,7 +112,7 @@ impl ApplicationGrantAccessV1 {
                 "noncanonical application grant record"
             );
             ensure!(
-                record.grant_id == self.selector.grant_id()?
+                record.grant_id == self.grant_id
                     && record.revision > 0
                     && (record.revision < u64::MAX || record.revoked)
                     && record.issuer_key_ref != [0; 32]
