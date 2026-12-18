@@ -86,13 +86,19 @@ fn native_progress_eager_submit_keeps_ack_and_owner_boundary() -> Result<()> {
 #[test]
 #[ignore = "real AOEM; next-height votes survive the original AdvanceHeight ACK window"]
 fn native_progress_early_height_votes_survive_advance_height_ack() -> Result<()> {
+    let grants::Grants {
+        fixture,
+        limits,
+        context,
+        batches,
+    } = grants::grants(ExecutionBackend::AoemIntegerV7, 2, 2)?;
     let Fixture {
         ids,
         set,
         mut services,
         mut drivers,
         ..
-    } = fixture(ExecutionBackend::CpuCallbacks)?;
+    } = fixture;
     let laggard = (0..4)
         .find(|&i| ids[i] != set.leader(1, 0).unwrap() && ids[i] != set.leader(2, 0).unwrap())
         .context("missing non-leader laggard")?;
@@ -103,7 +109,7 @@ fn native_progress_early_height_votes_survive_advance_height_ack() -> Result<()>
     let mut child_input = None;
     for height in 1..=2 {
         let parent = drivers[healthy[0]].parent();
-        let mut execution = batch_context(parent.state_root);
+        let mut execution = context;
         execution.height = height;
         execution.parent_height = parent.height;
         execution.parent_block_hash = parent.block_hash;
@@ -112,8 +118,8 @@ fn native_progress_early_height_votes_survive_advance_height_ack() -> Result<()>
         execution.parent_state_version = parent.state_version;
         execution.slot = height - 1;
         execution.timestamp_unix_ms += height;
-        let raw = super::super::chain_integration::raw_at(height)?;
-        let body = transport::body_id(&execution, &raw, codec())?;
+        let raw = batches[(height - 1) as usize].clone();
+        let body = transport::body_id(&execution, &raw, limits)?;
         if height == 2 {
             child_input = Some((execution, raw.clone(), body));
         }
@@ -121,8 +127,9 @@ fn native_progress_early_height_votes_survive_advance_height_ack() -> Result<()>
             if height == 2 && i == laggard {
                 continue;
             }
-            let Submission::Accepted(mut ticket) =
-                services.0[i].try_submit(BatchRequest::new(raw.clone(), execution, policy())?)?
+            let Submission::Accepted(mut ticket) = services.0[i].try_submit(
+                BatchRequest::from_application(raw.clone(), execution, policy())?,
+            )?
             else {
                 bail!("early vote candidate backpressure");
             };
@@ -218,8 +225,8 @@ fn native_progress_early_height_votes_survive_advance_height_ack() -> Result<()>
     ensure!(drivers[laggard].head() == before_head);
     ensure!(drivers[laggard].pending_message().is_none());
     let (execution, raw, body) = child_input.context("missing child input")?;
-    let Submission::Accepted(mut ticket) =
-        services.0[laggard].try_submit(BatchRequest::new(raw, execution, policy())?)?
+    let Submission::Accepted(mut ticket) = services.0[laggard]
+        .try_submit(BatchRequest::from_application(raw, execution, policy())?)?
     else {
         bail!("laggard child candidate backpressure");
     };
