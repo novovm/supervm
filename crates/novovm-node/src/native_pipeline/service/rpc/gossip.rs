@@ -125,6 +125,16 @@ fn repair_recipients(missing: u64, available: &[bool]) -> Vec<bool> {
         .collect()
 }
 
+/// Leave newly reopened slots on lagging peers for their ordered backlog.
+/// If every available peer has debt, preserve the alternating fresh turn.
+/// A failed exact-fit attempt also retries with the full recipient set.
+fn fresh_targets(available: &[bool], debt: u64, retry: bool) -> Vec<bool> {
+    if !retry && bits(available) & !debt != 0 {
+        return repair_recipients(!debt, available);
+    }
+    vec![true; available.len()]
+}
+
 impl RpcLifecycle {
     pub(super) fn poll_pending_asset_pull(&mut self, now: Instant) -> Result<()> {
         if !self.is_uca() || self.projection_error.is_some() {
@@ -191,7 +201,8 @@ impl RpcLifecycle {
                 && !self.gossip_queued.contains(hash)
                 && entry.gossip_missing & bit == 0
             {
-                self.gossip_repair.replace(entry.gossip_missing, entry.gossip_missing | bit);
+                self.gossip_repair
+                    .replace(entry.gossip_missing, entry.gossip_missing | bit);
                 entry.gossip_missing |= bit;
             }
         }
@@ -218,13 +229,17 @@ impl RpcLifecycle {
             available.len() <= 64,
             "RPC repair peer mask exceeds profile limit"
         );
-        if self.gossip_repair.prefer_repair
-            && self
-                .gossip_offer
-                .as_ref()
-                .is_some_and(|offer| offer.repair_peer.is_none())
-            && self.gossip_repair.next_peer(&available).is_some()
-        {
+        let repair_turn =
+            self.gossip_repair.prefer_repair && self.gossip_repair.next_peer(&available).is_some();
+        if self.gossip_offer.as_ref().is_some_and(|offer| {
+            offer.repair_peer.is_none()
+                && (repair_turn
+                    || (available.iter().any(|ready| *ready)
+                        && offer
+                            .hashes
+                            .iter()
+                            .any(|hash| !self.pending.contains_key(hash))))
+        }) {
             // This fresh offer has no channel reservation. Reconsider the
             // promised repair turn when its peer reopens, without losing or
             // duplicating the fresh rows already owned by the original queue.
@@ -260,6 +275,18 @@ impl RpcLifecycle {
                     select_repair(&self.order, &self.pending, peer, self.batch_size);
                 (hashes, Some(peer), missing)
             } else {
+                // Under backpressure leave fresh NUAP rows in the original
+                // queue. A frozen prefix would waste the next open slot on
+                // a tiny stale batch even after more signed rows arrived.
+                if !available.iter().any(|ready| *ready)
+                    && self
+                        .gossip_order
+                        .front()
+                        .and_then(|h| self.pending.get(h))
+                        .is_some_and(|row| matches!(row.position, PendingPosition::Application(_)))
+                {
+                    return Ok(());
+                }
                 let mut hashes = Vec::new();
                 let mut bytes = 0;
                 while let Some(hash) = self.gossip_order.front().copied() {
@@ -339,17 +366,29 @@ impl RpcLifecycle {
         } else {
             vec![true; available.len()]
         };
+        let targets = if offer.repair_peer.is_none()
+            && matches!(offer.message.as_ref(), Message::Transactions { .. })
+            && self.gossip_repair.mask != 0
+        {
+            Some(fresh_targets(
+                &available,
+                self.gossip_repair.mask,
+                offer.profile_wait,
+            ))
+        } else {
+            None
+        };
         let Some(reserved) = self
             .node
             .controller
-            .try_submit_transactions_to(&offer.message, &requested)?
+            .try_submit_transactions_to(&offer.message, targets.as_ref().unwrap_or(&requested))?
         else {
             if !offer.profile_wait && crate::native_pipeline::profile::asset_enabled() {
                 self.node
                     .controller
                     .profile_transactions_wait(&offer.message, &requested);
-                offer.profile_wait = true;
             }
+            offer.profile_wait = true;
             return Ok(());
         };
         if let Message::AssetTransactions { scope, .. } = offer.message.as_ref() {
@@ -366,6 +405,8 @@ impl RpcLifecycle {
             );
         }
         let reserved = bits(&reserved);
+        // A deferred fresh recipient still owns a repair obligation for
+        // every row. Only an actual reservation clears a missing bit.
         let omitted = bits(&requested) & !reserved;
         for hash in &offer.hashes {
             if let Some(entry) = self.pending.get_mut(hash) {
@@ -781,6 +822,16 @@ mod tests {
             "delivery is not finality"
         );
         Ok(())
+    }
+
+    #[test]
+    fn fresh_nuap_leaves_lagging_peer_open_for_ordered_repair() {
+        let available = [true, true, false];
+        let targets = fresh_targets(&available, 0b001, false);
+        assert_eq!(targets, [false, true, false]);
+        assert_eq!(bits(&[true; 3]) & !bits(&targets), 0b101);
+        assert_eq!(fresh_targets(&available, 0b011, false), [true; 3]);
+        assert_eq!(fresh_targets(&available, 0b001, true), [true; 3]);
     }
 
     #[test]

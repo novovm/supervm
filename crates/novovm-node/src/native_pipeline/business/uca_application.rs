@@ -72,10 +72,7 @@ impl ApplicationGrantAccessV1 {
         Ok(())
     }
 
-    fn first_enrollment_record(
-        &self,
-        intent: &ApplicationGrantIntentV1,
-    ) -> Result<GrantRecordV1> {
+    fn first_enrollment_record(&self, intent: &ApplicationGrantIntentV1) -> Result<GrantRecordV1> {
         ensure!(
             intent.selector == self.selector,
             "first enrollment grant selector mismatch"
@@ -99,6 +96,7 @@ impl ApplicationGrantAccessV1 {
 
     /// Compiles effects only. Never publish without the original admission,
     /// immutable-parent and atomic-commit owners, or reuse after the parent changes.
+    #[cfg(test)]
     pub fn transition(
         &self,
         state: &ApplicationGrantObservationV1,
@@ -122,11 +120,20 @@ impl ApplicationGrantAccessV1 {
         let height = parent_height
             .checked_add(1)
             .context("application height exhausted")?;
-        self.checked_transitions(state, checked, parent_root, parent_height, height, native_registration)?;
+        for row in self.execution_rows(
+            state,
+            checked,
+            parent_root,
+            parent_height,
+            height,
+            native_registration,
+        )? {
+            row.check_admission()?;
+        }
         Ok(())
     }
 
-    fn checked_transitions(
+    fn execution_rows(
         &self,
         state: &OwnedStateInput,
         checked: &CheckedApplicationGrantV1,
@@ -134,30 +141,49 @@ impl ApplicationGrantAccessV1 {
         parent_height: u64,
         execution_height: u64,
         native_registration: bool,
-    ) -> Result<Vec<(Self, u64, GrantRecordV1)>> {
+    ) -> Result<Vec<GrantRow>> {
         let intent = checked.intent();
-        ensure!(self.selector == intent.selector, "application grant selector mismatch");
+        ensure!(
+            self.selector == intent.selector,
+            "application grant selector mismatch"
+        );
         let replacing = intent.action.is_device_replacement();
-        intent.state_effects().map(|effect| {
-            let access = Self::new(effect.selector.clone())?;
-            let previous = access.read_under_rules(state, parent_root, parent_height, native_registration)?;
-            if replacing {
-                match effect.action {
-                    ApplicationGrantActionV1::Authorize { not_before_height, .. } => ensure!(
-                        not_before_height <= execution_height,
-                        "replacement device must be active at execution height"
-                    ),
-                    ApplicationGrantActionV1::Revoke if intent.action.is_phone_replacement() => {
-                        previous.check_at_root(parent_root, parent_height, effect.expected_revision)?;
+        intent
+            .state_effects()
+            .map(|effect| {
+                let access = Self::new(effect.selector.clone())?;
+                let previous = access.read_under_rules(
+                    state,
+                    parent_root,
+                    parent_height,
+                    native_registration,
+                )?;
+                if replacing {
+                    match effect.action {
+                        ApplicationGrantActionV1::Authorize {
+                            not_before_height, ..
+                        } => ensure!(
+                            not_before_height <= execution_height,
+                            "replacement device must be active at execution height"
+                        ),
+                        ApplicationGrantActionV1::Revoke
+                            if intent.action.is_phone_replacement() =>
+                        {
+                            previous.check_at_root(
+                                parent_root,
+                                parent_height,
+                                effect.expected_revision,
+                            )?;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-            let record = access.transition_record(&previous, &effect, parent_root, execution_height)?;
-            Ok((access, previous.revision(), record))
-        }).collect()
+                access.execution_row(&previous, &effect, parent_root, execution_height)
+            })
+            .collect()
     }
 
+    #[cfg(test)]
     fn transition_record(
         &self,
         state: &ApplicationGrantObservationV1,
@@ -165,6 +191,26 @@ impl ApplicationGrantAccessV1 {
         parent_root: NodeHash,
         execution_height: u64,
     ) -> Result<GrantRecordV1> {
+        let mut row = Self::new(self.selector.clone())?.execution_row(
+            state,
+            intent,
+            parent_root,
+            execution_height,
+        )?;
+        row.check_admission()?;
+        row.record.revision = row.input[1]
+            .checked_add(1)
+            .context("application revision overflow")?;
+        Ok(row.record)
+    }
+
+    fn execution_row(
+        self,
+        state: &ApplicationGrantObservationV1,
+        intent: &ApplicationGrantIntentV1,
+        parent_root: NodeHash,
+        execution_height: u64,
+    ) -> Result<GrantRow> {
         ensure!(
             intent.selector == self.selector && state.selector == self.selector,
             "application grant selector mismatch"
@@ -178,27 +224,11 @@ impl ApplicationGrantAccessV1 {
             intent.issuer_key_ref != self.selector.device,
             "UCA root must not be an application device key"
         );
-        ensure!(
-            intent.valid_from_height <= execution_height
-                && execution_height < intent.valid_until_height,
-            "application command expired or not yet valid"
-        );
-        let revision = state.record.as_ref().map_or(0, |r| r.revision);
-        ensure!(
-            intent.expected_revision == revision,
-            "application grant revision mismatch"
-        );
         let (not_before_height, expires_at_height, revoked) = match intent.action {
             ApplicationGrantActionV1::Authorize {
                 not_before_height,
                 expires_at_height,
-            } => {
-                ensure!(
-                    application_grant_allows_height(expires_at_height, execution_height),
-                    "application grant already expired"
-                );
-                (not_before_height, expires_at_height, false)
-            }
+            } => (not_before_height, expires_at_height, false),
             ApplicationGrantActionV1::Revoke => {
                 let previous = state
                     .record
@@ -207,20 +237,55 @@ impl ApplicationGrantAccessV1 {
                 ensure!(!previous.revoked, "application grant already revoked");
                 (previous.not_before_height, previous.expires_at_height, true)
             }
-            ApplicationGrantActionV1::ReplaceDevice { .. } | ApplicationGrantActionV1::ReplacePhoneDevice { .. } => {
+            ApplicationGrantActionV1::ReplaceDevice { .. }
+            | ApplicationGrantActionV1::ReplacePhoneDevice { .. } => {
                 anyhow::bail!("device replacement requires atomic application batch execution")
             }
         };
-        Ok(GrantRecordV1 {
-            grant_id: self.selector.grant_id()?,
-            issuer_key_ref: intent.issuer_key_ref,
-            revision: revision
-                .checked_add(1)
-                .context("application revision overflow")?,
-            revoked,
-            not_before_height,
-            expires_at_height,
+        Ok(GrantRow {
+            input: [
+                intent.expected_revision,
+                state.revision(),
+                intent.valid_from_height,
+                execution_height,
+                intent.valid_until_height,
+                if revoked { 0 } else { expires_at_height },
+            ],
+            record: GrantRecordV1 {
+                grant_id: self.selector.grant_id()?,
+                issuer_key_ref: intent.issuer_key_ref,
+                revision: 0,
+                revoked,
+                not_before_height,
+                expires_at_height,
+            },
+            access: self,
         })
+    }
+}
+
+// A protocol projection, never a publishable record. Only AOEM fills revision.
+struct GrantRow {
+    input: [u64; 6],
+    record: GrantRecordV1,
+    access: ApplicationGrantAccessV1,
+}
+
+impl GrantRow {
+    // Early pool rejection only. Execution independently checks all predicates.
+    fn check_admission(&self) -> Result<()> {
+        let [expected, previous, start, height, end, expiry] = self.input;
+        ensure!(
+            start <= height && height < end,
+            "application command expired or not yet valid"
+        );
+        ensure!(expected == previous, "application grant revision mismatch");
+        ensure!(
+            application_grant_allows_height(expiry, height),
+            "application grant already expired"
+        );
+        ensure!(previous != u64::MAX, "application revision overflow");
+        Ok(())
     }
 }
 

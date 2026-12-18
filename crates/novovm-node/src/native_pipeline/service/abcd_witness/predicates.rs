@@ -206,11 +206,29 @@ pub(super) fn compare(
         commitment == header.point().receipt_batch_commitment,
         "receipt commitment mismatch"
     );
+    // Consume the exact authenticated capture via the production executor.
+    // No receipt or projected state enters the execution interface.
+    drop(session);
+    let started = Instant::now();
+    let executed = input.execute(runtime)?;
+    let production_us = started.elapsed().as_micros();
+    ensure!(
+        executed.effects().update().root() == root
+            && executed.receipt_batch_commitment() == commitment
+            && executed.receipts().len() == encoded.len(),
+        "production grant execution disagrees with detached replay"
+    );
+    for (i, (receipt, expected)) in executed.receipts().iter().zip(&encoded).enumerate() {
+        ensure!(
+            receipt.encode()?.as_slice() == expected.as_slice(),
+            "production receipt mismatch at {i}"
+        );
+    }
     ensure!(encoded == archived, "archived receipt bytes differ");
     Ok(
         serde_json::json!({"rows":rows.len(),"ordered_sha256":format!("{:x}",order.finalize()),
         "program_sha256":format!("{:x}",Sha256::digest(program)),"signature_batch_us":signature_us,
-        "v7_run_us":run_us,"previous_revision_source":"authenticated_parent","parent_height":ctx.parent_height,"parent_root":ctx.parent_state_root,
+        "production_us":production_us,"v7_run_us":run_us,"previous_revision_source":"authenticated_parent","parent_height":ctx.parent_height,"parent_root":ctx.parent_state_root,
         "parent_us":parent_us,"tree_us":tree_us,"nodes":nodes,"state_root_recomputed":true,"root":root,"receipt_commitment":commitment}),
     )
 }

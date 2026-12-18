@@ -142,7 +142,6 @@ impl OwnedStateInput {
         stage_state_update(&OwnedNodeReader(self), self.root, changes)
     }
 
-    #[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
     pub(crate) fn stage_on_runtime(
         &self,
         changes: &[StateChange],

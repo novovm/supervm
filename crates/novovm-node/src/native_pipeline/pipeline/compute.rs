@@ -1036,6 +1036,7 @@ fn execute(
     session: &mut ComputeSession,
     config: &ComputeConfig,
     input: NovCapturedInput,
+    wire: &mut Option<novovm_exec::AoemExecFacade>,
     private_verifier: &mut Option<PrivatePaymentVerifier>,
 ) -> Result<ComputedCandidate> {
     domain_matches(config.domain, input.plan().context())?;
@@ -1082,9 +1083,20 @@ fn execute(
         other => other,
     };
     if let NovCapturedInput::Application(input) = input {
-        let (executed, peak_callbacks) = {
-            let _span = profile::span(profile::Phase::ExecuteCpu);
-            input.execute_observed(session, config.timeout)?
+        let executed = {
+            let _span = profile::span(profile::Phase::ExecuteInteger);
+            if wire.is_none() {
+                *wire = Some(
+                    novovm_exec::resident::AoemLibrarySelection::new(
+                        &config.library,
+                        novovm_exec::AoemExecOpenOptions {
+                            ingress_workers: Some(config.workers),
+                        },
+                    )?
+                    .open_wire_facade()?,
+                );
+            }
+            input.execute(wire.as_ref().context("missing AOEM execution facade")?)?
         };
         let rows = executed.receipts().len();
         let _span = profile::span(profile::Phase::Packet);
@@ -1097,12 +1109,12 @@ fn execute(
             packet,
             observation: ExecutionObservation {
                 apfl_view_transactions: 0,
-                components: 1,
+                components: 0,
                 credit_only_accounts: 0,
                 recomputed_transactions: rows,
-                gpu_rows: 0,
-                gpu_waves: 0,
-                peak_callbacks,
+                gpu_rows: rows,
+                gpu_waves: 1,
+                peak_callbacks: 0,
             },
             seed,
         });
@@ -1249,7 +1261,13 @@ fn run_owner(
             } => {
                 profile::elapsed(profile::Phase::QueueCandidate, queued);
                 let result = lanes::checked(failed, || {
-                    execute(session, config, *input, &mut private_verifier)
+                    execute(
+                        session,
+                        config,
+                        *input,
+                        &mut registration_facade,
+                        &mut private_verifier,
+                    )
                 });
                 let _ = reply.send(result);
             }

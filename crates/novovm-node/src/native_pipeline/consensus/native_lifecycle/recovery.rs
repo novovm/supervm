@@ -36,8 +36,45 @@ struct Reading {
     context: VoteContext,
     read: ArchiveRead,
 }
+// Per requester, never copied with a shared archive. A repeated Decision
+// request can overlap an automatic body transfer. Only the actual Delivered
+// of that continuation covers one overlapping reply in the same session.
+#[derive(Default)]
+enum Continuation {
+    #[default]
+    Idle,
+    Sending([u8; 16]),
+    Delivered([u8; 16]),
+}
+impl Continuation {
+    fn requested(&mut self, changed: bool) {
+        if changed || matches!(self, Self::Delivered(_)) {
+            *self = Self::Idle;
+        }
+    }
+
+    fn delivered(&mut self, session: Option<[u8; 16]>) {
+        if let Self::Sending(start) = *self {
+            *self = if Some(start) == session {
+                Self::Delivered(start)
+            } else {
+                Self::Idle
+            };
+        }
+    }
+
+    fn covers_reply(&mut self, session: Option<[u8; 16]>) -> bool {
+        if let Self::Delivered(start) = *self {
+            *self = Self::Idle;
+            return Some(start) == session;
+        }
+        false
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ArchivePeer {
+    continuation: Continuation,
     requested: Option<VoteContext>,
     reading: Option<Reading>,
     cached: Option<Cached>,
@@ -174,7 +211,9 @@ impl NativeLifecycle {
         {
             return Ok(());
         }
-        if self.archives[peer].requested != Some(requested) {
+        let changed = self.archives[peer].requested != Some(requested);
+        self.archives[peer].continuation.requested(changed);
+        if changed {
             self.retire_peer(peer, true, Some(requested.height))?;
             self.archives[peer].requested = Some(requested);
             self.archives[peer].cached = None;
@@ -404,6 +443,7 @@ impl NativeLifecycle {
     // reached the peer, continue its body under the SAME bounded owner rather
     // than rely on an identical RequestBody escaping transport dedup again.
     pub(super) fn archive_delivery_completed(&mut self, peer: usize, fragment: Hash) {
+        let session = self.channel.session_id(peer);
         let state = &mut self.archives[peer];
         let Some(cached) = &mut state.cached else {
             return;
@@ -412,6 +452,7 @@ impl NativeLifecycle {
             return;
         }
         if fragment == cached.body.fragment_id() {
+            state.continuation.delivered(session);
             cached.body_pending = false;
         } else if fragment == cached.decision.fragment_id() {
             // This exact checked PRECOMMIT proves the peer already persisted
@@ -421,8 +462,11 @@ impl NativeLifecycle {
             if cached.precommitters.contains(&self.peers[peer]) {
                 return;
             }
-            // Each actual decision completion renews this bounded continuation.
-            // Do not cache "body delivered forever" across receiver restarts.
+            // Any new request after DONE reopens repair. Explicit RequestBody
+            // is independent and never consumes this overlap credit.
+            if state.continuation.covers_reply(session) {
+                return;
+            }
             cached.body_pending = true;
             crate::native_pipeline::profile::delivery_event(
                 "archive_body_ready_after_decision_done",
@@ -440,13 +484,23 @@ impl NativeLifecycle {
                 .then(|| cached.body.clone())
         });
         if let Some(prepared) = prepared {
+            let before = self.deliveries[peer].len();
             if self.enqueue_kind(peer, prepared, true) {
                 self.archives[peer]
                     .cached
                     .as_mut()
                     .expect("retained archive")
                     .body_pending = false;
-                self.served_bodies += 1;
+                // enqueue_kind may have merely attached an archive purpose
+                // to a pre-existing send. Never credit such a send as fresh.
+                if self.deliveries[peer].len() > before {
+                    self.served_bodies += 1;
+                    if self.application_hints_enabled() {
+                        if let Some(session) = self.channel.session_id(peer) {
+                            self.archives[peer].continuation = Continuation::Sending(session);
+                        }
+                    }
+                }
             }
         }
     }

@@ -88,9 +88,8 @@ impl Bank {
     }
 }
 
-/// Detached qualification only. Register inputs are expected and witnessed
+/// NUAP execution and independent replay. Register inputs are expected and witnessed
 /// revision, first height, execution height, exclusive end, and grant expiry.
-#[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
 pub(crate) fn grant_predicates() -> Vec<u8> {
     let mut b = Bank::new(6);
     let matching = b.op(8, 0, 1);

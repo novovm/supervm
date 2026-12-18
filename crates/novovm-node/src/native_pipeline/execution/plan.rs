@@ -540,6 +540,14 @@ impl OwnedBatchInput {
     /// pinned business program must compute and validate them in the execution
     /// layer. This constructor cannot produce a durable/finalized certificate.
     pub fn stage(self, changes: &[StateChange]) -> Result<UnpublishedBatchEffects> {
+        self.stage_with(changes, None)
+    }
+
+    pub(crate) fn stage_with(
+        self,
+        changes: &[StateChange],
+        runtime: Option<&novovm_exec::AoemExecFacade>,
+    ) -> Result<UnpublishedBatchEffects> {
         use crate::native_pipeline::business::nov_privacy::note_state;
         let context = self.plan.context();
         if note_state::is_payment_profile(context) {
@@ -571,7 +579,10 @@ impl OwnedBatchInput {
                 }
             }
         }
-        let update = self.state.stage(changes)?;
+        let update = match runtime {
+            Some(runtime) => self.state.stage_on_runtime(changes, runtime)?,
+            None => self.state.stage(changes)?,
+        };
         Ok(UnpublishedBatchEffects {
             plan: self.plan,
             update,
@@ -645,12 +656,21 @@ pub(crate) fn executed_statement_commitment(
     root: NodeHash,
     receipts: NodeHash,
 ) -> NodeHash {
-    let mut digest = Sha256::new();
-    digest.update(b"novovm/replacement/nov-executed-batch/v1\0");
-    digest.update(plan);
-    digest.update(root);
-    digest.update(receipts);
-    digest.finalize().into()
+    Sha256::digest(executed_statement_bytes(plan, root, receipts)).into()
+}
+
+pub(crate) fn executed_statement_bytes(
+    plan: NodeHash,
+    root: NodeHash,
+    receipts: NodeHash,
+) -> Vec<u8> {
+    [
+        b"novovm/replacement/nov-executed-batch/v1\0".as_slice(),
+        &plan,
+        &root,
+        &receipts,
+    ]
+    .concat()
 }
 
 fn framed_source_row(digest: &mut Sha256, source: &BatchSource, index: usize) -> Result<()> {

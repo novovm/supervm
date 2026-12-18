@@ -33,7 +33,7 @@ use novovm_adapter_api::{
 };
 use novovm_exec::{
     pq_signature::{AoemMldsaParameterSet, MldsaKeyPair},
-    resident::{ComputeSession, StorageConfig},
+    resident::StorageConfig,
     uca_application::{ApplicationGrantSignatureFactV1, ApplicationGrantVerifierV1},
     AoemExecFacade, AoemExecOpenOptions,
 };
@@ -48,10 +48,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
-
-const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Default)]
 struct Memory(BTreeMap<NodeHash, Vec<u8>>);
@@ -548,10 +546,7 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
         }
     }
     let original = fixture.memory.0.clone();
-    let mut session = ComputeSession::open(&fixture.library, 4)?;
-    let (executed, peak) =
-        incremental_capture(plan, &fixture.memory)?.execute_observed(&mut session, TIMEOUT)?;
-    assert_eq!(peak, 1);
+    let executed = incremental_capture(plan, &fixture.memory)?.execute(&fixture.facade)?;
     assert_eq!(executed.effects().plan_commitment(), plan_commitment);
     assert_execution(&fixture, &fixture.memory, context, &signed, &executed)?;
     assert_eq!(
@@ -568,7 +563,7 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
     missing.selector.identity = UcaIdentityIdV1::new("uca:missing").map_err(anyhow::Error::msg)?;
     let mixed = vec![good.clone(), fixture.sign(missing)?];
     let rejected = incremental_capture(fixture.plan(&mixed, context)?, &fixture.memory)?
-        .execute(&mut session, TIMEOUT);
+        .execute(&fixture.facade);
     assert!(
         rejected.is_err(),
         "one missing identity rejects the entire batch without output"
@@ -582,11 +577,11 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
     let repeated = fixture
         .plan(&signed, context)?
         .capture(&fixture.memory, capture_budget())?
-        .execute(&mut session, TIMEOUT)?;
+        .execute(&fixture.facade)?;
     assert_same_execution(&executed, &repeated);
     assert_eq!(
         fixture.memory.0, original,
-        "failed callback must leave the session reusable"
+        "rejected grant must leave the runtime reusable"
     );
 
     // Merge content into Memory only to construct the next component parent.
@@ -626,7 +621,7 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
     };
     let before_failed_replacement = memory.0.clone();
     assert!(incremental_capture(fixture.plan(&stale, next)?, &memory)?
-        .execute(&mut session, TIMEOUT)
+        .execute(&fixture.facade)
         .is_err());
     assert_eq!(memory.0, before_failed_replacement);
     observe(&memory, active_root, 1, &access)?.check_at_root(active_root, 1, 1)?;
@@ -637,8 +632,8 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
     let replacement_access = ApplicationGrantAccessV1::new(replacement.selector.clone())?;
     let revoke = vec![fixture.sign(command)?];
     let before_revoke = memory.0.clone();
-    let revoked = incremental_capture(fixture.plan(&revoke, next)?, &memory)?
-        .execute(&mut session, TIMEOUT)?;
+    let revoked =
+        incremental_capture(fixture.plan(&revoke, next)?, &memory)?.execute(&fixture.facade)?;
     assert_eq!(revoked.receipts().len(), 1);
     assert_eq!(memory.0, before_revoke);
     let revoked_root = revoked.effects().update().root();
@@ -671,7 +666,7 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
         assert!(fixture
             .plan(replay, replay_context)?
             .capture(&memory, capture_budget())?
-            .execute(&mut session, TIMEOUT)
+            .execute(&fixture.facade)
             .is_err());
     }
     assert_eq!(memory.0, before_failures);
@@ -691,7 +686,7 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
         assert!(fixture
             .plan(&expired, next)?
             .capture(&memory, capture_budget())?
-            .execute(&mut session, TIMEOUT)
+            .execute(&fixture.facade)
             .is_err());
     }
     for status in [
@@ -716,7 +711,7 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
         assert!(fixture
             .plan(&signed, inactive_context)?
             .capture(&inactive, capture_budget())?
-            .execute(&mut session, TIMEOUT)
+            .execute(&fixture.facade)
             .is_err());
         assert_eq!(inactive.0, before);
     }
@@ -738,12 +733,12 @@ fn real_application_batch_capture_execute_revoke_atomic_failure_and_cold_recover
         fixture
             .plan(&impostor, context)?
             .capture(&fixture.memory, capture_budget())?
-            .execute(&mut session, TIMEOUT)
+            .execute(&fixture.facade)
             .is_err(),
         "a valid foreign signature is not alice's identity authority"
     );
     let final_good = incremental_capture(fixture.plan(&signed, context)?, &fixture.memory)?
-        .execute(&mut session, TIMEOUT)?;
+        .execute(&fixture.facade)?;
     assert_same_execution(&executed, &final_good);
     assert_eq!(fixture.memory.0, original);
     assert_cold_recovery(&fixture, &signed, executed, revoked)?;
@@ -783,11 +778,10 @@ fn persistent_device_grants_require_activation_and_survive_atomic_replacement() 
         effect_contract: uca_registration::persistent_device_grant_effect_contract(&policy())?,
         ..v8
     };
-    let mut session = ComputeSession::open(&fixture.library, 4)?;
     let granted = fixture
         .plan(&[grant], v9)?
         .capture(&fixture.memory, capture_budget())?
-        .execute(&mut session, TIMEOUT)?;
+        .execute(&fixture.facade)?;
     let update = granted.effects().update();
     let root = update.root();
     let mut memory = fixture.memory.clone();
@@ -813,7 +807,7 @@ fn persistent_device_grants_require_activation_and_survive_atomic_replacement() 
     let replaced = fixture
         .plan(&[replacement], next)?
         .capture(&memory, capture_budget())?
-        .execute(&mut session, TIMEOUT)?;
+        .execute(&fixture.facade)?;
     let update = replaced.effects().update();
     let root = update.root();
     memory.0.extend(update.nodes().clone());
@@ -1005,13 +999,17 @@ fn phone_device_replacement_changes_four_authorizations_under_one_root() -> Resu
         ..legacy
     };
 
-    let crypto = fixture.facade.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+    let crypto = fixture
+        .facade
+        .mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
     let old = crypto.generate_keypair()?;
     let new = crypto.generate_keypair()?;
     let mut network = fixture.intent(2)?;
     network.selector = ApplicationGrantSelectorV1::novonet_self_device(
-        active.chain_id, active.genesis_config_commitment,
-        network.selector.identity.clone(), &old.public_key,
+        active.chain_id,
+        active.genesis_config_commitment,
+        network.selector.identity.clone(),
+        &old.public_key,
     );
     network.action = ApplicationGrantActionV1::Authorize {
         not_before_height: 1,
@@ -1019,13 +1017,16 @@ fn phone_device_replacement_changes_four_authorizations_under_one_root() -> Resu
     };
     let mut chat = network.clone();
     chat.selector = ApplicationGrantSelectorV1::novochat_self_device(
-        active.chain_id, active.genesis_config_commitment,
-        network.selector.identity.clone(), &old.public_key,
+        active.chain_id,
+        active.genesis_config_commitment,
+        network.selector.identity.clone(),
+        &old.public_key,
     );
     let initial_grants = [fixture.sign(network.clone())?, fixture.sign(chat)?];
-    let mut session = ComputeSession::open(&fixture.library, 4)?;
-    let issued = fixture.plan(&initial_grants, active)?
-        .capture(&fixture.memory, capture_budget())?.execute(&mut session, TIMEOUT)?;
+    let issued = fixture
+        .plan(&initial_grants, active)?
+        .capture(&fixture.memory, capture_budget())?
+        .execute(&fixture.facade)?;
     let first_root = issued.effects().update().root();
     let mut memory = fixture.memory.clone();
     memory.0.extend(issued.effects().update().nodes().clone());
@@ -1042,12 +1043,22 @@ fn phone_device_replacement_changes_four_authorizations_under_one_root() -> Resu
     };
     network.expected_revision = 1;
     let next_device = ApplicationGrantSelectorV1::novonet_self_device(
-        active.chain_id, active.genesis_config_commitment,
-        network.selector.identity.clone(), &new.public_key,
-    ).device;
-    let stale = [fixture.sign(network.clone().into_phone_replacement(next_device, 0, 2, 0)?)?];
-    assert!(fixture.plan(&stale, next)?.capture(&memory, capture_budget())?
-        .execute(&mut session, TIMEOUT).is_err());
+        active.chain_id,
+        active.genesis_config_commitment,
+        network.selector.identity.clone(),
+        &new.public_key,
+    )
+    .device;
+    let stale = [fixture.sign(
+        network
+            .clone()
+            .into_phone_replacement(next_device, 0, 2, 0)?,
+    )?];
+    assert!(fixture
+        .plan(&stale, next)?
+        .capture(&memory, capture_budget())?
+        .execute(&fixture.facade)
+        .is_err());
     assert_eq!(memory.0, locked_parent);
 
     let command = network.into_phone_replacement(next_device, 0, 1, 0)?;
@@ -1063,8 +1074,10 @@ fn phone_device_replacement_changes_four_authorizations_under_one_root() -> Resu
         ..legacy
     };
     assert!(fixture.plan(&row, legacy_next).is_err());
-    let replaced = fixture.plan(&row, next)?.capture(&memory, capture_budget())?
-        .execute(&mut session, TIMEOUT)?;
+    let replaced = fixture
+        .plan(&row, next)?
+        .capture(&memory, capture_budget())?
+        .execute(&fixture.facade)?;
     assert_eq!(replaced.receipts().len(), 1);
     assert_eq!(replaced.receipts()[0].command_id, command.command_id()?);
     assert_eq!(memory.0, locked_parent);
@@ -1078,14 +1091,26 @@ fn phone_device_replacement_changes_four_authorizations_under_one_root() -> Resu
         };
         let revoked = index % 2 == 0;
         let revision = if revoked { 2 } else { 1 };
-        assert_eq!((view.state_root, view.revision, view.revoked), (root, revision, revoked));
+        assert_eq!(
+            (view.state_root, view.revision, view.revoked),
+            (root, revision, revoked)
+        );
         assert_eq!(observed.check_at_root(root, 2, revision).is_err(), revoked);
     }
     let replay = BatchContext {
-        parent_block_hash: [8; 32], parent_height: 2, parent_state_root: root,
-        parent_state_version: 2, height: 3, slot: 3, timestamp_unix_ms: 3, ..next
+        parent_block_hash: [8; 32],
+        parent_height: 2,
+        parent_state_root: root,
+        parent_state_version: 2,
+        height: 3,
+        slot: 3,
+        timestamp_unix_ms: 3,
+        ..next
     };
-    assert!(fixture.plan(&row, replay)?.capture(&memory, capture_budget())?
-        .execute(&mut session, TIMEOUT).is_err());
+    assert!(fixture
+        .plan(&row, replay)?
+        .capture(&memory, capture_budget())?
+        .execute(&fixture.facade)
+        .is_err());
     Ok(())
 }

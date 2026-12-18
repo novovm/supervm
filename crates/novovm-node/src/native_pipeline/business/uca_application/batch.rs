@@ -3,7 +3,7 @@ use super::*;
 use crate::native_pipeline::{
     business::{direct_nov_fee::DirectNovFeePolicy, nov_transfer_batch, uca_registration},
     execution::plan::{
-        executed_statement_commitment, ordered_receipt_commitment, BatchContext, BatchPlan,
+        encode_ordered_receipts, executed_statement_bytes, BatchContext, BatchPlan,
         BoundBatchCapture, OwnedBatchInput, PlanBudget, UnpublishedBatchEffects,
     },
     state::{
@@ -11,14 +11,10 @@ use crate::native_pipeline::{
         tree::StateNodeReader,
     },
 };
-use novovm_exec::resident::{ComputeSession, ComputeTask};
+use novovm_exec::resident::{AoemInteger1024V1, AoemIntegerOutcomeKindV1};
 use novovm_protocol::uca_application::ApplicationGrantReceiptV1;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const APPLICATION_SEMANTIC_VERSION_V1: u32 = 4;
 
@@ -353,91 +349,93 @@ impl ApplicationGrantInputV1 {
         Ok((tree.root(), tree.nodes().len()))
     }
 
-    /// Execute inside the original AOEM callback owner, not the control loop.
-    /// A rejected row returns no executed capability and stages no partial effects.
+    /// One V7 composition over all state effects, including replacement successors.
+    /// No publication capability is constructed until the whole result is checked.
     pub fn execute(
         self,
-        session: &mut ComputeSession,
-        timeout: Duration,
+        runtime: &novovm_exec::AoemExecFacade,
     ) -> Result<ExecutedApplicationGrantBatchV1> {
-        self.execute_observed(session, timeout)
-            .map(|(batch, _)| batch)
-    }
-
-    // Report actual callback concurrency. This is still Host transition work,
-    // never a count of algebraic operators or hardware dispatches.
-    pub(crate) fn execute_observed(
-        self,
-        session: &mut ComputeSession,
-        timeout: Duration,
-    ) -> Result<(ExecutedApplicationGrantBatchV1, usize)> {
-        let commitment = self.input.plan().commitment();
-        let mut rejection = Sha256::new();
-        rejection.update(b"novovm/uca/application-execution-rejected/v1\0");
-        rejection.update(commitment);
-        let rejection: NodeHash = rejection.finalize().into();
-        let output = Arc::new(Mutex::new(None));
-        let target = Arc::clone(&output);
-        let task: ComputeTask = Box::new(move || {
-            // A business rejection is a completed decision, not a failed AOEM
-            // callback. Panics/runtime failures still poison the original owner.
-            let result = self.finish();
-            let commitment = result
-                .as_ref()
-                .map_or(rejection, |result| result.statement_commitment);
-            *target
-                .lock()
-                .map_err(|_| anyhow::anyhow!("application output poisoned"))? = Some(result);
-            Ok(commitment.to_vec())
-        });
-        let report = session.execute(vec![task], timeout)?;
-        let result = output
-            .lock()
-            .map_err(|_| anyhow::anyhow!("application output poisoned"))?
-            .take()
-            .context("application execution produced no result")?;
-        ensure!(
-            report.processed == 1
-                && report.succeeded == 1
-                && report.failed == 0
-                && report.outputs.len() == 1,
-            "application AOEM output/plan commitment mismatch"
-        );
-        match result {
-            Ok(result) => {
-                ensure!(
-                    report.outputs[0].as_slice() == result.statement_commitment
-                        && result.effects.plan_commitment() == commitment,
-                    "application executed output commitment mismatch"
-                );
-                Ok((result, report.peak_inflight))
-            }
-            Err(error) => {
-                ensure!(
-                    report.outputs[0].as_slice() == rejection,
-                    "application rejection output commitment mismatch"
-                );
-                Err(error)
-            }
-        }
-    }
-
-    fn finish(self) -> Result<ExecutedApplicationGrantBatchV1> {
+        use crate::native_pipeline::profile::application_stage;
         let context = *self.input.plan().context();
-        crate::native_pipeline::profile::application_stage("nuap_callback", context.height);
-        let mut changes = Vec::new();
-        let mut receipts = Vec::with_capacity(self.checked.len());
-        for (access, checked) in self.accesses.iter().zip(&self.checked) {
-            let mut rows = access
-                .checked_transitions(
+        ensure!(
+            !self.checked.is_empty()
+                && self.checked.len() == self.accesses.len()
+                && self.checked.len() == self.input.plan().transaction_count(),
+            "application plan row mismatch"
+        );
+        application_stage("nuap_projection", context.height);
+        let mut groups = self
+            .accesses
+            .iter()
+            .zip(&self.checked)
+            .map(|(access, checked)| {
+                access.execution_rows(
                     self.input.state_input(),
                     checked,
                     context.parent_state_root,
                     context.parent_height,
                     context.height,
                     uca_registration::is_profile(&context),
-                )?
-                .into_iter();
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let inputs = groups
+            .iter()
+            .flatten()
+            .map(|row| {
+                row.input
+                    .into_iter()
+                    .map(|v| AoemInteger1024V1::from_u128(v.into()))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        ensure!(!inputs.is_empty(), "missing application effects");
+        application_stage("nuap_v7_begin", context.height);
+        let mut session = runtime.create_integer_resource_session_v7("novovm/nuap")?;
+        let program = nov_transfer_batch::checked_integer_asset::grant_predicates();
+        let handle = session.open(&program, 6, 6, inputs.len())?;
+        let result = session.run(&handle, &inputs);
+        let closed = session.close(&handle);
+        let batch = result?;
+        closed?;
+        ensure!(
+            batch.rows.len() == inputs.len(),
+            "application V7 result count mismatch"
+        );
+        for (effect, result) in groups.iter_mut().flatten().zip(batch.rows) {
+            ensure!(
+                result.outcome == AoemIntegerOutcomeKindV1::Value
+                    && result.fault == 0
+                    && result.component.is_none()
+                    && result.failed_instruction.is_none(),
+                "application V7 execution fault"
+            );
+            let [matching, next, fits, started, before_end, live] = result.values.as_slice() else {
+                anyhow::bail!("invalid application V7 output shape")
+            };
+            ensure!(
+                matching.try_to_u128()? == 1,
+                "application grant revision mismatch"
+            );
+            ensure!(fits.try_to_u128()? == 1, "application revision overflow");
+            ensure!(
+                started.try_to_u128()? == 1 && before_end.try_to_u128()? == 1,
+                "application command expired or not yet valid"
+            );
+            ensure!(
+                live.try_to_u128()? == 1,
+                "application grant already expired"
+            );
+            effect.record.revision = u64::try_from(next.try_to_u128()?)?;
+            ensure!(effect.record.revision != 0, "invalid application revision");
+        }
+        application_stage("nuap_v7_done", context.height);
+        let mut changes = Vec::new();
+        let mut receipts = Vec::with_capacity(self.checked.len());
+        for (group, checked) in groups.into_iter().zip(&self.checked) {
+            let mut rows = group
+                .into_iter()
+                .map(|row| (row.access, row.input[1], row.record));
             let (primary, previous_revision, record) =
                 rows.next().context("application effect missing")?;
             // Keep the original successor-before-primary update order.
@@ -476,15 +474,19 @@ impl ApplicationGrantInputV1 {
             .iter()
             .map(ApplicationGrantReceiptV1::encode)
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let receipt_batch_commitment = ordered_receipt_commitment(context.receipt_codec, &encoded);
+        let mut wire = Vec::new();
+        encode_ordered_receipts(context.receipt_codec, &encoded, |part| {
+            wire.extend_from_slice(part)
+        });
+        let receipt_batch_commitment = runtime.sha256_v1(&wire)?;
         crate::native_pipeline::profile::application_stage("nuap_tree_begin", context.height);
-        let effects = self.input.stage(&changes)?;
+        let effects = self.input.stage_with(&changes, Some(runtime))?;
         crate::native_pipeline::profile::application_stage("nuap_tree_done", context.height);
-        let statement_commitment = executed_statement_commitment(
+        let statement_commitment = runtime.sha256_v1(&executed_statement_bytes(
             effects.plan_commitment(),
             effects.update().root(),
             receipt_batch_commitment,
-        );
+        ))?;
         Ok(ExecutedApplicationGrantBatchV1 {
             effects,
             receipts,

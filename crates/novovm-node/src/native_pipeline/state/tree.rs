@@ -344,7 +344,6 @@ impl Node {
 }
 
 struct Planner<'a> {
-    #[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
     runtime: Option<&'a novovm_exec::AoemExecFacade>,
     reader: &'a dyn StateNodeReader,
     nodes: BTreeMap<NodeHash, Vec<u8>>,
@@ -360,7 +359,6 @@ impl<'a> Planner<'a> {
     fn new(reader: &'a dyn StateNodeReader) -> Self {
         Self {
             reader,
-            #[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
             runtime: None,
             nodes: BTreeMap::new(),
             cache: BTreeMap::new(),
@@ -395,7 +393,6 @@ impl<'a> Planner<'a> {
     }
 
     fn key_digest(&self, key: &[u8]) -> Result<NodeHash> {
-        #[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
         if let Some(runtime) = self.runtime {
             if key.is_empty() || key.len() > MAX_KEY_BYTES {
                 bail!("invalid state key length");
@@ -412,7 +409,6 @@ impl<'a> Planner<'a> {
         digest_key(key)
     }
     fn node_digest(&self, bytes: &[u8]) -> Result<NodeHash> {
-        #[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
         if let Some(runtime) = self.runtime {
             return runtime
                 .sha256_v1(&[b"novovm-state-patricia-v1:node\0".as_slice(), bytes].concat());
@@ -568,7 +564,6 @@ pub fn stage_state_update(
     stage_planned(Planner::new(reader), parent_root, changes)
 }
 
-#[cfg(all(feature = "consensus-qualification", feature = "iroh-transport"))]
 pub(super) fn stage_on_runtime(
     reader: &dyn StateNodeReader,
     parent_root: NodeHash,

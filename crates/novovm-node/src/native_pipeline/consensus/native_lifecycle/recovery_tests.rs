@@ -394,6 +394,7 @@ fn native_archive_continuation_coalesces_before_queue_handoff() -> Result<()> {
         ensure!(queued.prepared.fragment_id() == body_fragment);
         ensure!(queued.archive && !queued.realtime && !queued.admitted);
         let bytes = node.bytes[0];
+        node.archive_delivery_completed(0, decision_id);
         node.poll_archive_body(0);
         ensure!(node.deliveries[0].len() == 1 && node.bytes[0] == bytes);
         ensure!(node.served_bodies == 1, "unarmed continuation resent body");
@@ -602,4 +603,36 @@ fn native_archive_request_same_height_parent_and_invalid_context_keep_original_c
         ensure!(node.progress.context() == old);
         Ok(())
     })
+}
+
+#[test]
+fn archive_overlap_requires_same_session_delivery_and_is_consumed_once() {
+    let mut credit = Continuation::Sending([1; 16]);
+    credit.requested(false);
+    assert!(!credit.covers_reply(Some([1; 16])));
+    credit.delivered(Some([1; 16]));
+    assert!(credit.covers_reply(Some([1; 16])));
+    assert!(!credit.covers_reply(Some([1; 16])));
+}
+
+#[test]
+fn archive_overlap_cannot_survive_restart_context_change_or_fresh_request() {
+    let session = Some([1; 16]);
+    for other in [None, Some([2; 16])] {
+        let mut credit = Continuation::Sending([1; 16]);
+        credit.delivered(other);
+        assert!(!credit.covers_reply(session));
+        let mut credit = Continuation::Sending([1; 16]);
+        credit.delivered(session);
+        assert!(!credit.covers_reply(other));
+        assert!(!credit.covers_reply(session));
+    }
+    let mut credit = Continuation::Sending([1; 16]);
+    credit.requested(true);
+    credit.delivered(session);
+    assert!(!credit.covers_reply(session));
+    let mut credit = Continuation::Sending([1; 16]);
+    credit.delivered(session);
+    credit.requested(false);
+    assert!(!credit.covers_reply(session));
 }
