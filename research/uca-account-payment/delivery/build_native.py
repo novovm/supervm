@@ -41,6 +41,7 @@ if android:
     ]
     for folder in [
         *deps.glob("*/*/out"),
+        *Path("D:/nov-b2-android-target/release/build").glob("*/*/out"),
         *Path("D:/nov-b2-minimal-target-android/release/build").glob("*/*/out"),
     ]:
         args.extend(["-L", "dependency=" + str(folder)])
@@ -107,6 +108,13 @@ if account:
         )
         shutil.copyfile("linked.rs", work / "linked.rs")
         exe = work / "cycle.exe"
+        if "--mobile-vk" in sys.argv:
+            assert android
+            import build_mobile_vk
+
+            build_mobile_vk.build(work, args)
+            shutil.copyfile("mobile_vk.rs", work / "mobile_vk.rs")
+            exe = work / "cycle_vk.exe"
         source = work / "cycle_main.rs"
         shutil.copyfile("checkpoint.rs", work / "checkpoint.rs")
         shutil.copyfile("cycle.rs", work / "cycle.rs")

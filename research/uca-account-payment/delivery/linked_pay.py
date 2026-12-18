@@ -20,6 +20,9 @@ def amounts(x, y):
 
 
 def main():
+    vk = "--mobile-vk" in sys.argv
+    binary = arm.with_name("cycle_vk.exe") if vk else arm
+    shader = arm.with_name("libnov_pasta_vk.so")
     ffi = ct.CDLL(str(Path("../../../aoem/windows/core/bin/aoem_ffi.dll").resolve()))
     pk, sk = ct.c_void_p(), ct.c_void_p()
     pn, sn = ct.c_size_t(), ct.c_size_t()
@@ -136,7 +139,7 @@ def main():
         "Windows",
         sha256(exe.read_bytes()).hexdigest(),
         "Android",
-        sha256(arm.read_bytes()).hexdigest(),
+        sha256(binary.read_bytes()).hexdigest(),
     )
     lib = Path(
         "D:/aouca38e4-android/qualification/aoem-crypto-android-arm64-0.1.0/jni/arm64-v8a/libaoem_ffi.so"
@@ -157,12 +160,25 @@ def main():
 
             src.write_bytes(android_pack(pack))
             run([adb, "push", lib, folder + "/libaoem_ffi.so"], check=True)
-            run([adb, "push", str(arm), path], check=True)
+            if vk:
+                run(
+                    [adb, "push", str(shader), folder + "/libnov_pasta_vk.so"],
+                    check=True,
+                )
+                digest = sha256(shader.read_bytes()).hexdigest()
+                require(
+                    shell("sha256sum", folder + "/libnov_pasta_vk.so")
+                    .split()[0]
+                    .decode()
+                    == digest
+                )
+                print("Vulkan runtime", digest)
+            run([adb, "push", str(binary), path], check=True)
             run([adb, "push", str(src), params], check=True)
             shell("chmod", "500", path)
             require(
                 shell("sha256sum", path).split()[0].decode()
-                == sha256(arm.read_bytes()).hexdigest()
+                == sha256(binary.read_bytes()).hexdigest()
             )
             for bad in [pack[:-1], bytes([pack[0] ^ 1]) + pack[1:], pack + bytes(1)]:
                 src.write_bytes(bad)
@@ -171,16 +187,25 @@ def main():
                     p.returncode == 2 and not p.stdout and b"invalid pinned" in p.stderr
                 )
             print("truncated, altered, appended cache rejected")
-        for mode in ["prove", "warm", "cached"]:
+        cases = [("prove", ""), ("warm", ""), ("cached", "")]
+        if vk:
+            cases = [("bench", "bench")] + [
+                ("warm", m) for m in ("cpu", "mixed", "gpu")
+            ]
+            if "--reverse" in sys.argv:
+                cases[1:] = reversed(cases[1:])
+        for mode, backend in cases:
             before = swap()
-            print("PKL110", mode, flush=True)
+            print("PKL110", mode, backend, flush=True)
             result = shell(
-                f"set -o pipefail; base64 -d | LD_LIBRARY_PATH={folder} {path} linked {mode} {params} | base64",
-                data=b64encode(data + secret) + b"\n",
+                f"set -o pipefail; base64 -d | LD_LIBRARY_PATH={folder} {path} linked {mode} {params} {backend} | base64",
+                data=b64encode(b"" if mode == "bench" else data + secret) + b"\n",
             )
             delta = [b - a for a, b in zip(before, swap())]
             print("swap", delta, flush=True)
             require(len(delta) == 2 and min(delta) >= 0 and sum(delta) <= 8192)
+            if mode == "bench":
+                continue
             raw = b64decode(b"".join(result.split()), validate=True)
             size = len(f) + 3309
             require(len(raw) == size * (2 if mode == "warm" else 1))
@@ -199,6 +224,8 @@ def main():
             len(proofs),
         )
     finally:
+        if vk:
+            shell("rm", "-f", folder + "/libnov_pasta_vk.so")
         shell("rm", "-f", params, path, folder + "/libaoem_ffi.so")
         shell("rmdir", folder)
 

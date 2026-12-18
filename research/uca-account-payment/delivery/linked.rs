@@ -1,5 +1,8 @@
 //! Qualification only. No chain admission or key registration.
 use super::*;
+#[cfg(mobile_vk)]
+#[path = "mobile_vk.rs"]
+mod mobile_vk;
 use num_bigint::BigUint as B;
 const LOG: u32 = 11;
 #[cfg(target_os = "android")]
@@ -452,6 +455,13 @@ fn check(b: &[u8]) -> bool {
 }
 pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
     let start = Instant::now();
+    #[cfg(mobile_vk)]
+    let backend = mobile_vk::Device::new(std::env::args().nth(4).unwrap_or_else(|| "cpu".into()));
+    #[cfg(mobile_vk)]
+    if mode == "bench" {
+        backend.bench();
+        return vec![];
+    }
     use group::GroupEncoding;
     const PARAM_BYTES: usize = 4 + (2 * (1 << LOG) + 2) * 32;
     const LIMIT: usize = 32 << 20;
@@ -726,6 +736,9 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
             let (a, s, mut out) = first.take().unwrap_or_else(prepare);
             let halo = Instant::now();
             let mut tx = Blake2bWrite::<_, EqAffine, Challenge255<_>>::init(Vec::new());
+            #[cfg(mobile_vk)]
+            backend.prove(&params, &pk, a, &s, &mut tx);
+            #[cfg(not(mobile_vk))]
             create_proof(&params, &pk, &[a], &[&[&s]], OsRng, &mut tx).unwrap();
             out.extend(tx.finalize());
             let signed = Instant::now();

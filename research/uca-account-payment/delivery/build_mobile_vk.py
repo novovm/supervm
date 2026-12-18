@@ -1,0 +1,100 @@
+"""Compile AOEM Pasta shader components for a shaderInt64-free Android device."""
+from pathlib import Path
+from subprocess import run
+import struct
+import hashlib
+
+
+def build(work, args):
+    src = Path(
+        "D:/WEB3_AI/AOEM/crates/backend/aoem-backend-gpu/aoem-gpu-device/src/pasta_shaders"
+    )
+    ndk = Path("D:/Android/Sdk/ndk/28.2.13676358")
+    tools = ndk / "shader-tools/windows-x86_64"
+
+    def read(name):
+        s = (src / name).read_text()
+        digest = hashlib.sha256(s.encode()).hexdigest()
+        expected = {
+            "vesta_msm.comp": "345f0ba8fc00f491ecabb938f4ad9500234a0c554752d88920c1f56d4c6b1f98",
+            "pasta_fft.comp": "b02a2c974b2b721f6333ec304e0522aa8675bbc6cd5b6583dd934a19b9bf4d36",
+            "pasta_fp_arithmetic.glsl": "cf51c9c1c04d2ecbeea464666ce29609eecb625195d4b6dc0fa2d942fa1576ec",
+        }
+        if digest != expected[name]:
+            raise ValueError(f"Requalify changed AOEM kernel {name}")
+        print(name, digest)
+        return s
+
+    msm = read("vesta_msm.comp")
+    fft = read("pasta_fft.comp")
+    fp = read("pasta_fp_arithmetic.glsl")
+    arith = msm[msm.index("uint subtract_word") : msm.index("bool is_zero")]
+    fft = fft[fft.index("layout(local_size_x") :]
+    fft = "#version 450\n" + fft.replace(
+        '#include "pasta_fp_arithmetic.glsl"',
+        fp[: fp.index("Fp reduce")] + arith.replace("Fq", "Fp").replace("_fq", "_fp"),
+    ).replace("set=0,binding=2,std140", "push_constant")
+    msm = (
+        msm[: msm.index("// Same four-word")]
+        + """
+layout(set=0,binding=2,std430) writeonly buffer Sums {Jacobian sums[];};
+layout(push_constant) uniform Dispatch {uint n; uint buckets; uint unused;};
+"""
+        + msm[msm.index("const uint P[") : msm.index("void reduce_lanes")]
+        + """
+void main(){
+ uint i=gl_GlobalInvocationID.x;
+ if(i>=buckets)return;
+ Jacobian acc=IDENTITY;
+ for(uint j=indices[i];j<indices[i+1u];++j)
+   acc=mixed(acc,bases[indices[j]]);
+ sums[i]=Jacobian(mul_fq(acc.x,CANONICAL_ONE),mul_fq(acc.y,CANONICAL_ONE),mul_fq(acc.z,CANONICAL_ONE));
+}
+"""
+    )
+    # Runtime limb count prevents Mali from expanding every nested
+    # multiplication loop at pipeline creation. Always eight, set by host.
+    msm = msm.replace("uint unused;", "uint limbs;")
+    start = msm.index("Fq mul_fq")
+    end = msm.index("bool is_zero")
+    msm = msm[:start] + msm[start:end].replace("< 8u;", "< limbs;") + msm[end:]
+    with (work / "kernels.h").open("w") as f:
+        for name, s in [("fft", fft), ("msm", msm)]:
+            path = work / (name + ".comp")
+            path.write_text(s)
+            out = path.with_suffix(".spv")
+            run([tools / "glslc.exe", "-O", path, "-o", out], check=True)
+            run([tools / "spirv-val.exe", out], check=True)
+            data = out.read_bytes()
+            print(name, len(data), hashlib.sha256(data).hexdigest())
+            f.write(
+                "static const unsigned int "
+                + name
+                + "[]={"
+                + ",".join(hex(x[0]) for x in struct.iter_unpack("<I", data))
+                + "};\n"
+            )
+    cc = (
+        ndk
+        / "toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android26-clang.cmd"
+    )
+    out = work / "libnov_pasta_vk.so"
+    run(
+        [
+            cc,
+            "-Wall",
+            "-Werror",
+            "-O3",
+            "-shared",
+            "-fPIC",
+            "-I",
+            work,
+            "mobile_vk.c",
+            "-lvulkan",
+            "-o",
+            out,
+        ],
+        check=True,
+    )
+    args.extend(["--cfg", "mobile_vk", "-L", "native=" + str(work)])
+    print(out, hashlib.sha256(out.read_bytes()).hexdigest())
