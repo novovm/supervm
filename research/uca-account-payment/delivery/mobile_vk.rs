@@ -8,6 +8,9 @@ use halo2_proofs::{
 #[link(name = "nov_pasta_vk")]
 extern "C" {
     fn nv_open();
+    fn nv_warm();
+    fn nv_stage(bytes: usize) -> *mut u8;
+    fn nv_profile(out: *mut u64);
     fn nv_close();
     fn nv_run(
         op: u32,
@@ -123,6 +126,9 @@ use halo2_proofs::plonk::{
 type Tables = std::collections::BTreeMap<(u32, [u8; 32]), (u32, Vec<u8>)>;
 #[derive(Default)]
 struct Stats {
+    pre: u128,
+    encode: u128,
+    decode: u128,
     cols: usize,
     calls: usize,
     ns: u64,
@@ -131,6 +137,7 @@ struct Stats {
 struct Batch<'a> {
     tables: &'a mut Tables,
     stats: &'a mut Stats,
+    direct: bool,
 }
 impl Batch<'_> {
     fn run(&mut self, rows: &mut [&mut [F]], omega: F, k: u32) {
@@ -150,17 +157,50 @@ impl Batch<'_> {
             }
             (id, roots)
         });
-        let mut a = Vec::with_capacity(rows.len() * n);
-        for row in rows.iter() {
+        let count = rows.len() * n;
+        let mut scratch = vec![[0u8; 32]; count];
+        // Use the mapped buffer only for sequential writes. Copy back in bulk
+        // before decoding. No Rust reference survives across the Vulkan call.
+        let ptr = if self.direct {
+            unsafe { nv_stage(count * 32).cast::<[u8; 32]>() }
+        } else {
+            scratch.as_mut_ptr()
+        };
+        self.stats.pre += t.elapsed().as_nanos();
+        let enc = Instant::now();
+        for (i, row) in rows.iter().enumerate() {
             assert_eq!(row.len(), n);
-            a.extend(row.iter().map(|v| v.to_repr()));
+            for (j, v) in row.iter().enumerate() {
+                unsafe { ptr.add(i * n + j).write(v.to_repr()) }
+            }
         }
-        let (out, ns) = submit(0, n, k, &a, roots, a.len(), *id);
-        for (row, result) in rows.iter_mut().zip(out.chunks_exact(n)) {
-            for (x, v) in row.iter_mut().zip(result) {
+        self.stats.encode += enc.elapsed().as_nanos();
+        let (out, ns) = if self.direct {
+            let ns = unsafe {
+                nv_run(
+                    0,
+                    n as u32,
+                    k,
+                    std::ptr::null(),
+                    count * 32,
+                    roots.as_ptr(),
+                    roots.len(),
+                    scratch.as_mut_ptr().cast(),
+                    count * 32,
+                    *id,
+                )
+            };
+            (scratch, ns)
+        } else {
+            submit(0, n, k, &scratch, roots, count, *id)
+        };
+        let dec = Instant::now();
+        for (row, r) in rows.iter_mut().zip(out.chunks_exact(n)) {
+            for (x, v) in row.iter_mut().zip(r) {
                 *x = F::from_repr(*v).unwrap();
             }
         }
+        self.stats.decode += dec.elapsed().as_nanos();
         self.stats.cols += rows.len();
         self.stats.calls += 1;
         self.stats.ns += ns;
@@ -205,21 +245,36 @@ impl ProverFft<F> for Batch<'_> {
 }
 pub(super) struct Device {
     pub mode: String,
+    cpu_roots: std::cell::RefCell<std::collections::BTreeMap<(u32, [u8; 32]), Vec<F>>>,
+    init: std::cell::RefCell<Option<std::thread::JoinHandle<()>>>,
     tables: std::cell::RefCell<Tables>,
 }
 impl Device {
     pub fn new(mode: String) -> Self {
         assert!(matches!(
             mode.as_str(),
-            "gpu" | "mixed" | "cpu" | "bench" | "batch"
+            "gpu" | "mixed" | "cpu" | "bench" | "batch" | "direct" | "arm"
         ));
         let t = Instant::now();
-        if mode != "cpu" {
+        if !cfg!(arm_fast) {
+            assert!(!matches!(mode.as_str(), "arm" | "direct"));
+        }
+        let init = if mode == "direct" {
+            Some(std::thread::spawn(|| unsafe {
+                nv_open();
+                nv_warm()
+            }))
+        } else {
+            None
+        };
+        if !matches!(mode.as_str(), "cpu" | "arm" | "direct") {
             unsafe { nv_open() }
         }
         eprintln!("backend={} open_us={}", mode, t.elapsed().as_micros());
         Self {
             mode,
+            cpu_roots: Default::default(),
+            init: std::cell::RefCell::new(init),
             tables: Default::default(),
         }
     }
@@ -268,7 +323,12 @@ impl Device {
         s: &[F],
         tx: &mut Blake2bWrite<Vec<u8>, EqAffine, Challenge255<EqAffine>>,
     ) {
-        if self.mode == "batch" {
+        if matches!(self.mode.as_str(), "batch" | "direct") {
+            let wait = Instant::now();
+            if let Some(init) = self.init.borrow_mut().take() {
+                init.join().unwrap();
+            }
+            eprintln!("pipeline_join_us={}", wait.elapsed().as_micros());
             let mut st = Stats::default();
             let mut host = 0;
             let mut wall = 0;
@@ -283,6 +343,7 @@ impl Device {
                 Batch {
                     tables: &mut tables,
                     stats: &mut st,
+                    direct: self.mode == "direct",
                 },
                 |x: &[F], p: &[EqAffine]| {
                     let t = Instant::now();
@@ -295,7 +356,10 @@ impl Device {
             )
             .unwrap();
             eprintln!("gpu_fft={} submissions={} tables={} gpu_msm=0 host_msm={host} fft_ns={} fft_wall_us={} msm_wall_us={wall} fallback=0",st.cols,st.calls,tables.len(),st.ns,st.wall);
-            assert!(st.cols > 0);
+            let mut times = [0u64; 7];
+            unsafe { nv_profile(times.as_mut_ptr()) };
+            eprintln!("fft_profile_ns pre={} encode={} decode={} pipeline_alloc_copy_record_submit_wait_query={times:?}",st.pre,st.encode,st.decode);
+            assert!(st.cols > st.calls && st.ns > 0);
             return;
         }
         let mut ff = 0;
@@ -314,11 +378,34 @@ impl Device {
             tx,
             |x, w, k| {
                 let t = Instant::now();
-                if self.mode != "cpu" {
+                if !matches!(self.mode.as_str(), "cpu" | "arm") {
                     fft_ns += fft(x, w, k);
                     ff += 1
                 } else {
-                    best_fft(x, w, k)
+                    if self.mode == "arm" {
+                        let n = x.len();
+                        assert!(k > 0 && n == 1usize << k);
+                        let mut cache = self.cpu_roots.borrow_mut();
+                        let table = cache.entry((k, w.to_repr())).or_insert_with(|| {
+                            let mut r = F::ONE;
+                            (0..n / 2)
+                                .map(|_| {
+                                    let v = r;
+                                    r *= w;
+                                    v
+                                })
+                                .collect()
+                        });
+                        for i in 0..n {
+                            let j = i.reverse_bits() >> (usize::BITS - k);
+                            if i < j {
+                                x.swap(i, j)
+                            }
+                        }
+                        halo2_proofs::arithmetic::recursive_butterfly_arithmetic(x, n, 1, table)
+                    } else {
+                        best_fft(x, w, k)
+                    }
                 }
                 fft_wall += t.elapsed().as_micros();
                 Ok(())
@@ -340,7 +427,7 @@ impl Device {
         )
         .unwrap();
         eprintln!("gpu_fft={ff} gpu_msm={mm} host_msm={host} fft_ns={fft_ns} msm_ns={msm_ns} fft_wall_us={fft_wall} msm_wall_us={msm_wall} fallback=0");
-        if self.mode != "cpu" {
+        if !matches!(self.mode.as_str(), "cpu" | "arm") {
             assert!(ff > 0)
         }
         if self.mode == "gpu" {
@@ -350,7 +437,10 @@ impl Device {
 }
 impl Drop for Device {
     fn drop(&mut self) {
-        if self.mode != "cpu" {
+        if let Some(init) = self.init.borrow_mut().take() {
+            init.join().unwrap();
+        }
+        if !matches!(self.mode.as_str(), "cpu" | "arm") {
             unsafe { nv_close() }
         }
     }

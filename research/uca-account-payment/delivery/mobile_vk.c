@@ -35,6 +35,23 @@ typedef struct {
   size_t size;
 } Slot;
 static Slot slots[3];
+static VkFence fence;
+static uint64_t profile[7];
+static uint64_t tick(void) {
+  struct timespec t;
+  if (clock_gettime(CLOCK_MONOTONIC, &t))
+    abort();
+  return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+static void mark(unsigned i, uint64_t *t) {
+  uint64_t now = tick();
+  profile[i] += now - *t;
+  *t = now;
+}
+void nv_profile(uint64_t *out) {
+  memcpy(out, profile, sizeof(profile));
+  memset(profile, 0, sizeof(profile));
+}
 static void clear(Slot *s) {
   if (!s->size)
     return;
@@ -72,6 +89,15 @@ static void reserve(Slot *s, size_t bytes) {
   VK(vkBindBufferMemory(dev, s->buf, s->mem, 0));
   VK(vkMapMemory(dev, s->mem, 0, bytes, 0, &s->host));
   s->size = bytes;
+}
+// The single queue has finished the previous submit before mapping is borrowed.
+void *nv_stage(size_t bytes) {
+  uint64_t t = tick();
+  if (!bytes || bytes > limits.maxStorageBufferRange)
+    abort();
+  reserve(slots, bytes);
+  mark(1, &t);
+  return slots->host;
 }
 void nv_open(void) {
   VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
@@ -189,6 +215,14 @@ static void dispatch(uint32_t n, uint32_t arg, uint32_t op, uint32_t groups,
                            VK_PIPELINE_STAGE_HOST_BIT,
                        0, 1, &b, 0, NULL, 0, NULL);
 }
+void nv_warm(void) {
+  uint64_t t = tick();
+  pipeline(0);
+  VkFenceCreateInfo f = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+  VK(vkCreateFence(dev, &f, NULL, &fence));
+  fprintf(stderr, "pipeline_prepare_us=%llu\n",
+          (unsigned long long)((tick() - t) / 1000));
+}
 typedef struct Roots {
   Slot buffer;
   unsigned id;
@@ -207,8 +241,10 @@ uint64_t nv_run(uint32_t op, uint32_t n, uint32_t k, void *data, size_t bytes,
        (len != bytes || bytes != 32ull * n * cols || extra != 16ull * n)) ||
       (op && id))
     abort();
+  uint64_t t0 = tick();
   if (!pipes[op])
     pipeline(op);
+  mark(0, &t0);
   reserve(slots, bytes);
   Slot *table = slots + 1;
   if (id) {
@@ -233,7 +269,12 @@ uint64_t nv_run(uint32_t op, uint32_t n, uint32_t k, void *data, size_t bytes,
     memcpy(table->host, aux, extra);
   }
   reserve(slots + 2, op ? len : 4);
-  memcpy(slots[0].host, data, bytes);
+  mark(1, &t0);
+  if (data)
+    memcpy(slots[0].host, data, bytes);
+  else if (!fence || op || !out)
+    abort();
+  mark(2, &t0);
   for (unsigned i = 0; i < 3; i++) {
     Slot *slot = i == 1 ? table : slots + i;
     VkDescriptorBufferInfo db = {slot->buf, 0, slot->size};
@@ -273,14 +314,26 @@ uint64_t nv_run(uint32_t op, uint32_t n, uint32_t k, void *data, size_t bytes,
   VkSubmitInfo sub = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                       .commandBufferCount = 1,
                       .pCommandBuffers = &cmd};
-  VK(vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE));
-  VK(vkQueueWaitIdle(queue));
-  memcpy(out, slots[op ? 2 : 0].host, len);
+  if (fence)
+    VK(vkResetFences(dev, 1, &fence));
+  mark(3, &t0);
+  VK(vkQueueSubmit(queue, 1, &sub, fence));
+  mark(4, &t0);
+  if (fence) {
+    VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+  } else {
+    VK(vkQueueWaitIdle(queue));
+  }
+  mark(5, &t0);
+  if (out)
+    memcpy(out, slots[op ? 2 : 0].host, len);
+  mark(2, &t0);
   if (!bits)
     return 0;
   uint64_t t[2];
   VK(vkGetQueryPoolResults(dev, queries, 0, 2, sizeof(t), t, 8,
                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+  mark(6, &t0);
   return (uint64_t)(((t[1] - t[0]) & (UINT64_MAX >> (64 - bits))) *
                     (double)period);
 }
@@ -295,6 +348,7 @@ void nv_close(void) {
     clear(slots + i);
   for (int i = 0; i < 2; i++)
     vkDestroyPipeline(dev, pipes[i], NULL);
+  vkDestroyFence(dev, fence, NULL);
   vkDestroyQueryPool(dev, queries, NULL);
   vkDestroyDescriptorPool(dev, descriptors, NULL);
   vkDestroyPipelineLayout(dev, pipeLayout, NULL);

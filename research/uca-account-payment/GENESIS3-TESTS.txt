@@ -1375,3 +1375,5 @@ PKL110 linked v2, delivery/LINKED-V2.md: 4/4 signed proof frames verified, 18 ne
 PKL110 linked v2 Vulkan 32-bit shader adapter: delivery/MOBILE-VK.md. Two orders, 12 signed frames independently verified. Cold CPU 1329449-1369672 us, FFT offload 1653640-1659990 us, FFT + MSM bucket offload 8064543-8079973 us. No crossover or subsecond pass. Stock int64 backend unavailable. NO-GO.
 
 PKL110 linked v2 batched Vulkan FFT, delivery/MOBILE-VK.md. 23 transforms in 11 submissions, 16 CPU MSM. Both orders 12/12 signed frames independently verified. Cold CPU 1339885-1341496 us, scalar-column Vulkan 1735436-1738576 us, batch 1526235-1529495 us. CPU default, cold gate missed, no settlement. NO-GO.
+
+PKL110 linked v2 ARM64 and Vulkan profile, delivery/ARM-VK-PROFILE.md. 16/16 signed frames independently verified. Cold ARM 1168990 / 1206271 us, hot 1066686 / 1040040 us. Direct GPU cold 1271119 / 1274848 us. Earlier reverse run failed swap guard. Final two orders passed. Subsecond gate missed, no settlement. NO-GO.

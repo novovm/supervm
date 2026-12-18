@@ -194,6 +194,8 @@ def main():
             ]
             if "--batch-fft" in sys.argv:
                 cases = [("warm", m) for m in ("cpu", "mixed", "batch")]
+            if "--profile-arm" in sys.argv:
+                cases = [("warm", m) for m in ("cpu", "batch", "direct", "arm")]
             if "--reverse" in sys.argv:
                 start = int(cases[0][0] == "bench")
                 cases[start:] = reversed(cases[start:])

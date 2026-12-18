@@ -78,6 +78,60 @@ void main(){
         ndk
         / "toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android26-clang.cmd"
     )
+    import sys
+
+    extra = []
+    if "--arm-fast" in sys.argv:
+        # Same pinned crate as the local Android build cache, with ARM64 assembly.
+        registry = Path.home() / ".cargo/registry"
+        crate = next((registry / "cache").glob("*/aws-lc-sys-0.47.0.crate"))
+        if (
+            hashlib.sha256(crate.read_bytes()).hexdigest()
+            != "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
+        ):
+            raise RuntimeError("unexpected AWS-LC crate")
+        lc = registry / "src" / crate.parent.name / crate.stem / "aws-lc"
+        build = work / "lc"
+        cmake = ndk.parents[1] / "cmake/3.22.1/bin/cmake.exe"
+        run(
+            [
+                cmake,
+                "-S",
+                lc,
+                "-B",
+                build,
+                "-G",
+                "Ninja",
+                f"-DCMAKE_MAKE_PROGRAM={cmake.with_name('ninja.exe')}",
+                f"-DCMAKE_TOOLCHAIN_FILE={ndk}/build/cmake/android.toolchain.cmake",
+                "-DANDROID_ABI=arm64-v8a",
+                "-DANDROID_PLATFORM=android-26",
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DDISABLE_GO=ON",
+                "-DDISABLE_PERL=ON",
+                "-DBUILD_TESTING=OFF",
+                "-DBUILD_TOOL=OFF",
+                "-DBUILD_SHARED_LIBS=OFF",
+                "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
+            ],
+            check=True,
+        )
+        run([cmake, "--build", build, "--target", "crypto"], check=True)
+        extra = [
+            "-I",
+            lc / "include",
+            "arm_modpow.c",
+            build / "crypto/libcrypto.a",
+            "-Wl,--exclude-libs,ALL",
+        ]
+        args.extend(
+            [
+                "--cfg",
+                "arm_fast",
+                "-C",
+                "target-feature=+aes,+sha2,+lse",
+            ]
+        )
     out = work / "libnov_pasta_vk.so"
     run(
         [
@@ -90,6 +144,7 @@ void main(){
             "-I",
             work,
             "mobile_vk.c",
+            *extra,
             "-lvulkan",
             "-o",
             out,

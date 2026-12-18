@@ -367,7 +367,58 @@ fn unit(x: &B, n: &B) -> bool {
     }
     a == B::from(1u8)
 }
-fn enc(n: &B, x: B) -> (B, B) {
+fn pack_digest(data: &[u8], fast: bool) -> [u8; 32] {
+    #[cfg(arm_fast)]
+    if fast {
+        extern "C" {
+            fn nv_digest(data: *const u8, n: usize, out: *mut u8);
+        }
+        let mut out = [0; 32];
+        unsafe { nv_digest(data.as_ptr(), data.len(), out.as_mut_ptr()) };
+        return out;
+    }
+    assert!(!fast);
+    Sha256::digest(data).into()
+}
+fn power(x: &B, e: &B, m: &B, fast: bool, public_challenge: bool) -> B {
+    assert!(!public_challenge || e.bits() <= 128);
+    #[cfg(arm_fast)]
+    if fast {
+        use zeroize::Zeroizing;
+        extern "C" {
+            fn nv_pow(
+                a: *const u8,
+                e: *const u8,
+                m: *const u8,
+                out: *mut u8,
+                n: usize,
+                exp_bytes: usize,
+            );
+        }
+        let n = if m.bits() <= 3072 { 384 } else { 768 };
+        assert!(x < m && e.bits() <= 3072 && m.bits() <= 6144 && m.bit(0));
+        let mut buf = Zeroizing::new(Vec::with_capacity(3 * n + 384));
+        fill(&mut buf, x, n);
+        fill(&mut buf, e, 384);
+        fill(&mut buf, m, n);
+        buf.resize(3 * n + 384, 0);
+        let ptr = buf.as_mut_ptr();
+        unsafe {
+            nv_pow(
+                ptr,
+                ptr.add(n),
+                ptr.add(n + 384),
+                ptr.add(2 * n + 384),
+                n,
+                if public_challenge { 16 } else { 384 },
+            )
+        };
+        return B::from_bytes_be(&buf[2 * n + 384..]);
+    }
+    assert!(!fast);
+    x.modpow(e, m)
+}
+fn enc(n: &B, x: B, fast: bool) -> (B, B) {
     let r = loop {
         let mut raw = [0; 384];
         OsRng.fill_bytes(&mut raw);
@@ -377,7 +428,7 @@ fn enc(n: &B, x: B) -> (B, B) {
         }
     };
     let nn = n * n;
-    let c = (n * x + 1u32) * r.modpow(n, &nn) % nn;
+    let c = (n * x + 1u32) * power(&r, n, &nn, fast, false) % nn;
     (c, r)
 }
 fn challenge(raw: &[u8]) -> u128 {
@@ -466,6 +517,10 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
     const PARAM_BYTES: usize = 4 + (2 * (1 << LOG) + 2) * 32;
     const LIMIT: usize = 32 << 20;
     let cached = matches!(mode, "cached" | "warm");
+    #[cfg(arm_fast)]
+    let fast = matches!(backend.mode.as_str(), "arm" | "direct");
+    #[cfg(not(arm_fast))]
+    let fast = false;
     let prepare = || {
         let now = Instant::now();
         let b = &b[..2723];
@@ -512,8 +567,8 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
                             assert!(unit(&c, &nn));
                             // Qualification view key for g=1+n: d=n^-1 modulo lambda(n).
                             let d = B::from_bytes_be(&b[2339..2723]);
-                            let r = c.modpow(&d, n);
-                            let residue = r.modpow(n, &nn);
+                            let r = power(&(&c % n), &d, n, fast, false);
+                            let residue = power(&r, n, &nn, fast, false);
                             // (C - r^n)/n multiplied by the inverse of C modulo n.
                             let delta = (&c + &nn - residue) / n;
                             let inv = (&c % n).modinv(n).unwrap();
@@ -526,7 +581,7 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
                                 .fold(0u128, |v, l| (v << 64) + l as u128);
                             (c, r, amount)
                         } else {
-                            let (c, r) = enc(n, x);
+                            let (c, r) = enc(n, x, fast);
                             (c, r, 0)
                         }
                     })
@@ -549,7 +604,9 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
         assert_ne!(e, 0);
         for j in 0..3 {
             let y = B::from_bytes_be(&masks[j]) + B::from(e) * a.x[j];
-            let v = &results[2 * j + 1].1 * results[2 * j].1.modpow(&B::from(e), &ns[j]) % &ns[j];
+            let v = &results[2 * j + 1].1
+                * power(&results[2 * j].1, &B::from(e), &ns[j], fast, true)
+                % &ns[j];
             fill(&mut out, &y, 49);
             fill(&mut out, &v, 384);
         }
@@ -578,7 +635,7 @@ pub(super) fn run(mode: &str, b: &[u8]) -> Vec<u8> {
                 .unwrap();
             if data.len() > LIMIT
                 || data.len() <= PARAM_BYTES + 4
-                || Sha256::digest(&data)[..] != BUNDLE_SHA256
+                || pack_digest(&data, fast) != BUNDLE_SHA256
             {
                 eprintln!("invalid pinned public parameters");
                 std::process::exit(2)
