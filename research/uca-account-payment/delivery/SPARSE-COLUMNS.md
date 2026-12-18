@@ -54,8 +54,8 @@ proofs and atomic persistence of serials and the root.
 
 | N | k | row B | distinct positions | two-way common | three-way common | batch us | split us | PKL110 cold / warm us |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-|1024|10|82312|28|1|1|12670|19560|45983 / 17579|
-|1000000|20|164592|58|1|1|23803|30934|50745 / 18213|
+|1024|10|82312|28|1|1|12670|19560|46930 / 20342|
+|1000000|20|164592|58|1|1|23803|30934|40646 / 18221|
 |100000000|27|222188|79|1|1|27398|38583|39939 / 17126|
 
 The desktop time covers reduction and projection, excluding setup, input
