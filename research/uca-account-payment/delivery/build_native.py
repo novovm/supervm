@@ -75,6 +75,7 @@ if "--columns" in sys.argv:
     kernel = (Path(os.environ["AOEM_MOBILE_SRC"])
               / "crates/optional/zkvm-executor/src/halo2_backend/encrypted_columns.rs")
     shutil.copyfile(kernel, work / kernel.name)
+    shutil.copyfile(kernel.with_name("sparse_columns.rs"), work / "sparse_columns.rs")
     shutil.copyfile(kernel.with_name("projection.rs"), work / "projection.rs")
     shutil.copyfile("columns.rs", work / "columns.rs")
     exe = work / "columns.exe"

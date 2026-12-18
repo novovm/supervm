@@ -61,6 +61,65 @@ fn run(mode: &str, b: &[u8]) -> Option<Vec<u8>> {
             }
             Some(output)
         }
+        "sparse" | "sparse-split" => {
+            use encrypted_columns::sparse::{Aggregate, Input};
+            use std::collections::BTreeMap;
+            let requested = u32::from_le_bytes(b[..4].try_into().ok()?);
+            let n = u32::from_le_bytes(b[4..8].try_into().ok()?) as usize;
+            let size = n.checked_mul(4 + WIDTH + 32)?.checked_add(32)?;
+            if n == 0 || (b.len() - 8) % size != 0 {
+                return None;
+            }
+            let mut keys = BTreeMap::new();
+            let mut records = vec![];
+            for row in b[8..].chunks_exact(size) {
+                let mut updates = vec![];
+                for record in row[32..].chunks_exact(4 + WIDTH + 32) {
+                    let i = u32::from_le_bytes(record[..4].try_into().ok()?);
+                    let k: [u8; 32] = record[4..36].try_into().ok()?;
+                    if keys.insert(i, k).is_some_and(|old| old != k) {
+                        return None;
+                    }
+                    updates.push((i, &record[36..]));
+                }
+                records.push((row[..32].try_into().ok()?, updates));
+            }
+            let inputs: Vec<_> = records
+                .iter()
+                .map(|(serial, cols)| Input {
+                    serial: *serial,
+                    columns: cols.as_slice(),
+                })
+                .collect();
+            if inputs.is_empty() {
+                return None;
+            }
+            let mut tree = Aggregate::default();
+            let now = Instant::now();
+            let lookup = |i| keys.get(&i).copied();
+            let mut spent = std::collections::BTreeSet::new();
+            for chunk in inputs.chunks(if mode == "sparse" { inputs.len() } else { 1 }) {
+                tree.apply(tree.root(), chunk, lookup, |s| spent.contains(s), 100000)?;
+                spent.extend(chunk.iter().map(|x| x.serial));
+            }
+            eprintln!(
+                "sparse_rows={} touched={} reduce_and_project_us={}",
+                inputs.len(),
+                keys.len(),
+                now.elapsed().as_micros()
+            );
+            let (count, data, path) = tree.opening(requested)?;
+            Some(
+                [
+                    count.to_le_bytes().as_slice(),
+                    &tree.root(),
+                    &requested.to_le_bytes(),
+                    data,
+                    &path.concat(),
+                ]
+                .concat(),
+            )
+        }
         "seal" | "reduce" | "split" | "rollback" => {
             let len = u32::from_le_bytes(b[..4].try_into().ok()?) as usize;
             let (public, input) = b[4..].split_at(len * 32);
