@@ -99,7 +99,9 @@ def execute(args):
                NOVOVM_NATIVE_EXECUTION_START="existing",
                NOVOVM_NATIVE_EXECUTION_RUN_MS=str(args.run_ms),
                NOVOVM_NATIVE_EXECUTION_PIPELINE_PROGRESS_REPORT_PATH=str(progress))
-    if args.profile_stages:
+    if args.trace_delivery:
+        env["NOVOVM_PROFILE_NATIVE_DELIVERY"] = "1"
+    if args.profile_stages or args.trace_delivery:
         env["NOVOVM_PROFILE_STAGES"] = "1"
     if args.trace_nuap and "NOVOVM_ABCD_ORDER_HINT" in os.environ:
         hint = Path(os.environ["NOVOVM_ABCD_ORDER_HINT"])
@@ -134,6 +136,8 @@ if __name__ == "__main__":
     p.add_argument("--trace-nuap", action="store_true")
     p.add_argument("--nuap-reference", metavar="SOURCE_SHA",
                    help="enable only on four compatible ABCD qualification peers")
+    p.add_argument("--trace-delivery", action="store_true",
+                   help="capture bounded transport events separately from throughput runs")
     p.add_argument("--profile-stages", action="store_true",
                    help="enable existing bounded stage profiling for this run only")
     p.add_argument("--progress-interval-ms", type=int, help="progress sampling only, not a consensus timer")
