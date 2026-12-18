@@ -91,6 +91,47 @@ fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
     Ok(value)
 }
 
+/// Local private witness, never a spend permit or a public RPC response.
+pub struct ControllerMembership {
+    pub length: Vec<crate::native_pipeline::state::tree::StateMembershipBranchV1>,
+    pub page: Vec<crate::native_pipeline::state::tree::StateMembershipBranchV1>,
+    pub recovery: Option<NodeHash>,
+}
+
+/// The caller must independently authenticate the root. Both paths are
+/// returned leaf-first for AOEM. No note or temporary account is required.
+pub fn controller_membership(
+    reader: &dyn crate::native_pipeline::state::tree::StateNodeReader,
+    root: NodeHash,
+    chain: u64,
+    genesis: &NodeHash,
+    payer: &[u8; 32],
+    epoch: u64,
+    key: NodeHash,
+) -> Result<ControllerMembership> {
+    use crate::native_pipeline::state::tree::read_state_value_with_path;
+    let account = Account::try_from(payer.as_slice()).map_err(anyhow::Error::msg)?;
+    let mut paths = Vec::new();
+    let record = read_account_authority_with(chain, genesis, &account, |k| {
+        let (value, mut path) = read_state_value_with_path(reader, root, k)?;
+        path.reverse();
+        paths.push(path);
+        Ok(value)
+    })?;
+    ensure!(
+        record.active && record.current_spend_epoch == epoch && record.management_key_ref == key,
+        "stale asset controller"
+    );
+    let [length, page] = paths
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid authority pages"))?;
+    Ok(ControllerMembership {
+        length,
+        page,
+        recovery: record.recovery_key_ref,
+    })
+}
+
 /// Read the native controller record at a caller-verified root. The reader
 /// must authenticate state nodes against that root.
 pub(crate) fn read_account_authority_with(

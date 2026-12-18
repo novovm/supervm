@@ -102,3 +102,21 @@ node restart or finalization. E should retain the existing installation
 and verify SDK pin, cancellation, lock and view-only zero signing first.
 Only after authenticated account admission and a protected spend context
 exist, capture both final receipts and the next spend with no secret logs.
+
+## 2026-12-18 E integration status
+
+PKL110 reports org.novochat.app.dev 0.1.2 (146). NOVOCHAT main 306a2afd
+still pins SUPERVM 9caf6f80 in build_support/verify_supervm.rs. This does
+not identify the revision of the installed APK. E confirmation pending.
+No app replacement or payment key invocation. Wallet native-client now
+offers IncomeDirectory::payment_membership. The controller witness stays
+local. The separately measured Windows circuit is not part of the AAR.
+
+For reproduction build AOEM zkvm-executor example controller_member_qualification
+with native-uca. Set NOV_TEST_CONTROLLER_MEMBER to its executable path.
+Use the Windows Wallet SDK native-client library test executable with
+linked_pay.py --stage-pair --controller-member <wallet-test-exe> --sdk-dir
+<extracted AAR with test dex>. This verifies a phone proof before forwarding
+its digest and the test controller reference to the 64-account fixture.
+Only qualification inputs are allowed. No enrolled secrets are needed.
+See GENESIS3-TESTS.txt for the exact scope, timings and negative cases.

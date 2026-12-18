@@ -107,6 +107,31 @@ impl IncomeDirectory<'_> {
         Ok(signature)
     }
 
+    /// Return only local prover material. The position comes from the
+    /// installed follower, never from a caller-supplied root or tree index.
+    pub fn payment_membership(
+        &mut self,
+        payer: (&IncomeRoute<'_>, &[u8; MLDSA65_SIGNATURE_BYTES]),
+        recipient: (&IncomeRoute<'_>, &[u8; MLDSA65_SIGNATURE_BYTES]),
+        income_proof: &[u8],
+    ) -> Result<(
+        HeadIncome,
+        novovm_node::native_pipeline::business::uca_spend_state::ControllerMembership,
+    )> {
+        let head = self.verify_payment_routes(payer, recipient, income_proof)?;
+        let claim = payer.0.view.claim;
+        let AccountId::Bytes32(id) = &claim.account else {
+            anyhow::bail!("invalid controller width")
+        };
+        let member = self.resolver.current_controller_membership(
+            id,
+            (head.height, head.block_hash, head.state_root),
+            claim.authorization_epoch,
+            crate::spend_key_ref_v1(payer.0.view.controller_public_key)?,
+        )?;
+        Ok((head, member))
+    }
+
     /// One certified snapshot, without a wallet-generated roster or an account-count limit.
     pub fn verify_payment_routes(
         &mut self,
@@ -146,3 +171,6 @@ impl IncomeDirectory<'_> {
         Ok(latest)
     }
 }
+
+#[cfg(test)]
+mod tests;

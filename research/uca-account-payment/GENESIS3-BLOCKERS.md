@@ -409,3 +409,20 @@ signature bound to the complete proof and policy, both credits and receipt
 under one parent. No public RPC for unverified credits. No signed device
 payment, durable double-spend test, second spend or finalized latency yet.
 See delivery/WALLET-JNI.md for E handoff.
+
+## 2026-12-18 Native directory membership / NO-GO
+
+Wallet payment_membership obtains the current controller length and page
+paths locally at the certified income position. AOEM ae1df01a proves the
+active controller record privately. A separate proof of membership bound
+to a payment digest is insufficient. A prover could select an unrelated
+active controller without proving spend control. Do not sign these frames.
+
+The next required relation must tie the authorized controller, prior
+debit commitment, serial, new commitment and certified income to the same
+private account. The qualification Poseidon root cannot replace the
+native Patricia root. The 12-slot benchmark is not an activated profile.
+No live payer income checkpoint or account debit record was used. The
+paired credit staging helper still needs an authenticated transition and
+one AOEM commit with debit and receipt. Actual receipt, subsequent spend
+and restart replay are blocked. No MPC, ticket or balance fallback.

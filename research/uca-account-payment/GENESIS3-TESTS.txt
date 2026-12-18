@@ -1395,3 +1395,13 @@ JNI first/repeat us 981455/952249 983714/979141 963382/992114. Unsigned. Clock s
 Windows verification us 67561 60946 64389 62249 69924 69732. 6 passed and 6 modified proofs rejected.
 6 paired state stages, invalid second reduction rejected, two ciphertexts restored and serial replay rejected after witness reconstruction.
 Separate empty staging parent. No enrolled keys, live head fixture, authenticated debit, actual receipt, second payment or finality.
+
+2026-12-18 Native UCA controller membership / AOEM ae1df01a
+Wallet native-client Windows, locked offline dev. 10 tests passed. Native account_record_changes for 64 test controllers, target 33, epoch 129, with recovery key. Missing, disabled, stale epoch and wrong key refused.
+AOEM qualification example compiled with rustc against cached Windows dependencies and the selected native Halo2 modules including the original response norm gadget. Full AOEM Cargo workspace and Android membership build not tested.
+Two native paths 9/7, padded privately to 12 each for this measurement. No truncation. Original SHA layout k14 NotEnoughRowsAvailable. Original k15 25137 rows 5752 ms proving 45904 us verification 28128 B.
+Wide 94 columns k14 13972 rows 4368 ms 33142 us 34208 B. Final 52 columns k14 15861 rows 3797 ms 29038 us 30176 B. Single Windows qualification samples.
+linked_pay.py --stage-pair --controller-member <wallet-test-exe> --sdk-dir <extracted qualification AAR directory>. NOV_TEST_CONTROLLER_MEMBER=<AOEM controller_member_qualification executable>. AOEM_UCA_LAYOUT_PROFILE=1.
+PKL110 unsigned JNI first/repeat us 966392/985016 970400/967028 959061/974247. 49 NOV income, 1 NOV payment, 0.001 NOV fee. Independent Windows payment verify us 84411 76849 72417 94993 68028 80047. Six valid, six modified rejected. Six paired credit staging and witness replay checks.
+First verified frame SHA-256 and ephemeral controller key reference passed to the test tree and Windows membership qualification. Setup 5111 ms, prove 3678 ms, 30176 B, verify 26739 us with independently regenerated VK. Invalid private sibling proof rejected, 11 mutated public limbs and one changed proof rejected.
+Test head, not a finalized chain. Payment circuit still uses the 16-leaf qualification tree. A digest does not prove shared private witnesses. No spend authorization, actual debit, second spend, restart or confirmation latency.

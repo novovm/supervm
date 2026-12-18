@@ -763,6 +763,24 @@ impl InstalledNovRecipientState {
         Ok((at, epoch, digest))
     }
 
+    /// Only return a hidden witness for the same certified head as the income proof.
+    pub fn current_controller_membership(
+        &mut self,
+        payer: &[u8; 32],
+        head: (u64, [u8; 32], [u8; 32]),
+        epoch: u64,
+        key: [u8; 32],
+    ) -> Result<crate::native_pipeline::business::uca_spend_state::ControllerMembership> {
+        let at = self.read_account(&AccountId::Bytes32(*payer))?;
+        ensure!(
+            (at.height, at.block_hash, at.state_root) == head,
+            "controller and income finality differ"
+        );
+        crate::native_pipeline::business::uca_spend_state::controller_membership(
+            &self.nodes, at.state_root, at.chain_id, &at.genesis, payer, epoch, key,
+        )
+    }
+
     pub fn read_account(&mut self, account: &AccountId) -> Result<CertifiedNovRecipientAuthority> {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;

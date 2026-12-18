@@ -79,7 +79,10 @@ def main():
     expected = local("leaf", state[:128] + word(U + tax) + word(1) + word(0))
     seen = set()
 
+    member_checked = False
+
     def verify(f):
+        nonlocal member_checked
         require(local("linked", pin + f, "verify") == b"ok")
         require(f[96:128] == expected)
         if "--stage-pair" in sys.argv:
@@ -97,6 +100,24 @@ def main():
                 and key.raw_decrypt(int.from_bytes(c, "big")) == [U, tax, 49 * U][j]
             )
             seen.add(c)
+
+        if "--controller-member" in sys.argv and not member_checked:
+            # Feed only the digest of an independently verified frame and the
+            # public qualification key reference. No signing or key export.
+            import os
+
+            test = sys.argv[sys.argv.index("--controller-member") + 1]
+            require(bool(os.environ.get("NOV_TEST_CONTROLLER_MEMBER")))
+            key_ref = sha256(b"novovm-uca-spend-key/mldsa65/v1\0" + public).digest()
+            result = run(
+                [test, "controller_paths_use_native_records_and_reject_stale_keys", "--nocapture"],
+                env=dict(os.environ, NOV_TEST_VERIFIED_FRAME=(sha256(f).digest() + key_ref).hex()),
+                capture_output=True,
+            )
+            print(result.stderr.decode())
+            require(result.returncode == 0 and b"1 passed" in result.stdout
+                    and b"private sibling substitution rejected" in result.stderr)
+            member_checked = True
 
     if "--profile-verifier" in sys.argv:
         import os
@@ -123,6 +144,7 @@ def main():
         from sdk_pair import exercise
 
         exercise(Path(sys.argv[sys.argv.index("--sdk-dir") + 1]), data, verify, pin)
+        require("--controller-member" not in sys.argv or member_checked)
         return
 
     def reject(pkt, reason):
