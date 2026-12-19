@@ -249,73 +249,10 @@ jobs:
     if: needs.detect.outputs.full == 'true'
     uses: ./.github/workflows/native-auth-relation.yml
 
-  h0_library:
-    name: Build isolated H0 qualification library / ${{ matrix.os }}
-    needs: detect
-    if: needs.detect.outputs.full == 'true' || needs.detect.outputs.has_rust == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-latest]
-    runs-on: ${{ matrix.os }}
-    outputs:
-      Windows: ${{ steps.build.outputs.Windows }}
-      Linux: ${{ steps.build.outputs.Linux }}
-    env:
-      H0_URL: ${{ vars[format('H0_{0}_URL', matrix.os == 'windows-latest' && 'Windows' || 'Linux')] }}
-      H0_DIGEST: ${{ vars[format('H0_{0}_SHA256', matrix.os == 'windows-latest' && 'Windows' || 'Linux')] }}
-    steps:
-      # Never give a PR checkout access to the separate source repository.
-      - name: Check source build eligibility
-        id: source
-        shell: pwsh
-        run: |
-          if ($env:H0_URL -or $env:H0_DIGEST) {
-            if (!$env:H0_URL -or !$env:H0_DIGEST) { throw 'Incomplete H0 artifact pin' }
-          } elseif ($env:GITHUB_REF -eq 'refs/heads/main' -and $env:GITHUB_EVENT_NAME -ne 'pull_request') {
-            'required=true' >> $env:GITHUB_OUTPUT
-          } else {
-            Write-Host 'PRs require the independently pinned platform artifact.'
-          }
-      - uses: actions/checkout@v4
-        if: steps.source.outputs.required == 'true'
-        with:
-          repository: AOEM-Core/AOEM
-          ref: 9ae7b95afa1ad9e5912d28ceb9f4d3c9cb9aba62
-          token: ${{ secrets.AOEM_CONTENTS_READ || github.token }}
-          persist-credentials: false
-          sparse-checkout: |
-            crates/core
-            crates/optional/zkvm-executor
-            crates/backend/aoem-backend-gpu
-            third_party/halo2_proofs
-      - name: Build the locked example without loading SUPERVM code
-        if: steps.source.outputs.required == 'true'
-        id: build
-        shell: pwsh
-        run: |
-          if ((git rev-parse HEAD) -cne '9ae7b95afa1ad9e5912d28ceb9f4d3c9cb9aba62') { throw 'Wrong AOEM revision' }
-          $target = Join-Path $env:RUNNER_TEMP 'h0-build'
-          cargo build --locked --release --target-dir $target --manifest-path crates/optional/zkvm-executor/Cargo.toml --features genesis-pair-qualification --example genesis_pair_qualification
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $name = if ($IsWindows) { 'genesis_pair_qualification.dll' } else { 'libgenesis_pair_qualification.so' }
-          $file = Join-Path $target "release/examples/$name"
-          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash
-          "$env:RUNNER_OS=$digest" >> $env:GITHUB_OUTPUT
-          "file=$file" >> $env:GITHUB_OUTPUT
-          Write-Host "$name SHA256 $digest"
-      - uses: actions/upload-artifact@v4
-        if: steps.source.outputs.required == 'true'
-        with:
-          name: h0-${{ runner.os }}-${{ github.run_attempt }}
-          path: ${{ steps.build.outputs.file }}
-          if-no-files-found: error
-          retention-days: 1
-
   rust:
     name: Rust checks
-    needs: [detect, h0_library]
-    if: ${{ !cancelled() && needs.detect.outputs.has_rust == 'true' }}
+    needs: detect
+    if: needs.detect.outputs.has_rust == 'true'
     concurrency:
       group: ci-rust-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.run_id || 'auto' }}
       cancel-in-progress: true
@@ -504,15 +441,17 @@ jobs:
           # the retired backend-specific product proof service or prove ZK/GPU.
           cargo test -p novovm-node --lib real_proof_storage_multichunk_reopen_immutable_and_corruption_rejection --locked -- --ignored --test-threads=1
 
-      - uses: actions/download-artifact@v4
-        if: needs.h0_library.outputs[runner.os] != ''
+      - uses: ./.github/actions/h0-library
+        id: h0
+        if: >-
+          github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+          !vars[format('H0_{0}_URL', runner.os)] && !vars[format('H0_{0}_SHA256', runner.os)]
         with:
-          name: h0-${{ runner.os }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/h0
+          read-token: ${{ secrets.AOEM_CONTENTS_READ || github.token }}
       - name: Shared ML-DSA-65 spend contract and AOEM compatibility
         shell: bash
         env:
-          H0_BUILD_DIGEST: ${{ needs.h0_library.outputs[runner.os] }}
+          H0_BUILD_DIGEST: ${{ steps.h0.outputs.digest }}
           H0_URL: ${{ vars.H0_LINUX_URL }}
           H0_DIGEST: ${{ vars.H0_LINUX_SHA256 }}
         run: |
@@ -1009,8 +948,8 @@ jobs:
 
   native_transport_qualification:
     name: Native ML-DSA runtime and actual owners / ${{ matrix.os }}
-    needs: [detect, h0_library]
-    if: ${{ !cancelled() && needs.detect.outputs.full == 'true' }}
+    needs: detect
+    if: needs.detect.outputs.full == 'true'
     concurrency:
       group: ci-native-transport-${{ matrix.os }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.run_id || 'auto' }}
       cancel-in-progress: true
@@ -1077,15 +1016,17 @@ jobs:
           }
           cargo test -p novovmctl --test native_identity_cli --locked -- --include-ignored --test-threads=1 --nocapture
           exit $LASTEXITCODE
-      - uses: actions/download-artifact@v4
-        if: needs.h0_library.outputs[runner.os] != ''
+      - uses: ./.github/actions/h0-library
+        id: h0
+        if: >-
+          github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+          !vars[format('H0_{0}_URL', runner.os)] && !vars[format('H0_{0}_SHA256', runner.os)]
         with:
-          name: h0-${{ runner.os }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/h0
-      - name: Reject retired issuance and require proof-backed cold reopen
+          read-token: ${{ secrets.AOEM_CONTENTS_READ || github.token }}
+      - name: Actual original startup authority pins and durable cold reopen
         shell: pwsh
         env:
-          H0_BUILD_DIGEST: ${{ needs.h0_library.outputs[runner.os] }}
+          H0_BUILD_DIGEST: ${{ steps.h0.outputs.digest }}
           H0_URL: ${{ vars[format('H0_{0}_URL', runner.os)] }}
           H0_DIGEST: ${{ vars[format('H0_{0}_SHA256', runner.os)] }}
         run: ./scripts/ci-uca-startup.ps1

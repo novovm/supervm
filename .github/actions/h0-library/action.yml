@@ -1,0 +1,42 @@
+name: Build pinned H0 qualification library
+description: Compile a test-only library on the same runner without publishing the binary
+inputs:
+  read-token:
+    description: Read-only checkout access to AOEM
+    required: true
+outputs:
+  digest:
+    description: SHA256 of the built qualification library
+    value: ${{ steps.build.outputs.digest }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        path: .h0-source
+        repository: AOEM-Core/AOEM
+        ref: 9ae7b95afa1ad9e5912d28ceb9f4d3c9cb9aba62
+        token: ${{ inputs.read-token }}
+        persist-credentials: false
+        sparse-checkout: |
+          crates/core
+          crates/optional/zkvm-executor
+          crates/backend/aoem-backend-gpu
+          third_party/halo2_proofs
+    - name: Build the locked example without loading SUPERVM code
+      id: build
+      working-directory: .h0-source
+      shell: pwsh
+      run: |
+        if ((git rev-parse HEAD) -cne '9ae7b95afa1ad9e5912d28ceb9f4d3c9cb9aba62') { throw 'Wrong AOEM revision' }
+        $target = Join-Path $env:RUNNER_TEMP 'h0-build'
+        cargo build --locked --release --target-dir $target --manifest-path crates/optional/zkvm-executor/Cargo.toml --features genesis-pair-qualification --example genesis_pair_qualification
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        $name = if ($IsWindows) { 'genesis_pair_qualification.dll' } else { 'libgenesis_pair_qualification.so' }
+        $file = Join-Path $target "release/examples/$name"
+        $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash
+        $dest = Join-Path $env:RUNNER_TEMP 'h0'
+        New-Item -ItemType Directory -Path $dest -ErrorAction Stop | Out-Null
+        Copy-Item -LiteralPath $file -Destination $dest
+        "digest=$digest" >> $env:GITHUB_OUTPUT
+        Write-Host "$name SHA256 $digest"
