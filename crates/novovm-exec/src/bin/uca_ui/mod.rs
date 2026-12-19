@@ -93,11 +93,22 @@ extern "system" {
 #[link(name = "gdi32")]
 extern "system" {
     fn SetBkMode(dc: Handle, mode: i32) -> i32;
-    fn GetStockObject(index: i32) -> Handle;
-    fn SetDCBrushColor(dc: Handle, color: u32) -> u32;
-    fn RoundRect(dc: Handle, left: i32, top: i32, right: i32, bottom: i32, w: i32, h: i32) -> i32;
+    fn RectVisible(dc: Handle, rect: *const i32) -> i32;
+    fn SetDIBitsToDevice(
+        dc: Handle,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        sx: i32,
+        sy: i32,
+        start: u32,
+        lines: u32,
+        bits: *const u32,
+        info: *const u32,
+        usage: u32,
+    ) -> i32;
     fn GetTextExtentPoint32W(dc: Handle, text: *const u16, len: i32, size: *mut i32) -> i32;
-    fn SetPixelV(dc: Handle, x: i32, y: i32, color: u32) -> i32;
     fn TextOutW(dc: Handle, x: i32, y: i32, text: *const u16, len: i32) -> i32;
     fn SetTextColor(dc: Handle, color: u32) -> u32;
     fn SelectObject(dc: Handle, obj: Handle) -> Handle;
@@ -138,6 +149,32 @@ fn blend(bg: u32, fg: u32, alpha: f32) -> u32 {
         let b = ((fg >> shift) & 255) as f32;
         out | (((a + (b - a) * alpha).round() as u32) << shift)
     })
+}
+
+// Build only the public background. Text is drawn separately on the protected DC.
+fn panel_pixels(w: usize, h: usize, diameter: usize, color: u32, under: u32) -> Vec<u32> {
+    let dib = |c: u32| c.swap_bytes() >> 8;
+    let mut pixels = vec![dib(color); w * h];
+    let radius = diameter.min(w).min(h) / 2;
+    for y in 0..radius {
+        for x in 0..radius {
+            // Sample one quadrant at subpixel centers, then reflect the final color.
+            let mut covered = 0;
+            for sy in 0..8 {
+                let dy = (radius - y) * 16 - 1 - 2 * sy;
+                for sx in 0..8 {
+                    let dx = (radius - x) * 16 - 1 - 2 * sx;
+                    covered += usize::from(dx * dx + dy * dy <= (radius * 16).pow(2));
+                }
+            }
+            let pixel = dib(blend(under, color, covered as f32 / 64.0));
+            for row in [y, h - 1 - y] {
+                pixels[row * w + x] = pixel;
+                pixels[row * w + w - 1 - x] = pixel;
+            }
+        }
+    }
+    pixels
 }
 struct Window {
     dark: bool,
@@ -315,8 +352,6 @@ impl Step<'_> {
             let dc = BeginPaint(win.h, &mut paint);
             ensure!(!dc.is_null(), "recovery display unavailable");
             let prev = SelectObject(dc, win.font);
-            let pen = SelectObject(dc, GetStockObject(8)); // NULL_PEN
-            let brush = SelectObject(dc, GetStockObject(18)); // DC_BRUSH
             SetBkMode(dc, 1);
             let mut ok = true;
             let mut draw = |x, y, font, color, s: &str| {
@@ -334,28 +369,42 @@ impl Step<'_> {
                     0xffffff, 0xf7f5f3, 0x262321, 0x645d56, 0xffeddb, 0xf2efed, 0xdedbd8,
                 )
             };
-            let panel = |[l, t, r, b]: [i32; 4], color, radius, under| {
-                SetDCBrushColor(dc, color);
-                if RoundRect(dc, l, t, r, b, radius, radius) == 0 {
+            let panel = |[l, t, r, b]: [i32; 4], color, diameter, under| {
+                if r <= l || b <= t {
                     return false;
                 }
-                // Replace the aliased GDI corners with coverage-blended edge pixels.
-                let rad = radius / 2;
-                for y in 0..rad {
-                    for x in 0..rad {
-                        let d = ((rad - x) as f32 - 0.5).hypot((rad - y) as f32 - 0.5);
-                        if d < rad as f32 - 1.5 {
-                            continue;
-                        }
-                        let c = blend(under, color, (rad as f32 + 0.5 - d).clamp(0., 1.));
-                        for px in [l + x, r - 1 - x] {
-                            for py in [t + y, b - 1 - y] {
-                                SetPixelV(dc, px, py, c);
-                            }
-                        }
-                    }
+                let (w, h) = ((r - l) as u32, (b - t) as u32);
+                if RectVisible(dc, [l, t, r, b].as_ptr()) == 0 {
+                    return true;
                 }
-                true
+                let pixels = panel_pixels(w as usize, h as usize, diameter, color, under);
+                // Top-down 32-bit BI_RGB. A single blit keeps edges and fill on the same pixel grid.
+                let info = [
+                    40u32,
+                    w,
+                    (-(h as i32)) as u32,
+                    (32 << 16) | 1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ];
+                SetDIBitsToDevice(
+                    dc,
+                    l,
+                    t,
+                    w,
+                    h,
+                    0,
+                    0,
+                    0,
+                    h,
+                    pixels.as_ptr(),
+                    info.as_ptr(),
+                    0,
+                ) != 0
             };
             let mut rect = [0; 4];
             let mut painted =
@@ -497,8 +546,6 @@ impl Step<'_> {
                 );
             }
             SelectObject(dc, prev);
-            SelectObject(dc, pen);
-            SelectObject(dc, brush);
             EndPaint(win.h, &paint);
             ensure!(ok && painted, "recovery display failed");
             Ok(())
@@ -688,6 +735,27 @@ pub fn read_phrase() -> Result<Zeroizing<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn panel_edges_are_continuous_and_mirrored() {
+        for (w, h, d) in [
+            (144, 36, 16),
+            (336, 42, 20),
+            (202, 42, 20),
+            (342, 48, 22),
+            (36, 36, 20),
+        ] {
+            let pixels = panel_pixels(w, h, d, 0xff7700, 0x191919);
+            assert_eq!(pixels[0], 0x191919);
+            assert_eq!(pixels[w / 2], 0x0077ff);
+            assert!(pixels.iter().any(|&p| p != 0x191919 && p != 0x0077ff));
+            for y in 0..h {
+                let row = &pixels[y * w..(y + 1) * w];
+                assert!(row.iter().eq(row.iter().rev()));
+                assert_eq!(row, &pixels[(h - 1 - y) * w..(h - y) * w]);
+                assert!(row[..w / 2].windows(2).all(|p| p[0] & 255 <= p[1] & 255));
+            }
+        }
+    }
     #[test]
     fn regenerate_only_before_backup() {
         let point = (420 << 16) | 190;
