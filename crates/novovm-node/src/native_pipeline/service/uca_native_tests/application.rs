@@ -514,6 +514,13 @@ pub(super) fn run(
     let second_grant = signer.sign(authorize(other), &keys[4].0, &keys[4].1)?;
     send_application(&mut nodes, &mut clients[ingress], &second_grant)?;
     let active = snapshot(&mut nodes, &mut clients, &observations, 2, 0)?;
+    // A validator may miss the packet under retention pressure. At least one
+    // local Decision ACK must exercise the typed NUAP view on this small chain.
+    assert!(nodes
+        .iter()
+        .any(|node| node.status()["warm_projection_blocks"]
+            .as_u64()
+            .is_some_and(|blocks| blocks > 0)));
     for views in &active.grants {
         check_grant(&views[0], issuer, 1, false);
     }
@@ -609,6 +616,12 @@ pub(super) fn run(
         revoked,
         "cold restart changed published V4 heads/grants/assets"
     );
+    for node in &nodes {
+        // A reopened head cannot acquire a fresh ACK from a history read.
+        let status = node.status();
+        assert_eq!(status["archive_projection_blocks"], 4);
+        assert_eq!(status["warm_projection_blocks"], 0);
+    }
     for client in &mut clients {
         assert_eq!(receipt(&mut nodes, client, &spend)?, spend_receipt);
         for &(command_id, ref expected) in &before_reopen {

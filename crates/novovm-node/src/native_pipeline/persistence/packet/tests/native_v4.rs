@@ -414,6 +414,11 @@ fn check_archive_profile(context: BatchContext) -> Result<()> {
     );
     assert_eq!(stored.receipt_bytes(), fixture.receipts);
     assert_eq!(stored.spend_outputs(), None);
+    let rows = packet
+        .application_projection()
+        .context("missing NUAP projection")?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].receipt, stored.application_receipt(0)?);
     assert_eq!(
         stored.application_receipt(0)?.encode()?,
         fixture.receipts[0]

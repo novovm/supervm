@@ -45,9 +45,8 @@ pub(super) const ASSET_PLAN_ACCESS_KEYS: usize = 31 * super::NATIVE_ASSET_MAX_RO
 fn record_order_hint(
     grant: &super::config::QualificationBodyRead,
     height: u64,
-    rows: &[Vec<u8>],
+    hashes: impl Iterator<Item = Hash>,
 ) -> Result<()> {
-    use sha2::{Digest, Sha256};
     use std::io::Write;
 
     let Some(dir) = std::env::var_os("NOVOVM_ABCD_ORDER_HINT") else {
@@ -64,8 +63,8 @@ fn record_order_hint(
     let path = dir.join(format!("{height}.sha256"));
     let tmp = path.with_extension("partial");
     let mut file = std::io::BufWriter::new(std::fs::File::create_new(&tmp)?);
-    for row in rows {
-        file.write_all(&Sha256::digest(row))?;
+    for hash in hashes {
+        file.write_all(&hash)?;
     }
     file.flush()?;
     drop(file);
@@ -757,6 +756,12 @@ impl RpcLifecycle {
         self.node.controller.progress.observe_resident_demand(ready);
         let before = self.node.controller.round();
         let source = self.node.controller.context();
+        let pending = &self.pending;
+        self.node
+            .controller
+            .bind_local_grants(&self.node.pipeline, |rows| {
+                admission::exact_application_rows(rows, pending)
+            });
         self.node.poll(now)?;
         // Only the journal ACK moves this cursor. Do not discard the signed
         // pool rows or clear an in-flight delivery on a proposer change.
@@ -1280,12 +1285,29 @@ impl RpcLifecycle {
         // Only the next exact, locally acknowledged published head is eligible.
         // Never abandon an in-flight archive read (including its error) for a
         // cache hit. Cold/history/missed-slot paths retain the full validator.
-        // Application packets deliberately have NO asset receipt projection.
-        // Use the existing validated archive reader until a typed warm view exists.
-        let warm = !application::is_application_context(&self.node.business_context(head.height))
-            && self.archive.is_none()
-            && self.indexed_height.checked_add(1) == Some(head.height)
-            && self.node.controller.published_packet(head).is_some();
+        let packet =
+            if self.archive.is_none() && self.indexed_height.checked_add(1) == Some(head.height) {
+                self.node.controller.published_packet(head)
+            } else {
+                None
+            };
+        if let Some(packet) = packet {
+            if let Some(rows) = packet.application_projection().cloned() {
+                ensure!(
+                    rows.len() == packet.transaction_count() && !rows.is_empty(),
+                    "published application projection count mismatch"
+                );
+                self.project_application(head, rows.iter().map(|row| Ok(row.receipt.clone())))?;
+                #[cfg(feature = "consensus-qualification")]
+                self.record_application_hint(head.height, rows.iter().map(|row| row.raw_hash));
+                self.finish_projection(head, true);
+                return Ok(());
+            }
+        }
+        // Registration and asset packets can share NUAP's activation profile.
+        // Keep their original reader when the typed application view is absent.
+        let warm = packet.is_some()
+            && !application::is_application_context(&self.node.business_context(head.height));
         if !warm && self.archive.is_none() {
             self.archive = Some(ArchiveRead::new(
                 self.indexed_height + 1,
@@ -1309,48 +1331,30 @@ impl RpcLifecycle {
         {
             self.registrations
                 .publish(block.stored().raw_transactions(), point)?;
-            self.indexed_height = point.height;
-            self.archive_projection_blocks = self.archive_projection_blocks.saturating_add(1);
-            self.archive = None;
-            crate::native_pipeline::profile::critical_projection_visible(
-                point.height,
-                point.block_hash,
-            );
+            self.finish_projection(point, false);
             return Ok(());
         }
         if let Some(block) = block
             .as_ref()
             .filter(|block| block.stored().is_application_grant())
         {
-            let before = self.pending.len();
-            for index in 0..block.stored().receipt_bytes().len() {
-                let receipt = block.stored().application_receipt(index)?;
-                self.detach_application_pending(receipt.command_id);
-                self.record_application_status(
-                    receipt.command_id,
-                    application::finalized_status(receipt, point),
+            let stored = block.stored();
+            self.project_application(
+                point,
+                (0..stored.receipt_bytes().len()).map(|index| stored.application_receipt(index)),
+            )?;
+            #[cfg(feature = "consensus-qualification")]
+            {
+                use sha2::{Digest, Sha256};
+                self.record_application_hint(
+                    point.height,
+                    stored
+                        .raw_transactions()
+                        .iter()
+                        .map(|row| Sha256::digest(row).into()),
                 );
             }
-            // Local qualification telemetry only. No RPC is served here.
-            #[cfg(feature = "consensus-qualification")]
-            if let Some(grant) = self.node.qualification_body_read.as_ref() {
-                if let Err(error) =
-                    record_order_hint(grant, point.height, block.stored().raw_transactions())
-                {
-                    eprintln!("local NUAP order hint unavailable: {error}");
-                }
-            }
-            // No admission or gossip interleaves within this projection.
-            if self.pending.len() != before {
-                self.retain_pending_order();
-            }
-            self.indexed_height = point.height;
-            self.archive_projection_blocks = self.archive_projection_blocks.saturating_add(1);
-            self.archive = None;
-            crate::native_pipeline::profile::critical_projection_visible(
-                point.height,
-                point.block_hash,
-            );
+            self.finish_projection(point, false);
             return Ok(());
         }
         let count = match &block {
@@ -1416,6 +1420,43 @@ impl RpcLifecycle {
         }
         // Conflicting same-nonce input is not reported as an executed failure.
         self.retire_stale_pending();
+        self.finish_projection(point, warm);
+        Ok(())
+    }
+
+    fn project_application(
+        &mut self,
+        point: ParentPoint,
+        receipts: impl Iterator<
+            Item = Result<novovm_protocol::uca_application::ApplicationGrantReceiptV1>,
+        >,
+    ) -> Result<()> {
+        let before = self.pending.len();
+        for receipt in receipts {
+            let receipt = receipt?;
+            self.detach_application_pending(receipt.command_id);
+            self.record_application_status(
+                receipt.command_id,
+                application::finalized_status(receipt, point),
+            );
+        }
+        // No admission or gossip interleaves within this projection.
+        if self.pending.len() != before {
+            self.retain_pending_order();
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "consensus-qualification")]
+    fn record_application_hint(&self, height: u64, hashes: impl Iterator<Item = Hash>) {
+        if let Some(grant) = self.node.qualification_body_read.as_ref() {
+            if let Err(error) = record_order_hint(grant, height, hashes) {
+                eprintln!("local NUAP order hint unavailable: {error}");
+            }
+        }
+    }
+
+    fn finish_projection(&mut self, point: ParentPoint, warm: bool) {
         self.indexed_height = point.height;
         crate::native_pipeline::profile::critical_projection_visible(
             point.height,
@@ -1427,7 +1468,6 @@ impl RpcLifecycle {
             self.archive_projection_blocks = self.archive_projection_blocks.saturating_add(1);
         }
         self.archive = None;
-        Ok(())
     }
 
     fn poll_window_nonces(&mut self, successor: &BTreeMap<Hash, u64>) -> Result<()> {

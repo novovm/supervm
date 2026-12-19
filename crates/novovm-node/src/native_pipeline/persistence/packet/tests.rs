@@ -317,7 +317,18 @@ fn exact_packet_roundtrip_keeps_body_access_receipts_nodes_and_all_commitments()
     assert!(packet.matches(&stored));
     assert!(packet.receipt_projection().is_empty());
     assert!(packet.nonce_projection().is_empty());
+    let rows = packet.application_projection().unwrap();
+    assert_eq!(rows.len(), fixture.receipts.len());
     for (index, bytes) in fixture.receipts.iter().enumerate() {
+        assert_eq!(
+            rows[index].receipt,
+            stored.application_receipt(index).unwrap()
+        );
+        #[cfg(feature = "consensus-qualification")]
+        assert_eq!(
+            rows[index].raw_hash,
+            NodeHash::from(Sha256::digest(&stored.raw_transactions()[index]))
+        );
         assert_eq!(
             stored.application_receipt(index).unwrap().encode().unwrap(),
             *bytes
@@ -325,6 +336,9 @@ fn exact_packet_roundtrip_keeps_body_access_receipts_nodes_and_all_commitments()
     }
     let projection_bytes = packet.receipt_projection.capacity()
         * std::mem::size_of::<ReceiptProjection>()
+        + rows.capacity() * std::mem::size_of::<ApplicationReceiptProjection>()
+        + std::mem::size_of_val(rows.as_ref())
+        + 2 * std::mem::size_of::<usize>()
         + packet.nonce_projection.len() * 96
         + std::mem::size_of::<BTreeMap<NodeHash, u64>>()
         + 2 * std::mem::size_of::<usize>();

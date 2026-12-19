@@ -167,8 +167,9 @@ impl ApplicationRead {
         pipeline: &CandidatePipeline,
         input: &AdmissionInput,
         admitted: &AdmittedTransfer,
+        made_progress: &mut bool,
     ) -> Result<Option<()>> {
-        if self.state.is_none() && !self.poll_capture(pipeline)? {
+        if self.state.is_none() && !self.poll_capture(pipeline, made_progress)? {
             return Ok(None);
         }
         let checked = reattach(input, admitted)?;
@@ -205,7 +206,11 @@ impl ApplicationRead {
         self.commands.is_empty()
     }
 
-    fn poll_capture(&mut self, pipeline: &CandidatePipeline) -> Result<bool> {
+    fn poll_capture(
+        &mut self,
+        pipeline: &CandidatePipeline,
+        made_progress: &mut bool,
+    ) -> Result<bool> {
         let capture = self
             .capture
             .as_mut()
@@ -228,7 +233,12 @@ impl ApplicationRead {
             .advance_with_seed(64, seed)
             .context(StateReadFailed)?
         {
-            CaptureStep::More => Ok(false),
+            CaptureStep::More => {
+                // A bounded frontier turn ran and left more local edges ready.
+                // Yield to consensus, but do not classify it as an idle I/O wait.
+                *made_progress = true;
+                Ok(false)
+            }
             CaptureStep::NeedRead => {
                 let nodes = capture
                     .next_request()

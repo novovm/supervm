@@ -97,7 +97,7 @@ fn application_archive_binds_receipt_body_and_exact_access_without_asset_project
     let (context, signed, receipt, access) = fixture()?;
     let plan = plan(context, &signed, access)?;
     let encoded = vec![receipt.encode()?];
-    validate_receipts(&plan, &encoded, PacketBudget::default())?;
+    validate_receipts(&plan, &encoded, PacketBudget::default(), None)?;
     let receipt_hash = receipt_hash(context.receipt_codec, &encoded);
     let packet = super::super::prepare(
         &plan,
@@ -110,6 +110,11 @@ fn application_archive_binds_receipt_body_and_exact_access_without_asset_project
     )?;
     assert!(packet.receipt_projection().is_empty());
     assert!(packet.nonce_projection().is_empty());
+    let rows = packet
+        .application_projection()
+        .context("missing NUAP projection")?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].receipt, receipt);
     let stored = StoredCandidate::load(packet.candidate_id(), PacketBudget::default(), |keys| {
         Ok(keys
             .iter()
@@ -164,6 +169,75 @@ fn application_archive_binds_receipt_body_and_exact_access_without_asset_project
 }
 
 #[test]
+fn nuap_projection_preserves_revocation_and_rejects_duplicate_or_mismatched_rows() -> Result<()> {
+    let (context, mut signed, mut receipt, access) = fixture()?;
+    signed.intent.expected_revision = 1;
+    signed.intent.action = ApplicationGrantActionV1::Revoke;
+    receipt.command_id = application_command_id(&signed.intent)?;
+    receipt.previous_revision = 1;
+    receipt.revision = 2;
+    receipt.revoked = true;
+    let budget = PacketBudget::default();
+    let original = plan(context, &signed, access.clone())?;
+    let packet_for = |plan: &BatchPlan, receipts: &[Vec<u8>]| {
+        let commitment = receipt_hash(context.receipt_codec, receipts);
+        super::super::prepare(
+            plan,
+            empty_root(),
+            receipts,
+            &BTreeMap::new(),
+            commitment,
+            statement_hash(plan.commitment(), empty_root(), commitment),
+            budget,
+        )
+    };
+    let packet = packet_for(&original, &[receipt.encode()?])?;
+    let rows = packet
+        .application_projection()
+        .context("missing NUAP projection")?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].receipt, receipt);
+    let stored = StoredCandidate::load(packet.candidate_id(), budget, |keys| {
+        Ok(keys
+            .iter()
+            .map(|key| packet.records().get(key).cloned())
+            .collect())
+    })?
+    .context("missing NUAP archive")?;
+    assert_eq!(stored.application_receipt(0)?, rows[0].receipt);
+    assert!(BatchPlan::new(
+        context,
+        vec![signed.encode()?, signed.encode()?],
+        access.clone(),
+        budget.plan(),
+    )
+    .is_err());
+    // Different envelope, same intent and selector. It must also fail after
+    // the plan's duplicate-wire check, even with two well-formed receipts.
+    let mut other_envelope = signed.clone();
+    other_envelope.signature[0] ^= 1;
+    let repeated = BatchPlan::new(
+        context,
+        vec![signed.encode()?, other_envelope.encode()?],
+        access,
+        budget.plan(),
+    )?;
+    let error = packet_for(&repeated, &[receipt.encode()?, receipt.encode()?])
+        .err()
+        .context("repeated selector produced a packet")?;
+    assert_eq!(error.to_string(), "application archive repeated selector");
+    // Even correctly recomputed outer commitments cannot bind a different
+    // action or command to this original revoke.
+    let mut other = receipt.clone();
+    other.revoked = false;
+    assert!(packet_for(&original, &[other.encode()?]).is_err());
+    other = receipt;
+    other.command_id[0] ^= 1;
+    assert!(packet_for(&original, &[other.encode()?]).is_err());
+    Ok(())
+}
+
+#[test]
 fn application_archive_rejects_rebound_receipts_and_widened_permissions() -> Result<()> {
     let (context, signed, receipt, access) = fixture()?;
     let original = plan(context, &signed, access.clone())?;
@@ -182,7 +256,13 @@ fn application_archive_rejects_rebound_receipts_and_widened_permissions() -> Res
             _ => changed.expires_at_height += 1,
         }
         assert!(
-            validate_receipts(&original, &[changed.encode()?], PacketBudget::default()).is_err(),
+            validate_receipts(
+                &original,
+                &[changed.encode()?],
+                PacketBudget::default(),
+                None
+            )
+            .is_err(),
             "receipt case {case}"
         );
     }
@@ -203,7 +283,7 @@ fn application_archive_rejects_rebound_receipts_and_widened_permissions() -> Res
         }
         let plan = plan(context, &signed, changed)?;
         assert!(
-            validate_receipts(&plan, &[receipt.encode()?], PacketBudget::default()).is_err(),
+            validate_receipts(&plan, &[receipt.encode()?], PacketBudget::default(), None).is_err(),
             "access case {case}"
         );
     }
@@ -212,7 +292,8 @@ fn application_archive_rejects_rebound_receipts_and_widened_permissions() -> Res
     assert!(validate_receipts(
         &plan(context, &wrong, access.clone())?,
         &[receipt.encode()?],
-        PacketBudget::default()
+        PacketBudget::default(),
+        None
     )
     .is_err());
     let mut wrong = signed.clone();
@@ -220,7 +301,8 @@ fn application_archive_rejects_rebound_receipts_and_widened_permissions() -> Res
     assert!(validate_receipts(
         &plan(context, &wrong, access.clone())?,
         &[receipt.encode()?],
-        PacketBudget::default()
+        PacketBudget::default(),
+        None
     )
     .is_err());
     let mut expired = context;
@@ -230,7 +312,8 @@ fn application_archive_rejects_rebound_receipts_and_widened_permissions() -> Res
     assert!(validate_receipts(
         &plan(expired, &signed, access)?,
         &[receipt.encode()?],
-        PacketBudget::default()
+        PacketBudget::default(),
+        None
     )
     .is_err());
     Ok(())

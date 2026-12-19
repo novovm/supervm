@@ -1015,6 +1015,7 @@ impl CandidateBodies {
                 charge: work.charge,
                 local_round: Some(0),
                 requested_round: None,
+                lookup_local_grants: false,
                 work: promoted,
             },
         );

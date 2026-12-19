@@ -23,6 +23,7 @@ pub(super) fn validate_receipts(
     plan: &BatchPlan,
     receipts: &[Vec<u8>],
     budget: PacketBudget,
+    mut projection: Option<&mut Vec<ApplicationReceiptProjection>>,
 ) -> Result<()> {
     ensure!(
         (is_profile(plan.context()) || super::registration::is_profile(plan.context()))
@@ -142,6 +143,16 @@ pub(super) fn validate_receipts(
                     })
                     .or_insert_with(|| declaration.clone());
             }
+        }
+        // Reuse the very same decoded NUAR, never a pending command or an
+        // inferred outcome. The packet is returned only after the complete
+        // access manifest and both ordered commitments have also passed.
+        if let Some(rows) = projection.as_deref_mut() {
+            rows.push(ApplicationReceiptProjection {
+                receipt,
+                #[cfg(feature = "consensus-qualification")]
+                raw_hash: Sha256::digest(raw.as_ref()).into(),
+            });
         }
     }
     ensure!(

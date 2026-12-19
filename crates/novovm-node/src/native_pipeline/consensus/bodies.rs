@@ -49,6 +49,7 @@ struct Body {
     charge: usize,
     local_round: Option<u64>,
     requested_round: Option<u64>,
+    lookup_local_grants: bool,
     work: Work,
 }
 
@@ -210,6 +211,48 @@ impl CandidateBodies {
                 false
             }
             _ => false,
+        }
+    }
+
+    // A complete peer body may arrive even when the local pool already
+    // authenticated all its signed rows. Try once after normal offer checks
+    // and before submission. No queued work, delivery or vote waits for a hit.
+    pub(super) fn bind_local_grants<'a>(
+        &mut self,
+        pipeline: &CandidatePipeline,
+        lookup: impl Fn(&[Vec<u8>]) -> Option<Vec<&'a AdmittedTransfer>>,
+    ) {
+        for body in self.bodies.values_mut() {
+            if !std::mem::take(&mut body.lookup_local_grants) {
+                continue;
+            }
+            let (
+                Work::Pending(Some(request)),
+                Message::Body {
+                    raw_transactions, ..
+                },
+            ) = (&mut body.work, body.message.as_ref())
+            else {
+                continue;
+            };
+            let Some(rows) = lookup(raw_transactions) else {
+                continue;
+            };
+            let Some(extra) = rows.iter().try_fold(0usize, |sum, row| {
+                sum.checked_add(row.retained_metadata_bytes())
+            }) else {
+                continue;
+            };
+            if extra > self.limits.bytes.saturating_sub(self.bytes) {
+                continue;
+            }
+            // The original attachment is atomic. Any mismatch leaves the
+            // strict worker path intact, including the owner/domain checks.
+            if let Ok(charge) = request.attach_application_admission(pipeline, &rows) {
+                debug_assert_eq!(charge, extra);
+                body.charge += charge;
+                self.bytes += charge;
+            }
         }
     }
 
@@ -384,6 +427,10 @@ impl CandidateBodies {
                 charge,
                 local_round: local.then_some(progress.round()),
                 requested_round: requested.then_some(progress.round()),
+                lookup_local_grants: !local
+                    && admitted.is_none()
+                    && matches!(message.as_ref(), Message::Body { raw_transactions, .. }
+                        if raw_transactions.first().is_some_and(|r| r.starts_with(b"NUAP"))),
                 work: Work::Pending(Some(request)),
             },
         );

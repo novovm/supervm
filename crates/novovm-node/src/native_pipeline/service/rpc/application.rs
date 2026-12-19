@@ -216,7 +216,13 @@ pub(super) fn remember_status(
     ) {
         return;
     }
+    let finalized = matches!(status, ApplicationCommandStatusV1::Finalized { .. });
     if receipts.insert(hash, status).is_none() {
+        recent.push_back(hash);
+    } else if finalized {
+        // A local rejection may be old. Retain the newly certified result
+        // for the same interval as the other commands in its block.
+        recent.retain(|previous| *previous != hash);
         recent.push_back(hash);
     }
 }
@@ -234,6 +240,11 @@ pub(super) fn trim_recent(
 }
 
 impl RpcLifecycle {
+    #[cfg(test)]
+    pub(crate) fn grant_projection_for_test(&self, id: Hash) -> Option<ApplicationCommandStatusV1> {
+        self.application_receipts.get(&id).cloned()
+    }
+
     pub(super) fn record_application_status(
         &mut self,
         hash: Hash,
@@ -266,6 +277,15 @@ impl RpcLifecycle {
         work: &mut ApplicationWork,
         broadcast: bool,
     ) -> Result<bool> {
+        // Decision publication can precede AdvanceHeight. A result from the
+        // old parent must never reinsert a command the warm view just retired.
+        if self.projection_error.is_none()
+            && self.node.controller.head().is_some_and(|head| {
+                head != self.node.controller.parent() || self.indexed_height != head.height
+            })
+        {
+            return Ok(false);
+        }
         // Drain only ready rows of this capture within the existing turn deadline.
         let start = Instant::now();
         loop {
@@ -344,6 +364,7 @@ impl RpcLifecycle {
                         &self.node.pipeline,
                         input,
                         admitted,
+                        &mut self.admission.made_progress,
                     )
                 })();
                 match result {
@@ -415,6 +436,13 @@ impl RpcLifecycle {
         let checked = reattach(&input, &admitted)?;
         let key = position(&admitted)?;
         let hash = uca_application::application_command_id(checked.intent())?;
+        ensure!(
+            !matches!(
+                self.application_receipts.get(&hash),
+                Some(ApplicationCommandStatusV1::Finalized { .. })
+            ),
+            "application command already finalized"
+        );
         if let Some(existing) = self.pending.get(&hash) {
             ensure!(
                 matches!((&existing.input, &input), (AdmissionInput::Application(a), AdmissionInput::Application(b)) if a == b),
@@ -694,7 +722,12 @@ impl RpcLifecycle {
                     .read
                     .as_mut()
                     .expect("application selection read")
-                    .poll(&self.node.pipeline, &entry.input, admitted)
+                    .poll(
+                        &self.node.pipeline,
+                        &entry.input,
+                        admitted,
+                        &mut self.admission.made_progress,
+                    )
             })();
             match result {
                 Ok(None) => {

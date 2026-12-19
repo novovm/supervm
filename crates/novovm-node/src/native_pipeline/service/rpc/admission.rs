@@ -23,6 +23,30 @@ fn nuap_id(raw: &[u8]) -> Option<Hash> {
         .ok()
 }
 
+// A command ID covers the intent only. Never reuse an admitted signature
+// for different bytes, a repeated intent, or a partial body.
+pub(super) fn exact_application_rows<'a>(
+    rows: &[Vec<u8>],
+    pending: &'a BTreeMap<Hash, Pending>,
+) -> Option<Vec<&'a AdmittedTransfer>> {
+    if rows.is_empty() || rows.len() > pending.len() {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    rows.iter()
+        .map(|raw| {
+            let id = nuap_id(raw)?;
+            let row = pending.get(&id)?;
+            if !seen.insert(id)
+                || !matches!(&row.input, AdmissionInput::Application(saved) if saved == raw)
+            {
+                return None;
+            }
+            row.admitted.as_ref()
+        })
+        .collect()
+}
+
 const MAX_HTTP_WORK: usize = 8;
 
 struct HttpWork {
@@ -56,7 +80,6 @@ enum Phase {
     Queued(SignatureAdmissionRequest),
     Checking(SignatureAdmissionTicket),
     Completed(Result<crate::native_pipeline::pipeline::SignatureAdmissionOutput>),
-    Application(Box<application::ApplicationWork>),
 }
 
 struct Work {
@@ -77,7 +100,10 @@ pub(super) struct AdmissionState {
     prefer_gossip: bool,
     prefer_client: bool,
     work: Option<Work>,
+    // Both variants retain the same pipeline authority permit. Only the
+    // next signature job can run ahead, never another parent-state check.
     uca: Option<UcaWork>,
+    application: Option<(Target, Box<application::ApplicationWork>)>,
     cached_body_boundary_waiting: bool,
     incoming_origin: Option<TransactionOrigin>,
     source_yielded_this_poll: bool,
@@ -187,23 +213,29 @@ impl UcaCaptureTotals {
 
 impl AdmissionState {
     pub(super) fn application_idle(&self) -> bool {
-        !self
-            .work
-            .as_ref()
-            .is_some_and(|w| matches!(w.phase, Phase::Application(_)))
+        self.application.is_none()
+    }
+
+    fn authority_busy(&self) -> bool {
+        self.uca.is_some() || self.application.is_some()
     }
 
     pub(super) fn has_pending_native_admission(&self) -> bool {
-        self.work.is_some() || self.uca.is_some()
+        self.work.is_some() || self.authority_busy()
     }
 
     fn record_retained_stages(&mut self) {
         self.max_retained_stage_slots = self
             .max_retained_stage_slots
-            .max(usize::from(self.work.is_some()) + usize::from(self.uca.is_some()));
+            .max(usize::from(self.work.is_some()) + usize::from(self.authority_busy()));
     }
 
     fn cached_body_completed(&mut self) -> bool {
+        // An unrelated HTTP waiter cannot own a prefix of this gossip body.
+        // Its reply (or cancellation) would have no source boundary to release.
+        if self.work.is_none() && matches!(self.application, Some((Target::Http { .. }, _))) {
+            return true;
+        }
         if self.has_pending_native_admission() {
             self.cached_body_boundary_waiting = true;
             false
@@ -222,7 +254,7 @@ impl AdmissionState {
         record! {owner: "same_resident_aoem_compute_session",
         http_waiting: self.http.len(),signature_batch_pending: self.work.is_some(),
         uca_authority_pending: self.uca.is_some(),
-        application_authority_pending: self.work.as_ref().is_some_and(|work| matches!(work.phase, Phase::Application(_))),
+        application_authority_pending: self.application.is_some(),
         signature_completed_waiting_for_authority: self.work.as_ref().is_some_and(|work| matches!(work.phase, Phase::Completed(_))),
         next_signature_submitted_while_capture: self.next_signature_submitted_while_capture,
         signature_completed_while_capture: self.signature_completed_while_capture,
@@ -325,8 +357,14 @@ impl DeferredRpcHandler for RpcLifecycle {
         if self.admission.http.remove(&token).is_some() {
             self.admission.cancelled_http = self.admission.cancelled_http.saturating_add(1);
         }
-        // Accepted native work still drains. A cancelled HTTP waiter cannot
-        // cause its later signature reply to be delivered to another client.
+        // A submitted ticket must drain. An unsent request or completed
+        // signature need not hold the ingress slot behind an unrelated read.
+        if self.admission.work.as_ref().is_some_and(|work| {
+            matches!(work.target, Target::Http { token: waiter, .. } if waiter == token)
+                && !matches!(work.phase, Phase::Checking(_))
+        }) {
+            self.admission.work = None;
+        }
     }
 }
 
@@ -761,6 +799,44 @@ impl RpcLifecycle {
         Ok(Some(hash))
     }
 
+    fn poll_admission_authority(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.admission.hold_authority_poll_once) {
+            return Ok(());
+        }
+        if self.admission.uca.is_some() {
+            self.poll_uca_admission()?;
+        } else if let Some((target, mut application)) = self.admission.application.take() {
+            if matches!(&target, Target::Http { token, .. } if !self.admission.http.contains_key(token))
+            {
+                self.admission.made_progress = true;
+                return Ok(());
+            }
+            let broadcast = match &target {
+                Target::Http { .. } => true,
+                Target::Gossip { broadcast, .. } => *broadcast,
+            };
+            if self.poll_application_admission(&mut application, broadcast)? {
+                self.admission.rejected_rows +=
+                    application.results.iter().filter(|r| r.is_err()).count() as u64;
+                // A prefetched journal tail may already be in the signature
+                // slot. Never replace the durable snapshot until it drains.
+                if self.application_journal.restoring
+                    && self.application_journal.replay.is_empty()
+                    && self.admission.work.is_none()
+                {
+                    self.application_journal.restoring = false;
+                    self.application_journal.dirty = true;
+                }
+                self.checkpoint_applications()?;
+                self.finish_admission_results(target, application.results)?;
+            } else {
+                self.admission.application = Some((target, application));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn poll_admission(&mut self) -> Result<()> {
         self.admission.made_progress = false;
         self.admission.source_yielded_this_poll = false;
@@ -770,9 +846,7 @@ impl RpcLifecycle {
         if self.pending.is_empty() {
             self.ingress_batch_boundary = false;
         }
-        if self.admission.uca.is_some() {
-            self.poll_uca_admission()?;
-        }
+        self.poll_admission_authority()?;
         if let Some(mut work) = self.admission.work.take() {
             match work.phase {
                 Phase::Queued(request) => {
@@ -780,7 +854,7 @@ impl RpcLifecycle {
                         Ok(SignatureAdmissionSubmission::Accepted(ticket)) => {
                             self.admission.made_progress = true;
                             self.admission.submitted_batches += 1;
-                            if self.admission.uca.is_some() {
+                            if self.admission.authority_busy() {
                                 self.admission.next_signature_submitted_while_capture = self
                                     .admission
                                     .next_signature_submitted_while_capture
@@ -813,7 +887,7 @@ impl RpcLifecycle {
                         }
                         self.admission.made_progress = true;
                         self.admission.completed_batches += 1;
-                        if self.admission.uca.is_some() {
+                        if self.admission.authority_busy() {
                             self.admission.signature_completed_while_capture = self
                                 .admission
                                 .signature_completed_while_capture
@@ -826,6 +900,10 @@ impl RpcLifecycle {
                             None,
                             None,
                         );
+                        if matches!(&work.target, Target::Http { token, .. } if !self.admission.http.contains_key(token))
+                        {
+                            return Ok(());
+                        }
                         work.phase = Phase::Completed(output.map(Option::unwrap));
                         self.admission.work = Some(work);
                     }
@@ -834,38 +912,12 @@ impl RpcLifecycle {
                     work.phase = Phase::Completed(output);
                     self.admission.work = Some(work);
                 }
-                Phase::Application(mut application) => {
-                    if matches!(&work.target, Target::Http { token, .. } if !self.admission.http.contains_key(token))
-                    {
-                        self.admission.made_progress = true;
-                        return Ok(());
-                    }
-                    let broadcast = match &work.target {
-                        Target::Http { .. } => true,
-                        Target::Gossip { broadcast, .. } => *broadcast,
-                    };
-                    if self.poll_application_admission(&mut application, broadcast)? {
-                        self.admission.rejected_rows +=
-                            application.results.iter().filter(|r| r.is_err()).count() as u64;
-                        if self.application_journal.restoring
-                            && self.application_journal.replay.is_empty()
-                        {
-                            self.application_journal.restoring = false;
-                            self.application_journal.dirty = true;
-                        }
-                        self.checkpoint_applications()?;
-                        self.finish_admission_results(work.target, application.results)?;
-                    } else {
-                        work.phase = Phase::Application(application);
-                        self.admission.work = Some(work);
-                    }
-                }
             }
         }
         // Only the oldest output can enter authority capture. The one next
         // signature job may finish meanwhile, but retains its original active
         // ingress credit/bytes until this FIFO handoff is possible.
-        if self.admission.uca.is_none()
+        if !self.admission.authority_busy()
             && self
                 .admission
                 .work
@@ -888,7 +940,7 @@ impl RpcLifecycle {
         }
         // Historical V3 remains single-stage. UCA alone may overlap its one
         // authority capture with one next job in the SAME compute/I/O owners.
-        if self.admission.uca.is_some() && !self.is_uca() {
+        if self.admission.authority_busy() && !self.is_uca() {
             return Ok(());
         }
         if self.application_journal.restoring {
@@ -919,6 +971,9 @@ impl RpcLifecycle {
                 }
             }
             if inputs.is_empty() {
+                if self.admission.authority_busy() {
+                    return Ok(());
+                }
                 self.application_journal.restoring = false;
                 self.application_journal.dirty = true;
                 return self.checkpoint_applications();
@@ -934,6 +989,7 @@ impl RpcLifecycle {
                 application: true,
                 phase: Phase::Queued(SignatureAdmissionRequest::new(inputs)?),
             });
+            self.admission.record_retained_stages();
             self.admission.made_progress = true;
             return Ok(());
         }
@@ -957,6 +1013,84 @@ impl RpcLifecycle {
             self.admission.work = Some(work);
             self.admission.record_retained_stages();
         }
+        Ok(())
+    }
+
+    // Hold only the first authority read. The real compute owner must finish
+    // the next signature, but neither input can be acknowledged or selected.
+    #[cfg(test)]
+    pub(crate) fn check_grant_overlap(&mut self, ids: [Hash; 2], replay: bool) -> Result<()> {
+        let start = Instant::now();
+        while self.admission.signature_completed_while_capture == 0 {
+            ensure!(
+                start.elapsed() < Duration::from_secs(45),
+                "no signature overlap"
+            );
+            self.admission.hold_authority_poll_once = self.admission.application.is_some();
+            self.poll_admission()?;
+            ensure!(self.pending.is_empty() && self.application_journal.restoring == replay);
+            std::thread::yield_now();
+        }
+        ensure!(self.admission.max_retained_stage_slots == 2);
+        ensure!(self.admission.next_signature_submitted_while_capture == 1);
+        ensure!(self.admission.application.is_some());
+        ensure!(self
+            .admission
+            .work
+            .as_ref()
+            .is_some_and(|w| matches!(w.phase, Phase::Completed(Ok(_)))));
+        if !replay {
+            // A cached-only gossip body can enter only with the signature
+            // slot vacant. Keep the completed HTTP result and its permit.
+            let completed = self.admission.work.take();
+            let released = self.admission.cached_body_completed();
+            self.admission.work = completed;
+            ensure!(released && !self.admission.cached_body_boundary_waiting);
+        }
+        let mut saw_prefix = false;
+        while self.admission.has_pending_native_admission() {
+            ensure!(
+                start.elapsed() < Duration::from_secs(45),
+                "authority drain stalled"
+            );
+            self.poll_admission()?;
+            if !saw_prefix && self.pending.len() == 1 {
+                ensure!(self.pending.contains_key(&ids[0]));
+                let journal = application_journal::Journal::open(&self.node)?;
+                ensure!(self.application_journal.restoring == replay);
+                ensure!(journal.replay.len() == if replay { 2 } else { 1 });
+                saw_prefix = true;
+            }
+            std::thread::yield_now();
+        }
+        ensure!(saw_prefix && !self.application_journal.restoring);
+        ensure!(self.admission.checked_rows == 2 && self.pending.len() == 2);
+        let journal = application_journal::Journal::open(&self.node)?;
+        ensure!(journal.replay.iter().map(|(id, _)| *id).eq(ids));
+        let mut rows: Vec<_> = journal
+            .replay
+            .into_iter()
+            .rev()
+            .map(|(_, row)| row)
+            .collect();
+        let matched =
+            exact_application_rows(&rows, &self.pending).context("missed exact signed rows")?;
+        for (checked, id) in matched.iter().zip(ids.into_iter().rev()) {
+            ensure!(
+                checked
+                    .checked_application()
+                    .context("grant")?
+                    .intent()
+                    .command_id()?
+                    == id
+            );
+        }
+        ensure!(
+            exact_application_rows(&[rows[0].clone(), rows[0].clone()], &self.pending).is_none()
+        );
+        *rows[1].last_mut().context("empty row")? ^= 1;
+        ensure!(nuap_id(&rows[1]) == Some(ids[0]));
+        ensure!(exact_application_rows(&rows, &self.pending).is_none());
         Ok(())
     }
 
@@ -1256,7 +1390,7 @@ impl RpcLifecycle {
         }
         let complete_body = index == count;
         let origin = self.admission.incoming_origin;
-        let detached_body = self.is_uca() && !application && complete_body;
+        let detached_body = self.is_uca() && complete_body;
         // Retain the body marker until the whole verified prefix is admitted;
         // a partially checked body must not cause tiny proposal fragments. A
         // full UCA source moves to its work; the admission-state selection gate
@@ -1311,7 +1445,8 @@ impl RpcLifecycle {
             );
         }
         if application {
-            if let Ok(output) = output {
+            if let Ok(mut output) = output {
+                output.park_for_authority()?;
                 #[cfg(feature = "consensus-qualification")]
                 if self.admission.trace.enabled() {
                     let origin = match &target {
@@ -1339,12 +1474,9 @@ impl RpcLifecycle {
                     }
                 }
                 self.admission.checked_rows += rows as u64;
-                self.admission.work = Some(Work {
-                    target,
-                    rows,
-                    application: true,
-                    phase: Phase::Application(Box::new(application::ApplicationWork::new(output))),
-                });
+                self.admission.application =
+                    Some((target, Box::new(application::ApplicationWork::new(output))));
+                self.admission.record_retained_stages();
             } else {
                 let error = output.err().expect("application signature failure");
                 if self.application_journal.restoring {
@@ -1493,8 +1625,8 @@ impl RpcLifecycle {
                         Err(_) => self.gossip_rejected += 1,
                     }
                 }
-                if complete_body {
-                    if !detached_body {
+                if self.admission.authority_body_completed(complete_body) {
+                    if complete_body && !detached_body {
                         self.incoming = None;
                     }
                     self.ingress_batch_boundary = true;
@@ -1505,10 +1637,6 @@ impl RpcLifecycle {
     }
 
     fn poll_uca_admission(&mut self) -> Result<()> {
-        #[cfg(test)]
-        if std::mem::take(&mut self.admission.hold_authority_poll_once) {
-            return Ok(());
-        }
         #[cfg(test)]
         if self.admission.hold_authority_until_parent_advance {
             let work = self.admission.uca.as_ref().expect("held authority work");
@@ -1708,7 +1836,7 @@ impl RpcLifecycle {
                 mut checked,
                 origin,
             } => {
-                if self.admission.uca.is_some() || !checked.output.resume_authority()? {
+                if self.admission.authority_busy() || !checked.output.resume_authority()? {
                     self.node
                         .controller
                         .rotate_taken_checked_transactions(origin, checked);

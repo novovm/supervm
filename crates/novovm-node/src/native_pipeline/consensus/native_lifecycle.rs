@@ -349,6 +349,15 @@ impl NativeLifecycle {
         self.bodies
             .offer_admitted(body, admitted, pipeline, &self.progress)
     }
+    pub(crate) fn bind_local_grants<'a>(
+        &mut self,
+        pipeline: &CandidatePipeline,
+        lookup: impl Fn(
+            &[Vec<u8>],
+        ) -> Option<Vec<&'a crate::native_pipeline::pipeline::AdmittedTransfer>>,
+    ) {
+        self.bodies.bind_local_grants(pipeline, lookup);
+    }
     pub fn executed(&self) -> u64 {
         self.bodies.executed
     }

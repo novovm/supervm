@@ -624,7 +624,7 @@ fn authenticate(
                     inputs.len() == facts.len(),
                     "application evidence count mismatch"
                 );
-                inputs
+                let checked = inputs
                     .into_iter()
                     .zip(facts)
                     .map(|(input, fact)| {
@@ -640,7 +640,12 @@ fn authenticate(
                         );
                         fact.reattach(signed)
                     })
-                    .collect::<Result<Vec<_>>>()?
+                    .collect::<Result<Vec<_>>>()?;
+                config
+                    .signatures
+                    .reused
+                    .fetch_add(checked.len() as u64, Ordering::Relaxed);
+                checked
             } else {
                 verify_application_rows(application_facade, config, &inputs)?
                     .into_iter()

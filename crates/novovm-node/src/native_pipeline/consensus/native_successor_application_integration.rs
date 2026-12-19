@@ -22,7 +22,7 @@ use novovm_adapter_api::{
 use novovm_consensus::round_bft::crypto::ConsensusSigner;
 use novovm_exec::{pq_signature::AoemMldsaParameterSet, AoemExecFacade};
 use novovm_protocol::{
-    native_query::UcaIdentityIdV1,
+    native_query::{ApplicationCommandStatusV1, UcaIdentityIdV1},
     uca_application::{
         ApplicationGrantActionV1 as Action, ApplicationGrantIntentV1, ApplicationGrantReceiptV1,
         ApplicationGrantSelectorV1, SignedApplicationGrantV1,
@@ -53,7 +53,14 @@ fn native_nuap_successor_same_issuer() -> Result<()> {
     run_grants(Scenario::SameIssuer)
 }
 
+#[test]
+#[ignore = "real ML-DSA and AOEM, retained ingress credit and journal tail"]
+fn native_nuap_admission_overlap() -> Result<()> {
+    run_grants(Scenario::Admission)
+}
+
 enum Scenario {
+    Admission,
     ExactAck,
     Stale,
     Natural,
@@ -131,8 +138,13 @@ fn run_grants(scenario: Scenario) -> Result<()> {
                     expires_at_height: 100,
                 },
                 Action::Revoke,
+                Action::Authorize {
+                    not_before_height: 5,
+                    expires_at_height: 150,
+                },
             ]
             .into_iter()
+            .take(if same_issuer { 3 } else { 2 })
             .enumerate()
             {
                 let signed = facade.application_grant_signer_v1()?.sign(
@@ -244,6 +256,34 @@ fn run_grants(scenario: Scenario) -> Result<()> {
             paths[i].clone(),
         )?);
     }
+    if matches!(scenario, Scenario::Admission) {
+        let mut owner = owners.pop().context("missing grant owner")?;
+        let tokens = [
+            submit(&mut owner, &commands[&1])?,
+            submit(&mut owner, &commands[&2])?,
+        ];
+        let ids = [
+            commands[&1].intent.command_id()?,
+            commands[&2].intent.command_id()?,
+        ];
+        owner.check_grant_overlap(ids, false)?;
+        for (token, id) in tokens.into_iter().zip(ids) {
+            let reply = DeferredRpcHandler::poll(&mut owner, token).context("missing admission")?;
+            ensure!(
+                reply["result"]["admission_durable"] == true
+                    && reply["result"]["tx_hash"] == hex(&id)
+            );
+        }
+        // Reconstruct the admission owner from its actual checkpoint, forcing
+        // a two-batch replay without a new submission or any journal edits.
+        let mut reopened = RpcLifecycle::new(owner.node, 1)?;
+        reopened.check_grant_overlap(ids, true)?;
+        reopened.node.shutdown()?;
+        for rpc in owners {
+            rpc.node.shutdown()?;
+        }
+        return Ok(());
+    }
     let leader = |height| -> Result<usize> {
         let proposer = set.leader(height, 0)?;
         ids.iter()
@@ -255,7 +295,7 @@ fn run_grants(scenario: Scenario) -> Result<()> {
     let mut head = anchor;
     let mut expected_points = BTreeMap::new();
     let mut discarded = [0_u64; 4];
-    for height in [1u64, 3] {
+    for height in (1..=commands.len() as u64).step_by(2) {
         let first = leader(height)?;
         let next = leader(height + 1)?;
         ensure!(first != next);
@@ -322,6 +362,16 @@ fn run_grants(scenario: Scenario) -> Result<()> {
                         .iter()
                         .zip(previous)
                         .all(|(new, old)| *new == old + 1));
+                    for rpc in &owners {
+                        ensure!(rpc.status()["rpc_indexed_height"] == head.height);
+                        for h in [height, height + 1] {
+                            let id = commands[&h].intent.command_id()?;
+                            ensure!(
+                                rpc.grant_projection_for_test(id).is_none(),
+                                "unpublished grant exposure"
+                            );
+                        }
+                    }
                     let pin = controller
                         .successor_selection()?
                         .context("lost parent candidate")?;
@@ -401,10 +451,27 @@ fn run_grants(scenario: Scenario) -> Result<()> {
             std::thread::yield_now();
         }
     }
+    let mut warm = Vec::new();
     for (rpc, private_discards) in owners.into_iter().zip(discarded) {
+        let mut projected = BTreeMap::new();
+        for (&height, command) in &commands {
+            let id = command.intent.command_id()?;
+            projected.insert(
+                height,
+                rpc.grant_projection_for_test(id)
+                    .context("missing warm receipt")?,
+            );
+        }
+        warm.push(projected);
         // Discarded computation may run again. Only the original inputs are
         // eligible for publication and the cold archive must contain one each.
         ensure!(rpc.node.controller.executed() == head.height + private_discards);
+        let status = rpc.status();
+        ensure!(
+            status["warm_projection_blocks"] == head.height
+                && status["archive_projection_blocks"] == 0,
+            "missed exact local decision projection"
+        );
         rpc.node.shutdown()?;
     }
     // Independently open each original journal and verify that exactly one
@@ -448,7 +515,17 @@ fn run_grants(scenario: Scenario) -> Result<()> {
                     && receipt.grant_id == signed.intent.selector.grant_id()?
                     && receipt.previous_revision == signed.intent.expected_revision
                     && receipt.revision == signed.intent.expected_revision + 1
-                    && receipt.revoked == (height > 2)
+                    && receipt.revoked == matches!(signed.intent.action, Action::Revoke)
+            );
+            ensure!(
+                warm[i][&height]
+                    == ApplicationCommandStatusV1::Finalized {
+                        receipt,
+                        height,
+                        block_hash: block.point().block_hash,
+                        state_root: block.point().state_root,
+                    },
+                "hot and archived grant receipts disagree"
             );
         }
         ensure!(seen.len() == commands.len());

@@ -127,6 +127,9 @@ pub struct PreparedCandidate {
     // charged below against the existing 2x maximum-packet reservation.
     // Not serialized or added to any business/consensus commitment.
     receipt_projection: Vec<ReceiptProjection>,
+    // A NUAP packet carries typed NUAR rows instead of asset/nonce effects.
+    // The RPC reader shares the allocation for one projection turn only.
+    application_projection: Option<Arc<Vec<ApplicationReceiptProjection>>>,
     // Same verified receipt facts, indexed once for repeated local selection.
     nonce_projection: Arc<BTreeMap<NodeHash, u64>>,
 }
@@ -278,6 +281,9 @@ impl PreparedCandidate {
     }
     pub(crate) fn receipt_projection(&self) -> &[ReceiptProjection] {
         &self.receipt_projection
+    }
+    pub(crate) fn application_projection(&self) -> Option<&Arc<Vec<ApplicationReceiptProjection>>> {
+        self.application_projection.as_ref()
     }
     pub(crate) fn nonce_projection(&self) -> &Arc<BTreeMap<NodeHash, u64>> {
         &self.nonce_projection
@@ -752,13 +758,12 @@ fn prepare_with_spend(
     // The immutable plan already owns its canonical body/access commitment.
     // Validate the same receipt/economic relations as cold recovery without
     // decoding a second full plan from bytes that this function just encoded.
-    let mut receipt_projection = Vec::with_capacity(
-        if private_payment || confidential || (composite && !is_uca) {
-            0
-        } else {
-            receipts.len()
-        },
-    );
+    let mut projections = ReceiptProjections::default();
+    if !private_payment && !confidential && (!composite || is_uca) {
+        projections.assets.reserve_exact(receipts.len());
+    } else if composite && !is_uca && !registration {
+        projections.application.reserve_exact(receipts.len());
+    }
     validate_effects(
         plan,
         root,
@@ -766,8 +771,11 @@ fn prepare_with_spend(
         spend_outputs,
         (receipt_commitment, statement_commitment),
         budget,
-        Some(&mut receipt_projection),
+        Some(&mut projections),
     )?;
+    let receipt_projection = projections.assets;
+    let application_projection =
+        (!projections.application.is_empty()).then(|| Arc::new(projections.application));
     let digest = document_hash(&document);
     let mut records = BTreeMap::new();
     for (hash, bytes) in nodes {
@@ -801,10 +809,20 @@ fn prepare_with_spend(
         .and_then(|bytes| bytes.checked_add(std::mem::size_of::<BTreeMap<NodeHash, u64>>()))
         .and_then(|bytes| bytes.checked_add(2 * std::mem::size_of::<usize>()))
         .context("nonce projection size overflow")?;
+    let application_bytes = match &application_projection {
+        Some(rows) => rows
+            .capacity()
+            .checked_mul(std::mem::size_of::<ApplicationReceiptProjection>())
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of_val(rows.as_ref())))
+            .and_then(|bytes| bytes.checked_add(2 * std::mem::size_of::<usize>()))
+            .context("application projection size overflow")?,
+        None => 0,
+    };
     let projection_bytes = receipt_projection
         .capacity()
         .checked_mul(std::mem::size_of::<ReceiptProjection>())
         .and_then(|bytes| bytes.checked_add(nonce_projection_bytes))
+        .and_then(|bytes| bytes.checked_add(application_bytes))
         .context("receipt projection size overflow")?;
     // Existing pipeline reservation contains 2 * maximum packet bytes. The
     // extra projection cannot silently widen that admitted memory contract.
@@ -843,6 +861,7 @@ fn prepare_with_spend(
         records,
         resources,
         receipt_projection,
+        application_projection,
         nonce_projection,
     })
 }
@@ -1262,7 +1281,7 @@ fn validate_effects(
     spend_outputs: Option<&[SpendOutput]>,
     commitments: (NodeHash, NodeHash),
     budget: PacketBudget,
-    projection: Option<&mut Vec<ReceiptProjection>>,
+    projection: Option<&mut ReceiptProjections>,
 ) -> Result<()> {
     let context = plan.context();
     let is_uca = uca::is_profile(context);
@@ -1294,13 +1313,24 @@ fn validate_effects(
     } else if confidential {
         confidential::validate_receipts(plan, receipts)?;
     } else if let Some(outputs) = spend_outputs {
-        uca::validate_receipts(plan, receipts, outputs, budget, projection)?;
+        uca::validate_receipts(
+            plan,
+            receipts,
+            outputs,
+            budget,
+            projection.map(|p| &mut p.assets),
+        )?;
     } else if registration {
         registration::validate_receipts(plan, receipts)?;
     } else if composite {
-        application::validate_receipts(plan, receipts, budget)?;
+        application::validate_receipts(
+            plan,
+            receipts,
+            budget,
+            projection.map(|p| &mut p.application),
+        )?;
     } else {
-        validate_receipts(plan, receipts, budget, projection)?;
+        validate_receipts(plan, receipts, budget, projection.map(|p| &mut p.assets))?;
     }
     verify_commitments(
         plan.commitment(),
@@ -1329,6 +1359,19 @@ fn verify_commitments(
         "candidate execution statement mismatch"
     );
     Ok(())
+}
+
+#[derive(Default)]
+struct ReceiptProjections {
+    assets: Vec<ReceiptProjection>,
+    application: Vec<ApplicationReceiptProjection>,
+}
+
+/// Exact decoded receipt only. A packet cannot establish finality or an active grant.
+pub(crate) struct ApplicationReceiptProjection {
+    pub(crate) receipt: novovm_protocol::uca_application::ApplicationGrantReceiptV1,
+    #[cfg(feature = "consensus-qualification")]
+    pub(crate) raw_hash: NodeHash,
 }
 
 /// Read-only projection; never execution, publication or signing authority.
