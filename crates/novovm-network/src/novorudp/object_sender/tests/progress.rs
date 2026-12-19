@@ -242,6 +242,62 @@ fn window_ack(
 }
 
 #[test]
+fn trailing_progress_does_not_rearm_a_retried_leading_gap() -> Result<()> {
+    for prefix in [72, 128] {
+        let (left, right, mut a, mut b, mut sender, now) = initial_prefix(prefix)?;
+        // 0 and 4..=65 arrived. Later ACKs add 66 and 67 outside the
+        // window, without confirming a single write to the gap 1..=3.
+        for (epoch, ms, missing, expected) in [
+            (1, 0, 65, vec![1, 2, 3]),
+            (2, 11, 65, vec![1, 2, 3]),
+            (3, 22, 64, vec![1]),
+            (4, 33, 63, vec![1, 2, 3]),
+        ] {
+            let t = now + Duration::from_millis(ms);
+            let ack_time = now + Duration::from_millis(ms.saturating_sub(10));
+            let ack = window_ack(&sender, epoch, 1, 3, missing)?;
+            assert!(b.try_send(&right, &ack)?);
+            sender.on_ack(&receive(&left, &mut a)?, ack_time)?;
+            let mut repaired = Vec::new();
+            for _ in 0..sender.poll_send(&left, &mut a, t, 8)? {
+                let frame = receive(&right, &mut b)?;
+                if frame.kind == NovoRudpTransportFrameKindV0::Repair {
+                    repaired.push(frame.sequence);
+                }
+            }
+            assert_eq!(repaired, expected, "prefix {prefix} epoch {epoch}");
+        }
+        assert_eq!(sender.acknowledged_best_v1(), 65);
+        assert_eq!(sender.status(), ObjectSendState::Sending);
+    }
+    Ok(())
+}
+
+#[test]
+fn early_retry_does_not_consume_first_ordinary_tail_pass() -> Result<()> {
+    let (left, right, mut a, mut b, mut sender, now) = initial_prefix(8)?;
+    sender.on_ack(&early_ack(&sender, 1, 8)?, now)?;
+    assert_eq!(sender.poll_send(&left, &mut a, now, 1)?, 1);
+    assert_eq!(receive(&right, &mut b)?.sequence, 1);
+    // The early repair and its first retry are lost. No later ACK has
+    // confirmed the initial tail, so its first pass must not be a probe.
+    let retry = now + Duration::from_millis(10);
+    while !sender.initial_send_complete() {
+        let sent = sender.poll_send(&left, &mut a, retry, 8)?;
+        assert!(sent > 0);
+        for _ in 0..sent {
+            receive(&right, &mut b)?;
+        }
+    }
+    assert_eq!(sender.attempts, 1);
+    let due = retry + Duration::from_millis(10);
+    assert_eq!(sender.poll_send(&left, &mut a, due, 2)?, 2);
+    assert_eq!(receive(&right, &mut b)?.sequence, 1);
+    assert_eq!(receive(&right, &mut b)?.sequence, 8);
+    Ok(())
+}
+
+#[test]
 fn progressing_ack_does_not_resend_repairs_still_in_flight() -> Result<()> {
     let (left, right, mut a, mut b, mut sender, now) = initial_sent()?;
     sender.on_ack(&window_ack(&sender, 1, 0, 63, 64)?, now)?;

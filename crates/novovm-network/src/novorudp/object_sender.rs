@@ -331,6 +331,14 @@ impl NativeObjectSender {
         let progress = self
             .last_missing
             .is_none_or(|previous| ack.missing_count < previous);
+        // The missing count covers the entire object, while repair operates
+        // on the leading window. Later arrivals can advance only the former.
+        let same_repaired_gap = self
+            .last_plan
+            .as_ref()
+            .and_then(|plan| plan.window.missing_ranges.first())
+            .zip(ack.current_window_missing_ranges.first())
+            .is_some_and(|(old, new)| old.start == new.start && new.start < self.repair_floor);
         let decision =
             sender_repair_decision_from_ack(&mut self.state, &ack, &self.config, &self.pacing);
         if !matches!(decision, NovoRudpSenderRepairDecision::StaleAck { .. }) {
@@ -401,7 +409,14 @@ impl NativeObjectSender {
             self.repair_feedback_deadline = None;
         }
         if progress {
-            self.attempts = 0;
+            // Preserve the no-progress stop policy's existing wakeup. For
+            // continuous senders, do not reopen a full pass on the same gap.
+            if !same_repaired_gap
+                || self.config.no_progress_backoff
+                || self.pacing.no_progress_backoff
+            {
+                self.attempts = 0;
+            }
             self.feedback_deadline = self.feedback_due(now);
         }
         Ok(decision)
@@ -505,7 +520,7 @@ impl NativeObjectSender {
         // A completed retry without positive feedback is not a new loss map.
         // Sample the first outstanding gap on the existing probe cursor. Keep
         // periodic full passes for lost ACKs, even if the peer stays silent.
-        // Progress resets attempts in on_ack. Never delay the first repair.
+        // Advancing the leading gap resets attempts. Never delay a first repair.
         // Early gap retries share the same no-progress accounting.
         let sample_gap = (retry
             && !backoff
@@ -514,12 +529,13 @@ impl NativeObjectSender {
                 .attempts
                 .is_multiple_of(self.config.max_window_retries.max(1)))
         .then(|| {
-            self.last_plan
-                .as_ref()?
-                .window
-                .missing_ranges
-                .first()
-                .map(|r| r.start)
+            let ranges = &self.last_plan.as_ref()?.window.missing_ranges;
+            // Early retries excluded the unconfirmed tail. Give it its first
+            // ordinary pass at the original deadline, even after early probes.
+            if ordinary_retry && ranges.last()?.end_inclusive >= self.repair_floor {
+                return None;
+            }
+            ranges.first().map(|r| r.start)
         })
         .flatten();
         if sample_gap.is_some() {

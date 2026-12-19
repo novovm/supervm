@@ -94,14 +94,17 @@ fn select_repair(
         }) {
             break;
         }
-        if hashes.len() == batch_size
-            || bytes + entry.canonical_len
-                > if matches!(entry.input, AdmissionInput::Uca { .. }) {
-                    super::super::uca_body_byte_limit(batch_size)
-                } else {
-                    super::super::body_byte_limit(batch_size)
-                }
-        {
+        // NUAP uses the same expanded UCA input budget as fresh fanout.
+        // The legacy V3 byte budget can exclude even one legal signed grant.
+        let limit = match entry.input {
+            AdmissionInput::Uca { .. } | AdmissionInput::Application(_) => {
+                super::super::uca_body_byte_limit(batch_size)
+            }
+            AdmissionInput::Raw(_) | AdmissionInput::Apfl { .. } => {
+                super::super::body_byte_limit(batch_size)
+            }
+        };
+        if hashes.len() == batch_size || entry.canonical_len > limit.saturating_sub(bytes) {
             break;
         }
         bytes += entry.canonical_len;
@@ -822,6 +825,44 @@ mod tests {
             "delivery is not finality"
         );
         Ok(())
+    }
+
+    #[test]
+    fn nuap_repair_uses_uca_budget_and_preserves_recipient_order() {
+        // Selection-only sizes from the 5,513-byte grant workload, no signature facts.
+        let mut pending = BTreeMap::new();
+        let mut order = VecDeque::new();
+        for n in 0..74_u8 {
+            let hash = [n; 32];
+            order.push_back(hash);
+            pending.insert(
+                hash,
+                Pending {
+                    input: AdmissionInput::Application(vec![0; 5513]),
+                    admitted: None,
+                    canonical_len: 5513,
+                    position: PendingPosition::Application(application::ApplicationPosition {
+                        grant_id: hash,
+                        additional_grant_ids: [None; 3],
+                        expected_revision: 0,
+                    }),
+                    gossip_missing: if n == 1 { 0 } else { 0b100 },
+                },
+            );
+        }
+        let expected = order
+            .iter()
+            .copied()
+            .filter(|h| *h != [1; 32])
+            .collect::<Vec<_>>();
+        // The old 384 KiB cap stopped at 71 rows, and a small configured
+        // batch could not repair a single row with the old per-row budget.
+        assert_eq!(select_repair(&order, &pending, 2, 1024), (expected, 0b100));
+        assert_eq!(
+            select_repair(&order, &pending, 2, 2),
+            (vec![[0; 32], [2; 32]], 0b100)
+        );
+        assert_eq!(select_repair(&order, &pending, 0, 1024), (vec![], 0));
     }
 
     #[test]
