@@ -2,7 +2,7 @@
 //! The phone signs and submits. The desktop never writes a grant or registration.
 use super::super::super::acode_pairing::{
     exchange_acode_pairing_v1, verify_acode_pairing_signatures_v1, AcodePairingReplyV1 as Reply,
-    AcodePairingRequestV1 as Request,
+    AcodePairingRequestV1 as Request, AcodePairingRouteV1,
 };
 use super::*;
 use rand::{rngs::OsRng, RngCore};
@@ -19,7 +19,12 @@ enum Start<'a> {
     },
 }
 
-fn parse_start(mut input: impl BufRead) -> Result<Option<Zeroizing<u32>>> {
+struct ShortClaim {
+    slot: u16,
+    code: Zeroizing<u32>,
+}
+
+fn parse_start(mut input: impl BufRead) -> Result<Option<ShortClaim>> {
     // Do not propagate parser diagnostics: malformed stdin may contain a code.
     let mut line = Zeroizing::new(Vec::new());
     input.by_ref().take(128).read_until(b'\n', &mut line)?;
@@ -32,13 +37,29 @@ fn parse_start(mut input: impl BufRead) -> Result<Option<Zeroizing<u32>>> {
     match start {
         Start::Qr {} => Ok(None),
         Start::Short { code } => {
+            let (slot, code) = match code.split_once('-') {
+                Some((slot, digits)) => {
+                    ensure!(
+                        !slot.is_empty()
+                            && slot.len() <= 5
+                            && slot.bytes().all(|byte| byte.is_ascii_digit())
+                            && (slot == "0" || !slot.starts_with('0')),
+                        "invalid pairing broker slot"
+                    );
+                    (slot.parse::<u16>()?, digits)
+                }
+                None => (0, code),
+            };
             ensure!(
                 code.len() == 8
                     && !code.starts_with('0')
                     && code.bytes().all(|b| b.is_ascii_digit()),
                 "expected an eight-digit pairing code"
             );
-            Ok(Some(Zeroizing::new(code.parse::<u32>()?)))
+            Ok(Some(ShortClaim {
+                slot,
+                code: Zeroizing::new(code.parse::<u32>()?),
+            }))
         }
     }
 }
@@ -103,27 +124,13 @@ pub fn run_installed_acode_pairing(path: &Path, profile_sha256: &str) -> Result<
                 )
                 .await?;
                 ensure!(discovered.pins == pins, "pairing domain differs");
-                // Both clients reserve sorted validator slot zero for human
-                // codes. Never fan out a code or retry against another service.
-                let route = discovered
-                    .routes
-                    .into_iter()
-                    .find(|r| code.is_none() || r.slot == 0)
-                    .context("pairing service unavailable")?;
-                let record = route.record;
-                verify_relay_record_authenticity_v1(&record, &identity)?;
-                let now = wall_ms()?;
-                ensure!(
-                    record.issued_at_ms <= now && now < record.expires_at_ms,
-                    "stale pairing route"
-                );
                 owner
                     .with_continuous_service_v4(
                         || Ok(()),
                         |scope| {
-                            Box::pin(
-                                async move { pair(scope, &record, &identity, pins, code).await },
-                            )
+                            Box::pin(async move {
+                                pair(scope, discovered.routes, &identity, pins, code).await
+                            })
                         },
                     )
                     .await
@@ -137,27 +144,58 @@ pub fn run_installed_acode_pairing(path: &Path, profile_sha256: &str) -> Result<
 
 async fn pair(
     scope: &IrohScopeV1,
-    record: &PeerSignedRelayRecordV1,
+    routes: Vec<AcodePairingRouteV1>,
     identity: &TransportIdentity,
     pins: Pins,
-    code: Option<Zeroizing<u32>>,
+    short: Option<ShortClaim>,
 ) -> Result<()> {
-    let mut nonce = [0; 32];
-    OsRng
-        .try_fill_bytes(&mut nonce)
-        .map_err(|_| anyhow::anyhow!("pairing entropy unavailable"))?;
-    ensure!(nonce != [0; 32], "invalid pairing nonce");
-    let mut open = match code {
-        None => Request::OpenQr { nonce },
-        Some(code) => Request::ClaimShort { code: *code, nonce },
-    };
-    let response = exchange_acode_pairing_v1(scope, record, identity, pins, &open).await;
-    if let Request::ClaimShort { code, .. } = &mut open {
-        code.zeroize();
+    let mut opened = None;
+    let mut last_error = None;
+    for route in routes {
+        if short
+            .as_ref()
+            .is_some_and(|claim| route.slot != usize::from(claim.slot))
+        {
+            continue;
+        }
+        let record = route.record;
+        verify_relay_record_authenticity_v1(&record, identity)?;
+        let now = wall_ms()?;
+        if now < record.issued_at_ms || now >= record.expires_at_ms {
+            ensure!(short.is_none(), "stale pairing route");
+            continue;
+        }
+        let mut nonce = [0; 32];
+        OsRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|_| anyhow::anyhow!("pairing entropy unavailable"))?;
+        ensure!(nonce != [0; 32], "invalid pairing nonce");
+        let mut request = match &short {
+            None => Request::OpenQr { nonce },
+            Some(claim) => Request::ClaimShort {
+                code: *claim.code,
+                nonce,
+            },
+        };
+        let response = exchange_acode_pairing_v1(scope, &record, identity, pins, &request).await;
+        if let Request::ClaimShort { code, .. } = &mut request {
+            code.zeroize();
+        }
+        match response {
+            Ok(Reply::Challenge(challenge)) => {
+                opened = Some((record, nonce, challenge));
+                break;
+            }
+            Ok(_) => anyhow::bail!("pairing request not accepted"),
+            // No challenge has been published. Only QR can start fresh elsewhere.
+            Err(error) if short.is_none() => last_error = Some(error),
+            Err(error) => return Err(error),
+        }
     }
-    let Reply::Challenge(challenge) = response? else {
-        anyhow::bail!("pairing request not accepted")
-    };
+    let (record, nonce, challenge) = opened.ok_or_else(|| {
+        last_error.unwrap_or_else(|| anyhow::anyhow!("pairing service unavailable"))
+    })?;
+    let record = &record;
     let now = wall_ms()?;
     ensure!(
         challenge.id != [0; 32]
@@ -240,7 +278,19 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        let claim = parse_start(&b"{\"method\":\"short\",\"code\":\"3-12345678\"}\n"[..])
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.slot, 3);
+        assert_eq!(*claim.code, 12_345_678);
+        let legacy = parse_start(&b"{\"method\":\"short\",\"code\":\"12345678\"}\n"[..])
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.slot, 0);
         for input in [
+            "{\"method\":\"short\",\"code\":\"03-12345678\"}\n",
+            "{\"method\":\"short\",\"code\":\"65536-12345678\"}\n",
+            "{\"method\":\"short\",\"code\":\"3-01234567\"}\n",
             "{\"method\":\"qr\"}",
             "{\"method\":\"short\",\"code\":12345678}\n",
             "{\"method\":\"qr\",\"code\":\"12345678\"}\n",
