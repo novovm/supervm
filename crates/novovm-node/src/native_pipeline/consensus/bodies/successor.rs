@@ -94,6 +94,23 @@ pub(super) struct Lookahead {
 
 impl CandidateBodies {
     #[cfg(test)]
+    pub(crate) fn stale_application_dependency_for_test(&mut self, round: bool) -> Result<()> {
+        let work = self.successor.as_mut().context("missing private result")?;
+        ensure!(
+            work.local_origin
+                && matches!(work.message.as_ref(), Message::Body { .. })
+                && matches!(work.phase, Phase::Ready(_))
+                && !work.retired
+        );
+        if round {
+            work.selection.source_round ^= 1;
+        } else {
+            work.selection.parent.state_root[0] ^= 1;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn remote_successor_waiting_for_test(&self, id: Hash) -> bool {
         self.successor.as_ref().is_some_and(|work| {
             !work.local_origin

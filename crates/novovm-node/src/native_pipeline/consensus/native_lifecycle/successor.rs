@@ -209,6 +209,11 @@ impl NativeLifecycle {
     }
 
     #[cfg(test)]
+    pub(crate) fn stale_application_dependency_for_test(&mut self, round: bool) -> Result<()> {
+        self.bodies.stale_application_dependency_for_test(round)
+    }
+
+    #[cfg(test)]
     pub(crate) fn remote_successor_waiting_for_test(&self, id: Hash) -> bool {
         self.pending[1].is_none() && self.bodies.remote_successor_waiting_for_test(id)
     }

@@ -32,13 +32,19 @@ use novovm_protocol::{
 #[test]
 #[ignore = "real AOEM and four isolated validators, hold quorum until private completion"]
 fn native_nuap_successor_exact_ack() -> Result<()> {
-    run_grants(true)
+    run_grants(true, false)
+}
+
+#[test]
+#[ignore = "real AOEM, stale private parent and stale source round, original journal stays intact"]
+fn native_nuap_successor_stale_inputs() -> Result<()> {
+    run_grants(true, true)
 }
 
 #[test]
 #[ignore = "real AOEM and four isolated validators, natural journal progress"]
 fn native_nuap_successor_progress() -> Result<()> {
-    run_grants(false)
+    run_grants(false, false)
 }
 
 fn submit(owner: &mut RpcLifecycle, signed: &SignedApplicationGrantV1) -> Result<u64> {
@@ -52,7 +58,7 @@ fn submit(owner: &mut RpcLifecycle, signed: &SignedApplicationGrantV1) -> Result
     }
 }
 
-fn run_grants(hold: bool) -> Result<()> {
+fn run_grants(hold: bool, stale: bool) -> Result<()> {
     let serial = std::env::var_os("NOVOVM_TEST_NUAP_SERIAL").is_some();
     ensure!(
         !hold || !serial,
@@ -223,6 +229,7 @@ fn run_grants(hold: bool) -> Result<()> {
     let start = Instant::now();
     let mut head = anchor;
     let mut expected_points = BTreeMap::new();
+    let mut discarded = [0_u64; 4];
     for height in [1u64, 3] {
         let first = leader(height)?;
         let next = leader(height + 1)?;
@@ -314,8 +321,18 @@ fn run_grants(hold: bool) -> Result<()> {
                             && before.head() == (height > 1).then_some(head),
                         "private work changed the durable journal"
                     );
+                    if stale {
+                        // Alter just the optional result's recorded dependency.
+                        // No block, vote, chain cursor or durable state is edited.
+                        owners[next]
+                            .node
+                            .controller
+                            .stale_application_dependency_for_test(height == 3)?;
+                        discarded[next] += 1;
+                    }
                     predicted = Some(pin.parent);
                     released = true;
+                    continue;
                 }
             }
             if child_sent
@@ -340,7 +357,11 @@ fn run_grants(hold: bool) -> Result<()> {
                 );
                 if let Some(point) = predicted {
                     expected_points.insert(height, point);
-                    ensure!(metrics[3] == previous[3] + 1 && metrics[4] == previous[4]);
+                    ensure!(
+                        metrics[3] == previous[3] + u64::from(!stale)
+                            && metrics[4] == previous[4] + u64::from(stale),
+                        "unexpected promotion or discard {metrics:?}"
+                    );
                 }
                 if serial {
                     ensure!(metrics == [0; 5]);
@@ -355,8 +376,10 @@ fn run_grants(hold: bool) -> Result<()> {
             std::thread::yield_now();
         }
     }
-    for rpc in owners {
-        ensure!(rpc.node.controller.executed() == head.height);
+    for (rpc, private_discards) in owners.into_iter().zip(discarded) {
+        // Discarded computation may run again. Only the original inputs are
+        // eligible for publication and the cold archive must contain one each.
+        ensure!(rpc.node.controller.executed() == head.height + private_discards);
         rpc.node.shutdown()?;
     }
     // Independently open each original journal and verify that exactly one
