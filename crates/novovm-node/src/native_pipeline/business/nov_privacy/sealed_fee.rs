@@ -97,9 +97,7 @@ fn parse(envelope: &[u8]) -> Result<FeeSealedSpend<'_>> {
     let (statement, payload) = rest
         .split_first_chunk::<{ 7 * 32 }>()
         .context("missing sealed spend statement")?;
-    let mut commitments = statement
-        .chunks_exact(32)
-        .map(|part| <[u8; 32]>::try_from(part).expect("one fixed-size commitment"));
+    let mut commitments = statement.as_chunks::<32>().0.iter().copied();
     let mut next = || commitments.next().expect("seven statement commitments");
     let parsed = FeeSealedStatement {
         spend_binding: next(),

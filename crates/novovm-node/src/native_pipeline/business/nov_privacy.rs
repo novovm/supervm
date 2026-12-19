@@ -275,7 +275,7 @@ impl SpendPlan {
                         .map(|&index| output_key(&domain, index)),
                 );
                 ensure!(
-                    read_keys.len() + images.len() + output_count + 1 <= budget.access_keys,
+                    read_keys.len() + images.len() + output_count < budget.access_keys,
                     "confidential NOV read budget exceeded"
                 );
             }

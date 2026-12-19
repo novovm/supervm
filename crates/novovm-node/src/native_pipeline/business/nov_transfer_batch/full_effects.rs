@@ -1028,7 +1028,7 @@ pub(super) fn execute(
     let mut receipts = Vec::with_capacity(n);
     let mut spend_outputs = prepared.spend.as_ref().map(|_| Vec::with_capacity(n));
     let policy = &prepared.policy;
-    for (i, v) in values[..n * ROW].chunks_exact(ROW).enumerate() {
+    for (i, v) in values[..n * ROW].as_chunks::<ROW>().0.iter().enumerate() {
         let request = &prepared.requests[i];
         ensure!(
             v[9] <= 1 && v[10] <= 1 && v[12] <= 2,

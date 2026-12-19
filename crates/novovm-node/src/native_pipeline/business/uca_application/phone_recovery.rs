@@ -74,8 +74,8 @@ pub(super) fn execute(
             intent.selector.device,
             new_device,
         ] {
-            for part in data.chunks_exact(16) {
-                row.push(Word::from_u128(u128::from_le_bytes(part.try_into()?)));
+            for &part in data.as_chunks::<16>().0 {
+                row.push(Word::from_u128(u128::from_le_bytes(part)));
             }
         }
         row.push(Word::from_u128(u128::from(reference.is_some())));
