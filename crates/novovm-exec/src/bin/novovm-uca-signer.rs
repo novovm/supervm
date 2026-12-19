@@ -185,7 +185,13 @@ mod signer {
                         request.confirm_backup,
                         "explicit backup confirmation required"
                     );
-                    UcaRecoveryPhraseV1::generate()?
+                    loop {
+                        let candidate = UcaRecoveryPhraseV1::generate()?;
+                        if super::uca_ui::confirm_backup(&candidate.words().collect::<Vec<_>>())? {
+                            break candidate;
+                        }
+                        // Discard the unconfirmed mnemonic before generating another.
+                    }
                 };
                 let seed = phrase.derive_mldsa65_seed()?;
                 let mut session = facade.mldsa65_recovery_session()?;
@@ -198,8 +204,6 @@ mod signer {
                         expected == format!("uca:{}", hex(&fingerprint)),
                         "recovered identity differs"
                     );
-                } else {
-                    super::uca_ui::confirm_backup(&phrase.words().collect::<Vec<_>>())?;
                 }
                 let mut material = Zeroizing::new(scope.clone());
                 material.extend_from_slice(&public);

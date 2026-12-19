@@ -84,6 +84,10 @@ extern "system" {
     fn EndPaint(h: Handle, p: *const Paint) -> i32;
     fn InvalidateRect(h: Handle, rect: *const i32, erase: i32) -> i32;
 }
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(h: Handle, attribute: u32, value: *const i32, size: u32) -> i32;
+}
 #[link(name = "gdi32")]
 extern "system" {
     fn SetBkMode(dc: Handle, mode: i32) -> i32;
@@ -91,6 +95,7 @@ extern "system" {
     fn SetDCBrushColor(dc: Handle, color: u32) -> u32;
     fn RoundRect(dc: Handle, left: i32, top: i32, right: i32, bottom: i32, w: i32, h: i32) -> i32;
     fn GetTextExtentPoint32W(dc: Handle, text: *const u16, len: i32, size: *mut i32) -> i32;
+    fn SetPixelV(dc: Handle, x: i32, y: i32, color: u32) -> i32;
     fn TextOutW(dc: Handle, x: i32, y: i32, text: *const u16, len: i32) -> i32;
     fn SetTextColor(dc: Handle, color: u32) -> u32;
     fn SelectObject(dc: Handle, obj: Handle) -> Handle;
@@ -124,7 +129,16 @@ extern "system" {
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
+// COLORREF channels are BGR. Only blend public UI colors, never sample the window.
+fn blend(bg: u32, fg: u32, alpha: f32) -> u32 {
+    [0, 8, 16].into_iter().fold(0, |out, shift| {
+        let a = ((bg >> shift) & 255) as f32;
+        let b = ((fg >> shift) & 255) as f32;
+        out | (((a + (b - a) * alpha).round() as u32) << shift)
+    })
+}
 struct Window {
+    dark: bool,
     h: Handle,
     font: Handle,
     heading: Handle,
@@ -170,6 +184,7 @@ impl Window {
                 "cannot register recovery window"
             );
             let mut win = Self {
+                dark: std::env::var("ACODE_UCA_APPEARANCE").as_deref() == Ok("dark"),
                 h: null_mut(),
                 font: null_mut(),
                 heading: null_mut(),
@@ -220,6 +235,8 @@ impl Window {
                 !win.font.is_null() && !win.heading.is_null() && !win.label.is_null(),
                 "recovery font unavailable"
             );
+            let dark = i32::from(win.dark);
+            DwmSetWindowAttribute(win.h, 20, &dark, 4);
             ShowWindow(win.h, 1);
             ShowWindow(win.h, 5);
             SetForegroundWindow(win.h);
@@ -237,27 +254,32 @@ enum Step<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
     Cancel,
+    Regenerate,
     Continue,
 }
 impl Action {
     fn bounds(self) -> [i32; 4] {
         match self {
-            Self::Cancel => [24, 402, 126, 444],
+            Self::Cancel => [24, 402, 108, 444],
+            Self::Regenerate => [118, 402, 300, 444],
             Self::Continue => [314, 402, 624, 444],
         }
     }
     fn hit(point: isize) -> Option<Self> {
         let x = point as i16 as i32;
         let y = (point >> 16) as i16 as i32;
-        [Self::Cancel, Self::Continue].into_iter().find(|a| {
-            let [l, t, r, b] = a.bounds();
-            x >= l && x < r && y >= t && y < b
-        })
+        [Self::Cancel, Self::Regenerate, Self::Continue]
+            .into_iter()
+            .find(|a| {
+                let [l, t, r, b] = a.bounds();
+                x >= l && x < r && y >= t && y < b
+            })
     }
 }
 
 #[derive(Default)]
 struct Buttons {
+    replacing: bool,
     pressed: Option<Action>,
     focus: Option<Action>,
 }
@@ -277,6 +299,7 @@ impl Step<'_> {
     }
     fn hit(&self, point: isize) -> Option<Action> {
         Action::hit(point.wrapping_add((self.footer_shift() as isize) << 16))
+            .filter(|a| *a != Action::Regenerate || matches!(self, Self::Show(_)))
     }
 
     fn draw(&self, win: &Window, input: &str, error: bool, buttons: &Buttons) -> Result<()> {
@@ -295,18 +318,46 @@ impl Step<'_> {
                 let chars = Zeroizing::new(s.encode_utf16().collect::<Vec<_>>());
                 ok &= TextOutW(dc, x, y, chars.as_ptr(), chars.len() as i32) != 0;
             };
-            let panel = |[l, t, r, b]: [i32; 4], color, radius| {
+            let (surface, card, ink, muted, active, secondary, pressed) = if win.dark {
+                (
+                    0x191919, 0x303030, 0xf2f2f2, 0xb5b5b5, 0x513821, 0x343434, 0x484848,
+                )
+            } else {
+                (
+                    0xffffff, 0xf7f5f3, 0x262321, 0x645d56, 0xffeddb, 0xf2efed, 0xdedbd8,
+                )
+            };
+            let panel = |[l, t, r, b]: [i32; 4], color, radius, under| {
                 SetDCBrushColor(dc, color);
-                RoundRect(dc, l, t, r, b, radius, radius) != 0
+                if RoundRect(dc, l, t, r, b, radius, radius) == 0 {
+                    return false;
+                }
+                // Replace the aliased GDI corners with coverage-blended edge pixels.
+                let rad = radius / 2;
+                for y in 0..rad {
+                    for x in 0..rad {
+                        let d = ((rad - x) as f32 - 0.5).hypot((rad - y) as f32 - 0.5);
+                        if d < rad as f32 - 1.5 {
+                            continue;
+                        }
+                        let c = blend(under, color, (rad as f32 + 0.5 - d).clamp(0., 1.));
+                        for px in [l + x, r - 1 - x] {
+                            for py in [t + y, b - 1 - y] {
+                                SetPixelV(dc, px, py, c);
+                            }
+                        }
+                    }
+                }
+                true
             };
             let mut rect = [0; 4];
             let mut painted =
-                GetClientRect(win.h, rect.as_mut_ptr()) != 0 && panel(rect, 0xffffff, 0);
+                GetClientRect(win.h, rect.as_mut_ptr()) != 0 && panel(rect, surface, 0, surface);
             let (title, detail, primary) = match self {
                 Self::Show(_) => (
                     "Back up your UCA",
                     "Write down all 24 words in order. Keep them offline and private.",
-                    "I’ve written down all 24 words. Continue",
+                    "I’ve saved all 24 words. Continue",
                 ),
                 Self::Check(..) => (
                     "Confirm your backup",
@@ -319,8 +370,8 @@ impl Step<'_> {
                     "Recover identity",
                 ),
             };
-            draw(24, 16, win.heading, 0x23201e, title);
-            draw(24, 54, win.font, 0x645d56, detail);
+            draw(24, 16, win.heading, ink, title);
+            draw(24, 54, win.font, muted, detail);
             let mut parts = input.split(' ');
             for i in 0..24 {
                 let (index, word) = match self {
@@ -335,23 +386,26 @@ impl Step<'_> {
                     && i == input.bytes().filter(|b| *b == b' ').count();
                 painted &= panel(
                     [x, y, x + 144, y + 36],
-                    if current { 0xffeddb } else { 0xf7f5f3 },
-                    14,
+                    if current { active } else { card },
+                    16,
+                    surface,
                 );
                 draw(
                     x + 10,
                     y + 8,
                     win.label,
-                    0x756b62,
+                    muted,
                     &format!("{:02}", index + 1),
                 );
                 if !word.is_empty() {
-                    draw(x + 40, y + 7, win.font, 0x262321, word);
+                    draw(x + 40, y + 7, win.font, ink, word);
                 } else if current {
-                    draw(x + 40, y + 7, win.font, 0xbd6100, "|");
+                    draw(x + 40, y + 7, win.font, ink, "|");
                 }
             }
-            let hint = if error {
+            let hint = if buttons.replacing {
+                "Replace all 24 words? Discard your old list and write down the new one."
+            } else if error {
                 "Check the requested words and try again."
             } else if matches!(self, Self::Show(_)) {
                 "Next, you’ll confirm four words. Never share or photograph this list."
@@ -362,23 +416,60 @@ impl Step<'_> {
                 24,
                 364 - self.footer_shift(),
                 win.font,
-                if error { 0x2424ac } else { 0x645d56 },
+                if error || buttons.replacing {
+                    if win.dark {
+                        0x86baff
+                    } else {
+                        0x2424ac
+                    }
+                } else {
+                    muted
+                },
                 hint,
             );
-            for action in [Action::Cancel, Action::Continue] {
+            for action in [Action::Cancel, Action::Regenerate, Action::Continue] {
+                if action == Action::Regenerate && !matches!(self, Self::Show(_)) {
+                    continue;
+                }
                 let mut bounds = action.bounds();
                 bounds[1] -= self.footer_shift();
                 bounds[3] -= self.footer_shift();
                 let [l, t, r, b] = bounds;
                 if buttons.focus == Some(action) {
-                    painted &= panel([l - 3, t - 3, r + 3, b + 3], 0xeda95b, 20);
+                    painted &= panel([l - 3, t - 3, r + 3, b + 3], 0xeda95b, 22, surface);
                 }
                 let down = buttons.pressed == Some(action);
                 let (bg, fg, text) = match action {
-                    Action::Cancel => (if down { 0xdedbd8 } else { 0xf2efed }, 0x302c29, "Cancel"),
-                    Action::Continue => (if down { 0x984c00 } else { 0xc26200 }, 0xffffff, primary),
+                    Action::Cancel => (if down { pressed } else { secondary }, ink, "Cancel"),
+                    Action::Regenerate => (
+                        if down { pressed } else { secondary },
+                        ink,
+                        if buttons.replacing {
+                            "Keep current words"
+                        } else {
+                            "Generate new words"
+                        },
+                    ),
+                    Action::Continue => (
+                        if down { 0x984c00 } else { 0xc26200 },
+                        0xffffff,
+                        if buttons.replacing {
+                            "Replace all 24 words"
+                        } else {
+                            primary
+                        },
+                    ),
                 };
-                painted &= panel(bounds, bg, 16);
+                painted &= panel(
+                    bounds,
+                    bg,
+                    20,
+                    if buttons.focus == Some(action) {
+                        0xeda95b
+                    } else {
+                        surface
+                    },
+                );
                 SelectObject(dc, win.label);
                 let mut size = [0i32; 2];
                 let caption = wide(text);
@@ -405,7 +496,7 @@ impl Step<'_> {
         }
     }
 }
-fn run(mut step: Step<'_>) -> Result<Zeroizing<String>> {
+fn run(mut step: Step<'_>) -> Result<Option<Zeroizing<String>>> {
     let win = Window::open()?;
     let mut input = Zeroizing::new(String::with_capacity(24 * 9));
     let mut error = false;
@@ -439,6 +530,11 @@ fn run(mut step: Step<'_>) -> Result<Zeroizing<String>> {
                         };
                         InvalidateRect(win.h, null(), 0);
                         match buttons.release(hit) {
+                            Some(Action::Regenerate) => {
+                                buttons.replacing = !buttons.replacing;
+                                continue;
+                            }
+                            Some(Action::Continue) if buttons.replacing => return Ok(None),
                             Some(Action::Cancel) => bail!("recovery cancelled"),
                             Some(Action::Continue) => {
                                 m.id = 0x0102;
@@ -449,12 +545,30 @@ fn run(mut step: Step<'_>) -> Result<Zeroizing<String>> {
                         }
                     }
                     0x0102 if m.w == 9 => {
-                        buttons.focus = Some(if buttons.focus == Some(Action::Continue) {
-                            Action::Cancel
-                        } else {
-                            Action::Continue
+                        buttons.focus = Some(match buttons.focus {
+                            Some(Action::Continue) => Action::Cancel,
+                            Some(Action::Cancel) if matches!(step, Step::Show(_)) => {
+                                Action::Regenerate
+                            }
+                            _ => Action::Continue,
                         });
                         InvalidateRect(win.h, null(), 0);
+                        continue;
+                    }
+                    0x0102 if m.w == 13 && m.l & (1 << 30) != 0 => continue,
+                    0x0102 if m.w == 13 && buttons.focus == Some(Action::Regenerate) => {
+                        buttons.replacing = !buttons.replacing;
+                        InvalidateRect(win.h, null(), 0);
+                        continue;
+                    }
+                    0x0102
+                        if m.w == 13
+                            && buttons.replacing
+                            && buttons.focus != Some(Action::Cancel) =>
+                    {
+                        if buttons.focus == Some(Action::Continue) {
+                            return Ok(None);
+                        }
                         continue;
                     }
                     0x0102 if m.w == 13 && buttons.focus == Some(Action::Cancel) => {
@@ -505,7 +619,7 @@ fn run(mut step: Step<'_>) -> Result<Zeroizing<String>> {
                                     .split_ascii_whitespace()
                                     .eq(indices.iter().map(|i| words[*i]))
                                 {
-                                    return Ok(input);
+                                    return Ok(Some(input));
                                 }
                                 input.zeroize();
                                 error = true;
@@ -515,7 +629,7 @@ fn run(mut step: Step<'_>) -> Result<Zeroizing<String>> {
                                     if input.ends_with(' ') {
                                         input.pop();
                                     }
-                                    return Ok(input);
+                                    return Ok(Some(input));
                                 }
                                 error = true;
                             }
@@ -549,18 +663,25 @@ fn run(mut step: Step<'_>) -> Result<Zeroizing<String>> {
         }
     }
 }
-pub fn confirm_backup(words: &[&str]) -> Result<()> {
+pub fn confirm_backup(words: &[&str]) -> Result<bool> {
     ensure!(words.len() == 24, "expected 24 recovery words");
-    run(Step::Show(words))?;
-    Ok(())
+    Ok(run(Step::Show(words))?.is_some())
 }
 pub fn read_phrase() -> Result<Zeroizing<String>> {
-    run(Step::Restore)
+    run(Step::Restore)?.ok_or_else(|| anyhow::anyhow!("recovery cancelled"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn regenerate_only_before_backup() {
+        let point = (420 << 16) | 190;
+        assert_eq!(Step::Show(&[]).hit(point), Some(Action::Regenerate));
+        assert_eq!(Step::Restore.hit(point), None);
+        assert_eq!(Step::Check(&[], [0; 4]).hit((200 << 16) | 190), None);
+        assert_eq!(blend(0, 0xffffff, 0.5), 0x808080);
+    }
     #[test]
     fn check_buttons_follow_compact_layout() {
         let check = Step::Check(&[], [0; 4]);
@@ -579,6 +700,7 @@ mod tests {
             let mut buttons = Buttons {
                 pressed: Some(action),
                 focus: None,
+                replacing: false,
             };
             assert_eq!(buttons.release(None), None);
             assert_eq!(buttons.release(Some(action)), None);
