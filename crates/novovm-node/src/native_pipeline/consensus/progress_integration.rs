@@ -19,6 +19,8 @@ use crate::native_pipeline::ingress::apfl::{ApflLimits, ApflTransferBatch};
 use crate::native_pipeline::pipeline::ExecutionBackend;
 use std::collections::VecDeque;
 
+#[path = "native_successor_application_integration.rs"]
+mod application_successor;
 #[path = "native_deadline_integration.rs"]
 mod deadline;
 #[path = "native_early_height_integration.rs"]

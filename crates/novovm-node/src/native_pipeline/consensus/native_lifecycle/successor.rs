@@ -245,6 +245,10 @@ impl NativeLifecycle {
             .reuse_remote_successor_admitted(message, pipeline, &self.progress, admitted)
     }
 
+    pub(crate) fn successor_parent_input(&self, id: Hash) -> Option<Arc<Message>> {
+        self.bodies.response(id, &self.progress)
+    }
+
     pub fn successor_selection(&self) -> Result<Option<SuccessorSelection>> {
         if self.is_frozen() {
             return Ok(None);

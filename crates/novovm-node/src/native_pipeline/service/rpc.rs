@@ -773,6 +773,11 @@ impl RpcLifecycle {
             crate::native_pipeline::profile::Phase::Lifecycle,
         );
         self.poll_consensus(now)?;
+        // An exact-ACK hint need not wait for the local receipt index. All
+        // ordinary pool reads and new selections still require that index.
+        let promoting = self.projection_error.is_none()
+            && !self.node.controller.is_recovering()
+            && self.poll_application_promotion();
         if self.projection_error.is_none() {
             let _span = crate::native_pipeline::profile::span(
                 crate::native_pipeline::profile::Phase::Projection,
@@ -819,7 +824,7 @@ impl RpcLifecycle {
             self.record_selection_gate("projection_pending", None, 0, None, None);
             return Ok(());
         }
-        if self.poll_registration(now)? || self.poll_application_selection()? {
+        if promoting || self.poll_registration(now)? || self.poll_application_selection()? {
             return Ok(());
         }
         // Followers already serviced admission, gossip and the controller.

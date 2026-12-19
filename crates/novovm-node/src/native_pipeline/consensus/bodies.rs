@@ -195,6 +195,24 @@ impl CandidateBodies {
             .iter()
             .find_map(|(id, body)| Arc::ptr_eq(message, &body.message).then_some(*id))
     }
+
+    // A promoted grant can still have a foreground prepare ticket. A failed
+    // prepare owns no durable result. Release only that exact local Arc so
+    // normal selection can recheck it once, without retrying a storage error.
+    pub(super) fn promoted_application_ready(&mut self, message: &Arc<Message>) -> bool {
+        let Some(id) = self.retained_id(message) else {
+            return false;
+        };
+        match self.bodies[&id].work {
+            Work::Ready(_) | Work::Registered(_) => true,
+            Work::Failed => {
+                self.bytes -= self.bodies.remove(&id).expect("retained body").charge;
+                false
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn offer_application_reference(
         &mut self,
         message: &Arc<Message>,
@@ -554,6 +572,12 @@ impl CandidateBodies {
                     .context("authenticated body lost on backpressure")?;
                 match pipeline.try_submit_authenticated_owned(owned) {
                     Ok(AuthenticatedSubmission::Accepted(ticket)) => {
+                        if matches!(body.message.as_ref(), Message::Body { .. }) {
+                            crate::native_pipeline::profile::application_stage(
+                                "body_submitted",
+                                body.context.height,
+                            );
+                        }
                         body.work = Work::Running(ticket);
                         running += 1;
                     }

@@ -14,6 +14,10 @@ impl NativeLifecycle {
         self.codec.body_bytes
     }
 
+    pub(crate) fn promoted_application_ready(&mut self, body: &Arc<Message>) -> bool {
+        self.bodies.promoted_application_ready(body)
+    }
+
     pub(crate) fn announce_application(&mut self, body: &Arc<Message>, ids: &[Hash]) {
         if !self.application_hints_enabled() {
             return;

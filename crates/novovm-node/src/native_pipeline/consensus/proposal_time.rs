@@ -71,8 +71,12 @@ pub(super) fn timely_for_vote(
                 && qc.phase() == Phase::Prevote
                 && qc.value() == Some(value)
         }
-        None => timely_for_new_vote(body, local_utc_ms),
+        None => timely_for_proposal(body),
     }
+}
+
+pub(super) fn timely_for_proposal(body: &BatchContext) -> bool {
+    timely_for_new_vote(body, local_utc_ms)
 }
 
 fn timely_for_new_vote(body: &BatchContext, utc: impl FnOnce() -> Option<u64>) -> bool {

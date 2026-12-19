@@ -1,6 +1,8 @@
 //! NUAP consumes the existing signature permit, immutable-tree I/O and pool.
 //! No application executor, grant database, asset nonce or fee lives here.
 use super::*;
+use crate::native_pipeline::consensus::business_activation::rules;
+use crate::native_pipeline::consensus::native_lifecycle::SuccessorSelection;
 use crate::native_pipeline::profile::{self, Phase as NuapPhase};
 use crate::native_pipeline::{
     business::{
@@ -163,12 +165,13 @@ pub(super) struct ApplicationSelection {
     position: Position,
     hashes: VecDeque<Hash>,
     selected: Vec<Hash>,
+    revision: u64,
     read: Option<ApplicationRead>,
 }
 
 /// References only: missing facts or stale authority still fail in capture.
-fn selection_window(
-    order: &VecDeque<Hash>,
+fn selection_window<'a>(
+    order: impl IntoIterator<Item = &'a Hash>,
     pending: &BTreeMap<Hash, Pending>,
     batch_size: usize,
     key_limit: usize,
@@ -480,8 +483,85 @@ impl RpcLifecycle {
             .collect()
     }
 
-    /// Application candidates use only the actual published parent. No asset
-    /// nonce overlay is reinterpreted as grant revisions for private lookahead.
+    // The input is still owned by Lookahead. Announce it only when the same
+    // Arc has passed the exact journal ACK and moved into the ordinary owner.
+    pub(super) fn poll_application_promotion(&mut self) -> bool {
+        let Some(offer) = self.offer.as_mut().filter(|o| {
+            o.position.source.is_some() && matches!(o.message.as_ref(), Message::Body { .. })
+        }) else {
+            return false;
+        };
+        let controller = &mut self.node.controller;
+        if controller.context().height < offer.position.height {
+            return false;
+        }
+        if controller.parent() != offer.position.parent
+            || controller.round() != offer.position.round
+        {
+            self.offer = None;
+            return false;
+        }
+        if controller.promoted_application_ready(&offer.message) {
+            controller.announce_application(&offer.message, &offer.hashes);
+            offer.position.source = None;
+            self.offered = Some(offer.position);
+            self.prefer_application = false;
+            self.ingress_batch_boundary = false;
+        } else if !controller.has_successor_target(offer.position.height) {
+            self.offer = None;
+            return false;
+        }
+        true
+    }
+
+    fn application_successor(&self, height: u64) -> Result<Option<SuccessorSelection>> {
+        #[cfg(test)]
+        if std::env::var_os("NOVOVM_TEST_NUAP_SERIAL").is_some() {
+            return Ok(None);
+        }
+        let Some(next) = height.checked_add(1) else {
+            return Ok(None);
+        };
+        let controller = &self.node.controller;
+        if self.pending.len() != self.application_rows
+            || controller.has_successor_target(next)
+            || self.registrations.verified_at(controller.parent())
+            || rules(&self.node.business_context(height))
+                != rules(&self.node.business_context(next))
+        {
+            return Ok(None);
+        }
+        controller.successor_selection()
+    }
+
+    // Only skip commands actually in the locally executed parent. In
+    // particular a different grant by the same identity stays eligible.
+    fn parent_application_ids(&self, selection: &SuccessorSelection) -> Result<BTreeSet<Hash>> {
+        let (id, basis) = selection.basis.context("missing local application basis")?;
+        let input = self
+            .node
+            .controller
+            .successor_parent_input(id)
+            .context("successor parent input retired")?;
+        let mut ids = BTreeSet::new();
+        if let Message::Body {
+            context,
+            raw_transactions,
+        } = input.as_ref()
+        {
+            ensure!(*context == basis, "successor input context changed");
+            for raw in raw_transactions
+                .iter()
+                .filter(|raw| raw.starts_with(b"NUAP"))
+            {
+                ids.insert(SignedApplicationGrantV1::decode(raw)?.intent.command_id()?);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Both heights use the same ordered grant selector and authenticated
+    /// parent read. A speculative rejection can never evict a published row.
     pub(super) fn poll_application_selection(&mut self) -> Result<bool> {
         if !self.supports_application() {
             return Ok(false);
@@ -497,32 +577,40 @@ impl RpcLifecycle {
         {
             return Ok(false);
         }
-        let parent = self.node.controller.parent();
+        let current = self.node.controller.context().height;
+        let successor = if self.node.controller.is_local_leader()?
+            && !self.node.controller.has_successor_target(current)
+        {
+            None
+        } else if let Some(next) = self.application_successor(current)? {
+            Some(next)
+        } else {
+            self.application_selection = None;
+            return Ok(false);
+        };
+        let parent = successor
+            .as_ref()
+            .map_or_else(|| self.node.controller.parent(), |s| s.parent);
         let position = Position {
             height: parent
                 .height
                 .checked_add(1)
                 .context("application height exhausted")?,
-            round: self.node.controller.round(),
+            round: successor
+                .as_ref()
+                .map_or_else(|| self.node.controller.round(), |_| 0),
             parent,
-            source: None,
+            source: successor.as_ref().map(|s| (s.source, s.source_round)),
         };
-        // Only the current proposer needs a local NUAP body. Other validators
-        // still admit and gossip rows, authenticate the remote proposal and
-        // wake the timer. A durable round change rechecks leadership above
-        // the same signed pool, without a competing speculative execution.
-        if !self.node.controller.is_local_leader()? {
-            self.application_selection = None;
-            return Ok(false);
-        }
         if self.offered == Some(position) {
             return Ok(true);
         }
-        if self
-            .application_selection
-            .as_ref()
-            .is_none_or(|s| s.position != position)
-        {
+        if self.application_selection.as_ref().is_none_or(|s| {
+            s.position != position
+                || (s.hashes.is_empty()
+                    && s.selected.is_empty()
+                    && s.revision != self.pool_revision)
+        }) {
             let key_limit = self
                 .node
                 .pipeline
@@ -531,7 +619,18 @@ impl RpcLifecycle {
                 .min(ASSET_PLAN_ACCESS_KEYS)
                 .min(crate::native_pipeline::state::tree::MAX_BATCH_READ_KEYS);
             crate::native_pipeline::profile::application_stage("nuap_window", position.height);
-            let hashes = selection_window(&self.order, &self.pending, self.batch_size, key_limit);
+            let excluded = successor
+                .as_ref()
+                .map(|s| self.parent_application_ids(s))
+                .transpose()?;
+            let hashes = selection_window(
+                self.order
+                    .iter()
+                    .filter(|id| excluded.as_ref().is_none_or(|set| !set.contains(*id))),
+                &self.pending,
+                self.batch_size,
+                key_limit,
+            );
             if crate::native_pipeline::profile::asset_enabled() {
                 self.record_selection_gate("nuap_window", Some(position), hashes.len(), None, None);
             }
@@ -539,6 +638,7 @@ impl RpcLifecycle {
                 position,
                 hashes,
                 selected: Vec::new(),
+                revision: self.pool_revision,
                 read: None,
             });
         }
@@ -581,6 +681,10 @@ impl RpcLifecycle {
                 }
                 Ok(Some(())) => selection.selected.push(hash),
                 Err(e) if e.is::<StateReadFailed>() => return Err(e),
+                Err(_) if successor.is_some() => {
+                    // A different decision may make this command valid.
+                    selection.read = None;
+                }
                 Err(_) => {
                     selection.read = None;
                     self.detach_application_pending(hash);
@@ -615,9 +719,30 @@ impl RpcLifecycle {
             .selected
             .retain(|hash| self.pending.contains_key(hash));
         if selection.selected.is_empty() {
+            if successor.is_some() {
+                // Do not repeatedly scan the same parent-only pool.
+                self.application_selection = Some(selection);
+            }
             return Ok(false);
         }
-        let Some(context) = self.proposal_context(position)? else {
+        let context = if let Some(s) = &successor {
+            let Some(mut ctx) = self.body_context(position.height, parent)? else {
+                self.application_selection = Some(selection);
+                return Ok(true);
+            };
+            if proposal_time::enabled(&ctx) {
+                let (_, basis) = s.basis.context("missing parent timestamp")?;
+                let Some(time) = proposal_time::proposer_timestamp(basis.timestamp_unix_ms) else {
+                    self.application_selection = Some(selection);
+                    return Ok(true);
+                };
+                ctx.timestamp_unix_ms = time;
+            }
+            Some(ctx)
+        } else {
+            self.proposal_context(position)?
+        };
+        let Some(context) = context else {
             self.application_selection = Some(selection);
             return Ok(true);
         };
@@ -635,6 +760,23 @@ impl RpcLifecycle {
                     .context("selected application missing signature evidence")
             })
             .collect::<Result<Vec<_>>>()?;
+        if let Some(s) = successor {
+            if self.node.controller.offer_successor_admitted(
+                &message,
+                &s,
+                &self.node.pipeline,
+                &admitted,
+            )? {
+                self.offer = Some(LocalOffer {
+                    position,
+                    message,
+                    hashes: selection.selected,
+                });
+            } else {
+                self.application_selection = Some(selection);
+            }
+            return Ok(true);
+        }
         if self
             .node
             .controller

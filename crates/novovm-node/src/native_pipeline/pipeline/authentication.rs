@@ -13,6 +13,26 @@ pub struct AuthenticationRequest {
 }
 
 impl AuthenticationRequest {
+    /// Reuse the ordinary NUAP dispatch and its owner-bound admission facts.
+    /// Only the existing Lookahead can subsequently supply the parent context.
+    pub(crate) fn from_admitted_application(
+        mut batch: BatchRequest,
+        pipeline: &CandidatePipeline,
+        rows: &[&AdmittedTransfer],
+    ) -> Result<(Self, usize)> {
+        let charge = batch.attach_application_admission(pipeline, rows)?;
+        let input = batch.request;
+        Ok((
+            Self::from_input(input.raw_transactions, input.policy)?,
+            charge,
+        ))
+    }
+
+    pub(crate) fn into_foreground(self, context: BatchContext) -> Result<BatchRequest> {
+        let input = *self.request;
+        BatchRequest::from_input(input.raw_transactions, context, input.policy)
+    }
+
     pub fn from_authenticated(batch: AdmittedBatch, policy: DirectNovFeePolicy) -> Result<Self> {
         Self::from_input(compute::CandidateInput::Admitted(batch), policy)
     }

@@ -22,6 +22,9 @@ pub struct SuccessorSelection {
     pub source_round: u64,
     pub parent: ParentPoint,
     pub nonce_after: Arc<BTreeMap<Hash, u64>>,
+    // Only local execution supplies this recipe. It carries neither an asset
+    // nonce interpretation for grants nor authority to publish the child.
+    pub(crate) basis: Option<(Hash, BatchContext)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +133,7 @@ impl CandidateBodies {
             .filter(|work| {
                 let pin = Pin::from_selection(&work.selection);
                 work.local_origin
+                    && !matches!(work.message.as_ref(), Message::Body { .. })
                     && work.id == id
                     && !work.retired
                     && (pin.live(
@@ -287,7 +291,7 @@ impl CandidateBodies {
         // Prefer the real proposal's registered execution if it is available.
         let registered = self.bodies.iter().filter_map(|(id, body)| {
             if let Work::Registered(candidate) = &body.work {
-                progress.retains_body(*id).then_some((body, candidate))
+                progress.retains_body(*id).then_some((*id, body, candidate))
             } else {
                 None
             }
@@ -297,14 +301,14 @@ impl CandidateBodies {
         // names it. Follower registration remains proposal-gated in bodies.rs;
         // this does not register the parent/child or grant a vote. The exact
         // decided parent and journal ACK are still required by Pin::promoted.
-        let prepared = self.bodies.values().filter_map(|body| {
+        let prepared = self.bodies.iter().filter_map(|(id, body)| {
             if let Work::Ready(candidate) = &body.work {
-                (body.local_round == Some(progress.round())).then_some((body, candidate))
+                (body.local_round == Some(progress.round())).then_some((*id, body, candidate))
             } else {
                 None
             }
         });
-        for (body, candidate) in registered.chain(prepared) {
+        for (id, body, candidate) in registered.chain(prepared) {
             if !matches_context(&body.context, &self.pin, progress) {
                 continue;
             }
@@ -330,6 +334,7 @@ impl CandidateBodies {
                 source: progress.context(),
                 source_round: progress.round(),
                 parent,
+                basis: Some((id, *packet.context())),
                 // Repeated signer entries intentionally keep the LAST actual
                 // receipt nonce; failure need not mean unchanged nonce.
                 // UCA stages nonce writes only for these executed subjects;
@@ -408,6 +413,7 @@ impl CandidateBodies {
                 decision_hash: decision_id(&progress.context(), context.parent_block_hash),
             },
             nonce_after: Arc::new(BTreeMap::new()),
+            basis: None,
         };
         let pin = Pin::from_selection(&selection);
         if context.parent_height != progress.context().height
@@ -539,7 +545,34 @@ impl CandidateBodies {
         );
         let context = match message.as_ref() {
             Message::ApflBody { context, .. } | Message::AssetBody { context, .. } => context,
-            _ => anyhow::bail!("successor requires an original structured APFL/NUAS body"),
+            Message::Body { context, .. } if admitted.is_some() => {
+                // No speculative business upgrade. Bind to the actual executed
+                // source profile and time, not the older published head.
+                let (_, basis) = actual.basis.context("missing executed successor basis")?;
+                ensure!(
+                    matches_successor_context(context, &basis, pin)?
+                        && super::super::proposal_time::follows_parent(
+                            context,
+                            Some(basis.timestamp_unix_ms)
+                        )
+                        && progress
+                            .business_schedule
+                            .as_ref()
+                            .is_none_or(|schedule| pin
+                                .next()
+                                .is_ok_and(|next| schedule.matches(context, next, pin.parent))),
+                    "application successor context mismatch"
+                );
+                // One assembly attempt per source pin. If even the input
+                // reserve does not fit, keep the pool intact for the foreground.
+                // Once accepted, the same Lookahead owns all temporary retries.
+                let retained = self.retain_successor(message, actual, pipeline, admitted, true)?;
+                if !retained && self.successor.is_none() {
+                    self.successor_attempt = Some(pin);
+                }
+                return Ok(retained);
+            }
+            _ => anyhow::bail!("successor requires a supported structured or admitted body"),
         };
         ensure!(
             matches!(message.as_ref(), Message::AssetBody { .. })
@@ -565,6 +598,7 @@ impl CandidateBodies {
         let pin = Pin::from_selection(&selection);
         let context = match message.as_ref() {
             Message::ApflBody { context, .. } | Message::AssetBody { context, .. } => *context,
+            Message::Body { context, .. } if local_origin && admitted.is_some() => *context,
             _ => unreachable!("structured successor checked"),
         };
         let identity_started = profile::mark();
@@ -614,6 +648,13 @@ impl CandidateBodies {
                 AuthenticationRequest::from_uca_batch(batch.clone(), self.policy.clone())?,
                 0,
             ),
+            (Message::Body { .. }, Some(rows)) if local_origin => {
+                AuthenticationRequest::from_admitted_application(
+                    transport::candidate_request(message, &self.policy)?,
+                    pipeline,
+                    rows,
+                )?
+            }
             _ => unreachable!("structured successor profile checked above"),
         };
         if !pipeline.can_authenticate_background(&request)? {
@@ -723,7 +764,14 @@ impl CandidateBodies {
             progress.head(),
             progress.is_recovering(),
         );
-        if !work.retired && (!live && !promoted || progress.is_frozen()) {
+        // A local grant is never a peer-authorized future body. Recheck the
+        // final business schedule, timestamp and leader after the exact ACK.
+        let invalid_grant = promoted
+            && matches!(work.message.as_ref(), Message::Body { .. })
+            && (!progress.is_local_proposer()?
+                || !matches_context(&work.context, &self.pin, progress)
+                || !super::super::proposal_time::timely_for_proposal(&work.context));
+        if !work.retired && (!live && !promoted || progress.is_frozen() || invalid_grant) {
             work.retired = true;
             self.successor_metrics[4] += 1;
         }
@@ -836,7 +884,13 @@ impl CandidateBodies {
         if !work.parent_qualified && !promoted {
             return Ok(false);
         }
-        if promoted && !matches!(work.phase, Phase::Authenticate(_)) {
+        // Once current, an unsubmitted grant cannot wait for the background
+        // permit (registration may be holding it). Move its original evidence
+        // to the normal foreground queue. No ticket has been issued yet.
+        if promoted
+            && (!matches!(work.phase, Phase::Authenticate(_))
+                || matches!(work.message.as_ref(), Message::Body { .. }))
+        {
             return self.promote_successor(work);
         }
         if !allow_submit {
@@ -874,6 +928,9 @@ impl CandidateBodies {
             let request = request.take().context("successor bound input lost")?;
             match pipeline.try_submit_authenticated_background_owned(request) {
                 Ok(AuthenticatedSubmission::Accepted(ticket)) => {
+                    if matches!(work.message.as_ref(), Message::Body { .. }) {
+                        profile::application_stage("body_submitted", work.context.height);
+                    }
                     self.successor_metrics[1] += 1;
                     work.phase = Phase::Running(ticket);
                 }
@@ -896,6 +953,11 @@ impl CandidateBodies {
         );
         let old = std::mem::replace(&mut work.phase, Phase::Authenticate(None));
         let promoted = match old {
+            Phase::Authenticate(Some(request))
+                if matches!(work.message.as_ref(), Message::Body { .. }) =>
+            {
+                Work::Pending(Some(request.into_foreground(work.context)?))
+            }
             Phase::Bind(request) => Work::Authenticated(request),
             Phase::Running(ticket) => Work::Running(ticket),
             Phase::Ready(candidate) => Work::Ready(candidate),
