@@ -43,7 +43,7 @@ pub(crate) fn receipt_hash_with_spend(
 }
 
 pub(super) fn validate_receipts(
-    plan: &BatchPlan,
+    plan: &impl ReceiptBody,
     receipts: &[Vec<u8>],
     outputs: &[SpendOutput],
     budget: PacketBudget,

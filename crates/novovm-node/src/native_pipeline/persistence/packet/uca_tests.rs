@@ -19,7 +19,7 @@ struct UcaFixture {
 
 impl UcaFixture {
     fn new() -> Self {
-        let mut base = Fixture::new(&[0, 0], 0, 1);
+        let mut base = Fixture::historical(&[0, 0]);
         let key = vec![7; MLDSA65_PUBLIC_KEY_BYTES];
         let mut signed = Vec::new();
         let payer = Account::try_from(vec![7; 32]).unwrap();
@@ -66,7 +66,7 @@ impl UcaFixture {
         context.business_program = uca_program_id();
         context.receipt_codec = uca_receipt_codec();
         context.semantic_version = SEMANTIC_VERSION;
-        let access = [
+        let mut access: Vec<_> = [
             balance_key(&payer),
             balance_key(&recipient),
             nonce_key(&signed[0].intent.nonce_identity().unwrap()),
@@ -78,13 +78,12 @@ impl UcaFixture {
             may_delete: false,
         })
         .collect();
-        base.plan = BatchPlan::new(
+        access.sort_by(|a, b| a.key.cmp(&b.key));
+        base.plan = HistoricalBody {
             context,
-            signed.iter().map(|s| s.encode().unwrap()).collect(),
+            source: BatchSource::Raw(signed.iter().map(|s| s.encode().unwrap()).collect()),
             access,
-            PacketBudget::default().plan(),
-        )
-        .unwrap();
+        };
         Self {
             base,
             signed,
@@ -101,36 +100,43 @@ impl UcaFixture {
         }
     }
     fn update_plan(&mut self) {
-        self.base.plan = BatchPlan::new(
-            *self.base.plan.context(),
-            self.signed.iter().map(|s| s.encode().unwrap()).collect(),
-            self.base.plan.declared_access().to_vec(),
-            PacketBudget::default().plan(),
-        )
-        .unwrap();
+        self.base.plan.source =
+            BatchSource::Raw(self.signed.iter().map(|s| s.encode().unwrap()).collect());
     }
-    fn packet(&self) -> Result<PreparedCandidate> {
-        let receipts = self
-            .base
+    fn receipts(&self) -> Vec<Vec<u8>> {
+        self.base
             .receipts
             .iter()
             .map(|r| postcard::to_allocvec(r).unwrap())
-            .collect::<Vec<_>>();
-        let commitment = uca::receipt_hash_with_spend(
-            self.base.plan.context().receipt_codec,
-            &receipts,
-            Some(&self.outputs),
-        );
-        prepare_with_spend(
+            .collect()
+    }
+    fn check_contents(&self) -> Result<Vec<ReceiptProjection>> {
+        let mut rows = Vec::new();
+        uca::validate_receipts(
             &self.base.plan,
-            self.base.root,
-            &receipts,
-            &self.base.nodes,
-            commitment,
-            statement_hash(self.base.plan.commitment(), self.base.root, commitment),
+            &self.receipts(),
+            &self.outputs,
             PacketBudget::default(),
-            Some(&self.outputs),
-        )
+            Some(&mut rows),
+        )?;
+        Ok(rows)
+    }
+
+    fn tail(&self) -> Vec<u8> {
+        let mut out = Encoder::new(PacketBudget::default().max_bytes);
+        encode_spend_outputs(&mut out, &self.outputs, self.base.receipts.len()).unwrap();
+        out.bytes
+    }
+
+    fn decode_tail(&self, bytes: &[u8]) -> Result<Vec<SpendOutput>> {
+        let mut reader = Reader::new(bytes);
+        let outputs = decode_spend_outputs(
+            &mut reader,
+            PacketBudget::default(),
+            self.base.receipts.len(),
+        )?;
+        reader.finish()?;
+        Ok(outputs)
     }
 }
 
@@ -146,11 +152,11 @@ fn controller_packet_cannot_claim_a_delegated_budget() {
         receipt.delta.tx_hash = hash;
     }
     f.update_plan();
-    assert!(f.packet().is_err());
+    assert!(f.check_contents().is_err());
     for output in &mut f.outputs {
         output.remaining = 0;
     }
-    assert!(f.packet().is_ok());
+    assert!(f.check_contents().is_ok());
 }
 
 #[test]
@@ -187,7 +193,7 @@ fn proportional_packet_binds_quote_basis_even_when_rounded_fee_is_unchanged() {
         }),
         basis_amount: Some(5),
     });
-    assert!(f.packet().is_ok());
+    assert!(f.check_contents().is_ok());
     f.base.receipts[1].quote.as_mut().unwrap().basis_amount = Some(6);
     f.base.receipts[1]
         .quote
@@ -195,144 +201,123 @@ fn proportional_packet_binds_quote_basis_even_when_rounded_fee_is_unchanged() {
         .unwrap()
         .validate()
         .unwrap();
-    assert!(format!("{:#}", f.packet().err().unwrap()).contains("basis differs from signed amount"));
+    assert!(format!("{:#}", f.check_contents().err().unwrap())
+        .contains("basis differs from signed amount"));
 }
 
 #[test]
-fn uca_packet_roundtrip_preserves_authorization_budget_and_unchanged_nonce() {
+fn uca_archive_preserves_authorization_budget_and_unchanged_nonce_without_readmission() {
     let f = UcaFixture::new();
-    let packet = f.packet().unwrap();
-    assert_eq!(&document(&packet)[..8], UCA_DOCUMENT_MAGIC);
-    let cold = load(&packet, packet.records(), PacketBudget::default())
-        .unwrap()
-        .unwrap();
-    assert!(packet.matches(&cold));
-    assert_eq!(cold.spend_outputs(), Some(f.outputs.as_slice()));
-    assert_eq!(cold.receipt_view(0).unwrap().nonce_after, 0);
-    assert_eq!(cold.receipt_view(1).unwrap().nonce_after, 1);
-    assert!(!cold.receipt_view(0).unwrap().success);
-    assert_eq!(cold.raw_transactions()[0], f.signed[0].encode().unwrap());
+    let projections = f.check_contents().unwrap();
+    assert_eq!(f.decode_tail(&f.tail()).unwrap(), f.outputs);
+    assert_eq!(projections[0].nonce_after, 0);
+    assert_eq!(projections[1].nonce_after, 1);
+    assert!(!projections[0].success);
+    for (hot, bytes) in projections.iter().zip(f.receipts()) {
+        let cold = decode_asset_receipt_view(&bytes).unwrap();
+        assert_eq!(hot.tx_hash, cold.tx_hash);
+        assert_eq!(hot.signer_identity, cold.signer_identity);
+        assert_eq!(hot.nonce_after, cold.nonce_after);
+        assert_eq!(hot.success, cold.success);
+        assert_eq!(hot.charged_fee.to_string(), cold.charged_fee);
+    }
+    f.base
+        .plan
+        .assert_retired("retired NOV ledger cannot be used in a batch plan");
 }
 
 #[test]
-fn asset_structural_packet_reuses_plan_and_matches_independent_cold_decoder() {
-    use crate::native_pipeline::ingress::batch::BatchSource;
+fn asset_structural_rows_reuse_body_and_fail_closed_in_both_admission_paths() {
     use novovm_protocol::uca_spend_batch::{AssetSpendBatchLimitsV3, AssetSpendBatchV3};
-    use std::sync::Arc;
-
     let mut f = UcaFixture::new();
-    let expected = f.packet().unwrap();
-    let raw = f.base.plan.canonical_transactions_for_test();
+    let expected = f.base.plan.encoded();
+    let projections = f.check_contents().unwrap();
+    let BatchSource::Raw(raw) = &f.base.plan.source else {
+        unreachable!()
+    };
+    let budget = PacketBudget::default();
     let batch = Arc::new(
         AssetSpendBatchV3::from_raw(
-            &raw,
+            raw,
             AssetSpendBatchLimitsV3 {
-                transactions: 1024,
-                transaction_bytes: 8192,
-                body_bytes: 8 * 1024 * 1024,
+                transactions: budget.max_transactions,
+                transaction_bytes: budget.max_transaction_bytes,
+                body_bytes: budget.max_bytes,
             },
         )
         .unwrap(),
     );
-    f.base.plan = BatchPlan::from_source(
-        *f.base.plan.context(),
-        BatchSource::Uca(Arc::clone(&batch)),
-        f.base.plan.declared_access().to_vec(),
-        PacketBudget::default().plan(),
-    )
-    .unwrap();
-    assert!(f.base.plan.raw_transactions_if_materialized().is_none());
-    let actual = f.packet().unwrap();
-    assert_eq!(actual.records(), expected.records());
-    assert_eq!(actual.retained_bytes(), expected.retained_bytes());
-    assert_eq!(actual.receipt_projection(), expected.receipt_projection());
-    assert!(f.base.plan.raw_transactions_if_materialized().is_none());
+    f.base.plan.source = BatchSource::Uca(Arc::clone(&batch));
+    assert_eq!(f.base.plan.encoded(), expected);
+    assert_eq!(f.check_contents().unwrap(), projections);
     assert_eq!(Arc::strong_count(&batch), 2);
-
-    let cold = load(&actual, actual.records(), PacketBudget::default())
-        .unwrap()
-        .unwrap();
-    assert!(actual.matches(&cold));
-    assert_eq!(cold.raw_transactions(), raw);
-    assert_eq!(cold.spend_outputs(), Some(f.outputs.as_slice()));
-    for (index, projection) in actual.receipt_projection().iter().enumerate() {
-        let view = cold.receipt_view(index).unwrap();
-        assert_eq!(projection.tx_hash, view.tx_hash);
-        assert_eq!(projection.signer_identity, view.signer_identity);
-        assert_eq!(projection.nonce_after, view.nonce_after);
-        assert_eq!(projection.success, view.success);
-        assert_eq!(projection.charged_fee.to_string(), view.charged_fee);
-    }
+    let why = "retired NOV ledger cannot be used in a batch plan";
+    f.base.plan.assert_retired(why);
+    let body = f.base.plan;
+    assert_eq!(
+        BatchPlan::from_source(body.context, body.source, body.access, budget.plan())
+            .err()
+            .unwrap()
+            .to_string(),
+        why
+    );
 }
 
 #[test]
 fn typed_asset_preparation_keeps_commitment_root_and_writable_access_checks() {
-    let f = UcaFixture::new();
-    let good = f.packet().unwrap();
-    let receipts = f
-        .base
-        .receipts
-        .iter()
-        .map(|receipt| postcard::to_allocvec(receipt).unwrap())
-        .collect::<Vec<_>>();
-    let prepare = |root, receipt, statement| {
-        prepare_with_spend(
-            &f.base.plan,
+    // The current application profile still exercises the real preparation API.
+    let app = ApplicationFixture::new(1, 1);
+    let good = app.packet(PacketBudget::default()).unwrap();
+    let check = |root, receipt, statement| {
+        prepare(
+            &app.plan,
             root,
-            &receipts,
-            &f.base.nodes,
+            &app.receipts,
+            &app.nodes,
             receipt,
             statement,
             PacketBudget::default(),
-            Some(&f.outputs),
         )
     };
-    assert!(prepare(
+    assert!(check(
         [0; 32],
         good.receipt_batch_commitment(),
         good.statement_commitment()
     )
     .is_err());
-    assert!(prepare(f.base.root, [91; 32], good.statement_commitment()).is_err());
-    assert!(prepare(f.base.root, good.receipt_batch_commitment(), [92; 32]).is_err());
-
+    assert!(check(app.root, [91; 32], good.statement_commitment()).is_err());
+    assert!(check(app.root, good.receipt_batch_commitment(), [92; 32]).is_err());
     let mut f = UcaFixture::new();
-    let mut access = f.base.plan.declared_access().to_vec();
-    for entry in &mut access {
+    for entry in &mut f.base.plan.access {
         entry.may_put = false;
     }
-    f.base.plan = BatchPlan::new(
-        *f.base.plan.context(),
-        f.base.plan.canonical_transactions_for_test(),
-        access,
-        PacketBudget::default().plan(),
-    )
-    .unwrap();
-    assert!(f.packet().is_err());
-
+    assert!(f.check_contents().is_err());
+    f.base
+        .plan
+        .assert_retired("retired NOV ledger cannot be used in a batch plan");
     let mut f = UcaFixture::new();
     f.base.receipts[1].delta.recipient.after = 1;
-    assert!(f.packet().is_err());
+    assert!(f.check_contents().is_err());
 }
 
 #[test]
 fn uca_packet_rejects_authorization_effects_and_budget_prefix_changes() {
     let mut f = UcaFixture::new();
     f.base.receipts[0].delta.nonce_after = 1;
-    assert!(f.packet().is_err());
+    assert!(f.check_contents().is_err());
     let mut f = UcaFixture::new();
     f.base.receipts[0].delta.fee_funding_delta = 1;
-    assert!(f.packet().is_err());
+    assert!(f.check_contents().is_err());
     let mut f = UcaFixture::new();
     f.outputs[1].remaining = 99;
-    assert!(f.packet().is_err());
+    assert!(f.check_contents().is_err());
     let mut f = UcaFixture::new();
     f.outputs[0].failure = Some(SpendPolicyError::Revoked);
-    assert!(f.packet().is_err());
+    assert!(f.check_contents().is_err());
     let mut f = UcaFixture::new();
     f.base.receipts[1].delta.nonce_before = 1;
     f.base.receipts[1].delta.nonce_after = 2;
-    assert!(f.packet().is_err());
+    assert!(f.check_contents().is_err());
 }
 
 #[test]
@@ -340,44 +325,65 @@ fn uca_packet_rejects_domain_relabel_old_document_and_missing_outputs() {
     let mut f = UcaFixture::new();
     f.signed[0].intent.genesis = [99; 32];
     f.update_plan();
-    assert!(f.packet().is_err());
+    assert!(f.check_contents().is_err());
     let f = UcaFixture::new();
-    let packet = f.packet().unwrap();
+    let packet = ApplicationFixture::new(1, 1)
+        .packet(PacketBudget::default())
+        .unwrap();
     let mut bytes = document(&packet);
-    bytes[..8].copy_from_slice(DOCUMENT_MAGIC);
-    assert!(decode_document(&bytes, packet.candidate_id(), PacketBudget::default()).is_err());
-    bytes[..8].copy_from_slice(b"NVCAND02");
-    assert!(decode_document(&bytes, packet.candidate_id(), PacketBudget::default()).is_err());
-    let mut bytes = document(&packet);
-    bytes.truncate(bytes.len() - 1);
-    assert!(decode_document(&bytes, packet.candidate_id(), PacketBudget::default()).is_err());
+    for magic in [DOCUMENT_MAGIC, UCA_DOCUMENT_MAGIC, b"NVCAND02"] {
+        bytes[..8].copy_from_slice(magic);
+        assert!(decode_document(&bytes, packet.candidate_id(), PacketBudget::default()).is_err());
+    }
+    let tail = f.tail();
+    assert!(f.decode_tail(&tail[..tail.len() - 1]).is_err());
     let mut f = UcaFixture::new();
     f.outputs.clear();
-    assert!(f.packet().is_err());
+    assert!(f.check_contents().is_err());
 }
 
 #[test]
 fn uca_packet_commitment_covers_effect_tail_and_rejects_unknown_codes() {
     let f = UcaFixture::new();
-    let packet = f.packet().unwrap();
-    let mut bytes = document(&packet);
+    let codec = f.base.plan.context.receipt_codec;
+    let receipts = f.receipts();
+    let commitment = uca::receipt_hash_with_spend(codec, &receipts, Some(&f.outputs));
+    let id: NodeHash = Sha256::digest(f.base.plan.encoded()).into();
+    let root = empty_root();
+    let check = |outputs: &[SpendOutput]| {
+        verify_commitments(
+            id,
+            root,
+            codec,
+            &receipts,
+            Some(outputs),
+            (commitment, statement_hash(id, root, commitment)),
+        )
+    };
+    check(&f.outputs).unwrap();
+    let mut bytes = f.tail();
     let n = bytes.len();
-    // Change BOTH unchanged budgets identically: prefix checks still hold, so
-    // this must fail specifically at the executed receipt commitment boundary.
     bytes[n - 33] ^= 1;
     bytes[n - 1] ^= 1;
-    let error = match decode_document(&bytes, packet.candidate_id(), PacketBudget::default()) {
-        Ok(_) => panic!("changed budget escaped receipt commitment"),
-        Err(error) => error,
-    };
-    assert!(error.to_string().contains("ordered receipt commitment"));
-    let mut bytes = document(&packet);
-    // Last row starts with its fixed u128 authorization code.
+    let changed = f.decode_tail(&bytes).unwrap();
+    uca::validate_receipts(
+        &f.base.plan,
+        &receipts,
+        &changed,
+        PacketBudget::default(),
+        None,
+    )
+    .unwrap();
+    assert!(check(&changed)
+        .unwrap_err()
+        .to_string()
+        .contains("ordered receipt commitment"));
+    let mut bytes = f.tail();
     bytes[n - 32..n - 16].copy_from_slice(&999u128.to_be_bytes());
-    assert!(decode_document(&bytes, packet.candidate_id(), PacketBudget::default()).is_err());
-    let mut bytes = document(&packet);
-    bytes.extend_from_slice(&[0]);
-    assert!(decode_document(&bytes, packet.candidate_id(), PacketBudget::default()).is_err());
+    assert!(f.decode_tail(&bytes).is_err());
+    let mut bytes = f.tail();
+    bytes.push(0);
+    assert!(f.decode_tail(&bytes).is_err());
 }
 
 #[test]
@@ -385,7 +391,7 @@ fn uca_packet_enforces_signed_reservation_even_when_actual_fee_is_zero() {
     let mut f = UcaFixture::new();
     f.outputs[0].remaining = 5;
     f.outputs[1].remaining = 5;
-    assert!(f.packet().is_err()); // amount 5 + signed cap 1 needs reserve 6.
+    assert!(f.check_contents().is_err()); // amount 5 + signed cap 1 needs reserve 6.
 }
 
 #[test]
@@ -419,19 +425,19 @@ fn asset_management_packet_rejects_budget_nonce_fee_and_signed_account_tampering
     };
     // Structural fixture only: a rejected action has no grant/nonce/money
     // effects. Actual manager cryptography is tested by the original pipeline.
-    assert!(rejected_management().packet().is_ok());
+    assert!(rejected_management().check_contents().is_ok());
     let mut f = rejected_management();
     f.outputs[0].remaining = 1;
-    assert!(f.packet().is_err());
+    assert!(f.check_contents().is_err());
     let mut f = rejected_management();
     f.base.receipts[0].delta.nonce_after += 1;
-    assert!(f.packet().is_err());
+    assert!(f.check_contents().is_err());
     let mut f = rejected_management();
     f.base.receipts[0].delta.fee_funding_delta = 1;
-    assert!(f.packet().is_err());
+    assert!(f.check_contents().is_err());
     let mut f = rejected_management();
     f.signed[0].intent.payer[0] ^= 1;
     f.signed[0].intent.recipient = f.signed[0].intent.payer.clone();
     f.update_plan();
-    assert!(f.packet().is_err());
+    assert!(f.check_contents().is_err());
 }

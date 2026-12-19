@@ -746,15 +746,7 @@ fn prepare_with_spend(
         document.frame(bytes)?;
     }
     if let Some(outputs) = spend_outputs {
-        ensure!(
-            outputs.len() == receipts.len(),
-            "candidate UCA effect count mismatch"
-        );
-        document.u64(outputs.len() as u64)?;
-        for output in outputs {
-            document.put(&uca::authorization_code(output.failure).to_be_bytes())?;
-            document.put(&output.remaining.to_be_bytes())?;
-        }
+        encode_spend_outputs(&mut document, outputs, receipts.len())?;
     }
     let document = document.bytes;
     // The immutable plan already owns its canonical body/access commitment.
@@ -800,12 +792,7 @@ fn prepare_with_spend(
     for (key, value) in &records {
         account_record(&mut total, key, value, budget)?;
     }
-    // Keep the last ACTUAL receipt nonce, including unchanged/failure rows.
-    // The immutable packet owns this once; selection only shares its Arc.
-    let nonce_projection: BTreeMap<_, _> = receipt_projection
-        .iter()
-        .map(|receipt| (receipt.signer_identity, receipt.nonce_after))
-        .collect();
+    let nonce_projection = last_nonces(&receipt_projection);
     // Match the existing successor's conservative logical per-entry charge.
     // Map/Arc headers are included; this is not allocator-exact RSS accounting.
     let nonce_projection_bytes = nonce_projection
@@ -856,8 +843,51 @@ fn prepare_with_spend(
         records,
         resources,
         receipt_projection,
-        nonce_projection: Arc::new(nonce_projection),
+        nonce_projection,
     })
+}
+
+fn last_nonces(rows: &[ReceiptProjection]) -> Arc<BTreeMap<NodeHash, u64>> {
+    // Include failed rows with unchanged nonces. One allocation shared by selectors.
+    Arc::new(
+        rows.iter()
+            .map(|r| (r.signer_identity, r.nonce_after))
+            .collect(),
+    )
+}
+
+fn encode_spend_outputs(
+    document: &mut Encoder,
+    outputs: &[SpendOutput],
+    receipts: usize,
+) -> Result<()> {
+    ensure!(
+        outputs.len() == receipts,
+        "candidate UCA effect count mismatch"
+    );
+    document.u64(outputs.len() as u64)?;
+    for output in outputs {
+        document.put(&uca::authorization_code(output.failure).to_be_bytes())?;
+        document.put(&output.remaining.to_be_bytes())?;
+    }
+    Ok(())
+}
+
+fn decode_spend_outputs(
+    input: &mut Reader<'_>,
+    budget: PacketBudget,
+    receipts: usize,
+) -> Result<Vec<SpendOutput>> {
+    let count = input.count(budget.max_transactions, 32)?;
+    ensure!(count == receipts, "candidate UCA output count mismatch");
+    let mut outputs = Vec::with_capacity(count);
+    for _ in 0..count {
+        outputs.push(SpendOutput {
+            failure: uca::authorization_error(u128::from_be_bytes(input.take(16)?.try_into()?))?,
+            remaining: u128::from_be_bytes(input.take(16)?.try_into()?),
+        });
+    }
+    Ok(outputs)
 }
 
 struct Encoder {
@@ -938,8 +968,32 @@ impl<'a> Reader<'a> {
     }
 }
 
+// Receipt and framing checks can also be applied to historical, untrusted
+// rows. This read-only view cannot produce a BatchPlan or a store capability.
+// Admission, preparation and cold reconstruction still require BatchPlan.
+trait ReceiptBody {
+    fn context(&self) -> &BatchContext;
+    fn transaction_count(&self) -> usize;
+    fn canonical_transaction(&self, index: usize) -> Result<std::borrow::Cow<'_, [u8]>>;
+    fn declared_access(&self) -> &[DeclaredAccess];
+}
+
+impl ReceiptBody for BatchPlan {
+    fn context(&self) -> &BatchContext {
+        self.context()
+    }
+    fn transaction_count(&self) -> usize {
+        self.transaction_count()
+    }
+    fn canonical_transaction(&self, index: usize) -> Result<std::borrow::Cow<'_, [u8]>> {
+        self.canonical_transaction(index)
+    }
+    fn declared_access(&self) -> &[DeclaredAccess] {
+        self.declared_access()
+    }
+}
+
 fn encode_plan(out: &mut Encoder, plan: &BatchPlan, budget: PacketBudget) -> Result<()> {
-    let c = plan.context();
     ensure!(
         plan.transaction_count() <= budget.max_transactions
             && plan.declared_access().len() <= budget.max_access_keys,
@@ -950,6 +1004,11 @@ fn encode_plan(out: &mut Encoder, plan: &BatchPlan, budget: PacketBudget) -> Res
             && plan.canonical_body_bytes() <= budget.max_bytes,
         "candidate transaction bytes exceed budget"
     );
+    encode_body(out, plan)
+}
+
+fn encode_body(out: &mut Encoder, plan: &impl ReceiptBody) -> Result<()> {
+    let c = plan.context();
     out.u64(c.chain_id)?;
     for hash in [
         c.genesis_config_commitment,
@@ -1072,7 +1131,10 @@ fn archived_reward_guard_requires_exact_read_only_access() {
             may_put,
             may_delete,
         }];
-        assert_eq!(take_reward_guard(&mut access).is_ok(), !may_put && !may_delete);
+        assert_eq!(
+            take_reward_guard(&mut access).is_ok(),
+            !may_put && !may_delete
+        );
         assert_eq!(access.is_empty(), !may_put && !may_delete);
     }
     assert!(take_reward_guard(&mut Vec::new()).is_err());
@@ -1160,21 +1222,7 @@ fn decode_document(bytes: &[u8], id: NodeHash, budget: PacketBudget) -> Result<D
         receipts.push(input.frame(limit)?.to_vec());
     }
     let spend_outputs = if is_uca {
-        let count = input.count(budget.max_transactions, 32)?;
-        ensure!(
-            count == receipts.len(),
-            "candidate UCA output count mismatch"
-        );
-        let mut outputs = Vec::with_capacity(count);
-        for _ in 0..count {
-            outputs.push(SpendOutput {
-                failure: uca::authorization_error(u128::from_be_bytes(
-                    input.take(16)?.try_into()?,
-                ))?,
-                remaining: u128::from_be_bytes(input.take(16)?.try_into()?),
-            });
-        }
-        Some(outputs)
+        Some(decode_spend_outputs(&mut input, budget, receipts.len())?)
     } else {
         None
     };
@@ -1216,7 +1264,6 @@ fn validate_effects(
     budget: PacketBudget,
     projection: Option<&mut Vec<ReceiptProjection>>,
 ) -> Result<()> {
-    let (receipt_commitment, statement_commitment) = commitments;
     let context = plan.context();
     let is_uca = uca::is_profile(context);
     let composite = application::is_profile(context) || registration::is_profile(context);
@@ -1255,13 +1302,30 @@ fn validate_effects(
     } else {
         validate_receipts(plan, receipts, budget, projection)?;
     }
+    verify_commitments(
+        plan.commitment(),
+        state_root,
+        context.receipt_codec,
+        receipts,
+        spend_outputs,
+        commitments,
+    )
+}
+
+fn verify_commitments(
+    plan_id: NodeHash,
+    state_root: NodeHash,
+    codec: NodeHash,
+    receipts: &[Vec<u8>],
+    spend_outputs: Option<&[SpendOutput]>,
+    (receipt_commitment, statement_commitment): (NodeHash, NodeHash),
+) -> Result<()> {
     ensure!(
-        uca::receipt_hash_with_spend(plan.context().receipt_codec, receipts, spend_outputs)
-            == receipt_commitment,
+        uca::receipt_hash_with_spend(codec, receipts, spend_outputs) == receipt_commitment,
         "candidate ordered receipt commitment mismatch"
     );
     ensure!(
-        statement_hash(plan.commitment(), state_root, receipt_commitment) == statement_commitment,
+        statement_hash(plan_id, state_root, receipt_commitment) == statement_commitment,
         "candidate execution statement mismatch"
     );
     Ok(())
@@ -1404,7 +1468,7 @@ fn identity_hex(identity: &NodeHash) -> String {
 }
 
 fn validate_receipts(
-    plan: &BatchPlan,
+    plan: &impl ReceiptBody,
     receipts: &[Vec<u8>],
     budget: PacketBudget,
     mut projection: Option<&mut Vec<ReceiptProjection>>,

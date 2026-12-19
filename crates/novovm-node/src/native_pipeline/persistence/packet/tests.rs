@@ -40,15 +40,73 @@ impl StateNodeReader for Empty {
     }
 }
 
+use crate::native_pipeline::ingress::batch::BatchSource;
+
+// No stage, capture, persist or execution capability. Only the production
+// content validators and the rejection path ever see these historical rows.
+pub(super) struct HistoricalBody {
+    pub(super) context: BatchContext,
+    pub(super) source: BatchSource,
+    pub(super) access: Vec<DeclaredAccess>,
+}
+
+impl ReceiptBody for HistoricalBody {
+    fn context(&self) -> &BatchContext {
+        &self.context
+    }
+    fn transaction_count(&self) -> usize {
+        self.source.len()
+    }
+    fn declared_access(&self) -> &[DeclaredAccess] {
+        &self.access
+    }
+    fn canonical_transaction(&self, index: usize) -> Result<std::borrow::Cow<'_, [u8]>> {
+        use std::borrow::Cow;
+        match &self.source {
+            BatchSource::Raw(raw) => Ok(Cow::Borrowed(raw.get(index).context("row index")?)),
+            BatchSource::Apfl(batch) => Ok(Cow::Owned(batch.canonical_raw(index)?)),
+            BatchSource::Uca(batch) => Ok(Cow::Owned(batch.raw_transaction(index)?)),
+        }
+    }
+}
+
+impl HistoricalBody {
+    fn encoded(&self) -> Vec<u8> {
+        let mut out = Encoder::new(PacketBudget::default().max_bytes);
+        encode_body(&mut out, self).unwrap();
+        out.bytes
+    }
+
+    pub(super) fn assert_retired(&self, why: &str) {
+        let raw = (0..self.transaction_count())
+            .map(|i| self.canonical_transaction(i).unwrap().into_owned())
+            .collect();
+        let budget = PacketBudget::default();
+        let hot = BatchPlan::new(self.context, raw, self.access.clone(), budget.plan());
+        assert_eq!(
+            hot.err()
+                .expect("hot plan admitted retired ledger")
+                .to_string(),
+            why
+        );
+        let bytes = self.encoded();
+        let cold = decode_plan(&mut Reader::new(&bytes), budget);
+        assert_eq!(
+            cold.err()
+                .expect("cold plan admitted retired ledger")
+                .to_string(),
+            why
+        );
+    }
+}
+
 struct Fixture {
-    plan: BatchPlan,
-    root: NodeHash,
-    nodes: BTreeMap<NodeHash, Vec<u8>>,
+    plan: HistoricalBody,
     receipts: Vec<NovTransferReceipt>,
 }
 
 impl Fixture {
-    fn new(nonces: &[u64], padding: usize, leaves: u32) -> Self {
+    fn historical(nonces: &[u64]) -> Self {
         let key = SigningKey::from_bytes(&[7; 32]);
         let public = key.verifying_key().to_bytes();
         let mut identity = Sha256::new();
@@ -71,11 +129,7 @@ impl Fixture {
                 chain_id: 9,
                 from,
                 to: vec![8; 20],
-                asset: if padding == 0 {
-                    "NOV".into()
-                } else {
-                    " ".repeat(padding)
-                },
+                asset: "NOV".into(),
                 amount: 5,
                 nonce,
                 fee_policy: FeePolicy {
@@ -120,13 +174,6 @@ impl Fixture {
             });
             raw.push(encode_transfer_v3(&tx).unwrap());
         }
-        let changes: Vec<_> = (0..leaves)
-            .map(|n| StateChange::Put {
-                key: n.to_be_bytes().to_vec(),
-                value: vec![3; 32],
-            })
-            .collect();
-        let staged = stage_state_update(&Empty, empty_root(), &changes).unwrap();
         let context = BatchContext {
             chain_id: 9,
             genesis_config_commitment: [1; 32],
@@ -144,14 +191,74 @@ impl Fixture {
             slot: 3,
             timestamp_unix_ms: 1234,
         };
-        let plan = BatchPlan::new(
+        let plan = HistoricalBody {
             context,
-            raw,
-            vec![DeclaredAccess {
+            source: BatchSource::Raw(raw),
+            access: vec![DeclaredAccess {
                 key: b"declared".to_vec(),
                 may_put: true,
                 may_delete: true,
             }],
+        };
+        Self { plan, receipts }
+    }
+
+    fn projections(&self) -> Result<Vec<ReceiptProjection>> {
+        let receipts: Vec<_> = self
+            .receipts
+            .iter()
+            .map(|r| postcard::to_allocvec(r).unwrap())
+            .collect();
+        let mut projections = Vec::new();
+        validate_receipts(
+            &self.plan,
+            &receipts,
+            PacketBudget::default(),
+            Some(&mut projections),
+        )?;
+        Ok(projections)
+    }
+}
+
+// Use the admitted application profile for all positive storage checks.
+// Multiple distinct device grants exercise real document chunking.
+struct ApplicationFixture {
+    plan: BatchPlan,
+    root: NodeHash,
+    nodes: BTreeMap<NodeHash, Vec<u8>>,
+    receipts: Vec<Vec<u8>>,
+}
+
+impl ApplicationFixture {
+    fn new(count: u8, leaves: u32) -> Self {
+        let changes: Vec<_> = (0..leaves)
+            .map(|n| StateChange::Put {
+                key: n.to_be_bytes().to_vec(),
+                value: vec![3; 32],
+            })
+            .collect();
+        let staged = stage_state_update(&Empty, empty_root(), &changes).unwrap();
+        let mut raw = Vec::new();
+        let mut access = BTreeMap::new();
+        let mut receipts = Vec::new();
+        for device in 1..=count {
+            let grant = super::native_v4::application_fixture_for(device).unwrap();
+            raw.extend(grant.plan.canonical_transactions_for_test());
+            for item in grant.plan.declared_access() {
+                access
+                    .entry(item.key.clone())
+                    .or_insert_with(|| item.clone());
+            }
+            receipts.extend(grant.receipts);
+        }
+        let context = *super::native_v4::application_fixture()
+            .unwrap()
+            .plan
+            .context();
+        let plan = BatchPlan::new(
+            context,
+            raw,
+            access.into_values().collect(),
             PacketBudget::default().plan(),
         )
         .unwrap();
@@ -164,16 +271,11 @@ impl Fixture {
     }
 
     fn packet(&self, budget: PacketBudget) -> Result<PreparedCandidate> {
-        let receipts: Vec<_> = self
-            .receipts
-            .iter()
-            .map(|r| postcard::to_allocvec(r).unwrap())
-            .collect();
-        let receipt = receipt_hash(self.plan.context().receipt_codec, &receipts);
+        let receipt = receipt_hash(self.plan.context().receipt_codec, &self.receipts);
         prepare(
             &self.plan,
             self.root,
-            &receipts,
+            &self.receipts,
             &self.nodes,
             receipt,
             statement_hash(self.plan.commitment(), self.root, receipt),
@@ -207,20 +309,19 @@ fn document(packet: &PreparedCandidate) -> Vec<u8> {
 
 #[test]
 fn exact_packet_roundtrip_keeps_body_access_receipts_nodes_and_all_commitments() {
-    let fixture = Fixture::new(&[4, 5, 6], 0, 3);
+    let fixture = ApplicationFixture::new(3, 3);
     let packet = fixture.packet(PacketBudget::default()).unwrap();
     let stored = load(&packet, packet.records(), PacketBudget::default())
         .unwrap()
         .unwrap();
     assert!(packet.matches(&stored));
-    assert_eq!(packet.receipt_projection().len(), fixture.receipts.len());
-    for (index, hot) in packet.receipt_projection().iter().enumerate() {
-        let cold = stored.receipt_view(index).unwrap();
-        assert_eq!(hot.tx_hash, cold.tx_hash);
-        assert_eq!(hot.signer_identity, cold.signer_identity);
-        assert_eq!(hot.nonce_after, cold.nonce_after);
-        assert_eq!(hot.success, cold.success);
-        assert_eq!(hot.charged_fee, cold.charged_fee.parse::<u128>().unwrap());
+    assert!(packet.receipt_projection().is_empty());
+    assert!(packet.nonce_projection().is_empty());
+    for (index, bytes) in fixture.receipts.iter().enumerate() {
+        assert_eq!(
+            stored.application_receipt(index).unwrap().encode().unwrap(),
+            *bytes
+        );
     }
     let projection_bytes = packet.receipt_projection.capacity()
         * std::mem::size_of::<ReceiptProjection>()
@@ -257,14 +358,7 @@ fn exact_packet_roundtrip_keeps_body_access_receipts_nodes_and_all_commitments()
         packet.receipt_batch_commitment()
     );
     assert_eq!(stored.statement_commitment(), packet.statement_commitment());
-    assert_eq!(
-        stored.receipt_bytes(),
-        fixture
-            .receipts
-            .iter()
-            .map(|r| postcard::to_allocvec(r).unwrap())
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(stored.receipt_bytes(), fixture.receipts);
     let repeated = fixture
         .packet(PacketBudget {
             max_bytes: 64 * 1024 * 1024,
@@ -276,29 +370,28 @@ fn exact_packet_roundtrip_keeps_body_access_receipts_nodes_and_all_commitments()
 
 #[test]
 fn immutable_nonce_projection_keeps_last_actual_receipt_and_one_allocation() {
-    let fixture = Fixture::new(&[4, 5, 6], 0, 3);
-    let packet = fixture.packet(PacketBudget::default()).unwrap();
+    let fixture = Fixture::historical(&[4, 5, 6]);
+    let rows = fixture.projections().unwrap();
+    assert_eq!(rows.len(), fixture.receipts.len());
     let subject = fixture.receipts[0].signer_identity;
-    assert_eq!(packet.nonce_projection().len(), 1);
-    assert_eq!(packet.nonce_projection().get(&subject), Some(&7));
-    assert!(packet.receipt_projection().iter().all(|row| !row.success));
-    let retained = Arc::clone(packet.nonce_projection());
+    let nonces = last_nonces(&rows);
+    assert_eq!(nonces.len(), 1);
+    assert!(rows.iter().all(|row| !row.success));
+    let retained = Arc::clone(&nonces);
     for _ in 0..64 {
-        assert!(Arc::ptr_eq(&retained, packet.nonce_projection()));
+        assert!(Arc::ptr_eq(&retained, &nonces));
         assert_eq!(retained.get(&subject), Some(&7));
     }
-    let other = Fixture::new(&[7], 0, 3)
-        .packet(PacketBudget::default())
-        .unwrap();
-    assert!(!Arc::ptr_eq(&retained, other.nonce_projection()));
-    assert_eq!(other.nonce_projection().get(&subject), Some(&8));
+    let other = last_nonces(&Fixture::historical(&[7]).projections().unwrap());
+    assert!(!Arc::ptr_eq(&retained, &other));
+    assert_eq!(other.get(&subject), Some(&8));
     assert_eq!(retained.get(&subject), Some(&7));
 }
 
 #[test]
 fn receipt_projection_codec_preserves_u128_and_distinct_failure_conditions() {
     // Codec-only mirror test, not construction of an executed capability.
-    let mut fixture = Fixture::new(&[4], 0, 0);
+    let mut fixture = Fixture::historical(&[4]);
     let receipt = &mut fixture.receipts[0];
     receipt.delta.fee_funding_delta = u128::MAX;
     let bytes = postcard::to_allocvec(receipt).unwrap();
@@ -324,66 +417,42 @@ fn receipt_projection_codec_preserves_u128_and_distinct_failure_conditions() {
 }
 
 #[test]
-fn structured_plan_keeps_exact_archive_receipts_and_cold_recovery() {
+fn structured_apfl_rows_match_raw_archive_and_cannot_reenter_hot_or_cold_plans() {
     use crate::native_pipeline::ingress::apfl::{ApflLimits, ApflTransferBatch};
-    use crate::native_pipeline::ingress::batch::BatchSource;
-    use std::sync::Arc;
-
     let budget = PacketBudget::default();
-    let mut fixture = Fixture::new(&[4, 5, 6], 0, 3);
-    let raw = fixture.plan.canonical_transactions_for_test();
-    let expected = fixture.packet(budget).unwrap();
-    let batch = Arc::new(
-        ApflTransferBatch::from_raw(
-            &raw,
-            ApflLimits {
-                transactions: budget.max_transactions,
-                transaction_bytes: budget.max_transaction_bytes,
-                body_bytes: budget.max_bytes,
-            },
-        )
-        .unwrap(),
-    );
-    fixture.plan = BatchPlan::from_source(
-        *fixture.plan.context(),
-        BatchSource::Apfl(Arc::clone(&batch)),
-        fixture.plan.declared_access().to_vec(),
-        budget.plan(),
-    )
-    .unwrap();
-    assert!(fixture.plan.raw_transactions_if_materialized().is_none());
-    assert_eq!(Arc::strong_count(&batch), 2);
-    let actual = fixture.packet(budget).unwrap();
-    assert_eq!(actual.records(), expected.records());
-    assert_eq!(actual.record_bytes(), expected.record_bytes());
-    // Archive projection and its independent decoder do not replace the live
-    // source or retain a second expanded body inside the candidate plan.
-    assert!(fixture.plan.raw_transactions_if_materialized().is_none());
-    assert_eq!(Arc::strong_count(&batch), 2);
-    let stored = load(&actual, actual.records(), budget).unwrap().unwrap();
-    assert!(expected.matches(&stored));
-    assert_eq!(stored.raw_transactions(), raw);
-    assert_eq!(stored.state_root(), fixture.root);
-    assert_eq!(
-        stored.receipt_bytes(),
-        load(&expected, expected.records(), budget)
-            .unwrap()
-            .unwrap()
-            .receipt_bytes()
-    );
-
-    let strict = PacketBudget {
-        max_transaction_bytes: fixture.plan.max_transaction_bytes() - 1,
-        ..budget
+    let mut fixture = Fixture::historical(&[4, 5, 6]);
+    let why = "retired NOV transfer program or receipt codec";
+    fixture.plan.assert_retired(why);
+    let expected = fixture.plan.encoded();
+    let projections = fixture.projections().unwrap();
+    let BatchSource::Raw(raw) = &fixture.plan.source else {
+        unreachable!()
     };
-    assert!(fixture.packet(strict).is_err());
-    assert!(load(&actual, actual.records(), strict).is_err());
-    assert!(actual.validate_budget(strict).is_err());
+    let mut limits = ApflLimits {
+        transactions: budget.max_transactions,
+        transaction_bytes: raw.iter().map(Vec::len).max().unwrap(),
+        body_bytes: budget.max_bytes,
+    };
+    let batch = Arc::new(ApflTransferBatch::from_raw(raw, limits).unwrap());
+    limits.transaction_bytes -= 1;
+    assert!(ApflTransferBatch::from_raw(raw, limits).is_err());
+    fixture.plan.source = BatchSource::Apfl(Arc::clone(&batch));
+    assert_eq!(fixture.plan.encoded(), expected);
+    assert_eq!(fixture.projections().unwrap(), projections);
+    fixture.plan.assert_retired(why);
+    assert_eq!(Arc::strong_count(&batch), 2);
+    let hot = BatchPlan::from_source(
+        fixture.plan.context,
+        BatchSource::Apfl(batch),
+        fixture.plan.access,
+        budget.plan(),
+    );
+    assert_eq!(hot.err().unwrap().to_string(), why);
 }
 
 #[test]
 fn marker_absence_is_not_completion_but_completed_missing_records_never_repair() {
-    let packet = Fixture::new(&[0], 0, 2)
+    let packet = ApplicationFixture::new(1, 2)
         .packet(PacketBudget::default())
         .unwrap();
     let mut records = packet.records.clone();
@@ -402,7 +471,7 @@ fn marker_absence_is_not_completion_but_completed_missing_records_never_repair()
 
 #[test]
 fn altered_marker_document_and_node_or_hidden_tail_are_rejected() {
-    let packet = Fixture::new(&[0], 0, 2)
+    let packet = ApplicationFixture::new(1, 2)
         .packet(PacketBudget::default())
         .unwrap();
     for key in packet.records.keys() {
@@ -436,7 +505,7 @@ fn altered_marker_document_and_node_or_hidden_tail_are_rejected() {
 
 #[test]
 fn reads_are_bounded_and_response_count_errors_never_become_absence() {
-    let packet = Fixture::new(&[0], CHUNK_BYTES + 33, 80)
+    let packet = ApplicationFixture::new(16, 80)
         .packet(PacketBudget::default())
         .unwrap();
     let mut lengths = Vec::new();
@@ -471,7 +540,7 @@ fn reads_are_bounded_and_response_count_errors_never_become_absence() {
 
 #[test]
 fn each_resource_boundary_is_measured_once_and_rechecked_at_store_admission() {
-    let fixture = Fixture::new(&[0, 1], 0, 2);
+    let fixture = ApplicationFixture::new(2, 2);
     let packet = fixture.packet(PacketBudget::default()).unwrap();
     let r = &packet.resources;
     let exact = PacketBudget {
@@ -530,7 +599,7 @@ fn malformed_counts_and_lengths_fail_before_allocating_declared_content() {
     assert!(Reader::new(&bytes).count(usize::MAX, 1).is_err());
     assert!(Reader::new(&bytes).frame(usize::MAX).is_err());
     assert!(Reader::new(&0u64.to_be_bytes()).frame(10).is_err());
-    let packet = Fixture::new(&[0], 0, 1).packet(budget).unwrap();
+    let packet = ApplicationFixture::new(1, 1).packet(budget).unwrap();
     let mut bytes = document(&packet);
     // Full fixed context occupies 308 bytes after magic + candidate id.
     bytes[348..356].copy_from_slice(&u64::MAX.to_be_bytes());
@@ -546,7 +615,7 @@ fn malformed_counts_and_lengths_fail_before_allocating_declared_content() {
 
 #[test]
 fn independently_changed_context_body_or_commitments_are_rejected() {
-    let packet = Fixture::new(&[0], 0, 1)
+    let packet = ApplicationFixture::new(1, 1)
         .packet(PacketBudget::default())
         .unwrap();
     let original = document(&packet);
@@ -573,7 +642,7 @@ fn independently_changed_context_body_or_commitments_are_rejected() {
 #[test]
 fn receipt_hash_accounts_signer_nonce_fee_and_journal_relations_are_checked() {
     for field in 0..11 {
-        let mut fixture = Fixture::new(&[3, 4], 0, 1);
+        let mut fixture = Fixture::historical(&[3, 4]);
         let r = &mut fixture.receipts[0];
         match field {
             0 => r.tx_hash[0] ^= 1,
@@ -589,21 +658,16 @@ fn receipt_hash_accounts_signer_nonce_fee_and_journal_relations_are_checked() {
             10 => r.clear_clearing_candidates = true,
             _ => unreachable!(),
         }
-        assert!(
-            fixture.packet(PacketBudget::default()).is_err(),
-            "field {field}"
-        );
+        assert!(fixture.projections().is_err(), "field {field}");
     }
     // Individually plausible receipt transitions cannot hide a skipped shared
     // signer nonce merely by using its other balance-account representation.
-    assert!(Fixture::new(&[3, 5], 0, 1)
-        .packet(PacketBudget::default())
-        .is_err());
+    assert!(Fixture::historical(&[3, 5]).projections().is_err());
 }
 
 #[test]
 fn receipt_codec_refuses_trailing_bytes_and_unknown_variants() {
-    let fixture = Fixture::new(&[0], 0, 1);
+    let fixture = Fixture::historical(&[0]);
     let mut receipt = postcard::to_allocvec(&fixture.receipts[0]).unwrap();
     receipt.push(0);
     assert!(validate_receipts(&fixture.plan, &[receipt], PacketBudget::default(), None).is_err());
@@ -618,11 +682,11 @@ fn receipt_codec_refuses_trailing_bytes_and_unknown_variants() {
 
 #[test]
 fn manifest_order_and_content_hash_are_not_accepted_on_trust() {
-    let mut fixture = Fixture::new(&[0], 0, 2);
+    let mut fixture = ApplicationFixture::new(1, 2);
     let hash = *fixture.nodes.keys().next().unwrap();
     fixture.nodes.get_mut(&hash).unwrap()[0] ^= 1;
     assert!(fixture.packet(PacketBudget::default()).is_err());
-    let packet = Fixture::new(&[0], 0, 2)
+    let packet = ApplicationFixture::new(1, 2)
         .packet(PacketBudget::default())
         .unwrap();
     let mut bytes = document(&packet);

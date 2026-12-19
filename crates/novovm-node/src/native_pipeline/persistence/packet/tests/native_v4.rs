@@ -11,6 +11,7 @@ use crate::native_pipeline::business::{
         ApplicationGrantAccessV1, APPLICATION_SEMANTIC_VERSION_V1,
     },
 };
+use crate::native_pipeline::ingress::batch::BatchSource;
 use crate::native_pipeline::ingress::wire::{
     encode_transfer_v3, signing_message, FeePolicy, TransferV3,
 };
@@ -29,9 +30,9 @@ use novovm_protocol::{
     },
 };
 
-struct CodecFixture {
-    plan: BatchPlan,
-    receipts: Vec<Vec<u8>>,
+pub(super) struct CodecFixture {
+    pub(super) plan: BatchPlan,
+    pub(super) receipts: Vec<Vec<u8>>,
     outputs: Option<Vec<SpendOutput>>,
 }
 
@@ -120,7 +121,9 @@ fn rejected_receipt(
     }
 }
 
-fn asset_fixture(legacy: bool) -> Result<CodecFixture> {
+// Only construct hostile archive content with the application declarations.
+// The original balance and nonce declarations must never reach a packet.
+fn rejected_asset_fixture(context: BatchContext) -> Result<CodecFixture> {
     let public_key = vec![7; MLDSA65_PUBLIC_KEY_BYTES];
     let intent = AssetSpendIntentV3 {
         authority: AssetSpendAuthorityV3::Controller,
@@ -149,39 +152,67 @@ fn asset_fixture(legacy: bool) -> Result<CodecFixture> {
         public_key,
         signature: vec![11; MLDSA65_SIGNATURE_BYTES],
     };
-    let mut context = context();
-    if legacy {
-        context.business_program = uca_program_id();
-        context.receipt_codec = uca_receipt_codec();
-        context.semantic_version = SEMANTIC_VERSION;
+    let raw = signed.encode()?;
+    let mut access: Vec<_> = [
+        balance_key(&payer),
+        balance_key(&recipient),
+        nonce_key(&identity),
+    ]
+    .into_iter()
+    .map(|key| DeclaredAccess {
+        key,
+        may_put: true,
+        may_delete: false,
+    })
+    .collect();
+    access.sort_by(|a, b| a.key.cmp(&b.key));
+    let body = tests::HistoricalBody {
+        context,
+        source: BatchSource::Raw(vec![raw.clone()]),
+        access,
+    };
+    for declaration in &body.access {
+        tests::HistoricalBody {
+            context,
+            source: BatchSource::Raw(vec![raw.clone()]),
+            access: vec![declaration.clone()],
+        }
+        .assert_retired("retired NOV ledger cannot be used in a batch plan");
     }
+    let receipts = vec![postcard::to_allocvec(&receipt)?];
+    let outputs = vec![SpendOutput {
+        failure: Some(SpendPolicyError::WrongEpoch),
+        remaining: 0,
+    }];
+    let mut projection = Vec::new();
+    let budget = PacketBudget::default();
+    uca::validate_receipts(&body, &receipts, &outputs, budget, Some(&mut projection))?;
+    assert_eq!(projection, [ReceiptProjection::decode(&receipts[0])?]);
+    let mut tampered = outputs.clone();
+    tampered[0].remaining = 1;
+    assert_eq!(
+        uca::validate_receipts(&body, &receipts, &tampered, budget, None)
+            .unwrap_err()
+            .to_string(),
+        "controller cannot report delegated spend budget"
+    );
     Ok(CodecFixture {
         plan: BatchPlan::new(
             context,
-            vec![signed.encode()?],
-            [
-                balance_key(&payer),
-                balance_key(&recipient),
-                nonce_key(&identity),
-            ]
-            .into_iter()
-            .map(|key| DeclaredAccess {
-                key,
-                may_put: true,
-                may_delete: false,
-            })
-            .collect(),
+            vec![raw],
+            application_fixture()?.plan.declared_access().to_vec(),
             PacketBudget::default().plan(),
         )?,
-        receipts: vec![postcard::to_allocvec(&receipt)?],
-        outputs: Some(vec![SpendOutput {
-            failure: Some(SpendPolicyError::WrongEpoch),
-            remaining: 0,
-        }]),
+        receipts,
+        outputs: Some(outputs),
     })
 }
 
-fn application_fixture() -> Result<CodecFixture> {
+pub(super) fn application_fixture() -> Result<CodecFixture> {
+    application_fixture_for(4)
+}
+
+pub(super) fn application_fixture_for(device: u8) -> Result<CodecFixture> {
     let public_key = vec![7; MLDSA65_PUBLIC_KEY_BYTES];
     let issuer_key_ref =
         novovm_adapter_api::uca_key_binding::derive_primary_key_ref_from_binding_v1(
@@ -196,7 +227,7 @@ fn application_fixture() -> Result<CodecFixture> {
         identity: UcaIdentityIdV1::new("uca:archive").map_err(anyhow::Error::msg)?,
         application: [2; 32],
         service: [3; 32],
-        device: [4; 32],
+        device: [device; 32],
     };
     let intent = ApplicationGrantIntentV1 {
         selector: selector.clone(),
@@ -267,7 +298,7 @@ fn legacy_v3_fixture() -> Result<CodecFixture> {
     identity.update(public);
     let identity: NodeHash = identity.finalize().into();
     let hash = canonical_tx_hash(&tx)?;
-    let mut fixture = asset_fixture(true)?;
+    let mut fixture = application_fixture()?;
     let mut receipt = rejected_receipt(
         hash,
         identity,
@@ -280,12 +311,35 @@ fn legacy_v3_fixture() -> Result<CodecFixture> {
         code: FeeFailureCode::MaxPayExceeded,
         reason: "fixture fee cap".into(),
     });
-    let mut context = *fixture.plan.context();
-    context.business_program = program_id();
-    context.receipt_codec = receipt_codec();
+    let raw = encode_transfer_v3(&tx)?;
+    for (program, codec) in [
+        (program_id(), receipt_codec()),
+        (program_id(), context().receipt_codec),
+        (context().business_program, receipt_codec()),
+    ] {
+        let result = BatchPlan::new(
+            BatchContext {
+                business_program: program,
+                receipt_codec: codec,
+                semantic_version: SEMANTIC_VERSION,
+                ..context()
+            },
+            vec![raw.clone()],
+            fixture.plan.declared_access().to_vec(),
+            PacketBudget::default().plan(),
+        );
+        assert_eq!(
+            result
+                .err()
+                .context("retired profile admitted")?
+                .to_string(),
+            "retired NOV transfer program or receipt codec"
+        );
+    }
+    // Test a relabelled body separately from rejection of the retired profile.
     fixture.plan = BatchPlan::new(
-        context,
-        vec![encode_transfer_v3(&tx)?],
+        context(),
+        vec![raw],
         fixture.plan.declared_access().to_vec(),
         PacketBudget::default().plan(),
     )?;
@@ -315,75 +369,135 @@ fn cold(packet: &PreparedCandidate) -> Result<StoredCandidate> {
     .context("missing archive")
 }
 
-#[test]
-fn v4_asset_cold_codec_preserves_typed_outputs_and_asset_projections() -> Result<()> {
-    let fixture = asset_fixture(false)?;
-    let packet = fixture.packet(PacketBudget::default())?;
-    assert_eq!(&document(&packet)?[..8], V4_ASSET_DOCUMENT_MAGIC);
+// Construct malformed input for the cold decoder only. No PreparedCandidate
+// can be produced for an old asset body after ledger retirement.
+fn rejected_document(fixture: &CodecFixture, magic: &[u8; 8]) -> Result<Vec<u8>> {
+    let budget = PacketBudget::default();
+    let mut bytes = Encoder::new(budget.max_bytes);
+    let id = fixture.plan.commitment();
+    bytes.put(magic)?;
+    bytes.put(&id)?;
+    encode_plan(&mut bytes, &fixture.plan, budget)?;
+    bytes.put(&empty_root())?;
+    let hash = uca::receipt_hash_with_spend(
+        fixture.plan.context().receipt_codec,
+        &fixture.receipts,
+        fixture.outputs.as_deref(),
+    );
+    bytes.put(&hash)?;
+    bytes.put(&statement_hash(id, empty_root(), hash))?;
+    bytes.u64(0)?;
+    bytes.u64(1)?;
+    bytes.frame(&fixture.receipts[0])?;
+    if let Some(outputs) = &fixture.outputs {
+        encode_spend_outputs(&mut bytes, outputs, fixture.receipts.len())?;
+    }
+    Ok(bytes.bytes)
+}
+
+fn check_archive_profile(context: BatchContext) -> Result<()> {
+    let mut fixture = application_fixture()?;
+    fixture.rebind(context)?;
+    let exact = PacketBudget {
+        max_receipt_bytes: fixture.receipts[0].len(),
+        ..PacketBudget::default()
+    };
+    let packet = fixture.packet(exact)?;
+    let bytes = document(&packet)?;
+    assert_eq!(&bytes[..8], APPLICATION_DOCUMENT_MAGIC);
     let stored = cold(&packet)?;
     assert!(packet.matches(&stored));
-    assert_eq!(stored.context(), fixture.plan.context());
+    assert_eq!(stored.context(), &context);
     assert_eq!(
         stored.raw_transactions(),
         fixture.plan.canonical_transactions_for_test()
     );
     assert_eq!(stored.receipt_bytes(), fixture.receipts);
-    assert_eq!(stored.spend_outputs(), fixture.outputs.as_deref());
-    assert!(stored.application_receipt(0).is_err());
-    assert_eq!(packet.receipt_projection().len(), 1);
-    let hot = &packet.receipt_projection()[0];
-    let view = stored.receipt_view(0)?;
-    assert_eq!(hot.tx_hash, view.tx_hash);
-    assert_eq!(hot.signer_identity, view.signer_identity);
-    assert_eq!(hot.nonce_after, view.nonce_after);
-    assert_eq!(hot.success, view.success);
-    assert_eq!(hot.charged_fee.to_string(), view.charged_fee);
+    assert_eq!(stored.spend_outputs(), None);
     assert_eq!(
-        packet.nonce_projection().get(&hot.signer_identity),
-        Some(&0)
+        stored.application_receipt(0)?.encode()?,
+        fixture.receipts[0]
     );
-    assert!(!view.success);
-    let exact = PacketBudget {
-        max_receipt_bytes: fixture.receipts[0].len() + 32,
-        ..PacketBudget::default()
-    };
-    fixture.packet(exact)?;
-    decode_document(&document(&packet)?, packet.candidate_id(), exact)?;
+    assert!(stored.receipt_view(0).is_err());
+    assert!(packet.nonce_projection().is_empty());
+    decode_document(&bytes, packet.candidate_id(), exact)?;
     let too_small = PacketBudget {
         max_receipt_bytes: exact.max_receipt_bytes - 1,
         ..exact
     };
     assert!(fixture.packet(too_small).is_err());
     assert!(packet.validate_budget(too_small).is_err());
-    assert!(decode_document(&document(&packet)?, packet.candidate_id(), too_small).is_err());
+    assert!(decode_document(&bytes, packet.candidate_id(), too_small).is_err());
+
+    // Preserve the historical denied spend's projection and nonce invariants
+    // using the read-only codecs. Neither profile can archive the asset itself.
+    let asset = rejected_asset_fixture(context)?;
+    let receipt = &asset.receipts[0];
+    let hot = ReceiptProjection::decode(receipt)?;
+    let view = decode_asset_receipt_view(receipt)?;
+    let signed = SignedAssetSpendV3::decode(asset.plan.canonical_transaction(0)?.as_ref())?;
+    let hash: NodeHash = Sha256::digest(signed.intent.signing_bytes()?).into();
+    assert_eq!(hot.tx_hash, hash);
+    assert_eq!(hot.signer_identity, signed.intent.nonce_identity()?);
+    assert_eq!(hot.nonce_after, signed.intent.nonce);
+    assert_eq!(hot.tx_hash, view.tx_hash);
+    assert_eq!(hot.signer_identity, view.signer_identity);
+    assert_eq!(hot.nonce_after, view.nonce_after);
+    assert_eq!(hot.success, view.success);
+    assert_eq!(hot.charged_fee.to_string(), view.charged_fee);
+    assert!(!view.success);
+    assert_eq!(hot.charged_fee, 0);
+    assert!(ApplicationGrantReceiptV1::decode(receipt).is_err());
+    let bytes = rejected_document(&asset, V4_ASSET_DOCUMENT_MAGIC)?;
+    let exact = PacketBudget {
+        max_receipt_bytes: receipt.len() + 32,
+        ..exact
+    };
+    let too_small = PacketBudget {
+        max_receipt_bytes: exact.max_receipt_bytes - 1,
+        ..exact
+    };
+    let decode_error = |budget| {
+        decode_document(&bytes, asset.plan.commitment(), budget)
+            .err()
+            .map(|e| e.to_string())
+    };
+    for budget in [exact, too_small] {
+        let hot_error = asset
+            .packet(budget)
+            .err()
+            .context("retired spend prepared")?;
+        if budget.max_receipt_bytes == exact.max_receipt_bytes {
+            assert_eq!(
+                hot_error.to_string(),
+                "UCA receipt balance outside declared state"
+            );
+            assert_eq!(decode_error(budget), Some(hot_error.to_string()));
+        } else {
+            assert_eq!(hot_error.to_string(), "candidate receipt exceeds budget");
+            assert_eq!(
+                decode_error(budget).as_deref(),
+                Some("candidate field length exceeds budget or empty")
+            );
+        }
+    }
     Ok(())
 }
 
 #[test]
-fn v5_asset_archive_preserves_the_original_receipt_and_nonce() -> Result<()> {
+fn v4_cold_codec_preserves_typed_receipts_and_rejects_retired_asset_projections() -> Result<()> {
+    check_archive_profile(context())
+}
+
+#[test]
+fn v5_archive_binds_receipt_and_rejects_retired_asset_nonce() -> Result<()> {
     use crate::native_pipeline::business::uca_registration;
-    let mut fixture = asset_fixture(false)?;
-    fixture.plan = BatchPlan::new(
-        BatchContext {
-            business_program: uca_registration::program_id(),
-            semantic_version: uca_registration::REGISTRATION_SEMANTIC_VERSION,
-            receipt_codec: uca_registration::receipt_codec(),
-            ..*fixture.plan.context()
-        },
-        fixture.plan.canonical_transactions_for_test(),
-        fixture.plan.declared_access().to_vec(),
-        PacketBudget::default().plan(),
-    )?;
-    let packet = fixture.packet(PacketBudget::default())?;
-    let stored = cold(&packet)?;
-    assert!(packet.matches(&stored));
-    assert_eq!(stored.spend_outputs(), fixture.outputs.as_deref());
-    let receipt = stored.receipt_view(0)?;
-    assert_eq!(
-        packet.nonce_projection().get(&receipt.signer_identity),
-        Some(&receipt.nonce_after)
-    );
-    Ok(())
+    check_archive_profile(BatchContext {
+        business_program: uca_registration::program_id(),
+        semantic_version: uca_registration::REGISTRATION_SEMANTIC_VERSION,
+        receipt_codec: uca_registration::receipt_codec(),
+        ..context()
+    })
 }
 
 #[test]
@@ -408,19 +522,47 @@ fn v4_application_keeps_no_asset_outputs_or_projections() -> Result<()> {
 fn all_document_headers_reject_false_profile_or_branch_relabels() -> Result<()> {
     for (fixture, magic) in [
         (legacy_v3_fixture()?, DOCUMENT_MAGIC),
-        (asset_fixture(true)?, UCA_DOCUMENT_MAGIC),
+        (
+            rejected_asset_fixture(BatchContext {
+                business_program: uca_program_id(),
+                receipt_codec: uca_receipt_codec(),
+                semantic_version: SEMANTIC_VERSION,
+                ..context()
+            })?,
+            UCA_DOCUMENT_MAGIC,
+        ),
         (application_fixture()?, APPLICATION_DOCUMENT_MAGIC),
-        (asset_fixture(false)?, V4_ASSET_DOCUMENT_MAGIC),
+        (rejected_asset_fixture(context())?, V4_ASSET_DOCUMENT_MAGIC),
     ] {
-        let packet = fixture.packet(PacketBudget::default())?;
-        let bytes = document(&packet)?;
+        let id = fixture.plan.commitment();
+        let bytes = if magic == APPLICATION_DOCUMENT_MAGIC {
+            let packet = fixture.packet(PacketBudget::default())?;
+            assert!(packet.matches(&cold(&packet)?));
+            document(&packet)?
+        } else {
+            let bytes = rejected_document(&fixture, magic)?;
+            let rejection = decode_document(&bytes, id, PacketBudget::default())
+                .err()
+                .context("retired archive accepted")?;
+            assert_eq!(
+                rejection.to_string(),
+                if magic == DOCUMENT_MAGIC {
+                    "candidate document/profile mismatch"
+                } else {
+                    "UCA receipt balance outside declared state"
+                }
+            );
+            bytes
+        };
         assert_eq!(&bytes[..8], magic);
-        assert!(packet.matches(&cold(&packet)?));
         for other in [
             DOCUMENT_MAGIC,
             UCA_DOCUMENT_MAGIC,
             APPLICATION_DOCUMENT_MAGIC,
             V4_ASSET_DOCUMENT_MAGIC,
+            REGISTRATION_DOCUMENT_MAGIC,
+            STAGED_CONFIDENTIAL_DOCUMENT_MAGIC,
+            STAGED_PRIVATE_PAYMENT_DOCUMENT_MAGIC,
             b"NVCAND02",
         ] {
             if other == magic {
@@ -429,8 +571,7 @@ fn all_document_headers_reject_false_profile_or_branch_relabels() -> Result<()> 
             let mut relabeled = bytes.clone();
             relabeled[..8].copy_from_slice(other);
             assert!(
-                decode_document(&relabeled, packet.candidate_id(), PacketBudget::default())
-                    .is_err(),
+                decode_document(&relabeled, id, PacketBudget::default()).is_err(),
                 "{magic:?} -> {other:?}"
             );
         }
@@ -440,7 +581,7 @@ fn all_document_headers_reject_false_profile_or_branch_relabels() -> Result<()> 
 
 #[test]
 fn v4_branch_selection_and_homogeneity_do_not_follow_relabelled_bodies() -> Result<()> {
-    let mut asset = asset_fixture(false)?;
+    let mut asset = rejected_asset_fixture(context())?;
     asset.outputs = None;
     assert!(asset.packet(PacketBudget::default()).is_err());
     let mut application = application_fixture()?;
@@ -450,7 +591,6 @@ fn v4_branch_selection_and_homogeneity_do_not_follow_relabelled_bodies() -> Resu
     }]);
     assert!(application.packet(PacketBudget::default()).is_err());
     let mut v3 = legacy_v3_fixture()?;
-    v3.rebind(context())?;
     assert!(v3.packet(PacketBudget::default()).is_err());
     v3.outputs = Some(vec![SpendOutput {
         failure: None,
@@ -459,17 +599,21 @@ fn v4_branch_selection_and_homogeneity_do_not_follow_relabelled_bodies() -> Resu
     assert!(v3.packet(PacketBudget::default()).is_err());
     for asset_branch in [false, true] {
         let mut fixture = if asset_branch {
-            asset_fixture(false)?
+            rejected_asset_fixture(context())?
         } else {
             application_fixture()?
         };
         let other = if asset_branch {
             application_fixture()?
         } else {
-            asset_fixture(false)?
+            rejected_asset_fixture(context())?
         };
         let mut raw = fixture.plan.canonical_transactions_for_test();
         raw.extend(other.plan.canonical_transactions_for_test());
+        // In the asset branch, decode the application before any retired account access.
+        if asset_branch {
+            raw.swap(0, 1);
+        }
         fixture.plan = BatchPlan::new(
             *fixture.plan.context(),
             raw,
@@ -478,46 +622,106 @@ fn v4_branch_selection_and_homogeneity_do_not_follow_relabelled_bodies() -> Resu
         )?;
         fixture.receipts.extend(other.receipts);
         if let Some(outputs) = &mut fixture.outputs {
-            outputs.push(SpendOutput {
-                failure: None,
-                remaining: 0,
-            });
+            fixture.receipts.swap(0, 1);
+            outputs.insert(
+                0,
+                SpendOutput {
+                    failure: None,
+                    remaining: 0,
+                },
+            );
         }
-        assert!(fixture.packet(PacketBudget::default()).is_err());
+        let err = fixture
+            .packet(PacketBudget::default())
+            .err()
+            .context("mixed packet accepted")?;
+        assert_eq!(
+            err.to_string(),
+            if asset_branch {
+                "invalid ML-DSA-65 asset spend encoding, key binding or bounds"
+            } else {
+                "invalid UCA application authority encoding or bounds"
+            }
+        );
     }
     Ok(())
 }
 
 #[test]
 fn v4_asset_tail_requires_exact_count_known_codes_and_bound_effects() -> Result<()> {
-    let packet = asset_fixture(false)?.packet(PacketBudget::default())?;
-    let original = document(&packet)?;
+    let fixture = rejected_asset_fixture(context())?;
+    let original = rejected_document(&fixture, V4_ASSET_DOCUMENT_MAGIC)?;
     let len = original.len();
-    for cut in [1, 32, 40] {
-        assert!(decode_document(
-            &original[..len - cut],
-            packet.candidate_id(),
-            PacketBudget::default()
+    let rejection = |bytes: &[u8]| -> Result<String> {
+        Ok(
+            decode_document(bytes, fixture.plan.commitment(), PacketBudget::default())
+                .err()
+                .context("invalid archive admitted")?
+                .to_string(),
         )
-        .is_err());
+    };
+    assert_eq!(
+        rejection(&original)?,
+        "UCA receipt balance outside declared state"
+    );
+    for cut in [1, 32, 40] {
+        assert_eq!(
+            rejection(&original[..len - cut])?,
+            if cut == 40 {
+                "candidate document truncated"
+            } else {
+                "candidate count exceeds budget or remaining content"
+            }
+        );
     }
-    for case in 0..5 {
+    for (case, expected) in [
+        "candidate UCA output count mismatch",
+        "candidate count exceeds budget or remaining content",
+        "unknown UCA authorization result",
+        "candidate document trailing bytes",
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut bytes = original.clone();
         match case {
             0 => bytes[len - 40..len - 32].copy_from_slice(&0u64.to_be_bytes()),
             1 => bytes[len - 40..len - 32].copy_from_slice(&2u64.to_be_bytes()),
             2 => bytes[len - 32..len - 16].copy_from_slice(&999u128.to_be_bytes()),
-            3 => bytes[len - 1] = 1,
             _ => bytes.push(0),
         }
-        assert!(
-            decode_document(&bytes, packet.candidate_id(), PacketBudget::default()).is_err(),
-            "tail case {case}"
-        );
+        assert_eq!(rejection(&bytes)?, expected, "tail case {case}");
     }
+    // A modified budget must also change the receipt commitment even though
+    // the archive now rejects retired accesses before it checks the digest.
+    let mut altered = original.clone();
+    altered[len - 1] = 1;
+    let parse_tail = |bytes: &[u8]| -> Result<Vec<SpendOutput>> {
+        let mut tail = Reader::new(&bytes[len - 40..]);
+        let outputs = decode_spend_outputs(&mut tail, PacketBudget::default(), 1)?;
+        tail.finish()?;
+        Ok(outputs)
+    };
+    let output = parse_tail(&original)?;
+    assert_eq!(fixture.outputs.as_deref(), Some(output.as_slice()));
+    let commitment = |effects: &[SpendOutput]| {
+        uca::receipt_hash_with_spend(
+            fixture.plan.context().receipt_codec,
+            &fixture.receipts,
+            Some(effects),
+        )
+    };
+    assert_ne!(commitment(&output), commitment(&parse_tail(&altered)?));
+    assert_eq!(
+        rejection(&altered)?,
+        "UCA receipt balance outside declared state"
+    );
     // Even deleting the entire asset tail cannot turn NUAS into NUAP.
     let mut stripped = original[..len - 40].to_vec();
     stripped[..8].copy_from_slice(APPLICATION_DOCUMENT_MAGIC);
-    assert!(decode_document(&stripped, packet.candidate_id(), PacketBudget::default()).is_err());
+    assert_eq!(
+        rejection(&stripped)?,
+        "invalid UCA application authority encoding or bounds"
+    );
     Ok(())
 }
