@@ -270,7 +270,8 @@ impl StateNodeReader for Empty {
 #[ignore = "requires explicit NOVOVM_AOEM_TEST_LIBRARY; local metadata CAS, not finality"]
 fn real_metadata_same_database_atomic_compare_replay_and_append_only_outbox() -> Result<()> {
     let directory = directory("cas")?;
-    let config = config(&directory)?;
+    let mut config = config(&directory)?;
+    config.storage.limits.max_response_bytes = config.storage.limits.max_value_bytes + 25;
     let store = CandidateStore::open(config.clone(), OpenMode::CreateNew)?;
     let update = stage_state_update(
         &Empty,
@@ -328,6 +329,7 @@ fn real_metadata_same_database_atomic_compare_replay_and_append_only_outbox() ->
     drop(store);
     let reopened = CandidateStore::open(config.clone(), OpenMode::Existing)?;
     assert_eq!(reopened.apply_metadata(&next)?, MetaOutcome::AlreadyPresent);
+    assert_eq!(reopened.apply_metadata(&first)?, MetaOutcome::Conflict);
     assert_eq!(
         reopened.read_metadata(&[state(1), outbox(1, 1)])?.values,
         vec![Some(b"state-1".to_vec()), Some(b"vote-1".to_vec())]
@@ -391,7 +393,10 @@ fn real_partial_replay_never_completes_missing_outbox_or_mutates_other_keys() ->
 #[test]
 #[ignore = "requires explicit NOVOVM_AOEM_TEST_LIBRARY; actual corruption freezes writes"]
 fn real_oversized_metadata_is_rejected_and_cannot_be_repaired_by_transition() -> Result<()> {
-    let config = config(&directory("corrupt")?)?;
+    let mut config = config(&directory("corrupt")?)?;
+    // The consensus evidence ceiling now exceeds the default provider value
+    // limit. Let this isolated database actually contain the malformed row.
+    config.storage.limits.max_value_bytes = MAX_VALUE_BYTES + 1;
     let store = CandidateStore::open(config, OpenMode::CreateNew)?;
     // Private test access injects physical corruption through the real provider;
     // no production raw-write API is introduced by metadata.
@@ -407,6 +412,26 @@ fn real_oversized_metadata_is_rejected_and_cannot_be_repaired_by_transition() ->
     assert!(store.is_write_frozen());
     let attempt = MetaTransition::new(vec![change(key, None, b"replacement")])?;
     assert!(store.apply_metadata(&attempt).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires explicit NOVOVM_AOEM_TEST_LIBRARY; preflight an over-budget readback"]
+fn real_metadata_unreadable_post_state_never_reaches_the_wal() -> Result<()> {
+    let mut config = config(&directory("readback-budget")?)?;
+    config.storage.limits.max_value_bytes = 1024;
+    config.storage.limits.max_response_bytes = 1024 + 25;
+    let store = CandidateStore::open(config.clone(), OpenMode::CreateNew)?;
+    let keys = [state(1), outbox(1, 0)];
+    let transition = MetaTransition::new(vec![
+        change(keys[0].clone(), None, &[1; 512]),
+        change(keys[1].clone(), None, &[2; 512]),
+    ])?;
+    assert!(store.apply_metadata(&transition).is_err());
+    assert!(!store.is_write_frozen());
+    drop(store);
+    let reopened = CandidateStore::open(config, OpenMode::Existing)?;
+    assert_eq!(reopened.read_metadata(&keys)?.values, [None, None]);
     Ok(())
 }
 

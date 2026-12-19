@@ -50,6 +50,29 @@ impl Default for StorageLimits {
 }
 
 impl StorageLimits {
+    /// Number of maximum-sized values per response. Request and key size
+    /// limits are checked independently on the actual keys.
+    pub fn read_capacity(&self) -> Result<usize> {
+        wire::read_capacity(*self)
+    }
+
+    /// Check a known post-write reply before admitting an atomic mutation.
+    /// Pass zero for missing entries, which still consume a wire header.
+    pub fn check_readback(&self, sizes: impl Iterator<Item = usize>) -> Result<()> {
+        self.validate()?;
+        let mut remaining = self.max_response_bytes - wire::READ_HEADER;
+        for (index, size) in sizes.enumerate() {
+            ensure!(
+                index < self.max_items && size <= self.max_value_bytes,
+                "storage readback item outside bound"
+            );
+            remaining = remaining
+                .checked_sub(wire::VALUE_HEADER + size)
+                .context("combined storage readback exceeds limit")?;
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             (1..=wire::MAX_ITEMS).contains(&self.max_items),
@@ -227,6 +250,14 @@ impl StorageSession {
             self.poisoned = true;
         }
         result
+    }
+
+    /// Read one logical request under exclusive ownership, without yielding to
+    /// a writer. Only split for the provider's worst-case response bound. No
+    /// snapshot across calls, no partial reply and no retry on native failure.
+    pub fn multi_get_bounded(&mut self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+        self.ensure_usable()?;
+        wire::bounded_read(keys, self.limits, |part| self.multi_get(part))
     }
 
     /// One whole atomic WriteBatch, never transparently split into smaller

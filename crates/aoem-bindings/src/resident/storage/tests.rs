@@ -142,6 +142,87 @@ fn storage_wire_checks_counts_bytes_and_worst_case_read_response_before_admissio
 }
 
 #[test]
+fn bounded_reads_charge_the_whole_reply_and_stop_on_failure() -> Result<()> {
+    let limits = StorageLimits {
+        max_value_bytes: 35,
+        max_response_bytes: 100,
+        max_items: 5,
+        max_key_bytes: 3,
+        max_request_bytes: 64,
+    };
+    assert_eq!(limits.read_capacity()?, 2);
+    limits.check_readback([27, 0, 0, 27, 1].into_iter())?;
+    assert!(limits.check_readback([27, 0, 0, 27, 2].into_iter()).is_err());
+    assert!(limits.check_readback([36].into_iter()).is_err());
+    assert!(limits.check_readback([0; 6].into_iter()).is_err());
+    assert_eq!(
+        StorageLimits {
+            max_response_bytes: 99,
+            ..limits
+        }
+        .read_capacity()?,
+        1
+    );
+    let keys = [
+        b"a".to_vec(),
+        b"b".to_vec(),
+        b"c".to_vec(),
+        b"a".to_vec(),
+        b"d".to_vec(),
+    ];
+    let mut calls = Vec::new();
+    let values = wire::bounded_read(&keys, limits, |part| {
+        calls.push(part.len());
+        Ok(part
+            .iter()
+            .map(|k| match k.as_slice() {
+                b"a" => Some(vec![3; 27]),
+                b"b" => Some(vec![]),
+                b"c" => None,
+                _ => Some(vec![4]),
+            })
+            .collect())
+    })?;
+    assert_eq!(calls, [2, 2, 1]);
+    assert_eq!(
+        values,
+        [
+            Some(vec![3; 27]),
+            Some(vec![]),
+            None,
+            Some(vec![3; 27]),
+            Some(vec![4])
+        ]
+    );
+    // 20 + 5*5 + 55 = 100, including the five bytes for the missing key.
+    assert!(wire::bounded_read(&keys, limits, |part| Ok(part
+        .iter()
+        .map(|k| (k == b"a").then(|| vec![0; 28]))
+        .collect()))
+    .is_err());
+    let mut attempts = 0;
+    assert!(wire::bounded_read(&keys, limits, |part| {
+        attempts += 1;
+        anyhow::ensure!(attempts < 2, "late read failed");
+        Ok(vec![None; part.len()])
+    })
+    .is_err());
+    assert_eq!(attempts, 2);
+    assert!(wire::bounded_read(&keys, limits, |_| Ok(vec![None])).is_err());
+    for bad in [
+        vec![vec![0; 3]; 5],
+        vec![vec![0]; 6],
+        vec![vec![0], vec![0], vec![]],
+    ] {
+        assert!(wire::bounded_read(&bad, limits, |_| panic!(
+            "invalid full request reached provider"
+        ))
+        .is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn response_envelope_and_acknowledgement_are_exact_not_just_zero_return_code() {
     let good = envelope(wire::WRITE_BATCH, 0, &3u32.to_le_bytes());
     assert!(wire::write_ack(
@@ -281,7 +362,26 @@ fn real_storage_atomic_batch_order_multiget_fresh_read_and_cold_reopen() -> Resu
     assert_eq!(storage.get(b"data")?, Some(b"new value".to_vec()));
     assert_eq!(storage.get(b"empty")?, None);
     drop(storage);
-    let mut reopened = StorageSession::open(&library, &database, small_config())?;
+    let mut config = small_config();
+    config.limits.max_response_bytes = config.limits.max_value_bytes + 25;
+    let mut reopened = StorageSession::open(&library, &database, config)?;
+    let keys = [
+        b"marker".to_vec(),
+        b"data".to_vec(),
+        b"empty".to_vec(),
+        b"data".to_vec(),
+    ];
+    assert!(reopened.multi_get(&keys).is_err());
+    assert!(!reopened.is_poisoned());
+    assert_eq!(
+        reopened.multi_get_bounded(&keys)?,
+        [
+            Some(b"same atomic batch".to_vec()),
+            Some(b"new value".to_vec()),
+            None,
+            Some(b"new value".to_vec())
+        ]
+    );
     assert_eq!(reopened.get(b"data")?, Some(b"new value".to_vec()));
     assert_eq!(
         reopened.get(b"marker")?,

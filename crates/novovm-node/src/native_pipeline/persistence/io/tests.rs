@@ -235,7 +235,7 @@ fn real_io_bulk_reads_keep_order_missing_values_and_reply_budget_through_shutdow
         .join("../../target/runtime-rebuild/io-tests")
         .join(format!("novovm-io-{}-{stamp}", std::process::id()));
     std::fs::create_dir_all(&directory)?;
-    let config = StoreConfig {
+    let mut config = StoreConfig {
         library: library.into(),
         database: directory.join("state.rocksdb"),
         domain: StorageDomain {
@@ -265,6 +265,9 @@ fn real_io_bulk_reads_keep_order_missing_values_and_reply_budget_through_shutdow
     store.install_unpublished_state(&update)?;
     drop(store);
 
+    // Reopen under a tighter provider budget. Only one worst-case value fits,
+    // but the complete actual response still fits the owner's reply budget.
+    config.storage.limits.max_response_bytes = config.storage.limits.max_value_bytes + 25;
     let mut hashes: Vec<_> = update.nodes().keys().copied().take(62).collect();
     assert_eq!(hashes.len(), 62);
     hashes.push(hashes[0]);

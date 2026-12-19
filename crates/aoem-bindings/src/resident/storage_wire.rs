@@ -53,34 +53,26 @@ pub(super) fn open_request(path: &str, config: &StorageConfig) -> Result<Vec<u8>
     Ok(request)
 }
 
-pub(super) fn read_request(
-    database: u64,
-    keys: &[&[u8]],
-    single: bool,
-    limits: StorageLimits,
-) -> Result<Vec<u8>> {
+// AOSR header, result count, then presence + length even for missing keys.
+pub(super) const READ_HEADER: usize = 16 + 4;
+pub(super) const VALUE_HEADER: usize = 1 + 4;
+
+pub(super) fn read_capacity(limits: StorageLimits) -> Result<usize> {
     limits.validate()?;
-    ensure!(database != 0, "storage database id is zero");
+    // validate guarantees one worst-case result fits, including its framing.
+    Ok(limits
+        .max_items
+        .min((limits.max_response_bytes - READ_HEADER) / (limits.max_value_bytes + VALUE_HEADER)))
+}
+
+fn read_size<K: AsRef<[u8]>>(keys: &[K], single: bool, limits: StorageLimits) -> Result<usize> {
     ensure!(
         !keys.is_empty() && keys.len() <= limits.max_items && (!single || keys.len() == 1),
         "storage read count invalid"
     );
-    // The native ABI lacks a per-read result cap. For a database written under
-    // the same value bound, this controls worst-case native response size even
-    // for duplicate keys. Foreign/externally corrupted values remain outside
-    // that preallocation guarantee and are rejected after the native return.
-    let max_result = limits
-        .max_value_bytes
-        .checked_add(5)
-        .and_then(|bytes| bytes.checked_mul(keys.len()))
-        .and_then(|bytes| bytes.checked_add(20))
-        .context("storage read response bound overflow")?;
-    ensure!(
-        max_result <= limits.max_response_bytes,
-        "storage read response budget exceeded"
-    );
     let mut length = 12 + 8 + 8 + if single { 0 } else { 4 };
     for key in keys {
+        let key = key.as_ref();
         ensure!(
             !key.is_empty() && key.len() <= limits.max_key_bytes,
             "storage read key outside bound"
@@ -88,6 +80,23 @@ pub(super) fn read_request(
         add_length(&mut length, 4, limits.max_request_bytes)?;
         add_length(&mut length, key.len(), limits.max_request_bytes)?;
     }
+    Ok(length)
+}
+
+pub(super) fn read_request(
+    database: u64,
+    keys: &[&[u8]],
+    single: bool,
+    limits: StorageLimits,
+) -> Result<Vec<u8>> {
+    ensure!(database != 0, "storage database id is zero");
+    // The native ABI lacks a per-read result cap. Bound even repeated keys
+    // before native admission. Foreign values are checked on return.
+    ensure!(
+        keys.len() <= read_capacity(limits)?,
+        "storage read response budget exceeded"
+    );
+    let length = read_size(keys, single, limits)?;
     let mut request = start(if single { GET } else { MULTI_GET }, length)?;
     request.extend_from_slice(&database.to_le_bytes());
     request.extend_from_slice(&0u64.to_le_bytes()); // current live database
@@ -98,6 +107,42 @@ pub(super) fn read_request(
         append_bytes(&mut request, key)?;
     }
     Ok(request)
+}
+
+/// Preflight the entire logical request before the first native call. Keep
+/// both the per-call worst case and the *combined* actual reply bounded.
+pub(super) fn bounded_read(
+    keys: &[Vec<u8>],
+    limits: StorageLimits,
+    mut read: impl FnMut(&[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>>,
+) -> Result<Vec<Option<Vec<u8>>>> {
+    let capacity = read_capacity(limits)?;
+    if keys.len() <= capacity {
+        // The single provider call already checks the complete wire.
+        return read(keys);
+    }
+    read_size(keys, false, limits)?;
+    let mut bytes = READ_HEADER + VALUE_HEADER * keys.len(); // bounded by MAX_ITEMS
+    ensure!(
+        bytes <= limits.max_response_bytes,
+        "combined storage reply exceeds limit"
+    );
+    let mut values = Vec::with_capacity(keys.len());
+    for part in keys.chunks(capacity) {
+        let chunk = read(part)?;
+        ensure!(chunk.len() == part.len(), "storage read count mismatch");
+        for value in chunk.iter().flatten() {
+            bytes = bytes
+                .checked_add(value.len())
+                .context("storage reply overflow")?;
+            ensure!(
+                bytes <= limits.max_response_bytes,
+                "combined storage reply exceeds limit"
+            );
+        }
+        values.extend(chunk);
+    }
+    Ok(values)
 }
 
 pub(super) fn write_request(

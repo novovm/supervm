@@ -238,7 +238,7 @@ pub struct CandidateStore {
     domain: StorageDomain,
     prefix: Vec<u8>,
     budget: PacketBudget,
-    storage_config: StorageConfig,
+    pub(super) storage_config: StorageConfig,
     pub(super) write_frozen: Cell<bool>,
 }
 
@@ -391,7 +391,7 @@ impl CandidateStore {
             "candidate bulk read exceeds key bound"
         );
         let keys: Vec<_> = keys.iter().map(|key| self.scoped_key(key)).collect();
-        self.storage.borrow_mut().multi_get(&keys)
+        self.storage.borrow_mut().multi_get_bounded(&keys)
     }
 
     fn check_root(&self, root: NodeHash) -> Result<()> {
@@ -511,6 +511,7 @@ impl CandidateStore {
                 "initial state value exceeds operation budget"
             );
         }
+        let read_limit = self.storage_config.limits.read_capacity()?.min(BULK_KEYS);
         let mut remaining = update.nodes().iter().peekable();
         while remaining.peek().is_some() {
             let mut chunk = Vec::new();
@@ -523,7 +524,7 @@ impl CandidateStore {
                     .checked_add(value.len())
                     .context("initial state size overflow")?;
                 if !chunk.is_empty()
-                    && (chunk.len() >= BULK_KEYS.min(self.budget.max_nodes)
+                    && (chunk.len() >= read_limit.min(self.budget.max_nodes)
                         || bytes
                             .checked_add(next)
                             .is_none_or(|n| n > self.budget.max_bytes))
@@ -680,7 +681,10 @@ impl PersistProgress {
             }
             Phase::Preflight | Phase::Readback => {
                 let readback = matches!(self.phase, Phase::Readback);
-                let end = (self.offset + BULK_KEYS).min(self.keys.len());
+                // Keep each owner turn to one content read, even on a small
+                // response budget. Phase::Write still commits all keys at once.
+                let limit = store.storage_config.limits.read_capacity()?.min(BULK_KEYS);
+                let end = (self.offset + limit).min(self.keys.len());
                 let keys = &self.keys[self.offset..end];
                 for (key, actual) in keys.iter().zip(store.read_relative(keys)?) {
                     let expected = &packet.records()[key];

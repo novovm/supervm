@@ -72,6 +72,14 @@ impl CandidateStore {
         {
             return Ok(MetaOutcome::Conflict);
         }
+        // The old values may fit a constrained reply even when the new
+        // values would not. Refuse before WAL admission in that case.
+        self.storage_config.limits.check_readback(
+            actual_guards
+                .iter()
+                .map(|value| value.as_ref().map_or(0, Vec::len))
+                .chain(transition.changes().iter().map(|change| change.value.len())),
+        )?;
         let writes: Vec<_> = transition
             .changes()
             .iter()
