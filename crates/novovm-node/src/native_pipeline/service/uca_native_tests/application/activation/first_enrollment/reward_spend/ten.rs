@@ -1,12 +1,15 @@
 use super::*;
 use crate::native_pipeline::state::tree::StateMembershipBranchV1;
+pub(super) use novovm_protocol::private_nov_k13::ten_qualification::CONTEXT;
+use novovm_protocol::private_nov_k13::ten_qualification::{
+    Authorization, FRAME, MAX_PATH_DEPTH, PROOF_BYTES,
+};
 use sha2::{Digest, Sha256};
 use std::{
     io::Write,
     process::{Command, Stdio},
     time::Instant,
 };
-pub(super) const CONTEXT: &[u8] = b"NOVOVM/NOV/B2/HALO2-K13/WALLET-UCA32-RESEARCH-TEN-V1";
 
 fn note(b: &mut Vec<u8>, n: &PrivateNovNoteWitnessV1<'_>) {
     b.extend(n.opening.owner_reference());
@@ -29,7 +32,7 @@ pub(super) fn prove(
     signature: &[u8],
 ) -> Result<Vec<u8>> {
     ensure!(
-        path.len() <= 10
+        path.len() <= MAX_PATH_DEPTH
             && w.consumed.len() == 1
             && w.produced.len() == 3
             && w.recipient_index == 0
@@ -68,7 +71,7 @@ pub(super) fn prove(
         ensure!(b.len() <= 1342, "oversized frame {}", b.len());
         let start = Instant::now();
         let proof = run("prove", &b)?;
-        ensure!(proof.len() == 29408, "proof size {}", proof.len());
+        ensure!(proof.len() == PROOF_BYTES, "proof size {}", proof.len());
         println!(
             "H3 ten cold prover_ms={} proof_bytes={} sha256={:X}",
             start.elapsed().as_millis(),
@@ -78,8 +81,12 @@ pub(super) fn prove(
         proof
     };
     // Qualification-only envelope. Never pass it as an admitted node suite.
-    use novovm_protocol::uca_spend::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
-    let authorization = [b"NVK13A10".as_slice(), key, signature, &proof].concat();
+    let authorization = Authorization {
+        public_key: key.try_into()?,
+        signature: signature.try_into()?,
+        proof: proof.as_slice().try_into()?,
+    }
+    .encode();
     ensure!(
         private_nov_k13::Authorization::decode(&authorization).is_err(),
         "profile collision"
@@ -92,16 +99,11 @@ pub(super) fn prove(
     }
     .encode(limit)?;
     let decoded = PrivateNovTransactionV1::decode(&bytes, limit)?;
-    let payload = decoded
-        .proof
-        .strip_prefix(b"NVK13A10")
-        .context("ten envelope")?;
-    let (pk, rest) = payload
-        .split_at_checked(MLDSA65_PUBLIC_KEY_BYTES)
-        .context("missing key")?;
-    let (sig, body) = rest
-        .split_at_checked(MLDSA65_SIGNATURE_BYTES)
-        .context("missing signature")?;
+    let Authorization {
+        public_key: pk,
+        signature: sig,
+        proof: body,
+    } = Authorization::decode(decoded.proof)?;
     let fee_hash = fee.digest(
         decoded.public.chain_id,
         &decoded.public.genesis,
@@ -126,6 +128,10 @@ pub(super) fn prove(
         Sha256::digest(&bytes)
     );
     let result = run("verify", body)?;
+    ensure!(
+        result.starts_with(b"verified_us="),
+        "no ten-slot verification result"
+    );
     println!("H3 ten public {}", std::str::from_utf8(&result)?);
     Ok(bytes)
 }
@@ -135,7 +141,7 @@ fn header(
     public: &PrivateNovPublicInputsV1,
     fee: &PrivateNovFeePolicyV1,
 ) -> Result<Vec<u8>> {
-    let mut h = b"AONK1310".to_vec();
+    let mut h = FRAME.to_vec();
     h.extend(1u64.to_le_bytes());
     h.extend(statement);
     h.extend(private_nov_k13::public_bytes(public)?);
@@ -181,18 +187,11 @@ pub(super) fn verify_packet(
     fee: &PrivateNovFeePolicyV1,
     crypto: &MldsaRuntime,
 ) -> Result<()> {
-    use novovm_protocol::uca_spend::{MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES};
-    let payload = tx
-        .proof
-        .strip_prefix(b"NVK13A10")
-        .context("wrong ten-slot suite")?;
-    let (pk, rest) = payload
-        .split_at_checked(MLDSA65_PUBLIC_KEY_BYTES)
-        .context("short key")?;
-    let (sig, proof) = rest
-        .split_at_checked(MLDSA65_SIGNATURE_BYTES)
-        .context("short signature")?;
-    ensure!(proof.len() == 29408, "wrong ten-slot proof size");
+    let Authorization {
+        public_key: pk,
+        signature: sig,
+        proof,
+    } = Authorization::decode(tx.proof)?;
     let p = &tx.public;
     let fee_hash = fee.digest(p.chain_id, &p.genesis, &p.effect_contract)?;
     let statement = private_nov_k13::statement(p, &fee_hash, pk)?;

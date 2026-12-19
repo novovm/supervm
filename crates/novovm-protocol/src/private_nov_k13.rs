@@ -3,6 +3,9 @@ use crate::{
     private_nov::PrivateNovPublicInputsV1,
     uca_spend::{spend_key_ref_v1, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES},
 };
+#[cfg(feature = "k13-uca32")]
+pub mod ten_qualification;
+
 pub const UCA32: bool = cfg!(feature = "k13-uca32");
 pub const RECIPIENT_BYTES: usize = if UCA32 { 32 } else { 20 };
 pub const SIX_RESEARCH: bool = cfg!(feature = "k13-uca32-six-research");

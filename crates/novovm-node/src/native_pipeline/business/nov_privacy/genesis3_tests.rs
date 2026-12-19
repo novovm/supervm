@@ -705,6 +705,8 @@ fn signed_pair(prove_pair: bool, whole_nov: bool) -> Result<()> {
             prior_count: 0,
             treasury: owners[1],
         };
+        #[cfg(feature = "genesis-pair-qualification")]
+        let mut ctx = ctx;
         let user_authority = ExpectedNovRecipientAuthority {
             chain_id: chain,
             genesis: &pin,
