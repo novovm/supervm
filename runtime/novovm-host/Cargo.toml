@@ -20,4 +20,4 @@ postcard.workspace = true
 
 [dev-dependencies]
 rcgen = "=0.12.1"
-serde_json = "=1.0.149"
+serde_json = "=1.0.157"
