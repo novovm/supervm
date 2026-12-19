@@ -22,6 +22,8 @@ use novovm_relay::transport_identity::{
 };
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, io::Write};
+mod acode_pairing_client;
+pub use acode_pairing_client::run_installed_acode_pairing;
 pub(crate) mod chain_sync;
 mod genesis_profile;
 mod locator_publisher;

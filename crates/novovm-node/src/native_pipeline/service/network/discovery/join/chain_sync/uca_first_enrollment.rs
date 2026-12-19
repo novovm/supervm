@@ -24,7 +24,7 @@ use novovm_protocol::{
         SignedEconomicEnrollmentV1, FOUNDER_RECEIVING_POSITION,
         FOUNDER_UCA_ORIGIN,
     },
-    native_query::{AccountId, ApplicationGrantStateV1, IdentityStatusV1, UcaIdentityIdV1},
+    native_query::{AccountId, ApplicationGrantStateV1, ApplicationGrantViewV1, IdentityStatusV1, UcaIdentityIdV1},
     uca_application::{ApplicationGrantActionV1, ApplicationGrantIntentV1, ApplicationGrantSelectorV1, APPLICATION_GRANT_NO_EXPIRY},
     uca_enrollment::SignedUcaFirstEnrollmentV1,
     uca_number::{ProofPositionV2, UcaOriginV1},
@@ -303,7 +303,17 @@ impl InstalledUcaAuthority {
     /// Resolve only identity positions and authenticate the supplied transport
     /// key with the installed profile's certified directory domain.
     pub fn permits_uca_peer(&mut self, number: &str, device_public_key: &[u8]) -> Result<bool> {
-        self.permits_uca_directory_device(
+        Ok(self.authorized_uca_peer(number, device_public_key)?.is_some())
+    }
+
+    /// Return the verified mapping and grant only when this key has active authority
+    /// at the same certified root. Possession still requires a signed session.
+    pub fn authorized_uca_peer(
+        &mut self,
+        number: &str,
+        device_public_key: &[u8],
+    ) -> Result<Option<(ResolvedUcaAddressV2, ApplicationGrantViewV1)>> {
+        self.authorized_uca_directory_device(
             (self.domain.0, self.domain.1, self.protocol),
             if self.uses_uca_proof_positions() {
                 number.parse()?
@@ -322,6 +332,17 @@ impl InstalledUcaAuthority {
         position: ProofPositionV2,
         device_public_key: &[u8],
     ) -> Result<bool> {
+        Ok(self
+            .authorized_uca_directory_device(pins, position, device_public_key)?
+            .is_some())
+    }
+
+    fn authorized_uca_directory_device(
+        &mut self,
+        pins: (u64, [u8; 32], [u8; 32]),
+        position: ProofPositionV2,
+        device_public_key: &[u8],
+    ) -> Result<Option<(ResolvedUcaAddressV2, ApplicationGrantViewV1)>> {
         let (chain, genesis) = self.domain;
         ensure!(pins == (chain, genesis, self.protocol), "UCA directory and certified state domains differ");
         ensure!(device_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES, "invalid locator device key");
@@ -330,11 +351,15 @@ impl InstalledUcaAuthority {
         Self::check_directory_position(position, head.point.height)?;
         let address = self.read_uca_position(&head, &nodes, position)?;
         let selector = ApplicationGrantSelectorV1::novonet_self_device(
-            chain, genesis, address.identity, device_public_key,
+            chain, genesis, address.identity.clone(), device_public_key,
         );
-        let Ok(grant) = self.read_current_device_grant(selector.clone()) else { return Ok(false) };
-        Ok(grant.height == address.certified_height && grant.state_root == address.state_root
+        let Ok(grant) = self.read_current_device_grant(selector.clone()) else {
+            return Ok(None);
+        };
+        Ok((grant.height == address.certified_height
+            && grant.state_root == address.state_root
             && grant.permits_device_at_observed_height(&selector, grant.revision))
+            .then_some((address, grant)))
     }
 
     pub(crate) fn resolve_uca_identity(&self, identity: &UcaIdentityIdV1) -> Result<ResolvedUcaAddressV2> {

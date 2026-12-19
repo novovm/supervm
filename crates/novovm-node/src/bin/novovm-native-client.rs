@@ -9,6 +9,8 @@ fn main() -> Result<()> {
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         println!("{USAGE}\n       novovm-native-client <installed-discovery-profile.json> verify-installed-registration <profile-sha256> <height> <signed.nuir>");
         println!("       novovm-native-client <installed-discovery-profile.json> submit-installed-application | installed-application-status <profile-sha256> <signed.nuap>");
+        #[cfg(feature = "iroh-transport")]
+        println!("       novovm-native-client <installed-discovery-profile.json> acode-pair <profile-sha256> (one JSON line on stdin)");
         println!("       novovm-native-client <installed-discovery-profile.json> persistent-uca-device-grants <profile-sha256>");
         println!("       novovm-native-client <installed-discovery-profile.json> check-uca-network-device <profile-sha256> <uca-identity> <raw-transport-public-key>");
         println!("       novovm-native-client <installed-discovery-profile.json> check-uca-peer <profile-sha256> <uca-number> <raw-transport-public-key>");
@@ -30,6 +32,14 @@ fn main() -> Result<()> {
         );
     }
     let config = Path::new(&args[0]);
+    #[cfg(feature = "iroh-transport")]
+    if action == "acode-pair" {
+        ensure!(args.len() == 3, "expected the installed profile digest only");
+        return novovm_node::native_pipeline::service::network::run_installed_acode_pairing(
+            config,
+            args[2].to_str().context("profile SHA-256")?,
+        );
+    }
     if action == "persistent-uca-device-grants" {
         ensure!(args.len() == 3, "installed profile SHA-256 required");
         #[cfg(feature = "iroh-transport")]
@@ -460,11 +470,17 @@ fn main() -> Result<()> {
                 config,
                 args[2].to_str().context("profile SHA-256")?,
             )?;
-            ensure!(authority.permits_uca_peer(number, &key)?, "UCA peer device not authorized");
+            let (address, grant) = authority
+                .authorized_uca_peer(number, &key)?
+                .context("UCA peer device not authorized")?;
             serde_json::json!({
                 "uca_number": number,
                 "authorized": true,
                 "device_sha256": format!("{:x}", Sha256::digest(&key)),
+                "identity": address.identity.as_str(),
+                "height": address.certified_height,
+                "state_root": novovm_node::native_pipeline::service::rpc::hex(&address.state_root),
+                "issuer_key_ref": novovm_node::native_pipeline::service::rpc::hex(&grant.issuer_key_ref),
             })
         }
         #[cfg(not(feature = "iroh-transport"))]
