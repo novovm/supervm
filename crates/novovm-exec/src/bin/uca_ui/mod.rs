@@ -294,14 +294,14 @@ enum Step<'a> {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
-    Cancel,
+    Header,
     Regenerate,
     Continue,
 }
 impl Action {
     fn bounds(self) -> [i32; 4] {
         match self {
-            Self::Cancel => [592, 12, 628, 48],
+            Self::Header => [592, 12, 628, 48],
             Self::Regenerate => [24, 402, 226, 444],
             Self::Continue => [288, 402, 624, 444],
         }
@@ -309,7 +309,7 @@ impl Action {
     fn hit(point: isize) -> Option<Self> {
         let x = point as i16 as i32;
         let y = (point >> 16) as i16 as i32;
-        [Self::Cancel, Self::Regenerate, Self::Continue]
+        [Self::Header, Self::Regenerate, Self::Continue]
             .into_iter()
             .find(|a| {
                 let [l, t, r, b] = a.bounds();
@@ -387,11 +387,17 @@ impl Step<'_> {
         }
     }
     fn hit(&self, point: isize) -> Option<Action> {
-        if Action::hit(point) == Some(Action::Cancel) {
-            return Some(Action::Cancel);
+        if matches!(self, Self::Check(..)) {
+            let x = point as i16;
+            let y = (point >> 16) as i16;
+            if (16..52).contains(&x) && (12..48).contains(&y) {
+                return Some(Action::Header);
+            }
+        } else if Action::hit(point) == Some(Action::Header) {
+            return Some(Action::Header);
         }
         Action::hit(point.wrapping_add((self.footer_shift() as isize) << 16)).filter(|a| {
-            *a != Action::Cancel && (*a != Action::Regenerate || matches!(self, Self::Show(_)))
+            *a != Action::Header && (*a != Action::Regenerate || matches!(self, Self::Show(_)))
         })
     }
 
@@ -475,7 +481,17 @@ impl Step<'_> {
                     "Recover identity",
                 ),
             };
-            draw(24, 16, win.heading, ink, title);
+            draw(
+                if matches!(self, Self::Check(..)) {
+                    64
+                } else {
+                    24
+                },
+                16,
+                win.heading,
+                ink,
+                title,
+            );
             draw(24, 54, win.font, muted, detail);
 
             for i in 0..24 {
@@ -532,12 +548,16 @@ impl Step<'_> {
                 },
                 hint,
             );
-            for action in [Action::Cancel, Action::Regenerate, Action::Continue] {
+            for action in [Action::Header, Action::Regenerate, Action::Continue] {
                 if action == Action::Regenerate && !matches!(self, Self::Show(_)) {
                     continue;
                 }
-                let mut bounds = action.bounds();
-                if action != Action::Cancel {
+                let mut bounds = if action == Action::Header && matches!(self, Self::Check(..)) {
+                    [16, 12, 52, 48]
+                } else {
+                    action.bounds()
+                };
+                if action != Action::Header {
                     bounds[1] -= self.footer_shift();
                     bounds[3] -= self.footer_shift();
                 }
@@ -547,7 +567,15 @@ impl Step<'_> {
                 }
                 let down = buttons.pressed == Some(action);
                 let (bg, fg, text) = match action {
-                    Action::Cancel => (if down { pressed } else { surface }, muted, "×"),
+                    Action::Header => (
+                        if down { pressed } else { surface },
+                        ink,
+                        if matches!(self, Self::Check(..)) {
+                            "←"
+                        } else {
+                            "×"
+                        },
+                    ),
                     Action::Regenerate => (
                         if down { pressed } else { secondary },
                         ink,
@@ -651,7 +679,11 @@ fn run(mut step: Step<'_>) -> Result<Option<Zeroizing<String>>> {
                                 continue;
                             }
                             Some(Action::Continue) if buttons.replacing => return Ok(None),
-                            Some(Action::Cancel) => bail!("recovery cancelled"),
+                            Some(Action::Header) => {
+                                m.id = 0x0102;
+                                m.w = 27;
+                                m.l = 0;
+                            }
                             Some(Action::Continue) => {
                                 m.id = 0x0102;
                                 m.w = 13;
@@ -665,7 +697,7 @@ fn run(mut step: Step<'_>) -> Result<Option<Zeroizing<String>>> {
                             let n = step.field_count();
                             let pos = match buttons.focus {
                                 Some(Action::Continue) => n,
-                                Some(Action::Cancel) => n + 1,
+                                Some(Action::Header) => n + 1,
                                 _ => fields.active,
                             };
                             let next = if GetKeyState(16) < 0 {
@@ -675,7 +707,7 @@ fn run(mut step: Step<'_>) -> Result<Option<Zeroizing<String>>> {
                             };
                             buttons.focus = match next {
                                 i if i == n => Some(Action::Continue),
-                                i if i == n + 1 => Some(Action::Cancel),
+                                i if i == n + 1 => Some(Action::Header),
                                 i => {
                                     fields.active = i;
                                     None
@@ -685,8 +717,8 @@ fn run(mut step: Step<'_>) -> Result<Option<Zeroizing<String>>> {
                             continue;
                         }
                         buttons.focus = Some(match buttons.focus {
-                            Some(Action::Continue) => Action::Cancel,
-                            Some(Action::Cancel) if matches!(step, Step::Show(_)) => {
+                            Some(Action::Continue) => Action::Header,
+                            Some(Action::Header) if matches!(step, Step::Show(_)) => {
                                 Action::Regenerate
                             }
                             _ => Action::Continue,
@@ -703,15 +735,15 @@ fn run(mut step: Step<'_>) -> Result<Option<Zeroizing<String>>> {
                     0x0102
                         if m.w == 13
                             && buttons.replacing
-                            && buttons.focus != Some(Action::Cancel) =>
+                            && buttons.focus != Some(Action::Header) =>
                     {
                         if buttons.focus == Some(Action::Continue) {
                             return Ok(None);
                         }
                         continue;
                     }
-                    0x0102 if m.w == 13 && buttons.focus == Some(Action::Cancel) => {
-                        bail!("recovery cancelled")
+                    0x0102 if m.w == 13 && buttons.focus == Some(Action::Header) => {
+                        m.w = 27;
                     }
                     _ => {}
                 }
@@ -726,7 +758,21 @@ fn run(mut step: Step<'_>) -> Result<Option<Zeroizing<String>>> {
                 0x0102 if m.hwnd == win.h && painted => {
                     let c = m.w;
                     match c {
-                        27 => bail!("recovery cancelled"),
+                        27 if m.l & (1 << 30) != 0 => continue,
+                        27 => {
+                            let Step::Check(words, _) = step else {
+                                bail!("recovery cancelled")
+                            };
+                            step = Step::Show(words);
+                            fields = Fields::new();
+                            buttons = Buttons::default();
+                            error = false;
+                            painted = false;
+                            ensure!(
+                                SetWindowPos(win.h, null_mut(), 0, 0, 648, 468, 0x0006) != 0,
+                                "recovery resize failed"
+                            );
+                        }
                         13 if m.l & (1 << 30) == 0 => match step {
                             Step::Show(words) => {
                                 let mut bytes = [0u8; 4];
@@ -869,13 +915,14 @@ mod tests {
         let check = Step::Check(&[], [0; 4]);
         assert_eq!(check.hit((200 << 16) | 440), Some(Action::Continue));
         assert_eq!(check.hit((200 << 16) | 60), None);
-        assert_eq!(check.hit((30 << 16) | 610), Some(Action::Cancel));
-        assert_eq!(Step::Show(&[]).hit((30 << 16) | 610), Some(Action::Cancel));
+        assert_eq!(check.hit((30 << 16) | 610), None);
+        assert_eq!(check.hit((30 << 16) | 34), Some(Action::Header));
+        assert_eq!(Step::Show(&[]).hit((30 << 16) | 610), Some(Action::Header));
         assert_eq!(check.hit((415 << 16) | 440), None);
     }
     #[test]
     fn release_requires_matching_press_inside_button() {
-        for action in [Action::Cancel, Action::Continue] {
+        for action in [Action::Header, Action::Continue] {
             let [x, y, r, b] = action.bounds();
             let point = |x: i32, y: i32| Action::hit(((y << 16) | x) as isize);
             assert_eq!(point(x, y), Some(action));
