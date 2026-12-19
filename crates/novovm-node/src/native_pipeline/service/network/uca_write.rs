@@ -306,10 +306,14 @@ async fn exchange_wire(
     mode: u8,
     kind: u8,
 ) -> Result<Vec<u8>> {
-    tokio::time::timeout(SERVICE_DEADLINE, async {
+    let mut stage = "route";
+    let result = tokio::time::timeout(SERVICE_DEADLINE, async {
         let target = IrohServiceEndpointV1::from_record(record)?.address;
+        stage = "dial";
         let mut stream: CarrierStreamV1<'_> = scope.connect(&target).await?.into();
+        stage = "service entry";
         stream.write_frame(ENTRY).await?;
+        stage = "peer authentication";
         let mut channel = authenticate_structured_bound_session_observed(
             &mut stream,
             identity,
@@ -319,7 +323,9 @@ async fn exchange_wire(
             &mut |_, _| Ok(()),
         )
         .await?;
+        stage = "chain selection";
         select_chain_service(&mut stream, &mut channel, SELECTOR, pins, true).await?;
+        stage = "request upload";
         let mut header = vec![mode, kind];
         header.extend(u32::try_from(raw.len())?.to_be_bytes());
         send_frame(&mut stream, &mut channel, 1, 0, header).await?;
@@ -333,7 +339,18 @@ async fn exchange_wire(
             )
             .await?;
         }
-        receive_frame(&mut stream, &mut channel, 2, 0).await
+        stage = "response read";
+        let response = receive_frame(&mut stream, &mut channel, 2, 0).await?;
+        if mode == PAIRING_MODE_V1 {
+            // Both peers must finish this request/response lane. Dropping the
+            // client stream after reading leaves the server waiting for EOF.
+            stage = "pairing response close";
+            stream.finish().await?;
+        }
+        Ok::<_, anyhow::Error>(response)
     })
-    .await?
+    .await;
+    result
+        .with_context(|| format!("UCA carrier timeout during {stage}"))?
+        .with_context(|| format!("UCA carrier failed during {stage}"))
 }
