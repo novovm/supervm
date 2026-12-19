@@ -1,8 +1,9 @@
-//! Opt-in, bounded local evidence. No payloads, addresses, identity keys, log
-//! writer, task, timer or changes to transport acceptance/retry decisions.
+//! Opt-in, bounded local evidence. No payloads, addresses, identity keys, IO
+//! on the polling path or changes to transport acceptance/retry decisions.
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, sync::Mutex, time::Instant};
+pub(crate) mod ack_trace;
 mod relay;
 pub use relay::{NativeRelayEvidenceV1, NativeRelayRouteEvidenceV1};
 #[cfg(windows)]

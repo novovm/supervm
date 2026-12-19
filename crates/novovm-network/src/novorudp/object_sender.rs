@@ -93,6 +93,7 @@ pub struct NativeObjectSender {
     flight: Option<InitialFlight>,
     diagnostic_progress: Option<diagnostics::NativeSendProgressV1>,
     traffic: Option<diagnostics::NativeObjectTraffic>,
+    pub(super) ack_trace: Option<(usize, Arc<diagnostics::ack_trace::Trace>)>,
 }
 
 // Use the receiver's existing ACK window to clock initial UDP fragments.
@@ -185,6 +186,7 @@ impl NativeObjectSender {
             flight: None,
             diagnostic_progress: None,
             traffic: diagnostics::io_cost_enabled().then(diagnostics::NativeObjectTraffic::default),
+            ack_trace: None,
         })
     }
     pub(crate) fn acknowledged_best_v1(&self) -> u64 {
@@ -375,6 +377,15 @@ impl NativeObjectSender {
             .is_some_and(|(old, new)| old.start == new.start && new.start < self.repair_floor);
         let decision =
             sender_repair_decision_from_ack(&mut self.state, &ack, &self.config, &self.pacing);
+        if let Some((peer, trace)) = &self.ack_trace {
+            trace.received_ack(
+                *peer,
+                frame,
+                &ack,
+                self.initial,
+                matches!(decision, NovoRudpSenderRepairDecision::StaleAck { .. }),
+            );
+        }
         if !matches!(decision, NovoRudpSenderRepairDecision::StaleAck { .. }) {
             self.awaiting_resume_snapshot = false;
             self.probe_restored_object = false;
@@ -787,6 +798,9 @@ impl NativeObjectSender {
                 };
                 counter.record(wire_bytes);
                 diagnostics::frame_traffic(event, &pending.frame, wire_bytes);
+                if let Some((peer, trace)) = &self.ack_trace {
+                    trace.fragment(*peer, &pending.frame, event, wire_bytes);
+                }
             }
             self.repair_turn = matches!(pending.cursor, PendingCursor::Initial { .. });
             if let Some(progress) = &mut self.diagnostic_progress {

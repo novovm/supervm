@@ -139,6 +139,7 @@ impl NativeSendCancellation {
     }
 }
 struct PendingFeedback {
+    trace_window: Option<super::diagnostics::ack_trace::Window>,
     original_deadline: Option<Instant>,
     frame: NovoRudpTransportFrameV0,
     dirty: bool,
@@ -275,6 +276,7 @@ pub struct NativeObjectLink {
     retained_sessions: BTreeMap<usize, [u8; 16]>,
     session_validity: BTreeMap<usize, ([u8; 16], NativeSessionValidity)>,
     diagnostics: Option<Arc<NativeTransferDiagnosticsV1>>,
+    ack_trace: Option<Arc<super::diagnostics::ack_trace::Trace>>,
 }
 impl NativeObjectLink {
     pub fn new(
@@ -336,8 +338,9 @@ impl NativeObjectLink {
                 },
             );
         }
-        let streams = lanes.keys().copied().collect();
+        let streams = lanes.keys().copied().collect::<Vec<_>>();
         Ok(Self {
+            ack_trace: super::diagnostics::ack_trace::Trace::open(&streams),
             return_updates: None,
             endpoint,
             lanes,
@@ -918,6 +921,7 @@ impl NativeObjectLink {
             now,
             self.policy.ttl.min(deadline.duration_since(now)),
         )?;
+        sender.ack_trace = self.ack_trace.as_ref().map(|t| (peer, Arc::clone(t)));
         if !self.endpoint.peer_uses_reliable_carrier(peer)
             && body.frame_count() as u64 > OBJECT_WINDOW
         {
@@ -1245,11 +1249,17 @@ impl NativeObjectLink {
                 }
             } else {
                 let mut custody_error = None;
+                let record = |event| {
+                    super::diagnostics::frame_traffic(event, frame, received.wire_bytes);
+                    if let Some(trace) = &self.ack_trace {
+                        trace.fragment(received.peer(), frame, event, received.wire_bytes);
+                    }
+                };
                 let admission = lane.receiver.accept_received_observed(
                     &received,
                     now,
                     |observation| {
-                        use super::diagnostics::{frame_traffic, Traffic};
+                        use super::diagnostics::Traffic;
                         use super::fragments::FragmentObservation;
                         let event = match observation {
                             FragmentObservation::Accepted { .. } => Traffic::FragmentAccepted,
@@ -1260,7 +1270,7 @@ impl NativeObjectLink {
                                 Traffic::FragmentHistory
                             }
                         };
-                        frame_traffic(event, frame, received.wire_bytes);
+                        record(event);
                         if let Some(d) = self
                             .diagnostics
                             .as_ref()
@@ -1306,11 +1316,7 @@ impl NativeObjectLink {
                 match admission {
                     Ok(FragmentAdmission::Backpressure) => {
                         report.backpressured += 1;
-                        super::diagnostics::frame_traffic(
-                            super::diagnostics::Traffic::FragmentBackpressure,
-                            frame,
-                            received.wire_bytes,
-                        );
+                        record(super::diagnostics::Traffic::FragmentBackpressure);
                     }
                     Ok(admission) => {
                         if admission == FragmentAdmission::Accepted {
@@ -1332,11 +1338,7 @@ impl NativeObjectLink {
                         }
                     }
                     Err(_) => {
-                        super::diagnostics::frame_traffic(
-                            super::diagnostics::Traffic::FragmentRejected,
-                            frame,
-                            received.wire_bytes,
-                        );
+                        record(super::diagnostics::Traffic::FragmentRejected);
                         report.rejected += 1;
                         report
                             .rejection_reasons
@@ -1607,6 +1609,7 @@ impl NativeObjectLink {
                             None
                         },
                         frame: encode_object_ack(id, stream, &ack)?,
+                        trace_window: self.ack_trace.as_ref().map(|_| (&ack).into()),
                         dirty: false,
                         evidence: self
                             .diagnostics
@@ -1656,6 +1659,9 @@ impl NativeObjectLink {
                         .pending_feedback
                         .remove(&key)
                         .expect("completed native ACK");
+                    if let (Some(trace), Some(window)) = (&self.ack_trace, pending.trace_window) {
+                        trace.sent_ack(peer, &pending.frame, window);
+                    }
                     if let (Some(d), Some((epoch, missing, first_missing))) =
                         (&self.diagnostics, pending.evidence)
                     {
