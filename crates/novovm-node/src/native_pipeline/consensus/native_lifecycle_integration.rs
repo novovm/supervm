@@ -210,14 +210,9 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
         drivers,
         ..
     } = fixture;
-    let mut nodes = Vec::new();
-    for (i, (driver, channel)) in drivers
-        .into_iter()
-        .zip(std::mem::take(&mut mesh.channels))
-        .enumerate()
-    {
+    let lifecycle = |pipeline: &CandidatePipeline, driver, channel| {
         let bodies = CandidateBodies::new(
-            &services.0[i],
+            pipeline,
             initial_context,
             policy(),
             limits,
@@ -227,7 +222,7 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
                 inflight: 2,
             },
         )?;
-        nodes.push(NativeLifecycle::new(
+        NativeLifecycle::new(
             driver,
             bodies,
             channel,
@@ -238,7 +233,15 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
             },
             policy(),
             limits,
-        )?);
+        )
+    };
+    let mut nodes = Vec::new();
+    for (i, (driver, channel)) in drivers
+        .into_iter()
+        .zip(std::mem::take(&mut mesh.channels))
+        .enumerate()
+    {
+        nodes.push(lifecycle(&services.0[i], driver, channel)?);
     }
     use novovm_protocol::native_query::{ProposalJournalAction, ProposalStep};
     let start = Instant::now();
@@ -512,20 +515,54 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
     );
     drop(nodes);
     services.shutdown()?;
-    for (i, path) in paths.iter().enumerate() {
-        let p = CandidatePipeline::start(config(path)?, OpenMode::Existing)?;
-        services.0.push(p);
-        let p = services.0.last().unwrap();
+    use crate::native_pipeline::service::{
+        resident_idle_fixture,
+        rpc::{hex, StartupProjection},
+    };
+    let cold = Mesh::with_codec(
+        &keys,
+        MessageDomain {
+            chain_id: genesis.chain_id,
+            genesis: genesis.genesis_config_commitment,
+            protocol: genesis.protocol_commitment,
+            validators: set.clone(),
+        },
+        limits,
+    )?;
+    assert_eq!(cold.channels.len(), paths.len());
+    for (i, channel) in cold.channels.into_iter().enumerate() {
+        let path = &paths[i];
+        let mut p = CandidatePipeline::start(config(path)?, OpenMode::Existing)?;
+        // Same empty handoff as resident reopen. Only ChainRecovery can fill it.
+        p.startup_projection = Some(Box::new(std::sync::Mutex::new(StartupProjection::new(
+            None,
+        ))));
         let journal = open_journal(
-            ValidatorJournal::open(p, genesis, anchor, set.clone(), keys[i].clone())?,
-            p,
+            ValidatorJournal::open(&p, genesis, anchor, set.clone(), keys[i].clone())?,
+            &p,
         )?;
         ensure!(journal.head() == Some(head), "cold published head differs");
+        let driver = super::progress(journal, &p, set.clone())?;
+        let mut rpc = resident_idle_fixture::lifecycle(
+            lifecycle(&p, driver, channel)?,
+            p,
+            initial_context,
+            set.clone(),
+            component_transport_key(i),
+            path.clone(),
+        )?;
+        // Before any lifecycle poll, the hash-only index must already cover
+        // every recovered grant. Independently read and verify each block below.
+        let status = rpc.status();
+        assert_eq!(status["rpc_indexed_height"], head.height);
+        assert_eq!(status["archive_projection_blocks"], head.height);
+        assert_eq!(status["warm_projection_blocks"], 0);
+        assert!(status["projection_error"].is_null());
         for height in 1..=3 {
             let mut read = ArchiveRead::new(height, head, genesis, set.clone())?;
             let deadline = Instant::now() + DEADLINE;
             let archived = loop {
-                if let Some(block) = read.poll(p)? {
+                if let Some(block) = read.poll(&rpc.node.pipeline)? {
                     break block.context("missing archived grant batch")?;
                 }
                 ensure!(Instant::now() < deadline, "archive deadline");
@@ -554,8 +591,27 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
                         && !receipt.revoked,
                     "cold grant receipt mismatch"
                 );
+                let hash = hex(&receipt.command_id);
+                let answer = rpc.handle(serde_json::json!({
+                    "jsonrpc":"2.0", "id":1, "method":"nov_getTransactionStatus", "params":[hash]
+                }));
+                let point = archived.point();
+                assert_eq!(
+                    answer["result"],
+                    serde_json::json!({
+                        "tx_hash":hash, "state":"finalized_application",
+                        "finalized":true, "executed":true, "proof_verified":false,
+                        "finality_kind":"BFT_durable", "grant_id":hex(&receipt.grant_id),
+                        "previous_revision":receipt.previous_revision, "revision":receipt.revision,
+                        "revoked":receipt.revoked, "block_height":height,
+                        "not_before_height":receipt.not_before_height,
+                        "expires_at_height":receipt.expires_at_height,
+                        "state_root":hex(&point.state_root), "block_hash":hex(&point.block_hash)
+                    })
+                );
             }
         }
+        rpc.node.shutdown()?;
     }
-    services.shutdown()
+    Ok(())
 }
