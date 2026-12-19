@@ -362,6 +362,10 @@ pub enum RegistrationStatusV1 {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep the public finalized receipt inline without allocating on decode"
+)]
 pub enum ApplicationCommandStatusV1 {
     NotRecent,
     Received,
@@ -373,6 +377,9 @@ pub enum ApplicationCommandStatusV1 {
         state_root: Hash,
     },
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ApplicationCommandStatusV1>() <= 208);
 
 /// Metadata at one published root. Possession, head trust and project/tool
 /// permissions must be established independently by the application owner.
@@ -725,10 +732,17 @@ pub struct Response {
     pub answer: Answer,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep the public request and response constructors allocation-free"
+)]
 pub enum Frame {
     Request(Request),
     Response(Response),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Frame>() <= 512);
 
 #[derive(Serialize, Deserialize)]
 struct CompactResponse {

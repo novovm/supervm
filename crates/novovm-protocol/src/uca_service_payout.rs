@@ -131,7 +131,7 @@ mod tests {
             |index| UcaReceivingNumberV1::new(owner, UcaOriginV1 { height: 10, index }).unwrap();
         let first = ServicePayoutBindingV1::assign(None, 0, number(1), AccountId::Bytes32([1; 32]))
             .unwrap();
-        let task_account = first.account().clone();
+        let task_account = *first.account();
         let second =
             ServicePayoutBindingV1::assign(Some(&first), 1, number(2), AccountId::Bytes32([2; 32]))
                 .unwrap();

@@ -265,7 +265,9 @@ mod tests {
             let mut row = leaves.clone();
             for level in 0..layout.depth {
                 row = row
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|p| layout.join(level, p[0], p[1]))
                     .collect();
             }

@@ -93,7 +93,7 @@ impl FromStr for UcaReceivingNumberV2 {
     type Err = InvalidUcaReceivingNumber;
     fn from_str(number: &str) -> Result<Self, Self::Err> {
         if !(12..=68).contains(&number.len())
-            || number.len() % 2 != 0
+            || !number.len().is_multiple_of(2)
             || !number.bytes().all(|byte| byte.is_ascii_digit())
         {
             return Err(InvalidUcaReceivingNumber);
