@@ -22,6 +22,15 @@ impl NativeObjectReceiver {
         self.objects.feedback_deadline(peer, id)
     }
 
+    pub(crate) fn pending_receive_progress(
+        &self,
+        peer: &str,
+        now: Instant,
+        matches: impl Fn(&[u8]) -> bool,
+    ) -> Option<([u8; 32], usize)> {
+        self.objects.pending_receive_progress(peer, now, matches)
+    }
+
     pub(crate) fn feedback_objects(&self, peer: &str) -> impl Iterator<Item = [u8; 32]> + '_ {
         self.objects.feedback_objects(peer)
     }

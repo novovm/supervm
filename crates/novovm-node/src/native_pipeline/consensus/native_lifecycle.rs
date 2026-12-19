@@ -129,8 +129,10 @@ pub struct NativeLifecycle {
     proposal_dispatch: Option<ProposalDispatchEvidence>,
     successor_outbox: Option<(Hash, Fanout)>,
     successor_announced: Option<Hash>,
-    requested:
-        BTreeMap<(Hash, Hash), Option<crate::native_pipeline::execution::plan::BatchContext>>,
+    requested: BTreeMap<
+        (Hash, Hash),
+        body_pull::Request<crate::native_pipeline::execution::plan::BatchContext>,
+    >,
     height: u64,
     round: u64,
     archives: Vec<recovery::ArchivePeer>,
@@ -934,7 +936,10 @@ impl NativeLifecycle {
             self.round = self.progress.round();
             self.round_recovery_votes = [None, None];
             self.requested.retain(|_, claim| {
-                height_changed && claim.is_some_and(|context| context.height >= self.height)
+                height_changed
+                    && claim
+                        .claim()
+                        .is_some_and(|context| context.height >= self.height)
             });
             // Genuine local advance postpones archive discovery. Do not read
             // old candidates on every healthy fast-path height just because
@@ -1084,7 +1089,7 @@ impl NativeLifecycle {
                                 received.message.as_ref()
                             {
                                 self.requested.iter().find_map(|((source, id), claim)| {
-                                    (*source == self.peers[peer] && *claim == Some(*context))
+                                    (*source == self.peers[peer] && claim.claim() == Some(*context))
                                         .then_some(*id)
                                 })
                             } else {
@@ -1248,13 +1253,15 @@ impl NativeLifecycle {
             missing.retain(|entry| seen.insert(*entry));
         }
         self.requested
-            .retain(|key, claim| claim.is_some() || missing.contains(key));
+            .retain(|key, claim| claim.claim().is_some() || missing.contains(key));
         if !missing.is_empty() {
             let shared = self.application_hints_enabled();
-            let pulls = body_pull::schedule(&missing, &self.requested, shared, repair_due);
-            if repair_due {
-                self.requested.retain(|_, claim| claim.is_some());
-            }
+            let parent = self.progress.context();
+            let pulls =
+                body_pull::schedule(&missing, &mut self.requested, shared, repair_due, |owner| {
+                    let peer = self.peers.iter().position(|p| *p == owner)?;
+                    self.channel.recovery_progress(peer, now, &parent)
+                });
             for (id, sources) in pulls {
                 if sources
                     .iter()
@@ -1278,11 +1285,13 @@ impl NativeLifecycle {
                     {
                         // Already owned by this exact transport queue. Keep
                         // the repair cursor without accounting a new send.
-                        self.requested.insert((source, id), None);
+                        self.requested
+                            .insert((source, id), body_pull::Request::Ordinary(None));
                         break;
                     }
                     if self.enqueue(peer, request.clone()) {
-                        self.requested.insert((source, id), None);
+                        self.requested
+                            .insert((source, id), body_pull::Request::Ordinary(None));
                         self.requested_bodies += 1;
                         break;
                     }

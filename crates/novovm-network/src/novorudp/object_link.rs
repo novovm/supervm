@@ -784,6 +784,22 @@ impl NativeObjectLink {
             .insert((peer, stream, role), session);
         Ok(session)
     }
+    /// Scheduling hint only. The first chunk has not passed full object verification.
+    /// Neither the prefix nor this progress count establishes delivery or authority.
+    pub fn pending_receive_progress(
+        &self,
+        peer: usize,
+        stream: u64,
+        now: Instant,
+        matches: impl Fn(&[u8]) -> bool,
+    ) -> Option<([u8; 32], usize)> {
+        self.lanes.get(&stream)?.receiver.pending_receive_progress(
+            self.peer_id(peer).ok()?,
+            now,
+            matches,
+        )
+    }
+
     pub fn pending_messages(&self, stream: u64) -> Result<usize> {
         Ok(self
             .lanes

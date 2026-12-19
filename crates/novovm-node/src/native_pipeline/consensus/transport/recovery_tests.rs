@@ -61,6 +61,24 @@ fn recovery_reply_namespace_preserves_canonical_payload_lane_and_body_identity()
         assert_eq!(&recovery[PREFIX_BYTES..], &original[PREFIX_BYTES..]);
         assert_eq!(message_lane(&original)?, lane);
         assert_eq!(message_lane(&recovery)?, lane);
+        if let Message::Body { context: c, .. } = &message {
+            let mut parent = wire::Context {
+                chain_id: c.chain_id,
+                genesis_config_commitment: c.genesis_config_commitment,
+                protocol_commitment: c.protocol_commitment,
+                epoch: 1,
+                validator_set_hash: [1; 32],
+                height: c.height,
+                parent_block_hash: c.parent_block_hash,
+                parent_decision_hash: [2; 32],
+            };
+            let prefix = &recovery[..PREFIX_BYTES + CONTEXT_BYTES];
+            assert!(recovery_body_prefix(prefix, &parent));
+            assert!(!recovery_body_prefix(&prefix[..prefix.len() - 1], &parent));
+            assert!(!recovery_body_prefix(&original, &parent));
+            parent.parent_block_hash[0] ^= 1;
+            assert!(!recovery_body_prefix(prefix, &parent));
+        }
         let decoded = decode(&recovery, limits)?;
         assert_eq!(decoded, message);
         assert_eq!(encode(&decoded, limits)?, original);

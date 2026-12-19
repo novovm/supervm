@@ -61,6 +61,69 @@ const DOMAIN: Hash = [0x31; 32];
 const PEERS: [&str; 3] = ["validator-a", "validator-b", "validator-c"];
 
 #[test]
+fn pending_progress_is_peer_scoped_and_excludes_expired_or_completed_objects() -> Result<()> {
+    let now = Instant::now();
+    let mut rx = receiver().with_completion_history();
+    let body = message(2 * CHUNK_BYTES + 1, 41);
+    let prefix = |data: &[u8]| data.starts_with(&[41, 42]);
+    let peer = PEERS[0];
+    rx.push(peer, &body.frame(1)?, now)?;
+    assert_eq!(rx.pending_receive_progress(peer, now, |_| true), None);
+    rx.push(peer, &body.frame(0)?, now)?;
+    assert_eq!(
+        rx.pending_receive_progress(peer, now, prefix),
+        Some((body.id(), 2))
+    );
+    assert_eq!(rx.pending_receive_progress(PEERS[1], now, prefix), None);
+    assert_eq!(
+        rx.pending_receive_progress(peer, now, |b| b.starts_with(&[42])),
+        None
+    );
+    assert_eq!(
+        rx.push(peer, &body.frame(0)?, now)?,
+        FragmentAdmission::Duplicate
+    );
+    assert_eq!(
+        rx.pending_receive_progress(peer, now, prefix),
+        Some((body.id(), 2))
+    );
+    assert_eq!(
+        rx.pending_receive_progress(peer, now + limits().ttl, prefix),
+        None
+    );
+    assert!(rx.poll_complete(now, 1)?.is_none());
+    assert_eq!(
+        rx.pending_receive_progress(peer, now, prefix),
+        Some((body.id(), 3))
+    );
+    rx.push(peer, &body.frame(2)?, now)?;
+    assert_eq!(
+        rx.pending_receive_progress(peer, now, prefix),
+        Some((body.id(), 4))
+    );
+    assert_eq!(rx.poll_complete(now, 2)?.unwrap().id, body.id());
+    assert_eq!(rx.pending_receive_progress(peer, now, prefix), None);
+    Ok(())
+}
+
+#[test]
+fn pending_progress_selects_most_advanced_matching_object() -> Result<()> {
+    let now = Instant::now();
+    let mut rx = receiver();
+    let peer = PEERS[0];
+    let a = message(CHUNK_BYTES + 1, 5);
+    let b = message(CHUNK_BYTES + 2, 5);
+    rx.push(peer, &a.frame(0)?, now)?;
+    rx.push(peer, &b.frame(0)?, now)?;
+    rx.push(peer, &b.frame(1)?, now)?;
+    assert_eq!(
+        rx.pending_receive_progress(peer, now, |bytes| bytes.starts_with(&[5])),
+        Some((b.id(), 2))
+    );
+    Ok(())
+}
+
+#[test]
 fn expiry_skips_repeated_polls_until_the_first_exact_deadline() -> Result<()> {
     let now = Instant::now();
     let ttl = limits().ttl;

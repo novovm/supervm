@@ -404,6 +404,26 @@ pub(crate) fn encode_recovery_reply(message: &Message, limits: DecodeLimits) -> 
     Ok(bytes)
 }
 
+/// An incomplete reply can only inform source rotation. The full object,
+/// exact body ID and signed evidence are still checked after reassembly.
+pub(super) fn recovery_body_prefix(bytes: &[u8], parent: &wire::Context) -> bool {
+    if bytes.get(10) != Some(&17) || !matches!(message_lane(bytes), Ok(1)) {
+        return false;
+    }
+    read_context(&mut Reader {
+        bytes,
+        offset: PREFIX_BYTES,
+    })
+    .is_ok_and(|c| {
+        c.chain_id == parent.chain_id
+            && c.genesis_config_commitment == parent.genesis_config_commitment
+            && c.protocol_commitment == parent.protocol_commitment
+            && c.parent_block_hash == parent.parent_block_hash
+            && c.parent_height.checked_add(1) == Some(parent.height)
+            && c.height == parent.height
+    })
+}
+
 /// Allocation-free lane classification for the ingress owner's reservation.
 /// This checks only the wire prefix; it grants no decode or signing authority.
 #[cfg(test)]

@@ -199,6 +199,27 @@ pub struct Reassembler {
 }
 
 impl Reassembler {
+    pub(crate) fn pending_receive_progress(
+        &self,
+        peer: &str,
+        now: Instant,
+        matches: impl Fn(&[u8]) -> bool,
+    ) -> Option<([u8; 32], usize)> {
+        self.entries
+            .iter()
+            .filter(|((source, _), entry)| {
+                source == peer
+                    && now.saturating_duration_since(entry.created) < self.limits.ttl
+                    && entry
+                        .chunks
+                        .first()
+                        .and_then(Option::as_deref)
+                        .is_some_and(&matches)
+            })
+            .map(|((_, id), entry)| (*id, entry.received + entry.next_hash))
+            .max_by_key(|(_, progress)| *progress)
+    }
+
     pub(crate) fn feedback_objects(&self, peer: &str) -> impl Iterator<Item = Hash> + '_ {
         let start = (peer.to_owned(), [0; 32]);
         let end = (peer.to_owned(), [u8::MAX; 32]);

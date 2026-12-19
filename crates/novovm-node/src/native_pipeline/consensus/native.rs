@@ -531,6 +531,24 @@ impl NativeChannel {
     pub fn session_id(&self, peer: usize) -> Option<[u8; 16]> {
         self.link.session_id(peer)
     }
+    pub(super) fn recovery_progress(
+        &self,
+        peer: usize,
+        now: Instant,
+        parent: &super::wire::Context,
+    ) -> Option<([u8; 32], usize)> {
+        self.session_id(peer)?;
+        let matches = |bytes: &[u8]| transport::recovery_body_prefix(bytes, parent);
+        match &self.link {
+            ChannelLink::Original(link) => {
+                link.pending_receive_progress(peer, STREAMS[1], now, matches)
+            }
+            #[cfg(test)]
+            ChannelLink::Objects(link) => {
+                link.pending_receive_progress(peer, STREAMS[1], now, matches)
+            }
+        }
+    }
     #[cfg(feature = "iroh-transport")]
     pub fn peer_uses_bound_carrier(&self, peer: usize) -> Result<bool> {
         Ok(matches!(

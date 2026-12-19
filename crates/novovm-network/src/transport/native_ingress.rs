@@ -173,6 +173,19 @@ impl AuthenticatedUdpIngressV1 {
     pub fn peer_last_authenticated(&self, peer: usize) -> Option<Instant> {
         self.link.peer_last_authenticated(peer)
     }
+    /// Scheduling hint only. The first chunk has not passed full object verification.
+    /// Neither the prefix nor this progress count establishes delivery or authority.
+    pub fn pending_receive_progress(
+        &self,
+        peer: usize,
+        stream: u64,
+        now: Instant,
+        matches: impl Fn(&[u8]) -> bool,
+    ) -> Option<([u8; 32], usize)> {
+        self.link
+            .pending_receive_progress(peer, stream, now, matches)
+    }
+
     pub fn peer_id(&self, peer: usize) -> Result<&str> {
         self.link.peer_id(peer)
     }

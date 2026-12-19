@@ -88,7 +88,10 @@ impl NativeLifecycle {
             return Ok(None);
         }
         if self.requested.iter().any(|((_, id), claim)| {
-            claim.is_some_and(|claim| claim.height == context.height) && *id != *body_id
+            claim
+                .claim()
+                .is_some_and(|claim| claim.height == context.height)
+                && *id != *body_id
         }) {
             self.rejections
                 .record(&mut self.rejected_messages, |r| &mut r.reference_conflict);
@@ -161,7 +164,8 @@ impl NativeLifecycle {
             .prepare(&Message::RequestBody { body_id: *body_id })?
             .retain_body_request_until(context.height);
         if self.enqueue(peer, request) {
-            self.requested.insert((source, *body_id), Some(*context));
+            self.requested
+                .insert((source, *body_id), body_pull::Request::Successor(*context));
             self.body_reference_full_requests += 1;
             self.requested_bodies += 1;
         } else {
