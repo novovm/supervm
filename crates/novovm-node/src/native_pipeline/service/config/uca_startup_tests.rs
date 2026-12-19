@@ -21,13 +21,21 @@ pub(super) fn local_bootstrap(root: &std::path::Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(not(feature = "genesis-pair-qualification"))]
+#[test]
+#[ignore = "requires trusted NOVOVM_AOEM_TEST_LIBRARY; verifies rejection before opening storage"]
+fn actual_uca_startup_rejects_manifest_only_before_database_open() -> Result<()> {
+    actual_uca_startup_with_custody(false)
+}
+
+#[cfg(feature = "genesis-pair-qualification")]
 #[test]
 #[ignore = "requires trusted NOVOVM_AOEM_TEST_LIBRARY; actual fresh original service and reopen, not asset activation"]
 fn actual_uca_startup_three_pins_reopen_and_legacy_asset_rejection() -> Result<()> {
     actual_uca_startup_with_custody(false)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "genesis-pair-qualification"))]
 #[test]
 #[ignore = "requires trusted NOVOVM_AOEM_TEST_LIBRARY; real Windows DPAPI purpose custody through original fresh/reopen service, not deployment"]
 fn actual_uca_startup_protected_windows_keys_and_cold_reopen() -> Result<()> {
@@ -359,6 +367,25 @@ fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
             );
         }
         assert!(!path.exists(), "rejected initializer opened a DB: {case}");
+    }
+    // Valid purpose approvals cannot substitute for a private allocation proof.
+    // Both modes must reach precisely this gate before storage or transport.
+    if !cfg!(feature = "genesis-pair-qualification") {
+        for mode in [StartMode::CreateNew, StartMode::Existing] {
+            let error = ResidentNode::start(config.clone(), mode)
+                .err()
+                .context("manifest-only startup unexpectedly succeeded")?;
+            assert_eq!(
+                error.root_cause().to_string(),
+                "direct NOV genesis retired; manifest approval cannot issue notes",
+                "unexpected startup failure: {error:#}"
+            );
+            assert!(!config.database.exists(), "rejection touched storage");
+        }
+        for (path, original) in original_key_files {
+            assert_eq!(std::fs::read(path)?, original, "rejection changed custody");
+        }
+        return Ok(());
     }
     let database = config.database.clone();
     let log_generations = || -> Result<usize> {
