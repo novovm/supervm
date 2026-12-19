@@ -18,6 +18,9 @@ use zeroize::Zeroizing;
 pub use crate::PrivateNovPaymentApproval;
 pub use novovm_wallet_cold::ApprovedPayment;
 
+pub use novovm_node::native_pipeline::consensus::statement::{
+    ParentPoint as ReviewedParent, VerifiedReceiptFinality,
+};
 pub use novovm_node::native_pipeline::service::client::{
     NativeApplicationClient, PreparedApplicationInput, PreparedQuery,
 };
@@ -26,6 +29,40 @@ pub use novovm_node::native_pipeline::service::network::{
     InstalledNovRecipientState,
 };
 pub use novovm_protocol::native_query::{Answer, AssetState, Balance, ReceiptState, Response};
+
+/// Either outcome is final for this exact transaction. Neither proves the
+/// completeness of an account's encrypted income or grants spend authority.
+#[must_use]
+pub enum FinalizedExecution {
+    Succeeded(VerifiedReceiptFinality),
+    Failed(VerifiedReceiptFinality),
+}
+
+/// Recheck an archived proof after restart without resubmitting, asking for a
+/// key, or trusting a peer's JSON result. Use only for a supported receipt
+/// codec with an exact-parent intent. Load the profile pin, transaction hash
+/// (never the transport object ID) and parent from protected local review.
+/// An error leaves the outcome unknown and must not trigger a new signature.
+pub fn recover_reviewed_execution(
+    profile: &std::path::Path,
+    profile_sha256: &str,
+    transaction: [u8; 32],
+    reviewed: &ReviewedParent,
+    proof: &[u8],
+) -> Result<FinalizedExecution> {
+    let verified = novovm_node::native_pipeline::service::network::verify_installed_receipt_at_parent(
+        profile,
+        profile_sha256,
+        transaction,
+        reviewed,
+        proof,
+    )?;
+    Ok(if verified.receipt().success {
+        FinalizedExecution::Succeeded(verified)
+    } else {
+        FinalizedExecution::Failed(verified)
+    })
+}
 
 // The Wallet SDK must not expose direct balance reads or a cleartext
 // submission fallback. Keep the historical 20-byte account ABI separate.

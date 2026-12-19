@@ -1,4 +1,5 @@
 use super::*;
+use crate::native_pipeline::consensus::statement::VerifiedReceiptFinality;
 use novovm_protocol::native_query::{QueryError, ReceiptState};
 
 #[derive(Clone)]
@@ -140,6 +141,13 @@ impl PreparedReceipt {
         bytes: &[u8],
         verifier: Arc<FinalityVerifier>,
     ) -> Result<serde_json::Value> {
+        let parent = self.offline_parent()?;
+        let (_, report) = self.verify_proof(bytes, parent, verifier)?;
+        checkpoint_validity(self.search.minimum, wall_ms()?)?;
+        Ok(report)
+    }
+
+    fn offline_parent(&self) -> Result<ParentPoint> {
         let parent = self.receipt_parent.unwrap_or(self.prefix);
         ensure!(
             parent.height == self.height - 1,
@@ -149,9 +157,28 @@ impl PreparedReceipt {
             self.prefix.height >= self.end || self.end == self.height,
             "offline receipt verification requires certified local headers through the installed checkpoint"
         );
-        let (_, report) = self.verify_proof(bytes, parent, verifier)?;
+        Ok(parent)
+    }
+
+    fn reviewed_parent(&self, reviewed: &ParentPoint) -> Result<ParentPoint> {
+        let parent = self.offline_parent()?;
+        ensure!(
+            &parent == reviewed,
+            "receipt parent differs from reviewed state"
+        );
+        Ok(parent)
+    }
+
+    pub(in super::super) fn verify_reviewed(
+        &self,
+        bytes: &[u8],
+        verifier: Arc<FinalityVerifier>,
+        reviewed: &ParentPoint,
+    ) -> Result<VerifiedReceiptFinality> {
+        let parent = self.reviewed_parent(reviewed)?;
+        let (_, verified) = self.verify_pinned(bytes, parent, verifier)?;
         checkpoint_validity(self.search.minimum, wall_ms()?)?;
-        Ok(report)
+        Ok(verified)
     }
 
     fn verify_proof(
@@ -160,9 +187,25 @@ impl PreparedReceipt {
         parent: ParentPoint,
         verifier: Arc<FinalityVerifier>,
     ) -> Result<(ParentPoint, serde_json::Value)> {
+        let (target, verified) = self.verify_pinned(bytes, parent, verifier)?;
+        let mut report = target.report(&verified, bytes.len())?;
+        report["verified_parent_height"] = parent.height.into();
+        report["verified_parent_state_root"] =
+            super::super::super::super::super::rpc::hex(&parent.state_root).into();
+        report["proof_sha256"] = fingerprint(bytes).into();
+        Ok((*verified.block(), report))
+    }
+
+    fn verify_pinned(
+        &self,
+        bytes: &[u8],
+        parent: ParentPoint,
+        verifier: Arc<FinalityVerifier>,
+    ) -> Result<(ProofTarget, VerifiedReceiptFinality)> {
         let search = &self.search;
         let target = ProofTarget::with_verifier(verifier.clone(), parent, search.transaction)?;
-        let (point, mut report) = target.verify_point(bytes)?;
+        let verified = target.verify_finality(bytes)?;
+        let point = *verified.block();
         if let Some(expected) = self.cached_receipt {
             ensure!(
                 expected == point,
@@ -179,11 +222,7 @@ impl PreparedReceipt {
         if let Some(checkpoint) = search.minimum {
             checkpoint.check(point)?;
         }
-        report["verified_parent_height"] = parent.height.into();
-        report["verified_parent_state_root"] =
-            super::super::super::super::super::rpc::hex(&parent.state_root).into();
-        report["proof_sha256"] = fingerprint(bytes).into();
-        Ok((point, report))
+        Ok((target, verified))
     }
 
     async fn extend(
@@ -412,6 +451,67 @@ impl ReceiptSearch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallet_recovery_requires_the_whole_reviewed_parent_and_certified_suffix() {
+        let anchor = ParentPoint {
+            height: 7,
+            block_hash: [1; 32],
+            state_root: [2; 32],
+            receipt_batch_commitment: [3; 32],
+            state_version: 10,
+            decision_hash: [4; 32],
+        };
+        let mut prepared = PreparedReceipt {
+            search: ReceiptSearch {
+                anchor,
+                minimum: None,
+                root: PathBuf::new(),
+                transaction: [5; 32],
+            },
+            height: 8,
+            end: 8,
+            prefix: anchor,
+            receipt_parent: None,
+            cached_receipt: None,
+        };
+        assert_eq!(prepared.reviewed_parent(&anchor).unwrap(), anchor);
+        for other in [
+            ParentPoint {
+                height: 6,
+                ..anchor
+            },
+            ParentPoint {
+                block_hash: [9; 32],
+                ..anchor
+            },
+            ParentPoint {
+                state_root: [9; 32],
+                ..anchor
+            },
+            ParentPoint {
+                receipt_batch_commitment: [9; 32],
+                ..anchor
+            },
+            ParentPoint {
+                state_version: 11,
+                ..anchor
+            },
+            ParentPoint {
+                decision_hash: [9; 32],
+                ..anchor
+            },
+        ] {
+            assert!(prepared.reviewed_parent(&other).is_err());
+        }
+        prepared.end = 9;
+        assert!(prepared.reviewed_parent(&anchor).is_err());
+        prepared.prefix.height = 9;
+        assert!(prepared.reviewed_parent(&prepared.prefix).is_err());
+        prepared.receipt_parent = Some(anchor);
+        assert_eq!(prepared.reviewed_parent(&anchor).unwrap(), anchor);
+    }
+
     #[test]
     fn historical_receipt_bounds_count_only_missing_non_target_headers() {
         let mut search = ReceiptSearch {

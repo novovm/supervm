@@ -38,3 +38,14 @@ Windows novovm-wallet --lib，native-client,k13-uca32。使用 NOV_K13_EVIDENCE=
 view_existing_inventory 只能触发 partial。仅凭本地无记录无法调用 confirmedEmpty。完整覆盖证据尚未接通时保持同步提示。支付必须独立验权，不读取展示金额作为付款依据。
 
 2026-12-16 PKL110 Android Runtime 运行 AssetDisplayTest 通过。D8 包 SHA256 CBD3E1B5A257ADD0716030B4479E0DD66F6746DCB880E639D603322505703BD6。仅覆盖显示逻辑。尚无 NOVOCHAT UI、受保护查看槽、支付批准、撤销及换机联合回执。
+
+## 重启后核对已提交交易
+
+Rust 宿主启用 `native-client` 后可调用 `native::recover_reviewed_execution`。仅适用于节点 `ReceiptFinalityProof` 已支持的回执编码和明确要求紧接所审父块的交易。该入口不接受 PSR 实验声明，也不新增签名、发包或扣款权限。
+
+1. 宿主从本机受保护的审核及提交记录加载原配置的路径与 SHA-256、原交易哈希和完整的 `ReviewedParent`。交易哈希取自该交易回执协议。不得使用网络对象 ID、远端返回的哈希或重启后的最新头替代。缺少原记录时保持待核实。
+2. 只把回执证明字节作为不可信输入。使用本机已安装的认证头缓存。在后台工作线程调用，避免阻塞界面。无需解锁支付密钥。
+3. `Ok(FinalizedExecution::Succeeded(verified))` 表示该交易已终局且执行成功。用 `verified.block()` 取得区块和状态根。个人收入是否完整仍须独立核验。
+4. `Ok(FinalizedExecution::Failed(_))` 表示执行失败已终局，不得显示到账。`Err(_)` 表示未取得可验证结论。补齐本地认证头或重新获取原证明后可再次核验。两者均不得自动重新签名、重发付款或将余额置零。
+
+这是 Windows 原生 Rust 接口的集成边界。Android AAR、NOVOCHAT 界面、设备受保护签名和真实支付到账须分别验收。

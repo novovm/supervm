@@ -388,6 +388,48 @@ pub fn export_discovered_receipt_proof(
     )
 }
 
+fn installed_receipt_verifier(
+    path: &Path,
+    profile_sha256: &str,
+    transaction: [u8; 32],
+) -> Result<(chain_sync::ReceiptSearch, Arc<FinalityVerifier>)> {
+    ensure!(transaction != [0; 32], "missing transaction pin");
+    let (profile, domain, anchor) = installed_chain_profile(path, Some(profile_sha256))?;
+    let data = installed_state_base()?;
+    let search = chain_sync::ReceiptSearch::open(&data, &profile, anchor, transaction)?;
+    let library = profile_base(path)?.join(&profile.library);
+    let verifier = Arc::new(FinalityVerifier::new(
+        &domain,
+        load_transport_verifier(&library, &profile.library_sha256)?,
+    ));
+    Ok((search, verifier))
+}
+
+/// For a transaction requiring the exact parent reviewed by its owner. All
+/// pins must come from local review, never the peer's receipt. Verification
+/// includes failed executions. Check receipt().success before showing success.
+pub fn verify_installed_receipt_at_parent(
+    path: &Path,
+    profile_sha256: &str,
+    transaction: [u8; 32],
+    reviewed: &ParentPoint,
+    bytes: &[u8],
+) -> Result<crate::native_pipeline::consensus::statement::VerifiedReceiptFinality> {
+    use novovm_protocol::native_query::MAX_ARCHIVE_PROOF_BYTES;
+    ensure!(
+        (1..=MAX_ARCHIVE_PROOF_BYTES).contains(&bytes.len()),
+        "receipt proof byte limit"
+    );
+    let height = reviewed
+        .height
+        .checked_add(1)
+        .context("receipt height exhausted")?;
+    let (search, verifier) = installed_receipt_verifier(path, profile_sha256, transaction)?;
+    search
+        .prepare(height, &verifier)?
+        .verify_reviewed(bytes, verifier, reviewed)
+}
+
 pub fn verify_installed_receipt_proof(
     path: &Path,
     profile_sha256: &str,
@@ -398,15 +440,8 @@ pub fn verify_installed_receipt_proof(
     use novovm_protocol::native_query::MAX_ARCHIVE_PROOF_BYTES;
     use std::io::Read;
 
-    let transaction = transaction_hash(hash)?;
-    let (profile, domain, anchor) = installed_chain_profile(path, Some(profile_sha256))?;
-    let data = installed_state_base()?;
-    let search = chain_sync::ReceiptSearch::open(&data, &profile, anchor, transaction)?;
-    let library = profile_base(path)?.join(&profile.library);
-    let verifier = Arc::new(FinalityVerifier::new(
-        &domain,
-        load_transport_verifier(&library, &profile.library_sha256)?,
-    ));
+    let (search, verifier) =
+        installed_receipt_verifier(path, profile_sha256, transaction_hash(hash)?)?;
     ensure!(
         fs::metadata(proof)?.is_file(),
         "receipt proof must be a regular file"

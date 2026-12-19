@@ -1,6 +1,6 @@
 use super::*;
 use crate::native_pipeline::consensus::{
-    statement::{finalized_header, ParentPoint, ReceiptFinalityProof},
+    statement::{finalized_header, ParentPoint, ReceiptFinalityProof, VerifiedReceiptFinality},
     wire::Context as ConsensusContext,
 };
 use novovm_consensus::round_bft::crypto::{ConsensusVerifier, MLDSA65_CONTEXT};
@@ -124,18 +124,25 @@ impl ProofTarget {
     }
 
     pub(crate) fn verify(&self, bytes: &[u8]) -> Result<Value> {
-        Ok(self.verify_point(bytes)?.1)
+        self.report(&self.verify_finality(bytes)?, bytes.len())
     }
 
-    pub(crate) fn verify_point(&self, bytes: &[u8]) -> Result<(ParentPoint, Value)> {
-        use crate::native_pipeline::service::rpc::hex;
+    pub(crate) fn verify_finality(&self, bytes: &[u8]) -> Result<VerifiedReceiptFinality> {
         let proof = ReceiptFinalityProof::decode(bytes)?;
-        let verified = proof.verify(
+        proof.verify(
             &self.verifier.set,
             self.context,
             &self.parent,
             self.transaction,
-        )?;
+        )
+    }
+
+    pub(crate) fn report(
+        &self,
+        verified: &VerifiedReceiptFinality,
+        proof_len: usize,
+    ) -> Result<Value> {
+        use crate::native_pipeline::service::rpc::hex;
         let receipt = verified.receipt();
         let block = verified.block();
         let decision = verified.decision();
@@ -152,26 +159,23 @@ impl ProofTarget {
                 Ok(json!({"validator_id": hex(&vote.validator_id), "weight": member.weight()}))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok((
-            *block,
-            json!({
-                "independently_verified_finality": true,
-                "tx_hash": hex(&receipt.tx_hash),
-                "success": receipt.success,
-                "nonce_after": receipt.nonce_after,
-                "charged_fee": receipt.charged_fee,
-                "height": block.height,
-                "block_hash": hex(&block.block_hash),
-                "state_root": hex(&block.state_root),
-                "proof_bytes": bytes.len(),
-                "precommit_certificate": {
-                    "round": decision.proposal().round,
-                    "signed_weight": decision.signed_weight(),
-                    "quorum_weight": self.verifier.set.quorum_weight(),
-                    "signers": signers,
-                },
-            }),
-        ))
+        Ok(json!({
+            "independently_verified_finality": true,
+            "tx_hash": hex(&receipt.tx_hash),
+            "success": receipt.success,
+            "nonce_after": receipt.nonce_after,
+            "charged_fee": receipt.charged_fee,
+            "height": block.height,
+            "block_hash": hex(&block.block_hash),
+            "state_root": hex(&block.state_root),
+            "proof_bytes": proof_len,
+            "precommit_certificate": {
+                "round": decision.proposal().round,
+                "signed_weight": decision.signed_weight(),
+                "quorum_weight": self.verifier.set.quorum_weight(),
+                "signers": signers,
+            },
+        }))
     }
 }
 

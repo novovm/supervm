@@ -2559,6 +2559,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aoem-bindings",
+ "bip39",
+ "getrandom 0.2.17",
  "novovm-adapter-api",
  "novovm-protocol",
  "serde",
