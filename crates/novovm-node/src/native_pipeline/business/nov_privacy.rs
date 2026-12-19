@@ -3,8 +3,8 @@
 //! supplies the fees authorized by its active business policy.
 
 use crate::native_pipeline::execution::plan::{
-    executed_statement_commitment, ordered_receipt_commitment, BatchContext, BatchPlan,
-    BoundBatchCapture, OwnedBatchInput, PlanBudget, UnpublishedBatchEffects,
+    encode_ordered_receipts, executed_statement_bytes, BatchContext, BatchPlan, BoundBatchCapture,
+    OwnedBatchInput, PlanBudget, UnpublishedBatchEffects,
 };
 use crate::native_pipeline::state::{
     frontier::{BulkCapture, CaptureBudget, CaptureStep, DeclaredAccess, StateReadSeed},
@@ -528,7 +528,11 @@ impl CapturedSpends {
 
     /// `expected_fees` must be evaluated by the active host policy, in plan order.
     /// This is a proof and parent-state check. It does not stage or publish effects.
-    pub fn verify(self, runtime: &AoemExecFacade, expected_fees: &[u64]) -> Result<VerifiedSpends> {
+    pub fn verify<'r>(
+        self,
+        runtime: &'r AoemExecFacade,
+        expected_fees: &[u64],
+    ) -> Result<VerifiedSpends<'r>> {
         let plan = self.input.plan();
         ensure!(
             expected_fees.len() == plan.transaction_count(),
@@ -554,6 +558,7 @@ impl CapturedSpends {
         let verified = runtime.verify_classic_privacy(&requests)?;
         self.check_verified_spend_layout(&verified)?;
         Ok(VerifiedSpends {
+            runtime,
             captured: self,
             verified,
             expected_fees: expected_fees.to_vec(),
@@ -586,6 +591,7 @@ impl CapturedSpends {
 
     fn stage_verified_records<'a>(
         self,
+        runtime: Option<&AoemExecFacade>,
         verified: impl Iterator<Item = (NodeHash, &'a [NodeHash], &'a [PublicOutput])>,
     ) -> Result<StagedLedgerEffects> {
         let mut next = self.first_output;
@@ -619,18 +625,30 @@ impl CapturedSpends {
             key: next_output_key(&self.domain),
             value: next.to_be_bytes().to_vec(),
         });
-        let effects = self.input.stage(&changes)?;
+        let effects = self.input.stage_with(&changes, runtime)?;
         let encoded: Vec<_> = receipts
             .iter()
             .map(|receipt| receipt.encode().to_vec())
             .collect();
-        let receipt_batch_commitment =
-            ordered_receipt_commitment(effects.context().receipt_codec, &encoded);
-        let statement_commitment = executed_statement_commitment(
+        let mut wire = Vec::new();
+        encode_ordered_receipts(effects.context().receipt_codec, &encoded, |part| {
+            wire.extend_from_slice(part)
+        });
+        let hash = |bytes: &[u8]| -> Result<NodeHash> {
+            #[cfg(test)]
+            if runtime.is_none() {
+                return Ok(Sha256::digest(bytes).into());
+            }
+            runtime
+                .context("missing NOV verification runtime")?
+                .sha256_v1(bytes)
+        };
+        let receipt_batch_commitment = hash(&wire)?;
+        let statement_commitment = hash(&executed_statement_bytes(
             effects.plan_commitment(),
             effects.update().root(),
             receipt_batch_commitment,
-        );
+        ))?;
         Ok(StagedLedgerEffects {
             effects,
             receipts,
@@ -647,13 +665,15 @@ struct StagedLedgerEffects {
     statement_commitment: NodeHash,
 }
 
-pub struct VerifiedSpends {
+pub struct VerifiedSpends<'r> {
+    // Stage the state tree on the same AOEM instance that verified these spends.
+    runtime: &'r AoemExecFacade,
     captured: CapturedSpends,
     verified: Vec<VerifiedTransaction>,
     expected_fees: Vec<u64>,
 }
 
-impl VerifiedSpends {
+impl VerifiedSpends<'_> {
     pub fn plan(&self) -> &BatchPlan {
         self.captured.input.plan()
     }
@@ -666,6 +686,7 @@ impl VerifiedSpends {
     /// The original-chain owner still must account for the bound fees and obtain finality.
     pub fn stage(self) -> Result<StagedSpends> {
         let staged = self.captured.stage_verified_records(
+            Some(self.runtime),
             self.verified
                 .iter()
                 .map(|tx| (tx.transaction_hash(), tx.key_images(), tx.outputs())),
@@ -713,6 +734,9 @@ impl StagedSpends {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_pipeline::execution::plan::{
+        executed_statement_commitment, ordered_receipt_commitment,
+    };
     use crate::native_pipeline::state::tree::{
         empty_root, read_state_value, stage_state_update, StateChange,
     };
@@ -910,13 +934,32 @@ mod tests {
             encrypted_amount: [0; 8],
             view_tag: 0,
         });
-        let staged = captured
-            .stage_verified_records(std::iter::once((
-                txhash,
-                [image].as_slice(),
-                outputs.as_slice(),
-            )))
-            .unwrap();
+        let images = [image];
+        let records = || std::iter::once((txhash, images.as_slice(), outputs.as_slice()));
+        let staged = captured.stage_verified_records(None, records()).unwrap();
+        // Compare the same writes with an explicitly supplied AOEM runtime.
+        // This exercises state hashing only, without claiming to verify a spend.
+        if let Some(path) = std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY") {
+            let runtime =
+                AoemExecFacade::open(std::path::PathBuf::from(path), Default::default()).unwrap();
+            let (input, _) = capture_parent(None, false, false).unwrap();
+            let actual = input
+                .stage_verified_records(Some(&runtime), records())
+                .unwrap();
+            assert_eq!(
+                actual.effects.update().root(),
+                staged.effects.update().root()
+            );
+            assert_eq!(
+                actual.effects.update().nodes(),
+                staged.effects.update().nodes()
+            );
+            assert_eq!(
+                actual.receipt_batch_commitment,
+                staged.receipt_batch_commitment
+            );
+            assert_eq!(actual.statement_commitment, staged.statement_commitment);
+        }
         let update = staged.effects.update();
         source.0.extend(update.nodes().clone());
         let parent = update.parent_root();
