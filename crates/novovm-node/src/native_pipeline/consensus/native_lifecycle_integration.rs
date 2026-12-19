@@ -351,10 +351,12 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
         );
         let deadline = Instant::now() + DEADLINE;
         let mut released = height != 1;
+        let mut last_transition = vec![None; nodes.len()];
+        let height_start = Instant::now();
         loop {
             ensure!(
                 Instant::now() < deadline,
-                "native lifecycle timeout h{height}: {:?}",
+                "native lifecycle timeout h{height} leader={leader} laggard={laggard} released={released} sent={sent} journal_ack_pending_seen={awaiting_proposal_ack} prevote_qc_seen={saw_prevote_qc}: {:?}",
                 nodes
                     .iter()
                     .map(|n| (
@@ -388,6 +390,27 @@ fn run_lifecycle(backend: ExecutionBackend) -> Result<()> {
                     node.poll(&services.0[i], Instant::now())?;
                 }
                 ensure!(!node.is_frozen(), "healthy lifecycle froze");
+                let proposal = node.proposal_progress();
+                let transition = (
+                    node.progress.round(),
+                    proposal.step,
+                    proposal.pending_journal.is_some(),
+                    proposal.proposed_round,
+                    proposal.prevote_qc.map(|qc| (qc.round, qc.candidate_ready)),
+                    node.executed(),
+                    node.progress.head().map(|head| head.height),
+                );
+                if last_transition[i] != Some(transition) {
+                    last_transition[i] = Some(transition);
+                    eprintln!(
+                        "NUAP h={height} ms={} node={i} paused={} round={} step={:?} journal={} proposed={:?} qc_round_ready={:?} executed={} published={:?} requested={} served={} rejected={} rejected_execution={} queued={}",
+                        height_start.elapsed().as_millis(),
+                        i == laggard && !released,
+                        transition.0, transition.1, transition.2, transition.3, transition.4,
+                        transition.5, transition.6, node.requested_bodies, node.served_bodies,
+                        node.rejected_messages, node.rejected_execution(), node.pending_deliveries(),
+                    );
+                }
             }
             let node = &nodes[leader];
             let progress = node.proposal_progress();
