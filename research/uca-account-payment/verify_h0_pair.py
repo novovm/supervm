@@ -33,6 +33,21 @@ def main():
     verify.restype = ctypes.c_bool
     if not verify(public, proof):
         raise SystemExit("invalid pair proof")
+    # Exercise the exported verifier itself after a successful proof. These
+    # mutations keep the ABI widths and never touch the reviewed fixture.
+    for field, offset in (("chain", 7), ("genesis", 8), ("total", 56),
+                          ("state root", 57), ("declaration", 89)):
+        changed = bytearray(public)
+        changed[offset] ^= 1
+        if verify(bytes(changed), proof):
+            raise SystemExit(f"accepted changed H0 {field}")
+    changed = bytearray(proof)
+    changed[len(proof) // 2] ^= 1
+    if verify(public, bytes(changed)):
+        raise SystemExit("accepted changed H0 proof")
+    if not verify(public, proof):
+        raise SystemExit("valid H0 pair rejected after negative checks")
+    print("H0 verifier rejected 5 statement mutations and 1 proof mutation")
     print("H0 pair binding verified (no HPKE correctness or issuance approval)")
     print("proof_sha256", hashlib.sha256(proof).hexdigest())
 

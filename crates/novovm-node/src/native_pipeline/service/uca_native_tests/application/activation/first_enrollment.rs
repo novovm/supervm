@@ -1028,15 +1028,14 @@ fn run_first_paid_enrollment(
                         &configs[i].genesis.policy,
                         &treasury,
                         &local,
-                        head.state_root,
-                        head.block_hash,
+                        head,
                         nodes[i].node.template,
                     )?,
                 );
                 if let Some(previous) = expected.replace(pins) {
                     ensure!(previous == pins, "inconsistent H3 review");
                 }
-                println!("H3 reopened validator={i} directory+parent+fee+signature+ten+delivery verified admission=false");
+                println!("H3 reopened validator={i} directory+parent+fee+signature+ten+delivery+plan verified admission=false");
             }
             ensure!(paid_heads.len() == 4, "expected four cold stores");
             assert_eq!(heads(nodes, clients, 2, 0)?, paid_heads);

@@ -482,10 +482,11 @@ impl PublicReview {
         policy: &DirectNovFeePolicy,
         treasury: &AccountId,
         tree: &dyn StateNodeReader,
-        root: [u8; 32],
-        block: [u8; 32],
+        head: &super::PublishedHead,
         mut ctx: crate::native_pipeline::execution::plan::BatchContext,
-    ) -> Result<([u8; 32], [u8; 32])> {
+    ) -> Result<(([u8; 32], [u8; 32]), [u8; 32])> {
+        use crate::native_pipeline::execution::plan::PlanBudget;
+        ensure!(head.height == 2, "expected a finalized H2 reward parent");
         let rules = note_state::PrivateNovPaymentRules::new(
             policy,
             treasury,
@@ -500,9 +501,11 @@ impl PublicReview {
         ctx.business_program = note_state::payment_program_id();
         ctx.receipt_codec = note_state::payment_receipt_codec();
         ctx.effect_contract = rules.effect_contract();
-        ctx.parent_height = 2;
-        ctx.parent_state_root = root;
-        ctx.parent_block_hash = block;
+        ctx.parent_height = head.height;
+        ctx.parent_state_root = head.state_root;
+        ctx.parent_block_hash = head.block_hash;
+        ctx.parent_receipt_root = head.receipt_batch_commitment;
+        ctx.parent_state_version = head.state_version;
         ctx.height = 3;
         let tx = PrivateNovTransactionV1::decode(&self.wire, usize::from(u16::MAX))?;
         let p = &tx.public;
@@ -531,7 +534,21 @@ impl PublicReview {
         );
         ten::verify_packet(&tx, fee, crypto)?;
         delivery::verify_public(p, &self.frame)?;
-        Ok(self.pins())
+        // Rebuild the native plan independently on each cold store. Do not
+        // grant admission from a qualification proof or stage unapproved writes.
+        let budget = PlanBudget {
+            transactions: 1,
+            transaction_bytes: self.wire.len(),
+            body_bytes: self.wire.len(),
+            access_keys: 4,
+        };
+        let (_, plan) =
+            note_state::PrivateNovBatchStatePlan::new(ctx, vec![self.wire.clone()], budget)?;
+        ensure!(
+            plan.canonical_transaction(0)?.as_ref() == self.wire.as_slice(),
+            "native plan changed payment bytes"
+        );
+        Ok((self.pins(), plan.commitment()))
     }
 }
 
