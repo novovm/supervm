@@ -40,6 +40,19 @@ struct Class {
 }
 #[link(name = "user32")]
 extern "system" {
+    fn SetWindowPos(
+        h: Handle,
+        after: Handle,
+        x: i32,
+        y: i32,
+        w: i32,
+        height: i32,
+        flags: u32,
+    ) -> i32;
+    fn GetClientRect(h: Handle, rect: *mut i32) -> i32;
+    fn SetCapture(h: Handle) -> Handle;
+    fn GetCapture() -> Handle;
+    fn ReleaseCapture() -> i32;
     fn RegisterClassW(class: *const Class) -> u16;
     fn UnregisterClassW(name: *const u16, instance: Handle) -> i32;
     fn DefWindowProcW(h: Handle, id: u32, w: usize, l: isize) -> isize;
@@ -73,6 +86,11 @@ extern "system" {
 }
 #[link(name = "gdi32")]
 extern "system" {
+    fn SetBkMode(dc: Handle, mode: i32) -> i32;
+    fn GetStockObject(index: i32) -> Handle;
+    fn SetDCBrushColor(dc: Handle, color: u32) -> u32;
+    fn RoundRect(dc: Handle, left: i32, top: i32, right: i32, bottom: i32, w: i32, h: i32) -> i32;
+    fn GetTextExtentPoint32W(dc: Handle, text: *const u16, len: i32, size: *mut i32) -> i32;
     fn TextOutW(dc: Handle, x: i32, y: i32, text: *const u16, len: i32) -> i32;
     fn SetTextColor(dc: Handle, color: u32) -> u32;
     fn SelectObject(dc: Handle, obj: Handle) -> Handle;
@@ -109,6 +127,8 @@ fn wide(s: &str) -> Vec<u16> {
 struct Window {
     h: Handle,
     font: Handle,
+    heading: Handle,
+    label: Handle,
     name: Vec<u16>,
     instance: Handle,
 }
@@ -118,8 +138,10 @@ impl Drop for Window {
             if !self.h.is_null() {
                 DestroyWindow(self.h);
             }
-            if !self.font.is_null() {
-                DeleteObject(self.font);
+            for font in [self.font, self.heading, self.label] {
+                if !font.is_null() {
+                    DeleteObject(font);
+                }
             }
             UnregisterClassW(self.name.as_ptr(), self.instance);
         }
@@ -139,7 +161,7 @@ impl Window {
                 instance,
                 icon: null_mut(),
                 cursor: LoadCursorW(null_mut(), 32512usize as _),
-                background: 6usize as _,
+                background: null_mut(),
                 menu: null(),
                 name: name.as_ptr(),
             };
@@ -150,6 +172,8 @@ impl Window {
             let mut win = Self {
                 h: null_mut(),
                 font: null_mut(),
+                heading: null_mut(),
+                label: null_mut(),
                 name,
                 instance,
             };
@@ -158,10 +182,10 @@ impl Window {
                 win.name.as_ptr(),
                 wide("Acode — UCA digital identity").as_ptr(),
                 0x00c80000,
-                ((GetSystemMetrics(0) - 640) / 2).max(0),
-                ((GetSystemMetrics(1) - 458) / 2).max(0),
-                640,
-                458,
+                ((GetSystemMetrics(0) - 664) / 2).max(0),
+                ((GetSystemMetrics(1) - 506) / 2).max(0),
+                664,
+                506,
                 null_mut(),
                 null_mut(),
                 instance,
@@ -171,23 +195,31 @@ impl Window {
                 !win.h.is_null() && SetWindowDisplayAffinity(win.h, 0x11) != 0,
                 "protected window unavailable"
             );
-            win.font = CreateFontW(
-                -18,
-                0,
-                0,
-                0,
-                500,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                wide("Segoe UI").as_ptr(),
+            let font = |size, weight| {
+                CreateFontW(
+                    size,
+                    0,
+                    0,
+                    0,
+                    weight,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    5,
+                    0,
+                    wide("Segoe UI").as_ptr(),
+                )
+            };
+            win.font = font(-16, 400);
+            win.heading = font(-24, 600);
+            win.label = font(-15, 600);
+            ensure!(
+                !win.font.is_null() && !win.heading.is_null() && !win.label.is_null(),
+                "recovery font unavailable"
             );
-            ensure!(!win.font.is_null(), "recovery font unavailable");
             ShowWindow(win.h, 1);
             ShowWindow(win.h, 5);
             SetForegroundWindow(win.h);
@@ -202,33 +234,93 @@ enum Step<'a> {
     Check(&'a [&'a str], [usize; 4]),
     Restore,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Action {
+    Cancel,
+    Continue,
+}
+impl Action {
+    fn bounds(self) -> [i32; 4] {
+        match self {
+            Self::Cancel => [24, 402, 126, 444],
+            Self::Continue => [314, 402, 624, 444],
+        }
+    }
+    fn hit(point: isize) -> Option<Self> {
+        let x = point as i16 as i32;
+        let y = (point >> 16) as i16 as i32;
+        [Self::Cancel, Self::Continue].into_iter().find(|a| {
+            let [l, t, r, b] = a.bounds();
+            x >= l && x < r && y >= t && y < b
+        })
+    }
+}
+
+#[derive(Default)]
+struct Buttons {
+    pressed: Option<Action>,
+    focus: Option<Action>,
+}
+impl Buttons {
+    fn release(&mut self, hit: Option<Action>) -> Option<Action> {
+        self.pressed.take().filter(|a| Some(*a) == hit)
+    }
+}
+
 impl Step<'_> {
-    fn draw(&self, win: &Window, input: &str, error: bool) -> Result<()> {
+    fn footer_shift(&self) -> i32 {
+        if matches!(self, Self::Check(..)) {
+            220
+        } else {
+            0
+        }
+    }
+    fn hit(&self, point: isize) -> Option<Action> {
+        Action::hit(point.wrapping_add((self.footer_shift() as isize) << 16))
+    }
+
+    fn draw(&self, win: &Window, input: &str, error: bool, buttons: &Buttons) -> Result<()> {
         unsafe {
             let mut paint: Paint = std::mem::zeroed();
             let dc = BeginPaint(win.h, &mut paint);
             ensure!(!dc.is_null(), "recovery display unavailable");
             let prev = SelectObject(dc, win.font);
+            let pen = SelectObject(dc, GetStockObject(8)); // NULL_PEN
+            let brush = SelectObject(dc, GetStockObject(18)); // DC_BRUSH
+            SetBkMode(dc, 1);
             let mut ok = true;
-            let mut draw = |x, y, s: &str| {
+            let mut draw = |x, y, font, color, s: &str| {
+                SelectObject(dc, font);
+                SetTextColor(dc, color);
                 let chars = Zeroizing::new(s.encode_utf16().collect::<Vec<_>>());
                 ok &= TextOutW(dc, x, y, chars.as_ptr(), chars.len() as i32) != 0;
             };
-            let title = match self {
-                Self::Show(_) => "Write down these 24 recovery words in order.",
-                Self::Check(..) => "Confirm your backup. Type the four requested words in order.",
-                Self::Restore => "Recover your UCA. Type all 24 English words in order.",
+            let panel = |[l, t, r, b]: [i32; 4], color, radius| {
+                SetDCBrushColor(dc, color);
+                RoundRect(dc, l, t, r, b, radius, radius) != 0
             };
-            draw(24, 18, title);
-            draw(
-                24,
-                48,
-                if matches!(self, Self::Show(_)) {
-                    "Keep this backup offline. Never share it or take a photo."
-                } else {
-                    "Separate words with spaces. Press Backspace to correct a word."
-                },
-            );
+            let mut rect = [0; 4];
+            let mut painted =
+                GetClientRect(win.h, rect.as_mut_ptr()) != 0 && panel(rect, 0xffffff, 0);
+            let (title, detail, primary) = match self {
+                Self::Show(_) => (
+                    "Back up your UCA",
+                    "Write down all 24 words in order. Keep them offline and private.",
+                    "I’ve written down all 24 words. Continue",
+                ),
+                Self::Check(..) => (
+                    "Confirm your backup",
+                    "Type the four numbered words in order, separated by spaces.",
+                    "Confirm backup",
+                ),
+                Self::Restore => (
+                    "Recover your UCA",
+                    "Type all 24 English words in order, separated by spaces.",
+                    "Recover identity",
+                ),
+            };
+            draw(24, 16, win.heading, 0x23201e, title);
+            draw(24, 54, win.font, 0x645d56, detail);
             let mut parts = input.split(' ');
             for i in 0..24 {
                 let (index, word) = match self {
@@ -237,35 +329,78 @@ impl Step<'_> {
                     Self::Check(..) => break,
                     Self::Restore => (i, parts.next().unwrap_or("")),
                 };
-                let x = 24 + (i % 4) as i32 * 147;
-                let y = 98 + (i / 4) as i32 * 40;
-                SetTextColor(dc, 0x746f69);
-                draw(x, y, &format!("{:02}", index + 1));
-                SetTextColor(dc, 0x242221);
+                let x = 24 + (i % 4) as i32 * 152;
+                let y = 92 + (i / 4) as i32 * 44;
+                let current = !matches!(self, Self::Show(_))
+                    && i == input.bytes().filter(|b| *b == b' ').count();
+                painted &= panel(
+                    [x, y, x + 144, y + 36],
+                    if current { 0xffeddb } else { 0xf7f5f3 },
+                    14,
+                );
+                draw(
+                    x + 10,
+                    y + 8,
+                    win.label,
+                    0x756b62,
+                    &format!("{:02}", index + 1),
+                );
                 if !word.is_empty() {
-                    draw(x + 27, y, word);
-                } else {
-                    draw(x + 27, y, "________");
+                    draw(x + 40, y + 7, win.font, 0x262321, word);
+                } else if current {
+                    draw(x + 40, y + 7, win.font, 0xbd6100, "|");
                 }
             }
-            if error {
-                SetTextColor(dc, 0x2525ad);
-                draw(24, 342, "Check the requested words and try again.");
-            }
-            SetTextColor(dc, 0xc66409);
+            let hint = if error {
+                "Check the requested words and try again."
+            } else if matches!(self, Self::Show(_)) {
+                "Next, you’ll confirm four words. Never share or photograph this list."
+            } else {
+                "Use Backspace to correct a word."
+            };
             draw(
                 24,
-                376,
-                if matches!(self, Self::Show(_)) {
-                    "Enter   I wrote them down"
-                } else {
-                    "Enter   Confirm"
-                },
+                364 - self.footer_shift(),
+                win.font,
+                if error { 0x2424ac } else { 0x645d56 },
+                hint,
             );
-            draw(480, 376, "Esc   Cancel");
+            for action in [Action::Cancel, Action::Continue] {
+                let mut bounds = action.bounds();
+                bounds[1] -= self.footer_shift();
+                bounds[3] -= self.footer_shift();
+                let [l, t, r, b] = bounds;
+                if buttons.focus == Some(action) {
+                    painted &= panel([l - 3, t - 3, r + 3, b + 3], 0xeda95b, 20);
+                }
+                let down = buttons.pressed == Some(action);
+                let (bg, fg, text) = match action {
+                    Action::Cancel => (if down { 0xdedbd8 } else { 0xf2efed }, 0x302c29, "Cancel"),
+                    Action::Continue => (if down { 0x984c00 } else { 0xc26200 }, 0xffffff, primary),
+                };
+                painted &= panel(bounds, bg, 16);
+                SelectObject(dc, win.label);
+                let mut size = [0i32; 2];
+                let caption = wide(text);
+                painted &= GetTextExtentPoint32W(
+                    dc,
+                    caption.as_ptr(),
+                    caption.len() as i32 - 1,
+                    size.as_mut_ptr(),
+                ) != 0;
+                draw(
+                    (l + r - size[0]) / 2,
+                    (t + b - size[1]) / 2,
+                    win.label,
+                    fg,
+                    text,
+                );
+            }
             SelectObject(dc, prev);
+            SelectObject(dc, pen);
+            SelectObject(dc, brush);
             EndPaint(win.h, &paint);
-            ensure!(ok, "recovery display failed");
+            ensure!(ok && painted, "recovery display failed");
             Ok(())
         }
     }
@@ -275,6 +410,7 @@ fn run(mut step: Step<'_>) -> Result<Zeroizing<String>> {
     let mut input = Zeroizing::new(String::with_capacity(24 * 9));
     let mut error = false;
     let mut painted = false;
+    let mut buttons = Buttons::default();
     unsafe {
         loop {
             let mut m: Msg = std::mem::zeroed();
@@ -282,9 +418,54 @@ fn run(mut step: Step<'_>) -> Result<Zeroizing<String>> {
                 GetMessageW(&mut m, null_mut(), 0, 0) > 0 && IsWindow(win.h) != 0,
                 "recovery closed"
             );
+            if m.hwnd == win.h && painted {
+                match m.id {
+                    0x0201 => {
+                        // WM_LBUTTONDOWN
+                        buttons.pressed = step.hit(m.l);
+                        buttons.focus = None;
+                        if buttons.pressed.is_some() {
+                            SetCapture(win.h);
+                        }
+                        InvalidateRect(win.h, null(), 0);
+                        continue;
+                    }
+                    0x0202 => {
+                        let hit = if GetCapture() == win.h {
+                            ReleaseCapture();
+                            step.hit(m.l)
+                        } else {
+                            None
+                        };
+                        InvalidateRect(win.h, null(), 0);
+                        match buttons.release(hit) {
+                            Some(Action::Cancel) => bail!("recovery cancelled"),
+                            Some(Action::Continue) => {
+                                m.id = 0x0102;
+                                m.w = 13;
+                                m.l = 0;
+                            }
+                            None => continue,
+                        }
+                    }
+                    0x0102 if m.w == 9 => {
+                        buttons.focus = Some(if buttons.focus == Some(Action::Continue) {
+                            Action::Cancel
+                        } else {
+                            Action::Continue
+                        });
+                        InvalidateRect(win.h, null(), 0);
+                        continue;
+                    }
+                    0x0102 if m.w == 13 && buttons.focus == Some(Action::Cancel) => {
+                        bail!("recovery cancelled")
+                    }
+                    _ => {}
+                }
+            }
             match m.id {
                 0x000f if m.hwnd == win.h => {
-                    step.draw(&win, &input, error)?;
+                    step.draw(&win, &input, error, &buttons)?;
                     painted = true;
                     continue;
                 }
@@ -304,6 +485,19 @@ fn run(mut step: Step<'_>) -> Result<Zeroizing<String>> {
                                     words,
                                     std::array::from_fn(|i| 6 * i + usize::from(bytes[i] % 6)),
                                 );
+                                ensure!(
+                                    SetWindowPos(
+                                        win.h,
+                                        null_mut(),
+                                        0,
+                                        0,
+                                        664,
+                                        506 - step.footer_shift(),
+                                        0x0006
+                                    ) != 0,
+                                    "recovery resize failed"
+                                );
+                                buttons = Buttons::default();
                                 painted = false;
                             }
                             Step::Check(words, indices) => {
@@ -362,4 +556,34 @@ pub fn confirm_backup(words: &[&str]) -> Result<()> {
 }
 pub fn read_phrase() -> Result<Zeroizing<String>> {
     run(Step::Restore)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn check_buttons_follow_compact_layout() {
+        let check = Step::Check(&[], [0; 4]);
+        assert_eq!(check.hit((200 << 16) | 440), Some(Action::Continue));
+        assert_eq!(check.hit((200 << 16) | 60), Some(Action::Cancel));
+        assert_eq!(check.hit((415 << 16) | 440), None);
+    }
+    #[test]
+    fn release_requires_matching_press_inside_button() {
+        for action in [Action::Cancel, Action::Continue] {
+            let [x, y, r, b] = action.bounds();
+            let point = |x: i32, y: i32| Action::hit(((y << 16) | x) as isize);
+            assert_eq!(point(x, y), Some(action));
+            assert_eq!(point(r - 1, b - 1), Some(action));
+            assert_eq!(point(r, b), None);
+            let mut buttons = Buttons {
+                pressed: Some(action),
+                focus: None,
+            };
+            assert_eq!(buttons.release(None), None);
+            assert_eq!(buttons.release(Some(action)), None);
+            buttons.pressed = Some(action);
+            assert_eq!(buttons.release(Some(action)), Some(action));
+        }
+    }
 }
