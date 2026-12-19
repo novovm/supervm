@@ -47,3 +47,34 @@ Both independent proofs matched the four snapshots. The final processes all exit
 A and D each checked all inputs from C. B checked 303 then 99 from C alone. B saw 71 then 245 additional IDs only after finalization. 534 then 3752 IDs had no B admission event. B checks before first body submission were 1/1 and 231/907, then 0/1, 1/32, 1/1, 97/371, 0/376, 0/755, 0/908, 0/908 and 0/744. B recorded no reference rebuild. C rebuilt both full 908 blocks. C's verifier-only rate was 1236.71 rows/s in stage two.
 
 The B H338 to H347 snapshot delta includes 956 ms in capture calls and 5335 ms in node I/O across the process. Background report encoding consumed 17276 ms over 430 calls. These overlapping counters include other work and idle observations. They cannot be added or assigned exclusively to candidate latency. Cold recovery still walks each certified historical record in consensus/chain.rs. No multi-identity inference, sustained rate or per-fragment loss cause is established.
+
+## Follow-up request and command audit
+
+Both sets below contain 4096 different commands. Each join uses the actual ordered, independently verified commands for its run. Each node's Peer index was mapped through that node's validator configuration. A and D checked all 4096 directly from C in both runs.
+
+| B observations | H326–336 | H339–347 |
+|---|---:|---:|
+| Checked from C | 284 | 99 |
+| Checked from A | 150 | 0 |
+| Checked from D | 84 | 0 |
+| Seen only after publication | 341 | 245 |
+| No admission trace | 3237 | 3752 |
+| NVINPUT1 new fragment bytes | 9714565 | 3309956 |
+| NVINPUT1 duplicate bytes | 32222847 | 18307987 |
+| NVINPUT1 sent ACK frames | 17436 | 8352 |
+
+The second column of measurements uses the H347 minus H338 counters to exclude the preceding 908. Both input streams showed zero fragment rejection and zero fragment backpressure. No individual packet RTT or correspondence between a missing command and an unassembled fragment can be recovered from these counters. The observed gap begins before a full set of commands reaches admission. The 419 fewer checks comprise 185 fewer direct checks plus 234 fewer checks from other peers. In the prior run those 234 were checked at local H334 and went into H336.
+
+Re-encoding RequestBody from the certified H346 candidate body ID, the qualification chain ID, genesis and protocol yielded the exact native fragment ID
+`4d5f68879670efb277a660b72d2d9eb6ab1a49fbf60c4065ffaf6892f78a191b`.
+The three matches on B's monotonic clock were as follows.
+
+| Destination | Admitted ms | Delivered ms | Difference ms |
+|---|---:|---:|---:|
+| A | 186722.927 | 186737.077 | 14.150 |
+| D | 186961.726 | 187198.552 | 236.826 |
+| A | 187212.820 | 187365.237 | 152.417 |
+
+The second A admission was only 14.269 ms after D delivery. All three precede B's first durable H346 vote at 191719 ms. The rotation check required visible advancing reply fragments. It did not consume the request's own transport confirmation. This explains how a second source was enlisted before the first vote without waiting for a round change. Delivery time includes scheduling and is not a network RTT.
+
+Revision 50a366d2 uses the existing probe cursor on a known gap after a failed retry, leaving the first repair, positive progress, periodic full repair, configured feedback timer and TTL in place. Revision aa1fe042 consumes a matching peer and request completion once on the existing rotation tick. A repeated confirmation cannot retain the source indefinitely. Neither change establishes receipt of a valid body. These changes postdate the measured run.
