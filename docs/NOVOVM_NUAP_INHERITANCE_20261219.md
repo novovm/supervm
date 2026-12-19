@@ -2,6 +2,8 @@
 
 ## Evidence boundary
 
+The [follow-up measurements](NOVOVM_NUAP_SUCCESSOR_20261220.md) cover the grant successor, the unfinished window at parent ACK and four-process comparisons. This matrix preserves the pre-change source and physical results.
+
 This audit freezes source at `f7582f9f` and the [network evidence at ac75d5c6](NOVOVM_NUAP_ACK_FLIGHT_20261219.md). Source locations below are relative to `crates/novovm-node/src/native_pipeline/` at that revision. The [physical run](NOVOVM_NUAP_ED763BE4_20261219.md) used `15a8c135`, isolated chain `7875411804`, starting at H360. Its H371 counters can establish which older paths ran. Only the transport experiment measured the new receiver pacing. The frozen evidence ends before a four-host run with that change.
 
 Three gaps were present in the frozen grant path. Application admission occupies the signature work slot during authority capture. Application selection cannot submit a private next-height job. Receipt projection reads the published archive for application contexts. The largest measured B interval was before submission of the next body for execution. The data cannot assign that delay to any one of these gaps.
