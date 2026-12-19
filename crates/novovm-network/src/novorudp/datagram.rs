@@ -431,6 +431,7 @@ impl NativeUdpSession {
 
     /// Retire the exact retained write before replacing this authenticated
     /// session. Unknown completion is conservatively charged, never delivered.
+    #[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
     pub(crate) fn retire_pending_send(
         &mut self,
         io: &dyn NativeDatagramIo,

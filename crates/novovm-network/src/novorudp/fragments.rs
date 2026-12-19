@@ -220,6 +220,7 @@ impl Reassembler {
             .max_by_key(|(_, progress)| *progress)
     }
 
+    #[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
     pub(crate) fn feedback_objects(&self, peer: &str) -> impl Iterator<Item = Hash> + '_ {
         let start = (peer.to_owned(), [0; 32]);
         let end = (peer.to_owned(), [u8::MAX; 32]);
@@ -407,8 +408,14 @@ impl Reassembler {
         let mut ranges = Vec::new();
         let mut start = None;
         let end = (entry.first_missing + config.window_size as usize).min(total);
-        for index in entry.first_missing..end {
-            match (start, entry.chunks[index].is_none()) {
+        for (index, chunk) in entry
+            .chunks
+            .iter()
+            .enumerate()
+            .take(end)
+            .skip(entry.first_missing)
+        {
+            match (start, chunk.is_none()) {
                 (None, true) => start = Some(index as u64),
                 (Some(first), false) => {
                     ranges.push(super::NovoRudpRange::new(first, index as u64 - 1));

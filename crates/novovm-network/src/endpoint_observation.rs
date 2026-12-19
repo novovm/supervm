@@ -252,7 +252,7 @@ mod tests {
             let now = Instant::now();
             let wall = wall_ms + start.elapsed().as_millis() as u64;
             assert!(server.poll(wall, now, 16)?.frames.is_empty());
-            for frame in client.poll(wall, now, 16)?.frames {
+            if let Some(frame) = client.poll(wall, now, 16)?.frames.into_iter().next() {
                 let session = client.session_id(0).expect("authenticated observer");
                 assert_eq!(probe.observed(&frame, 0, session), Some(reflected));
                 assert_eq!(different.observed(&frame, 0, session), None);

@@ -31,6 +31,7 @@ impl NativeObjectReceiver {
         self.objects.pending_receive_progress(peer, now, matches)
     }
 
+    #[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
     pub(crate) fn feedback_objects(&self, peer: &str) -> impl Iterator<Item = [u8; 32]> + '_ {
         self.objects.feedback_objects(peer)
     }

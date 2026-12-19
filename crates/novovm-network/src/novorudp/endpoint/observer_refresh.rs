@@ -1,8 +1,9 @@
 //! Periodic endpoint observations share the listener socket and packet budget.
 use super::*;
+#[cfg(any(test, feature = "iroh-transport"))]
+use crate::endpoint_observation::ObservationSourcesV2;
 use crate::endpoint_observation::{
-    is_public_observed_endpoint_v2, EndpointObservationProbeV2, ObservationSourcesV2,
-    ENDPOINT_OBSERVATION_STREAM,
+    is_public_observed_endpoint_v2, EndpointObservationProbeV2, ENDPOINT_OBSERVATION_STREAM,
 };
 use std::sync::Mutex;
 
@@ -63,6 +64,7 @@ impl Witnesses {
 }
 
 enum Sources {
+    #[cfg(any(test, feature = "iroh-transport"))]
     Listener(ObservationSourcesV2),
     Configured(Arc<Witnesses>),
 }
@@ -90,6 +92,7 @@ struct Attempt {
 }
 
 impl NativeEndpoint {
+    #[cfg(any(test, feature = "iroh-transport"))]
     pub(crate) fn observe_listener_mapping(
         &mut self,
         source: ObservationSourcesV2,
@@ -201,6 +204,7 @@ fn eligible_sources(
     wall: u64,
 ) -> Option<([NativePeer; 2], Option<[NativeRecoveryLocatorV1; 2]>)> {
     let (peers, leases): ([NativePeer; 2], _) = match source {
+        #[cfg(any(test, feature = "iroh-transport"))]
         Sources::Listener(get) => (get().try_into().ok()?, None),
         Sources::Configured(w) => {
             let leases = w.leases(wall)?;
@@ -235,14 +239,19 @@ impl Refresh {
     }
 
     fn notify(&self, failure: Option<usize>) {
-        if let Sources::Configured(w) = &self.source {
-            if failure.is_some() {
-                self.state.store(None);
-            }
-            if let Ok(mut slot) = w.failed.lock() {
-                *slot = failure;
-            }
+        #[cfg(not(any(test, feature = "iroh-transport")))]
+        let Sources::Configured(w) = &self.source;
+        #[cfg(any(test, feature = "iroh-transport"))]
+        let w = match &self.source {
+            Sources::Configured(w) => w,
+            Sources::Listener(_) => return,
+        };
+        if failure.is_some() {
+            self.state.store(None);
         }
+        if let Ok(mut slot) = w.failed.lock() {
+            *slot = failure;
+        };
     }
 
     pub(super) fn configured(w: Arc<Witnesses>, local: SocketAddr, now: Instant) -> Self {

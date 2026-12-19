@@ -4399,7 +4399,7 @@ fn build_eth_fullnode_native_snap_storage_ranges_response_payload_v1(
         };
         let mut slotset = Vec::new();
         let mut snapshot_slots = snapshot.slots;
-        snapshot_slots.sort_by(|a, b| a.hash.cmp(&b.hash));
+        snapshot_slots.sort_by_key(|entry| entry.hash);
         for slot in snapshot_slots {
             if !request.origin.is_empty() && slot.hash.as_slice() < request.origin.as_slice() {
                 continue;
@@ -6466,7 +6466,7 @@ fn set_or_merge_eth_fullnode_native_snap_account_storage_snapshot_v1(
             existing.slots.push(slot);
         }
     }
-    existing.slots.sort_by(|a, b| a.hash.cmp(&b.hash));
+    existing.slots.sort_by_key(|entry| entry.hash);
     existing.proof_nodes = snapshot.proof_nodes;
     existing.source_peer_id = snapshot.source_peer_id;
     existing.observed_unix_ms = snapshot.observed_unix_ms;
@@ -10349,10 +10349,10 @@ fn maybe_update_runtime_sync_local_progress_from_send(
             }
         }
         ProtocolMessage::Finality(FinalityMessage::CheckpointPropose { id, from, .. })
-        | ProtocolMessage::Finality(FinalityMessage::Cert { id, from, .. }) => {
-            if *from == local_node {
-                let _ = observe_network_runtime_local_head_max(chain_id, id.0);
-            }
+        | ProtocolMessage::Finality(FinalityMessage::Cert { id, from, .. })
+            if *from == local_node =>
+        {
+            let _ = observe_network_runtime_local_head_max(chain_id, id.0);
         }
         _ => {}
     }

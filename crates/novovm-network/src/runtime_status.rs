@@ -4427,7 +4427,7 @@ fn runtime_native_canonical_chain_prune_v1(
         .filter(|block| !block.canonical)
         .map(|block| (block.observed_unix_ms, block.hash))
         .collect::<Vec<_>>();
-    removable.sort_by(|a, b| a.0.cmp(&b.0));
+    removable.sort_by_key(|entry| entry.0);
     let mut excess = state
         .blocks_by_hash
         .len()
@@ -5689,7 +5689,7 @@ pub fn snapshot_network_runtime_native_snap_account_snapshots_v1(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    out.sort_by(|a, b| a.account_hash.cmp(&b.account_hash));
+    out.sort_by_key(|entry| entry.account_hash);
     out.truncate(limit);
     out
 }
@@ -5747,7 +5747,7 @@ pub fn snapshot_network_runtime_native_snap_account_storage_snapshots_v1(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    out.sort_by(|a, b| a.account_hash.cmp(&b.account_hash));
+    out.sort_by_key(|entry| entry.account_hash);
     out.truncate(limit);
     out
 }
@@ -5810,7 +5810,7 @@ pub fn snapshot_network_runtime_native_snap_code_snapshots_v1(
             }
         }
     }
-    out.sort_by(|a, b| a.code_hash.cmp(&b.code_hash));
+    out.sort_by_key(|entry| entry.code_hash);
     out
 }
 

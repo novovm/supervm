@@ -404,6 +404,7 @@ pub struct RelayByteStreamV1 {
 impl RelayByteStreamV1 {
     // TLS record boundaries require a socket flush, not a peer round trip.
     // Keep credit charged until the relay result. Shutdown still drains all results.
+    #[cfg(feature = "tls-transport")]
     pub(crate) fn for_tls(mut self) -> Self {
         self.tls_flush = true;
         self

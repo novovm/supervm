@@ -251,11 +251,13 @@ pub struct NativeLinkPoll {
     pub retired_inbound_messages: usize,
 }
 
+type ReturnUpdates = (
+    tokio::sync::watch::Receiver<Vec<(std::net::SocketAddr, u64)>>,
+    u64,
+);
+
 pub struct NativeObjectLink {
-    pub(crate) return_updates: Option<(
-        tokio::sync::watch::Receiver<Vec<(std::net::SocketAddr, u64)>>,
-        u64,
-    )>,
+    pub(crate) return_updates: Option<ReturnUpdates>,
     endpoint: NativeEndpoint,
     lanes: BTreeMap<u64, Lane>,
     streams: Vec<u64>,
@@ -482,6 +484,7 @@ impl NativeObjectLink {
         self.jobs.get(&(peer, stream, object))?.durable_origin()
     }
 
+    #[cfg(feature = "iroh-transport")]
     pub(crate) fn observe_listener_mapping(
         &mut self,
         peers: crate::endpoint_observation::ObservationSourcesV2,
@@ -835,6 +838,7 @@ impl NativeObjectLink {
             .usage;
         Ok((u.messages, u.bytes))
     }
+    #[cfg(feature = "iroh-transport")]
     pub(crate) fn set_return_paths(
         &mut self,
         paths: Vec<std::net::SocketAddr>,

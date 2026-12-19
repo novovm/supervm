@@ -92,6 +92,8 @@ pub struct NativeObjectSender {
     traffic: Option<diagnostics::NativeObjectTraffic>,
 }
 
+type CommitProgress<'a> = dyn FnMut(&NativeSendProgressV1) -> Result<()> + 'a;
+
 impl NativeObjectSender {
     pub fn new(
         body: Arc<OutgoingMessage>,
@@ -193,6 +195,7 @@ impl NativeObjectSender {
             self.last_plan = None;
         }
     }
+    #[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
     pub(crate) fn rebind_carrier(&mut self, session: [u8; 16], now: Instant) {
         if self.terminal != ObjectSendState::Sending {
             return;
@@ -220,6 +223,7 @@ impl NativeObjectSender {
             0
         };
     }
+    #[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
     pub(crate) fn probe_restarted_receiver(&mut self) {
         // A cold receiver has no in-memory feedback to requeue. Reuse the
         // restored-object probe. Never infer an ACK from the handoff itself.
@@ -291,7 +295,7 @@ impl NativeObjectSender {
         &mut self,
         frame: &NovoRudpTransportFrameV0,
         now: Instant,
-        commit: Option<&mut dyn FnMut(&NativeSendProgressV1) -> Result<()>>,
+        commit: Option<&mut CommitProgress<'_>>,
     ) -> Result<NovoRudpSenderRepairDecision> {
         ensure!(
             self.terminal == ObjectSendState::Sending && now < self.deadline,

@@ -4347,8 +4347,7 @@ mod tests {
     }
     async fn live_pair(
         manager: &ProductRelaySessionManagerV1,
-        a: &TransportIdentity,
-        b: &TransportIdentity,
+        (a, b): (&TransportIdentity, &TransportIdentity),
         ra: &RelaySessionRegistrationV1,
         rb: &RelaySessionRegistrationV1,
         ia: &mut RelaySessionInboxV1,
@@ -4424,7 +4423,7 @@ mod tests {
             .register_authenticated_session(authenticate_to_relay(&b, &relay, 1000), 1000)
             .await
             .unwrap();
-        let (mut tx, _) = live_pair(&manager, &a, &b, &ra, &rb, &mut ia, &mut ib, 1010).await;
+        let (mut tx, _) = live_pair(&manager, (&a, &b), &ra, &rb, &mut ia, &mut ib, 1010).await;
 
         use tokio::sync::oneshot::error::TryRecvError;
         for i in 1..=3 {
@@ -4494,7 +4493,7 @@ mod tests {
             .register_authenticated_session(authenticate_to_relay(&b, &relay, 1000), 1000)
             .await
             .unwrap();
-        let (mut tx, _) = live_pair(&manager, &a, &b, &ra, &rb, &mut ia, &mut ib, 1010).await;
+        let (mut tx, _) = live_pair(&manager, (&a, &b), &ra, &rb, &mut ia, &mut ib, 1010).await;
         for i in 1..=2 {
             let packet = tx.seal_novorudp_frame(&frame(i)).unwrap();
             let result = manager
@@ -4549,7 +4548,7 @@ mod tests {
             RelayForwardDispositionV1::RejectedRouteMismatch
         );
         let (mut tx, mut rx) =
-            live_pair(&manager, &a, &b, &ra, &next, &mut ia, &mut fresh, 1050).await;
+            live_pair(&manager, (&a, &b), &ra, &next, &mut ia, &mut fresh, 1050).await;
         let packet = tx.seal_novorudp_frame(&frame(1)).unwrap();
         assert_eq!(
             manager

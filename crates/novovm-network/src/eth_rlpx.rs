@@ -1463,8 +1463,7 @@ pub fn eth_rlpx_decode_hex_v1(raw: &str) -> Result<Vec<u8>, String> {
         return Err("invalid_hex".to_string());
     }
     let mut out = Vec::with_capacity(trimmed.len() / 2);
-    let mut chars = trimmed.as_bytes().chunks_exact(2);
-    for pair in &mut chars {
+    for pair in trimmed.as_bytes().as_chunks::<2>().0 {
         let hi = (pair[0] as char)
             .to_digit(16)
             .ok_or_else(|| "invalid_hex".to_string())?;
