@@ -358,7 +358,7 @@ pub fn canonicalize_evm_block_access_list_v1(
     list: &EvmBlockAccessListV1,
 ) -> Result<EvmBlockAccessListV1, EvmBlockAccessListErrorV1> {
     let mut accounts = list.0.clone();
-    accounts.sort_by(|lhs, rhs| lhs.address.cmp(&rhs.address));
+    accounts.sort_by_key(|entry| entry.address);
     for pair in accounts.windows(2) {
         if pair[0].address == pair[1].address {
             return Err(EvmBlockAccessListErrorV1::DuplicateAccounts);
@@ -374,9 +374,7 @@ fn canonicalize_account_access_v1(
     account_index: usize,
     account: &mut EvmBlockAccessAccountV1,
 ) -> Result<(), EvmBlockAccessListErrorV1> {
-    account
-        .storage_changes
-        .sort_by(|lhs, rhs| lhs.slot.cmp(&rhs.slot));
+    account.storage_changes.sort_by_key(|entry| entry.slot);
     for pair in account.storage_changes.windows(2) {
         if pair[0].slot == pair[1].slot {
             return Err(EvmBlockAccessListErrorV1::DuplicateStorageChangeSlots { account_index });

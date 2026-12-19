@@ -184,7 +184,7 @@ impl Day {
             remaining = remaining.checked_sub(floor).ok_or(Overflow)?;
             shares.push((numerator % total, tag, floor));
         }
-        shares.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        shares.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
         let extra = usize::try_from(remaining).map_err(|_| Overflow)?;
         if extra > 0 && (extra >= shares.len() || shares[extra - 1].0 == shares[extra].0) {
             return Err(UnresolvedTie.into());

@@ -8,7 +8,7 @@ fn wire(sequence: u64, n: &[u8], rows: &[u8]) -> Result<Vec<u8>> {
         sequence != 0
             && (256..=512).contains(&n.len())
             && !rows.is_empty()
-            && rows.len() % (2 * n.len()) == 0,
+            && rows.len().is_multiple_of(2 * n.len()),
         "invalid public product shape"
     );
     let size = u32::try_from(18 + n.len() + rows.len())?;
@@ -139,7 +139,7 @@ fn linked_credit_products() -> Result<()> {
     let dll = Arc::new(unsafe { super::AoemDyn::load(library)? });
     let ctx = super::AoemDyn::create_shared_handle_with_ingress_workers(dll, None)?;
     let mut products = Vec::new();
-    for (seq, row) in data.chunks_exact(ROW).enumerate() {
+    for (seq, row) in data.as_chunks::<ROW>().0.iter().enumerate() {
         let (n, ciphertexts) = row.split_at(384);
         products.extend(ctx.public_product_n2(u64::try_from(seq)? + 1, n, ciphertexts)?);
     }

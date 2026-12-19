@@ -504,10 +504,7 @@ fn count_consecutive_cycles_from_latest(
 ) -> u64 {
     let mut count = 0u64;
     let mut cycle = latest_cycle;
-    loop {
-        let Some(entry) = pressure_by_cycle.get(&cycle) else {
-            break;
-        };
+    while let Some(entry) = pressure_by_cycle.get(&cycle) {
         if !predicate(entry) {
             break;
         }
