@@ -386,12 +386,29 @@ jobs:
         shell: pwsh
         run: ./scripts/ci-native-runtime-candidate.ps1 -Platform linux-x86_64 -GitHubEnvironment
 
+      # CpuCallbacks controls the pipeline queues. The signed fixture still
+      # runs AOEM integer resources (wire 113), which need a Vulkan device.
+      # Qualify correctness on the hosted CPU, never claim hardware GPU timings.
+      - name: Provide a CPU Vulkan device for the signed AOEM runtime
+        if: ${{ !cancelled() && steps.signed_wake_runtime.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools
+          icd="$(dpkg-query -L mesa-vulkan-drivers | grep -E '/icd.d/lvp_icd(\.x86_64)?\.json$')"
+          test -f "$icd"
+          VK_DRIVER_FILES="$icd" vulkaninfo --summary | tee "$RUNNER_TEMP/aoem-cpu-vulkan.log"
+          grep -q 'PHYSICAL_DEVICE_TYPE_CPU' "$RUNNER_TEMP/aoem-cpu-vulkan.log"
+          echo "AOEM_TEST_CPU_ICD=$icd" >> "$GITHUB_ENV"
+
       - name: Signed NUAP three-height recovery and high-round wake
         if: ${{ !cancelled() && steps.signed_wake_runtime.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
           test "$NOVOVM_AOEM_TEST_LIBRARY" = "$NOVOVM_AOEM_DLL"
+          export VK_DRIVER_FILES="${AOEM_TEST_CPU_ICD:?missing CPU Vulkan ICD}"
           for case in native_lifecycle_single_body_three_heights_cpu resident_idle_high_round_first_body_reaches_all_four resident_idle_offline_proposer_r77 resident_idle_offline_proposer_r88 resident_idle_offline_proposer_r444 resident_idle_partition_restores_quorum resident_idle_two_failed_rounds real_three_heights_different_qc_subsets_lost_ack_recovery_and_corruption_rejection; do
             cargo test -p novovm-node --lib --locked "$case" -- --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/$case.log"
             grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/$case.log"
@@ -974,12 +991,24 @@ jobs:
       NATIVE_RUNTIME_CANDIDATE_ROOT: artifacts/runtime-candidates/native-transport-mldsa65-20261103
     steps:
       - uses: actions/checkout@v4
+      # The current Windows FullMax SDK supersedes the negative fixture.
+      # Keep the original counterexample separate and verify its existing pin.
+      - uses: actions/checkout@v4
+        if: runner.os == 'Windows'
+        with:
+          ref: f054342d6afa56f9c0c5a9054e24571b9bd4c384
+          path: .no-batch-fixture
+          sparse-checkout: |
+            aoem/windows/core/bin
       - name: Fetch only the pinned platform candidate and formal counterexample
         shell: pwsh
         run: |
-          git lfs pull --include="$env:NATIVE_RUNTIME_CANDIDATE_ROOT/${{ matrix.candidate_library }},${{ matrix.formal_library }}" --exclude=""
+          git lfs pull --include="$env:NATIVE_RUNTIME_CANDIDATE_ROOT/${{ matrix.candidate_library }}" --exclude=""
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $formal = (Resolve-Path '${{ matrix.formal_library }}').Path
+          $checkout = if ($IsWindows) { '.no-batch-fixture' } else { '.' }
+          git -C $checkout lfs pull --include="${{ matrix.formal_library }}" --exclude=""
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $formal = (Resolve-Path -LiteralPath (Join-Path $checkout '${{ matrix.formal_library }}')).Path
           if ((Get-FileHash -LiteralPath $formal -Algorithm SHA256).Hash.ToLowerInvariant() -cne '${{ matrix.formal_sha256 }}') {
             throw 'Formal SDK counterexample identity changed; renew its actual qualification rather than assuming missing batch support.'
           }
