@@ -836,6 +836,8 @@ fn run_native_uca_service_fixture_with_versioned(
             .collect::<Result<Vec<_>>>()?,
     };
     #[cfg(feature = "iroh-transport")]
+    let mut keys = keys;
+    #[cfg(feature = "iroh-transport")]
     let founder_operator = if founder_enrollment {
         founder_operator::FounderOperator::from_environment(&library, &directory)?
     } else {
