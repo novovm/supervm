@@ -6,7 +6,7 @@ use super::super::super::acode_pairing::{
 };
 use super::*;
 use rand::{rngs::OsRng, RngCore};
-use std::io::{BufRead, Read};
+use std::io::{BufRead, IsTerminal, Read};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(serde::Deserialize)]
@@ -55,6 +55,12 @@ fn event(message: serde_json::Value) -> Result<()> {
 /// to sign in. The host must resolve the number and current grant independently,
 /// matching identity, issuer and device against the same certified head.
 pub fn run_installed_acode_pairing(path: &Path, profile_sha256: &str) -> Result<()> {
+    // The desktop main process owns both pipes. Never print an approval or
+    // accept a pairing code in an interactive console.
+    ensure!(
+        !std::io::stdin().is_terminal() && !std::io::stdout().is_terminal(),
+        "device pairing requires desktop IPC"
+    );
     let code = parse_start(std::io::stdin().lock())?;
     let (profile, domain, _) = installed_chain_profile(path, Some(profile_sha256))?;
     // Pairing is a directory exchange. Only the phone's outbox submits a
@@ -198,8 +204,14 @@ async fn pair(
                         grant.intent.action.creates_grant_without_expiry(),
                         "incorrect device grant scope"
                     );
+                    // Carry the original NUAP across IPC for read-only status
+                    // lookup. Its command ID is derived from the signed intent,
+                    // not from the envelope bytes or the grant selector.
+                    let command_id = grant.intent.command_id()?;
                     return event(serde_json::json!({
                         "event":"approved",
+                        "command_id": &hex(&command_id)[2..],
+                        "signed_grant": &hex(&approval.signed_grant)[2..],
                         "number":approval.number,
                         "identity":grant.intent.selector.identity.as_str(),
                         "issuer_key_ref": &hex(&grant.intent.issuer_key_ref)[2..],
