@@ -5832,7 +5832,9 @@ mod tests {
         assert_eq!(normalized.len() % 2, 0, "hex must be even length");
         normalized
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 let hex = std::str::from_utf8(pair).expect("hex utf8");
                 u8::from_str_radix(hex, 16).expect("hex byte")
@@ -7146,7 +7148,7 @@ mod tests {
             bail!("hex payload must have even length, got {}", payload.len());
         }
         let mut out = Vec::with_capacity(payload.len() / 2);
-        for (idx, chunk) in payload.as_bytes().chunks_exact(2).enumerate() {
+        for (idx, chunk) in payload.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let hex = std::str::from_utf8(chunk).context("invalid utf8 in hex bytes")?;
             out.push(
                 u8::from_str_radix(hex, 16)
@@ -7166,7 +7168,7 @@ mod tests {
             );
         }
         let mut out = [0u8; 32];
-        for (idx, chunk) in payload.as_bytes().chunks_exact(2).enumerate() {
+        for (idx, chunk) in payload.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let hex = std::str::from_utf8(chunk).context("invalid utf8 in hex bytes")?;
             out[idx] = u8::from_str_radix(hex, 16)
                 .with_context(|| format!("invalid hex byte at index {idx}: {hex}"))?;

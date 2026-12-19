@@ -164,7 +164,7 @@ fn decode_hex_bytes_v1(raw: &str, field: &str) -> Result<Vec<u8>> {
         bail!("{field} must be even-length hex");
     }
     let mut out = Vec::with_capacity(normalized.len() / 2);
-    for pair in normalized.as_bytes().chunks_exact(2) {
+    for pair in normalized.as_bytes().as_chunks::<2>().0.iter() {
         let hex =
             std::str::from_utf8(pair).with_context(|| format!("{field} contains invalid utf8"))?;
         let byte = u8::from_str_radix(hex, 16)

@@ -747,7 +747,9 @@ pub(super) fn decode_hex(text: &str) -> Result<Vec<u8>> {
         "expected bounded hexadecimal account/key"
     );
     text.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let digit = |b: u8| {
                 (b as char)

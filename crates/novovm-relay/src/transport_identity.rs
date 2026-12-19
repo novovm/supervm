@@ -253,6 +253,7 @@ fn check_transport_pair(
 }
 
 /// Offline comparison only; no root material, network request or registration proof is returned.
+#[cfg(feature = "iroh-transport")]
 pub(crate) fn matches_uca_identity(
     key_path: &Path,
     expected: &str,

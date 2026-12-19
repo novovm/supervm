@@ -4524,7 +4524,7 @@ fn parse_fixed_hex_32_v1(raw: &str, field: &str) -> Result<[u8; 32]> {
         bail!("{field} must contain exactly 32 bytes of hex");
     }
     let mut out = [0u8; 32];
-    for (idx, chunk) in normalized.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in normalized.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let encoded =
             std::str::from_utf8(chunk).with_context(|| format!("{field} contains non-UTF8 hex"))?;
         out[idx] = u8::from_str_radix(encoded, 16)
@@ -13072,7 +13072,7 @@ pub fn decode_eth_send_raw_hex_payload_v1(raw: &str, field: &str) -> Result<Vec<
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
     let bytes = hex.as_bytes();
-    for (idx, pair) in bytes.chunks_exact(2).enumerate() {
+    for (idx, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let hi = decode_hex_nibble_v1(pair[0]).ok_or_else(|| {
             anyhow::anyhow!(
                 "{field} contains invalid hex at byte={} char={}",

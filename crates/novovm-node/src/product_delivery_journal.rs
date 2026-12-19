@@ -1101,7 +1101,7 @@ fn decode_hex_32_v1(value: &str) -> Result<[u8; 32]> {
         bail!("product delivery index id is not canonical 32-byte hex");
     }
     let mut out = [0u8; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let high = decode_hex_nibble_v1(pair[0]).context("invalid product delivery index hex")?;
         let low = decode_hex_nibble_v1(pair[1]).context("invalid product delivery index hex")?;
         out[index] = (high << 4) | low;
