@@ -143,7 +143,7 @@ fn private_payment_signs_only_the_reviewed_conserving_notes() -> Result<()> {
         let claim = NovViewingKeyClaimV2 {
             chain_id,
             genesis,
-            account: owner.clone(),
+            account: owner,
             authorization_epoch: 1,
             viewing_public_key: view.public_key(),
             nullifier_key_commitment: view.nullifier_key_commitment(chain_id, &genesis, &owner)?,
@@ -464,7 +464,7 @@ fn recovery_opening_must_match_the_committed_note_and_selected_account() -> Resu
     let genesis = [0x11; 32];
     let account = AccountId::Bytes20([0x42; 20]);
     let mut opening = PrivateNovNoteOpeningV2 {
-        owner: account.clone(),
+        owner: account,
         amount: 72,
         blinding: [0x73; 32],
         nullifier_key_commitment:
@@ -559,7 +559,7 @@ fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Resu
     let claim = NovViewingKeyClaimV2 {
         chain_id,
         genesis,
-        account: owner.clone(),
+        account: owner,
         authorization_epoch: 1,
         viewing_public_key: view.public_key(),
         nullifier_key_commitment: view.nullifier_key_commitment(chain_id, &genesis, &owner)?,
@@ -573,7 +573,7 @@ fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Resu
     let outgoing = prepare_private_note(&controller, &expected, &signed, 72)?;
     let second = prepare_private_note(&controller, &expected, &signed, 72)?;
     let substituted_claim = NovViewingKeyClaimV2 {
-        account: claim.account.clone(),
+        account: claim.account,
         viewing_public_key: NovNoteViewingKeyV1::generate()?.public_key(),
         ..claim
     };
@@ -656,7 +656,7 @@ fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Resu
     );
     let short_owner = AccountId::Bytes20([0x42; 20]);
     let short_claim = NovViewingKeyClaimV2 {
-        account: short_owner.clone(),
+        account: short_owner,
         nullifier_key_commitment: view.nullifier_key_commitment(
             chain_id,
             &genesis,

@@ -349,7 +349,7 @@ fn prepare_for_claim(
     let plaintext = encode_plaintext(&claim.account, amount, &blind);
     let recovery_ciphertext = seal(&plaintext, &aad)?;
     let opening = PrivateNovNoteOpeningV2 {
-        owner: claim.account.clone(),
+        owner: claim.account,
         amount,
         blinding: *blind,
         nullifier_key_commitment: claim.nullifier_key_commitment,

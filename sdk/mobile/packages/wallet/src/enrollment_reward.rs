@@ -102,7 +102,7 @@ impl PreparedEnrollmentReward {
         prove: impl FnOnce(&[u8; 647], u64, &[u8; 256]) -> Result<T>,
     ) -> Result<T> {
         let mut witness = Zeroizing::new([0u8; 256]);
-        for (i, part) in witness.chunks_exact_mut(128).enumerate() {
+        for (i, part) in witness.as_chunks_mut::<128>().0.iter_mut().enumerate() {
             let opening = self.notes[i].opening();
             part[..32].copy_from_slice(opening.owner.as_bytes());
             part[32..64].copy_from_slice(&self.viewing_public_keys[i]);

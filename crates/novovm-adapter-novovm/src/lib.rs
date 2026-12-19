@@ -2320,10 +2320,7 @@ fn verify_evm_raw_tx_signature_v1(chain_type: ChainType, tx: &TxIR) -> Result<bo
         Ok(profile) => profile,
         Err(_) => return Ok(false),
     };
-    if validate_tx_semantics_m0(&profile, &canonical).is_err() {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(validate_tx_semantics_m0(&profile, &canonical).is_ok())
 }
 
 impl ChainAdapter for NovoVmAdapter {

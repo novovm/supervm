@@ -104,8 +104,8 @@ The wallet Java APIs use `WalletSdk.call(String)` and
 nonces, block heights and chain IDs are decimal strings to preserve integer
 precision across hosts.
 
-- Online `parse_amount` takes `nov`. `prepare_transfer` takes the serialized
-  `payment` and `public_key` and returns the canonical `transcript`.
+- Online `parse_amount` takes `nov`. The mobile dispatcher rejects the retired
+  `prepare_transfer` operation. Callers must stop without requesting a signature.
 - `parse_asset_account` takes `number` and returns local identity and opening
   positions for default and additional asset accounts. Use only
   `opening_position` to look up the record in a verified local index. Parsing
