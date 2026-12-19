@@ -462,6 +462,17 @@ mod tests {
             state_version: 10,
             decision_hash: [4; 32],
         };
+        let error = crate::native_pipeline::service::network::verify_installed_receipt_at_parent_in(
+            Path::new("unused-profile"),
+            "",
+            Path::new("relative-cache"),
+            [5; 32],
+            &anchor,
+            &[1],
+        )
+        .err()
+        .expect("relative cache must fail before profile or library access");
+        assert_eq!(error.to_string(), "absolute receipt state directory required");
         let mut prepared = PreparedReceipt {
             search: ReceiptSearch {
                 anchor,

@@ -391,14 +391,14 @@ pub fn export_discovered_receipt_proof(
 }
 
 fn installed_receipt_verifier(
+    data: &Path,
     path: &Path,
     profile_sha256: &str,
     transaction: [u8; 32],
 ) -> Result<(chain_sync::ReceiptSearch, Arc<FinalityVerifier>)> {
     ensure!(transaction != [0; 32], "missing transaction pin");
     let (profile, domain, anchor) = installed_chain_profile(path, Some(profile_sha256))?;
-    let data = installed_state_base()?;
-    let search = chain_sync::ReceiptSearch::open(&data, &profile, anchor, transaction)?;
+    let search = chain_sync::ReceiptSearch::open(data, &profile, anchor, transaction)?;
     let library = profile_base(path)?.join(&profile.library);
     let verifier = Arc::new(FinalityVerifier::new(
         &domain,
@@ -417,6 +417,21 @@ pub fn verify_installed_receipt_at_parent(
     reviewed: &ParentPoint,
     bytes: &[u8],
 ) -> Result<crate::native_pipeline::consensus::statement::VerifiedReceiptFinality> {
+    verify_installed_receipt_at_parent_in(
+        path, profile_sha256, &installed_state_base()?, transaction, reviewed, bytes,
+    )
+}
+
+/// Use the authenticated application owner's cache, never a path from a receipt.
+pub fn verify_installed_receipt_at_parent_in(
+    path: &Path,
+    profile_sha256: &str,
+    state_dir: &Path,
+    transaction: [u8; 32],
+    reviewed: &ParentPoint,
+    bytes: &[u8],
+) -> Result<crate::native_pipeline::consensus::statement::VerifiedReceiptFinality> {
+    ensure!(state_dir.is_absolute(), "absolute receipt state directory required");
     use novovm_protocol::native_query::MAX_ARCHIVE_PROOF_BYTES;
     ensure!(
         (1..=MAX_ARCHIVE_PROOF_BYTES).contains(&bytes.len()),
@@ -426,7 +441,7 @@ pub fn verify_installed_receipt_at_parent(
         .height
         .checked_add(1)
         .context("receipt height exhausted")?;
-    let (search, verifier) = installed_receipt_verifier(path, profile_sha256, transaction)?;
+    let (search, verifier) = installed_receipt_verifier(state_dir, path, profile_sha256, transaction)?;
     search
         .prepare(height, &verifier)?
         .verify_reviewed(bytes, verifier, reviewed)
@@ -443,7 +458,7 @@ pub fn verify_installed_receipt_proof(
     use std::io::Read;
 
     let (search, verifier) =
-        installed_receipt_verifier(path, profile_sha256, transaction_hash(hash)?)?;
+        installed_receipt_verifier(&installed_state_base()?, path, profile_sha256, transaction_hash(hash)?)?;
     ensure!(
         fs::metadata(proof)?.is_file(),
         "receipt proof must be a regular file"

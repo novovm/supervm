@@ -48,4 +48,6 @@ Rust 宿主启用 `native-client` 后可调用 `native::recover_reviewed_executi
 3. `Ok(FinalizedExecution::Succeeded(verified))` 表示该交易已终局且执行成功。用 `verified.block()` 取得区块和状态根。个人收入是否完整仍须独立核验。
 4. `Ok(FinalizedExecution::Failed(_))` 表示执行失败已终局，不得显示到账。`Err(_)` 表示未取得可验证结论。补齐本地认证头或重新获取原证明后可再次核验。两者均不得自动重新签名、重发付款或将余额置零。
 
-这是 Windows 原生 Rust 接口的集成边界。Android AAR、NOVOCHAT 界面、设备受保护签名和真实支付到账须分别验收。
+Android 宿主通过 Rust 调用 `native::recover_reviewed_execution_in(profile, profile_sha256, state_dir, transaction, reviewed, proof)`。从当前已认证账户的原生持有者取得前三个参数。`state_dir` 与 `InstalledUcaAuthority::open_with_state_dir` 的绝对目录完全相同，不要拼接 `NOVOVM/native-discovery` 或区块高度。禁止通过网页、Flutter 参数、深链或归档证明指定路径。传入前核对本地审核记录中的网络配置及摘要，验真后再次检查账户与会话仍有效。缓存缺失或验证失败时保持待核实，不回退到系统用户目录。
+
+这是原生 Rust 接口的集成边界。Android AAR、NOVOCHAT 界面、设备受保护签名和真实支付到账须分别验收。

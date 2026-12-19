@@ -57,11 +57,36 @@ pub fn recover_reviewed_execution(
         reviewed,
         proof,
     )?;
-    Ok(if verified.receipt().success {
+    Ok(execution_outcome(verified))
+}
+
+/// Use the same app-private state base as InstalledUcaAuthority. The native
+/// owner supplies all pins and paths. Missing headers never trigger a HOME lookup.
+pub fn recover_reviewed_execution_in(
+    profile: &std::path::Path,
+    profile_sha256: &str,
+    state_dir: &std::path::Path,
+    transaction: [u8; 32],
+    reviewed: &ReviewedParent,
+    proof: &[u8],
+) -> Result<FinalizedExecution> {
+    let verified = novovm_node::native_pipeline::service::network::verify_installed_receipt_at_parent_in(
+        profile,
+        profile_sha256,
+        state_dir,
+        transaction,
+        reviewed,
+        proof,
+    )?;
+    Ok(execution_outcome(verified))
+}
+
+fn execution_outcome(verified: VerifiedReceiptFinality) -> FinalizedExecution {
+    if verified.receipt().success {
         FinalizedExecution::Succeeded(verified)
     } else {
         FinalizedExecution::Failed(verified)
-    })
+    }
 }
 
 // The Wallet SDK must not expose direct balance reads or a cleartext
