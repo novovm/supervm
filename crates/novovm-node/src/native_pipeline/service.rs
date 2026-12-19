@@ -187,6 +187,27 @@ impl ResidentNode {
             identities,
         } = prepared;
         let pipeline_config = pipeline_config(&config);
+        // Local cache allowance only. Keep the default on unconfigured hosts.
+        // Use the existing AOEM block cache, never cache validated votes or roots.
+        #[cfg(feature = "iroh-transport")]
+        let pipeline_config = {
+            let mut cfg = pipeline_config;
+            if mode == StartMode::Existing {
+                if let Some(limit) = std::env::var_os("NOVOVM_STORAGE_CACHE_BUDGET_BYTES") {
+                    let budget = limit
+                        .to_str()
+                        .context("invalid storage cache budget")?
+                        .parse::<u64>()?;
+                    let resources =
+                        novovm_network::service_concurrency::ResourceSnapshotV1::from_host();
+                    let cache = &mut cfg.store.storage.block_cache_bytes;
+                    ensure!(budget >= *cache, "cache allowance below default");
+                    // Leave at least half of available RAM for execution and the OS.
+                    *cache = budget.min(resources.available_memory_bytes / 2).max(*cache);
+                }
+            }
+            cfg
+        };
         let template = native_business_template(&config, initial.root())?;
         #[cfg(feature = "iroh-transport")]
         let native_udp_address = transport.local_addr()?;

@@ -71,6 +71,10 @@ def execute(args):
     pin(library, args.library_sha256)
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith(("NOVOVM_", "AOEM_"))}
+    if args.storage_cache_budget_bytes is not None:
+        require(args.action == "existing" and args.storage_cache_budget_bytes > 0,
+                "cache budget requires an existing database and positive bytes")
+        env["NOVOVM_STORAGE_CACHE_BUDGET_BYTES"] = str(args.storage_cache_budget_bytes)
     env["NOVOVM_AOEM_DLL"] = str(library)
     if args.nuap_reference:
         require(args.action == "existing" and config["genesis"]["chain_id"] == 7875411804
@@ -132,6 +136,7 @@ if __name__ == "__main__":
     for field in ["plan", "config", "ctl", "library"]:
         p.add_argument("--" + field + "-sha256", required=True)
     p.add_argument("--root", required=True, help="independently reviewed initial state root")
+    p.add_argument("--storage-cache-budget-bytes", type=int, help="local AOEM block cache allowance")
     p.add_argument("--run-ms", type=int)
     p.add_argument("--progress", type=Path)
     p.add_argument("--trace-nuap", action="store_true")
