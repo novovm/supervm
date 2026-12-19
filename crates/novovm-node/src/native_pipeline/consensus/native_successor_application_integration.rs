@@ -32,19 +32,32 @@ use novovm_protocol::{
 #[test]
 #[ignore = "real AOEM and four isolated validators, hold quorum until private completion"]
 fn native_nuap_successor_exact_ack() -> Result<()> {
-    run_grants(true, false)
+    run_grants(Scenario::ExactAck)
 }
 
 #[test]
 #[ignore = "real AOEM, stale private parent and stale source round, original journal stays intact"]
 fn native_nuap_successor_stale_inputs() -> Result<()> {
-    run_grants(true, true)
+    run_grants(Scenario::Stale)
 }
 
 #[test]
 #[ignore = "real AOEM and four isolated validators, natural journal progress"]
 fn native_nuap_successor_progress() -> Result<()> {
-    run_grants(false, false)
+    run_grants(Scenario::Natural)
+}
+
+#[test]
+#[ignore = "real AOEM, one issuer with adjacent grants and adjacent revocations"]
+fn native_nuap_successor_same_issuer() -> Result<()> {
+    run_grants(Scenario::SameIssuer)
+}
+
+enum Scenario {
+    ExactAck,
+    Stale,
+    Natural,
+    SameIssuer,
 }
 
 fn submit(owner: &mut RpcLifecycle, signed: &SignedApplicationGrantV1) -> Result<u64> {
@@ -58,7 +71,10 @@ fn submit(owner: &mut RpcLifecycle, signed: &SignedApplicationGrantV1) -> Result
     }
 }
 
-fn run_grants(hold: bool, stale: bool) -> Result<()> {
+fn run_grants(scenario: Scenario) -> Result<()> {
+    let hold = !matches!(scenario, Scenario::Natural);
+    let stale = matches!(scenario, Scenario::Stale);
+    let same_issuer = matches!(scenario, Scenario::SameIssuer);
     let serial = std::env::var_os("NOVOVM_TEST_NUAP_SERIAL").is_some();
     ensure!(
         !hold || !serial,
@@ -77,12 +93,18 @@ fn run_grants(hold: bool, stale: bool) -> Result<()> {
         CHAIN, 1, 1, members, crypto,
     )?);
 
-    // Same service and device, distinct identities. Each later revoke must see
-    // the corresponding published revision without consulting asset nonces.
+    // A selector cannot have two pending writes. Exercise two devices on
+    // one issuer as well as the same device tag on independent issuers.
+    // Revoke only after the corresponding authorization has become durable.
     let mut changes = Vec::new();
     let mut commands = BTreeMap::new();
     let runtime = facade.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
-    for (index, name) in ["uca:alice", "uca:bravo"].into_iter().enumerate() {
+    let issuers: &[&str] = if same_issuer {
+        &["uca:alice"]
+    } else {
+        &["uca:alice", "uca:bravo"]
+    };
+    for (issuer, &name) in issuers.iter().enumerate() {
         let key = runtime.generate_keypair()?;
         let identity = UcaAccount {
             uca_id: name.into(),
@@ -102,36 +124,39 @@ fn run_grants(hold: bool, stale: bool) -> Result<()> {
             updated_at: 0,
         };
         changes.extend(identity_record_changes(CHAIN, &GENESIS, &identity)?);
-        for (revision, action) in [
-            Action::Authorize {
-                not_before_height: 1,
-                expires_at_height: 100,
-            },
-            Action::Revoke,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let signed = facade.application_grant_signer_v1()?.sign(
-                ApplicationGrantIntentV1 {
-                    selector: ApplicationGrantSelectorV1 {
-                        chain_id: CHAIN,
-                        genesis: GENESIS,
-                        identity: UcaIdentityIdV1::new(name).map_err(anyhow::Error::msg)?,
-                        application: [2; 32],
-                        service: [3; 32],
-                        device: [4; 32],
-                    },
-                    issuer_key_ref: identity.primary_key_ref.as_slice().try_into()?,
-                    expected_revision: revision as u64,
-                    valid_from_height: 1,
-                    valid_until_height: 20,
-                    action,
+        for device in 0..=usize::from(same_issuer) {
+            for (revision, action) in [
+                Action::Authorize {
+                    not_before_height: 1,
+                    expires_at_height: 100,
                 },
-                &key.public_key,
-                &key.expanded_secret_key,
-            )?;
-            commands.insert(1 + index as u64 + 2 * revision as u64, signed);
+                Action::Revoke,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let signed = facade.application_grant_signer_v1()?.sign(
+                    ApplicationGrantIntentV1 {
+                        selector: ApplicationGrantSelectorV1 {
+                            chain_id: CHAIN,
+                            genesis: GENESIS,
+                            identity: UcaIdentityIdV1::new(name).map_err(anyhow::Error::msg)?,
+                            application: [2; 32],
+                            service: [3; 32],
+                            device: [4 + device as u8; 32],
+                        },
+                        issuer_key_ref: identity.primary_key_ref.as_slice().try_into()?,
+                        expected_revision: revision as u64,
+                        valid_from_height: 1,
+                        valid_until_height: 20,
+                        action,
+                    },
+                    &key.public_key,
+                    &key.expanded_secret_key,
+                )?;
+                let height = 1 + (issuer + device) as u64 + 2 * revision as u64;
+                ensure!(commands.insert(height, signed).is_none());
+            }
         }
     }
     let initial = stage_state_update(&Memory::default(), empty_root(), &changes)?;
