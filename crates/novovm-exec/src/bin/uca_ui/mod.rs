@@ -2,7 +2,7 @@
 //! window titles, IPC or persistent strings contain the phrase.
 use anyhow::{bail, ensure, Result};
 use std::ptr::{null, null_mut};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 type Handle = *mut std::ffi::c_void;
 #[repr(C)]
@@ -41,6 +41,7 @@ struct Class {
 #[link(name = "user32")]
 extern "system" {
     fn SendMessageW(h: Handle, id: u32, w: usize, l: isize) -> isize;
+    fn GetKeyState(key: i32) -> i16;
     fn GetMessagePos() -> u32;
     fn SetWindowPos(
         h: Handle,
@@ -329,7 +330,55 @@ impl Buttons {
     }
 }
 
+struct Fields {
+    words: [Zeroizing<String>; 24],
+    active: usize,
+}
+impl Fields {
+    fn new() -> Self {
+        Self {
+            words: std::array::from_fn(|_| Zeroizing::new(String::with_capacity(8))),
+            active: 0,
+        }
+    }
+    fn edit(&mut self, c: usize, count: usize) -> bool {
+        match c {
+            8 => {
+                if self.words[self.active].is_empty() {
+                    self.active = self.active.saturating_sub(1);
+                } else {
+                    self.words[self.active].pop();
+                }
+            }
+            32 if self.active + 1 < count && !self.words[self.active].is_empty() => {
+                self.active += 1
+            }
+            65..=90 | 97..=122 if self.words[self.active].len() < 8 => {
+                self.words[self.active].push((c as u8).to_ascii_lowercase() as char);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 impl Step<'_> {
+    fn field_count(&self) -> usize {
+        match self {
+            Self::Show(_) => 0,
+            Self::Check(..) => 4,
+            Self::Restore => 24,
+        }
+    }
+    fn field_at(&self, point: isize) -> Option<usize> {
+        let x = point as i16 as i32 - 24;
+        let y = (point >> 16) as i16 as i32 - 92;
+        if !(0..608).contains(&x) || y < 0 || x % 152 >= 144 || y % 44 >= 36 {
+            return None;
+        }
+        let index = (y / 44 * 4 + x / 152) as usize;
+        (index < self.field_count()).then_some(index)
+    }
     fn footer_shift(&self) -> i32 {
         if matches!(self, Self::Check(..)) {
             220
@@ -346,7 +395,7 @@ impl Step<'_> {
         })
     }
 
-    fn draw(&self, win: &Window, input: &str, error: bool, buttons: &Buttons) -> Result<()> {
+    fn draw(&self, win: &Window, fields: &Fields, error: bool, buttons: &Buttons) -> Result<()> {
         unsafe {
             let mut paint: Paint = std::mem::zeroed();
             let dc = BeginPaint(win.h, &mut paint);
@@ -417,7 +466,7 @@ impl Step<'_> {
                 ),
                 Self::Check(..) => (
                     "Confirm your backup",
-                    "Type the four numbered words in order, separated by spaces.",
+                    "Click a box and type the word with that number. Tab moves to the next box.",
                     "Confirm backup",
                 ),
                 Self::Restore => (
@@ -428,18 +477,18 @@ impl Step<'_> {
             };
             draw(24, 16, win.heading, ink, title);
             draw(24, 54, win.font, muted, detail);
-            let mut parts = input.split(' ');
+
             for i in 0..24 {
                 let (index, word) = match self {
                     Self::Show(words) => (i, words[i]),
-                    Self::Check(_, indices) if i < 4 => (indices[i], parts.next().unwrap_or("")),
+                    Self::Check(_, indices) if i < 4 => (indices[i], fields.words[i].as_str()),
                     Self::Check(..) => break,
-                    Self::Restore => (i, parts.next().unwrap_or("")),
+                    Self::Restore => (i, fields.words[i].as_str()),
                 };
                 let x = 24 + (i % 4) as i32 * 152;
                 let y = 92 + (i / 4) as i32 * 44;
-                let current = !matches!(self, Self::Show(_))
-                    && i == input.bytes().filter(|b| *b == b' ').count();
+                let current =
+                    i < self.field_count() && i == fields.active && buttons.focus.is_none();
                 painted &= panel(
                     [x, y, x + 144, y + 36],
                     if current { active } else { card },
@@ -554,7 +603,7 @@ impl Step<'_> {
 }
 fn run(mut step: Step<'_>) -> Result<Option<Zeroizing<String>>> {
     let win = Window::open()?;
-    let mut input = Zeroizing::new(String::with_capacity(24 * 9));
+    let mut fields = Fields::new();
     let mut error = false;
     let mut painted = false;
     let mut buttons = Buttons::default();
@@ -569,6 +618,12 @@ fn run(mut step: Step<'_>) -> Result<Option<Zeroizing<String>>> {
                 match m.id {
                     0x0201 => {
                         // WM_LBUTTONDOWN
+                        if let Some(index) = step.field_at(m.l) {
+                            fields.active = index;
+                            buttons = Buttons::default();
+                            InvalidateRect(win.h, null(), 0);
+                            continue;
+                        }
                         buttons.pressed = step.hit(m.l);
                         if buttons.pressed.is_none() && (0..48).contains(&((m.l >> 16) as i16)) {
                             ReleaseCapture();
@@ -606,6 +661,29 @@ fn run(mut step: Step<'_>) -> Result<Option<Zeroizing<String>>> {
                         }
                     }
                     0x0102 if m.w == 9 => {
+                        if step.field_count() > 0 {
+                            let n = step.field_count();
+                            let pos = match buttons.focus {
+                                Some(Action::Continue) => n,
+                                Some(Action::Cancel) => n + 1,
+                                _ => fields.active,
+                            };
+                            let next = if GetKeyState(16) < 0 {
+                                (pos + n + 1) % (n + 2)
+                            } else {
+                                (pos + 1) % (n + 2)
+                            };
+                            buttons.focus = match next {
+                                i if i == n => Some(Action::Continue),
+                                i if i == n + 1 => Some(Action::Cancel),
+                                i => {
+                                    fields.active = i;
+                                    None
+                                }
+                            };
+                            InvalidateRect(win.h, null(), 0);
+                            continue;
+                        }
                         buttons.focus = Some(match buttons.focus {
                             Some(Action::Continue) => Action::Cancel,
                             Some(Action::Cancel) if matches!(step, Step::Show(_)) => {
@@ -640,7 +718,7 @@ fn run(mut step: Step<'_>) -> Result<Option<Zeroizing<String>>> {
             }
             match m.id {
                 0x000f if m.hwnd == win.h => {
-                    step.draw(&win, &input, error, &buttons)?;
+                    step.draw(&win, &fields, error, &buttons)?;
                     painted = true;
                     continue;
                 }
@@ -676,39 +754,40 @@ fn run(mut step: Step<'_>) -> Result<Option<Zeroizing<String>>> {
                                 painted = false;
                             }
                             Step::Check(words, indices) => {
-                                if input
-                                    .split_ascii_whitespace()
+                                if fields.words[..4]
+                                    .iter()
+                                    .map(|s| s.as_str())
                                     .eq(indices.iter().map(|i| words[*i]))
                                 {
-                                    return Ok(Some(input));
+                                    return Ok(Some(Zeroizing::new(String::new())));
                                 }
-                                input.zeroize();
+                                fields.active = fields.words[..4]
+                                    .iter()
+                                    .position(|s| s.is_empty())
+                                    .unwrap_or(0);
+                                buttons.focus = None;
                                 error = true;
                             }
                             Step::Restore => {
-                                if input.split_ascii_whitespace().count() == 24 {
-                                    if input.ends_with(' ') {
-                                        input.pop();
+                                if let Some(i) = fields.words.iter().position(|s| s.is_empty()) {
+                                    fields.active = i;
+                                    buttons.focus = None;
+                                    error = true;
+                                } else {
+                                    let mut phrase = Zeroizing::new(String::with_capacity(24 * 9));
+                                    for word in &fields.words {
+                                        if !phrase.is_empty() {
+                                            phrase.push(' ');
+                                        }
+                                        phrase.push_str(word);
                                     }
-                                    return Ok(Some(input));
+                                    return Ok(Some(phrase));
                                 }
-                                error = true;
                             }
                         },
                         _ if matches!(step, Step::Show(_)) => continue,
-                        8 => {
-                            input.pop();
-                            error = false;
-                        }
-                        32 if !input.is_empty()
-                            && !input.ends_with(' ')
-                            && input.split(' ').count()
-                                < if matches!(step, Step::Restore) { 24 } else { 4 } =>
-                        {
-                            input.push(' ')
-                        }
-                        65..=90 | 97..=122 if input.rsplit(' ').next().unwrap_or("").len() < 8 => {
-                            input.push((c as u8).to_ascii_lowercase() as char);
+                        _ if fields.edit(c, step.field_count()) => {
+                            buttons.focus = None;
                             error = false;
                         }
                         _ => continue,
@@ -735,6 +814,27 @@ pub fn read_phrase() -> Result<Zeroizing<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn boxes_accept_out_of_order_clicks_and_independent_edits() {
+        let mut fields = Fields::new();
+        let check = Step::Check(&[], [0; 4]);
+        for i in [3, 1, 0, 2] {
+            fields.active = check.field_at((108 << 16) | (50 + i * 152)).unwrap();
+            assert!(fields.edit(97 + i as usize, 4));
+        }
+        assert!(fields.edit(8, 4));
+        assert_eq!(
+            fields.words[..4]
+                .iter()
+                .map(|w| w.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "", "d"]
+        );
+        assert_eq!(check.field_at((108 << 16) | 170), None);
+        assert_eq!(check.field_at((152 << 16) | 50), None);
+        assert_eq!(Step::Restore.field_at((330 << 16) | 500), Some(23));
+        assert_eq!(Step::Show(&[]).field_at((108 << 16) | 50), None);
+    }
     #[test]
     fn panel_edges_are_continuous_and_mirrored() {
         for (w, h, d) in [
