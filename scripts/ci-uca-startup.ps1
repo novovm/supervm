@@ -11,12 +11,19 @@ function Invoke-StartupTest([string]$Features, [string]$Name) {
 }
 
 Invoke-StartupTest 'iroh-transport' 'actual_uca_startup_rejects_manifest_only_before_database_open'
-if ($env:H0_DIGEST -notmatch '^[a-f0-9]{64}$' -or $env:H0_URL -notmatch '^https://') {
-    throw "Set platform-specific H0 qualification HTTPS URL and SHA256 for $env:RUNNER_OS"
+if ($env:H0_URL -or $env:H0_DIGEST) {
+    if ($env:H0_DIGEST -notmatch '^[a-f0-9]{64}$' -or $env:H0_URL -notmatch '^https://') {
+        throw 'Invalid H0 artifact configuration'
+    }
+    $path = Join-Path $env:RUNNER_TEMP $(if ($IsWindows) { 'qualification.dll' } else { 'libqualification.so' })
+    Invoke-WebRequest -Uri $env:H0_URL -OutFile $path
+    $env:NOV_H0_TEST_SHA256 = $env:H0_DIGEST.ToUpperInvariant()
+} else {
+    if ($env:H0_BUILD_DIGEST -notmatch '^[a-f0-9]{64}$') { throw 'Missing H0 build digest or independent artifact pin' }
+    $name = if ($IsWindows) { 'genesis_pair_qualification.dll' } else { 'libgenesis_pair_qualification.so' }
+    $path = Join-Path $env:RUNNER_TEMP "h0/$name"
+    $env:NOV_H0_TEST_SHA256 = $env:H0_BUILD_DIGEST.ToUpperInvariant()
 }
-$path = Join-Path $env:RUNNER_TEMP $(if ($IsWindows) { 'qualification.dll' } else { 'libqualification.so' })
-Invoke-WebRequest -Uri $env:H0_URL -OutFile $path
-$env:NOV_H0_TEST_SHA256 = $env:H0_DIGEST.ToUpperInvariant()
 if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -cne $env:NOV_H0_TEST_SHA256) {
     throw 'H0 qualification artifact digest mismatch'
 }
