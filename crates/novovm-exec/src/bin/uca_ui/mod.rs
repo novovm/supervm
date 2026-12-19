@@ -40,6 +40,8 @@ struct Class {
 }
 #[link(name = "user32")]
 extern "system" {
+    fn SendMessageW(h: Handle, id: u32, w: usize, l: isize) -> isize;
+    fn GetMessagePos() -> u32;
     fn SetWindowPos(
         h: Handle,
         after: Handle,
@@ -184,7 +186,7 @@ impl Window {
                 "cannot register recovery window"
             );
             let mut win = Self {
-                dark: std::env::var("ACODE_UCA_APPEARANCE").as_deref() == Ok("dark"),
+                dark: std::env::var("ACODE_UCA_APPEARANCE").as_deref() != Ok("light"),
                 h: null_mut(),
                 font: null_mut(),
                 heading: null_mut(),
@@ -196,11 +198,11 @@ impl Window {
                 0,
                 win.name.as_ptr(),
                 wide("Acode — UCA digital identity").as_ptr(),
-                0x00c80000,
-                ((GetSystemMetrics(0) - 664) / 2).max(0),
-                ((GetSystemMetrics(1) - 506) / 2).max(0),
-                664,
-                506,
+                0x80000000, // WS_POPUP: the protected surface draws its own header.
+                ((GetSystemMetrics(0) - 648) / 2).max(0),
+                ((GetSystemMetrics(1) - 468) / 2).max(0),
+                648,
+                468,
                 null_mut(),
                 null_mut(),
                 instance,
@@ -237,6 +239,7 @@ impl Window {
             );
             let dark = i32::from(win.dark);
             DwmSetWindowAttribute(win.h, 20, &dark, 4);
+            DwmSetWindowAttribute(win.h, 33, &2, 4);
             ShowWindow(win.h, 1);
             ShowWindow(win.h, 5);
             SetForegroundWindow(win.h);
@@ -260,9 +263,9 @@ enum Action {
 impl Action {
     fn bounds(self) -> [i32; 4] {
         match self {
-            Self::Cancel => [24, 402, 108, 444],
-            Self::Regenerate => [118, 402, 300, 444],
-            Self::Continue => [314, 402, 624, 444],
+            Self::Cancel => [592, 12, 628, 48],
+            Self::Regenerate => [24, 402, 226, 444],
+            Self::Continue => [288, 402, 624, 444],
         }
     }
     fn hit(point: isize) -> Option<Self> {
@@ -298,8 +301,12 @@ impl Step<'_> {
         }
     }
     fn hit(&self, point: isize) -> Option<Action> {
-        Action::hit(point.wrapping_add((self.footer_shift() as isize) << 16))
-            .filter(|a| *a != Action::Regenerate || matches!(self, Self::Show(_)))
+        if Action::hit(point) == Some(Action::Cancel) {
+            return Some(Action::Cancel);
+        }
+        Action::hit(point.wrapping_add((self.footer_shift() as isize) << 16)).filter(|a| {
+            *a != Action::Cancel && (*a != Action::Regenerate || matches!(self, Self::Show(_)))
+        })
     }
 
     fn draw(&self, win: &Window, input: &str, error: bool, buttons: &Buttons) -> Result<()> {
@@ -432,15 +439,17 @@ impl Step<'_> {
                     continue;
                 }
                 let mut bounds = action.bounds();
-                bounds[1] -= self.footer_shift();
-                bounds[3] -= self.footer_shift();
+                if action != Action::Cancel {
+                    bounds[1] -= self.footer_shift();
+                    bounds[3] -= self.footer_shift();
+                }
                 let [l, t, r, b] = bounds;
                 if buttons.focus == Some(action) {
                     painted &= panel([l - 3, t - 3, r + 3, b + 3], 0xeda95b, 22, surface);
                 }
                 let down = buttons.pressed == Some(action);
                 let (bg, fg, text) = match action {
-                    Action::Cancel => (if down { pressed } else { secondary }, ink, "Cancel"),
+                    Action::Cancel => (if down { pressed } else { surface }, muted, "×"),
                     Action::Regenerate => (
                         if down { pressed } else { secondary },
                         ink,
@@ -514,6 +523,11 @@ fn run(mut step: Step<'_>) -> Result<Option<Zeroizing<String>>> {
                     0x0201 => {
                         // WM_LBUTTONDOWN
                         buttons.pressed = step.hit(m.l);
+                        if buttons.pressed.is_none() && (0..48).contains(&((m.l >> 16) as i16)) {
+                            ReleaseCapture();
+                            SendMessageW(win.h, 0x00a1, 2, GetMessagePos() as isize);
+                            continue;
+                        }
                         buttons.focus = None;
                         if buttons.pressed.is_some() {
                             SetCapture(win.h);
@@ -605,8 +619,8 @@ fn run(mut step: Step<'_>) -> Result<Option<Zeroizing<String>>> {
                                         null_mut(),
                                         0,
                                         0,
-                                        664,
-                                        506 - step.footer_shift(),
+                                        648,
+                                        468 - step.footer_shift(),
                                         0x0006
                                     ) != 0,
                                     "recovery resize failed"
@@ -686,7 +700,9 @@ mod tests {
     fn check_buttons_follow_compact_layout() {
         let check = Step::Check(&[], [0; 4]);
         assert_eq!(check.hit((200 << 16) | 440), Some(Action::Continue));
-        assert_eq!(check.hit((200 << 16) | 60), Some(Action::Cancel));
+        assert_eq!(check.hit((200 << 16) | 60), None);
+        assert_eq!(check.hit((30 << 16) | 610), Some(Action::Cancel));
+        assert_eq!(Step::Show(&[]).hit((30 << 16) | 610), Some(Action::Cancel));
         assert_eq!(check.hit((415 << 16) | 440), None);
     }
     #[test]
