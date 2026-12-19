@@ -138,6 +138,31 @@ class ScopeTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, job):
                         ci.validate_results(missing)
 
+    def test_h0_qualification_stays_local_and_requires_both_startup_outcomes(self):
+        root = Path(__file__).parents[2]
+        workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        jobs = dict(re.findall(r"^  (\w+):\n(.*?)(?=^  \w+:\n|\Z)", workflow, re.M | re.S))
+        for name in ("rust", "native_transport_qualification"):
+            with self.subTest(job=name):
+                job = jobs[name]
+                self.assertEqual(job.count("uses: ./.github/actions/h0-library"), 1)
+                self.assertIn("github.ref == 'refs/heads/main' && github.event_name != 'pull_request'", job)
+                self.assertIn("H0_BUILD_DIGEST: ${{ steps.h0.outputs.digest }}", job)
+                self.assertEqual(job.count("./scripts/ci-uca-startup.ps1"), 1)
+        action = (root / ".github/actions/h0-library/action.yml").read_text(encoding="utf-8")
+        pin = re.search(r"^        ref: ([0-9a-f]{40})$", action, re.M).group(1)
+        self.assertIn(f"(git rev-parse HEAD) -cne '{pin}'", action)
+        self.assertIn("persist-credentials: false", action)
+        self.assertIn("cargo build --locked", action)
+        self.assertNotIn("upload-artifact", action)
+        script = (root / "scripts/ci-uca-startup.ps1").read_text(encoding="utf-8")
+        self.assertLess(script.index("actual_uca_startup_rejects_manifest_only_before_database_open"),
+                        script.index("Get-FileHash"))
+        for test in ("actual_uca_startup_three_pins_reopen_and_legacy_asset_rejection",
+                     "actual_uca_startup_protected_windows_keys_and_cold_reopen"):
+            self.assertLess(script.index("throw 'H0 qualification artifact digest mismatch'"),
+                            script.index(test))
+
     def test_rocksdb_header_compatibility_is_linux_only_and_preserves_native_gate(self):
         workflow = (Path(__file__).parents[2] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         jobs = dict(re.findall(r"^  (\w+):\n(.*?)(?=^  \w+:\n|\Z)", workflow, re.M | re.S))
