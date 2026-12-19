@@ -498,7 +498,29 @@ impl NativeObjectSender {
             // Fresh progress reopens the cursor; only its explicit TTL expires it.
             return Ok(0);
         }
-        if retry && !backoff {
+        // A completed retry without positive feedback is not a new loss map.
+        // Sample the first outstanding gap on the existing probe cursor. Keep
+        // periodic full passes for lost ACKs, even if the peer stays silent.
+        // Progress resets attempts in on_ack. Never delay the first repair.
+        let sample_gap = (ordinary_retry
+            && !backoff
+            && self.attempts > 0
+            && !self
+                .attempts
+                .is_multiple_of(self.config.max_window_retries.max(1)))
+        .then(|| {
+            self.last_plan
+                .as_ref()?
+                .window
+                .missing_ranges
+                .first()
+                .map(|r| r.start)
+        })
+        .flatten();
+        if sample_gap.is_some() {
+            self.retry_pending = true;
+            self.repair_feedback_deadline = None;
+        } else if retry && !backoff {
             self.retry_pending = true;
             self.repair_floor = 0;
             self.retry_tail_end = None;
@@ -624,7 +646,7 @@ impl NativeObjectSender {
                     // Lost feedback/all initial packets: a bounded tail probe lets
                     // the receiver reconstruct its missing snapshot. No full resend.
                     (
-                        self.body.frame_count() - 1,
+                        sample_gap.map_or(self.body.frame_count() - 1, |index| index as usize),
                         1,
                         NovoRudpTransportFrameKindV0::Repair,
                     )

@@ -800,6 +800,16 @@ fn final_window_repairs_gaps_now_and_unconfirmed_tail_only_after_ack_wait() -> R
         repaired.push(receive(&right, &mut b)?.sequence);
     }
     assert!((total - 5..total).all(|index| repaired.contains(&index)));
+    // With no new feedback, sample a known gap instead of replaying all
+    // six frames. Permanent silence still permits another complete pass.
+    let sample = later + Duration::from_millis(10);
+    assert_eq!(sender.poll_send(&left, &mut a, sample, 8)?, 1);
+    assert_eq!(receive(&right, &mut b)?.sequence, 3);
+    let retry = sample + Duration::from_millis(10);
+    assert_eq!(sender.poll_send(&left, &mut a, retry, 8)?, 6);
+    for _ in 0..6 {
+        receive(&right, &mut b)?;
+    }
     Ok(())
 }
 
