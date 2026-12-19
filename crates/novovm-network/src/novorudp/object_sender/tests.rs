@@ -523,7 +523,7 @@ fn early_gap_retry_samples_unchanged_ack_without_rewinding_initial() -> Result<(
     let now = Instant::now();
     let body = Arc::new(OutgoingMessage::with_profile(
         [7; 32],
-        vec![9; 65536],
+        vec![9; 32768],
         65536,
         FragmentProfile::NativeUdpV2,
     )?);
@@ -542,7 +542,27 @@ fn early_gap_retry_samples_unchanged_ack_without_rewinding_initial() -> Result<(
     }
     for (epoch, expected) in [(1, 3), (2, 3), (3, 1), (4, 3)] {
         let t = now + Duration::from_millis((epoch - 1) * 11);
-        sender.on_ack(&gap_ack(&sender, epoch, 2, 4)?, t)?;
+        // The peer has only seen the first flight, except fragments 2..=4.
+        let total = sender.body.frame_count() as u64;
+        let ack = NovoRudpAckFrame {
+            header: NovoRudpFrameHeader {
+                version: 1,
+                kind: NovoRudpFrameKind::Ack,
+                session_id: sender.session,
+                epoch,
+                sequence: None,
+                window_id: Some(0),
+            },
+            expected_total: total,
+            receiver_done: false,
+            missing_count: total - 5,
+            current_window: Some(NovoRudpRange::new(2, total - 1)),
+            current_window_missing_ranges: vec![
+                NovoRudpRange::new(2, 4),
+                NovoRudpRange::new(8, total - 1),
+            ],
+        };
+        sender.on_ack(&encode_object_ack(sender.body.id(), 11, &ack)?, t)?;
         let mut repairs = vec![];
         for _ in 0..sender.poll_send(&left, &mut a, t, 8)? {
             let frame = receive(&right, &mut b)?;
