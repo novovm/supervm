@@ -518,6 +518,45 @@ fn gap_ack(
     )
 }
 #[test]
+fn early_gap_retry_samples_unchanged_ack_without_rewinding_initial() -> Result<()> {
+    let (left, right, mut a, mut b) = link()?;
+    let now = Instant::now();
+    let body = Arc::new(OutgoingMessage::with_profile(
+        [7; 32],
+        vec![9; 65536],
+        65536,
+        FragmentProfile::NativeUdpV2,
+    )?);
+    let (config, pacing) = settings();
+    let mut sender = NativeObjectSender::new(
+        body,
+        a.session_id(),
+        11,
+        config,
+        pacing,
+        now,
+        Duration::from_secs(5),
+    )?;
+    for _ in 0..sender.poll_send(&left, &mut a, now, 8)? {
+        receive(&right, &mut b)?;
+    }
+    for (epoch, expected) in [(1, 3), (2, 3), (3, 1), (4, 3)] {
+        let t = now + Duration::from_millis((epoch - 1) * 11);
+        sender.on_ack(&gap_ack(&sender, epoch, 2, 4)?, t)?;
+        let mut repairs = vec![];
+        for _ in 0..sender.poll_send(&left, &mut a, t, 8)? {
+            let frame = receive(&right, &mut b)?;
+            if frame.kind == NovoRudpTransportFrameKindV0::Repair {
+                repairs.push(frame.sequence);
+            }
+        }
+        assert_eq!(repairs.len(), expected, "epoch {epoch}");
+        assert_eq!(repairs[0], 2);
+        assert!(sender.initial < sender.body.frame_count());
+    }
+    Ok(())
+}
+#[test]
 fn unchanged_authenticated_ack_epochs_do_not_repeat_durable_writes() -> Result<()> {
     let now = Instant::now();
     let body = Arc::new(OutgoingMessage::with_profile(

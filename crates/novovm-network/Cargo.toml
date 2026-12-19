@@ -14,6 +14,7 @@ mailbox-seal = ["dep:hpke", "dep:rand09"]
 private-apfl-listener = ["iroh-transport", "mailbox-seal"]
 
 [dependencies]
+socket2 = "0.6"
 futures-util = { version = "0.3", optional = true }
 aes = "0.8"
 anyhow = "1"
@@ -63,4 +64,3 @@ rustix = { version = "1.1.6", features = ["fs"] }
 novovm-consensus = { path = "../novovm-consensus", features = ["test-vectors"] }
 tempfile = "3.23"
 rcgen = "=0.12.1"
-socket2 = "0.6"

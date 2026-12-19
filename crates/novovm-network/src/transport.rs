@@ -9910,12 +9910,21 @@ impl UdpTransport {
             "NOVOVM_NOVORUDP_RECEIVER_RCVBUF_BYTES",
             16 * 1024 * 1024,
         ));
+        // Apply the request on the receive owner. Respect kernel limits
+        // and keep a larger system default. Read back even on refusal.
+        let sock = socket2::SockRef::from(&socket);
+        if let (Ok(current), Some(request)) = (sock.recv_buffer_size(), rcvbuf_requested_bytes) {
+            if request > current as u64 && request <= i32::MAX as u64 {
+                let _ = sock.set_recv_buffer_size(request as usize);
+            }
+        }
+        let rcvbuf_effective_bytes = sock.recv_buffer_size().ok().map(|size| size as u64);
         observe_network_runtime_receiver_drain_first_config_v1(
             chain_id,
             drain_first_enabled,
             drain_batch_max.try_into().unwrap_or(u64::MAX),
             rcvbuf_requested_bytes,
-            None,
+            rcvbuf_effective_bytes,
         );
         Ok(Self {
             node,
@@ -9933,7 +9942,7 @@ impl UdpTransport {
             drain_batch_max,
             drain_queue_limit,
             rcvbuf_requested_bytes,
-            rcvbuf_effective_bytes: None,
+            rcvbuf_effective_bytes,
         })
     }
 
@@ -16207,6 +16216,14 @@ mod tests {
             let local = NodeId(72_100 + u64::from(drain_first));
             let remote = NodeId(72_102);
             let mut rx = UdpTransport::bind_for_chain(local, "127.0.0.1:0", local.0).unwrap();
+            assert_eq!(
+                rx.rcvbuf_effective_bytes,
+                Some(
+                    socket2::SockRef::from(rx.socket.as_ref())
+                        .recv_buffer_size()
+                        .unwrap() as u64
+                )
+            );
             rx.drain_first_enabled = drain_first;
             rx.drain_batch_max = 2;
             rx.drain_queue_limit = 2;

@@ -502,7 +502,8 @@ impl NativeObjectSender {
         // Sample the first outstanding gap on the existing probe cursor. Keep
         // periodic full passes for lost ACKs, even if the peer stays silent.
         // Progress resets attempts in on_ack. Never delay the first repair.
-        let sample_gap = (ordinary_retry
+        // Early gap retries share the same no-progress accounting.
+        let sample_gap = (retry
             && !backoff
             && self.attempts > 0
             && !self
@@ -556,7 +557,8 @@ impl NativeObjectSender {
         // Reuse the same initial cursor and poll quantum. Repairs, retained
         // writes and metered carriers keep their existing per-frame decisions;
         // no shadow repair scheduler or persistent batch queue is introduced.
-        let bulk = io.send_batch_limit() > 1
+        let bulk = sample_gap.is_none()
+            && io.send_batch_limit() > 1
             && budget.min(batch) > 1
             && !io.deferred_writes()
             && wire_budget.is_none()
@@ -628,7 +630,8 @@ impl NativeObjectSender {
                 let _cost = super::diagnostics::io_span(super::diagnostics::IoPhase::FramePrepare);
                 // Proven gaps need not wait for the whole multi-MiB initial
                 // body. Alternate the existing cursors within the same quantum.
-                let send_initial = self.initial < self.body.frame_count()
+                let send_initial = (sent != 0 || sample_gap.is_none())
+                    && self.initial < self.body.frame_count()
                     && (!self.repair_turn || self.repair.is_none());
                 let (index, copies, kind) = if send_initial {
                     (
@@ -802,7 +805,12 @@ impl NativeObjectSender {
                         }
                     }
                 }
-                PendingCursor::Probe => break,
+                PendingCursor::Probe => {
+                    if self.initial < self.body.frame_count() {
+                        self.repair_feedback_deadline = Some(self.feedback_due(now));
+                    }
+                    break;
+                }
             }
             // Return the sole reliable-stream write slot to the same owner so
             // pending feedback can run before this object queues another frame.
