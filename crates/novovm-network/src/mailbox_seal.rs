@@ -8,7 +8,7 @@ use hpke::{
     Serializable,
 };
 use rand::RngCore;
-use rand09::SeedableRng;
+use rand10::SeedableRng;
 use zeroize::Zeroizing;
 type K = X25519HkdfSha256;
 const HEADER: &[u8; 8] = b"NVHPKE01";
@@ -109,8 +109,8 @@ pub(crate) fn seal_bounded(
     let key = <K as Kem>::PublicKey::from_bytes(&public)?;
     let mut seed = Zeroizing::new([0; 32]);
     rand::rngs::OsRng.try_fill_bytes(seed.as_mut())?;
-    let mut rng = rand09::rngs::StdRng::from_seed(*seed);
-    let (enc, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, K, _>(
+    let mut rng = rand10::rngs::StdRng::from_seed(*seed);
+    let (enc, ciphertext) = hpke::single_shot_seal_with_rng::<ChaCha20Poly1305, HkdfSha256, K>(
         &hpke::OpModeS::Base,
         &key,
         info,

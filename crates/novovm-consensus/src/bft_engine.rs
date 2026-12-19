@@ -795,7 +795,6 @@ fn current_timestamp_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::OsRng;
 
     #[test]
     fn test_bft_engine_full_workflow() {
@@ -803,7 +802,9 @@ mod tests {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2, 3]);
 
         // 生成密钥
-        let signing_keys: Vec<_> = (0..4).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..4)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
 
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
@@ -894,7 +895,9 @@ mod tests {
     fn test_propose_epoch_with_state_root_override() {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2, 3]);
 
-        let signing_keys: Vec<_> = (0..4).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..4)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
 
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
@@ -945,7 +948,9 @@ mod tests {
     #[test]
     fn test_view_change_moves_leader_by_view() {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2, 3]);
-        let signing_keys: Vec<_> = (0..4).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..4)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
             .enumerate()
@@ -972,7 +977,9 @@ mod tests {
     #[test]
     fn test_select_best_qc_prefers_highest_valid_height() {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2, 3]);
-        let signing_keys: Vec<_> = (0..4).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..4)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
             .enumerate()
@@ -1023,7 +1030,9 @@ mod tests {
     #[test]
     fn test_stage_governance_op_is_staged_only() {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1]);
-        let signing_keys: Vec<_> = (0..2).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..2)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
             .enumerate()
@@ -1056,7 +1065,9 @@ mod tests {
     #[test]
     fn test_execute_governance_update_slash_policy() {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2]);
-        let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..3)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
             .enumerate()
@@ -1101,7 +1112,9 @@ mod tests {
     #[test]
     fn test_execute_governance_update_mempool_fee_floor() {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2]);
-        let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..3)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
             .enumerate()
@@ -1133,7 +1146,9 @@ mod tests {
     #[test]
     fn test_governance_chain_audit_events_exposed_by_engine() {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2]);
-        let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..3)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
             .enumerate()
@@ -1175,7 +1190,9 @@ mod tests {
     #[test]
     fn test_restore_governance_chain_audit_events_via_engine() {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2]);
-        let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..3)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
             .enumerate()
@@ -1219,7 +1236,9 @@ mod tests {
     #[test]
     fn test_execute_governance_update_network_dos_policy() {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2]);
-        let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..3)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
             .enumerate()
@@ -1260,7 +1279,9 @@ mod tests {
     #[test]
     fn test_set_governance_vote_verifier_by_scheme_requires_external_injection_for_mldsa() {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2]);
-        let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..3)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
             .enumerate()

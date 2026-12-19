@@ -232,11 +232,11 @@ impl QuorumCertificate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::OsRng;
 
     #[test]
     fn test_vote_creation_and_verification() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key =
+            SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng));
         let verifying_key = signing_key.verifying_key();
 
         let proposal_hash = [42u8; 32];
@@ -251,8 +251,10 @@ mod tests {
 
     #[test]
     fn test_vote_verification_fails_with_wrong_key() {
-        let signing_key = SigningKey::generate(&mut OsRng);
-        let wrong_key = SigningKey::generate(&mut OsRng);
+        let signing_key =
+            SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng));
+        let wrong_key =
+            SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng));
 
         let proposal_hash = [42u8; 32];
         let height = 100;
@@ -269,7 +271,9 @@ mod tests {
         let _quorum_size = validator_set.quorum_size(); // 3
 
         // 生成密钥
-        let signing_keys: Vec<_> = (0..4).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..4)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
 
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
@@ -304,7 +308,9 @@ mod tests {
     fn test_qc_duplicate_vote_detection() {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2, 3]);
 
-        let signing_keys: Vec<_> = (0..4).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..4)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
 
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
@@ -340,7 +346,9 @@ mod tests {
     #[test]
     fn test_qc_rejects_total_weight_tamper() {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2, 3]);
-        let signing_keys: Vec<_> = (0..4).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..4)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
             .enumerate()
@@ -360,7 +368,9 @@ mod tests {
     #[test]
     fn test_qc_weighted_quorum_passes() {
         let validator_set = ValidatorSet::new_weighted(vec![(0, 5), (1, 3), (2, 2)]).unwrap();
-        let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..3)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
             .enumerate()
@@ -377,7 +387,9 @@ mod tests {
     #[test]
     fn test_qc_batch_verify_rejects_tampered_signature() {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2, 3]);
-        let signing_keys: Vec<_> = (0..4).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..4)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
         let public_keys: HashMap<NodeId, VerifyingKey> = signing_keys
             .iter()
             .enumerate()

@@ -11,12 +11,13 @@ iroh-transport = ["novovm-network/iroh-transport", "dep:futures-util"]
 tls-transport = ["iroh-transport", "novovm-network/tls-transport", "novovm-network/private-apfl-listener", "dep:hkdf"]
 
 [dependencies]
+rand10 = { package = "rand", version = "0.10.4" }
 futures-util = { version = "0.3", optional = true }
 hkdf = { version = "0.12", optional = true }
 sha2 = { version = "0.10" }
 anyhow = "1"
 base64 = "0.22"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 novovm-network = { path = "../novovm-network" }
 novovm-asas-plugin = { path = "../plugins/asas" }
 novovm-exec = { path = "../novovm-exec" }

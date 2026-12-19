@@ -8,7 +8,6 @@ use novovm_consensus::{
     NavGovernanceParams, NetworkDosPolicy, ReserveGovernanceParams, SlashMode, SlashPolicy,
     TokenEconomicsPolicy, ValidatorSet, Web30MarketEngineSnapshot,
 };
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -1149,7 +1148,8 @@ impl GovernanceSurfaceRuntimeV1 {
         let mut public_keys = HashMap::new();
         let mut first_signer: Option<SigningKey> = None;
         for node_id in &validator_ids {
-            let signer = SigningKey::generate(&mut OsRng);
+            let signer =
+                SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng));
             public_keys.insert(*node_id, signer.verifying_key());
             signer_secret_keys_hex.insert(*node_id, encode_hex_v1(&signer.to_bytes()));
             if first_signer.is_none() {

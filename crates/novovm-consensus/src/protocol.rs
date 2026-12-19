@@ -1636,7 +1636,6 @@ mod tests {
     use crate::epoch::Epoch;
     use crate::types::{GovernanceCouncilMember, GovernanceCouncilSeat};
     use ed25519_dalek::VerifyingKey;
-    use rand::rngs::OsRng;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -1660,7 +1659,7 @@ mod tests {
 
     fn generate_keys(count: usize) -> (Vec<SigningKey>, HashMap<NodeId, VerifyingKey>) {
         let signing_keys: Vec<_> = (0..count)
-            .map(|_| SigningKey::generate(&mut OsRng))
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
             .collect();
         let public_keys: HashMap<_, _> = signing_keys
             .iter()
@@ -1676,7 +1675,9 @@ mod tests {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2, 3]);
 
         // 生成密钥
-        let signing_keys: Vec<_> = (0..4).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..4)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
 
         // 创建协议实例（节点 0 是初始 Leader）
         let mut leader_protocol = HotStuffProtocol::new(validator_set.clone(), 0).unwrap();
@@ -1735,7 +1736,9 @@ mod tests {
     fn test_weighted_quorum_is_based_on_stake_weight() {
         // two validators with asymmetric stake: total=10, quorum=7.
         let validator_set = ValidatorSet::new_weighted(vec![(0, 6), (1, 4)]).unwrap();
-        let signing_keys: Vec<_> = (0..2).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..2)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
 
         let mut leader_protocol = HotStuffProtocol::new(validator_set.clone(), 0).unwrap();
         let mut epoch = Epoch::new(0, 0, 0);
@@ -1759,7 +1762,9 @@ mod tests {
     #[test]
     fn test_equivocation_detection_records_slash_evidence() {
         let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2]);
-        let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let signing_keys: Vec<_> = (0..3)
+            .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
+            .collect();
         let mut leader_protocol = HotStuffProtocol::new(validator_set.clone(), 0).unwrap();
 
         let mut epoch = Epoch::new(0, 0, 0);

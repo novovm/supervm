@@ -5,11 +5,10 @@ use novovm_consensus::{
     BFTConfig, BFTEngine, BFTError, Epoch, HotStuffProtocol, NodeId, SlashMode, SlashPolicy,
     ValidatorSet, Vote,
 };
-use rand::rngs::OsRng;
 
 fn generate_keys(count: usize) -> (Vec<SigningKey>, HashMap<NodeId, VerifyingKey>) {
     let signing_keys: Vec<_> = (0..count)
-        .map(|_| SigningKey::generate(&mut OsRng))
+        .map(|_| SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng)))
         .collect();
     let public_keys: HashMap<_, _> = signing_keys
         .iter()

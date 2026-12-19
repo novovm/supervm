@@ -21,7 +21,7 @@ aoem-bindings = { path = "../../crates/aoem-bindings", optional = true }
 # vm-runtime = { path = "../../../src/vm-runtime" }
 
 # 隐私功能
-curve25519-dalek = "4.1"
+curve25519-dalek = "5.1.0"
 sha2 = "0.10"
 rand = "0.8"
 

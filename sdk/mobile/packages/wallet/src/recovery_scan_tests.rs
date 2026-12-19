@@ -10,7 +10,7 @@ fn send(claim: &NovViewingKeyClaimV2, amount: u128) -> Result<(PrivateNovOutputV
     let public = <KemSuite as Kem>::PublicKey::from_bytes(&claim.viewing_public_key)?;
     let mut seed = Zeroizing::new([0; 32]);
     OsRng.try_fill_bytes(seed.as_mut())?;
-    let (enc, mut sender) = hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, KemSuite, _>(
+    let (enc, mut sender) = hpke::setup_sender_with_rng::<ChaCha20Poly1305, HkdfSha256, KemSuite>(
         &hpke::OpModeS::Base,
         &public,
         PROFILE,
@@ -141,7 +141,7 @@ fn current_wire_discovery_preserves_account_checks() -> Result<()> {
     };
     let seed = view.protected_seed();
     drop(view);
-    let mut rng = StdRng::from_os_rng();
+    let mut rng = rand10::make_rng::<StdRng>();
     let note = prepare_for_claim(&claim, 49_000_000_000, |plaintext, aad| {
         seal_note(claim.viewing_public_key, plaintext, aad, &mut rng)
     })?;

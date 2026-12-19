@@ -16,10 +16,8 @@ use novovm_protocol::{
     },
     uca_spend::spend_key_ref_v1,
 };
-use rand::{
-    rngs::{OsRng, StdRng},
-    SeedableRng, TryRngCore,
-};
+use rand::{rngs::OsRng, TryRngCore};
+use rand10::{rngs::StdRng, SeedableRng};
 use zeroize::{Zeroize, Zeroizing};
 
 type KemSuite = X25519HkdfSha256;
@@ -117,14 +115,11 @@ fn seal_note(
     rng: &mut StdRng,
 ) -> Result<Vec<u8>> {
     let public = <KemSuite as Kem>::PublicKey::from_bytes(&viewing_key)?;
-    let (enc, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, KemSuite, _>(
-        &hpke::OpModeS::Base,
-        &public,
-        INFO,
-        plaintext,
-        aad,
-        rng,
-    )?;
+    let (enc, ciphertext) = hpke::single_shot_seal_with_rng::<
+        ChaCha20Poly1305,
+        HkdfSha256,
+        KemSuite,
+    >(&hpke::OpModeS::Base, &public, INFO, plaintext, aad, rng)?;
     let mut sealed = Vec::with_capacity(RECOVERY_BYTES);
     sealed.extend_from_slice(HEADER);
     sealed.extend_from_slice(&enc.to_bytes());
@@ -229,7 +224,7 @@ pub fn prepare_private_note(
     amount: u128,
 ) -> Result<PreparedPrivateNote> {
     let viewing_key = verify_receiving_viewing_key(verifier, expected, recipient)?;
-    let mut rng = StdRng::try_from_os_rng()?;
+    let mut rng = StdRng::try_from_rng(&mut rand10::rngs::SysRng)?;
     prepare_for_claim(recipient.claim, amount, |plaintext, aad| {
         seal_note(viewing_key, plaintext, aad, &mut rng)
     })
@@ -266,7 +261,7 @@ fn with_sender_witness(
     prove: impl FnOnce(&[u128; 13], &[u8; 241]) -> Result<()>,
 ) -> Result<()> {
     use novovm_protocol::native_economics::reward::packet::delivery_instance;
-    let (sk, enc) = KemSuite::gen_keypair(&mut StdRng::from_seed(*seed));
+    let (sk, enc) = KemSuite::gen_keypair_with_rng(&mut StdRng::from_seed(*seed));
     ensure!(
         note.recovery_ciphertext
             .get(HEADER.len()..ENCAPSULATION_END)

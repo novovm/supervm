@@ -29,5 +29,5 @@ windows-service = "0.8.1"
 
 [dev-dependencies]
 aoem-bindings = { path = "../aoem-bindings" }
-ed25519-dalek = "2"
+ed25519-dalek = "3.0.0"
 rocksdb = { version = "0.22", default-features = false }

@@ -16,9 +16,10 @@ native-client = ["dep:novovm-node", "dep:novovm-wallet-cold"]
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
+rand10 = { package = "rand", version = "0.10.4" }
 novovm-aoem-crypto = { path = '../crypto', optional = true }
 sha2 = { version = '0.10', optional = true }
-postcard = { version = '1', optional = true, features = ['alloc'] }
+postcard = { version = '1', default-features = false, optional = true, features = ['alloc'] }
 novovm-sdk-mobile-ffi = { path = "../mobile-ffi" }
 serde_json = "1"
 anyhow = "1"
@@ -27,10 +28,10 @@ novovm-exec = { path = "../../../../crates/novovm-exec" }
 novovm-node = { path = "../../../../crates/novovm-node", features = ["iroh-transport"], optional = true }
 novovm-protocol = { path = "../../../../crates/novovm-protocol" }
 novovm-wallet-cold = { path = "../wallet-cold", optional = true }
-hpke = { version = "=0.13.0", default-features = false, features = ["std", "x25519"] }
+hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "chacha", "x25519"] }
 rand = "=0.9.3"
 zeroize = "1"
-x25519-dalek = { version = "=2.0.1", default-features = false }
+x25519-dalek = { version = "=3.0.0", default-features = false }
 
 [dev-dependencies]
 novovm-wallet-cold = { path = "../wallet-cold" }

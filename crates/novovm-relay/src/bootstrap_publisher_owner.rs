@@ -576,9 +576,11 @@ mod tests {
             let endpoint = IrohServiceEndpointV1 {
                 instance: rand::random(),
                 address: IrohAddressV1 {
-                    endpoint_key: ed25519_dalek::SigningKey::generate(&mut OsRng)
-                        .verifying_key()
-                        .to_bytes(),
+                    endpoint_key: ed25519_dalek::SigningKey::generate(
+                        &mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng),
+                    )
+                    .verifying_key()
+                    .to_bytes(),
                     direct: vec!["127.0.0.1:9".parse()?],
                     relays,
                 },

@@ -20,7 +20,6 @@ use novovm_node::tx_ingress::{
 use novovm_protocol::{
     encode as protocol_encode, CheckpointId, FinalityMessage, NodeId as PNodeId, ProtocolMessage,
 };
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -269,7 +268,9 @@ fn main() -> Result<()> {
 
     let mut signing_keys = Vec::with_capacity(validators);
     for _ in 0..validators {
-        signing_keys.push(SigningKey::generate(&mut OsRng));
+        signing_keys.push(SigningKey::generate(&mut rand10::rand_core::UnwrapErr(
+            rand10::rngs::SysRng,
+        )));
     }
     let public_keys: HashMap<CNodeId, VerifyingKey> = signing_keys
         .iter()

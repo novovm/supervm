@@ -57,7 +57,7 @@ use novovm_protocol::{
     BLOCK_HEADER_WIRE_V1_CODEC, CONSENSUS_PLUGIN_CLASS_CODE, LOCAL_PLUGIN_CLASS_CODE,
     LOCAL_TX_WIRE_V1_CODEC,
 };
-use rand::rngs::OsRng;
+use rand10::{rand_core::UnwrapErr, rngs::SysRng};
 use rocksdb::{Options as RocksDbOptions, WriteBatch as RocksDbWriteBatch, DB as RocksDb};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -3324,7 +3324,7 @@ fn run_pacemaker_failover_probe(nodes: u64, failed_leader: u64) -> Result<Pacema
 
     let mut signing_keys = Vec::with_capacity(nodes as usize);
     for _ in 0..nodes {
-        signing_keys.push(SigningKey::generate(&mut OsRng));
+        signing_keys.push(SigningKey::generate(&mut UnwrapErr(SysRng)));
     }
 
     let initial_view = 0u64;
@@ -5475,7 +5475,7 @@ fn run_batch_a_minimal_closure(
     let expected_txs = batches.iter().map(|b| b.txs.len() as u64).sum::<u64>();
 
     let validator_set = ValidatorSet::new_equal_weight(vec![0]);
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let mut public_keys = HashMap::new();
     public_keys.insert(0, signing_key.verifying_key());
 
@@ -8798,7 +8798,7 @@ fn init_governance_rpc_runtime(
         parse_node_id_allowlist_env("NOVOVM_GOVERNANCE_EXECUTOR_ALLOWLIST", &validator_ids)?;
     let validator_set = ValidatorSet::new_equal_weight(validator_ids.clone());
     let signing_keys: Vec<_> = (0..validator_ids.len())
-        .map(|_| SigningKey::generate(&mut OsRng))
+        .map(|_| SigningKey::generate(&mut UnwrapErr(SysRng)))
         .collect();
     let mut public_keys = HashMap::new();
     let mut signers = HashMap::new();
@@ -12211,8 +12211,8 @@ fn run_slash_policy_probe_mode() -> Result<()> {
 
     // Probe mode only checks policy injection into consensus, without AOEM runtime dependency.
     let validator_set = ValidatorSet::new_equal_weight(vec![0, 1]);
-    let signing_key = SigningKey::generate(&mut OsRng);
-    let peer_signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
+    let peer_signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let mut public_keys = HashMap::new();
     public_keys.insert(0, signing_key.verifying_key());
     public_keys.insert(1, peer_signing_key.verifying_key());
@@ -12502,8 +12502,8 @@ fn run_governance_hook_probe_mode() -> Result<()> {
 
     // Probe mode only verifies governance hook behavior, without enabling governance execution.
     let validator_set = ValidatorSet::new_equal_weight(vec![0, 1]);
-    let signing_key = SigningKey::generate(&mut OsRng);
-    let peer_signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
+    let peer_signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let mut public_keys = HashMap::new();
     public_keys.insert(0, signing_key.verifying_key());
     public_keys.insert(1, peer_signing_key.verifying_key());
@@ -12585,7 +12585,7 @@ fn run_governance_execute_probe_mode() -> Result<()> {
 
     let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2]);
     let required_quorum = validator_set.quorum_size();
-    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut UnwrapErr(SysRng))).collect();
     let mut public_keys = HashMap::new();
     public_keys.insert(0, signing_keys[0].verifying_key());
     public_keys.insert(1, signing_keys[1].verifying_key());
@@ -12674,7 +12674,7 @@ fn run_governance_negative_probe_mode() -> Result<()> {
     let governance_policy = load_governance_update_slash_policy()?;
 
     let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2]);
-    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut UnwrapErr(SysRng))).collect();
     let mut public_keys = HashMap::new();
     public_keys.insert(0, signing_keys[0].verifying_key());
     public_keys.insert(1, signing_keys[1].verifying_key());
@@ -12824,7 +12824,7 @@ fn run_governance_param2_probe_mode() -> Result<()> {
 
     let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2]);
     let required_quorum = validator_set.quorum_size();
-    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut UnwrapErr(SysRng))).collect();
     let mut public_keys = HashMap::new();
     public_keys.insert(0, signing_keys[0].verifying_key());
     public_keys.insert(1, signing_keys[1].verifying_key());
@@ -12907,7 +12907,7 @@ fn run_governance_param3_probe_mode() -> Result<()> {
 
     let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2]);
     let required_quorum = validator_set.quorum_size();
-    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut UnwrapErr(SysRng))).collect();
     let mut public_keys = HashMap::new();
     public_keys.insert(0, signing_keys[0].verifying_key());
     public_keys.insert(1, signing_keys[1].verifying_key());
@@ -12994,7 +12994,7 @@ fn run_governance_token_economics_probe_mode() -> Result<()> {
 
     let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2]);
     let required_quorum = validator_set.quorum_size();
-    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut UnwrapErr(SysRng))).collect();
     let mut public_keys = HashMap::new();
     public_keys.insert(0, signing_keys[0].verifying_key());
     public_keys.insert(1, signing_keys[1].verifying_key());
@@ -13180,7 +13180,7 @@ fn run_governance_market_policy_probe_mode() -> Result<()> {
 
     let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2]);
     let required_quorum = validator_set.quorum_size();
-    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut UnwrapErr(SysRng))).collect();
     let mut public_keys = HashMap::new();
     public_keys.insert(0, signing_keys[0].verifying_key());
     public_keys.insert(1, signing_keys[1].verifying_key());
@@ -13468,7 +13468,7 @@ fn run_governance_access_policy_probe_mode() -> Result<()> {
 
     let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2]);
     let required_quorum = validator_set.quorum_size();
-    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut UnwrapErr(SysRng))).collect();
     let mut public_keys = HashMap::new();
     public_keys.insert(0, signing_keys[0].verifying_key());
     public_keys.insert(1, signing_keys[1].verifying_key());
@@ -13594,7 +13594,7 @@ fn run_governance_council_policy_probe_mode() -> Result<()> {
     let validator_set = ValidatorSet::new_equal_weight(validator_ids.clone());
     let required_quorum = validator_set.quorum_size();
     let signing_keys: Vec<_> = (0..validator_ids.len())
-        .map(|_| SigningKey::generate(&mut OsRng))
+        .map(|_| SigningKey::generate(&mut UnwrapErr(SysRng)))
         .collect();
     let mut public_keys = HashMap::new();
     for (idx, node_id) in validator_ids.iter().enumerate() {
@@ -13802,7 +13802,7 @@ fn run_governance_treasury_spend_probe_mode() -> Result<()> {
 
     let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2]);
     let required_quorum = validator_set.quorum_size();
-    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut OsRng)).collect();
+    let signing_keys: Vec<_> = (0..3).map(|_| SigningKey::generate(&mut UnwrapErr(SysRng))).collect();
     let mut public_keys = HashMap::new();
     public_keys.insert(0, signing_keys[0].verifying_key());
     public_keys.insert(1, signing_keys[1].verifying_key());
@@ -14344,7 +14344,7 @@ mod tests {
         let validator_ids: Vec<ConsensusNodeId> = vec![0, 1, 2];
         let validator_set = ValidatorSet::new_equal_weight(validator_ids.clone());
         let signing_keys: Vec<_> = (0..validator_ids.len())
-            .map(|_| SigningKey::generate(&mut OsRng))
+            .map(|_| SigningKey::generate(&mut UnwrapErr(SysRng)))
             .collect();
         let mut public_keys: HashMap<ConsensusNodeId, ed25519_dalek::VerifyingKey> = HashMap::new();
         for (idx, node_id) in validator_ids.iter().enumerate() {

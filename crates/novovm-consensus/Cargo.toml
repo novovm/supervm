@@ -7,10 +7,11 @@ authors = ["SuperVM Core Team"]
 description = "NOVOVM consensus migration skeleton from SVM2026"
 
 [dependencies]
+rand10 = { package = "rand", version = "0.10.4" }
 anyhow = "1"
 
 # Cryptography (Ed25519 signatures)
-ed25519-dalek = { version = "2", features = ["rand_core", "batch"] }
+ed25519-dalek = { version = "3.0.0", features = ["rand_core", "batch"] }
 rand = "0.8"
 sha2 = "0.10"
 

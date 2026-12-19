@@ -5,9 +5,10 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+rand10 = { package = "rand", version = "0.10.4" }
 anyhow = "1"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 novovm-consensus = { path = "../novovm-consensus" }
 novovm-exec = { path = "../novovm-exec" }
 novovm-network = { path = "../novovm-network" }

@@ -1595,8 +1595,8 @@ mod tests {
 
     #[test]
     fn test_governance_vote_signature_roundtrip() {
-        use rand::rngs::OsRng;
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key =
+            SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng));
         let proposal = GovernanceProposal {
             proposal_id: 42,
             proposer: 1,
@@ -1613,7 +1613,7 @@ mod tests {
         let vote = GovernanceVote::new(&proposal, 1, true, &signing_key);
         assert!(vote.verify(&signing_key.verifying_key()).is_ok());
 
-        let wrong = SigningKey::generate(&mut OsRng);
+        let wrong = SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng));
         assert!(vote.verify(&wrong.verifying_key()).is_err());
     }
 }

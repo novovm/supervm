@@ -27,7 +27,6 @@
 //! ```no_run
 //! use novovm_consensus::{BFTEngine, BFTConfig, ValidatorSet};
 //! use ed25519_dalek::SigningKey;
-//! use rand::rngs::OsRng;
 //! use std::collections::HashMap;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -35,7 +34,7 @@
 //! let validator_set = ValidatorSet::new_equal_weight(vec![0, 1, 2, 3]);
 //!
 //! // 生成密钥
-//! let signing_key = SigningKey::generate(&mut OsRng);
+//! let signing_key = SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng));
 //! let mut public_keys = HashMap::new();
 //! public_keys.insert(0, signing_key.verifying_key());
 //!
