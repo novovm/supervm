@@ -697,7 +697,7 @@ fn signed_pair(prove_pair: bool, whole_nov: bool) -> Result<()> {
             Ok(update.root())
         };
         let previous = b.root;
-        let mut ctx = RewardContext {
+        let ctx = RewardContext {
             chain,
             genesis: pin,
             position: origin,

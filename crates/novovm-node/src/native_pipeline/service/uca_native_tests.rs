@@ -759,7 +759,7 @@ fn run_native_uca_service_fixture_with_versioned(
     let keygen = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
     // Independent: two managers, two spending keys, one shared identity, two
     // recovery keys, two replacement spending keys and a replacement manager.
-    let mut keys = (0..10)
+    let keys = (0..10)
         .map(|_| {
             let pair = keygen.generate_keypair()?;
             Ok((pair.public_key, pair.expanded_secret_key))

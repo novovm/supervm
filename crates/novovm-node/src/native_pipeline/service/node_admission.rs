@@ -10,7 +10,7 @@ use crate::native_pipeline::{
     pipeline::CandidatePipeline,
     state::frontier::DeclaredAccess,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use novovm_protocol::{
     native_economics::SignedEconomicEnrollmentV1,
     native_query::{Answer, ApplicationGrantStateV1, Query, UcaOriginSelectorV1, UcaOriginStateV1},

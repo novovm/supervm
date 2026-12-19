@@ -21,7 +21,6 @@ mod batch;
 mod batch_conformance;
 mod initial;
 mod read_batch;
-pub(crate) use initial::InitialStateBuilder;
 
 #[cfg(test)]
 // Retained for the historical controller workload comparison; native tree

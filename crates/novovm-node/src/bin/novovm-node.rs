@@ -34136,7 +34136,9 @@ impl NativeExecutionPipelineUdpDriveV1 {
             if pending_recovery.is_some() && node.controller.is_recovering() {
                 println!("native_pending_recovery_wait: cold consensus replay");
             }
-            let mut product = RpcLifecycle::new(node, batch_size)?;
+            let product = RpcLifecycle::new(node, batch_size)?;
+            #[cfg(feature = "iroh-transport")]
+            let mut product = product;
             #[cfg(feature = "iroh-transport")]
             let novonet = match network_config {
                 Some(config) => {
