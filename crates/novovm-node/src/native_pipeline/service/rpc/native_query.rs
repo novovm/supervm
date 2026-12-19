@@ -185,7 +185,7 @@ impl RpcLifecycle {
         now: Instant,
     ) -> Result<Answer> {
         match query {
-            Query::UcaOrigin { .. } | Query::UcaApplicationGrant { .. } => {
+            Query::UcaOrigin { .. } | Query::UcaIdentity { .. } | Query::UcaApplicationGrant { .. } => {
                 self.answer_native_query(query, now)
             }
             _ => Ok(Answer::Error(QueryError::Unavailable)),

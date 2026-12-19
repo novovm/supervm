@@ -39,7 +39,7 @@ pub(crate) use discovery::ReadRoute;
 pub use discovery::{
     write_economic_genesis_discovery_profile,
     check_installed_profile, discover_existing_verified_receipt_at, discover_installed,
-    discover_installed_from_profile, discover_uca_command_routes, discover_verified_receipt,
+    discover_installed_from_profile, discover_acode_pairing_routes_v1, discover_uca_command_routes, discover_verified_receipt,
     discover_verified_receipt_at, discover_verified_receipt_from_profile, export_activation_parent,
     export_discovered_receipt_proof, follow_and_serve_installed_state, follow_installed_execution,
     follow_installed_registration, follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
@@ -66,6 +66,7 @@ mod observation;
 mod probe;
 mod query_carrier;
 mod uca_write;
+pub mod acode_pairing;
 pub(crate) use uca_write::{Command as UcaCarrierCommand, Outcome as UcaCarrierOutcome, may_submit as uca_carrier_may_submit};
 #[cfg(test)]
 pub(super) use query_carrier::test_same_identity_reconnect;
@@ -537,8 +538,11 @@ impl Driver {
         let (sender, connected) = mpsc::sync_channel(keys.len());
         let (requests, queries) = mpsc::sync_channel(1);
         let (uca_write_tx, uca_writes) = mpsc::sync_channel(resources.snapshot().inbound_connections());
-        let uca_writer = (queries_enabled && super::config::is_economic_genesis_protocol(pins.2))
-            .then(|| uca_write::Ingress { writes: uca_write_tx, resources: resources.clone() });
+        let uca_writer = queries_enabled.then(|| uca_write::Ingress {
+            writes: super::config::is_economic_genesis_protocol(pins.2).then_some(uca_write_tx),
+            resources: resources.clone(),
+            pairing: Arc::default(),
+        });
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -1709,7 +1713,8 @@ async fn incoming_connection(
         .await;
     }
     if entry == uca_write::ENTRY {
-        return uca_write::accept(stream, identity, pins, queries.uca_writer.context("UCA command carrier disabled")?).await;
+        let writer = queries.uca_writer.clone().context("UCA command carrier disabled")?;
+        return uca_write::accept(stream, identity, pins, writer, &queries).await;
     }
     if entry == query_carrier::ENTRY {
         return query_carrier::accept(stream, identity, pins, queries).await;

@@ -1,5 +1,6 @@
 //! Finished-bound NOVONET fallback for signed UCA commands. This service only
 //! hands canonical owner-signed inputs to the existing native client ingress.
+use super::acode_pairing::{self, AcodePairingReplyV1, AcodePairingRequestV1, MAX_PAIRING_WIRE};
 use super::*;
 use crate::native_pipeline::service::client::{
     uca_application_status_query, uca_registration_status_query,
@@ -19,11 +20,13 @@ const REF: u64 = u64::from_be_bytes(*SELECTOR);
 const CHUNK_BYTES: usize = 12 * 1024;
 const MAX_WIRE: usize = MAX_PACKET;
 const SERVICE_DEADLINE: Duration = Duration::from_secs(8);
+const PAIRING_MODE_V1: u8 = 2;
 
 #[derive(Clone)]
 pub(super) struct Ingress {
-    pub(super) writes: mpsc::SyncSender<Command>,
+    pub(super) writes: Option<mpsc::SyncSender<Command>>,
     pub(super) resources: Arc<ServiceConcurrencyV1>,
+    pub(super) pairing: Arc<Mutex<acode_pairing::Store>>,
 }
 
 pub(crate) struct Command {
@@ -151,9 +154,10 @@ pub(super) async fn accept(
     identity: TransportIdentity,
     pins: (u64, [u8; 32], [u8; 32]),
     ingress: Ingress,
+    reader: &query_carrier::Ingress,
 ) -> Result<()> {
     tokio::time::timeout(SERVICE_DEADLINE, async {
-        let (mut channel, _) = authenticate_structured_service_client_observed(
+        let (mut channel, remote) = authenticate_structured_service_client_observed(
             &mut stream,
             &identity,
             ServicePeerPolicyV1::AnyAuthenticated,
@@ -166,12 +170,18 @@ pub(super) async fn accept(
         let [mode, kind, a, b, c, d] = header.as_slice() else {
             anyhow::bail!("invalid signed UCA command header");
         };
+        let pairing = (*mode, *kind) == (PAIRING_MODE_V1, 0);
         ensure!(
-            *mode <= 1 && *kind <= 1,
+            pairing || (*mode <= 1 && *kind <= 1),
             "unsupported UCA command operation"
         );
+        ensure!(
+            pairing || ingress.writes.is_some(),
+            "UCA command writes disabled"
+        );
         let len = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
-        ensure!((1..=MAX_WIRE).contains(&len), "invalid UCA command length");
+        let maximum = if pairing { MAX_PAIRING_WIRE } else { MAX_WIRE };
+        ensure!((1..=maximum).contains(&len), "invalid UCA command length");
         let mut permit = ingress
             .resources
             .try_acquire_work(len)
@@ -186,9 +196,29 @@ pub(super) async fn accept(
             signed.extend(chunk);
         }
         let request_hash = Sha256::digest(&signed).into();
+        if pairing {
+            let response = acode_pairing::dispatch(
+                &ingress.pairing,
+                reader,
+                &identity,
+                pins,
+                &remote,
+                &signed,
+            )
+            .await?;
+            permit.completed();
+            let body = postcard::to_allocvec(&(request_hash, response))?;
+            ensure!(body.len() <= CHUNK_BYTES, "pairing reply exceeds frame");
+            send_frame(&mut stream, &mut channel, 2, 0, body).await?;
+            return stream.finish().await;
+        }
         let query = command_query(&signed, *kind == 1, pins)?;
         let (reply, receiving) = oneshot::channel();
-        let outcome = match ingress.writes.try_send(Command {
+        let writer = ingress
+            .writes
+            .as_ref()
+            .context("UCA command writes disabled")?;
+        let outcome = match writer.try_send(Command {
             query,
             signed,
             submit: *mode == 1,
@@ -228,6 +258,54 @@ pub(super) async fn exchange(
         (1..=MAX_WIRE).contains(&raw.len()),
         "signed UCA command size"
     );
+    let response = exchange_wire(
+        scope,
+        record,
+        identity,
+        pins,
+        raw,
+        u8::from(submit),
+        u8::from(application),
+    )
+    .await?;
+    let reply: Reply = postcard::from_bytes(&response)?;
+    ensure!(
+        reply.request_hash == <[u8; 32]>::from(Sha256::digest(raw)),
+        "UCA command reply references another signed input"
+    );
+    Ok(reply.outcome)
+}
+
+pub(super) async fn exchange_pairing(
+    scope: &IrohScopeV1,
+    record: &PeerSignedRelayRecordV1,
+    identity: &TransportIdentity,
+    pins: (u64, [u8; 32], [u8; 32]),
+    request: &AcodePairingRequestV1,
+) -> Result<AcodePairingReplyV1> {
+    let raw = postcard::to_allocvec(request)?;
+    ensure!(
+        (1..=MAX_PAIRING_WIRE).contains(&raw.len()),
+        "pairing request exceeds frame"
+    );
+    let bytes = exchange_wire(scope, record, identity, pins, &raw, PAIRING_MODE_V1, 0).await?;
+    let (request_hash, reply): ([u8; 32], AcodePairingReplyV1) = postcard::from_bytes(&bytes)?;
+    ensure!(
+        request_hash == <[u8; 32]>::from(Sha256::digest(&raw)),
+        "pairing reply differs"
+    );
+    Ok(reply)
+}
+
+async fn exchange_wire(
+    scope: &IrohScopeV1,
+    record: &PeerSignedRelayRecordV1,
+    identity: &TransportIdentity,
+    pins: (u64, [u8; 32], [u8; 32]),
+    raw: &[u8],
+    mode: u8,
+    kind: u8,
+) -> Result<Vec<u8>> {
     tokio::time::timeout(SERVICE_DEADLINE, async {
         let target = IrohServiceEndpointV1::from_record(record)?.address;
         let mut stream: CarrierStreamV1<'_> = scope.connect(&target).await?.into();
@@ -242,7 +320,7 @@ pub(super) async fn exchange(
         )
         .await?;
         select_chain_service(&mut stream, &mut channel, SELECTOR, pins, true).await?;
-        let mut header = vec![u8::from(submit), u8::from(application)];
+        let mut header = vec![mode, kind];
         header.extend(u32::try_from(raw.len())?.to_be_bytes());
         send_frame(&mut stream, &mut channel, 1, 0, header).await?;
         for (index, chunk) in raw.chunks(CHUNK_BYTES).enumerate() {
@@ -255,13 +333,7 @@ pub(super) async fn exchange(
             )
             .await?;
         }
-        let response = receive_frame(&mut stream, &mut channel, 2, 0).await?;
-        let reply: Reply = postcard::from_bytes(&response)?;
-        ensure!(
-            reply.request_hash == <[u8; 32]>::from(Sha256::digest(raw)),
-            "UCA command reply references another signed input"
-        );
-        Ok(reply.outcome)
+        receive_frame(&mut stream, &mut channel, 2, 0).await
     })
     .await?
 }

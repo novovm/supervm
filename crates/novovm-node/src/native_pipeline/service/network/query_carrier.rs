@@ -75,6 +75,7 @@ impl Ingress {
                 response,
                 Answer::Error(wire::QueryError::Busy)
                     | Answer::UcaOrigin(wire::UcaOriginStateV1::Pending)
+                    | Answer::UcaIdentity(wire::IdentityStateV1::Pending)
                     | Answer::UcaApplicationGrant(wire::ApplicationGrantStateV1::Pending)
             ) {
                 return Ok(response);
