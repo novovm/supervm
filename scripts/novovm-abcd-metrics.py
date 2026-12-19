@@ -12,9 +12,15 @@ outputs of novovm-native-client submit-registration, registration-status and
 verify-installed-registration. Bind profile_sha256 to the verifier argument.
 Only record successful invocations. For NUAP use submit-application and
 application-status with command_id (hex) from the signed intent in the row.
-Current cold_archive_witness prints only text, so NUAP can ONLY be timed to
-receipt with explicit --observations-only. That mode never reports verified TPS.
+This format accepts NUAP only to receipt with explicit --observations-only.
+That mode never reports verified TPS.
 Never classify an asset proof as NUAP/private NOV. Unavailable codecs fail closed.
+Optional collector timestamps: delivery_ns (submit process returned),
+verification_started_ns (immediately before launching the independent verifier).
+Stage windows include gaps from first start through last completion. A missing
+boundary on any row leaves that business's stage null. The legacy by_business
+independent_verification window starts at submission, not verifier launch.
+Percentiles use nearest rank and measure client delays only.
 Timing is client-observed, including collector delay. Adjacent first observations
 are NOT consensus timestamps. This cannot establish host independence, signer
 validity, single submission, or physical network conditions.
@@ -96,10 +102,13 @@ def extract(plan, row, seen, observations):
         integer(grant["not_before_height"])
         integer(grant["expires_at_height"])
         root = array(point["state_root"])
-        require(observations, "NUAP has no structured independent verifier report")
+        require(observations, "NUAP rows in this format require --observations-only")
     else:
         root = None
-    verified = None
+    delivery = row.get("delivery_ns")
+    if delivery is not None:
+        require(start < integer(delivery) <= end, "invalid delivery timing")
+    verified = verify_start = None
     if not observations:
         proof = row["verification"]
         require(proof["kind"] in ("certified_registration_state",
@@ -115,25 +124,43 @@ def extract(plan, row, seen, observations):
         root = digest(proof["state_root"][2:])
         verified = integer(row["verified_ns"])
         require(end < verified, "invalid verification timing")
+        verify_start = row.get("verification_started_ns")
+        if verify_start is not None:
+            require(end <= integer(verify_start) < verified, "invalid verifier start")
     for identity in ids:
         require(identity not in seen, "duplicate " + identity[0])
         seen.add(identity)
-    return business, height, block, root, (start, end, verified)
+    return business, height, block, root, dict(submitted=start, receipt=end, verified=verified,
+                                              delivery=delivery, verify_start=verify_start)
+
+
+def window(times, begin, finish):
+    if any(t[begin] is None or t[finish] is None for t in times):
+        return None
+    elapsed = max(t[finish] for t in times) - min(t[begin] for t in times)
+    delays = sorted(t[finish] - t[begin] for t in times)
+    percentiles = {f"p{p}_ns": delays[(p * len(times) - 1) // 100] for p in (50, 95, 99)}
+    return dict(span_ns=elapsed, tps=len(times) * 1e9 / elapsed, max_ns=delays[-1], **percentiles)
 
 
 def summarize(times, observations):
-    first = min(t[0] for t in times)
-    result = {"count": len(times)}
-    for col, label in [(1, "receipt"), (2, "independent_verification")]:
-        if observations and col == 2:
-            continue
-        elapsed = max(t[col] for t in times) - first
-        delays = sorted(t[col] - t[0] for t in times)
-        result[label] = dict(span_ns=elapsed, tps=len(times) * 1e9 / elapsed,
-                             max_ns=delays[-1], p99_ns=delays[(99 * len(times) - 1) // 100])
+    result = dict(count=len(times), receipt=window(times, "submitted", "receipt"))
     if not observations:
-        result["all_individually_under_45s"] = delays[-1] < 45_000_000_000
+        verified = window(times, "submitted", "verified")
+        result["independent_verification"] = verified
+        result["all_individually_under_45s"] = verified["max_ns"] < 45_000_000_000
     return result
+
+
+def stages(times, summary):
+    # A client receipt provides neither a validator clock nor evidence of four synced hosts.
+    verified = summary.get("independent_verification")
+    return dict(submit_to_delivery=window(times, "submitted", "delivery"), signature_and_proof=None,
+                aoem_execution=None, full_candidate=None, sustained_consensus_finality=None,
+                verifier_process=window(times, "verify_start", "verified"), submit_to_verified=verified,
+                four_node_sync=None, consensus_finality_latency_ns=None,
+                verified_window_under_45s=verified["span_ns"] < 45_000_000_000 if verified else None,
+                four_host_gate=None)
 
 
 def measure(raw, pin, rows, observations=False):
@@ -151,10 +178,10 @@ def measure(raw, pin, rows, observations=False):
             business, height, block, root, times = extract(
                 plan, json.loads(line, object_pairs_hook=unique), seen, observations)
             require(heights.setdefault(block, height) == height, "reused block hash")
-            prior, old_root, earliest = blocks.get(height, (block, root, times[1]))
+            prior, old_root, earliest = blocks.get(height, (block, root, times["receipt"]))
             require(prior == block and (not root or not old_root or root == old_root),
                     "conflicting block or root")
-            blocks[height] = block, root or old_root, min(times[1], earliest)
+            blocks[height] = block, root or old_root, min(times["receipt"], earliest)
             groups.setdefault(business, []).append(times)
         except (ValueError, TypeError, KeyError) as exc:
             raise ValueError(f"row {index}: {exc}") from exc
@@ -168,12 +195,16 @@ def measure(raw, pin, rows, observations=False):
             require(delta > 0, "non-increasing block observations")
             intervals.append(delta)
         previous = height
+    summaries = {k: summarize(v, observations) for k, v in groups.items()}
     return dict(measurement_only=True, cryptography_checked_by_script=False,
                 observations_only=observations, plan_sha256=pin, run_id=plan["run_id"],
                 source=plan["source"], chain_id=plan["chain_id"],
                 first_height=min(blocks), last_height=max(blocks),
+                last_block_hash=blocks[max(blocks)][0], last_state_root=blocks[max(blocks)][1],
+                scope="single_client_clock", load_pattern=None,
                 adjacent_first_receipt_intervals_ns=intervals,
-                by_business={k: summarize(v, observations) for k, v in groups.items()})
+                by_business=summaries,
+                stages_by_business={k: stages(v, summaries[k]) for k, v in groups.items()})
 
 
 if __name__ == "__main__":

@@ -52,6 +52,47 @@ class Metrics(unittest.TestCase):
         self.b["verified_ns"] = self.b["submitted_ns"] + 45_000_000_000
         self.assertFalse(self.report()["by_business"]["NUIR"]["all_individually_under_45s"])
 
+    def test_separate_windows_and_nearest_rank(self):
+        self.a.update(delivery_ns=300, verification_started_ns=2000)
+        self.b.update(delivery_ns=400, verification_started_ns=2600)
+        report = self.report()
+        stages = report["stages_by_business"]["NUIR"]
+        self.assertEqual(stages["submit_to_delivery"]["span_ns"], 300)
+        self.assertEqual(stages["verifier_process"]["tps"], 2e9/1000)
+        self.assertEqual(stages["submit_to_verified"], report["by_business"]["NUIR"]["independent_verification"])
+        self.assertEqual([stages["submit_to_verified"][f"p{p}_ns"] for p in (50, 95, 99)],
+                         [2400, 2800, 2800])
+        self.assertEqual(report["last_block_hash"], "06"*32)
+        self.assertEqual(report["last_state_root"], "b"*64)
+        # Two short requests can still miss the batch deadline.
+        self.b["verified_ns"] = self.a["submitted_ns"] + 45_000_000_000
+        report = self.report()
+        self.assertTrue(report["by_business"]["NUIR"]["all_individually_under_45s"])
+        self.assertFalse(report["stages_by_business"]["NUIR"]["verified_window_under_45s"])
+
+    def test_unmeasured_and_untrusted_labels(self):
+        self.a.update(delivery_ns=300, verification_started_ns=2000)
+        self.plan.update(load_pattern="sustained", scope="four_hosts")
+        report = self.report()
+        self.assertIsNone(report["load_pattern"])
+        self.assertEqual(report["scope"], "single_client_clock")
+        for name in ("submit_to_delivery", "signature_and_proof", "aoem_execution",
+                     "full_candidate", "sustained_consensus_finality", "verifier_process",
+                     "four_node_sync", "consensus_finality_latency_ns", "four_host_gate"):
+            self.assertIsNone(report["stages_by_business"]["NUIR"][name])
+        for business in ("APFL", "NUAS", "confidential_transfer_v1"):
+            self.plan["requests"][self.a["request_sha256"]] = business
+            with self.assertRaises(ValueError):
+                self.report()
+
+    def test_invalid_stage_boundary(self):
+        for key, value in (("delivery_ns", 100), ("delivery_ns", 1501),
+                           ("verification_started_ns", 1499), ("verification_started_ns", 2500)):
+            self.a[key] = value
+            with self.assertRaises(ValueError):
+                self.report()
+            del self.a[key]
+
     def test_missing_duplicate_wrong_pin(self):
         with self.assertRaises(ValueError):
             self.report(pin="0"*64)
@@ -110,7 +151,11 @@ class Metrics(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.report()
         del self.b["verification"]
-        groups = self.report(True)["by_business"]
+        observed = self.report(True)
+        groups = observed["by_business"]
+        for stages in observed["stages_by_business"].values():
+            for key in ("submit_to_verified", "verifier_process", "verified_window_under_45s"):
+                self.assertIsNone(stages[key])
         self.assertEqual(set(groups), {"NUAP", "NUIR"})
         for group in groups.values():
             self.assertEqual(set(group), {"count", "receipt"})
