@@ -108,11 +108,17 @@ fn uca32_is_a_separate_signature_and_wire_suite() {
     if SIX_RESEARCH {
         assert_eq!(FRAME, b"AONK1306");
         assert_eq!(MAX_PATH_DEPTH, 6);
-        assert_eq!(SPEND_CONTEXT, b"NOVOVM/NOV/B2/HALO2-K13/WALLET-UCA32-RESEARCH-SIX-V1");
+        assert_eq!(
+            SPEND_CONTEXT,
+            b"NOVOVM/NOV/B2/HALO2-K13/WALLET-UCA32-RESEARCH-SIX-V1"
+        );
     } else {
         assert_eq!(FRAME, b"AONK1302");
         assert_eq!(MAX_PATH_DEPTH, 5);
-        assert_eq!(SPEND_CONTEXT, b"NOVOVM/asset/NOV-note-delegated-spend/k13-uca32-offline/v2");
+        assert_eq!(
+            SPEND_CONTEXT,
+            b"NOVOVM/asset/NOV-note-delegated-spend/k13-uca32-offline/v2"
+        );
     }
     assert_eq!(ENVELOPE, b"NVK13A02");
     assert_ne!(

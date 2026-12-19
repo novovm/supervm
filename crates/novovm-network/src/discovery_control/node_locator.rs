@@ -287,14 +287,16 @@ fn encode_locator(
 
 // V4 encodes the endpoint list verbatim. Budget it before signing so a
 // long IPv6 address plus relay metadata cannot suppress both routes.
-pub(super) fn fit_application_routes(
-    routes: &mut Vec<RelayEndpointV1>,
-    uca: bool,
-) -> Result<()> {
-    if routes.len() == 2 && routes[0].transport == RelayTransportV1::IrohRendezvousV1
+pub(super) fn fit_application_routes(routes: &mut Vec<RelayEndpointV1>, uca: bool) -> Result<()> {
+    if routes.len() == 2
+        && routes[0].transport == RelayTransportV1::IrohRendezvousV1
         && routes[1].transport == RelayTransportV1::Udp
     {
-        let budget = if uca { super::MAX_PUBLIC_READ_BODY } else { super::MAX_BODY };
+        let budget = if uca {
+            super::MAX_PUBLIC_READ_BODY
+        } else {
+            super::MAX_BODY
+        };
         let size = HEADER + serde_json::to_vec(routes)?.len() + MLDSA65_SIGNATURE_BYTES;
         if size > budget {
             routes.remove(0);

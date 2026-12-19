@@ -5,7 +5,9 @@ use crate::native_pipeline::{
         nov_privacy::note_state::private_economy,
         quoted_transfer::Account,
         record_pages,
-        uca_application::{phone_recovery, ApplicationGrantAccessV1, ApplicationGrantObservationV1},
+        uca_application::{
+            phone_recovery, ApplicationGrantAccessV1, ApplicationGrantObservationV1,
+        },
         uca_identity::IdentityAccessV1,
         uca_number::{identity_origin_key, origin_identity_key},
         uca_registration::{origin_batch::initial_device_grants, paid_enrollment},
@@ -21,11 +23,16 @@ use novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1;
 use novovm_protocol::{
     native_economics::{
         reward::packet as reward_packet, EnrollmentSponsorIntent, FounderReceivingRecordV1,
-        SignedEconomicEnrollmentV1, FOUNDER_RECEIVING_POSITION,
-        FOUNDER_UCA_ORIGIN,
+        SignedEconomicEnrollmentV1, FOUNDER_RECEIVING_POSITION, FOUNDER_UCA_ORIGIN,
     },
-    native_query::{AccountId, ApplicationGrantStateV1, ApplicationGrantViewV1, IdentityStatusV1, UcaIdentityIdV1},
-    uca_application::{ApplicationGrantActionV1, ApplicationGrantIntentV1, ApplicationGrantSelectorV1, APPLICATION_GRANT_NO_EXPIRY},
+    native_query::{
+        AccountId, ApplicationGrantStateV1, ApplicationGrantViewV1, IdentityStatusV1,
+        UcaIdentityIdV1,
+    },
+    uca_application::{
+        ApplicationGrantActionV1, ApplicationGrantIntentV1, ApplicationGrantSelectorV1,
+        APPLICATION_GRANT_NO_EXPIRY,
+    },
     uca_enrollment::SignedUcaFirstEnrollmentV1,
     uca_number::{ProofPositionV2, UcaOriginV1},
     uca_receiving_number::UcaReceivingNumberV2,
@@ -129,7 +136,9 @@ pub struct VerifiedNativeEconomics {
 mod device_revocation;
 #[path = "uca_first_enrollment/node_enrollment.rs"]
 mod node_enrollment;
-pub use node_enrollment::{NativeNodeEnrollment, NativeNodeEnrollmentCustody, NativeNodeEnrollmentMode};
+pub use node_enrollment::{
+    NativeNodeEnrollment, NativeNodeEnrollmentCustody, NativeNodeEnrollmentMode,
+};
 
 impl InstalledUcaAuthority {
     pub fn resolve_uca_address(&self, number: &str) -> Result<ResolvedUcaAddressV2> {
@@ -141,7 +150,6 @@ impl InstalledUcaAuthority {
         let (head, nodes) = self.current_economic_state()?;
         self.read_uca_position(&head, &nodes, position)
     }
-
 
     /// Resolve the UCA and read all four revisions from one independently
     /// certified root before asking the owner to sign a replacement.
@@ -157,8 +165,10 @@ impl InstalledUcaAuthority {
             "invalid previous ML-DSA-65 device key"
         );
         self.prepare_phone_replacement_inner(
-            number, Some(Sha256::digest(previous_device_public_key).into()),
-            new_device_public_key, valid_until_height,
+            number,
+            Some(Sha256::digest(previous_device_public_key).into()),
+            new_device_public_key,
+            valid_until_height,
         )
     }
 
@@ -170,7 +180,12 @@ impl InstalledUcaAuthority {
         new_device_public_key: &[u8],
         valid_until_height: u64,
     ) -> Result<ApplicationGrantIntentV1> {
-        self.prepare_phone_replacement_inner(number, None, new_device_public_key, valid_until_height)
+        self.prepare_phone_replacement_inner(
+            number,
+            None,
+            new_device_public_key,
+            valid_until_height,
+        )
     }
 
     fn prepare_phone_replacement_inner(
@@ -181,33 +196,57 @@ impl InstalledUcaAuthority {
         valid_until_height: u64,
     ) -> Result<ApplicationGrantIntentV1> {
         let position: ProofPositionV2 = number.parse()?;
-        ensure!(position.proof_index == ProofPositionV2::IDENTITY, "expected a UCA identity number");
+        ensure!(
+            position.proof_index == ProofPositionV2::IDENTITY,
+            "expected a UCA identity number"
+        );
         ensure!(
             new_device_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES,
             "invalid new ML-DSA-65 device key"
         );
         let (head, nodes) = self.current_economic_state()?;
-        ensure!(head.phone_replacement, "the certified chain has no atomic phone replacement rules");
+        ensure!(
+            head.phone_replacement,
+            "the certified chain has no atomic phone replacement rules"
+        );
         let address = self.read_uca_position(&head, &nodes, position)?;
         let (chain, genesis) = self.domain;
         let previous_device = match previous_device {
             Some(reference) => reference,
             None => {
-                ensure!(head.phone_recovery, "the certified chain has no phone recovery record rules");
+                ensure!(
+                    head.phone_recovery,
+                    "the certified chain has no phone recovery record rules"
+                );
                 let key = phone_recovery::key(chain, &genesis, &address.identity)?;
                 phone_recovery::decode(read_state_value(&nodes, address.state_root, &key)?)?
                     .context("this UCA has no phone registered for recovery")?
             }
         };
         let network_new = ApplicationGrantSelectorV1::novonet_self_device(
-            chain, genesis, address.identity.clone(), new_device_public_key,
+            chain,
+            genesis,
+            address.identity.clone(),
+            new_device_public_key,
         );
         let chat_new = ApplicationGrantSelectorV1::novochat_self_device(
-            chain, genesis, address.identity, new_device_public_key,
+            chain,
+            genesis,
+            address.identity,
+            new_device_public_key,
         );
-        ensure!(network_new.device != previous_device, "phone replacement requires distinct devices");
-        let network_old = ApplicationGrantSelectorV1 { device: previous_device, ..network_new.clone() };
-        let chat_old = ApplicationGrantSelectorV1 { device: previous_device, ..chat_new.clone() };
+        ensure!(
+            network_new.device != previous_device,
+            "phone replacement requires distinct devices"
+        );
+        let network_old = ApplicationGrantSelectorV1 {
+            device: previous_device,
+            ..network_new.clone()
+        };
+        let chat_old = ApplicationGrantSelectorV1 {
+            device: previous_device,
+            ..chat_new.clone()
+        };
         let height = head.point.height;
         let root = head.point.state_root;
         let old = phone_grant_observation(&nodes, &head, network_old.clone())?;
@@ -219,7 +258,9 @@ impl InstalledUcaAuthority {
         old_chat.check_at_root(root, height, old_chat.revision())?;
         let next_network = phone_grant_observation(&nodes, &head, network_new.clone())?.revision();
         let next_chat = phone_grant_observation(&nodes, &head, chat_new)?.revision();
-        let execution_height = height.checked_add(1).context("application height exhausted")?;
+        let execution_height = height
+            .checked_add(1)
+            .context("application height exhausted")?;
         let intent = ApplicationGrantIntentV1 {
             selector: network_old,
             issuer_key_ref: owner.issuer_key_ref,
@@ -230,7 +271,13 @@ impl InstalledUcaAuthority {
                 not_before_height: execution_height,
                 expires_at_height: APPLICATION_GRANT_NO_EXPIRY,
             },
-        }.into_phone_replacement(network_new.device, next_network, old_chat.revision(), next_chat)?;
+        }
+        .into_phone_replacement(
+            network_new.device,
+            next_network,
+            old_chat.revision(),
+            next_chat,
+        )?;
         let header = self.local_header(height.try_into()?)?;
         self.confirm_fresh_head(head, EvidencePolicy::Current(None), &header)?;
         Ok(intent)
@@ -244,11 +291,20 @@ impl InstalledUcaAuthority {
         intent: &ApplicationGrantIntentV1,
     ) -> Result<ResolvedUcaAddressV2> {
         intent.validate()?;
-        ensure!(intent.action.is_phone_replacement(), "expected one phone replacement command");
+        ensure!(
+            intent.action.is_phone_replacement(),
+            "expected one phone replacement command"
+        );
         let position: ProofPositionV2 = number.parse()?;
-        ensure!(position.proof_index == ProofPositionV2::IDENTITY, "expected a UCA identity number");
+        ensure!(
+            position.proof_index == ProofPositionV2::IDENTITY,
+            "expected a UCA identity number"
+        );
         let (head, nodes) = self.current_economic_state()?;
-        ensure!(head.phone_replacement, "the certified chain has no atomic phone replacement rules");
+        ensure!(
+            head.phone_replacement,
+            "the certified chain has no atomic phone replacement rules"
+        );
         let address = self.read_uca_position(&head, &nodes, position)?;
         ensure!(
             (intent.selector.chain_id, intent.selector.genesis) == self.domain
@@ -258,24 +314,39 @@ impl InstalledUcaAuthority {
         );
         for effect in intent.state_effects() {
             let observation = phone_grant_observation(&nodes, &head, effect.selector.clone())?;
-            let ApplicationGrantStateV1::Present(view) = observation.query_state(address.certified_height)? else {
+            let ApplicationGrantStateV1::Present(view) =
+                observation.query_state(address.certified_height)?
+            else {
                 anyhow::bail!("replacement device grant is missing");
             };
-            let revision = effect.expected_revision.checked_add(1).context("device grant revision exhausted")?;
+            let revision = effect
+                .expected_revision
+                .checked_add(1)
+                .context("device grant revision exhausted")?;
             let revoked = matches!(effect.action, ApplicationGrantActionV1::Revoke);
             ensure!(
-                view.revision == revision && view.revoked == revoked
+                view.revision == revision
+                    && view.revoked == revoked
                     && view.identity_status == IdentityStatusV1::Active
                     && view.issuer_key_ref == intent.issuer_key_ref
                     && view.identity_key_ref == intent.issuer_key_ref,
                 "certified phone grant differs from the signed replacement"
             );
-            if let ApplicationGrantActionV1::Authorize { not_before_height, expires_at_height } = effect.action {
+            if let ApplicationGrantActionV1::Authorize {
+                not_before_height,
+                expires_at_height,
+            } = effect.action
+            {
                 ensure!(
-                    view.not_before_height == not_before_height && view.expires_at_height == expires_at_height,
+                    view.not_before_height == not_before_height
+                        && view.expires_at_height == expires_at_height,
                     "certified phone grant differs from the permitted authorization window"
                 );
-                observation.check_at_root(address.state_root, address.certified_height, revision)?;
+                observation.check_at_root(
+                    address.state_root,
+                    address.certified_height,
+                    revision,
+                )?;
             }
         }
         let header = self.local_header(address.certified_height.try_into()?)?;
@@ -303,7 +374,9 @@ impl InstalledUcaAuthority {
     /// Resolve only identity positions and authenticate the supplied transport
     /// key with the installed profile's certified directory domain.
     pub fn permits_uca_peer(&mut self, number: &str, device_public_key: &[u8]) -> Result<bool> {
-        Ok(self.authorized_uca_peer(number, device_public_key)?.is_some())
+        Ok(self
+            .authorized_uca_peer(number, device_public_key)?
+            .is_some())
     }
 
     /// Return the verified mapping and grant only when this key has active authority
@@ -344,14 +417,26 @@ impl InstalledUcaAuthority {
         device_public_key: &[u8],
     ) -> Result<Option<(ResolvedUcaAddressV2, ApplicationGrantViewV1)>> {
         let (chain, genesis) = self.domain;
-        ensure!(pins == (chain, genesis, self.protocol), "UCA directory and certified state domains differ");
-        ensure!(device_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES, "invalid locator device key");
-        ensure!(Self::supports_directory_protocol(self.protocol), "unsupported UCA directory protocol");
+        ensure!(
+            pins == (chain, genesis, self.protocol),
+            "UCA directory and certified state domains differ"
+        );
+        ensure!(
+            device_public_key.len() == MLDSA65_PUBLIC_KEY_BYTES,
+            "invalid locator device key"
+        );
+        ensure!(
+            Self::supports_directory_protocol(self.protocol),
+            "unsupported UCA directory protocol"
+        );
         let (head, nodes) = self.current_certified_locator_state()?;
         Self::check_directory_position(position, head.point.height)?;
         let address = self.read_uca_position(&head, &nodes, position)?;
         let selector = ApplicationGrantSelectorV1::novonet_self_device(
-            chain, genesis, address.identity.clone(), device_public_key,
+            chain,
+            genesis,
+            address.identity.clone(),
+            device_public_key,
         );
         let Ok(grant) = self.read_current_device_grant(selector.clone()) else {
             return Ok(None);
@@ -359,10 +444,13 @@ impl InstalledUcaAuthority {
         Ok((grant.height == address.certified_height
             && grant.state_root == address.state_root
             && grant.permits_device_at_observed_height(&selector, grant.revision))
-            .then_some((address, grant)))
+        .then_some((address, grant)))
     }
 
-    pub(crate) fn resolve_uca_identity(&self, identity: &UcaIdentityIdV1) -> Result<ResolvedUcaAddressV2> {
+    pub(crate) fn resolve_uca_identity(
+        &self,
+        identity: &UcaIdentityIdV1,
+    ) -> Result<ResolvedUcaAddressV2> {
         let (head, nodes) = self.current_economic_state()?;
         let (chain, genesis) = self.domain;
         let forward = identity_origin_key(chain, &genesis, identity.as_str())?;
@@ -370,11 +458,19 @@ impl InstalledUcaAuthority {
             .context("device identity has no certified UCA address")?;
         let position = ProofPositionV2::identity(UcaOriginV1::from_bytes(&bytes)?);
         let result = self.read_uca_position(&head, &nodes, position)?;
-        ensure!(&result.identity == identity, "UCA address belongs to another identity");
+        ensure!(
+            &result.identity == identity,
+            "UCA address belongs to another identity"
+        );
         Ok(result)
     }
 
-    fn read_uca_position(&self, head: &AcceptedHead, nodes: &SnapshotNodes, position: ProofPositionV2) -> Result<ResolvedUcaAddressV2> {
+    fn read_uca_position(
+        &self,
+        head: &AcceptedHead,
+        nodes: &SnapshotNodes,
+        position: ProofPositionV2,
+    ) -> Result<ResolvedUcaAddressV2> {
         let (chain, genesis) = self.domain;
         let origin = position.transaction();
         let reverse = origin_identity_key(chain, &genesis, origin)?;
@@ -633,11 +729,18 @@ impl InstalledUcaAuthority {
     ) -> Result<VerifiedNativeEconomics> {
         let wire = read_cache_file(proof, MAX_ECONOMICS_PROOF_BYTES)?;
         let verified = self.verify_native_economics(&wire, pin)?;
-        ensure!(verified.height == height.get(), "economic proof height mismatch");
+        ensure!(
+            verified.height == height.get(),
+            "economic proof height mismatch"
+        );
         Ok(verified)
     }
 
-    pub fn verify_native_economics(&self, wire: &[u8], pin: [u8; 32]) -> Result<VerifiedNativeEconomics> {
+    pub fn verify_native_economics(
+        &self,
+        wire: &[u8],
+        pin: [u8; 32],
+    ) -> Result<VerifiedNativeEconomics> {
         self.require_economic_domain()?;
         let (point, header, witness) = decode_proof(ECONOMICS_MAGIC, wire)?;
         ensure!(point.index == 0, "invalid economics proof selector");
@@ -731,7 +834,10 @@ impl InstalledUcaAuthority {
         };
         let identity = self.prove_first_enrollment(raw, origin)?;
         let receiving = if signed.founder_asset_account.is_some() {
-            ensure!(origin == FOUNDER_UCA_ORIGIN, "invalid founder enrollment position");
+            ensure!(
+                origin == FOUNDER_UCA_ORIGIN,
+                "invalid founder enrollment position"
+            );
             self.prove_founder_receiving(raw)?
         } else {
             self.prove_paid_receiving(raw, origin)?
@@ -746,8 +852,10 @@ impl InstalledUcaAuthority {
         let (accepted, signed) = self.checked_first_enrollment(raw, origin, &header)?;
         let nodes = SnapshotNodes::proof_source(self.cache.join("state-nodes"))?;
         let grants = initial_device_grants(
-            signed.intent(), signed.device_public_key(),
-            self.uses_uca_proof_positions(), origin == FOUNDER_UCA_ORIGIN,
+            signed.intent(),
+            signed.device_public_key(),
+            self.uses_uca_proof_positions(),
+            origin == FOUNDER_UCA_ORIGIN,
         )?;
         let keys = declarations(&grants, origin)?;
         let input = OwnedStateInput::capture(&nodes, accepted.point.state_root, &keys, BUDGET)?;
@@ -783,8 +891,10 @@ impl InstalledUcaAuthority {
         };
         let (accepted, signed) = self.checked_first_enrollment(raw, origin, header)?;
         let grants = initial_device_grants(
-            signed.intent(), signed.device_public_key(),
-            self.uses_uca_proof_positions(), origin == FOUNDER_UCA_ORIGIN,
+            signed.intent(),
+            signed.device_public_key(),
+            self.uses_uca_proof_positions(),
+            origin == FOUNDER_UCA_ORIGIN,
         )?;
         let keys = declarations(&grants, origin)?;
         let input =
@@ -904,9 +1014,17 @@ impl InstalledUcaAuthority {
         origin: UcaOriginV1,
         header: &[u8],
     ) -> Result<(AcceptedHead, Vec<u8>, Vec<DeclaredAccess>)> {
-        ensure!(origin.height > 1 && crate::native_pipeline::service::config::is_economic_genesis_protocol(self.protocol),
-            "paid receiving proof requires the economic enrollment domain");
-        ensure!(reward_packet::is_economic_wire(raw), "missing signed economic enrollment");
+        ensure!(
+            origin.height > 1
+                && crate::native_pipeline::service::config::is_economic_genesis_protocol(
+                    self.protocol
+                ),
+            "paid receiving proof requires the economic enrollment domain"
+        );
+        ensure!(
+            reward_packet::is_economic_wire(raw),
+            "missing signed economic enrollment"
+        );
         let (head, signed) = self.checked_first_enrollment(raw, origin, header)?;
         let registration = &signed.intent().registration;
         let prefix =
@@ -964,9 +1082,9 @@ impl InstalledUcaAuthority {
                         && packet.context.genesis == genesis,
                     "reward packet differs from the certified position or parent"
                 );
-                let verifier = self.facade.mldsa_runtime_v1(
-                    novovm_exec::pq_signature::AoemMldsaParameterSet::MlDsa65,
-                )?;
+                let verifier = self
+                    .facade
+                    .mldsa_runtime_v1(novovm_exec::pq_signature::AoemMldsaParameterSet::MlDsa65)?;
                 for (i, key) in [payment.receiving_public_key.as_slice(), packet.controller]
                     .into_iter()
                     .enumerate()
@@ -1003,14 +1121,19 @@ fn verified_native_economics(
 ) -> Result<VerifiedNativeEconomics> {
     let (nonfounder_count, issued_atoms, identity_fees_atoms, contribution_atoms) =
         private_economy::verified_supply(pin, |key| Ok(state.read(key)?.map(Vec::from)))?;
-    ensure!(head.point.height != 1 || (nonfounder_count == 0 && contribution_atoms == 0),
-        "H1 must not issue additional NOV");
+    ensure!(
+        head.point.height != 1 || (nonfounder_count == 0 && contribution_atoms == 0),
+        "H1 must not issue additional NOV"
+    );
     Ok(VerifiedNativeEconomics {
         height: head.point.height,
         block_hash: head.point.block_hash,
         state_root: head.point.state_root,
         economic_domain: pin,
-        nonfounder_count, issued_atoms, identity_fees_atoms, contribution_atoms,
+        nonfounder_count,
+        issued_atoms,
+        identity_fees_atoms,
+        contribution_atoms,
     })
 }
 
@@ -1019,11 +1142,20 @@ fn verified_native_economics(
 /// proofs. This parser only supports historical lookup, never asset admission.
 fn economic_request(
     raw: &[u8],
-) -> Result<(SignedEconomicEnrollmentV1, Option<reward_packet::Packet<'_>>)> {
+) -> Result<(
+    SignedEconomicEnrollmentV1,
+    Option<reward_packet::Packet<'_>>,
+)> {
     if reward_packet::is_packet(raw) {
         let packet = reward_packet::decode(raw)?;
-        ensure!(packet.recovery_proofs.is_some(), "missing reward delivery proofs");
-        Ok((SignedEconomicEnrollmentV1::decode(packet.request)?, Some(packet)))
+        ensure!(
+            packet.recovery_proofs.is_some(),
+            "missing reward delivery proofs"
+        );
+        Ok((
+            SignedEconomicEnrollmentV1::decode(packet.request)?,
+            Some(packet),
+        ))
     } else {
         Ok((SignedEconomicEnrollmentV1::decode(raw)?, None))
     }
@@ -1075,17 +1207,28 @@ fn founder_receiving_declarations(
     if let Some(account @ AccountId::Bytes32(_)) = binding.founder_asset_account {
         let mut access = paid_enrollment::credential_access(&binding, FOUNDER_UCA_ORIGIN, false)?;
         let address = Account::try_from(account.as_bytes()).map_err(anyhow::Error::msg)?;
-        access.extend(crate::native_pipeline::business::uca_spend_state::account_read_declarations(
-            binding.chain_id, &binding.genesis, &address,
-        )?);
-        return Ok((paid_enrollment::receiving_prefix(
-            binding.chain_id, &binding.genesis, FOUNDER_UCA_ORIGIN,
-        ), access));
+        access.extend(
+            crate::native_pipeline::business::uca_spend_state::account_read_declarations(
+                binding.chain_id,
+                &binding.genesis,
+                &address,
+            )?,
+        );
+        return Ok((
+            paid_enrollment::receiving_prefix(
+                binding.chain_id,
+                &binding.genesis,
+                FOUNDER_UCA_ORIGIN,
+            ),
+            access,
+        ));
     }
     // The signed historical format selects its own witness. Never retry
     // missing or invalid private records against a legacy proof.
-    ensure!(matches!(binding.founder_asset_account, Some(AccountId::Bytes20(_))),
-        "missing signed founder account");
+    ensure!(
+        matches!(binding.founder_asset_account, Some(AccountId::Bytes20(_))),
+        "missing signed founder account"
+    );
     let key = FounderReceivingRecordV1::state_key(
         intent.registration.chain_id,
         &intent.registration.genesis,
@@ -1112,16 +1255,26 @@ fn check_founder_receiving(
     let (_, binding) = signed.check_shape()?;
     if let Some(account @ AccountId::Bytes32(_)) = binding.founder_asset_account {
         let (record, public) = paid_enrollment::read_current_credential(
-            binding.chain_id, &binding.genesis, FOUNDER_RECEIVING_POSITION,
+            binding.chain_id,
+            &binding.genesis,
+            FOUNDER_RECEIVING_POSITION,
             |k| Ok(state.read(k)?.map(|v| v.to_vec())),
         )?;
-        ensure!(record.account == account && record.key_ref == binding.receiving_key_ref
-            && public == signed.receiving_public_key
-            && record.enrollment_hash == <[u8; 32]>::from(Sha256::digest(raw)),
-            "founder credential differs from signed enrollment");
-        return Ok((FounderReceivingRecordV1 {
-            account, asset_key_ref: record.key_ref, enrollment_request_hash: record.enrollment_hash,
-        }, public));
+        ensure!(
+            record.account == account
+                && record.key_ref == binding.receiving_key_ref
+                && public == signed.receiving_public_key
+                && record.enrollment_hash == <[u8; 32]>::from(Sha256::digest(raw)),
+            "founder credential differs from signed enrollment"
+        );
+        return Ok((
+            FounderReceivingRecordV1 {
+                account,
+                asset_key_ref: record.key_ref,
+                enrollment_request_hash: record.enrollment_hash,
+            },
+            public,
+        ));
     }
     let value = state
         .read(key)?
@@ -1230,10 +1383,15 @@ fn declarations(
     grants: &[ApplicationGrantIntentV1],
     origin: UcaOriginV1,
 ) -> Result<Vec<DeclaredAccess>> {
-    let scope = &grants.first().context("missing signed enrollment scope")?.selector;
+    let scope = &grants
+        .first()
+        .context("missing signed enrollment scope")?
+        .selector;
     let mut keys = Vec::new();
     for intent in grants {
-        keys.extend_from_slice(ApplicationGrantAccessV1::new(intent.selector.clone())?.declarations());
+        keys.extend_from_slice(
+            ApplicationGrantAccessV1::new(intent.selector.clone())?.declarations(),
+        );
     }
     keys.sort_by(|a, b| a.key.cmp(&b.key));
     keys.dedup_by(|a, b| a.key == b.key);
@@ -1262,8 +1420,11 @@ fn check_binding(
     let identity = IdentityAccessV1::new(intent.chain_id, &intent.genesis, id)?;
     identity.verify_first_enrollment_binding(input, signed.root_public_key(), request_hash)?;
     for intent in grants {
-        ApplicationGrantAccessV1::new(intent.selector.clone())?
-            .verify_first_enrollment_grant(input, intent, signed.height())?;
+        ApplicationGrantAccessV1::new(intent.selector.clone())?.verify_first_enrollment_grant(
+            input,
+            intent,
+            signed.height(),
+        )?;
     }
     ensure!(
         input
@@ -1318,11 +1479,21 @@ mod directory_domain_tests {
 
     #[test]
     fn locator_identity_requires_a_nonzero_finalized_origin() {
-        let origin = UcaOriginV1 { height: 5, index: 0 };
+        let origin = UcaOriginV1 {
+            height: 5,
+            index: 0,
+        };
         let check = InstalledUcaAuthority::check_directory_position;
         assert!(check(ProofPositionV2::identity(origin), 5).is_ok());
         assert!(check(ProofPositionV2::identity(origin), 4).is_err());
         assert!(check(ProofPositionV2::receiving(origin), 5).is_err());
-        assert!(check(ProofPositionV2::identity(UcaOriginV1 { height: 0, index: 0 }), 5).is_err());
+        assert!(check(
+            ProofPositionV2::identity(UcaOriginV1 {
+                height: 0,
+                index: 0
+            }),
+            5
+        )
+        .is_err());
     }
 }

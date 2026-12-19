@@ -123,10 +123,17 @@ impl Supply {
     fn sponsored(&mut self) -> Result<u128> {
         ensure!(self.founder_bound, "missing H1");
         let cost = enrollment_amounts(self.count, EnrollmentFeeSource::Sponsor)?;
-        ensure!(cost.total_issuance_atoms == 0 && cost.recipient_atoms == 0
-            && cost.treasury_atoms == UCA_FEE_ATOMS && cost.sponsor_debit_atoms == cost.treasury_atoms,
-            "invalid sponsor accounting");
-        let fees = self.fees.checked_add(cost.treasury_atoms).context("fee overflow")?;
+        ensure!(
+            cost.total_issuance_atoms == 0
+                && cost.recipient_atoms == 0
+                && cost.treasury_atoms == UCA_FEE_ATOMS
+                && cost.sponsor_debit_atoms == cost.treasury_atoms,
+            "invalid sponsor accounting"
+        );
+        let fees = self
+            .fees
+            .checked_add(cost.treasury_atoms)
+            .context("fee overflow")?;
         self.count = cost.next_nonfounder_count;
         self.fees = fees;
         Ok(cost.sponsor_debit_atoms)
@@ -360,10 +367,10 @@ fn stage_private_issuance(
     stage_state_update(reader, parent, writes)
 }
 
-#[path = "private_economy/sponsored.rs"]
-mod sponsored;
 #[path = "private_economy/founder.rs"]
 pub(crate) mod founder;
+#[path = "private_economy/sponsored.rs"]
+mod sponsored;
 pub use sponsored::PendingSponsoredEnrollment;
 
 /// Public aggregate proof keys. The caller pins the economic domain from
@@ -380,60 +387,110 @@ pub(crate) fn supply_keys(pin: NodeHash) -> Result<[Vec<u8>; 3]> {
 // Compile the first reward's keys and bytes with the same source transcript
 // as plan_with_binding. This function cannot authorize a write. The caller
 // must require the exact H1 supply, fresh keys, and verified proof pair.
-#[cfg(all(test, feature="genesis-pair-qualification"))]
+#[cfg(all(test, feature = "genesis-pair-qualification"))]
 pub(crate) fn first_reward_effects(
     packet: &novovm_protocol::native_economics::reward::packet::Packet<'_>,
     request: NodeHash,
     management_key_ref: NodeHash,
 ) -> Result<Vec<StateChange>> {
     use super::private_allocations::view_authority;
-    let ctx=&packet.context;
-    ensure!(ctx.prior_count==0 && ctx.position.height==2 && ctx.position.index==0
-        && request != [0;32] && packet.recovery_proofs.is_some(),"expected first reward after H1");
-    let mut supply=Supply{founder_bound:true,issued:INITIAL_SUPPLY_ATOMS,..Default::default()};
-    let amounts=supply.reward()?;
-    let domain=packet.economic_pin;
-    let owner=packet.claims[0].account;
-    let binding=private_nov_owner_reference(&owner);
-    let controller=AssetAccountAuthorityV2{
-        account:owner.as_bytes().to_vec(),asset:NATIVE_NOV_ASSET,active:true,current_spend_epoch:1,
-        management_key_ref,recovery_key_ref:None,
+    let ctx = &packet.context;
+    ensure!(
+        ctx.prior_count == 0
+            && ctx.position.height == 2
+            && ctx.position.index == 0
+            && request != [0; 32]
+            && packet.recovery_proofs.is_some(),
+        "expected first reward after H1"
+    );
+    let mut supply = Supply {
+        founder_bound: true,
+        issued: INITIAL_SUPPLY_ATOMS,
+        ..Default::default()
     };
-    let mut writes=account_record_changes(ctx.chain,&ctx.genesis,&controller)?;
-    writes.push(view_authority::initial_for_pin(domain,&packet.claims[0])?);
-    for (tag,value) in [(0u8,request),(1,binding)] {
-        writes.push(StateChange::Put{key:founder::marker(domain,tag,value),value:vec![1]});
+    let amounts = supply.reward()?;
+    let domain = packet.economic_pin;
+    let owner = packet.claims[0].account;
+    let binding = private_nov_owner_reference(&owner);
+    let controller = AssetAccountAuthorityV2 {
+        account: owner.as_bytes().to_vec(),
+        asset: NATIVE_NOV_ASSET,
+        active: true,
+        current_spend_epoch: 1,
+        management_key_ref,
+        recovery_key_ref: None,
+    };
+    let mut writes = account_record_changes(ctx.chain, &ctx.genesis, &controller)?;
+    writes.push(view_authority::initial_for_pin(domain, &packet.claims[0])?);
+    for (tag, value) in [(0u8, request), (1, binding)] {
+        writes.push(StateChange::Put {
+            key: founder::marker(domain, tag, value),
+            value: vec![1],
+        });
     }
-    let mut h=Sha256::new().chain_update(b"NOV/private-economy/statement/v1\0")
-        .chain_update(domain).chain_update(ctx.parent).chain_update(ctx.position.height.to_be_bytes())
-        .chain_update([2]).chain_update(request).chain_update(binding).chain_update(supply.encode())
+    let mut h = Sha256::new()
+        .chain_update(b"NOV/private-economy/statement/v1\0")
+        .chain_update(domain)
+        .chain_update(ctx.parent)
+        .chain_update(ctx.position.height.to_be_bytes())
+        .chain_update([2])
+        .chain_update(request)
+        .chain_update(binding)
+        .chain_update(supply.encode())
         .chain_update(b"NOV/private-economy/controller/v1\0")
         .chain_update(Sha256::digest(postcard::to_allocvec(&controller)?));
-    for (out,amount) in packet.outputs.iter().zip(amounts) {
+    for (out, amount) in packet.outputs.iter().zip(amounts) {
         h.update(amount.to_be_bytes());
         h.update(out.note_commitment);
         h.update(out.recovery_ciphertext_digest);
     }
-    let statement:NodeHash=h.finalize().into();
-    let mut keys=BTreeSet::new();
-    for (i,out) in packet.outputs.iter().enumerate(){
-        let key=private_note_state_key_v1(ctx.chain,&ctx.genesis,&out.note_commitment)?;
-        reserve_fresh(&mut keys,&key)?;
-        let source=IssueSourceV1{
-            role:if i==0 {IssueRoleV1::EnrollmentReward} else {IssueRoleV1::EnrollmentTreasury},
-            parent_root:ctx.parent,height_or_day:ctx.position.height,index:i.try_into()?,statement,
+    let statement: NodeHash = h.finalize().into();
+    let mut keys = BTreeSet::new();
+    for (i, out) in packet.outputs.iter().enumerate() {
+        let key = private_note_state_key_v1(ctx.chain, &ctx.genesis, &out.note_commitment)?;
+        reserve_fresh(&mut keys, &key)?;
+        let source = IssueSourceV1 {
+            role: if i == 0 {
+                IssueRoleV1::EnrollmentReward
+            } else {
+                IssueRoleV1::EnrollmentTreasury
+            },
+            parent_root: ctx.parent,
+            height_or_day: ctx.position.height,
+            index: i.try_into()?,
+            statement,
         };
-        stage_recovery(&key,out,packet.ciphertexts[i],source,&mut keys,&mut writes)?;
-        writes.push(StateChange::Put{key,value:out.recovery_ciphertext_digest.to_vec()});
+        stage_recovery(
+            &key,
+            out,
+            packet.ciphertexts[i],
+            source,
+            &mut keys,
+            &mut writes,
+        )?;
+        writes.push(StateChange::Put {
+            key,
+            value: out.recovery_ciphertext_digest.to_vec(),
+        });
     }
-    writes.push(StateChange::Put{key:supply_keys(domain)?[0].clone(),value:supply.encode()});
+    writes.push(StateChange::Put {
+        key: supply_keys(domain)?[0].clone(),
+        value: supply.encode(),
+    });
     Ok(writes)
 }
 
-pub(crate) fn economic_declarations(pin: [u8; 32]) -> Result<[crate::native_pipeline::state::frontier::DeclaredAccess; 3]> {
-    let mut access = supply_keys(pin)?.map(|key| crate::native_pipeline::state::frontier::DeclaredAccess {
-        key, may_put: false, may_delete: false,
-    });
+pub(crate) fn economic_declarations(
+    pin: [u8; 32],
+) -> Result<[crate::native_pipeline::state::frontier::DeclaredAccess; 3]> {
+    let mut access =
+        supply_keys(pin)?.map(
+            |key| crate::native_pipeline::state::frontier::DeclaredAccess {
+                key,
+                may_put: false,
+                may_delete: false,
+            },
+        );
     access.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(access)
 }
@@ -443,7 +500,10 @@ pub(crate) fn verified_supply(
     mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
 ) -> Result<(u64, u128, u128, u128)> {
     let [supply, cursor, legacy] = supply_keys(pin)?;
-    ensure!(read(&legacy)?.is_none(), "conflicting legacy economic ledger");
+    ensure!(
+        read(&legacy)?.is_none(),
+        "conflicting legacy economic ledger"
+    );
     let s = Supply::decode(&read(&supply)?.context("missing private supply")?)?;
     ensure!(s.founder_bound, "founder not bound");
     // The authenticated cursor supplies actual issuance only. This is
@@ -451,7 +511,10 @@ pub(crate) fn verified_supply(
     let contribution = match read(&cursor)? {
         None => 0,
         Some(bytes) => {
-            let policy = bytes.get(..32).context("short settlement cursor")?.try_into()?;
+            let policy = bytes
+                .get(..32)
+                .context("short settlement cursor")?
+                .try_into()?;
             Cursor::decode(&bytes, policy)?.actual
         }
     };
@@ -1756,25 +1819,45 @@ mod tests {
         use novovm_protocol::native_economics::NativeEconomicStateV1;
         let mut tree = Tree::default();
         let ledger = NativeEconomicStateV1::STATE_KEY;
-        let old = StateChange::Put { key: ledger.to_vec(), value: vec![1] };
-        let polluted = tree.retain(stage_state_update(&tree, empty_root(), &[old])?);
-        let d = domain();
-        let (_, clean) = d.plan(&tree, empty_root(), 0, Issue::Genesis([output(1), output(2)]))?;
-        let clean_root = tree.retain(clean);
-        let mixed = tree.retain(stage_state_update(&tree, clean_root, &[StateChange::Put {
+        let old = StateChange::Put {
             key: ledger.to_vec(),
             value: vec![1],
-        }])?);
+        };
+        let polluted = tree.retain(stage_state_update(&tree, empty_root(), &[old])?);
+        let d = domain();
+        let (_, clean) = d.plan(
+            &tree,
+            empty_root(),
+            0,
+            Issue::Genesis([output(1), output(2)]),
+        )?;
+        let clean_root = tree.retain(clean);
+        let mixed = tree.retain(stage_state_update(
+            &tree,
+            clean_root,
+            &[StateChange::Put {
+                key: ledger.to_vec(),
+                value: vec![1],
+            }],
+        )?);
         assert!(d.preview(&tree, mixed, 1, h1()).is_err());
         assert!(d.preview(&tree, clean_root, 1, h1()).is_ok());
-        let valid = StateChange::Put { key: SUPPLY.to_vec(), value: vec![1] };
+        let valid = StateChange::Put {
+            key: SUPPLY.to_vec(),
+            value: vec![1],
+        };
         assert!(stage_private_issuance(&tree, polluted, &[valid.clone()]).is_err());
         for key in [ledger, b"novovm/replacement/nov-direct/v1/balance/test"] {
             for change in [
                 StateChange::Delete { key: key.to_vec() },
-                StateChange::Put { key: key.to_vec(), value: vec![0; 16] },
+                StateChange::Put {
+                    key: key.to_vec(),
+                    value: vec![0; 16],
+                },
             ] {
-                assert!(stage_private_issuance(&tree, empty_root(), &[valid.clone(), change]).is_err());
+                assert!(
+                    stage_private_issuance(&tree, empty_root(), &[valid.clone(), change]).is_err()
+                );
             }
         }
         Ok(())

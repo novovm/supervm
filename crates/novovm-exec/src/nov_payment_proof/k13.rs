@@ -162,7 +162,8 @@ impl NovPaymentProofSession {
         self.verify_k13_signature(&statement, approval.public_key, approval.signature)?;
 
         // Reserve the largest legal frame before copying any private opening.
-        let mut witness = Zeroizing::new(Vec::with_capacity(1672 + private_nov_k13::RECIPIENT_BYTES));
+        let mut witness =
+            Zeroizing::new(Vec::with_capacity(1672 + private_nov_k13::RECIPIENT_BYTES));
         witness.extend(&intent.payer);
         witness.extend(&intent.recipient);
         witness.extend(intent.authorization_epoch.to_be_bytes());
@@ -323,8 +324,7 @@ impl NovPaymentProofSession {
         read: impl FnMut(&[u8; 32], &[u8]) -> Result<Option<Vec<u8>>>,
     ) -> Result<[u8; 96]> {
         use novovm_protocol::{
-            private_nov::PRIVATE_NOV_SPEND_CONTEXT_V1,
-            uca_spend::spend_key_ref_v1,
+            private_nov::PRIVATE_NOV_SPEND_CONTEXT_V1, uca_spend::spend_key_ref_v1,
         };
         ensure!(
             private_nov_k13::UCA32

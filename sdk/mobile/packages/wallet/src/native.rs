@@ -50,13 +50,14 @@ pub fn recover_reviewed_execution(
     reviewed: &ReviewedParent,
     proof: &[u8],
 ) -> Result<FinalizedExecution> {
-    let verified = novovm_node::native_pipeline::service::network::verify_installed_receipt_at_parent(
-        profile,
-        profile_sha256,
-        transaction,
-        reviewed,
-        proof,
-    )?;
+    let verified =
+        novovm_node::native_pipeline::service::network::verify_installed_receipt_at_parent(
+            profile,
+            profile_sha256,
+            transaction,
+            reviewed,
+            proof,
+        )?;
     Ok(execution_outcome(verified))
 }
 
@@ -70,14 +71,15 @@ pub fn recover_reviewed_execution_in(
     reviewed: &ReviewedParent,
     proof: &[u8],
 ) -> Result<FinalizedExecution> {
-    let verified = novovm_node::native_pipeline::service::network::verify_installed_receipt_at_parent_in(
-        profile,
-        profile_sha256,
-        state_dir,
-        transaction,
-        reviewed,
-        proof,
-    )?;
+    let verified =
+        novovm_node::native_pipeline::service::network::verify_installed_receipt_at_parent_in(
+            profile,
+            profile_sha256,
+            state_dir,
+            transaction,
+            reviewed,
+            proof,
+        )?;
     Ok(execution_outcome(verified))
 }
 
@@ -172,7 +174,10 @@ pub fn verify_current_view_at(
     selected_account: &AccountId,
     recipient: &crate::SignedNovViewingKey<'_>,
 ) -> Result<(u64, [u8; 32])> {
-    anyhow::ensure!(recipient.claim.account == *selected_account, "wrong view recipient");
+    anyhow::ensure!(
+        recipient.claim.account == *selected_account,
+        "wrong view recipient"
+    );
     let (at, epoch, digest) =
         resolver.current_view_at(economic_pin, expected_root, recipient.claim)?;
     crate::verify_receiving_viewing_key(
@@ -397,7 +402,13 @@ pub fn verify_head_income(
 ) -> Result<HeadIncome> {
     let (height, block_hash, state_root, count, ciphertext) =
         directory.verify_head_income(route_domain, routing_commitment, modulus, proof)?;
-    Ok(HeadIncome { height, block_hash, state_root, count, ciphertext })
+    Ok(HeadIncome {
+        height,
+        block_hash,
+        state_root,
+        count,
+        ciphertext,
+    })
 }
 
 pub mod certified_k13;

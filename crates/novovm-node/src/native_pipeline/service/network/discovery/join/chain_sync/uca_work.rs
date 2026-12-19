@@ -516,8 +516,7 @@ fn previous_worker_sequence(
     };
     let record: PeerSignedRelayRecordV1 = serde_json::from_slice(&bytes)?;
     ensure!(
-        record.relay_public_key == identity.public_key()
-            && record.record_id == expected_record_id,
+        record.relay_public_key == identity.public_key() && record.record_id == expected_record_id,
         "previous worker locator differs from installed identity or chain"
     );
     validate_relay_record_v1(&record, record.issued_at_ms, identity)?;

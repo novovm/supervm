@@ -200,7 +200,11 @@ pub(crate) fn account_read_declarations(
     genesis: &NodeHash,
     account: &Account,
 ) -> Result<Vec<DeclaredAccess>> {
-    record_pages::declarations(&account_prefix(chain, genesis, account)?, ACCOUNT_BYTES, false)
+    record_pages::declarations(
+        &account_prefix(chain, genesis, account)?,
+        ACCOUNT_BYTES,
+        false,
+    )
 }
 
 pub(crate) fn account_write_declarations(

@@ -151,7 +151,9 @@ pub fn founder_enrollment_effect_contract(
     hash.update(founder_enrollment_program_id());
     hash.update(founder_enrollment_receipt_codec());
     hash.update(b"height1:genesis-founder,novonet-and-local-novochat-device,signed-founder-wallet,same-transaction-identity-proof-index-0,receiving-proof-index-1,no-fee,no-mint,no-airdrop-index;later:NUIR06,owner-network-device,local-novochat-device-when-selected,asset-key,sponsor-current-nonce,one-treasury-fee,ordered-mint,unique-receiving-origin\0");
-    hash.update((novovm_protocol::native_economics::MAX_ECONOMIC_ENROLLMENT_BYTES as u64).to_be_bytes());
+    hash.update(
+        (novovm_protocol::native_economics::MAX_ECONOMIC_ENROLLMENT_BYTES as u64).to_be_bytes(),
+    );
     Ok(hash.finalize().into())
 }
 
@@ -251,8 +253,8 @@ pub(crate) fn permits_expanded_registration_row(context: &BatchContext, row: &[u
     (is_economic_enrollment_profile(context)
         && novovm_protocol::native_economics::reward::packet::bounded_wire(row))
         || (supports_origin_registration(context)
-        && novovm_protocol::uca_registration::is_origin_claim(row)
-        && row.len() <= novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES)
+            && novovm_protocol::uca_registration::is_origin_claim(row)
+            && row.len() <= novovm_protocol::uca_registration::MAX_ORIGIN_CLAIM_BYTES)
         || (supports_first_enrollment(context)
             && novovm_protocol::uca_enrollment::is_first_enrollment(row)
             && row.len() <= novovm_protocol::uca_enrollment::MAX_FIRST_ENROLLMENT_BYTES)
@@ -539,7 +541,13 @@ fn stage_new_identity(
             "identity or orphan identity page already exists"
         );
     }
-    initial_identity_changes(intent, public_key, proof_digest, proof_type, context.timestamp_unix_ms)
+    initial_identity_changes(
+        intent,
+        public_key,
+        proof_digest,
+        proof_type,
+        context.timestamp_unix_ms,
+    )
 }
 
 // Caller validates the signed enrollment and checks every page for absence

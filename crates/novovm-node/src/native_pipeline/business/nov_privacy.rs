@@ -1024,10 +1024,17 @@ impl income_checkpoint::Route<'_> {
         sequences: [u64; 2],
         aoem: &aoem_bindings::AoemSharedHandle,
     ) -> Result<Vec<StateChange>> {
-        ensure!(sequences[0] != sequences[1], "duplicate AOEM request sequence");
+        ensure!(
+            sequences[0] != sequences[1],
+            "duplicate AOEM request sequence"
+        );
         let mut ids = sequences.into_iter();
         self.paired_changes(fee, input, parent, serials, credits, fees, |n, rows| {
-            aoem.public_product_n2(ids.next().context("missing AOEM request sequence")?, n, rows)
+            aoem.public_product_n2(
+                ids.next().context("missing AOEM request sequence")?,
+                n,
+                rows,
+            )
         })
     }
 

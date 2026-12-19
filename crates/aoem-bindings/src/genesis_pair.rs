@@ -24,10 +24,20 @@ impl Qualification {
         unsafe { Ok(self.0.get::<Verify>(b"h0_pair_verify_v1")?(s, proof)) }
     }
 
-    pub fn prove_reward(&self, s: &[u8; 647], epoch: u64, w: &[u8; 256], proof: &mut [u8; 27968]) -> Result<bool> {
+    pub fn prove_reward(
+        &self,
+        s: &[u8; 647],
+        epoch: u64,
+        w: &[u8; 256],
+        proof: &mut [u8; 27968],
+    ) -> Result<bool> {
         type Prove = unsafe extern "C" fn(&[u8; 647], u64, &[u8; 256], &mut [u8; 27968]) -> bool;
         // SAFETY: fixed-width slices match the pinned H2 qualification ABI.
-        unsafe { Ok(self.0.get::<Prove>(b"h2_pair_prove_v1")?(s, epoch, w, proof)) }
+        unsafe {
+            Ok(self.0.get::<Prove>(b"h2_pair_prove_v1")?(
+                s, epoch, w, proof,
+            ))
+        }
     }
 
     pub fn verify_reward(&self, s: &[u8; 647], epoch: u64, proof: &[u8; 27968]) -> Result<bool> {
@@ -48,8 +58,10 @@ impl RecoveryQualification {
         }
         let path = std::fs::canonicalize(std::env::var("NOV_RECOVERY_TEST_DLL")?)?;
         let hash = Sha256::digest(std::fs::read(&path)?);
-        ensure!(format!("{hash:X}") == std::env::var("NOV_RECOVERY_TEST_SHA256")?,
-            "unexpected recovery qualification DLL");
+        ensure!(
+            format!("{hash:X}") == std::env::var("NOV_RECOVERY_TEST_SHA256")?,
+            "unexpected recovery qualification DLL"
+        );
         // SAFETY: the local operator pins the example and the ABI below.
         let lib = Self(unsafe { libloading::Library::new(path)? });
         Ok(LIB.get_or_init(|| lib))
@@ -59,7 +71,11 @@ impl RecoveryQualification {
         type Verify = unsafe extern "C" fn(&[u128; 13], &[u8; 49120]) -> bool;
         let proof = proof.try_into()?;
         // SAFETY: both arrays have the exact ABI sizes. No secrets on this path.
-        unsafe { Ok(self.0.get::<Verify>(b"nov_recovery_verify_v1")?(public, proof)) }
+        unsafe {
+            Ok(self.0.get::<Verify>(b"nov_recovery_verify_v1")?(
+                public, proof,
+            ))
+        }
     }
 
     pub fn prove_checked(&self, public: &[u128; 13], witness: &[u8; 241]) -> Result<Vec<u8>> {
@@ -67,9 +83,16 @@ impl RecoveryQualification {
         let mut proof = vec![0; 49120];
         // SAFETY: fixed width buffers live for the call and do not alias.
         let ok = unsafe {
-            self.0.get::<Prove>(b"nov_recovery_prove_v1")?(public, witness, proof.as_mut_slice().try_into()?)
+            self.0.get::<Prove>(b"nov_recovery_prove_v1")?(
+                public,
+                witness,
+                proof.as_mut_slice().try_into()?,
+            )
         };
-        ensure!(ok && self.verify(public, &proof)?, "invalid generated recovery proof");
+        ensure!(
+            ok && self.verify(public, &proof)?,
+            "invalid generated recovery proof"
+        );
         Ok(proof)
     }
 }

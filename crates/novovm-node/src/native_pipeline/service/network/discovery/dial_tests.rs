@@ -672,10 +672,13 @@ pub(in crate::native_pipeline::service) fn assert_resident_uca_publication(
             udp_recovery_ms: 2_000,
         })
     };
-    let directory_index = nodes.iter().position(|resident| {
-        resident.node.v14_node_startup
-            == Some(crate::native_pipeline::service::node_admission::V14NodeStartup::Bootstrap)
-    }).context("locator fixture has no resident admitted in bootstrap mode")?;
+    let directory_index = nodes
+        .iter()
+        .position(|resident| {
+            resident.node.v14_node_startup
+                == Some(crate::native_pipeline::service::node_admission::V14NodeStartup::Bootstrap)
+        })
+        .context("locator fixture has no resident admitted in bootstrap mode")?;
     let publisher_index = usize::from(directory_index == 0);
     let directory_identity = nodes[directory_index].node.transport_identity();
     let bootstrap = config(seed_path.clone(), Vec::new(), None)?;
@@ -695,17 +698,29 @@ pub(in crate::native_pipeline::service) fn assert_resident_uca_publication(
     assert!(bootstrap.validate_node_identity(pins.2).is_ok());
     let mut directory = Driver::new(bootstrap, &mut nodes[directory_index].node)?;
     let keys = (0..nodes[publisher_index].node.controller.peer_count())
-        .map(|peer| nodes[publisher_index].node.controller.peer_transport_key(peer))
+        .map(|peer| {
+            nodes[publisher_index]
+                .node
+                .controller
+                .peer_transport_key(peer)
+        })
         .collect::<Result<Vec<_>>>()?;
     let resident = |identity: TransportIdentity, path| {
         Driver::with_material(
             config(path, vec![seed_path.clone()], Some(address.to_string()))?,
-            identity, keys.clone(), pins, None, None, true, None,
+            identity,
+            keys.clone(),
+            pins,
+            None,
+            None,
+            true,
+            None,
         )
     };
     let drive = |directory: &mut Driver,
                  publisher: &mut Driver,
-                 nodes: &mut [crate::native_pipeline::service::rpc::RpcLifecycle]| -> Result<()> {
+                 nodes: &mut [crate::native_pipeline::service::rpc::RpcLifecycle]|
+     -> Result<()> {
         let now = Instant::now();
         directory.step_product(&mut nodes[directory_index], now)?;
         publisher.step_product(&mut nodes[publisher_index], now)?;
@@ -722,7 +737,10 @@ pub(in crate::native_pipeline::service) fn assert_resident_uca_publication(
         if denied.failures.observation()["last"]["stage"] == "discovery_local_uca_authority" {
             break;
         }
-        ensure!(Instant::now() < deadline, "revoked resident was not rejected by finalized state");
+        ensure!(
+            Instant::now() < deadline,
+            "revoked resident was not rejected by finalized state"
+        );
     }
     denied.close()?;
 
@@ -730,7 +748,8 @@ pub(in crate::native_pipeline::service) fn assert_resident_uca_publication(
     let lookup = |publisher: &mut Driver,
                   directory: &mut Driver,
                   nodes: &mut [crate::native_pipeline::service::rpc::RpcLifecycle],
-                  after: u64| -> Result<PeerSignedRelayRecordV1> {
+                  after: u64|
+     -> Result<PeerSignedRelayRecordV1> {
         let expected = current.public_key().to_vec();
         let candidate_record: PeerSignedRelayRecordV1 = read_document(&seed_path)?;
         let candidate = DialCandidate {
@@ -743,37 +762,60 @@ pub(in crate::native_pipeline::service) fn assert_resident_uca_publication(
         let deadline = Instant::now() + Duration::from_secs(12);
         std::thread::scope(|scope| -> Result<_> {
             let reader = scope.spawn(move || -> Result<_> {
-                tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-                    let transport = IrohConfigV1::new(&[], "127.0.0.1".parse()?)?
-                        .with_bind_address("127.0.0.1:0".parse()?)?;
-                    let owner = IrohEndpointOwnerV1::bind(transport, || Ok(())).await?;
-                    let result = owner.with_operation(
-                        novovm_network::iroh_transport::IrohControlV1::new(deadline, || Ok(()))?,
-                        |scope| Box::pin(async move {
-                            let failures = Arc::new(NetworkFailures::default());
-                            loop {
-                                let result = query(
-                                    scope, reader_identity.clone(), candidate.clone(), pins,
-                                    Exchange::UcaReader { address, after: [0; 32] },
-                                    Vec::new(), failures.clone(),
-                                ).await?;
-                                if let Some(found) = result.records.into_iter().find(|record| {
-                                    record.relay_public_key == expected && record.sequence > after
-                                }) {
-                                    return Ok(found);
-                                }
-                                tokio::time::sleep(Duration::from_millis(75)).await;
-                            }
-                        })
-                    ).await;
-                    owner.close().await?;
-                    result
-                })
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(async {
+                        let transport = IrohConfigV1::new(&[], "127.0.0.1".parse()?)?
+                            .with_bind_address("127.0.0.1:0".parse()?)?;
+                        let owner = IrohEndpointOwnerV1::bind(transport, || Ok(())).await?;
+                        let result = owner
+                            .with_operation(
+                                novovm_network::iroh_transport::IrohControlV1::new(
+                                    deadline,
+                                    || Ok(()),
+                                )?,
+                                |scope| {
+                                    Box::pin(async move {
+                                        let failures = Arc::new(NetworkFailures::default());
+                                        loop {
+                                            let result = query(
+                                                scope,
+                                                reader_identity.clone(),
+                                                candidate.clone(),
+                                                pins,
+                                                Exchange::UcaReader {
+                                                    address,
+                                                    after: [0; 32],
+                                                },
+                                                Vec::new(),
+                                                failures.clone(),
+                                            )
+                                            .await?;
+                                            if let Some(found) =
+                                                result.records.into_iter().find(|record| {
+                                                    record.relay_public_key == expected
+                                                        && record.sequence > after
+                                                })
+                                            {
+                                                return Ok(found);
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(75)).await;
+                                        }
+                                    })
+                                },
+                            )
+                            .await;
+                        owner.close().await?;
+                        result
+                    })
             });
             while !reader.is_finished() && Instant::now() < deadline {
                 drive(directory, publisher, nodes)?;
             }
-            reader.join().map_err(|_| anyhow::anyhow!("locator reader panicked"))?
+            reader
+                .join()
+                .map_err(|_| anyhow::anyhow!("locator reader panicked"))?
         })
     };
 

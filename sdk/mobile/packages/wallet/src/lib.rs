@@ -7,15 +7,15 @@ mod private_recovery;
 pub use private_recovery::prepare_reward_note as prepare_delivery_candidate;
 pub mod enrollment_reward;
 
+pub use offline_k13::{export_k13_offline_payment, K13OfflinePayment};
 pub use private_payment::{
     prove_local_private_payment, LocalPrivateNovWitness, PrivateNovPaymentApproval,
     PrivateNovProofPaths,
 };
-pub use offline_k13::{export_k13_offline_payment, K13OfflinePayment};
 pub use private_recovery::{
-    prepare_private_note, recover_authorized_private_note, recover_private_note, verify_receiving_viewing_key,
-    ExpectedNovRecipientAuthority, NovNoteViewingKeyV1, NovViewingKeyClaimV2, PreparedPrivateNote,
-    SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V2,
+    prepare_private_note, recover_authorized_private_note, recover_private_note,
+    verify_receiving_viewing_key, ExpectedNovRecipientAuthority, NovNoteViewingKeyV1,
+    NovViewingKeyClaimV2, PreparedPrivateNote, SignedNovViewingKey, NOV_VIEWING_KEY_CONTEXT_V2,
 };
 
 use anyhow::{ensure, Context, Result};

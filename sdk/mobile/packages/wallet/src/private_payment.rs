@@ -80,9 +80,7 @@ pub fn prove_local_private_payment(
 ) -> Result<Vec<u8>> {
     prover.require_wallet_prover()?;
     let payment = witness.payment;
-    profile
-        .1
-        .check_private_witness(approval.intent, payment)?;
+    profile.1.check_private_witness(approval.intent, payment)?;
     let signed_message =
         Zeroizing::new(public.checked_private_signing_bytes(approval.intent, payment)?);
     ensure!(

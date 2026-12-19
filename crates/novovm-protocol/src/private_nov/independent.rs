@@ -226,21 +226,30 @@ mod tests {
             input_nullifier_keys: &[&key, &key],
             ..review
         };
-        assert_eq!(fee.check_private_witness(&intent, &mixed_review), Err(Payment));
+        assert_eq!(
+            fee.check_private_witness(&intent, &mixed_review),
+            Err(Payment)
+        );
         let redirected = note(4, 1);
         let forged = [witness(&send), witness(&change), witness(&redirected)];
         let wrong_output = PrivateNovPaymentWitnessV1 {
             produced: &forged,
             ..review
         };
-        assert_eq!(fee.check_private_witness(&intent, &wrong_output), Err(FeePolicy));
+        assert_eq!(
+            fee.check_private_witness(&intent, &wrong_output),
+            Err(FeePolicy)
+        );
         let mut locked_intent = intent.clone();
         locked_intent.payer = vault.owner.as_bytes().to_vec();
         // Directing the payment back to the vault is not proof of a valid
         // restricted route. Neither is an empty fee schedule.
         locked_intent.recipient = locked_intent.payer.clone();
         assert_eq!(fee.check_private_payment(&locked_intent, &[]), Err(Payment));
-        assert_eq!(fee.check_private_payment(&locked_intent, &allocations), Err(Payment));
+        assert_eq!(
+            fee.check_private_payment(&locked_intent, &allocations),
+            Err(Payment)
+        );
         let locked = PrivateNovFeePolicyV1 {
             vault: old.owner_reference(),
             ..fee

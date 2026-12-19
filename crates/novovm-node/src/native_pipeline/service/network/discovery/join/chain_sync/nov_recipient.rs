@@ -663,13 +663,21 @@ impl InstalledNovRecipientState {
         &mut self,
         at: &CertifiedNovRecipientAuthority,
         commitment: [u8; 32],
-    ) -> Result<crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::IssueOutput> {
+    ) -> Result<
+        crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::IssueOutput,
+    > {
         let current = self.read_account(&at.account)?;
-        ensure!(current.active && current.chain_id == at.chain_id && current.genesis == at.genesis
-            && current.height == at.height && current.block_hash == at.block_hash
-            && current.state_root == at.state_root && current.authorization_epoch == at.authorization_epoch
-            && current.management_key_ref == at.management_key_ref,
-            "certified issuance account changed");
+        ensure!(
+            current.active
+                && current.chain_id == at.chain_id
+                && current.genesis == at.genesis
+                && current.height == at.height
+                && current.block_hash == at.block_hash
+                && current.state_root == at.state_root
+                && current.authorization_epoch == at.authorization_epoch
+                && current.management_key_ref == at.management_key_ref,
+            "certified issuance account changed"
+        );
         crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::read_issued_recovery_v1(
             &self.nodes, current.state_root, current.chain_id, current.genesis, commitment,
         )
@@ -684,21 +692,31 @@ impl InstalledNovRecipientState {
         nullifier: &[u8; 32],
     ) -> Result<Vec<StateMembershipBranchV1>> {
         use crate::native_pipeline::state::tree::read_state_membership_v1;
-        use novovm_protocol::private_nov::{private_note_state_key_v1, private_nullifier_state_key_v1};
+        use novovm_protocol::private_nov::{
+            private_note_state_key_v1, private_nullifier_state_key_v1,
+        };
         let current = self.read_account(&at.account)?;
         ensure!(
-            current.chain_id == at.chain_id && current.genesis == at.genesis
-                && current.height == at.height && current.block_hash == at.block_hash
+            current.chain_id == at.chain_id
+                && current.genesis == at.genesis
+                && current.height == at.height
+                && current.block_hash == at.block_hash
                 && current.state_root == at.state_root,
             "NOV certified head changed during recovery"
         );
         let key = private_note_state_key_v1(self.chain_id, &self.genesis, &output.note_commitment)?;
         let spent = private_nullifier_state_key_v1(self.chain_id, &self.genesis, nullifier)?;
         let path = read_state_membership_v1(
-            &self.nodes, current.state_root, &key, &output.recovery_ciphertext_digest,
-        )?.context("note or recovery digest absent from certified state")?;
-        ensure!(read_state_value(&self.nodes, current.state_root, &spent)?.is_none(),
-            "recovered NOV note already spent");
+            &self.nodes,
+            current.state_root,
+            &key,
+            &output.recovery_ciphertext_digest,
+        )?
+        .context("note or recovery digest absent from certified state")?;
+        ensure!(
+            read_state_value(&self.nodes, current.state_root, &spent)?.is_none(),
+            "recovered NOV note already spent"
+        );
         Ok(path)
     }
 
@@ -718,7 +736,8 @@ impl InstalledNovRecipientState {
         activation: &BusinessActivationConfig,
     ) -> Result<()> {
         use novovm_protocol::private_nov::{independent::Parent, PrivateNovTransactionV1};
-        let limit = crate::native_pipeline::persistence::PacketBudget::default().max_transaction_bytes;
+        let limit =
+            crate::native_pipeline::persistence::PacketBudget::default().max_transaction_bytes;
         let tx = PrivateNovTransactionV1::decode(packet, limit)?;
         let payer: [u8; 32] = intent.payer.as_slice().try_into()?;
         let at = self.read_account(&AccountId::Bytes32(payer))?;
@@ -732,11 +751,20 @@ impl InstalledNovRecipientState {
             root: at.state_root,
             effect_contract: rules.effect_contract(),
             controller_account: payer,
-            active_controller: at.active.then_some((at.management_key_ref, at.authorization_epoch)),
+            active_controller: at
+                .active
+                .then_some((at.management_key_ref, at.authorization_epoch)),
             fee,
         };
         novovm_exec::nov_payment_proof::NovPaymentProofSession::review_k13_uca32_authorizations(
-            verifier, &parent, packet, limit, intent, controller_key, signature, payment,
+            verifier,
+            &parent,
+            packet,
+            limit,
+            intent,
+            controller_key,
+            signature,
+            payment,
             |root, key| read_state_value(&self.nodes, *root, key),
         )?;
         Ok(())
@@ -753,8 +781,10 @@ impl InstalledNovRecipientState {
         use crate::native_pipeline::business::nov_privacy::note_state::private_allocations::view_authority;
         let at = self.read_account(&claim.account)?;
         ensure!(
-            at.chain_id == claim.chain_id && at.genesis == claim.genesis
-                && at.state_root == expected_root && at.active
+            at.chain_id == claim.chain_id
+                && at.genesis == claim.genesis
+                && at.state_root == expected_root
+                && at.active
                 && at.authorization_epoch == claim.authorization_epoch,
             "view credential differs from current account or certified root"
         );
@@ -777,7 +807,13 @@ impl InstalledNovRecipientState {
             "controller and income finality differ"
         );
         crate::native_pipeline::business::uca_spend_state::controller_membership(
-            &self.nodes, at.state_root, at.chain_id, &at.genesis, payer, epoch, key,
+            &self.nodes,
+            at.state_root,
+            at.chain_id,
+            &at.genesis,
+            payer,
+            epoch,
+            key,
         )
     }
 

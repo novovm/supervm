@@ -6,8 +6,8 @@
 pub mod contribution;
 mod enrollment;
 pub mod reward;
-pub use enrollment::*;
 use crate::native_query::AccountId;
+pub use enrollment::*;
 use serde::{Deserialize, Serialize};
 
 pub const NOV_ATOMS_PER_NOV: u128 = 1_000_000_000;
@@ -179,10 +179,12 @@ impl NativeEconomicStateV1 {
         fee_source: EnrollmentFeeSource,
     ) -> Result<EnrollmentAmounts, EconomicError> {
         let amounts = enrollment_amounts(self.nonfounder_count, fee_source)?;
-        let issued = self.issued_atoms
+        let issued = self
+            .issued_atoms
             .checked_add(amounts.total_issuance_atoms)
             .ok_or(EconomicError::Overflow)?;
-        let fees = self.identity_fees_atoms
+        let fees = self
+            .identity_fees_atoms
             .checked_add(amounts.treasury_atoms)
             .ok_or(EconomicError::Overflow)?;
         self.nonfounder_count = amounts.next_nonfounder_count;

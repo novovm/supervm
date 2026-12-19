@@ -2357,7 +2357,9 @@ mod tests {
 
     #[test]
     fn websocket_upgrade_only_gateway_outages_advance_the_relay_list() {
-        for status in ["502", "503", "504", "401", "403", "404", "429", "5020", "500"] {
+        for status in [
+            "502", "503", "504", "401", "403", "404", "429", "5020", "500",
+        ] {
             let reply = format!("HTTP/1.1 {status} Error\r\nContent-Length: 0\r\n\r\n");
             let err = check_test_upgrade_response_v2(&reply).unwrap_err();
             assert_eq!(

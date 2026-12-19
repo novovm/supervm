@@ -470,7 +470,8 @@ fn release_preflight_verifies_signed_bootstrap_locators_offline() -> Result<()> 
         .map_err(anyhow::Error::from)
     };
     chain_sync::recovery::check_records(
-        &profile, &second,
+        &profile,
+        &second,
         make_record(&first, pins, &primary, now + 120_000)?,
         make_record(&first, pins, &secondary, now + 120_000)?,
         make_record(&first, pins, &primary, now - 1)?,

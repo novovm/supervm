@@ -483,8 +483,7 @@ impl RpcLifecycle {
             &context,
             vote,
             parent,
-        )
-        {
+        ) {
             return Ok(());
         }
         let target = row_budget.min(self.registrations.feedback.target_rows);

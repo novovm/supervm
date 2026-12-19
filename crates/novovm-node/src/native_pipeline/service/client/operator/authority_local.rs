@@ -200,7 +200,10 @@ impl AuthorityCarriers {
                         && query.matches(&query.locator, budget)
                 });
                 if let Some(mut query) = retained {
-                    record("authority-followed", format_args!("reuse_signed_validator_query"));
+                    record(
+                        "authority-followed",
+                        format_args!("reuse_signed_validator_query"),
+                    );
                     match query.read(selector.clone()).await {
                         Ok(head) => {
                             query.observed_at = Instant::now();
@@ -220,7 +223,11 @@ impl AuthorityCarriers {
                         move |scope| {
                             Box::pin(async move {
                                 discovery
-                                    .lookup_original_chain_carrier(scope, &lookup_identity, &lookup_validator)
+                                    .lookup_original_chain_carrier(
+                                        scope,
+                                        &lookup_identity,
+                                        &lookup_validator,
+                                    )
                                     .await
                             })
                         },
@@ -230,13 +237,19 @@ impl AuthorityCarriers {
                     locator.relay_public_key == validator && wall_ms()? < locator.expires_at_ms,
                     "signed validator locator expired or changed identity"
                 );
-                record("authority-followed", format_args!("verified_validator_locator"));
+                record(
+                    "authority-followed",
+                    format_args!("verified_validator_locator"),
+                );
                 let route = ReadRoute::pinned_validator(&locator)?;
                 let mut query = self.start_query(route, locator, identity, domain, authority);
                 let head = query.read(selector).await?;
                 query.observed_at = Instant::now();
                 self.queries.replace(Some(query));
-                record("authority-followed", format_args!("verified_certified_carrier_grant"));
+                record(
+                    "authority-followed",
+                    format_args!("verified_certified_carrier_grant"),
+                );
                 Ok(head)
             })
             .await?
@@ -314,7 +327,6 @@ impl AuthorityCarriers {
         result
     }
 }
-
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

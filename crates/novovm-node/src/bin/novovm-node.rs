@@ -42438,7 +42438,9 @@ fn run_native_execution_tick_node_mode_v1(
     verbose: bool,
     service_control: Option<novovm_node::native_service::Control>,
     #[cfg(windows)] foreground_stop: Option<foreground_stop::StopEvent>,
-    #[cfg(all(target_os = "linux", feature = "iroh-transport"))] linux_stop: Option<linux_foreground_stop::Signals>,
+    #[cfg(all(target_os = "linux", feature = "iroh-transport"))] linux_stop: Option<
+        linux_foreground_stop::Signals,
+    >,
 ) -> Result<()> {
     let configured_product = string_env_nonempty("NOVOVM_NATIVE_EXECUTION_CONFIG").is_some();
     if configured_product {
@@ -42597,7 +42599,9 @@ fn run_native_execution_tick_node_mode_v1(
     let mut udp_drive = NativeExecutionPipelineUdpDriveV1::from_env(chain_id)?;
     if let Some(control) = &service_control {
         anyhow::ensure!(
-            udp_drive.as_ref().is_some_and(|drive| drive.product.is_some()),
+            udp_drive
+                .as_ref()
+                .is_some_and(|drive| drive.product.is_some()),
             "SCM service requires the original authenticated native owner"
         );
         let drive = udp_drive.as_ref().unwrap();
@@ -43250,7 +43254,10 @@ fn main() -> Result<()> {
         .first()
         .is_some_and(|arg| arg == "--request-foreground-stop")
     {
-        anyhow::ensure!(service_args.len() == 2, "usage: --request-foreground-stop INSTANCE");
+        anyhow::ensure!(
+            service_args.len() == 2,
+            "usage: --request-foreground-stop INSTANCE"
+        );
         #[cfg(windows)]
         return foreground_stop::request(&service_args[1]);
         #[cfg(not(windows))]

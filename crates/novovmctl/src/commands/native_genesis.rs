@@ -8,8 +8,8 @@ use crate::cli::native_genesis::{
 use crate::{error::CtlError, output};
 use novovm_exec::{pq_signature::AoemMldsaParameterSet, AoemExecFacade, AoemExecOpenOptions};
 use novovm_node::native_pipeline::service::config::uca_genesis::{
-    EconomicGenesisInputsV1, UcaGenesisApprovalSubjectV2, UcaGenesisApprovalV2, UcaGenesisManifestV2,
-    UcaInitializationConfigV2,
+    EconomicGenesisInputsV1, UcaGenesisApprovalSubjectV2, UcaGenesisApprovalV2,
+    UcaGenesisManifestV2, UcaInitializationConfigV2,
 };
 use novovm_node::native_pipeline::service::config::MAX_STARTUP_DOCUMENT_BYTES;
 use novovm_relay::purpose_keys::{self, PurposeV1};
@@ -104,12 +104,16 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
         ));
     }
     let manifest = read_manifest(&input.manifest)?;
-    let canonical = manifest.canonical_bytes_for_version(approval_version(&manifest)).map_err(|error| {
-        CtlError::InvalidArgument(format!("original manifest validation: {error:#}"))
-    })?;
-    let plan = manifest.prepare_approvals_for_version(approval_version(&manifest)).map_err(|error| {
-        CtlError::InvalidArgument(format!("original signing domain: {error:#}"))
-    })?;
+    let canonical = manifest
+        .canonical_bytes_for_version(approval_version(&manifest))
+        .map_err(|error| {
+            CtlError::InvalidArgument(format!("original manifest validation: {error:#}"))
+        })?;
+    let plan = manifest
+        .prepare_approvals_for_version(approval_version(&manifest))
+        .map_err(|error| {
+            CtlError::InvalidArgument(format!("original signing domain: {error:#}"))
+        })?;
     let domain = plan.domain();
     let required = plan.subjects().collect::<Vec<_>>();
     let total = required.len();
@@ -185,15 +189,19 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
 fn assemble_economic(args: &AssembleEconomicArgs) -> Result<Review, CtlError> {
     use novovm_protocol::native_economics::{GENESIS_ALLOCATION_ATOMS, INITIAL_SUPPLY_ATOMS};
     check_new_output(&args.output, "economic genesis manifest")?;
-    let input = read_bounded_document_v1(&args.input, MAX_DOCUMENT_BYTES, "economic genesis inputs")?;
+    let input =
+        read_bounded_document_v1(&args.input, MAX_DOCUMENT_BYTES, "economic genesis inputs")?;
     let settings: EconomicGenesisInputsV1 = serde_json::from_slice(&input)
         .map_err(|error| CtlError::InvalidArgument(format!("economic genesis inputs: {error}")))?;
-    let manifest = settings.assemble()
-        .map_err(|error| CtlError::InvalidArgument(format!("economic genesis inputs: {error:#}")))?;
-    let plan = manifest.prepare_approvals()
-        .map_err(|error| CtlError::InvalidArgument(format!("original signing domain: {error:#}")))?;
-    let bytes = serde_json::to_vec(&manifest)
-        .map_err(|error| CtlError::FileWriteFailed(format!("economic genesis manifest: {error}")))?;
+    let manifest = settings.assemble().map_err(|error| {
+        CtlError::InvalidArgument(format!("economic genesis inputs: {error:#}"))
+    })?;
+    let plan = manifest.prepare_approvals().map_err(|error| {
+        CtlError::InvalidArgument(format!("original signing domain: {error:#}"))
+    })?;
+    let bytes = serde_json::to_vec(&manifest).map_err(|error| {
+        CtlError::FileWriteFailed(format!("economic genesis manifest: {error}"))
+    })?;
     write_new_output(&args.output, &bytes, "economic genesis manifest")?;
     Ok(Review {
         metadata: json!({
@@ -271,9 +279,11 @@ fn read_manifest(path: &Path) -> Result<UcaGenesisManifestV2, CtlError> {
 
 fn approve(args: &ApproveArgs) -> Result<Review, CtlError> {
     let manifest = read_manifest(&args.manifest)?;
-    let plan = manifest.prepare_approvals_for_version(approval_version(&manifest)).map_err(|error| {
-        CtlError::InvalidArgument(format!("original signing domain: {error:#}"))
-    })?;
+    let plan = manifest
+        .prepare_approvals_for_version(approval_version(&manifest))
+        .map_err(|error| {
+            CtlError::InvalidArgument(format!("original signing domain: {error:#}"))
+        })?;
     let domain = plan.domain();
     if parse_digest(&args.expected_domain)? != domain {
         return Err(CtlError::InvalidArgument(
@@ -304,29 +314,45 @@ fn approve(args: &ApproveArgs) -> Result<Review, CtlError> {
     // Fail before custody/signing if the caller selected an existing artifact.
     check_new_output(&args.output, "approval")?;
     let expected_library = parse_digest(&args.library_sha256)?;
-    let library = args.library.canonicalize()
+    let library = args
+        .library
+        .canonicalize()
         .map_err(|error| CtlError::FileReadFailed(format!("explicit AOEM library: {error}")))?;
     if file_digest(&library)? != expected_library {
-        return Err(CtlError::InvalidArgument("AOEM library SHA-256 mismatch before load".into()));
+        return Err(CtlError::InvalidArgument(
+            "AOEM library SHA-256 mismatch before load".into(),
+        ));
     }
     let message = plan.signing_bytes(subject).map_err(|error| {
         CtlError::InvalidArgument(format!("original approval transcript: {error:#}"))
     })?;
     let signature = if let Some(path) = &args.key_file {
         let key = purpose_keys::read_mldsa_material(path, purpose, manifest.genesis.chain_id)
-            .map_err(|error| CtlError::IntegrationFailed(format!("protected approval purpose key: {error:#}")))?;
+            .map_err(|error| {
+                CtlError::IntegrationFailed(format!("protected approval purpose key: {error:#}"))
+            })?;
         if key.public_key != public_key {
             return Err(CtlError::InvalidArgument(
                 "protected key does not match the selected manifest approval subject".into(),
             ));
         }
-        let runtime = AoemExecFacade::open(&library, AoemExecOpenOptions::default())
-            .map_err(|error| CtlError::IntegrationFailed(format!("original AOEM loader: {error:#}")))?;
-        runtime.mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)
-            .and_then(|signer| signer.sign(
-                &key.public_key, &key.expanded_secret_key, &message, plan.signing_context(),
-            ))
-            .map_err(|error| CtlError::IntegrationFailed(format!("original approval signing: {error}")))?
+        let runtime =
+            AoemExecFacade::open(&library, AoemExecOpenOptions::default()).map_err(|error| {
+                CtlError::IntegrationFailed(format!("original AOEM loader: {error:#}"))
+            })?;
+        runtime
+            .mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)
+            .and_then(|signer| {
+                signer.sign(
+                    &key.public_key,
+                    &key.expanded_secret_key,
+                    &message,
+                    plan.signing_context(),
+                )
+            })
+            .map_err(|error| {
+                CtlError::IntegrationFailed(format!("original approval signing: {error}"))
+            })?
     } else {
         founder::sign_recovered_identity(
             &library,
@@ -373,17 +399,26 @@ fn check_new_output(path: &Path, kind: &str) -> Result<(), CtlError> {
             "{kind} output already exists; refusing overwrite"
         ))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(CtlError::FileReadFailed(format!("public {kind} output: {error}"))),
+        Err(error) => Err(CtlError::FileReadFailed(format!(
+            "public {kind} output: {error}"
+        ))),
     }
 }
 
 fn write_new_output(path: &Path, bytes: &[u8], kind: &str) -> Result<(), CtlError> {
-    let directory = path.parent().filter(|parent| !parent.as_os_str().is_empty())
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let failure = |error| CtlError::FileWriteFailed(format!("public {kind} output: {error}"));
     let mut output = tempfile::NamedTempFile::new_in(directory).map_err(failure)?;
-    output.write_all(bytes).and_then(|()| output.as_file().sync_all()).map_err(failure)?;
-    output.persist_noclobber(path).map_err(|error| failure(error.error))?;
+    output
+        .write_all(bytes)
+        .and_then(|()| output.as_file().sync_all())
+        .map_err(failure)?;
+    output
+        .persist_noclobber(path)
+        .map_err(|error| failure(error.error))?;
     Ok(())
 }
 
@@ -431,10 +466,9 @@ fn verify(
     };
     #[cfg(not(feature = "consensus-qualification"))]
     let result = compile();
-    let verified = result
-        .map_err(|error| {
-            CtlError::IntegrationFailed(format!("original genesis compiler: {error:#}"))
-        })?;
+    let verified = result.map_err(|error| {
+        CtlError::IntegrationFailed(format!("original genesis compiler: {error:#}"))
+    })?;
     if file_digest(&library)? != expected_library {
         return Err(CtlError::IntegrationFailed(
             "AOEM library changed during review".into(),
@@ -480,10 +514,11 @@ fn verify(
     #[cfg(feature = "iroh-transport")]
     if let (Some(input), Some(output)) = (&args.discovery_input, &args.discovery_output) {
         use novovm_node::native_pipeline::service::network::write_economic_genesis_discovery_profile;
-        let sha256 = write_economic_genesis_discovery_profile(
-            manifest, &verified, &runtime, input, output,
-        )
-        .map_err(|error| CtlError::IntegrationFailed(format!("installed discovery: {error:#}")))?;
+        let sha256 =
+            write_economic_genesis_discovery_profile(manifest, &verified, &runtime, input, output)
+                .map_err(|error| {
+                    CtlError::IntegrationFailed(format!("installed discovery: {error:#}"))
+                })?;
         report.metadata["installed_discovery"] = json!({
             "path": output,
             "sha256": hex(&sha256),

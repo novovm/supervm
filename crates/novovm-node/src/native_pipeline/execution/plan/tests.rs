@@ -118,7 +118,9 @@ fn genesis3_private_plan_blocks_legacy_access_and_partial_effects() -> Result<()
     let ledger = novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY;
     for key in [balance.as_slice(), ledger, &wrong] {
         for flags in [(true, false), (false, true), (false, false)] {
-            assert!(BatchPlan::new(ctx, raw(), vec![access(key, flags.0, flags.1)], budget()).is_err());
+            assert!(
+                BatchPlan::new(ctx, raw(), vec![access(key, flags.0, flags.1)], budget()).is_err()
+            );
         }
     }
     let mut unrecognized = ctx;
@@ -126,7 +128,13 @@ fn genesis3_private_plan_blocks_legacy_access_and_partial_effects() -> Result<()
     unrecognized.receipt_codec = [8; 32];
     for key in [&note, &spent, &wrong] {
         for (put, delete) in [(true, false), (false, true)] {
-            assert!(BatchPlan::new(unrecognized, raw(), vec![access(key, put, delete)], budget()).is_err());
+            assert!(BatchPlan::new(
+                unrecognized,
+                raw(),
+                vec![access(key, put, delete)],
+                budget()
+            )
+            .is_err());
         }
     }
     let legacy = || vec![access(balance, true, false)];
@@ -141,32 +149,62 @@ fn genesis3_private_plan_blocks_legacy_access_and_partial_effects() -> Result<()
     };
     for retired in [
         historical,
-        BatchContext { business_program: direct::program_id(), ..unrecognized },
-        BatchContext { receipt_codec: direct::receipt_codec(), ..unrecognized },
+        BatchContext {
+            business_program: direct::program_id(),
+            ..unrecognized
+        },
+        BatchContext {
+            receipt_codec: direct::receipt_codec(),
+            ..unrecognized
+        },
     ] {
-        assert!(BatchPlan::new(retired, raw(), vec![access(b"unrelated", true, false)], budget()).is_err());
+        assert!(BatchPlan::new(
+            retired,
+            raw(),
+            vec![access(b"unrelated", true, false)],
+            budget()
+        )
+        .is_err());
     }
     for key in [
-        balance.as_slice(), ledger,
+        balance.as_slice(),
+        ledger,
         b"novovm/replacement/nov-direct/v1/nonce/test",
         b"novovm/replacement/nov-direct/v3/policy",
         b"novovm/replacement/nov-direct/v3/fees/page",
     ] {
-        assert!(BatchPlan::new(unrecognized, raw(), vec![access(key, true, false)], budget()).is_err());
+        assert!(BatchPlan::new(
+            unrecognized,
+            raw(),
+            vec![access(key, true, false)],
+            budget()
+        )
+        .is_err());
         for (put, delete) in [(false, false), (true, false), (false, true)] {
-            assert!(BatchPlan::new(historical, raw(), vec![access(key, put, delete)], budget()).is_err());
+            assert!(
+                BatchPlan::new(historical, raw(), vec![access(key, put, delete)], budget())
+                    .is_err()
+            );
         }
     }
     let declarations = || vec![access(&note, true, false), access(&spent, true, false)];
     let mut mixed = ctx;
     mixed.receipt_codec = [8; 32];
     assert!(BatchPlan::new(mixed, raw(), declarations(), budget()).is_err());
-    let capture = || BatchPlan::new(ctx, raw(), declarations(), budget())?
-        .capture(&Memory::default(), capture_budget());
+    let capture = || {
+        BatchPlan::new(ctx, raw(), declarations(), budget())?
+            .capture(&Memory::default(), capture_budget())
+    };
     assert!(capture()?.stage(&[put(&note, &[5; 32])]).is_err());
-    assert!(capture()?.stage(&[put(&note, &[5; 32]), delete(&spent)]).is_err());
-    assert!(capture()?.stage(&[put(&note, &[5; 32]), put(&spent, &[0])]).is_err());
-    assert!(capture()?.stage(&[put(&note, &[5; 32]), put(balance, &[0; 16])]).is_err());
+    assert!(capture()?
+        .stage(&[put(&note, &[5; 32]), delete(&spent)])
+        .is_err());
+    assert!(capture()?
+        .stage(&[put(&note, &[5; 32]), put(&spent, &[0])])
+        .is_err());
+    assert!(capture()?
+        .stage(&[put(&note, &[5; 32]), put(balance, &[0; 16])])
+        .is_err());
     capture()?.stage(&[put(&note, &[5; 32]), put(&spent, &[1])])?;
     Ok(())
 }

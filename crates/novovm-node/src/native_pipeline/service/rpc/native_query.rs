@@ -185,9 +185,9 @@ impl RpcLifecycle {
         now: Instant,
     ) -> Result<Answer> {
         match query {
-            Query::UcaOrigin { .. } | Query::UcaIdentity { .. } | Query::UcaApplicationGrant { .. } => {
-                self.answer_native_query(query, now)
-            }
+            Query::UcaOrigin { .. }
+            | Query::UcaIdentity { .. }
+            | Query::UcaApplicationGrant { .. } => self.answer_native_query(query, now),
             _ => Ok(Answer::Error(QueryError::Unavailable)),
         }
     }
@@ -204,7 +204,10 @@ impl RpcLifecycle {
             }
             if matches!(query, Query::Receipt { .. }) {
                 return match self.answer_native_query(query, now)? {
-                    finalized @ Answer::Receipt { state: ReceiptState::Finalized { .. }, .. } => Ok(finalized),
+                    finalized @ Answer::Receipt {
+                        state: ReceiptState::Finalized { .. },
+                        ..
+                    } => Ok(finalized),
                     _ => Ok(Answer::Error(QueryError::Unavailable)),
                 };
             }
@@ -256,14 +259,19 @@ impl RpcLifecycle {
         if request.reply.is_closed() {
             return Ok(());
         }
-        let outcome = if self.node.bootstrap_limited() || self.node.controller.is_recovering()
+        let outcome = if self.node.bootstrap_limited()
+            || self.node.controller.is_recovering()
             || self.projection_error.is_some()
         {
             UcaCarrierOutcome::Unavailable
         } else {
             let status = self.answer_native_query(&request.query, now)?;
             if request.submit && uca_carrier_may_submit(&status) {
-                if self.node.controller.try_queue_uca_carrier_input(request.signed)? {
+                if self
+                    .node
+                    .controller
+                    .try_queue_uca_carrier_input(request.signed)?
+                {
                     UcaCarrierOutcome::DeliveryOnly
                 } else {
                     UcaCarrierOutcome::Busy
@@ -391,8 +399,9 @@ impl RpcLifecycle {
                 Query::StateNode(selector) => {
                     self.state_node_queries.answer(&self.node, selector, now)
                 }
-                Query::NovBalance { .. } | Query::AssetSpendState { .. } =>
-                    Answer::Error(QueryError::Unavailable),
+                Query::NovBalance { .. } | Query::AssetSpendState { .. } => {
+                    Answer::Error(QueryError::Unavailable)
+                }
                 Query::UcaIdentity {
                     chain_id, genesis, ..
                 }

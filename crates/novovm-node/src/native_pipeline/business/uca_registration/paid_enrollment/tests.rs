@@ -46,8 +46,11 @@ fn funded_sponsor_and_scanned_voucher_debit_once_after_reward_cutoff() -> Result
     let coupon = signer.generate_keypair()?;
     let payer = signer.generate_keypair()?;
     let coupon_account = EnrollmentSponsorIntent::for_voucher(
-        CHAIN, &GENESIS, spend_key_ref_v1(&coupon.public_key)?,
-    )?.payer;
+        CHAIN,
+        &GENESIS,
+        spend_key_ref_v1(&coupon.public_key)?,
+    )?
+    .payer;
     let payer_account = AccountId::Bytes20([10; 20]);
 
     let mut ledger = NativeEconomicStateV1::genesis(TREASURY, 0);
@@ -95,7 +98,9 @@ fn funded_sponsor_and_scanned_voucher_debit_once_after_reward_cutoff() -> Result
         });
         state.push(StateChange::Put {
             key: nonce_key(&novovm_protocol::uca_spend::asset_spend_nonce_identity(
-                CHAIN, &GENESIS, id.as_bytes(),
+                CHAIN,
+                &GENESIS,
+                id.as_bytes(),
             )),
             value: 0u64.to_le_bytes().to_vec(),
         });
@@ -298,13 +303,18 @@ fn private_sponsor_and_voucher_require_matching_uca_payment() -> Result<()> {
     let path = std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY").context("AOEM runtime path")?;
     let runtime = AoemExecFacade::open(Path::new(&path), AoemExecOpenOptions::default())?;
     let signer = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
-    let treasury = AccountId::Bytes32([5;32]);
-    for kind in [EnrollmentSponsorKind::Direct, EnrollmentSponsorKind::Voucher] {
+    let treasury = AccountId::Bytes32([5; 32]);
+    for kind in [
+        EnrollmentSponsorKind::Direct,
+        EnrollmentSponsorKind::Voucher,
+    ] {
         let key = signer.generate_keypair()?;
         let key_ref = spend_key_ref_v1(&key.public_key)?;
         let payer = match kind {
-            EnrollmentSponsorKind::Direct => AccountId::Bytes32([10;32]),
-            EnrollmentSponsorKind::Voucher => EnrollmentSponsorIntent::for_voucher(CHAIN, &GENESIS, key_ref)?.payer,
+            EnrollmentSponsorKind::Direct => AccountId::Bytes32([10; 32]),
+            EnrollmentSponsorKind::Voucher => {
+                EnrollmentSponsorIntent::for_voucher(CHAIN, &GENESIS, key_ref)?.payer
+            }
         };
         let raw = encode_for_treasury(&signer, &key, payer, kind, treasury)?;
         let signed = SignedEconomicEnrollmentV1::decode(&raw)?;
@@ -316,13 +326,23 @@ fn private_sponsor_and_voucher_require_matching_uca_payment() -> Result<()> {
         let verified = PaidEnrollment::verify(&runtime, signed, &first, binding)?;
         let intent = AssetSpendIntentV3 {
             authority: AssetSpendAuthorityV3::Controller,
-            chain_id: CHAIN, genesis: GENESIS, payer: payer.as_bytes().to_vec(),
-            authorization_epoch: 1, spend_key_ref: key_ref, nonce: 0,
-            recipient: treasury.as_bytes().to_vec(), asset: NATIVE_NOV_ASSET,
-            amount: UCA_FEE_ATOMS, max_fee: 1, not_before_height: HEIGHT,
-            expires_at_height: HEIGHT+1, authority_update: None, recipient_creation: None,
+            chain_id: CHAIN,
+            genesis: GENESIS,
+            payer: payer.as_bytes().to_vec(),
+            authorization_epoch: 1,
+            spend_key_ref: key_ref,
+            nonce: 0,
+            recipient: treasury.as_bytes().to_vec(),
+            asset: NATIVE_NOV_ASSET,
+            amount: UCA_FEE_ATOMS,
+            max_fee: 1,
+            not_before_height: HEIGHT,
+            expires_at_height: HEIGHT + 1,
+            authority_update: None,
+            recipient_creation: None,
         };
-        let review = |n, tx: &AssetSpendIntentV3| verified.check_private_sponsor(treasury, n, HEIGHT, tx);
+        let review =
+            |n, tx: &AssetSpendIntentV3| verified.check_private_sponsor(treasury, n, HEIGHT, tx);
         review(10_000, &intent)?;
         assert!(review(9_999, &intent).is_err());
         for i in 0..7 {
@@ -350,7 +370,12 @@ fn historical_uca_proof_preserves_signatures_without_live_admission() -> Result<
     let runtime = AoemExecFacade::open(Path::new(&path), AoemExecOpenOptions::default())?;
     let signer = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
     let key = signer.generate_keypair()?;
-    let raw = encode_signed(&signer, &key, AccountId::Bytes20([10; 20]), EnrollmentSponsorKind::Direct)?;
+    let raw = encode_signed(
+        &signer,
+        &key,
+        AccountId::Bytes20([10; 20]),
+        EnrollmentSponsorKind::Direct,
+    )?;
     let signed = SignedEconomicEnrollmentV1::decode(&raw)?;
     let first = runtime.verify_paid_first_enrollment(&signed, CHAIN, GENESIS, HEIGHT)?;
     let (_, binding) = signed.check_shape()?;

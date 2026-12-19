@@ -209,7 +209,13 @@ fn actual_application_initialization_requires_fresh_approvals_and_all_three_pins
     let old_approvals = approve(2)?;
     let old_domain = manifest.signing_domain()?;
     let notes = |domain| {
-        tests::private_notes(&keygen, manifest.genesis.chain_id, domain, &keys[1], &treasury)
+        tests::private_notes(
+            &keygen,
+            manifest.genesis.chain_id,
+            domain,
+            &keys[1],
+            &treasury,
+        )
     };
     let preview = |version, domain, approvals: &[UcaGenesisApprovalV2], pair| {
         tests::review_notes(&manifest, version, &runtime, domain, approvals, pair)

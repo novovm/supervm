@@ -197,8 +197,7 @@ pub(super) async fn publish_worker_routes(
     let pins = profile.pins();
     let lease_ms = lease_ms.min(DIRECTORY_LEASE_MS);
     let period = Duration::from_millis(lease_ms / 3);
-    let uses_uca =
-        crate::native_pipeline::service::config::is_economic_genesis_protocol(pins.2);
+    let uses_uca = crate::native_pipeline::service::config::is_economic_genesis_protocol(pins.2);
     let mut published: Option<(String, u64)> = None;
     let mut current = scope.service_address()?;
     loop {
@@ -313,7 +312,8 @@ async fn publish_to_seeds(
                             address,
                             publication: publication.clone(),
                         },
-                        None => Exchange::Publisher(LocalLocators { provider: None,
+                        None => Exchange::Publisher(LocalLocators {
+                            provider: None,
                             ordinary: publication.bytes.clone(),
                             read_service: None,
                         }),

@@ -36,7 +36,10 @@ pub(super) async fn watch_local_uca(
             let proof = tokio::time::timeout(
                 Duration::from_secs(8),
                 discovery::authorize_locator_device(
-                    authority.clone(), pins, address, device.clone(),
+                    authority.clone(),
+                    pins,
+                    address,
+                    device.clone(),
                 ),
             );
             tokio::select! {
@@ -64,7 +67,11 @@ impl LocalUcaAdmission {
                 .context("local relay finalized state is unavailable")?;
             let decision = *self.checked.borrow_and_update();
             if let Some((head, authorized)) = decision.filter(|(head, _)| *head == current) {
-                ensure!(authorized, "local relay UCA device is unauthorized at height {}", head.0);
+                ensure!(
+                    authorized,
+                    "local relay UCA device is unauthorized at height {}",
+                    head.0
+                );
                 tokio::select! {
                     biased;
                     changed = self.finality.changed() => changed?,
@@ -103,10 +110,17 @@ async fn relay_pauses_on_successor_and_closes_after_revocation() {
 
     heads.send_replace(Some(next));
     assert!(sample(operation.as_mut()).await.is_pending());
-    assert_eq!(polls.get(), 1, "previous head must not authorize a new relay poll");
+    assert_eq!(
+        polls.get(),
+        1,
+        "previous head must not authorize a new relay poll"
+    );
 
     verdicts.send_replace(Some((next, false)));
-    assert!(matches!(sample(operation.as_mut()).await, Poll::Ready(Err(_))));
+    assert!(matches!(
+        sample(operation.as_mut()).await,
+        Poll::Ready(Err(_))
+    ));
     assert_eq!(polls.get(), 1);
 }
 
@@ -221,9 +235,7 @@ pub(super) async fn incoming(
     )
     .await??;
     let admission = ingress.local_uca.take();
-    let run = forward_authenticated(
-        hop, identity, keys, pins, views, connected, ingress,
-    );
+    let run = forward_authenticated(hop, identity, keys, pins, views, connected, ingress);
     if let Some(admission) = admission {
         admission.serve(run).await
     } else {

@@ -96,9 +96,14 @@ impl RecoveryDirectory {
             .filter(|(_, key)| trusted_seed || key.as_slice() == remote);
         let first = targets.next();
         if !trusted_seed {
-            ensure!(first.is_some() && targets.next().is_none(), "ambiguous TLS peer lookup");
+            ensure!(
+                first.is_some() && targets.next().is_none(),
+                "ambiguous TLS peer lookup"
+            );
         }
-        let mut turns = self.tls_turns.lock()
+        let mut turns = self
+            .tls_turns
+            .lock()
             .map_err(|_| anyhow::anyhow!("TLS directory cursor poisoned"))?;
         if !turns.contains_key(remote) {
             turns.insert(remote.to_vec(), TlsTurn::default());
@@ -121,7 +126,9 @@ impl RecoveryDirectory {
         } else {
             first
         };
-        Ok(Some(Exchange::RecoveryReader(target.cloned().into_iter().collect())))
+        Ok(Some(Exchange::RecoveryReader(
+            target.cloned().into_iter().collect(),
+        )))
     }
 
     pub(super) async fn check_tls(
@@ -147,7 +154,9 @@ impl RecoveryDirectory {
     ) -> Option<(ProofPositionV2, SocketAddr)> {
         let policy = self.observers.as_ref()?;
         let (uca, expiry) = lease.provider.or_else(|| {
-            self.targets.iter().find(|(_, k)| k == key)
+            self.targets
+                .iter()
+                .find(|(_, k)| k == key)
                 .map(|(uca, _)| (*uca, lease.record.expires_at_ms))
         })?;
         let addr = lease.address?;
@@ -166,16 +175,26 @@ impl RecoveryDirectory {
     // must not require collecting both signed records again. Only re-read the
     // independent partner's local grant when no current pair is available.
     fn partner_to_recheck(
-        &self, fresh: &[u8], head: relay::CertifiedHead, wall: u64, now: Instant,
+        &self,
+        fresh: &[u8],
+        head: relay::CertifiedHead,
+        wall: u64,
+        now: Instant,
     ) -> Option<(Vec<u8>, ProofPositionV2, u64, u64)> {
         let leases = self.leases.lock().ok()?;
         let current = leases.get(fresh).filter(|l| l.head == head)?;
         let (owner, addr) = self.candidate(fresh, current, wall, now)?;
         let mut partner: Option<(&Vec<u8>, &CheckedLocator, ProofPositionV2)> = None;
         for (key, lease) in leases.iter() {
-            let Some((uca, other)) = self.candidate(key, lease, wall, now) else { continue };
-            if owner == uca || addr.ip() == other.ip() { continue }
-            if lease.head == head { return None }
+            let Some((uca, other)) = self.candidate(key, lease, wall, now) else {
+                continue;
+            };
+            if owner == uca || addr.ip() == other.ip() {
+                continue;
+            }
+            if lease.head == head {
+                return None;
+            }
             if lease.head.0 < head.0 && partner.is_none_or(|(_, l, _)| lease.head.0 > l.head.0) {
                 partner = Some((key, lease, uca));
             }
@@ -185,14 +204,26 @@ impl RecoveryDirectory {
     }
 
     fn refresh_partner(
-        &self, key: &[u8], uca: ProofPositionV2, sequence: u64, revision: u64,
-        head: relay::CertifiedHead, wall: u64,
+        &self,
+        key: &[u8],
+        uca: ProofPositionV2,
+        sequence: u64,
+        revision: u64,
+        head: relay::CertifiedHead,
+        wall: u64,
     ) {
-        let Ok(mut leases) = self.leases.lock() else { return };
-        let Some(lease) = leases.get_mut(key) else { return };
-        if lease.record.sequence == sequence && lease.revision == revision
+        let Ok(mut leases) = self.leases.lock() else {
+            return;
+        };
+        let Some(lease) = leases.get_mut(key) else {
+            return;
+        };
+        if lease.record.sequence == sequence
+            && lease.revision == revision
             && lease.head.0 < head.0
-            && self.candidate(key, lease, wall, Instant::now()).is_some_and(|(owner, _)| owner == uca)
+            && self
+                .candidate(key, lease, wall, Instant::now())
+                .is_some_and(|(owner, _)| owner == uca)
         {
             lease.head = head;
             self.observations_changed.store(true, Ordering::Release);
@@ -224,7 +255,9 @@ impl RecoveryDirectory {
         let mut candidates = leases
             .iter()
             .filter_map(|(key, l)| {
-                if l.head != head? { return None }
+                if l.head != head? {
+                    return None;
+                }
                 let (uca, addr) = self.candidate(key, l, wall, now)?;
                 Some((key, uca, addr))
             })
@@ -329,9 +362,7 @@ async fn check_records(
         }
         let position = if let Some((uca, _)) = found.provider {
             uca
-        } else if let Some((uca, _)) =
-            directory.targets.iter().find(|(_, k)| *k == key)
-        {
+        } else if let Some((uca, _)) = directory.targets.iter().find(|(_, k)| *k == key) {
             *uca
         } else {
             continue;
@@ -360,16 +391,25 @@ async fn check_records(
                 address,
             },
         );
-        if directory.observers.is_none() { continue }
+        if directory.observers.is_none() {
+            continue;
+        }
         let Ok(wall) = wall_ms() else { continue };
         let Some((peer, uca, sequence, revision)) =
             directory.partner_to_recheck(&key, head, wall, Instant::now())
-        else { continue };
+        else {
+            continue;
+        };
         let Ok(Ok(other)) = tokio::time::timeout(
             interval,
             locator_device_grant(reader.clone(), pins, uca, peer.clone()),
-        ).await else { continue };
-        if (other.height, other.state_root) == head && other.revision == revision
+        )
+        .await
+        else {
+            continue;
+        };
+        if (other.height, other.state_root) == head
+            && other.revision == revision
             && *finality.borrow() == Some(head)
         {
             if let Ok(wall) = wall_ms() {
@@ -429,7 +469,10 @@ impl<'a> RecoveryPoll<'a> {
         // A newly verified pair may have less lifetime left than the poll interval.
         // Reconcile local observers immediately without accelerating directory RPCs.
         let due = now >= self.next;
-        let changed = self.directory.observations_changed.swap(false, Ordering::AcqRel);
+        let changed = self
+            .directory
+            .observations_changed
+            .swap(false, Ordering::AcqRel);
         if !due && !changed {
             return;
         }
@@ -529,7 +572,8 @@ impl<'a> RecoveryPoll<'a> {
                                 return;
                             }
                         };
-                        check_records(&directory, &reader, &finality, &own, pins, interval, found).await;
+                        check_records(&directory, &reader, &finality, &own, pins, interval, found)
+                            .await;
                     }),
                 ));
             }
@@ -552,20 +596,29 @@ mod tests {
             ("301400".parse()?, vec![4]),
             ("301200".parse()?, vec![2]),
         ]);
-        directory.discover_observers("301100".parse()?, NativePublication {
-            bound: "0.0.0.0:47293".parse()?,
-            observations: Default::default(),
-        });
+        directory.discover_observers(
+            "301100".parse()?,
+            NativePublication {
+                bound: "0.0.0.0:47293".parse()?,
+                observations: Default::default(),
+            },
+        );
         assert!(directory.tls_exchange(&[7], false, true).is_err());
         for key in [4, 2] {
-            assert!(matches!(directory.tls_exchange(&[key], false, true)?,
-                Some(Exchange::ObservationReader)));
-            assert!(matches!(directory.clone().tls_exchange(&[key], false, true)?,
-                Some(Exchange::RecoveryReader(keys)) if keys.len() == 1 && keys[0].1 == vec![key]));
+            assert!(matches!(
+                directory.tls_exchange(&[key], false, true)?,
+                Some(Exchange::ObservationReader)
+            ));
+            assert!(
+                matches!(directory.clone().tls_exchange(&[key], false, true)?,
+                Some(Exchange::RecoveryReader(keys)) if keys.len() == 1 && keys[0].1 == vec![key])
+            );
         }
         for expected in [4, 2, 4] {
-            assert!(matches!(directory.tls_exchange(&[8], true, true)?,
-                Some(Exchange::ObservationReader)));
+            assert!(matches!(
+                directory.tls_exchange(&[8], true, true)?,
+                Some(Exchange::ObservationReader)
+            ));
             assert!(directory.tls_exchange(&[8], true, true)?.is_none());
             assert!(matches!(directory.clone().tls_exchange(&[8], true, true)?,
                 Some(Exchange::RecoveryReader(keys)) if keys.len() == 1 && keys[0].1 == vec![expected]));
@@ -664,8 +717,9 @@ mod tests {
         directory.refresh_partner(&[2], uca, 11, 1, next, 10);
         let choose = || directory.select(Some(next), 10, now, None, Duration::ZERO);
         assert!(choose().is_none());
-        let (key, owner, sequence, revision) =
-            directory.partner_to_recheck(&[2], next, 10, now).expect("independent partner");
+        let (key, owner, sequence, revision) = directory
+            .partner_to_recheck(&[2], next, 10, now)
+            .expect("independent partner");
         assert_eq!(key, vec![4]);
         directory.refresh_partner(&key, uca, sequence, revision, next, 10);
         directory.refresh_partner(&key, owner, sequence, revision + 1, next, 10);
@@ -675,7 +729,9 @@ mod tests {
         directory.refresh_partner(&key, owner, sequence, revision, next, 10);
         assert_eq!(choose().unwrap().keys, [vec![2], vec![4]]);
         assert!(directory.partner_to_recheck(&[2], next, 10, now).is_none());
-        assert!(directory.select(Some(next), 50, now, None, Duration::ZERO).is_none());
+        assert!(directory
+            .select(Some(next), 50, now, None, Duration::ZERO)
+            .is_none());
         Ok(())
     }
 

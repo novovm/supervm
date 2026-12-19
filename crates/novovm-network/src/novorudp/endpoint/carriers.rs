@@ -224,7 +224,10 @@ impl NativeEndpoint {
         // Retire only that unconfirmed transcript, never the live carrier,
         // replay cache, high-water mark or an unrelated configured handshake.
         if let Some(peer) = self.peers.get_mut(&index) {
-            if peer.reconnect.as_ref().and_then(|p| p.recovery_locator)
+            if peer
+                .reconnect
+                .as_ref()
+                .and_then(|p| p.recovery_locator)
                 .is_some_and(|pending| Some(pending) != desired)
             {
                 peer.reconnect = None;
@@ -240,17 +243,25 @@ impl NativeEndpoint {
         let route = if self.requires_recovery_locator(index) {
             let Some(lease) = desired else { return Ok(()) };
             let candidate = NativeRoute::Udp(lease.address);
-            if self.sources.get(&candidate).is_some_and(|owner| *owner != index)
-                || self.recovery_attempt_owner(candidate).is_some_and(|owner| owner != index)
+            if self
+                .sources
+                .get(&candidate)
+                .is_some_and(|owner| *owner != index)
+                || self
+                    .recovery_attempt_owner(candidate)
+                    .is_some_and(|owner| owner != index)
                 || (prior != desired && self.reconnect_source_in_use(candidate))
             {
                 return Ok(());
             }
             candidate
         } else {
-            self.sources.iter().find_map(|(route, peer)| {
-                (*peer == index && matches!(route, NativeRoute::Udp(_))).then_some(*route)
-            }).context("configured UDP route missing")?
+            self.sources
+                .iter()
+                .find_map(|(route, peer)| {
+                    (*peer == index && matches!(route, NativeRoute::Udp(_))).then_some(*route)
+                })
+                .context("configured UDP route missing")?
         };
         let peer = self.peers.get_mut(&index).context("unknown native peer")?;
         // An existing bounded attempt retains its original deadline. Repeated
@@ -319,18 +330,27 @@ impl NativeEndpoint {
         for (index, fresh) in fresh_sessions {
             let route = if self.requires_recovery_locator(index) {
                 let attempted = self.recovery_attempts.remove(&index);
-                let Some(lease) = attempted.filter(|lease| {
-                    self.current_recovery_locator(index, wall_ms) == Some(*lease)
-                }) else { continue };
+                let Some(lease) = attempted
+                    .filter(|lease| self.current_recovery_locator(index, wall_ms) == Some(*lease))
+                else {
+                    continue;
+                };
                 let route = NativeRoute::Udp(lease.address);
-                if self.sources.get(&route).is_some_and(|owner| *owner != index) {
+                if self
+                    .sources
+                    .get(&route)
+                    .is_some_and(|owner| *owner != index)
+                {
                     continue;
                 }
                 route
             } else {
-                self.sources.iter().find_map(|(route, bound)| {
-                    (*bound == index && matches!(route, NativeRoute::Udp(_))).then_some(*route)
-                }).context("authenticated UDP recovery lost configured route")?
+                self.sources
+                    .iter()
+                    .find_map(|(route, bound)| {
+                        (*bound == index && matches!(route, NativeRoute::Udp(_))).then_some(*route)
+                    })
+                    .context("authenticated UDP recovery lost configured route")?
             };
             let previous = self.session_id(index).context("active carrier missing")?;
             let current = fresh.session_id();

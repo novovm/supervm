@@ -24,7 +24,8 @@ mod uca_authority;
 pub(crate) mod uca_network_admission;
 mod uca_registration_evidence;
 pub use follow::{
-    follow_and_serve_installed_state, follow_installed_execution, follow_installed_registration, follow_installed_state,
+    follow_and_serve_installed_state, follow_installed_execution, follow_installed_registration,
+    follow_installed_state,
 };
 pub use nov_recipient::{
     replay_discovered_private_payment_body, replay_installed_private_payment_body,
@@ -35,8 +36,10 @@ use state::{StateCache, StateProgress};
 pub use uca_authority::{
     prepare_uca_authority_transfer, prove_installed_uca_authority, uca_number_proof,
     verify_installed_uca_authority, verify_transferred_uca_authority, verify_uca_authority_object,
-    InstalledUcaAuthority, UcaAuthorityReviewV1, VerifiedEnrollmentVoucher, VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics, NativeNodeEnrollment, NativeNodeEnrollmentCustody, NativeNodeEnrollmentMode, ResolvedReceivingV2, ResolvedUcaAddressV2, VerifiedPaidReceiving,
-    MAX_UCA_AUTHORITY_PROOF_BYTES,
+    InstalledUcaAuthority, NativeNodeEnrollment, NativeNodeEnrollmentCustody,
+    NativeNodeEnrollmentMode, ResolvedReceivingV2, ResolvedUcaAddressV2, UcaAuthorityReviewV1,
+    VerifiedEnrollmentVoucher, VerifiedFirstEnrollment, VerifiedFounderReceiving,
+    VerifiedNativeEconomics, VerifiedPaidReceiving, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use uca_registration_evidence::verify_installed_registration_evidence;
 
@@ -303,7 +306,9 @@ async fn sync_installed_in(
                 .iter()
                 .find(|validator| {
                     fingerprint(&validator.transport_public_key) == source
-                        && profile.lookup_transport_keys.contains(&validator.transport_public_key)
+                        && profile
+                            .lookup_transport_keys
+                            .contains(&validator.transport_public_key)
                 })
                 .map(|validator| validator.transport_public_key.clone())
                 .context("state source is not a pinned original validator")

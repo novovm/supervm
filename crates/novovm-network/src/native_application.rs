@@ -334,7 +334,10 @@ impl NativeApplicationDispatcherV1 {
             }
             let mut bits = binding.peer.take_changes();
             if bits == 0
-                && binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
+                && binding
+                    .peer
+                    .pulse
+                    .load(std::sync::atomic::Ordering::Acquire)
                 && now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL
                 && link.peer_last_authenticated(index).is_some_and(|last| {
                     let idle = now.saturating_duration_since(last);

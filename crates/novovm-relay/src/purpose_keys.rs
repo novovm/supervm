@@ -320,7 +320,9 @@ pub fn create_founder_recovery(path: &Path, words: &[u8]) -> Result<()> {
         (1..=MAX_FOUNDER_RECOVERY_BYTES).contains(&words.len()),
         "invalid founder recovery length"
     );
-    let mut envelope = Zeroizing::new(Vec::with_capacity(FOUNDER_RECOVERY_MAGIC.len() + words.len()));
+    let mut envelope = Zeroizing::new(Vec::with_capacity(
+        FOUNDER_RECOVERY_MAGIC.len() + words.len(),
+    ));
     envelope.extend_from_slice(FOUNDER_RECOVERY_MAGIC);
     envelope.extend_from_slice(words);
     create_protected(path, &envelope)?;

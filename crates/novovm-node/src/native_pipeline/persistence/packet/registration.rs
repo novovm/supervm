@@ -79,7 +79,10 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
                 business::supports_first_enrollment(context),
                 "first enrollment rules are not active"
             );
-            ensure!((paid || founder) == is_economic_enrollment(&raw), "incorrect enrollment wire for certified rules");
+            ensure!(
+                (paid || founder) == is_economic_enrollment(&raw),
+                "incorrect enrollment wire for certified rules"
+            );
             let (signed, payment) = if paid || founder {
                 let packet = reward_packet::is_packet(&raw)
                     .then(|| reward_packet::decode(&raw))
@@ -123,35 +126,55 @@ fn validate_origin_receipts(plan: &BatchPlan, receipts: &[Vec<u8>]) -> Result<()
                 "receipt does not bind the exact first enrollment command and its scope"
             );
             expected.extend(business::origin_batch::first_enrollment_declarations(
-                &signed.intent, &signed.device_public_key, origin, paid || founder, founder,
+                &signed.intent,
+                &signed.device_public_key,
+                origin,
+                paid || founder,
+                founder,
                 business::supports_phone_recovery(context),
             )?);
             if founder {
                 let (signed, binding) = payment.as_ref().context("missing founder enrollment")?;
                 expected.extend(business::origin_batch::founder_declarations(
-                    context, binding, signed.treasury_account, Sha256::digest(&transcript).into(),
+                    context,
+                    binding,
+                    signed.treasury_account,
+                    Sha256::digest(&transcript).into(),
                 )?);
             }
             if let Some((payment, binding)) = payment.filter(|_| paid) {
                 if reward_packet::is_packet(&raw) {
-                    #[cfg(all(test, feature="genesis-pair-qualification"))]
+                    #[cfg(all(test, feature = "genesis-pair-qualification"))]
                     {
-                        let packet=reward_packet::decode(&raw)?;
+                        let packet = reward_packet::decode(&raw)?;
                         expected.extend(business::paid_enrollment::reward_access(&packet)?);
-                        expected.extend(business::paid_enrollment::reward_writes(&packet,&binding,Sha256::digest(&transcript).into())?);
-                        expected.push(crate::native_pipeline::state::frontier::DeclaredAccess{
-                            key:novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY.to_vec(),may_put:false,may_delete:false,
+                        expected.extend(business::paid_enrollment::reward_writes(
+                            &packet,
+                            &binding,
+                            Sha256::digest(&transcript).into(),
+                        )?);
+                        expected.push(crate::native_pipeline::state::frontier::DeclaredAccess {
+                            key:
+                                novovm_protocol::native_economics::NativeEconomicStateV1::STATE_KEY
+                                    .to_vec(),
+                            may_put: false,
+                            may_delete: false,
                         });
                     }
-                    #[cfg(not(all(test, feature="genesis-pair-qualification")))]
+                    #[cfg(not(all(test, feature = "genesis-pair-qualification")))]
                     anyhow::bail!("inactive reward archive suite");
                 } else {
-                    expected.extend(business::paid_enrollment::declarations(context, &payment, &binding, origin)?);
+                    expected.extend(business::paid_enrollment::declarations(
+                        context, &payment, &binding, origin,
+                    )?);
                 }
             }
             continue;
         }
-        ensure!(!founder && !paid, "economic archive requires its signed enrollment wire");
+        ensure!(
+            !founder && !paid,
+            "economic archive requires its signed enrollment wire"
+        );
         let (signed, command) = SignedUcaRegistrationV1::decode_command(&raw)?;
         let origin = match command {
             RegistrationCommand::Register => {

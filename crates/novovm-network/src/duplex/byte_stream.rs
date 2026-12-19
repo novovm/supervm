@@ -45,8 +45,8 @@ pub const RELAY_BYTE_STREAM_MAX_OWNERS_V1: usize = 4;
 pub const RELAY_BYTE_STREAM_CHUNK_BYTES_V1: usize = 16 * 1024;
 pub const RELAY_BYTE_STREAM_QUEUE_BYTES_V1: usize = 64 * 1024;
 mod window;
-use window::{SendWindow, STREAM_DEPTH};
 pub use window::RelayForwardMetricsV1;
+use window::{SendWindow, STREAM_DEPTH};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_LIFETIME: Duration = Duration::from_secs(120);
@@ -495,7 +495,13 @@ impl RelayByteStreamV1 {
         })?;
         shared.check()?;
         connecting.armed = false;
-        Ok((Self { shared, tls_flush: false }, selected))
+        Ok((
+            Self {
+                shared,
+                tls_flush: false,
+            },
+            selected,
+        ))
     }
     pub fn completion(&self) -> RelayByteStreamCompletionV1 {
         RelayByteStreamCompletionV1 {
@@ -605,7 +611,9 @@ impl AsyncWrite for RelayByteStreamV1 {
                     // crosses a chunk boundary. Never wait for extra data.
                     let mut rest = &input[..count];
                     if let Some(tail) = state.outbound.back_mut() {
-                        let take = rest.len().min(RELAY_BYTE_STREAM_CHUNK_BYTES_V1 - tail.len());
+                        let take = rest
+                            .len()
+                            .min(RELAY_BYTE_STREAM_CHUNK_BYTES_V1 - tail.len());
                         tail.extend_from_slice(&rest[..take]);
                         rest = &rest[take..];
                     }
@@ -641,7 +649,9 @@ impl AsyncWrite for RelayByteStreamV1 {
         let result = {
             let mut state = self.shared.state();
             state.write_waker = Some(cx.waker().clone());
-            if state.confirmed == state.written || (self.tls_flush && state.flushed == state.written) {
+            if state.confirmed == state.written
+                || (self.tls_flush && state.flushed == state.written)
+            {
                 Poll::Ready(Ok(()))
             } else {
                 Poll::Pending
@@ -958,13 +968,12 @@ fn run_worker(
                 true
             }
             PipelineProgress::Forward { ticket, outcome } => {
-                let (_, matched, accepted) =
-                    flights
-                        .iter_mut()
-                        .find(|item| item.0 == ticket)
-                        .ok_or(Failure::protocol(
-                            "relay byte-stream unexpected forward result",
-                        ))?;
+                let (_, matched, accepted) = flights
+                    .iter_mut()
+                    .find(|item| item.0 == ticket)
+                    .ok_or(Failure::protocol(
+                        "relay byte-stream unexpected forward result",
+                    ))?;
                 if *accepted {
                     return Err(Failure::protocol("relay byte-stream forward rejected"));
                 }
@@ -1014,12 +1023,14 @@ fn run_worker(
         };
         shared.check_worker()?;
         if progressed && !flights.is_empty() {
-            let through = flights.iter()
+            let through = flights
+                .iter()
                 .take_while(|(ticket, _, accepted)| *accepted || relay.forward_flushed(*ticket))
                 .filter_map(|(_, flight, _)| match flight {
                     Flight::Data { end, .. } => Some(*end),
                     _ => None,
-                }).last();
+                })
+                .last();
             if let Some(end) = through {
                 let mut state = shared.state();
                 if end > state.flushed {

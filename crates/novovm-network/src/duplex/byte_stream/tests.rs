@@ -724,12 +724,21 @@ async fn outbound_peers_can_reconnect_through_an_independent_tls_relay() {
     let (a_key, b_key) = (a.public_key().to_vec(), b.public_key().to_vec());
     let ((mut left, left_relay), (mut right, right_relay)) = tokio::try_join!(
         RelayByteStreamV1::connect_authorized(
-            a, candidates.clone(), b_key, true, control(deadline, revoked.clone()),
+            a,
+            candidates.clone(),
+            b_key,
+            true,
+            control(deadline, revoked.clone()),
         ),
         RelayByteStreamV1::connect_authorized(
-            b, candidates, a_key, false, control(deadline, revoked),
+            b,
+            candidates,
+            a_key,
+            false,
+            control(deadline, revoked),
         ),
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(left_relay, secondary.config.expected_relay_peer_id);
     assert_eq!(right_relay, left_relay);
     let _workers = Workers(vec![left.completion(), right.completion()]);
@@ -753,12 +762,19 @@ async fn authenticated_relay_pin_mismatch_does_not_try_an_alternate() {
     let failure = RelayByteStreamV1::connect_authorized(
         TransportIdentity::from_bytes(&[31; 32]),
         vec![wrong_pin, secondary.config.clone()],
-        TransportIdentity::from_bytes(&[32; 32]).public_key().to_vec(),
+        TransportIdentity::from_bytes(&[32; 32])
+            .public_key()
+            .to_vec(),
         true,
-        control(Instant::now() + Duration::from_secs(4), Arc::new(AtomicBool::new(false))),
+        control(
+            Instant::now() + Duration::from_secs(4),
+            Arc::new(AtomicBool::new(false)),
+        ),
     )
     .await;
-    assert!(matches!(failure, Err(error) if error.to_string() == "relay byte-stream connection failed"));
+    assert!(
+        matches!(failure, Err(error) if error.to_string() == "relay byte-stream connection failed")
+    );
     let report = secondary.wait_report(|_| true).await;
     assert_eq!(report.relay_runtime.registered_session_total, 0);
 }
@@ -916,25 +932,26 @@ async fn actual_tls_finish_drops_io_then_both_workers_drain_done_before_success(
         let left_key = left_identity.public_key().to_vec();
         let right_key = right_identity.public_key().to_vec();
         let revoked = Arc::new(AtomicBool::new(false));
-        let ((mut a, left_relay, left_completion), (mut b, right_relay, right_completion)) = tokio::try_join!(
-            left_tls.open_native_relay(
-                left_identity,
-                candidates.clone(),
-                right_key,
-                right_tls.endpoint_key(),
-                true,
-                control(deadline, revoked.clone()),
-            ),
-            right_tls.open_native_relay(
-                right_identity,
-                candidates.clone(),
-                left_key,
-                left_tls.endpoint_key(),
-                false,
-                control(deadline, revoked),
-            ),
-        )
-        .unwrap();
+        let ((mut a, left_relay, left_completion), (mut b, right_relay, right_completion)) =
+            tokio::try_join!(
+                left_tls.open_native_relay(
+                    left_identity,
+                    candidates.clone(),
+                    right_key,
+                    right_tls.endpoint_key(),
+                    true,
+                    control(deadline, revoked.clone()),
+                ),
+                right_tls.open_native_relay(
+                    right_identity,
+                    candidates.clone(),
+                    left_key,
+                    left_tls.endpoint_key(),
+                    false,
+                    control(deadline, revoked),
+                ),
+            )
+            .unwrap();
         assert_eq!(left_relay, fixture.config.expected_relay_peer_id);
         assert_eq!(right_relay, left_relay);
         let workers = Workers(vec![left_completion, right_completion]);

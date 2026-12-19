@@ -171,7 +171,10 @@ impl RouteDriverV1 {
     ) -> Result<(Self, NativeApplicationRouteV1)> {
         config.validate()?;
         let Some(authority) = &config.uca_authority else {
-            return Ok(Self::new(Worker::start(config).await?, config.network_peers.clone()));
+            return Ok(Self::new(
+                Worker::start(config).await?,
+                config.network_peers.clone(),
+            ));
         };
         // Worker::start checks the entry digest before its first await.
         // Both child handles kill on drop if the other initialization fails.
@@ -187,7 +190,10 @@ impl RouteDriverV1 {
     pub fn observation_authority(&self) -> Option<ObservationAuthority> {
         self.login.as_ref()?.locator()
     }
-    pub fn observe_udp_login(&mut self, observe: impl FnMut(&str, std::net::SocketAddr) + Send + 'static) {
+    pub fn observe_udp_login(
+        &mut self,
+        observe: impl FnMut(&str, std::net::SocketAddr) + Send + 'static,
+    ) {
         self.observe_login = Some(Box::new(observe));
     }
     /// Set once by the owner of this listener, never by the worker.
@@ -226,20 +232,22 @@ impl RouteDriverV1 {
             let operation = work.request.operation;
             let mut input = work.request.input;
             let pulse = operation == "capabilities"
-                && input.as_object_mut().and_then(|v| v.remove("nativeIdlePulse")) == Some(1.into());
+                && input
+                    .as_object_mut()
+                    .and_then(|v| v.remove("nativeIdlePulse"))
+                    == Some(1.into());
             timing("start", &operation, "-");
             let mut stage = "authorization";
             let result = async {
                 if let Some(gate) = &mut self.login {
-                    if let Some(mut response) = gate
-                        .request(&work.peer, &operation, &input)
-                        .await?
+                    if let Some(mut response) = gate.request(&work.peer, &operation, &input).await?
                     {
                         ensure!(work.peer.is_current(), "login session retired");
                         if operation == "login_complete" && response["status"] == "authenticated" {
-                            if let (Some(observe), Some(addr)) =
-                                (&mut self.observe_login, work.peer.authenticated_udp_source())
-                            {
+                            if let (Some(observe), Some(addr)) = (
+                                &mut self.observe_login,
+                                work.peer.authenticated_udp_source(),
+                            ) {
                                 observe(work.peer.id(), addr);
                             }
                             if let Some(port) = self.listener_address.get() {
@@ -254,8 +262,7 @@ impl RouteDriverV1 {
                         "UCA login not configured on A"
                     );
                 }
-                let subscribe =
-                    operation == "capabilities" && input["subscribeChanges"] == 1;
+                let subscribe = operation == "capabilities" && input["subscribeChanges"] == 1;
                 stage = "worker";
                 let mut value = self
                     .worker
@@ -283,7 +290,9 @@ impl RouteDriverV1 {
                             work.peer.enable_idle_pulse();
                             value["nativeIdlePulse"] = 1.into();
                             value["nativeIdlePulseMs"] =
-                                (novovm_network::native_application::PULSE_INTERVAL.as_millis() as u64).into();
+                                (novovm_network::native_application::PULSE_INTERVAL.as_millis()
+                                    as u64)
+                                    .into();
                         }
                     }
                     value["remoteRouteReady"] = true.into();

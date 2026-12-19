@@ -76,25 +76,45 @@ fn phone_replacement_binds_both_scopes_and_all_four_revisions() {
     let replacement = old.clone().into_phone_replacement(next, 9, 5, 0).unwrap();
     let mut wire = signed();
     wire.intent = replacement.clone();
-    assert_eq!(SignedApplicationGrantV1::decode(&wire.encode().unwrap()).unwrap(), wire);
+    assert_eq!(
+        SignedApplicationGrantV1::decode(&wire.encode().unwrap()).unwrap(),
+        wire
+    );
 
-    let effects = replacement.state_effects().map(Cow::into_owned).collect::<Vec<_>>();
+    let effects = replacement
+        .state_effects()
+        .map(Cow::into_owned)
+        .collect::<Vec<_>>();
     assert_eq!(effects.len(), 4);
     for (effect, (selector, revision, revoke)) in effects.into_iter().zip([
-        (network(&old_key), 3, true), (network(&new_key), 9, false),
-        (chat(&old_key), 5, true), (chat(&new_key), 0, false),
+        (network(&old_key), 3, true),
+        (network(&new_key), 9, false),
+        (chat(&old_key), 5, true),
+        (chat(&new_key), 0, false),
     ]) {
         assert_eq!(effect.selector, selector);
         assert_eq!(effect.expected_revision, revision);
-        assert_eq!(matches!(effect.action, ApplicationGrantActionV1::Revoke), revoke);
+        assert_eq!(
+            matches!(effect.action, ApplicationGrantActionV1::Revoke),
+            revoke
+        );
         assert_eq!(effect.issuer_key_ref, old.issuer_key_ref);
         assert_eq!(effect.valid_until_height, old.valid_until_height);
     }
     let revised = old.clone().into_phone_replacement(next, 9, 6, 0).unwrap();
-    assert_ne!(replacement.command_id().unwrap(), revised.command_id().unwrap());
+    assert_ne!(
+        replacement.command_id().unwrap(),
+        revised.command_id().unwrap()
+    );
     assert!(old.clone().into_phone_replacement(next, 9, 0, 0).is_err());
-    assert!(old.clone().into_phone_replacement(next, 9, 5, u64::MAX).is_err());
-    assert!(old.clone().into_phone_replacement(old.selector.device, 0, 5, 0).is_err());
+    assert!(old
+        .clone()
+        .into_phone_replacement(next, 9, 5, u64::MAX)
+        .is_err());
+    assert!(old
+        .clone()
+        .into_phone_replacement(old.selector.device, 0, 5, 0)
+        .is_err());
     old.selector = chat(&old_key);
     assert!(old.into_phone_replacement(next, 9, 5, 0).is_err());
 }

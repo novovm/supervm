@@ -90,9 +90,14 @@ pub(super) fn validate_receipts(
                 );
             }
             ApplicationGrantActionV1::ReplaceDevice {
-                not_before_height, expires_at_height, ..
-            } | ApplicationGrantActionV1::ReplacePhoneDevice {
-                not_before_height, expires_at_height, ..
+                not_before_height,
+                expires_at_height,
+                ..
+            }
+            | ApplicationGrantActionV1::ReplacePhoneDevice {
+                not_before_height,
+                expires_at_height,
+                ..
             } => {
                 use crate::native_pipeline::business::uca_registration;
                 let supported = if intent.action.is_phone_replacement() {
@@ -101,7 +106,9 @@ pub(super) fn validate_receipts(
                     uca_registration::supports_device_replacement(context)
                 };
                 ensure!(
-                    supported && receipt.revoked && receipt.previous_revision > 0
+                    supported
+                        && receipt.revoked
+                        && receipt.previous_revision > 0
                         && not_before_height <= context.height
                         && application_grant_allows_height(expires_at_height, context.height),
                     "application replacement receipt mismatch"

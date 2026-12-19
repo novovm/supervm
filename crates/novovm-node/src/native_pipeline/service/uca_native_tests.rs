@@ -592,7 +592,11 @@ enum FixtureFlow {
 #[ignore = "requires real H2 finality and pinned AOEM runtimes"]
 fn actual_private_reward_spend_review() -> Result<()> {
     run_native_uca_service_fixture_with_versioned(
-        false, None, Some(proportional_fixture_policy()), false, false,
+        false,
+        None,
+        Some(proportional_fixture_policy()),
+        false,
+        false,
         FixtureFlow::RewardSpendReview,
     )
 }
@@ -602,7 +606,12 @@ fn actual_private_reward_spend_review() -> Result<()> {
 #[ignore = "requires pinned AOEM pair and recovery runtimes and four loopback validators"]
 fn actual_private_reward_finality_reopen_and_replay() -> Result<()> {
     run_native_uca_service_fixture_with_versioned(
-        false, None, None, false, false, FixtureFlow::RewardFinality,
+        false,
+        None,
+        None,
+        false,
+        false,
+        FixtureFlow::RewardFinality,
     )
 }
 
@@ -625,7 +634,12 @@ fn actual_economic_founder_first_block_and_receiving_proof() -> Result<()> {
 #[ignore = "requires qualified AOEM and four loopback native validators"]
 fn actual_economic_phone_replacement_finalizes_both_scopes() -> Result<()> {
     run_native_uca_service_fixture_with_versioned(
-        false, None, None, false, false, FixtureFlow::PhoneReplacement,
+        false,
+        None,
+        None,
+        false,
+        false,
+        FixtureFlow::PhoneReplacement,
     )
 }
 
@@ -634,7 +648,12 @@ fn actual_economic_phone_replacement_finalizes_both_scopes() -> Result<()> {
 #[ignore = "requires qualified AOEM and four loopback native validators"]
 fn actual_economic_phone_recovery_tracks_successive_finalized_replacements() -> Result<()> {
     run_native_uca_service_fixture_with_versioned(
-        false, None, None, false, false, FixtureFlow::PhoneRecovery,
+        false,
+        None,
+        None,
+        false,
+        false,
+        FixtureFlow::PhoneRecovery,
     )
 }
 
@@ -674,7 +693,12 @@ fn run_native_uca_service_fixture_with_versioned(
     let application_mode = flow == FixtureFlow::ApplicationV3;
     #[cfg(feature = "iroh-transport")]
     let founder_enrollment = matches!(
-        flow, FixtureFlow::RewardSpendReview | FixtureFlow::RewardFinality | FixtureFlow::FounderEnrollment | FixtureFlow::PhoneReplacement | FixtureFlow::PhoneRecovery
+        flow,
+        FixtureFlow::RewardSpendReview
+            | FixtureFlow::RewardFinality
+            | FixtureFlow::FounderEnrollment
+            | FixtureFlow::PhoneReplacement
+            | FixtureFlow::PhoneRecovery
     );
     #[cfg(not(feature = "iroh-transport"))]
     let founder_enrollment = false;
@@ -683,7 +707,13 @@ fn run_native_uca_service_fixture_with_versioned(
     #[cfg(not(feature = "iroh-transport"))]
     let phone_replacement = false;
     #[cfg(feature = "iroh-transport")]
-    let phone_recovery = matches!(flow, FixtureFlow::PhoneRecovery | FixtureFlow::FounderEnrollment | FixtureFlow::RewardFinality | FixtureFlow::RewardSpendReview);
+    let phone_recovery = matches!(
+        flow,
+        FixtureFlow::PhoneRecovery
+            | FixtureFlow::FounderEnrollment
+            | FixtureFlow::RewardFinality
+            | FixtureFlow::RewardSpendReview
+    );
     #[cfg(not(feature = "iroh-transport"))]
     let phone_recovery = false;
     let library = PathBuf::from(
@@ -853,13 +883,22 @@ fn run_native_uca_service_fixture_with_versioned(
         .map(|(p, s)| (p.as_slice(), s.as_slice()))
         .collect::<Vec<_>>();
     #[cfg(feature = "iroh-transport")]
-    let operator_material = founder_operator.as_ref().map(|operator| {
-        operator.approve_and_sign(
-            &directory, &runtime, &manifest, &keys, &node_keys[0].transport_path,
-        )
-    }).transpose()?;
+    let operator_material = founder_operator
+        .as_ref()
+        .map(|operator| {
+            operator.approve_and_sign(
+                &directory,
+                &runtime,
+                &manifest,
+                &keys,
+                &node_keys[0].transport_path,
+            )
+        })
+        .transpose()?;
     #[cfg(feature = "iroh-transport")]
-    let operator_approvals = operator_material.as_ref().map(|(approvals, _)| approvals.clone());
+    let operator_approvals = operator_material
+        .as_ref()
+        .map(|(approvals, _)| approvals.clone());
     #[cfg(not(feature = "iroh-transport"))]
     let operator_approvals: Option<Vec<_>> = None;
     let approvals = if let Some(approvals) = operator_approvals {
@@ -891,11 +930,16 @@ fn run_native_uca_service_fixture_with_versioned(
         use config::uca_genesis::tests::{private_notes_with_views, review_notes};
         let signer = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
         let management = novovm_exec::pq_signature::MldsaKeyPair {
-            public_key: keys[0].0.clone(), expanded_secret_key: keys[0].1.clone(),
+            public_key: keys[0].0.clone(),
+            expanded_secret_key: keys[0].1.clone(),
         };
         let treasury_key = signer.generate_keypair()?;
         let (notes, views) = private_notes_with_views(
-            &signer, manifest.genesis.chain_id, domain, &management, &treasury_key,
+            &signer,
+            manifest.genesis.chain_id,
+            domain,
+            &management,
+            &treasury_key,
         )?;
         let (_, first) = review_notes(&manifest, version, &runtime, domain, &approvals, &notes)?;
         let material = config::uca_startup_tests::private_material_for_notes(
@@ -984,24 +1028,31 @@ fn run_native_uca_service_fixture_with_versioned(
         let expected = "V14 requires NOVONET identity or bootstrap configuration";
         let original_database = missing.database.clone();
         let error = ResidentNode::start(missing.clone(), StartMode::CreateNew)
-            .err().context("unguarded V14 resident startup")?;
+            .err()
+            .context("unguarded V14 resident startup")?;
         ensure!(format!("{error:#}").contains(expected), "{error:#}");
-        let transport = UdpTransport::bind_for_chain(
-            NodeId(0), "127.0.0.1:0", missing.genesis.chain_id,
-        )?;
+        let transport =
+            UdpTransport::bind_for_chain(NodeId(0), "127.0.0.1:0", missing.genesis.chain_id)?;
         let error = ResidentNode::start_on_transport(missing, StartMode::CreateNew, transport)
-            .err().context("unguarded V14 supplied-transport startup")?;
+            .err()
+            .context("unguarded V14 supplied-transport startup")?;
         ensure!(format!("{error:#}").contains(expected), "{error:#}");
-        ensure!(!original_database.exists(), "missing V14 config opened the database");
+        ensure!(
+            !original_database.exists(),
+            "missing V14 config opened the database"
+        );
 
         for (index, cfg) in configs.iter_mut().enumerate() {
             let bootstrap = directory.join(format!("node-{index}-novonet.json"));
-            std::fs::write(&bootstrap, serde_json::to_vec(&serde_json::json!({
-                "relays": [], "nameserver": "127.0.0.1", "bind_address": "127.0.0.1:0",
-                "public_record_file": directory.join(format!("node-{index}-discovery.json")),
-                "peer_records": [], "discovery": true, "uca_bootstrap_only": true,
-                "fallback_after_ms": 1000, "retry_ms": 500, "udp_recovery_ms": 2000
-            }))?)?;
+            std::fs::write(
+                &bootstrap,
+                serde_json::to_vec(&serde_json::json!({
+                    "relays": [], "nameserver": "127.0.0.1", "bind_address": "127.0.0.1:0",
+                    "public_record_file": directory.join(format!("node-{index}-discovery.json")),
+                    "peer_records": [], "discovery": true, "uca_bootstrap_only": true,
+                    "fallback_after_ms": 1000, "retry_ms": 500, "udp_recovery_ms": 2000
+                }))?,
+            )?;
             cfg.novonet_config_file = Some(bootstrap);
         }
     }
@@ -1034,8 +1085,14 @@ fn run_native_uca_service_fixture_with_versioned(
     #[cfg(feature = "iroh-transport")]
     if founder_enrollment {
         return application::run_founder(
-            &runtime, &configs, &keys, nodes, clients, client_identity,
-            operator_material.map(|(_, signed)| signed), founder_notes,
+            &runtime,
+            &configs,
+            &keys,
+            nodes,
+            clients,
+            client_identity,
+            operator_material.map(|(_, signed)| signed),
+            founder_notes,
             flow,
         );
     }

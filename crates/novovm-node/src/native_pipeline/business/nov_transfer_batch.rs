@@ -183,7 +183,10 @@ impl NovTransferBody {
             + record_pages::declarations(POLICY_PREFIX, POLICY_BYTES, false)?.len()
             + record_pages::declarations(FEE_PREFIX, FEE_BYTES, true)?.len();
         ensure!(count <= 4096, "NOV effect key budget exceeds tree bound");
-        ensure!(count <= budget.access_keys, "batch access budget exceeded or empty");
+        ensure!(
+            count <= budget.access_keys,
+            "batch access budget exceeded or empty"
+        );
         Ok(Self {
             batch: BodyInput::Retired,
             policy,

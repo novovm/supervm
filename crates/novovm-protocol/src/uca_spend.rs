@@ -318,7 +318,11 @@ impl AssetSpendIntentV3 {
     /// Rotation or recovery therefore cannot create a fresh nonce bucket.
     pub fn nonce_identity(&self) -> Result<[u8; 32]> {
         self.validate()?;
-        Ok(asset_spend_nonce_identity(self.chain_id, &self.genesis, &self.payer))
+        Ok(asset_spend_nonce_identity(
+            self.chain_id,
+            &self.genesis,
+            &self.payer,
+        ))
     }
 }
 

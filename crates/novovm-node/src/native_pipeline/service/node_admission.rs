@@ -1,6 +1,9 @@
 //! Startup authority for the V14 resident. The original journal and state I/O
 //! own the finalized point and all reads of its authorization state.
-use super::{rpc::{AuthorityAccessV1, AuthorityReadV1}, ResidentConfig, StartMode};
+use super::{
+    rpc::{AuthorityAccessV1, AuthorityReadV1},
+    ResidentConfig, StartMode,
+};
 use crate::native_pipeline::{
     business::{uca_application::ApplicationGrantAccessV1, uca_number::origin_identity_key},
     consensus::{statement::ParentPoint, transport::Message},
@@ -52,7 +55,6 @@ pub(super) fn require_device(
     address: ProofPositionV2,
     device_public_key: &[u8],
 ) -> Result<V14DeviceAuthority> {
-
     let origin = address.transaction();
     ensure!(
         address.proof_index == ProofPositionV2::IDENTITY
@@ -62,13 +64,20 @@ pub(super) fn require_device(
     );
     let deadline = Instant::now() + Duration::from_secs(60);
     let read = |access| -> Result<Answer> {
-        let mut read =
-            AuthorityReadV1::new(access, parent.state_root, parent.height, pipeline.capture_budget())?;
+        let mut read = AuthorityReadV1::new(
+            access,
+            parent.state_root,
+            parent.height,
+            pipeline.capture_budget(),
+        )?;
         loop {
             if let Some(answer) = read.poll(pipeline)? {
                 return Ok(answer);
             }
-            ensure!(Instant::now() < deadline, "V14 startup authorization state read timed out");
+            ensure!(
+                Instant::now() < deadline,
+                "V14 startup authorization state read timed out"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     };
@@ -84,14 +93,23 @@ pub(super) fn require_device(
     else {
         anyhow::bail!("formal V14 UCA identity is absent from the finalized state");
     };
-    let selector =
-        ApplicationGrantSelectorV1::novonet_self_device(chain_id, genesis, identity, device_public_key);
+    let selector = ApplicationGrantSelectorV1::novonet_self_device(
+        chain_id,
+        genesis,
+        identity,
+        device_public_key,
+    );
     let answer = read(grant_access(&selector)?)?;
     ensure!(
         permits_grant(answer, parent, &selector),
         "formal V14 device has no active finalized NOVONET grant",
     );
-    Ok(V14DeviceAuthority { selector, head: parent, active: true, pending: None })
+    Ok(V14DeviceAuthority {
+        selector,
+        head: parent,
+        active: true,
+        pending: None,
+    })
 }
 
 fn grant_access(selector: &ApplicationGrantSelectorV1) -> Result<AuthorityAccessV1> {
@@ -101,7 +119,11 @@ fn grant_access(selector: &ApplicationGrantSelectorV1) -> Result<AuthorityAccess
     })
 }
 
-fn permits_grant(answer: Answer, parent: ParentPoint, selector: &ApplicationGrantSelectorV1) -> bool {
+fn permits_grant(
+    answer: Answer,
+    parent: ParentPoint,
+    selector: &ApplicationGrantSelectorV1,
+) -> bool {
     matches!(answer, Answer::UcaApplicationGrant(ApplicationGrantStateV1::Present(grant))
         if grant.height == parent.height
             && grant.state_root == parent.state_root
@@ -161,7 +183,8 @@ pub(super) fn bootstrap_read(query: &Query) -> bool {
 pub(super) fn bootstrap_intake(parent: ParentPoint, message: &Message) -> bool {
     // The consensus-owned economic initialization creates the first UCA at H1.
     // Native execution verifies the founder keys, genesis domain and signed transaction.
-    parent.height == 0 && matches!(message, Message::Transactions { raw_transactions, .. }
+    parent.height == 0
+        && matches!(message, Message::Transactions { raw_transactions, .. }
         if matches!(raw_transactions.as_slice(), [raw]
             if SignedEconomicEnrollmentV1::decode(raw).is_ok_and(|enrollment|
                 enrollment.founder_asset_account.is_some() && enrollment.sponsor.is_none())))

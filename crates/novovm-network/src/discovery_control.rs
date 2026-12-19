@@ -128,8 +128,9 @@ pub use native_client::{
 pub use node_locator::{
     decode_node_locator_v1, decode_public_read_locator_v1, decode_uca_node_locator_v2,
     encode_node_locator_v1, encode_public_read_locator_v1, encode_uca_node_locator_v2,
-    native_chain_query_address, native_chain_query_endpoint, native_only_query_endpoint, native_locator_id_v1,
-    public_read_locator_id_v1, uca_node_locator_id_v2, NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE,
+    native_chain_query_address, native_chain_query_endpoint, native_locator_id_v1,
+    native_only_query_endpoint, public_read_locator_id_v1, uca_node_locator_id_v2,
+    NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE,
 };
 
 impl RendezvousStoreV1 {
@@ -143,12 +144,23 @@ impl RendezvousStoreV1 {
         bytes: &[u8],
     ) -> Result<()> {
         let wall = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
-        let record = decode_uca_node_locator_v2(bytes, owner.public_key(), pins, address, wall, owner)?;
+        let record =
+            decode_uca_node_locator_v2(bytes, owner.public_key(), pins, address, wall, owner)?;
         let udp = native_chain_query_address(&record)?.context("missing native route")?;
-        ensure!(crate::endpoint_observation::is_public_observed_endpoint_v2(udp), "private UDP route");
+        ensure!(
+            crate::endpoint_observation::is_public_observed_endpoint_v2(udp),
+            "private UDP route"
+        );
         let ttl = Duration::from_millis(record.expires_at_ms.saturating_sub(wall).min(30_000));
         let now = Instant::now();
-        self.put_uca_locator_v2(owner.public_key(), address, record.sequence, ttl, bytes.to_vec(), now)?;
+        self.put_uca_locator_v2(
+            owner.public_key(),
+            address,
+            record.sequence,
+            ttl,
+            bytes.to_vec(),
+            now,
+        )?;
         self.share_udp_lease(owner.public_key(), address, record.sequence, now)?;
         Ok(())
     }
@@ -893,7 +905,8 @@ impl<'a, 'scope> DiscoveryClient<'a, 'scope> {
     pub async fn close_locator_phase_v1(mut self) -> Result<BoundSecureChannelV1> {
         ensure!(self.node_locators, "not a node locator session");
         self.close_rpc().await?;
-        self.channel.verify_transport_binding(&self.stream.binding()?)?;
+        self.channel
+            .verify_transport_binding(&self.stream.binding()?)?;
         Ok(self.channel)
     }
 }
@@ -1048,7 +1061,16 @@ pub async fn serve_locator_phase_v1(
     verifier: &dyn crate::product_overlay::TransportVerifier,
     uca_authority: Option<&UcaLocatorAuthorityV2>,
 ) -> Result<(Vec<u8>, BoundSecureChannelV1)> {
-    serve_locator_phase_until_v1(stream, channel, store, domain, verifier, uca_authority, None).await
+    serve_locator_phase_until_v1(
+        stream,
+        channel,
+        store,
+        domain,
+        verifier,
+        uca_authority,
+        None,
+    )
+    .await
 }
 
 /// During authenticated lane cleanup only CLOSE is admissible after the deadline.

@@ -9,7 +9,13 @@ pub fn run_installed_native_locator_publisher(
     signed_locator_path: &Path,
     custody_path: &Path,
 ) -> Result<()> {
-    run_locator_publisher(profile_path, profile_sha256, signed_locator_path, custody_path, None)
+    run_locator_publisher(
+        profile_path,
+        profile_sha256,
+        signed_locator_path,
+        custody_path,
+        None,
+    )
 }
 
 /// Publish a running node's existing signed coordinates under its finalized
@@ -66,15 +72,16 @@ fn run_locator_publisher(
 
     ensure!(
         position.is_none()
-            || crate::native_pipeline::service::config::is_economic_genesis_protocol(profile.protocol),
+            || crate::native_pipeline::service::config::is_economic_genesis_protocol(
+                profile.protocol
+            ),
         "native UCA locator requires the economic genesis profile"
     );
     let authority = position
         .map(|_| InstalledUcaAuthority::open(profile_path, profile_sha256))
         .transpose()?;
-    let checkpoint = position.map(|address| {
-        signed_locator_path.with_extension(format!("uca-{address}.json"))
-    });
+    let checkpoint =
+        position.map(|address| signed_locator_path.with_extension(format!("uca-{address}.json")));
     let _ownership = position
         .map(|address| lock_native_uca_locator(signed_locator_path, address))
         .transpose()?;
@@ -172,7 +179,8 @@ pub(crate) fn lock_native_uca_locator(
         .truncate(false)
         .write(true)
         .open(path)?;
-    lock.try_lock().context("another publisher owns this UCA locator")?;
+    lock.try_lock()
+        .context("another publisher owns this UCA locator")?;
     Ok(lock)
 }
 
@@ -226,7 +234,9 @@ fn relay_only_uca_coordinates(
     use novovm_network::discovery_control::native_chain_query_address;
     let mut endpoints = ordinary.endpoints.clone();
     if native_chain_query_address(ordinary)?.is_some() {
-        endpoints[0].uri = IrohServiceEndpointV1::from_record(ordinary)?.endpoint()?.uri;
+        endpoints[0].uri = IrohServiceEndpointV1::from_record(ordinary)?
+            .endpoint()?
+            .uri;
     }
     Ok(endpoints)
 }
@@ -241,10 +251,19 @@ pub(in crate::native_pipeline::service::network) fn sign_uca_node_coordinates(
     let qualified = qualified.filter(|address| address.expires_at_ms > wall);
     let (endpoints, expires_at_ms) = if let Some(address) = qualified {
         let carrier = IrohServiceEndpointV1::from_record(ordinary)?;
-        let endpoint = novovm_network::discovery_control::native_chain_query_endpoint(&carrier, address.address)?;
-        (vec![endpoint], ordinary.expires_at_ms.min(address.expires_at_ms))
+        let endpoint = novovm_network::discovery_control::native_chain_query_endpoint(
+            &carrier,
+            address.address,
+        )?;
+        (
+            vec![endpoint],
+            ordinary.expires_at_ms.min(address.expires_at_ms),
+        )
     } else {
-        (relay_only_uca_coordinates(ordinary)?, ordinary.expires_at_ms)
+        (
+            relay_only_uca_coordinates(ordinary)?,
+            ordinary.expires_at_ms,
+        )
     };
     Ok(sign_relay_record_v1(
         identity,
@@ -286,12 +305,17 @@ async fn publish_to_source(
                         expires_at_ms: record.expires_at_ms,
                     },
                 },
-                None => Exchange::Publisher(LocalLocators { provider: None,
+                None => Exchange::Publisher(LocalLocators {
+                    provider: None,
                     ordinary: bytes.to_vec(),
                     read_service: None,
                 }),
             },
-            position.is_none().then(|| record.relay_public_key.clone()).into_iter().collect(),
+            position
+                .is_none()
+                .then(|| record.relay_public_key.clone())
+                .into_iter()
+                .collect(),
             failures.clone(),
         )
     };
@@ -321,7 +345,9 @@ mod tests {
     fn uca_locator_requires_live_listener_evidence_before_signing_udp() -> Result<()> {
         use crate::native_pipeline::consensus::native::tests::separated_material;
         use crate::native_pipeline::service::network::QualifiedNativeEndpoint;
-        use novovm_network::discovery_control::{native_chain_query_address, native_chain_query_endpoint};
+        use novovm_network::discovery_control::{
+            native_chain_query_address, native_chain_query_endpoint,
+        };
 
         let (_, identities, _, _) = separated_material()?;
         let identity = &identities[0];
@@ -331,7 +357,9 @@ mod tests {
         let carrier = IrohServiceEndpointV1 {
             instance: [4; 32],
             address: IrohAddressV1 {
-                endpoint_key: ed25519_dalek::SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes(),
+                endpoint_key: ed25519_dalek::SigningKey::from_bytes(&[5; 32])
+                    .verifying_key()
+                    .to_bytes(),
                 direct: Vec::new(),
                 relays: vec!["https://relay.example/".into()],
             },
@@ -348,8 +376,12 @@ mod tests {
         )?;
         let relay = sign_uca_node_coordinates(identity, kind.clone(), &ordinary, None, 20)?;
         assert_eq!(native_chain_query_address(&relay)?, None);
-        let witness = QualifiedNativeEndpoint { address: verified, expires_at_ms: 50 };
-        let native = sign_uca_node_coordinates(identity, kind.clone(), &ordinary, Some(witness), 20)?;
+        let witness = QualifiedNativeEndpoint {
+            address: verified,
+            expires_at_ms: 50,
+        };
+        let native =
+            sign_uca_node_coordinates(identity, kind.clone(), &ordinary, Some(witness), 20)?;
         assert_eq!(native_chain_query_address(&native)?, Some(verified));
         assert_eq!(native.expires_at_ms, 50);
         verify_relay_record_authenticity_v1(&native, identity)?;
@@ -364,7 +396,8 @@ mod tests {
 
     #[test]
     fn economic_genesis_locator_renews_inside_directory_lease_without_public_read() {
-        let protocol = crate::native_pipeline::service::config::economic_genesis_protocol_commitment();
+        let protocol =
+            crate::native_pipeline::service::config::economic_genesis_protocol_commitment();
         let renewal = native_locator_renewal(protocol, false);
         assert_eq!(renewal, native_locator_renewal(protocol, true));
         // One signing interval, one publication interval and one directory
@@ -373,6 +406,9 @@ mod tests {
         assert!(
             renewal + LOCATOR_PUBLICATION_INTERVAL + publication_deadline < RENDEZVOUS_MAX_TTL_V1
         );
-        assert_eq!(native_locator_renewal([0; 32], false), Duration::from_secs(40));
+        assert_eq!(
+            native_locator_renewal([0; 32], false),
+            Duration::from_secs(40)
+        );
     }
 }

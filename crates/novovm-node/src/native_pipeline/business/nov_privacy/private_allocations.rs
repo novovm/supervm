@@ -333,7 +333,8 @@ impl AllocationReview {
             manifest.verify_allocation_approvals(version, runtime, pin, approvals)?;
         let (domain, founder_controller, founder, treasury) =
             Self::initial_roles(manifest, signing_domain)?;
-        let verified_view = treasury_view.verify(&domain, &founder_controller, runtime, founder_view)?;
+        let verified_view =
+            treasury_view.verify(&domain, &founder_controller, runtime, founder_view)?;
         ensure!(
             pair[0].nullifier_key_commitment == founder_view.nullifier_commitment,
             "founder note credential mismatch"

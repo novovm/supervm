@@ -72,8 +72,8 @@ pub fn from_mldsa(runtime: MldsaRuntime, key: PurposeKeyMaterialV3) -> Result<Tr
 #[cfg(windows)]
 pub(crate) fn pinned_file_digest(path: &Path, max: u64) -> Result<String> {
     use windows_sys::Win32::Security::Cryptography::{
-        BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
-        BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE,
+        BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData, BCRYPT_HASH_HANDLE,
+        BCRYPT_SHA256_ALG_HANDLE,
     };
     struct Hash(BCRYPT_HASH_HANDLE);
     impl Drop for Hash {
@@ -87,7 +87,15 @@ pub(crate) fn pinned_file_digest(path: &Path, max: u64) -> Result<String> {
     let mut raw = std::ptr::null_mut();
     // SAFETY: the provider manages its object buffer. No key for SHA-256.
     let status = unsafe {
-        BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut raw, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0)
+        BCryptCreateHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            &mut raw,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            0,
+            0,
+        )
     };
     ensure!(status >= 0 && !raw.is_null(), "CNG SHA-256 unavailable");
     let hash = Hash(raw);
@@ -114,7 +122,10 @@ fn pinned_digest_matches_portable_sha256() -> Result<()> {
     use sha2::{Digest, Sha256};
     let path = std::env::current_exe()?;
     assert!(pinned_file_digest(&path, 1).is_err());
-    assert_eq!(pinned_file_digest(&path, u64::MAX)?, format!("{:x}", Sha256::digest(std::fs::read(path)?)));
+    assert_eq!(
+        pinned_file_digest(&path, u64::MAX)?,
+        format!("{:x}", Sha256::digest(std::fs::read(path)?))
+    );
     Ok(())
 }
 

@@ -119,7 +119,9 @@ impl ProductRelayPipelineV1 {
 
     // A deadline is armed only once the complete frame leaves the TLS writer.
     pub(crate) fn forward_flushed(&self, ticket: u64) -> bool {
-        self.pending.get(&ticket).is_some_and(|item| item.deadline.is_some())
+        self.pending
+            .get(&ticket)
+            .is_some_and(|item| item.deadline.is_some())
     }
 
     pub(crate) fn use_stream_credit(&mut self, tickets: usize) {
@@ -508,8 +510,7 @@ impl ProductRelayPipelineV1 {
     }
 
     fn credit_due(&self) -> bool {
-        self.client.delivery_consumed - self.client.delivery_consumed_reported
-            >= self.credit_batch
+        self.client.delivery_consumed - self.client.delivery_consumed_reported >= self.credit_batch
     }
 
     fn start_control(

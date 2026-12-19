@@ -148,7 +148,10 @@ pub enum ApplicationGrantActionV1 {
 
 impl ApplicationGrantActionV1 {
     pub fn is_device_replacement(&self) -> bool {
-        matches!(self, Self::ReplaceDevice { .. } | Self::ReplacePhoneDevice { .. })
+        matches!(
+            self,
+            Self::ReplaceDevice { .. } | Self::ReplacePhoneDevice { .. }
+        )
     }
 
     pub fn is_phone_replacement(&self) -> bool {
@@ -191,13 +194,19 @@ impl ApplicationGrantIntentV1 {
                 new_device_expected_revision,
                 not_before_height,
                 expires_at_height,
-            } | ApplicationGrantActionV1::ReplacePhoneDevice {
+            }
+            | ApplicationGrantActionV1::ReplacePhoneDevice {
                 new_device,
                 new_device_expected_revision,
                 not_before_height,
                 expires_at_height,
                 ..
-            } => (new_device, new_device_expected_revision, not_before_height, expires_at_height),
+            } => (
+                new_device,
+                new_device_expected_revision,
+                not_before_height,
+                expires_at_height,
+            ),
             _ => return None,
         };
         let mut revoke = self.clone();
@@ -205,7 +214,10 @@ impl ApplicationGrantIntentV1 {
         let mut authorize = self.clone();
         authorize.selector.device = new_device;
         authorize.expected_revision = next_revision;
-        authorize.action = ApplicationGrantActionV1::Authorize { not_before_height, expires_at_height };
+        authorize.action = ApplicationGrantActionV1::Authorize {
+            not_before_height,
+            expires_at_height,
+        };
         Some([revoke, authorize])
     }
 
@@ -213,11 +225,16 @@ impl ApplicationGrantIntentV1 {
     /// retains the primary selector and its existing receipt semantics.
     pub fn state_effects(&self) -> impl Iterator<Item = Cow<'_, Self>> {
         let Some([old, new]) = self.replacement_effects() else {
-            return std::iter::once(Cow::Borrowed(self)).chain(None).chain(None.into_iter().flatten());
+            return std::iter::once(Cow::Borrowed(self))
+                .chain(None)
+                .chain(None.into_iter().flatten());
         };
         let chat = if let ApplicationGrantActionV1::ReplacePhoneDevice {
-            old_chat_expected_revision, new_chat_expected_revision, ..
-        } = self.action {
+            old_chat_expected_revision,
+            new_chat_expected_revision,
+            ..
+        } = self.action
+        {
             let mut chat_old = old.clone();
             let mut chat_new = new.clone();
             for selector in [&mut chat_old.selector, &mut chat_new.selector] {
@@ -230,7 +247,9 @@ impl ApplicationGrantIntentV1 {
         } else {
             None
         };
-        std::iter::once(Cow::Owned(old)).chain(Some(Cow::Owned(new))).chain(chat.into_iter().flatten())
+        std::iter::once(Cow::Owned(old))
+            .chain(Some(Cow::Owned(new)))
+            .chain(chat.into_iter().flatten())
     }
 
     /// Creates one signed command covering both device revisions and the
@@ -264,7 +283,11 @@ impl ApplicationGrantIntentV1 {
         old_chat_expected_revision: u64,
         new_chat_expected_revision: u64,
     ) -> Result<Self> {
-        let ApplicationGrantActionV1::Authorize { not_before_height, expires_at_height } = self.action else {
+        let ApplicationGrantActionV1::Authorize {
+            not_before_height,
+            expires_at_height,
+        } = self.action
+        else {
             return Err(ApplicationEncodingError);
         };
         self.action = ApplicationGrantActionV1::ReplacePhoneDevice {
@@ -305,7 +328,8 @@ impl ApplicationGrantIntentV1 {
             new_device_expected_revision,
             not_before_height,
             expires_at_height,
-        } | ApplicationGrantActionV1::ReplacePhoneDevice {
+        }
+        | ApplicationGrantActionV1::ReplacePhoneDevice {
             new_device,
             new_device_expected_revision,
             not_before_height,
@@ -326,8 +350,11 @@ impl ApplicationGrantIntentV1 {
             }
         }
         if let ApplicationGrantActionV1::ReplacePhoneDevice {
-            old_chat_expected_revision, new_chat_expected_revision, ..
-        } = self.action {
+            old_chat_expected_revision,
+            new_chat_expected_revision,
+            ..
+        } = self.action
+        {
             if self.selector.application != novonet_application_id_v1()
                 || self.selector.service != novonet_self_service_id_v1()
                 || old_chat_expected_revision == 0

@@ -31,25 +31,28 @@ pub use genesis_profile::write_economic_genesis_discovery_profile;
 mod read_snapshot_service;
 pub use chain_sync::{
     export_activation_parent, follow_and_serve_installed_state, follow_installed_execution,
-    follow_installed_registration, follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
-    sync_installed_chain, sync_installed_chain_observed, sync_installed_chain_with_identity,
-    sync_installed_state, sync_installed_state_from_validator, sync_installed_state_with_identity,
-    uca_number_proof, verify_installed_registration_evidence, verify_installed_uca_authority,
-    verify_installed_uca_execution, verify_transferred_uca_authority, verify_uca_authority_object,
-    InstalledUcaAuthority, NativeNodeEnrollment, NativeNodeEnrollmentCustody,
-    NativeNodeEnrollmentMode, ResolvedReceivingV2, ResolvedUcaAddressV2, UcaAuthorityReviewV1,
-    VerifiedEnrollmentVoucher, VerifiedFirstEnrollment, VerifiedFounderReceiving,
-    VerifiedNativeEconomics, VerifiedPaidReceiving, MAX_UCA_AUTHORITY_PROOF_BYTES,
+    follow_installed_registration, follow_installed_state, prepare_uca_authority_transfer,
+    prove_installed_uca_authority, sync_installed_chain, sync_installed_chain_observed,
+    sync_installed_chain_with_identity, sync_installed_state, sync_installed_state_from_validator,
+    sync_installed_state_with_identity, uca_number_proof, verify_installed_registration_evidence,
+    verify_installed_uca_authority, verify_installed_uca_execution,
+    verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
+    NativeNodeEnrollment, NativeNodeEnrollmentCustody, NativeNodeEnrollmentMode,
+    ResolvedReceivingV2, ResolvedUcaAddressV2, UcaAuthorityReviewV1, VerifiedEnrollmentVoucher,
+    VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics,
+    VerifiedPaidReceiving, MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use chain_sync::{
     replay_discovered_private_payment_body, replay_installed_private_payment_body,
     verify_installed_private_payment_archive, CertifiedNovRecipientAuthority,
     CertifiedNovSpendPaths, InstalledNovRecipientState, PreparedPrivatePaymentProposal,
 };
-pub use locator_publisher::{run_installed_native_locator_publisher, run_installed_native_uca_locator_publisher};
-pub(super) use locator_publisher::{lock_native_uca_locator, sign_uca_node_coordinates};
 #[cfg(test)]
 pub(in crate::native_pipeline::service) use locator_publisher::validated_uca_node_locator;
+pub(super) use locator_publisher::{lock_native_uca_locator, sign_uca_node_coordinates};
+pub use locator_publisher::{
+    run_installed_native_locator_publisher, run_installed_native_uca_locator_publisher,
+};
 pub use read_snapshot_service::{
     run_installed_public_read_archive, run_installed_public_read_snapshot,
     serve_installed_public_read_snapshot, serve_installed_read_snapshot,
@@ -418,7 +421,12 @@ pub fn verify_installed_receipt_at_parent(
     bytes: &[u8],
 ) -> Result<crate::native_pipeline::consensus::statement::VerifiedReceiptFinality> {
     verify_installed_receipt_at_parent_in(
-        path, profile_sha256, &installed_state_base()?, transaction, reviewed, bytes,
+        path,
+        profile_sha256,
+        &installed_state_base()?,
+        transaction,
+        reviewed,
+        bytes,
     )
 }
 
@@ -431,7 +439,10 @@ pub fn verify_installed_receipt_at_parent_in(
     reviewed: &ParentPoint,
     bytes: &[u8],
 ) -> Result<crate::native_pipeline::consensus::statement::VerifiedReceiptFinality> {
-    ensure!(state_dir.is_absolute(), "absolute receipt state directory required");
+    ensure!(
+        state_dir.is_absolute(),
+        "absolute receipt state directory required"
+    );
     use novovm_protocol::native_query::MAX_ARCHIVE_PROOF_BYTES;
     ensure!(
         (1..=MAX_ARCHIVE_PROOF_BYTES).contains(&bytes.len()),
@@ -441,7 +452,8 @@ pub fn verify_installed_receipt_at_parent_in(
         .height
         .checked_add(1)
         .context("receipt height exhausted")?;
-    let (search, verifier) = installed_receipt_verifier(state_dir, path, profile_sha256, transaction)?;
+    let (search, verifier) =
+        installed_receipt_verifier(state_dir, path, profile_sha256, transaction)?;
     search
         .prepare(height, &verifier)?
         .verify_reviewed(bytes, verifier, reviewed)
@@ -457,8 +469,12 @@ pub fn verify_installed_receipt_proof(
     use novovm_protocol::native_query::MAX_ARCHIVE_PROOF_BYTES;
     use std::io::Read;
 
-    let (search, verifier) =
-        installed_receipt_verifier(&installed_state_base()?, path, profile_sha256, transaction_hash(hash)?)?;
+    let (search, verifier) = installed_receipt_verifier(
+        &installed_state_base()?,
+        path,
+        profile_sha256,
+        transaction_hash(hash)?,
+    )?;
     ensure!(
         fs::metadata(proof)?.is_file(),
         "receipt proof must be a regular file"
@@ -825,30 +841,49 @@ pub async fn discover_acode_pairing_routes_v1(
     owner: &IrohEndpointOwnerV1,
     identity: TransportIdentity,
 ) -> Result<super::super::acode_pairing::AcodePairingRoutesV1> {
-    use novovm_network::product_service_lease::IrohServiceEndpointV1;
     use super::super::acode_pairing::{AcodePairingRouteV1, AcodePairingRoutesV1};
+    use novovm_network::product_service_lease::IrohServiceEndpointV1;
 
     let (mut profile, domain, _) = installed_chain_profile(profile_path, Some(profile_sha256))?;
-    let verification = profile.verification.as_ref().context("installed validator pins")?;
-    let mut keys = verification.validators.iter()
-        .map(|validator| validator.transport_public_key.clone()).collect::<Vec<_>>();
+    let verification = profile
+        .verification
+        .as_ref()
+        .context("installed validator pins")?;
+    let mut keys = verification
+        .validators
+        .iter()
+        .map(|validator| validator.transport_public_key.clone())
+        .collect::<Vec<_>>();
     keys.sort_unstable();
-    ensure!(!keys.iter().any(|key| key == identity.public_key()), "pairing requires a device transport");
+    ensure!(
+        !keys.iter().any(|key| key == identity.public_key()),
+        "pairing requires a device transport"
+    );
     profile.lookup_transport_keys = keys.clone();
     profile.native_query_peers.clear();
     profile.validate()?;
     let seeds = read_seeds(profile_base(profile_path)?, &profile);
     let report = collect(owner, identity, &profile, seeds).await?;
     let now = wall_ms()?;
-    let routes = keys.into_iter().enumerate().filter_map(|(slot, key)| {
-        let record = report.records.get(&key)?;
-        if record.expires_at_ms <= now || IrohServiceEndpointV1::from_record(record).is_err() {
-            return None;
-        }
-        Some(AcodePairingRouteV1 { slot, record: record.clone() })
-    }).collect::<Vec<_>>();
+    let routes = keys
+        .into_iter()
+        .enumerate()
+        .filter_map(|(slot, key)| {
+            let record = report.records.get(&key)?;
+            if record.expires_at_ms <= now || IrohServiceEndpointV1::from_record(record).is_err() {
+                return None;
+            }
+            Some(AcodePairingRouteV1 {
+                slot,
+                record: record.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
     ensure!(!routes.is_empty(), "no authenticated pairing route");
-    Ok(AcodePairingRoutesV1 { pins: (domain.chain_id, domain.genesis, domain.protocol), routes })
+    Ok(AcodePairingRoutesV1 {
+        pins: (domain.chain_id, domain.genesis, domain.protocol),
+        routes,
+    })
 }
 
 /// Resolve the existing writable validator routes with the application's
@@ -970,7 +1005,10 @@ fn run_installed_uca_command(
     let mut last = None;
     let native_routes = match routes {
         Ok(routes) => routes,
-        Err(error) => { last = Some(error); Vec::new() }
+        Err(error) => {
+            last = Some(error);
+            Vec::new()
+        }
     };
     let mut pending = None;
     let mut retryable = None;
@@ -1025,7 +1063,14 @@ fn run_installed_uca_command(
         return run_discovered_uca_command(&config, identity, submit_action, Some(signed));
     }
     if crate::native_pipeline::service::config::is_economic_genesis_protocol(profile.protocol) {
-        return run_installed_uca_carrier_command(path, profile_sha256, identity, signed, submit, application);
+        return run_installed_uca_carrier_command(
+            path,
+            profile_sha256,
+            identity,
+            signed,
+            submit,
+            application,
+        );
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!("no authenticated signed native UCA command route")))
 }
@@ -1048,11 +1093,19 @@ fn run_installed_uca_carrier_command(
         crate::native_pipeline::service::config::is_economic_genesis_protocol(profile.protocol),
         "UCA command carrier is unavailable for this protocol"
     );
-    let validators = &profile.verification.as_ref().context("installed validator pins")?.validators;
-    let validator_keys: Vec<_> = validators.iter().map(|validator| validator.transport_public_key.clone()).collect();
+    let validators = &profile
+        .verification
+        .as_ref()
+        .context("installed validator pins")?
+        .validators;
+    let validator_keys: Vec<_> = validators
+        .iter()
+        .map(|validator| validator.transport_public_key.clone())
+        .collect();
     ensure!(
         !validators.iter().any(|validator| {
-            validator.public_key == identity.public_key() || validator.transport_public_key == identity.public_key()
+            validator.public_key == identity.public_key()
+                || validator.transport_public_key == identity.public_key()
         }),
         "ordinary UCA commands require a nonvalidator transport identity"
     );
@@ -1068,47 +1121,83 @@ fn run_installed_uca_carrier_command(
     let pins = (domain.chain_id, domain.genesis, domain.protocol);
     uca_write::command_query(&raw, application, pins)?;
     let seeds = read_seeds(base, &profile);
-    let result = tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-        let owner = bind_carrier(profile.carrier_config()?).await?;
-        let result = async {
-            let records = collect(&owner, identity.clone(), &profile, seeds).await?.records;
-            owner.with_continuous_service_v4(
-                || Ok(()),
-                |scope| Box::pin(async move {
-                    let now = wall_ms()?;
-                    let mut terminal = None;
-                    let mut eligible = None;
-                    for key in &validator_keys {
-                        let Some(record) = records.get(key).filter(|r| r.expires_at_ms > now) else { continue };
-                        let Ok(Outcome::Status(status)) =
-                            uca_write::exchange(scope, record, &identity, pins, &raw, application, false).await else { continue; };
-                        if uca_write::finalized(&status) || uca_write::pending(&status) {
-                            return Ok(Outcome::Status(status));
-                        }
-                        if uca_write::may_submit(&status) {
-                            eligible.get_or_insert((record, status));
-                        } else {
-                            terminal.get_or_insert(status);
-                        }
-                    }
-                    if let Some(status) = terminal {
-                        return Ok(Outcome::Status(status));
-                    }
-                    let (record, status) = eligible.context("no authenticated signed NOVONET UCA command route")?;
-                    if submit {
-                        // One attempt only. An ambiguous stream closure never causes a second send.
-                        uca_write::exchange(scope, record, &identity, pins, &raw, application, true).await
-                    } else {
-                        Ok(Outcome::Status(status))
-                    }
-                }),
-            ).await
-        }.await;
-        let closed = owner.close().await;
-        let outcome = result?;
-        closed?;
-        Ok::<_, anyhow::Error>(outcome)
-    })?;
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let owner = bind_carrier(profile.carrier_config()?).await?;
+            let result = async {
+                let records = collect(&owner, identity.clone(), &profile, seeds)
+                    .await?
+                    .records;
+                owner
+                    .with_continuous_service_v4(
+                        || Ok(()),
+                        |scope| {
+                            Box::pin(async move {
+                                let now = wall_ms()?;
+                                let mut terminal = None;
+                                let mut eligible = None;
+                                for key in &validator_keys {
+                                    let Some(record) =
+                                        records.get(key).filter(|r| r.expires_at_ms > now)
+                                    else {
+                                        continue;
+                                    };
+                                    let Ok(Outcome::Status(status)) = uca_write::exchange(
+                                        scope,
+                                        record,
+                                        &identity,
+                                        pins,
+                                        &raw,
+                                        application,
+                                        false,
+                                    )
+                                    .await
+                                    else {
+                                        continue;
+                                    };
+                                    if uca_write::finalized(&status) || uca_write::pending(&status)
+                                    {
+                                        return Ok(Outcome::Status(status));
+                                    }
+                                    if uca_write::may_submit(&status) {
+                                        eligible.get_or_insert((record, status));
+                                    } else {
+                                        terminal.get_or_insert(status);
+                                    }
+                                }
+                                if let Some(status) = terminal {
+                                    return Ok(Outcome::Status(status));
+                                }
+                                let (record, status) = eligible
+                                    .context("no authenticated signed NOVONET UCA command route")?;
+                                if submit {
+                                    // One attempt only. An ambiguous stream closure never causes a second send.
+                                    uca_write::exchange(
+                                        scope,
+                                        record,
+                                        &identity,
+                                        pins,
+                                        &raw,
+                                        application,
+                                        true,
+                                    )
+                                    .await
+                                } else {
+                                    Ok(Outcome::Status(status))
+                                }
+                            })
+                        },
+                    )
+                    .await
+            }
+            .await;
+            let closed = owner.close().await;
+            let outcome = result?;
+            closed?;
+            Ok::<_, anyhow::Error>(outcome)
+        })?;
     let result = match result {
         Outcome::DeliveryOnly => serde_json::json!({
             "kind":"transport_delivery_only", "finalized":false, "retain_signed_input":true,
@@ -1125,7 +1214,9 @@ fn run_installed_uca_carrier_command(
             _ => anyhow::bail!("unexpected signed UCA command status"),
         },
         Outcome::Busy => anyhow::bail!("authenticated NOVONET UCA command route is backpressured"),
-        Outcome::Unavailable => anyhow::bail!("authenticated NOVONET UCA command route is unavailable"),
+        Outcome::Unavailable => {
+            anyhow::bail!("authenticated NOVONET UCA command route is unavailable")
+        }
     };
     Ok(serde_json::json!({
         "scope":"native_sdk_operator_v1", "chain_id":pins.0, "transport":"novonet_bound_carrier", "result":result,

@@ -11,9 +11,8 @@ use std::time::Instant;
 
 pub mod economic_enrollment;
 mod ingress_codec;
+pub mod nov_payment_proof;
 pub mod pq_signature;
-#[cfg(windows)]
-pub mod windows_custody;
 pub mod resident;
 mod semantic_compute;
 mod semantic_graph_v3;
@@ -22,9 +21,10 @@ pub mod uca_application;
 pub mod uca_authority;
 pub mod uca_enrollment;
 pub mod uca_receiving;
-pub mod nov_payment_proof;
 pub mod uca_registration;
 pub mod uca_spend;
+#[cfg(windows)]
+pub mod windows_custody;
 
 pub const AOEM_FAILURE_CLASSIFICATION_CONTRACT_V1: &str = "novovm-exec/v1";
 pub const EIP7610_REJECTION_CONTRACT_V1: &str = "novovm-exec/eip7610-v1";
@@ -2075,7 +2075,8 @@ impl AoemExecFacade {
         transactions: &[Vec<u8>],
         expected_domain: [u8; 32],
     ) -> Result<Vec<resident::classic_privacy::SpendLocations>> {
-        self.dynlib.inspect_classic_spend_locations(transactions, expected_domain)
+        self.dynlib
+            .inspect_classic_spend_locations(transactions, expected_domain)
     }
 
     pub fn inspect_fee_sealed_spend_locations(
@@ -2083,7 +2084,8 @@ impl AoemExecFacade {
         transactions: &[resident::classic_privacy::FeeSealedTransaction<'_>],
         expected_domain: [u8; 32],
     ) -> Result<Vec<resident::classic_privacy::SpendLocations>> {
-        self.dynlib.inspect_fee_sealed_spend_locations(transactions, expected_domain)
+        self.dynlib
+            .inspect_fee_sealed_spend_locations(transactions, expected_domain)
     }
 
     /// Retain a context for the formal fee-sealed verifier on the selected AOEM library.

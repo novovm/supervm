@@ -60,10 +60,15 @@ fn k13_capabilities(caps: &serde_json::Value) -> (bool, bool) {
         return (false, false);
     }
     if UCA32 {
-        (five == Some(true), status == Some("aoem-nov-b2-k13-uca32-offline-v2"))
+        (
+            five == Some(true),
+            status == Some("aoem-nov-b2-k13-uca32-offline-v2"),
+        )
     } else {
-        (caps["compute_zk_nov_payment_k13_offline_v1"].as_bool() == Some(true),
-         status == Some("aoem-nov-b2-k13-offline-v1"))
+        (
+            caps["compute_zk_nov_payment_k13_offline_v1"].as_bool() == Some(true),
+            status == Some("aoem-nov-b2-k13-offline-v1"),
+        )
     }
 }
 
@@ -79,7 +84,8 @@ fn k13_runtime_suite_is_not_negotiated() {
     caps["compute_zk_nov_payment_b2_wallet_release_status"] = "unknown".into();
     assert_eq!(k13_capabilities(&caps), (false, false));
     caps["compute_zk_nov_payment_k13_uca32_v2"] = true.into();
-    caps["compute_zk_nov_payment_b2_wallet_release_status"] = "aoem-nov-b2-k13-uca32-offline-v2".into();
+    caps["compute_zk_nov_payment_b2_wallet_release_status"] =
+        "aoem-nov-b2-k13-uca32-offline-v2".into();
     assert_eq!(k13_capabilities(&caps), (false, false));
     caps["compute_zk_nov_payment_k13_uca32_six_research_v1"] = false.into();
     let five = novovm_protocol::private_nov_k13::UCA32 && !six;
@@ -93,7 +99,8 @@ impl NovPaymentProofSession {
         Ok(Self {
             runtime: facade.create_session()?,
             sequence: 0,
-            batch_verification: capabilities["compute_zk_nov_payment_verify_v1_batch"].as_bool() == Some(true),
+            batch_verification: capabilities["compute_zk_nov_payment_verify_v1_batch"].as_bool()
+                == Some(true),
             k13_available,
             k13_prover,
             k13_runtime: std::sync::Arc::clone(&facade.dynlib),

@@ -252,7 +252,10 @@ pub struct NativeLinkPoll {
 }
 
 pub struct NativeObjectLink {
-    pub(crate) return_updates: Option<(tokio::sync::watch::Receiver<Vec<(std::net::SocketAddr, u64)>>, u64)>,
+    pub(crate) return_updates: Option<(
+        tokio::sync::watch::Receiver<Vec<(std::net::SocketAddr, u64)>>,
+        u64,
+    )>,
     endpoint: NativeEndpoint,
     lanes: BTreeMap<u64, Lane>,
     streams: Vec<u64>,
@@ -646,7 +649,9 @@ impl NativeObjectLink {
         self.endpoint.set_recovery_authority_v1(keys, authority)
     }
 
-    pub fn observe_configured_udp_v1(&mut self) -> Result<super::endpoint::ConfiguredUdpObservationsV1> {
+    pub fn observe_configured_udp_v1(
+        &mut self,
+    ) -> Result<super::endpoint::ConfiguredUdpObservationsV1> {
         self.endpoint.observe_configured_udp_v1()
     }
 
@@ -666,8 +671,12 @@ impl NativeObjectLink {
         self.endpoint.session_id(peer)
     }
     pub fn application_session_id(&self, peer: usize) -> Option<[u8; 16]> {
-        self.session_id(peer)
-            .map(|session| self.retained_sessions.get(&peer).copied().unwrap_or(session))
+        self.session_id(peer).map(|session| {
+            self.retained_sessions
+                .get(&peer)
+                .copied()
+                .unwrap_or(session)
+        })
     }
     /// Actual active route only, not a claimed advertised address.
     pub fn peer_route(&self, peer: usize) -> Result<super::carrier::NativeRoute> {
@@ -746,7 +755,9 @@ impl NativeObjectLink {
         Ok(retired)
     }
     pub fn session_validity(&mut self, peer: usize) -> Result<NativeSessionValidity> {
-        let session = self.application_session_id(peer).context("peer not authenticated")?;
+        let session = self
+            .application_session_id(peer)
+            .context("peer not authenticated")?;
         let entry = self
             .session_validity
             .entry(peer)
@@ -824,7 +835,11 @@ impl NativeObjectLink {
             .usage;
         Ok((u.messages, u.bytes))
     }
-    pub(crate) fn set_return_paths(&mut self, paths: Vec<std::net::SocketAddr>, until: Option<Instant>) {
+    pub(crate) fn set_return_paths(
+        &mut self,
+        paths: Vec<std::net::SocketAddr>,
+        until: Option<Instant>,
+    ) {
         self.endpoint.set_return_paths(paths, until);
     }
 
@@ -989,8 +1004,11 @@ impl NativeObjectLink {
                     *next_expiry = u64::MAX;
                     let mut paths = Vec::new();
                     for &(addr, expiry) in snapshot.iter() {
-                        if expiry > wall_ms && addr.is_ipv6() && addr.port() >= 1024
-                            && crate::endpoint_observation::is_public_observed_endpoint_v2(addr) {
+                        if expiry > wall_ms
+                            && addr.is_ipv6()
+                            && addr.port() >= 1024
+                            && crate::endpoint_observation::is_public_observed_endpoint_v2(addr)
+                        {
                             *next_expiry = (*next_expiry).min(expiry);
                             paths.push(addr);
                         }

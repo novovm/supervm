@@ -263,7 +263,8 @@ impl AuthenticatedUdpIngressV1 {
         replacement: NativeEndpoint,
         now: Instant,
     ) -> Result<()> {
-        self.link.resume_bound_carrier_v1(peer, proof, replacement, now, || Ok(()))
+        self.link
+            .resume_bound_carrier_v1(peer, proof, replacement, now, || Ok(()))
     }
     #[cfg(any(feature = "iroh-transport", feature = "tls-transport"))]
     pub fn request_udp_recovery_v1(

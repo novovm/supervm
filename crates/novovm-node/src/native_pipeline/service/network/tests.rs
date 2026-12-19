@@ -1070,22 +1070,87 @@ fn native_publication_requires_udp_evidence_and_retains_a_qualified_path() -> Re
     };
     let both = [(true, old.ip()), (true, fresh.ip()), (true, loopback.ip())];
     assert_eq!(select(bound, None, &both, vec![], 10), None);
-    assert_eq!(select(bound, None, &both,
-        vec![witness(virtual_ip, 2, 20), witness(loopback, 2, 20)], 10), None);
-    assert_eq!(select(bound, Some(old), &both,
-        vec![witness(fresh, 1, 20), witness(old, 1, 20)], 10), Some(old));
-    assert_eq!(select(bound, Some(old), &both,
-        vec![witness(fresh, 1, 30), witness(old, 1, 20)], 20), Some(fresh));
-    assert_eq!(select(old, Some(old), &both, vec![witness(fresh, 1, 20)], 10), None);
-    assert_eq!(select(bound, None, &both, vec![witness(public, 1, 20)], 10), None);
-    assert_eq!(select(bound, None, &both, vec![witness(public, 2, 20)], 10), Some(public));
-    assert_eq!(select(bound, Some(old), &both,
-        vec![witness(old, 1, 20), witness(public, 2, 20)], 10), Some(public));
-    assert_eq!(select(bound, Some(old), &both,
-        vec![witness(public, 1, 20), witness(old, 1, 20)], 10), Some(old));
-    assert_eq!(select(bound, Some(public), &both,
-        vec![witness(public, 2, 10), witness(old, 1, 20)], 10), Some(old));
-    assert_eq!(select("0.0.0.0:46100".parse()?, None, &both,
-        vec![witness(old, 1, 20)], 10), None);
+    assert_eq!(
+        select(
+            bound,
+            None,
+            &both,
+            vec![witness(virtual_ip, 2, 20), witness(loopback, 2, 20)],
+            10
+        ),
+        None
+    );
+    assert_eq!(
+        select(
+            bound,
+            Some(old),
+            &both,
+            vec![witness(fresh, 1, 20), witness(old, 1, 20)],
+            10
+        ),
+        Some(old)
+    );
+    assert_eq!(
+        select(
+            bound,
+            Some(old),
+            &both,
+            vec![witness(fresh, 1, 30), witness(old, 1, 20)],
+            20
+        ),
+        Some(fresh)
+    );
+    assert_eq!(
+        select(old, Some(old), &both, vec![witness(fresh, 1, 20)], 10),
+        None
+    );
+    assert_eq!(
+        select(bound, None, &both, vec![witness(public, 1, 20)], 10),
+        None
+    );
+    assert_eq!(
+        select(bound, None, &both, vec![witness(public, 2, 20)], 10),
+        Some(public)
+    );
+    assert_eq!(
+        select(
+            bound,
+            Some(old),
+            &both,
+            vec![witness(old, 1, 20), witness(public, 2, 20)],
+            10
+        ),
+        Some(public)
+    );
+    assert_eq!(
+        select(
+            bound,
+            Some(old),
+            &both,
+            vec![witness(public, 1, 20), witness(old, 1, 20)],
+            10
+        ),
+        Some(old)
+    );
+    assert_eq!(
+        select(
+            bound,
+            Some(public),
+            &both,
+            vec![witness(public, 2, 10), witness(old, 1, 20)],
+            10
+        ),
+        Some(old)
+    );
+    assert_eq!(
+        select(
+            "0.0.0.0:46100".parse()?,
+            None,
+            &both,
+            vec![witness(old, 1, 20)],
+            10
+        ),
+        None
+    );
     Ok(())
 }

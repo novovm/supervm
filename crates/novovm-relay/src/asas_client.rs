@@ -129,27 +129,44 @@ impl ClientConfigV1 {
         use novovm_protocol::uca_number::{parse_identity_number, ProofPositionV2};
         self.validate()?;
         let position = ProofPositionV2::identity(parse_identity_number(number)?);
-        let discovery = self.discovery.clone().context("directory profile required")?;
+        let discovery = self
+            .discovery
+            .clone()
+            .context("directory profile required")?;
         let identity = self.identity()?;
         let endpoint = IrohEndpointOwnerV1::bind(discovery.carrier_config()?, || Ok(())).await?;
-        let candidate = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let candidate =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
         let output = candidate.clone();
-        let result = endpoint.with_continuous_service_v4(|| Ok(()), move |scope| {
-            Box::pin(async move {
-                // Collect only the signed public key. Never dial the returned
-                // record here. The installed authority separately verifies it.
-                let _ = discovery.lookup_uca_device(scope, &identity, position, |key| {
-                    let mut keys = output.lock().map_err(|_| anyhow::anyhow!("directory lock"))?;
-                    if keys.len() < IPC_LIMIT / (MLDSA65_PUBLIC_KEY_BYTES * 4 + 2) { keys.insert(key.to_vec()); }
-                    Ok(false)
-                }).await;
-                Ok(())
-            })
-        }).await;
+        let result = endpoint
+            .with_continuous_service_v4(
+                || Ok(()),
+                move |scope| {
+                    Box::pin(async move {
+                        // Collect only the signed public key. Never dial the returned
+                        // record here. The installed authority separately verifies it.
+                        let _ = discovery
+                            .lookup_uca_device(scope, &identity, position, |key| {
+                                let mut keys = output
+                                    .lock()
+                                    .map_err(|_| anyhow::anyhow!("directory lock"))?;
+                                if keys.len() < IPC_LIMIT / (MLDSA65_PUBLIC_KEY_BYTES * 4 + 2) {
+                                    keys.insert(key.to_vec());
+                                }
+                                Ok(false)
+                            })
+                            .await;
+                        Ok(())
+                    })
+                },
+            )
+            .await;
         let closed = endpoint.close().await;
         result?;
         closed?;
-        let keys = candidate.lock().map_err(|_| anyhow::anyhow!("directory lock"))?;
+        let keys = candidate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("directory lock"))?;
         Ok(keys.iter().cloned().collect())
     }
 
@@ -369,7 +386,11 @@ fn recovery_update(
     if record.sequence <= sequence || record.expires_at_ms <= now {
         return Ok(None);
     }
-    Ok(Some((record.sequence, record.expires_at_ms, renewed_native(record, sequence, now)?)))
+    Ok(Some((
+        record.sequence,
+        record.expires_at_ms,
+        renewed_native(record, sequence, now)?,
+    )))
 }
 
 impl NativeRecovery<'_> {
@@ -500,7 +521,10 @@ fn remember_direct(config: &ClientConfigV1, device: &[u8], addr: SocketAddr) {
         }
         // One prior endpoint, scoped to the same UCA, device and server pin.
         // This is a dial hint only. Never restore credentials or replay IPC.
-        save_hint(path.with_extension("previous"), current.to_string().as_bytes());
+        save_hint(
+            path.with_extension("previous"),
+            current.to_string().as_bytes(),
+        );
     }
     save_hint(path, addr.to_string().as_bytes());
 }
@@ -561,9 +585,14 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     let started = Instant::now();
     // A manual endpoint is a dial hint only. Try it ahead of the authenticated
     // cache, with the same pinned transport identity and mandatory UCA login.
-    let last = direct_hint_path(config, identity.public_key()).and_then(|p| preferred_direct_hint(&p));
+    let last =
+        direct_hint_path(config, identity.public_key()).and_then(|p| preferred_direct_hint(&p));
     let cached = last.or(config.server_address);
-    for addr in config.server_address.into_iter().chain(last.filter(|a| Some(*a) != config.server_address)) {
+    for addr in config
+        .server_address
+        .into_iter()
+        .chain(last.filter(|a| Some(*a) != config.server_address))
+    {
         match ClientOwnerV1::connect_native_transport(
             config,
             identity.clone(),
@@ -583,7 +612,9 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                 // Repair a missing primary only after the fallback passed login.
                 remember_direct(config, identity.public_key(), addr);
                 if Some(addr) == config.server_address {
-                    eprintln!("ASAS B transport selected: native-udp (explicit authenticated route)");
+                    eprintln!(
+                        "ASAS B transport selected: native-udp (explicit authenticated route)"
+                    );
                 } else {
                     eprintln!("ASAS B transport selected: native-udp (cached authenticated route)");
                 }
@@ -600,30 +631,42 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     // A signed locator is only a short-lived route hint. Never cache
     // login, device grants or transport state. Consume once so a
     // failed connection returns to discovery on the next attempt.
-    let hint = direct_hint_path(config, identity.public_key())
-        .map(|path| path.with_extension("locator"));
+    let hint =
+        direct_hint_path(config, identity.public_key()).map(|path| path.with_extension("locator"));
     let prior = hint.as_ref().and_then(|path| {
         use std::io::Read;
         let mut bytes = Vec::new();
         let file = std::fs::File::open(path).ok()?;
-        file.take(MAX_WIRE_BYTES as u64).read_to_end(&mut bytes).ok()?;
+        file.take(MAX_WIRE_BYTES as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
         std::fs::remove_file(path).ok()?;
-        let record = decode_node_locator_v1(&bytes, &config.server_key,
-            discovery.pins(), wall_ms().ok()?, &identity).ok()?;
+        let record = decode_node_locator_v1(
+            &bytes,
+            &config.server_key,
+            discovery.pins(),
+            wall_ms().ok()?,
+            &identity,
+        )
+        .ok()?;
         discovery.validate_service_routes(&record).ok()?;
         // Reuse a signed hint only if it can survive a silent UDP probe.
         // A fresh lookup still races the prior authenticated endpoint.
         let now = wall_ms().ok()?;
         if !locator_covers_probe(now, record.expires_at_ms, config.carrier_fallback) {
-            eprintln!("ASAS signed cache too short for probe; remaining-ms={}", record.expires_at_ms.saturating_sub(now));
+            eprintln!(
+                "ASAS signed cache too short for probe; remaining-ms={}",
+                record.expires_at_ms.saturating_sub(now)
+            );
             return None;
         }
         // A still-signed copy of the silent primary must not suppress
         // the last authenticated address and a fresh directory race.
-        let pinned = novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)
-            .ok()?.map(|route| route.address);
-        if cached.is_some() && pinned == cached
-            && carrier_fallback_route(config, &record).is_err()
+        let pinned =
+            novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)
+                .ok()?
+                .map(|route| route.address);
+        if cached.is_some() && pinned == cached && carrier_fallback_route(config, &record).is_err()
         {
             return None;
         }
@@ -642,8 +685,14 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     let mut probe = Box::pin(async move {
         let addr = cached.context("missing cached route")?;
         ClientOwnerV1::probe_native_transport(
-            &probe_config, probe_key, addr, Duration::from_secs(10), Some(&cancelled), true,
-        ).await
+            &probe_config,
+            probe_key,
+            addr,
+            Duration::from_secs(10),
+            Some(&cancelled),
+            true,
+        )
+        .await
     });
     let mut ready = None;
     let endpoint = {
@@ -940,27 +989,46 @@ impl ClientOwnerV1<'static> {
                 // On a changed destination keep the source learned by the remote
                 // listener. Rotate only after silence from the same destination.
                 novovm_network::endpoint_observation::native_ipv6_source_preference(
-                    address, temporary_first,
-                ).unwrap_or(bind.ip())
+                    address,
+                    temporary_first,
+                )
+                .unwrap_or(bind.ip())
             } else {
                 bind.ip()
             };
             #[cfg(not(all(windows, feature = "iroh-transport")))]
             let source = bind.ip();
             let primary = UdpSocket::bind(SocketAddr::new(source, address.port()));
-            eprintln!("ASAS native source preference={} bind={}",
-                if temporary_first { "temporary" } else { "stable" },
-                if primary.is_ok() { "preferred" } else { "alternate-required" });
+            eprintln!(
+                "ASAS native source preference={} bind={}",
+                if temporary_first {
+                    "temporary"
+                } else {
+                    "stable"
+                },
+                if primary.is_ok() {
+                    "preferred"
+                } else {
+                    "alternate-required"
+                }
+            );
             // A local address can disappear between interface selection and
             // bind. Prefer another public source on the same observed port.
             #[cfg(all(windows, feature = "iroh-transport"))]
             let primary = primary.or_else(|error| {
-                if bind.ip().is_unspecified() && matches!(error.kind(),
-                    std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::AddrInUse)
+                if bind.ip().is_unspecified()
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::AddrInUse
+                    )
                 {
-                    if let Some(next) = novovm_network::endpoint_observation::native_ipv6_source_excluding(
-                        address, temporary_first, Some(source),
-                    ) {
+                    if let Some(next) =
+                        novovm_network::endpoint_observation::native_ipv6_source_excluding(
+                            address,
+                            temporary_first,
+                            Some(source),
+                        )
+                    {
                         return UdpSocket::bind(SocketAddr::new(next, address.port()));
                     }
                 }
@@ -1043,7 +1111,10 @@ impl ClientOwnerV1<'static> {
             link.peer_id(0)? == config.server_id(),
             "A node pin mismatch"
         );
-        eprintln!("route-ms udp-handshake={}", first_offer.elapsed().as_millis());
+        eprintln!(
+            "route-ms udp-handshake={}",
+            first_offer.elapsed().as_millis()
+        );
         let application = NativeApplicationClientV1::attach(&mut link, 0, STREAM, domain())?;
         let owner = Self {
             link,
@@ -1102,7 +1173,8 @@ impl<'a> ClientOwnerV1<'a> {
         };
         let number = uca.uca_number.as_deref().context("numeric UCA required")?;
         novovm_protocol::uca_number::parse_identity_number(number)?;
-        let begin = json!({"identity":uca.identity,"public_key":key.public_key(),"uca_number":number});
+        let begin =
+            json!({"identity":uca.identity,"public_key":key.public_key(),"uca_number":number});
         let challenge: LoginChallengeV1 = serde_json::from_value(
             self.request("login_begin", begin)
                 .await
@@ -1178,7 +1250,8 @@ impl<'a> ClientOwnerV1<'a> {
                 let mut value: Value = serde_json::from_slice(&bytes)?;
                 if operation == "capabilities" {
                     if subscribe && value["nativeIdlePulse"] == 1 {
-                        self.pulse_timeout = Some(pulse_deadline(value["nativeIdlePulseMs"].as_u64()));
+                        self.pulse_timeout =
+                            Some(pulse_deadline(value["nativeIdlePulseMs"].as_u64()));
                         value.as_object_mut().unwrap().remove("nativeIdlePulseMs");
                         value.as_object_mut().unwrap().remove("nativeIdlePulse");
                         eprintln!("ASAS native idle pulse negotiated");
@@ -1214,14 +1287,16 @@ impl<'a> ClientOwnerV1<'a> {
         self.serve_io_upgrading(input, output, None).await
     }
 
-    async fn serve_io_upgrading<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
+    async fn serve_io_upgrading<
+        R: tokio::io::AsyncBufRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    >(
         &mut self,
         mut input: R,
         mut output: W,
         recovery: Option<NativeRecovery<'_>>,
     ) -> Result<()> {
-        if std::env::var_os("ASAS_DISCOVERY_PARK_V1").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
+        if std::env::var_os("ASAS_DISCOVERY_PARK_V1").as_deref() == Some(std::ffi::OsStr::new("1"))
         {
             eprintln!("ASAS discovery ready v1");
         }
@@ -1230,14 +1305,21 @@ impl<'a> ClientOwnerV1<'a> {
         let expected = self.login.clone();
         let promote = async {
             if let Some(mut route) = recovery {
-                let NativeRecovery { config: cfg, identity: key, .. } = route;
+                let NativeRecovery {
+                    config: cfg,
+                    identity: key,
+                    ..
+                } = route;
                 if let (Some(uca), Some(login)) = (&cfg.uca, expected) {
                     // A busy matching port can force an ephemeral socket. Rebind quickly
                     // on silence, but never abandon a challenged handshake early.
                     let pulse = novovm_network::native_application::PULSE_INTERVAL;
                     let mut wait = pulse / 4;
                     let started = Instant::now();
-                    let discovery = cfg.discovery.as_ref().context(ClientFailureStage::Discovery)?;
+                    let discovery = cfg
+                        .discovery
+                        .as_ref()
+                        .context(ClientFailureStage::Discovery)?;
                     let scope = route.scope;
                     let lookup = || Box::pin(discovery.lookup(scope, key, &cfg.server_key));
                     // The native attempt was silent before carrier admission. A signed
@@ -1249,9 +1331,8 @@ impl<'a> ClientOwnerV1<'a> {
                     loop {
                         if !immediate {
                             let sleep = match route.expires {
-                                Some(until) if route.address.is_some() => {
-                                    wait.min(Duration::from_millis(until.saturating_sub(wall_ms()?)))
-                                }
+                                Some(until) if route.address.is_some() => wait
+                                    .min(Duration::from_millis(until.saturating_sub(wall_ms()?))),
                                 _ => wait,
                             };
                             let delay = tokio::time::sleep(sleep);
@@ -1307,7 +1388,12 @@ impl<'a> ClientOwnerV1<'a> {
                         let Some(addr) = route.address else { continue };
                         let changed = std::sync::atomic::AtomicBool::new(false);
                         let attempt = ClientOwnerV1::probe_native_transport(
-                            cfg, key.clone(), addr, pulse, Some(&changed), false,
+                            cfg,
+                            key.clone(),
+                            addr,
+                            pulse,
+                            Some(&changed),
+                            false,
                         );
                         tokio::pin!(attempt);
                         let result = if pending.is_some() || Instant::now() >= refresh_at {
@@ -1357,15 +1443,31 @@ impl<'a> ClientOwnerV1<'a> {
                             }
                             Err(e) => return Err(e),
                             Ok(mut direct) => {
-                                if !route.current()? { continue; }
+                                if !route.current()? {
+                                    continue;
+                                }
                                 direct.login(cfg, uca, key).await?;
-                                ensure!(direct.login.as_ref() == Some(&login), ClientFailureStage::CompletionBinding);
-                                let health = direct.request("capabilities", json!({
-                                    "subscribeChanges":1, "acceptEditsCapability":1
-                                })).await?;
-                                ensure!(health["remoteRouteReady"] == true && health["changeStream"] == 1
-                                    && direct.pulse_timeout.is_some(), "native subscription not confirmed");
-                                if !route.current()? { continue; }
+                                ensure!(
+                                    direct.login.as_ref() == Some(&login),
+                                    ClientFailureStage::CompletionBinding
+                                );
+                                let health = direct
+                                    .request(
+                                        "capabilities",
+                                        json!({
+                                            "subscribeChanges":1, "acceptEditsCapability":1
+                                        }),
+                                    )
+                                    .await?;
+                                ensure!(
+                                    health["remoteRouteReady"] == true
+                                        && health["changeStream"] == 1
+                                        && direct.pulse_timeout.is_some(),
+                                    "native subscription not confirmed"
+                                );
+                                if !route.current()? {
+                                    continue;
+                                }
                                 return Ok((direct, health["workerNodeId"].clone(), addr));
                             }
                         }
@@ -1430,7 +1532,9 @@ impl<'a> ClientOwnerV1<'a> {
                 use novovm_network::native_application::IDLE_PULSE;
                 changes &= !IDLE_PULSE;
                 ensure!(
-                    self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < timeout),
+                    self.link
+                        .peer_last_authenticated(0)
+                        .is_some_and(|last| last.elapsed() < timeout),
                     "native authenticated idle deadline; no replay"
                 );
             }
@@ -1460,7 +1564,9 @@ impl<'a> ClientOwnerV1<'a> {
             previous = Some(request.id);
             // Keep the probe progressing during a slow capabilities response.
             // Never duplicate the request or hand off an in-flight IPC operation.
-            let overlap = probing && ready.is_none() && subscribed_worker.is_some()
+            let overlap = probing
+                && ready.is_none()
+                && subscribed_worker.is_some()
                 && request.operation == "capabilities";
             let value = {
                 let original = self.request(&request.operation, request.input);
@@ -1504,7 +1610,10 @@ mod tests {
     fn cache_offer_retries_before_discovery() {
         let budget = CACHED_OFFER_WINDOW;
         assert!(offer_retry(budget) * 2 < budget);
-        assert_eq!(offer_retry(Duration::from_secs(10)), Duration::from_millis(800));
+        assert_eq!(
+            offer_retry(Duration::from_secs(10)),
+            Duration::from_millis(800)
+        );
     }
     #[test]
     fn cached_locator_must_outlive_the_native_probe() {
@@ -1634,7 +1743,13 @@ mod tests {
             "QUIC data fallback must be explicitly authorized"
         );
         let original = config.server_id();
-        for invalid in ["0.0.0.0:10", "224.0.0.1:22", "[::ffff:0.0.0.0]:55", "127.0.0.1:0", "255.255.255.255:99"] {
+        for invalid in [
+            "0.0.0.0:10",
+            "224.0.0.1:22",
+            "[::ffff:0.0.0.0]:55",
+            "127.0.0.1:0",
+            "255.255.255.255:99",
+        ] {
             config.server_address = Some(invalid.parse()?);
             assert!(config.validate().is_err());
         }
@@ -1746,22 +1861,46 @@ mod tests {
         assert_eq!(renewed_native(&native_only, 0, now)?, Some(native.address));
         assert_eq!(renewed_native(&native_only, 1, now)?, None);
         assert_eq!(renewed_native(&native_only, 2, now)?, None);
-        assert_eq!(renewed_native(&native_only, 0, native_only.expires_at_ms)?, None);
+        assert_eq!(
+            renewed_native(&native_only, 0, native_only.expires_at_ms)?,
+            None
+        );
         // Do not wait for an older, still-live record to expire before
         // switching. Retries of that record cannot roll back the newer one.
-        let moved = NativeMailboxEndpointV7 { address: "127.0.0.1:10".parse()?, ..native };
+        let moved = NativeMailboxEndpointV7 {
+            address: "127.0.0.1:10".parse()?,
+            ..native
+        };
         let updated = novovm_network::product_directory::sign_relay_record_v1(
-            &key, "component-route", vec![moved.endpoint()?], now, now + 10000, 2,
+            &key,
+            "component-route",
+            vec![moved.endpoint()?],
+            now,
+            now + 10000,
+            2,
         )?;
-        assert_eq!(recovery_update(&updated, 1, now)?, Some((2, now + 10000, Some(moved.address))));
+        assert_eq!(
+            recovery_update(&updated, 1, now)?,
+            Some((2, now + 10000, Some(moved.address)))
+        );
         assert_eq!(recovery_update(&updated, 2, now)?, None);
         assert_eq!(recovery_update(&native_only, 2, now)?, None);
         assert_eq!(recovery_update(&updated, 1, now + 10000)?, None);
         let revoked = novovm_network::product_directory::sign_relay_record_v1(
-            &key, "component-route", vec![carrier.endpoint()?], now, now + 10000, 3,
+            &key,
+            "component-route",
+            vec![carrier.endpoint()?],
+            now,
+            now + 10000,
+            3,
         )?;
-        assert_eq!(recovery_update(&revoked, 2, now)?, Some((3, now + 10000, None)));
-        let missing = carrier_fallback_route(&config, &native_only).err().expect("no carrier declared");
+        assert_eq!(
+            recovery_update(&revoked, 2, now)?,
+            Some((3, now + 10000, None))
+        );
+        let missing = carrier_fallback_route(&config, &native_only)
+            .err()
+            .expect("no carrier declared");
         assert_eq!(public_failure_stage(&missing), "discovery");
         Ok(())
     }
@@ -1884,7 +2023,9 @@ mod tests {
             let remote = loop {
                 match delayed.peek_from(&mut first) {
                     Ok((_, remote)) => break remote,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        tokio::task::yield_now().await
+                    }
                     Err(e) => return Err(e.into()),
                 }
             };
@@ -1905,8 +2046,12 @@ mod tests {
                 let b = component_identity([seed; 32]);
                 let mut owner = if seed == 94 {
                     ClientOwnerV1::connect_native_transport(
-                        &config, b.clone(), address, CACHED_OFFER_WINDOW,
-                    ).await?
+                        &config,
+                        b.clone(),
+                        address,
+                        CACHED_OFFER_WINDOW,
+                    )
+                    .await?
                 } else if discovered {
                     ClientOwnerV1::try_discovered_native(&config, &b, address)
                         .await?

@@ -59,7 +59,8 @@ impl GenesisView {
         );
         let founder_account = AccountId::Bytes32(receiver.account);
         ensure!(
-            founder.active && founder.asset == NATIVE_NOV_ASSET
+            founder.active
+                && founder.asset == NATIVE_NOV_ASSET
                 && founder.current_spend_epoch == 1
                 && founder.account.as_slice() == receiver.account
                 && private_nov_owner_reference(&founder_account) == d.founder_binding
@@ -114,7 +115,10 @@ impl VerifiedView {
             key: key(d, &account)?,
             value: record(1, 1, self.digest),
         });
-        ensure!(private_nov_owner_reference(&self.founder_account) == d.founder_binding, "wrong founder");
+        ensure!(
+            private_nov_owner_reference(&self.founder_account) == d.founder_binding,
+            "wrong founder"
+        );
         writes.push(StateChange::Put {
             key: key(d, &self.founder_account)?,
             value: record(1, 1, self.founder_digest),
@@ -174,11 +178,11 @@ pub(super) fn initial(d: &Domain, claim: &NovViewingKeyClaimV2) -> Result<StateC
             && claim.genesis == d.signing_domain,
         "wrong initial viewing authority"
     );
-    initial_for_pin(d.economic_domain()?,claim)
+    initial_for_pin(d.economic_domain()?, claim)
 }
 
-pub(crate) fn initial_for_pin(pin:NodeHash,claim:&NovViewingKeyClaimV2)->Result<StateChange>{
-    ensure!(claim.authorization_epoch==1,"wrong initial view epoch");
+pub(crate) fn initial_for_pin(pin: NodeHash, claim: &NovViewingKeyClaimV2) -> Result<StateChange> {
+    ensure!(claim.authorization_epoch == 1, "wrong initial view epoch");
     Ok(StateChange::Put {
         key: view_key(pin, &claim.account),
         value: record(1, 1, Sha256::digest(claim.signing_bytes()?).into()),

@@ -462,7 +462,8 @@ struct AsasReturnHints {
 
 impl AsasReturnHints {
     fn valid(addr: SocketAddr) -> bool {
-        addr.is_ipv6() && addr.port() >= 1024
+        addr.is_ipv6()
+            && addr.port() >= 1024
             && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(addr)
     }
 
@@ -493,9 +494,18 @@ impl AsasReturnHints {
     // Preserve the observation time across restarts. Retired coordinates
     // only assist a handover, never persist for another full day of probes.
     fn live_paths(&self, now: u64) -> Vec<(SocketAddr, u64)> {
-        let current = self.entries.values().map(|(_, addr, seen)| (*addr, seen.saturating_add(86_400_000)));
-        let prior = self.previous.values().map(|(_, addr, seen)| (*addr, seen.saturating_add(60_000)));
-        current.chain(prior).filter(|(_, expiry)| *expiry > now).collect()
+        let current = self
+            .entries
+            .values()
+            .map(|(_, addr, seen)| (*addr, seen.saturating_add(86_400_000)));
+        let prior = self
+            .previous
+            .values()
+            .map(|(_, addr, seen)| (*addr, seen.saturating_add(60_000)));
+        current
+            .chain(prior)
+            .filter(|(_, expiry)| *expiry > now)
+            .collect()
     }
 
     fn remember(&mut self, id: &str, principal: &str, addr: SocketAddr, now: u64) -> bool {
@@ -514,7 +524,12 @@ impl AsasReturnHints {
         true
     }
 
-    fn restore(&mut self, owner: String, peers: &std::collections::BTreeMap<String, String>, now: u64) -> Vec<SocketAddr> {
+    fn restore(
+        &mut self,
+        owner: String,
+        peers: &std::collections::BTreeMap<String, String>,
+        now: u64,
+    ) -> Vec<SocketAddr> {
         if self.owner != owner {
             self.entries.clear();
             self.previous.clear();
@@ -523,7 +538,8 @@ impl AsasReturnHints {
         let mut paths = Vec::new();
         for sources in [&mut self.entries, &mut self.previous] {
             sources.retain(|id, (principal, addr, seen)| {
-                peers.get(id) == Some(principal) && Self::valid(*addr)
+                peers.get(id) == Some(principal)
+                    && Self::valid(*addr)
                     && now.checked_sub(*seen).is_some_and(|age| age < 86_400_000)
             });
             paths.extend(sources.values().map(|v| v.1));
@@ -1003,8 +1019,12 @@ impl Owner {
         let start = async {
             let plugin: novovm_asas_plugin::Config =
                 serde_json::from_slice(&read_bounded(&path, 64 * 1024)?)?;
-            novovm_network::native_application::timing::record("locator", format_args!("startup=workers"));
-            let route = novovm_relay::asas_route::RouteDriverV1::start(&plugin, self.key.clone()).await?;
+            novovm_network::native_application::timing::record(
+                "locator",
+                format_args!("startup=workers"),
+            );
+            let route =
+                novovm_relay::asas_route::RouteDriverV1::start(&plugin, self.key.clone()).await?;
             Ok::<_, anyhow::Error>((route, plugin.network_peers, plugin.uca_authority))
         }
         .await;
@@ -1016,24 +1036,40 @@ impl Owner {
                 return self.run_inner(stop).await;
             }
         };
-        novovm_network::native_application::timing::record("locator", format_args!("startup=workers_ready"));
+        novovm_network::native_application::timing::record(
+            "locator",
+            format_args!("startup=workers_ready"),
+        );
         let _ = status("local_worker_ready");
         let remote = !allowed.is_empty() && self.policy.native_listener.is_some();
-        let remember = remote && authority.is_some()
-            && self.policy.native_listener.as_ref().is_some_and(|cfg| cfg.listen.is_ipv6());
+        let remember = remote
+            && authority.is_some()
+            && self
+                .policy
+                .native_listener
+                .as_ref()
+                .is_some_and(|cfg| cfg.listen.is_ipv6());
         let mut resume = None;
         if remember {
             let path = self.policy.config.root.join("asas-udp-hints.sealed");
-            let mut hints: AsasReturnHints = read_custody(&path).ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-            let owner = novovm_network::product_overlay::peer_id_from_mldsa65_public_key_v1(self.key.public_key());
+            let mut hints: AsasReturnHints = read_custody(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+            let owner = novovm_network::product_overlay::peer_id_from_mldsa65_public_key_v1(
+                self.key.public_key(),
+            );
             let now = now_ms()?;
             hints.restore_and_prune(&path, owner, &allowed, now);
             let (tx, rx) = tokio::sync::watch::channel(hints.live_paths(now));
             resume = Some(rx);
             driver.observe_udp_login(move |id, addr| {
-                let (Some(principal), Ok(now)) = (allowed.get(id), now_ms()) else { return };
-                if !hints.remember(id, principal, addr, now) { return; }
+                let (Some(principal), Ok(now)) = (allowed.get(id), now_ms()) else {
+                    return;
+                };
+                if !hints.remember(id, principal, addr, now) {
+                    return;
+                }
                 tx.send_replace(hints.live_paths(now));
                 if hints.persist(&path).is_err() {
                     eprintln!("ASAS native route hint unavailable");
@@ -1041,7 +1077,13 @@ impl Owner {
             });
         }
         let _local_only_route = (!remote).then(|| route.clone());
-        let run = self.run_inner_with_application(stop.clone(), remote.then_some(route), Some(driver.listener_address()), resume, driver.observation_authority());
+        let run = self.run_inner_with_application(
+            stop.clone(),
+            remote.then_some(route),
+            Some(driver.listener_address()),
+            resume,
+            driver.observation_authority(),
+        );
         tokio::pin!(run);
         let result = tokio::select! {
             result = &mut run => result,
@@ -1167,7 +1209,8 @@ impl Owner {
     }
 
     async fn run_inner(self, stop: Arc<AtomicBool>) -> Result<()> {
-        self.run_inner_with_application(stop, None, None, None, None).await
+        self.run_inner_with_application(stop, None, None, None, None)
+            .await
     }
 
     async fn run_inner_with_application(
@@ -1277,9 +1320,14 @@ impl Owner {
             });
             let selected = match with_application {
                 Some(Ok(mut listener)) => {
-                    novovm_network::native_application::timing::record("locator", format_args!("startup=udp_bound"));
+                    novovm_network::native_application::timing::record(
+                        "locator",
+                        format_args!("startup=udp_bound"),
+                    );
                     if settings.return_paths.is_empty() {
-                        if let Some(rx) = resume { listener.follow_return_paths(rx)?; }
+                        if let Some(rx) = resume {
+                            listener.follow_return_paths(rx)?;
+                        }
                     } else {
                         listener.set_return_paths(settings.return_paths.clone())?;
                     }
@@ -1939,30 +1987,38 @@ mod tests {
     fn native_return_paths_prune_sealed_history_before_another_login() -> Result<()> {
         let fixture = Fixture::new()?;
         let path = fixture.0.root.join("asas-udp-hints.sealed");
-        let mut hints = AsasReturnHints { owner: "server".into(), ..Default::default() };
+        let mut hints = AsasReturnHints {
+            owner: "server".into(),
+            ..Default::default()
+        };
         let peers = std::collections::BTreeMap::from([("peer".into(), "user".into())]);
         let old = "[2606:4700::1]:55497".parse()?;
         let new = "[2606:4700::2]:55497".parse()?;
         assert!(hints.remember("peer", "user", old, 1));
         assert!(hints.remember("peer", "user", new, 2));
         hints.persist(&path)?;
-        let reopen = || -> Result<AsasReturnHints> {
-            Ok(serde_json::from_slice(&read_custody(&path)?)?)
-        };
-        assert_eq!(reopen()?.restore_and_prune(&path, "server".into(), &peers, 86_400_001), [new]);
+        let reopen =
+            || -> Result<AsasReturnHints> { Ok(serde_json::from_slice(&read_custody(&path)?)?) };
+        assert_eq!(
+            reopen()?.restore_and_prune(&path, "server".into(), &peers, 86_400_001),
+            [new]
+        );
         let mut pruned = reopen()?;
         assert!(pruned.previous.is_empty());
         assert_eq!(pruned.entries.len(), 1);
         pruned.restore_and_prune(&path, "server".into(), &Default::default(), 86_400_001);
-        assert!(reopen()?.restore("server".into(), &peers, 86_400_001).is_empty());
+        assert!(reopen()?
+            .restore("server".into(), &peers, 86_400_001)
+            .is_empty());
         Ok(())
     }
 
     #[test]
     fn native_return_paths_rotate_and_reopen_without_extending_old_observations() {
         let mut hints: AsasReturnHints = serde_json::from_str(
-            r#"{"owner":"server","entries":{"peer":["user","[2606:4700::1]:55497",1]}}"#
-        ).unwrap();
+            r#"{"owner":"server","entries":{"peer":["user","[2606:4700::1]:55497",1]}}"#,
+        )
+        .unwrap();
         let peers = std::collections::BTreeMap::from([("peer".into(), "user".into())]);
         let old = "[2606:4700::1]:55497".parse().unwrap();
         let new = "[2606:4700::2]:55497".parse().unwrap();
@@ -1976,15 +2032,22 @@ mod tests {
         assert_eq!(reopened.live_paths(60_001), [(new, 86_400_101)]);
         assert!(reopened.live_paths(86_400_101).is_empty());
         assert_eq!(reopened.restore("server".into(), &peers, 86_400_001), [new]);
-        assert!(hints.restore("server".into(), &Default::default(), 102).is_empty());
+        assert!(hints
+            .restore("server".into(), &Default::default(), 102)
+            .is_empty());
         assert!(hints.restore("server".into(), &peers, 103).is_empty());
         assert!(reopened.remember("peer", "user", old, 86_400_002));
-        assert!(reopened.restore("other".into(), &peers, 86_400_003).is_empty());
+        assert!(reopened
+            .restore("other".into(), &peers, 86_400_003)
+            .is_empty());
     }
 
     #[test]
     fn native_return_paths_reject_retired_private_and_stale_sources() {
-        let mut hints = AsasReturnHints { owner: "server".into(), ..Default::default() };
+        let mut hints = AsasReturnHints {
+            owner: "server".into(),
+            ..Default::default()
+        };
         let addr = "[2606:4700::1]:55497".parse().unwrap();
         let now = 100_000_000;
         let mut peers = std::collections::BTreeMap::new();
@@ -2004,14 +2067,19 @@ mod tests {
         assert_eq!(hints.restore("server".into(), &peers, now), [addr]);
         assert_eq!(hints.entries.len(), 1);
         assert!(hints.entries.contains_key("live"));
-        assert!(hints.restore("another-server".into(), &peers, now).is_empty());
+        assert!(hints
+            .restore("another-server".into(), &peers, now)
+            .is_empty());
     }
 
     #[test]
     fn native_return_paths_are_public_local_policy_only() {
         let mut cfg = settings();
         assert!(cfg.validate().is_ok());
-        assert!(serde_json::to_value(&cfg).unwrap().get("return_paths").is_none());
+        assert!(serde_json::to_value(&cfg)
+            .unwrap()
+            .get("return_paths")
+            .is_none());
         cfg.return_paths = vec!["[2606:4700::1]:50000".parse().unwrap()];
         assert!(cfg.validate().is_err());
         cfg.listen = "[::]:0".parse().unwrap();
@@ -2019,7 +2087,12 @@ mod tests {
         assert!(cfg.validate().is_ok());
         cfg.return_paths.push(cfg.return_paths[0]);
         assert!(cfg.validate().is_err());
-        for addr in ["[::1]:50000", "[fd00::1]:50000", "[2606:4700::1]:53", "127.0.0.1:50000"] {
+        for addr in [
+            "[::1]:50000",
+            "[fd00::1]:50000",
+            "[2606:4700::1]:53",
+            "127.0.0.1:50000",
+        ] {
             cfg.return_paths = vec![addr.parse().unwrap()];
             assert!(cfg.validate().is_err());
         }

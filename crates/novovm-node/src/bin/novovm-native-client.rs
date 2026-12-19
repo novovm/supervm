@@ -34,7 +34,10 @@ fn main() -> Result<()> {
     let config = Path::new(&args[0]);
     #[cfg(feature = "iroh-transport")]
     if action == "acode-pair" {
-        ensure!(args.len() == 3, "expected the installed profile digest only");
+        ensure!(
+            args.len() == 3,
+            "expected the installed profile digest only"
+        );
         return novovm_node::native_pipeline::service::network::run_installed_acode_pairing(
             config,
             args[2].to_str().context("profile SHA-256")?,
@@ -346,7 +349,9 @@ fn main() -> Result<()> {
             novovm_node::native_pipeline::service::network::sync_installed_state_from_validator(
                 config,
                 args[2].to_str().context("profile SHA-256")?,
-                args[4].to_str().context("validator transport fingerprint")?,
+                args[4]
+                    .to_str()
+                    .context("validator transport fingerprint")?,
             )?
         }
         #[cfg(not(feature = "iroh-transport"))]
@@ -360,10 +365,8 @@ fn main() -> Result<()> {
         {
             use novovm_node::native_pipeline::service::network::InstalledUcaAuthority;
 
-            let authority = InstalledUcaAuthority::open(
-                config,
-                args[2].to_str().context("profile SHA-256")?,
-            )?;
+            let authority =
+                InstalledUcaAuthority::open(config, args[2].to_str().context("profile SHA-256")?)?;
             let receiving = authority.verify_node_enrollment(
                 args[3].to_str().context("UCA number")?,
                 &read_mldsa_public_key(Path::new(&args[4]))?,
@@ -380,26 +383,27 @@ fn main() -> Result<()> {
             | "prove-native-treasury"
             | "verify-native-treasury"
     ) {
-        ensure!(matches!(action, "prove-native-economics" | "verify-native-economics"),
-            "public treasury balances retired; recover authorized private notes");
+        ensure!(
+            matches!(action, "prove-native-economics" | "verify-native-economics"),
+            "public treasury balances retired; recover authorized private notes"
+        );
         ensure!(args.len() == 6, "economic proof requires profile SHA-256, height, proof file and approved economic domain");
         #[cfg(feature = "iroh-transport")]
         {
-            use novovm_node::native_pipeline::service::{
-                network::InstalledUcaAuthority, rpc::hex,
-            };
+            use novovm_node::native_pipeline::service::{network::InstalledUcaAuthority, rpc::hex};
 
-            let authority = InstalledUcaAuthority::open(
-                config,
-                args[2].to_str().context("profile SHA-256")?,
-            )?;
+            let authority =
+                InstalledUcaAuthority::open(config, args[2].to_str().context("profile SHA-256")?)?;
             let height = args[3].to_str().context("finalized height")?.parse()?;
             let file = Path::new(&args[4]);
             let hex_pin = args[5].to_str().context("economic domain")?;
-            ensure!(hex_pin.len() == 64 && hex_pin.bytes().all(|b| b.is_ascii_hexdigit()), "invalid economic domain");
+            ensure!(
+                hex_pin.len() == 64 && hex_pin.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid economic domain"
+            );
             let mut pin = [0u8; 32];
             for (i, byte) in pin.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&hex_pin[2*i..2*i+2], 16)?;
+                *byte = u8::from_str_radix(&hex_pin[2 * i..2 * i + 2], 16)?;
             }
             let verified = if action == "prove-native-economics" {
                 authority.export_native_economics_proof(height, pin, file)?
@@ -425,29 +429,35 @@ fn main() -> Result<()> {
         {
             use novovm_node::native_pipeline::service::network::InstalledUcaAuthority;
             let key = read_mldsa_public_key(Path::new(&args[3]))?;
-            let authority = InstalledUcaAuthority::open(
-                config,
-                args[2].to_str().context("profile SHA-256")?,
-            )?;
+            let authority =
+                InstalledUcaAuthority::open(config, args[2].to_str().context("profile SHA-256")?)?;
             let verified = authority.verify_enrollment_voucher(&key)?;
             serde_json::to_value(verified)?
         }
         #[cfg(not(feature = "iroh-transport"))]
         anyhow::bail!("voucher funding checks require installed chain verification");
     } else if action == "check-asas-scope" {
-        ensure!(args.len() == 4, "expected profile digest and ASAS scope file");
+        ensure!(
+            args.len() == 4,
+            "expected profile digest and ASAS scope file"
+        );
         #[cfg(feature = "iroh-transport")]
         {
             use novovm_node::native_pipeline::service::network::InstalledUcaAuthority;
             use novovm_protocol::uca_application::ApplicationGrantSelectorV1;
             let file = Path::new(&args[3]);
-            ensure!(file.is_file() && file.metadata()?.len() <= 16384, "invalid ASAS scope");
-            let selector: ApplicationGrantSelectorV1 = serde_json::from_slice(&std::fs::read(file)?)?;
-            ensure!(selector.application == novovm_protocol::asas_login::application_id(), "expected ASAS grant");
-            let mut authority = InstalledUcaAuthority::open(
-                config,
-                args[2].to_str().context("profile SHA-256")?,
-            )?;
+            ensure!(
+                file.is_file() && file.metadata()?.len() <= 16384,
+                "invalid ASAS scope"
+            );
+            let selector: ApplicationGrantSelectorV1 =
+                serde_json::from_slice(&std::fs::read(file)?)?;
+            ensure!(
+                selector.application == novovm_protocol::asas_login::application_id(),
+                "expected ASAS grant"
+            );
+            let mut authority =
+                InstalledUcaAuthority::open(config, args[2].to_str().context("profile SHA-256")?)?;
             let grant = authority.read_current_device_grant(selector.clone())?;
             serde_json::json!({
                 "scope": "asas", "height": grant.height, "revision": grant.revision,
@@ -457,7 +467,10 @@ fn main() -> Result<()> {
         #[cfg(not(feature = "iroh-transport"))]
         anyhow::bail!("ASAS scope checks require installed chain verification");
     } else if action == "check-uca-peer" {
-        ensure!(args.len() == 5, "expected profile digest, UCA number and raw transport public key file");
+        ensure!(
+            args.len() == 5,
+            "expected profile digest, UCA number and raw transport public key file"
+        );
         #[cfg(feature = "iroh-transport")]
         {
             use novovm_node::native_pipeline::service::network::InstalledUcaAuthority;
@@ -466,10 +479,8 @@ fn main() -> Result<()> {
             let number = args[3].to_str().context("UCA number")?;
             let key = read_mldsa_public_key(Path::new(&args[4]))?;
             ensure!(key.iter().any(|b| *b != 0), "invalid device public key");
-            let mut authority = InstalledUcaAuthority::open(
-                config,
-                args[2].to_str().context("profile SHA-256")?,
-            )?;
+            let mut authority =
+                InstalledUcaAuthority::open(config, args[2].to_str().context("profile SHA-256")?)?;
             let (address, grant) = authority
                 .authorized_uca_peer(number, &key)?
                 .context("UCA peer device not authorized")?;

@@ -35,7 +35,10 @@ pub fn export_k13_offline_payment(
         &[u8],
     ) -> Result<[u8; MLDSA65_SIGNATURE_BYTES]>,
 ) -> Result<Vec<u8>> {
-    anyhow::ensure!(novovm_protocol::private_nov_k13::UCA32, "UCA suite for 32-byte asset account identifiers required");
+    anyhow::ensure!(
+        novovm_protocol::private_nov_k13::UCA32,
+        "UCA suite for 32-byte asset account identifiers required"
+    );
     prover.require_k13_prover()?;
     NovPaymentProofSession::check_k13_wallet_shape(
         payment.intent,

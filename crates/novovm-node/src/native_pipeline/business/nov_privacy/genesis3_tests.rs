@@ -216,7 +216,11 @@ fn signed_pair(prove_pair: bool, whole_nov: bool) -> Result<()> {
         controller: wallet.public_key.clone(),
         viewing_public: founder_claim.viewing_public_key,
         nullifier_commitment: founder_claim.nullifier_key_commitment,
-        signature: sign(&wallet, &founder_claim.signing_bytes()?, NOV_VIEWING_KEY_CONTEXT_V2)?,
+        signature: sign(
+            &wallet,
+            &founder_claim.signing_bytes()?,
+            NOV_VIEWING_KEY_CONTEXT_V2,
+        )?,
     };
     let mut forged_grant = grant.clone();
     forged_grant.signature[0] ^= 1;
@@ -227,7 +231,8 @@ fn signed_pair(prove_pair: bool, whole_nov: bool) -> Result<()> {
         pin,
         &approvals,
         [open(0)?, open(1)?],
-        &forged_grant, &founder_grant
+        &forged_grant,
+        &founder_grant
     )
     .is_err());
     let start = || {
@@ -238,7 +243,8 @@ fn signed_pair(prove_pair: bool, whole_nov: bool) -> Result<()> {
             pin,
             &approvals,
             [open(0)?, open(1)?],
-            &grant, &founder_grant,
+            &grant,
+            &founder_grant,
         )
     };
     let (mut a, mut p) = start()?;
@@ -246,8 +252,12 @@ fn signed_pair(prove_pair: bool, whole_nov: bool) -> Result<()> {
     let verified = grant.verify(&a.domain, &a.founder_controller, &runtime, &founder_grant)?;
     let mut tampered = founder_grant.clone();
     tampered.signature[0] ^= 1;
-    assert!(grant.verify(&a.domain, &a.founder_controller, &runtime, &tampered).is_err());
-    assert!(grant.verify(&a.domain, &a.founder_controller, &runtime, &grant).is_err());
+    assert!(grant
+        .verify(&a.domain, &a.founder_controller, &runtime, &tampered)
+        .is_err());
+    assert!(grant
+        .verify(&a.domain, &a.founder_controller, &runtime, &grant)
+        .is_err());
     assert_eq!(
         (p.proposed_root, p.statement),
         (q.proposed_root, q.statement)
@@ -414,7 +424,8 @@ fn signed_pair(prove_pair: bool, whole_nov: bool) -> Result<()> {
         [9; 32],
         &approvals,
         [open(0)?, open(1)?],
-        &grant, &founder_grant
+        &grant,
+        &founder_grant
     )
     .is_err());
     assert!(AllocationReview::start(
@@ -424,7 +435,8 @@ fn signed_pair(prove_pair: bool, whole_nov: bool) -> Result<()> {
         pin,
         &approvals,
         [open(0)?, open(0)?],
-        &grant, &founder_grant
+        &grant,
+        &founder_grant
     )
     .is_err());
     let sign_enrollment = |r: &MldsaKeyPair,
@@ -914,9 +926,18 @@ fn signed_pair(prove_pair: bool, whole_nov: bool) -> Result<()> {
                     .context("old view accepted")?;
                 assert!(stale.to_string().contains("superseded viewing credential"));
                 let pin = b.domain.economic_domain()?;
-                assert!(view_authority::current_view_at(&b.nodes, changed, pin, &treasury_claim).is_err());
-                assert_eq!(view_authority::current_view_at(&b.nodes, changed, pin, &new_claim)?.0, 2);
-                assert_eq!(view_authority::current_view_at(&b.nodes, previous, pin, &treasury_claim)?.0, 1);
+                assert!(
+                    view_authority::current_view_at(&b.nodes, changed, pin, &treasury_claim)
+                        .is_err()
+                );
+                assert_eq!(
+                    view_authority::current_view_at(&b.nodes, changed, pin, &new_claim)?.0,
+                    2
+                );
+                assert_eq!(
+                    view_authority::current_view_at(&b.nodes, previous, pin, &treasury_claim)?.0,
+                    1
+                );
                 b.root = previous;
                 view_authority::require_current(&b, &treasury_claim)?;
                 for root in [

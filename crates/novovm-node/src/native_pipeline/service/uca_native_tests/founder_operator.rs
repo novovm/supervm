@@ -242,7 +242,9 @@ impl FounderOperator {
                 .arg(output);
             cmd
         };
-        if manifest.genesis.protocol_commitment == config::phone_recovery_genesis_protocol_commitment() {
+        if manifest.genesis.protocol_commitment
+            == config::phone_recovery_genesis_protocol_commitment()
+        {
             let nonvalidator_path = directory.join("nonvalidator-founder-device.sealed");
             let crypto = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
             purpose_keys::generate_mldsa(
@@ -254,7 +256,12 @@ impl FounderOperator {
                     PurposeKeyMaterialV3::new(key.public_key, key.expanded_secret_key)
                 },
                 |public, secret, challenge| {
-                    signer.sign(public, secret, challenge, PurposeV1::Transport.pair_context())?;
+                    signer.sign(
+                        public,
+                        secret,
+                        challenge,
+                        PurposeV1::Transport.pair_context(),
+                    )?;
                     Ok(())
                 },
             )?;
@@ -263,8 +270,10 @@ impl FounderOperator {
             rejected.arg("--recovery-file").arg(&self.recovery_path);
             let result = self.run(&mut rejected, None)?;
             ensure!(
-                !result.status.success() && !rejected_path.exists()
-                    && String::from_utf8_lossy(&result.stderr).contains("original validator transport device"),
+                !result.status.success()
+                    && !rejected_path.exists()
+                    && String::from_utf8_lossy(&result.stderr)
+                        .contains("original validator transport device"),
                 "founder command accepted a device that could not start the first formal node"
             );
             println!("Native founder command refused a non-validator device before signing H1");

@@ -75,13 +75,17 @@ impl InstalledUcaAuthority {
         use novovm_protocol::private_nov::private_nov_owner_reference;
         let treasury = AccountId::Bytes32(treasury_account);
         let founder = self.read_receiving_position(&head, &nodes, FOUNDER_RECEIVING_POSITION)?;
-        ensure!(treasury_account != [0; 32] && founder.account != treasury, "invalid treasury");
+        ensure!(
+            treasury_account != [0; 32] && founder.account != treasury,
+            "invalid treasury"
+        );
         let pin = private_economy::Domain {
             chain: self.domain.0,
             signing_domain: self.domain.1,
             founder_binding: private_nov_owner_reference(&founder.account),
             treasury_binding: private_nov_owner_reference(&treasury),
-        }.economic_domain()?;
+        }
+        .economic_domain()?;
         let state = OwnedStateInput::capture(
             &nodes,
             head.point.state_root,
@@ -176,8 +180,7 @@ impl InstalledUcaAuthority {
             }
         }
 
-        let message =
-            SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)?;
+        let message = SignedEconomicEnrollmentV1::registration_signing_bytes(&binding, treasury)?;
         let signer = self
             .facade
             .mldsa_signer_v1(AoemMldsaParameterSet::MlDsa65)?;

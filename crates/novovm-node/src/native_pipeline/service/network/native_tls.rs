@@ -172,7 +172,10 @@ impl<'a> PinnedRoutes<'a> {
             None => self.business.to_vec(),
         };
         if self.directory.is_none() {
-            return self.scope.open_resident_relay(identity, candidates, key, tls_key, initiator, control).await;
+            return self
+                .scope
+                .open_resident_relay(identity, candidates, key, tls_key, initiator, control)
+                .await;
         }
         self.scope
             .open_native_relay(identity, candidates, key, tls_key, initiator, control)
@@ -346,7 +349,13 @@ impl Carrier {
                         business: &self.relays,
                         directory: None,
                     }
-                    .open(identity.clone(), key.clone(), peer.tls_key, initiator, control)
+                    .open(
+                        identity.clone(),
+                        key.clone(),
+                        peer.tls_key,
+                        initiator,
+                        control,
+                    )
                     .await?;
                     let mut stream = CarrierStreamV1::from(stream);
                     let channel = authenticate_structured_bound_session_observed(
@@ -372,10 +381,18 @@ impl Carrier {
                     );
                     tokio::pin!(business);
                     if let (Some([outbound, inbound]), Some(updates)) = (lanes, phase) {
-                        let run = |lane, active| discovery::TlsPhase::run(
-                            lane, updates.clone(), &identity, &key, pins, active,
-                            queries.clone(), finality.clone(),
-                        );
+                        let run = |lane, active| {
+                            discovery::TlsPhase::run(
+                                lane,
+                                updates.clone(),
+                                &identity,
+                                &key,
+                                pins,
+                                active,
+                                queries.clone(),
+                                finality.clone(),
+                            )
+                        };
                         let serve = |task| async move {
                             if let Err(error) = task.await {
                                 eprintln!("TLS directory lane stopped: {error}");

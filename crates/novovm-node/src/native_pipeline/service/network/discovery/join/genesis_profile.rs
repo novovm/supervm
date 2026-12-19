@@ -77,9 +77,11 @@ pub fn write_economic_genesis_discovery_profile(
     validate_parent(&anchor)?;
     ensure!(
         portable_path(&profile.library)
-            && profile.seeds.iter().filter_map(|seed| seed.locator.as_deref()).all(|path| {
-                portable_path(path) && path.components().count() == 1
-            }),
+            && profile
+                .seeds
+                .iter()
+                .filter_map(|seed| seed.locator.as_deref())
+                .all(|path| { portable_path(path) && path.components().count() == 1 }),
         "bundled library must use a relative path and seed locators must be local filenames"
     );
     let base = output
@@ -104,7 +106,10 @@ pub fn write_economic_genesis_discovery_profile(
     }
 
     let bytes = serde_json::to_vec(&profile)?;
-    ensure!(bytes.len() <= MAX_CONFIG, "installed profile exceeds configuration budget");
+    ensure!(
+        bytes.len() <= MAX_CONFIG,
+        "installed profile exceeds configuration budget"
+    );
     let mut staged = tempfile::NamedTempFile::new_in(base)?;
     staged.write_all(&bytes)?;
     staged.as_file().sync_all()?;
@@ -114,5 +119,7 @@ pub fn write_economic_genesis_discovery_profile(
 
 fn portable_path(path: &Path) -> bool {
     !path.as_os_str().is_empty()
-        && path.components().all(|part| matches!(part, Component::Normal(_)))
+        && path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
 }

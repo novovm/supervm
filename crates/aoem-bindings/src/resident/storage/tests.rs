@@ -152,7 +152,9 @@ fn bounded_reads_charge_the_whole_reply_and_stop_on_failure() -> Result<()> {
     };
     assert_eq!(limits.read_capacity()?, 2);
     limits.check_readback([27, 0, 0, 27, 1].into_iter())?;
-    assert!(limits.check_readback([27, 0, 0, 27, 2].into_iter()).is_err());
+    assert!(limits
+        .check_readback([27, 0, 0, 27, 2].into_iter())
+        .is_err());
     assert!(limits.check_readback([36].into_iter()).is_err());
     assert!(limits.check_readback([0; 6].into_iter()).is_err());
     assert_eq!(

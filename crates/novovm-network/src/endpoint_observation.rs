@@ -36,14 +36,21 @@ pub fn native_ipv6_source_excluding(
     if !remote.is_ipv6() || !is_public_observed_endpoint_v2(remote) {
         return None;
     }
-    let mut interfaces = netdev::get_interfaces().into_iter()
+    let mut interfaces = netdev::get_interfaces()
+        .into_iter()
         .filter(|nic| nic.is_oper_up() && nic.is_physical())
         .filter_map(|nic| {
-            nic.ipv6.iter().zip(&nic.ipv6_addr_flags)
+            nic.ipv6
+                .iter()
+                .zip(&nic.ipv6_addr_flags)
                 .filter(|(_, flags)| !flags.deprecated && !flags.tentative && !flags.duplicated)
                 .map(|(network, flags)| (flags.temporary, IpAddr::V6(network.addr())))
-                .filter(|(_, ip)| is_public_observed_endpoint_v2(SocketAddr::new(*ip, remote.port())))
-                .max_by_key(|(temporary, ip)| (Some(*ip) != excluded, *temporary == temporary_first))
+                .filter(|(_, ip)| {
+                    is_public_observed_endpoint_v2(SocketAddr::new(*ip, remote.port()))
+                })
+                .max_by_key(|(temporary, ip)| {
+                    (Some(*ip) != excluded, *temporary == temporary_first)
+                })
         });
     let (_, source) = interfaces.next()?;
     (interfaces.next().is_none() && Some(source) != excluded).then_some(source)

@@ -577,6 +577,15 @@ pub(super) fn stage_results(
     recomputed: usize,
     spend_outputs: Option<Vec<SpendOutput>>,
 ) -> Result<ExecutedNovBatch> {
-    let _ = (input, prepared, balances, nonces, fees, receipts, recomputed, spend_outputs);
+    let _ = (
+        input,
+        prepared,
+        balances,
+        nonces,
+        fees,
+        receipts,
+        recomputed,
+        spend_outputs,
+    );
     anyhow::bail!("direct NOV settlement retired; require verified private note effects")
 }

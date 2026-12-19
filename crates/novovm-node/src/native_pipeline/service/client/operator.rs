@@ -489,8 +489,8 @@ fn operation(action: &str, input: Option<&Path>) -> Result<Operation> {
 }
 
 fn read_registration_command(path: &Path, codec: DecodeLimits) -> Result<Vec<u8>> {
-    use novovm_protocol::{uca_enrollment as enrollment, uca_registration as legacy};
     use novovm_protocol::native_economics;
+    use novovm_protocol::{uca_enrollment as enrollment, uca_registration as legacy};
     let maximum = legacy::MAX_ORIGIN_CLAIM_BYTES
         .max(enrollment::MAX_FIRST_ENROLLMENT_BYTES)
         .max(native_economics::reward::packet::MAX_PACKET);
@@ -648,13 +648,17 @@ fn auto_select_read_source(config: &ClientConfig, operation: &Operation) -> bool
     matches!(
         operation,
         Operation::Query(
-            Query::Status | Query::ConsensusProposal { .. } | Query::ConsensusProposalProgress { .. }
+            Query::Status
+                | Query::ConsensusProposal { .. }
+                | Query::ConsensusProposalProgress { .. }
         )
     ) && config.bind_addr.ip().is_unspecified()
         && config.bind_addr.port() == 0
         && config.node.as_ref().is_some_and(|peer| {
             config.bind_addr.is_ipv4() == peer.address.is_ipv4()
-                && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(peer.address)
+                && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(
+                    peer.address,
+                )
         })
 }
 
@@ -679,7 +683,9 @@ fn run_connected(
         let reader = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()?
-            .block_on(session.into_native_reader(start + Duration::from_millis(config.timeout_ms)))?;
+            .block_on(
+                session.into_native_reader(start + Duration::from_millis(config.timeout_ms)),
+            )?;
         (reader, start)
     } else {
         (config.connect(identity, domain)?, Instant::now())
@@ -844,11 +850,14 @@ mod tests {
     #[test]
     fn native_operator_full_width_money_is_decimal_text() {
         let text = u128::MAX.to_string();
-        let balance = answer_view(Answer::NovBalance(Some(native_query::Balance {
-            amount: u128::MAX,
-            state_root: [1; 32],
-            height: 1,
-        })), false);
+        let balance = answer_view(
+            Answer::NovBalance(Some(native_query::Balance {
+                amount: u128::MAX,
+                state_root: [1; 32],
+                height: 1,
+            })),
+            false,
+        );
         assert_eq!(balance["NovBalance"]["amount"], text);
         let receipt = receipt_view(native_query::ReceiptState::Finalized {
             success: true,
@@ -858,28 +867,31 @@ mod tests {
             block_hash: [2; 32],
         });
         assert_eq!(receipt["Finalized"]["charged_fee"], text);
-        let state = answer_view(Answer::AssetSpendState(native_query::AssetState::Present(
-            Box::new(native_query::AssetSpendStateViewV2 {
-                authority: novovm_protocol::uca_spend::AssetSpendAuthorityV3::DelegatedGrant,
-                state_root: [3; 32],
-                height: 1,
-                account_active: true,
-                current_spend_epoch: 1,
-                management_key_ref: [6; 32],
-                recovery_key_ref: None,
-                grant_present: true,
-                grant_epoch: 1,
-                permits_nov_transfer: true,
-                revoked: false,
-                not_before_height: 1,
-                expires_at_height: 2,
-                max_debit_per_intent: u128::MAX,
-                remaining_debit_budget: u128::MAX,
-                next_nonce: 1,
-                payer_balance: u128::MAX,
-                recipient_balance: u128::MAX,
-            }),
-        )), false);
+        let state = answer_view(
+            Answer::AssetSpendState(native_query::AssetState::Present(Box::new(
+                native_query::AssetSpendStateViewV2 {
+                    authority: novovm_protocol::uca_spend::AssetSpendAuthorityV3::DelegatedGrant,
+                    state_root: [3; 32],
+                    height: 1,
+                    account_active: true,
+                    current_spend_epoch: 1,
+                    management_key_ref: [6; 32],
+                    recovery_key_ref: None,
+                    grant_present: true,
+                    grant_epoch: 1,
+                    permits_nov_transfer: true,
+                    revoked: false,
+                    not_before_height: 1,
+                    expires_at_height: 2,
+                    max_debit_per_intent: u128::MAX,
+                    remaining_debit_budget: u128::MAX,
+                    next_nonce: 1,
+                    payer_balance: u128::MAX,
+                    recipient_balance: u128::MAX,
+                },
+            ))),
+            false,
+        );
         for field in [
             "max_debit_per_intent",
             "remaining_debit_budget",

@@ -1,9 +1,9 @@
 //! Session admission reads fresh published state through the original node SDK.
 use super::*;
 use novovm_asas_plugin::UcaAuthorityConfigV1;
-use novovm_network::product_overlay::{TransportIdentity, peer_id_from_mldsa65_public_key_v1};
+use novovm_network::product_overlay::{peer_id_from_mldsa65_public_key_v1, TransportIdentity};
 use novovm_protocol::{
-    asas_login::{CONTEXT, LoginChallengeV1, LoginProofV1, application_id},
+    asas_login::{application_id, LoginChallengeV1, LoginProofV1, CONTEXT},
     native_query::{ApplicationGrantViewV1, UcaIdentityIdV1},
     uca_application::ApplicationGrantSelectorV1,
 };
@@ -104,16 +104,23 @@ impl PublishedGrants for SharedAuthority {
         let protocol = self.protocol?;
         let pipe = self.pipe.clone();
         let pins = (self.domain.0, self.domain.1, protocol);
-        let check: Arc<novovm_network::discovery_control::UcaLocatorAuthorityV2> =
-            Arc::new(move |position, key| {
+        let check: Arc<novovm_network::discovery_control::UcaLocatorAuthorityV2> = Arc::new(
+            move |position, key| {
                 let pipe = pipe.clone();
                 Box::pin(async move {
                     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
                     // Login owns priority. Never enqueue behind a business read.
                     let mut owner = pipe.try_lock().context("authority busy")?;
-                    ensure!(!owner.failed && owner.locator_protocol == Some(protocol)
-                        && owner.domain() == (pins.0, pins.1), "observer authority unavailable");
-                    let id = owner.next.checked_add(1).context("authority sequence exhausted")?;
+                    ensure!(
+                        !owner.failed
+                            && owner.locator_protocol == Some(protocol)
+                            && owner.domain() == (pins.0, pins.1),
+                        "observer authority unavailable"
+                    );
+                    let id = owner
+                        .next
+                        .checked_add(1)
+                        .context("authority sequence exhausted")?;
                     let mut request = serde_json::to_vec(&json!({
                         "id":id, "locator_position":position, "device_key":URL_SAFE_NO_PAD.encode(key)
                     }))?;
@@ -126,12 +133,15 @@ impl PublishedGrants for SharedAuthority {
                     owner.input.flush().await?;
                     let reply = owner.read(Duration::from_secs(1)).await?;
                     ensure!(reply["id"].as_u64() == Some(id), "observer reply mismatch");
-                    let permitted = reply["locator_permitted"].as_bool().context("missing locator result")?;
+                    let permitted = reply["locator_permitted"]
+                        .as_bool()
+                        .context("missing locator result")?;
                     owner.failed = false;
                     ensure!(permitted, "observer grant unavailable");
                     Ok(())
                 })
-            });
+            },
+        );
         Some((pins, check))
     }
 }
@@ -152,13 +162,11 @@ impl Authority {
             .env_clear()
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(
-                if std::env::var_os("NOVOVM_ASAS_TIMING_UNTIL").is_some() {
-                    std::process::Stdio::inherit()
-                } else {
-                    std::process::Stdio::null()
-                },
-            )
+            .stderr(if std::env::var_os("NOVOVM_ASAS_TIMING_UNTIL").is_some() {
+                std::process::Stdio::inherit()
+            } else {
+                std::process::Stdio::null()
+            })
             .kill_on_drop(true);
         for name in [
             "PATH",
@@ -349,7 +357,10 @@ impl LoginGate {
                 uca_number: Option<String>,
             }
             let begin: Begin = serde_json::from_value(input.clone())?;
-            let number = begin.uca_number.as_deref().context("numeric UCA required")?;
+            let number = begin
+                .uca_number
+                .as_deref()
+                .context("numeric UCA required")?;
             novovm_protocol::uca_number::parse_identity_number(number)?;
             ensure!(
                 peer_id_from_mldsa65_public_key_v1(&begin.public_key) == peer.id(),

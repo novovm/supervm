@@ -1,8 +1,8 @@
 //! Network-only qualification on the original NativeEndpoint. No chain store,
 //! second UDP codec, raw identity loader or signature-suite fallback.
-use anyhow::{ensure, Context, Result};
 #[cfg(test)]
 use anyhow::bail;
+use anyhow::{ensure, Context, Result};
 use novovm_network::{
     endpoint_observation::{
         observation_reply_v2, EndpointObservationProbeV2, ENDPOINT_OBSERVATION_STREAM as STREAM,

@@ -105,13 +105,14 @@ pub(in super::super::super) fn run_founder(
         raw
     } else if v14 {
         use crate::native_pipeline::{
-            business::uca_registration::origin_batch::OriginPlan,
-            state::frontier::CaptureStep,
+            business::uca_registration::origin_batch::OriginPlan, state::frontier::CaptureStep,
             state::tree::StateNodeReader,
         };
         let capture_budget = nodes[0].node.pipeline.capture_budget();
         let state = authority_proof::read_certified_state(
-            &mut nodes, parent.state_root, Instant::now() + TIMEOUT,
+            &mut nodes,
+            parent.state_root,
+            Instant::now() + TIMEOUT,
         )?;
         // Run signed inputs through the same native candidate preparation,
         // authenticated capture and execution used by proposers and validators.
@@ -138,15 +139,31 @@ pub(in super::super::super) fn run_founder(
                     CaptureStep::Complete => break,
                     CaptureStep::More => (),
                     CaptureStep::NeedRead => {
-                        let keys = capture.next_request()?.context("missing H1 fixture reads")?;
-                        capture.accept(keys.iter().map(|key| state.read_node(key)).collect::<Result<_>>()?)?;
+                        let keys = capture
+                            .next_request()?
+                            .context("missing H1 fixture reads")?;
+                        capture.accept(
+                            keys.iter()
+                                .map(|key| state.read_node(key))
+                                .collect::<Result<_>>()?,
+                        )?;
                     }
                 }
             }
-            let error = rows.finish(capture.finish()?).execute().err()
+            let error = rows
+                .finish(capture.finish()?)
+                .execute()
+                .err()
                 .context("H1 candidate executed with the wrong approved transport binding")?;
-            ensure!(error.to_string().contains("founder identity, device or receiving credential differs from H0"), "{error:#}");
-            assert!(nodes.iter().all(|node| node.node.controller.parent() == parent));
+            ensure!(
+                error
+                    .to_string()
+                    .contains("founder identity, device or receiving credential differs from H0"),
+                "{error:#}"
+            );
+            assert!(nodes
+                .iter()
+                .all(|node| node.node.controller.parent() == parent));
         }
         println!("The native H1 executor rejected valid signatures by both an unrelated device and another genesis validator device at the certified H0 root");
         sign_founder(&read_founder_fixture_device(&configs[0], context.chain_id)?)?
@@ -179,7 +196,9 @@ pub(in super::super::super) fn run_founder(
     let enrollment = verifier.verify_first_enrollment(&raw, &enrollment_proof)?;
     let (_issued, issued_authority) = verify_issued_genesis_profile(owner, &configs[0], &nodes)?;
     assert_eq!(
-        issued_authority.verify_first_enrollment(&raw, &enrollment_proof)?.number,
+        issued_authority
+            .verify_first_enrollment(&raw, &enrollment_proof)?
+            .number,
         enrollment.number,
     );
     let chat = ApplicationGrantSelectorV1::novochat_self_device(
@@ -192,7 +211,9 @@ pub(in super::super::super) fn run_founder(
     assert!(enrollment.initial_device_scopes.contains(&chat));
     let receiving = verifier.verify_founder_receiving(&raw, &receiving_proof)?;
     assert_eq!(
-        issued_authority.verify_founder_receiving(&raw, &receiving_proof)?.receiving_number,
+        issued_authority
+            .verify_founder_receiving(&raw, &receiving_proof)?
+            .receiving_number,
         receiving.receiving_number,
     );
     println!("Issued H0 discovery profile from approved genesis and independently verified both H1 proofs");
@@ -227,26 +248,37 @@ pub(in super::super::super) fn run_founder(
     let mut serving_configs = configs.to_vec();
     if v14 {
         use crate::native_pipeline::service::network::{Config, Driver};
-        let private_query = Query::NovBalance { account: receiving.record.account };
+        let private_query = Query::NovBalance {
+            account: receiving.record.account,
+        };
         assert_eq!(
             query(&mut nodes, &mut clients[0], private_query)?,
             Answer::Error(novovm_protocol::native_query::QueryError::Unavailable),
         );
         let directory_cfg = Config::load(
-            configs[1].novonet_config_file.as_deref().context("fixture bootstrap config")?,
+            configs[1]
+                .novonet_config_file
+                .as_deref()
+                .context("fixture bootstrap config")?,
         )?;
         let seed = directory_cfg.public_record_file.clone();
         let mut directory = Driver::new(directory_cfg, &mut nodes[1].node)?;
         let deadline = Instant::now() + TIMEOUT;
         while !seed.is_file() {
-            ensure!(Instant::now() < deadline, "V14 bootstrap locator publication timeout");
+            ensure!(
+                Instant::now() < deadline,
+                "V14 bootstrap locator publication timeout"
+            );
             directory.step_product(&mut nodes[1], Instant::now())?;
             tick(&mut nodes)?;
         }
         directory.close()?;
 
         let formal_config = |source: &ResidentConfig| -> Result<ResidentConfig> {
-            let bootstrap = source.novonet_config_file.as_deref().context("fixture bootstrap path")?;
+            let bootstrap = source
+                .novonet_config_file
+                .as_deref()
+                .context("fixture bootstrap path")?;
             let path = bootstrap.with_extension("formal.json");
             let mut network: serde_json::Value = serde_json::from_slice(&fs::read(bootstrap)?)?;
             network["uca_bootstrap_only"] = false.into();
@@ -261,16 +293,26 @@ pub(in super::super::super) fn run_founder(
         serving_configs[0] = formal_config(&configs[0])?;
         shutdown(nodes)?;
         let reason = ResidentNode::start(wrong_device, StartMode::Existing)
-            .err().context("different genesis-approved device acquired founder UCA service")?;
-        ensure!(format!("{reason:#}").contains("no active finalized NOVONET grant"), "{reason:#}");
+            .err()
+            .context("different genesis-approved device acquired founder UCA service")?;
+        ensure!(
+            format!("{reason:#}").contains("no active finalized NOVONET grant"),
+            "{reason:#}"
+        );
         nodes = super::super::super::start(&serving_configs, StartMode::Existing)?;
         let validators = nodes[0].node.validators.clone();
-        clients = serving_configs.iter().map(|cfg| {
-            super::super::super::connect(cfg, validators.clone(), client_identity.clone())
-        }).collect::<Result<Vec<_>>>()?;
+        clients = serving_configs
+            .iter()
+            .map(|cfg| {
+                super::super::super::connect(cfg, validators.clone(), client_identity.clone())
+            })
+            .collect::<Result<Vec<_>>>()?;
         let deadline = Instant::now() + TIMEOUT;
         while nodes[0].node.bootstrap_limited() {
-            ensure!(Instant::now() < deadline, "formal resident could not restore its finalized grant");
+            ensure!(
+                Instant::now() < deadline,
+                "formal resident could not restore its finalized grant"
+            );
             tick(&mut nodes)?;
         }
         assert!(nodes[1].node.bootstrap_limited());
@@ -279,57 +321,89 @@ pub(in super::super::super) fn run_founder(
     let (notes, views, treasury_grant) =
         founder_notes.context("private H0 recovery evidence required")?;
     let state = authority_proof::read_certified_state(
-        &mut nodes, receiving.state_root, Instant::now() + TIMEOUT,
+        &mut nodes,
+        receiving.state_root,
+        Instant::now() + TIMEOUT,
     )?;
     let resolved = producer.resolve_receiving_number(&receiving.receiving_number)?;
     assert_eq!(resolved.account, receiving.record.account);
     assert_eq!(resolved.public_key, receiving.asset_public_key);
     assert_eq!(resolved.state_root, receiving.state_root);
     let mut total = 0u128;
-    for (i, account) in [receiving.record.account, AccountId::Bytes32([2; 32])].iter().enumerate() {
+    for (i, account) in [receiving.record.account, AccountId::Bytes32([2; 32])]
+        .iter()
+        .enumerate()
+    {
         let issued = crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_issued_recovery_v1(
             &state, receiving.state_root, context.chain_id, context.genesis_config_commitment,
             notes[i].output.note_commitment,
         )?;
         assert_eq!(issued.output, notes[i].output);
         let restored = novovm_wallet::recover_private_note(
-            context.chain_id, &context.genesis_config_commitment, account,
-            &views[i], &issued.output, &issued.recovery_ciphertext,
+            context.chain_id,
+            &context.genesis_config_commitment,
+            account,
+            &views[i],
+            &issued.output,
+            &issued.recovery_ciphertext,
         )?;
         assert_eq!(restored.amount, GENESIS_ALLOCATION_ATOMS);
-        total = total.checked_add(restored.amount).context("H0 amount overflow")?;
+        total = total
+            .checked_add(restored.amount)
+            .context("H0 amount overflow")?;
         assert!(novovm_wallet::recover_private_note(
-            context.chain_id, &context.genesis_config_commitment, account,
-            &views[1-i], &issued.output, &issued.recovery_ciphertext,
-        ).is_err());
+            context.chain_id,
+            &context.genesis_config_commitment,
+            account,
+            &views[1 - i],
+            &issued.output,
+            &issued.recovery_ciphertext,
+        )
+        .is_err());
     }
-    assert_eq!(total, novovm_protocol::native_economics::INITIAL_SUPPLY_ATOMS);
+    assert_eq!(
+        total,
+        novovm_protocol::native_economics::INITIAL_SUPPLY_ATOMS
+    );
     let mut corrupted = receiving_proof;
     *corrupted.last_mut().context("empty receiving proof")? ^= 1;
     assert!(verifier.verify_founder_receiving(&raw, &corrupted).is_err());
     assert_eq!(heads(&mut nodes, &mut clients, 1, 0)?, finalized);
     println!("Founder block finalized on four validators with independent UCA and receiving proofs, two numbers, both authenticated private H0 notes recovered at H1");
     use novovm_protocol::private_nov::private_nov_owner_reference;
-    let economic_pin = crate::native_pipeline::business::nov_privacy::note_state::private_economy::Domain {
-        chain: context.chain_id,
-        signing_domain: context.genesis_config_commitment,
-        founder_binding: private_nov_owner_reference(&receiving.record.account),
-        treasury_binding: private_nov_owner_reference(&AccountId::Bytes32([2; 32])),
-    }.economic_domain()?;
+    let economic_pin =
+        crate::native_pipeline::business::nov_privacy::note_state::private_economy::Domain {
+            chain: context.chain_id,
+            signing_domain: context.genesis_config_commitment,
+            founder_binding: private_nov_owner_reference(&receiving.record.account),
+            treasury_binding: private_nov_owner_reference(&AccountId::Bytes32([2; 32])),
+        }
+        .economic_domain()?;
     let h1 = producer.prove_native_economics(std::num::NonZeroU64::MIN, economic_pin)?;
     let checked = verifier.verify_native_economics(&h1, economic_pin)?;
     assert_eq!(checked.state_root, receiving.state_root);
     assert_eq!(checked.issued_atoms, total);
-    assert_eq!((checked.nonfounder_count, checked.identity_fees_atoms, checked.contribution_atoms), (0, 0, 0));
+    assert_eq!(
+        (
+            checked.nonfounder_count,
+            checked.identity_fees_atoms,
+            checked.contribution_atoms
+        ),
+        (0, 0, 0)
+    );
     let mut wrong_pin = economic_pin;
     wrong_pin[0] ^= 1;
     assert!(verifier.verify_native_economics(&h1, wrong_pin).is_err());
     for offset in [7, 23, h1.len() - 1] {
         let mut corrupt = h1.clone();
         corrupt[offset] ^= 1;
-        assert!(verifier.verify_native_economics(&corrupt, economic_pin).is_err());
+        assert!(verifier
+            .verify_native_economics(&corrupt, economic_pin)
+            .is_err());
     }
-    println!("H1 NVECON03 verified at the receiving root, wrong domain and mutated proofs rejected");
+    println!(
+        "H1 NVECON03 verified at the receiving root, wrong domain and mutated proofs rejected"
+    );
     run_first_paid_enrollment(
         owner,
         &crypto,
@@ -356,7 +430,10 @@ fn read_founder_fixture_device(config: &ResidentConfig, chain_id: u64) -> Result
         PurposeV1::Transport,
         chain_id,
     )?;
-    Ok(MldsaKeyPair { public_key: key.public_key, expanded_secret_key: key.expanded_secret_key })
+    Ok(MldsaKeyPair {
+        public_key: key.public_key,
+        expanded_secret_key: key.expanded_secret_key,
+    })
 }
 
 fn run_first_paid_enrollment(
@@ -400,7 +477,11 @@ fn run_first_paid_enrollment(
     let used_node_operator = operator.is_some();
     let signed = if let Some(ctl) = operator {
         sign_ordinary_node_operator(
-            &ctl, enrollment_state, context.chain_id, crypto, [&root, &device, &wallet_key],
+            &ctl,
+            enrollment_state,
+            context.chain_id,
+            crypto,
+            [&root, &device, &wallet_key],
         )?
     } else {
         let intent = UcaFirstEnrollmentIntentV1 {
@@ -540,7 +621,10 @@ fn run_first_paid_enrollment(
             |public, witness| {
                 let start = Instant::now();
                 let proof = recovery.prove_checked(public, witness)?;
-                println!("H2 serial HPKE prove_checked_us={}", start.elapsed().as_micros());
+                println!(
+                    "H2 serial HPKE prove_checked_us={}",
+                    start.elapsed().as_micros()
+                );
                 Ok(proof)
             },
         )?;
@@ -558,21 +642,36 @@ fn run_first_paid_enrollment(
             frame.extend(proof);
             Ok(frame)
         })?;
-        println!("H2 pair_prove_frame_us={}", pair_start.elapsed().as_micros());
+        println!(
+            "H2 pair_prove_frame_us={}",
+            pair_start.elapsed().as_micros()
+        );
         let raw = packet::encode(economic_pin, &request, &frame, claims, signatures, keys[1])?;
         let raw = packet::encode_with_recovery(&raw, [&proofs[0], &proofs[1]])?;
         let decoded = packet::decode(&raw)?;
         let instances = decoded.recovery_instances(pins.prior_count)?;
         let pair = decoded.recovery_proofs.context("missing proof pair")?;
-        println!("H2 enrollment_prepare_us={}", enrollment_started.elapsed().as_micros());
+        println!(
+            "H2 enrollment_prepare_us={}",
+            enrollment_started.elapsed().as_micros()
+        );
         for i in 0..2 {
             let start = Instant::now();
-            ensure!(recovery.verify(&instances[i], pair[i])?, "proof failed round trip");
+            ensure!(
+                recovery.verify(&instances[i], pair[i])?,
+                "proof failed round trip"
+            );
             println!("H2 resident_verify_us={}", start.elapsed().as_micros());
-            ensure!(!recovery.verify(&instances[i], pair[1-i])?, "accepted swapped proof");
+            ensure!(
+                !recovery.verify(&instances[i], pair[1 - i])?,
+                "accepted swapped proof"
+            );
             let mut bad = pair[i].to_vec();
             bad[0] ^= 1;
-            ensure!(!recovery.verify(&instances[i], &bad)?, "accepted corrupt proof");
+            ensure!(
+                !recovery.verify(&instances[i], &bad)?,
+                "accepted corrupt proof"
+            );
         }
         println!(
             "H2 signed enrollment with NVRWD001, two outputs and grants: {} bytes",
@@ -615,12 +714,21 @@ fn run_first_paid_enrollment(
         .iter()
         .all(|node| node.node.controller.parent().height == 1));
     if nodes[1].node.bootstrap_limited() {
-        let rejected = nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default();
+        let rejected = nodes[1].status()["gossip_rejected_inputs"]
+            .as_u64()
+            .unwrap_or_default();
         submit(nodes, &mut clients[1], &raw)?;
         println!("H2 bootstrap carrier delivered reward envelope");
         let deadline = Instant::now() + TIMEOUT;
-        while nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default() == rejected {
-            ensure!(Instant::now() < deadline, "bootstrap did not reject ordinary enrollment after genesis");
+        while nodes[1].status()["gossip_rejected_inputs"]
+            .as_u64()
+            .unwrap_or_default()
+            == rejected
+        {
+            ensure!(
+                Instant::now() < deadline,
+                "bootstrap did not reject ordinary enrollment after genesis"
+            );
             tick(nodes)?;
         }
         assert_eq!(nodes[1].node.controller.parent().height, 1);
@@ -650,11 +758,15 @@ fn run_first_paid_enrollment(
             anyhow::bail!("H2 registration stalled before finality (received={received}, verified={verified})");
         }
         let status = match query(
-            nodes, &mut clients[0], client::uca_registration_status_query(&raw)?,
+            nodes,
+            &mut clients[0],
+            client::uca_registration_status_query(&raw)?,
         )? {
             Answer::UcaRegistration(status) => status,
-            Answer::Error(novovm_protocol::native_query::QueryError::Busy
-                | novovm_protocol::native_query::QueryError::Unavailable) => {
+            Answer::Error(
+                novovm_protocol::native_query::QueryError::Busy
+                | novovm_protocol::native_query::QueryError::Unavailable,
+            ) => {
                 // Retry only the read within the original deadline. Never resubmit.
                 tick(nodes)?;
                 continue;
@@ -670,8 +782,10 @@ fn run_first_paid_enrollment(
                 break block_hash;
             }
             failure => {
-                ensure!(nodes.iter().all(|n| n.node.controller.parent().height == 1),
-                    "H2 head changed despite registration rejection");
+                ensure!(
+                    nodes.iter().all(|n| n.node.controller.parent().height == 1),
+                    "H2 head changed despite registration rejection"
+                );
                 anyhow::bail!("H2 registration rejected before publication ({failure:?}, verified={verified})");
             }
         }
@@ -679,12 +793,20 @@ fn run_first_paid_enrollment(
     let paid_heads = heads(nodes, clients, 2, 0)?;
     assert_eq!(paid_heads[0].block_hash, finalized_hash);
     assert!(paid_heads.iter().all(|head| head == &paid_heads[0]));
-    println!("H2 accepted_submit_through_heads_us={}", start.elapsed().as_micros());
-    println!("H2 four validators finalized the same reward block, root={:?}", paid_heads[0].state_root);
+    println!(
+        "H2 accepted_submit_through_heads_us={}",
+        start.elapsed().as_micros()
+    );
+    println!(
+        "H2 four validators finalized the same reward block, root={:?}",
+        paid_heads[0].state_root
+    );
     for (index, node) in nodes.iter().enumerate() {
         let status = node.status();
-        println!("H2 validator={index} cumulative archive={} warm={}",
-            status["archive_projection_blocks"], status["warm_projection_blocks"]);
+        println!(
+            "H2 validator={index} cumulative archive={} warm={}",
+            status["archive_projection_blocks"], status["warm_projection_blocks"]
+        );
     }
     clients.clear();
     shutdown(std::mem::take(nodes))?;
@@ -696,15 +818,28 @@ fn run_first_paid_enrollment(
     let mut next = nodes[0].node.template;
     next.parent_state_root = paid_heads[0].state_root;
     next.height = 3;
-    let replay = crate::native_pipeline::business::uca_registration::origin_batch::OriginPlan::prepare(
-        vec![raw.clone()], next, &configs[0].genesis.policy,
-        crate::native_pipeline::execution::plan::PlanBudget {
-            transactions: 1, transaction_bytes: raw.len(), body_bytes: raw.len(),
-            access_keys: nodes[0].node.pipeline.capture_budget().keys,
-        }, owner, None,
-    ).err().context("duplicate H2 accepted at next tip")?;
-    ensure!(replay.to_string().contains("reward differs from certified enrollment position or parent"),
-        "unexpected duplicate denial: {replay}");
+    let replay =
+        crate::native_pipeline::business::uca_registration::origin_batch::OriginPlan::prepare(
+            vec![raw.clone()],
+            next,
+            &configs[0].genesis.policy,
+            crate::native_pipeline::execution::plan::PlanBudget {
+                transactions: 1,
+                transaction_bytes: raw.len(),
+                body_bytes: raw.len(),
+                access_keys: nodes[0].node.pipeline.capture_budget().keys,
+            },
+            owner,
+            None,
+        )
+        .err()
+        .context("duplicate H2 accepted at next tip")?;
+    ensure!(
+        replay
+            .to_string()
+            .contains("reward differs from certified enrollment position or parent"),
+        "unexpected duplicate denial: {replay}"
+    );
     assert_eq!(heads(nodes, clients, 2, 0)?, paid_heads);
     println!("H2 replay denied by certified parent and position");
     let state = authority_proof::read_certified_state(
@@ -731,7 +866,10 @@ fn run_first_paid_enrollment(
         identity.device_scope.identity.clone(),
         &device.public_key,
     );
-    assert_eq!(identity.initial_device_scopes.len(), if used_node_operator { 1 } else { 2 });
+    assert_eq!(
+        identity.initial_device_scopes.len(),
+        if used_node_operator { 1 } else { 2 }
+    );
     assert!(identity.initial_device_scopes.contains(&network));
     let wallet = verifier.verify_paid_receiving(&raw, &receiving)?;
     assert_eq!(wallet.asset_public_key, signed.receiving_public_key);
@@ -769,7 +907,11 @@ fn run_first_paid_enrollment(
         .verify_node_enrollment(&identity.number, &device.public_key, &unrelated_receiving)
         .is_err());
     assert!(producer
-        .verify_node_enrollment(&identity.number, &wallet_key.public_key, &wallet.receiving_number)
+        .verify_node_enrollment(
+            &identity.number,
+            &wallet_key.public_key,
+            &wallet.receiving_number
+        )
         .is_err());
     let mut wrong_proof_index = receiving.clone();
     wrong_proof_index[24] = 0;
@@ -787,16 +929,24 @@ fn run_first_paid_enrollment(
     let economics_dir = tempfile::tempdir()?;
     let economics = economics_dir.path().join("economics.nvec");
     let exported = producer.export_native_economics_proof(height, economic_pin, &economics)?;
-    assert!(producer.export_native_economics_proof(height, economic_pin, &economics).is_err());
+    assert!(producer
+        .export_native_economics_proof(height, economic_pin, &economics)
+        .is_err());
     let ledger = verifier.verify_native_economics_file(height, economic_pin, &economics)?;
     assert_eq!(ledger.block_hash, exported.block_hash);
     assert!(verifier
-        .verify_native_economics_file(std::num::NonZeroU64::new(1).unwrap(), economic_pin, &economics)
+        .verify_native_economics_file(
+            std::num::NonZeroU64::new(1).unwrap(),
+            economic_pin,
+            &economics
+        )
         .is_err());
     let mut tampered = std::fs::read(&economics)?;
     *tampered.last_mut().context("empty economic proof")? ^= 1;
     std::fs::write(&economics, tampered)?;
-    assert!(verifier.verify_native_economics_file(height, economic_pin, &economics).is_err());
+    assert!(verifier
+        .verify_native_economics_file(height, economic_pin, &economics)
+        .is_err());
     assert_eq!(ledger.state_root, identity.state_root);
     assert_eq!(ledger.nonfounder_count, 1);
     assert_eq!(ledger.identity_fees_atoms, NOV_ATOMS_PER_NOV);
@@ -807,7 +957,12 @@ fn run_first_paid_enrollment(
     assert_eq!(ledger.contribution_atoms, 0);
     assert_eq!(ledger.state_root, paid_heads[0].state_root);
     for (note, account, view, amount) in [
-        (&reward_note, wallet.account, &user_view, 49 * NOV_ATOMS_PER_NOV),
+        (
+            &reward_note,
+            wallet.account,
+            &user_view,
+            49 * NOV_ATOMS_PER_NOV,
+        ),
         (&fee_note, treasury, treasury_view, NOV_ATOMS_PER_NOV),
     ] {
         let issued = crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_issued_recovery_v1(
@@ -816,8 +971,12 @@ fn run_first_paid_enrollment(
         )?;
         assert_eq!(issued.output, note.output);
         let restored = novovm_wallet::recover_private_note(
-            context.chain_id, &context.genesis_config_commitment, &account,
-            view, &issued.output, &issued.recovery_ciphertext,
+            context.chain_id,
+            &context.genesis_config_commitment,
+            &account,
+            view,
+            &issued.output,
+            &issued.recovery_ciphertext,
         )?;
         assert_eq!(restored.amount, amount);
     }
@@ -825,23 +984,55 @@ fn run_first_paid_enrollment(
     #[cfg(feature = "genesis-pair-qualification")]
     if flow == FixtureFlow::RewardSpendReview {
         let result = reward_spend::review(
-            crypto, &configs[0].genesis.policy, &state, economic_pin,
-            ledger.state_root, ledger.block_hash, nodes[0].node.template, &raw,
-            &wallet_key, &user_view, &device, founder, founder_key, founder_view, treasury_view,
+            crypto,
+            &configs[0].genesis.policy,
+            &state,
+            economic_pin,
+            ledger.state_root,
+            ledger.block_hash,
+            nodes[0].node.template,
+            &raw,
+            &wallet_key,
+            &user_view,
+            &device,
+            founder,
+            founder_key,
+            founder_view,
+            treasury_view,
         );
         assert_eq!(heads(nodes, clients, 2, 0)?, paid_heads);
         if let Some(bundle) = result? {
             let mut expected = None;
             for (i, head) in paid_heads.iter().enumerate() {
                 let local = authority_proof::read_certified_state(
-                    &mut nodes[i..=i], head.state_root, Instant::now() + TIMEOUT,
+                    &mut nodes[i..=i],
+                    head.state_root,
+                    Instant::now() + TIMEOUT,
                 )?;
                 let directory = reward_spend::preview_directory(
-                    &local, head.state_root, context.chain_id, context.genesis_config_commitment,
-                    [genesis_outputs[0], genesis_outputs[1], reward_note.output, fee_note.output],
+                    &local,
+                    head.state_root,
+                    context.chain_id,
+                    context.genesis_config_commitment,
+                    [
+                        genesis_outputs[0],
+                        genesis_outputs[1],
+                        reward_note.output,
+                        fee_note.output,
+                    ],
                 )?;
-                let pins = (directory, bundle.verify_at(crypto, &configs[i].genesis.policy, &treasury,
-                    &local, head.state_root, head.block_hash, nodes[i].node.template)?);
+                let pins = (
+                    directory,
+                    bundle.verify_at(
+                        crypto,
+                        &configs[i].genesis.policy,
+                        &treasury,
+                        &local,
+                        head.state_root,
+                        head.block_hash,
+                        nodes[i].node.template,
+                    )?,
+                );
                 if let Some(previous) = expected.replace(pins) {
                     ensure!(previous == pins, "inconsistent H3 review");
                 }
@@ -892,15 +1083,26 @@ fn run_first_paid_enrollment(
         &wallet_key.expanded_secret_key,
     )?;
     if nodes[1].node.bootstrap_limited() {
-        let rejected = nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default();
+        let rejected = nodes[1].status()["gossip_rejected_inputs"]
+            .as_u64()
+            .unwrap_or_default();
         super::super::super::send(nodes, &mut clients[1], &funded, 0, 0)?;
         let deadline = Instant::now() + TIMEOUT;
-        while nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default() == rejected {
-            ensure!(Instant::now() < deadline, "bootstrap admitted or dropped the asset input silently");
+        while nodes[1].status()["gossip_rejected_inputs"]
+            .as_u64()
+            .unwrap_or_default()
+            == rejected
+        {
+            ensure!(
+                Instant::now() < deadline,
+                "bootstrap admitted or dropped the asset input silently"
+            );
             tick(nodes)?;
         }
         assert_eq!(nodes[1].node.controller.parent().height, 2);
-        println!("V14 bootstrap refused a genuine client asset transfer before application admission");
+        println!(
+            "V14 bootstrap refused a genuine client asset transfer before application admission"
+        );
 
         use novovm_protocol::uca_spend_batch::{AssetSpendBatchLimitsV3, AssetSpendBatchV3};
         let signed = funded.encode()?;
@@ -917,13 +1119,20 @@ fn run_first_paid_enrollment(
         let bytes = batch.encode()?;
         fs::write(&recovery_path, &bytes)?;
         let mut recovery = Some(rpc::PendingAssetRecovery::load(
-            StartMode::Existing, &recovery_path, Sha256::digest(&bytes).into(),
+            StartMode::Existing,
+            &recovery_path,
+            Sha256::digest(&bytes).into(),
         )?);
         let error = nodes[1]
             .poll_pending_asset_recovery(&mut recovery, Instant::now())
             .err()
             .context("bootstrap admitted a local pending asset recovery")?;
-        ensure!(error.to_string().contains("requires a formally authorized V14 device"), "{error:#}");
+        ensure!(
+            error
+                .to_string()
+                .contains("requires a formally authorized V14 device"),
+            "{error:#}"
+        );
         assert_eq!(nodes[1].node.controller.parent().height, 2);
         println!("V14 bootstrap refused the signed pending asset recovery input");
 
@@ -935,17 +1144,34 @@ fn run_first_paid_enrollment(
             .collect::<Result<Vec<_>>>()?;
         assert_eq!(requested.iter().filter(|selected| **selected).count(), 1);
         let message = nodes[2].node.controller.uca_transactions_message(batch)?;
-        let rejected = nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default();
+        let rejected = nodes[1].status()["gossip_rejected_inputs"]
+            .as_u64()
+            .unwrap_or_default();
         let deadline = Instant::now() + TIMEOUT;
         loop {
-            if nodes[2].node.controller.try_submit_transactions_to(&message, &requested)?.is_some() {
+            if nodes[2]
+                .node
+                .controller
+                .try_submit_transactions_to(&message, &requested)?
+                .is_some()
+            {
                 break;
             }
-            ensure!(Instant::now() < deadline, "validator peer could not reserve the fixture submission");
+            ensure!(
+                Instant::now() < deadline,
+                "validator peer could not reserve the fixture submission"
+            );
             tick(nodes)?;
         }
-        while nodes[1].status()["gossip_rejected_inputs"].as_u64().unwrap_or_default() == rejected {
-            ensure!(Instant::now() < deadline, "bootstrap did not reject an ordinary validator pool input");
+        while nodes[1].status()["gossip_rejected_inputs"]
+            .as_u64()
+            .unwrap_or_default()
+            == rejected
+        {
+            ensure!(
+                Instant::now() < deadline,
+                "bootstrap did not reject an ordinary validator pool input"
+            );
             tick(nodes)?;
         }
         assert_eq!(nodes[1].node.controller.parent().height, 2);
@@ -992,33 +1218,45 @@ fn run_first_paid_enrollment(
             && !used_node_operator;
     let replacement_intent = if phone_recovery {
         let intent = funded_authority.prepare_recovered_phone_replacement(
-            &identity.number, &replacement_key.public_key, replacement_height + 8,
-        )?;
-        assert_eq!(intent.selector, network);
-        assert!(funded_authority.verify_phone_replacement_state(&identity.number, &intent).is_err());
-        intent
-    } else if phone_replacement {
-        assert!(funded_authority.prepare_recovered_phone_replacement(
-            &identity.number, &replacement_key.public_key, replacement_height + 8,
-        ).is_err());
-        let intent = funded_authority.prepare_phone_replacement(
-            &identity.number, &device.public_key, &replacement_key.public_key,
+            &identity.number,
+            &replacement_key.public_key,
             replacement_height + 8,
         )?;
-        assert!(funded_authority.verify_phone_replacement_state(&identity.number, &intent).is_err());
+        assert_eq!(intent.selector, network);
+        assert!(funded_authority
+            .verify_phone_replacement_state(&identity.number, &intent)
+            .is_err());
+        intent
+    } else if phone_replacement {
+        assert!(funded_authority
+            .prepare_recovered_phone_replacement(
+                &identity.number,
+                &replacement_key.public_key,
+                replacement_height + 8,
+            )
+            .is_err());
+        let intent = funded_authority.prepare_phone_replacement(
+            &identity.number,
+            &device.public_key,
+            &replacement_key.public_key,
+            replacement_height + 8,
+        )?;
+        assert!(funded_authority
+            .verify_phone_replacement_state(&identity.number, &intent)
+            .is_err());
         intent
     } else {
         ApplicationGrantIntentV1 {
-        selector: network.clone(),
-        issuer_key_ref: key_ref.as_slice().try_into()?,
-        expected_revision: 1,
-        valid_from_height: replacement_height,
-        valid_until_height: replacement_height + 8,
-        action: ApplicationGrantActionV1::Authorize {
-            not_before_height: replacement_height,
-            expires_at_height: novovm_protocol::uca_application::APPLICATION_GRANT_NO_EXPIRY,
-        },
-    }
+            selector: network.clone(),
+            issuer_key_ref: key_ref.as_slice().try_into()?,
+            expected_revision: 1,
+            valid_from_height: replacement_height,
+            valid_until_height: replacement_height + 8,
+            action: ApplicationGrantActionV1::Authorize {
+                not_before_height: replacement_height,
+                expires_at_height: novovm_protocol::uca_application::APPLICATION_GRANT_NO_EXPIRY,
+            },
+        }
         .into_device_replacement(replacement_selector.device, 0)?
     };
     let replacement = owner.application_grant_signer_v1()?.sign(
@@ -1031,7 +1269,9 @@ fn run_first_paid_enrollment(
     assert!(replaced.iter().all(|head| *head == replaced[0]));
     let old_grants = grant_views(nodes, clients, &network, replacement_height)?;
     let new_grants = grant_views(nodes, clients, &replacement_selector, replacement_height)?;
-    assert!(old_grants.iter().all(|grant| grant.revoked && grant.revision == 2));
+    assert!(old_grants
+        .iter()
+        .all(|grant| grant.revoked && grant.revision == 2));
     assert!(new_grants.iter().all(|grant| !grant.revoked
         && grant.revision == 1
         && grant.state_root == replaced[0].state_root));
@@ -1050,7 +1290,11 @@ fn run_first_paid_enrollment(
         &state,
     )?;
     assert!(current
-        .verify_node_enrollment(&identity.number, &device.public_key, &wallet.receiving_number)
+        .verify_node_enrollment(
+            &identity.number,
+            &device.public_key,
+            &wallet.receiving_number
+        )
         .is_err());
     let recovered = current.verify_node_enrollment(
         &identity.number,
@@ -1062,16 +1306,21 @@ fn run_first_paid_enrollment(
     assert_eq!(recovered.certified_height, replacement_height);
     assert_eq!(recovered.state_root, replaced[0].state_root);
     if phone_replacement {
-        let checked = current.verify_phone_replacement_state(&identity.number, &replacement.intent)?;
+        let checked =
+            current.verify_phone_replacement_state(&identity.number, &replacement.intent)?;
         assert_eq!(checked.certified_height, replacement_height);
         assert_eq!(checked.state_root, replaced[0].state_root);
         let old_chat = ApplicationGrantSelectorV1::novochat_self_device(
-            context.chain_id, context.genesis_config_commitment,
-            identity.device_scope.identity.clone(), &device.public_key,
+            context.chain_id,
+            context.genesis_config_commitment,
+            identity.device_scope.identity.clone(),
+            &device.public_key,
         );
         let new_chat = ApplicationGrantSelectorV1::novochat_self_device(
-            context.chain_id, context.genesis_config_commitment,
-            identity.device_scope.identity.clone(), &replacement_key.public_key,
+            context.chain_id,
+            context.genesis_config_commitment,
+            identity.device_scope.identity.clone(),
+            &replacement_key.public_key,
         );
         assert!(current.read_current_device_grant(old_chat).is_err());
         let new = current.read_current_device_grant(new_chat)?;
@@ -1084,7 +1333,11 @@ fn run_first_paid_enrollment(
     check_native_uca_locator(
         owner,
         &current,
-        (context.chain_id, context.genesis_config_commitment, context.protocol_commitment),
+        (
+            context.chain_id,
+            context.genesis_config_commitment,
+            context.protocol_commitment,
+        ),
         identity_position,
         replacement_key,
         device,
@@ -1095,26 +1348,39 @@ fn run_first_paid_enrollment(
         let parent = nodes[0].node.controller.parent();
         let height = parent.height + 1;
         let second = current.prepare_recovered_phone_replacement(
-            &identity.number, &third.public_key, height + 8,
+            &identity.number,
+            &third.public_key,
+            height + 8,
         )?;
         assert_eq!(second.selector, replacement_selector);
         let signed = owner.application_grant_signer_v1()?.sign(
-            second, &root.public_key, &root.expanded_secret_key,
+            second,
+            &root.public_key,
+            &root.expanded_secret_key,
         )?;
         send_application(nodes, &mut clients[0], &signed)?;
         let heads = heads(nodes, clients, height, 0)?;
         assert!(heads.iter().all(|head| *head == heads[0]));
         let header = header_at(nodes, &mut clients[0], height)?;
         let state = authority_proof::read_certified_state(
-            nodes, heads[0].state_root, Instant::now() + TIMEOUT,
+            nodes,
+            heads[0].state_root,
+            Instant::now() + TIMEOUT,
         )?;
         let (_dir, next, _) = offline_authorities(
-            &configs[0], nodes[0].node.validators.hash(), parent, height, &header, &state,
+            &configs[0],
+            nodes[0].node.validators.hash(),
+            parent,
+            height,
+            &header,
+            &state,
         )?;
         let checked = next.verify_phone_replacement_state(&identity.number, &signed.intent)?;
         assert_eq!(checked.state_root, heads[0].state_root);
         let receiving = next.verify_node_enrollment(
-            &identity.number, &third.public_key, &wallet.receiving_number,
+            &identity.number,
+            &third.public_key,
+            &wallet.receiving_number,
         )?;
         assert_eq!(receiving.number, wallet.receiving_number);
         assert_eq!(receiving.account, wallet.account);
@@ -1152,7 +1418,9 @@ fn sign_ordinary_node_operator(
     for ((purpose, flag), key) in roles.into_iter().zip(keys) {
         let path = custody.join(format!("{purpose:?}.sealed"));
         generate_mldsa(
-            &path, purpose, chain,
+            &path,
+            purpose,
+            chain,
             || PurposeKeyMaterialV3::new(key.public_key.clone(), key.expanded_secret_key.clone()),
             |public, secret, message| {
                 crypto.sign(public, secret, message, purpose.pair_context())?;
@@ -1163,29 +1431,50 @@ fn sign_ordinary_node_operator(
     }
     let command = || {
         let mut cmd = Command::new(ctl);
-        cmd.args(["native-genesis", "node-enrollment", "--treasury-account"]).arg("02".repeat(32)).arg("--profile")
-            .arg(&profile).arg("--profile-sha256").arg(&pin)
-            .arg("--state-dir").arg(state.join("producer"));
+        cmd.args(["native-genesis", "node-enrollment", "--treasury-account"])
+            .arg("02".repeat(32))
+            .arg("--profile")
+            .arg(&profile)
+            .arg("--profile-sha256")
+            .arg(&pin)
+            .arg("--state-dir")
+            .arg(state.join("producer"));
         for (flag, path) in &paths {
             cmd.arg(flag).arg(path);
         }
         cmd
     };
     let planned = command().output()?;
-    ensure!(planned.status.success(), "node enrollment review failed: {}", String::from_utf8_lossy(&planned.stderr));
+    ensure!(
+        planned.status.success(),
+        "node enrollment review failed: {}",
+        String::from_utf8_lossy(&planned.stderr)
+    );
     let review: serde_json::Value = serde_json::from_slice(&planned.stdout)?;
     assert_eq!(review["data"]["enrollment"]["verified_height"], 1);
     assert_eq!(review["data"]["enrollment"]["reward_covers_fee"], true);
     assert!(review["data"]["signed_enrollment_sha256"].is_null());
     let output = state.join("signed-ordinary-node-enrollment.nuir");
     let produced = command().arg("--output").arg(&output).output()?;
-    ensure!(produced.status.success(), "node enrollment signing failed: {}", String::from_utf8_lossy(&produced.stderr));
+    ensure!(
+        produced.status.success(),
+        "node enrollment signing failed: {}",
+        String::from_utf8_lossy(&produced.stderr)
+    );
     let raw = fs::read(&output)?;
-    assert!(!command().arg("--output").arg(&output).output()?.status.success());
+    assert!(!command()
+        .arg("--output")
+        .arg(&output)
+        .output()?
+        .status
+        .success());
     assert_eq!(fs::read(&output)?, raw);
     let signed = novovm_protocol::native_economics::SignedEconomicEnrollmentV1::decode(&raw)?;
     let (_, binding) = signed.check_shape()?;
-    assert_eq!(review["data"]["enrollment"]["binding"], serde_json::to_value(binding)?);
+    assert_eq!(
+        review["data"]["enrollment"]["binding"],
+        serde_json::to_value(binding)?
+    );
     println!("Native operator signed the ordinary node request from a certified H1 cache and refused to replace the original");
     Ok(signed)
 }
@@ -1229,12 +1518,16 @@ fn check_native_uca_locator(
                     .with_bind_address("127.0.0.1:0".parse()?)?;
                 let owner = IrohEndpointOwnerV1::bind(config, || Ok(())).await?;
                 let control = IrohControlV1::new(Instant::now() + TIMEOUT, || Ok(()))?;
-                let route = owner.with_operation(control, |scope| Box::pin(async move {
-                    Ok(IrohServiceEndpointV1 {
-                        instance: rand::random(),
-                        address: scope.address()?,
+                let route = owner
+                    .with_operation(control, |scope| {
+                        Box::pin(async move {
+                            Ok(IrohServiceEndpointV1 {
+                                instance: rand::random(),
+                                address: scope.address()?,
+                            })
+                        })
                     })
-                })).await?;
+                    .await?;
                 owner.close().await?;
                 routes.push(route);
             }
@@ -1253,52 +1546,97 @@ fn check_native_uca_locator(
             wall,
             wall + 60_000,
             sequence,
-        ).map_err(anyhow::Error::from)
+        )
+        .map_err(anyhow::Error::from)
     };
     let first = ordinary(&authorized, routes[0].clone(), 1)?;
     let second = ordinary(&authorized, routes[1].clone(), 2)?;
     let revoked_source = ordinary(&revoked, routes[1].clone(), 2)?;
-    let first_uca = validated_uca_node_locator(authority, &authorized, pins, position, &first, None)?;
+    let first_uca =
+        validated_uca_node_locator(authority, &authorized, pins, position, &first, None)?;
     let resident = &nodes[0].node;
     let parent = resident.controller.parent();
     crate::native_pipeline::service::node_admission::require_device(
-        &resident.pipeline, parent, (pins.0, pins.1), position, authorized.public_key(),
+        &resident.pipeline,
+        parent,
+        (pins.0, pins.1),
+        position,
+        authorized.public_key(),
     )?;
-    assert!(crate::native_pipeline::service::node_admission::require_device(
-        &resident.pipeline, parent, (pins.0, pins.1), position, revoked.public_key(),
-    ).is_err());
+    assert!(
+        crate::native_pipeline::service::node_admission::require_device(
+            &resident.pipeline,
+            parent,
+            (pins.0, pins.1),
+            position,
+            revoked.public_key(),
+        )
+        .is_err()
+    );
     let mut wrong_genesis = pins.1;
     wrong_genesis[0] ^= 1;
-    assert!(crate::native_pipeline::service::node_admission::require_device(
-        &resident.pipeline, parent, (pins.0, wrong_genesis), position, authorized.public_key(),
-    ).is_err());
+    assert!(
+        crate::native_pipeline::service::node_admission::require_device(
+            &resident.pipeline,
+            parent,
+            (pins.0, wrong_genesis),
+            position,
+            authorized.public_key(),
+        )
+        .is_err()
+    );
 
     let scratch = tempfile::tempdir()?;
     let checkpoint = scratch.path().join("uca-locator.json");
     fs::write(&checkpoint, serde_json::to_vec(&first_uca)?)?;
     let restarted = serde_json::from_slice(&fs::read(&checkpoint)?)?;
     let unchanged = validated_uca_node_locator(
-        authority, &authorized, pins, position, &first, Some(&restarted),
+        authority,
+        &authorized,
+        pins,
+        position,
+        &first,
+        Some(&restarted),
     )?;
-    assert_eq!(unchanged, first_uca, "restart changed an already published sequence");
+    assert_eq!(
+        unchanged, first_uca,
+        "restart changed an already published sequence"
+    );
     let rebound = validated_uca_node_locator(
-        authority, &authorized, pins, position, &second, Some(&restarted),
+        authority,
+        &authorized,
+        pins,
+        position,
+        &second,
+        Some(&restarted),
     )?;
     assert_eq!(rebound.record_id, first_uca.record_id);
     assert_ne!(rebound.endpoints, first_uca.endpoints);
     assert_eq!(rebound.sequence, 2);
     let wire = encode_uca_node_locator_v2(&rebound, pins, position)?;
     let decoded = decode_uca_node_locator_v2(
-        &wire, authorized.public_key(), pins, position, wall, &authorized,
+        &wire,
+        authorized.public_key(),
+        pins,
+        position,
+        wall,
+        &authorized,
     )?;
     assert_eq!(decoded, rebound);
 
+    assert!(
+        validated_uca_node_locator(authority, &revoked, pins, position, &revoked_source, None,)
+            .is_err()
+    );
     assert!(validated_uca_node_locator(
-        authority, &revoked, pins, position, &revoked_source, None,
-    ).is_err());
-    assert!(validated_uca_node_locator(
-        authority, &authorized, pins, position, &first, Some(&rebound),
-    ).is_err());
+        authority,
+        &authorized,
+        pins,
+        position,
+        &first,
+        Some(&rebound),
+    )
+    .is_err());
     println!("Native UCA locator resumed identical signed bytes after restart, rebound real local Iroh coordinates, and refused the revoked publisher");
     crate::native_pipeline::service::network::assert_resident_uca_publication(
         nodes, pins, position, authorized, revoked,
@@ -1562,7 +1900,10 @@ fn verify_issued_genesis_profile(
         fs::copy(&config.library, &library)?;
     }
     let library_sha = format!("{:x}", Sha256::digest(fs::read(library)?));
-    let initialization = config.uca_initialization.as_ref().context("approved initialization")?;
+    let initialization = config
+        .uca_initialization
+        .as_ref()
+        .context("approved initialization")?;
     let manifest = initialization.validate_manifest(&config.genesis)?;
     let verified = initialization.verify(&config.genesis, runtime)?;
     let pins = (
@@ -1570,57 +1911,84 @@ fn verify_issued_genesis_profile(
         config.genesis.genesis_config_commitment,
         config.genesis.protocol_commitment,
     );
-    let seeds = tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-        let mut seeds = Vec::new();
-        for (index, node) in nodes.iter().take(2).enumerate() {
-            let owner = IrohEndpointOwnerV1::bind(
-                IrohConfigV1::new(&[], "127.0.0.1".parse()?)?
-                    .with_bind_address("127.0.0.1:0".parse()?)?,
-                || Ok(()),
-            ).await?;
-            let address = owner.with_operation(
-                IrohControlV1::new(Instant::now() + TIMEOUT, || Ok(()))?,
-                |scope| Box::pin(async move { scope.address() }),
-            ).await?;
-            owner.close().await?;
-            let contact = address.clone();
-            let mut endpoint = IrohServiceEndpointV1 { instance: rand::random(), address }.endpoint()?;
-            endpoint.max_bytes_per_minute = NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE;
-            let device = node.node.transport_identity();
-            let now = wall_ms()?;
-            let record = sign_relay_record_v1(
-                &device, native_locator_id_v1(pins), vec![endpoint], now, now + 60_000, 1,
-            )?;
-            let locator = format!("bootstrap-{index}.json");
-            fs::write(base.join(&locator), serde_json::to_vec(&record)?)?;
-            seeds.push(serde_json::json!({
-                "locator": locator, "contact": contact, "transport_key": device.public_key()
-            }));
-        }
-        Ok::<_, anyhow::Error>(seeds)
-    })?;
+    let seeds = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut seeds = Vec::new();
+            for (index, node) in nodes.iter().take(2).enumerate() {
+                let owner = IrohEndpointOwnerV1::bind(
+                    IrohConfigV1::new(&[], "127.0.0.1".parse()?)?
+                        .with_bind_address("127.0.0.1:0".parse()?)?,
+                    || Ok(()),
+                )
+                .await?;
+                let address = owner
+                    .with_operation(
+                        IrohControlV1::new(Instant::now() + TIMEOUT, || Ok(()))?,
+                        |scope| Box::pin(async move { scope.address() }),
+                    )
+                    .await?;
+                owner.close().await?;
+                let contact = address.clone();
+                let mut endpoint = IrohServiceEndpointV1 {
+                    instance: rand::random(),
+                    address,
+                }
+                .endpoint()?;
+                endpoint.max_bytes_per_minute = NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE;
+                let device = node.node.transport_identity();
+                let now = wall_ms()?;
+                let record = sign_relay_record_v1(
+                    &device,
+                    native_locator_id_v1(pins),
+                    vec![endpoint],
+                    now,
+                    now + 60_000,
+                    1,
+                )?;
+                let locator = format!("bootstrap-{index}.json");
+                fs::write(base.join(&locator), serde_json::to_vec(&record)?)?;
+                seeds.push(serde_json::json!({
+                    "locator": locator, "contact": contact, "transport_key": device.public_key()
+                }));
+            }
+            Ok::<_, anyhow::Error>(seeds)
+        })?;
     let routes = serde_json::json!({
         "library": library_relative, "library_sha256": library_sha,
         "nameserver": "127.0.0.1", "relays": [], "seeds": seeds,
         "lookup_transport_keys": [&config.genesis.validators[0].transport_public_key]
     });
     fs::write(&input, serde_json::to_vec(&routes)?)?;
-    let pin = write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &output)?;
+    let pin =
+        write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &output)?;
     let output_bytes = fs::read(&output)?;
     let digest = Sha256::digest(&output_bytes);
     let pin_hex = format!("{digest:x}");
     assert_eq!(pin, <[u8; 32]>::from(digest));
     let rendered: serde_json::Value = serde_json::from_slice(&output_bytes)?;
     assert_eq!(rendered["genesis"], serde_json::to_value(pins.1)?);
-    assert_eq!(rendered["verification"]["trusted_parent"]["state_root"], serde_json::to_value(verified.state().root())?);
-    assert!(rendered["verification"].get("minimum_finalized_checkpoint").is_none());
-    assert_eq!(check_installed_profile(&output, &pin_hex)?["trusted_height"], 0);
+    assert_eq!(
+        rendered["verification"]["trusted_parent"]["state_root"],
+        serde_json::to_value(verified.state().root())?
+    );
+    assert!(rendered["verification"]
+        .get("minimum_finalized_checkpoint")
+        .is_none());
+    assert_eq!(
+        check_installed_profile(&output, &pin_hex)?["trusted_height"],
+        0
+    );
     if let Some(ctl) = std::env::var_os("NOVOVM_UCA_TEST_CTL") {
         let manifest_path = base.join("genesis-manifest.json");
         let approvals_path = base.join("genesis-approvals.json");
         let cli_profile = base.join("installed-via-cli.json");
         fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
-        fs::write(&approvals_path, serde_json::to_vec(&initialization.approvals)?)?;
+        fs::write(
+            &approvals_path,
+            serde_json::to_vec(&initialization.approvals)?,
+        )?;
         let domain = rpc::hex(&verified.signing_domain());
         let issue = |input: &std::path::Path, output: &std::path::Path| {
             std::process::Command::new(&ctl)
@@ -1641,7 +2009,11 @@ fn verify_issued_genesis_profile(
                 .output()
         };
         let result = issue(&input, &cli_profile)?;
-        assert!(result.status.success(), "novovmctl failed: {}", String::from_utf8_lossy(&result.stdout));
+        assert!(
+            result.status.success(),
+            "novovmctl failed: {}",
+            String::from_utf8_lossy(&result.stdout)
+        );
         assert_eq!(fs::read(cli_profile)?, output_bytes);
         println!("Released novovmctl and native profile issuer produced identical bytes");
 
@@ -1686,19 +2058,29 @@ fn verify_issued_genesis_profile(
         }
     }
 
-    assert!(write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &output).is_err());
+    assert!(write_economic_genesis_discovery_profile(
+        &manifest, &verified, runtime, &input, &output
+    )
+    .is_err());
     let bad = base.join("rejected.json");
     let mut without_contact = routes.clone();
-    without_contact["seeds"][0].as_object_mut().context("bootstrap seed object")?.remove("contact");
+    without_contact["seeds"][0]
+        .as_object_mut()
+        .context("bootstrap seed object")?
+        .remove("contact");
     fs::write(&input, serde_json::to_vec(&without_contact)?)?;
-    let error = write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &bad).unwrap_err();
+    let error =
+        write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &bad)
+            .unwrap_err();
     assert!(error.to_string().contains("two pinned contacts"));
     assert!(!bad.exists());
 
     let mut tampered = routes;
     tampered["library_sha256"] = serde_json::json!("00".repeat(32));
     fs::write(&input, serde_json::to_vec(&tampered)?)?;
-    let error = write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &bad).unwrap_err();
+    let error =
+        write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &bad)
+            .unwrap_err();
     assert!(error.to_string().contains("bundled AOEM SHA-256"));
     assert!(!bad.exists());
 
@@ -1709,14 +2091,18 @@ fn verify_issued_genesis_profile(
         serde_json::from_slice(&fs::read(&path)?)?;
     record.signature[0] ^= 1;
     fs::write(path, serde_json::to_vec(&record)?)?;
-    let error = write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &bad).unwrap_err();
+    let error =
+        write_economic_genesis_discovery_profile(&manifest, &verified, runtime, &input, &bad)
+            .unwrap_err();
     assert!(error.to_string().contains("bootstrap locator signature"));
     assert!(!bad.exists());
     record.signature[0] ^= 1;
     fs::write(base.join("bootstrap-1.json"), serde_json::to_vec(&record)?)?;
 
     let authority = InstalledUcaAuthority::open_with_state_dir(
-        &output, &pin_hex, &base.join("fresh-mobile-state"),
+        &output,
+        &pin_hex,
+        &base.join("fresh-mobile-state"),
     )?;
     Ok((dir, authority))
 }

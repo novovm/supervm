@@ -45,7 +45,10 @@ pub fn prepare_recipient(
         opening.account.as_bytes().len() == novovm_protocol::private_nov_k13::RECIPIENT_BYTES,
         "NOV receiving account cannot be represented by the selected K13 suite"
     );
-    ensure!(recipient.claim.account == opening.account, "different receiving account");
+    ensure!(
+        recipient.claim.account == opening.account,
+        "different receiving account"
+    );
     let (current, _, _) =
         resolver.current_view_at(economic_pin, parent.anchor_state_root, recipient.claim)?;
     ensure!(

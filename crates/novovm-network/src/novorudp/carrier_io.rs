@@ -106,7 +106,12 @@ impl NativeDatagramIo for CarrierIo {
     }
 }
 impl CarrierIo {
-    fn retire_exact(&self, bytes: &[u8], route: NativeRoute, drain: bool) -> io::Result<Option<usize>> {
+    fn retire_exact(
+        &self,
+        bytes: &[u8],
+        route: NativeRoute,
+        drain: bool,
+    ) -> io::Result<Option<usize>> {
         let mut state = self.state();
         if state.failed {
             return Err(io::ErrorKind::ConnectionAborted.into());
@@ -526,7 +531,10 @@ mod tests {
         assert!(matches!(io.state().write, WriteState::Writing(_)));
         io.state().write = WriteState::Complete(bytes.as_slice().into());
         assert_eq!(io.retire_repair(&bytes, io.route).unwrap(), Some(3));
-        assert_eq!(io.try_send(&[4], io.route).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            io.try_send(&[4], io.route).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         assert_eq!(io.retire_repair(&[4], io.route).unwrap(), Some(0));
     }
 

@@ -243,8 +243,10 @@ impl PrivateNovFeePolicyV1 {
         treasury: &AccountId,
     ) -> Result<[u8; 35], PrivateNovInputError> {
         self.validate()?;
-        if !matches!((payer, treasury), (AccountId::Bytes32(_), AccountId::Bytes32(_)))
-            || private_nov_owner_reference(treasury) != self.vault
+        if !matches!(
+            (payer, treasury),
+            (AccountId::Bytes32(_), AccountId::Bytes32(_))
+        ) || private_nov_owner_reference(treasury) != self.vault
             || private_nov_owner_reference(payer) == self.vault
         {
             return Err(PrivateNovInputError::FeePolicy);
@@ -267,7 +269,11 @@ impl PrivateNovFeePolicyV1 {
         outputs: &[PrivateNovFeeOutputV1<'_>],
     ) -> Result<(), PrivateNovInputError> {
         let payer = AccountId::Bytes32(
-            intent.payer.as_slice().try_into().map_err(|_| PrivateNovInputError::Payment)?,
+            intent
+                .payer
+                .as_slice()
+                .try_into()
+                .map_err(|_| PrivateNovInputError::Payment)?,
         );
         if private_nov_owner_reference(&payer) == self.vault {
             return Err(PrivateNovInputError::Payment);
@@ -645,7 +651,13 @@ impl PrivateNovPublicInputsV1 {
 #[test]
 fn reserve_all_private_account_pages_and_malformed_suffixes() {
     for prefix in [INCOME_PREFIX, DEBIT_PREFIX, DIRECTORY_PREFIX] {
-        for suffix in [b"".as_slice(), &[0; 32], &[0xff; 64], b"/len", b"/page/\0\x01"] {
+        for suffix in [
+            b"".as_slice(),
+            &[0; 32],
+            &[0xff; 64],
+            b"/len",
+            b"/page/\0\x01",
+        ] {
             let key = [prefix, suffix].concat();
             assert!(is_private_nov_state_key(&key));
             assert!(is_private_account_state_key(&key));

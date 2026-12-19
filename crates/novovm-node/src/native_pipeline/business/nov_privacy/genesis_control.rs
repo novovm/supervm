@@ -47,7 +47,10 @@ impl AllocationReview {
             pins.fee.vault == self.domain.treasury_binding,
             "wrong vault"
         );
-        ensure!(private_nov_k13::UCA32, "native UCA suite for 32-byte asset account identifiers required");
+        ensure!(
+            private_nov_k13::UCA32,
+            "native UCA suite for 32-byte asset account identifiers required"
+        );
         let payer: NodeHash = r.intent.payer.as_slice().try_into()?;
         let owner = private_nov_owner_reference(&AccountId::Bytes32(payer));
         // Treasury custody uses the same private NOV notes. No route to an

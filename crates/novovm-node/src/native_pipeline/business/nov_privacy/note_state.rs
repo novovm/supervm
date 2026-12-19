@@ -362,9 +362,13 @@ fn payment_changes(
     keys: Vec<Vec<u8>>,
     payment: &PrivateNovPublicInputsV1,
 ) -> Result<Vec<StateChange>> {
-    ensure!(keys.len() == payment.nullifiers.len() + payment.outputs.len(),
-        "incomplete private payment write set");
-    Ok(keys.into_iter().zip(private_nov_state_values(payment))
+    ensure!(
+        keys.len() == payment.nullifiers.len() + payment.outputs.len(),
+        "incomplete private payment write set"
+    );
+    Ok(keys
+        .into_iter()
+        .zip(private_nov_state_values(payment))
         .map(|(key, value)| StateChange::Put { key, value })
         .collect())
 }

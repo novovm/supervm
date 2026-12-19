@@ -14,10 +14,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use zeroize::Zeroize;
 
 pub mod classic_privacy;
-#[cfg(feature="genesis-pair-qualification")]
+#[cfg(feature = "genesis-pair-qualification")]
 pub mod genesis_pair;
-mod public_product;
 mod portable_receipt;
+mod public_product;
 pub mod resident;
 
 pub type AoemAbiVersion = unsafe extern "C" fn() -> u32;
@@ -3709,7 +3709,6 @@ impl AoemDyn {
 }
 
 impl AoemSharedHandle {
-
     /// Consume a completed context-owned result; never a compute bypass.
     pub fn integer_result_take_v1(&self, resource: u64, sequence: u64) -> Result<Vec<u8>> {
         let call = self

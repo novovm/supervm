@@ -62,14 +62,20 @@ impl Ingress {
         loop {
             let (answer, waiting) = oneshot::channel();
             let response = match self.requests.try_send(Read {
-                request: Request { session: [0; 32], sequence: 0, query: query.clone() },
+                request: Request {
+                    session: [0; 32],
+                    sequence: 0,
+                    query: query.clone(),
+                },
                 answer,
                 peer_id: None,
                 locator_authority: true,
             }) {
                 Ok(()) => waiting.await?,
                 Err(mpsc::TrySendError::Full(_)) => Answer::Error(wire::QueryError::Busy),
-                Err(mpsc::TrySendError::Disconnected(_)) => anyhow::bail!("node state owner stopped"),
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    anyhow::bail!("node state owner stopped")
+                }
             };
             if !matches!(
                 response,
@@ -510,11 +516,19 @@ fn query_sources(
 ) -> Vec<std::net::IpAddr> {
     use novovm_network::endpoint_observation::is_public_observed_endpoint_v2 as public;
     use std::net::{IpAddr, SocketAddr};
-    if !public(target) { return Vec::new() }
+    if !public(target) {
+        return Vec::new();
+    }
     let mut sources = Vec::new();
     for (running, ip) in interfaces {
-        if ip == default { return Vec::new() }
-        if !running || ip.is_ipv4() != target.is_ipv4() || ip == target.ip() || sources.contains(&ip) {
+        if ip == default {
+            return Vec::new();
+        }
+        if !running
+            || ip.is_ipv4() != target.is_ipv4()
+            || ip == target.ip()
+            || sources.contains(&ip)
+        {
             continue;
         }
         if public(SocketAddr::new(ip, 1)) || matches!(ip, IpAddr::V4(v4) if v4.is_private()) {
@@ -543,16 +557,22 @@ impl QuerySession<'static> {
         node: novovm_network::novorudp::endpoint::NativePeer,
         domain: MessageDomain,
     ) -> Result<Self> {
-        let bind = if node.address.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        let bind = if node.address.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
         // Only for the already selected direct native read path. Never alter
         // explicit operator binds, LAN routes or attached privacy carriers.
         let initial_route = (cfg!(any(windows, target_os = "linux"))
             && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(node.address))
-            .then(|| Box::new(NativeQueryRoute {
+        .then(|| {
+            Box::new(NativeQueryRoute {
                 identity: identity.clone(),
                 node: node.clone(),
                 domain: domain.clone(),
-            }));
+            })
+        });
         let client = NativeApplicationClient::connect_udp_query(
             std::net::UdpSocket::bind(bind)?,
             identity,
@@ -561,7 +581,11 @@ impl QuerySession<'static> {
             policy(),
             wall_ms()?,
         )?;
-        Ok(Self { client, pump: None, initial_route })
+        Ok(Self {
+            client,
+            pump: None,
+            initial_route,
+        })
     }
 }
 
@@ -581,7 +605,11 @@ impl<'a> QuerySession<'a> {
         })
     }
 
-    async fn begin_native_query(&mut self, route: NativeQueryRoute, deadline: Instant) -> Result<()> {
+    async fn begin_native_query(
+        &mut self,
+        route: NativeQueryRoute,
+        deadline: Instant,
+    ) -> Result<()> {
         use std::net::{SocketAddr, UdpSocket};
         let target = route.node.address;
         // Give the default route several ordinary handshake retries. Only one
@@ -603,24 +631,42 @@ impl<'a> QuerySession<'a> {
                     let scan = tokio::task::spawn_blocking(move || {
                         // UDP connect resolves the kernel's selected source without
                         // sending a packet. Never change system routes or adapters.
-                        let bind = if target.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+                        let bind = if target.is_ipv4() {
+                            "0.0.0.0:0"
+                        } else {
+                            "[::]:0"
+                        };
                         let probe = UdpSocket::bind(bind).ok()?;
                         probe.connect(target).ok()?;
                         let source = probe.local_addr().ok()?.ip();
-                        Some(query_sources(target, source, super::scan_native_publication_addresses()))
+                        Some(query_sources(
+                            target,
+                            source,
+                            super::scan_native_publication_addresses(),
+                        ))
                     });
-                    let Ok(Ok(Some(sources))) = tokio::time::timeout_at(deadline.into(), scan).await else {
+                    let Ok(Ok(Some(sources))) =
+                        tokio::time::timeout_at(deadline.into(), scan).await
+                    else {
                         return Ok(());
                     };
                     alternatives = Some(sources.into_iter());
                     // A reply can arrive while the interface snapshot is collected.
                     continue;
                 }
-                let Some(source) = alternatives.as_mut().and_then(Iterator::next) else { return Ok(()) };
-                let Ok(socket) = UdpSocket::bind(SocketAddr::new(source, 0)) else { continue };
+                let Some(source) = alternatives.as_mut().and_then(Iterator::next) else {
+                    return Ok(());
+                };
+                let Ok(socket) = UdpSocket::bind(SocketAddr::new(source, 0)) else {
+                    continue;
+                };
                 self.client = NativeApplicationClient::connect_udp_query(
-                    socket, route.identity.clone(), route.node.clone(), route.domain.clone(),
-                    policy(), wall_ms()?,
+                    socket,
+                    route.identity.clone(),
+                    route.node.clone(),
+                    route.domain.clone(),
+                    policy(),
+                    wall_ms()?,
                 )?;
                 next = Instant::now() + Duration::from_millis(250);
             }

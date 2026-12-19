@@ -864,11 +864,9 @@ impl NativeMailboxDriver {
             );
             // The response still belongs to the original authenticated stream.
             // Inspect it as a retired reply without returning business data.
-            self.client
-                .reply_request(link, &body)
-                .map_err(|error| {
-                    NativeRequestError::caused(NativeRequestErrorKind::Protocol, error)
-                })?;
+            self.client.reply_request(link, &body).map_err(|error| {
+                NativeRequestError::caused(NativeRequestErrorKind::Protocol, error)
+            })?;
             return Ok(());
         }
         let receive_at = Instant::now().max(now);
@@ -935,7 +933,10 @@ impl NativeMailboxDriver {
                     self.fail_with_error(id.slot, NativeRequestError::caused(kind, error));
                     Ok(())
                 } else {
-                    Err(NativeRequestError::caused(NativeRequestErrorKind::Protocol, error))
+                    Err(NativeRequestError::caused(
+                        NativeRequestErrorKind::Protocol,
+                        error,
+                    ))
                 }
             }
         }

@@ -144,18 +144,24 @@ fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
         (key.clone(), std::fs::read(&key)?),
         (transport_key.clone(), std::fs::read(&transport_key)?),
     ];
-    let payment = || private_startup_material(&runtime, genesis.clone(), &identity, &management, &recovery);
+    let payment =
+        || private_startup_material(&runtime, genesis.clone(), &identity, &management, &recovery);
     #[cfg(not(feature = "consensus-qualification"))]
     let (manifest, material) = payment()?;
     #[cfg(feature = "consensus-qualification")]
     let (manifest, material) = if identity_only {
-        use novovm_adapter_api::{uca_key_binding::derive_primary_key_ref_from_binding_v1, unified_account::UcaKeyAlgo};
-        let reference = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &identity.public_key);
+        use novovm_adapter_api::{
+            uca_key_binding::derive_primary_key_ref_from_binding_v1, unified_account::UcaKeyAlgo,
+        };
+        let reference =
+            derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &identity.public_key);
         let manifest = UcaGenesisManifestV2 {
             genesis: genesis.clone(),
             accounts: vec![],
             identities: vec![UcaGenesisIdentityV2 {
-                uca_id: novovm_exec::uca_registration::registration_identity_from_key_ref(&reference),
+                uca_id: novovm_exec::uca_registration::registration_identity_from_key_ref(
+                    &reference,
+                ),
                 identity_public_key: identity.public_key.clone(),
                 founder_transport_public_key: None,
             }],
@@ -164,12 +170,21 @@ fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
         let (subject, public) = plan.subjects().next().unwrap();
         let approvals = vec![UcaGenesisApprovalV2 {
             subject: subject.clone(),
-            signature: signer.sign(public, &identity.expanded_secret_key, &plan.signing_bytes(subject)?, plan.signing_context())?,
+            signature: signer.sign(
+                public,
+                &identity.expanded_secret_key,
+                &plan.signing_bytes(subject)?,
+                plan.signing_context(),
+            )?,
         }];
         let verified = manifest.verify_identity_only(&runtime, plan.domain(), &approvals)?;
         let material = UcaInitializationConfigV2 {
-            version: 3, identities: manifest.identities.clone(), accounts: vec![],
-            approvals, pages: vec![], expected_signing_domain: plan.domain(),
+            version: 3,
+            identities: manifest.identities.clone(),
+            accounts: vec![],
+            approvals,
+            pages: vec![],
+            expected_signing_domain: plan.domain(),
             expected_initial_root: verified.state().root(),
             expected_final_commitment: verified.final_commitment(),
             #[cfg(feature = "genesis-pair-qualification")]
@@ -260,7 +275,10 @@ fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
                 1 => init.expected_initial_root[0] ^= 1,
                 2 => init.expected_final_commitment[0] ^= 1,
                 3 => bad.genesis.chain_id = 71,
-                4 => bad.genesis.allocations.push(GenesisAllocation { account_hex: "01".into(), amount: "1".into() }),
+                4 => bad.genesis.allocations.push(GenesisAllocation {
+                    account_hex: "01".into(),
+                    amount: "1".into(),
+                }),
                 5 => bad.genesis.validators[0].weight = 2,
                 6 => bad.genesis.protocol_commitment = protocol_commitment(),
                 _ => init.version = 2,
@@ -271,7 +289,10 @@ fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
         for mode in [StartMode::CreateNew, StartMode::Existing] {
             let node = ResidentNode::start(config.clone(), mode)?;
             assert_eq!(node.template.parent_state_root, expected_root);
-            assert_eq!(node.template.business_program, crate::native_pipeline::business::uca_application::application_program_id_v1());
+            assert_eq!(
+                node.template.business_program,
+                crate::native_pipeline::business::uca_application::application_program_id_v1()
+            );
             node.shutdown()?;
         }
         for (path, original) in original_key_files {
@@ -280,7 +301,11 @@ fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
         return Ok(());
     }
     let mut invalid = Vec::new();
-    for case in 0..if cfg!(feature = "genesis-pair-qualification") { 21 } else { 13 } {
+    for case in 0..if cfg!(feature = "genesis-pair-qualification") {
+        21
+    } else {
+        13
+    } {
         let mut bad = config.clone();
         let init = bad.uca_initialization.as_mut().unwrap();
         match case {
@@ -339,13 +364,37 @@ fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
             #[cfg(feature = "genesis-pair-qualification")]
             16 => init.qualification_pair = None,
             #[cfg(feature = "genesis-pair-qualification")]
-            17 => init.qualification_pair.as_mut().unwrap().treasury_view.signature[0] ^= 1,
+            17 => {
+                init.qualification_pair
+                    .as_mut()
+                    .unwrap()
+                    .treasury_view
+                    .signature[0] ^= 1
+            }
             #[cfg(feature = "genesis-pair-qualification")]
-            18 => init.qualification_pair.as_mut().unwrap().treasury_view.viewing_public[0] ^= 1,
+            18 => {
+                init.qualification_pair
+                    .as_mut()
+                    .unwrap()
+                    .treasury_view
+                    .viewing_public[0] ^= 1
+            }
             #[cfg(feature = "genesis-pair-qualification")]
-            19 => init.qualification_pair.as_mut().unwrap().founder_view.signature[0] ^= 1,
+            19 => {
+                init.qualification_pair
+                    .as_mut()
+                    .unwrap()
+                    .founder_view
+                    .signature[0] ^= 1
+            }
             #[cfg(feature = "genesis-pair-qualification")]
-            20 => init.qualification_pair.as_mut().unwrap().founder_view.viewing_public[0] ^= 1,
+            20 => {
+                init.qualification_pair
+                    .as_mut()
+                    .unwrap()
+                    .founder_view
+                    .viewing_public[0] ^= 1
+            }
             _ => unreachable!(),
         }
         invalid.push(bad.clone());
@@ -406,9 +455,18 @@ fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
     assert_eq!(first.template.genesis_config_commitment, domain);
     assert_eq!(first.template.parent_state_root, expected_root);
     // V14 starts at the founder enrollment profile, not the retired batch profile.
-    assert_eq!(first.template.business_program, enrollment::phone_recovery_program_id());
-    assert_eq!(first.template.semantic_version, enrollment::PHONE_RECOVERY_SEMANTIC_VERSION);
-    assert_eq!(first.template.receipt_codec, enrollment::founder_enrollment_receipt_codec());
+    assert_eq!(
+        first.template.business_program,
+        enrollment::phone_recovery_program_id()
+    );
+    assert_eq!(
+        first.template.semantic_version,
+        enrollment::PHONE_RECOVERY_SEMANTIC_VERSION
+    );
+    assert_eq!(
+        first.template.receipt_codec,
+        enrollment::founder_enrollment_receipt_codec()
+    );
     assert_eq!(
         first.template.effect_contract,
         enrollment::phone_recovery_effect_contract(&config.genesis.policy)?
@@ -473,8 +531,8 @@ pub(super) fn private_startup_material(
     management: &novovm_exec::pq_signature::MldsaKeyPair,
     recovery: &novovm_exec::pq_signature::MldsaKeyPair,
 ) -> Result<(UcaGenesisManifestV2, UcaInitializationConfigV2)> {
-    use super::uca_genesis::tests::{private_notes_with_views, review_notes};
     use super::test_asset_genesis::approve_manifest;
+    use super::uca_genesis::tests::{private_notes_with_views, review_notes};
 
     let manifest = EconomicGenesisInputsV1 {
         chain_id: genesis.chain_id,
@@ -505,12 +563,19 @@ pub(super) fn private_startup_material(
     let domain = manifest.signing_domain()?;
     let signer = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
     let treasury = signer.generate_keypair()?;
-    let (notes, _views) = private_notes_with_views(&signer, manifest.genesis.chain_id, domain, management, &treasury)?;
+    let (notes, _views) = private_notes_with_views(
+        &signer,
+        manifest.genesis.chain_id,
+        domain,
+        management,
+        &treasury,
+    )?;
     let (_, first) = review_notes(&manifest, 2, runtime, domain, &approvals, &notes)?;
     let (_, second) = review_notes(&manifest, 2, runtime, domain, &approve()?, &notes)?;
     assert_eq!(first.proposed_root, second.proposed_root);
     assert_eq!(first.statement, second.statement);
-    let material = private_material_for_notes(&manifest, domain, approvals, &first, &notes, &_views)?;
+    let material =
+        private_material_for_notes(&manifest, domain, approvals, &first, &notes, &_views)?;
     Ok((manifest, material))
 }
 
@@ -543,15 +608,24 @@ pub(in crate::native_pipeline::service) fn private_material_for_notes(
         let mut grants = [([0u8; 32], 1u64); 2];
         let mut witness = zeroize::Zeroizing::new([0u8; 256]);
         for (i, view) in _views.iter().enumerate() {
-            let account = AccountId::Bytes32([(i+1) as u8; 32]);
+            let account = AccountId::Bytes32([(i + 1) as u8; 32]);
             let note = &notes.0[i];
             let opening = novovm_wallet::recover_private_note(
-                chain, &domain, &account, view, &note.output, &note.recovery_ciphertext,
+                chain,
+                &domain,
+                &account,
+                view,
+                &note.output,
+                &note.recovery_ciphertext,
             )?;
             let claim = NovViewingKeyClaimV2 {
-                chain_id: chain, genesis: domain, account, authorization_epoch: 1,
+                chain_id: chain,
+                genesis: domain,
+                account,
+                authorization_epoch: 1,
                 viewing_public_key: view.public_key(),
-                nullifier_key_commitment: view.nullifier_key_commitment(chain, &domain, &account)?,
+                nullifier_key_commitment: view
+                    .nullifier_key_commitment(chain, &domain, &account)?,
             };
             grants[i].0 = Sha256::digest(claim.signing_bytes()?).into();
             public.extend(private_nov_owner_reference(&account));
@@ -559,7 +633,7 @@ pub(in crate::native_pipeline::service) fn private_material_for_notes(
             public.extend(note.output.note_commitment);
             public.extend(&note.recovery_ciphertext);
             public.extend(claim.authorization_epoch.to_be_bytes());
-            let part = &mut witness[i*128..(i+1)*128];
+            let part = &mut witness[i * 128..(i + 1) * 128];
             part[..32].copy_from_slice(account.as_bytes());
             part[32..64].copy_from_slice(&claim.viewing_public_key);
             part[64..96].copy_from_slice(&opening.nullifier_key_commitment);
@@ -574,10 +648,17 @@ pub(in crate::native_pipeline::service) fn private_material_for_notes(
         if KEEP_ALIVE.get().is_none() {
             let _ = KEEP_ALIVE.set(aoem_bindings::genesis_pair::Qualification::load()?);
         }
-        ensure!(library.prove(
-            public.as_slice().try_into()?, &witness, &mut proof,
-        )?, "H0 qualification proving failed");
-        QualificationPair { founder_view:notes.2.clone(), treasury_view:notes.1.clone(), public, grants, proof: proof.to_vec() }
+        ensure!(
+            library.prove(public.as_slice().try_into()?, &witness, &mut proof,)?,
+            "H0 qualification proving failed"
+        );
+        QualificationPair {
+            founder_view: notes.2.clone(),
+            treasury_view: notes.1.clone(),
+            public,
+            grants,
+            proof: proof.to_vec(),
+        }
     };
     let material = UcaInitializationConfigV2 {
         #[cfg(all(test, feature = "genesis-pair-qualification"))]

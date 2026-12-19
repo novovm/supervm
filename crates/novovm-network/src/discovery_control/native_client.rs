@@ -148,24 +148,35 @@ struct ObserverLease {
 
 impl ListenerObservers {
     pub(crate) fn new(local: SocketAddr) -> Self {
-        Self { local, authority: None, entries: Default::default() }
+        Self {
+            local,
+            authority: None,
+            entries: Default::default(),
+        }
     }
 
     pub(crate) fn peers(&self) -> Vec<crate::novorudp::endpoint::NativePeer> {
-        let (Ok(now), Ok(entries)) = (now_ms(), self.entries.lock()) else { return vec![] };
+        let (Ok(now), Ok(entries)) = (now_ms(), self.entries.lock()) else {
+            return vec![];
+        };
         let instant = std::time::Instant::now();
         let mut ips = std::collections::BTreeSet::new();
         let mut owners = std::collections::BTreeSet::new();
-        entries.iter()
+        entries
+            .iter()
             .filter(|(_, e)| {
-                e.expires > now && e.deadline > instant && !ips.contains(&e.address.ip())
+                e.expires > now
+                    && e.deadline > instant
+                    && !ips.contains(&e.address.ip())
                     && e.position.is_none_or(|position| owners.insert(position))
                     && ips.insert(e.address.ip())
             })
             .take(2)
             .map(|(key, e)| crate::novorudp::endpoint::NativePeer {
-                key: key.clone(), address: e.address,
-            }).collect()
+                key: key.clone(),
+                address: e.address,
+            })
+            .collect()
     }
 
     fn accept(&self, record: PeerSignedRelayRecordV1, expires: u64) -> Result<&'static str> {
@@ -197,7 +208,10 @@ impl ListenerObservers {
                 Some(_) => "requires-current-device-grant",
             });
         };
-        if check(position, record.relay_public_key.clone()).await.is_err() {
+        if check(position, record.relay_public_key.clone())
+            .await
+            .is_err()
+        {
             return Ok("grant-unavailable");
         }
         self.insert(record, expires, Some(position))
@@ -207,11 +221,14 @@ impl ListenerObservers {
     async fn refresh_grants(&self) {
         let Some(check) = &self.authority else { return };
         let pending = {
-            let Ok(mut entries) = self.entries.lock() else { return };
+            let Ok(mut entries) = self.entries.lock() else {
+                return;
+            };
             entries.retain(|_, e| e.deadline > Instant::now());
-            entries.iter().filter_map(|(key, lease)| {
-                Some((key.clone(), lease.position?))
-            }).collect::<Vec<_>>()
+            entries
+                .iter()
+                .filter_map(|(key, lease)| Some((key.clone(), lease.position?)))
+                .collect::<Vec<_>>()
         };
         for (key, position) in pending {
             if check(position, key.clone()).await.is_err() {
@@ -231,9 +248,15 @@ impl ListenerObservers {
         let now = now_ms()?;
         let lifetime = expires.min(record.expires_at_ms).saturating_sub(now);
         ensure!(lifetime > 0, "expired observer locator");
-        let mut entries = self.entries.lock().map_err(|_| anyhow::anyhow!("observer lock"))?;
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("observer lock"))?;
         let key = record.relay_public_key.clone();
-        if let Some(old) = entries.get(&key).filter(|e| e.expires > now && e.deadline > Instant::now()) {
+        if let Some(old) = entries
+            .get(&key)
+            .filter(|e| e.expires > now && e.deadline > Instant::now())
+        {
             if old.position == position && old.sequence >= record.sequence {
                 return Ok("unchanged");
             }
@@ -245,29 +268,51 @@ impl ListenerObservers {
         }
         let address = Self::socket(&record)?;
         if let Some(position) = position {
-            if entries.iter().any(|(other, e)| other != &key && Some(e.address.ip()) == address.map(|a| a.ip())
-                && e.expires > now && e.deadline > Instant::now()) {
+            if entries.iter().any(|(other, e)| {
+                other != &key
+                    && Some(e.address.ip()) == address.map(|a| a.ip())
+                    && e.expires > now
+                    && e.deadline > Instant::now()
+            }) {
                 return Ok("same-ip");
             }
             // Concurrent seeds may refer the same UCA through different devices.
-            if entries.iter().any(|(other, e)| other != &key && e.position == Some(position)
-                && e.expires > now && e.deadline > Instant::now()) {
+            if entries.iter().any(|(other, e)| {
+                other != &key
+                    && e.position == Some(position)
+                    && e.expires > now
+                    && e.deadline > Instant::now()
+            }) {
                 return Ok("same-owner");
             }
-            if !entries.contains_key(&key) && entries.values().filter(|e| e.position.is_some()).count() >= 2 {
+            if !entries.contains_key(&key)
+                && entries.values().filter(|e| e.position.is_some()).count() >= 2
+            {
                 return Ok("full");
             }
         }
         entries.remove(&key);
-        let Some(address) = address else { return Ok("no-native") };
-        if address.is_ipv4() != self.local.is_ipv4() { return Ok("family-mismatch"); }
-        if address.ip() == self.local.ip() || !crate::endpoint_observation::is_public_observed_endpoint_v2(address) {
+        let Some(address) = address else {
+            return Ok("no-native");
+        };
+        if address.is_ipv4() != self.local.is_ipv4() {
+            return Ok("family-mismatch");
+        }
+        if address.ip() == self.local.ip()
+            || !crate::endpoint_observation::is_public_observed_endpoint_v2(address)
+        {
             return Ok("ineligible");
         }
-        entries.insert(key, ObserverLease {
-            position, address, sequence: record.sequence, expires: now + lifetime,
-            deadline: std::time::Instant::now() + Duration::from_millis(lifetime),
-        });
+        entries.insert(
+            key,
+            ObserverLease {
+                position,
+                address,
+                sequence: record.sequence,
+                expires: now + lifetime,
+                deadline: std::time::Instant::now() + Duration::from_millis(lifetime),
+            },
+        );
         Ok("eligible")
     }
 }
@@ -346,7 +391,11 @@ impl NativeLocatorDiscoveryV1 {
         seed: &NativeLocatorSeedV1,
         sequence: Option<u64>,
     ) -> Result<(CarrierStreamV1<'scope>, BoundSecureChannelV1, [u8; 32])> {
-        let index = self.seeds.iter().position(|s| std::ptr::eq(s, seed)).map_or(0, |i| i + 1);
+        let index = self
+            .seeds
+            .iter()
+            .position(|s| std::ptr::eq(s, seed))
+            .map_or(0, |i| i + 1);
         let phase = |stage| {
             if let Some(sequence) = sequence {
                 crate::native_application::timing::record(
@@ -396,7 +445,11 @@ impl NativeLocatorDiscoveryV1 {
         observers: Option<&ListenerObservers>,
         address: Option<ProofPositionV2>,
     ) -> Result<Option<PeerSignedRelayRecordV1>> {
-        let seed_index = self.seeds.iter().position(|s| std::ptr::eq(s, seed)).map_or(0, |i| i + 1);
+        let seed_index = self
+            .seeds
+            .iter()
+            .position(|s| std::ptr::eq(s, seed))
+            .map_or(0, |i| i + 1);
         let opened = tokio::time::Instant::now();
         let (mut stream, channel, instance) = self
             .open_directory(
@@ -411,7 +464,10 @@ impl NativeLocatorDiscoveryV1 {
         if let Some(record) = publication {
             crate::native_application::timing::record(
                 "locator",
-                format_args!("publish sequence={} phase=put seed={seed_index}", record.sequence),
+                format_args!(
+                    "publish sequence={} phase=put seed={seed_index}",
+                    record.sequence
+                ),
             );
             if let Some(address) = address {
                 let ttl = record.expires_at_ms.saturating_sub(now_ms()?).min(30_000);
@@ -438,7 +494,10 @@ impl NativeLocatorDiscoveryV1 {
             }
             crate::native_application::timing::record(
                 "locator",
-                format_args!("publish sequence={} phase=put_ack seed={seed_index}", record.sequence),
+                format_args!(
+                    "publish sequence={} phase=put_ack seed={seed_index}",
+                    record.sequence
+                ),
             );
         }
         // Optional NODE_GET on the already authenticated publication stream.
@@ -453,8 +512,17 @@ impl NativeLocatorDiscoveryV1 {
                 let Some(wire) = client.get_node_locator_v1(key).await? else {
                     return Ok("missing");
                 };
-                let locator = decode_node_locator_v1(&wire.ciphertext, key, self.pins(), now_ms()?, identity)?;
-                ensure!(locator.sequence == wire.revision, "observer revision differs");
+                let locator = decode_node_locator_v1(
+                    &wire.ciphertext,
+                    key,
+                    self.pins(),
+                    now_ms()?,
+                    identity,
+                )?;
+                ensure!(
+                    locator.sequence == wire.revision,
+                    "observer revision differs"
+                );
                 pool.accept(locator, requested.saturating_add(wire.remaining_ttl_ms))
             };
             let result = tokio::time::timeout_at(deadline, read).await;
@@ -463,20 +531,29 @@ impl NativeLocatorDiscoveryV1 {
                 Ok(Err(error)) => ("unavailable", observer_cause(error)),
                 Err(_) => ("timeout", "local-deadline"),
             };
-            let seed_index = self.seeds.iter().position(|s| std::ptr::eq(s, seed)).map_or(0, |i| i + 1);
+            let seed_index = self
+                .seeds
+                .iter()
+                .position(|s| std::ptr::eq(s, seed))
+                .map_or(0, |i| i + 1);
             crate::native_application::timing::record("observer",
                 format_args!("publication={} source={outcome} eligible={} seed={seed_index} rpc={} cause={cause} elapsed_ms={}",
                     record.sequence, pool.peers().len(), client.rpc_phase, opened.elapsed().as_millis()));
             if matches!(result, Ok(Ok(_))) {
                 let diagnostics_until = std::env::var("NOVOVM_ASAS_TIMING_UNTIL")
-                    .ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or_default();
-                if (pool.authority.is_some() || record.sequence < diagnostics_until) && pool.peers().len() < 2 {
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or_default();
+                if (pool.authority.is_some() || record.sequence < diagnostics_until)
+                    && pool.peers().len() < 2
+                {
                     // A referral is only a hint. Verify this exact UCA and key at
                     // the local finalized head before admitting it as a source.
                     let local_position = address;
                     let mut stage = "sample";
                     let sample = async {
-                        let Some((address, key)) = client.sample_observation_provider_v1().await? else {
+                        let Some((address, key)) = client.sample_observation_provider_v1().await?
+                        else {
                             return Ok::<_, anyhow::Error>("none");
                         };
                         if Some(address) == local_position || key == identity.public_key() {
@@ -489,18 +566,33 @@ impl NativeLocatorDiscoveryV1 {
                         };
                         stage = "verify-locator";
                         let candidate = decode_uca_node_locator_v2(
-                            &wire.ciphertext, &key, self.pins(), address, now_ms()?, identity,
+                            &wire.ciphertext,
+                            &key,
+                            self.pins(),
+                            address,
+                            now_ms()?,
+                            identity,
                         )?;
-                        ensure!(candidate.sequence == wire.revision && now_ms()? < requested.saturating_add(wire.remaining_ttl_ms),
-                            "observer referral expired or superseded");
+                        ensure!(
+                            candidate.sequence == wire.revision
+                                && now_ms()? < requested.saturating_add(wire.remaining_ttl_ms),
+                            "observer referral expired or superseded"
+                        );
                         stage = "admit";
-                        pool.accept_referral(address, candidate, requested.saturating_add(wire.remaining_ttl_ms)).await
+                        pool.accept_referral(
+                            address,
+                            candidate,
+                            requested.saturating_add(wire.remaining_ttl_ms),
+                        )
+                        .await
                     };
                     let started = tokio::time::Instant::now();
                     let budget_ms = deadline.saturating_duration_since(started).as_millis();
                     let (referral, cause) = match tokio::time::timeout_at(deadline, sample).await {
                         Ok(Ok(status)) => (status, "ok"),
-                        Ok(Err(e)) if e.is::<PublicReadReferralUnsupported>() => ("unsupported", "unsupported"),
+                        Ok(Err(e)) if e.is::<PublicReadReferralUnsupported>() => {
+                            ("unsupported", "unsupported")
+                        }
                         Ok(Err(e)) => ("unavailable", observer_cause(&e)),
                         Err(_) => ("timeout", "local-deadline"),
                     };
@@ -508,7 +600,11 @@ impl NativeLocatorDiscoveryV1 {
                         format_args!("publication={} referral={referral} stage={stage} eligible={} seed={seed_index} rpc={} cause={cause} budget_ms={budget_ms} elapsed_ms={}",
                             record.sequence, pool.peers().len(), client.rpc_phase, started.elapsed().as_millis()));
                 }
-                let _ = tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + Duration::from_millis(250)), client.close()).await;
+                let _ = tokio::time::timeout_at(
+                    deadline.min(tokio::time::Instant::now() + Duration::from_millis(250)),
+                    client.close(),
+                )
+                .await;
             }
             return Ok(None);
         }
@@ -603,7 +699,15 @@ impl NativeLocatorDiscoveryV1 {
             .map(|seed| {
                 tokio::time::timeout(
                     Duration::from_secs(8),
-                    self.exchange(scope, identity, seed, Some((target, false)), None, None, None),
+                    self.exchange(
+                        scope,
+                        identity,
+                        seed,
+                        Some((target, false)),
+                        None,
+                        None,
+                        None,
+                    ),
                 )
             })
             .collect::<FuturesUnordered<_>>();
@@ -633,12 +737,24 @@ impl NativeLocatorDiscoveryV1 {
             "pinned discovery target required"
         );
         use futures_util::{stream::FuturesUnordered, StreamExt};
-        let mut readers = self.seeds.iter().map(|seed| {
-            tokio::time::timeout(
-                Duration::from_secs(8),
-                self.exchange(scope, identity, seed, Some((target, recovering)), None, None, None),
-            )
-        }).collect::<FuturesUnordered<_>>();
+        let mut readers = self
+            .seeds
+            .iter()
+            .map(|seed| {
+                tokio::time::timeout(
+                    Duration::from_secs(8),
+                    self.exchange(
+                        scope,
+                        identity,
+                        seed,
+                        Some((target, recovering)),
+                        None,
+                        None,
+                        None,
+                    ),
+                )
+            })
+            .collect::<FuturesUnordered<_>>();
         while let Some(reply) = readers.next().await {
             if let Ok(Ok(Some(record))) = reply {
                 if accepts(&record)? {
@@ -749,7 +865,9 @@ impl NativeLocatorDiscoveryV1 {
         address: Option<ProofPositionV2>,
         observers: Option<ListenerObservers>,
     ) -> Result<()> {
-        if let Some(address) = address { uca_locator_slot(address)?; }
+        if let Some(address) = address {
+            uca_locator_slot(address)?;
+        }
         self.validate()?;
         let instance = rand::random();
         let mut sequence = 0u64;
@@ -772,8 +890,10 @@ impl NativeLocatorDiscoveryV1 {
             let count = routes.len();
             super::node_locator::fit_application_routes(&mut routes, address.is_some())?;
             if routes.len() != count {
-                crate::native_application::timing::record("locator",
-                    format_args!("publish generation={now} native-only=wire-budget"));
+                crate::native_application::timing::record(
+                    "locator",
+                    format_args!("publish generation={now} native-only=wire-budget"),
+                );
             }
             if !routes.is_empty() {
                 sequence = now.max(
@@ -788,37 +908,62 @@ impl NativeLocatorDiscoveryV1 {
                 let record =
                     sign_relay_record_v1(identity, record_id, routes, now, expires, sequence)?;
                 use futures_util::{stream::FuturesUnordered, StreamExt};
-                let mut writes = self.seeds.iter().enumerate().map(|(index, seed)| {
-                    let record = &record;
-                    let observers = &observers;
-                    async move {
-                    let outcome = match tokio::time::timeout(
-                        Duration::from_secs(8),
-                        self.exchange(scope, identity, seed, None, Some(record), observers.as_ref(), address),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => "acknowledged",
-                        Ok(Err(ref error)) => {
-                            let cause = match error.to_string().as_str() {
-                                "native locator exceeds original discovery budget" => "wire-budget",
-                                "canonical application locator routes required" => "route-format",
-                                "bounded application locator lease required" => "lease",
-                                "discovery receipt differs" => "receipt",
-                                _ => observer_cause(error),
+                let mut writes = self
+                    .seeds
+                    .iter()
+                    .enumerate()
+                    .map(|(index, seed)| {
+                        let record = &record;
+                        let observers = &observers;
+                        async move {
+                            let outcome = match tokio::time::timeout(
+                                Duration::from_secs(8),
+                                self.exchange(
+                                    scope,
+                                    identity,
+                                    seed,
+                                    None,
+                                    Some(record),
+                                    observers.as_ref(),
+                                    address,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => "acknowledged",
+                                Ok(Err(ref error)) => {
+                                    let cause = match error.to_string().as_str() {
+                                        "native locator exceeds original discovery budget" => {
+                                            "wire-budget"
+                                        }
+                                        "canonical application locator routes required" => {
+                                            "route-format"
+                                        }
+                                        "bounded application locator lease required" => "lease",
+                                        "discovery receipt differs" => "receipt",
+                                        _ => observer_cause(error),
+                                    };
+                                    crate::native_application::timing::record(
+                                        "locator",
+                                        format_args!(
+                                            "publish seed={} sequence={sequence} cause={cause}",
+                                            index + 1
+                                        ),
+                                    );
+                                    "failed"
+                                }
+                                Err(_) => "timed_out",
                             };
-                            crate::native_application::timing::record("locator",
-                                format_args!("publish seed={} sequence={sequence} cause={cause}", index + 1));
-                            "failed"
-                        },
-                        Err(_) => "timed_out",
-                    };
-                    crate::native_application::timing::record(
-                        "locator",
-                        format_args!("publish seed={} sequence={sequence} {outcome}", index + 1),
-                    );
-                    }
-                }).collect::<FuturesUnordered<_>>();
+                            crate::native_application::timing::record(
+                                "locator",
+                                format_args!(
+                                    "publish seed={} sequence={sequence} {outcome}",
+                                    index + 1
+                                ),
+                            );
+                        }
+                    })
+                    .collect::<FuturesUnordered<_>>();
                 // A new UDP mapping invalidates the old publication even when
                 // a seed is still sampling observers. Lease-only renewals must
                 // not starve an in-flight write.
@@ -904,15 +1049,25 @@ mod tests {
             let endpoint = IrohServiceEndpointV1 {
                 instance: [24; 32],
                 address: IrohAddressV1 {
-                    endpoint_key: ed25519_dalek::SigningKey::from_bytes(&[index; 32]).verifying_key().to_bytes(),
+                    endpoint_key: ed25519_dalek::SigningKey::from_bytes(&[index; 32])
+                        .verifying_key()
+                        .to_bytes(),
                     direct: Vec::new(),
                     relays: vec!["https://relay.example.com/".to_owned()],
                 },
             };
             let route = native_chain_query_endpoint(&endpoint, addr.parse()?)?;
-            let record = sign_relay_record_v1(&device, native_locator_id_v1(pins), vec![route], now, now + 20_000, sequence)?;
+            let record = sign_relay_record_v1(
+                &device,
+                native_locator_id_v1(pins),
+                vec![route],
+                now,
+                now + 20_000,
+                sequence,
+            )?;
             let wire = encode_node_locator_v1(&record, pins)?;
-            let decoded = decode_node_locator_v1(&wire, device.public_key(), pins, now_ms()?, &device)?;
+            let decoded =
+                decode_node_locator_v1(&wire, device.public_key(), pins, now_ms()?, &device)?;
             pool.accept(decoded, until)
         };
         let until = now + 10_000;
@@ -930,14 +1085,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listener_observers_require_current_grants_for_signed_uca_mailbox_routes() -> Result<()> {
+    async fn listener_observers_require_current_grants_for_signed_uca_mailbox_routes() -> Result<()>
+    {
         use std::sync::atomic::{AtomicBool, Ordering};
         let mut pool = ListenerObservers::new("[::]:55497".parse()?);
         let pins = (25, [21; 32], [22; 32]);
         let now = now_ms()?;
         let until = now + 10_000;
-        let first = ProofPositionV2 { block_height: 14, transaction_index: 2, proof_index: 0 };
-        let second = ProofPositionV2 { transaction_index: 3, ..first };
+        let first = ProofPositionV2 {
+            block_height: 14,
+            transaction_index: 2,
+            proof_index: 0,
+        };
+        let second = ProofPositionV2 {
+            transaction_index: 3,
+            ..first
+        };
         let signed = |device: u8, position: ProofPositionV2, address: &str| -> Result<_> {
             let key = TransportIdentity::from_bytes(&[device; 32]);
             let native = NativeMailboxEndpointV7 {
@@ -946,16 +1109,22 @@ mod tests {
                 max_bytes_per_minute: 67108864,
             };
             let record = sign_relay_record_v1(
-                &key, uca_node_locator_id_v2(pins, position)?, vec![native.endpoint()?],
-                now, until, 1,
+                &key,
+                uca_node_locator_id_v2(pins, position)?,
+                vec![native.endpoint()?],
+                now,
+                until,
+                1,
             )?;
             let wire = encode_uca_node_locator_v2(&record, pins, position)?;
             decode_uca_node_locator_v2(&wire, key.public_key(), pins, position, now, &key)
         };
         let a = signed(11, first, "[2606:4700::1]:3000")?;
         let b = signed(12, second, "[2606:4700::2]:3000")?;
-        assert_eq!(pool.accept_referral(first, a.clone(), until).await?,
-            "requires-current-device-grant");
+        assert_eq!(
+            pool.accept_referral(first, a.clone(), until).await?,
+            "requires-current-device-grant"
+        );
         let live = Arc::new(AtomicBool::new(false));
         let grant = live.clone();
         pool.authority = Some(Arc::new(move |_, _| {
@@ -965,13 +1134,22 @@ mod tests {
                 Ok(())
             })
         }));
-        assert_eq!(pool.accept_referral(first, a.clone(), until).await?, "grant-unavailable");
+        assert_eq!(
+            pool.accept_referral(first, a.clone(), until).await?,
+            "grant-unavailable"
+        );
         assert!(pool.peers().is_empty());
         live.store(true, Ordering::Release);
         assert_eq!(pool.accept_referral(first, a, until).await?, "eligible");
         let same = signed(13, first, "[2606:4700::3]:3000")?;
-        assert_eq!(pool.accept_referral(first, same, until).await?, "same-owner");
-        assert_eq!(pool.accept_referral(second, b.clone(), until).await?, "eligible");
+        assert_eq!(
+            pool.accept_referral(first, same, until).await?,
+            "same-owner"
+        );
+        assert_eq!(
+            pool.accept_referral(second, b.clone(), until).await?,
+            "eligible"
+        );
         assert_eq!(pool.peers().len(), 2);
         live.store(false, Ordering::Release);
         pool.refresh_grants().await;
@@ -1108,7 +1286,15 @@ mod tests {
                             u64::from(sequence),
                         )?;
                         discovery
-                            .exchange(scope, &device, &seed, None, Some(&record), None, Some(position))
+                            .exchange(
+                                scope,
+                                &device,
+                                &seed,
+                                None,
+                                Some(&record),
+                                None,
+                                Some(position),
+                            )
                             .await?;
                         last = Some(record);
                     }

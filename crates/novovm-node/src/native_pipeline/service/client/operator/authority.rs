@@ -361,13 +361,23 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         );
     }
     #[cfg(feature = "iroh-transport")]
-    let background_follow = local_state.as_ref().is_some_and(|state| state.background_follow);
+    let background_follow = local_state
+        .as_ref()
+        .is_some_and(|state| state.background_follow);
     #[cfg(feature = "iroh-transport")]
-    ensure!(!background_follow || signed_query_validator.is_none(),
-        "background follow conflicts with a required live validator");
+    ensure!(
+        !background_follow || signed_query_validator.is_none(),
+        "background follow conflicts with a required live validator"
+    );
     #[cfg(feature = "iroh-transport")]
-    let warm_path = local_state.as_ref().filter(|_| background_follow && number_policy.is_some())
-        .map(|state| state.state_dir.join(format!("asas-last-proof-{expected_sha256}.json")));
+    let warm_path = local_state
+        .as_ref()
+        .filter(|_| background_follow && number_policy.is_some())
+        .map(|state| {
+            state
+                .state_dir
+                .join(format!("asas-last-proof-{expected_sha256}.json"))
+        });
     #[cfg(feature = "iroh-transport")]
     let local_authority = local_state.map(|state| {
         ensure!(runtime.is_some() && state.profile.is_absolute() && state.state_dir.is_absolute(),
@@ -383,8 +393,12 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         trace("start_signed_validator_carrier");
         authority_carriers.read_published(
             runtime.as_ref().context("signed query runtime missing")?,
-            discovery.as_ref().context("signed query discovery missing")?,
-            signed_query_validator.as_deref().context("signed query validator missing")?,
+            discovery
+                .as_ref()
+                .context("signed query discovery missing")?,
+            signed_query_validator
+                .as_deref()
+                .context("signed query validator missing")?,
             &identity,
             &domain,
             local,
@@ -415,7 +429,15 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
     let mut verifier = number_policy.as_ref().and_then(|policy| {
         timing(timing_until, 0, "number_verifier_open");
         let loaded = InstalledUcaAuthority::open(&policy.profile, &policy.profile_sha256).ok();
-        timing(timing_until, 0, if loaded.is_some() { "number_verifier_loaded" } else { "number_verifier_retry" });
+        timing(
+            timing_until,
+            0,
+            if loaded.is_some() {
+                "number_verifier_loaded"
+            } else {
+                "number_verifier_retry"
+            },
+        );
         loaded
     });
     // A hint only supplies the last lookup key. Never persist a grant or a
@@ -431,20 +453,33 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
             let hint: (ApplicationGrantSelectorV1, String) =
                 serde_json::from_slice(&read_bounded(path, 4096)?)?;
             let (selector, number) = &hint;
-            ensure!(selector.chain_id == config.chain_id && selector.genesis == config.genesis,
-                "warmup domain mismatch");
+            ensure!(
+                selector.chain_id == config.chain_id && selector.genesis == config.genesis,
+                "warmup domain mismatch"
+            );
             novovm_protocol::uca_number::parse_identity_number(number)?;
-            let view = local.borrow_mut().read_current_device_grant(selector.clone())?;
-            ensure!(view.permits_device_at_observed_height(selector, view.revision),
-                "no current device grant for warmup");
+            let view = local
+                .borrow_mut()
+                .read_current_device_grant(selector.clone())?;
+            ensure!(
+                view.permits_device_at_observed_height(selector, view.revision),
+                "no current device grant for warmup"
+            );
             let proof = policy.verify(&mut verifier, selector.clone(), &view, number, &trace)?;
-            ensure!(proof.height == view.height && proof.state_root == view.state_root
-                && local.borrow().authenticated_grant_block_hash() == Some(proof.block_hash),
-                "warmup head changed");
+            ensure!(
+                proof.height == view.height
+                    && proof.state_root == view.state_root
+                    && local.borrow().authenticated_grant_block_hash() == Some(proof.block_hash),
+                "warmup head changed"
+            );
             Ok(hint)
         })();
         last_hint = result.ok();
-        trace(if last_hint.is_some() { "proof_warmed" } else { "proof_cold" });
+        trace(if last_hint.is_some() {
+            "proof_warmed"
+        } else {
+            "proof_cold"
+        });
     }
     let mut input = std::io::stdin().lock();
     let mut previous = None;
@@ -467,19 +502,31 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
         if background_follow {
             if let Ok(probe) = serde_json::from_slice::<LocatorRequest>(&bytes) {
                 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-                ensure!(previous.is_none_or(|id| probe.id > id), "authority sequence");
+                ensure!(
+                    previous.is_none_or(|id| probe.id > id),
+                    "authority sequence"
+                );
                 previous = Some(probe.id);
                 let allowed = (|| -> Result<bool> {
                     let position = probe.locator_position;
-                    ensure!(position.block_height != 0
-                        && position.proof_index == novovm_protocol::uca_number::ProofPositionV2::IDENTITY,
-                        "observer requires an identity position");
+                    ensure!(
+                        position.block_height != 0
+                            && position.proof_index
+                                == novovm_protocol::uca_number::ProofPositionV2::IDENTITY,
+                        "observer requires an identity position"
+                    );
                     let key = URL_SAFE_NO_PAD.decode(probe.device_key)?;
-                    let mut local = local_authority.as_ref().context("no certified local grant")?.borrow_mut();
+                    let mut local = local_authority
+                        .as_ref()
+                        .context("no certified local grant")?
+                        .borrow_mut();
                     local.permits_uca_directory_device(
-                        (config.chain_id, config.genesis, config.protocol), position, &key,
+                        (config.chain_id, config.genesis, config.protocol),
+                        position,
+                        &key,
                     )
-                })().unwrap_or(false);
+                })()
+                .unwrap_or(false);
                 let reply = json!({"id":probe.id,"locator_permitted":allowed});
                 writeln!(output, "{reply}")?;
                 output.flush()?;
@@ -511,7 +558,11 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                     // Re-read on every challenge and protected operation. A newer
                     // header with missing state must fail closed, never use an older grant.
                     trace("read_latest_certified_device_grant");
-                    Some(local.borrow_mut().read_current_device_grant(request.selector.clone())?)
+                    Some(
+                        local
+                            .borrow_mut()
+                            .read_current_device_grant(request.selector.clone())?,
+                    )
                 }
                 (Some(local), Some(_), Some(_)) if signed_query_validator.is_some() => {
                     Some(read_signed_carrier(request.selector.clone(), local.clone(), &trace)?.0)
@@ -587,14 +638,24 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                     "current V8 device grant unavailable"
                 );
                 let selector = request.selector.clone();
-                let proof = policy.verify(&mut verifier, request.selector.clone(), &view, number, &trace)?;
+                let proof = policy.verify(
+                    &mut verifier,
+                    request.selector.clone(),
+                    &view,
+                    number,
+                    &trace,
+                )?;
                 if background_follow {
-                    let local = local_authority.as_ref().context("missing followed authority")?;
+                    let local = local_authority
+                        .as_ref()
+                        .context("missing followed authority")?;
                     let mut local = local.borrow_mut();
                     let latest = local.read_current_device_grant(selector)?;
                     ensure!(
-                        proof.height == view.height && proof.state_root == view.state_root
-                            && latest.height == view.height && latest.state_root == view.state_root
+                        proof.height == view.height
+                            && proof.state_root == view.state_root
+                            && latest.height == view.height
+                            && latest.state_root == view.state_root
                             && local.authenticated_grant_block_hash() == Some(proof.block_hash),
                         "V8 proof differs from the latest certified grant head"
                     );
@@ -647,7 +708,8 @@ pub fn serve_authority(path: &Path, expected_sha256: &str) -> Result<()> {
                     if last_hint.as_ref() != Some(&hint) {
                         let saved = (|| -> Result<()> {
                             let mut tmp = tempfile::NamedTempFile::new_in(
-                                path.parent().context("missing hint directory")?)?;
+                                path.parent().context("missing hint directory")?,
+                            )?;
                             serde_json::to_writer(tmp.as_file_mut(), &hint)?;
                             tmp.persist(path)?;
                             Ok(())

@@ -37,23 +37,27 @@ pub(in crate::native_pipeline::service) use discovery::test_slow_cached_receipt;
 pub(in crate::native_pipeline::service) use discovery::validated_uca_node_locator;
 pub(crate) use discovery::ReadRoute;
 pub use discovery::{
-    run_installed_acode_pairing, write_economic_genesis_discovery_profile,
-    check_installed_profile, discover_existing_verified_receipt_at, discover_installed,
-    discover_installed_from_profile, discover_acode_pairing_routes_v1, discover_uca_command_routes, discover_verified_receipt,
-    discover_verified_receipt_at, discover_verified_receipt_from_profile, export_activation_parent,
+    check_installed_profile, discover_acode_pairing_routes_v1,
+    discover_existing_verified_receipt_at, discover_installed, discover_installed_from_profile,
+    discover_uca_command_routes, discover_verified_receipt, discover_verified_receipt_at,
+    discover_verified_receipt_from_profile, export_activation_parent,
     export_discovered_receipt_proof, follow_and_serve_installed_state, follow_installed_execution,
-    follow_installed_registration, follow_installed_state, prepare_uca_authority_transfer, prove_installed_uca_authority,
+    follow_installed_registration, follow_installed_state, prepare_uca_authority_transfer,
+    prove_installed_uca_authority, run_installed_acode_pairing,
     run_installed_native_locator_publisher, run_installed_native_uca_locator_publisher,
-    run_installed_public_read_archive,
-    run_installed_public_read_snapshot, run_installed_uca_application,
-    run_installed_uca_registration, serve_installed_public_read_snapshot,
-    serve_installed_read_snapshot, sync_installed_chain, sync_installed_chain_with_identity, sync_installed_chain_observed,
-    sync_installed_state, sync_installed_state_from_validator, sync_installed_state_with_identity, uca_number_proof,
+    run_installed_public_read_archive, run_installed_public_read_snapshot,
+    run_installed_uca_application, run_installed_uca_registration,
+    serve_installed_public_read_snapshot, serve_installed_read_snapshot, sync_installed_chain,
+    sync_installed_chain_observed, sync_installed_chain_with_identity, sync_installed_state,
+    sync_installed_state_from_validator, sync_installed_state_with_identity, uca_number_proof,
     verify_installed_receipt_at_parent, verify_installed_receipt_at_parent_in,
     verify_installed_receipt_proof, verify_installed_registration_evidence,
     verify_installed_uca_authority, verify_installed_uca_execution,
-    verify_transferred_uca_authority, verify_uca_authority_object, InstalledUcaAuthority,
-    ReceiptLocation, UcaAuthorityReviewV1, VerifiedEnrollmentVoucher, VerifiedFirstEnrollment, VerifiedFounderReceiving, VerifiedNativeEconomics, NativeNodeEnrollment, NativeNodeEnrollmentCustody, NativeNodeEnrollmentMode, ResolvedReceivingV2, ResolvedUcaAddressV2, VerifiedPaidReceiving,
+    verify_transferred_uca_authority, verify_uca_authority_object,
+    write_economic_genesis_discovery_profile, InstalledUcaAuthority, NativeNodeEnrollment,
+    NativeNodeEnrollmentCustody, NativeNodeEnrollmentMode, ReceiptLocation, ResolvedReceivingV2,
+    ResolvedUcaAddressV2, UcaAuthorityReviewV1, VerifiedEnrollmentVoucher, VerifiedFirstEnrollment,
+    VerifiedFounderReceiving, VerifiedNativeEconomics, VerifiedPaidReceiving,
     MAX_UCA_AUTHORITY_PROOF_BYTES,
 };
 pub use discovery::{
@@ -63,16 +67,19 @@ pub use discovery::{
 };
 #[cfg(any(windows, target_os = "linux"))]
 pub use discovery_bootstrap::run_discovery_bootstrap;
+pub mod acode_pairing;
 mod observation;
 mod probe;
 mod query_carrier;
 mod uca_write;
-pub mod acode_pairing;
-pub(crate) use uca_write::{Command as UcaCarrierCommand, Outcome as UcaCarrierOutcome, may_submit as uca_carrier_may_submit};
 #[cfg(test)]
 pub(super) use query_carrier::test_same_identity_reconnect;
 #[cfg(feature = "iroh-transport")]
 pub(crate) use query_carrier::{connect_route, connect_route_observed, QuerySession};
+pub(crate) use uca_write::{
+    may_submit as uca_carrier_may_submit, Command as UcaCarrierCommand,
+    Outcome as UcaCarrierOutcome,
+};
 mod relay;
 #[cfg(test)]
 pub(in crate::native_pipeline::service) use discovery::assert_resident_uca_publication;
@@ -181,7 +188,10 @@ impl Config {
             let path = &native_tls.identity_file;
             ensure!(
                 path != &config.public_record_file
-                    && path != &config.public_record_file.with_extension("discovery-cache.json")
+                    && path
+                        != &config
+                            .public_record_file
+                            .with_extension("discovery-cache.json")
                     && config.carrier_identity_file.as_ref() != Some(path)
                     && config.probe_control_file.as_ref() != Some(path)
                     && !config.peer_records.contains(path)
@@ -214,7 +224,8 @@ impl Config {
             config.carrier()?;
         } else {
             ensure!(
-                !config.publish_public_read_provider && !config.relay_forwarding
+                !config.publish_public_read_provider
+                    && !config.relay_forwarding
                     && config.probe_control_file.is_none(),
                 "Iroh forwarding, public read advertising and hop diagnostics require Iroh"
             );
@@ -282,7 +293,10 @@ impl Config {
     }
 
     fn iroh_enabled(&self) -> bool {
-        !self.native_tls_relay.as_ref().is_some_and(|tls| tls.disable_iroh)
+        !self
+            .native_tls_relay
+            .as_ref()
+            .is_some_and(|tls| tls.disable_iroh)
     }
 
     fn carrier(&self) -> Result<IrohConfigV1> {
@@ -456,8 +470,10 @@ impl Driver {
         let observer = node.controller.network_probe_diagnostics();
         let enabled = config.probe_control_file.is_some() && config.relay_forwarding;
         let query_address = if config.publish_native_query_address {
-            ensure!(config.discovery && node.native_client_limit > 0,
-                "published native query requires discovery and a query lane");
+            ensure!(
+                config.discovery && node.native_client_limit > 0,
+                "published native query requires discovery and a query lane"
+            );
             Some(NativePublication {
                 bound: node.native_udp_address,
                 observations: node.controller.observe_configured_udp_v1()?,
@@ -518,8 +534,13 @@ impl Driver {
         } else {
             vec![false; keys.len()]
         };
-        let mut recovery = config.native_tls_relay.as_ref()
-            .map(|tls| tls.recovery_targets().map(discovery::RecoveryDirectory::new))
+        let mut recovery = config
+            .native_tls_relay
+            .as_ref()
+            .map(|tls| {
+                tls.recovery_targets()
+                    .map(discovery::RecoveryDirectory::new)
+            })
             .transpose()?;
         let started = Instant::now();
         let views = Arc::new(Mutex::new(vec![
@@ -538,7 +559,8 @@ impl Driver {
         // One result per configured connection, not a business/data send queue.
         let (sender, connected) = mpsc::sync_channel(keys.len());
         let (requests, queries) = mpsc::sync_channel(1);
-        let (uca_write_tx, uca_writes) = mpsc::sync_channel(resources.snapshot().inbound_connections());
+        let (uca_write_tx, uca_writes) =
+            mpsc::sync_channel(resources.snapshot().inbound_connections());
         let uca_writer = queries_enabled.then(|| uca_write::Ingress {
             writes: super::config::is_economic_genesis_protocol(pins.2).then_some(uca_write_tx),
             resources: resources.clone(),
@@ -549,8 +571,11 @@ impl Driver {
             .build()?;
         let (uca_finality, uca_finality_reader) = tokio::sync::watch::channel(None);
         if let (Some(publication), Some(local)) = (&query_address, uca) {
-            if queries_enabled && pins.2 == super::config::phone_recovery_genesis_protocol_commitment() {
-                recovery.get_or_insert_with(|| discovery::RecoveryDirectory::new(Vec::new()))
+            if queries_enabled
+                && pins.2 == super::config::phone_recovery_genesis_protocol_commitment()
+            {
+                recovery
+                    .get_or_insert_with(|| discovery::RecoveryDirectory::new(Vec::new()))
                     .discover_observers(local, publication.clone());
             }
         }
@@ -602,7 +627,8 @@ impl Driver {
             closed: false,
             finished: false,
             activated: false,
-            allow_transport_scoped_reads: pins.2 != super::config::phone_recovery_genesis_protocol_commitment(),
+            allow_transport_scoped_reads: pins.2
+                != super::config::phone_recovery_genesis_protocol_commitment(),
             uca_finality,
             failures,
             resources,
@@ -624,7 +650,10 @@ impl Driver {
                 } else {
                     // V2 transport-only streams support discovery and public synchronization.
                     // A transport key alone cannot turn them into a scoped service session.
-                    let scoped_peer = read.peer_id.as_deref().filter(|_| self.allow_transport_scoped_reads);
+                    let scoped_peer = read
+                        .peer_id
+                        .as_deref()
+                        .filter(|_| self.allow_transport_scoped_reads);
                     product.answer_carrier_query(&read.request.query, scoped_peer, now)?
                 };
                 let _ = read.answer.send(answer);
@@ -893,10 +922,25 @@ async fn run(
         // construct an alternate network loop. TLS admission owns both UCA watches.
         let (_, relay_checked) = tokio::sync::watch::channel(None);
         return serve(
-            None, resources, &config, &identity, &keys, pins, &views, &connected,
-            &queries, &stop, &failures, observer, diagnostic, query_address,
-            uca_finality, relay_checked, recovery,
-        ).await;
+            None,
+            resources,
+            &config,
+            &identity,
+            &keys,
+            pins,
+            &views,
+            &connected,
+            &queries,
+            &stop,
+            &failures,
+            observer,
+            diagnostic,
+            query_address,
+            uca_finality,
+            relay_checked,
+            recovery,
+        )
+        .await;
     }
     let check_stop = stop.clone();
     let mut carrier = config
@@ -1009,30 +1053,50 @@ fn select_native_publication_address(
     wall_ms: u64,
 ) -> Option<novovm_network::novorudp::endpoint::ObservedUdpAddressV1> {
     use novovm_network::endpoint_observation::is_public_observed_endpoint_v2;
-    evidence.into_iter().filter_map(|witness| {
-        let address = witness.address;
-        if address.is_ipv4() != bound.is_ipv4() || witness.expires_at_ms <= wall_ms
-            || address.port() == 0 || address.ip().is_unspecified() || address.ip().is_loopback()
-            || address.ip().is_multicast()
-        {
-            return None;
-        }
-        let public = is_public_observed_endpoint_v2(address);
-        let local = (address.port() == bound.port()
-            && (bound.ip().is_unspecified() || bound.ip() == address.ip()))
-            .then(|| interfaces.iter().filter(|(_, ip)| *ip == address.ip())
-                .map(|(running, _)| *running).max())
+    evidence
+        .into_iter()
+        .filter_map(|witness| {
+            let address = witness.address;
+            if address.is_ipv4() != bound.is_ipv4()
+                || witness.expires_at_ms <= wall_ms
+                || address.port() == 0
+                || address.ip().is_unspecified()
+                || address.ip().is_loopback()
+                || address.ip().is_multicast()
+            {
+                return None;
+            }
+            let public = is_public_observed_endpoint_v2(address);
+            let local = (address.port() == bound.port()
+                && (bound.ip().is_unspecified() || bound.ip() == address.ip()))
+            .then(|| {
+                interfaces
+                    .iter()
+                    .filter(|(_, ip)| *ip == address.ip())
+                    .map(|(running, _)| *running)
+                    .max()
+            })
             .flatten();
-        if (public && witness.independent_observers >= 2) || (!public && local.is_some()
-            && witness.independent_observers > 0)
-        {
-            // Native-only publication requires a public witness. Keep affinity
-            // within a reachability class, never pin LAN over qualified WAN.
-            Some(((!public, previous != Some(address), local != Some(true), address), witness))
-        } else {
-            None
-        }
-    }).min_by_key(|(order, _)| *order).map(|(_, witness)| witness)
+            if (public && witness.independent_observers >= 2)
+                || (!public && local.is_some() && witness.independent_observers > 0)
+            {
+                // Native-only publication requires a public witness. Keep affinity
+                // within a reachability class, never pin LAN over qualified WAN.
+                Some((
+                    (
+                        !public,
+                        previous != Some(address),
+                        local != Some(true),
+                        address,
+                    ),
+                    witness,
+                ))
+            } else {
+                None
+            }
+        })
+        .min_by_key(|(order, _)| *order)
+        .map(|(_, witness)| witness)
 }
 
 fn scan_native_publication_addresses() -> Vec<(bool, std::net::IpAddr)> {
@@ -1042,8 +1106,18 @@ fn scan_native_publication_addresses() -> Vec<(bool, std::net::IpAddr)> {
             continue;
         }
         let preferred = interface.is_running();
-        addresses.extend(interface.ipv4.iter().map(|network| (preferred, network.addr().into())));
-        addresses.extend(interface.ipv6.iter().map(|network| (preferred, network.addr().into())));
+        addresses.extend(
+            interface
+                .ipv4
+                .iter()
+                .map(|network| (preferred, network.addr().into())),
+        );
+        addresses.extend(
+            interface
+                .ipv6
+                .iter()
+                .map(|network| (preferred, network.addr().into())),
+        );
     }
     addresses
 }
@@ -1099,7 +1173,8 @@ async fn serve<'a>(
         .map(|value| value.to_string_lossy().parse::<std::net::Ipv4Addr>())
         .transpose()?;
 
-    let local_uca = config.publication_uca(pins.2)?
+    let local_uca = config
+        .publication_uca(pins.2)?
         .filter(|_| pins.2 == super::config::phone_recovery_genesis_protocol_commitment());
     let tls = config
         .native_tls_relay
@@ -1147,7 +1222,17 @@ async fn serve<'a>(
     let renewal = native_locator_renewal(pins.2, public_read_kind.is_some());
     let mut discovery = config
         .discovery
-        .then(|| Discovery::with_owner(scope, resources.clone(), config, identity, keys, pins, failures.clone()))
+        .then(|| {
+            Discovery::with_owner(
+                scope,
+                resources.clone(),
+                config,
+                identity,
+                keys,
+                pins,
+                failures.clone(),
+            )
+        })
         .transpose()?;
     if let (Some(discovery), Some(recovery)) = (&mut discovery, recovery) {
         discovery.enable_recovery(
@@ -1180,7 +1265,8 @@ async fn serve<'a>(
     let mut native_scan = None;
     let mut native_scan_at = refresh;
     let mut local_address = scope.map(|s| s.service_address()).transpose()?;
-    let mut address_changed = scope.zip(local_address.as_ref())
+    let mut address_changed = scope
+        .zip(local_address.as_ref())
         .map(|(s, addr)| Box::pin(s.service_address_changed(addr)));
     let mut accepting = scope.map(|s| Box::pin(s.accept_inbound()));
     let mut incoming: Vec<Job<'a>> = Vec::new();
@@ -1192,12 +1278,20 @@ async fn serve<'a>(
         }
         let now = Instant::now();
         if scope.is_some() && query_address.is_some() {
-            if native_scan.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
-                native_interfaces = native_scan.take().expect("completed native address scan").await?;
+            if native_scan
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+            {
+                native_interfaces = native_scan
+                    .take()
+                    .expect("completed native address scan")
+                    .await?;
                 refresh = now;
             }
             if native_scan.is_none() && now >= native_scan_at {
-                native_scan = Some(tokio::task::spawn_blocking(scan_native_publication_addresses));
+                native_scan = Some(tokio::task::spawn_blocking(
+                    scan_native_publication_addresses,
+                ));
                 native_scan_at = now + renewal;
             }
         }
@@ -1230,16 +1324,25 @@ async fn serve<'a>(
             }
             if scope.is_none() && now >= publish_at && config.publish_native_query_address {
                 if let Some(owner) = &mut discovery {
-                    if let Some(witness) = qualified.filter(|w|
-                        novovm_network::endpoint_observation::is_public_observed_endpoint_v2(w.address))
-                    {
-                        sequence = sequence.checked_add(1).context("NOVONET locator sequence exhausted")?;
+                    if let Some(witness) = qualified.filter(|w| {
+                        novovm_network::endpoint_observation::is_public_observed_endpoint_v2(
+                            w.address,
+                        )
+                    }) {
+                        sequence = sequence
+                            .checked_add(1)
+                            .context("NOVONET locator sequence exhausted")?;
                         owner.authorize_native_only(
-                            queries, QualifiedNativeEndpoint {
+                            queries,
+                            QualifiedNativeEndpoint {
                                 address: witness.address,
                                 expires_at_ms: witness.expires_at_ms,
-                            }, sequence, wall,
-                            query_address.as_ref().is_some_and(|p| p.observations.responder_available_v1()),
+                            },
+                            sequence,
+                            wall,
+                            query_address
+                                .as_ref()
+                                .is_some_and(|p| p.observations.responder_available_v1()),
                             config.public_record_file.clone(),
                         );
                     } else {
@@ -1268,7 +1371,8 @@ async fn serve<'a>(
                     let expires = wall
                         .checked_add(120_000)
                         .context("locator clock overflow")?;
-                    let expires = qualified.map_or(expires, |witness| expires.min(witness.expires_at_ms));
+                    let expires =
+                        qualified.map_or(expires, |witness| expires.min(witness.expires_at_ms));
                     let sign = |kind: &str| {
                         sign_relay_record_v1(
                             identity,
@@ -1289,10 +1393,14 @@ async fn serve<'a>(
                                 && address.is_some_and(novovm_network::endpoint_observation::is_public_observed_endpoint_v2)
                         });
                         discovery.set_local(&record, public_read.as_ref(), provider, now)?;
-                        discovery.authorize_local_uca(&record, queries, qualified.map(|witness| QualifiedNativeEndpoint {
-                            address: witness.address,
-                            expires_at_ms: witness.expires_at_ms,
-                        }));
+                        discovery.authorize_local_uca(
+                            &record,
+                            queries,
+                            qualified.map(|witness| QualifiedNativeEndpoint {
+                                address: witness.address,
+                                expires_at_ms: witness.expires_at_ms,
+                            }),
+                        );
                     }
                     publish_at = now + renewal;
                 } else {
@@ -1636,7 +1744,9 @@ async fn serve<'a>(
         if let Some(update) = changed {
             drop(address_changed);
             local_address = Some(update);
-            address_changed = local_address.as_ref().map(|addr| Box::pin(scope.service_address_changed(addr)));
+            address_changed = local_address
+                .as_ref()
+                .map(|addr| Box::pin(scope.service_address_changed(addr)));
             // The same owner renews signed coordinates without leaving active
             // streams or waiting for its normal lease refresh.
             refresh = Instant::now();
@@ -1714,7 +1824,10 @@ async fn incoming_connection(
         .await;
     }
     if entry == uca_write::ENTRY {
-        let writer = queries.uca_writer.clone().context("UCA command carrier disabled")?;
+        let writer = queries
+            .uca_writer
+            .clone()
+            .context("UCA command carrier disabled")?;
         return uca_write::accept(stream, identity, pins, writer, &queries).await;
     }
     if entry == query_carrier::ENTRY {
@@ -1774,7 +1887,8 @@ async fn object_connection(
     select_chain_service(&mut stream, &mut channel, selector, pins, initiator).await?;
     let tls = if let Some(authorization) = tls_authorization {
         let previous = {
-            let view = views.lock()
+            let view = views
+                .lock()
                 .map_err(|_| anyhow::anyhow!("NOVONET views poisoned"))?[peer];
             view.logical_session.zip(view.session)
         };

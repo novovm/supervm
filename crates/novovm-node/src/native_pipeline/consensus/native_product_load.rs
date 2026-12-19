@@ -1249,9 +1249,12 @@ fn original_native_sdk_65536_final_receipts_and_cold_economics() -> Result<()> {
         .flat_map(|row| row.receipt_query_observed_us.iter().flatten())
         .max());
     evidence["phase"] = json!(phase);
-    evidence["adaptive_reads"] = json!(std::env::var("NOVOVM_NATIVE_ADAPTIVE_READS").as_deref() == Ok("1"));
-    evidence["first_receipt_us"] = json!(observations.iter()
-        .flat_map(|row| row.receipt_query_observed_us.iter().flatten()).min());
+    evidence["adaptive_reads"] =
+        json!(std::env::var("NOVOVM_NATIVE_ADAPTIVE_READS").as_deref() == Ok("1"));
+    evidence["first_receipt_us"] = json!(observations
+        .iter()
+        .flat_map(|row| row.receipt_query_observed_us.iter().flatten())
+        .min());
     evidence["passed"] = json!(result.is_ok());
     evidence["error"] = json!(result.as_ref().err().map(|e| format!("{e:#}")));
     evidence["counts"] = json!(counts);

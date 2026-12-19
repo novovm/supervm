@@ -677,10 +677,17 @@ fn private_note_recovery_requires_the_viewing_key_and_committed_output() -> Resu
             signature: &short_signature,
         },
         72,
-    ).is_err());
+    )
+    .is_err());
     assert!(recover_private_note(
-        chain_id, &genesis, &short_owner, &view, &outgoing.output, &outgoing.recovery_ciphertext,
-    ).is_err());
+        chain_id,
+        &genesis,
+        &short_owner,
+        &view,
+        &outgoing.output,
+        &outgoing.recovery_ciphertext,
+    )
+    .is_err());
     let restored = NovNoteViewingKeyV1::restore(view.protected_seed())?;
     let recovered = recover_private_note(
         chain_id,
@@ -858,7 +865,8 @@ fn original_chain_recipient_authority_is_read_from_certified_state() -> Result<(
             management_key_ref: authority.management_key_ref,
         },
         &signed,
-    ).is_err());
+    )
+    .is_err());
     let missing_pin = [0; 32];
     assert!(prepare_private_note_from_installed_state(
         &mut resolver,
@@ -871,10 +879,17 @@ fn original_chain_recipient_authority_is_read_from_certified_state() -> Result<(
     )
     .is_err());
     let unrelated = AccountId::Bytes20([0xfd; 20]);
-    let error =
-        prepare_private_note_from_installed_state(&mut resolver, &verifier, missing_pin, authority.state_root, &unrelated, &signed, 1)
-            .err()
-            .context("wallet must reject a descriptor swapped for a different account")?;
+    let error = prepare_private_note_from_installed_state(
+        &mut resolver,
+        &verifier,
+        missing_pin,
+        authority.state_root,
+        &unrelated,
+        &signed,
+        1,
+    )
+    .err()
+    .context("wallet must reject a descriptor swapped for a different account")?;
     assert!(error.to_string().contains("different receiving account"));
     Ok(())
 }
@@ -889,11 +904,9 @@ fn private_nov_paths_and_spent_keys_use_the_original_state_tree() -> Result<()> 
             payment_receipt_codec, read_private_nov_input_paths,
         },
         execution::plan::BatchContext,
-        state::{
-            tree::{
-                read_state_value, stage_state_update, state_key_hash, validate_state_node_bytes,
-                NodeHash, StateChange, StateNodeReader,
-            },
+        state::tree::{
+            read_state_value, stage_state_update, state_key_hash, validate_state_node_bytes,
+            NodeHash, StateChange, StateNodeReader,
         },
     };
     use novovm_protocol::{
@@ -1075,13 +1088,20 @@ fn private_nov_paths_and_spent_keys_use_the_original_state_tree() -> Result<()> 
     second.outputs[0] = outgoing.output;
     assert!(check(&context, &second, 4).is_err());
     second.outputs[0] = alternate.output;
-    let wrong = BatchContext { effect_contract: [0x49; 32], ..context };
+    let wrong = BatchContext {
+        effect_contract: [0x49; 32],
+        ..context
+    };
     assert!(check(&wrong, &second, 4).is_err());
     check(&context, &second, 4)?;
     let mut changes = Vec::new();
     for payment in [&public, &second] {
         changes.push(StateChange::Put {
-            key: private_nullifier_state_key_v1(payment.chain_id, &genesis, &payment.nullifiers[0])?,
+            key: private_nullifier_state_key_v1(
+                payment.chain_id,
+                &genesis,
+                &payment.nullifiers[0],
+            )?,
             value: vec![1],
         });
         let out = payment.outputs[0];

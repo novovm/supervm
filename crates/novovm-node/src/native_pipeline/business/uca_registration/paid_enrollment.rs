@@ -11,6 +11,12 @@ use crate::native_pipeline::business::{
 #[cfg(test)]
 use anyhow::Context;
 use novovm_exec::economic_enrollment::{EnrollmentAccountProof, EnrollmentSponsorProof};
+use novovm_protocol::{
+    native_economics::{EnrollmentAccountIntent, SignedEconomicEnrollmentV1},
+    native_query::AccountId,
+    uca_number::{ProofPositionV2, UcaOriginV1},
+    uca_spend::MLDSA65_PUBLIC_KEY_BYTES,
+};
 #[cfg(test)]
 use novovm_protocol::{
     native_economics::{
@@ -18,12 +24,6 @@ use novovm_protocol::{
         FounderReceivingRecordV1, NativeEconomicStateV1, UCA_FEE_ATOMS,
     },
     uca_spend::NATIVE_NOV_ASSET,
-};
-use novovm_protocol::{
-    native_economics::{EnrollmentAccountIntent, SignedEconomicEnrollmentV1},
-    native_query::AccountId,
-    uca_number::{ProofPositionV2, UcaOriginV1},
-    uca_spend::MLDSA65_PUBLIC_KEY_BYTES,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -61,7 +61,10 @@ impl PaidEnrollment {
             native_economics::{enrollment_amounts, EnrollmentFeeSource},
             uca_spend::{AssetSpendAuthorityV3, NATIVE_NOV_ASSET},
         };
-        let sponsor = self.sponsor.as_ref().ok_or_else(|| anyhow::anyhow!("missing sponsor"))?;
+        let sponsor = self
+            .sponsor
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing sponsor"))?;
         let cost = enrollment_amounts(nonfounder_count, EnrollmentFeeSource::Sponsor)?;
         intent.validate()?;
         ensure!(
@@ -83,7 +86,8 @@ impl PaidEnrollment {
                 && intent.recipient_creation.is_none()
                 && intent.asset == NATIVE_NOV_ASSET
                 && intent.recipient == expected_treasury.as_bytes()
-                && cost.total_issuance_atoms == 0 && cost.recipient_atoms == 0
+                && cost.total_issuance_atoms == 0
+                && cost.recipient_atoms == 0
                 && intent.amount == cost.sponsor_debit_atoms
                 && intent.amount == cost.treasury_atoms,
             "private sponsor intent does not match approved enrollment"
@@ -97,7 +101,10 @@ impl PaidEnrollment {
         first: &novovm_exec::uca_enrollment::VerifiedUcaFirstEnrollmentV1,
         binding: EnrollmentAccountIntent,
     ) -> Result<Self> {
-        binding.check_asset_roles(signed.treasury_account, signed.sponsor.as_ref().map(|s| s.intent))?;
+        binding.check_asset_roles(
+            signed.treasury_account,
+            signed.sponsor.as_ref().map(|s| s.intent),
+        )?;
         let verified = verified_signatures(owner, &signed, first, binding)?;
         Ok(Self {
             sponsor: verified.sponsor(),
@@ -127,7 +134,10 @@ fn verified_signatures(
     binding: EnrollmentAccountIntent,
 ) -> Result<novovm_exec::economic_enrollment::VerifiedEnrollmentEconomics> {
     let (_, expected) = signed.check_shape()?;
-    ensure!(expected == binding, "enrollment binding differs from signed request");
+    ensure!(
+        expected == binding,
+        "enrollment binding differs from signed request"
+    );
     let intent = &first.intent().registration;
     let sponsor = signed
         .sponsor
@@ -222,32 +232,55 @@ pub(crate) fn credential_access(
     write: bool,
 ) -> Result<Vec<DeclaredAccess>> {
     let prefix = receiving_prefix(binding.chain_id, &binding.genesis, origin);
-    let index = receiving_key_index(binding.chain_id, &binding.genesis, &binding.receiving_key_ref);
-    let mut access = record_pages::declarations(&public_key_prefix(&prefix), RECEIVING_KEY_BYTES, write)?;
+    let index = receiving_key_index(
+        binding.chain_id,
+        &binding.genesis,
+        &binding.receiving_key_ref,
+    );
+    let mut access =
+        record_pages::declarations(&public_key_prefix(&prefix), RECEIVING_KEY_BYTES, write)?;
     for key in [prefix, index] {
-        access.push(DeclaredAccess { key, may_put: write, may_delete: false });
+        access.push(DeclaredAccess {
+            key,
+            may_put: write,
+            may_delete: false,
+        });
     }
     Ok(access)
 }
 
 impl PaidEnrollment {
     pub(crate) fn credential_changes(
-        &self, origin: UcaOriginV1, enrollment_hash: NodeHash,
+        &self,
+        origin: UcaOriginV1,
+        enrollment_hash: NodeHash,
     ) -> Result<Vec<StateChange>> {
         let binding = &self.binding;
-        ensure!(novovm_protocol::uca_spend::spend_key_ref_v1(&self.receiving_public_key)?
-            == binding.receiving_key_ref, "unbound receiving key");
+        ensure!(
+            novovm_protocol::uca_spend::spend_key_ref_v1(&self.receiving_public_key)?
+                == binding.receiving_key_ref,
+            "unbound receiving key"
+        );
         let key = receiving_prefix(binding.chain_id, &binding.genesis, origin);
-        let mut writes = record_pages::record_changes(&public_key_prefix(&key),
-            &self.receiving_public_key, RECEIVING_KEY_BYTES)?;
+        let mut writes = record_pages::record_changes(
+            &public_key_prefix(&key),
+            &self.receiving_public_key,
+            RECEIVING_KEY_BYTES,
+        )?;
         writes.push(StateChange::Put {
             key,
             value: postcard::to_allocvec(&ReceivingRecord {
-                account: binding.receiving_account()?, key_ref: binding.receiving_key_ref, enrollment_hash,
+                account: binding.receiving_account()?,
+                key_ref: binding.receiving_key_ref,
+                enrollment_hash,
             })?,
         });
         writes.push(StateChange::Put {
-            key: receiving_key_index(binding.chain_id, &binding.genesis, &binding.receiving_key_ref),
+            key: receiving_key_index(
+                binding.chain_id,
+                &binding.genesis,
+                &binding.receiving_key_ref,
+            ),
             value: ProofPositionV2::receiving(origin).to_bytes().to_vec(),
         });
         Ok(writes)
@@ -255,25 +288,38 @@ impl PaidEnrollment {
 }
 
 pub(crate) fn read_current_credential(
-    chain: u64, genesis: &NodeHash, position: ProofPositionV2,
+    chain: u64,
+    genesis: &NodeHash,
+    position: ProofPositionV2,
     mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
 ) -> Result<(ReceivingRecord, Vec<u8>)> {
-    use crate::native_pipeline::business::{quoted_transfer::Account, uca_spend_state::read_account_authority_with};
+    use crate::native_pipeline::business::{
+        quoted_transfer::Account, uca_spend_state::read_account_authority_with,
+    };
     use anyhow::Context;
-    ensure!(position.proof_index == ProofPositionV2::RECEIVING, "wrong receiving position");
+    ensure!(
+        position.proof_index == ProofPositionV2::RECEIVING,
+        "wrong receiving position"
+    );
     let key = receiving_prefix(chain, genesis, position.transaction());
     let encoded = read(&key)?.context("missing receiving credential")?;
     let record: ReceivingRecord = postcard::from_bytes(&encoded)?;
-    ensure!(matches!(record.account, AccountId::Bytes32(_))
-        && postcard::to_allocvec(&record)? == encoded
-        && read(&receiving_key_index(chain, genesis, &record.key_ref))?.as_deref()
-            == Some(position.to_bytes().as_slice()), "invalid receiving credential or reverse index");
+    ensure!(
+        matches!(record.account, AccountId::Bytes32(_))
+            && postcard::to_allocvec(&record)? == encoded
+            && read(&receiving_key_index(chain, genesis, &record.key_ref))?.as_deref()
+                == Some(position.to_bytes().as_slice()),
+        "invalid receiving credential or reverse index"
+    );
     let public = record_pages::read_with(&mut read, &public_key_prefix(&key), RECEIVING_KEY_BYTES)?;
     let account = Account::try_from(record.account.as_bytes()).map_err(anyhow::Error::msg)?;
     let authority = read_account_authority_with(chain, genesis, &account, read)?;
-    ensure!(authority.active && authority.management_key_ref == record.key_ref
-        && novovm_protocol::uca_spend::spend_key_ref_v1(&public)? == record.key_ref,
-        "revoked, stale or invalid receiving credential");
+    ensure!(
+        authority.active
+            && authority.management_key_ref == record.key_ref
+            && novovm_protocol::uca_spend::spend_key_ref_v1(&public)? == record.key_ref,
+        "revoked, stale or invalid receiving credential"
+    );
     Ok((record, public))
 }
 
@@ -321,6 +367,6 @@ impl PaidEnrollment {
 }
 
 mod reward_capture;
-#[cfg(all(test, feature="genesis-pair-qualification"))]
-pub(crate) use reward_capture::reward_writes;
 pub(crate) use reward_capture::reward_access;
+#[cfg(all(test, feature = "genesis-pair-qualification"))]
+pub(crate) use reward_capture::reward_writes;

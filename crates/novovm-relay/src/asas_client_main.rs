@@ -12,7 +12,8 @@ fn run() -> Result<()> {
     ensure!(
         (args.len() == 4
             || args.len() == 5 && (args[4] == "--uca-scope" || args[4] == "--public-asas-device")
-            || args.len() == 6 && (args[4] == "--uca-root-match" || args[4] == "--lookup-uca-candidates")
+            || args.len() == 6
+                && (args[4] == "--uca-root-match" || args[4] == "--lookup-uca-candidates")
             || args.len() == 12
                 && (args[4] == "--sign-registration"
                     || args[4] == "--sign-number-claim"
@@ -37,7 +38,9 @@ fn run() -> Result<()> {
     }
     if args.len() == 6 && args[4] == "--lookup-uca-candidates" {
         let number = args[5].to_str().context("invalid number")?;
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         let candidates = runtime.block_on(config.directory_candidates(number))?;
         println!("{}", serde_json::to_string(&candidates)?);
         return Ok(());
@@ -86,8 +89,8 @@ fn run() -> Result<()> {
         .build()?;
     // The desktop waits for the preflight response before writing any IPC.
     // Never retry a stream once application frames may have been consumed.
-    let park = std::env::var_os("ASAS_DISCOVERY_PARK_V1").as_deref()
-        == Some(std::ffi::OsStr::new("1"));
+    let park =
+        std::env::var_os("ASAS_DISCOVERY_PARK_V1").as_deref() == Some(std::ffi::OsStr::new("1"));
     let result = loop {
         let attempt = runtime.block_on(serve_client(&config));
         if !park || !matches!(&attempt, Err(e) if public_failure_stage(e) == "discovery") {

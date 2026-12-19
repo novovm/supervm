@@ -274,7 +274,9 @@ impl ResidentNode {
     fn bootstrap_limited(&self) -> bool {
         self.v14_node_startup.is_some()
             && (self.controller.is_recovering()
-                || !self.v14_device_authority.as_ref()
+                || !self
+                    .v14_device_authority
+                    .as_ref()
                     .is_some_and(|authority| authority.is_current(self.controller.parent())))
     }
 
@@ -800,19 +802,25 @@ fn native_business_template(
     };
     if config::is_economic_genesis_protocol(config.genesis.protocol_commitment) {
         use super::business::uca_registration as enrollment;
-        let phone = config.genesis.protocol_commitment == config::phone_replacement_genesis_protocol_commitment();
-        if config.genesis.protocol_commitment == config::phone_recovery_genesis_protocol_commitment() {
+        let phone = config.genesis.protocol_commitment
+            == config::phone_replacement_genesis_protocol_commitment();
+        if config.genesis.protocol_commitment
+            == config::phone_recovery_genesis_protocol_commitment()
+        {
             template.business_program = enrollment::phone_recovery_program_id();
             template.semantic_version = enrollment::PHONE_RECOVERY_SEMANTIC_VERSION;
-            template.effect_contract = enrollment::phone_recovery_effect_contract(&config.genesis.policy)?;
+            template.effect_contract =
+                enrollment::phone_recovery_effect_contract(&config.genesis.policy)?;
         } else if phone {
             template.business_program = enrollment::phone_replacement_program_id();
             template.semantic_version = enrollment::PHONE_REPLACEMENT_SEMANTIC_VERSION;
-            template.effect_contract = enrollment::phone_replacement_effect_contract(&config.genesis.policy)?;
+            template.effect_contract =
+                enrollment::phone_replacement_effect_contract(&config.genesis.policy)?;
         } else {
             template.business_program = enrollment::founder_enrollment_program_id();
             template.semantic_version = enrollment::FOUNDER_ENROLLMENT_SEMANTIC_VERSION;
-            template.effect_contract = enrollment::founder_enrollment_effect_contract(&config.genesis.policy)?;
+            template.effect_contract =
+                enrollment::founder_enrollment_effect_contract(&config.genesis.policy)?;
         }
         template.receipt_codec = enrollment::founder_enrollment_receipt_codec();
     }
@@ -900,17 +908,18 @@ fn start_native(
         validators.clone(),
         identities.validator,
     )?;
-    let v14_device_authority = if let Some(node_admission::V14NodeStartup::Authorized(address)) = v14_node_startup {
-        Some(node_admission::require_device(
-            pipeline,
-            progress.parent(),
-            (template.chain_id, template.genesis_config_commitment),
-            address,
-            identities.transport.public_key(),
-        )?)
-    } else {
-        None
-    };
+    let v14_device_authority =
+        if let Some(node_admission::V14NodeStartup::Authorized(address)) = v14_node_startup {
+            Some(node_admission::require_device(
+                pipeline,
+                progress.parent(),
+                (template.chain_id, template.genesis_config_commitment),
+                address,
+                identities.transport.public_key(),
+            )?)
+        } else {
+            None
+        };
     let codec = native_decode_limits(config.batch_size, config.uca_initialization.is_some());
     let bodies = CandidateBodies::new(
         pipeline,

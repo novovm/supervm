@@ -72,7 +72,10 @@ impl AuthorityReadV1 {
         })
     }
 
-    pub(in crate::native_pipeline::service) fn poll(&mut self, pipeline: &CandidatePipeline) -> Result<Option<Answer>> {
+    pub(in crate::native_pipeline::service) fn poll(
+        &mut self,
+        pipeline: &CandidatePipeline,
+    ) -> Result<Option<Answer>> {
         let capture = self.capture.as_mut().context("identity read consumed")?;
         if let Some(ticket) = self.ticket.as_mut() {
             let Some(nodes) = ticket.try_take()? else {
@@ -165,12 +168,7 @@ impl AuthorityReadV1 {
                         native_registration,
                     } => Answer::UcaApplicationGrant(
                         access
-                            .read_under_rules(
-                                &input,
-                                self.root,
-                                self.height,
-                                *native_registration,
-                            )?
+                            .read_under_rules(&input, self.root, self.height, *native_registration)?
                             .query_state(self.height)?,
                     ),
                 };

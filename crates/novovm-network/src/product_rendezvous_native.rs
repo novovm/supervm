@@ -448,7 +448,10 @@ impl NativeMailboxListenerV7 {
 
     /// Authenticated owner updates only supply expiring public UDP hints.
     /// They never establish a session or change admission policy.
-    pub fn follow_return_paths(&mut self, updates: tokio::sync::watch::Receiver<Vec<(SocketAddr, u64)>>) -> Result<()> {
+    pub fn follow_return_paths(
+        &mut self,
+        updates: tokio::sync::watch::Receiver<Vec<(SocketAddr, u64)>>,
+    ) -> Result<()> {
         ensure!(self.bound_address.is_ipv6(), "return paths require IPv6");
         self.link.return_updates = Some((updates, 0));
         Ok(())
@@ -458,7 +461,8 @@ impl NativeMailboxListenerV7 {
     /// session traffic keeps an established path open thereafter.
     pub fn resume_return_paths(&mut self, paths: Vec<SocketAddr>) -> Result<()> {
         self.set_return_paths(paths.clone())?;
-        self.link.set_return_paths(paths, Some(Instant::now() + Duration::from_secs(60)));
+        self.link
+            .set_return_paths(paths, Some(Instant::now() + Duration::from_secs(60)));
         Ok(())
     }
 
@@ -1061,7 +1065,8 @@ async fn serve_link_with_application(
         // Give the existing loop another turn to enqueue data/ACKs; otherwise
         // an inbound-only service sleeps its idle 200 ms after each frame.
         // No-progress/pacing/blocked writes still use the bounded wait below.
-        let mut progress = report.data_sent > 0 || report.feedback_sent > 0 || report.handshakes_sent > 0;
+        let mut progress =
+            report.data_sent > 0 || report.feedback_sent > 0 || report.handshakes_sent > 0;
         if let Some(route) = &mut application {
             match route.poll_with_admission(&mut link, now, concurrency.as_ref(), || {
                 grant

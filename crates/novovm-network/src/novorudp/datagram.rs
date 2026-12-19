@@ -421,7 +421,12 @@ impl NativeUdpSession {
         if !matches {
             return Ok(());
         }
-        self.retire_write(io, budget, now, if feedback { "feedback" } else { "object" })
+        self.retire_write(
+            io,
+            budget,
+            now,
+            if feedback { "feedback" } else { "object" },
+        )
     }
 
     /// Retire the exact retained write before replacing this authenticated
@@ -448,20 +453,22 @@ impl NativeUdpSession {
         // A started repair belongs to this authenticated stream. Let its pump
         // finish framing without extending the object deadline or crediting ACK.
         // Handover and explicit hard cancellation remain fail-closed.
-        let cancellation = if cause == "object"
-            && pending.frame.kind == NovoRudpTransportFrameKindV0::Repair
-        {
-            match io.retire_repair(&pending.wire, self.remote) {
-                Ok(None) => {
-                    self.pending = Some(PendingWrite { retiring: true, ..pending });
-                    return Ok(());
+        let cancellation =
+            if cause == "object" && pending.frame.kind == NovoRudpTransportFrameKindV0::Repair {
+                match io.retire_repair(&pending.wire, self.remote) {
+                    Ok(None) => {
+                        self.pending = Some(PendingWrite {
+                            retiring: true,
+                            ..pending
+                        });
+                        return Ok(());
+                    }
+                    Ok(Some(n)) => Ok(n),
+                    Err(error) => Err(error),
                 }
-                Ok(Some(n)) => Ok(n),
-                Err(error) => Err(error),
-            }
-        } else {
-            io.cancel_send(&pending.wire, self.remote)
-        };
+            } else {
+                io.cancel_send(&pending.wire, self.remote)
+            };
         if let Err(error) = &cancellation {
             crate::duplex::product_relay::relay_trace(
                 &self.session_id(),

@@ -21,7 +21,7 @@ use novovm_network::product_overlay::TransportIdentity;
 use novovm_protocol::{
     native_query::{self as query, Frame, Query, Request, Response},
     private_nov::PrivateNovTransactionV1,
-    uca_application::{SignedApplicationGrantV1},
+    uca_application::SignedApplicationGrantV1,
     uca_enrollment::decode_registration_intake,
     uca_spend_batch::AssetSpendBatchV3,
 };
