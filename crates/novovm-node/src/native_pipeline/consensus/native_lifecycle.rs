@@ -686,6 +686,13 @@ impl NativeLifecycle {
             match completed.state {
                 ObjectSendState::Delivered => {
                     let done = queue.remove(index).expect("completed delivery");
+                    if done.realtime && done.prepared.height().is_none() {
+                        body_pull::confirm_request(
+                            &mut self.requested,
+                            self.peers[completed.peer],
+                            done.prepared.fragment_id(),
+                        );
+                    }
                     self.bytes[completed.peer] -= done.prepared.byte_len();
                     crate::native_pipeline::profile::delivery_event(
                         "delivered",
@@ -1285,13 +1292,17 @@ impl NativeLifecycle {
                     {
                         // Already owned by this exact transport queue. Keep
                         // the repair cursor without accounting a new send.
-                        self.requested
-                            .insert((source, id), body_pull::Request::Ordinary(None));
+                        self.requested.insert(
+                            (source, id),
+                            body_pull::Request::Awaiting(request.fragment_id()),
+                        );
                         break;
                     }
                     if self.enqueue(peer, request.clone()) {
-                        self.requested
-                            .insert((source, id), body_pull::Request::Ordinary(None));
+                        self.requested.insert(
+                            (source, id),
+                            body_pull::Request::Awaiting(request.fragment_id()),
+                        );
                         self.requested_bodies += 1;
                         break;
                     }

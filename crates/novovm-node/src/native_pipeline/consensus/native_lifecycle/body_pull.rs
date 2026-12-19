@@ -6,6 +6,8 @@ type Id = [u8; 32];
 
 pub(super) enum Request<T> {
     Successor(T),
+    Awaiting(Id),
+    Confirmed,
     // Only one reply object can defer rotation for this source and body.
     Ordinary(Option<(Id, usize)>),
 }
@@ -14,7 +16,22 @@ impl<T: Copy> Request<T> {
     pub(super) fn claim(&self) -> Option<T> {
         match self {
             Self::Successor(context) => Some(*context),
-            Self::Ordinary(_) => None,
+            Self::Ordinary(_) | Self::Awaiting(_) | Self::Confirmed => None,
+        }
+    }
+}
+
+// Only an exact peer and request fragment completion counts. A transport
+// ACK is one progress edge, never a claim that the response body exists.
+pub(super) fn confirm_request<T>(
+    requested: &mut BTreeMap<(Id, Id), Request<T>>,
+    source: Id,
+    fragment: Id,
+) {
+    for (_, request) in requested.range_mut((source, [0; 32])..=(source, [255; 32])) {
+        if matches!(request, Request::Awaiting(id) if *id == fragment) {
+            *request = Request::Confirmed;
+            break;
         }
     }
 }
@@ -54,6 +71,11 @@ pub(super) fn schedule<T>(
             // progress, an expired assembly or a lost session release the
             // source on this tick. This never authorizes a body or a vote.
             if shared && missing.iter().all(|(p, b)| *p != owner || b == id) {
+                let request = requested.get_mut(&key).expect("selected request");
+                let confirmed = matches!(request, Request::Confirmed);
+                if confirmed || matches!(request, Request::Awaiting(_)) {
+                    *request = Request::Ordinary(None);
+                }
                 if let (Some(Request::Ordinary(last)), Some((fragment, count))) =
                     (requested.get_mut(&key), progress(owner))
                 {
@@ -61,6 +83,11 @@ pub(super) fn schedule<T>(
                         *last = Some((fragment, count));
                         return false;
                     }
+                }
+                // The request itself just arrived. Consume this edge once,
+                // without resetting the periodic clock or the repair TTL.
+                if confirmed {
+                    return false;
                 }
             }
             requested.remove(&key);
@@ -114,6 +141,23 @@ mod tests {
         assert_eq!(
             schedule(&offers[1..], &requests, true, false),
             vec![(x, vec![b, c])]
+        );
+    }
+
+    #[test]
+    fn exact_request_ack_counts_once_and_never_blocks_fallback() {
+        let (a, b, x, f) = ([1; 32], [2; 32], [3; 32], [4; 32]);
+        let offers = [(a, x), (b, x)];
+        let mut held = BTreeMap::from([((a, x), Request::<u8>::Awaiting(f))]);
+        confirm_request(&mut held, b, f);
+        confirm_request(&mut held, a, x);
+        assert!(matches!(held[&(a, x)], Request::Awaiting(_)));
+        confirm_request(&mut held, a, f);
+        assert!(schedule(&offers, &mut held, true, true, |_| None).is_empty());
+        confirm_request(&mut held, a, f);
+        assert_eq!(
+            schedule(&offers, &mut held, true, true, |_| None),
+            vec![(x, vec![b, a])]
         );
     }
 
