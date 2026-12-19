@@ -483,6 +483,28 @@ impl RpcLifecycle {
             .collect()
     }
 
+    // A window can outlive the short interval between local parent
+    // execution and its ACK. Only its source marker changes. Keep the
+    // authenticated prefix, remaining IDs and any in-flight read together.
+    pub(super) fn advance_application_selection(&mut self, source: VoteContext, round: u64) {
+        let Some(window) = self.application_selection.as_mut() else {
+            return;
+        };
+        if window.position.source == Some((source, round))
+            && (!window.hashes.is_empty() || !window.selected.is_empty())
+            && SuccessorSelection::matches_ack(
+                source,
+                round,
+                window.position.parent,
+                &self.node.controller.progress,
+            )
+        {
+            window.position.source = None;
+        } else {
+            self.application_selection = None;
+        }
+    }
+
     // The input is still owned by Lookahead. Announce it only when the same
     // Arc has passed the exact journal ACK and moved into the ordinary owner.
     pub(super) fn poll_application_promotion(&mut self) -> bool {

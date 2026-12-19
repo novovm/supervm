@@ -756,10 +756,13 @@ impl RpcLifecycle {
             && (!self.pending.is_empty() || self.registrations.verified_at(parent));
         self.node.controller.progress.observe_resident_demand(ready);
         let before = self.node.controller.round();
+        let source = self.node.controller.context();
         self.node.poll(now)?;
         // Only the journal ACK moves this cursor. Do not discard the signed
         // pool rows or clear an in-flight delivery on a proposer change.
-        if self.node.controller.round() > before && self.node.controller.parent() == parent {
+        if self.node.controller.parent() != parent {
+            self.advance_application_selection(source, before);
+        } else if self.node.controller.round() > before {
             self.application_selection = None;
             self.offer = None;
             self.offered = None;

@@ -27,6 +27,30 @@ pub struct SuccessorSelection {
     pub(crate) basis: Option<(Hash, BatchContext)>,
 }
 
+impl SuccessorSelection {
+    /// An unfinished selector has no body ticket yet. Use the very same
+    /// durable boundary as the body owner before retaining its read cursor.
+    pub(crate) fn matches_ack(
+        source: VoteContext,
+        source_round: u64,
+        parent: ParentPoint,
+        progress: &RoundProgress,
+    ) -> bool {
+        Pin {
+            source,
+            source_round,
+            parent,
+        }
+        .promoted(
+            progress.context(),
+            progress.round(),
+            progress.parent(),
+            progress.head(),
+            progress.is_recovering(),
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Pin {
     source: VoteContext,
