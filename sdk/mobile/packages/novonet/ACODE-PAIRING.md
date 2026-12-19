@@ -24,12 +24,17 @@ first reachable node or try the same code on other nodes.
   protected owner signs the existing NOVONET self-device authorization
   for the reviewed desktop key, and separately signs the result of
   acode_pairing_signing_bytes_v1 under ACODE_PAIRING_CONTEXT_V1. Send both
-  in Approve.
+  in Approve. The phone alone keeps the original signed grant in its
+  durable authorization outbox. After the broker returns Accepted, the
+  phone submits that retained grant through the existing native UCA
+  admission path. It resolves uncertain delivery by looking up the same
+  command ID and following the existing outbox retry rules.
 - Only the original desktop key can Take the result. Independently
   check the challenge, both signatures, current certified owner and
-  original UCA number. The delivered signed grant still needs the
-  normal admission and finality flow. A lost successful Take requires
-  a fresh pairing.
+  original UCA number. The desktop uses the exact original grant and
+  command ID to observe and independently verify finality. It does not
+  submit or resubmit the grant. Broker acceptance and retrieval are
+  transport outcomes. A lost successful Take requires a fresh pairing.
 
 Codes and transport capabilities are out of status logs. A linked
 grant alone cannot approve a pairing. The broker checks canonical grant
