@@ -801,6 +801,39 @@ pub fn run_installed_uca_application(
     run_installed_uca_command(path, profile_sha256, signed, submit, true)
 }
 
+/// Discover registered validator transports on the retained NOVONET owner.
+pub async fn discover_acode_pairing_routes_v1(
+    profile_path: &Path,
+    profile_sha256: &str,
+    owner: &IrohEndpointOwnerV1,
+    identity: TransportIdentity,
+) -> Result<super::super::acode_pairing::AcodePairingRoutesV1> {
+    use novovm_network::product_service_lease::IrohServiceEndpointV1;
+    use super::super::acode_pairing::{AcodePairingRouteV1, AcodePairingRoutesV1};
+
+    let (mut profile, domain, _) = installed_chain_profile(profile_path, Some(profile_sha256))?;
+    let verification = profile.verification.as_ref().context("installed validator pins")?;
+    let mut keys = verification.validators.iter()
+        .map(|validator| validator.transport_public_key.clone()).collect::<Vec<_>>();
+    keys.sort_unstable();
+    ensure!(!keys.iter().any(|key| key == identity.public_key()), "pairing requires a device transport");
+    profile.lookup_transport_keys = keys.clone();
+    profile.native_query_peers.clear();
+    profile.validate()?;
+    let seeds = read_seeds(profile_base(profile_path)?, &profile);
+    let report = collect(owner, identity, &profile, seeds).await?;
+    let now = wall_ms()?;
+    let routes = keys.into_iter().enumerate().filter_map(|(slot, key)| {
+        let record = report.records.get(&key)?;
+        if record.expires_at_ms <= now || IrohServiceEndpointV1::from_record(record).is_err() {
+            return None;
+        }
+        Some(AcodePairingRouteV1 { slot, record: record.clone() })
+    }).collect::<Vec<_>>();
+    ensure!(!routes.is_empty(), "no authenticated pairing route");
+    Ok(AcodePairingRoutesV1 { pins: (domain.chain_id, domain.genesis, domain.protocol), routes })
+}
+
 /// Resolve the existing writable validator routes with the application's
 /// retained endpoint and transport signer. This function only reads discovery.
 pub async fn discover_uca_command_routes(

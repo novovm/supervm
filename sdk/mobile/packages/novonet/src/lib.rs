@@ -64,6 +64,13 @@ pub use novovm_network::product_rendezvous_owned::{
 /// UCA over the application's retained NOVONET owner and its native IO lane.
 #[cfg(feature = "uca")]
 pub mod uca {
+    pub use novovm_node::native_pipeline::service::network::acode_pairing::{
+        acode_pairing_signing_bytes_v1,
+        exchange_acode_pairing_v1, verify_acode_pairing_signatures_v1,
+        AcodePairingApprovalV1, AcodePairingChallengeV1,
+        AcodePairingReplyV1, AcodePairingRequestV1, AcodePairingRouteV1,
+        AcodePairingRoutesV1, ACODE_PAIRING_CONTEXT_V1,
+    };
     use std::cell::RefCell;
 
     use novovm_network::transport_binding::BoundSecureChannelV1;
@@ -79,7 +86,7 @@ pub mod uca {
             NativeApplicationClient,
         },
         network::{
-            discover_uca_command_routes, sync_installed_chain_with_identity, sync_installed_chain_observed,
+            discover_acode_pairing_routes_v1, discover_uca_command_routes, sync_installed_chain_with_identity, sync_installed_chain_observed,
             sync_installed_state_with_identity, uca_number_proof::fetch_origin_proof_with_identity,
             InstalledUcaAuthority, UcaAuthorityReviewV1,
         },
