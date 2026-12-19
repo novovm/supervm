@@ -78,7 +78,7 @@ fn address_from_hex(raw: &str) -> BFTResult<Web30Address> {
         )));
     }
     let mut bytes = [0u8; 32];
-    for (idx, pair) in normalized.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, pair) in normalized.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hex = std::str::from_utf8(pair).map_err(|_| {
             BFTError::Internal("token runtime address hex contains invalid utf8".to_string())
         })?;

@@ -1063,29 +1063,23 @@ pub fn translate_raw_evm_tx_fields_m0(raw: &[u8]) -> anyhow::Result<EvmRawTxFiel
     let (fields, _) = decode_raw_evm_tx_fields_and_items_m0(raw)?;
     let chain_id = fields.chain_id.unwrap_or_default();
     match fields.hint.envelope {
-        EvmRawTxEnvelopeType::Type1AccessList => {
-            if !evm_type1_write_enabled_for_chain(chain_id) {
-                bail!(
+        EvmRawTxEnvelopeType::Type1AccessList if !evm_type1_write_enabled_for_chain(chain_id) => {
+            bail!(
                     "unsupported eth tx type: access-list (type 1) write path disabled in M0 for chain_id={}",
                     chain_id
                 );
-            }
         }
-        EvmRawTxEnvelopeType::Type2DynamicFee => {
-            if !evm_type2_write_enabled_for_chain(chain_id) {
-                bail!(
+        EvmRawTxEnvelopeType::Type2DynamicFee if !evm_type2_write_enabled_for_chain(chain_id) => {
+            bail!(
                     "unsupported eth tx type: dynamic-fee (type 2) write path disabled in M0 for chain_id={}",
                     chain_id
                 );
-            }
         }
-        EvmRawTxEnvelopeType::Type3Blob => {
-            if !evm_type3_write_enabled_for_chain(chain_id) {
-                bail!(
-                    "unsupported eth tx type: blob (type 3) write path disabled in M0 for chain_id={}",
-                    chain_id
-                );
-            }
+        EvmRawTxEnvelopeType::Type3Blob if !evm_type3_write_enabled_for_chain(chain_id) => {
+            bail!(
+                "unsupported eth tx type: blob (type 3) write path disabled in M0 for chain_id={}",
+                chain_id
+            );
         }
         _ => {}
     }

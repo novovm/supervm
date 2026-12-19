@@ -55,11 +55,13 @@ fn decode(bytes: &[u8], id: u64, sequence: u64, count: usize) -> Result<Vec<Aoem
         bail!("composition binary result identity/shape/length");
     }
     Ok(bytes[32..]
-        .chunks_exact(128)
+        .as_chunks::<128>()
+        .0
+        .iter()
         .map(|v| {
             let mut limbs = [0; 32];
-            for (slot, bytes) in limbs.iter_mut().zip(v.chunks_exact(4)) {
-                *slot = u32::from_le_bytes(bytes.try_into().unwrap());
+            for (slot, bytes) in limbs.iter_mut().zip(v.as_chunks::<4>().0.iter()) {
+                *slot = u32::from_le_bytes(*bytes);
             }
             AoemInteger1024V1(limbs)
         })

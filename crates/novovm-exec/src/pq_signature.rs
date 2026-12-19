@@ -444,7 +444,9 @@ fn vector_bytes(hex: &str) -> Result<Vec<u8>, PqVerificationError> {
         return Err(PqVerificationError::CompatibilityVectorInvalid);
     }
     hex.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let text = std::str::from_utf8(pair)
                 .map_err(|_| PqVerificationError::CompatibilityVectorInvalid)?;

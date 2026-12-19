@@ -318,11 +318,13 @@ fn decode_binary(
         )?;
         let values = if outcome == AoemIntegerOutcomeKindV1::Value {
             raw[16..]
-                .chunks_exact(128)
+                .as_chunks::<128>()
+                .0
+                .iter()
                 .map(|value| {
                     let mut limbs = [0; 32];
-                    for (limb, raw) in limbs.iter_mut().zip(value.chunks_exact(4)) {
-                        *limb = u32::from_le_bytes(raw.try_into().unwrap());
+                    for (limb, raw) in limbs.iter_mut().zip(value.as_chunks::<4>().0.iter()) {
+                        *limb = u32::from_le_bytes(*raw);
                     }
                     AoemInteger1024V1(limbs)
                 })
