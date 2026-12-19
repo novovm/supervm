@@ -653,7 +653,7 @@ test('long Claude subagent transcripts flush their latest corrected text without
 test('Claude does not put agent-ID-only child text and model in the parent response', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'asas-child-stream-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const task = input(), models: string[] = [], chunks: string[] = [];
+  const task = input(), models: string[] = [], chunks: string[] = [], suggestions: string[] = [];
   const event = (text: string, agent_id?: string) => ({ type: 'stream_event', parent_tool_use_id: null, agent_id,
     event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } });
   const run = claudeEngine(root, undefined, () => {
@@ -661,15 +661,21 @@ test('Claude does not put agent-ID-only child text and model in the parent respo
       yield { type: 'assistant', parent_tool_use_id: null, agent_id: 'child', message: { model: 'child-model', content: [] } };
       yield event('Child text', 'child');
       yield event('Parent text');
-      yield { type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 0, output_tokens: 0 } };
+      yield {type:'prompt_suggestion',session_id:'parent',suggestion:'Early'};
+      yield { type: 'result', session_id:'parent', subtype: 'success', is_error: false, usage: { input_tokens: 0, output_tokens: 0 } };
+      yield {type:'prompt_suggestion',session_id:'other',suggestion:'Wrong session'};
+      yield {type:'prompt_suggestion',session_id:'parent',agent_id:'child',suggestion:'Child'};
+      yield {type:'prompt_suggestion',session_id:'parent',suggestion:'Review changes'};
+      yield {type:'prompt_suggestion',session_id:'parent',suggestion:'Duplicate'};
     })();
     return Object.assign(stream, { initializationResult: async () => ({}), mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
       close() {} }) as any;
   });
   await run({ input: task, session: { id: task.sessionId, peerId: 'B', projectId: task.projectId, engine: 'claude', model: task.model },
     signal: new AbortController().signal, text: async text => { chunks.push(text); }, checkpoint: async () => {},
-    observeClaudeModel: model => { models.push(model); }, call: async () => { throw Error('Unexpected tool'); } });
+    suggestion: text => suggestions.push(text), observeClaudeModel: model => { models.push(model); }, call: async () => { throw Error('Unexpected tool'); } });
   assert.deepEqual(chunks, ['Parent text']);
+  assert.deepEqual(suggestions, ['Review changes']);
   assert.deepEqual(models, []);
 });
 
@@ -758,7 +764,7 @@ for (const attachmentOnly of [false,true]) test(`ASAS sends image and PDF blocks
   const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD1sAAAAASUVORK5CYII=';
   const pdf = Buffer.from('%PDF-1.7\n% ASAS attachment fixture\n%%EOF\n').toString('base64');
   assert.equal(TaskInput.safeParse({ ...input(),prompt:'' }).success,false);
-  const request = TaskInput.parse({ ...input(), ...(attachmentOnly?{prompt:''}:{}), attachments: [
+  const request = TaskInput.parse({ ...input(), ...(attachmentOnly?{prompt:''}:{autoCompactWindow:400000}), attachments: [
     { name: 'pixel.png', mediaType: 'image/png', data: image },
     { name: 'sample.pdf', mediaType: 'application/pdf', data: pdf },
   ] });
@@ -768,7 +774,12 @@ for (const attachmentOnly of [false,true]) test(`ASAS sends image and PDF blocks
   const large = Buffer.concat([Buffer.from('%PDF-'), Buffer.alloc(CLAUDE_ATTACHMENT_BYTES - 5)]).toString('base64');
   assert.equal(TaskInput.safeParse({ ...request, attachments: [request.attachments![0], { ...request.attachments![1], data: large }] }).success, false);
   let turns = 0;
-  const run = claudeEngine(root, undefined, ({ prompt }) => Object.assign((async function* () {
+  assert.equal(TaskInput.safeParse({...input(),autoCompactWindow:123456}).success,false);
+  assert.equal(TaskInput.safeParse({...input(),engine:'codex',autoCompactWindow:400000}).success,false);
+  const run = claudeEngine(root, undefined, ({ prompt, options }) => Object.assign((async function* () {
+    assert.ok(typeof options.settings === 'object');
+    assert.equal(options.settings?.autoCompactWindow, attachmentOnly ? undefined : 400000);
+    assert.equal(options.settings?.disableAllHooks,true);
     for await (const message of prompt) {
       turns++;
       assert.deepEqual(message.message.content, [
@@ -787,16 +798,36 @@ for (const attachmentOnly of [false,true]) test(`ASAS sends image and PDF blocks
       yield { type: 'assistant', parent_tool_use_id: parent, error,
         message: { id: randomUUID(), model, content: [], usage: { input_tokens: 0, output_tokens: 0 } } };
     }
-    yield { type: 'result', subtype: 'success', is_error: false, duration_api_ms: 15300,
+    yield { type: 'result', session_id:'parent', subtype: 'success', is_error: false, duration_api_ms: 15300,
       usage: { input_tokens: 2, output_tokens: 3 }, modelUsage: {
         fixture: { inputTokens: 2, outputTokens: 3, cacheReadInputTokens: 12, cacheCreationInputTokens: 1 }
       } };
-  })(), { initializationResult: async () => ({}), mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
+    yield {type:'prompt_suggestion',session_id:'parent',suggestion:'Review changes'};
+  })(), { getContextUsage: async ({ detail }: { detail: string }) => {
+    assert.equal(detail, 'summary');
+    return { totalTokens: 67800, maxTokens: 1000000, memoryFiles: ['private'], skills: {skillFrontmatter: [
+      {name:'code-review',source:'bundled',tokens:404},
+      {name:'secret',source:'userSettings',tokens:10},
+      {name:'other',source:'bundled',tokens:12,path:'private'},
+      {name:'external',source:'plugin',tokens:25},
+      {name:'../private',source:'builtin',tokens:52},
+    ]}, mcpTools: [
+      {serverName:'project',name:'mcp__project__file_read',tokens:159,isLoaded:true},
+      {serverName:'project',name:'text_search',tokens:210,isLoaded:false},
+      {serverName:'other',name:'workspace_list',tokens:1},
+      {serverName:'project',name:'private',tokens:17},
+    ], categories: [
+      {id:'messages',kind:'used',tokens:24100,name:'secret',color:'untrusted'},
+      {id:'unknown',kind:'used',tokens:500},
+      {id:'skills',kind:'used',tokens:-1},
+    ] };
+  }, initializationResult: async () => ({}), mcpServerStatus: async () => [{ name: 'project', status: 'connected' }],
     supportedModels: async () => [{ value: 'fixture' }], close: () => {} }) as any);
   const engines = { claude: { models: ['fixture'], run } };
   let app = await Application.open(root, [peer], engines);
   t.after(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
   assert.equal(app.health().claudeAttachments, 1);
+  assert.equal(app.health().claudeAutoCompactWindow, 1);
   assert.equal(app.health().claudeAttachmentOnly, 1);
   await app.dispatch('B', 'submit', request);
   let after = 0;
@@ -813,6 +844,11 @@ for (const attachmentOnly of [false,true]) test(`ASAS sends image and PDF blocks
   const recovered = await app.broker.events(peer, request.id, 0);
   assert.deepEqual(recovered.events.at(-1)?.arguments?.claudeTaskUsage,
     { input: 2, output: 3, cacheRead: 12, cacheWrite: 1, apiMs: 15300 });
+  assert.equal(recovered.events.at(-1)?.arguments?.claudeSuggestion,'Review changes');
+  assert.deepEqual(recovered.events.at(-1)?.arguments?.claudeContext, { used: 67800, capacity: 1000000,
+    categories: [{id:'messages',kind:'used',tokens:24100}],
+    tools: [{name:'file_read',tokens:159,loaded:true},{name:'text_search',tokens:210,loaded:false}],
+    skills: [{name:'code-review',tokens:404}] });
   assert.deepEqual(recovered.events.at(-1)?.arguments?.claudeModels, ['claude-response-fixture', 'claude-fallback-fixture']);
   assert.deepEqual(await app.dispatch('B', 'submit', request), { id: request.id, status: 'completed' });
   await assert.rejects(app.dispatch('B', 'submit', { ...request, attachments: request.attachments!.slice(1) }), /409/);

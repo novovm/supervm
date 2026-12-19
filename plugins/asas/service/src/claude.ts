@@ -6,7 +6,7 @@ import { isolatedClaudeOptions } from './controls';
 import type { Engine } from './broker';
 import type { TaskInput, TokenCounts } from './protocol';
 import { SubagentEvents } from './claude-subagents';
-import { ClaudeUsage, readClaudePlan, readClaudeSnapshot } from './claude-usage';
+import { ClaudeUsage, readClaudeContext, readClaudePlan, readClaudeSnapshot } from './claude-usage';
 import { tokenTotal } from './quota';
 import { emptyUsage, modelHookPrefix, nativeModelHooks, readModelHooks, readSkillModelHookMode, skillModelHookPrefix, takeSkillModelHookUpdate } from './claude-model-hooks';
 import { nativeLifecycleCall, nativeLifecyclePrefix, projectLifecycleHooks } from './claude-native-hooks';
@@ -279,9 +279,13 @@ export function claudeEngine(directory: string, executable?: string,
       ...(context.session.nativeSessionId ? { resume: context.session.nativeSessionId } : {}),
       ...controls,
       ...(context.bindClaudeInput && { extraArgs: { 'replay-user-messages': null } }),
-      ...(context.input.ultracode && { settings: { disableAllHooks: true, enableWorkflows: true, ultracode: true } }),
+      settings: { disableAllHooks: true,
+        ...(context.input.ultracode && { enableWorkflows: true, ultracode: true }),
+        ...(context.input.autoCompactWindow && { autoCompactWindow: context.input.autoCompactWindow }) },
       mcpServers: { [projectServer]: createSdkMcpServer({ name: projectServer, version: '0.1.0', tools }) },
       abortController, maxTurns: 100, maxBudgetUsd: 5, includePartialMessages: true,
+      // Don't opt a shared account into extra model usage implicitly.
+      ...(process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION === 'true' && { promptSuggestions: true }),
       ...(context.subagent ? { forwardSubagentText: true } : {}),
       systemPrompt: { type: 'preset', preset: 'claude_code', append: `You are serving a remote project workspace. Use ${projectTool} tools for project operations. Report actual tool receipts. The engine workspace is separate from the user project.`
         + ` To delegate within this task, use Agent with subagent_type ${Object.keys(controls.agents ?? {}).join(' or ')} and run_in_background=false. The child uses its configured model and project tools.`
@@ -292,6 +296,7 @@ export function claudeEngine(directory: string, executable?: string,
         + (context.input.mode === 'plan' ? ' Current task is plan mode: inspect and propose; do not modify files or execute IDE actions.' : ' Current task is development mode.') },
     } });
     let succeeded = false;
+    let completedSession: string | undefined;
     let lastParentFailure: ClaudeFailureCode | undefined;
     const subagents = context.subagent && new SubagentEvents(context.subagent);
     const usage = new ClaudeUsage();
@@ -367,10 +372,16 @@ export function claudeEngine(directory: string, executable?: string,
           const value = usage.complete(message.usage, message.modelUsage, baseline);
           parentUsage = value.counts;
           await reportUsage(value.final && (message.subtype === 'success' || tokenTotal(value.counts) > 0), value.cumulative, message.duration_api_ms);
-          if (context.plan) {
-            const snapshot = await readClaudePlan(stream);
-            if (snapshot.available || !planAvailable) await context.plan(snapshot);
-          }
+          // Read the parent window once alongside the existing plan lookup. No per-category calls.
+          await Promise.all([
+            context.plan && readClaudePlan(stream).then(async snapshot => {
+              if (snapshot.available || !planAvailable) await context.plan?.(snapshot);
+            }),
+            context.contextUsage && message.subtype === 'success' && !message.is_error &&
+              readClaudeContext(stream, undefined, new Set(definitions.map(tool => tool.name))).then(value => {
+                if (value) context.contextUsage?.(value);
+              }),
+          ]);
         }
         context.signal.throwIfAborted();
         if (message.type === 'system' && message.subtype === 'init') {
@@ -389,6 +400,11 @@ export function claudeEngine(directory: string, executable?: string,
             throw Error(`Claude task failed: ${message.subtype}`);
           }
           succeeded = true;
+          completedSession = message.session_id;
+        } else if (message.type === 'prompt_suggestion' && completedSession && message.session_id === completedSession &&
+                   !('agent_id' in message && message.agent_id) && !('parent_tool_use_id' in message && message.parent_tool_use_id)) {
+          context.suggestion?.(message.suggestion);
+          completedSession = undefined;
         }
       }
       await subagents?.flushTranscripts();

@@ -17,11 +17,14 @@ const SessionSchema = z.object({ id, peerId: z.string().min(1).max(200), project
   claudeUsageTotal: TokenCounts.optional(), claudeModelHooks: z.object({ activation: id, completed: z.array(hookIdentity) }).strict().optional(),
   active: id.optional(), recovery: z.boolean().optional() }).strict();
 export type Session = z.infer<typeof SessionSchema>;
+type ContextSummary = import('./claude-usage').ContextSummary;
 export type EngineContext = { input: TaskInput; session: Session; signal: AbortSignal;
   text: (text: string) => Promise<void>; call: (name: string, args: unknown) => Promise<ToolResult>; checkpoint: (id: string) => Promise<void>;
   completeModelHook?: (activation: string, key: string) => Promise<void>;
   subagent?: (update: SubagentUpdate) => Promise<void>;
   observeClaudeModel?: (model: string) => void;
+  contextUsage?: (summary: ContextSummary) => void;
+  suggestion?: (text: string) => void;
   bindClaudeInput?: (submit: (id: string, text: string) => Promise<void>) => () => void;
   usage?: (counts: TokenCounts, final: boolean, cumulative?: TokenCounts, apiMs?: number) => Promise<void>; plan?: (snapshot: PlanSnapshot) => Promise<void> };
 export type Engine = (context: EngineContext) => Promise<void>;
@@ -145,7 +148,11 @@ export class Broker extends EventEmitter {
     const models = new Set<string>();
     // Use the existing event payload field so older clients and workers can still read the same task ledger.
     let taskUsage: (TokenCounts & { apiMs?: number }) | undefined;
-    const modelReceipt = () => models.size || taskUsage ? { arguments: {
+    let contextUsage: ContextSummary | undefined;
+    let suggestion: string | undefined;
+    const modelReceipt = (completed = false) => models.size || taskUsage || (completed && (suggestion || contextUsage)) ? { arguments: {
+      ...(completed && contextUsage && { claudeContext: contextUsage }),
+      ...(completed && suggestion && { claudeSuggestion: suggestion }),
       ...(models.size && { claudeModels: [...models] }),
       ...(taskUsage && { claudeTaskUsage: taskUsage }),
     } } : {};
@@ -173,7 +180,12 @@ export class Broker extends EventEmitter {
             ...(message && { claudeSubagentMessage: message }), ...(transcript && { claudeSubagentTranscript: transcript }) };
           await this.append(task, { type: 'subagent', subagent, ...(Object.keys(metadata).length && { arguments: metadata }) });
         } } : {}),
-        ...(task.engine === 'claude' ? { observeClaudeModel: (model: string) => {
+        ...(task.engine === 'claude' ? { contextUsage: ({used, capacity, categories, tools, skills}: ContextSummary) => {
+          if (Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(capacity) && capacity > 0)
+            contextUsage = { used, capacity, ...(categories && {categories}), ...(tools && {tools}), ...(skills && {skills}) };
+        }, suggestion: (text: string) => {
+          if (typeof text === 'string' && text.trim() && text.length <= 2048) suggestion ??= text.trim();
+        }, observeClaudeModel: (model: string) => {
           if (models.size >= CLAUDE_MODEL_RECEIPT_LIMIT) return;
           const observed = ClaudeReportedModel.safeParse(model);
           if (observed.success) models.add(observed.data);
@@ -239,7 +251,7 @@ export class Broker extends EventEmitter {
       await this.deliveries.get(task.id);
       controller.signal.throwIfAborted();
       if ([...this.pending.values()].some(value => value.taskId === task.id)) throw Error('Engine returned with unresolved tool calls');
-      await this.append(task, { type: 'completed', ...modelReceipt() }, 'completed');
+      await this.append(task, { type: 'completed', ...modelReceipt(true) }, 'completed');
     } catch (error) {
       this.liveInputs.delete(task.id);
       await this.deliveries.get(task.id)?.catch(() => { session.recovery = true; });

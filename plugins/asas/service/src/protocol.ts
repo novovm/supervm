@@ -137,16 +137,19 @@ export const ClaudeAttachments = z.array(Attachment).min(1).max(CLAUDE_ATTACHMEN
   }
   return true;
 }, 'Invalid attachment encoding, file type, or total byte limit');
+export const ClaudeCompactWindow = z.union([z.literal(300000), z.literal(400000), z.literal(500000), z.literal(1000000)]);
 const TaskBody = z.object({
   id, sessionId: id, projectId: z.string().regex(/^[a-f0-9]{64}$/), engine: EngineName,
   prompt: z.string().max(250000), model: z.string().min(1).max(200),
   mode: z.enum(['develop', 'plan']), context: z.string().max(250000).optional(), toolContract: ToolCapability.optional(), workerNodeId: NodeId.optional(),
   reasoningEffort: ReasoningEffort.optional(), enginePermissionMode: EnginePermissionMode.optional(),
+  autoCompactWindow: ClaudeCompactWindow.optional(),
   ultracode: z.boolean().optional(), claudeSubagents: z.literal(1).optional(),
   claudeAgents: ClaudeAgentDefinitions.optional(), claudeLiveInput: z.literal(1).optional(),
 }).strict();
 export const TaskInput = TaskBody.extend({ attachments: ClaudeAttachments.optional() }).strict()
   .refine(task => task.prompt.length > 0 || !!task.attachments?.length, 'A task needs a prompt or attachments')
+  .refine(task => task.engine === 'claude' || task.autoCompactWindow === undefined, 'Auto-compact requires Claude Code')
   .refine(task => task.engine === 'claude' || task.ultracode === undefined && !task.attachments && !task.claudeAgents, 'Attachments and agent definitions require Claude Code');
 export type TaskInput = z.infer<typeof TaskInput>;
 export const ClaudeInputRequest = z.object({

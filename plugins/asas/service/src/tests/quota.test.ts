@@ -10,7 +10,7 @@ import { serveStdio } from '../stdio';
 import { AcodeAllowance, QuotaStore } from '../quota';
 import { quotaAdminRequest } from '../quota-admin';
 import { Application } from '../application';
-import { ClaudeUsage, readClaudePlan, modelTokenCounts } from '../claude-usage';
+import { ClaudeUsage, readClaudeContext, readClaudePlan, modelTokenCounts } from '../claude-usage';
 import { OwnUsage, type TaskInput } from '../protocol';
 
 const node = (letter: string) => 'novovm-mldsa65:' + letter.repeat(64);
@@ -174,6 +174,17 @@ test('streamed parallel blocks count once, final result output replaces placehol
   assert.equal(meter.result({ input_tokens: 0, output_tokens: 0 }).final, false);
   const nextTurn = new ClaudeUsage();
   assert.deepEqual(nextTurn.result({ input_tokens: 3, output_tokens: 2 }).counts, { input: 3, output: 2, cacheRead: 0, cacheWrite: 0 });
+});
+
+test('Claude context is optional and never replaced with accounting totals', async () => {
+  assert.equal(await readClaudeContext({}), undefined);
+  assert.equal(await readClaudeContext({getContextUsage: async () => { throw Error('offline'); }}), undefined);
+  assert.equal(await readClaudeContext({getContextUsage: () => new Promise(() => {})}, 5), undefined);
+  for (const [totalTokens, maxTokens] of [[-1, 10], [1, 0], [NaN, 100], [1.2, 10]]) {
+    assert.equal(await readClaudeContext({getContextUsage: async () => ({totalTokens, maxTokens})}), undefined);
+  }
+  assert.deepEqual(await readClaudeContext({getContextUsage: async () => ({totalTokens: 0, maxTokens: 100})}),
+    {used: 0, capacity: 100});
 });
 
 test('official plan reads skip local transcript scans; missing, invalid and timed-out data remain unknown', async () => {
