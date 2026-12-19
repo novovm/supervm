@@ -68,3 +68,78 @@ Do not accept these as a substitute for the production verification suite.
 No validator vote, AOEM asset commit or spend receipt is authorized by a
 matching plan commitment. H2 replay refusal does not demonstrate a spent
 H3 nullifier surviving restart.
+
+## Signature coverage and activation handoff
+
+Source reviewed at SUPERVM 7c2235b4. No H0 signing, issuance, submission,
+identity-domain change or validator activation in this check. The H0 verifier
+again accepted the pinned public pair vector and rejected all six mutations.
+The existing serial log matched the digest above. The four cold reviews in
+that log predate the plan comparison.
+
+The Windows test below uses fresh in-memory ML-DSA-65 keys and the actual
+AOEM signer and verifier. Its inputs are **transcript test vectors**. It
+does not generate an H2, a proof, a payment or a protected mobile signature.
+Set `NOVOVM_AOEM_TEST_LIBRARY` to the trusted package and pin
+`NOVOVM_AOEM_TEST_SHA256` independently. The run used
+`1B764A36C1F782425237D40446D4EA827F56A66FB341B870855D84C15ACDCE50`.
+
+```text
+cargo test --locked --offline -p novovm-exec --features k13-uca32 --test h3_authorization -- --ignored
+```
+
+| Change after signing | Controller | One-time key |
+|---|---|---|
+| Unchanged before and after the negative cases | Valid | Valid |
+| Height, parent block or root, effect contract, nullifier, output order, fee commitment or recovery digest | Invalid | Invalid |
+| Private controller epoch only | Invalid | Valid |
+| Fee schedule digest only, unchanged effect contract | Valid | Invalid |
+
+The negative checks require AOEM `InvalidSignature`. A missing runtime or
+verification error cannot count as rejection. The last two rows isolate
+individual signature inputs. They are not admission results. The private
+request signs the intent and public digest. The one-time signature covers
+the public digest, fee digest and one-time key reference. The policy must
+come from the certified contract. Public verification alone cannot establish
+the private authorization epoch.
+
+### Existing interfaces and remaining work
+
+* **Asset initialization.** `service/config/uca_genesis.rs` requires the
+  independently pinned manifest and exactly one approval for each identity,
+  asset management key and configured recovery key. Validator quorum cannot
+  replace these signatures. Ordinary initialization rejects direct issuance.
+  The private pair and `NVRWD001` reward verification and writes remain
+  gated by `test` plus `genesis-pair-qualification`. A valid DLL cannot
+  activate these operations.
+* **Wallet and AOEM.** Keep the controller and openings private. In AOEM
+  bced3b0d the ten-slot circuit explicitly disables controller and delegation
+  proofs. The packed checks do not replace either relation. The active
+  controller, authorized one-time signing, and three current viewing grants
+  must be bound to the same parent, transition and ordered delivery data in
+  an independently verifiable suite. The separate delivery frame is outside
+  the current transaction plan. Do not admit it by envelope size or accept
+  an uncommitted sidecar.
+* **Consensus activation.** `service/config.rs` forbids an activation in
+  the economic launch config. The economic template in `service.rs` starts
+  at V12, V13 or V14. `review_private_payment_activation` selects V10 and
+  requires a strictly newer version than its certified predecessor.
+  `BusinessSchedule::verify` does not load a payment profile. Only the
+  execution follower handles the terminal private replay boundary. A new
+  authorized successor must pin the complete suite and parent, with distinct
+  approvals totaling more than two thirds of validator weight. Preserve
+  existing replay rules. No successor is assigned by this review.
+* **Admission and execution.** Live consensus and peer intake exclude the
+  private wire family. The typed path starts at
+  `prepare_private_payment_proposal` and `BatchRequest::from_private_payment`.
+  `verify_and_stage_bound` checks the captured plan and fresh keys, then
+  calls AOEM `verify_batch`. That verifier does not accept the ten-slot
+  offline suite. Common admission and receipt handling must consume only
+  the authenticated successor profile and its committed execution result.
+  A parallel intake or local review cannot supply the missing authority.
+
+Windows checks passed for the isolated signature test, 12 protocol tests
+filtered by `private_nov`, and K13 suite selection. Four targeted tests on
+the previously pinned host covered payment geometry, wallet paths, current
+parent authority and the certified activation boundary. No H3/H4 finality
+or post-spend restart is claimed.
