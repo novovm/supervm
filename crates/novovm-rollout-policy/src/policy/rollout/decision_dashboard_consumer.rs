@@ -85,13 +85,7 @@ fn f(v: Option<&Value>) -> f64 {
     match v {
         Some(Value::Number(x)) => x.as_f64().unwrap_or(0.0),
         Some(Value::String(x)) => x.parse::<f64>().unwrap_or(0.0),
-        Some(Value::Bool(x)) => {
-            if *x {
-                1.0
-            } else {
-                0.0
-            }
-        }
+        Some(Value::Bool(true)) => 1.0,
         _ => 0.0,
     }
 }

@@ -383,10 +383,7 @@ fn source_allowed(source: &str, deny: &HashSet<String>) -> bool {
         return false;
     }
     let h = host_of(source);
-    if !h.is_empty() && deny.contains(&h) {
-        return false;
-    }
-    true
+    h.is_empty() || !deny.contains(&h)
 }
 
 fn parse_weight_map(raw: &str, default_weight: f64) -> HashMap<String, f64> {
