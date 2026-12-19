@@ -138,6 +138,15 @@ class ScopeTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, job):
                         ci.validate_results(missing)
 
+    def test_explicit_full_push_is_not_superseded_by_source_sync(self):
+        workflow = (Path(__file__).parents[2] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        groups = [line for line in workflow.splitlines() if "group: ci-" in line and "'auto'" in line]
+        self.assertGreaterEqual(len(groups), 7)
+        for group in groups:
+            with self.subTest(group=group):
+                self.assertIn("github.event_name == 'push' && startsWith(github.event.head_commit.message, '[ci full] ')", group)
+                self.assertIn("&& github.run_id || 'auto'", group)
+
     def test_h0_qualification_stays_local_and_requires_both_startup_outcomes(self):
         root = Path(__file__).parents[2]
         workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")

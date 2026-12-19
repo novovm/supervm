@@ -24,7 +24,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.full == 'true'
     concurrency:
-      group: ci-lan-${{ matrix.os }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.run_id || 'auto' }}
+      group: ci-lan-${{ matrix.os }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[ci full] '))) && github.run_id || 'auto' }}
       cancel-in-progress: true
     strategy:
       matrix:
@@ -254,7 +254,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.has_rust == 'true'
     concurrency:
-      group: ci-rust-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.run_id || 'auto' }}
+      group: ci-rust-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[ci full] '))) && github.run_id || 'auto' }}
       cancel-in-progress: true
     # Match the supported B deployment baseline. ubuntu-latest moved to 26.04;
     # its C++ headers no longer compile the pinned RocksDB source unchanged.
@@ -754,7 +754,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.recovery == 'true'
     concurrency:
-      group: ci-native-recovery-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.run_id || 'auto' }}
+      group: ci-native-recovery-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[ci full] '))) && github.run_id || 'auto' }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -846,7 +846,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.security == 'true'
     concurrency:
-      group: ci-security-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.run_id || 'auto' }}
+      group: ci-security-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[ci full] '))) && github.run_id || 'auto' }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     steps:
@@ -940,7 +940,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.full == 'true'
     concurrency:
-      group: ci-runtime-${{ matrix.os }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.run_id || 'auto' }}
+      group: ci-runtime-${{ matrix.os }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[ci full] '))) && github.run_id || 'auto' }}
       cancel-in-progress: true
     strategy:
       fail-fast: false
@@ -968,7 +968,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.full == 'true'
     concurrency:
-      group: ci-native-transport-${{ matrix.os }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.run_id || 'auto' }}
+      group: ci-native-transport-${{ matrix.os }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[ci full] '))) && github.run_id || 'auto' }}
       cancel-in-progress: true
     strategy:
       fail-fast: false
@@ -1115,7 +1115,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.full == 'true'
     concurrency:
-      group: ci-runtime-release-${{ matrix.os }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.run_id || 'auto' }}
+      group: ci-runtime-release-${{ matrix.os }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'push' && startsWith(github.event.head_commit.message, '[ci full] '))) && github.run_id || 'auto' }}
       cancel-in-progress: true
     strategy:
       fail-fast: false
