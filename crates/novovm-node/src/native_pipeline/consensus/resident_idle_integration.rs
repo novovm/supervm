@@ -600,6 +600,34 @@ fn run_case(
         elapsed.as_micros()
     );
     ensure!(elapsed < gate, "cold verification missed 45s");
+    if reopen_ingress {
+        ensure!(paths.len() == 4 && head.height == 1);
+        let started = Instant::now();
+        for (i, path) in paths.iter().enumerate() {
+            let reopened = CandidatePipeline::start(config(path)?, OpenMode::Existing)?;
+            let journal = open_journal(
+                ValidatorJournal::open(&reopened, genesis, anchor, set.clone(), keys[i].clone())?,
+                &reopened,
+            )?;
+            let recovered = super::progress(journal, &reopened, set.clone())?;
+            ensure!(
+                recovered.head() == Some(head),
+                "cold head mismatch at store {i}"
+            );
+            ensure!(
+                recovered.context().height == 2,
+                "wrong next height at store {i}"
+            );
+            drop(recovered);
+            reopened.shutdown()?;
+            println!("post_finality store={i} full_head_equal=true next_height=2");
+        }
+        println!(
+            "post_finality stores=4 cold_us={} head={}",
+            started.elapsed().as_micros(),
+            serde_json::to_string(&head)?
+        );
+    }
     Ok(())
 }
 

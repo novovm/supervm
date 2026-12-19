@@ -705,9 +705,12 @@ impl ChainRecovery {
                 let record =
                     ChainRecord::decode(&required_value(reply, "decided chain block missing")?)?;
                 record.verify_prefix(&self.genesis, &self.current_parent, &self.set)?;
+                // The previous ticket is consumed. Issue the next read now so
+                // the owner can work during the startup poll interval. None
+                // preserves the normal retry on admission backpressure.
                 self.stage = RecoveryStage::Outbox {
+                    ticket: pipeline.try_read_consensus_metadata(vec![record.outbox_key()])?,
                     record,
-                    ticket: None,
                 };
                 Ok(None)
             }
@@ -724,8 +727,8 @@ impl ChainRecovery {
                     &self.set,
                 )?;
                 self.stage = RecoveryStage::Candidate {
+                    ticket: pipeline.try_recover_consensus_candidate(record.candidate_id())?,
                     record,
-                    ticket: None,
                 };
                 Ok(None)
             }
@@ -778,7 +781,12 @@ impl ChainRecovery {
                     };
                 } else {
                     self.current_parent = record.point;
-                    self.stage = RecoveryStage::Block(None);
+                    // The declared head is strictly higher, so this cannot overflow.
+                    let height = self.current_parent.height + 1;
+                    self.stage = RecoveryStage::Block(
+                        pipeline
+                            .try_read_consensus_metadata(vec![MetaKey::ChainBlock { height }])?,
+                    );
                 }
                 Ok(None)
             }
