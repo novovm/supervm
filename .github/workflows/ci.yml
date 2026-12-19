@@ -1000,6 +1000,7 @@ jobs:
           path: .no-batch-fixture
           sparse-checkout: |
             aoem/windows/core/bin
+            aoem/manifest
       - name: Fetch only the pinned platform candidate and formal counterexample
         shell: pwsh
         run: |
@@ -1011,6 +1012,16 @@ jobs:
           $formal = (Resolve-Path -LiteralPath (Join-Path $checkout '${{ matrix.formal_library }}')).Path
           if ((Get-FileHash -LiteralPath $formal -Algorithm SHA256).Hash.ToLowerInvariant() -cne '${{ matrix.formal_sha256 }}') {
             throw 'Formal SDK counterexample identity changed; renew its actual qualification rather than assuming missing batch support.'
+          }
+          if ($IsWindows) {
+            # Mandatory discovery must reach the batch capability check on this exact build.
+            $manifest = Get-Content -Raw -LiteralPath (Join-Path $checkout 'aoem/manifest/aoem-manifest.json') | ConvertFrom-Json
+            $core = @($manifest.entries | Where-Object {
+              $_.platform -ceq 'windows-x86_64' -and $_.dll -ceq 'windows/core/bin/aoem_ffi.dll'
+            })
+            if ($core.Count -ne 1 -or $core[0].sha256 -cne '${{ matrix.formal_sha256 }}') {
+              throw 'Pinned Windows negative fixture manifest missing or mismatched.'
+            }
           }
           "NOVOVM_AOEM_BATCH_UNAVAILABLE_TEST_LIBRARY=$formal" | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
           ./scripts/ci-native-runtime-candidate.ps1 -Platform '${{ matrix.platform }}' -GitHubEnvironment
