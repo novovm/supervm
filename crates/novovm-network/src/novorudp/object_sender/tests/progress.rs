@@ -515,3 +515,37 @@ fn proven_internal_gaps_progress_before_whole_initial_body_finishes() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn bounded_udp_flight_reopens_on_fresh_ack_and_survives_silence() -> Result<()> {
+    let (left, right, mut a, mut b, mut sender, now) = initial_prefix(0)?;
+    sender.pace_initial_udp();
+    for i in 0..8 {
+        assert_eq!(sender.poll_send(&left, &mut a, now, 8)?, 8);
+        for j in 0..8 {
+            assert_eq!(receive(&right, &mut b)?.sequence, i * 8 + j);
+        }
+    }
+    assert_eq!(sender.poll_send(&left, &mut a, now, 8)?, 0);
+    let due = now + Duration::from_millis(10);
+    assert_eq!(sender.poll_send(&left, &mut a, due, 8)?, 1);
+    let probe = receive(&right, &mut b)?;
+    assert_eq!(probe.kind, NovoRudpTransportFrameKindV0::Data);
+    assert_eq!(probe.sequence, 64);
+    let ack = window_ack(&sender, 1, 2, 65, 126)?;
+    sender.on_ack(&ack, due)?;
+    assert_eq!(sender.poll_send(&left, &mut a, due, 8)?, 3);
+    for seq in 65..68 {
+        assert_eq!(receive(&right, &mut b)?.sequence, seq);
+    }
+    sender.on_ack(&ack, due)?;
+    assert_eq!(sender.poll_send(&left, &mut a, due, 8)?, 0);
+    // 0,2,3,4 are present; the only confirmed gap is 1.
+    sender.on_ack(&early_ack(&sender, 2, 5)?, due)?;
+    assert_eq!(sender.poll_send(&left, &mut a, due, 8)?, 1);
+    let repair = receive(&right, &mut b)?;
+    assert_eq!(repair.kind, NovoRudpTransportFrameKindV0::Repair);
+    assert_eq!(repair.sequence, 1);
+    assert_eq!(sender.initial, 68);
+    Ok(())
+}

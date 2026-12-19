@@ -381,10 +381,14 @@ impl RpcLifecycle {
         } else {
             None
         };
-        let Some(reserved) = self
-            .node
-            .controller
-            .try_submit_transactions_to(&offer.message, targets.as_ref().unwrap_or(&requested))?
+        #[cfg(feature = "consensus-qualification")]
+        let mut fragment = [0; 32];
+        let Some(reserved) = self.node.controller.reserve_transactions(
+            &offer.message,
+            targets.as_ref().unwrap_or(&requested),
+            #[cfg(feature = "consensus-qualification")]
+            Some(&mut fragment),
+        )?
         else {
             if !offer.profile_wait && crate::native_pipeline::profile::asset_enabled() {
                 self.node
@@ -428,6 +432,16 @@ impl RpcLifecycle {
             self.gossip_repair.accepted_batches += 1;
             self.gossip_repair.reserved_inputs += offer.hashes.len() as u64;
             self.gossip_repair.peer_turn = peer + 1;
+        }
+        #[cfg(feature = "consensus-qualification")]
+        if matches!(offer.message.as_ref(), Message::Transactions { .. }) {
+            self.admission.trace_reservation(
+                self.node.controller.context().height,
+                self.node.controller.round(),
+                fragment,
+                reserved,
+                offer,
+            );
         }
         // At most one preparation per poll and only one retained offer, shared
         // by new fanout and repair. Neither class can starve the other.

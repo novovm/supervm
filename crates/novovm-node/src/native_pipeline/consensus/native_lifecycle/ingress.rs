@@ -336,6 +336,20 @@ impl NativeLifecycle {
         message: &Arc<Message>,
         requested: &[bool],
     ) -> Result<Option<Vec<bool>>> {
+        self.reserve_transactions(
+            message,
+            requested,
+            #[cfg(feature = "consensus-qualification")]
+            None,
+        )
+    }
+
+    pub(crate) fn reserve_transactions(
+        &mut self,
+        message: &Arc<Message>,
+        requested: &[bool],
+        #[cfg(feature = "consensus-qualification")] fragment: Option<&mut [u8; 32]>,
+    ) -> Result<Option<Vec<bool>>> {
         ensure!(!self.is_frozen(), "native lifecycle frozen");
         ensure!(
             requested.len() == self.peers.len(),
@@ -387,6 +401,10 @@ impl NativeLifecycle {
                     "native input reservation lost"
                 );
             }
+        }
+        #[cfg(feature = "consensus-qualification")]
+        if let Some(fragment) = fragment {
+            *fragment = prepared.fragment_id();
         }
         Ok(Some(reserved))
     }

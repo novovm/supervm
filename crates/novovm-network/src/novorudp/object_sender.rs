@@ -88,8 +88,38 @@ pub struct NativeObjectSender {
     deadline: Instant,
     attempts: u64,
     acknowledged_best: u64,
+    // Link-owned UDP jobs only. An application that drives its own cursor
+    // may not drain feedback until it has written the entire initial body.
+    flight: Option<InitialFlight>,
     diagnostic_progress: Option<diagnostics::NativeSendProgressV1>,
     traffic: Option<diagnostics::NativeObjectTraffic>,
+}
+
+// Use the receiver's existing ACK window to clock initial UDP fragments.
+// Opening all remaining fragments on every writable poll can swamp the
+// receiving socket before even the first loss report makes a round trip.
+#[derive(Default)]
+struct InitialFlight {
+    extra: u64,
+    recovery_until: u64,
+}
+
+impl InitialFlight {
+    fn observe(&mut self, sent: u64, previous: u64, received: u64, first_missing: u64) {
+        if received <= previous || received > sent {
+            return;
+        }
+        // New data beyond a hole. React once per outstanding flight, not
+        // once per fragment/duplicate ACK. One protocol window is the floor.
+        if received > first_missing {
+            if first_missing >= self.recovery_until {
+                self.extra = ((OBJECT_WINDOW + self.extra) / 2).saturating_sub(OBJECT_WINDOW);
+                self.recovery_until = sent;
+            }
+        } else if first_missing >= self.recovery_until {
+            self.extra += received - previous;
+        }
+    }
 }
 
 type CommitProgress<'a> = dyn FnMut(&NativeSendProgressV1) -> Result<()> + 'a;
@@ -152,6 +182,7 @@ impl NativeObjectSender {
             deadline: now.checked_add(ttl).context("object TTL overflow")?,
             attempts: 0,
             acknowledged_best: 0,
+            flight: None,
             diagnostic_progress: None,
             traffic: diagnostics::io_cost_enabled().then(diagnostics::NativeObjectTraffic::default),
         })
@@ -174,6 +205,9 @@ impl NativeObjectSender {
     }
     pub(crate) fn traffic(&self) -> Option<diagnostics::NativeObjectTraffic> {
         self.traffic
+    }
+    pub(super) fn pace_initial_udp(&mut self) {
+        self.flight = Some(InitialFlight::default());
     }
     pub(super) fn initial_send_complete(&self) -> bool {
         self.initial == self.body.frame_count()
@@ -396,7 +430,14 @@ impl NativeObjectSender {
                 }
             }
         }
-        // Diagnostic high-water only: do not alter existing retry/ACK behavior.
+        if let (Some(flight), Some(window)) = (&mut self.flight, ack.current_window) {
+            flight.observe(
+                self.initial as u64,
+                self.acknowledged_best,
+                self.body.frame_count() as u64 - ack.missing_count,
+                window.start,
+            );
+        }
         self.acknowledged_best = self
             .acknowledged_best
             .max(self.body.frame_count() as u64 - ack.missing_count);
@@ -480,6 +521,20 @@ impl NativeObjectSender {
             return Ok(0);
         }
         let initial = self.initial < self.body.frame_count();
+        // No fresh feedback: at the existing deadline allow the next
+        // unsent fragment to elicit a snapshot. Never fake a tail repair.
+        // Retained writes and proven gaps must remain runnable without credit.
+        let total = self.body.frame_count();
+        let mut initial_end = total;
+        if initial && !session.is_bound_reliable_carrier() {
+            if let Some(flight) = &self.flight {
+                initial_end =
+                    total.min((self.acknowledged_best + OBJECT_WINDOW + flight.extra) as usize);
+                if self.initial >= initial_end && now >= self.feedback_deadline {
+                    initial_end = self.initial + 1;
+                }
+            }
+        }
         let idle_cursor = self.pending.is_none() && self.repair.is_none();
         let ordinary_retry = idle_cursor && !initial && now >= self.feedback_deadline;
         let gap_plan = if !ordinary_retry
@@ -501,7 +556,7 @@ impl NativeObjectSender {
             None
         };
         let retry = ordinary_retry || gap_plan.is_some();
-        if idle_cursor && !initial && !retry {
+        if idle_cursor && self.initial >= initial_end && !retry {
             if let Some(p) = &mut self.diagnostic_progress {
                 p.polls.feedback_wait = p.polls.feedback_wait.saturating_add(1);
             }
@@ -509,7 +564,7 @@ impl NativeObjectSender {
         }
         let backoff = self.attempts >= self.config.max_window_retries
             && (self.config.no_progress_backoff || self.pacing.no_progress_backoff);
-        if retry && backoff && !initial {
+        if retry && backoff && self.initial >= initial_end {
             if let Some(p) = &mut self.diagnostic_progress {
                 p.polls.backoff_wait = p.polls.backoff_wait.saturating_add(1);
             }
@@ -584,14 +639,14 @@ impl NativeObjectSender {
             && wire_budget.is_none()
             && self.pending.is_none()
             && self.repair.is_none()
-            && self.initial + 1 < self.body.frame_count();
+            && self.initial + 1 < initial_end;
         let mut completed = if bulk {
             let copies = self.config.packet_copies.max(self.pacing.packet_copies);
             let mut index = self.initial;
             let mut copy = self.copy;
             let mut packets = Vec::new();
             for _ in 0..budget.min(batch).min(io.send_batch_limit()) {
-                if index == self.body.frame_count() {
+                if index == initial_end {
                     break;
                 }
                 let frame = {
@@ -651,7 +706,7 @@ impl NativeObjectSender {
                 // Proven gaps need not wait for the whole multi-MiB initial
                 // body. Alternate the existing cursors within the same quantum.
                 let send_initial = (sent != 0 || sample_gap.is_none())
-                    && self.initial < self.body.frame_count()
+                    && self.initial < initial_end
                     && (!self.repair_turn || self.repair.is_none());
                 let (index, copies, kind) = if send_initial {
                     (

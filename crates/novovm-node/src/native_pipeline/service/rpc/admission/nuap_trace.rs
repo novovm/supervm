@@ -2,6 +2,55 @@
 use super::*;
 use std::io::Write;
 
+struct Reservation {
+    unix_us: u128,
+    height: u64,
+    round: u64,
+    fragment: Hash,
+    reserved_mask: u64,
+    repair_peer: Option<usize>,
+    commands: Vec<Hash>,
+}
+
+impl AdmissionState {
+    // Local queue reservation only. The offer is about to be retired, so move
+    // its ordered IDs without copying or hashing the signed inputs again.
+    pub(in super::super) fn trace_reservation(
+        &mut self,
+        height: u64,
+        round: u64,
+        fragment: Hash,
+        reserved_mask: u64,
+        offer: &mut GossipOffer,
+    ) {
+        let trace = &mut self.trace;
+        if !trace.enabled() || offer.hashes.is_empty() {
+            return;
+        }
+        if offer.hashes.len() > MAX_POOL - trace.object_rows {
+            trace.object_dropped += offer.hashes.len();
+            return;
+        }
+        trace.object_rows += offer.hashes.len();
+        trace.objects.push(Reservation {
+            unix_us: unix_us(),
+            height,
+            round,
+            fragment,
+            reserved_mask,
+            repair_peer: offer.repair_peer,
+            commands: std::mem::take(&mut offer.hashes),
+        });
+    }
+}
+
+fn unix_us() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+}
+
 #[derive(Default)]
 pub(super) struct Trace {
     path: std::sync::OnceLock<Option<std::path::PathBuf>>,
@@ -14,6 +63,9 @@ pub(super) struct Trace {
         &'static str,
     )>,
     dropped: usize,
+    objects: Vec<Reservation>,
+    object_rows: usize,
+    object_dropped: usize,
 }
 impl Trace {
     pub(super) fn enabled(&self) -> bool {
@@ -33,11 +85,7 @@ impl Trace {
             self.dropped += 1;
             return;
         }
-        let us = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros();
-        self.rows.push((us, h, r, origin, id, kind));
+        self.rows.push((unix_us(), h, r, origin, id, kind));
     }
     fn flush(&self, path: &std::path::Path) -> std::io::Result<()> {
         let mut out = std::io::BufWriter::new(std::fs::File::create_new(path)?);
@@ -47,6 +95,30 @@ impl Trace {
             writeln!(out, "{us},{h},{r},{src:?},{key},{event}")?;
         }
         writeln!(out, "# dropped={}", self.dropped)?;
+        out.flush()?;
+        let mut out = std::io::BufWriter::new(std::fs::File::create_new(
+            path.with_extension("objects.csv"),
+        )?);
+        writeln!(
+            out,
+            "unix_us,height,round,fragment,reserved_mask,repair_peer,position,command"
+        )?;
+        for row in &self.objects {
+            let fragment = hex(&row.fragment);
+            let peer = row.repair_peer.map(|v| v.to_string()).unwrap_or_default();
+            for (position, command) in row.commands.iter().enumerate() {
+                writeln!(
+                    out,
+                    "{},{},{},{fragment},{},{peer},{position},{}",
+                    row.unix_us,
+                    row.height,
+                    row.round,
+                    row.reserved_mask,
+                    hex(command)
+                )?;
+            }
+        }
+        writeln!(out, "# dropped={}", self.object_dropped)?;
         out.flush()
     }
 }

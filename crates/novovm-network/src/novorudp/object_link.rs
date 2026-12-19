@@ -918,6 +918,11 @@ impl NativeObjectLink {
             now,
             self.policy.ttl.min(deadline.duration_since(now)),
         )?;
+        if !self.endpoint.peer_uses_reliable_carrier(peer)
+            && body.frame_count() as u64 > OBJECT_WINDOW
+        {
+            sender.pace_initial_udp();
+        }
         if let Some(custody) = lane.send_durability.as_mut() {
             let scope = send_checkpoint_scope(&self.endpoint, &lane.config, peer)?;
             let now_wall = checkpoint_wall_ms()?;
