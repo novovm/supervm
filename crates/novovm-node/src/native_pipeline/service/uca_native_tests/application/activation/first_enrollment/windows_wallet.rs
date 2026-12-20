@@ -992,10 +992,9 @@ pub(in super::super::super::super) fn resume_classic(
     // module. Both verifier modules can own worker threads and TLS callbacks
     // beyond an individual call. Keep code (not wallet data) until exit.
     use aoem_bindings::genesis_pair::{Qualification, RecoveryQualification};
-    static MODULES: std::sync::OnceLock<(Qualification, RecoveryQualification)> =
-        std::sync::OnceLock::new();
-    MODULES
-        .set((Qualification::load()?, RecoveryQualification::load()?))
+    static PAIR: std::sync::OnceLock<Qualification> = std::sync::OnceLock::new();
+    RecoveryQualification::load()?; // Already retained by the binding.
+    PAIR.set(Qualification::load()?)
         .map_err(|_| anyhow::anyhow!("isolated resume already started in this process"))?;
     eprintln!("Classic resume: pinned proof modules loaded");
     let wallet = PathBuf::from(std::env::var_os(DIR).context("existing wallet")?);
