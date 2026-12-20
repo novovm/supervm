@@ -1032,8 +1032,10 @@ fn registration_result(
     })
 }
 
+// Keep the AOEM owner paired with its cached verifier across requests.
 type PrivatePaymentVerifier = (
     String,
+    Arc<novovm_exec::AoemExecFacade>,
     novovm_exec::nov_payment_proof::NovPaymentProofSession,
 );
 
@@ -1055,17 +1057,19 @@ fn execute(
             } = *prepared;
             if private_verifier
                 .as_ref()
-                .is_none_or(|(digest, _)| digest != &verification.library_sha256)
+                .is_none_or(|(digest, _, _)| digest != &verification.library_sha256)
             {
                 let verifier = novovm_exec::nov_payment_proof::NovPaymentProofSession::new(
                     &verification.facade,
                 )?;
-                *private_verifier = Some((verification.library_sha256, verifier));
+                *private_verifier =
+                    Some((verification.library_sha256, verification.facade, verifier));
             }
-            let (_, verifier) = private_verifier
+            let (_, runtime, verifier) = private_verifier
                 .as_mut()
                 .context("private NOV verifier unavailable")?;
-            let executed = payments.verify_and_stage_bound(input, verifier, &verification.rules)?;
+            let executed =
+                payments.verify_and_stage_bound(input, verifier, &verification.rules, runtime)?;
             return Ok(ComputedCandidate {
                 packet: PreparedCandidate::from_private_payment_executed(&executed, config.packet)?,
                 observation: ExecutionObservation {

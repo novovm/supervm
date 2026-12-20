@@ -143,3 +143,34 @@ filtered by `private_nov`, and K13 suite selection. Four targeted tests on
 the previously pinned host covered payment geometry, wallet paths, current
 parent authority and the certified activation boundary. No H3/H4 finality
 or post-spend restart is claimed.
+
+## Production compatibility check, 2026-12-20
+
+The serial run log still matches the SHA-256 above. Its H2 reward opened
+as 49,000,000,000 atoms. The proposed 1,000,000,000 payment, 47,999,000,000
+change and 1,000,000 fee are uncommitted. The packet checksum above is
+not a transaction ID. No H3 nullifier, treasury credit or B balance exists
+from this run.
+
+| Boundary | Existing inputs and first rejection |
+| --- | --- |
+| Custody across process exit | [First enrollment](../../crates/novovm-node/src/native_pipeline/service/uca_native_tests/application/activation/first_enrollment.rs#L466) generates the controller key locally and creates a fresh viewing key at line 530. Lines 963–996 reuse those in-memory objects after reopening node stores. The evidence directory matching this run has four databases and sealed transport and validator credentials. No protected payer backup was identified. Reopening the databases alone cannot reauthorize that spend. |
+| H2 input | [Reward review](../../crates/novovm-node/src/native_pipeline/service/uca_native_tests/application/activation/first_enrollment/reward_spend.rs#L101) reads the NVRWD001 output and ciphertext. The existing [input reader](../../crates/novovm-node/src/native_pipeline/business/nov_privacy/note_state.rs#L541) checks the opening and looks up the recovery digest under the domain-bound note commitment. This input is compatible with the native note reader. It lacks Classic's 16 authenticated ring members and their public keys and curve commitments. |
+| Wallet proof | The serial run requires eight actual note branches. [Wallet preflight](../../crates/novovm-exec/src/nov_payment_proof/k13.rs#L139) and [compiled capacity](../../crates/novovm-protocol/src/private_nov_k13.rs#L27) reject it at five. The general [wallet entry](../../sdk/mobile/packages/wallet/src/private_payment.rs#L81) calls [the retired prover](../../crates/novovm-exec/src/nov_payment_proof/wallet.rs#L37). AOEM [verification geometry](https://github.com/AOEM-Core/AOEM/blob/9ae7b95a/crates/ffi/aoem-ffi/src/nov_payment_wire.rs#L46) accepting a depth field does not supply a compatible prover or verify the separate delivery frame. |
+| Schedule | [Payment rules](../../crates/novovm-node/src/native_pipeline/consensus/business_activation.rs#L39) use version 9 + 1. [Economic rules](../../crates/novovm-node/src/native_pipeline/business/uca_registration.rs#L133) use 12–14. Both local review and [consensus](../../crates/novovm-consensus/src/round_bft/wire/activation.rs#L64) require a strictly increasing version. Keep the historical boundary intact. A version bump alone cannot establish payment authority. |
+
+The typed [compute path](../../crates/novovm-node/src/native_pipeline/pipeline/compute.rs#L1051)
+now retains the verifying AOEM owner with its cached session. After the
+bound context, fresh keys and complete proof batch pass, the same owner
+hashes the ordered spent markers and outputs in one unpublished tree update.
+An AOEM error aborts staging. The detached archive independently reconstructs
+the root. This change grants no vote, changes no activation and writes no
+new balance outside the native packet.
+
+Before attempting H3, locate a protected controller and viewing key matching
+the original certified account. If unavailable, stop this particular run.
+Never replace the original reward with a fresh allocation. Require an approved
+wallet and verifier pair covering the full witness, authorization and encrypted
+delivery before reviewing a signed successor on the original chain. Only
+then can the existing pipeline persist the payment, certify it and supply
+the actual receipt and spendable output for B.

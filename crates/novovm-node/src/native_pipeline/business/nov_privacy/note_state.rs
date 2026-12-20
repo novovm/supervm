@@ -450,7 +450,8 @@ impl PrivateNovBatchStatePlan {
         rules: &PrivateNovPaymentRules<'_>,
     ) -> Result<ExecutedPrivatePayments> {
         let fee_digest = rules.fee_digest_for(input.plan().context())?;
-        self.verify_and_stage_with(input, verifier, &rules.geometry, fee_digest)
+        // Detached archive replay independently reconstructs the committed root.
+        self.verify_and_stage_with(input, verifier, &rules.geometry, fee_digest, None)
     }
 
     pub(crate) fn verify_and_stage_bound(
@@ -458,12 +459,19 @@ impl PrivateNovBatchStatePlan {
         input: OwnedBatchInput,
         verifier: &mut NovPaymentProofSession,
         rules: &BoundPrivateNovPaymentRules,
+        runtime: &novovm_exec::AoemExecFacade,
     ) -> Result<ExecutedPrivatePayments> {
         ensure!(
             input.plan().context() == &rules.context,
             "private NOV captured context differs from the bound proof profile"
         );
-        self.verify_and_stage_with(input, verifier, &rules.geometry(), rules.fee_digest)
+        self.verify_and_stage_with(
+            input,
+            verifier,
+            &rules.geometry(),
+            rules.fee_digest,
+            Some(runtime),
+        )
     }
 
     fn verify_and_stage_with(
@@ -472,6 +480,7 @@ impl PrivateNovBatchStatePlan {
         verifier: &mut NovPaymentProofSession,
         geometry: &NovPaymentVerificationGeometry<'_>,
         fee_digest: NodeHash,
+        runtime: Option<&novovm_exec::AoemExecFacade>,
     ) -> Result<ExecutedPrivatePayments> {
         ensure!(
             input.plan().commitment() == self.batch_commitment,
@@ -508,7 +517,7 @@ impl PrivateNovBatchStatePlan {
             })
             .collect::<Result<Vec<_>>>()?;
         verifier.verify_batch(geometry, fee_digest, &proofs)?;
-        let effects = input.stage(&self.writes)?;
+        let effects = input.stage_with(&self.writes, runtime)?;
         Ok(ExecutedPrivatePayments {
             effects,
             payment_receipts: self
