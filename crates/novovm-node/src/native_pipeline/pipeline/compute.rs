@@ -1112,6 +1112,7 @@ fn execute(
             )?
         };
         let rows = executed.receipts().len();
+        let effect_rows = executed.effect_rows;
         profile::application_stage("nuap_packet_begin", executed.effects().context().height);
         let _span = profile::span(profile::Phase::Packet);
         let (packet, seed) = PreparedCandidate::from_application_executed_with_seed(
@@ -1127,7 +1128,7 @@ fn execute(
                 components: 0,
                 credit_only_accounts: 0,
                 recomputed_transactions: rows,
-                gpu_rows: rows,
+                gpu_rows: effect_rows,
                 gpu_waves: 1,
                 peak_callbacks: 0,
             },

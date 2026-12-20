@@ -121,12 +121,28 @@ fn execute_height(
                     !done.persisted.already_present,
                     "height did not execute new real AOEM work"
                 );
-                match backend {
-                    ExecutionBackend::CpuCallbacks => ensure!(
+                // The backend selector applies to APFL. These signed NUAP
+                // grants each execute one effect in the resident V7 plan.
+                match (grants, backend) {
+                    (Some(input), _) => {
+                        let expected = input.batches[(context.height - 1) as usize].len();
+                        ensure!(
+                            expected > 0
+                                && done.observation.peak_callbacks == 0
+                                && done.observation.apfl_view_transactions == 0
+                                && done.observation.recomputed_transactions == expected
+                                && done.observation.gpu_waves == 1
+                                && done.observation.gpu_rows == expected,
+                            "NUAP V7 execution mismatch at height {} on node {index}: {:?}",
+                            context.height,
+                            done.observation
+                        );
+                    }
+                    (None, ExecutionBackend::CpuCallbacks) => ensure!(
                         done.observation.peak_callbacks > 0,
                         "CPU execution bypassed AOEM"
                     ),
-                    ExecutionBackend::AoemIntegerV7 => ensure!(
+                    (None, ExecutionBackend::AoemIntegerV7) => ensure!(
                         done.observation.peak_callbacks == 0
                             && done.observation.recomputed_transactions == 0
                             && done.observation.gpu_waves == 1

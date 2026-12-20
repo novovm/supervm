@@ -575,6 +575,8 @@ impl ApplicationGrantInputV1 {
         ensure!(!inputs.is_empty(), "missing application effects");
         application_stage("nuap_v7_begin", context.height);
         let batch = resources.effects.run(runtime, &inputs, context.height)?;
+        // A replacement may produce more than one effect per signed command.
+        let effect_rows = batch.rows.len();
         for (effect, result) in groups.iter_mut().flatten().zip(batch.rows) {
             ensure!(
                 result.outcome == AoemIntegerOutcomeKindV1::Value
@@ -671,6 +673,7 @@ impl ApplicationGrantInputV1 {
             receipt_batch_commitment,
         ))?;
         Ok(ExecutedApplicationGrantBatchV1 {
+            effect_rows,
             effects,
             receipts,
             receipt_batch_commitment,
@@ -698,6 +701,7 @@ pub(crate) fn application_command_id(
 /// }
 /// ```
 pub struct ExecutedApplicationGrantBatchV1 {
+    pub(crate) effect_rows: usize,
     effects: UnpublishedBatchEffects,
     receipts: Vec<ApplicationGrantReceiptV1>,
     receipt_batch_commitment: NodeHash,
