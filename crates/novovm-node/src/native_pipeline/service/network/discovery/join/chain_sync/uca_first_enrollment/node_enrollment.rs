@@ -210,13 +210,18 @@ impl InstalledUcaAuthority {
             receiving_signature,
             sponsor,
         };
-        self.facade
-            .verify_paid_first_enrollment(&signed, chain, genesis, next)?;
+        let raw = signed.encode()?;
+        paid_enrollment::PaidEnrollment::verify_for_export(
+            &self.facade,
+            &raw,
+            result.binding,
+            next,
+        )?;
         ensure!(
             self.current_economic_state()?.0.point == head.point,
             "certified enrollment quote changed while signing"
         );
-        result.signed = Some(signed.encode()?);
+        result.signed = Some(raw);
         Ok(result)
     }
 }

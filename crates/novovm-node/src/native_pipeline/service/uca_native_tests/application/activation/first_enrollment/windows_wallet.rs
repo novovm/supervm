@@ -318,6 +318,10 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
             let signed = novovm_protocol::native_economics::SignedEconomicEnrollmentV1::decode(
                 packet.request,
             )?;
+            let (_, binding) = signed.check_shape()?;
+            crate::native_pipeline::business::uca_registration::paid_enrollment::PaidEnrollment::verify_for_export(
+                &owner, packet.request, binding, packet.context.position.height,
+            )?;
             let keys = [signed.receiving_public_key.as_slice(), packet.controller];
             let mut parts = EnrollmentRewardPacket {
                 request: packet.request,

@@ -95,6 +95,25 @@ impl PaidEnrollment {
         Ok(())
     }
 
+    /// Verify the exact NUIR06 bytes leaving local custody. The binding is
+    /// retained from the local review. This grants no issuance or admission.
+    pub(crate) fn verify_for_export(
+        owner: &AoemExecFacade,
+        raw: &[u8],
+        reviewed: EnrollmentAccountIntent,
+        height: u64,
+    ) -> Result<()> {
+        let signed = SignedEconomicEnrollmentV1::decode(raw)?;
+        let first = owner.verify_paid_first_enrollment(
+            &signed,
+            reviewed.chain_id,
+            reviewed.genesis,
+            height,
+        )?;
+        Self::verify(owner, signed, &first, reviewed)?;
+        Ok(())
+    }
+
     pub(crate) fn verify(
         owner: &AoemExecFacade,
         signed: SignedEconomicEnrollmentV1,

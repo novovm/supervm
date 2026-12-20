@@ -338,8 +338,20 @@ fn private_sponsor_and_voucher_require_matching_uca_payment() -> Result<()> {
         let signed = SignedEconomicEnrollmentV1::decode(&raw)?;
         let (_, binding) = signed.check_shape()?;
         let first = runtime.verify_paid_first_enrollment(&signed, CHAIN, GENESIS, HEIGHT)?;
+        PaidEnrollment::verify_for_export(&runtime, &raw, binding, HEIGHT)?;
+        let mut wrong_review = binding;
+        wrong_review.enrollment_intent_digest[0] ^= 1;
+        assert!(PaidEnrollment::verify_for_export(&runtime, &raw, wrong_review, HEIGHT).is_err());
+        let mut bad = signed.clone();
+        bad.receiving_signature[0] ^= 1;
+        let altered = bad.encode()?;
+        runtime.verify_paid_first_enrollment(&bad, CHAIN, GENESIS, HEIGHT)?;
+        assert!(PaidEnrollment::verify_for_export(&runtime, &altered, binding, HEIGHT).is_err());
         let mut bad = signed.clone();
         bad.sponsor.as_mut().unwrap().signature[0] ^= 1;
+        assert!(
+            PaidEnrollment::verify_for_export(&runtime, &bad.encode()?, binding, HEIGHT).is_err()
+        );
         assert!(PaidEnrollment::verify(&runtime, bad, &first, binding).is_err());
         let verified = PaidEnrollment::verify(&runtime, signed, &first, binding)?;
         let intent = AssetSpendIntentV3 {
