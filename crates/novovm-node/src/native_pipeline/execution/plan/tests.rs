@@ -962,7 +962,7 @@ fn reward_writes_require_exactly_both_bound_notes_and_no_nullifier() -> Result<(
     let extra = private_note_state_key_v1(7, &[1; 32], &[4; 32])?;
     let foreign = private_note_state_key_v1(8, &[1; 32], &[2; 32])?;
     let spent = private_nullifier_state_key_v1(7, &[1; 32], &[5; 32])?;
-    let pair = RewardLeaves([(user.clone(), [6; 32]), (vault.clone(), [7; 32])]);
+    let pair = RewardLeaves([(user.clone(), vec![6; 32]), (vault.clone(), vec![7; 32])]);
     let a = || put(&user, &[6; 32]);
     let b = || put(&vault, &[7; 32]);
     pair.check_writes(&[b(), put(b"identity", b"grant"), a()])?;
@@ -979,5 +979,20 @@ fn reward_writes_require_exactly_both_bound_notes_and_no_nullifier() -> Result<(
         assert!(pair.check_writes(&[a(), b(), invalid]).is_err());
     }
     assert!(pair.check_writes(&[put(&user, &[7; 32]), b()]).is_err());
+    #[cfg(feature = "isolated-classic-reward")]
+    {
+        let mut typed = b"NCR1".to_vec();
+        typed.extend([6; 32]);
+        typed.resize(141, 0);
+        let expected = RewardLeaves([(user.clone(), typed.clone()), (vault.clone(), vec![7; 32])]);
+        expected.check_writes(&[put(&user, &typed), b()])?;
+        assert!(expected.check_writes(&[a(), b()]).is_err());
+        assert!(expected
+            .check_writes(&[put(&user, &typed), put(&vault, &typed)])
+            .is_err());
+        assert!(pair.check_writes(&[put(&user, &typed), b()]).is_err());
+        typed[140] ^= 1;
+        assert!(expected.check_writes(&[put(&user, &typed), b()]).is_err());
+    }
     Ok(())
 }

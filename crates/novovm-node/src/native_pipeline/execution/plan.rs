@@ -122,7 +122,7 @@ pub struct BatchPlan {
 // Qualification only. Pin the two possible writes to an immutable single-row
 // envelope. Business execution still authenticates the parent and proofs.
 #[cfg(all(test, feature = "genesis-pair-qualification"))]
-struct RewardLeaves([(Vec<u8>, NodeHash); 2]);
+struct RewardLeaves([(Vec<u8>, Vec<u8>); 2]);
 
 #[cfg(all(test, feature = "genesis-pair-qualification"))]
 impl RewardLeaves {
@@ -136,7 +136,7 @@ impl RewardLeaves {
         };
         if rows.len() != 1
             || !reg::supports_paid_enrollment(context)
-            || !rows[0].starts_with(b"NUIR\x08\x41")
+            || !packet::is_packet(&rows[0])
         {
             return Ok(None);
         }
@@ -149,9 +149,16 @@ impl RewardLeaves {
                 &context.genesis_config_commitment,
                 &out.note_commitment,
             )?;
-            Ok((key, out.recovery_ciphertext_digest))
+            Ok((key, out.recovery_ciphertext_digest.to_vec()))
         });
-        Ok(Some(Self([user?, treasury?])))
+        let mut user = user?;
+        if let Some(recipient) = &packet.recipient {
+            // Only the applicant gets the typed leaf. Keep the treasury
+            // digest and every private key/position check unchanged.
+            user.1=crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::recipient_value(
+                &packet.outputs[0].recovery_ciphertext_digest,recipient);
+        }
+        Ok(Some(Self([user, treasury?])))
     }
 
     fn check_writes(&self, changes: &[StateChange]) -> Result<()> {
@@ -174,7 +181,7 @@ impl RewardLeaves {
             let i = self
                 .0
                 .iter()
-                .position(|(k, d)| key == k && value.as_slice() == d)
+                .position(|(k, d)| key == k && value == d)
                 .context("unexpected reward leaf or ciphertext digest")?;
             if std::mem::replace(&mut seen[i], true) {
                 bail!("duplicate reward note");
