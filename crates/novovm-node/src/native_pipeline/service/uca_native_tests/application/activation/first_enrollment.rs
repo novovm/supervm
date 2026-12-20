@@ -806,11 +806,28 @@ fn run_paid_enrollment(
                 "wrong key published the enrollment"
             );
             let start = Instant::now();
-            let raw = make(certs).prove_and_store_windows(owner, &user_view, &path)?;
-            println!(
-                "H{target} SDK prove_store_us={}",
-                start.elapsed().as_micros()
-            );
+            let classic = prior_count == 0
+                && std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_DESTINATION").is_some();
+            let raw = if classic {
+                windows_wallet::check_first_destination(
+                    make(certs),
+                    owner,
+                    crypto,
+                    &user_view,
+                    dir,
+                    enrollment_state,
+                )?
+            } else {
+                make(certs).prove_and_store_windows(owner, &user_view, &path)?
+            };
+            if classic {
+                println!("H{target} isolated enrollment with custody, verification and rejection checks total_us={} packet_bytes={}", start.elapsed().as_micros(), raw.len());
+            } else {
+                println!(
+                    "H{target} SDK prove_store_us={}",
+                    start.elapsed().as_micros()
+                );
+            }
             let reopened = reopen_windows_enrollment(&path, &request, &user_view)?;
             ensure!(
                 *reopened == raw,

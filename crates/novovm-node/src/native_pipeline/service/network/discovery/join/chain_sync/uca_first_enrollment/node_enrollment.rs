@@ -251,3 +251,20 @@ impl InstalledUcaAuthority {
         Ok(())
     }
 }
+
+#[cfg(feature = "genesis-pair-qualification")]
+impl InstalledUcaAuthority {
+    /// Read-only isolated check. No registration, issuance or spend is enabled.
+    pub fn verify_first_reward_destination(
+        &self,
+        reviewed_request: &[u8],
+        raw: &[u8],
+        approval: &novovm_exec::nov_payment_proof::DestinationApproval,
+    ) -> Result<()> {
+        // Reject substituted destinations before the expensive proof checks.
+        // The applicant is not an existing account in H1. Its receiving key
+        // is authenticated by the root, device and receiving proofs below.
+        approval.check_signature(&self.facade, raw)?;
+        self.verify_first_reward_envelope(reviewed_request, raw)
+    }
+}

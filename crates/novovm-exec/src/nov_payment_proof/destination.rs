@@ -77,6 +77,61 @@ impl AoemExecFacade {
     }
 }
 
+use crate::pq_signature::AoemMldsaParameterSet;
+use novovm_protocol::native_economics::{reward::packet, SignedEconomicEnrollmentV1};
+pub const FIRST_REWARD_DESTINATION_CONTEXT: &[u8] =
+    b"NOV/isolated/first-reward/Classic/destination/v1";
+
+/// Detached isolated enrollment consent only. No issuance or spending authority.
+pub struct DestinationApproval {
+    pub destination: ClassicDestination,
+    pub signature: Vec<u8>,
+}
+
+// Fixed 64-byte suffix after the complete bounded NUIR08. This preserves
+// the exact NUIR06, parent, amount, slots, claims, epochs and recovery proofs.
+// No caller-supplied digest or external choice of verification key.
+pub fn first_reward_destination_message(
+    raw: &[u8],
+    destination: &ClassicDestination,
+) -> Result<Vec<u8>> {
+    let spend = destination.public_spend_key;
+    let view = destination.public_view_key;
+    ensure!(
+        raw.len() <= packet::MAX_PACKET && spend != view && spend != [0; 32] && view != [0; 32],
+        "invalid Classic reward destination or envelope size"
+    );
+    Ok([raw, &spend, &view].concat())
+}
+
+impl DestinationApproval {
+    /// Only checks the detached signature. The node must independently verify
+    /// the envelope against the certified parent and the original request.
+    pub fn check_signature(&self, owner: &AoemExecFacade, raw: &[u8]) -> Result<()> {
+        let packet = packet::decode(raw)?;
+        let signed = SignedEconomicEnrollmentV1::decode(packet.request)?;
+        ensure!(
+            packet.recovery_proofs.is_some()
+                && packet.context.position.height == 2
+                && packet.context.position.index == 0
+                && packet.context.prior_count == 0
+                && packet.claims[0].authorization_epoch == 1
+                && signed.founder_asset_account.is_none()
+                && signed.sponsor.is_none(),
+            "expected ordinary first reward"
+        );
+        owner
+            .mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?
+            .verify(
+                &signed.receiving_public_key,
+                &first_reward_destination_message(raw, &self.destination)?,
+                FIRST_REWARD_DESTINATION_CONTEXT,
+                &self.signature,
+            )?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

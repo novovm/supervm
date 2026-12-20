@@ -649,3 +649,87 @@ pub(super) fn check_installed_reward(
     println!("Installed H1 host verified protected NUIR08 twice across process exit and rejected both substituted digests");
     Ok(())
 }
+
+/// Only in a fresh Windows qualification wallet, never an archived reward.
+/// The detached consent stays local. Do not append it to registration traffic.
+pub(super) fn check_first_destination(
+    request: novovm_wallet::enrollment_reward::EnrollmentRewardRequest<'_>,
+    owner: &AoemExecFacade,
+    crypto: &MldsaRuntime,
+    view: &NovNoteViewingKeyV1,
+    dir: &Path,
+    state: &Path,
+) -> Result<Vec<u8>> {
+    use rand::RngCore;
+    let profile = state.join("profile.json");
+    let verifier = InstalledUcaAuthority::open_with_state_dir(
+        &profile,
+        &format!("{:x}", Sha256::digest(fs::read(&profile)?)),
+        &state.join("producer"),
+    )?;
+    let chain = request.context.chain;
+    let reviewed = request.request;
+    let create = |name: &str| -> Result<Zeroizing<[u8; 32]>> {
+        let mut secret = Zeroizing::new([0; 32]);
+        loop {
+            rand::rngs::OsRng
+                .try_fill_bytes(secret.as_mut())
+                .map_err(|_| anyhow::anyhow!("entropy unavailable"))?;
+            if secret[31] < 16 && *secret != [0; 32] {
+                break;
+            }
+        }
+        files::create(&dir.join(name), &protect(secret.as_ref())?)?;
+        Ok(secret)
+    };
+    let destination = owner.classic_destination(
+        &create("classic-spend.sealed")?,
+        &create("classic-view.sealed")?,
+    )?;
+    let reopen = |name: &str| -> Result<Zeroizing<[u8; 32]>> {
+        let bytes = unprotect(&files::read_bounded(&dir.join(name), MAX_PROTECTED_BYTES)?)?;
+        ensure!(bytes.len() == 32, "wrong Classic key size");
+        let mut key = Zeroizing::new([0; 32]);
+        key.copy_from_slice(&bytes);
+        Ok(key)
+    };
+    let spend = reopen("classic-spend.sealed")?;
+    let viewing = reopen("classic-view.sealed")?;
+    let (raw, mut approval) = request.prove_and_approve_first_destination_windows(
+        owner,
+        view,
+        &destination,
+        (&spend, &viewing),
+        &dir.join("enrollment.sealed"),
+        |expected, message, context| {
+            let role = PurposeV1::AssetManagement;
+            let key = load_mldsa(
+                &dir.join(format!("{role:?}.sealed")),
+                role,
+                chain,
+                |pk, sk, challenge| {
+                    ensure!(pk == expected, "wrong applicant");
+                    crypto.sign(pk, sk, challenge, role.pair_context())?;
+                    Ok(())
+                },
+            )?;
+            ensure!(key.public_key == expected, "wrong receiving key");
+            Ok(crypto.sign(expected, &key.expanded_secret_key, message, context)?)
+        },
+    )?;
+    let check = |a: &novovm_exec::nov_payment_proof::DestinationApproval| {
+        verifier.verify_first_reward_destination(reviewed, &raw, a)
+    };
+    check(&approval)?;
+    let other = create("classic-negative.sealed")?;
+    approval.destination = owner.classic_destination(&other, &viewing)?;
+    ensure!(check(&approval).is_err(), "accepted substituted spend key");
+    approval.destination = owner.classic_destination(&spend, &other)?;
+    ensure!(check(&approval).is_err(), "accepted substituted view key");
+    approval.destination = destination;
+    approval.signature[0] ^= 1;
+    ensure!(check(&approval).is_err(), "accepted changed signature");
+    approval.signature[0] ^= 1;
+    check(&approval)?;
+    Ok(raw)
+}

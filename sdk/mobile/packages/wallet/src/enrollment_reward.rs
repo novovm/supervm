@@ -507,3 +507,6 @@ impl EnrollmentRewardRequest<'_> {
         self.prove_and_store(owner, view, |raw| store_windows(path, raw))
     }
 }
+
+#[cfg(feature = "payment-delivery-qualification")]
+pub mod classic;
