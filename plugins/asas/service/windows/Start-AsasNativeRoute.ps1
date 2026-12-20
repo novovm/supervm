@@ -8,6 +8,7 @@ param(
     [switch]$InspectOnly
 )
 $ErrorActionPreference = 'Stop'
+$Root = (Resolve-Path -LiteralPath $Root).ProviderPath
 $exe = (Resolve-Path -LiteralPath $Executable).Path
 $config = (Resolve-Path -LiteralPath (Join-Path $Root 'novonet/node.json')).Path
 $tasks = (Resolve-Path -LiteralPath (Join-Path $Root 'tasks/tasks')).Path
