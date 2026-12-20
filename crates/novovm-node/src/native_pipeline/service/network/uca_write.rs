@@ -50,6 +50,28 @@ struct Reply {
     outcome: Outcome,
 }
 
+// The original chain accepts registration intake, but has no economic grants.
+pub(super) fn supports_command(protocol: [u8; 32], application: bool) -> bool {
+    use crate::native_pipeline::service::config;
+    (!application && protocol == config::protocol_commitment())
+        || config::is_economic_genesis_protocol(protocol)
+}
+
+#[test]
+fn original_carrier_is_registration_only() {
+    use crate::native_pipeline::service::config;
+    let original = config::protocol_commitment();
+    assert!(supports_command(original, false));
+    assert!(!supports_command(original, true));
+    for application in [false, true] {
+        assert!(!supports_command([0; 32], application));
+        assert!(supports_command(
+            config::economic_genesis_protocol_commitment(),
+            application
+        ));
+    }
+}
+
 pub(super) fn command_query(
     raw: &[u8],
     application: bool,
@@ -176,7 +198,7 @@ pub(super) async fn accept(
             "unsupported UCA command operation"
         );
         ensure!(
-            pairing || ingress.writes.is_some(),
+            pairing || (ingress.writes.is_some() && supports_command(pins.2, *kind == 1)),
             "UCA command writes disabled"
         );
         let len = u32::from_be_bytes([*a, *b, *c, *d]) as usize;

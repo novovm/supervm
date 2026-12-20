@@ -562,6 +562,26 @@ fn open_checkpoint_at(
     )
 }
 
+/// Only authenticated validator locators can supply a command route.
+/// Reader referrals never confer command authority.
+pub(super) fn retained_command_locators(
+    profile: &Profile,
+    identity: &TransportIdentity,
+) -> Result<Vec<PeerSignedRelayRecordV1>> {
+    let (_, anchor) = profile.verification_domain()?;
+    let root = checkpoint_root(profile, anchor)?;
+    let id = native_locator_id_v1(profile.pins());
+    Ok(
+        follow::signed_followed_query_locators(&root, profile, identity)?
+            .into_iter()
+            .map(|(record, _)| record)
+            .filter(|r| {
+                r.record_id == id && profile.lookup_transport_keys.contains(&r.relay_public_key)
+            })
+            .collect(),
+    )
+}
+
 fn checkpoint_root(profile: &Profile, anchor: ParentPoint) -> Result<PathBuf> {
     checkpoint_root_in(&installed_state_base()?, profile, anchor)
 }

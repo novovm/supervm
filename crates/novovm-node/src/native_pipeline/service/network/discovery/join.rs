@@ -1062,7 +1062,7 @@ fn run_installed_uca_command(
         // resolved route; never silently transmit to another node.
         return run_discovered_uca_command(&config, identity, submit_action, Some(signed));
     }
-    if crate::native_pipeline::service::config::is_economic_genesis_protocol(profile.protocol) {
+    if super::super::uca_write::supports_command(profile.protocol, application) {
         return run_installed_uca_carrier_command(
             path,
             profile_sha256,
@@ -1090,7 +1090,7 @@ fn run_installed_uca_carrier_command(
 
     let (mut profile, domain, _) = installed_chain_profile(path, Some(profile_sha256))?;
     ensure!(
-        crate::native_pipeline::service::config::is_economic_genesis_protocol(profile.protocol),
+        super::super::uca_write::supports_command(profile.protocol, application),
         "UCA command carrier is unavailable for this protocol"
     );
     let validators = &profile
@@ -1127,9 +1127,18 @@ fn run_installed_uca_carrier_command(
         .block_on(async {
             let owner = bind_carrier(profile.carrier_config()?).await?;
             let result = async {
-                let records = collect(&owner, identity.clone(), &profile, seeds)
-                    .await?
-                    .records;
+                let retained =
+                    chain_sync::retained_command_locators(&profile, &identity).unwrap_or_default();
+                let mut report = match collect(&owner, identity.clone(), &profile, seeds).await {
+                    Ok(report) => report,
+                    Err(_) if !retained.is_empty() => DiscoveryReport::default(),
+                    Err(error) => return Err(error),
+                };
+                let public_id = novovm_network::discovery_control::public_read_locator_id_v1(pins);
+                for record in retained {
+                    report.record_locator("verified checkpoint", record, &public_id);
+                }
+                let records = report.records;
                 owner
                     .with_continuous_service_v4(
                         || Ok(()),
@@ -1139,9 +1148,10 @@ fn run_installed_uca_carrier_command(
                                 let mut terminal = None;
                                 let mut eligible = None;
                                 for key in &validator_keys {
-                                    let Some(record) =
-                                        records.get(key).filter(|r| r.expires_at_ms > now)
-                                    else {
+                                    let Some(record) = records.get(key).filter(|r| {
+                                        r.expires_at_ms > now
+                                            && r.record_id == native_locator_id_v1(pins)
+                                    }) else {
                                         continue;
                                     };
                                     let Ok(Outcome::Status(status)) = uca_write::exchange(
@@ -1219,7 +1229,8 @@ fn run_installed_uca_carrier_command(
         }
     };
     Ok(serde_json::json!({
-        "scope":"native_sdk_operator_v1", "chain_id":pins.0, "transport":"novonet_bound_carrier", "result":result,
+        "scope":"native_sdk_operator_v1", "chain_id":pins.0, "genesis":pins.1, "protocol":pins.2,
+        "transport":"novonet_bound_carrier", "result":result,
     }))
 }
 

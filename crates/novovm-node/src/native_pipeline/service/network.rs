@@ -562,7 +562,7 @@ impl Driver {
         let (uca_write_tx, uca_writes) =
             mpsc::sync_channel(resources.snapshot().inbound_connections());
         let uca_writer = queries_enabled.then(|| uca_write::Ingress {
-            writes: super::config::is_economic_genesis_protocol(pins.2).then_some(uca_write_tx),
+            writes: uca_write::supports_command(pins.2, false).then_some(uca_write_tx),
             resources: resources.clone(),
             pairing: Arc::default(),
         });
