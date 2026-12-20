@@ -18,6 +18,56 @@ impl AoemExecFacade {
         spend: &Zeroizing<[u8; 32]>,
         view: &Zeroizing<[u8; 32]>,
     ) -> Result<ClassicDestination> {
+        self.project_classic(spend, view, None)
+    }
+
+    /// Local custody only. Require the caller to authenticate the full body,
+    /// index and typed leaf first. Returns no mask, key offset or spend permission.
+    pub fn check_classic_issuance(
+        &self,
+        spend: &Zeroizing<[u8; 32]>,
+        view: &Zeroizing<[u8; 32]>,
+        domain: [u8; 32],
+        hash: [u8; 32],
+        index: u64,
+        recipient: &packet::ClassicRecipient<'_>,
+    ) -> Result<()> {
+        let body = packet::decode(recipient.inner)?;
+        ensure!(
+            body.recipient.is_none() && body.recovery_proofs.is_some(),
+            "expected original recovery envelope"
+        );
+        use novovm_protocol::native_economics::{enrollment_amounts, EnrollmentFeeSource};
+        let amount = u64::try_from(
+            enrollment_amounts(body.context.prior_count, EnrollmentFeeSource::Reward)?
+                .recipient_atoms,
+        )?;
+        let e = recipient.evidence;
+        let public = [
+            domain.as_slice(),
+            &hash,
+            &index.to_be_bytes(),
+            &e[..32],
+            &e[192..224],
+            &e[256..288],
+            &e[320..329],
+            &amount.to_be_bytes(),
+        ]
+        .concat();
+        let actual = self.project_classic(spend, view, Some(&public))?;
+        ensure!(
+            actual.public_spend_key == e[128..160] && actual.public_view_key == e[64..96],
+            "reopened keys differ from the approved destination"
+        );
+        Ok(())
+    }
+
+    fn project_classic(
+        &self,
+        spend: &Zeroizing<[u8; 32]>,
+        view: &Zeroizing<[u8; 32]>,
+        issuance: Option<&[u8]>,
+    ) -> Result<ClassicDestination> {
         let caps = self.capabilities_json()?;
         ensure!(
             caps["compute_crypto_classic_wallet_destination_v1"] == true
@@ -29,23 +79,31 @@ impl AoemExecFacade {
         // with placeholders so no reallocations or Debug-able ops contain keys.
         let session = self.create_session()?;
         let mut wire = OpsWireV1Builder::new();
+        let (request, response) = if issuance.is_some() {
+            (b"AOWD0002", b"AOWP0002")
+        } else {
+            (b"AOWD0001", b"AOWP0001")
+        };
+        let public = issuance.unwrap_or_default();
+        let blank = vec![0; 80 + public.len()];
         wire.push(OpsWireOp {
             opcode: 116,
             flags: 0,
             reserved: 0,
             key: b"compute.crypto.classic_wallet_build_transfer_v1",
-            value: &[0; 80],
+            value: &blank,
             delta: 0,
             expect_version: None,
             plan_id: 0,
         })?;
         let mut bytes = Zeroizing::new(wire.finish().bytes);
-        let start = bytes.len() - 80;
+        let start = bytes.len() - blank.len();
         let payload = &mut bytes[start..];
-        payload[..8].copy_from_slice(b"AOWD0001");
+        payload[..8].copy_from_slice(request);
         payload[8..16].copy_from_slice(&1u64.to_le_bytes());
         payload[16..48].copy_from_slice(spend.as_slice());
-        payload[48..].copy_from_slice(view.as_slice());
+        payload[48..80].copy_from_slice(view.as_slice());
+        payload[80..].copy_from_slice(public);
         let result = session.execute_ops_wire_v1(&bytes)?;
         drop(bytes);
         ensure!(
@@ -59,7 +117,7 @@ impl AoemExecFacade {
             .handle
             .compute_result_take_v1("classic-destination", 1, 72)?;
         ensure!(
-            out.len() == 72 && &out[..8] == b"AOWP0001",
+            out.len() == 72 && &out[..8] == response,
             "invalid destination frame"
         );
         let public_spend_key = out[8..40].try_into()?;

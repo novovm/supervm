@@ -107,6 +107,7 @@ impl Check {
 
 use novovm_protocol::native_query::AccountId;
 struct Restored {
+    owner: AoemExecFacade,
     check: Check,
     account: AccountId,
     controller: [u8; 32],
@@ -234,6 +235,7 @@ fn reopen_wallet() -> Result<Restored> {
         );
     }
     Ok(Restored {
+        owner,
         check,
         account,
         controller,
@@ -319,6 +321,7 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
         std::path::PathBuf::from(std::env::var_os("NOVOVM_H2_DETACHED_STORES").context("stores")?);
     files::check_path(&path)?;
     let Restored {
+        owner: custody,
         check,
         account,
         controller,
@@ -397,6 +400,22 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
                 read_first_reward(&db, root, chain, genesis, &account, recipient.inner).is_err(),
                 "stripped Classic receipt"
             );
+            if index == 0 {
+                let dir = std::path::PathBuf::from(std::env::var_os(DIR).context("wallet")?);
+                let spend = reopen_classic_key(&dir, "classic-spend.sealed")?;
+                let viewing = reopen_classic_key(&dir, "classic-view.sealed")?;
+                let domain =
+                    crate::native_pipeline::business::nov_privacy::spend_domain(chain, genesis);
+                custody.check_classic_issuance(
+                    &spend,
+                    &viewing,
+                    domain,
+                    Sha256::digest(raw).into(),
+                    0,
+                    recipient,
+                )?;
+                println!("H2 protected Classic opening matched certified one-time key, amount, commitment and view tag");
+            }
             crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::recipient_value(&check.digest,recipient)
         } else {
             ensure!(
