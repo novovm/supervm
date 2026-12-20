@@ -39,7 +39,7 @@ impl StateNodeReader for Nodes {
 
 #[test]
 #[ignore = "requires AOEM ML-DSA; uses an isolated state at the reward cutoff"]
-fn funded_sponsor_and_scanned_voucher_debit_once_after_reward_cutoff() -> Result<()> {
+fn funded_direct_sponsor_and_voucher_cannot_reopen_retired_enrollment_after_cutoff() -> Result<()> {
     let path = std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY").context("AOEM runtime path")?;
     let runtime = AoemExecFacade::open(Path::new(&path), AoemExecOpenOptions::default())?;
     let signer = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
@@ -106,7 +106,7 @@ fn funded_sponsor_and_scanned_voucher_debit_once_after_reward_cutoff() -> Result
         });
     }
     let initial = stage_state_update(&Nodes::default(), empty_root(), &state)?;
-    let mut nodes = Nodes(initial.nodes().clone());
+    let nodes = Nodes(initial.nodes().clone());
     let policy = test_fee_policy();
     let context = BatchContext {
         chain_id: CHAIN,
@@ -181,34 +181,52 @@ fn funded_sponsor_and_scanned_voucher_debit_once_after_reward_cutoff() -> Result
         rows.finish(capture.finish()?).execute()
     };
 
-    let error = execute(vec![voucher.clone(), replay])
-        .err()
-        .context("voucher was reused in one block")?;
-    assert!(
-        error.to_string().contains("nonce"),
-        "unexpected error {error:#}"
-    );
-    let accepted = execute(vec![voucher, sponsored])?;
-    assert_eq!(accepted.receipts.len(), 2);
-    let update = accepted.effects.update();
-    nodes.0.extend(update.nodes().clone());
-    let root = update.root();
-    for (id, expected) in [
-        (coupon_account, 0),
-        (payer_account, UCA_FEE_ATOMS),
-        (TREASURY, accrued + 2 * UCA_FEE_ATOMS),
-    ] {
-        let value = read_state_value(&nodes, root, &balance_key(&account(id)?))?
-            .context("missing resulting balance")?;
-        assert_eq!(value, expected.to_le_bytes());
+    // Verify the credentials separately so a malformed signature cannot
+    // masquerade as the retired direct-ledger rejection.
+    for raw in [&voucher, &replay, &sponsored] {
+        let signed = SignedEconomicEnrollmentV1::decode(raw)?;
+        let first = runtime.verify_paid_first_enrollment(&signed, CHAIN, GENESIS, HEIGHT)?;
+        verify_archived_signatures(&runtime, &signed, &first)?;
     }
-    let value = read_state_value(&nodes, root, NativeEconomicStateV1::STATE_KEY)?
+    for batch in [
+        vec![voucher.clone()],
+        vec![sponsored.clone()],
+        vec![voucher.clone(), replay],
+        vec![voucher, sponsored],
+    ] {
+        let error = execute(batch)
+            .err()
+            .context("retired funded enrollment accepted")?;
+        assert_eq!(
+            error.to_string(),
+            "direct NOV enrollment retired; require private allocation evidence"
+        );
+    }
+    // There is no successor root or receipt to apply. Check all original
+    // balances, nonce slots and the complete supply record at the parent.
+    for (id, expected) in [
+        (coupon_account, UCA_FEE_ATOMS),
+        (payer_account, 2 * UCA_FEE_ATOMS),
+        (TREASURY, accrued),
+    ] {
+        let value = read_state_value(&nodes, initial.root(), &balance_key(&account(id)?))?
+            .context("missing original balance")?;
+        assert_eq!(value, expected.to_le_bytes());
+        if id != TREASURY {
+            let key = nonce_key(&novovm_protocol::uca_spend::asset_spend_nonce_identity(
+                CHAIN,
+                &GENESIS,
+                id.as_bytes(),
+            ));
+            assert_eq!(
+                read_state_value(&nodes, initial.root(), &key)?.context("missing nonce")?,
+                0u64.to_le_bytes()
+            );
+        }
+    }
+    let value = read_state_value(&nodes, initial.root(), NativeEconomicStateV1::STATE_KEY)?
         .context("missing economic ledger")?;
-    let result: NativeEconomicStateV1 = postcard::from_bytes(&value)?;
-    assert_eq!(result.issued_atoms, ledger.issued_atoms);
-    assert_eq!(result.nonfounder_count, 10_002);
-    assert_eq!(result.identity_fees_atoms, accrued + 2 * UCA_FEE_ATOMS);
-    println!("Native cutoff execution rejected a reused voucher and credited both paid fees to treasury without minting");
+    assert_eq!(value, postcard::to_allocvec(&ledger)?);
     Ok(())
 }
 
