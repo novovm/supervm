@@ -110,6 +110,9 @@ pub async fn select_native_locator_domain_v1(
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeLocatorSeedV1 {
+    /// Release-pinned UCA and UDP probe destination, never a published locator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observer_probe: Option<(String, SocketAddr)>,
     pub transport_key: Vec<u8>,
     pub contact: IrohAddressV1,
 }
@@ -139,6 +142,7 @@ pub(crate) struct ListenerObservers {
 }
 
 struct ObserverLease {
+    probe_only: bool,
     position: Option<ProofPositionV2>,
     address: SocketAddr,
     sequence: u64,
@@ -156,6 +160,13 @@ impl ListenerObservers {
     }
 
     pub(crate) fn peers(&self) -> Vec<crate::novorudp::endpoint::NativePeer> {
+        self.sources(false)
+    }
+
+    pub(crate) fn sources(
+        &self,
+        include_probes: bool,
+    ) -> Vec<crate::novorudp::endpoint::NativePeer> {
         let (Ok(now), Ok(entries)) = (now_ms(), self.entries.lock()) else {
             return vec![];
         };
@@ -164,6 +175,12 @@ impl ListenerObservers {
         let mut owners = std::collections::BTreeSet::new();
         entries
             .iter()
+            .filter(|(_, e)| !e.probe_only)
+            .chain(
+                entries
+                    .iter()
+                    .filter(|(_, e)| include_probes && e.probe_only),
+            )
             .filter(|(_, e)| {
                 e.expires > now
                     && e.deadline > instant
@@ -177,6 +194,47 @@ impl ListenerObservers {
                 address: e.address,
             })
             .collect()
+    }
+
+    // Called only after an authenticated seed has returned its own verified
+    // carrier-only locator. The hint cannot be used for traffic or referrals.
+    async fn probe_seed(&self, seed: &NativeLocatorSeedV1, expires: u64) -> Result<()> {
+        let (Some((number, address)), Some(check)) = (&seed.observer_probe, &self.authority) else {
+            return Ok(());
+        };
+        ensure!(
+            address.is_ipv4() == self.local.is_ipv4()
+                && address.ip() != self.local.ip()
+                && crate::endpoint_observation::is_public_observed_endpoint_v2(*address),
+            "invalid observation probe"
+        );
+        let id =
+            ProofPositionV2::identity(novovm_protocol::uca_number::parse_identity_number(number)?);
+        check(id, seed.transport_key.clone()).await?;
+        let now = now_ms()?;
+        let lifetime = expires.saturating_sub(now).min(30_000);
+        ensure!(lifetime > 0, "expired bootstrap hint");
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("observer lock"))?;
+        if entries.get(&seed.transport_key).is_some_and(|entry| {
+            !entry.probe_only && entry.expires > now && entry.deadline > Instant::now()
+        }) {
+            return Ok(());
+        }
+        entries.insert(
+            seed.transport_key.clone(),
+            ObserverLease {
+                probe_only: true,
+                position: Some(id),
+                address: *address,
+                sequence: 0,
+                expires: now + lifetime,
+                deadline: Instant::now() + Duration::from_millis(lifetime),
+            },
+        );
+        Ok(())
     }
 
     fn accept(&self, record: PeerSignedRelayRecordV1, expires: u64) -> Result<&'static str> {
@@ -258,7 +316,7 @@ impl ListenerObservers {
         let key = record.relay_public_key.clone();
         if let Some(old) = entries
             .get(&key)
-            .filter(|e| e.expires > now && e.deadline > Instant::now())
+            .filter(|e| !e.probe_only && e.expires > now && e.deadline > Instant::now())
         {
             if old.position == position && old.sequence >= record.sequence {
                 return Ok("unchanged");
@@ -273,6 +331,7 @@ impl ListenerObservers {
         if let Some(position) = position {
             if entries.iter().any(|(other, e)| {
                 other != &key
+                    && !e.probe_only
                     && Some(e.address.ip()) == address.map(|a| a.ip())
                     && e.expires > now
                     && e.deadline > Instant::now()
@@ -282,14 +341,19 @@ impl ListenerObservers {
             // Concurrent seeds may refer the same UCA through different devices.
             if entries.iter().any(|(other, e)| {
                 other != &key
+                    && !e.probe_only
                     && e.position == Some(position)
                     && e.expires > now
                     && e.deadline > Instant::now()
             }) {
                 return Ok("same-owner");
             }
-            if !entries.contains_key(&key)
-                && entries.values().filter(|e| e.position.is_some()).count() >= 2
+            if !entries.get(&key).is_some_and(|entry| !entry.probe_only)
+                && entries
+                    .values()
+                    .filter(|e| !e.probe_only && e.position.is_some())
+                    .count()
+                    >= 2
             {
                 return Ok("full");
             }
@@ -309,6 +373,7 @@ impl ListenerObservers {
         entries.insert(
             key,
             ObserverLease {
+                probe_only: false,
                 position,
                 address,
                 sequence: record.sequence,
@@ -526,7 +591,14 @@ impl NativeLocatorDiscoveryV1 {
                     locator.sequence == wire.revision,
                     "observer revision differs"
                 );
-                pool.accept(locator, requested.saturating_add(wire.remaining_ttl_ms))
+                let expiry = locator
+                    .expires_at_ms
+                    .min(requested.saturating_add(wire.remaining_ttl_ms));
+                let result = pool.accept(locator, expiry)?;
+                if result == "no-native" {
+                    pool.probe_seed(seed, expiry).await?;
+                }
+                Ok(result)
             };
             let result = tokio::time::timeout_at(deadline, read).await;
             let (outcome, cause) = match &result {
@@ -1088,6 +1160,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listener_observers_hints_are_not_leases_or_independent_by_ip_alone() -> Result<()> {
+        let mut pool = ListenerObservers::new("0.0.0.0:0".parse()?);
+        let seed = |n: u8, uca: &str, address| NativeLocatorSeedV1 {
+            transport_key: TransportIdentity::from_bytes(&[n; 32])
+                .public_key()
+                .to_vec(),
+            contact: IrohAddressV1 {
+                endpoint_key: [n; 32],
+                direct: Vec::new(),
+                relays: Vec::new(),
+            },
+            observer_probe: Some((uca.to_owned(), address)),
+        };
+        let first = seed(31, "101230", "8.8.8.8:31055".parse()?);
+        let second = seed(32, "101230", "1.1.1.1:31055".parse()?);
+        let expires = now_ms()? + 10_000;
+        pool.probe_seed(&first, expires).await?;
+        assert!(pool.sources(true).is_empty());
+        pool.authority = Some(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+        pool.probe_seed(&first, expires).await?;
+        pool.probe_seed(&second, expires).await?;
+        assert_eq!(pool.sources(true).len(), 1);
+        let other = seed(33, "101231", "9.9.9.9:31055".parse()?);
+        pool.probe_seed(&other, expires).await?;
+        assert_eq!(pool.sources(true).len(), 2);
+        assert!(pool.peers().is_empty());
+        pool.authority = Some(Arc::new(|_, _| {
+            Box::pin(async { anyhow::bail!("revoked") })
+        }));
+        pool.refresh_grants().await;
+        assert!(pool.sources(true).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn listener_observers_bootstrap_lease_roundtrip() -> Result<()> {
         use crate::opaque_rendezvous::RendezvousStoreV1;
         let mut pool = ListenerObservers::new("0.0.0.0:55497".parse()?);
@@ -1325,6 +1432,7 @@ mod tests {
                         .send(scope.address()?)
                         .map_err(|_| anyhow::anyhow!("directory ended"))?;
                     let seed = NativeLocatorSeedV1 {
+                        observer_probe: None,
                         transport_key: server_key,
                         contact: server_rx.await?,
                     };
@@ -1418,6 +1526,7 @@ mod tests {
             https_nameservers: Vec::new(),
             relays: vec!["https://relay.example.com/".into()],
             seeds: vec![NativeLocatorSeedV1 {
+                observer_probe: None,
                 transport_key: vec![1; MLDSA65_PUBLIC_KEY_BYTES],
                 contact: IrohAddressV1 {
                     endpoint_key: ed25519_dalek::SigningKey::from_bytes(&[3; 32])

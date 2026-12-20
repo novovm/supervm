@@ -88,7 +88,7 @@ struct ObserverConfig {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Witness {
-    address: SocketAddr,
+    address: Option<SocketAddr>,
     uca: String,
     public_key_hex: String,
 }
@@ -100,19 +100,20 @@ fn position(number: &str) -> Result<ProofPositionV2> {
 }
 
 impl ObserverConfig {
-    fn peers(&self, owner: &[u8]) -> Result<Vec<NativePeer>> {
+    fn peers(&self, owner: &[u8]) -> Result<Vec<(Option<SocketAddr>, Vec<u8>)>> {
         ensure!(
             !self.bind.ip().is_multicast() && !self.bind.ip().is_loopback(),
             "invalid observer bind"
         );
         let mut positions = vec![position(&self.uca)?];
-        let mut peers: Vec<NativePeer> = Vec::new();
+        let mut peers: Vec<(Option<SocketAddr>, Vec<u8>)> = Vec::new();
         for w in &self.witnesses {
             let id = position(&w.uca)?;
             ensure!(
                 !positions.contains(&id)
-                    && w.address.is_ipv4() == self.bind.is_ipv4()
-                    && is_public_observed_endpoint_v2(w.address),
+                    && w.address
+                        .is_none_or(|addr| addr.is_ipv4() == self.bind.is_ipv4()
+                            && is_public_observed_endpoint_v2(addr)),
                 "distinct public witnesses required"
             );
             positions.push(id);
@@ -129,13 +130,10 @@ impl ObserverConfig {
                 key != owner
                     && peers
                         .iter()
-                        .all(|p| p.key != key && p.address.ip() != w.address.ip()),
+                        .all(|p| p.1 != key && p.0.map(|a| a.ip()) != w.address.map(|a| a.ip())),
                 "duplicate observer key or network"
             );
-            peers.push(NativePeer {
-                key,
-                address: w.address,
-            });
+            peers.push((w.address, key));
         }
         Ok(peers)
     }
@@ -143,11 +141,11 @@ impl ObserverConfig {
     async fn verify(
         &self,
         owner: &[u8],
-        peers: &[NativePeer],
+        peers: &[(Option<SocketAddr>, Vec<u8>)],
         check: &UcaLocatorAuthorityV2,
     ) -> Result<()> {
         for (w, peer) in self.witnesses.iter().zip(peers) {
-            check(position(&w.uca)?, peer.key.clone()).await?;
+            check(position(&w.uca)?, peer.1.clone()).await?;
         }
         check(position(&self.uca)?, owner.to_vec()).await
     }
@@ -185,7 +183,15 @@ async fn run_observer(
         let mut endpoint = NativeEndpoint::bind(
             std::net::UdpSocket::bind(config.bind)?,
             identity.clone(),
-            config.peers(identity.public_key())?,
+            peers
+                .iter()
+                .filter_map(|(addr, key)| {
+                    addr.map(|address| NativePeer {
+                        address,
+                        key: key.clone(),
+                    })
+                })
+                .collect(),
             budget.clone(),
             wall_ms()?,
             Instant::now(),
@@ -201,6 +207,9 @@ async fn run_observer(
         endpoint.enable_client_reconnect_v1()?;
         endpoint.set_wire_budget_v1(NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE, Instant::now())?;
         let observations = endpoint.observe_configured_udp_v1()?;
+        if let Some((_, key)) = peers.iter().find(|(addr, _)| addr.is_none()) {
+            endpoint.enable_reverse_witness_v1(key)?;
+        }
         ensure!(
             observations.responder_available_v1(),
             "observer admission unavailable"
@@ -659,7 +668,7 @@ mod tests {
     #[test]
     fn observer_requires_two_distinct_granted_witnesses() -> Result<()> {
         let w = |address, uca: &str, key: &str| Witness {
-            address,
+            address: Some(address),
             uca: uca.to_owned(),
             public_key_hex: key.repeat(MLDSA65_PUBLIC_KEY_BYTES),
         };
@@ -704,10 +713,12 @@ mod tests {
             .build()?
             .block_on(config.verify(&owner, &peers, &*deny))
             .is_err());
-        assert!(config.peers(&peers[0].key).is_err());
-        config.witnesses[1].address = "8.8.8.8:51001".parse()?;
+        assert!(config.peers(&peers[0].1).is_err());
+        config.witnesses[1].address = None;
+        assert!(config.peers(&owner).is_ok());
+        config.witnesses[1].address = Some("8.8.8.8:51001".parse()?);
         assert!(config.peers(&owner).is_err());
-        config.witnesses[1].address = "1.1.1.1:51001".parse()?;
+        config.witnesses[1].address = Some("1.1.1.1:51001".parse()?);
         config.witnesses[1].uca = config.uca.clone();
         assert!(config.peers(&owner).is_err());
         assert!(

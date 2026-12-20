@@ -773,7 +773,7 @@ impl NativeMailboxListenerV7 {
         if self.observation.is_none() {
             let pool = crate::discovery_control::ListenerObservers::new(self.bound_address);
             self.observers = Some(pool.clone());
-            self = self.with_listener_observation(Arc::new(move || pool.peers()))?;
+            self = self.with_listener_observation(Arc::new(move || pool.sources(true)))?;
         }
         self.discovery = Some((config, None));
         Ok(self)

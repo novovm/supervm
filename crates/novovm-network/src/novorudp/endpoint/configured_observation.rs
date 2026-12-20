@@ -114,6 +114,9 @@ struct Sample {
 }
 
 pub(super) struct ProbeState {
+    #[cfg(test)]
+    verified_replies: BTreeMap<SocketAddr, SocketAddr>,
+    reverse: Option<String>,
     shared: ConfiguredUdpObservationsV1,
     generation: u64,
     attempts: BTreeMap<usize, Attempt>,
@@ -140,6 +143,9 @@ impl NativeEndpoint {
             ..Default::default()
         };
         self.configured_observation = Some(ProbeState {
+            #[cfg(test)]
+            verified_replies: BTreeMap::new(),
+            reverse: None,
             shared: shared.clone(),
             generation: 0,
             attempts: BTreeMap::new(),
@@ -147,6 +153,30 @@ impl NativeEndpoint {
             next: None,
         });
         Ok(shared)
+    }
+
+    /// The caller has verified this device against the same finalized UCA state
+    /// as the configured peers. Its address must come from a live UDP handshake.
+    pub fn enable_reverse_witness_v1(&mut self, key: &[u8]) -> Result<()> {
+        ensure!(
+            !self.traffic_started
+                && self.open.is_some()
+                && self.configured.is_some()
+                && key.len() == crate::product_overlay::MLDSA65_PUBLIC_KEY_BYTES
+                && key != self.local_key
+                && !self
+                    .peers
+                    .values()
+                    .any(|p| p.configured_key.as_deref() == Some(key)),
+            "invalid reverse witness"
+        );
+        let state = self
+            .configured_observation
+            .as_mut()
+            .context("observation inactive")?;
+        ensure!(state.reverse.is_none(), "reverse witness already bound");
+        state.reverse = Some(peer_id_from_mldsa65_public_key_v1(key).to_string());
+        Ok(())
     }
 
     pub(super) fn configured_udp_peer(&self, index: usize) -> bool {
@@ -190,14 +220,22 @@ impl ProbeState {
                     .map(|w| observer_refresh::Refresh::configured(w.clone(), local, now));
             }
         }
+        let reverse = self.reverse.as_deref();
+        let eligible = |peer: usize| {
+            endpoint.configured_udp_peer(peer)
+                || (reverse.is_some()
+                    && endpoint.peer_id(peer).ok() == reverse
+                    && endpoint.session_id(peer).is_some()
+                    && matches!(endpoint.peer_route(peer), Ok(NativeRoute::Udp(_))))
+        };
         self.attempts.retain(|&peer, attempt| {
             now < attempt.deadline
-                && endpoint.configured_udp_peer(peer)
+                && eligible(peer)
                 && endpoint.session_id(peer) == Some(attempt.session)
         });
         self.samples.retain(|&(peer, _), sample| {
             now < sample.expires
-                && endpoint.configured_udp_peer(peer)
+                && eligible(peer)
                 && endpoint.session_id(peer) == Some(sample.session)
         });
         let local = endpoint.local_addr().ok();
@@ -214,6 +252,8 @@ impl ProbeState {
             if let (Some(local), Ok(NativeRoute::Udp(observer))) =
                 (local, endpoint.peer_route(peer))
             {
+                #[cfg(test)]
+                self.verified_replies.insert(observer, address);
                 if address.is_ipv4() == local.is_ipv4() && admissible_observed_address(address) {
                     self.samples.insert(
                         (peer, address),
@@ -259,6 +299,34 @@ impl ProbeState {
                     })
                 })
                 .collect();
+        }
+        // The original listener releases temporary sessions after its answer.
+        // Challenge the authenticated caller first, on that exact session. Never
+        // interpret the inbound request, a carrier or a socket as evidence.
+        if let Some(id) = reverse {
+            if let Some(peer) = frames.iter().find_map(|frame| {
+                (frame.peer_id() == id
+                    && !self.attempts.contains_key(&frame.peer())
+                    && crate::endpoint_observation::observation_reply_v2(endpoint, frame).is_some())
+                .then_some(frame.peer())
+            }) {
+                if let Some(session) = endpoint.session_id(peer) {
+                    let challenge = EndpointObservationProbeV2::default();
+                    if endpoint
+                        .try_send(peer, &challenge.request(session))
+                        .unwrap_or(false)
+                    {
+                        self.attempts.insert(
+                            peer,
+                            Attempt {
+                                challenge,
+                                session,
+                                deadline: now + ATTEMPT,
+                            },
+                        );
+                    }
+                }
+            }
         }
         if self.next.is_some_and(|next| now < next) {
             return;
@@ -456,6 +524,101 @@ mod tests {
         assert!(shared.failed_observer_v1().is_none());
         assert_eq!(endpoint.local_addr()?, local);
         Ok(())
+    }
+
+    #[test]
+    fn reverse_witness_from_empty_pool_uses_original_socket() -> Result<()> {
+        let start = Instant::now();
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        let budget = NativeHandshakeBudget {
+            lifetime: Duration::from_secs(4),
+            retry: Duration::from_millis(40),
+        };
+        let b = UdpSocket::bind("127.0.0.1:0")?;
+        let g = UdpSocket::bind("127.0.0.2:0")?;
+        let y = UdpSocket::bind("127.0.0.3:0")?;
+        let addresses = [b.local_addr()?, g.local_addr()?];
+        let local = y.local_addr()?;
+        let peer = |i: usize| NativePeer {
+            address: addresses[i],
+            key: key(10 + i as u8).public_key().to_vec(),
+        };
+        let mut directories = Vec::new();
+        for (i, socket) in [b, g].into_iter().enumerate() {
+            let identity = key(10 + i as u8);
+            let mut ep = NativeEndpoint::bind(
+                socket,
+                identity.clone(),
+                vec![peer(1 - i)],
+                budget.clone(),
+                wall,
+                start,
+            )?;
+            ep.enable_configured_reconnect_v1()?;
+            ep.enable_configured_route_learning_v1()?;
+            ep.allow_clients(
+                identity,
+                4,
+                vec![crate::endpoint_observation::ENDPOINT_OBSERVATION_STREAM],
+                budget.clone(),
+            )?;
+            ep.enable_client_reconnect_v1()?;
+            let obs = ep.observe_configured_udp_v1()?;
+            assert!(ep.enable_reverse_witness_v1(&peer(1 - i).key).is_err());
+            ep.enable_reverse_witness_v1(key(12).public_key())?;
+            assert!(obs.current(wall).is_empty());
+            directories.push((ep, obs));
+        }
+        let mut listener = NativeEndpoint::listen_clients(y, key(12), 4, vec![7], budget)?;
+        listener.enable_endpoint_observer_v2()?;
+        let source = vec![peer(0), peer(1)];
+        let available = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready = available.clone();
+        let mapping = listener.observe_listener_mapping(
+            Arc::new(move || {
+                if ready.load(Ordering::Acquire) {
+                    source.clone()
+                } else {
+                    vec![]
+                }
+            }),
+            start,
+        )?;
+        listener.poll(wall, start, 16)?;
+        assert!(listener.observation_peer.is_none());
+        available.store(true, Ordering::Release);
+        while start.elapsed() < Duration::from_secs(6) {
+            let now = Instant::now();
+            let time = wall + start.elapsed().as_millis() as u64;
+            for (ep, _) in &mut directories {
+                ep.poll(time, now, 16)?;
+            }
+            listener.poll(time, now, 16)?;
+            // Loopback may complete authenticated probes but must never yield a lease.
+            if directories.iter().enumerate().all(|(i, (ep, obs))| {
+                assert!(obs.current(time).is_empty());
+                let replies = &ep.configured_observation.as_ref().unwrap().verified_replies;
+                replies.get(&local) == Some(&addresses[i])
+                    && replies.get(&addresses[1 - i]) == Some(&addresses[i])
+            }) && listener.observation_peer.is_none()
+            {
+                assert_eq!(listener.local_addr()?, local);
+                assert!(listener.observation_peer.is_none());
+                assert!(
+                    mapping.current(time, now).is_none(),
+                    "loopback must not be published"
+                );
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        anyhow::bail!(
+            "missing reciprocal UDP samples: {:?}",
+            directories
+                .iter()
+                .map(|(ep, _)| &ep.configured_observation.as_ref().unwrap().verified_replies)
+                .collect::<Vec<_>>()
+        )
     }
 
     #[test]

@@ -89,6 +89,7 @@ struct Attempt {
     deadline: Instant,
     probe: EndpointObservationProbeV2,
     sent: Option<[u8; 16]>,
+    answered_reverse: bool,
 }
 
 impl NativeEndpoint {
@@ -135,6 +136,7 @@ impl NativeEndpoint {
                 deadline: now + ATTEMPT,
                 probe: EndpointObservationProbeV2::default(),
                 sent: None,
+                answered_reverse: false,
             });
         }
         ensure!(
@@ -186,6 +188,7 @@ impl NativeEndpoint {
             deadline: now + ATTEMPT,
             probe: EndpointObservationProbeV2::default(),
             sent: None,
+            answered_reverse: false,
         })
     }
 
@@ -330,6 +333,29 @@ impl Refresh {
         {
             self.notify(Some(index));
             return;
+        }
+        // Only answer one reciprocal challenge from the selected authenticated
+        // UDP peer, before removing this temporary handle. A borrowed configured
+        // session already has its own responder below the refresh path.
+        if !frames.is_empty()
+            && endpoint.endpoint_observer
+            && endpoint.observation_peer == Some(attempt.peer)
+            && now < attempt.deadline
+            && !attempt.answered_reverse
+            && attempt.sent.is_some()
+            && eligible_sources(&self.source, self.local, wall_ms).is_some_and(|(peers, leases)| {
+                leases == round.leases
+                    && peers[index].key == expected.key
+                    && peers[index].address == expected.address
+            })
+        {
+            if let Some((_, reply)) = frames
+                .iter()
+                .filter(|f| f.peer() == attempt.peer)
+                .find_map(|f| crate::endpoint_observation::observation_reply_v2(endpoint, f))
+            {
+                attempt.answered_reverse = endpoint.try_send(attempt.peer, &reply).unwrap_or(false);
+            }
         }
         let mut observed = None;
         frames.retain(|frame| {
