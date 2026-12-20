@@ -90,6 +90,9 @@ pub struct ClientConfigV1 {
     pub discovery: Option<NativeLocatorDiscoveryV1>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub carrier_fallback: bool,
+    /// Restrict only the fallback carrier, never the primary authenticated NovoRUDP path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub carrier_relay_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_address: Option<SocketAddr>,
     pub bind_address: SocketAddr,
@@ -105,6 +108,18 @@ pub struct ClientUcaV1 {
     pub uca_number: Option<String>,
 }
 impl ClientConfigV1 {
+    fn fallback_config(
+        &self,
+        discovery: &NativeLocatorDiscoveryV1,
+    ) -> Result<novovm_network::iroh_transport::IrohConfigV1> {
+        let config = discovery.carrier_config()?;
+        if self.carrier_relay_only {
+            config.with_relay_only()
+        } else {
+            Ok(config)
+        }
+    }
+
     /// Public enrollment details for the exact transport key used at ASAS login.
     pub fn public_asas_device(&self) -> Result<Value> {
         self.validate()?;
@@ -134,7 +149,8 @@ impl ClientConfigV1 {
             .clone()
             .context("directory profile required")?;
         let identity = self.identity()?;
-        let endpoint = IrohEndpointOwnerV1::bind(discovery.carrier_config()?, || Ok(())).await?;
+        let endpoint =
+            IrohEndpointOwnerV1::bind(self.fallback_config(&discovery)?, || Ok(())).await?;
         let candidate =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
         let output = candidate.clone();
@@ -223,6 +239,16 @@ impl ClientConfigV1 {
     }
     pub fn validate(&self) -> Result<()> {
         self.validate_material()?;
+        if self.carrier_relay_only {
+            ensure!(
+                self.carrier_fallback
+                    && self
+                        .discovery
+                        .as_ref()
+                        .is_some_and(|d| d.seeds.iter().all(|s| !s.contact.relays.is_empty())),
+                "relay-only carrier requires approved bootstrap relays"
+            );
+        }
         if let Some(uca) = &self.uca {
             uca.uca_number.as_deref().context("numeric UCA required")?;
         }
@@ -747,7 +773,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     });
     let mut ready = None;
     let endpoint = {
-        let bind = IrohEndpointOwnerV1::bind(discovery.carrier_config()?, || Ok(()));
+        let bind = IrohEndpointOwnerV1::bind(config.fallback_config(discovery)?, || Ok(()));
         tokio::pin!(bind);
         tokio::select! {
             biased;
@@ -1844,6 +1870,19 @@ mod tests {
                     "contact":{"endpoint_key":ed25519_dalek::SigningKey::from_bytes(&[3;32]).verifying_key().to_bytes(),"direct":[],"relays":["https://relay.example.com/"]}}]}
         }))?;
         config.validate()?;
+        assert!(!config.carrier_relay_only);
+        let mut restricted = config.clone();
+        restricted.carrier_relay_only = true;
+        restricted.carrier_fallback = false;
+        assert!(restricted.validate().is_err());
+        restricted.carrier_fallback = true;
+        restricted.validate()?;
+        let carrier = restricted.fallback_config(restricted.discovery.as_ref().unwrap())?;
+        assert!(carrier.with_bind_address("127.0.0.1:0".parse()?).is_err());
+        let contact = &mut restricted.discovery.as_mut().unwrap().seeds[0].contact;
+        contact.direct.push("127.0.0.1:12345".parse()?);
+        contact.relays.clear();
+        assert!(restricted.validate().is_err());
         let mut before_assignment = config.clone();
         before_assignment.uca.as_mut().unwrap().uca_number = None;
         before_assignment.validate_material()?;
@@ -2187,6 +2226,7 @@ mod tests {
             server_key: a.public_key().to_vec(),
             discovery: None,
             carrier_fallback: true,
+            carrier_relay_only: false,
             server_address: Some(address),
             bind_address: "127.0.0.1:0".parse()?,
             uca: None,

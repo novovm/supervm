@@ -124,6 +124,7 @@ async fn peer(
         server_key: a.public_key().to_vec(),
         discovery: None,
         carrier_fallback: false,
+        carrier_relay_only: false,
         server_address: Some(address),
         bind_address: "127.0.0.1:0".parse()?,
         uca: None,
