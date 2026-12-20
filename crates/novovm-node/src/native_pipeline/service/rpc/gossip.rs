@@ -386,6 +386,11 @@ impl RpcLifecycle {
         let Some(reserved) = self.node.controller.reserve_transactions(
             &offer.message,
             targets.as_ref().unwrap_or(&requested),
+            if matches!(offer.message.as_ref(), Message::Transactions { .. }) {
+                &offer.hashes
+            } else {
+                &[]
+            },
             #[cfg(feature = "consensus-qualification")]
             Some(&mut fragment),
         )?

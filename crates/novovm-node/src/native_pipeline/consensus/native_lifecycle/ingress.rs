@@ -58,6 +58,13 @@ fn fitting_recipients(
     reserved.iter().any(|reserve| *reserve).then_some(reserved)
 }
 
+fn live_inputs(queue: &VecDeque<Delivery>) -> usize {
+    queue
+        .iter()
+        .filter(|d| !d.retiring && d.prepared.lane() == 2)
+        .count()
+}
+
 impl NativeLifecycle {
     pub fn take_client_query(
         &mut self,
@@ -248,12 +255,35 @@ impl NativeLifecycle {
         })
     }
 
+    /// Only authoritative projected receipts can discharge a gossip obligation.
+    /// A retired send keeps its byte charge and drains under its original TTL.
+    pub(crate) fn retire_finalized_gossip(
+        &mut self,
+        finalized: impl Fn(&Hash) -> bool,
+    ) -> Result<()> {
+        let mut retired = false;
+        for delivery in self.deliveries.iter_mut().flatten() {
+            if delivery.unfinalized_commands.is_empty() {
+                continue;
+            }
+            delivery.unfinalized_commands.retain(|id| !finalized(id));
+            if delivery.unfinalized_commands.is_empty() {
+                delivery.realtime = false;
+                retired = true;
+            }
+        }
+        if retired {
+            self.retire_realtime()?;
+        }
+        Ok(())
+    }
+
     pub fn transactions_available_recipients(&self) -> Vec<bool> {
         self.deliveries
             .iter()
             .enumerate()
             .map(|(peer, queue)| {
-                !self.is_frozen() && queue.iter().filter(|d| d.prepared.lane() == 2).count() < 2
+                !self.is_frozen() && live_inputs(queue) < 2
                 // Reserve delivery capacity for control and exact-body traffic.
                 && queue.len() < self.limits.messages_per_peer.saturating_sub(4)
                 && self.bytes[peer] + self.codec.message_bytes <= self.limits.bytes_per_peer / 2
@@ -293,7 +323,7 @@ impl NativeLifecycle {
                 .iter()
                 .enumerate()
                 .map(|(peer, queue)| {
-                    let input_count = queue.iter().filter(|d| d.prepared.lane() == 2).count();
+                    let input_count = live_inputs(queue);
                     let is_reserved = reserved.is_some_and(|mask| mask[peer]);
                     let handles: Vec<_> = queue
                         .iter()
@@ -339,6 +369,7 @@ impl NativeLifecycle {
         self.reserve_transactions(
             message,
             requested,
+            &[],
             #[cfg(feature = "consensus-qualification")]
             None,
         )
@@ -348,9 +379,16 @@ impl NativeLifecycle {
         &mut self,
         message: &Arc<Message>,
         requested: &[bool],
+        application_commands: &[Hash],
         #[cfg(feature = "consensus-qualification")] fragment: Option<&mut [u8; 32]>,
     ) -> Result<Option<Vec<bool>>> {
         ensure!(!self.is_frozen(), "native lifecycle frozen");
+        ensure!(
+            application_commands.is_empty()
+                || matches!(message.as_ref(), Message::Transactions { raw_transactions, .. }
+                    if raw_transactions.len() == application_commands.len()),
+            "application gossip row count mismatch"
+        );
         ensure!(
             requested.len() == self.peers.len(),
             "native recipient mask mismatch"
@@ -400,6 +438,18 @@ impl NativeLifecycle {
                     self.enqueue(peer, prepared.clone()),
                     "native input reservation lost"
                 );
+                if !application_commands.is_empty() {
+                    let delivery = self.deliveries[peer]
+                        .iter_mut()
+                        .rev()
+                        .find(|d| d.prepared.fragment_id() == prepared.fragment_id())
+                        .expect("reserved input has a delivery owner");
+                    if delivery.unfinalized_commands.is_empty() {
+                        delivery
+                            .unfinalized_commands
+                            .extend_from_slice(application_commands);
+                    }
+                }
             }
         }
         #[cfg(feature = "consensus-qualification")]
@@ -474,6 +524,54 @@ mod tests {
             ensure!(node
                 .try_submit_transactions_to(&third, &only_first)?
                 .is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "isolated real UDP lifecycle and trusted AOEM fixture"]
+    fn finalized_gossip_drains_without_retry_and_preserves_mixed_input() -> Result<()> {
+        with_delivery_peer_lifecycle_for_test(|node, _, _| {
+            // Transport ownership only. No fixture row is submitted to admission.
+            let target = [true, false, false];
+            let enqueue = |node: &mut NativeLifecycle, id: u8| -> Result<()> {
+                let msg = Arc::new(Message::Transactions {
+                    scope: node.next_transactions_scope()?,
+                    raw_transactions: vec![vec![id; 512]; 2],
+                });
+                let reserved = node.reserve_transactions(
+                    &msg,
+                    &target,
+                    &[[id; 32], [id + 1; 32]],
+                    #[cfg(feature = "consensus-qualification")]
+                    None,
+                )?;
+                ensure!(reserved == Some(target.to_vec()));
+                Ok(())
+            };
+            enqueue(node, 1)?;
+            let start = Instant::now();
+            node.poll_io(1000, start)?;
+            ensure!(node.deliveries[0][0].admitted);
+            let charge = node.bytes[0];
+            enqueue(node, 3)?;
+            ensure!(!node.transactions_available_recipients()[0]);
+            node.retire_finalized_gossip(|id| *id == [1; 32] || *id == [3; 32])?;
+            ensure!(!node.transactions_available_recipients()[0]);
+            ensure!(node.deliveries[0].iter().all(|d| d.realtime && !d.retiring));
+            node.retire_finalized_gossip(|id| *id == [2; 32])?;
+            ensure!(node.deliveries[0][0].retiring && node.bytes[0] > charge);
+            ensure!(node.transactions_available_recipients()[0]);
+            enqueue(node, 5)?;
+            node.retire_finalized_gossip(|id| *id == [4; 32])?;
+            ensure!(node.deliveries[0].len() == 2);
+            ensure!(node.deliveries[0][1].unfinalized_commands == [[5; 32], [6; 32]]);
+            // No receiver polling: the expired original must never be re-admitted.
+            node.poll_io(121000, start + Duration::from_secs(120))?;
+            ensure!(node.deliveries[0].len() == 1);
+            let live = &node.deliveries[0][0];
+            ensure!(live.unfinalized_commands == [[5; 32], [6; 32]]);
+            ensure!(live.realtime && !live.retiring && node.bytes[0] == live.prepared.byte_len());
             Ok(())
         })
     }

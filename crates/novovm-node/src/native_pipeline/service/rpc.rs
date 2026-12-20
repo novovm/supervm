@@ -1441,6 +1441,13 @@ impl RpcLifecycle {
             );
         }
         // No admission or gossip interleaves within this projection.
+        let receipts = &self.application_receipts;
+        self.node.controller.retire_finalized_gossip(|id| {
+            matches!(
+                receipts.get(id),
+                Some(ApplicationCommandStatusV1::Finalized { .. })
+            )
+        })?;
         if self.pending.len() != before {
             self.retain_pending_order();
         }

@@ -60,6 +60,8 @@ fn control_reservation(
 }
 struct Delivery {
     prepared: PreparedMessage,
+    // NUAP gossip only. A partial projection never changes the wire object.
+    unfinalized_commands: Vec<Hash>,
     // Only exact, live recovery replies. Weak identity cannot retain the
     // original transaction vectors after the candidate owner retires them.
     reply_source: Option<std::sync::Weak<Message>>,
@@ -902,6 +904,7 @@ impl NativeLifecycle {
             let auxiliary = archive || !prepared.is_durable_control();
             self.deliveries[peer].push_back(Delivery {
                 prepared,
+                unfinalized_commands: Vec::new(),
                 reply_source: None,
                 admitted: false,
                 retiring: false,
