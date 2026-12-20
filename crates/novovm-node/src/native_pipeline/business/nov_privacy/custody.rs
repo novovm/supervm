@@ -1,4 +1,4 @@
-//! Local wallet custody only. Never publish the controller or its signature.
+//! Local wallet custody and independent one-time signature verification. Never publish the controller or its signature.
 //! These signatures do not establish hidden ring ownership or admit a spend.
 use super::{NodeHash, VerifiedFeeSealedOriginBatch};
 use crate::native_pipeline::service::network::InstalledNovRecipientState;
@@ -79,12 +79,17 @@ fn verify_rows(
         "invalid Classic signature count"
     );
     let mut seen = std::collections::BTreeSet::new();
+    let mut transactions = std::collections::BTreeSet::new();
     let messages = subjects
         .zip(signatures)
         .map(|((origin, tx), row)| {
             ensure!(
                 seen.insert(row.public_key),
                 "duplicate one-time key in Classic batch"
+            );
+            ensure!(
+                transactions.insert(tx),
+                "duplicate transaction in Classic signature batch"
             );
             one_time_request(origin, tx, policy, row.public_key, &row.approval_digest)
         })
@@ -288,6 +293,47 @@ mod tests {
         };
         let pair = (r.origin, r.transaction);
         verify_rows(&verifier, [pair].into_iter(), r.policy, &[row()])?;
+        // Distinct valid keys cannot turn one transaction into two spends.
+        let other = rt.generate_keypair()?;
+        let key: &Key = other.public_key.as_slice().try_into()?;
+        for same_tx in [false, true] {
+            let mut next = review();
+            next.one_time = key;
+            if !same_tx {
+                next.origin[0] ^= 1;
+                next.transaction[0] ^= 1;
+            }
+            let next_pair = (next.origin, next.transaction);
+            let (approval, signature) = next.sign(
+                &rt,
+                || Ok(()),
+                sign,
+                |pk, ctx, msg| {
+                    let bytes =
+                        Zeroizing::new(rt.sign(pk, &other.expanded_secret_key, msg, ctx)?);
+                    Ok(Zeroizing::new(bytes.as_slice().try_into()?))
+                },
+            )?;
+            let other_row = || ClassicOneTimeSignature {
+                public_key: key,
+                approval_digest: LocalSpendReview::controller_commitment(&approval),
+                signature: &signature,
+            };
+            verify_rows(&verifier, [next_pair].into_iter(), r.policy, &[other_row()])?;
+            let batch = |rows: &[ClassicOneTimeSignature<'_>]| {
+                verify_rows(&verifier, [pair, next_pair].into_iter(), r.policy, rows)
+            };
+            if same_tx {
+                assert!(batch(&[row(), other_row()])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("duplicate transaction"));
+            } else {
+                batch(&[row(), other_row()])?;
+                assert!(batch(&[other_row(), row()]).is_err());
+                assert!(batch(&[row()]).is_err());
+            }
+        }
         for changed in [([7; 32], r.transaction), (r.origin, [8; 32])] {
             assert!(verify_rows(&verifier, [changed].into_iter(), r.policy, &[row()]).is_err());
         }

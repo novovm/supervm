@@ -185,6 +185,10 @@ impl FeeSealedSpendPlan {
         let requests: Vec<_> = parsed.iter().map(FeeSealedSpend::as_aoem_input).collect();
         let domain = spend_domain(context.chain_id, context.genesis_config_commitment);
         let locations = runtime.inspect_fee_sealed_spend_locations(&requests, domain)?;
+        ensure!(
+            locations.len() == transactions.len(),
+            "sealed NOV inspection count differs"
+        );
         let candidates = transactions
             .into_iter()
             .zip(locations)
@@ -363,10 +367,30 @@ impl CapturedFeeSealedSpends {
         Ok((&self.0.domain, resolved))
     }
 
+    /// Independent post-signature check. Rebuild the transcript from the
+    /// captured parent, never from wallet-provided transaction or origin hashes.
+    /// A valid signature does not certify ownership or permit a state write.
+    pub fn verify_with_replayed_origins(
+        &self,
+        verifier: &mut ClassicFeeSealedVerifier<'_>,
+        policy: &DirectNovFeePolicy,
+        sources: &[&ReplayedConfidentialArchive<'_>],
+        mldsa: &novovm_exec::pq_signature::OwnedMldsaVerifier,
+        signatures: &[super::ClassicOneTimeSignature<'_>],
+    ) -> Result<()> {
+        ensure!(
+            !signatures.is_empty() && signatures.len() == self.0.hints.len(),
+            "invalid Classic signature count"
+        );
+        self.review_with_replayed_origins(verifier, policy, sources)?
+            .verify_one_time_signatures(mldsa, signatures)
+    }
+
+    /// Pre-signing review only. This does not check the second signature.
     /// Check fee and CLSAG proofs for the exact replay-resolved envelopes and
     /// pair each result with its captured parent inputs. The caller supplies
     /// certified source history and the policy authorized for that parent.
-    pub fn verify_with_replayed_origins(
+    pub fn review_with_replayed_origins(
         &self,
         verifier: &mut ClassicFeeSealedVerifier<'_>,
         policy: &DirectNovFeePolicy,
