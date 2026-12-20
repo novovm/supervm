@@ -741,7 +741,10 @@ fn run_native_uca_service_fixture_with_versioned(
     let runtime = AoemExecFacade::open(&library, AoemExecOpenOptions::default())?;
     #[cfg(all(windows, feature = "isolated-classic-reward"))]
     if flow == FixtureFlow::RewardFinality
-        && std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref() == Ok("ring")
+        && matches!(
+            std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref(),
+            Ok("ring" | "resume-h1")
+        )
     {
         return application::resume_classic(&runtime, &library);
     }
@@ -749,7 +752,7 @@ fn run_native_uca_service_fixture_with_versioned(
         flow != FixtureFlow::RewardFinality
             || !matches!(
                 std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref(),
-                Ok("ring")
+                Ok("ring" | "resume-h1")
             ),
         "ring continuation requires isolated Windows custody"
     );

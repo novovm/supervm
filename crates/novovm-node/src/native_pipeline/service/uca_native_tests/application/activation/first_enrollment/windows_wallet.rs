@@ -1008,7 +1008,17 @@ pub(in super::super::super::super) fn resume_classic(
     ) = serde_json::from_slice(&context)?;
     let chain = genesis.chain_id;
     let domain = genesis.genesis_config_commitment;
-    let root: [u8; 32] = serde_json::from_str(&std::env::var("NOVOVM_H2_CERTIFIED_ROOT")?)?;
+    let pending = std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS")? == "resume-h1";
+    ensure!(
+        format!("{:X}", Sha256::digest(fs::read(library)?))
+            == std::env::var("NOVOVM_AOEM_TEST_SHA256")?,
+        "runtime pin"
+    );
+    let root: [u8; 32] = if pending {
+        anchor.state_root
+    } else {
+        serde_json::from_str(&std::env::var("NOVOVM_H2_CERTIFIED_ROOT")?)?
+    };
     ensure!(
         anchor.height == 1
             && genesis.validators.len() == 4
@@ -1030,11 +1040,26 @@ pub(in super::super::super::super) fn resume_classic(
     let dir =
         PathBuf::from(std::env::var_os("NOVOVM_H2_DETACHED_STORES").context("original stores")?);
     files::check_path(&dir)?;
-    let restored = reopen_wallet()?;
-    ensure!(
-        (restored.check.chain, restored.check.genesis) == (chain, domain),
-        "wallet domain mismatch"
-    );
+    let restored = if pending {
+        for file in [
+            "reward.sealed",
+            "expected.sha256.sealed",
+            "recipient.sealed",
+        ] {
+            ensure!(
+                !wallet.join(file).try_exists()?,
+                "existing H2 material; refusing reconstruction"
+            );
+        }
+        None
+    } else {
+        let record = reopen_wallet()?;
+        ensure!(
+            (record.check.chain, record.check.genesis) == (chain, domain),
+            "wallet domain mismatch"
+        );
+        Some(record)
+    };
     let storage = StorageDomain {
         chain_id: chain,
         genesis_config_commitment: domain,
@@ -1055,11 +1080,21 @@ pub(in super::super::super::super) fn resume_classic(
             .3
             .as_ref()
             .context("missing original network path")?;
-        c.novonet_config_file = Some(if i == 2 {
+        ensure!(c.database.exists(), "missing original validator database");
+        if pending && i == 2 {
+            ensure!(
+                !path.with_extension("enrolled.json").try_exists()?,
+                "device already enrolled"
+            );
+        }
+        c.novonet_config_file = Some(if i == 2 && !pending {
             path.with_extension("enrolled.json")
         } else {
             path.clone()
         });
+        let Some(restored) = restored.as_ref() else {
+            continue;
+        };
         let db = DetachedCandidateArchive::open(&c.database, storage)?;
         let body = db.isolated_reward_at(2, root)?;
         let [raw] = body.raw_transactions() else {
@@ -1086,6 +1121,55 @@ pub(in super::super::super::super) fn resume_classic(
     drop(reserved);
     let (mut nodes, mut clients) = reopen(&configs, &client)?;
     let result = (|| -> Result<()> {
+        let Some(restored) = restored else {
+            ensure!(
+                nodes.iter().all(|n| n.node.controller.parent() == anchor)
+                    && nodes[2].node.bootstrap_limited(),
+                "not at original H1"
+            );
+            ensure!(heads(&mut nodes,&mut clients,1,0)?.iter().all(|h| h.state_root==anchor.state_root && h.block_hash==anchor.block_hash),"published H1 mismatch");
+            let state = authority_proof::read_certified_state(
+                &mut nodes,
+                anchor.state_root,
+                Instant::now() + TIMEOUT,
+            )?;
+            let (count, _, _, contribution) = private_economy::verified_supply(pin, |k| {
+                read_state_value(&state, anchor.state_root, k)
+            })?;
+            ensure!(
+                count == 0 && contribution == 0,
+                "nonempty enrollment prefix"
+            );
+            let h0 = archived_parent(&mut nodes)?;
+            let header = header_at(&mut nodes, &mut clients[0], 1)?;
+            let mut snapshot = offline_authorities(
+                &configs[0],
+                nodes[0].node.validators.hash(),
+                h0,
+                1,
+                &header,
+                &state,
+            )?
+            .0;
+            let crypto = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+            return run_paid_enrollment(
+                0,
+                true,
+                &mut first,
+                runtime,
+                &crypto,
+                &mut configs,
+                &client,
+                &mut nodes,
+                &mut clients,
+                &mut snapshot,
+                pin,
+                grant,
+                &view,
+                FixtureFlow::RewardFinality,
+                None,
+            );
+        };
         let required = u64::try_from(RING_SIZE)?;
         let mut parent = anchor;
         let mut origins = std::collections::BTreeMap::new();
@@ -1218,4 +1302,109 @@ pub(in super::super::super::super) fn resume_classic(
     })();
     let closed = shutdown(nodes);
     result.and(closed)
+}
+
+#[cfg(feature = "isolated-classic-reward")]
+use crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::IssueOutput;
+
+// Only for the first pre-publication rejection. Never issue another request,
+// replace a controller or trust the sealed record as evidence of finality.
+#[cfg(feature = "isolated-classic-reward")]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn resume_approved(
+    owner: &AoemExecFacade,
+    crypto: &MldsaRuntime,
+    dir: &Path,
+    state: &Path,
+    node: &ResidentConfig,
+    chain: u64,
+    parent: [u8; 32],
+    pin: [u8; 32],
+) -> Result<(
+    MldsaKeyPair,
+    MldsaKeyPair,
+    MldsaKeyPair,
+    novovm_protocol::native_economics::SignedEconomicEnrollmentV1,
+    NovNoteViewingKeyV1,
+    Vec<u8>,
+    IssueOutput,
+    IssueOutput,
+)> {
+    use novovm_exec::nov_payment_proof::{DestinationApproval, NovRewardSession};
+    use novovm_protocol::native_economics::{reward::packet, SignedEconomicEnrollmentV1};
+    let read = |name: &str| unprotect(&files::read_bounded(&dir.join(name), MAX_PROTECTED_BYTES)?);
+    let inner = read("enrollment.sealed")?;
+    ensure!(
+        format!("{:x}", Sha256::digest(&inner)) == std::env::var("NOVOVM_H2_INNER_SHA256")?,
+        "original CLI packet pin mismatch"
+    );
+    let p = packet::decode(&inner)?;
+    ensure!(
+        p.recipient.is_none()
+            && p.recovery_proofs.is_some()
+            && p.economic_pin == pin
+            && p.context.chain == chain
+            && p.context.parent == parent
+            && p.context.prior_count == 0
+            && p.context.position.height == 2
+            && p.context.position.index == 0,
+        "not the unsubmitted original H2 request"
+    );
+    let signed = SignedEconomicEnrollmentV1::decode(p.request)?;
+    let (first, _) = signed.check_shape()?;
+    let view = load_view(dir)?;
+    novovm_wallet::enrollment_reward::check_recovered_enrollment(&inner, &signed.encode()?, &view)?;
+    let load = |purpose: PurposeV1, expected: &[u8]| -> Result<MldsaKeyPair> {
+        let key = load_mldsa(
+            &dir.join(format!("{purpose:?}.sealed")),
+            purpose,
+            chain,
+            |pk, sk, msg| {
+                ensure!(pk == expected, "unexpected original applicant role");
+                crypto.sign(pk, sk, msg, purpose.pair_context())?;
+                Ok(())
+            },
+        )?;
+        ensure!(key.public_key == expected, "applicant key mismatch");
+        Ok(MldsaKeyPair {
+            public_key: key.public_key,
+            expanded_secret_key: key.expanded_secret_key,
+        })
+    };
+    let root = load(PurposeV1::Identity, &first.root_public_key)?;
+    let device = load(PurposeV1::Transport, &first.device_public_key)?;
+    ensure!(
+        read_enrollment_device(node, chain)?.public_key == device.public_key,
+        "wrong bootstrap device"
+    );
+    let wallet = load(PurposeV1::AssetManagement, &signed.receiving_public_key)?;
+    let approval = DestinationApproval {
+        destination: owner.classic_destination(
+            &reopen_classic_key(dir, "classic-spend.sealed")?,
+            &reopen_classic_key(dir, "classic-view.sealed")?,
+        )?,
+        signature: read("enrollment.destination.sealed")?.to_vec(),
+    };
+    let profile = state.join("profile.json");
+    let verifier = InstalledUcaAuthority::open_with_state_dir(
+        &profile,
+        &format!("{:x}", Sha256::digest(fs::read(&profile)?)),
+        &state.join("producer"),
+    )?;
+    verifier.verify_first_reward_destination(p.request, &inner, &approval)?;
+    let index = verifier.applicant_output_index(&p.context)?;
+    ensure!(index == 0, "first output cursor occupied");
+    let evidence = NovRewardSession::prove_first_recipient(owner, &inner, &approval)?;
+    verifier.verify_first_reward_recipient(p.request, &inner, &approval, &evidence)?;
+    let raw = packet::attach_recipient_at(&inner, &approval.signature, &evidence, index)?;
+    files::create(&dir.join("recipient.sealed"), &protect(&raw)?)?;
+    println!(
+        "H2 retained original approval and verified new outer packet_sha256={:x}",
+        Sha256::digest(&raw)
+    );
+    let [reward, fee] = std::array::from_fn(|i| IssueOutput {
+        output: p.outputs[i],
+        recovery_ciphertext: p.ciphertexts[i].to_vec(),
+    });
+    Ok((root, device, wallet, signed, view, raw, reward, fee))
 }
