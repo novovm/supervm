@@ -569,6 +569,9 @@ fn body_backpressure_and_offline_peer_do_not_consume_control_lane_or_other_peer_
     let reply = message(CONTROL, 22, 200)?;
     let start = Instant::now();
     assert!(a.try_send(1, BODY, &body, start)?);
+    assert_eq!(a.outbound_offer_bytes(1, BODY), 0);
+    assert!(a.outbound_offer_bytes(0, BODY) > 0);
+    assert!(a.outbound_offer_bytes(1, CONTROL) > 0);
     assert!(!a.try_send(1, BODY, &other, start)?);
     assert!(a.try_send(0, BODY, &body, start)?);
     assert!(!a.try_send(0, BODY, &other, start)?);
@@ -625,6 +628,8 @@ fn body_backpressure_and_offline_peer_do_not_consume_control_lane_or_other_peer_
         assert_eq!(item.stream, BODY);
         assert!(Arc::ptr_eq(&item.body, &body));
     }
+    assert!(a.outbound_offer_bytes(1, BODY) > 0);
+    assert!(a.outbound_offer_bytes(0, BODY) > 0);
     assert_eq!(a.outbound_usage(BODY)?, (0, 0));
     assert_eq!(a.outbound_usage(CONTROL)?, (0, 0));
     Ok(())

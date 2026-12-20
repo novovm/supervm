@@ -876,6 +876,29 @@ impl NativeObjectLink {
             .receiver
             .reserved_bytes())
     }
+    /// Local scheduling advice only. Zero leaves demand with the caller.
+    /// This is neither remote custody nor a reservation. try_send rechecks
+    /// both budgets and the session when the original message is ready.
+    pub fn outbound_offer_bytes(&self, peer: usize, stream: u64) -> usize {
+        let Some(lane) = self.lanes.get(&stream) else {
+            return 0;
+        };
+        let Some(usage) = lane.peers.get(&peer) else {
+            return 0;
+        };
+        let limits = &lane.config.send;
+        if !usage.fits(1, limits.peer_messages, limits.peer_bytes)
+            || !lane.usage.fits(1, limits.messages, limits.bytes)
+        {
+            return 0;
+        }
+        let free = (limits.peer_bytes - usage.bytes).min(limits.bytes - lane.usage.bytes);
+        self.jobs
+            .range((peer, stream, [0; 32])..=(peer, stream, [u8::MAX; 32]))
+            .filter_map(|(_, job)| job.recovering_offer_bytes())
+            .fold(free, usize::min)
+    }
+
     pub fn outbound_usage(&self, stream: u64) -> Result<(usize, usize)> {
         let u = self
             .lanes

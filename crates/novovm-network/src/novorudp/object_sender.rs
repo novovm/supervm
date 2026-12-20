@@ -111,6 +111,17 @@ struct InitialFlight {
 }
 
 impl InitialFlight {
+    fn recovering_offer_bytes(&self, first_missing: u64, received: u64) -> Option<usize> {
+        // Only a hole with received data beyond it indicates pressure.
+        // The unsent tail alone is not a loss report.
+        if first_missing >= received {
+            return None;
+        }
+        let frames =
+            usize::try_from(OBJECT_WINDOW.saturating_add(self.extra)).unwrap_or(usize::MAX);
+        Some(frames.saturating_mul(super::fragments::UDP_CHUNK_BYTES))
+    }
+
     fn observe(&mut self, sent: u64, previous: u64, received: u64, first_missing: u64) {
         if received <= previous || received > sent {
             return;
@@ -227,6 +238,25 @@ impl NativeObjectSender {
     pub fn status(&self) -> ObjectSendState {
         self.terminal
     }
+    // Advisory only for the next independent object. Do not split, cancel
+    // or renew an existing send. Ignore reliable carriers and closed gaps.
+    pub(super) fn recovering_offer_bytes(&self) -> Option<usize> {
+        if self.terminal != ObjectSendState::Sending {
+            return None;
+        }
+        let first = self
+            .last_plan
+            .as_ref()?
+            .window
+            .missing_ranges
+            .first()?
+            .start;
+        let received = (self.body.frame_count() as u64).checked_sub(self.last_missing?)?;
+        self.flight
+            .as_ref()?
+            .recovering_offer_bytes(first, received)
+    }
+
     pub(crate) fn session_id(&self) -> [u8; 16] {
         self.session
     }

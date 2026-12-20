@@ -587,6 +587,14 @@ impl NativeChannel {
     pub fn session_id(&self, peer: usize) -> Option<[u8; 16]> {
         self.link.session_id(peer)
     }
+    pub(super) fn input_offer_bytes(&self, peer: usize) -> usize {
+        match &self.link {
+            ChannelLink::Original(link) => link.outbound_offer_bytes(peer, STREAMS[2]),
+            #[cfg(test)]
+            ChannelLink::Objects(link) => link.outbound_offer_bytes(peer, STREAMS[2]),
+        }
+    }
+
     pub(super) fn recovery_progress(
         &self,
         peer: usize,

@@ -280,12 +280,17 @@ impl NativeLifecycle {
         Ok(())
     }
 
+    pub(crate) fn input_offer_bytes(&self, peer: usize) -> usize {
+        self.channel.input_offer_bytes(peer)
+    }
+
     pub fn transactions_available_recipients(&self) -> Vec<bool> {
         self.deliveries
             .iter()
             .enumerate()
             .map(|(peer, queue)| {
                 !self.is_frozen() && !input_waiting_for_link(queue)
+                && self.input_offer_bytes(peer) > 0
                 // Reserve delivery capacity for control and exact-body traffic.
                 && queue.len() < self.limits.messages_per_peer.saturating_sub(4)
                 && self.bytes[peer] + self.codec.message_bytes <= self.limits.bytes_per_peer / 2
@@ -325,7 +330,7 @@ impl NativeLifecycle {
                 .iter()
                 .enumerate()
                 .map(|(peer, queue)| {
-                    let input_waiting = input_waiting_for_link(queue);
+                    let input_waiting = input_waiting_for_link(queue) || self.input_offer_bytes(peer) == 0;
                     let is_reserved = reserved.is_some_and(|mask| mask[peer]);
                     let handles: Vec<_> = queue
                         .iter()

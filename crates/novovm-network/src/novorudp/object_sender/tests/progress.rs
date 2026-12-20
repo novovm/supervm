@@ -122,6 +122,21 @@ fn early_ack(
 }
 
 #[test]
+fn input_offer_follows_confirmed_holes_not_the_unsent_tail() {
+    let mut flight = InitialFlight::default();
+    flight.observe(64, 0, 48, 48);
+    assert_eq!(flight.recovering_offer_bytes(48, 48), None);
+    flight.observe(96, 48, 77, 56);
+    let reduced = flight.recovering_offer_bytes(56, 77).unwrap();
+    // C to B at H433: cumulative progress crossed the old flight, yet
+    // the authenticated ACK still showed a hole before received data.
+    assert_eq!(flight.recovering_offer_bytes(170, 388), Some(reduced));
+    assert_eq!(flight.recovering_offer_bytes(388, 388), None);
+    flight.observe(512, 388, 512, 512);
+    assert!(flight.recovering_offer_bytes(512, 513).unwrap() > reduced);
+}
+
+#[test]
 fn udp_credit_advances_initial_while_gap_feedback_is_in_flight() -> Result<()> {
     let (left, right, mut a, mut b, mut sender, now) = initial_prefix(0)?;
     sender.pace_initial_udp();
@@ -131,6 +146,10 @@ fn udp_credit_advances_initial_while_gap_feedback_is_in_flight() -> Result<()> {
     }
     let ack_at = now + Duration::from_millis(350);
     sender.on_ack(&early_ack(&sender, 1, 8)?, ack_at)?;
+    assert_eq!(
+        sender.recovering_offer_bytes(),
+        Some(OBJECT_WINDOW as usize * UDP_CHUNK_BYTES)
+    );
     assert_eq!(sender.poll_send(&left, &mut a, ack_at, 1)?, 1);
     assert_eq!(receive(&right, &mut b)?.sequence, 1);
     let next = ack_at + Duration::from_millis(84);

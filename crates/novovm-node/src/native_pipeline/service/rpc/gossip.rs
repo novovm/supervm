@@ -72,11 +72,22 @@ fn bits(mask: &[bool]) -> u64 {
 /// Select only retained originals omitted for this recipient. Preserve source
 /// pool ordering and the original count/byte bound; never reconstruct signed
 /// bytes from a receipt, speculative result or unsigned transaction hash.
+#[cfg(test)]
 fn select_repair(
     order: &VecDeque<Hash>,
     pending: &BTreeMap<Hash, Pending>,
     peer: usize,
     batch_size: usize,
+) -> (Vec<Hash>, u64) {
+    select_repair_with_credit(order, pending, peer, batch_size, usize::MAX)
+}
+
+fn select_repair_with_credit(
+    order: &VecDeque<Hash>,
+    pending: &BTreeMap<Hash, Pending>,
+    peer: usize,
+    batch_size: usize,
+    offer_bytes: usize,
 ) -> (Vec<Hash>, u64) {
     let mut hashes = Vec::new();
     let mut bytes = 0;
@@ -104,6 +115,14 @@ fn select_repair(
                 super::super::body_byte_limit(batch_size)
             }
         };
+        // Preserve the protocol limit and ordered prefix. A link hint cannot
+        // strand the first legal row. Only reserved IDs clear their debt.
+        if matches!(entry.input, AdmissionInput::Application(_))
+            && (offer_bytes == 0
+                || (!hashes.is_empty() && entry.canonical_len > offer_bytes.saturating_sub(bytes)))
+        {
+            break;
+        }
         if hashes.len() == batch_size || entry.canonical_len > limit.saturating_sub(bytes) {
             break;
         }
@@ -274,8 +293,13 @@ impl RpcLifecycle {
                 && (self.gossip_repair.prefer_repair || self.gossip_order.is_empty());
             let (hashes, repair_peer, repair_missing) = if use_repair {
                 let peer = repair.expect("eligible repair recipient");
-                let (hashes, missing) =
-                    select_repair(&self.order, &self.pending, peer, self.batch_size);
+                let (hashes, missing) = select_repair_with_credit(
+                    &self.order,
+                    &self.pending,
+                    peer,
+                    self.batch_size,
+                    self.node.controller.input_offer_bytes(peer),
+                );
                 (hashes, Some(peer), missing)
             } else {
                 // Under backpressure leave fresh NUAP rows in the original
@@ -925,6 +949,12 @@ mod tests {
             .copied()
             .filter(|h| *h != [1; 32])
             .collect::<Vec<_>>();
+        let row = pending[&[0; 32]].canonical_len;
+        for (credit, count) in [(0, 0), (1, 1), (row * 2 - 1, 1), (row * 2, 2)] {
+            let (prefix, mask) = select_repair_with_credit(&order, &pending, 2, 1024, credit);
+            assert_eq!(prefix, expected[..count]);
+            assert_eq!(mask, if count == 0 { 0 } else { 0b100 });
+        }
         // The old 384 KiB cap stopped at 71 rows, and a small configured
         // batch could not repair a single row with the old per-row budget.
         assert_eq!(select_repair(&order, &pending, 2, 1024), (expected, 0b100));
