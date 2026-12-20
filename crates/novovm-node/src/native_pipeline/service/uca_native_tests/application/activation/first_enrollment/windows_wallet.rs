@@ -557,8 +557,10 @@ pub(super) fn check_installed_reward(
             .arg(packet)
             .output()
     };
-    for _ in 0..2 {
+    for attempt in 1..=2 {
+        let started = std::time::Instant::now();
         let out = run(&request_pin, &packet_pin)?;
+        let elapsed = started.elapsed().as_micros();
         ensure!(
             out.status.success(),
             "installed reward host rejected H1: {}",
@@ -567,13 +569,17 @@ pub(super) fn check_installed_reward(
         let report: serde_json::Value = serde_json::from_slice(&out.stdout)?;
         let data = &report["data"];
         ensure!(
-            data["packet_sha256"] == packet_pin
+            report["ok"] == true
+                && report["command"] == "native-genesis"
+                && data["action"] == "verify-first-reward"
+                && data["packet_sha256"] == packet_pin
                 && data["request_sha256"] == request_pin
                 && data["parent_state_root"] == rpc::hex(&parent)
                 && data["submitted"] == false
                 && data["issued"] == false,
             "installed host did not confirm the reviewed packet and parent"
         );
+        println!("H2 installed CLI attempt={attempt} open_verify_us={elapsed} packet_sha256={packet_pin}");
     }
     ensure!(
         !run(&request_pin, &"00".repeat(32))?.status.success()

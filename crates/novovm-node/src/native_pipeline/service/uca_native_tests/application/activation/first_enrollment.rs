@@ -628,58 +628,48 @@ fn run_first_paid_enrollment(
             treasury,
         };
         let recovery = aoem_bindings::genesis_pair::RecoveryQualification::load()?;
-        let (prepared, proofs) = PreparedEnrollmentReward::prepare_with_recovery(
-            crypto,
-            &pins,
-            &request,
-            [(&authorities[0], &certs[0]), (&authorities[1], &certs[1])],
-            |public, witness| {
-                let start = Instant::now();
-                let proof = recovery.prove_checked(public, witness)?;
-                println!(
-                    "H2 serial HPKE prove_checked_us={}",
-                    start.elapsed().as_micros()
-                );
-                Ok(proof)
-            },
-        )?;
-        let prover = aoem_bindings::genesis_pair::Qualification::load()?;
-        let pair_start = Instant::now();
-        let frame = prepared.with_local_witness(|public, epoch, witness| {
-            let mut proof = [0; 27968];
-            ensure!(
-                prover.prove_reward(public, epoch, witness, &mut proof)?,
-                "reward proof generation failed"
-            );
-            let mut frame = public.to_vec();
-            frame.extend(Sha256::digest(b"NOV-H2-pair-v1/qualification/k13"));
-            frame.extend((proof.len() as u32).to_be_bytes());
-            frame.extend(proof);
-            Ok(frame)
-        })?;
-        println!(
-            "H2 pair_prove_frame_us={}",
-            pair_start.elapsed().as_micros()
-        );
-        let input = novovm_wallet::enrollment_reward::EnrollmentRewardPacket {
-            request: &request,
-            recipients: certs,
-            frame: &frame,
-            recovery_proofs: [&proofs[0], &proofs[1]],
-        };
-        #[cfg(windows)]
-        let raw = if let Some(dir) = &wallet_dir {
-            input.assemble_and_store_windows(
-                owner,
+        // The unprotected fixture remains available for tests without a Windows
+        // wallet. Never run its prover when the protected SDK is selected.
+        let fixture = |certs: [SignedNovViewingKey<'_>; 2]| -> Result<Vec<u8>> {
+            let (prepared, proofs) = PreparedEnrollmentReward::prepare_with_recovery(
+                crypto,
                 &pins,
-                economic_pin,
-                [&authorities[0], &authorities[1]],
-                |public, epoch, proof| prover.verify_reward(public, epoch, proof),
-                |instance, proof| recovery.verify(instance, proof),
-                &user_view,
-                &dir.join("enrollment.sealed"),
-            )?
-        } else {
+                &request,
+                [(&authorities[0], &certs[0]), (&authorities[1], &certs[1])],
+                |public, witness| {
+                    let start = Instant::now();
+                    let proof = recovery.prove_checked(public, witness)?;
+                    println!(
+                        "H2 serial HPKE prove_checked_us={}",
+                        start.elapsed().as_micros()
+                    );
+                    Ok(proof)
+                },
+            )?;
+            let prover = aoem_bindings::genesis_pair::Qualification::load()?;
+            let pair_start = Instant::now();
+            let frame = prepared.with_local_witness(|public, epoch, witness| {
+                let mut proof = [0; 27968];
+                ensure!(
+                    prover.prove_reward(public, epoch, witness, &mut proof)?,
+                    "reward proof generation failed"
+                );
+                let mut frame = public.to_vec();
+                frame.extend(Sha256::digest(b"NOV-H2-pair-v1/qualification/k13"));
+                frame.extend((proof.len() as u32).to_be_bytes());
+                frame.extend(proof);
+                Ok(frame)
+            })?;
+            println!(
+                "H2 pair_prove_frame_us={}",
+                pair_start.elapsed().as_micros()
+            );
+            let input = novovm_wallet::enrollment_reward::EnrollmentRewardPacket {
+                request: &request,
+                recipients: certs,
+                frame: &frame,
+                recovery_proofs: [&proofs[0], &proofs[1]],
+            };
             input.assemble(
                 owner,
                 &pins,
@@ -687,31 +677,62 @@ fn run_first_paid_enrollment(
                 [&authorities[0], &authorities[1]],
                 |public, epoch, proof| prover.verify_reward(public, epoch, proof),
                 |instance, proof| recovery.verify(instance, proof),
-            )?
+            )
         };
         #[cfg(not(windows))]
-        let raw = input.assemble(
-            owner,
-            &pins,
-            economic_pin,
-            [&authorities[0], &authorities[1]],
-            |public, epoch, proof| prover.verify_reward(public, epoch, proof),
-            |instance, proof| recovery.verify(instance, proof),
-        )?;
+        let raw = fixture(certs)?;
         #[cfg(windows)]
-        if let Some(ctl) = std::env::var_os("NOVOVM_UCA_VERIFY_REWARD_CTL") {
-            let dir = wallet_dir
-                .as_deref()
-                .context("protected wallet directory required")?;
-            windows_wallet::check_installed_reward(
-                &ctl,
-                enrollment_state,
-                dir,
-                &request,
-                &raw,
-                pins.parent,
-            )?;
-        }
+        let raw = if let Some(dir) = &wallet_dir {
+            use novovm_wallet::enrollment_reward::{
+                reopen_windows_enrollment, EnrollmentRewardRequest,
+            };
+            let path = dir.join("enrollment.sealed");
+            let make = |recipients| EnrollmentRewardRequest {
+                request: &request,
+                context: &pins,
+                economic_pin,
+                authorities: [&authorities[0], &authorities[1]],
+                recipients,
+            };
+            let wrong = novovm_wallet::NovNoteViewingKeyV1::generate()?;
+            let wrong_certs = std::array::from_fn(|i| SignedNovViewingKey {
+                claim: claims[i],
+                controller_public_key: keys[i],
+                signature: signatures[i],
+            });
+            ensure!(
+                make(wrong_certs)
+                    .prove_and_store_windows(owner, &wrong, &path)
+                    .is_err()
+                    && !path.try_exists()?,
+                "wrong key published the enrollment"
+            );
+            let start = Instant::now();
+            let raw = make(certs).prove_and_store_windows(owner, &user_view, &path)?;
+            println!("H2 SDK prove_store_us={}", start.elapsed().as_micros());
+            let reopened = reopen_windows_enrollment(&path, &request, &user_view)?;
+            ensure!(
+                *reopened == raw,
+                "SDK packet differs from protected readback"
+            );
+            if let Some(ctl) = std::env::var_os("NOVOVM_UCA_VERIFY_REWARD_CTL") {
+                windows_wallet::check_installed_reward(
+                    &ctl,
+                    enrollment_state,
+                    dir,
+                    &request,
+                    &raw,
+                    pins.parent,
+                )?;
+            }
+            raw
+        } else {
+            ensure!(
+                std::env::var_os("NOVOVM_UCA_VERIFY_REWARD_CTL").is_none(),
+                "protected wallet directory required"
+            );
+            fixture(certs)?
+        };
         let decoded = packet::decode(&raw)?;
         let instances = decoded.recovery_instances(pins.prior_count)?;
         let pair = decoded.recovery_proofs.context("missing proof pair")?;
@@ -741,7 +762,13 @@ fn run_first_paid_enrollment(
             "H2 signed enrollment with NVRWD001, two outputs and grants: {} bytes",
             raw.len()
         );
-        (raw, prepared.into_notes())
+        let outputs: [_; 2] = std::array::from_fn(|i| {
+            crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::IssueOutput {
+                output: decoded.outputs[i],
+                recovery_ciphertext: decoded.ciphertexts[i].to_vec(),
+            }
+        });
+        (raw, outputs)
     };
     let mut corrupted = signed.clone();
     corrupted.receiving_signature[0] ^= 1;
