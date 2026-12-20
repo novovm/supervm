@@ -774,7 +774,7 @@ fn business_context_at(
     context
 }
 
-fn native_business_template(
+pub(super) fn native_business_template(
     config: &ResidentConfig,
     initial_root: [u8; 32],
 ) -> Result<BatchContext> {

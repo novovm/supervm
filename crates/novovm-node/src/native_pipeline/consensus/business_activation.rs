@@ -193,9 +193,8 @@ fn review_activation_subject(
     private_payment_profile: Option<PrivateNovPaymentActivationProfileV1>,
 ) -> Result<ReviewedBusinessActivation> {
     use super::{crypto::AoemConsensusCrypto, statement::finalized_header, wire::Validator};
-    use crate::native_pipeline::business::{nov_transfer_batch as asset, uca_application as app};
     use std::sync::Arc;
-    let initialization = config
+    config
         .uca_initialization
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("activation requires the original UCA initialization"))?;
@@ -226,21 +225,12 @@ fn review_activation_subject(
     };
     let anchor = finalized_header::verify(header, &validators, context, preceding)?;
     let point = anchor.point();
-    let genesis_rules = if initialization.application_authority_enabled() {
-        BusinessRules {
-            program: app::application_program_id_v1(),
-            semantic_version: app::APPLICATION_SEMANTIC_VERSION_V1,
-            effects: app::application_effect_contract_v1(&genesis.policy)?,
-            receipts: app::application_receipt_codec_v1(),
-        }
-    } else {
-        BusinessRules {
-            program: asset::uca_program_id(),
-            semantic_version: asset::SEMANTIC_VERSION,
-            effects: asset::uca_effect_contract(&genesis.policy)?,
-            receipts: asset::uca_receipt_codec(),
-        }
-    };
+    // Use the resident's economic domain selection too. Only the four business
+    // fields are projected here. The actual parent root comes from the verified header.
+    let genesis_rules = rules(&crate::native_pipeline::service::native_business_template(
+        config,
+        point.state_root,
+    )?);
     let previous = rules(anchor.execution_context());
     ensure!(
         next.semantic_version != uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION

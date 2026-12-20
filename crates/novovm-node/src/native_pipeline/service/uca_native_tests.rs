@@ -603,6 +603,19 @@ fn actual_private_reward_spend_review() -> Result<()> {
 
 #[cfg(all(feature = "iroh-transport", feature = "genesis-pair-qualification"))]
 #[test]
+#[ignore = "requires coordinated isolated enrollment and pinned AOEM runtimes"]
+fn actual_proportional_private_reward_finality_reopen_and_replay() -> Result<()> {
+    run_native_uca_service_fixture_with_versioned(
+        false,
+        None,
+        Some(proportional_fixture_policy()),
+        false,
+        false,
+        FixtureFlow::RewardFinality,
+    )
+}
+#[cfg(all(feature = "iroh-transport", feature = "genesis-pair-qualification"))]
+#[test]
 #[ignore = "requires pinned AOEM pair and recovery runtimes and four loopback validators"]
 fn actual_private_reward_finality_reopen_and_replay() -> Result<()> {
     run_native_uca_service_fixture_with_versioned(
@@ -1871,5 +1884,40 @@ fn run_native_uca_service_fixture_with_versioned(
         node.node.shutdown()?;
     }
     println!("NUAS original application -> four original services/DBs -> durable transfer/respend, manager and spend-key rotation, freeze/recovery, rejected cross-account/identity authority -> repeated cold state/receipt equality; no HTTP, no direct input, no forced publish crash, no offline management catchup, no TPS claim");
+    Ok(())
+}
+
+#[test]
+fn enrollment_fee_policy_matches_private_payment_rules() -> Result<()> {
+    use crate::native_pipeline::consensus::business_activation::PrivateNovPaymentActivationProfileV1;
+    use novovm_protocol::{native_economics::NOV_ATOMS_PER_NOV, native_query::AccountId};
+    // Fee checks only. No proof geometry is enabled by this test.
+    let profile = PrivateNovPaymentActivationProfileV1 {
+        fee_vault: AccountId::Bytes32([2; 32]),
+        payer_bytes: 32,
+        recipient_bytes: 32,
+        input_path_depths: vec![8],
+        outputs: 3,
+        controller_depths: [6, 7],
+    };
+    assert!(profile.payment_rules(&policy()).is_err());
+    let selected = proportional_fixture_policy();
+    let rules = profile.payment_rules(&selected)?;
+    let fee = rules.verifier_fee_policy();
+    for (amount, expected) in [
+        (NOV_ATOMS_PER_NOV, 1_000_000),
+        (NOV_ATOMS_PER_NOV / 2, 500_000),
+    ] {
+        assert_eq!(
+            novovm_protocol::native_arithmetic::bounded_proportional_fee(
+                amount,
+                fee.rate_bps.into(),
+                fee.round_up,
+                fee.minimum,
+                fee.maximum,
+            ),
+            expected
+        );
+    }
     Ok(())
 }
