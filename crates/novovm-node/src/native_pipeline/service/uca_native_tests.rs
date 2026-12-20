@@ -748,12 +748,13 @@ fn run_native_uca_service_fixture_with_versioned(
     {
         return application::resume_classic(&runtime, &library);
     }
+    // Continuation is fail-closed even in builds without the transport
+    // fixture. Never fall through to CreateNew for a retained domain.
     ensure!(
-        flow != FixtureFlow::RewardFinality
-            || !matches!(
-                std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref(),
-                Ok("ring" | "resume-h1")
-            ),
+        !matches!(
+            std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref(),
+            Ok("ring" | "resume-h1")
+        ),
         "ring continuation requires isolated Windows custody"
     );
     // Protected custody requires real Unix ownership/0700. A checkout on WSL
