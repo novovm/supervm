@@ -29,6 +29,18 @@ function Get-RouteEndpoint {
             $_.SuffixOrigin -in 'Link','Manual','WellKnown','Dhcp'
         } | Sort-Object IPAddress | Select-Object -First 1
     if ($ip) { return "[$($ip.IPAddress)]:$Port" }
+    # Only the enrolled discovery owner can observe the bound UDP socket and
+    # publish its public mapping. Never substitute an arbitrary virtual adapter.
+    $ownerRoot = (Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json).root
+    if (!$ownerRoot -or ![IO.Path]::IsPathRooted($ownerRoot) -or
+        !(Test-Path -LiteralPath (Join-Path $ownerRoot 'asas-discovery.json') -PathType Leaf)) { return }
+    $v4 = Get-NetIPAddress -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.AddressState -eq 'Preferred' -and !$_.SkipAsSource -and
+            $_.IPAddress -notmatch '^(0\.|127\.|169\.254\.|22[4-9]\.|2[3-5]\d\.)' -and
+            $_.SuffixOrigin -in 'Manual','Dhcp','Link','WellKnown'
+        } | Sort-Object IPAddress | Select-Object -First 1
+    if ($v4) { return "$($v4.IPAddress):$Port" }
 }
 
 function Test-RouteIdle {
@@ -66,7 +78,7 @@ try {
         # on a second notification, or let unrelated task writes defer the retry.
         $retry = !$next -or $script:tentative
         if (!$next -and !$waiting) {
-            "$([DateTime]::UtcNow.ToString('o')) waiting for eligible IPv6 adapter=$AdapterId" |
+            "$([DateTime]::UtcNow.ToString('o')) waiting for eligible address adapter=$AdapterId" |
                 Add-Content (Join-Path $logs 'native-address.log')
         }
         $waiting = !$next

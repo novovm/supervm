@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 $root = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 $adapter = [guid]::NewGuid()
 $timeouts = [Collections.Generic.List[int]]::new()
+$ipv4Only = $false
 function Get-NetAdapter {
     param([switch]$Physical)
     if ($timeouts.Count -gt 0) {
@@ -11,8 +12,15 @@ function Get-NetAdapter {
 }
 function Get-NetIPAddress {
     param($InterfaceIndex,$AddressFamily,$ErrorAction)
+    if ($InterfaceIndex -ne 1) { throw 'Unexpected adapter' }
+    if ($AddressFamily -eq 'IPv4') {
+        foreach ($address in '169.254.1.1','10.1.1.2','192.168.1.8') {
+            [pscustomobject]@{AddressState='Preferred';IPAddress=$address;SuffixOrigin='Dhcp';SkipAsSource=($address -eq '10.1.1.2')}
+        }
+        return
+    }
     [pscustomobject]@{AddressState='Preferred';IPAddress='fe80::1';SuffixOrigin='Link'}
-    if ($timeouts.Count -ge 8) {
+    if ($timeouts.Count -ge 8 -and !$ipv4Only) {
         [pscustomobject]@{AddressState='Preferred';IPAddress='2001:db8::1';SuffixOrigin='Link'}
         [pscustomobject]@{AddressState='Preferred';IPAddress='2600::2';SuffixOrigin='Random'}
         [pscustomobject]@{AddressState='Preferred';IPAddress='2600::3';SuffixOrigin='Dhcp'}
@@ -55,7 +63,18 @@ throw 'Finished route observation'
     $spec = Get-Content -LiteralPath (Join-Path $root 'native-listener.json') -Raw | ConvertFrom-Json
     if ($spec.listen -ne '[2600::3]:12345' -or $spec.advertised -ne $spec.listen) { throw 'Wrong recovered address' }
     $lines = @(Get-Content (Join-Path $root 'diagnostics/native-address.log'))
-    if ($lines.Count -ne 1 -or $lines[0] -notmatch 'waiting for eligible IPv6') { throw 'Incorrect waiting log' }
+    if ($lines.Count -ne 1 -or $lines[0] -notmatch 'waiting for eligible address') { throw 'Incorrect waiting log' }
+    $ipv4Only = $true
+    function Read-TestRoute {
+        & "$PSScriptRoot/Start-AsasNativeRoute.ps1" -Executable $probe -Root $root -AdapterId $adapter -Port 12345 -InspectOnly
+    }
+    [IO.File]::WriteAllText((Join-Path $root 'novonet/node.json'),(@{root=$root} | ConvertTo-Json))
+    if ((Read-TestRoute).endpoint) { throw 'Unexpected fallback without discovery' }
+    [IO.File]::WriteAllText((Join-Path $root 'asas-discovery.json'),'{}')
+    if ((Read-TestRoute).endpoint -ne '192.168.1.8:12345') { throw 'Incorrect IPv4 fallback' }
+    $ipv4Only = $false
+    if ((Read-TestRoute).endpoint -ne '[2600::3]:12345') { throw 'IPv6 preference lost' }
+    'Discovery-gated IPv4 fallback and IPv6 preference passed'
     'Missing adapter, link-local retry and recovery to absolute listener policy passed'
 } finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
