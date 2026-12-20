@@ -841,6 +841,70 @@ mod tests {
         Ok(())
     }
 
+    fn application_row(hash: Hash, gossip_missing: u64) -> Pending {
+        Pending {
+            input: AdmissionInput::Application(vec![0; 5513]),
+            admitted: None,
+            canonical_len: 5513,
+            position: PendingPosition::Application(application::ApplicationPosition {
+                grant_id: hash,
+                additional_grant_ids: [None; 3],
+                expected_revision: 0,
+            }),
+            gossip_missing,
+        }
+    }
+
+    #[test]
+    fn nuap_reopen_repairs_only_live_debt_after_two_heights_retire() {
+        // H395..398 selection geometry only. No signature, receipt or delivery
+        // is inferred from these row sizes or local reservations.
+        let mut pending = BTreeMap::new();
+        let mut order = VecDeque::new();
+        let mut hints = RepairHints::default();
+        let blocked = [true, false, true];
+        let reopened = [false, true, false];
+        for i in 0..(3 * 908 + 535_u32) {
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&i.to_le_bytes());
+            let missing = if i < 59 { 0 } else { 0b010 };
+            hints.replace(0, missing);
+            order.push_back(hash);
+            pending.insert(hash, application_row(hash, missing));
+        }
+        assert_eq!(hints.next_peer(&blocked), None);
+        assert_eq!(hints.counts[1], 3200);
+        // Earlier reopening would have selected the omitted H395 suffix
+        // and the start of H396, without reoffering the reserved prefix.
+        let (early, _) = select_repair(&order, &pending, 1, 1024);
+        assert!(early
+            .iter()
+            .copied()
+            .eq(order.iter().skip(59).take(1024).copied()));
+        for hash in order.drain(..2 * 908) {
+            hints.remove(pending.remove(&hash).unwrap().gossip_missing);
+        }
+        assert_eq!(hints.counts[1], 1443);
+        let mut repaired = Vec::new();
+        for expected in [1024, 419] {
+            let peer = hints.next_peer(&reopened).unwrap();
+            let (rows, missing) = select_repair(&order, &pending, peer, 1024);
+            assert_eq!(rows.len(), expected);
+            let reserved = bits(&repair_recipients(missing, &reopened));
+            assert_eq!(reserved, 0b010);
+            for hash in rows {
+                let row = pending.get_mut(&hash).unwrap();
+                let old = row.gossip_missing;
+                row.gossip_missing &= !reserved;
+                hints.replace(old, row.gossip_missing);
+                repaired.push(hash);
+            }
+        }
+        assert!(repaired.into_iter().eq(order));
+        assert_eq!(hints.next_peer(&reopened), None);
+        assert_eq!(hints.mask, 0);
+    }
+
     #[test]
     fn nuap_repair_uses_uca_budget_and_preserves_recipient_order() {
         // Selection-only sizes from the 5,513-byte grant workload, no signature facts.
@@ -849,20 +913,7 @@ mod tests {
         for n in 0..74_u8 {
             let hash = [n; 32];
             order.push_back(hash);
-            pending.insert(
-                hash,
-                Pending {
-                    input: AdmissionInput::Application(vec![0; 5513]),
-                    admitted: None,
-                    canonical_len: 5513,
-                    position: PendingPosition::Application(application::ApplicationPosition {
-                        grant_id: hash,
-                        additional_grant_ids: [None; 3],
-                        expected_revision: 0,
-                    }),
-                    gossip_missing: if n == 1 { 0 } else { 0b100 },
-                },
-            );
+            pending.insert(hash, application_row(hash, if n == 1 { 0 } else { 0b100 }));
         }
         let expected = order
             .iter()
