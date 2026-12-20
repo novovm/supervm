@@ -364,6 +364,11 @@ pub(crate) fn check_reward_context(
     packet: &novovm_protocol::native_economics::reward::packet::Packet<'_>,
 ) -> Result<()> {
     let pins = &packet.context;
+    let isolated = cfg!(all(test, feature = "isolated-classic-reward"));
+    ensure!(
+        packet.recipient.is_some() == (isolated && context.height == 2),
+        "wrong reward format for this enrollment domain"
+    );
     ensure!(
         pins.chain == context.chain_id
             && pins.genesis == context.genesis_config_commitment

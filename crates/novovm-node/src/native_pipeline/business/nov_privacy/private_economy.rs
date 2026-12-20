@@ -511,8 +511,16 @@ pub(crate) fn read_enrollment_reward_at(
     };
     let commitment = packet.outputs[0].note_commitment;
     let key = private_note_state_key_v1(chain, &genesis, &commitment)?;
-    let (item, source) = super::issued_recovery::read_issued_recovery_with_source_v1(
-        reader, root, chain, genesis, commitment,
+    let (item, source) = super::issued_recovery::read_reward_source(
+        reader,
+        root,
+        chain,
+        genesis,
+        commitment,
+        packet
+            .recipient
+            .as_ref()
+            .map(|p| (&packet.outputs[0].recovery_ciphertext_digest, p)),
     )?;
     ensure!(
         source == expected.commitment(&key)?
@@ -584,7 +592,13 @@ pub(crate) fn qualified_reward_effects(
         )?;
         writes.push(StateChange::Put {
             key,
-            value: out.recovery_ciphertext_digest.to_vec(),
+            value: match (i, &packet.recipient) {
+                (0, Some(recipient)) => super::issued_recovery::recipient_value(
+                    &out.recovery_ciphertext_digest,
+                    recipient,
+                ),
+                _ => out.recovery_ciphertext_digest.to_vec(),
+            },
         });
     }
     writes.push(StateChange::Put {

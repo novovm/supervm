@@ -70,6 +70,8 @@ pub(super) struct Check {
     pub ciphertext: Vec<u8>,
     #[serde(default)]
     pub destination_packet: Option<[u8; 32]>,
+    #[serde(default)]
+    pub destination_keys: Option<[[u8; 32]; 2]>,
 }
 
 impl Check {
@@ -206,6 +208,18 @@ fn reopen_wallet() -> Result<Restored> {
             )
         };
         verify(&pin, (&spend, &viewing))?;
+        if let Some(expected) = check.destination_keys {
+            let actual = owner.classic_destination(&spend, &viewing)?;
+            ensure!(
+                [actual.public_view_key, actual.public_spend_key] == expected,
+                "protected keys differ from finalized recipient"
+            );
+        } else {
+            ensure!(
+                !cfg!(feature = "isolated-classic-reward"),
+                "missing finalized recipient"
+            );
+        }
         let mut other = pin;
         other[0] ^= 1;
         ensure!(
@@ -366,8 +380,27 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
                 && issued.recovery_ciphertext == check.ciphertext,
             "different certified reward"
         );
-        let note = read_state_membership_v1(&db, root, &note_key, &check.digest)?
-            .context("missing note")?;
+        let leaf = if let Some(recipient) = &packet.recipient {
+            ensure!(
+                check.destination_packet == Some(Sha256::digest(recipient.inner).into())
+                    && check.destination_keys
+                        == Some([
+                            recipient.evidence[64..96].try_into()?,
+                            recipient.evidence[128..160].try_into()?
+                        ]),
+                "reopened wallet differs from certified recipient"
+            );
+            ensure!(
+                read_first_reward(&db, root, chain, genesis, &account, recipient.inner).is_err(),
+                "stripped Classic receipt"
+            );
+            crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::recipient_value(&check.digest,recipient)
+        } else {
+            ensure!(check.destination_keys.is_none(), "missing Classic receipt");
+            check.digest.to_vec()
+        };
+        let note =
+            read_state_membership_v1(&db, root, &note_key, &leaf)?.context("missing note")?;
         let nf = private_nov_note_nullifier_v1(chain, &genesis, &issued.output, &nk);
         let spent = private_nullifier_state_key_v1(chain, &genesis, &nf)?;
         ensure!(
@@ -390,6 +423,12 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
         );
         ensure!(depths.len() == 2, "unexpected controller layout");
         if index == 0 {
+            // Reconstruct only the preserved inner request. The outer hash,
+            // recipient keys and typed leaf were checked against each root above.
+            let raw = packet
+                .recipient
+                .as_ref()
+                .map_or(raw.as_slice(), |r| r.inner);
             use novovm_wallet::{
                 enrollment_reward::EnrollmentRewardPacket, ExpectedNovRecipientAuthority,
                 SignedNovViewingKey,
@@ -621,7 +660,7 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
         if let Some(prior) = expected.as_ref() {
             ensure!(prior == &observed, "stores disagree");
         }
-        println!("H2 store={index} note_depth={} controller_depths={:?} epoch={} authenticated_unspent=true reward_source_checked=true",observed.0,observed.1,observed.2);
+        println!("H2 store={index} note_depth={} controller_depths={:?} epoch={} legacy_nullifier_absent=true reward_source_checked=true",observed.0,observed.1,observed.2);
         expected = Some(observed);
     }
     Ok(())
@@ -794,7 +833,20 @@ pub(super) fn check_first_destination(
                 .is_err(),
             "accepted altered Classic recipient proof"
         );
+        *evidence.last_mut().context("missing recipient proof")? ^= 1;
         println!("H2 Classic recipient verified; commitment and proof substitutions rejected; prove_selfcheck_us={prove_us} independent_with_envelope_us={verify_us} evidence_bytes={}", evidence.len());
+        #[cfg(feature = "isolated-classic-reward")]
+        return Ok(
+            novovm_protocol::native_economics::reward::packet::attach_recipient(
+                &raw,
+                &approval.signature,
+                &evidence,
+            )?,
+        );
     }
+    ensure!(
+        !cfg!(feature = "isolated-classic-reward"),
+        "missing isolated recipient evidence"
+    );
     Ok(raw)
 }

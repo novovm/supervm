@@ -64,6 +64,10 @@ impl PaidEnrollment {
         mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
     ) -> Result<()> {
         let packet = novovm_protocol::native_economics::reward::packet::decode(raw)?;
+        ensure!(
+            packet.recipient.is_none(),
+            "installed verifier requires original enrollment envelope"
+        );
         let c = &packet.context;
         ensure!(
             packet.request == reviewed_request

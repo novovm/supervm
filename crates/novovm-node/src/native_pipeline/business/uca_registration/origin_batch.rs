@@ -229,6 +229,25 @@ impl OriginPlan {
                         verified.check_reward_signatures(owner, packet)?;
                         #[cfg(all(test, feature = "genesis-pair-qualification"))]
                         {
+                            #[cfg(feature = "isolated-classic-reward")]
+                            if let Some(receipt) = &packet.recipient {
+                                use novovm_exec::nov_payment_proof::{
+                                    ClassicDestination, DestinationApproval, NovRewardSession,
+                                };
+                                let approval = DestinationApproval {
+                                    destination: ClassicDestination {
+                                        public_view_key: receipt.evidence[64..96].try_into()?,
+                                        public_spend_key: receipt.evidence[128..160].try_into()?,
+                                    },
+                                    signature: receipt.signature.to_vec(),
+                                };
+                                NovRewardSession::verify_first_recipient(
+                                    owner,
+                                    receipt.inner,
+                                    &approval,
+                                    receipt.evidence,
+                                )?;
+                            }
                             let verifier = aoem_bindings::genesis_pair::Qualification::load()?;
                             ensure!(
                                 verifier.verify_reward(

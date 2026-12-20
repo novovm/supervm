@@ -839,7 +839,11 @@ fn run_paid_enrollment(
             }
             let reopened = reopen_windows_enrollment(&path, &request, &user_view)?;
             ensure!(
-                *reopened == raw,
+                reopened.as_slice()
+                    == packet::decode(&raw)?
+                        .recipient
+                        .as_ref()
+                        .map_or(raw.as_slice(), |r| r.inner),
                 "SDK packet differs from protected readback"
             );
             if let Some(ctl) =
@@ -850,7 +854,7 @@ fn run_paid_enrollment(
                     enrollment_state,
                     dir,
                     &request,
-                    &raw,
+                    &reopened,
                     pins.parent,
                 )?;
             }
@@ -1345,20 +1349,49 @@ fn run_paid_enrollment(
             output: reward_note.output,
             ciphertext: &reward_note.recovery_ciphertext,
         };
+        if let Some(recipient) = &envelope.recipient {
+            let certified = resolver.read_account(&wallet.account)?;
+            ensure!(
+                certified.state_root == ledger.state_root
+                    && certified.height == 2
+                    && certified.active,
+                "wrong installed issuance head"
+            );
+            let item = resolver.read_local_first_reward(&certified, &raw)?;
+            ensure!(
+                item.output == reward_note.output
+                    && item.recovery_ciphertext == reward_note.recovery_ciphertext,
+                "installed recipient differs"
+            );
+            ensure!(
+                resolver
+                    .read_local_first_reward(&certified, recipient.inner)
+                    .is_err(),
+                "installed reader accepted stripped reward"
+            );
+        }
         let mut inventory = |v: &ExistingAccountView<'_>, rows: &[LocalRecoveryBody<'_>]| {
             view_existing_inventory(&mut resolver, crypto, v, rows)
         };
-        for row in [reward()?, detached()] {
-            let seen = inventory(&local, &[row])?;
-            assert_eq!(seen.certified_height, 2);
-            assert_eq!(seen.state_root, ledger.state_root);
-            assert_eq!(seen.note_count, 1);
-            assert_eq!(seen.verified_atoms, 49 * NOV_ATOMS_PER_NOV);
-        }
-        for rows in [[reward()?, detached()], [detached(), reward()?]] {
-            assert!(
-                inventory(&local, &rows).is_err_and(|e| e.to_string() == "repeated local output")
-            );
+        if envelope.recipient.is_some() {
+            for row in [reward()?, detached()] {
+                ensure!(
+                    inventory(&local, &[row]).is_err(),
+                    "Classic issuance entered legacy inventory"
+                );
+            }
+        } else {
+            for row in [reward()?, detached()] {
+                let seen = inventory(&local, &[row])?;
+                assert_eq!(seen.certified_height, 2);
+                assert_eq!(seen.state_root, ledger.state_root);
+                assert_eq!(seen.note_count, 1);
+                assert_eq!(seen.verified_atoms, 49 * NOV_ATOMS_PER_NOV);
+            }
+            for rows in [[reward()?, detached()], [detached(), reward()?]] {
+                assert!(inventory(&local, &rows)
+                    .is_err_and(|e| e.to_string() == "repeated local output"));
+            }
         }
         let mut swapped = reward()?;
         swapped.output = fee_note.output;
@@ -1368,7 +1401,11 @@ fn run_paid_enrollment(
         local.viewing = &user_view;
         local.state_root = &parent.state_root;
         assert!(inventory(&local, &[reward()?]).is_err());
-        println!("H2 Wallet SDK verified 49 NOV at finality, duplicate sources in either order, relabel, wrong view and stale root rejected");
+        if envelope.recipient.is_some() {
+            println!("H2 certified Classic issuance checked, legacy inventory rejected");
+        } else {
+            println!("H2 Wallet SDK verified 49 NOV at finality, duplicate sources in either order, relabel, wrong view and stale root rejected");
+        }
     }
     let reward_at = |account: &AccountId, domain| {
         crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_first_reward(
@@ -1377,6 +1414,33 @@ fn run_paid_enrollment(
     };
     let recovered = reward_at(&wallet.account, context.genesis_config_commitment)?;
     assert_eq!(recovered.output, reward_note.output);
+    if let Some(r) = novovm_protocol::native_economics::reward::packet::decode(&raw)?.recipient {
+        use crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_first_reward;
+        let read = |body: &[u8]| {
+            read_first_reward(
+                &state,
+                ledger.state_root,
+                context.chain_id,
+                context.genesis_config_commitment,
+                &wallet.account,
+                body,
+            )
+        };
+        ensure!(read(r.inner).is_err(), "stripped recipient accepted");
+        let mut changed = raw.clone();
+        changed[6] ^= 1;
+        ensure!(
+            read(&changed).is_err(),
+            "altered recipient consent accepted"
+        );
+        let slot = raw.len() - r.inner.len() - r.evidence.len() + 256;
+        changed[6] ^= 1;
+        changed[slot] ^= 1;
+        ensure!(
+            read(&changed).is_err(),
+            "substituted amount commitment accepted"
+        );
+    }
     assert!(reward_at(&treasury, context.genesis_config_commitment).is_err());
     let mut foreign = context.genesis_config_commitment;
     foreign[0] ^= 1;
@@ -1390,10 +1454,22 @@ fn run_paid_enrollment(
         ),
         (&fee_note, treasury, treasury_view, NOV_ATOMS_PER_NOV),
     ] {
-        let issued = crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_issued_recovery_v1(
+        let by_commitment = || {
+            crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_issued_recovery_v1(
             &state, ledger.state_root, context.chain_id, context.genesis_config_commitment,
             note.output.note_commitment,
-        )?;
+        )
+        };
+        let packet = novovm_protocol::native_economics::reward::packet::decode(&raw)?;
+        let issued = if account == wallet.account && packet.recipient.is_some() {
+            ensure!(
+                by_commitment().is_err(),
+                "Classic output accepted as a legacy note"
+            );
+            reward_at(&account, context.genesis_config_commitment)?
+        } else {
+            by_commitment()?
+        };
         assert_eq!(issued.output, note.output);
         let restored = novovm_wallet::recover_private_note(
             context.chain_id,
@@ -1415,8 +1491,23 @@ fn run_paid_enrollment(
                 commitment: issued.output.note_commitment,
                 digest: issued.output.recovery_ciphertext_digest,
                 ciphertext: issued.recovery_ciphertext,
-                destination_packet: std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_DESTINATION")
-                    .map(|_| Sha256::digest(&raw).into()),
+                destination_packet: std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_DESTINATION").map(
+                    |_| {
+                        Sha256::digest(
+                            packet
+                                .recipient
+                                .as_ref()
+                                .map_or(raw.as_slice(), |r| r.inner),
+                        )
+                        .into()
+                    },
+                ),
+                destination_keys: packet.recipient.as_ref().map(|r| {
+                    [
+                        r.evidence[64..96].try_into().unwrap(),
+                        r.evidence[128..160].try_into().unwrap(),
+                    ]
+                }),
             }
             .reopen(dir)?;
         }

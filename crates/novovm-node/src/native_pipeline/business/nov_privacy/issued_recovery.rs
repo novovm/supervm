@@ -148,6 +148,25 @@ pub(super) fn recovery_key(note_key: &[u8], part: u16) -> Vec<u8> {
     .concat()
 }
 
+// One typed leaf replaces the applicant's legacy note value. Old readers
+// require exactly 32 bytes. The issued credential pins the full outer wire.
+pub(crate) fn recipient_value(
+    digest: &NodeHash,
+    proof: &novovm_protocol::native_economics::reward::packet::ClassicRecipient<'_>,
+) -> Vec<u8> {
+    let e = proof.evidence;
+    // Compressed tx key, one-time key, amount commitment, masked amount and tag.
+    [
+        b"NCR1".as_slice(),
+        digest,
+        &e[..32],
+        &e[192..224],
+        &e[256..288],
+        &e[320..329],
+    ]
+    .concat()
+}
+
 /// Read from an independently authenticated native root, not a Preview.
 /// Missing bodies (including old digest-only roots) fail closed. Membership
 /// binds these bytes but does not prove finality, ownership or unspentness.
@@ -169,11 +188,34 @@ pub(super) fn read_issued_recovery_with_source_v1(
     signing_domain: NodeHash,
     commitment: NodeHash,
 ) -> Result<(IssueOutput, SourceCommitmentV2)> {
+    read_reward_source(reader, root, chain, signing_domain, commitment, None)
+}
+
+pub(super) fn read_reward_source(
+    reader: &dyn StateNodeReader,
+    root: NodeHash,
+    chain: u64,
+    signing_domain: NodeHash,
+    commitment: NodeHash,
+    recipient: Option<(
+        &NodeHash,
+        &novovm_protocol::native_economics::reward::packet::ClassicRecipient<'_>,
+    )>,
+) -> Result<(IssueOutput, SourceCommitmentV2)> {
     let note_key = private_note_state_key_v1(chain, &signing_domain, &commitment)?;
     let note = read_state_value(reader, root, &note_key)?.context("missing issued note")?;
     let output = PrivateNovOutputV1 {
         note_commitment: commitment,
-        recovery_ciphertext_digest: note.as_slice().try_into()?,
+        recovery_ciphertext_digest: match recipient {
+            Some((digest, proof)) => {
+                ensure!(
+                    note == recipient_value(digest, proof),
+                    "wrong finalized Classic output"
+                );
+                *digest
+            }
+            None => note.as_slice().try_into()?,
+        },
     };
     let source = SourceCommitmentV2::decode(
         &read_state_value(reader, root, &source_key(&note_key))?
