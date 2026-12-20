@@ -33,7 +33,7 @@ const RECEIVING_KEY_BYTES: usize = MLDSA65_PUBLIC_KEY_BYTES;
 pub(crate) const ROW_KEYS: usize = super::origin_batch::ECONOMIC_ENROLLMENT_ROW_KEYS
     + 23
     + if cfg!(all(test, feature = "isolated-classic-reward")) {
-        2
+        4
     } else {
         0
     };
@@ -380,7 +380,7 @@ pub(crate) fn check_reward_context(
     );
     let isolated = cfg!(all(test, feature = "isolated-classic-reward"));
     ensure!(
-        packet.recipient.is_some() == (isolated && context.height == 2),
+        packet.recipient.is_some() == isolated,
         "wrong reward format for this enrollment domain"
     );
     Ok(())

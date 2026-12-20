@@ -435,6 +435,34 @@ fn reward_transcript(
     Ok((supply, controller, statement))
 }
 
+#[cfg(all(test, feature = "isolated-classic-reward"))]
+pub(crate) fn reward_cursor_key(
+    ctx: &novovm_protocol::native_economics::reward::RewardContext,
+) -> Vec<u8> {
+    super::super::next_output_key(&super::super::spend_domain(ctx.chain, ctx.genesis))
+}
+
+// H2 predates the reverse index. Slot zero is immutable and checked directly
+// for every append. Later recipients additionally reserve a unique key.
+#[cfg(all(test, feature = "isolated-classic-reward"))]
+pub(crate) fn first_classic_slot(
+    ctx: &novovm_protocol::native_economics::reward::RewardContext,
+) -> Vec<u8> {
+    super::super::output_key(&super::super::spend_domain(ctx.chain, ctx.genesis), 0)
+}
+
+fn issued_destination_key(
+    domain: &NodeHash,
+    recipient: &novovm_protocol::native_economics::reward::packet::ClassicRecipient<'_>,
+) -> Vec<u8> {
+    [
+        b"novovm/native-nov/issued-classic-key/v1\0".as_slice(),
+        domain,
+        &recipient.evidence[192..224],
+    ]
+    .concat()
+}
+
 /// Match the recipient slot of the first paid enrollment to the authenticated
 /// issuance state and original receiving credential. The authenticated packet
 /// digest binds the bytes, but does not reverify proofs or authorize spending.
@@ -462,7 +490,7 @@ pub fn read_first_reward(
 
 /// Match a consecutive enrollment to its independently selected position.
 /// Only the certified recipient record is evidence of issuance. This does
-/// not establish current spend authority or a Classic ring position.
+/// not establish current spend authority or a complete eligible ring.
 pub(crate) fn read_enrollment_reward_at(
     reader: &dyn StateNodeReader,
     root: NodeHash,
@@ -514,10 +542,17 @@ pub(crate) fn read_enrollment_reward_at(
     if let Some(recipient) = &packet.recipient {
         let domain = super::super::spend_domain(chain, genesis);
         let cursor = read_state_value(reader, root, &super::super::next_output_key(&domain))?;
-        let index = ctx.prior_count;
+        let index = recipient.output_index;
         ensure!(
             super::super::read_next_output(cursor.as_deref())? > index,
             "issued Classic output is outside the certified prefix"
+        );
+        ensure!(
+            index == 0
+                || read_state_value(reader, root, &issued_destination_key(&domain, recipient))?
+                    .as_deref()
+                    == Some(index.to_be_bytes().as_slice()),
+            "wrong certified Classic recipient index"
         );
         let expected_member = recipient.ring_record();
         ensure!(
@@ -581,14 +616,20 @@ pub(crate) fn qualified_reward_effects(
     // be spent through a legacy 32-byte note path.
     if let Some(recipient) = &packet.recipient {
         let spend = super::super::spend_domain(ctx.chain, ctx.genesis);
-        let next = ctx
-            .prior_count
+        let next = recipient
+            .output_index
             .checked_add(1)
             .context("Classic output cursor overflow")?;
         writes.push(StateChange::Put {
-            key: super::super::output_key(&spend, ctx.prior_count),
+            key: super::super::output_key(&spend, recipient.output_index),
             value: recipient.ring_record(),
         });
+        if recipient.output_index != 0 {
+            writes.push(StateChange::Put {
+                key: issued_destination_key(&spend, recipient),
+                value: recipient.output_index.to_be_bytes().to_vec(),
+            });
+        }
         writes.push(StateChange::Put {
             key: super::super::next_output_key(&spend),
             value: next.to_be_bytes().to_vec(),

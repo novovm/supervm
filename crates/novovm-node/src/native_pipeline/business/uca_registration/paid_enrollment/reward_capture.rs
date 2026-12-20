@@ -61,6 +61,17 @@ impl PaidEnrollment {
         reviewed_request: &[u8],
         domain: (u64, NodeHash),
         parent: NodeHash,
+        read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
+    ) -> Result<()> {
+        Self::verify_applicant_at(owner, raw, reviewed_request, domain, (1, parent), read)
+    }
+
+    pub(crate) fn verify_applicant_at(
+        owner: &AoemExecFacade,
+        raw: &[u8],
+        reviewed_request: &[u8],
+        domain: (u64, NodeHash),
+        (height, parent): (u64, NodeHash),
         mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
     ) -> Result<()> {
         let packet = novovm_protocol::native_economics::reward::packet::decode(raw)?;
@@ -73,10 +84,10 @@ impl PaidEnrollment {
             packet.request == reviewed_request
                 && (c.chain, c.genesis) == domain
                 && c.parent == parent
-                && c.position.height == 2
-                && c.position.index == 0
-                && c.prior_count == 0,
-            "first reward differs from reviewed enrollment or H1"
+                && c.classic_applicant_position()
+                && c.prior_count.checked_add(1) == Some(height)
+                && (height == 1 || cfg!(all(test, feature = "isolated-classic-reward"))),
+            "reward differs from reviewed enrollment or certified parent"
         );
         let proofs = packet
             .recovery_proofs
@@ -167,6 +178,14 @@ pub(crate) fn reward_writes(
     request: NodeHash,
 ) -> Result<Vec<DeclaredAccess>> {
     let mut access = credential_access(binding, packet.context.position, true)?;
+    #[cfg(feature = "isolated-classic-reward")]
+    if packet.recipient.is_some() && packet.context.prior_count > 0 {
+        access.push(DeclaredAccess {
+            key: private_economy::first_classic_slot(&packet.context),
+            may_put: false,
+            may_delete: false,
+        });
+    }
     for change in
         private_economy::qualified_reward_effects(packet, request, binding.receiving_key_ref)?
     {
@@ -206,10 +225,33 @@ impl PaidEnrollment {
             self.binding.receiving_key_ref,
         )?;
         writes.extend(self.credential_changes(packet.context.position, hash)?);
+        #[cfg(feature = "isolated-classic-reward")]
+        let cursor_key = private_economy::reward_cursor_key(&packet.context);
+        #[cfg(feature = "isolated-classic-reward")]
+        if let Some(r) = packet.recipient.as_ref().filter(|_| count != 0) {
+            let initial = read(&private_economy::first_classic_slot(&packet.context))?
+                .context("missing initial Classic output")?;
+            ensure!(
+                initial.len() == 64 && initial[..32] != r.evidence[192..224],
+                "invalid or repeated initial Classic destination"
+            );
+        }
         for change in &writes {
             let StateChange::Put { key, .. } = change else {
                 anyhow::bail!("unexpected reward deletion");
             };
+            #[cfg(feature = "isolated-classic-reward")]
+            if let Some(recipient) = &packet.recipient {
+                if key == &cursor_key {
+                    let cursor = read(key)?;
+                    let expected = (count != 0).then(|| recipient.output_index.to_be_bytes());
+                    ensure!(
+                        cursor.as_deref() == expected.as_ref().map(|v| v.as_slice()),
+                        "wrong authenticated Classic issuance cursor"
+                    );
+                    continue;
+                }
+            }
             if key != &supply {
                 ensure!(read(key)?.is_none(), "occupied enrollment or reward slot");
             }

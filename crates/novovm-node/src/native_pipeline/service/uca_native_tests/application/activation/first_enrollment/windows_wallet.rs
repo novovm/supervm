@@ -47,6 +47,77 @@ pub(super) fn save(
     Ok(())
 }
 
+// Separate operator custody, never placed in the applicant's wallet or
+// exported. The approved initialization already contains the public grant.
+// These local inputs cannot authorize a head or replace the four stores.
+#[cfg(feature = "isolated-classic-reward")]
+pub(super) fn retain_domain(
+    wallet: &Path,
+    configs: &[ResidentConfig],
+    parent: &ParentPoint,
+    economic_pin: [u8; 32],
+    treasury: &NovNoteViewingKeyV1,
+) -> Result<()> {
+    ensure!(
+        configs.len() == 4 && parent.height == 1,
+        "expected four validators at H1"
+    );
+    let dir = wallet.with_extension("operator");
+    files::check_path(&dir)?;
+    fs::create_dir(&dir)?;
+    let first = &configs[0];
+    let init = first
+        .uca_initialization
+        .as_ref()
+        .context("missing isolated initialization")?;
+    let pair = init
+        .qualification_pair
+        .as_ref()
+        .context("missing private initialization")?;
+    ensure!(
+        pair.treasury_view.viewing_public == treasury.public_key(),
+        "wrong operator view"
+    );
+    let paths = configs
+        .iter()
+        .map(|c| {
+            (
+                &c.database,
+                &c.signing_key_file,
+                &c.transport_key_file,
+                &c.novonet_config_file,
+            )
+        })
+        .collect::<Vec<_>>();
+    let data = Zeroizing::new(serde_json::to_vec(&(
+        &first.genesis,
+        init,
+        parent,
+        economic_pin,
+        paths,
+    ))?);
+    let context = dir.join("initialization.sealed");
+    files::create(&context, &protect(&data)?)?;
+    let reopened = unprotect(&files::read_bounded(&context, MAX_PROTECTED_BYTES)?)?;
+    ensure!(
+        reopened.as_slice() == data.as_slice(),
+        "operator context readback"
+    );
+    files::create(
+        &dir.join("view.sealed"),
+        &protect(treasury.protected_seed().as_ref())?,
+    )?;
+    ensure!(
+        load_view(&dir)?.public_key() == pair.treasury_view.viewing_public,
+        "operator view readback"
+    );
+    println!(
+        "Isolated operator context sealed before H2; context_sha256={:x}",
+        Sha256::digest(&data)
+    );
+    Ok(())
+}
+
 fn load_view(dir: &Path) -> Result<NovNoteViewingKeyV1> {
     let raw = unprotect(&files::read_bounded(
         &dir.join("view.sealed"),
@@ -79,7 +150,13 @@ pub(super) struct Check {
 impl Check {
     pub(super) fn reopen(&self, dir: &Path) -> Result<()> {
         let bytes = Zeroizing::new(serde_json::to_vec(self)?);
+        let expected = format!("{:x}", Sha256::digest(&bytes));
         files::create(&dir.join("reward.sealed"), &protect(&bytes)?)?;
+        #[cfg(feature = "isolated-classic-reward")]
+        files::create(
+            &dir.join("expected.sha256.sealed"),
+            &protect(expected.as_bytes())?,
+        )?;
         let name = format!(
             "{}::restore_isolated_h2_wallet",
             module_path!().split_once("::").context("test module")?.1
@@ -87,10 +164,7 @@ impl Check {
         let child = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", &name, "--ignored", "--nocapture"])
             .env(DIR, dir)
-            .env(
-                "NOVOVM_H2_EXPECTED",
-                format!("{:x}", Sha256::digest(&bytes)),
-            )
+            .env("NOVOVM_H2_EXPECTED", &expected)
             .output()?;
         ensure!(
             child.status.success()
@@ -101,7 +175,7 @@ impl Check {
             child.status
         );
         #[cfg(feature = "isolated-classic-reward")]
-        println!("NOVOVM_H2_EXPECTED={:x}", Sha256::digest(&bytes));
+        println!("NOVOVM_H2_EXPECTED={expected}");
         println!("Separate Windows process reopened all three purpose keys and recovered 49000000000 atoms from authenticated H2");
         Ok(())
     }
@@ -114,6 +188,30 @@ struct Restored {
     account: AccountId,
     controller: [u8; 32],
     view: NovNoteViewingKeyV1,
+}
+
+pub(super) fn open_certified_recipient(
+    owner: &AoemExecFacade,
+    dir: &Path,
+    raw: &[u8],
+    chain: u64,
+    genesis: [u8; 32],
+) -> Result<()> {
+    let body = novovm_protocol::native_economics::reward::packet::decode(raw)?;
+    let recipient = body
+        .recipient
+        .as_ref()
+        .context("missing certified Classic recipient")?;
+    let spend = reopen_classic_key(dir, "classic-spend.sealed")?;
+    let viewing = reopen_classic_key(dir, "classic-view.sealed")?;
+    owner.check_classic_issuance(
+        &spend,
+        &viewing,
+        crate::native_pipeline::business::nov_privacy::spend_domain(chain, genesis),
+        Sha256::digest(raw).into(),
+        recipient.output_index,
+        recipient,
+    )
 }
 
 fn reopen_classic_key(dir: &Path, name: &str) -> Result<Zeroizing<[u8; 32]>> {
@@ -287,7 +385,7 @@ fn check_cold_consecutive_sources() -> Result<()> {
         );
         let issued = check_consecutive_sources(
             &db,
-            h3,
+            (3, h3),
             domain.chain_id,
             domain.genesis_config_commitment,
             packet.claims[0].account,
@@ -404,18 +502,7 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
             );
             if index == 0 {
                 let dir = std::path::PathBuf::from(std::env::var_os(DIR).context("wallet")?);
-                let spend = reopen_classic_key(&dir, "classic-spend.sealed")?;
-                let viewing = reopen_classic_key(&dir, "classic-view.sealed")?;
-                let domain =
-                    crate::native_pipeline::business::nov_privacy::spend_domain(chain, genesis);
-                custody.check_classic_issuance(
-                    &spend,
-                    &viewing,
-                    domain,
-                    Sha256::digest(raw).into(),
-                    0,
-                    recipient,
-                )?;
+                open_certified_recipient(&custody, &dir, raw, chain, genesis)?;
                 println!("H2 protected Classic opening matched certified one-time key, amount, commitment and view tag");
             }
             crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::recipient_value(&check.digest,recipient)
@@ -778,6 +865,8 @@ pub(super) fn check_first_destination(
         &format!("{:x}", Sha256::digest(fs::read(&profile)?)),
         &state.join("producer"),
     )?;
+    #[cfg(feature = "isolated-classic-reward")]
+    let output_index = verifier.applicant_output_index(request.context)?;
     let chain = request.context.chain;
     let reviewed = request.request;
     let create = |name: &str| -> Result<Zeroizing<[u8; 32]>> {
@@ -861,13 +950,14 @@ pub(super) fn check_first_destination(
             "accepted altered Classic recipient proof"
         );
         *evidence.last_mut().context("missing recipient proof")? ^= 1;
-        println!("H2 Classic recipient verified; commitment and proof substitutions rejected; prove_selfcheck_us={prove_us} independent_with_envelope_us={verify_us} evidence_bytes={}", evidence.len());
+        println!("Classic recipient verified; commitment and proof substitutions rejected; prove_selfcheck_us={prove_us} independent_with_envelope_us={verify_us} evidence_bytes={}", evidence.len());
         #[cfg(feature = "isolated-classic-reward")]
         return Ok(
-            novovm_protocol::native_economics::reward::packet::attach_recipient(
+            novovm_protocol::native_economics::reward::packet::attach_recipient_at(
                 &raw,
                 &approval.signature,
                 &evidence,
+                output_index,
             )?,
         );
     }

@@ -1,4 +1,4 @@
-//! Detached applicant consent for isolated H2 verification only. Not a wire
+//! Detached applicant consent for isolated applicant verification only. Not a wire
 //! version, issuance certificate, proof of opening or permission to spend.
 use super::EnrollmentRewardRequest;
 use anyhow::{ensure, Result};
@@ -25,11 +25,9 @@ impl EnrollmentRewardRequest<'_> {
         approve: impl FnOnce(&[u8], &[u8], &'static [u8]) -> Result<Vec<u8>>,
     ) -> Result<(Vec<u8>, DestinationApproval)> {
         ensure!(
-            self.context.position.height == 2
-                && self.context.position.index == 0
-                && self.context.prior_count == 0
+            self.context.classic_applicant_position()
                 && self.recipients[0].claim.authorization_epoch == 1,
-            "expected first reward at H2"
+            "invalid Classic applicant position or epoch"
         );
         let destination = owner.classic_destination(reopened.0, reopened.1)?;
         ensure!(
@@ -83,7 +81,7 @@ impl EnrollmentRewardRequest<'_> {
 
 /// Check the original wallet consent against a previously authenticated
 /// issuance packet pin. Caller must obtain the pin and controller from
-/// independently verified H2 evidence. This grants no spending authority.
+/// independently verified issuance evidence. This grants no spending authority.
 #[cfg(windows)]
 pub fn reopen_first_destination_windows(
     owner: &AoemExecFacade,

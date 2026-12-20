@@ -34,7 +34,9 @@ impl AoemExecFacade {
     ) -> Result<()> {
         let body = packet::decode(recipient.inner)?;
         ensure!(
-            body.recipient.is_none() && body.recovery_proofs.is_some(),
+            body.recipient.is_none()
+                && body.recovery_proofs.is_some()
+                && index == recipient.output_index,
             "expected original recovery envelope"
         );
         use novovm_protocol::native_economics::{enrollment_amounts, EnrollmentFeeSource};
@@ -170,9 +172,8 @@ impl DestinationApproval {
         let signed = SignedEconomicEnrollmentV1::decode(packet.request)?;
         ensure!(
             packet.recovery_proofs.is_some()
-                && packet.context.position.height == 2
-                && packet.context.position.index == 0
-                && packet.context.prior_count == 0
+                && packet.recipient.is_none()
+                && packet.context.classic_applicant_position()
                 && packet.claims[0].authorization_epoch == 1
                 && signed.founder_asset_account.is_none()
                 && signed.sponsor.is_none(),

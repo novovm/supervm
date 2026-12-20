@@ -408,8 +408,29 @@ pub(in super::super::super) fn run_founder(
     );
     let consecutive = flow == FixtureFlow::RewardFinality
         && std::env::var_os("NOVOVM_TEST_CONSECUTIVE_REWARDS").is_some();
+    let mut enrollment_snapshot = _offline_dir;
     let mut first_packet = None;
-    for prior_count in 0..=u64::from(consecutive) {
+    // Only an explicit isolated ring run may issue more than the H2/H3 pair.
+    // Each member needs its own certified enrollment and protected wallet.
+    let applicants = 1 + u64::from(consecutive);
+    #[cfg(all(windows, feature = "isolated-classic-reward"))]
+    let applicants = if consecutive
+        && std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref() == Ok("ring")
+    {
+        ensure!(
+            std::env::var_os(windows_wallet::DIR).is_some()
+                && std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_RECIPIENT").is_some(),
+            "protected applicant wallets required"
+        );
+        u64::try_from(novovm_exec::resident::classic_privacy::RING_SIZE)?
+    } else if consecutive
+        && std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref() == Ok("retain-h2")
+    {
+        1
+    } else {
+        applicants
+    };
+    for prior_count in 0..applicants {
         run_paid_enrollment(
             prior_count,
             consecutive,
@@ -420,7 +441,7 @@ pub(in super::super::super) fn run_founder(
             &client_identity,
             &mut nodes,
             &mut clients,
-            _offline_dir.path(),
+            &mut enrollment_snapshot,
             economic_pin,
             &treasury_grant,
             [notes[0].output, notes[1].output],
@@ -448,7 +469,7 @@ fn read_enrollment_device(config: &ResidentConfig, chain_id: u64) -> Result<Mlds
 
 fn check_consecutive_sources(
     state: &dyn crate::native_pipeline::state::tree::StateNodeReader,
-    head: [u8; 32],
+    certified: (u64, [u8; 32]),
     chain: u64,
     genesis: [u8; 32],
     account: novovm_protocol::native_query::AccountId,
@@ -459,7 +480,8 @@ fn check_consecutive_sources(
 {
     use crate::native_pipeline::business::nov_privacy::note_state::private_economy;
     use novovm_protocol::native_query::AccountId;
-    let target = 3;
+    let (target, head) = certified;
+    ensure!(target > 2, "expected subsequent enrollment");
     let position = UcaOriginV1 {
         height: target,
         index: 0,
@@ -524,7 +546,7 @@ fn run_paid_enrollment(
     client_identity: &TransportIdentity,
     nodes: &mut Vec<rpc::RpcLifecycle>,
     clients: &mut Vec<client::NativeApplicationClient>,
-    enrollment_state: &std::path::Path,
+    snapshot: &mut tempfile::TempDir,
     economic_pin: [u8; 32],
     treasury_grant: &TreasuryGrant,
     genesis_outputs: [novovm_protocol::private_nov::PrivateNovOutputV1; 2],
@@ -542,6 +564,7 @@ fn run_paid_enrollment(
         native_query::AccountId,
     };
     let parent = nodes[0].node.controller.parent();
+    let enrollment_state = snapshot.path();
     let target = prior_count + 2;
     assert_eq!(parent.height, target - 1);
     let context = nodes[0].node.controller.context();
@@ -633,15 +656,18 @@ fn run_paid_enrollment(
     #[cfg(all(windows, feature = "genesis-pair-qualification"))]
     if std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_RECIPIENT").is_some() {
         ensure!(
-            prior_count == 0
+            (prior_count == 0 || cfg!(feature = "isolated-classic-reward"))
                 && wallet_dir.is_some()
                 && std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_DESTINATION").is_some(),
-            "recipient proof requires new H2 wallet and approved destination"
+            "recipient proof requires a new protected wallet and approved destination"
         );
     }
     #[cfg(all(windows, feature = "genesis-pair-qualification"))]
     if let Some(dir) = &wallet_dir {
-        ensure!(flow == FixtureFlow::RewardFinality, "isolated H2 only");
+        ensure!(
+            flow == FixtureFlow::RewardFinality,
+            "isolated reward finality only"
+        );
         windows_wallet::save(
             dir,
             context.chain_id,
@@ -649,6 +675,10 @@ fn run_paid_enrollment(
             [&root, &device, &wallet_key],
             &user_view,
         )?;
+        #[cfg(feature = "isolated-classic-reward")]
+        if enroll_node {
+            windows_wallet::retain_domain(dir, configs, &parent, economic_pin, treasury_view)?;
+        }
     }
     #[cfg(not(feature = "genesis-pair-qualification"))]
     let (raw, [reward_note, fee_note]): (Vec<u8>, [novovm_wallet::PreparedPrivateNote; 2]) =
@@ -815,7 +845,7 @@ fn run_paid_enrollment(
                 "wrong key published the enrollment"
             );
             let start = Instant::now();
-            let classic = prior_count == 0
+            let classic = (prior_count == 0 || cfg!(feature = "isolated-classic-reward"))
                 && std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_DESTINATION").is_some();
             let raw = if classic {
                 windows_wallet::check_first_destination(
@@ -1137,7 +1167,7 @@ fn run_paid_enrollment(
         assert_eq!(record.account, account);
         let authenticated = check_consecutive_sources(
             &state,
-            head,
+            (target, head),
             context.chain_id,
             context.genesis_config_commitment,
             account,
@@ -1148,6 +1178,14 @@ fn run_paid_enrollment(
             &raw,
         )?;
         assert_eq!(authenticated.output, reward_note.output);
+        #[cfg(all(windows, feature = "isolated-classic-reward"))]
+        windows_wallet::open_certified_recipient(
+            owner,
+            wallet_dir.as_deref().context("missing applicant custody")?,
+            &raw,
+            context.chain_id,
+            context.genesis_config_commitment,
+        )?;
         assert_eq!(
             record.enrollment_hash,
             <[u8; 32]>::from(Sha256::digest(&raw))
@@ -1156,9 +1194,12 @@ fn run_paid_enrollment(
         assert_eq!(
             private_economy::verified_supply(economic_pin, read)?,
             (
-                2,
-                2 * GENESIS_ALLOCATION_ATOMS + 100 * NOV_ATOMS_PER_NOV,
-                2 * NOV_ATOMS_PER_NOV,
+                prior_count + 1,
+                2 * GENESIS_ALLOCATION_ATOMS
+                    + novovm_protocol::native_economics::enrollment_issuance_atoms(
+                        prior_count + 1
+                    )?,
+                u128::from(prior_count + 1) * NOV_ATOMS_PER_NOV,
                 0
             )
         );
@@ -1167,7 +1208,11 @@ fn run_paid_enrollment(
                 &reward_note,
                 account,
                 &user_view,
-                49 * NOV_ATOMS_PER_NOV,
+                novovm_protocol::native_economics::enrollment_amounts(
+                    prior_count,
+                    novovm_protocol::native_economics::EnrollmentFeeSource::Reward,
+                )?
+                .recipient_atoms,
                 treasury,
             ),
             (
@@ -1203,7 +1248,22 @@ fn run_paid_enrollment(
             assert_eq!(open(&recipient)?.amount, amount);
             assert!(open(&wrong).is_err());
         }
-        println!("H{target} cold certified supply count=2, same packet credited once, second reward=49 treasury=1, credential and wrong-owner rejection checked");
+        println!("H{target} cold certified supply count={}, same packet credited once; reward, treasury, credential and wrong-owner rejection checked",prior_count+1);
+        #[cfg(all(windows, feature = "isolated-classic-reward"))]
+        if std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref() == Ok("ring")
+            && prior_count + 1 < novovm_exec::resident::classic_privacy::RING_SIZE as u64
+        {
+            let header = header_at(nodes, &mut clients[0], target)?;
+            *snapshot = offline_authorities(
+                &configs[0],
+                nodes[0].node.validators.hash(),
+                parent,
+                target,
+                &header,
+                &state,
+            )?
+            .0;
+        }
         return Ok(());
     }
     let header = header_at(nodes, &mut clients[0], 2)?;
@@ -1414,6 +1474,14 @@ fn run_paid_enrollment(
     };
     let recovered = reward_at(&wallet.account, context.genesis_config_commitment)?;
     assert_eq!(recovered.output, reward_note.output);
+    #[cfg(all(windows, feature = "isolated-classic-reward"))]
+    windows_wallet::open_certified_recipient(
+        owner,
+        wallet_dir.as_deref().context("missing applicant custody")?,
+        &raw,
+        context.chain_id,
+        context.genesis_config_commitment,
+    )?;
     if let Some(r) = novovm_protocol::native_economics::reward::packet::decode(&raw)?.recipient {
         use crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_first_reward;
         let read = |body: &[u8]| {
@@ -1518,6 +1586,7 @@ fn run_paid_enrollment(
     }
     println!("H2 finalized both proofs and both recipients recovered their private notes");
     if enroll_node {
+        *snapshot = _offline_dir;
         *first_packet = Some(raw.clone());
         ensure!(
             nodes[2].node.bootstrap_limited(),
