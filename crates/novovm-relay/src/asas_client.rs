@@ -438,7 +438,7 @@ fn promotion_fresh(
 }
 
 impl NativeRecovery<'_> {
-    // Only called with a verified service lookup. Keep the existing one-shot
+    // Only called with a verified service lookup. Keep the existing signed
     // locator current while the carrier is active, including UDP withdrawals.
     // Never reuse a login or write a UDP address before a successful handshake.
     fn refresh(
@@ -607,6 +607,10 @@ fn save_locator(
 }
 
 fn save_hint(path: PathBuf, bytes: &[u8]) {
+    write_hint(path, bytes, true);
+}
+
+fn write_hint(path: PathBuf, bytes: &[u8], replace: bool) {
     use std::io::Write;
     let tmp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
     let mut opts = std::fs::OpenOptions::new();
@@ -619,7 +623,13 @@ fn save_hint(path: PathBuf, bytes: &[u8]) {
     };
     let written = file.write_all(bytes);
     drop(file);
-    if written.and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+    if !replace {
+        // Publish complete bytes without replacing a concurrent renewal or withdrawal.
+        if written.is_ok() {
+            let _ = std::fs::hard_link(&tmp, &path);
+        }
+        let _ = std::fs::remove_file(tmp);
+    } else if written.and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
         let _ = std::fs::remove_file(tmp);
         eprintln!("ASAS direct hint not saved");
     }
@@ -717,8 +727,8 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
     eprintln!("route-ms cache-miss={}", started.elapsed().as_millis());
     use novovm_network::discovery_control::decode_node_locator_v1;
     // A signed locator is only a short-lived route hint. Never cache
-    // login, device grants or transport state. Consume once so a
-    // failed connection returns to discovery on the next attempt.
+    // login, device grants or transport state. Consume before use so a failed
+    // connection returns to discovery. Only a successful login may restore it.
     let hint =
         direct_hint_path(config, identity.public_key()).map(|path| path.with_extension("locator"));
     let prior = hint.as_ref().and_then(|path| {
@@ -758,7 +768,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
         {
             return None;
         }
-        Some(record)
+        Some((record, bytes))
     });
     let endpoint = {
         let bind = async {
@@ -809,7 +819,9 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             || Ok(()),
             move |scope| {
                 Box::pin(async move {
-                    let record = if let Some(record) = prior {
+                    let mut consumed = None;
+                    let record = if let Some((record, bytes)) = prior {
+                        consumed = hint.map(|path| (path, bytes));
                         eprintln!("route-ms signed-cache={}", started.elapsed().as_millis());
                         record
                     } else {
@@ -870,6 +882,13 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         }
                         record
                     };
+                    let restore_hint = || {
+                        if let Some((path, bytes)) = consumed {
+                            if wall_ms().is_ok_and(|now| locator_covers_probe(now, record.expires_at_ms, config.carrier_fallback)) {
+                                write_hint(path, &bytes, false);
+                            }
+                        }
+                    };
                     ensure!(
                         wall_ms()? < record.expires_at_ms,
                         ClientFailureStage::Discovery
@@ -889,6 +908,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             eprintln!("ASAS B transport selected: native-udp");
                             if let Some(uca) = &config.uca {
                                 client.login(&config, uca, &identity).await?;
+                                restore_hint();
                                 remember_direct(&config, identity.public_key(), addr);
                             }
                             // Login or IPC failure must never replay on a carrier.
@@ -905,6 +925,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
                     if let Some(uca) = &config.uca {
                         client.login(&config, uca, &identity).await?;
+                        restore_hint();
                         // No application IPC has started. Only a transport miss
                         // may retain this already authenticated carrier.
                         eprintln!("route-ms carrier-login={}", started.elapsed().as_millis());
@@ -2113,6 +2134,7 @@ mod tests {
         use novovm_network::discovery_control::{decode_node_locator_v1, native_locator_id_v1};
         let pins = (7, [1; 32], [2; 32]);
         let path = std::env::temp_dir().join(format!("asas-{}.locator", rand::random::<u64>()));
+        let mut previous: Option<Vec<u8>> = None;
         for record in [&updated, &revoked] {
             let signed = novovm_network::product_directory::sign_relay_record_v1(
                 &key,
@@ -2124,6 +2146,14 @@ mod tests {
             )?;
             save_locator(path.clone(), &signed, pins);
             let bytes = std::fs::read(&path)?;
+            if let Some(old) = previous.take() {
+                write_hint(path.clone(), &old, false);
+                assert_eq!(std::fs::read(&path)?, bytes, "withdrawal must win");
+            }
+            std::fs::remove_file(&path)?;
+            write_hint(path.clone(), &bytes, false);
+            assert_eq!(std::fs::read(&path)?, bytes);
+            previous = Some(bytes.clone());
             let read = decode_node_locator_v1(&bytes, key.public_key(), pins, now, &key)?;
             assert_eq!(read.sequence, record.sequence);
             assert_eq!(
