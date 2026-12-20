@@ -11,13 +11,20 @@ pub(super) enum Request<T> {
     Confirmed,
     // Only one reply object can defer rotation for this source and body.
     Ordinary(Option<(Id, usize)>),
+    // A measured increase on the same live assembly can bridge one flat
+    // sample. An unchanged count can spend this edge, never renew it.
+    Advancing(Id, usize),
 }
 
 impl<T: Copy> Request<T> {
     pub(super) fn claim(&self) -> Option<T> {
         match self {
             Self::Successor(context) => Some(*context),
-            Self::Ordinary(_) | Self::Awaiting(_) | Self::InFlight(_) | Self::Confirmed => None,
+            Self::Ordinary(_)
+            | Self::Advancing(..)
+            | Self::Awaiting(_)
+            | Self::InFlight(_)
+            | Self::Confirmed => None,
         }
     }
 }
@@ -66,7 +73,7 @@ pub(super) fn schedule<T>(
             let owner = sources[previous];
             let key = (owner, *id);
             // A decision query tick is not evidence of a stalled reply.
-            // Only consider unambiguous demand. Different fragments, stale
+            // Only consider unambiguous demand. Different fragments, regressing
             // progress, an expired assembly or a lost session release the
             // source on this tick. This never authorizes a body or a vote.
             if missing.iter().all(|(p, b)| *p != owner || b == id) {
@@ -89,12 +96,23 @@ pub(super) fn schedule<T>(
                 if confirmed || matches!(request, Request::Awaiting(_) | Request::InFlight(_)) {
                     *request = Request::Ordinary(None);
                 }
-                if let (Some(Request::Ordinary(last)), Some((fragment, count))) =
-                    (requested.get_mut(&key), progress(owner))
-                {
-                    if last.is_none_or(|(old, n)| old == fragment && count > n) {
-                        *last = Some((fragment, count));
-                        return false;
+                if let Some(sample @ (fragment, count)) = progress(owner) {
+                    match *request {
+                        Request::Ordinary(None) => {
+                            *request = Request::Ordinary(Some(sample));
+                            return false;
+                        }
+                        Request::Ordinary(Some((old, n))) | Request::Advancing(old, n)
+                            if old == fragment && count > n =>
+                        {
+                            *request = Request::Advancing(fragment, count);
+                            return false;
+                        }
+                        Request::Advancing(old, n) if (old, n) == sample => {
+                            *request = Request::Ordinary(Some(sample));
+                            return false;
+                        }
+                        _ => {}
                     }
                 }
                 // The request itself just arrived. Consume this edge once,
@@ -216,6 +234,30 @@ mod tests {
             schedule(&offers, &mut held, true, |_| None),
             vec![(x, vec![b, a])]
         );
+    }
+
+    #[test]
+    fn live_repair_can_bridge_a_gap_but_only_new_work_rearms_it() {
+        let (a, b, x, f) = ([1; 32], [2; 32], [3; 32], [4; 32]);
+        let offers = [(a, x), (b, x)];
+        let mut held = BTreeMap::from([((a, x), Request::<u8>::Ordinary(None))]);
+        // H437 peer 0: first accepts sampled at the decision cadence.
+        for n in [6282, 6312, 6333, 6333, 6356, 6367, 6426, 6426, 6479] {
+            assert!(schedule(&offers, &mut held, true, |_| Some((f, n))).is_empty());
+        }
+        for sample in [None, Some((b, 6480)), Some((f, 6478))] {
+            let mut live = BTreeMap::from([((a, x), Request::<u8>::Advancing(f, 6479))]);
+            assert_eq!(
+                schedule(&offers, &mut live, true, |_| sample),
+                vec![(x, vec![b, a])]
+            );
+        }
+        assert!(schedule(&offers, &mut held, true, |_| Some((f, 6479))).is_empty());
+        assert_eq!(
+            schedule(&offers, &mut held, true, |_| Some((f, 6479))),
+            vec![(x, vec![b, a])]
+        );
+        assert!(held.is_empty());
     }
 
     #[test]
