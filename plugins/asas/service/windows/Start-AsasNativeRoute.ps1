@@ -149,7 +149,9 @@ try {
         $files.EnableRaisingEvents = [bool]$pending
         if ($pending -and (Test-RouteIdle)) {
             # Only recycle this launcher's own route on confirmed address replacement.
-            if (!$child.HasExited -and (Test-RouteIdle)) {
+            # Reading the task history can outlast a DHCP or IPv6 change.
+            # Keep the current owner and timed retry if the target vanished.
+            if ((Get-RouteEndpoint) -eq $next -and (Test-RouteIdle) -and !$child.HasExited) {
                 $child.Kill()
                 $child.WaitForExit()
                 Unregister-Event asas.exit

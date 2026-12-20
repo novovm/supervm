@@ -20,6 +20,11 @@ function Get-NetIPAddress {
         }
         return
     }
+    if ($switch -is [hashtable] -and $switch.flap) {
+        $switch.flap++
+        # The new IPv6 address disappears between selection and recycle.
+        if ($switch.flap -eq 3) { return }
+    }
     [pscustomobject]@{AddressState='Preferred';IPAddress='fe80::1';SuffixOrigin='Link'}
     if ($reservedV6) {
         foreach ($address in '2001:0db8::1','2001:1ff::1','2002::1','3fff:fff::1','2600::5%1') {
@@ -152,7 +157,7 @@ throw 'Finished route observation'
     'Missing adapter, link-local retry and recovery to absolute listener policy passed'
 
     # Keep a real disposable process alive while suppressing task-file events.
-    $switch = @{child=$null; waits=0}
+    $switch = @{child=$null; waits=0; flap=0}
     $ipv4Only = $true
     [IO.File]::WriteAllText($taskFile,'{"status":"running"}')
     [IO.File]::WriteAllText($probe, @'
@@ -177,8 +182,15 @@ exit 0
         }
         if (!$files.EnableRaisingEvents) { throw 'Pending route missed task watcher' }
         if (Get-Event | Where-Object SourceIdentifier -in 'asas.ip','asas.Changed') { throw 'Unconsumed route burst' }
+        if ($switch.waits -eq 3) {
+            if (!$Timeout -or $switch.flap -ne 3) { throw 'Lost retry after transient address loss' }
+            return
+        }
         if ($switch.waits -ne 2 -or $Timeout -ne 2) { throw 'Pending route lost its timed retry' }
+        $files.EnableRaisingEvents = $false
         [IO.File]::WriteAllText($taskFile,'{"status":"completed"}')
+        $files.EnableRaisingEvents = $true
+        $switch.flap = 1
     }
     try {
         & "$PSScriptRoot/Start-AsasNativeRoute.ps1" -Executable $probe -Root $root -AdapterId $adapter -Port 12345
@@ -187,7 +199,7 @@ exit 0
         if ($_.Exception.Message -ne 'Replacement requested') { throw }
     }
     $spec = Get-Content -LiteralPath (Join-Path $root 'native-listener.json') -Raw | ConvertFrom-Json
-    if ($switch.waits -ne 2 -or $spec.listen -ne '[2600::3]:12345') { throw 'Failed switch after missed event' }
+    if ($switch.waits -ne 3 -or $spec.listen -ne '[2600::3]:12345') { throw 'Failed switch after missed event or transient address loss' }
     'Active task survived address change and timed retry recovered after completion'
 } finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
