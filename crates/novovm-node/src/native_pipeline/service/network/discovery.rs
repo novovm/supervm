@@ -24,6 +24,7 @@ mod dial_tests;
 pub(in crate::native_pipeline::service) use dial_tests::assert_resident_uca_publication;
 mod join;
 mod recovery;
+pub use join::chain_sync::read_snapshot::ReadSnapshot;
 pub(super) use join::chain_sync::uca_network_admission::{AdmissionEvidence, NetworkUcaAdmission};
 pub(crate) use join::chain_sync::ReadRoute;
 #[cfg(test)]

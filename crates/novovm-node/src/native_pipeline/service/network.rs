@@ -36,6 +36,7 @@ pub(in crate::native_pipeline::service) use discovery::test_slow_cached_receipt;
 #[cfg(test)]
 pub(in crate::native_pipeline::service) use discovery::validated_uca_node_locator;
 pub(crate) use discovery::ReadRoute;
+pub use discovery::ReadSnapshot;
 pub use discovery::{
     check_installed_profile, discover_acode_pairing_routes_v1,
     discover_existing_verified_receipt_at, discover_installed, discover_installed_from_profile,

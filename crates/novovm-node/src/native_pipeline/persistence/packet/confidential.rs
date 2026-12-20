@@ -71,7 +71,7 @@ impl RecoveredConfidentialArchive {
     /// Bind fresh proof verification and staging to the exact recovered packet.
     /// The packet comparison covers the parent, ordered body, receipts and effects.
     pub fn checked_replay<'a>(
-        &self,
+        &'a self,
         replayed: &'a StagedSpends,
         budget: PacketBudget,
     ) -> Result<ReplayedConfidentialArchive<'a>> {
@@ -84,7 +84,10 @@ impl RecoveredConfidentialArchive {
             replayed.receipts().len() == replayed.transactions().len(),
             "verified confidential replay has inconsistent receipt and transaction counts"
         );
-        Ok(ReplayedConfidentialArchive { replayed })
+        Ok(ReplayedConfidentialArchive {
+            replayed,
+            recovered: self,
+        })
     }
 
     pub fn context(&self) -> &BatchContext {
@@ -108,6 +111,7 @@ impl RecoveredConfidentialArchive {
 /// Output source evidence from a matched, nonvoting replay. Finality requires
 /// separate certification by the chain.
 pub struct ReplayedConfidentialArchive<'a> {
+    recovered: &'a RecoveredConfidentialArchive,
     replayed: &'a StagedSpends,
 }
 
@@ -124,6 +128,20 @@ pub struct ReplayedConfidentialOutput {
 }
 
 impl ReplayedConfidentialArchive<'_> {
+    #[cfg(feature = "iroh-transport")]
+    pub(crate) fn check_indexed_header(&self, bytes: &[u8], digest: NodeHash) -> Result<()> {
+        crate::native_pipeline::consensus::statement::finalized_header::indexed_candidate(
+            bytes,
+            digest,
+            |_, _| Ok(Some(&self.recovered.0)),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn source_context(&self) -> &BatchContext {
+        self.recovered.context()
+    }
+
     pub fn output_origin(&self, output_index: u64) -> Result<ReplayedConfidentialOutput> {
         let (range, receipt, transaction) = self
             .replayed
@@ -148,7 +166,7 @@ impl ReplayedConfidentialArchive<'_> {
         context: &BatchContext,
         indices: &BTreeSet<u64>,
     ) -> Result<Vec<ReplayedConfidentialOutput>> {
-        let source = self.replayed.effects().context();
+        let source = self.source_context();
         let end_version = source
             .parent_state_version
             .checked_add(u64::try_from(self.replayed.transactions().len())?)

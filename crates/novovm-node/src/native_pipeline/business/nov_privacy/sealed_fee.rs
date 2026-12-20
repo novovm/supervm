@@ -7,10 +7,13 @@ use crate::native_pipeline::persistence::packet::{
     ReplayedConfidentialArchive, ReplayedConfidentialOutput,
 };
 use anyhow::{ensure, Context, Result};
+#[cfg(feature = "iroh-transport")]
+use novovm_exec::resident::classic_privacy::{
+    ClassicFeeSealedVerifier, PublicFeeSealedTransaction, VerifiedFeeSealedBatch,
+};
 use novovm_exec::{
     resident::classic_privacy::{
-        ClassicFeeSealedVerifier, FeeSealedStatement, FeeSealedTransaction,
-        PublicFeeSealedTransaction, VerifiedFeeSealedBatch, VerifiedTransaction, WalletBackend,
+        FeeSealedStatement, FeeSealedTransaction, VerifiedTransaction, WalletBackend,
         WalletFeePolicy, MAX_FEE_PROOF_BYTES,
     },
     AoemExecFacade,
@@ -375,6 +378,7 @@ impl CapturedFeeSealedSpends {
         &self,
         verifier: &mut ClassicFeeSealedVerifier<'_>,
         policy: &DirectNovFeePolicy,
+        history: &mut crate::native_pipeline::service::network::ReadSnapshot,
         sources: &[&ReplayedConfidentialArchive<'_>],
         mldsa: &novovm_exec::pq_signature::OwnedMldsaVerifier,
         signatures: &[super::ClassicOneTimeSignature<'_>],
@@ -383,7 +387,7 @@ impl CapturedFeeSealedSpends {
             !signatures.is_empty() && signatures.len() == self.0.hints.len(),
             "invalid Classic signature count"
         );
-        self.review_with_replayed_origins(verifier, policy, sources)?
+        self.review_with_replayed_origins(verifier, policy, history, sources)?
             .verify_one_time_signatures(mldsa, signatures)
     }
 
@@ -391,13 +395,26 @@ impl CapturedFeeSealedSpends {
     /// Check fee and CLSAG proofs for the exact replay-resolved envelopes and
     /// pair each result with its captured parent inputs. The caller supplies
     /// certified source history and the policy authorized for that parent.
+    #[cfg(feature = "iroh-transport")]
     pub fn review_with_replayed_origins(
         &self,
         verifier: &mut ClassicFeeSealedVerifier<'_>,
         policy: &DirectNovFeePolicy,
+        history: &mut crate::native_pipeline::service::network::ReadSnapshot,
         sources: &[&ReplayedConfidentialArchive<'_>],
     ) -> Result<VerifiedFeeSealedOriginBatch<'_>> {
         let fee_policy = policy.classic_wallet_policy()?;
+        let members = self
+            .0
+            .hints
+            .iter()
+            .map(|inputs| inputs.len() * RING_SIZE)
+            .sum::<usize>();
+        ensure!(
+            sources.len() <= members,
+            "too many confidential source archives"
+        );
+        history.check_spend_sources(self.0.input.plan().context(), sources)?;
         let (domain, resolved) = self.resolve_with_replayed_origins(sources)?;
         let requests: Vec<_> = resolved
             .iter()

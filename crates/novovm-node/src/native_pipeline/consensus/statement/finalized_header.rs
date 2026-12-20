@@ -146,6 +146,56 @@ pub(crate) fn encode(block: &ArchiveBlock) -> Result<Vec<u8>> {
     encode_evidence(header, block.proposal(), block.certificate())
 }
 
+#[cfg(feature = "iroh-transport")]
+pub(crate) fn check_spend_tip(spend: &BatchContext, tip: &ParentPoint) -> Result<()> {
+    ensure!(
+        tip.height.checked_add(1) == Some(spend.height)
+            && tip.height == spend.parent_height
+            && tip.block_hash == spend.parent_block_hash
+            && tip.state_root == spend.parent_state_root
+            && tip.receipt_batch_commitment == spend.parent_receipt_root
+            && tip.state_version == spend.parent_state_version,
+        "spend parent differs from the verified snapshot tip"
+    );
+    Ok(())
+}
+
+/// Only the independently verified snapshot index can supply this digest.
+/// Compare a borrowed replay record without promoting it to a voting candidate.
+#[cfg(feature = "iroh-transport")]
+pub(crate) fn indexed_candidate<
+    T: std::borrow::Borrow<crate::native_pipeline::persistence::StoredCandidate>,
+>(
+    bytes: &[u8],
+    certified_digest: Hash,
+    read: impl FnOnce(Hash, &BatchContext) -> Result<Option<T>>,
+) -> Result<T> {
+    use sha2::{Digest, Sha256};
+    ensure!(
+        Hash::from(Sha256::digest(bytes)) == certified_digest,
+        "cached finalized header differs from its verified digest"
+    );
+    let (header, _): (Header, _) = postcard::take_from_bytes(
+        bytes
+            .strip_prefix(MAGIC)
+            .context("unrecognized certified header")?,
+    )?;
+    let candidate = read(header.candidate_id, &header.execution)?
+        .context("certified block body missing in archive")?;
+    let stored = candidate.borrow();
+    ensure!(
+        &header.execution == stored.context()
+            && header.candidate_id == stored.candidate_id()
+            && header.state_root == stored.state_root()
+            && header.receipt_batch_commitment == stored.receipt_batch_commitment()
+            && header.execution_statement == stored.statement_commitment()
+            && header.document_digest == stored.document_digest()
+            && header.transaction_count == u64::try_from(stored.raw_transactions().len())?,
+        "archived body differs from the verified header"
+    );
+    Ok(candidate)
+}
+
 /// The digest comes from the local read snapshot's independently verified
 /// immutable header index. A body is servable only for that exact statement.
 #[cfg(feature = "iroh-transport")]
@@ -161,32 +211,11 @@ pub(crate) fn archived_body(
         business::nov_privacy::note_state::is_payment_profile, consensus::transport,
         service::native_decode_limits,
     };
-    use sha2::{Digest, Sha256};
-    ensure!(
-        Hash::from(Sha256::digest(bytes)) == certified_digest,
-        "cached finalized header differs from its verified digest"
-    );
-    let (header, _): (Header, _) = postcard::take_from_bytes(
-        bytes
-            .strip_prefix(MAGIC)
-            .context("unrecognized certified header")?,
-    )?;
-    let stored = read(header.candidate_id, &header.execution)?
-        .context("certified block body missing in archive")?;
-    ensure!(
-        &header.execution == stored.context()
-            && header.candidate_id == stored.candidate_id()
-            && header.state_root == stored.state_root()
-            && header.receipt_batch_commitment == stored.receipt_batch_commitment()
-            && header.execution_statement == stored.statement_commitment()
-            && header.document_digest == stored.document_digest()
-            && header.transaction_count == u64::try_from(stored.raw_transactions().len())?,
-        "archived body differs from the verified header"
-    );
-    if is_payment_profile(&header.execution) {
+    let stored = indexed_candidate(bytes, certified_digest, read)?;
+    if is_payment_profile(stored.context()) {
         return transport::encode(
             &transport::Message::Body {
-                context: header.execution,
+                context: *stored.context(),
                 raw_transactions: stored.raw_transactions().to_vec(),
             },
             private_payment_body_limits(),

@@ -714,7 +714,46 @@ fn cold_archive_witness() -> Result<()> {
     let (header, _) = finalized_header::verify_with_decision(&encoded, &set, genesis, &anchor)?;
     ensure!(header.point() == head && block.certificate().verify(&set)?.round() == expected_round);
     #[cfg(feature = "iroh-transport")]
-    header.check_recovered_candidate(block.stored())?;
+    {
+        use crate::native_pipeline::persistence::StoredCandidate;
+        use sha2::{Digest, Sha256};
+        header.check_recovered_candidate(block.stored())?;
+        let execution = header.execution_context();
+        finalized_header::check_spend_tip(execution, &anchor)?;
+        let mut fork = anchor;
+        fork.block_hash[0] ^= 1;
+        ensure!(finalized_header::check_spend_tip(execution, &fork).is_err());
+        let mut stale = anchor;
+        stale.state_root[0] ^= 1;
+        ensure!(finalized_header::check_spend_tip(execution, &stale).is_err());
+        let digest = Sha256::digest(&encoded).into();
+        finalized_header::indexed_candidate(&encoded, digest, |_, _| {
+            Ok(Some(block.stored().as_ref()))
+        })?;
+        ensure!(finalized_header::indexed_candidate::<&StoredCandidate>(
+            &encoded,
+            digest,
+            |_, _| Ok(None)
+        )
+        .is_err());
+        ensure!(
+            finalized_header::indexed_candidate(&[], digest, |_, _| Ok(Some(
+                block.stored().as_ref()
+            )))
+            .is_err()
+        );
+        let mut foreign = genesis;
+        foreign.chain_id ^= 1;
+        ensure!(finalized_header::verify_with_decision(&encoded, &set, foreign, &anchor).is_err());
+        let mut changed = encoded.clone();
+        *changed.last_mut().context("missing signed evidence")? ^= 1;
+        ensure!(
+            finalized_header::indexed_candidate(&changed, digest, |_, _| Ok(Some(
+                block.stored().as_ref()
+            )))
+            .is_err()
+        );
+    }
     ensure!(block.stored().raw_transactions() == std::slice::from_ref(&raw));
     let intent = SignedApplicationGrantV1::decode(&raw)?.intent;
     let receipts = block.stored().receipt_bytes();

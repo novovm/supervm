@@ -341,6 +341,42 @@ impl ReadSnapshot {
         Some(())
     }
 
+    /// The index is built once from a trusted checkpoint by verify_header.
+    /// Require the very same tip and one exact certified statement per source
+    /// height, including the immediate parent. No fallback to a height lookup.
+    pub(crate) fn check_spend_sources(
+        &mut self,
+        spend: &crate::native_pipeline::execution::plan::BatchContext,
+        sources: &[&crate::native_pipeline::persistence::packet::ReplayedConfidentialArchive<'_>],
+    ) -> Result<()> {
+        finalized_header::check_spend_tip(spend, &self.tip)?;
+        let mut heights = std::collections::BTreeSet::new();
+        for source in sources {
+            let context = source.source_context();
+            let height = context.height;
+            ensure!(
+                context.chain_id == spend.chain_id
+                    && context.genesis_config_commitment == spend.genesis_config_commitment
+                    && context.protocol_commitment == spend.protocol_commitment
+                    && (self.first_height..=self.tip.height).contains(&height)
+                    && heights.insert(height),
+                "wrong, duplicate or uncovered confidential source"
+            );
+            self.load_verified_header(height, None)
+                .context("missing certified confidential source header")?;
+            let (_, digest, bytes) = self
+                .cached_header
+                .as_ref()
+                .context("missing indexed header")?;
+            source.check_indexed_header(bytes, *digest)?;
+        }
+        ensure!(
+            !heights.is_empty(),
+            "missing certified confidential sources"
+        );
+        Ok(())
+    }
+
     fn body(&mut self, selector: ArchiveSelector) -> Option<Answer> {
         self.archive.as_ref()?;
         if !(self.first_height..=self.tip.height).contains(&selector.height)
