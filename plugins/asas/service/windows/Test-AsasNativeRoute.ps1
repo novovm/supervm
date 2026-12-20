@@ -154,9 +154,14 @@ exit 0
         if ($switch.child.HasExited) { throw 'Listener interrupted while running' }
         $switch.waits++
         if ($switch.waits -eq 1) {
+            if ($files.EnableRaisingEvents) { throw 'Stable route watching task writes' }
             $script:ipv4Only = $false
+            $null = New-Event -SourceIdentifier asas.ip
+            $null = New-Event -SourceIdentifier asas.Changed
             return New-Event -SourceIdentifier asas.ip
         }
+        if (!$files.EnableRaisingEvents) { throw 'Pending route missed task watcher' }
+        if (Get-Event | Where-Object SourceIdentifier -in 'asas.ip','asas.Changed') { throw 'Unconsumed route burst' }
         if ($switch.waits -ne 2 -or $Timeout -ne 2) { throw 'Pending route lost its timed retry' }
         [IO.File]::WriteAllText($taskFile,'{"status":"completed"}')
     }

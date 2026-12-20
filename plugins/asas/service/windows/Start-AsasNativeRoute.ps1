@@ -108,7 +108,6 @@ try {
     foreach ($kind in 'Changed','Created','Renamed','Deleted') {
         Register-ObjectEvent $files $kind -SourceIdentifier "asas.$kind"
     }
-    $files.EnableRaisingEvents = $true
     $pending = $false
     $retrySeconds = 2
     $waiting = $false
@@ -123,6 +122,9 @@ try {
         }
         $waiting = !$next
         $pending = $child -and $next -and $bound -ne $next
+        # Arm before checking idle so completion cannot fall between the two.
+        # Normal task writes need no wakeups on a stable route.
+        $files.EnableRaisingEvents = [bool]$pending
         if ($pending -and (Test-RouteIdle)) {
             # Only recycle this launcher's own route on confirmed address replacement.
             if (!$child.HasExited -and (Test-RouteIdle)) {
@@ -132,6 +134,7 @@ try {
                 $child.Dispose()
                 $child = $null
                 $pending = $false
+                $files.EnableRaisingEvents = $false
             }
         }
         # A locked task file or a dropped watcher event must not strand the
@@ -175,6 +178,14 @@ try {
                 if ($eventItem.SourceIdentifier -eq 'asas.ip') { $retrySeconds = 2 }
                 # Coalesce Windows duplicate address detection and atomic task-file renames.
                 Start-Sleep -Milliseconds 600
+                # The next pass reads current addresses and task state. Consume
+                # the whole burst once, keeping process-exit notifications.
+                foreach ($queued in @(Get-Event | Where-Object {
+                    $_.SourceIdentifier -in 'asas.ip','asas.Changed','asas.Created','asas.Renamed','asas.Deleted'
+                })) {
+                    if ($queued.SourceIdentifier -eq 'asas.ip') { $retrySeconds = 2 }
+                    Remove-Event -EventIdentifier $queued.EventIdentifier
+                }
                 break
             }
         } while ($true)
