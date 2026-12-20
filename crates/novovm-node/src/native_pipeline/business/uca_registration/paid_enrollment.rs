@@ -306,15 +306,14 @@ impl PaidEnrollment {
     }
 }
 
-pub(crate) fn read_current_credential(
+/// Historical enrollment evidence only. Never infer current spending authority
+/// from an issuance key, which can have been rotated or revoked.
+pub(crate) fn read_issued_credential(
     chain: u64,
     genesis: &NodeHash,
     position: ProofPositionV2,
     mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
 ) -> Result<(ReceivingRecord, Vec<u8>)> {
-    use crate::native_pipeline::business::{
-        quoted_transfer::Account, uca_spend_state::read_account_authority_with,
-    };
     use anyhow::Context;
     ensure!(
         position.proof_index == ProofPositionV2::RECEIVING,
@@ -331,12 +330,27 @@ pub(crate) fn read_current_credential(
         "invalid receiving credential or reverse index"
     );
     let public = record_pages::read_with(&mut read, &public_key_prefix(&key), RECEIVING_KEY_BYTES)?;
+    ensure!(
+        novovm_protocol::uca_spend::spend_key_ref_v1(&public)? == record.key_ref,
+        "invalid receiving credential key"
+    );
+    Ok((record, public))
+}
+
+pub(crate) fn read_current_credential(
+    chain: u64,
+    genesis: &NodeHash,
+    position: ProofPositionV2,
+    mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
+) -> Result<(ReceivingRecord, Vec<u8>)> {
+    use crate::native_pipeline::business::{
+        quoted_transfer::Account, uca_spend_state::read_account_authority_with,
+    };
+    let (record, public) = read_issued_credential(chain, genesis, position, &mut read)?;
     let account = Account::try_from(record.account.as_bytes()).map_err(anyhow::Error::msg)?;
     let authority = read_account_authority_with(chain, genesis, &account, read)?;
     ensure!(
-        authority.active
-            && authority.management_key_ref == record.key_ref
-            && novovm_protocol::uca_spend::spend_key_ref_v1(&public)? == record.key_ref,
+        authority.active && authority.management_key_ref == record.key_ref,
         "revoked, stale or invalid receiving credential"
     );
     Ok((record, public))

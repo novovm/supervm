@@ -244,6 +244,18 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
             read_first_reward(&db, root, chain, genesis, &packet.claims[1].account, raw).is_err(),
             "treasury accepted as applicant"
         );
+        // A changed proof leaves the issued notes, claims and signed request
+        // intact. Even a well-framed substitution must fail the H2 packet pin.
+        let mut altered = raw.clone();
+        let proof_end = altered.len() - packet.request.len();
+        altered[proof_end - 1] ^= 1;
+        novovm_protocol::native_economics::reward::packet::decode(&altered)?;
+        ensure!(
+            read_first_reward(&db, root, chain, genesis, &account, &altered)
+                .is_err_and(|e| e.to_string()
+                    == "first reward differs from authenticated receiving credential"),
+            "substituted recovery proof did not fail the enrollment binding"
+        );
         let mut wrong_pin = raw.clone();
         let offset = raw.len()
             - packet.request.len()

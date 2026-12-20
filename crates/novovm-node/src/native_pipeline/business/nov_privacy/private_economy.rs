@@ -438,8 +438,8 @@ fn first_reward_transcript(
 }
 
 /// Match the recipient slot of the first paid enrollment to the authenticated
-/// issuance state. The packet is a private lookup hint. Its proof bytes are
-/// not certified by this read. Never use this as enrollment or spend admission.
+/// issuance state and original receiving credential. The authenticated packet
+/// digest binds the bytes, but does not reverify proofs or authorize spending.
 pub fn read_first_reward(
     reader: &dyn StateNodeReader,
     root: NodeHash,
@@ -489,6 +489,20 @@ pub fn read_first_reward(
             && item.output == packet.outputs[0]
             && item.recovery_ciphertext == packet.ciphertexts[0],
         "first enrollment reward source mismatch"
+    );
+    let (credential, public) =
+        crate::native_pipeline::business::uca_registration::paid_enrollment::read_issued_credential(
+            chain,
+            &genesis,
+            novovm_protocol::uca_number::ProofPositionV2::receiving(ctx.position),
+            |key| read_state_value(reader, root, key),
+        )?;
+    ensure!(
+        credential.account == *account
+            && credential.key_ref == intent.receiving_key_ref
+            && public == command.receiving_public_key
+            && credential.enrollment_hash == NodeHash::from(Sha256::digest(raw)),
+        "first reward differs from authenticated receiving credential"
     );
     Ok(item)
 }
