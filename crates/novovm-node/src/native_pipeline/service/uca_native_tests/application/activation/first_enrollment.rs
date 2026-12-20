@@ -698,6 +698,20 @@ fn run_first_paid_enrollment(
             |public, epoch, proof| prover.verify_reward(public, epoch, proof),
             |instance, proof| recovery.verify(instance, proof),
         )?;
+        #[cfg(windows)]
+        if let Some(ctl) = std::env::var_os("NOVOVM_UCA_VERIFY_REWARD_CTL") {
+            let dir = wallet_dir
+                .as_deref()
+                .context("protected wallet directory required")?;
+            windows_wallet::check_installed_reward(
+                &ctl,
+                enrollment_state,
+                dir,
+                &request,
+                &raw,
+                pins.parent,
+            )?;
+        }
         let decoded = packet::decode(&raw)?;
         let instances = decoded.recovery_instances(pins.prior_count)?;
         let pair = decoded.recovery_proofs.context("missing proof pair")?;

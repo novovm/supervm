@@ -28,6 +28,9 @@ pub enum NativeGenesisCommand {
     FounderEnrollment(FounderEnrollmentArgs),
     /// Prepare or sign a node's ordinary UCA and receiving-account enrollment offline.
     NodeEnrollment(NodeEnrollmentArgs),
+    /// Reopen the protected wallet packet and independently verify it at the certified H1.
+    #[cfg(all(windows, feature = "iroh-transport"))]
+    VerifyFirstReward(VerifyFirstRewardArgs),
     /// Verify independent identity/asset approvals and derive review-only startup material; not launch approval.
     VerifyApprovals(VerifyArgs),
     /// Create initial persistent content from a fully approved original node configuration, without networking or votes.
@@ -215,4 +218,25 @@ pub struct VerifyArgs {
     /// Exclusively write the installed client profile after verifying the economic genesis.
     #[arg(long, requires = "discovery_input")]
     pub discovery_output: Option<PathBuf>,
+}
+
+#[cfg(all(windows, feature = "iroh-transport"))]
+#[derive(Debug, Args)]
+pub struct VerifyFirstRewardArgs {
+    #[arg(long)]
+    pub profile: PathBuf,
+    #[arg(long)]
+    pub profile_sha256: String,
+    #[arg(long)]
+    pub state_dir: PathBuf,
+    /// Locally reviewed signed NUIR06 and its independently retained digest.
+    #[arg(long)]
+    pub reviewed_request: PathBuf,
+    #[arg(long)]
+    pub request_sha256: String,
+    /// Original DPAPI-protected NUIR08. Pin the complete unsealed bytes.
+    #[arg(long)]
+    pub sealed_reward: PathBuf,
+    #[arg(long)]
+    pub packet_sha256: String,
 }

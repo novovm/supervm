@@ -89,6 +89,10 @@ fn inspect(command: &NativeGenesisCommand) -> Result<Review, CtlError> {
         NativeGenesisCommand::FounderEnrollment(args) => return founder::sign_enrollment(args),
         #[cfg(feature = "iroh-transport")]
         NativeGenesisCommand::NodeEnrollment(args) => return node_enrollment::run(args),
+        #[cfg(all(windows, feature = "iroh-transport"))]
+        NativeGenesisCommand::VerifyFirstReward(args) => {
+            return node_enrollment::verify_reward(args)
+        }
         #[cfg(not(feature = "iroh-transport"))]
         NativeGenesisCommand::NodeEnrollment(_) => {
             return Err(CtlError::InvalidArgument(

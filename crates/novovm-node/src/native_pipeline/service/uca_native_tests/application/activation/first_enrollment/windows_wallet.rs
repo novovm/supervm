@@ -521,3 +521,65 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
     }
     Ok(())
 }
+
+/// Each invocation reopens the signed profile, certified cache and DPAPI packet
+/// in a separate host process. No signing, submission or state import by the CLI.
+pub(super) fn check_installed_reward(
+    ctl: &std::ffi::OsStr,
+    state: &Path,
+    wallet: &Path,
+    request: &[u8],
+    raw: &[u8],
+    parent: [u8; 32],
+) -> Result<()> {
+    let profile = state.join("profile.json");
+    let pin = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let profile_pin = pin(&fs::read(&profile)?);
+    let request_pin = pin(request);
+    let packet_pin = pin(raw);
+    let reviewed = state.join("reviewed-first-reward.nuir");
+    files::create(&reviewed, request)?;
+    let run = |review: &str, packet: &str| {
+        std::process::Command::new(ctl)
+            .args(["native-genesis", "verify-first-reward", "--profile"])
+            .arg(&profile)
+            .arg("--profile-sha256")
+            .arg(&profile_pin)
+            .arg("--state-dir")
+            .arg(state.join("producer"))
+            .arg("--reviewed-request")
+            .arg(&reviewed)
+            .arg("--request-sha256")
+            .arg(review)
+            .arg("--sealed-reward")
+            .arg(wallet.join("enrollment.sealed"))
+            .arg("--packet-sha256")
+            .arg(packet)
+            .output()
+    };
+    for _ in 0..2 {
+        let out = run(&request_pin, &packet_pin)?;
+        ensure!(
+            out.status.success(),
+            "installed reward host rejected H1: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        let data = &report["data"];
+        ensure!(
+            data["packet_sha256"] == packet_pin
+                && data["request_sha256"] == request_pin
+                && data["parent_state_root"] == rpc::hex(&parent)
+                && data["submitted"] == false
+                && data["issued"] == false,
+            "installed host did not confirm the reviewed packet and parent"
+        );
+    }
+    ensure!(
+        !run(&request_pin, &"00".repeat(32))?.status.success()
+            && !run(&"00".repeat(32), &packet_pin)?.status.success(),
+        "installed host accepted substituted digests"
+    );
+    println!("Installed H1 host verified protected NUIR08 twice across process exit and rejected both substituted digests");
+    Ok(())
+}
