@@ -74,3 +74,32 @@
 - [现行发行](../../crates/novovm-node/src/native_pipeline/business/nov_privacy/private_economy.rs) 写入票据承诺所定位的恢复摘要、来源与密文。其认证结果不包含 Classic 的有序公钥与金额承诺记录。
 - [Classic 父状态读取](../../crates/novovm-node/src/native_pipeline/business/nov_privacy.rs) 要求每输入 16 个不同且严格递增的认证输出位置。即使格式已统一，双输出创世加一次双输出普通开户也只有 4 个。不得用重复位置、测试资金或降低环宽补足。
 - [双签验真](../../crates/novovm-node/src/native_pipeline/business/nov_privacy/custody.rs) 验证第二签绑定的交易、来源、费率与首签摘要。尚无独立证据证明该摘要来自实际花费成员的有效 UCA 控制者。仅有第二签时不得进入投票或原子提交。
+
+### First enrollment source recovery on the retained isolated H2
+
+The node now uses the same pre-root transcript for first reward staging and
+read-only recovery. The latter reconstructs the enrollment intent digest,
+controller, supply split, ordered commitments and ciphertext digests. It checks
+the recipient slot against the source binding, slot seal and recovery data
+under the supplied root. The packet is a lookup hint. This does not certify
+its proof or signature bytes, issue assets, or enable a new consensus rule.
+Wallet SDK native::funding::recover_enrollment_reward requires the installed
+certified local authority, its viewing credential, the protocol amount and an
+unspent membership path at that head. It returns inventory only.
+
+Windows qualification used iroh-transport and genesis-pair-qualification,
+test executable SHA256
+02055E577F3CAC5486E89690D22BED324EBB3400A4B2DFC54AFE0A6D00F3030E.
+Using the protected wallet and retained log pinned in H3-PINNED-REVIEW.md,
+restore_isolated_h2_wallet recovered 49,000,000,000 atoms in a fresh process.
+check_isolated_h2_spend_paths loaded the original enrollment from all four
+read-only stores at DB97EAC7...C6552603. All four matched the recipient
+source, active controller epoch 1 and unspent path depth 7. Substituting the
+treasury or mutating the economic pin failed. Candidate enumeration is confined
+to this detached test. A wallet must supply the packet directly.
+
+13 private economy tests, 10 privacy/fee tests and actual_classic_dual_custody
+passed. One ignored privacy test was outside this run. SDK native-client
+compiled. The new SDK entry was not exercised on Android. These stores came
+from one host. This does not establish Classic ring ownership, a payment,
+or new four-machine finality. No old root is migrated.

@@ -657,15 +657,7 @@ impl InstalledNovRecipientState {
         Ok(header)
     }
 
-    /// Local inventory only. The caller must still decrypt and verify the
-    /// owner, opening and unspent path at this very same certified head.
-    pub fn read_local_issuance_body(
-        &mut self,
-        at: &CertifiedNovRecipientAuthority,
-        commitment: [u8; 32],
-    ) -> Result<
-        crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::IssueOutput,
-    > {
+    fn check_issuance_head(&mut self, at: &CertifiedNovRecipientAuthority) -> Result<()> {
         let current = self.read_account(&at.account)?;
         ensure!(
             current.active
@@ -678,8 +670,36 @@ impl InstalledNovRecipientState {
                 && current.management_key_ref == at.management_key_ref,
             "certified issuance account changed"
         );
+        Ok(())
+    }
+
+    /// Local read only. Require the same installed account and certified head
+    /// that will be used for the unspent membership check.
+    pub fn read_local_first_reward(
+        &mut self,
+        at: &CertifiedNovRecipientAuthority,
+        raw: &[u8],
+    ) -> Result<
+        crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::IssueOutput,
+    > {
+        self.check_issuance_head(at)?;
+        crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_first_reward(
+            &self.nodes, at.state_root, at.chain_id, at.genesis, &at.account, raw,
+        )
+    }
+
+    /// Local inventory only. The caller must still decrypt and verify the
+    /// owner, opening and unspent path at this very same certified head.
+    pub fn read_local_issuance_body(
+        &mut self,
+        at: &CertifiedNovRecipientAuthority,
+        commitment: [u8; 32],
+    ) -> Result<
+        crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::IssueOutput,
+    > {
+        self.check_issuance_head(at)?;
         crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::read_issued_recovery_v1(
-            &self.nodes, current.state_root, current.chain_id, current.genesis, commitment,
+            &self.nodes, at.state_root, at.chain_id, at.genesis, commitment,
         )
     }
 

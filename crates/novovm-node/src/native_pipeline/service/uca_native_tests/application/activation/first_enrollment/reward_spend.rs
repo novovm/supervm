@@ -102,16 +102,25 @@ pub(super) fn review(
         fee.minimum,
         fee.maximum,
     );
-    let source = note_state::private_economy::read_issued_recovery_v1(
+    let source = note_state::private_economy::read_first_reward(
         tree,
         root,
         chain,
         genesis,
-        packet.outputs[0].note_commitment,
+        &user.account,
+        raw,
     )?;
     ensure!(
-        source.output == packet.outputs[0] && source.recovery_ciphertext == packet.ciphertexts[0],
-        "wrong H2 reward"
+        note_state::private_economy::read_first_reward(
+            tree,
+            root,
+            chain,
+            genesis,
+            &vault.account,
+            raw,
+        )
+        .is_err(),
+        "treasury accepted as reward owner"
     );
     let opening = novovm_wallet::recover_private_note(
         chain,

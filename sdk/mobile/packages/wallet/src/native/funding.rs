@@ -326,6 +326,34 @@ fn checked_existing_view(
     Ok(at)
 }
 
+/// First paid enrollment only. Match the original issuance transcript, then
+/// require the local viewing credential, amount and unspent path at one head.
+/// The returned inventory record cannot authorize a Classic spend.
+pub fn recover_enrollment_reward(
+    resolver: &mut InstalledNovRecipientState,
+    verifier: &MldsaRuntime,
+    local: &ExistingAccountView<'_>,
+    packet: &[u8],
+) -> Result<RecoveredHolding> {
+    use novovm_protocol::native_economics::{enrollment_amounts, EnrollmentFeeSource};
+    let at = checked_existing_view(resolver, verifier, local)?;
+    let item = resolver.read_local_first_reward(&at, packet)?;
+    let holding = recover_at_head(
+        resolver,
+        at,
+        local.account,
+        local.viewing,
+        item.output,
+        &item.recovery_ciphertext,
+    )?;
+    let expected = enrollment_amounts(0, EnrollmentFeeSource::Reward)?;
+    ensure!(
+        holding.note.opening().amount == expected.recipient_atoms,
+        "wrong enrollment reward"
+    );
+    Ok(holding)
+}
+
 /// The commitment is a private lookup hint, never authority. Read the
 /// encrypted body locally and require an exact unspent proof after decryption.
 pub fn recover_existing_issuance(

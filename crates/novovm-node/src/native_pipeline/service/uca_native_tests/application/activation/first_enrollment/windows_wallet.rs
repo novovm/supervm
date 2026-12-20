@@ -195,8 +195,8 @@ fn restore_isolated_h2_wallet() -> Result<()> {
 fn check_isolated_h2_spend_paths() -> Result<()> {
     use crate::native_pipeline::{
         business::{
-            nov_privacy::note_state::private_economy::read_issued_recovery_v1,
-            quoted_transfer::Account, uca_spend_state::read_account_authority_with,
+            nov_privacy::note_state::private_economy::read_first_reward, quoted_transfer::Account,
+            uca_spend_state::read_account_authority_with,
         },
         persistence::{DetachedCandidateArchive, StorageDomain},
         state::tree::{read_state_membership_v1, read_state_value, read_state_value_with_path},
@@ -230,7 +230,31 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
     for index in 0..4 {
         let db =
             DetachedCandidateArchive::open(&path.join(format!("node-{index}.rocksdb")), domain)?;
-        let issued = read_issued_recovery_v1(&db, root, chain, genesis, check.commitment)?;
+        let body = db.isolated_reward_at(root)?;
+        let [raw] = body.raw_transactions() else {
+            anyhow::bail!("expected one isolated enrollment");
+        };
+        let packet = novovm_protocol::native_economics::reward::packet::decode(raw)?;
+        ensure!(
+            packet.context.parent == body.parent_state_root(),
+            "wrong archived parent"
+        );
+        let issued = read_first_reward(&db, root, chain, genesis, &account, raw)?;
+        ensure!(
+            read_first_reward(&db, root, chain, genesis, &packet.claims[1].account, raw).is_err(),
+            "treasury accepted as applicant"
+        );
+        let mut wrong_pin = raw.clone();
+        let offset = raw.len()
+            - packet.request.len()
+            - 2 * novovm_protocol::native_economics::reward::packet::RECOVERY_PROOF_BYTES
+            - 32;
+        wrong_pin[offset] ^= 1;
+        ensure!(
+            read_first_reward(&db, root, chain, genesis, &account, &wrong_pin)
+                .is_err_and(|e| e.to_string() == "first enrollment reward source mismatch"),
+            "altered economic domain did not fail the source binding"
+        );
         ensure!(
             issued.output.note_commitment == check.commitment
                 && issued.output.recovery_ciphertext_digest == check.digest
@@ -264,7 +288,7 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
         if let Some(prior) = expected.as_ref() {
             ensure!(prior == &observed, "stores disagree");
         }
-        println!("H2 store={index} note_depth={} controller_depths={:?} epoch={} authenticated_unspent=true",observed.0,observed.1,observed.2);
+        println!("H2 store={index} note_depth={} controller_depths={:?} epoch={} authenticated_unspent=true reward_source_checked=true",observed.0,observed.1,observed.2);
         expected = Some(observed);
     }
     Ok(())

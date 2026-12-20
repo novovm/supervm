@@ -971,6 +971,17 @@ fn run_first_paid_enrollment(
     );
     assert_eq!(ledger.contribution_atoms, 0);
     assert_eq!(ledger.state_root, paid_heads[0].state_root);
+    let reward_at = |account: &AccountId, domain| {
+        crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_first_reward(
+            &state, ledger.state_root, context.chain_id, domain, account, &raw,
+        )
+    };
+    let recovered = reward_at(&wallet.account, context.genesis_config_commitment)?;
+    assert_eq!(recovered.output, reward_note.output);
+    assert!(reward_at(&treasury, context.genesis_config_commitment).is_err());
+    let mut foreign = context.genesis_config_commitment;
+    foreign[0] ^= 1;
+    assert!(reward_at(&wallet.account, foreign).is_err());
     for (note, account, view, amount) in [
         (
             &reward_note,

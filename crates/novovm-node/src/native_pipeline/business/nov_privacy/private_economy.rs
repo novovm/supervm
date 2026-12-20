@@ -384,16 +384,13 @@ pub(crate) fn supply_keys(pin: NodeHash) -> Result<[Vec<u8>; 3]> {
     ])
 }
 
-// Compile the first reward's keys and bytes with the same source transcript
-// as plan_with_binding. This function cannot authorize a write. The caller
-// must require the exact H1 supply, fresh keys, and verified proof pair.
-#[cfg(all(test, feature = "genesis-pair-qualification"))]
-pub(crate) fn first_reward_effects(
+// Reconstruct the same pre-root transcript for issuance and local recovery.
+// This is not a proof verifier or a source of write authority.
+fn first_reward_transcript(
     packet: &novovm_protocol::native_economics::reward::packet::Packet<'_>,
     request: NodeHash,
     management_key_ref: NodeHash,
-) -> Result<Vec<StateChange>> {
-    use super::private_allocations::view_authority;
+) -> Result<(Supply, AssetAccountAuthorityV2, NodeHash)> {
     let ctx = &packet.context;
     ensure!(
         ctx.prior_count == 0
@@ -420,14 +417,6 @@ pub(crate) fn first_reward_effects(
         management_key_ref,
         recovery_key_ref: None,
     };
-    let mut writes = account_record_changes(ctx.chain, &ctx.genesis, &controller)?;
-    writes.push(view_authority::initial_for_pin(domain, &packet.claims[0])?);
-    for (tag, value) in [(0u8, request), (1, binding)] {
-        writes.push(StateChange::Put {
-            key: founder::marker(domain, tag, value),
-            value: vec![1],
-        });
-    }
     let mut h = Sha256::new()
         .chain_update(b"NOV/private-economy/statement/v1\0")
         .chain_update(domain)
@@ -445,6 +434,88 @@ pub(crate) fn first_reward_effects(
         h.update(out.recovery_ciphertext_digest);
     }
     let statement: NodeHash = h.finalize().into();
+    Ok((supply, controller, statement))
+}
+
+/// Match the recipient slot of the first paid enrollment to the authenticated
+/// issuance state. The packet is a private lookup hint. Its proof bytes are
+/// not certified by this read. Never use this as enrollment or spend admission.
+pub fn read_first_reward(
+    reader: &dyn StateNodeReader,
+    root: NodeHash,
+    chain: u64,
+    genesis: NodeHash,
+    account: &AccountId,
+    raw: &[u8],
+) -> Result<IssueOutput> {
+    use novovm_protocol::native_economics::{reward::packet, SignedEconomicEnrollmentV1};
+    let packet = packet::decode(raw)?;
+    let ctx = &packet.context;
+    ensure!(
+        ctx.chain == chain && ctx.genesis == genesis && packet.claims[0].account == *account,
+        "wrong reward account or domain"
+    );
+    let command = SignedEconomicEnrollmentV1::decode(packet.request)?;
+    let (first, intent) = command.check_shape()?;
+    ensure!(
+        command.founder_asset_account.is_none() && command.sponsor.is_none(),
+        "expected paid reward enrollment"
+    );
+    let transcript = novovm_exec::uca_enrollment::first_enrollment_transcript(
+        &first,
+        chain,
+        genesis,
+        ctx.position.height,
+    )?;
+    let (_, _, statement) = first_reward_transcript(
+        &packet,
+        Sha256::digest(transcript).into(),
+        intent.receiving_key_ref,
+    )?;
+    let expected = IssueSourceV1 {
+        role: IssueRoleV1::EnrollmentReward,
+        parent_root: ctx.parent,
+        height_or_day: ctx.position.height,
+        index: 0,
+        statement,
+    };
+    let commitment = packet.outputs[0].note_commitment;
+    let key = private_note_state_key_v1(chain, &genesis, &commitment)?;
+    let (item, source) = super::issued_recovery::read_issued_recovery_with_source_v1(
+        reader, root, chain, genesis, commitment,
+    )?;
+    ensure!(
+        source == expected.commitment(&key)?
+            && item.output == packet.outputs[0]
+            && item.recovery_ciphertext == packet.ciphertexts[0],
+        "first enrollment reward source mismatch"
+    );
+    Ok(item)
+}
+
+// Compile the first reward's keys and bytes with the same source transcript
+// as plan_with_binding. This function cannot authorize a write. The caller
+// must require the exact H1 supply, fresh keys, and verified proof pair.
+#[cfg(all(test, feature = "genesis-pair-qualification"))]
+pub(crate) fn first_reward_effects(
+    packet: &novovm_protocol::native_economics::reward::packet::Packet<'_>,
+    request: NodeHash,
+    management_key_ref: NodeHash,
+) -> Result<Vec<StateChange>> {
+    use super::private_allocations::view_authority;
+    let ctx = &packet.context;
+    let domain = packet.economic_pin;
+    let binding = private_nov_owner_reference(&packet.claims[0].account);
+    let (supply, controller, statement) =
+        first_reward_transcript(packet, request, management_key_ref)?;
+    let mut writes = account_record_changes(ctx.chain, &ctx.genesis, &controller)?;
+    writes.push(view_authority::initial_for_pin(domain, &packet.claims[0])?);
+    for (tag, value) in [(0u8, request), (1, binding)] {
+        writes.push(StateChange::Put {
+            key: founder::marker(domain, tag, value),
+            value: vec![1],
+        });
+    }
     let mut keys = BTreeSet::new();
     for (i, out) in packet.outputs.iter().enumerate() {
         let key = private_note_state_key_v1(ctx.chain, &ctx.genesis, &out.note_commitment)?;
