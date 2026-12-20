@@ -72,6 +72,8 @@ pub(super) struct Check {
     pub destination_packet: Option<[u8; 32]>,
     #[serde(default)]
     pub destination_keys: Option<[[u8; 32]; 2]>,
+    #[serde(default)]
+    pub certified_recipient: Option<[u8; 32]>,
 }
 
 impl Check {
@@ -382,7 +384,8 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
         );
         let leaf = if let Some(recipient) = &packet.recipient {
             ensure!(
-                check.destination_packet == Some(Sha256::digest(recipient.inner).into())
+                check.certified_recipient == Some(Sha256::digest(raw).into())
+                    && check.destination_packet == Some(Sha256::digest(recipient.inner).into())
                     && check.destination_keys
                         == Some([
                             recipient.evidence[64..96].try_into()?,
@@ -396,7 +399,10 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
             );
             crate::native_pipeline::business::nov_privacy::note_state::issued_recovery::recipient_value(&check.digest,recipient)
         } else {
-            ensure!(check.destination_keys.is_none(), "missing Classic receipt");
+            ensure!(
+                check.destination_keys.is_none() && check.certified_recipient.is_none(),
+                "missing Classic receipt"
+            );
             check.digest.to_vec()
         };
         let note =

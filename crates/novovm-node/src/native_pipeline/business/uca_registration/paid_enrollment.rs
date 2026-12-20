@@ -30,7 +30,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const RECEIVING_KEY_BYTES: usize = MLDSA65_PUBLIC_KEY_BYTES;
-pub(crate) const ROW_KEYS: usize = super::origin_batch::ECONOMIC_ENROLLMENT_ROW_KEYS + 23;
+pub(crate) const ROW_KEYS: usize = super::origin_batch::ECONOMIC_ENROLLMENT_ROW_KEYS
+    + 23
+    + if cfg!(all(test, feature = "isolated-classic-reward")) {
+        2
+    } else {
+        0
+    };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceivingRecord {
@@ -364,11 +370,6 @@ pub(crate) fn check_reward_context(
     packet: &novovm_protocol::native_economics::reward::packet::Packet<'_>,
 ) -> Result<()> {
     let pins = &packet.context;
-    let isolated = cfg!(all(test, feature = "isolated-classic-reward"));
-    ensure!(
-        packet.recipient.is_some() == (isolated && context.height == 2),
-        "wrong reward format for this enrollment domain"
-    );
     ensure!(
         pins.chain == context.chain_id
             && pins.genesis == context.genesis_config_commitment
@@ -376,6 +377,11 @@ pub(crate) fn check_reward_context(
             && pins.position.height == context.height
             && pins.position.index == u32::try_from(index)?,
         "reward differs from certified enrollment position or parent"
+    );
+    let isolated = cfg!(all(test, feature = "isolated-classic-reward"));
+    ensure!(
+        packet.recipient.is_some() == (isolated && context.height == 2),
+        "wrong reward format for this enrollment domain"
     );
     Ok(())
 }

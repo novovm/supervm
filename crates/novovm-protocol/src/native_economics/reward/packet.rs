@@ -32,6 +32,12 @@ pub struct ClassicRecipient<'a> {
     pub evidence: &'a [u8; EVIDENCE],
 }
 
+impl ClassicRecipient<'_> {
+    pub fn ring_record(&self) -> Vec<u8> {
+        [&self.evidence[192..224], &self.evidence[256..288]].concat()
+    }
+}
+
 #[cfg(feature = "isolated-classic-reward")]
 pub fn attach_recipient(inner: &[u8], signature: &[u8], evidence: &[u8]) -> Result<Vec<u8>, Error> {
     if !inner.starts_with(RECOVERY_TAG)

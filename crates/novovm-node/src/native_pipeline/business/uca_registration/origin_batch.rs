@@ -150,6 +150,13 @@ impl OriginPlan {
                 let packet = reward_packet::is_packet(raw)
                     .then(|| reward_packet::decode(raw))
                     .transpose()?;
+                #[cfg(all(test, feature = "isolated-classic-reward"))]
+                if paid && context.height == 2 {
+                    ensure!(
+                        packet.as_ref().is_some_and(|p| p.recipient.is_some()),
+                        "missing Classic reward authorization"
+                    );
+                }
                 let (signed, payment) = if is_economic_enrollment(raw) {
                     ensure!(
                         paid || founder,

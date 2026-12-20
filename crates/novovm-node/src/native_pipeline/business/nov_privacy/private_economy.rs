@@ -511,6 +511,21 @@ pub(crate) fn read_enrollment_reward_at(
     };
     let commitment = packet.outputs[0].note_commitment;
     let key = private_note_state_key_v1(chain, &genesis, &commitment)?;
+    if let Some(recipient) = &packet.recipient {
+        let domain = super::super::spend_domain(chain, genesis);
+        let cursor = read_state_value(reader, root, &super::super::next_output_key(&domain))?;
+        let index = ctx.prior_count;
+        ensure!(
+            super::super::read_next_output(cursor.as_deref())? > index,
+            "issued Classic output is outside the certified prefix"
+        );
+        let expected_member = recipient.ring_record();
+        ensure!(
+            read_state_value(reader, root, &super::super::output_key(&domain, index))?.as_deref()
+                == Some(expected_member.as_slice()),
+            "certified Classic ring record differs from the approved recipient"
+        );
+    }
     let (item, source) = super::issued_recovery::read_reward_source(
         reader,
         root,
@@ -561,6 +576,24 @@ pub(crate) fn qualified_reward_effects(
     let (supply, controller, statement) = reward_transcript(packet, request, management_key_ref)?;
     let mut writes = account_record_changes(ctx.chain, &ctx.genesis, &controller)?;
     writes.push(view_authority::initial_for_pin(domain, &packet.claims[0])?);
+    // The spend backend consumes this exact (one-time key, commitment)
+    // projection. It is not an additional issuance. The NCR1 receipt cannot
+    // be spent through a legacy 32-byte note path.
+    if let Some(recipient) = &packet.recipient {
+        let spend = super::super::spend_domain(ctx.chain, ctx.genesis);
+        let next = ctx
+            .prior_count
+            .checked_add(1)
+            .context("Classic output cursor overflow")?;
+        writes.push(StateChange::Put {
+            key: super::super::output_key(&spend, ctx.prior_count),
+            value: recipient.ring_record(),
+        });
+        writes.push(StateChange::Put {
+            key: super::super::next_output_key(&spend),
+            value: next.to_be_bytes().to_vec(),
+        });
+    }
     for (tag, value) in [(0u8, request), (1, binding)] {
         writes.push(StateChange::Put {
             key: founder::marker(domain, tag, value),

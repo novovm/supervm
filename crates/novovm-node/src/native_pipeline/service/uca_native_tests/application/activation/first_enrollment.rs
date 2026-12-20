@@ -1502,6 +1502,10 @@ fn run_paid_enrollment(
                         .into()
                     },
                 ),
+                certified_recipient: packet
+                    .recipient
+                    .as_ref()
+                    .map(|_| Sha256::digest(&raw).into()),
                 destination_keys: packet.recipient.as_ref().map(|r| {
                     [
                         r.evidence[64..96].try_into().unwrap(),
