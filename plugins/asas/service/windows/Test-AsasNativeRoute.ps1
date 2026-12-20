@@ -72,6 +72,16 @@ throw 'Finished route observation'
     if ((Read-TestRoute).endpoint) { throw 'Unexpected fallback without discovery' }
     [IO.File]::WriteAllText((Join-Path $root 'asas-discovery.json'),'{}')
     if ((Read-TestRoute).endpoint -ne '192.168.1.8:12345') { throw 'Incorrect IPv4 fallback' }
+    $taskFile = Join-Path $root 'tasks/tasks/route-test.json'
+    foreach ($json in '{"status":"running"}','{"status":"needs_recovery"}','{"status":','{"status":["completed"]}','{}') {
+        [IO.File]::WriteAllText($taskFile,$json)
+        if ((Read-TestRoute).idle) { throw 'Route recycle allowed for unfinished or unreadable task' }
+    }
+    foreach ($status in 'completed','failed','cancelled') {
+        [IO.File]::WriteAllText($taskFile,(@{status=$status} | ConvertTo-Json))
+        if (!(Read-TestRoute).idle) { throw "Route blocked after $status" }
+    }
+    'Task protection and terminal status checks passed'
     $ipv4Only = $false
     if ((Read-TestRoute).endpoint -ne '[2600::3]:12345') { throw 'IPv6 preference lost' }
     'Discovery-gated IPv4 fallback and IPv6 preference passed'

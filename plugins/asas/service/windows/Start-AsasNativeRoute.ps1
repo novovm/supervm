@@ -47,7 +47,8 @@ function Test-RouteIdle {
     try {
         foreach ($item in Get-ChildItem -LiteralPath $tasks -Filter '*.json' -File) {
             $record = Get-Content -LiteralPath $item.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($record.status -notin 'completed','done','succeeded','failed','cancelled','canceled') {
+            if ($record -isnot [pscustomobject] -or $record.status -isnot [string] -or
+                $record.status -cnotin 'completed','failed','cancelled') {
                 return $false
             }
         }
@@ -82,9 +83,6 @@ try {
                 Add-Content (Join-Path $logs 'native-address.log')
         }
         $waiting = !$next
-        if ($retry) {
-            $elapsed = [Diagnostics.Stopwatch]::StartNew()
-        } else { $retrySeconds = 2 }
         $pending = $child -and $next -and $bound -ne $next
         if ($pending -and (Test-RouteIdle)) {
             # Only recycle this launcher's own route on confirmed address replacement.
@@ -97,6 +95,12 @@ try {
                 $pending = $false
             }
         }
+        # A locked task file or a dropped watcher event must not strand the
+        # old route forever. Keep event wakeups and back off while busy.
+        $retry = $retry -or $pending
+        if ($retry) {
+            $elapsed = [Diagnostics.Stopwatch]::StartNew()
+        } else { $retrySeconds = 2 }
         if (!$child -and $next) {
             $spec = @{version=1; listen=$next; advertised=$next} | ConvertTo-Json -Compress
             [IO.File]::WriteAllText($policy,$spec)
