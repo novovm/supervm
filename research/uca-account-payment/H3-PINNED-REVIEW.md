@@ -213,3 +213,38 @@ founder or treasury wallets for later spending, authorize a payment rule
 change or prove H3 double-spend rejection. AOEM a82746cb retired opcode
 102. The pinned 9ae7b95a capabilities still advertise proving as false.
 No payment was produced or submitted.
+
+### Detached H2 input verification at the same root
+
+The protected Windows enrollment above used the original
+`actual_private_reward_finality_reopen_and_replay` policy with no proportional
+fee schedule. Keep this distinct from the older serial H3 review and from
+the separate proportional enrollment entry added in da58b4a7. No new
+enrollment or rule activation took place in this check.
+
+On the cc69d0de baseline plus the accompanying Windows test change,
+`check_isolated_h2_spend_paths` used the existing read-only
+`DetachedCandidateArchive` on all four retained stores under the same
+independently retained H2 root DB97EAC7…C6552603 above. Supply the same
+protected wallet and expected record digest as for cold recovery, the
+parent directory of the four detached stores in `NOVOVM_H2_DETACHED_STORES`
+and the certified root as a JSON byte array in `NOVOVM_H2_CERTIFIED_ROOT`.
+Do not derive the trusted root from the wallet record.
+
+All four stores matched the recovered output and its native issuance slot.
+The protected viewing key recovered 49 NOV and matched the nullifier
+commitment. The active NOV asset key matched the authenticated controller
+at epoch 1. The derived spent marker was absent at this root in each
+store. The note path had **7** branches and controller paths had **8, 7**.
+Flipping one bit in the supplied root failed with `state node is missing`.
+The independent local wallet recovery test also passed again.
+
+* Windows test binary SHA256 5123FAE48387A7496FF76B1BB8E8177435334391EA83BA5CFBABA242384B1C9A
+* Four-store log SHA256 52035DDB4427564182692BB4467961A86A90BBB8341311241A636FE8E0431008
+
+This is historical input evidence at one known root, not a freshness or
+payment proof. The SDK five-branch input limit still rejects this note.
+The offline K13 export verifier and the AOEM general payment verifier
+(K19 at 9ae7b95a) have distinct proof relations. A valid packet envelope
+cannot substitute for matching prover and verifier support. No payment,
+vote, state write or live node restart was performed.

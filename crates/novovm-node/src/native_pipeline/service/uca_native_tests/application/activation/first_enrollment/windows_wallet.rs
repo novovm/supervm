@@ -99,9 +99,15 @@ impl Check {
     }
 }
 
-#[test]
-#[ignore = "requires the isolated Windows H2 wallet and parent-pinned recovery input"]
-fn restore_isolated_h2_wallet() -> Result<()> {
+use novovm_protocol::native_query::AccountId;
+struct Restored {
+    check: Check,
+    account: AccountId,
+    controller: [u8; 32],
+    view: NovNoteViewingKeyV1,
+}
+
+fn reopen_wallet() -> Result<Restored> {
     let dir = std::path::PathBuf::from(std::env::var_os(DIR).context("wallet")?);
     let bytes = unprotect(&files::read_bounded(
         &dir.join("reward.sealed"),
@@ -121,6 +127,7 @@ fn restore_isolated_h2_wallet() -> Result<()> {
     );
     let owner = AoemExecFacade::open(&path, AoemExecOpenOptions::default())?;
     let crypto = owner.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+    let mut controller = None;
     for (purpose, expected) in ROLES.into_iter().zip(check.keys) {
         let key = load_mldsa(
             &dir.join(format!("{purpose:?}.sealed")),
@@ -132,19 +139,24 @@ fn restore_isolated_h2_wallet() -> Result<()> {
                 Ok(())
             },
         )?;
-        drop(key);
+        if purpose == PurposeV1::AssetManagement {
+            controller = Some(novovm_protocol::uca_spend::spend_key_ref_v1(
+                &key.public_key,
+            )?);
+        }
     }
-    use novovm_protocol::{native_query::AccountId, private_nov::PrivateNovOutputV1};
+    use novovm_protocol::private_nov::PrivateNovOutputV1;
     let account = match check.account.len() {
         20 => AccountId::Bytes20(check.account.as_slice().try_into()?),
         32 => AccountId::Bytes32(check.account.as_slice().try_into()?),
         _ => anyhow::bail!("account length"),
     };
+    let view = load_view(&dir)?;
     let note = novovm_wallet::recover_private_note(
         check.chain,
         &check.genesis,
         &account,
-        &load_view(&dir)?,
+        &view,
         &PrivateNovOutputV1 {
             note_commitment: check.commitment,
             recovery_ciphertext_digest: check.digest,
@@ -155,6 +167,105 @@ fn restore_isolated_h2_wallet() -> Result<()> {
         note.amount == 49 * novovm_protocol::native_economics::NOV_ATOMS_PER_NOV,
         "reward amount"
     );
+    ensure!(
+        note.nullifier_key_commitment
+            == view.nullifier_key_commitment(check.chain, &check.genesis, &account)?,
+        "wrong nullifier authority"
+    );
+    Ok(Restored {
+        check,
+        account,
+        controller: controller.context("asset key")?,
+        view,
+    })
+}
+
+#[test]
+#[ignore = "requires the isolated Windows H2 wallet and parent-pinned recovery input"]
+fn restore_isolated_h2_wallet() -> Result<()> {
+    reopen_wallet()?;
     println!("cold wallet verified 49000000000 atoms");
+    Ok(())
+}
+
+// Read the original stores only at the separately retained certified root.
+// Never infer a latest head or a spend authorization from the wallet record.
+#[test]
+#[ignore = "requires the detached four-store Windows H2 and its independently pinned root"]
+fn check_isolated_h2_spend_paths() -> Result<()> {
+    use crate::native_pipeline::{
+        business::{
+            nov_privacy::note_state::private_economy::read_issued_recovery_v1,
+            quoted_transfer::Account, uca_spend_state::read_account_authority_with,
+        },
+        persistence::{DetachedCandidateArchive, StorageDomain},
+        state::tree::{read_state_membership_v1, read_state_value, read_state_value_with_path},
+    };
+    use novovm_protocol::private_nov::{
+        private_note_state_key_v1, private_nov_note_nullifier_v1, private_nullifier_state_key_v1,
+    };
+    let root: [u8; 32] = serde_json::from_str(&std::env::var("NOVOVM_H2_CERTIFIED_ROOT")?)?;
+    ensure!(root != [0; 32], "missing certified H2 root");
+    let path =
+        std::path::PathBuf::from(std::env::var_os("NOVOVM_H2_DETACHED_STORES").context("stores")?);
+    files::check_path(&path)?;
+    let Restored {
+        check,
+        account,
+        controller,
+        view,
+    } = reopen_wallet()?;
+    let chain = check.chain;
+    let genesis = check.genesis;
+    let domain = StorageDomain {
+        chain_id: chain,
+        genesis_config_commitment: genesis,
+        protocol_commitment:
+            crate::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment(),
+    };
+    let payer = Account::try_from(account.as_bytes()).map_err(anyhow::Error::msg)?;
+    let nk = view.nullifier_key(chain, &genesis, &account)?;
+    let note_key = private_note_state_key_v1(chain, &genesis, &check.commitment)?;
+    let mut expected = None;
+    for index in 0..4 {
+        let db =
+            DetachedCandidateArchive::open(&path.join(format!("node-{index}.rocksdb")), domain)?;
+        let issued = read_issued_recovery_v1(&db, root, chain, genesis, check.commitment)?;
+        ensure!(
+            issued.output.note_commitment == check.commitment
+                && issued.output.recovery_ciphertext_digest == check.digest
+                && issued.recovery_ciphertext == check.ciphertext,
+            "different certified reward"
+        );
+        let note = read_state_membership_v1(&db, root, &note_key, &check.digest)?
+            .context("missing note")?;
+        let nf = private_nov_note_nullifier_v1(chain, &genesis, &issued.output, &nk);
+        let spent = private_nullifier_state_key_v1(chain, &genesis, &nf)?;
+        ensure!(
+            read_state_value(&db, root, &spent)?.is_none(),
+            "reward already spent"
+        );
+        let mut depths = Vec::new();
+        let record = read_account_authority_with(chain, &genesis, &payer, |key| {
+            let (value, path) = read_state_value_with_path(&db, root, key)?;
+            if value.is_some() {
+                depths.push(path.len());
+            }
+            Ok(value)
+        })?;
+        ensure!(
+            record.active
+                && record.management_key_ref == controller
+                && record.asset == novovm_protocol::uca_spend::NATIVE_NOV_ASSET,
+            "wrong H2 controller"
+        );
+        ensure!(depths.len() == 2, "unexpected controller layout");
+        let observed = (note.len(), depths, record.current_spend_epoch);
+        if let Some(prior) = expected.as_ref() {
+            ensure!(prior == &observed, "stores disagree");
+        }
+        println!("H2 store={index} note_depth={} controller_depths={:?} epoch={} authenticated_unspent=true",observed.0,observed.1,observed.2);
+        expected = Some(observed);
+    }
     Ok(())
 }
