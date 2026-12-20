@@ -988,6 +988,16 @@ pub(in super::super::super::super) fn resume_classic(
             && std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_DESTINATION").is_some(),
         "Classic custody required"
     );
+    // Existing skips the initial prover, which normally retains the H0
+    // module. Both verifier modules can own worker threads and TLS callbacks
+    // beyond an individual call. Keep code (not wallet data) until exit.
+    use aoem_bindings::genesis_pair::{Qualification, RecoveryQualification};
+    static MODULES: std::sync::OnceLock<(Qualification, RecoveryQualification)> =
+        std::sync::OnceLock::new();
+    MODULES
+        .set((Qualification::load()?, RecoveryQualification::load()?))
+        .map_err(|_| anyhow::anyhow!("isolated resume already started in this process"))?;
+    eprintln!("Classic resume: pinned proof modules loaded");
     let wallet = PathBuf::from(std::env::var_os(DIR).context("existing wallet")?);
     let operator = wallet.with_extension("operator");
     let context = unprotect(&files::read_bounded(
@@ -1140,6 +1150,7 @@ pub(in super::super::super::super) fn resume_classic(
                 count == 0 && contribution == 0,
                 "nonempty enrollment prefix"
             );
+            eprintln!("Classic resume: four H1 heads and empty supply prefix checked");
             let h0 = archived_parent(&mut nodes)?;
             let header = header_at(&mut nodes, &mut clients[0], 1)?;
             let mut snapshot = offline_authorities(
@@ -1152,6 +1163,7 @@ pub(in super::super::super::super) fn resume_classic(
             )?
             .0;
             let crypto = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+            eprintln!("Classic resume: H1 authorities reopened");
             return run_paid_enrollment(
                 0,
                 true,
@@ -1391,10 +1403,13 @@ pub(super) fn resume_approved(
         &format!("{:x}", Sha256::digest(fs::read(&profile)?)),
         &state.join("producer"),
     )?;
+    eprintln!("Classic resume: original request and protected roles matched");
     verifier.verify_first_reward_destination(p.request, &inner, &approval)?;
     let index = verifier.applicant_output_index(&p.context)?;
     ensure!(index == 0, "first output cursor occupied");
+    eprintln!("Classic resume: consent and issuance cursor verified");
     let evidence = NovRewardSession::prove_first_recipient(owner, &inner, &approval)?;
+    eprintln!("Classic resume: outer proof produced");
     verifier.verify_first_reward_recipient(p.request, &inner, &approval, &evidence)?;
     let raw = packet::attach_recipient_at(&inner, &approval.signature, &evidence, index)?;
     files::create(&dir.join("recipient.sealed"), &protect(&raw)?)?;
