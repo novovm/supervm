@@ -324,6 +324,15 @@ impl OwnedMldsaVerifier {
         )
     }
 
+    /// Verify every row with the retained AOEM owner. A single failed row
+    /// rejects the whole group. Callers enforce their protocol cardinality.
+    pub fn verify_all(&self, items: &[MldsaVerifyInput<'_>]) -> Result<(), PqVerificationError> {
+        for result in self.verify_batch(items)? {
+            result?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_batch(
         &self,
         items: &[MldsaVerifyInput<'_>],

@@ -4,7 +4,7 @@ use super::{NodeHash, VerifiedFeeSealedOriginBatch};
 use crate::native_pipeline::service::network::InstalledNovRecipientState;
 use anyhow::{ensure, Context, Result};
 use novovm_exec::{
-    pq_signature::{AoemMldsaParameterSet, MldsaRuntime},
+    pq_signature::{AoemMldsaParameterSet, MldsaRuntime, MldsaVerifyInput, OwnedMldsaVerifier},
     resident::classic_privacy::{WalletFeePolicy, WalletFeeRounding, WalletFeeSplitRemainder},
 };
 use novovm_protocol::native_query::AccountId;
@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 type Key = [u8; MLDSA65_PUBLIC_KEY_BYTES];
 type Signature = Zeroizing<[u8; MLDSA65_SIGNATURE_BYTES]>;
 const CONTROL: &[u8] = b"NOV/Classic/UCA/controller/v1";
-const ONCE: &[u8] = b"NOV/Classic/UCA/once/v1";
+const ONCE: &[u8] = b"NOV/Classic/UCA/once/v2";
 
 pub struct LocalSpendReview<'a> {
     pub payer: &'a NodeHash,
@@ -30,7 +30,110 @@ pub struct LocalSpendReview<'a> {
     pub policy: WalletFeePolicy,
 }
 
+/// Signature evidence alone cannot authorize the key. The approval digest is
+/// opaque to the node until an independent ownership check authenticates it.
+pub struct ClassicOneTimeSignature<'a> {
+    pub public_key: &'a Key,
+    pub approval_digest: NodeHash,
+    pub signature: &'a [u8; MLDSA65_SIGNATURE_BYTES],
+}
+
+fn bind_policy(h: &mut Sha256, p: WalletFeePolicy) {
+    h.update(p.rate_bps.to_be_bytes());
+    h.update([u8::from(p.rounding == WalletFeeRounding::Ceil)]);
+    h.update(p.minimum.to_be_bytes());
+    h.update(p.maximum.to_be_bytes());
+    h.update(p.service_share_bps.to_be_bytes());
+    h.update([u8::from(
+        p.split_remainder == WalletFeeSplitRemainder::Network,
+    )]);
+}
+
+fn one_time_request(
+    origin: NodeHash,
+    transaction: NodeHash,
+    policy: WalletFeePolicy,
+    key: &Key,
+    approval: &NodeHash,
+) -> Result<NodeHash> {
+    let mut h = Sha256::new();
+    h.update(ONCE);
+    h.update(origin);
+    h.update(transaction);
+    bind_policy(&mut h, policy);
+    h.update(spend_key_ref_v1(key)?);
+    h.update(approval);
+    Ok(h.finalize().into())
+}
+
+fn verify_rows(
+    verifier: &OwnedMldsaVerifier,
+    subjects: impl ExactSizeIterator<Item = (NodeHash, NodeHash)>,
+    policy: WalletFeePolicy,
+    signatures: &[ClassicOneTimeSignature<'_>],
+) -> Result<()> {
+    ensure!(
+        !signatures.is_empty()
+            && signatures.len() == subjects.len()
+            && signatures.len() <= super::MAX_BATCH_TRANSACTIONS,
+        "invalid Classic signature count"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    let messages = subjects
+        .zip(signatures)
+        .map(|((origin, tx), row)| {
+            ensure!(
+                seen.insert(row.public_key),
+                "duplicate one-time key in Classic batch"
+            );
+            one_time_request(origin, tx, policy, row.public_key, &row.approval_digest)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let rows = signatures
+        .iter()
+        .zip(&messages)
+        .map(|(row, message)| MldsaVerifyInput {
+            public_key: row.public_key,
+            signature: row.signature,
+            context: ONCE,
+            message,
+        })
+        .collect::<Vec<_>>();
+    verifier.verify_all(&rows)?;
+    Ok(())
+}
+
+impl VerifiedFeeSealedOriginBatch<'_> {
+    /// Reconstruct each second signing request from independently replayed
+    /// history and verified transaction bytes. No controller or openings cross
+    /// the wire. Success is signature validity only, never a voting permit.
+    pub fn verify_one_time_signatures(
+        &self,
+        verifier: &OwnedMldsaVerifier,
+        signatures: &[ClassicOneTimeSignature<'_>],
+    ) -> Result<()> {
+        verify_rows(
+            verifier,
+            self.spends().iter().map(|spend| {
+                (
+                    spend.resolved().origin_statement().commitment(),
+                    spend.signed_transaction_sha256(),
+                )
+            }),
+            self.fee_policy(),
+            signatures,
+        )
+    }
+}
+
 impl LocalSpendReview<'_> {
+    pub fn controller_commitment(signature: &[u8; MLDSA65_SIGNATURE_BYTES]) -> NodeHash {
+        Sha256::new()
+            .chain_update(CONTROL)
+            .chain_update(signature)
+            .finalize()
+            .into()
+    }
     fn request(&self) -> Result<NodeHash> {
         ensure!(
             self.controller != self.one_time && self.epoch > 0,
@@ -44,15 +147,7 @@ impl LocalSpendReview<'_> {
         h.update(self.epoch.to_be_bytes());
         h.update(spend_key_ref_v1(self.controller)?);
         h.update(spend_key_ref_v1(self.one_time)?);
-        let p = self.policy;
-        h.update(p.rate_bps.to_be_bytes());
-        h.update([u8::from(p.rounding == WalletFeeRounding::Ceil)]);
-        h.update(p.minimum.to_be_bytes());
-        h.update(p.maximum.to_be_bytes());
-        h.update(p.service_share_bps.to_be_bytes());
-        h.update([u8::from(
-            p.split_remainder == WalletFeeSplitRemainder::Network,
-        )]);
+        bind_policy(&mut h, self.policy);
         Ok(h.finalize().into())
     }
 
@@ -71,12 +166,13 @@ impl LocalSpendReview<'_> {
         check_current()?;
         let first = approve(self.controller, CONTROL, &request)?;
         runtime.verify(self.controller, &request, CONTROL, &first[..])?;
-        let second_request: NodeHash = Sha256::new()
-            .chain_update(ONCE)
-            .chain_update(request)
-            .chain_update(&first[..])
-            .finalize()
-            .into();
+        let second_request = one_time_request(
+            self.origin,
+            self.transaction,
+            self.policy,
+            self.one_time,
+            &Self::controller_commitment(&first),
+        )?;
         check_current()?;
         let second = sign_once(self.one_time, ONCE, &second_request)?;
         runtime.verify(self.one_time, &second_request, ONCE, &second[..])?;
@@ -182,6 +278,36 @@ mod tests {
             Ok(Zeroizing::new(raw.as_slice().try_into()?))
         };
         let (first, second) = review().sign(&rt, || Ok(()), sign, sign)?;
+        let verifier = rt.verification_owner_v1()?;
+        let r = review();
+        let digest = LocalSpendReview::controller_commitment(&first);
+        let row = || ClassicOneTimeSignature {
+            public_key: one_time,
+            signature: &second,
+            approval_digest: digest,
+        };
+        let pair = (r.origin, r.transaction);
+        verify_rows(&verifier, [pair].into_iter(), r.policy, &[row()])?;
+        for changed in [([7; 32], r.transaction), (r.origin, [8; 32])] {
+            assert!(verify_rows(&verifier, [changed].into_iter(), r.policy, &[row()]).is_err());
+        }
+        let mut fee = r.policy;
+        fee.rate_bps += 1;
+        assert!(verify_rows(&verifier, [pair].into_iter(), fee, &[row()]).is_err());
+        let mut swapped = row();
+        swapped.public_key = controller;
+        assert!(verify_rows(&verifier, [pair].into_iter(), r.policy, &[swapped]).is_err());
+        let mut altered = row();
+        altered.approval_digest[0] ^= 1;
+        assert!(verify_rows(&verifier, [pair].into_iter(), r.policy, &[altered]).is_err());
+        assert!(verify_rows(
+            &verifier,
+            [pair, pair].into_iter(),
+            r.policy,
+            &[row(), row()]
+        )
+        .is_err());
+        assert!(verify_rows(&verifier, [pair].into_iter(), r.policy, &[]).is_err());
         for i in 0..5 {
             let mut changed = review();
             match i {

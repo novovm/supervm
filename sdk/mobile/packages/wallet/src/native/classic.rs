@@ -22,6 +22,26 @@ pub struct ApprovedClassicSpend<'a> {
     pub review: LocalSpendReview<'a>,
 }
 
+/// Deliberately excludes the stable UCA public key and its signature.
+/// A valid second signature does not authorize ledger admission.
+pub struct ClassicSignatureEvidence {
+    key: Key,
+    approval_digest: [u8; 32],
+    signature: Signature,
+}
+
+impl ClassicSignatureEvidence {
+    pub fn as_one_time_signature(
+        &self,
+    ) -> novovm_node::native_pipeline::business::nov_privacy::ClassicOneTimeSignature<'_> {
+        novovm_node::native_pipeline::business::nov_privacy::ClassicOneTimeSignature {
+            public_key: &self.key,
+            approval_digest: self.approval_digest,
+            signature: &self.signature,
+        }
+    }
+}
+
 impl ApprovedClassicSpend<'_> {
     /// Consume a single approval. Recheck the live permit before each prompt
     /// and after the last callback. Never retry a cancelled request.
@@ -33,7 +53,7 @@ impl ApprovedClassicSpend<'_> {
         check_consent: impl FnMut() -> Result<()>,
         approve: impl FnOnce(&Key, &'static [u8], &[u8; 32]) -> Result<Signature>,
         sign_once: impl FnOnce(&Key, &'static [u8], &[u8; 32]) -> Result<Signature>,
-    ) -> Result<(Signature, Signature)> {
+    ) -> Result<ClassicSignatureEvidence> {
         let p = batch.parent();
         ensure!(
             p.parent_height == self.parent.height
@@ -48,13 +68,21 @@ impl ApprovedClassicSpend<'_> {
             spend_key_ref_v1(self.review.one_time)? == self.one_time_slot_ref,
             "Classic protected one-time slot changed since approval"
         );
-        batch.sign_local_review(
+        let key = *self.review.one_time;
+        let (first, signature) = batch.sign_local_review(
             resolver,
             verifier,
             self.review,
             check_consent,
             approve,
             sign_once,
-        )
+        )?;
+        let approval_digest = LocalSpendReview::controller_commitment(&first);
+        drop(first);
+        Ok(ClassicSignatureEvidence {
+            key,
+            approval_digest,
+            signature,
+        })
     }
 }
