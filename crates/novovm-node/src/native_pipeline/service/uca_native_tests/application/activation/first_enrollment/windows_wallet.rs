@@ -329,6 +329,61 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
                 frame: packet.frame,
                 recovery_proofs: packet.recovery_proofs.context("missing proofs")?,
             };
+            use novovm_wallet::enrollment_reward::reopen_windows_enrollment;
+            let scratch = tempfile::tempdir()?;
+            let path = scratch.path().join("enrollment.sealed");
+            // Simulate an interrupted, unpublished write in the same private directory.
+            let orphan = scratch.path().join(".enrollment-interrupted");
+            files::create(&orphan, &protect(&raw[..32])?)?;
+            let partial = fs::read(&orphan)?;
+            let store = |key: &NovNoteViewingKeyV1| {
+                parts.assemble_and_store_windows(
+                    &owner,
+                    &packet.context,
+                    packet.economic_pin,
+                    [&authorities[0], &authorities[1]],
+                    |s, epoch, proof| pair.verify_reward(s, epoch, proof),
+                    |instance, proof| recovery.verify(instance, proof),
+                    key,
+                    &path,
+                )
+            };
+            let other = NovNoteViewingKeyV1::generate()?;
+            ensure!(
+                store(&other).is_err() && !path.try_exists()?,
+                "wrong key saved"
+            );
+            ensure!(store(&view)? == *raw, "wrong stored packet");
+            ensure!(
+                fs::read(&orphan)? == partial,
+                "retry touched a foreign stage"
+            );
+            let sealed = fs::read(&path)?;
+            ensure!(
+                sealed != *raw && store(&view)? == *raw && fs::read(&path)? == sealed,
+                "non-idempotent storage"
+            );
+            let reopened = reopen_windows_enrollment(&path, packet.request, &view)?;
+            ensure!(*reopened == *raw, "wrong reopened packet");
+            read_first_reward(&db, root, chain, genesis, &account, &reopened)?;
+            ensure!(
+                reopen_windows_enrollment(&path, packet.request, &other).is_err(),
+                "wrong key reopened"
+            );
+            ensure!(
+                reopen_windows_enrollment(&path, &packet.request[1..], &view).is_err(),
+                "wrong request reopened"
+            );
+            let mut bad = sealed;
+            bad[0] ^= 1;
+            fs::write(&path, &bad)?;
+            ensure!(
+                reopen_windows_enrollment(&path, packet.request, &view).is_err()
+                    && store(&view).is_err()
+                    && fs::read(&path)? == bad,
+                "damaged record silently replaced"
+            );
+            println!("Windows SDK protected NUIR08 readback and authenticated issuance matched; rejected wrong key, request and corruption");
             let assemble = |input: &EnrollmentRewardPacket<'_>, pin| {
                 input.assemble(
                     &owner,

@@ -116,6 +116,184 @@ impl EnrollmentRewardPacket<'_> {
     }
 }
 
+impl EnrollmentRewardPacket<'_> {
+    /// The protected host must commit the complete NUIR08 without replacing
+    /// any existing registration, then read and decrypt that same record.
+    /// Use trusted local AOEM callbacks and the local NUIR06, never peer pins.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_and_store(
+        &self,
+        owner: &novovm_exec::AoemExecFacade,
+        context: &RewardContext,
+        economic_pin: [u8; 32],
+        authorities: [&ExpectedNovRecipientAuthority<'_>; 2],
+        verify_pair: impl FnOnce(&[u8; 647], u64, &[u8; 27968]) -> Result<bool>,
+        verify_recovery: impl FnMut(&[u128; 13], &[u8]) -> Result<bool>,
+        view: &crate::NovNoteViewingKeyV1,
+        persist_and_read: impl FnOnce(&[u8]) -> Result<Zeroizing<Vec<u8>>>,
+    ) -> Result<Vec<u8>> {
+        let raw = self.assemble(
+            owner,
+            context,
+            economic_pin,
+            authorities,
+            verify_pair,
+            verify_recovery,
+        )?;
+        check_recovered_enrollment(&raw, self.request, view)?;
+        let stored = persist_and_read(&raw)?;
+        ensure!(*stored == raw, "protected enrollment record mismatch");
+        Ok(raw)
+    }
+}
+
+/// Wallet-local handoff. The host supplies a private, ACL-restricted path
+/// for this registration and an already protected applicant viewing key.
+/// Never let an incoming registration select the file, verifier or pins.
+#[cfg(windows)]
+impl EnrollmentRewardPacket<'_> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_and_store_windows(
+        &self,
+        owner: &novovm_exec::AoemExecFacade,
+        context: &RewardContext,
+        economic_pin: [u8; 32],
+        authorities: [&ExpectedNovRecipientAuthority<'_>; 2],
+        verify_pair: impl FnOnce(&[u8; 647], u64, &[u8; 27968]) -> Result<bool>,
+        verify_recovery: impl FnMut(&[u128; 13], &[u8]) -> Result<bool>,
+        view: &crate::NovNoteViewingKeyV1,
+        path: &std::path::Path,
+    ) -> Result<Vec<u8>> {
+        use novovm_exec::windows_custody::protect;
+        use std::io::Write;
+        self.assemble_and_store(
+            owner,
+            context,
+            economic_pin,
+            authorities,
+            verify_pair,
+            verify_recovery,
+            view,
+            |raw| {
+                check_private_path(path)?;
+                if !path.try_exists()? {
+                    let sealed = protect(raw)?;
+                    let mut stage = tempfile::Builder::new()
+                        .prefix(".enrollment-")
+                        .tempfile_in(
+                            path.parent()
+                                .ok_or_else(|| anyhow::anyhow!("missing private directory"))?,
+                        )?;
+                    stage.write_all(&sealed)?;
+                    stage.as_file().sync_all()?;
+                    if let Err(e) = stage.persist_noclobber(path) {
+                        // A concurrent publisher must still pass the exact readback below.
+                        if e.error.kind() != std::io::ErrorKind::AlreadyExists {
+                            return Err(e.error.into());
+                        }
+                    }
+                }
+                read_protected_packet(path)
+            },
+        )
+    }
+}
+
+#[cfg(windows)]
+fn check_private_path(path: &std::path::Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    ensure!(
+        path.is_absolute() && path.file_name().is_some(),
+        "private file path required"
+    );
+    for part in path.ancestors() {
+        match part.symlink_metadata() {
+            Ok(meta) => ensure!(
+                meta.file_attributes() & 0x400 == 0,
+                "reparse point in wallet path"
+            ),
+            Err(e) if part == path && e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_protected_packet(path: &std::path::Path) -> Result<Zeroizing<Vec<u8>>> {
+    use novovm_exec::windows_custody::{unprotect, MAX_PROTECTED_BYTES};
+    use std::io::Read;
+    check_private_path(path)?;
+    let mut sealed = Vec::new();
+    std::fs::File::open(path)?
+        .take((MAX_PROTECTED_BYTES + 1) as u64)
+        .read_to_end(&mut sealed)?;
+    ensure!(
+        sealed.len() <= MAX_PROTECTED_BYTES,
+        "oversized custody record"
+    );
+    let raw = unprotect(&sealed)?;
+    ensure!(
+        raw.len() <= novovm_protocol::native_economics::reward::packet::MAX_PACKET,
+        "oversized protected enrollment"
+    );
+    Ok(raw)
+}
+
+/// Check the local request and applicant opening after protected readback.
+/// This is not admission. Recheck issuance and unspent status against the
+/// certified head with LocalRecoveryBody::first_reward and view_existing_inventory.
+pub fn check_recovered_enrollment(
+    raw: &[u8],
+    reviewed: &[u8],
+    view: &crate::NovNoteViewingKeyV1,
+) -> Result<()> {
+    let packet = novovm_protocol::native_economics::reward::packet::decode(raw)?;
+    let context = &packet.context;
+    let claim = &packet.claims[0];
+    ensure!(
+        packet.request == reviewed
+            && packet.recovery_proofs.is_some()
+            && claim.viewing_public_key == view.public_key()
+            && claim.nullifier_key_commitment
+                == view.nullifier_key_commitment(
+                    context.chain,
+                    &context.genesis,
+                    &claim.account
+                )?,
+        "wrong enrollment request or local recovery key"
+    );
+    let opening = crate::recover_private_note(
+        context.chain,
+        &context.genesis,
+        &claim.account,
+        view,
+        &packet.outputs[0],
+        packet.ciphertexts[0],
+    )?;
+    ensure!(
+        opening.amount
+            == enrollment_amounts(context.prior_count, EnrollmentFeeSource::Reward)?
+                .recipient_atoms,
+        "incorrect applicant reward"
+    );
+    Ok(())
+}
+
+/// Reopen the original packet for inventory verification only. The reviewed
+/// NUIR06 must come from the local registration journal. A protected record
+/// does not establish finality, current authority or spendability.
+#[cfg(windows)]
+pub fn reopen_windows_enrollment(
+    path: &std::path::Path,
+    reviewed: &[u8],
+    view: &crate::NovNoteViewingKeyV1,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let raw = read_protected_packet(path)?;
+    check_recovered_enrollment(&raw, reviewed, view)?;
+    Ok(raw)
+}
+
 pub struct PreparedEnrollmentReward {
     notes: [PreparedPrivateNote; 2],
     viewing_public_keys: [[u8; 32]; 2],

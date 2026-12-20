@@ -33,6 +33,9 @@ rand = "=0.9.3"
 zeroize = "1"
 x25519-dalek = { version = "=3.0.0", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+tempfile = "3"
+
 [dev-dependencies]
 novovm-wallet-cold = { path = "../wallet-cold" }
 

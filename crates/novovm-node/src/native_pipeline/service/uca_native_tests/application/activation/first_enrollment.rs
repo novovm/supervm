@@ -661,13 +661,36 @@ fn run_first_paid_enrollment(
             "H2 pair_prove_frame_us={}",
             pair_start.elapsed().as_micros()
         );
-        let raw = novovm_wallet::enrollment_reward::EnrollmentRewardPacket {
+        let input = novovm_wallet::enrollment_reward::EnrollmentRewardPacket {
             request: &request,
             recipients: certs,
             frame: &frame,
             recovery_proofs: [&proofs[0], &proofs[1]],
-        }
-        .assemble(
+        };
+        #[cfg(windows)]
+        let raw = if let Some(dir) = &wallet_dir {
+            input.assemble_and_store_windows(
+                owner,
+                &pins,
+                economic_pin,
+                [&authorities[0], &authorities[1]],
+                |public, epoch, proof| prover.verify_reward(public, epoch, proof),
+                |instance, proof| recovery.verify(instance, proof),
+                &user_view,
+                &dir.join("enrollment.sealed"),
+            )?
+        } else {
+            input.assemble(
+                owner,
+                &pins,
+                economic_pin,
+                [&authorities[0], &authorities[1]],
+                |public, epoch, proof| prover.verify_reward(public, epoch, proof),
+                |instance, proof| recovery.verify(instance, proof),
+            )?
+        };
+        #[cfg(not(windows))]
+        let raw = input.assemble(
             owner,
             &pins,
             economic_pin,
