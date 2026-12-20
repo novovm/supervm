@@ -57,8 +57,21 @@ try {
     }
     $files.EnableRaisingEvents = $true
     $pending = $false
+    $retrySeconds = 2
+    $waiting = $false
     while ($true) {
         $next = Get-RouteEndpoint
+        # A link-up notification can precede DHCP/DAD completion. Don't depend
+        # on a second notification, or let unrelated task writes defer the retry.
+        $retry = !$next -or $script:tentative
+        if (!$next -and !$waiting) {
+            "$([DateTime]::UtcNow.ToString('o')) waiting for eligible IPv6 adapter=$AdapterId" |
+                Add-Content (Join-Path $logs 'native-address.log')
+        }
+        $waiting = !$next
+        if ($retry) {
+            $elapsed = [Diagnostics.Stopwatch]::StartNew()
+        } else { $retrySeconds = 2 }
         $pending = $child -and $next -and $bound -ne $next
         if ($pending -and (Test-RouteIdle)) {
             # Only recycle this launcher's own route on confirmed address replacement.
@@ -86,14 +99,24 @@ try {
                 Add-Content (Join-Path $logs 'native-address.log')
         }
         do {
-            if ($child -and $child.HasExited) { exit $child.ExitCode }
-            if ($script:tentative) {
-                $eventItem = Wait-Event -Timeout 2
-                if (!$eventItem) { break }
+            if ($child -and $child.HasExited) {
+                $code = $child.ExitCode
+                "$([DateTime]::UtcNow.ToString('o')) pid=$($child.Id) exit=$code" |
+                    Add-Content (Join-Path $logs 'native-address.log')
+                exit $code
+            }
+            if ($retry) {
+                $remaining = [int][Math]::Ceiling($retrySeconds - $elapsed.Elapsed.TotalSeconds)
+                $eventItem = if ($remaining -gt 0) { Wait-Event -Timeout $remaining }
+                if (!$eventItem) {
+                    $retrySeconds = [Math]::Min(60, $retrySeconds * 2)
+                    break
+                }
             } else { $eventItem = Wait-Event }
             Remove-Event -EventIdentifier $eventItem.EventIdentifier
             if ($eventItem.SourceIdentifier -eq 'asas.exit') { continue }
             if ($eventItem.SourceIdentifier -eq 'asas.ip' -or $pending) {
+                if ($eventItem.SourceIdentifier -eq 'asas.ip') { $retrySeconds = 2 }
                 # Coalesce Windows duplicate address detection and atomic task-file renames.
                 Start-Sleep -Milliseconds 600
                 break
