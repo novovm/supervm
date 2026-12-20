@@ -103,3 +103,29 @@ passed. One ignored privacy test was outside this run. SDK native-client
 compiled. The new SDK entry was not exercised on Android. These stores came
 from one host. This does not establish Classic ring ownership, a payment,
 or new four-machine finality. No old root is migrated.
+
+### Wallet SDK inventory at fresh enrollment finality
+
+On 3a4d5a3f plus this test change, the existing ignored node test
+actual_private_reward_finality_reopen_and_replay ran with wallet-inventory-test.
+This feature enables the SDK native-client dev dependency for the same isolated
+flow. It does not enable any consensus rule. Windows RUST_MIN_STACK was
+67108864 after the default test stack overflowed. Runtime pins were the same
+3102740A, C9C9DAD5 and 1B764A36 as the retained isolated run.
+
+The four loopback services reopened their stores at identical certified heads.
+At the verified H2 successor of H1, the SDK opened the installed profile and
+state cache. With the applicant's signed credential and local view key,
+view_existing_inventory returned exactly one output and 49,000,000,000 atoms
+from the 151818-byte packet. The detached delivery recovered the same amount.
+Both orders of the mixed input failed as duplicate outputs. A treasury output
+label, treasury view key and stale H1 root each failed. A separate Windows
+process reopened three protected keys and recovered the same amount.
+
+Enrollment preparation 68.322 s, accepted submission through heads 40.675 s,
+whole test 151.53 s. These are enrollment timings. No Classic payment,
+Android acceptance, payment double-spend test or four-machine result.
+The original log and private stores remain local.
+
+- Test executable SHA256 E9F55C66ADF2722EBE7F7309D05AC5CA8F9DF95383B888D31CFC0B1388D28974
+- Run log SHA256 084A2D5804970BDA997E9B873AF146A44CBECDD3DA895607CF3206D77B1144D5

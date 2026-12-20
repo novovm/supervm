@@ -971,6 +971,65 @@ fn run_first_paid_enrollment(
     );
     assert_eq!(ledger.contribution_atoms, 0);
     assert_eq!(ledger.state_root, paid_heads[0].state_root);
+    #[cfg(feature = "wallet-inventory-test")]
+    {
+        use novovm_wallet::{
+            native::{
+                funding::{view_existing_inventory, ExistingAccountView, LocalRecoveryBody},
+                InstalledNovRecipientState,
+            },
+            SignedNovViewingKey,
+        };
+        let profile = _offline_dir.path().join("profile.json");
+        let mut resolver = InstalledNovRecipientState::open(
+            &profile,
+            &format!("{:x}", Sha256::digest(fs::read(&profile)?)),
+            &_offline_dir.path().join("producer"),
+        )?;
+        let envelope = novovm_protocol::native_economics::reward::packet::decode(&raw)?;
+        let mut local = ExistingAccountView {
+            chain_id: context.chain_id,
+            genesis: &context.genesis_config_commitment,
+            height: height.get(),
+            state_root: &ledger.state_root,
+            account: &wallet.account,
+            viewing: &user_view,
+            credential: SignedNovViewingKey {
+                claim: &envelope.claims[0],
+                controller_public_key: &wallet_key.public_key,
+                signature: envelope.signatures[0],
+            },
+        };
+        let reward = || LocalRecoveryBody::first_reward(&raw);
+        let detached = || LocalRecoveryBody {
+            output: reward_note.output,
+            ciphertext: &reward_note.recovery_ciphertext,
+        };
+        let mut inventory = |v: &ExistingAccountView<'_>, rows: &[LocalRecoveryBody<'_>]| {
+            view_existing_inventory(&mut resolver, crypto, v, rows)
+        };
+        for row in [reward()?, detached()] {
+            let seen = inventory(&local, &[row])?;
+            assert_eq!(seen.certified_height, 2);
+            assert_eq!(seen.state_root, ledger.state_root);
+            assert_eq!(seen.note_count, 1);
+            assert_eq!(seen.verified_atoms, 49 * NOV_ATOMS_PER_NOV);
+        }
+        for rows in [[reward()?, detached()], [detached(), reward()?]] {
+            assert!(
+                inventory(&local, &rows).is_err_and(|e| e.to_string() == "repeated local output")
+            );
+        }
+        let mut swapped = reward()?;
+        swapped.output = fee_note.output;
+        assert!(inventory(&local, &[swapped]).is_err());
+        local.viewing = treasury_view;
+        assert!(inventory(&local, &[reward()?]).is_err());
+        local.viewing = &user_view;
+        local.state_root = &parent.state_root;
+        assert!(inventory(&local, &[reward()?]).is_err());
+        println!("H2 Wallet SDK verified 49 NOV at finality, duplicate sources in either order, relabel, wrong view and stale root rejected");
+    }
     let reward_at = |account: &AccountId, domain| {
         crate::native_pipeline::business::nov_privacy::note_state::private_economy::read_first_reward(
             &state, ledger.state_root, context.chain_id, domain, account, &raw,
