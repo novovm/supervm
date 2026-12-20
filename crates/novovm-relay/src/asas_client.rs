@@ -1283,6 +1283,10 @@ impl<'a> ClientOwnerV1<'a> {
         let payload = serde_json::to_vec(&json!({"operation":operation,"input":input}))?;
         ensure!(payload.len() < IPC_LIMIT, "B request bound");
         self.application.begin(&payload, Instant::now())?;
+        // Admit the first flight before polling the link. Otherwise the first
+        // poll only drains old traffic and the new job waits for a read/timer.
+        // The application's sent flag still owns backpressure and deduplication.
+        self.application.progress(&mut self.link, Instant::now())?;
         let mut peek = vec![0; 65536];
         loop {
             let now = Instant::now();
