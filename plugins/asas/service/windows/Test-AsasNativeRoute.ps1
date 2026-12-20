@@ -80,6 +80,12 @@ throw 'Finished route observation'
     function Get-NetFirewallPortFilter {
         process {
             [pscustomobject]@{Protocol='UDP';LocalPort='Any'}
+            [pscustomobject]@{Protocol='UDP';LocalPort='12340-12350'}
+            [pscustomobject]@{Protocol='17';LocalPort=@('22','12345-12350')}
+            [pscustomobject]@{Protocol='Any';LocalPort='22, 12340-12345'}
+            [pscustomobject]@{Protocol='UDP';LocalPort='12345'}
+            [pscustomobject]@{Protocol='UDP';LocalPort='12346-12349'}
+            [pscustomobject]@{Protocol='UDP';LocalPort='12340-12344'}
             [pscustomobject]@{Protocol='TCP';LocalPort='Any'}
             [pscustomobject]@{Protocol='UDP';LocalPort='12346'}
         }
@@ -91,7 +97,7 @@ throw 'Finished route observation'
     if ((Read-TestRoute).endpoint) { throw 'Unexpected fallback without discovery' }
     [IO.File]::WriteAllText((Join-Path $root 'asas-discovery.json'),'{}')
     if ((Read-TestRoute).endpoint -ne '192.168.1.8:12345') { throw 'Incorrect IPv4 fallback' }
-    if ((Read-TestRoute).programUdpBlockCandidates -ne 1) { throw 'Missed program UDP block' }
+    if ((Read-TestRoute).programUdpBlockCandidates -ne 5) { throw 'Incorrect program UDP block coverage' }
     function Get-NetFirewallApplicationFilter { throw 'Policy unavailable' }
     if ($null -ne (Read-TestRoute).programUdpBlockCandidates) { throw 'Unknown policy reported as clear' }
     $taskFile = Join-Path $root 'tasks/tasks/route-test.json'

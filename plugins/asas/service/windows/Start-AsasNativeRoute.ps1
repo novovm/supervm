@@ -57,6 +57,17 @@ function Test-RouteIdle {
 }
 
 if ($InspectOnly) {
+    function Test-LocalPortCoverage($ports) {
+        foreach ($item in $ports) {
+            foreach ($part in ([string]$item -split ',')) {
+                $value = $part.Trim()
+                if ($value -eq 'Any' -or $value -eq "$Port") { return $true }
+                if ($value -match '^([0-9]{1,5})\s*-\s*([0-9]{1,5})$' -and
+                    [int]$Matches[1] -le $Port -and $Port -le [int]$Matches[2]) { return $true }
+            }
+        }
+        return $false
+    }
     # Report candidate rules, not effective reachability. Profiles, addresses
     # and interface scopes still need checking. Never change firewall policy.
     $blocks = $null
@@ -66,7 +77,7 @@ if ($InspectOnly) {
             Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } |
             Get-NetFirewallPortFilter -ErrorAction Stop |
             Where-Object { $_.Protocol -in 'UDP','17','Any' -and
-                ($_.LocalPort -contains 'Any' -or $_.LocalPort -contains "$Port") }).Count
+                (Test-LocalPortCoverage $_.LocalPort) }).Count
     } catch { $blocks = $null }
     [pscustomobject]@{endpoint=Get-RouteEndpoint; idle=Test-RouteIdle; programUdpBlockCandidates=$blocks}
     return
