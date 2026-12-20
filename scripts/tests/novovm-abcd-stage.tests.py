@@ -19,28 +19,159 @@ class StageFaults(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = base = Path(tmp.name)
-        trust = samples / 'trust145.json'
+        stage_dir = samples.name.startswith('H') and samples.name[1:].isdigit()
+        trust = (samples.parent / f'trust-{samples.name[1:]}.json' if stage_dir
+                 else samples / 'trust145.json')
+        load = samples if stage_dir else samples/'load4096'
         data = json.loads(trust.read_bytes())
         (base/'client').write_text(json.dumps(data['client']))
         (base/'progress').write_text(json.dumps(dict(head=data['parent'])))
-        rows = (samples/'load4096/index.jsonl').read_bytes().splitlines()[:2]
+        rows = (load/'index.jsonl').read_bytes().splitlines()[:2]
         self.assertEqual(len(rows), 2)
         (base/'index').write_bytes(b'\n'.join(rows))
         for i in range(2):
             f = f'{i}.nuap'
-            (base/f).write_bytes((samples/'load4096'/f).read_bytes())
+            (base/f).write_bytes((load/f).read_bytes())
         # The executable path deliberately points at a non-executable text file.
         self.a = SimpleNamespace(exe=base/'index', trust=trust, client=base/'client',
                                  index=base/'index', progress=base/'progress',
-                                 observe_seconds=120, reconcile=False, online_order=True)
+                                 observe_seconds=120, reconcile=False, online_order=False,
+                                 verifier=None, verifier_pin=None,
+                                 body_config=None, body_config_pin=None)
         for name in ('exe', 'client', 'index', 'trust'):
             pin = hashlib.sha256(getattr(self.a, name).read_bytes()).hexdigest()
             setattr(self.a, name+'_pin', pin)
 
-    @patch('subprocess.run', side_effect=subprocess.TimeoutExpired('interrupted', 120))
-    def test_timeout_reopen_and_tamper(self, call):
+    @patch('subprocess.run')
+    def test_reconcile_separate_verifier(self, call):
+        a = self.a
+        a.verifier, a.verifier_pin = a.client, a.client_pin
+        with self.assertRaisesRegex(ValueError, 'require --reconcile'):
+            stage(a)
+        marker, box = self.root/'stage.attempt', self.root/'outbox.json'
+        self.assertFalse(marker.exists() or box.exists())
+        a.reconcile = True
+        marker.write_bytes(a.index_pin.encode())
+        with self.assertRaises(FileNotFoundError):
+            stage(a)
+        pins = dict(chain_id=7875411804, parent=json.loads(a.trust.read_bytes())['parent'],
+                    index=a.index_pin, trust=a.trust_pin, client=a.client_pin, exe=a.exe_pin)
+        box.write_bytes(json.dumps(dict(pins, exe=a.verifier_pin)).encode())
+        with self.assertRaisesRegex(ValueError, 'outbox mismatch'):
+            stage(a)
+        box.write_bytes(json.dumps(pins).encode())
+        before = (box.read_bytes(), marker.read_bytes())
+        for bad in (None, a.exe_pin):
+            a.verifier_pin = bad
+            with self.assertRaises(ValueError):
+                stage(a)
+        call.assert_not_called()
+        a.verifier_pin = a.client_pin
+        call.side_effect = subprocess.TimeoutExpired('read only', 120)
         with self.assertRaises(subprocess.TimeoutExpired):
+            stage(a)
+        call.assert_called_once()
+        self.assertEqual(call.call_args.args[0],
+                         [a.verifier.resolve(), '--unordered', a.trust, a.trust_pin, '-'])
+        self.assertEqual(before, (box.read_bytes(), marker.read_bytes()))
+        self.assertFalse((self.root/'timing.json').exists())
+        audit = json.loads(next(self.root.glob('reconcile-*.pins.json')).read_bytes())
+        self.assertEqual((audit['original'], audit['verifier']), (pins, a.client_pin))
+
+    @patch('subprocess.run')
+    def test_online_preflight_before_attempt(self, call):
+        a = self.a
+        a.online_order = True
+        def rejected(reason):
+            with self.assertRaisesRegex(ValueError, reason):
+                stage(a)
+            for name in ('outbox.json', 'stage.attempt'):
+                self.assertFalse((self.root/name).exists())
+        rejected('pinned verifier')
+        cfg_path = samples.parent/'windows/C.json'
+        if not cfg_path.exists():
+            return
+        a.body_config = cfg_path
+        a.body_config_pin = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
+        grant = json.loads(cfg_path.read_bytes())['qualification_body_read']
+        a.body_config = self.root/'config'
+        for field, value, reason in (
+            ('chain_id', grant['chain_id'] + 1, 'domain mismatch'),
+            ('genesis', [0] * 32, 'domain mismatch'),
+            ('first_height', grant['last_height'] + 1, 'body read height'),
+        ):
+            cfg = json.loads(cfg_path.read_bytes())
+            cfg['qualification_body_read'][field] = value
+            a.body_config.write_bytes(json.dumps(cfg).encode())
+            a.body_config_pin = hashlib.sha256(a.body_config.read_bytes()).hexdigest()
+            rejected(reason)
+        a.body_config = cfg_path
+        a.body_config_pin = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
+        with patch('time.time_ns', return_value=(grant['expires_ms']-120000)*1000000):
+            rejected('time window')
+        call.assert_not_called()
+        with patch('time.time_ns', return_value=grant['valid_from_ms']*1000000):
+            call.return_value = subprocess.CompletedProcess([], 0, b'wrong reader', b'')
+            rejected('reader mismatch')
+            self.assertEqual(call.call_args.args[0][1], '--reader-id')
+            call.side_effect = [subprocess.CompletedProcess([], 0, grant['reader'].encode(), b''),
+                                subprocess.TimeoutExpired('interrupted', 120)]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                stage(a)
+            self.assertEqual(call.call_args.args[0][1], '--submit')
+        self.assertTrue((self.root/'stage.attempt').exists())
+        a.reconcile = True
+        a.body_config = None
+        call.side_effect = subprocess.TimeoutExpired('read only', 120)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            stage(a)
+        self.assertEqual(call.call_args.args[0][1], '--unordered')
+
+    @patch('subprocess.run')
+    def test_online_height_capacity(self, call):
+        a = self.a
+        cfg_path = samples.parent/'windows/C.json'
+        if not cfg_path.exists():
+            self.skipTest('requires archived C body grant')
+        cfg = json.loads(cfg_path.read_bytes())
+        grant = cfg['qualification_body_read']
+        parent = json.loads(a.trust.read_bytes())['parent']['height']
+        a.online_order = True
+        a.body_config = self.root/'config'
+        rows = (samples/'index.jsonl').read_bytes().splitlines()[:1025]
+        self.assertEqual(len(rows), 1025)
+        for i in range(2, len(rows)):
+            name = f'{i}.nuap'
+            (self.root/name).write_bytes((samples/name).read_bytes())
+        call.return_value = subprocess.CompletedProcess([], 0, b'wrong reader', b'')
+        for count, heights, fits in ((1025, 1, False), (1024, 1, True), (1025, 2, True)):
+            grant['last_height'] = parent + heights
+            a.body_config.write_bytes(json.dumps(cfg).encode())
+            a.body_config_pin = hashlib.sha256(a.body_config.read_bytes()).hexdigest()
+            a.index.write_bytes(b'\n'.join(rows[:count]))
+            a.index_pin = a.exe_pin = hashlib.sha256(a.index.read_bytes()).hexdigest()
+            call.reset_mock()
+            with patch('time.time_ns', return_value=grant['valid_from_ms']*1000000):
+                with self.assertRaisesRegex(ValueError, 'reader mismatch' if fits else 'height capacity'):
+                    stage(a)
+            self.assertEqual([c.args[0][1] for c in call.call_args_list],
+                             ['--reader-id'] if fits else [])
+            for name in ('outbox.json', 'stage.attempt'):
+                self.assertFalse((self.root/name).exists())
+
+    @patch('subprocess.run')
+    def test_timeout_reopen_and_tamper(self, call):
+        origin = self.root/'clock-origin.ns'
+        start = 179327906000000
+        def interrupted(*args, **kwargs):
+            self.assertEqual(int(origin.read_bytes()), start)
+            clock.return_value += 123456789
+            raise subprocess.TimeoutExpired('interrupted', 120)
+        call.side_effect = interrupted
+        with patch('time.monotonic_ns', return_value=start) as clock, self.assertRaises(subprocess.TimeoutExpired):
             stage(self.a)
+        self.assertEqual(int((self.root/'submit.ns').read_bytes()), 123456789)
+        call.side_effect = subprocess.TimeoutExpired('read only', 120)
         self.assertEqual(call.call_args.args[0][1], '--submit')
         self.assertEqual((self.root/'stage.attempt').read_bytes(), self.a.index_pin.encode())
         with self.assertRaisesRegex(ValueError, 'previous attempt'):
@@ -50,6 +181,7 @@ class StageFaults(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             stage(self.a)
         self.assertEqual(call.call_args.args[0][1], '--unordered')
+        self.assertEqual(int(origin.read_bytes()), start)
         (self.root/'1.nuap').write_bytes(b'')
         with self.assertRaises(ValueError):
             stage(self.a)

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
 
@@ -26,7 +27,50 @@ def save(path, data):
         os.fsync(f.fileno())
 
 
+# Mirrors service.rs native_asset_plan_budget().transactions. Upper bound only.
+NATIVE_ASSET_MAX_ROWS = 1024
+
+
+def check_body_read(a, trust, row_count):
+    require(a.body_config and a.body_config_pin, 'pinned verifier node config required')
+    cfg = json.loads(checked(a.body_config, a.body_config_pin))
+    grant = cfg.get('qualification_body_read')
+    require(isinstance(grant, dict), 'missing qualification body read')
+    client, genesis = trust['client'], trust['genesis']
+    require(cfg['genesis'] == genesis and cfg['uca_initialization'] == trust['initialization']
+            and grant['chain_id'] == client['chain_id'] == genesis['chain_id']
+            and grant['genesis'] == client['genesis'] == genesis['genesis_config_commitment']
+            and client['protocol'] == genesis['protocol_commitment']
+            and client['validator_epoch'] == genesis['validator_epoch']
+            and client['validators'] == genesis['validators'], 'body read domain mismatch')
+    others = [p['public_key'] for p in cfg['peers']]
+    require([v['public_key'] for v in genesis['validators'] if v['public_key'] not in others]
+            == [client['node']['public_key']], 'wrong verifier node')
+    first, last = grant['first_height'], grant['last_height']
+    parent = trust['parent']['height']
+    require(0 < first <= parent + 1 <= last, 'body read height')
+    require(row_count <= (last - parent) * NATIVE_ASSET_MAX_ROWS, 'body read height capacity')
+    require(not cfg.get('public_finalized_bodies') and not any(
+        first <= int(h) <= last for h in cfg.get('scoped_finalized_body_reads', {})),
+        'overlapping body read')
+    def valid_window():
+        now = time.time_ns() // 1_000_000
+        require(0 < grant['valid_from_ms'] <= now and
+                now + a.observe_seconds * 1000 < grant['expires_ms'], 'body read time window')
+    valid_window()
+    require(re.fullmatch(r'novovm-mldsa65:[0-9a-f]{64}', grant['reader']), 'invalid reader')
+    result = subprocess.run([a.exe, '--reader-id', a.trust, a.trust_pin],
+                            capture_output=True, timeout=a.observe_seconds)
+    require(result.returncode == 0 and result.stdout.strip() == grant['reader'].encode(),
+            'body reader mismatch or identity unavailable')
+    valid_window()
+
+
 def run(a):
+    alternate = a.verifier is not None or a.verifier_pin is not None
+    if alternate:
+        require(a.reconcile and a.verifier and a.verifier_pin,
+                'separate verifier and pin require --reconcile')
     base = a.index.parent
     checked(a.exe, a.exe_pin)
     trust = json.loads(checked(a.trust, a.trust_pin))
@@ -55,12 +99,18 @@ def run(a):
                 trust=a.trust_pin, client=a.client_pin, exe=a.exe_pin)
     if a.reconcile:
         require(attempt.read_bytes() == a.index_pin.encode(), 'attempt mismatch')
-        if (base/'outbox.json').exists():
+        if alternate or (base/'outbox.json').exists():
             require(json.loads((base/'outbox.json').read_bytes()) == pins, 'outbox mismatch')
-        # Read-only. A successful later proof cannot rescue a failed deadline.
-        result = subprocess.run([a.exe, '--unordered', a.trust, a.trust_pin, '-'],
-                                input=manifest, capture_output=True, timeout=a.observe_seconds)
+        verifier = a.exe
         name = base/f'reconcile-{time.time_ns()}'
+        if alternate:
+            verifier = a.verifier.resolve(strict=True)
+            checked(verifier, a.verifier_pin)
+            save(name.with_suffix('.pins.json'), json.dumps(
+                dict(original=pins, verifier=a.verifier_pin, mode='--unordered')).encode())
+        # Read-only. A successful later proof cannot rescue a failed deadline.
+        result = subprocess.run([verifier, '--unordered', a.trust, a.trust_pin, '-'],
+                                input=manifest, capture_output=True, timeout=a.observe_seconds)
         save(name.with_suffix('.json'), result.stdout)
         if result.returncode:
             save(name.with_suffix('.err'), result.stderr)
@@ -72,11 +122,13 @@ def run(a):
                 'partial reconciliation')
         print('verified after attempt, no timed score', proof['rows'])
         return
-    require(json.loads(a.progress.read_bytes())['head'] == trust['parent'], 'unexpected parent')
     require(not attempt.exists(), 'previous attempt, use --reconcile')
     for path in paths + [a.index]:
         with open(path, 'r+b') as f:
             os.fsync(f.fileno())
+    if a.online_order:
+        check_body_read(a, trust, len(rows))
+    require(json.loads(a.progress.read_bytes())['head'] == trust['parent'], 'unexpected parent')
     save(base/'outbox.json', json.dumps(pins).encode())
     save(attempt, a.index_pin.encode())
     if os.name == 'posix':
@@ -86,6 +138,8 @@ def run(a):
         finally:
             os.close(fd)
     start = time.monotonic_ns()
+    # Observers on this host use the same origin, including the cost of this write.
+    save(base/'clock-origin.ns', str(start).encode())
     # Persist phase boundaries even when a later query or delivery fails.
     def mark(phase):
         save(base/(phase+'.ns'), str(time.monotonic_ns()-start).encode())
@@ -139,7 +193,10 @@ def run(a):
     require(proof['independently_verified_finality'] is True and proof['rows'] == len(rows)
             and proof['chain_id'] == client['chain_id'] and proof['point'] == j['head']
             and proof['blocks'] == j['head']['height'] - trust['parent']['height'], 'incomplete stage')
-    report = dict(transport_confirmed=confirmed, passed=confirmed and end-start < 45_000_000_000, rows=len(rows), blocks=proof['blocks'], height=j['head']['height'],
+    # Four-node synchronization is scored separately against clock-origin.ns.
+    report = dict(scope='client_independent_finality', transport_confirmed=confirmed,
+                  passed=confirmed and end-start < 45_000_000_000,
+                  rows=len(rows), blocks=proof['blocks'], height=j['head']['height'],
                   delivery_ms=(delivered-start)/1e6, observation_ms=(observed-delivered)/1e6,
                   verification_ms=(end-observed)/1e6, total_ms=(end-start)/1e6,
                   observed_verified_tps=len(rows)*1e9/(end-start))
@@ -158,6 +215,10 @@ if __name__ == '__main__':
     mode.add_argument('--handoff', action='store_true',
                       help='exit after one delivery for restart testing, no TPS or finality claim')
     mode.add_argument('--reconcile', action='store_true', help='only verify the saved attempt, never submit')
+    p.add_argument('--verifier', type=Path, help='read-only replacement for --reconcile only')
+    p.add_argument('--verifier-pin', help='independently approved SHA256 of the read-only verifier')
     p.add_argument('--online-order', action='store_true', help='requires authorized finalized body reads')
+    p.add_argument('--body-config', type=Path, help='verifier node config used at startup')
+    p.add_argument('--body-config-pin', help='approved SHA256 of that exact node config')
     p.add_argument('progress', type=Path)
     run(p.parse_args())

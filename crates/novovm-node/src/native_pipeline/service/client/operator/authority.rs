@@ -210,15 +210,28 @@ pub(super) fn finish_query(
             client.abandon_query(&request)?;
             anyhow::bail!("native query deadline; no fresh node observation");
         }
-        let _ = client.poll(wall_ms()?, now, 64)?;
-        if !sent {
-            sent = client.try_send_query(&request, now)?;
+        let progress = client.poll(wall_ms()?, now, 64)?;
+        if !sent && client.try_send_query(&request, now)? {
+            // Admission only queues the request. Drive the sender before
+            // sleeping; a response cannot precede this generation's send.
+            sent = true;
+            continue;
         }
         if let Some(reply) = client.poll_query_response(&request, now)? {
             let _ = client.poll(wall_ms()?, Instant::now(), 64)?;
             return Ok(reply.answer);
         }
-        std::thread::sleep(Duration::from_millis(1));
+        // Drain a progressing response without sleeping between fragments.
+        // Backpressure, duplicate traffic and idle polls still back off.
+        if progress.backpressured == 0
+            && (progress.accepted_fragments > 0
+                || progress.data_sent > 0
+                || progress.ack_progress > 0)
+        {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 fn status(client: &mut NativeApplicationClient, deadline: Instant) -> Result<Status> {

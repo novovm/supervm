@@ -17,11 +17,19 @@ use std::collections::{BTreeSet, HashMap};
 /// set validator sees the completely decoded block.
 struct LocalRows<'a> {
     paths: &'a [PathBuf],
+    prefix_rows: Vec<Vec<u8>>,
     by_hash: HashMap<[u8; 32], usize>,
     remaining: BTreeSet<usize>,
 }
 
 impl LocalRows<'_> {
+    fn input(&self, index: usize, limit: usize) -> Option<Vec<u8>> {
+        if let Some(bytes) = self.prefix_rows.get(index) {
+            return (bytes.len() <= limit).then(|| bytes.clone());
+        }
+        read_bounded(self.paths.get(index)?, limit).ok()
+    }
+
     // A local trace can suggest the permutation, never its validity. Accept
     // only after an authorized first slice, matching the complete wire hash.
     // The original decoder, exact-set, QC, signatures, plan and receipts still run.
@@ -53,7 +61,7 @@ impl LocalRows<'_> {
             if !self.remaining.contains(&index) || !seen.insert(index) {
                 return None;
             }
-            let raw = read_bounded(&self.paths[index], left.min(budget.transaction_bytes)).ok()?;
+            let raw = self.input(index, left.min(budget.transaction_bytes))?;
             left -= raw.len();
             raw_transactions.push(raw);
         }
@@ -120,7 +128,7 @@ impl LocalRows<'_> {
             .filter(|&i| !seen.contains(i))
             .take(count - seen.len())
         {
-            let raw = read_bounded(&self.paths[i], left.min(budget.transaction_bytes)).ok()?;
+            let raw = self.input(i, left.min(budget.transaction_bytes))?;
             left -= raw.len();
             raw_transactions.push(raw);
         }
@@ -149,6 +157,26 @@ struct Trust {
     genesis: GenesisConfig,
     initialization: crate::native_pipeline::service::config::uca_genesis::UcaInitializationConfigV2,
     parent: ParentPoint,
+}
+
+/// Open exactly the verifier's pinned identity without connecting or submitting.
+pub fn reader_id(path: &Path, pin: &str) -> Result<String> {
+    let path = path.canonicalize()?;
+    let bytes = read_bounded(&path, MAX_CLIENT_CONFIG_BYTES)?;
+    ensure!(
+        format!("{:x}", Sha256::digest(&bytes)) == pin,
+        "trust pin mismatch"
+    );
+    let trust: Trust = serde_json::from_slice(&bytes)?;
+    ensure!(
+        trust.client.protocol == crate::native_pipeline::service::config::identity_only_protocol()
+            && (7_000_000_000..8_000_000_000).contains(&trust.client.chain_id),
+        "qualification only"
+    );
+    let (identity, _) = trust
+        .client
+        .identity(path.parent().context("trust directory")?)?;
+    Ok(identity.peer_id())
 }
 
 /// A complete block is required: an isolated receipt cannot reconstruct the
@@ -223,13 +251,21 @@ fn run(
     let mut client = config.connect(identity, domain)?;
     let mut expected = LocalRows {
         paths: requests,
+        prefix_rows: Vec::new(),
         by_hash: HashMap::new(),
         remaining: BTreeSet::new(),
     };
     if discover {
+        // Keep at most one plan's worth of already hashed input. Both prefix
+        // guesses share these bytes, never authorization or signature results.
+        let mut left = budget.body_bytes;
         for (i, file) in requests.iter().enumerate() {
-            let digest: [u8; 32] =
-                Sha256::digest(read_bounded(file, budget.transaction_bytes)?).into();
+            let raw = read_bounded(file, budget.transaction_bytes)?;
+            let digest: [u8; 32] = Sha256::digest(&raw).into();
+            if i == expected.prefix_rows.len() && i < budget.transactions && raw.len() <= left {
+                left -= raw.len();
+                expected.prefix_rows.push(raw);
+            }
             ensure!(
                 expected.by_hash.insert(digest, i).is_none(),
                 "duplicate input"
@@ -252,10 +288,11 @@ fn run(
             ensure!(Instant::now() < deadline, "header verification deadline");
             let answer = if let Some((target, request, sent, expires)) = ahead.take() {
                 ensure!(target == height, "prefetched height mismatch");
-                authority::finish_query(&mut client, request, sent, deadline.min(expires))?
+                authority::finish_query(&mut client, request, sent, deadline.min(expires))
             } else {
-                authority::query_reply(&mut client, download.selector()?, deadline)?
-            };
+                authority::query_reply(&mut client, download.selector()?, deadline)
+            }
+            .with_context(|| format!("H{height} finalized header offset={}", download.offset()))?;
             if let Some(bytes) = download.accept(answer)? {
                 break bytes;
             }
@@ -292,8 +329,19 @@ fn run(
             // its successor. Never restart the download on a failed guess.
             let mut prefix = Vec::new();
             let wire = loop {
-                ensure!(Instant::now() < deadline, "body verification deadline");
-                let reply = authority::query_reply(&mut client, body.selector()?, deadline)?;
+                ensure!(
+                    Instant::now() < deadline,
+                    "H{height} body verification deadline offset={} chunks={chunks}",
+                    body.offset()
+                );
+                let reply = authority::query_reply(&mut client, body.selector()?, deadline)
+                    .with_context(|| {
+                        format!(
+                            "H{height} finalized body offset={} chunks={chunks} header_us={fetch_us} qc_us={qc_us} body_us={}",
+                            body.offset(),
+                            body_start.elapsed().as_micros()
+                        )
+                    })?;
                 let busy = matches!(&reply, Answer::Error(native_query::QueryError::Busy));
                 let hint = if let Answer::FinalizedBody(chunk) = &reply {
                     chunks += 1;
