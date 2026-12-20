@@ -51,3 +51,13 @@ Rust 宿主启用 `native-client` 后可调用 `native::recover_reviewed_executi
 Android 宿主通过 Rust 调用 `native::recover_reviewed_execution_in(profile, profile_sha256, state_dir, transaction, reviewed, proof)`。从当前已认证账户的原生持有者取得前三个参数。`state_dir` 与 `InstalledUcaAuthority::open_with_state_dir` 的绝对目录完全相同，不要拼接 `NOVOVM/native-discovery` 或区块高度。禁止通过网页、Flutter 参数、深链或归档证明指定路径。传入前核对本地审核记录中的网络配置及摘要，验真后再次检查账户与会话仍有效。缓存缺失或验证失败时保持待核实，不回退到系统用户目录。
 
 这是原生 Rust 接口的集成边界。Android AAR、NOVOCHAT 界面、设备受保护签名和真实支付到账须分别验收。
+
+### 私密付款归档恢复
+
+仅对认证链规已批准的 `NVNPAY01` 执行使用 `native::InstalledNovRecipientState::recover_reviewed_private_payment`。此接口不会启用付款。它与上面的普通回执接口分开使用，不能在一个接口失败时改用另一个接口放行。
+
+1. 在受保护的本机审核记录中绑定账户、网络配置指纹、完整 `ReviewedParent` 和最终签名交易规范字节的 SHA-256。禁止用 UI 审核摘要、公开输入摘要、传输对象 ID 或远端返回的哈希代替。签名包未定稿或记录未可靠落盘时不得提交。
+2. 重启后重新核对登录、权限和配置指纹，使用相同应用私有状态目录打开已认证的本机 resolver。传入本机指定的独立归档目录、所审父块、上述 32 字节哈希、从零开始的交易序号、已批准的规则和激活配置，以及本地 PacketBudget。序号仅定位，不作为凭据。
+3. 只有紧接审核父块的认证区块、交易全包哈希、AOEM 整批回放、回执、落盘写入和当前头的不可变记录全部一致才返回执行区块。核验后再次检查账户及会话。任何错误保持待核实，不清除未决记录、不自动重签或重发。收款方仍需通过 `native::funding::recover_existing_archive_slot` 解密并核对当前成员路径及未花状态。
+
+恢复会读取本地认证头链并重验目标批次，必须在钱包工作线程调用。只有区块头或单笔交易、缺少父状态节点或缺固定证明库时无法据此确认到账。

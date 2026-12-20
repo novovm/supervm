@@ -2,9 +2,9 @@
 //! recovery digest. The full ordered ciphertexts live in NVNPAY archive rows.
 //! No signed issuance archive exists in the private economic preview.
 use super::{
-    is_payment_profile, state_tip_readiness, wall_ms, BusinessActivationConfig,
-    DetachedCandidateArchive, InstalledNovRecipientState, PacketBudget, PrivateNovPaymentRules,
-    StorageDomain,
+    is_payment_profile, state_tip_readiness, wall_ms, BusinessActivationConfig, CaptureBudget,
+    DetachedCandidateArchive, InstalledNovRecipientState, NovPaymentProofSession, PacketBudget,
+    ParentPoint, PrivateNovPaymentRules, StorageDomain,
 };
 use crate::native_pipeline::business::nov_privacy::note_state::verify_private_nov_persisted_writes;
 use anyhow::{ensure, Context, Result};
@@ -18,13 +18,57 @@ fn check_height(anchor: u64, boundary: u64, height: u64, tip: u64) -> Result<()>
     Ok(())
 }
 
+fn check_review(
+    parent: &ParentPoint,
+    packet_hash: [u8; 32],
+    reviewed: &ParentPoint,
+    expected_hash: [u8; 32],
+) -> Result<()> {
+    ensure!(
+        parent == reviewed,
+        "private payment differs from reviewed parent"
+    );
+    ensure!(
+        expected_hash != [0; 32] && packet_hash == expected_hash,
+        "private payment differs from reviewed transaction"
+    );
+    Ok(())
+}
+
 impl InstalledNovRecipientState {
+    /// Recover inclusion of the exact locally approved NVNPAY01 transaction.
+    /// Supply the SHA-256 of the full signed packet and the exact parent from
+    /// protected local review. A public input digest alone omits proof bytes.
+    /// Errors leave the payment unresolved and never authorize resubmission.
+    pub fn recover_reviewed_private_payment(
+        &mut self,
+        archive_path: &Path,
+        reviewed: &ParentPoint,
+        expected_hash: [u8; 32],
+        index: usize,
+        profile: (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+        packet_budget: PacketBudget,
+    ) -> Result<ParentPoint> {
+        ensure!(expected_hash != [0; 32], "missing private payment hash");
+        let height = reviewed
+            .height
+            .checked_add(1)
+            .context("payment height exhausted")?;
+        let (point, _) = self.replay_archive_slot(
+            archive_path,
+            (height, index),
+            profile,
+            packet_budget,
+            Some((reviewed, expected_hash)),
+        )?;
+        Ok(point)
+    }
+
     /// Obtain the canonical packet for local recover_holding / recover_k13_inputs.
     /// Read only the caller-selected detached archive. No discovery, identity
     /// lookup, vote, pipeline submission, header update on disk or key access.
-    /// Inclusion only. No proof or asset admission verdict. The wallet must
-    /// derive the output's own nullifier locally and check unspent status.
-    /// Full execution replay remains a separate mandatory verification path.
+    /// Replay the certified batch before returning any packet. The wallet must
+    /// still derive the output's nullifier and check current unspent status.
     pub fn read_included_private_payment_packet(
         &mut self,
         archive_path: &Path,
@@ -34,6 +78,24 @@ impl InstalledNovRecipientState {
         activation: &BusinessActivationConfig,
         packet_budget: PacketBudget,
     ) -> Result<Vec<u8>> {
+        let (_, packet) = self.replay_archive_slot(
+            archive_path,
+            (height, index),
+            (rules, activation),
+            packet_budget,
+            None,
+        )?;
+        Ok(packet)
+    }
+
+    fn replay_archive_slot(
+        &mut self,
+        archive_path: &Path,
+        (height, index): (u64, usize),
+        (rules, activation): (&PrivateNovPaymentRules<'_>, &BusinessActivationConfig),
+        packet_budget: PacketBudget,
+        review: Option<(&ParentPoint, [u8; 32])>,
+    ) -> Result<(ParentPoint, Vec<u8>)> {
         self.refresh()?;
         state_tip_readiness(self.minimum, self.tip.height, wall_ms()?)?;
         check_height(
@@ -51,20 +113,21 @@ impl InstalledNovRecipientState {
         while parent.height < self.tip.height {
             let next = parent.height.checked_add(1).context("height overflow")?;
             let header = self.cached_execution_header(next, &parent)?;
+            let previous = parent;
             parent = header.point();
             ensure!(
                 parent.height == next,
                 "non-contiguous private payment header"
             );
             if next == height {
-                selected = Some(header);
+                selected = Some((previous, header));
             }
         }
         ensure!(
             parent == self.tip,
             "private payment cache differs from installed tip"
         );
-        let header = selected.context("private payment header unavailable")?;
+        let (previous, header) = selected.context("private payment header unavailable")?;
         ensure!(
             is_payment_profile(header.execution_context())
                 && header.execution_context().effect_contract == rules.effect_contract(),
@@ -104,17 +167,82 @@ impl InstalledNovRecipientState {
                 && public.effect_contract == context.effect_contract,
             "archived payment differs from certified parent"
         );
-        // Input spent markers and destination recovery digests are insert-only.
-        // Both roots must still supply them. Never infer a spendable balance.
-        verify_private_nov_persisted_writes(&store, header.point().state_root, public)?;
+        let packet = payment.encode(packet_budget.max_transaction_bytes)?;
+        if let Some((reviewed, expected)) = review {
+            check_review(
+                &previous,
+                self.runtime.sha256_v1(&packet)?,
+                reviewed,
+                expected,
+            )?;
+        }
+        // Replay this same bound candidate against the wallet's authenticated
+        // parent, never a second archive lookup or a process-global cache.
+        candidate.verify_replay(
+            &self.nodes,
+            &mut NovPaymentProofSession::new(&self.runtime)?,
+            rules,
+            packet_budget,
+            CaptureBudget {
+                keys: packet_budget.max_access_keys,
+                nodes: packet_budget.max_nodes,
+                bytes: packet_budget.max_bytes,
+            },
+        )?;
+        candidate.verify_persisted_writes(&store, packet_budget)?;
+        // The selected transaction's insert-only writes must survive at the tip.
         verify_private_nov_persisted_writes(&self.nodes, self.tip.state_root, public)?;
-        Ok(payment.encode(packet_budget.max_transaction_bytes)?)
+        Ok((header.point(), packet))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::check_height;
+    use super::{check_height, check_review, ParentPoint};
+
+    #[test]
+    fn archived_payment_requires_the_exact_review_and_parent() {
+        let parent = ParentPoint {
+            height: 2,
+            block_hash: [1; 32],
+            state_root: [2; 32],
+            receipt_batch_commitment: [3; 32],
+            state_version: 4,
+            decision_hash: [5; 32],
+        };
+        let packet = [6; 32];
+        assert!(check_review(&parent, packet, &parent, packet).is_ok());
+        assert!(check_review(&parent, packet, &parent, [7; 32]).is_err());
+        assert!(check_review(&parent, [0; 32], &parent, [0; 32]).is_err());
+        for changed in [
+            ParentPoint {
+                height: 3,
+                ..parent
+            },
+            ParentPoint {
+                block_hash: [0; 32],
+                ..parent
+            },
+            ParentPoint {
+                state_root: [0; 32],
+                ..parent
+            },
+            ParentPoint {
+                receipt_batch_commitment: [0; 32],
+                ..parent
+            },
+            ParentPoint {
+                state_version: 5,
+                ..parent
+            },
+            ParentPoint {
+                decision_hash: [0; 32],
+                ..parent
+            },
+        ] {
+            assert!(check_review(&changed, packet, &parent, packet).is_err());
+        }
+    }
 
     #[test]
     fn payment_archive_requires_certified_active_successor() {
