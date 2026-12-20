@@ -17,6 +17,7 @@ pub enum SigningKind {
     NumberClaim,
     OriginClaim,
     Application,
+    NovonetDevice,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -116,6 +117,7 @@ fn review<I: DeserializeOwned + Serialize>(bytes: &[u8], kind: SigningKind) -> R
     let required_operation = match kind {
         SigningKind::NumberClaim => Some("claim-uca-number"),
         SigningKind::OriginClaim => Some("claim-uca-origin"),
+        SigningKind::NovonetDevice => Some("authorize-novonet-device"),
         _ => None,
     };
     ensure!(
@@ -161,7 +163,7 @@ pub fn sign_to_file(
         SigningKind::Registration | SigningKind::NumberClaim | SigningKind::OriginClaim => {
             config.validate_material()?;
         }
-        SigningKind::Application => config.validate()?,
+        SigningKind::Application | SigningKind::NovonetDevice => config.validate()?,
     }
     config.check_custody_environment()?;
     explicit_path(identity_key)?;
@@ -264,11 +266,30 @@ pub fn sign_to_file(
                 signed.encode_command(RegistrationCommand::ClaimOrigin)?,
             )
         }
-        SigningKind::Application => {
+        SigningKind::Application | SigningKind::NovonetDevice => {
             let reviewed: Review<ApplicationGrantIntentV1> = review(&bytes, kind)?;
             let intent = reviewed.intent;
+            let selector = if matches!(kind, SigningKind::NovonetDevice) {
+                use novovm_protocol::uca_application::{
+                    ApplicationGrantActionV1, ApplicationGrantSelectorV1,
+                };
+                let device = config.identity()?;
+                ensure!(
+                    device.public_key() != key.public_key.as_slice()
+                        && matches!(intent.action, ApplicationGrantActionV1::Authorize { .. }),
+                    "expected a distinct local NOVONET device and an authorization"
+                );
+                ApplicationGrantSelectorV1::novonet_self_device(
+                    config.chain_id,
+                    selection.genesis,
+                    selection.identity.clone(),
+                    device.public_key(),
+                )
+            } else {
+                config.uca_selector()?
+            };
             ensure!(
-                intent.selector == config.uca_selector()?
+                intent.selector == selector
                     && intent.issuer_key_ref == reference
                     && reference != intent.selector.device,
                 "application intent differs from pinned selector or root"

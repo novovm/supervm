@@ -140,7 +140,15 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
         server_address: Some("127.0.0.1:9".parse()?),
         bind_address: "127.0.0.1:0".parse()?,
         uca: Some(super::super::ClientUcaV1 {
-            uca_number: None,
+            uca_number: Some(
+                novovm_protocol::uca_number::ProofPositionV2::identity(
+                    novovm_protocol::uca_number::UcaOriginV1 {
+                        height: 9,
+                        index: 0,
+                    },
+                )
+                .to_string(),
+            ),
             identity: UcaIdentityIdV1::new(&name).map_err(anyhow::Error::msg)?,
             genesis: [9; 32],
         }),
@@ -154,6 +162,16 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
         selector:selector.clone(),issuer_key_ref:reference,expected_revision:0,
         valid_from_height:10,valid_until_height:12,
         action:ApplicationGrantActionV1::Authorize {not_before_height:10,expires_at_height:100}}});
+    let mut network = application.clone();
+    network["operation"] = json!("authorize-novonet-device");
+    network["intent"]["selector"] = json!(
+        novovm_protocol::uca_application::ApplicationGrantSelectorV1::novonet_self_device(
+            config.chain_id,
+            [9; 32],
+            selector.identity.clone(),
+            &device_public
+        )
+    );
     let mut legacy_config = config.clone();
     let legacy_name = UcaIdentityIdV1::new("uca:legacy-genesis-identity").unwrap();
     legacy_config.uca.as_mut().unwrap().identity = legacy_name.clone();
@@ -170,6 +188,7 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
             "registration.nuir",
         ),
         (SigningKind::Application, &application, "application.nuap"),
+        (SigningKind::NovonetDevice, &network, "network.nuap"),
         (SigningKind::NumberClaim, &number_claim, "claim.nuir"),
         (SigningKind::OriginClaim, &origin_claim, "origin.nuir"),
     ] {
@@ -210,7 +229,7 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
                     .verify_registration_command(command, altered, 7, [9; 32], 10)
                     .is_err());
             }
-            SigningKind::Application => {
+            SigningKind::Application | SigningKind::NovonetDevice => {
                 owner
                     .application_grant_verifier_v1()?
                     .verify(SignedApplicationGrantV1::decode(&bytes)?)?;
@@ -227,6 +246,14 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
         Ok(())
     };
     reject(SigningKind::Registration, &number_claim)?;
+    reject(SigningKind::Application, &network)?;
+    reject(SigningKind::NovonetDevice, &application)?;
+    let mut wrong = network.clone();
+    wrong["intent"]["selector"] = application["intent"]["selector"].clone();
+    reject(SigningKind::NovonetDevice, &wrong)?;
+    let mut wrong = network.clone();
+    wrong["intent"]["selector"]["device"] = json!(vec![7; 32]);
+    reject(SigningKind::NovonetDevice, &wrong)?;
     reject(SigningKind::NumberClaim, &registration)?;
     reject(SigningKind::OriginClaim, &number_claim)?;
     reject(SigningKind::NumberClaim, &origin_claim)?;
@@ -340,6 +367,7 @@ fn protected_test_keys_sign_reviewed_nuir_and_nuap_through_cli() -> Result<()> {
     for (flag, value, name) in [
         ("--sign-registration", &registration, "cli.nuir"),
         ("--sign-application", &application, "cli.nuap"),
+        ("--sign-novonet-device", &network, "cli-network.nuap"),
         ("--sign-number-claim", &number_claim, "cli-claim.nuir"),
         ("--sign-origin-claim", &origin_claim, "cli-origin.nuir"),
     ] {

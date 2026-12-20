@@ -16,6 +16,7 @@ fn run() -> Result<()> {
                 && (args[4] == "--uca-root-match" || args[4] == "--lookup-uca-candidates")
             || args.len() == 12
                 && (args[4] == "--sign-registration"
+                    || args[4] == "--sign-novonet-device"
                     || args[4] == "--sign-number-claim"
                     || args[4] == "--sign-origin-claim"
                     || args[4] == "--sign-application")
@@ -63,6 +64,8 @@ fn run() -> Result<()> {
     if args.len() == 12 {
         let kind = if args[4] == "--sign-registration" {
             SigningKind::Registration
+        } else if args[4] == "--sign-novonet-device" {
+            SigningKind::NovonetDevice
         } else if args[4] == "--sign-origin-claim" {
             SigningKind::OriginClaim
         } else if args[4] == "--sign-number-claim" {
