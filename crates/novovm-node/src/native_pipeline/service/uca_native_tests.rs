@@ -1921,3 +1921,129 @@ fn enrollment_fee_policy_matches_private_payment_rules() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "iroh-transport")]
+#[test]
+fn economic_payment_replay_requires_exact_approved_parent_and_profile() -> Result<()> {
+    use crate::native_pipeline::{
+        business::uca_registration as uca,
+        consensus::{
+            business_activation::{
+                private_payment_business_rules, rules, BusinessActivationConfig, BusinessSchedule,
+                PrivateNovPaymentActivationProfileV1,
+            },
+            statement::ParentPoint,
+        },
+        execution::plan::BatchContext,
+    };
+    use novovm_consensus::round_bft::{
+        crypto::ConsensusSigner,
+        test_vectors::FixtureSigningKey,
+        wire::{
+            activation::{ActivationApproval, BusinessActivation},
+            Context, Validator, ValidatorSet,
+        },
+    };
+    use novovm_protocol::native_query::AccountId;
+    let key = FixtureSigningKey::from_bytes(&[5; 32]);
+    let validator = Validator::new(key.public_key(), 1)?;
+    let set = ValidatorSet::new_for_test(7, 1, 1, vec![validator.clone()])?;
+    let policy = proportional_fixture_policy();
+    let parent = ParentPoint {
+        height: 7,
+        block_hash: [3; 32],
+        decision_hash: [4; 32],
+        state_root: [5; 32],
+        receipt_batch_commitment: [6; 32],
+        state_version: 12,
+    };
+    let boundary = Context {
+        chain_id: 7,
+        genesis_config_commitment: [1; 32],
+        protocol_commitment: config::phone_recovery_genesis_protocol_commitment(),
+        epoch: 1,
+        validator_set_hash: set.hash(),
+        height: 8,
+        parent_block_hash: parent.block_hash,
+        parent_decision_hash: parent.decision_hash,
+    };
+    let original = BatchContext {
+        chain_id: boundary.chain_id,
+        genesis_config_commitment: boundary.genesis_config_commitment,
+        protocol_commitment: boundary.protocol_commitment,
+        business_program: uca::phone_recovery_program_id(),
+        semantic_version: uca::PHONE_RECOVERY_SEMANTIC_VERSION,
+        effect_contract: uca::phone_recovery_effect_contract(&policy)?,
+        parent_block_hash: parent.block_hash,
+        parent_height: parent.height,
+        parent_state_root: parent.state_root,
+        parent_receipt_root: parent.receipt_batch_commitment,
+        parent_state_version: parent.state_version,
+        receipt_codec: uca::founder_enrollment_receipt_codec(),
+        height: boundary.height,
+        slot: 0,
+        timestamp_unix_ms: 8,
+    };
+    let profile = PrivateNovPaymentActivationProfileV1 {
+        fee_vault: AccountId::Bytes32([2; 32]),
+        payer_bytes: 32,
+        recipient_bytes: 32,
+        input_path_depths: vec![8],
+        outputs: 3,
+        controller_depths: [6, 7],
+    };
+
+    let next = private_payment_business_rules(
+        &profile.payment_rules(&policy)?,
+        boundary.protocol_commitment,
+    );
+    assert_eq!(next.semantic_version, 15);
+    let activation = BusinessActivation {
+        context: boundary,
+        parent_state_root: parent.state_root,
+        parent_receipt_root: parent.receipt_batch_commitment,
+        parent_state_version: parent.state_version,
+        previous: rules(&original),
+        next,
+    };
+    let mut approved = BusinessActivationConfig {
+        activation,
+        approvals: vec![ActivationApproval {
+            signer: validator.id(),
+            signature: key.sign(&activation.signing_bytes()?).to_bytes(),
+        }],
+        predecessor: None,
+        private_payment_profile: Some(profile),
+    };
+    let replay = |cfg: &BusinessActivationConfig, genesis: &BatchContext| {
+        BusinessSchedule::verify_for_execution_follower(cfg, genesis, &policy, &set)
+    };
+    let schedule = replay(&approved, &original)?;
+    let mut candidate = original;
+    schedule.apply(&mut candidate, boundary.height);
+    assert_eq!(rules(&candidate), next);
+    assert!(schedule.matches(&candidate, boundary, parent));
+    assert!(!schedule.matches(
+        &candidate,
+        boundary,
+        ParentPoint {
+            state_root: [9; 32],
+            ..parent
+        }
+    ));
+    // Replay qualification must not grant resident admission.
+    assert!(BusinessSchedule::verify(&approved, &original, &policy, &set).is_err());
+    let mut wrong = original;
+    wrong.effect_contract[0] ^= 1;
+    assert!(replay(&approved, &wrong).is_err());
+    let mut altered = approved.clone();
+    altered
+        .private_payment_profile
+        .as_mut()
+        .unwrap()
+        .input_path_depths[0] = 5;
+    assert!(replay(&altered, &original).is_err());
+    approved.approvals.clear();
+    assert!(replay(&approved, &original).is_err());
+    Ok(())
+}

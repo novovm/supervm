@@ -39,6 +39,32 @@ pub const MAX_ACTIVATION_HEADER_BYTES: usize = super::statement::finalized_heade
 pub const PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION: u32 =
     uca_registration::PERSISTENT_DEVICE_GRANT_SEMANTIC_VERSION + 1;
 
+/// Economic chains start directly at V14. Do not reinterpret a historical
+/// V10 certificate or infer a version by incrementing arbitrary caller input.
+const ECONOMIC_PAYMENT_VERSION: u32 = uca_registration::PHONE_RECOVERY_SEMANTIC_VERSION + 1;
+
+pub fn private_payment_version(protocol: [u8; 32]) -> u32 {
+    if protocol
+        == crate::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment()
+    {
+        ECONOMIC_PAYMENT_VERSION
+    } else {
+        PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION
+    }
+}
+
+fn check_payment_parent(parent: &BatchContext, policy: &DirectNovFeePolicy) -> Result<()> {
+    if private_payment_version(parent.protocol_commitment) == ECONOMIC_PAYMENT_VERSION {
+        ensure!(
+            uca_registration::supports_phone_recovery(parent)
+                && parent.effect_contract
+                    == uca_registration::phone_recovery_effect_contract(policy)?,
+            "economic payment requires the certified V14 enrollment rules"
+        );
+    }
+    Ok(())
+}
+
 /// Fee custody and the circuit dimensions must be explicitly reviewed.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -169,16 +195,17 @@ pub fn review_private_payment_activation(
     profile: PrivateNovPaymentActivationProfileV1,
 ) -> Result<ReviewedBusinessActivation> {
     let payment = profile.payment_rules(&config.genesis.policy)?;
-    let next = private_payment_business_rules(&payment);
+    let next = private_payment_business_rules(&payment, config.genesis.protocol_commitment);
     review_activation_subject(config, runtime, preceding, header, next, Some(profile))
 }
 
 pub(crate) fn private_payment_business_rules(
     payment: &PrivateNovPaymentRules<'_>,
+    protocol: [u8; 32],
 ) -> BusinessRules {
     BusinessRules {
         program: payment_program_id(),
-        semantic_version: PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION,
+        semantic_version: private_payment_version(protocol),
         effects: payment.effect_contract(),
         receipts: payment_receipt_codec(),
     }
@@ -231,6 +258,9 @@ fn review_activation_subject(
         config,
         point.state_root,
     )?);
+    if private_payment_profile.is_some() {
+        check_payment_parent(anchor.execution_context(), &genesis.policy)?;
+    }
     let previous = rules(anchor.execution_context());
     ensure!(
         next.semantic_version != uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION
@@ -430,8 +460,10 @@ impl BusinessSchedule {
             .private_payment_profile
             .as_ref()
             .map(|profile| -> Result<_> {
+                check_payment_parent(genesis, policy)?;
                 Ok(private_payment_business_rules(
                     &profile.payment_rules(policy)?,
+                    genesis.protocol_commitment,
                 ))
             })
             .transpose()?;

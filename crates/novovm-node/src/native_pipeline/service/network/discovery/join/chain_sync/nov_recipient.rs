@@ -530,7 +530,7 @@ impl InstalledNovRecipientState {
         let subject = activation.activation;
         let next = subject.next;
         ensure!(
-            next == private_payment_business_rules(rules),
+            next == private_payment_business_rules(rules, subject.context.protocol_commitment),
             "approved activation does not select these private NOV payment rules"
         );
         let boundary = subject.context.height;

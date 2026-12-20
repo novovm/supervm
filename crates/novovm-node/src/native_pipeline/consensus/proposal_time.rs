@@ -23,7 +23,7 @@ pub(crate) fn enabled(body: &BatchContext) -> bool {
         || uca_registration::supports_origin_registration(body)
         || (is_payment_profile(body)
             && body.semantic_version
-                == super::business_activation::PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION)
+                == super::business_activation::private_payment_version(body.protocol_commitment))
 }
 
 fn local_utc_ms() -> Option<u64> {
@@ -146,6 +146,23 @@ mod tests {
             receipt_codec: payment_receipt_codec(),
             ..block
         };
+        let economic = BatchContext {
+            protocol_commitment:
+                crate::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment(
+                ),
+            semantic_version: 15,
+            ..private
+        };
+        assert!(enabled(&economic));
+        assert!(!enabled(&BatchContext {
+            semantic_version: 10,
+            ..economic
+        }));
+        assert!(!enabled(&BatchContext {
+            semantic_version: 15,
+            ..private
+        }));
+        assert!(!timely_for_new_vote(&economic, || Some(94_999)));
         assert!(!follows_parent(&private, Some(private.timestamp_unix_ms)));
         assert!(follows_parent(
             &private,

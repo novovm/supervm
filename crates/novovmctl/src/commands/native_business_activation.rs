@@ -6,9 +6,9 @@ use novovm_exec::{AoemExecFacade, AoemExecOpenOptions};
 use novovm_node::native_pipeline::{
     consensus::{
         business_activation::{
-            review_activation_for, review_private_payment_activation, BusinessActivationConfig,
-            PrivateNovPaymentActivationProfileV1, MAX_ACTIVATION_HEADER_BYTES,
-            PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION,
+            private_payment_version, review_activation_for, review_private_payment_activation,
+            BusinessActivationConfig, PrivateNovPaymentActivationProfileV1,
+            MAX_ACTIVATION_HEADER_BYTES, PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION,
         },
         statement::ParentPoint,
         wire::activation::ActivationApproval,
@@ -204,11 +204,15 @@ fn execute(args: Args) -> Result<Value, CtlError> {
     };
     let private_profile = private_profile_args
         .map(|profile| {
+            let version = private_payment_version(config.genesis.protocol_commitment);
             if args
                 .target_semantic_version
-                .is_some_and(|version| version != PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION)
+                .unwrap_or(PRIVATE_NOV_PAYMENT_SEMANTIC_VERSION)
+                != version
             {
-                return Err(invalid("unexpected private NOV payment activation version"));
+                return Err(invalid(format!(
+                    "private NOV payment requires --target-semantic-version {version}"
+                )));
             }
             profile.read()
         })
