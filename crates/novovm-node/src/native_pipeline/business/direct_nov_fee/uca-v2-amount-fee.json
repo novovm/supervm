@@ -1,0 +1,9 @@
+{
+  "rate_bps": 20,
+  "rounding": "ceil",
+  "minimum_fee_units": 2000000,
+  "maximum_fee_units": 50000000000,
+  "service_share_bps": 9000,
+  "network_share_bps": 1000,
+  "split_remainder": "service"
+}

@@ -18,6 +18,42 @@ use novovm_exec::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::native_pipeline::business::direct_nov_fee::{
+    DirectNovFeePolicy, FeeRoundingV2, SplitRemainderV2,
+};
+use novovm_exec::resident::classic_privacy::{WalletFeeRounding, WalletFeeSplitRemainder};
+
+impl DirectNovFeePolicy {
+    /// Both the local review and AOEM replay use the same resolved policy.
+    /// The caller must authenticate the policy at the certified parent.
+    pub fn classic_wallet_policy(&self) -> Result<WalletFeePolicy> {
+        self.validate()?;
+        ensure!(!self.settlement_paused, "NOV settlement paused");
+        let amount = self
+            .amount_fee_v3
+            .as_ref()
+            .context("Classic requires proportional fees")?;
+        ensure!(
+            amount.minimum_fee_units <= u128::from(u64::MAX),
+            "Classic fee minimum exceeds amount width"
+        );
+        Ok(WalletFeePolicy {
+            rate_bps: amount.rate_bps.try_into()?,
+            rounding: match amount.rounding {
+                FeeRoundingV2::Floor => WalletFeeRounding::Floor,
+                FeeRoundingV2::Ceil => WalletFeeRounding::Ceil,
+            },
+            minimum: amount.minimum_fee_units,
+            maximum: amount.maximum_fee_units,
+            service_share_bps: amount.service_share_bps.try_into()?,
+            split_remainder: match amount.split_remainder {
+                SplitRemainderV2::Service => WalletFeeSplitRemainder::Service,
+                SplitRemainderV2::Network => WalletFeeSplitRemainder::Network,
+            },
+        })
+    }
+}
+
 const MAGIC: &[u8; 8] = b"NOVFEE01";
 const HEADER_BYTES: usize = MAGIC.len() + 4 + 2 + 7 * 32;
 const RING_ORIGIN_DOMAIN: &[u8] = b"novovm/native-nov/ring-origin-statement/v1\0";
@@ -333,9 +369,10 @@ impl CapturedFeeSealedSpends {
     pub fn verify_with_replayed_origins(
         &self,
         verifier: &mut ClassicFeeSealedVerifier<'_>,
-        fee_policy: WalletFeePolicy,
+        policy: &DirectNovFeePolicy,
         sources: &[&ReplayedConfidentialArchive<'_>],
     ) -> Result<VerifiedFeeSealedOriginBatch<'_>> {
+        let fee_policy = policy.classic_wallet_policy()?;
         let (domain, resolved) = self.resolve_with_replayed_origins(sources)?;
         let requests: Vec<_> = resolved
             .iter()

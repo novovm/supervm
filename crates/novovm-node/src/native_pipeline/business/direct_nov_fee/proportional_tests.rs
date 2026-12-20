@@ -191,13 +191,31 @@ fn changed_rate_split_basis_or_rounding_is_bound_to_quote_and_effect_contract() 
 
 #[test]
 fn candidate_bounds_match_nov_examples_and_exact_base_unit_edges() {
-    // Attachment proposal only: these are NOT deployment defaults.
+    use novovm_exec::resident::classic_privacy::{
+        WalletFeePolicy, WalletFeeRounding, WalletFeeSplitRemainder,
+    };
     let mut p = policy();
-    let m = p.amount_fee_v3.as_mut().unwrap();
-    m.rate_bps = 20;
-    m.minimum_fee_units = 2_000_000;
-    m.maximum_fee_units = 50_000_000_000;
+    p.amount_fee_v3 = Some(serde_json::from_str(include_str!("uca-v2-amount-fee.json")).unwrap());
+    assert_eq!(
+        p.classic_wallet_policy().unwrap(),
+        WalletFeePolicy {
+            rate_bps: 20,
+            rounding: WalletFeeRounding::Ceil,
+            minimum: 2_000_000,
+            maximum: 50_000_000_000,
+            service_share_bps: 9_000,
+            split_remainder: WalletFeeSplitRemainder::Service,
+        }
+    );
+    assert!(super::tests::policy().classic_wallet_policy().is_err());
+    let mut paused = p.clone();
+    paused.settlement_paused = true;
+    assert!(paused.classic_wallet_policy().is_err());
+    let mut invalid = p.clone();
+    invalid.amount_fee_v3.as_mut().unwrap().network_share_bps = 0;
+    assert!(invalid.classic_wallet_policy().is_err());
     for (amount, expected) in [
+        (500_000_000, 2_000_000),
         (100_000_000, 2_000_000),
         (1_000_000_000, 2_000_000),
         (5_000_000_000, 10_000_000),

@@ -52,3 +52,25 @@
 [Classic 暂存](../../crates/novovm-node/src/native_pipeline/business/nov_privacy.rs#L531)沿用验真时的 AOEM 实例计算状态树、回执批次和执行声明摘要，运行库报错即返回。Windows 使用预先核对 SHA-256 为 `1B764A36C1F782425237D40446D4EA827F56A66FB341B870855D84C15ACDCE50` 的 AOEM 测试库，验证同一组写入的树节点、状态根及两项摘要与原编码一致。这个测试从已给定的写入数据开始，不代表真实签名交易通过验真。
 
 `novovm-node` 启用 `iroh-transport,genesis-pair-qualification`，选跑 Classic、封费、比例费用和认证支付归档四组测试。13 项通过，0 项失败。另 1 项既有 CUDA 签名交易测试缺固定运行库和公开签名样本，未执行。未改变共识激活规则。
+
+## UCA V2 联调参数与首次支付条件
+
+[金额费率配置](../../crates/novovm-node/src/native_pipeline/business/direct_nov_fee/uca-v2-amount-fee.json) 只对应现有 DirectNovFeePolicy.amount_fee_v3 字段。不能直接用作创世清单或激活批准。读取时应使用完整父状态政策，并核对其效果承诺。Classic 封费复验从已解析政策导出参数，拒绝缺比例费、暂停结算、预算不守恒或最低费超出后端金额宽度。该配置没有改变已签署链域。
+
+按 [UCA V2](../NOVOVM_UCA_V2.md) 和 [经济规则](../../crates/novovm-protocol/src/native_economics.rs)，每 NOV 为十亿最小单位。以下为核账预期，未发生支付。
+
+| 阶段 | 应核对的增减 |
+| --- | --- |
+| H0 | 创始人与国库各 1 亿，初始共 2 亿。 |
+| H1 | 绑定创始人，不重复发行，不扣身份费。 |
+| 首位普通用户 | 现行奖励新增 50，用户 49，国库 1。其他开户另计。 |
+| A 支付 B 1 | A 减 1.002，B 增 1，手续费 0.002。 |
+| B 使用这笔收入支付 C 0.5 | B 减 0.502，C 增 0.5，手续费 0.002。 |
+
+同一 49 NOV 来源的两笔付款后应有 47.998 + 0.498 + 0.5 + 0.004 = 49。服务和网络各占手续费预算的 90% 和 10%，不再次加到账面发行量。若 B、C 另有开户奖励，应核对其增量。
+
+经济域 V14 对应的 V15 是私密票据审核及回放版本，不是 Classic 的共识准入许可。V10 历史回放也不能用作该域的投票规则。不得在首次开户前把两种状态表示当作同一可花费输入。
+
+- [现行发行](../../crates/novovm-node/src/native_pipeline/business/nov_privacy/private_economy.rs) 写入票据承诺所定位的恢复摘要、来源与密文。其认证结果不包含 Classic 的有序公钥与金额承诺记录。
+- [Classic 父状态读取](../../crates/novovm-node/src/native_pipeline/business/nov_privacy.rs) 要求每输入 16 个不同且严格递增的认证输出位置。即使格式已统一，双输出创世加一次双输出普通开户也只有 4 个。不得用重复位置、测试资金或降低环宽补足。
+- [双签验真](../../crates/novovm-node/src/native_pipeline/business/nov_privacy/custody.rs) 验证第二签绑定的交易、来源、费率与首签摘要。尚无独立证据证明该摘要来自实际花费成员的有效 UCA 控制者。仅有第二签时不得进入投票或原子提交。
