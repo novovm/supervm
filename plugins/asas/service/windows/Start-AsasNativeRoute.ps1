@@ -79,7 +79,24 @@ if ($InspectOnly) {
             Where-Object { $_.Protocol -in 'UDP','17','Any' -and
                 (Test-LocalPortCoverage $_.LocalPort) }).Count
     } catch { $blocks = $null }
-    [pscustomobject]@{endpoint=Get-RouteEndpoint; idle=Test-RouteIdle; programUdpBlockCandidates=$blocks}
+    # A previous run's status.json survives power loss. Inspect the current
+    # socket owner instead of treating a selected address as a live listener.
+    $endpoint = Get-RouteEndpoint
+    $listening = $false
+    if ($endpoint) {
+        try {
+            foreach ($socket in Get-NetUDPEndpoint -ErrorAction Stop) {
+                if ($socket.LocalPort -ne $Port) { continue }
+                $ip = [ipaddress]$socket.LocalAddress
+                $actual = if ($ip.AddressFamily -eq 'InterNetworkV6') { "[$ip]:$Port" } else { "$($ip):$Port" }
+                if ($actual -ne $endpoint) { continue }
+                $ownerPath = (Get-Process -Id $socket.OwningProcess -ErrorAction Stop).Path
+                if (!$ownerPath) { $listening = $null; continue }
+                if ($ownerPath -eq $exe) { $listening = $true; break }
+            }
+        } catch { $listening = $null }
+    }
+    [pscustomobject]@{endpoint=$endpoint; idle=Test-RouteIdle; programUdpBlockCandidates=$blocks; selectedListenerOwned=$listening}
     return
 }
 

@@ -65,6 +65,15 @@ throw 'Finished route observation'
     $lines = @(Get-Content (Join-Path $root 'diagnostics/native-address.log'))
     if ($lines.Count -ne 1 -or $lines[0] -notmatch 'waiting for eligible address') { throw 'Incorrect waiting log' }
     $ipv4Only = $true
+    $socketOwner = 0
+    function Get-NetUDPEndpoint {
+        if ($socketOwner -lt 0) { throw 'No access' }
+        [pscustomobject]@{LocalAddress='192.168.1.9';LocalPort=12345;OwningProcess=1}
+        [pscustomobject]@{LocalAddress='192.168.1.8';LocalPort=12346;OwningProcess=1}
+        if ($socketOwner) {
+            [pscustomobject]@{LocalAddress='192.168.1.8';LocalPort=12345;OwningProcess=$socketOwner}
+        }
+    }
     function Get-NetFirewallApplicationFilter {
         param($PolicyStore,$Program,$ErrorAction)
         if ($PolicyStore -ne 'ActiveStore' -or $Program -ne $probe) { throw 'Unexpected policy query' }
@@ -91,12 +100,24 @@ throw 'Finished route observation'
         }
     }
     function Read-TestRoute {
+        function Get-Process {
+            param($Id)
+            if ($Id -eq 1) { return [pscustomobject]@{Path=$probe} }
+            [pscustomobject]@{Path='other.exe'}
+        }
         & "$PSScriptRoot/Start-AsasNativeRoute.ps1" -Executable $probe -Root $root -AdapterId $adapter -Port 12345 -InspectOnly
     }
     [IO.File]::WriteAllText((Join-Path $root 'novonet/node.json'),(@{root=$root} | ConvertTo-Json))
     if ((Read-TestRoute).endpoint) { throw 'Unexpected fallback without discovery' }
     [IO.File]::WriteAllText((Join-Path $root 'asas-discovery.json'),'{}')
     if ((Read-TestRoute).endpoint -ne '192.168.1.8:12345') { throw 'Incorrect IPv4 fallback' }
+    if ((Read-TestRoute).selectedListenerOwned -ne $false) { throw 'Address without listener' }
+    $socketOwner = 2
+    if ((Read-TestRoute).selectedListenerOwned -ne $false) { throw 'Wrong UDP owner' }
+    $socketOwner = 1
+    if ((Read-TestRoute).selectedListenerOwned -ne $true) { throw 'Missing live listener' }
+    $socketOwner = -1
+    if ($null -ne (Read-TestRoute).selectedListenerOwned) { throw 'Inaccessible sockets misreported' }
     if ((Read-TestRoute).programUdpBlockCandidates -ne 5) { throw 'Incorrect program UDP block coverage' }
     function Get-NetFirewallApplicationFilter { throw 'Policy unavailable' }
     if ($null -ne (Read-TestRoute).programUdpBlockCandidates) { throw 'Unknown policy reported as clear' }
