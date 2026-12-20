@@ -129,3 +129,26 @@ The original log and private stores remain local.
 
 - Test executable SHA256 E9F55C66ADF2722EBE7F7309D05AC5CA8F9DF95383B888D31CFC0B1388D28974
 - Run log SHA256 084A2D5804970BDA997E9B873AF146A44CBECDD3DA895607CF3206D77B1144D5
+
+### SDK NUIR08 assembly from verified AOEM outputs
+
+EnrollmentRewardPacket::assemble accepts the exact NUIR06 request, ordered
+view grants, reward frame and two recovery proofs. The application supplies
+the economic pin, context and recipient authorities from authenticated state
+and both verification callbacks from pinned AOEM. An arbitrary nonzero pin
+does not imply an authorized domain. Validators independently derive the pin
+from the founder and treasury and must have an activated proof backend.
+NUIR07 remains an intermediate encoding. Admission rejects missing proofs.
+The current build keeps unapproved suites disabled.
+
+On f20d94d7 plus this change, Windows check_isolated_h2_spend_paths read the
+retained signed packet at the prior run's H2 root and reproduced all 151818
+bytes with the SDK. The original signed suffix remained intact. The pinned
+verifiers rejected exchanged recovery proofs and a corrupt pair proof. An
+empty economic pin was refused. The local protected record checksum was
+recomputed for reopening. The certified root came from the separately pinned
+run log. No new registration, submission or rule activation was performed.
+SDK native-client also compiled without qualification features.
+
+- Test executable SHA256 BD35BB6257A513D08A3389F7FB4A90FFF673A0812AC791E89800E0DB3EEC2742
+- Assembly log SHA256 7B62B9C9A7CE47A8C7E816B85A72A3868D17CFA42354781C66A5ED6EBCB62A14

@@ -661,8 +661,20 @@ fn run_first_paid_enrollment(
             "H2 pair_prove_frame_us={}",
             pair_start.elapsed().as_micros()
         );
-        let raw = packet::encode(economic_pin, &request, &frame, claims, signatures, keys[1])?;
-        let raw = packet::encode_with_recovery(&raw, [&proofs[0], &proofs[1]])?;
+        let raw = novovm_wallet::enrollment_reward::EnrollmentRewardPacket {
+            request: &request,
+            recipients: certs,
+            frame: &frame,
+            recovery_proofs: [&proofs[0], &proofs[1]],
+        }
+        .assemble(
+            owner,
+            &pins,
+            economic_pin,
+            [&authorities[0], &authorities[1]],
+            |public, epoch, proof| prover.verify_reward(public, epoch, proof),
+            |instance, proof| recovery.verify(instance, proof),
+        )?;
         let decoded = packet::decode(&raw)?;
         let instances = decoded.recovery_instances(pins.prior_count)?;
         let pair = decoded.recovery_proofs.context("missing proof pair")?;

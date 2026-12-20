@@ -284,6 +284,81 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
             "wrong H2 controller"
         );
         ensure!(depths.len() == 2, "unexpected controller layout");
+        if index == 0 {
+            use novovm_wallet::{
+                enrollment_reward::EnrollmentRewardPacket, ExpectedNovRecipientAuthority,
+                SignedNovViewingKey,
+            };
+            let path = std::path::PathBuf::from(
+                std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY").context("library")?,
+            );
+            ensure!(
+                format!("{:X}", Sha256::digest(fs::read(&path)?))
+                    == std::env::var("NOVOVM_AOEM_TEST_SHA256")?,
+                "runtime pin"
+            );
+            let owner = AoemExecFacade::open(&path, AoemExecOpenOptions::default())?;
+            let pair = aoem_bindings::genesis_pair::Qualification::load()?;
+            let recovery = aoem_bindings::genesis_pair::RecoveryQualification::load()?;
+            let vault = Account::try_from(packet.context.treasury.as_bytes())
+                .map_err(anyhow::Error::msg)?;
+            let treasury = read_account_authority_with(chain, &genesis, &vault, |key| {
+                read_state_value(&db, root, key)
+            })?;
+            let authorities = [(&record, &account), (&treasury, &packet.context.treasury)].map(
+                |(r, recipient)| ExpectedNovRecipientAuthority {
+                    chain_id: chain,
+                    genesis: &genesis,
+                    account: recipient,
+                    active: r.active,
+                    authorization_epoch: r.current_spend_epoch,
+                    management_key_ref: r.management_key_ref,
+                },
+            );
+            let signed = novovm_protocol::native_economics::SignedEconomicEnrollmentV1::decode(
+                packet.request,
+            )?;
+            let keys = [signed.receiving_public_key.as_slice(), packet.controller];
+            let mut parts = EnrollmentRewardPacket {
+                request: packet.request,
+                recipients: std::array::from_fn(|i| SignedNovViewingKey {
+                    claim: &packet.claims[i],
+                    controller_public_key: keys[i],
+                    signature: packet.signatures[i],
+                }),
+                frame: packet.frame,
+                recovery_proofs: packet.recovery_proofs.context("missing proofs")?,
+            };
+            let assemble = |input: &EnrollmentRewardPacket<'_>, pin| {
+                input.assemble(
+                    &owner,
+                    &packet.context,
+                    pin,
+                    [&authorities[0], &authorities[1]],
+                    |s, epoch, proof| pair.verify_reward(s, epoch, proof),
+                    |instance, proof| recovery.verify(instance, proof),
+                )
+            };
+            ensure!(
+                assemble(&parts, packet.economic_pin)? == *raw,
+                "SDK changed finalized packet"
+            );
+            ensure!(assemble(&parts, [0; 32]).is_err(), "empty domain accepted");
+            parts.recovery_proofs.swap(0, 1);
+            ensure!(
+                assemble(&parts, packet.economic_pin).is_err(),
+                "swapped recovery proofs accepted"
+            );
+            parts.recovery_proofs.swap(0, 1);
+            let mut corrupted = packet.frame.to_vec();
+            *corrupted.last_mut().context("empty frame")? ^= 1;
+            parts.frame = &corrupted;
+            ensure!(
+                assemble(&parts, packet.economic_pin).is_err(),
+                "corrupted reward proof accepted"
+            );
+            println!("SDK reconstructed exact NUIR08 and rejected empty pin, swapped proofs and corrupted reward proof");
+        }
         let observed = (note.len(), depths, record.current_spend_epoch);
         if let Some(prior) = expected.as_ref() {
             ensure!(prior == &observed, "stores disagree");

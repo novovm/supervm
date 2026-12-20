@@ -158,6 +158,10 @@ impl OriginPlan {
                     if let Some(evidence) = &packet {
                         ensure!(paid && !founder, "reward outside paid enrollment");
                         paid_enrollment::check_reward_context(&context, index, evidence)?;
+                        ensure!(
+                            evidence.recovery_proofs.is_some(),
+                            "reward admission requires both recovery proofs"
+                        );
                     }
                     let economic = SignedEconomicEnrollmentV1::decode(
                         packet.as_ref().map_or(raw.as_slice(), |v| v.request),

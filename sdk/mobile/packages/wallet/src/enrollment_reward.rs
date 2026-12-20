@@ -14,6 +14,108 @@ use novovm_protocol::native_economics::{
 };
 use zeroize::Zeroizing;
 
+/// Completed AOEM outputs in applicant, treasury order. No opening or private
+/// key is serialized. Obtain the economic pin, context and both authorities
+/// independently from the same authenticated parent, never from an envelope.
+pub struct EnrollmentRewardPacket<'a> {
+    pub request: &'a [u8],
+    pub recipients: [SignedNovViewingKey<'a>; 2],
+    pub frame: &'a [u8],
+    pub recovery_proofs: [&'a [u8]; 2],
+}
+
+impl EnrollmentRewardPacket<'_> {
+    /// Assemble NUIR08 without re-encoding the signed NUIR06 request.
+    /// Both verification callbacks must use the host's pinned AOEM verifier.
+    /// The returned bytes grant no admission, finality or spending privilege.
+    pub fn assemble(
+        &self,
+        owner: &novovm_exec::AoemExecFacade,
+        context: &RewardContext,
+        economic_pin: [u8; 32],
+        authorities: [&ExpectedNovRecipientAuthority<'_>; 2],
+        verify_pair: impl FnOnce(&[u8; 647], u64, &[u8; 27968]) -> Result<bool>,
+        mut verify_recovery: impl FnMut(&[u128; 13], &[u8]) -> Result<bool>,
+    ) -> Result<Vec<u8>> {
+        use novovm_protocol::native_economics::{reward::packet, SignedEconomicEnrollmentV1};
+        ensure!(
+            economic_pin != [0; 32],
+            "missing authenticated economic domain"
+        );
+        let signed = SignedEconomicEnrollmentV1::decode(self.request)?;
+        ensure!(
+            signed.receiving_public_key == self.recipients[0].controller_public_key
+                && signed.treasury_account == context.treasury
+                && signed.founder_asset_account.is_none()
+                && signed.sponsor.is_none(),
+            "wrong enrollment recipient or fee source"
+        );
+        let first = owner.verify_paid_first_enrollment(
+            &signed,
+            context.chain,
+            context.genesis,
+            context.position.height,
+        )?;
+        owner.verify_enrollment_economics(
+            context.chain,
+            context.genesis,
+            first.intent_digest(),
+            first.root_public_key(),
+            novovm_exec::economic_enrollment::EnrollmentAccountProof {
+                intent: signed.check_shape()?.1,
+                receiving_public_key: &signed.receiving_public_key,
+                receiving_signature: &signed.receiving_signature,
+            },
+            None,
+        )?;
+        let verifier =
+            owner.mldsa_runtime_v1(novovm_exec::pq_signature::AoemMldsaParameterSet::MlDsa65)?;
+        for (authority, grant) in authorities.into_iter().zip(&self.recipients) {
+            crate::verify_receiving_viewing_key(&verifier, authority, grant)?;
+        }
+        let envelope = packet::encode(
+            economic_pin,
+            self.request,
+            self.frame,
+            self.recipients.each_ref().map(|r| r.claim),
+            self.recipients.each_ref().map(|r| r.signature),
+            self.recipients[1].controller_public_key,
+        )?;
+        let raw = packet::encode_with_recovery(&envelope, self.recovery_proofs)?;
+        let decoded = packet::decode(&raw)?;
+        let actual = &decoded.context;
+        ensure!(
+            decoded.request == self.request
+                && decoded.economic_pin == economic_pin
+                && actual.chain == context.chain
+                && actual.genesis == context.genesis
+                && actual.position == context.position
+                && actual.parent == context.parent
+                && actual.treasury == context.treasury,
+            "reward packet differs from authenticated enrollment"
+        );
+        let instances = decoded.recovery_instances(context.prior_count)?;
+        ensure!(
+            verify_pair(
+                decoded.frame[..647].try_into()?,
+                decoded.claims[1].authorization_epoch,
+                decoded.frame[683..].try_into()?,
+            )?,
+            "invalid reward proof"
+        );
+        let proofs = decoded
+            .recovery_proofs
+            .ok_or_else(|| anyhow::anyhow!("missing recovery proofs"))?;
+        for (instance, proof) in instances.iter().zip(proofs) {
+            ensure!(
+                verify_recovery(instance, proof)?,
+                "invalid ordered recovery proof"
+            );
+        }
+        Ok(raw)
+    }
+}
+
 pub struct PreparedEnrollmentReward {
     notes: [PreparedPrivateNote; 2],
     viewing_public_keys: [[u8; 32]; 2],
