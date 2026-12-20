@@ -111,6 +111,12 @@ throw 'Finished route observation'
     if ((Read-TestRoute).endpoint) { throw 'Unexpected fallback without discovery' }
     [IO.File]::WriteAllText((Join-Path $root 'asas-discovery.json'),'{}')
     if ((Read-TestRoute).endpoint -ne '192.168.1.8:12345') { throw 'Incorrect IPv4 fallback' }
+    $installed = Join-Path $root 'Start-AsasNativeRoute.ps1'
+    if ($null -ne (Read-TestRoute).rootLauncherMatches) { throw 'Missing launcher reported as verified' }
+    [IO.File]::WriteAllText($installed,'throw "Never execute installed script during inspection"')
+    if ((Read-TestRoute).rootLauncherMatches -ne $false) { throw 'Stale launcher missed' }
+    Copy-Item -LiteralPath "$PSScriptRoot/Start-AsasNativeRoute.ps1" -Destination $installed -Force
+    if ((Read-TestRoute).rootLauncherMatches -ne $true) { throw 'Identical launcher mismatch' }
     if ((Read-TestRoute).selectedListenerOwned -ne $false) { throw 'Address without listener' }
     $socketOwner = 2
     if ((Read-TestRoute).selectedListenerOwned -ne $false) { throw 'Wrong UDP owner' }

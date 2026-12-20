@@ -96,7 +96,17 @@ if ($InspectOnly) {
             }
         } catch { $listening = $null }
     }
-    [pscustomobject]@{endpoint=$endpoint; idle=Test-RouteIdle; programUdpBlockCandidates=$blocks; selectedListenerOwned=$listening}
+    # A staged preflight may select IPv4 even though the task still calls an
+    # older launcher under Root. Compare files only, not running process state.
+    $installed = Join-Path $Root 'Start-AsasNativeRoute.ps1'
+    $sameLauncher = $null
+    if ($PSCommandPath) {
+        try {
+            $sameLauncher = (Get-FileHash -LiteralPath $installed -Algorithm SHA256 -ErrorAction Stop).Hash -eq
+                (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256 -ErrorAction Stop).Hash
+        } catch { $sameLauncher = $null }
+    }
+    [pscustomobject]@{endpoint=$endpoint; idle=Test-RouteIdle; programUdpBlockCandidates=$blocks; selectedListenerOwned=$listening; rootLauncherMatches=$sameLauncher}
     return
 }
 
