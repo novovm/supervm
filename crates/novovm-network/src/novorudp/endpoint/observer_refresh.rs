@@ -75,6 +75,15 @@ pub(super) struct Refresh {
     state: Observation,
     next: Instant,
     round: Option<Round>,
+    retry: Option<ListenerRetry>,
+}
+
+// Only failed listener rounds need a candidate snapshot. Never start another
+// handshake while the first is active, even if the directory changes.
+struct ListenerRetry {
+    peers: [NativePeer; 2],
+    delay: Duration,
+    due: Instant,
 }
 
 struct Round {
@@ -110,6 +119,7 @@ impl NativeEndpoint {
             state: state.clone(),
             next: now,
             round: None,
+            retry: None,
         });
         Ok(state)
     }
@@ -241,6 +251,31 @@ impl Refresh {
         }
     }
 
+    fn failed(
+        &mut self,
+        endpoint: &NativeEndpoint,
+        now: Instant,
+        peers: [NativePeer; 2],
+        index: usize,
+    ) {
+        if !self.is_configured() {
+            if let Some(open) = &endpoint.open {
+                let cadence = open.budget.retry.min(INTERVAL);
+                let delay = self
+                    .retry
+                    .as_ref()
+                    .map_or(cadence, |last| last.delay.saturating_mul(2).min(INTERVAL));
+                self.next = now + cadence;
+                self.retry = Some(ListenerRetry {
+                    peers,
+                    delay,
+                    due: now + delay,
+                });
+            }
+        }
+        self.notify(Some(index));
+    }
+
     fn notify(&self, failure: Option<usize>) {
         #[cfg(not(any(test, feature = "iroh-transport")))]
         let Sources::Configured(w) = &self.source;
@@ -264,6 +299,7 @@ impl Refresh {
             local,
             next: now,
             round: None,
+            retry: None,
         }
     }
 
@@ -306,8 +342,22 @@ impl Refresh {
                 self.state.store(None);
                 return;
             };
+            if let Some(last) = &self.retry {
+                if !last.peers.iter().all(|old| {
+                    peers
+                        .iter()
+                        .any(|p| p.key == old.key && p.address == old.address)
+                }) {
+                    self.retry = None;
+                } else if now < last.due {
+                    if let Some(open) = &endpoint.open {
+                        self.next = last.due.min(now + open.budget.retry);
+                    }
+                    return;
+                }
+            }
             let Ok(attempt) = endpoint.start_observation_peer(&peers[0], wall_ms, now) else {
-                self.notify(Some(0));
+                self.failed(endpoint, now, peers, 0);
                 return;
             };
             self.round = Some(Round {
@@ -331,7 +381,7 @@ impl Refresh {
                     .sent
                     .is_some_and(|id| endpoint.session_id(attempt.peer) != Some(id)))
         {
-            self.notify(Some(index));
+            self.failed(endpoint, now, round.peers, index);
             return;
         }
         // Only answer one reciprocal challenge from the selected authenticated
@@ -386,12 +436,18 @@ impl Refresh {
             );
             if !approved {
                 self.state.store(None);
+                self.failed(endpoint, now, round.peers, index);
                 return;
             }
             if let Some(first) = round.first {
-                let valid = first == address
-                    && address.is_ipv4() == self.local.is_ipv4()
+                if first != address {
+                    self.state.store(None);
+                    self.failed(endpoint, now, round.peers, index);
+                    return;
+                }
+                let valid = address.is_ipv4() == self.local.is_ipv4()
                     && is_public_observed_endpoint_v2(address);
+                self.retry = None;
                 self.notify((!valid).then_some(1));
                 self.state.store(valid.then_some(Mapping {
                     address,
@@ -409,11 +465,11 @@ impl Refresh {
                 round.attempt = attempt;
                 self.round = Some(round);
             } else {
-                self.notify(Some(1));
+                self.failed(endpoint, now, round.peers, 1);
             }
         } else if now >= attempt.deadline {
             endpoint.end_observation_peer(attempt.peer);
-            self.notify(Some(usize::from(round.first.is_some())));
+            self.failed(endpoint, now, round.peers, index);
         } else {
             if attempt.sent.is_none() {
                 if let Some(session) = endpoint.session_id(attempt.peer) {
@@ -439,6 +495,80 @@ mod tests {
         test_identity::key,
     };
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn periodic_observation_retries_timeout_and_notices_replacement_without_overlap() -> Result<()>
+    {
+        let sockets = [
+            UdpSocket::bind("127.0.0.1:0")?,
+            UdpSocket::bind("127.0.0.2:0")?,
+            UdpSocket::bind("127.0.0.3:0")?,
+        ];
+        let peers: Vec<_> = sockets
+            .iter()
+            .enumerate()
+            .map(|(i, s)| NativePeer {
+                key: key(102 + i as u8).public_key().to_vec(),
+                address: s.local_addr().unwrap(),
+            })
+            .collect();
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let available = changed.clone();
+        let tick = Duration::from_millis(50);
+        let mut listener = NativeEndpoint::listen_clients(
+            UdpSocket::bind("127.0.0.1:0")?,
+            key(101),
+            1,
+            vec![7],
+            NativeHandshakeBudget {
+                lifetime: ATTEMPT,
+                retry: tick,
+            },
+        )?;
+        let start = Instant::now();
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        listener.observe_listener_mapping(
+            Arc::new(move || {
+                let i = if available.load(std::sync::atomic::Ordering::Acquire) {
+                    2
+                } else {
+                    0
+                };
+                vec![peers[i].clone(), peers[1].clone()]
+            }),
+            start,
+        )?;
+        let mut poll = |elapsed: Duration| -> Result<Option<usize>> {
+            listener.poll(wall + elapsed.as_millis() as u64, start + elapsed, 16)?;
+            Ok(listener.observation_peer)
+        };
+        let first = poll(Duration::ZERO)?.context("first attempt")?;
+        assert_eq!(poll(tick)?, Some(first));
+        assert!(poll(ATTEMPT)?.is_none());
+        let retry = ATTEMPT + tick;
+        assert!(poll(retry)?.is_some());
+        let failed = retry + ATTEMPT;
+        assert!(poll(failed)?.is_none());
+        assert!(poll(failed + tick)?.is_none());
+        let third = failed + tick * 2;
+        assert!(poll(third)?.is_some());
+        assert!(poll(third + ATTEMPT)?.is_none());
+        changed.store(true, std::sync::atomic::Ordering::Release);
+        assert!(poll(third + ATTEMPT + tick)?.is_some());
+        assert_eq!(
+            listener
+                .observer_refresh
+                .as_ref()
+                .unwrap()
+                .round
+                .as_ref()
+                .unwrap()
+                .peers[0]
+                .address,
+            sockets[2].local_addr()?
+        );
+        Ok(())
+    }
 
     #[test]
     fn periodic_observation_uses_one_listener_and_preserves_a_live_business_session() -> Result<()>
@@ -498,6 +628,34 @@ mod tests {
             listener.observer_refresh.as_ref().unwrap().next,
             start + budget.retry
         );
+        ready.store(true, std::sync::atomic::Ordering::Release);
+        // Withdraw the pair after the first real reply is sent, before polling
+        // the listener. The retired challenge must not advance to witness two.
+        let mut withdrawn = false;
+        let clock = Instant::now();
+        while clock.elapsed() < ATTEMPT {
+            let elapsed = start.elapsed();
+            let now = start + elapsed;
+            let time = wall + elapsed.as_millis() as u64;
+            listener.poll(time, now, 16)?;
+            if withdrawn && listener.observation_peer.is_none() {
+                let refresh = listener.observer_refresh.as_ref().unwrap();
+                assert!(refresh.round.is_none());
+                assert_eq!(refresh.next, now + budget.retry);
+                assert!(state.current(time, now).is_none());
+                break;
+            }
+            for frame in observers[0].poll(time, now, 16)?.frames {
+                let (_, reply) =
+                    observation_reply_v2(&observers[0], &frame).context("first witness")?;
+                if observers[0].try_send(frame.peer(), &reply)? {
+                    ready.store(false, std::sync::atomic::Ordering::Release);
+                    withdrawn = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(withdrawn && listener.observation_peer.is_none());
         ready.store(true, std::sync::atomic::Ordering::Release);
         let mut business = NativeEndpoint::connect_client(
             UdpSocket::bind("127.0.0.1:0")?,
