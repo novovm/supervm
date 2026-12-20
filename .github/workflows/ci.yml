@@ -784,6 +784,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Build the original native node, client and recovery tests
+        id: recovery_build
         shell: bash
         run: |
           set -euo pipefail
@@ -810,14 +811,18 @@ jobs:
             grep -q 'expired_time_queue_is_retired_before_io_without_assembly_poll: test' "$RUNNER_TEMP/native-time-expiry-test-list.txt"
             cargo test -p novovm-node --lib expired_time_queue_is_retired_before_io_without_assembly_poll --locked -- --ignored --nocapture --test-threads=1
           cargo test -p novovm-node --lib native_only_ --locked -- --ignored --list > "$RUNNER_TEMP/native-test-list.txt"
+          if grep -q 'native_only_status_readiness_survives_first_query_timeout: test' "$RUNNER_TEMP/native-test-list.txt"; then
+            echo "Identity-only readiness must not run against the default economic binary" >&2
+            exit 1
+          fi
           grep -q 'native_only_genesis_transactions_queries_and_cold_recovery: test' "$RUNNER_TEMP/native-test-list.txt"
-          grep -q 'native_only_status_readiness_survives_first_query_timeout: test' "$RUNNER_TEMP/native-test-list.txt"
           grep -q 'native_only_minority_and_pending_signature_conflict_recover: test' "$RUNNER_TEMP/native-test-list.txt"
           grep -q 'native_only_recovery_late_lowest_validator_original_database_and_minority: test' "$RUNNER_TEMP/native-test-list.txt"
           grep -q 'native_only_recovery_late_highest_validator_original_database_and_minority: test' "$RUNNER_TEMP/native-test-list.txt"
           grep -q 'native_only_a_a_b_real_honest_signers_recover_and_restart: test' "$RUNNER_TEMP/native-test-list.txt"
           cargo test -p novovm-node --lib native_only_ --locked -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-process-recovery.log"
       - name: NUAS original-node process recovery and credited NOV respend
+        if: ${{ !cancelled() && steps.recovery_build.outcome == 'success' }}
         timeout-minutes: 10
         shell: bash
         run: |
@@ -830,6 +835,22 @@ jobs:
           cargo test -p novovm-node --lib native_uca_process_ --locked -- --ignored --list > "$RUNNER_TEMP/nuas-process-test-list.txt"
           grep -q 'native_uca_process_late_validator_interrupted_catchup_respend_and_cold_recovery: test' "$RUNNER_TEMP/nuas-process-test-list.txt"
           cargo test -p novovm-node --lib native_uca_process_ --locked -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/nuas-native-process.log"
+      - name: Readiness after an unanswered query (signed identity-only qualification)
+        if: ${{ !cancelled() && steps.recovery_build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$NOVOVM_AOEM_TEST_LIBRARY" = "$NOVOVM_AOEM_DLL"
+          test "$NOVOVM_AOEM_MANIFEST" = "$NOVOVM_AOEM_TEST_MANIFEST"
+          test "$AOEM_DLL_MANIFEST" = "$NOVOVM_AOEM_TEST_MANIFEST"
+          export AOEM_DLL_MANIFEST_REQUIRED=1
+          # Both economic steps above use the untouched default binary.
+          cargo build -p novovm-node --bin novovm-node --locked --features consensus-qualification
+          test -x "$NOVOVM_RESIDENT_NODE_BINARY"
+          test_cmd=(cargo test -p novovm-node --lib --locked --features consensus-qualification native_only_status_readiness_survives_first_query_timeout -- --ignored)
+          "${test_cmd[@]}" --list > "$RUNNER_TEMP/native-readiness-list.txt"
+          grep -q 'native_only_status_readiness_survives_first_query_timeout: test' "$RUNNER_TEMP/native-readiness-list.txt"
+          "${test_cmd[@]}" --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-readiness.log"
       - name: Upload current native recovery evidence even on failure
         if: always()
         uses: actions/upload-artifact@v4
@@ -837,6 +858,8 @@ jobs:
           name: native-process-recovery
           path: |
             ${{ runner.temp }}/native-test-list.txt
+            ${{ runner.temp }}/native-readiness-list.txt
+            ${{ runner.temp }}/native-readiness.log
             ${{ runner.temp }}/nuas-process-test-list.txt
             ${{ runner.temp }}/native-process-recovery.log
             ${{ runner.temp }}/nuas-native-process.log

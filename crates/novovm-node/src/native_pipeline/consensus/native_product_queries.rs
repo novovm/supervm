@@ -533,6 +533,7 @@ fn hashes(raw: &[Vec<u8>]) -> Result<Vec<[u8; 32]>> {
         .collect()
 }
 
+#[cfg(feature = "consensus-qualification")]
 #[test]
 #[ignore = "actual delayed original node, real AOEM and NovoRUDP; run alone"]
 fn native_only_status_readiness_survives_first_query_timeout() -> Result<()> {
@@ -549,13 +550,53 @@ fn native_only_status_readiness_survives_first_query_timeout() -> Result<()> {
         ));
     fs::create_dir_all(&directory)?;
     let directory = directory.canonicalize()?;
-    let (mut nodes, set) = setup_with_genesis(&directory, binary, genesis()?, 2)?;
+    let (mut nodes, set, keys) = {
+        use crate::native_pipeline::service::config::{
+            identity_only_protocol, signed_identity_material,
+        };
+        // Readiness needs an authenticated H0, but no asset issuance.
+        let chain_id = 7_875_411_804;
+        let keys = prepare_process_identities(chain_id)?;
+        let mut domain = GenesisConfig {
+            chain_id,
+            validator_epoch: 1,
+            protocol_commitment: identity_only_protocol(),
+            genesis_config_commitment: [0; 32],
+            timestamp_unix_ms: 1_900_000_000_000,
+            validators: keys
+                .signers
+                .iter()
+                .zip(&keys.transports)
+                .map(|(signer, transport)| GenesisValidator {
+                    public_key: signer.public_key().to_vec(),
+                    transport_public_key: transport.public_key().to_vec(),
+                    weight: 1,
+                })
+                .collect(),
+            allocations: vec![],
+            policy: policy(),
+        };
+        let runtime = AoemExecFacade::open(&library()?, AoemExecOpenOptions::default())?;
+        let owner = runtime
+            .mldsa_runtime_v1(novovm_exec::pq_signature::AoemMldsaParameterSet::MlDsa65)?
+            .generate_keypair()?;
+        let (_, material) = signed_identity_material(&runtime, &domain, &owner)?;
+        domain.genesis_config_commitment = material.expected_signing_domain;
+        let (nodes, set) = setup_processes(&directory, binary, domain, 2, &keys, Some(material))?;
+        (nodes, set, keys)
+    };
     let mut config: Value = serde_json::from_slice(&fs::read(&nodes.configs[0])?)?;
     config["rpc_addr"] = Value::Null;
     config["profile"] = json!(crate::native_pipeline::service::config::ORIGINAL_PROFILE);
     config["native_client_limit"] = json!(2);
     fs::write(&nodes.configs[0], serde_json::to_vec_pretty(&config)?)?;
-    let mut client = connect(&nodes, 0, set)?;
+    let mut client = connect_fixture(
+        &serde_json::from_value(config)?,
+        set,
+        keys.client_transport.clone(),
+        keys.transports[0].public_key(),
+        "127.0.0.1:0".parse()?,
+    )?;
     let started = Instant::now();
     let mut attempts = 0;
     let observed = retry_status_until(started + Duration::from_secs(90), Instant::now, |until| {

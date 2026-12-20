@@ -764,6 +764,8 @@ pub(super) fn decode_hex(text: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 #[path = "config/uca_startup_tests.rs"]
 pub(super) mod uca_startup_tests;
+#[cfg(all(test, feature = "consensus-qualification"))]
+pub(crate) use uca_startup_tests::signed_identity_material;
 
 #[cfg(test)]
 mod tests {

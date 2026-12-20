@@ -557,7 +557,25 @@ fn setup_with_identities(
     batch_size: usize,
     identities: &ProcessIdentities,
 ) -> Result<(ProductNodes, Arc<ValidatorSet>)> {
-    genesis.validate()?;
+    setup_processes(directory, binary, genesis, batch_size, identities, None)
+}
+
+fn setup_processes(
+    directory: &Path,
+    binary: PathBuf,
+    genesis: GenesisConfig,
+    batch_size: usize,
+    identities: &ProcessIdentities,
+    initialization: Option<
+        crate::native_pipeline::service::config::uca_genesis::UcaInitializationConfigV2,
+    >,
+) -> Result<(ProductNodes, Arc<ValidatorSet>)> {
+    if let Some(material) = &initialization {
+        let runtime = AoemExecFacade::open(&library()?, AoemExecOpenOptions::default())?;
+        material.verify(&genesis, &runtime)?;
+    } else {
+        genesis.validate()?;
+    }
     ensure!(
         (1..=1024).contains(&batch_size),
         "invalid test RPC batch size"
@@ -595,7 +613,7 @@ fn setup_with_identities(
         let key_path = &identities.validator_paths[index];
         let transport_key_path = &identities.transport_paths[index];
         let config_path = directory.join(format!("node-{index}.json"));
-        let config = json!({
+        let mut config = json!({
             "profile":PROFILE,"library":library,"database":directory.join(format!("validator-{index}.rocksdb")),
             "rpc_addr":address,"signing_key_file":key_path,"genesis":genesis,"workers":4,"batch_size":batch_size,
             "transport_key_file":transport_key_path,"key_storage":"protected_v1",
@@ -604,6 +622,9 @@ fn setup_with_identities(
             "udp_addr":udp[index], "peers": (0..4).filter(|peer| *peer != index).map(|peer|
                 json!({"public_key":identities.signers[peer].public_key(),"address":udp[peer]})).collect::<Vec<_>>()
         });
+        if let Some(material) = &initialization {
+            config["uca_initialization"] = serde_json::to_value(material)?;
+        }
         fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
         configs.push(config_path);
         endpoints.push(format!("http://{address}"));

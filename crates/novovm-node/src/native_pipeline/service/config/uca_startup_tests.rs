@@ -49,6 +49,54 @@ fn actual_identity_only_four_seat_reopen() -> Result<()> {
     actual_uca_startup_with_custody(true)
 }
 
+#[cfg(feature = "consensus-qualification")]
+pub(crate) fn signed_identity_material(
+    runtime: &AoemExecFacade,
+    genesis: &GenesisConfig,
+    identity: &novovm_exec::pq_signature::MldsaKeyPair,
+) -> Result<(UcaGenesisManifestV2, UcaInitializationConfigV2)> {
+    let signer = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+    use novovm_adapter_api::{
+        uca_key_binding::derive_primary_key_ref_from_binding_v1, unified_account::UcaKeyAlgo,
+    };
+    let reference =
+        derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &identity.public_key);
+    let manifest = UcaGenesisManifestV2 {
+        genesis: genesis.clone(),
+        accounts: vec![],
+        identities: vec![UcaGenesisIdentityV2 {
+            uca_id: novovm_exec::uca_registration::registration_identity_from_key_ref(&reference),
+            identity_public_key: identity.public_key.clone(),
+            founder_transport_public_key: None,
+        }],
+    };
+    let plan = manifest.prepare_approvals_for_version(3)?;
+    let (subject, public) = plan.subjects().next().unwrap();
+    let approvals = vec![UcaGenesisApprovalV2 {
+        subject: subject.clone(),
+        signature: signer.sign(
+            public,
+            &identity.expanded_secret_key,
+            &plan.signing_bytes(subject)?,
+            plan.signing_context(),
+        )?,
+    }];
+    let verified = manifest.verify_identity_only(runtime, plan.domain(), &approvals)?;
+    let material = UcaInitializationConfigV2 {
+        version: 3,
+        identities: manifest.identities.clone(),
+        accounts: vec![],
+        approvals,
+        pages: vec![],
+        expected_signing_domain: plan.domain(),
+        expected_initial_root: verified.state().root(),
+        expected_final_commitment: verified.final_commitment(),
+        #[cfg(feature = "genesis-pair-qualification")]
+        qualification_pair: None,
+    };
+    Ok((manifest, material))
+}
+
 fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
     let library = PathBuf::from(
         std::env::var_os("NOVOVM_AOEM_TEST_LIBRARY")
@@ -150,47 +198,7 @@ fn actual_uca_startup_with_custody(identity_only: bool) -> Result<()> {
     let (manifest, material) = payment()?;
     #[cfg(feature = "consensus-qualification")]
     let (manifest, material) = if identity_only {
-        use novovm_adapter_api::{
-            uca_key_binding::derive_primary_key_ref_from_binding_v1, unified_account::UcaKeyAlgo,
-        };
-        let reference =
-            derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &identity.public_key);
-        let manifest = UcaGenesisManifestV2 {
-            genesis: genesis.clone(),
-            accounts: vec![],
-            identities: vec![UcaGenesisIdentityV2 {
-                uca_id: novovm_exec::uca_registration::registration_identity_from_key_ref(
-                    &reference,
-                ),
-                identity_public_key: identity.public_key.clone(),
-                founder_transport_public_key: None,
-            }],
-        };
-        let plan = manifest.prepare_approvals_for_version(3)?;
-        let (subject, public) = plan.subjects().next().unwrap();
-        let approvals = vec![UcaGenesisApprovalV2 {
-            subject: subject.clone(),
-            signature: signer.sign(
-                public,
-                &identity.expanded_secret_key,
-                &plan.signing_bytes(subject)?,
-                plan.signing_context(),
-            )?,
-        }];
-        let verified = manifest.verify_identity_only(&runtime, plan.domain(), &approvals)?;
-        let material = UcaInitializationConfigV2 {
-            version: 3,
-            identities: manifest.identities.clone(),
-            accounts: vec![],
-            approvals,
-            pages: vec![],
-            expected_signing_domain: plan.domain(),
-            expected_initial_root: verified.state().root(),
-            expected_final_commitment: verified.final_commitment(),
-            #[cfg(feature = "genesis-pair-qualification")]
-            qualification_pair: None,
-        };
-        (manifest, material)
+        signed_identity_material(&runtime, &genesis, &identity)?
     } else {
         payment()?
     };
