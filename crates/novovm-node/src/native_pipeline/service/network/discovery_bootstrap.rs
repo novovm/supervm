@@ -77,7 +77,7 @@ struct UcaStateProfile {
     profile_sha256: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ObserverConfig {
     bind: SocketAddr,
@@ -85,7 +85,7 @@ struct ObserverConfig {
     witnesses: [Witness; 2],
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Witness {
     address: SocketAddr,
@@ -102,9 +102,7 @@ fn position(number: &str) -> Result<ProofPositionV2> {
 impl ObserverConfig {
     fn peers(&self, owner: &[u8]) -> Result<Vec<NativePeer>> {
         ensure!(
-            self.bind.port() != 0
-                && !self.bind.ip().is_multicast()
-                && !self.bind.ip().is_loopback(),
+            !self.bind.ip().is_multicast() && !self.bind.ip().is_loopback(),
             "invalid observer bind"
         );
         let mut positions = vec![position(&self.uca)?];
@@ -162,7 +160,7 @@ async fn run_observer(
     pins: Pins,
     authority: Option<Arc<UcaLocatorAuthorityV2>>,
     capacity: usize,
-    stores: tokio::sync::watch::Receiver<Arc<Mutex<RendezvousStoreV1>>>,
+    mut stores: tokio::sync::watch::Receiver<Arc<Mutex<RendezvousStoreV1>>>,
 ) -> Result<()> {
     let Some(config) = config else {
         return std::future::pending().await;
@@ -207,12 +205,30 @@ async fn run_observer(
             observations.responder_available_v1(),
             "observer admission unavailable"
         );
+        let bound = endpoint.local_addr()?;
+        let changed = tokio::sync::Notify::new();
         let mut tick = tokio::time::interval(budget.retry);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let pump = async {
+            let mut previous = None;
             loop {
                 tick.tick().await;
-                let result = endpoint.poll(wall_ms()?, Instant::now(), capacity)?;
+                let wall = wall_ms()?;
+                let result = endpoint.poll(wall, Instant::now(), capacity)?;
+                let current = super::select_native_publication_address(
+                    bound,
+                    previous,
+                    &[],
+                    observations.current(wall),
+                    wall,
+                )
+                .map(|w| w.address);
+                if current != previous {
+                    previous = current;
+                    if current.is_some() {
+                        changed.notify_one();
+                    }
+                }
                 if !result.session_changes.is_empty() {
                     eprintln!(
                         "native observer session_changes={}",
@@ -225,7 +241,11 @@ async fn run_observer(
         };
         let publish = async {
             loop {
-                tokio::time::sleep(REFRESH).await;
+                tokio::select! {
+                    _ = changed.notified() => {},
+                    _ = tokio::time::sleep(REFRESH) => {},
+                    result = stores.changed() => result?,
+                }
                 if config
                     .verify(identity.public_key(), &peers, &*check)
                     .await
@@ -235,7 +255,7 @@ async fn run_observer(
                 }
                 let wall = wall_ms()?;
                 let Some(witness) = super::select_native_publication_address(
-                    config.bind,
+                    bound,
                     None,
                     &[],
                     observations.current(wall),
@@ -480,14 +500,25 @@ async fn run(
         .unwrap_or_else(ServiceConcurrencyV1::from_host);
     let mut store = new_store(now, &resources)?;
     let (store_tx, store_rx) = tokio::sync::watch::channel(store.clone());
-    let native = run_observer(
-        observer,
-        identity.clone(),
-        pins,
-        authority.clone(),
-        scope.connection_capacity(),
-        store_rx,
-    );
+    let native = async {
+        loop {
+            // Keep the directory available when the optional UDP port is occupied
+            // or the interface changes. A new socket starts without evidence.
+            if let Err(err) = run_observer(
+                observer.clone(),
+                identity.clone(),
+                pins,
+                authority.clone(),
+                scope.connection_capacity(),
+                store_rx.clone(),
+            )
+            .await
+            {
+                eprintln!("native observer unavailable: {err}");
+            }
+            tokio::time::sleep(REFRESH).await;
+        }
+    };
     tokio::pin!(native);
     let mut rotate_at = now + STORE_ROTATE;
     let mut next = now;
@@ -572,7 +603,7 @@ async fn run(
         }
         tokio::select! {
             _ = tokio::time::sleep_until(next.min(rotate_at).into()) => {}
-            result = &mut native => return result,
+            _ = &mut native => unreachable!(),
             changed = scope.service_address_changed(&observed) => {
                 observed = changed?;
                 let updated = publication_address(&observed, advertised);
@@ -641,7 +672,32 @@ mod tests {
             ],
         };
         let owner = vec![5; MLDSA65_PUBLIC_KEY_BYTES];
+        config.bind = "0.0.0.0:0".parse()?;
         let peers = config.peers(&owner)?;
+        let socket = std::net::UdpSocket::bind(config.bind)?;
+        let bound = socket.local_addr()?;
+        assert_ne!(bound.port(), 0);
+        assert!(std::net::UdpSocket::bind(bound).is_err());
+        use novovm_network::novorudp::endpoint::ObservedUdpAddressV1;
+        let witness = ObservedUdpAddressV1 {
+            address: "8.8.4.4:52001".parse()?,
+            expires_at_ms: 200,
+            independent_observers: 2,
+        };
+        assert_eq!(
+            super::super::select_native_publication_address(bound, None, &[], [witness], 199)
+                .unwrap()
+                .address,
+            witness.address
+        );
+        assert!(super::super::select_native_publication_address(
+            bound,
+            Some(witness.address),
+            &[],
+            [witness],
+            200
+        )
+        .is_none());
         let deny: Arc<UcaLocatorAuthorityV2> =
             Arc::new(|_, _| Box::pin(async { anyhow::bail!("grant mismatch") }));
         assert!(tokio::runtime::Builder::new_current_thread()

@@ -293,6 +293,13 @@ impl Refresh {
             }
             self.next = now + INTERVAL;
             let Some((peers, leases)) = eligible_sources(&self.source, self.local, wall_ms) else {
+                // Nothing was sent. Recheck the in-memory listener pool on the
+                // existing handshake cadence instead of waiting a full renewal.
+                if !self.is_configured() {
+                    if let Some(open) = endpoint.open.as_ref() {
+                        self.next = now + open.budget.retry.min(INTERVAL);
+                    }
+                }
                 self.state.store(None);
                 return;
             };
@@ -447,7 +454,25 @@ mod tests {
         }
         let start = Instant::now();
         let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-        let state = listener.observe_listener_mapping(Arc::new(move || source.clone()), start)?;
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let available = ready.clone();
+        let state = listener.observe_listener_mapping(
+            Arc::new(move || {
+                if available.load(std::sync::atomic::Ordering::Acquire) {
+                    source.clone()
+                } else {
+                    Vec::new()
+                }
+            }),
+            start,
+        )?;
+        listener.poll(wall, start, 16)?;
+        assert!(listener.observation_peer.is_none());
+        assert_eq!(
+            listener.observer_refresh.as_ref().unwrap().next,
+            start + budget.retry
+        );
+        ready.store(true, std::sync::atomic::Ordering::Release);
         let mut business = NativeEndpoint::connect_client(
             UdpSocket::bind("127.0.0.1:0")?,
             key(104),
