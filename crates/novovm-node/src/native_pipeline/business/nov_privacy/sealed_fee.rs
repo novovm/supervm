@@ -370,6 +370,7 @@ impl CapturedFeeSealedSpends {
     /// Independent post-signature check. Rebuild the transcript from the
     /// captured parent, never from wallet-provided transaction or origin hashes.
     /// A valid signature does not certify ownership or permit a state write.
+    #[cfg(feature = "iroh-transport")]
     pub fn verify_with_replayed_origins(
         &self,
         verifier: &mut ClassicFeeSealedVerifier<'_>,

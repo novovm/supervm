@@ -398,6 +398,44 @@ pub(crate) fn check_local_view(
     Ok(())
 }
 
+#[cfg(feature = "native-client")]
+impl crate::LocalPrivateNovWitness<'_> {
+    /// Local custody check only. The caller authenticates membership and the
+    /// current controller separately, before asking a protected key to sign.
+    pub(crate) fn verify_input_custody(&self, chain: u64, genesis: &[u8; 32]) -> Result<()> {
+        let payment = self.payment;
+        ensure!(
+            !payment.consumed.is_empty()
+                && payment.consumed.len() == payment.input_nullifier_keys.len(),
+            "missing private NOV input or nullifier key"
+        );
+        for (note, &key) in payment.consumed.iter().zip(payment.input_nullifier_keys) {
+            let expected = note.opening;
+            let derived = self
+                .viewing_key
+                .nullifier_key(chain, genesis, &expected.owner)?;
+            ensure!(&*derived == key, "wrong NOV input viewing key");
+            let mut recovered = recover_private_note(
+                chain,
+                genesis,
+                &expected.owner,
+                self.viewing_key,
+                &note.output,
+                note.recovery_ciphertext,
+            )?;
+            let matches = recovered.owner == expected.owner
+                && recovered.amount == expected.amount
+                && recovered.blinding == expected.blinding
+                && recovered.nullifier_key_commitment == expected.nullifier_key_commitment;
+            recovered.amount.zeroize();
+            recovered.blinding.zeroize();
+            recovered.nullifier_key_commitment.zeroize();
+            ensure!(matches, "recovered NOV input differs from approved opening");
+        }
+        Ok(())
+    }
+}
+
 /// The returned opening remains private for later wallet-local proof creation.
 pub fn recover_private_note(
     chain_id: u64,
@@ -497,6 +535,43 @@ fn reward_sender_replays_exact_hpke_envelope_without_recipient_secret() -> Resul
             &mut StdRng::from_seed(*seed),
         )
     })?;
+    #[cfg(feature = "native-client")]
+    {
+        let key = view.nullifier_key(7, &claim.genesis, &account)?;
+        let other = NovNoteViewingKeyV1::generate()?;
+        let wrong = other.nullifier_key(7, &claim.genesis, &account)?;
+        let check = |viewing_key: &NovNoteViewingKeyV1,
+                     k: &[u8; 32],
+                     input: PrivateNovNoteWitnessV1<'_>| {
+            crate::LocalPrivateNovWitness {
+                viewing_key,
+                payment: &novovm_protocol::private_nov::PrivateNovPaymentWitnessV1 {
+                    consumed: &[input],
+                    input_nullifier_keys: &[k],
+                    produced: &[],
+                    recipient_index: 0,
+                    fee_outputs: &[],
+                },
+            }
+            .verify_input_custody(7, &claim.genesis)
+        };
+        check(&view, &key, note.witness())?;
+        assert!(check(&other, &key, note.witness()).is_err());
+        assert!(check(&other, &wrong, note.witness()).is_err());
+        let mut substituted = note.witness();
+        let mut opening = recover_private_note(
+            7,
+            &claim.genesis,
+            &account,
+            &view,
+            &note.output,
+            &note.recovery_ciphertext,
+        )?;
+        opening.owner = AccountId::Bytes32([4; 32]);
+        substituted.opening = &opening;
+        let swapped = view.nullifier_key(7, &claim.genesis, &opening.owner)?;
+        assert!(check(&view, &swapped, substituted).is_err());
+    }
     drop(view);
     assert_eq!(note.recovery_ciphertext.len(), RECOVERY_BYTES);
     check_sender_seal(&note, &claim, 49, &seed)?;
