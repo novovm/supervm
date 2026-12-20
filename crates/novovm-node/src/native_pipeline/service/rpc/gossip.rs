@@ -147,6 +147,25 @@ fn repair_recipients(missing: u64, available: &[bool]) -> Vec<bool> {
         .collect()
 }
 
+// The primary selects the ordered prefix. Other missing peers may share
+// it only if their own current credit permits the entire original object.
+fn nuap_repair_recipients(
+    missing: u64,
+    available: &[bool],
+    rows: &[Vec<u8>],
+    credit: impl Fn(usize) -> usize,
+) -> Vec<bool> {
+    let bytes = rows.iter().map(Vec::len).sum::<usize>();
+    let mut recipients = repair_recipients(missing, available);
+    for (peer, selected) in recipients.iter_mut().enumerate() {
+        if *selected {
+            let budget = credit(peer);
+            *selected = budget > 0 && (rows.len() == 1 || bytes <= budget);
+        }
+    }
+    recipients
+}
+
 /// Leave newly reopened slots on lagging peers for their ordered backlog.
 /// If every available peer has debt, preserve the alternating fresh turn.
 /// A failed exact-fit attempt also retries with the full recipient set.
@@ -389,7 +408,26 @@ impl RpcLifecycle {
             return Ok(());
         };
         let requested = if offer.repair_peer.is_some() {
-            repair_recipients(offer.repair_missing, &available)
+            if let Message::Transactions {
+                raw_transactions, ..
+            } = offer.message.as_ref()
+            {
+                let recipients = nuap_repair_recipients(
+                    offer.repair_missing,
+                    &available,
+                    raw_transactions,
+                    |peer| self.node.controller.input_offer_bytes(peer),
+                );
+                if !recipients.iter().any(|ready| *ready) {
+                    // A retained prefix may outgrow every peer's credit. No
+                    // reservation occurred. Reselect from unchanged debt.
+                    self.gossip_offer = None;
+                    return Ok(());
+                }
+                recipients
+            } else {
+                repair_recipients(offer.repair_missing, &available)
+            }
         } else {
             vec![true; available.len()]
         };
@@ -963,6 +1001,39 @@ mod tests {
             (vec![[0; 32], [2; 32]], 0b100)
         );
         assert_eq!(select_repair(&order, &pending, 0, 1024), (vec![], 0));
+    }
+
+    #[test]
+    fn shared_nuap_repair_preserves_low_credit_debt_and_turn() {
+        let rows = vec![vec![0; 5513]; 9];
+        let mut debt = RepairHints::default();
+        for _ in &rows {
+            debt.replace(0, 0b11);
+        }
+        let available = [true, true];
+        let budgets = [rows.len() * 5513, 48 * 1024];
+        let reserve = |batch: &[Vec<u8>]| {
+            bits(&nuap_repair_recipients(0b11, &available, batch, |p| {
+                budgets[p]
+            }))
+        };
+        assert_eq!(reserve(&rows[..8]), 0b11);
+        let reserved = reserve(&rows);
+        assert_eq!(reserved, 0b01);
+        for _ in &rows {
+            debt.replace(0b11, 0b11 & !reserved);
+        }
+        debt.peer_turn = 1;
+        assert_eq!(debt.next_peer(&available), Some(1));
+        assert_eq!(debt.counts[..2], [0, rows.len()]);
+        // Shrinking credit cannot consume the retained offer. Positive
+        // credit still permits one indivisible, protocol-checked row.
+        for (batch, expected) in [(&rows[..], 0), (&rows[..1], 0b10)] {
+            assert_eq!(
+                bits(&nuap_repair_recipients(0b11, &available, batch, |p| p)),
+                expected
+            );
+        }
     }
 
     #[test]
