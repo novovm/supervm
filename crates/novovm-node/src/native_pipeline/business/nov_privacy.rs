@@ -20,6 +20,10 @@ use novovm_exec::AoemExecFacade;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "iroh-transport")]
+mod custody;
+#[cfg(feature = "iroh-transport")]
+pub use custody::LocalSpendReview;
 pub(crate) mod income_checkpoint;
 pub mod note_state;
 mod sealed_fee;
