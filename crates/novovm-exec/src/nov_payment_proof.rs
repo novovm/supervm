@@ -5,8 +5,10 @@ use novovm_protocol::native_query::MAX_ARCHIVE_PROOF_BYTES;
 use sha2::{Digest, Sha256};
 
 mod k13;
+mod reward;
 mod wallet;
 pub use k13::NovK13WalletApproval;
+pub use reward::NovRewardSession;
 pub use wallet::{NovWalletInputPath, NovWalletPathBranch, NovWalletProofWitness};
 
 const SEMANTIC: &[u8] = b"compute.zk.nov_payment_verify_v1";

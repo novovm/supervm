@@ -164,8 +164,6 @@ impl EnrollmentRewardPacket<'_> {
         view: &crate::NovNoteViewingKeyV1,
         path: &std::path::Path,
     ) -> Result<Vec<u8>> {
-        use novovm_exec::windows_custody::protect;
-        use std::io::Write;
         self.assemble_and_store(
             owner,
             context,
@@ -174,29 +172,35 @@ impl EnrollmentRewardPacket<'_> {
             verify_pair,
             verify_recovery,
             view,
-            |raw| {
-                check_private_path(path)?;
-                if !path.try_exists()? {
-                    let sealed = protect(raw)?;
-                    let mut stage = tempfile::Builder::new()
-                        .prefix(".enrollment-")
-                        .tempfile_in(
-                            path.parent()
-                                .ok_or_else(|| anyhow::anyhow!("missing private directory"))?,
-                        )?;
-                    stage.write_all(&sealed)?;
-                    stage.as_file().sync_all()?;
-                    if let Err(e) = stage.persist_noclobber(path) {
-                        // A concurrent publisher must still pass the exact readback below.
-                        if e.error.kind() != std::io::ErrorKind::AlreadyExists {
-                            return Err(e.error.into());
-                        }
-                    }
-                }
-                read_protected_packet(path)
-            },
+            |raw| store_windows(path, raw),
         )
     }
+}
+
+#[cfg(windows)]
+fn store_windows(path: &std::path::Path, raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    use novovm_exec::windows_custody::protect;
+    use std::io::Write;
+
+    check_private_path(path)?;
+    if !path.try_exists()? {
+        let sealed = protect(raw)?;
+        let mut stage = tempfile::Builder::new()
+            .prefix(".enrollment-")
+            .tempfile_in(
+                path.parent()
+                    .ok_or_else(|| anyhow::anyhow!("missing private directory"))?,
+            )?;
+        stage.write_all(&sealed)?;
+        stage.as_file().sync_all()?;
+        if let Err(e) = stage.persist_noclobber(path) {
+            // A concurrent publisher must still pass the exact readback below.
+            if e.error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e.error.into());
+            }
+        }
+    }
+    read_protected_packet(path)
 }
 
 #[cfg(windows)]
@@ -398,5 +402,108 @@ impl PreparedEnrollmentReward {
 
     pub fn into_notes(self) -> [PreparedPrivateNote; 2] {
         self.notes
+    }
+}
+
+/// Wallet-local production call. Obtain both authorities, position, count,
+/// treasury and economic pin from the same verified head. No wire command
+/// selects a DLL, supplies a verifier or authorizes a state transition.
+pub struct EnrollmentRewardRequest<'a> {
+    pub request: &'a [u8],
+    pub context: &'a RewardContext,
+    pub economic_pin: [u8; 32],
+    pub authorities: [&'a ExpectedNovRecipientAuthority<'a>; 2],
+    pub recipients: [SignedNovViewingKey<'a>; 2],
+}
+
+impl EnrollmentRewardRequest<'_> {
+    pub fn prove_and_store(
+        self,
+        owner: &novovm_exec::AoemExecFacade,
+        view: &crate::NovNoteViewingKeyV1,
+        persist_and_read: impl FnOnce(&[u8]) -> Result<Zeroizing<Vec<u8>>>,
+    ) -> Result<Vec<u8>> {
+        use novovm_exec::{
+            nov_payment_proof::NovRewardSession, pq_signature::AoemMldsaParameterSet,
+        };
+        use novovm_protocol::native_economics::{reward::packet, SignedEconomicEnrollmentV1};
+        ensure!(
+            self.economic_pin != [0; 32],
+            "missing authenticated economic domain"
+        );
+        let signed = SignedEconomicEnrollmentV1::decode(self.request)?;
+        let binding = signed.check_shape()?.1;
+        ensure!(
+            signed.sponsor.is_none()
+                && signed.founder_asset_account.is_none()
+                && signed.receiving_public_key == self.recipients[0].controller_public_key
+                && binding.receiving_account()? == *self.authorities[0].account
+                && signed.treasury_account == self.context.treasury
+                && signed.treasury_account == *self.authorities[1].account,
+            "reward does not match approved accounts"
+        );
+        let verifier = owner.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+        crate::private_recovery::check_local_view(
+            &verifier,
+            self.authorities[0],
+            &self.recipients[0],
+            view,
+        )?;
+        crate::verify_receiving_viewing_key(&verifier, self.authorities[1], &self.recipients[1])?;
+        let mut prover = NovRewardSession::new(owner)?;
+        let mut recovery = NovRewardSession::new(owner)?;
+        let mut pair = NovRewardSession::new(owner)?;
+        // Verify both completed proofs against the decoded final envelope, not
+        // merely the prover's local copy. Only proofs leave the witness scope.
+        let mut proofs = Vec::with_capacity(2);
+        let prepared = PreparedEnrollmentReward::prepare_inner(
+            &verifier,
+            self.context,
+            self.request,
+            std::array::from_fn(|i| (self.authorities[i], &self.recipients[i])),
+            |instance, witness| {
+                proofs.push(prover.prove_recovery(instance, witness)?);
+                Ok(())
+            },
+        )?;
+        let [user, vault] = proofs.as_slice() else {
+            anyhow::bail!("expected two recovery proofs")
+        };
+        let proof = prepared.with_local_witness(|public, epoch, witness| {
+            prover.prove_pair(public, epoch, witness)
+        })?;
+        let frame = prepared.statement.frame(packet::pair_suite(), &proof)?;
+        EnrollmentRewardPacket {
+            request: self.request,
+            recipients: self.recipients,
+            frame: &frame,
+            recovery_proofs: [user, vault],
+        }
+        .assemble_and_store(
+            owner,
+            self.context,
+            self.economic_pin,
+            self.authorities,
+            |public, epoch, proof| {
+                pair.verify_pair(public, epoch, proof)?;
+                Ok(true)
+            },
+            |public, proof| {
+                recovery.verify_recovery(public, proof)?;
+                Ok(true)
+            },
+            view,
+            persist_and_read,
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn prove_and_store_windows(
+        self,
+        owner: &novovm_exec::AoemExecFacade,
+        view: &crate::NovNoteViewingKeyV1,
+        path: &std::path::Path,
+    ) -> Result<Vec<u8>> {
+        self.prove_and_store(owner, view, |raw| store_windows(path, raw))
     }
 }

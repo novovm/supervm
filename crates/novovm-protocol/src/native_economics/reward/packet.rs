@@ -19,6 +19,11 @@ const PREFIX: usize = FRAME + 2 * CLAIM + MLDSA65_PUBLIC_KEY_BYTES + 32;
 const MAX_V7: usize = TAG.len() + PREFIX + super::super::MAX_ECONOMIC_ENROLLMENT_BYTES;
 pub const MAX_PACKET: usize = MAX_V7 + RECOVERY_PAIR;
 
+/// Existing NVRWD001 frame identifier. This does not activate the suite.
+pub fn pair_suite() -> [u8; 32] {
+    Sha256::digest(b"NOV-H2-pair-v1/qualification/k13").into()
+}
+
 pub fn is_packet(raw: &[u8]) -> bool {
     raw.starts_with(TAG) || raw.starts_with(RECOVERY_TAG)
 }
@@ -176,11 +181,7 @@ pub fn decode(raw: &[u8]) -> Result<Packet<'_>, Error> {
         }),
     )?;
     let frame = &prefix[..FRAME];
-    statement.unverified_proof(
-        frame,
-        Sha256::digest(b"NOV-H2-pair-v1/qualification/k13").into(),
-        PROOF as u32,
-    )?;
+    statement.unverified_proof(frame, pair_suite(), PROOF as u32)?;
     let economic_pin = prefix[PREFIX - 32..].try_into().map_err(|_| Error)?;
     if economic_pin == [0; 32] {
         return Err(Error);

@@ -298,7 +298,12 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
                 "runtime pin"
             );
             let owner = AoemExecFacade::open(&path, AoemExecOpenOptions::default())?;
-            let pair = aoem_bindings::genesis_pair::Qualification::load()?;
+            // Keep both qualification DLLs mapped through worker and TLS teardown.
+            // This test loads one pinned H0 library per process.
+            static PAIR: std::sync::OnceLock<aoem_bindings::genesis_pair::Qualification> =
+                std::sync::OnceLock::new();
+            let loaded = aoem_bindings::genesis_pair::Qualification::load()?;
+            let pair = PAIR.get_or_init(|| loaded);
             let recovery = aoem_bindings::genesis_pair::RecoveryQualification::load()?;
             let vault = Account::try_from(packet.context.treasury.as_bytes())
                 .map_err(anyhow::Error::msg)?;
@@ -323,6 +328,38 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
                 &owner, packet.request, binding, packet.context.position.height,
             )?;
             let keys = [signed.receiving_public_key.as_slice(), packet.controller];
+            if let Some(candidate) = std::env::var_os("NOVOVM_AOEM_REWARD_LIBRARY") {
+                // Only public inputs from the certified archive cross this boundary.
+                // This check does not reissue funds or certify an activation rule.
+                let path = std::fs::canonicalize(candidate)?;
+                let digest = format!("{:X}", Sha256::digest(fs::read(&path)?));
+                ensure!(
+                    digest == std::env::var("NOVOVM_AOEM_REWARD_SHA256")?,
+                    "wrong AOEM reward runtime"
+                );
+                let runtime = AoemExecFacade::open(path, AoemExecOpenOptions::default())?;
+                let mut session = novovm_exec::nov_payment_proof::NovRewardSession::new(&runtime)?;
+                let public = packet.frame[..647].try_into()?;
+                let proof = packet.frame[683..].try_into()?;
+                let epoch = packet.claims[1].authorization_epoch;
+                session.verify_pair(public, epoch, proof)?;
+                ensure!(
+                    session
+                        .verify_pair(public, epoch.checked_add(1).context("epoch")?, proof)
+                        .is_err(),
+                    "runtime accepted wrong treasury epoch"
+                );
+                let instances = packet.recovery_instances(0)?;
+                let proofs = packet.recovery_proofs.context("missing recovery proofs")?;
+                for (i, input) in instances.iter().enumerate() {
+                    session.verify_recovery(input, proofs[i])?;
+                    ensure!(
+                        session.verify_recovery(input, proofs[1 - i]).is_err(),
+                        "runtime accepted wrong recovery slot"
+                    );
+                }
+                println!("AOEM reward wire {digest} verified H2 pair and both recoveries, rejected wrong epoch and swapped slots");
+            }
             let mut parts = EnrollmentRewardPacket {
                 request: packet.request,
                 recipients: std::array::from_fn(|i| SignedNovViewingKey {
