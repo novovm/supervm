@@ -15,6 +15,16 @@ use novovm_network::{
     product_overlay::TransportIdentity,
     product_service_lease::IrohServiceEndpointV1,
 };
+use novovm_network::{
+    discovery_control::{
+        encode_uca_node_locator_v2, native_observation_endpoint, uca_node_locator_id_v2,
+        NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE,
+    },
+    endpoint_observation::{is_public_observed_endpoint_v2, ENDPOINT_OBSERVATION_STREAM},
+    novorudp::endpoint::{NativeEndpoint, NativeHandshakeBudget, NativePeer},
+    product_overlay::MLDSA65_PUBLIC_KEY_BYTES,
+};
+use novovm_protocol::uca_number::{parse_identity_number, ProofPositionV2};
 #[cfg(target_os = "linux")]
 use novovm_relay::linux_owner_files as owner_files;
 #[cfg(windows)]
@@ -42,6 +52,7 @@ const REFRESH: Duration = Duration::from_secs(10);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    native_observer: Option<ObserverConfig>,
     chain_id: u64,
     genesis: [u8; 32],
     protocol: [u8; 32],
@@ -64,6 +75,202 @@ struct Config {
 struct UcaStateProfile {
     profile: PathBuf,
     profile_sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObserverConfig {
+    bind: SocketAddr,
+    uca: String,
+    witnesses: [Witness; 2],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Witness {
+    address: SocketAddr,
+    uca: String,
+    public_key_hex: String,
+}
+
+fn position(number: &str) -> Result<ProofPositionV2> {
+    Ok(ProofPositionV2::identity(
+        parse_identity_number(number).map_err(|_| anyhow::anyhow!("invalid observer UCA"))?,
+    ))
+}
+
+impl ObserverConfig {
+    fn peers(&self, owner: &[u8]) -> Result<Vec<NativePeer>> {
+        ensure!(
+            self.bind.port() != 0
+                && !self.bind.ip().is_multicast()
+                && !self.bind.ip().is_loopback(),
+            "invalid observer bind"
+        );
+        let mut positions = vec![position(&self.uca)?];
+        let mut peers: Vec<NativePeer> = Vec::new();
+        for w in &self.witnesses {
+            let id = position(&w.uca)?;
+            ensure!(
+                !positions.contains(&id)
+                    && w.address.is_ipv4() == self.bind.is_ipv4()
+                    && is_public_observed_endpoint_v2(w.address),
+                "distinct public witnesses required"
+            );
+            positions.push(id);
+            let hex = &w.public_key_hex;
+            ensure!(
+                hex.len() == 2 * MLDSA65_PUBLIC_KEY_BYTES && hex.is_ascii(),
+                "invalid witness key"
+            );
+            let key = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+                .collect::<Result<Vec<_>, _>>()?;
+            ensure!(
+                key != owner
+                    && peers
+                        .iter()
+                        .all(|p| p.key != key && p.address.ip() != w.address.ip()),
+                "duplicate observer key or network"
+            );
+            peers.push(NativePeer {
+                key,
+                address: w.address,
+            });
+        }
+        Ok(peers)
+    }
+
+    async fn verify(
+        &self,
+        owner: &[u8],
+        peers: &[NativePeer],
+        check: &UcaLocatorAuthorityV2,
+    ) -> Result<()> {
+        for (w, peer) in self.witnesses.iter().zip(peers) {
+            check(position(&w.uca)?, peer.key.clone()).await?;
+        }
+        check(position(&self.uca)?, owner.to_vec()).await
+    }
+}
+
+// The bootstrap owns both sockets. Store rotation and shutdown follow the Iroh owner.
+async fn run_observer(
+    config: Option<ObserverConfig>,
+    identity: TransportIdentity,
+    pins: Pins,
+    authority: Option<Arc<UcaLocatorAuthorityV2>>,
+    capacity: usize,
+    stores: tokio::sync::watch::Receiver<Arc<Mutex<RendezvousStoreV1>>>,
+) -> Result<()> {
+    let Some(config) = config else {
+        return std::future::pending().await;
+    };
+    let check = authority.context("native observer requires followed UCA state")?;
+    let peers = config.peers(identity.public_key())?;
+    let owner = position(&config.uca)?;
+    let budget = NativeHandshakeBudget {
+        lifetime: Duration::from_secs(4),
+        retry: Duration::from_millis(40),
+    };
+    loop {
+        if config
+            .verify(identity.public_key(), &peers, &*check)
+            .await
+            .is_err()
+        {
+            eprintln!("native observer awaiting current device grants");
+            tokio::time::sleep(REFRESH).await;
+            continue;
+        }
+        let mut endpoint = NativeEndpoint::bind(
+            std::net::UdpSocket::bind(config.bind)?,
+            identity.clone(),
+            config.peers(identity.public_key())?,
+            budget.clone(),
+            wall_ms()?,
+            Instant::now(),
+        )?;
+        endpoint.enable_configured_reconnect_v1()?;
+        endpoint.enable_configured_route_learning_v1()?;
+        endpoint.allow_clients(
+            identity.clone(),
+            capacity,
+            vec![ENDPOINT_OBSERVATION_STREAM],
+            budget.clone(),
+        )?;
+        endpoint.enable_client_reconnect_v1()?;
+        endpoint.set_wire_budget_v1(NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE, Instant::now())?;
+        let observations = endpoint.observe_configured_udp_v1()?;
+        ensure!(
+            observations.responder_available_v1(),
+            "observer admission unavailable"
+        );
+        let mut tick = tokio::time::interval(budget.retry);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let pump = async {
+            loop {
+                tick.tick().await;
+                let result = endpoint.poll(wall_ms()?, Instant::now(), capacity)?;
+                if !result.session_changes.is_empty() {
+                    eprintln!(
+                        "native observer session_changes={}",
+                        result.session_changes.len()
+                    );
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), anyhow::Error>(())
+        };
+        let publish = async {
+            loop {
+                tokio::time::sleep(REFRESH).await;
+                if config
+                    .verify(identity.public_key(), &peers, &*check)
+                    .await
+                    .is_err()
+                {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                let wall = wall_ms()?;
+                let Some(witness) = super::select_native_publication_address(
+                    config.bind,
+                    None,
+                    &[],
+                    observations.current(wall),
+                    wall,
+                ) else {
+                    eprintln!("native observer awaiting independent mapping");
+                    continue;
+                };
+                let expires = witness.expires_at_ms.min(wall.saturating_add(30_000));
+                let record = sign_relay_record_v1(
+                    &identity,
+                    uca_node_locator_id_v2(pins, owner)?,
+                    vec![native_observation_endpoint(witness.address)?],
+                    wall,
+                    expires,
+                    wall,
+                )?;
+                let bytes = encode_uca_node_locator_v2(&record, pins, owner)?;
+                let store = stores.borrow().clone();
+                let shared = store
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("bootstrap store poisoned"))?
+                    .share_own_udp_locator(&identity, pins, owner, &bytes);
+                if let Err(error) = shared {
+                    eprintln!("native observer publication deferred: {error}");
+                    continue;
+                }
+                eprintln!("native observer published sequence={wall} expires={expires}");
+            }
+        };
+        tokio::select! {
+            result = pump => return result,
+            result = publish => result?,
+        }
+    }
 }
 
 fn bootstrap_bind(
@@ -229,7 +436,13 @@ pub fn run_discovery_bootstrap(path: &Path, sha256: &str) -> Result<()> {
                 || Ok(()),
                 |scope| {
                     Box::pin(run(
-                        scope, identity, pins, advertised, locator, previous, authority,
+                        scope,
+                        identity,
+                        pins,
+                        advertised,
+                        locator,
+                        previous,
+                        (authority, config.native_observer),
                     ))
                 },
             );
@@ -250,7 +463,7 @@ async fn run(
     advertised: Option<SocketAddr>,
     locator: PathBuf,
     previous: Option<(u64, [u8; 32])>,
-    authority: Option<Arc<UcaLocatorAuthorityV2>>,
+    (authority, observer): (Option<Arc<UcaLocatorAuthorityV2>>, Option<ObserverConfig>),
 ) -> Result<()> {
     let bound_udp_port = scope
         .bound_udp_addresses()?
@@ -266,6 +479,16 @@ async fn run(
         .service_concurrency()
         .unwrap_or_else(ServiceConcurrencyV1::from_host);
     let mut store = new_store(now, &resources)?;
+    let (store_tx, store_rx) = tokio::sync::watch::channel(store.clone());
+    let native = run_observer(
+        observer,
+        identity.clone(),
+        pins,
+        authority.clone(),
+        scope.connection_capacity(),
+        store_rx,
+    );
+    tokio::pin!(native);
     let mut rotate_at = now + STORE_ROTATE;
     let mut next = now;
     let mut ready = false;
@@ -275,6 +498,7 @@ async fn run(
         let now = Instant::now();
         if now >= rotate_at {
             store = new_store(now, &resources)?;
+            store_tx.send_replace(store.clone());
             rotate_at = now + STORE_ROTATE;
             next = now;
         }
@@ -348,6 +572,7 @@ async fn run(
         }
         tokio::select! {
             _ = tokio::time::sleep_until(next.min(rotate_at).into()) => {}
+            result = &mut native => return result,
             changed = scope.service_address_changed(&observed) => {
                 observed = changed?;
                 let updated = publication_address(&observed, advertised);
@@ -399,6 +624,42 @@ fn new_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observer_requires_two_distinct_granted_witnesses() -> Result<()> {
+        let w = |address, uca: &str, key: &str| Witness {
+            address,
+            uca: uca.to_owned(),
+            public_key_hex: key.repeat(MLDSA65_PUBLIC_KEY_BYTES),
+        };
+        let mut config = ObserverConfig {
+            bind: "0.0.0.0:51000".parse()?,
+            uca: "101230".into(),
+            witnesses: [
+                w("8.8.8.8:51000".parse()?, "101231", "ab"),
+                w("1.1.1.1:51001".parse()?, "101130", "cd"),
+            ],
+        };
+        let owner = vec![5; MLDSA65_PUBLIC_KEY_BYTES];
+        let peers = config.peers(&owner)?;
+        let deny: Arc<UcaLocatorAuthorityV2> =
+            Arc::new(|_, _| Box::pin(async { anyhow::bail!("grant mismatch") }));
+        assert!(tokio::runtime::Builder::new_current_thread()
+            .build()?
+            .block_on(config.verify(&owner, &peers, &*deny))
+            .is_err());
+        assert!(config.peers(&peers[0].key).is_err());
+        config.witnesses[1].address = "8.8.8.8:51001".parse()?;
+        assert!(config.peers(&owner).is_err());
+        config.witnesses[1].address = "1.1.1.1:51001".parse()?;
+        config.witnesses[1].uca = config.uca.clone();
+        assert!(config.peers(&owner).is_err());
+        assert!(
+            super::super::select_native_publication_address(config.bind, None, &[], [], 123)
+                .is_none()
+        );
+        Ok(())
+    }
 
     #[test]
     fn automatic_bootstrap_binding_requires_a_relay_and_accepts_port_zero() -> Result<()> {

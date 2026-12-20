@@ -186,6 +186,9 @@ impl ListenerObservers {
     // The same authenticated socket answers challenges for both canonical
     // mailbox and chain locators. Never substitute an Iroh contact address.
     fn socket(record: &PeerSignedRelayRecordV1) -> Result<Option<SocketAddr>> {
+        if let Some(address) = super::node_locator::observation_address(record)? {
+            return Ok(Some(address));
+        }
         if let Some(route) = NativeMailboxEndpointV7::from_record(record)? {
             return Ok(Some(route.address));
         }
@@ -1080,6 +1083,81 @@ mod tests {
         assert_eq!(pool.peers().len(), 1);
         assert_eq!(add(3, 2, second, until)?, "eligible");
         assert_eq!(add(3, 1, first, until)?, "unchanged");
+        assert_eq!(pool.peers().len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn listener_observers_bootstrap_lease_roundtrip() -> Result<()> {
+        use crate::opaque_rendezvous::RendezvousStoreV1;
+        let mut pool = ListenerObservers::new("0.0.0.0:55497".parse()?);
+        let pins = (25, [21; 32], [22; 32]);
+        let now = now_ms()?;
+        let until = now + 10_000;
+        let mut grants = Vec::new();
+        let mut referrals = Vec::new();
+        for (index, ip) in [(1, "8.8.8.8:51001"), (2, "1.1.1.1:51002")] {
+            let key = TransportIdentity::from_bytes(&[index; 32]);
+            let id = ProofPositionV2 {
+                block_height: 23,
+                transaction_index: index.into(),
+                proof_index: 0,
+            };
+            let mut store = RendezvousStoreV1::with_service_resources(
+                [index; 32],
+                Instant::now() + Duration::from_secs(60),
+                crate::service_concurrency::ServiceConcurrencyV1::from_host(),
+            )?;
+            assert!(store
+                .sample_observation_provider_v1(Instant::now())?
+                .is_none());
+            let record = sign_relay_record_v1(
+                &key,
+                uca_node_locator_id_v2(pins, id)?,
+                vec![crate::discovery_control::native_observation_endpoint(
+                    ip.parse()?,
+                )?],
+                now,
+                until,
+                1,
+            )?;
+            let wire = encode_uca_node_locator_v2(&record, pins, id)?;
+            store.share_own_udp_locator(&key, pins, id, &wire)?;
+            let (position, device) = store
+                .sample_observation_provider_v1(Instant::now())?
+                .unwrap();
+            let got = store
+                .uca_locator_v2(&device, position, Instant::now())?
+                .unwrap();
+            let candidate = decode_uca_node_locator_v2(
+                &got.ciphertext,
+                &device,
+                pins,
+                position,
+                now_ms()?,
+                &key,
+            )?;
+            assert_eq!(
+                pool.accept_referral(position, candidate.clone(), until)
+                    .await?,
+                "requires-current-device-grant"
+            );
+            grants.push((id, key.public_key().to_vec()));
+            referrals.push((position, candidate));
+            assert!(store
+                .sample_observation_provider_v1(Instant::now() + Duration::from_secs(11))?
+                .is_none());
+        }
+        pool.authority = Some(Arc::new(move |id, key| {
+            let authorized = grants.contains(&(id, key));
+            Box::pin(async move {
+                ensure!(authorized, "wrong device");
+                Ok(())
+            })
+        }));
+        for (id, record) in referrals {
+            assert_eq!(pool.accept_referral(id, record, until).await?, "eligible");
+        }
         assert_eq!(pool.peers().len(), 2);
         Ok(())
     }

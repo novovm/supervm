@@ -125,6 +125,33 @@ pub fn native_only_query_endpoint(address: SocketAddr) -> Result<RelayEndpointV1
     })
 }
 
+/// A responder serves endpoint observations only, never chain queries.
+pub fn native_observation_endpoint(address: SocketAddr) -> Result<RelayEndpointV1> {
+    Ok(RelayEndpointV1 {
+        uri: format!("udp://{address}/novonet-observer/v2"),
+        ..native_only_query_endpoint(address)?
+    })
+}
+
+pub(super) fn observation_address(record: &PeerSignedRelayRecordV1) -> Result<Option<SocketAddr>> {
+    let [endpoint] = record.endpoints.as_slice() else {
+        return Ok(None);
+    };
+    let Some(raw) = endpoint
+        .uri
+        .strip_prefix("udp://")
+        .and_then(|s| s.strip_suffix("/novonet-observer/v2"))
+    else {
+        return Ok(None);
+    };
+    let address = raw.parse()?;
+    ensure!(
+        *endpoint == native_observation_endpoint(address)?,
+        "noncanonical observer"
+    );
+    Ok(Some(address))
+}
+
 /// Read the native route from a locator whose chain pins and signature were verified.
 pub fn native_chain_query_address(record: &PeerSignedRelayRecordV1) -> Result<Option<SocketAddr>> {
     let [endpoint] = record.endpoints.as_slice() else {
@@ -208,7 +235,8 @@ fn encode_locator(
         })
     {
         if matches!(purpose, LocatorPurpose::Uca(_))
-            && matches!(native_chain_query_address(record), Ok(Some(_)))
+            && (observation_address(record)?.is_some()
+                || matches!(native_chain_query_address(record), Ok(Some(_))))
         {
             ensure!(
                 record.sequence != 0
@@ -634,6 +662,24 @@ mod tests {
         assert!(native_only_query_endpoint("127.0.0.1:8080".parse()?).is_err());
         for ip in ["8.8.8.8:51011", "[2606:4700:4700::1111]:51012"] {
             let address = ip.parse()?;
+            let observer = sign_relay_record_v1(
+                &key,
+                uca_node_locator_id_v2(pins, uca)?,
+                vec![native_observation_endpoint(address)?],
+                1000,
+                2000,
+                4,
+            )?;
+            let bytes = encode_uca_node_locator_v2(&observer, pins, uca)?;
+            let signed =
+                decode_uca_node_locator_v2(&bytes, key.public_key(), pins, uca, 1001, &key)?;
+            assert_eq!(observation_address(&signed)?, Some(address));
+            assert!(native_chain_query_address(&signed).is_err());
+            assert!(
+                decode_uca_node_locator_v2(&bytes, key.public_key(), pins, uca, 2001, &key)
+                    .is_err()
+            );
+            assert!(encode_node_locator_v1(&observer, pins).is_err());
             let mut record = sign_relay_record_v1(
                 &key,
                 uca_node_locator_id_v2(pins, uca)?,
