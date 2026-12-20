@@ -2,6 +2,8 @@
 mod reward_spend;
 #[cfg(all(windows, feature = "genesis-pair-qualification"))]
 mod windows_wallet;
+#[cfg(all(windows,feature="isolated-classic-reward"))]
+pub(in super::super::super) use windows_wallet::resume_classic;
 use super::*;
 use crate::native_pipeline::{
     business::uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION,
@@ -410,25 +412,12 @@ pub(in super::super::super) fn run_founder(
         && std::env::var_os("NOVOVM_TEST_CONSECUTIVE_REWARDS").is_some();
     let mut enrollment_snapshot = _offline_dir;
     let mut first_packet = None;
-    // Only an explicit isolated ring run may issue more than the H2/H3 pair.
-    // Each member needs its own certified enrollment and protected wallet.
-    let applicants = 1 + u64::from(consecutive);
-    #[cfg(all(windows, feature = "isolated-classic-reward"))]
-    let applicants = if consecutive
-        && std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref() == Ok("ring")
-    {
-        ensure!(
-            std::env::var_os(windows_wallet::DIR).is_some()
-                && std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_RECIPIENT").is_some(),
-            "protected applicant wallets required"
-        );
-        u64::try_from(novovm_exec::resident::classic_privacy::RING_SIZE)?
-    } else if consecutive
+    let applicants = if cfg!(all(windows, feature = "isolated-classic-reward"))
         && std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref() == Ok("retain-h2")
     {
         1
     } else {
-        applicants
+        1 + u64::from(consecutive)
     };
     for prior_count in 0..applicants {
         run_paid_enrollment(
@@ -444,12 +433,14 @@ pub(in super::super::super) fn run_founder(
             &mut enrollment_snapshot,
             economic_pin,
             &treasury_grant,
-            [notes[0].output, notes[1].output],
             &views[1],
             flow,
-            receiving.record.account,
-            &keys[0],
-            &views[0],
+            Some(FounderReview {
+                genesis_outputs: [notes[0].output, notes[1].output],
+                founder: receiving.record.account,
+                founder_key: &keys[0],
+                founder_view: &views[0],
+            }),
         )?;
     }
     shutdown(nodes)
@@ -536,6 +527,13 @@ fn check_consecutive_sources(
     Ok(authenticated)
 }
 
+struct FounderReview<'a> {
+    genesis_outputs: [novovm_protocol::private_nov::PrivateNovOutputV1; 2],
+    founder: novovm_protocol::native_query::AccountId,
+    founder_key: &'a (Vec<u8>, zeroize::Zeroizing<Vec<u8>>),
+    founder_view: &'a novovm_wallet::NovNoteViewingKeyV1,
+}
+
 fn run_paid_enrollment(
     prior_count: u64,
     consecutive: bool,
@@ -549,12 +547,9 @@ fn run_paid_enrollment(
     snapshot: &mut tempfile::TempDir,
     economic_pin: [u8; 32],
     treasury_grant: &TreasuryGrant,
-    genesis_outputs: [novovm_protocol::private_nov::PrivateNovOutputV1; 2],
     treasury_view: &novovm_wallet::NovNoteViewingKeyV1,
     flow: FixtureFlow,
-    founder: novovm_protocol::native_query::AccountId,
-    founder_key: &(Vec<u8>, zeroize::Zeroizing<Vec<u8>>),
-    founder_view: &novovm_wallet::NovNoteViewingKeyV1,
+    review: Option<FounderReview<'_>>,
 ) -> Result<()> {
     use novovm_protocol::{
         native_economics::{
@@ -1620,6 +1615,12 @@ fn run_paid_enrollment(
     }
     #[cfg(feature = "genesis-pair-qualification")]
     if flow == FixtureFlow::RewardSpendReview {
+        let FounderReview {
+            genesis_outputs,
+            founder,
+            founder_key,
+            founder_view,
+        } = review.context("missing founder review materials")?;
         let result = reward_spend::review(
             crypto,
             &configs[0].genesis.policy,

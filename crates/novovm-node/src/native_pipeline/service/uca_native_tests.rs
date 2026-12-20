@@ -739,6 +739,20 @@ fn run_native_uca_service_fixture_with_versioned(
         "keygen/library mismatch"
     );
     let runtime = AoemExecFacade::open(&library, AoemExecOpenOptions::default())?;
+    #[cfg(all(windows, feature = "isolated-classic-reward"))]
+    if flow == FixtureFlow::RewardFinality
+        && std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref() == Ok("ring")
+    {
+        return application::resume_classic(&runtime, &library);
+    }
+    ensure!(
+        flow != FixtureFlow::RewardFinality
+            || !matches!(
+                std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref(),
+                Ok("ring")
+            ),
+        "ring continuation requires isolated Windows custody"
+    );
     // Protected custody requires real Unix ownership/0700. A checkout on WSL
     // DrvFs may not supply that metadata; use the original platform temp owner
     // rather than weakening custody checks or borrowing a service credential.
@@ -1022,53 +1036,14 @@ fn run_native_uca_service_fixture_with_versioned(
         "UCA original native service evidence={}",
         directory.display()
     );
-    let reserved = (0..4)
-        .map(|_| UdpSocket::bind("127.0.0.1:0"))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let addresses = reserved
-        .iter()
-        .map(UdpSocket::local_addr)
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let mut configs = (0..4)
-        .map(|i| {
-            Ok(ResidentConfig {
-                profile: config::ORIGINAL_PROFILE.into(),
-                library: library.clone(),
-                database: directory.join(format!("node-{i}.rocksdb")),
-                rpc_addr: None,
-                signing_key_file: node_keys[i].validator_path.clone(),
-                transport_key_file: node_keys[i].transport_path.clone(),
-                key_storage: config::NodeKeyStorage::ProtectedV1,
-                udp_addr: addresses[i],
-                peers: (0..4)
-                    .filter(|j| *j != i)
-                    .map(|j| NativePeerConfig {
-                        public_key: node_keys[j].signer.public_key().to_vec(),
-                        address: addresses[j],
-                    })
-                    .collect(),
-                native_client_limit: 2,
-                public_asset_receipt_proofs: false,
-                public_finalized_bodies: false,
-                scoped_finalized_body_reads: Default::default(),
-                qualification_body_read: None,
-                public_state_sync: false,
-                learn_authenticated_peer_routes: false,
-                novonet_config_file: None,
-                genesis: genesis.clone(),
-                uca_initialization: Some(material.clone()),
-                business_activation: None,
-                workers: 2,
-                execution_backend: Default::default(),
-                signature_backend: config::test_signature_backend()?,
-                batch_size: if flow == FixtureFlow::Pressure {
-                    128
-                } else {
-                    2
-                },
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let (reserved, mut configs) =
+        loopback_configs(&directory, &library, &genesis, &material, flow, |i| {
+            (
+                &node_keys[i].validator_path,
+                &node_keys[i].transport_path,
+                node_keys[i].signer.public_key(),
+            )
+        })?;
     #[cfg(feature = "iroh-transport")]
     if genesis.protocol_commitment == config::phone_recovery_genesis_protocol_commitment() {
         let missing = configs[0].clone();
@@ -2078,4 +2053,62 @@ fn economic_payment_replay_requires_exact_approved_parent_and_profile() -> Resul
     approved.approvals.clear();
     assert!(replay(&approved, &original).is_err());
     Ok(())
+}
+
+fn loopback_configs<'a>(
+    directory: &std::path::Path,
+    library: &std::path::Path,
+    genesis: &config::GenesisConfig,
+    material: &UcaInitializationConfigV2,
+    flow: FixtureFlow,
+    keys: impl Fn(usize) -> (&'a std::path::Path, &'a std::path::Path, &'a [u8]),
+) -> Result<(Vec<UdpSocket>, Vec<ResidentConfig>)> {
+    let reserved = (0..4)
+        .map(|_| UdpSocket::bind("127.0.0.1:0"))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let addresses = reserved
+        .iter()
+        .map(UdpSocket::local_addr)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let configs = (0..4)
+        .map(|i| {
+            Ok(ResidentConfig {
+                profile: config::ORIGINAL_PROFILE.into(),
+                library: library.to_owned(),
+                database: directory.join(format!("node-{i}.rocksdb")),
+                rpc_addr: None,
+                signing_key_file: keys(i).0.to_owned(),
+                transport_key_file: keys(i).1.to_owned(),
+                key_storage: config::NodeKeyStorage::ProtectedV1,
+                udp_addr: addresses[i],
+                peers: (0..4)
+                    .filter(|j| *j != i)
+                    .map(|j| NativePeerConfig {
+                        public_key: keys(j).2.to_vec(),
+                        address: addresses[j],
+                    })
+                    .collect(),
+                native_client_limit: 2,
+                public_asset_receipt_proofs: false,
+                public_finalized_bodies: false,
+                scoped_finalized_body_reads: Default::default(),
+                qualification_body_read: None,
+                public_state_sync: false,
+                learn_authenticated_peer_routes: false,
+                novonet_config_file: None,
+                genesis: genesis.clone(),
+                uca_initialization: Some(material.clone()),
+                business_activation: None,
+                workers: 2,
+                execution_backend: Default::default(),
+                signature_backend: config::test_signature_backend()?,
+                batch_size: if flow == FixtureFlow::Pressure {
+                    128
+                } else {
+                    2
+                },
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((reserved, configs))
 }

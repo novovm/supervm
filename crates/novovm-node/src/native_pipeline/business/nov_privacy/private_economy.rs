@@ -488,6 +488,53 @@ pub fn read_first_reward(
     )
 }
 
+/// Project only an authenticated issuance into the existing Classic origin
+/// format. Caller supplies a verified ancestor and the same certified spend
+/// parent for every member. No current spending authority is implied.
+#[cfg(all(test, feature = "isolated-classic-reward"))]
+pub(crate) fn certified_classic_origin(
+    reader: &dyn StateNodeReader,
+    root: NodeHash,
+    verified: &crate::native_pipeline::consensus::statement::finalized_header::VerifiedHeader,
+    body: &crate::native_pipeline::persistence::StoredCandidate,
+) -> Result<crate::native_pipeline::persistence::packet::ReplayedConfidentialOutput> {
+    use crate::native_pipeline::persistence::packet::ReplayedConfidentialOutput;
+    verified.check_recovered_candidate(body)?;
+    let [raw] = body.raw_transactions() else {
+        anyhow::bail!("expected one isolated reward")
+    };
+    let ctx = verified.execution_context();
+    let packet = novovm_protocol::native_economics::reward::packet::decode(raw)?;
+    let recipient = packet.recipient.as_ref().context("non-Classic issuance")?;
+    ensure!(
+        packet.context.parent == ctx.parent_state_root,
+        "wrong issuer parent"
+    );
+    read_enrollment_reward_at(
+        reader,
+        root,
+        ctx.chain_id,
+        ctx.genesis_config_commitment,
+        &packet.claims[0].account,
+        novovm_protocol::uca_number::UcaOriginV1 {
+            height: ctx.height,
+            index: 0,
+        },
+        raw,
+    )?;
+    let e = recipient.evidence;
+    Ok(ReplayedConfidentialOutput {
+        output_index: recipient.output_index,
+        transaction_hash: Sha256::digest(raw).into(),
+        transaction_public_key: e[..32].try_into()?,
+        output_ordinal: 0,
+        public_key: e[192..224].try_into()?,
+        commitment: e[256..288].try_into()?,
+        encrypted_amount: e[320..328].try_into()?,
+        view_tag: e[328],
+    })
+}
+
 /// Match a consecutive enrollment to its independently selected position.
 /// Only the certified recipient record is evidence of issuance. This does
 /// not establish current spend authority or a complete eligible ring.

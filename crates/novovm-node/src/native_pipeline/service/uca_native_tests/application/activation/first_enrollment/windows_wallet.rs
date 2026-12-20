@@ -967,3 +967,255 @@ pub(super) fn check_first_destination(
     );
     Ok(raw)
 }
+
+/// Resume the pinned qualification domain. No CreateNew fallback, key
+/// generation for existing roles, bootstrap promotion or trust from a marker.
+#[cfg(feature = "isolated-classic-reward")]
+pub(in super::super::super::super) fn resume_classic(
+    runtime: &AoemExecFacade,
+    library: &Path,
+) -> Result<()> {
+    use crate::native_pipeline::{
+        business::nov_privacy::note_state::private_economy,
+        consensus::{statement::finalized_header, wire},
+        persistence::{DetachedCandidateArchive, StorageDomain},
+        state::tree::read_state_value,
+    };
+    use novovm_exec::resident::classic_privacy::RING_SIZE;
+    use std::path::PathBuf;
+    ensure!(
+        std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_RECIPIENT").is_some()
+            && std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_DESTINATION").is_some(),
+        "Classic custody required"
+    );
+    let wallet = PathBuf::from(std::env::var_os(DIR).context("existing wallet")?);
+    let operator = wallet.with_extension("operator");
+    let context = unprotect(&files::read_bounded(
+        &operator.join("initialization.sealed"),
+        MAX_PROTECTED_BYTES,
+    )?)?;
+    ensure!(
+        format!("{:x}", Sha256::digest(&context)) == std::env::var("NOVOVM_H2_OPERATOR_SHA256")?,
+        "operator initialization pin mismatch"
+    );
+    type Paths = (PathBuf, PathBuf, PathBuf, Option<PathBuf>);
+    let (genesis, init, anchor, pin, paths): (
+        config::GenesisConfig,
+        UcaInitializationConfigV2,
+        ParentPoint,
+        [u8; 32],
+        [Paths; 4],
+    ) = serde_json::from_slice(&context)?;
+    let chain = genesis.chain_id;
+    let domain = genesis.genesis_config_commitment;
+    let root: [u8; 32] = serde_json::from_str(&std::env::var("NOVOVM_H2_CERTIFIED_ROOT")?)?;
+    ensure!(
+        anchor.height == 1
+            && genesis.validators.len() == 4
+            && genesis.protocol_commitment == config::phone_recovery_genesis_protocol_commitment()
+            && init.expected_signing_domain == domain
+            && root != [0; 32],
+        "invalid isolated domain"
+    );
+    let grant = &init
+        .qualification_pair
+        .as_ref()
+        .context("missing private genesis")?
+        .treasury_view;
+    let view = load_view(&operator)?;
+    ensure!(
+        view.public_key() == grant.viewing_public,
+        "treasury custody mismatch"
+    );
+    let dir =
+        PathBuf::from(std::env::var_os("NOVOVM_H2_DETACHED_STORES").context("original stores")?);
+    files::check_path(&dir)?;
+    let restored = reopen_wallet()?;
+    ensure!(
+        (restored.check.chain, restored.check.genesis) == (chain, domain),
+        "wallet domain mismatch"
+    );
+    let storage = StorageDomain {
+        chain_id: chain,
+        genesis_config_commitment: domain,
+        protocol_commitment: genesis.protocol_commitment,
+    };
+    let mut first = None;
+    let (reserved, mut configs) = loopback_configs(
+        &dir,
+        library,
+        &genesis,
+        &init,
+        FixtureFlow::RewardFinality,
+        |i| (&paths[i].1, &paths[i].2, &genesis.validators[i].public_key),
+    )?;
+    for (i, c) in configs.iter_mut().enumerate() {
+        ensure!(c.database == paths[i].0, "unexpected validator store");
+        let path = paths[i]
+            .3
+            .as_ref()
+            .context("missing original network path")?;
+        c.novonet_config_file = Some(if i == 2 {
+            path.with_extension("enrolled.json")
+        } else {
+            path.clone()
+        });
+        let db = DetachedCandidateArchive::open(&c.database, storage)?;
+        let body = db.isolated_reward_at(2, root)?;
+        let [raw] = body.raw_transactions() else {
+            anyhow::bail!("expected one H2 issuance")
+        };
+        ensure!(
+            body.parent_state_root() == anchor.state_root
+                && restored.check.certified_recipient == Some(Sha256::digest(raw).into()),
+            "H2 origin changed"
+        );
+        private_economy::read_first_reward(&db, root, chain, domain, &restored.account, raw)?;
+        if i == 0 {
+            open_certified_recipient(runtime, &wallet, raw, chain, domain)?;
+            first = Some(raw.clone());
+        }
+    }
+    let _credential = config::test_custody::TestCredentialGuard::new(&dir)?;
+    let transport = novovm_relay::purpose_keys::read_mldsa_material(
+        &dir.join("test-transport-application-client.sealed"),
+        PurposeV1::Transport,
+        chain,
+    )?;
+    let client = AoemConsensusCrypto::new(runtime)?.transport_identity(transport)?;
+    drop(reserved);
+    let (mut nodes, mut clients) = reopen(&configs, &client)?;
+    let result = (|| -> Result<()> {
+        let required = u64::try_from(RING_SIZE)?;
+        let mut parent = anchor;
+        let mut origins = std::collections::BTreeMap::new();
+        let mut keys = std::collections::BTreeSet::new();
+        loop {
+            let tip = nodes[0].node.controller.parent();
+            ensure!(tip.height > parent.height, "no certified issuance progress");
+            ensure!(
+                tip.height >= 2
+                    && tip.height <= required + 1
+                    && nodes.iter().all(|n| n.node.controller.parent() == tip)
+                    && !nodes[2].node.bootstrap_limited(),
+                "inconsistent enrollment tip or missing operator"
+            );
+            let published = heads(&mut nodes, &mut clients, tip.height, 0)?;
+            ensure!(
+                published
+                    .iter()
+                    .all(|h| h.state_root == tip.state_root && h.block_hash == tip.block_hash),
+                "published tip mismatch"
+            );
+            let mut snapshot = None;
+            let state = authority_proof::read_certified_state(
+                &mut nodes,
+                tip.state_root,
+                Instant::now() + TIMEOUT,
+            )?;
+            for height in parent.height + 1..=tip.height {
+                let mut archive = ArchiveRead::new(
+                    height,
+                    tip,
+                    nodes[0].node.controller.context(),
+                    nodes[0].node.validators.clone(),
+                )?;
+                let deadline = Instant::now() + TIMEOUT;
+                let block = loop {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "certified issuance archive timeout"
+                    );
+                    if let Some(result) = archive.poll(&nodes[0].node.pipeline)? {
+                        break result.context("missing certified issuance")?;
+                    }
+                    tick(&mut nodes)?;
+                };
+                ensure!(block.parent() == parent, "unrelated issuance archive");
+                let header = finalized_header::encode(&block)?;
+                let ctx = wire::Context {
+                    height,
+                    parent_block_hash: parent.block_hash,
+                    parent_decision_hash: parent.decision_hash,
+                    ..nodes[0].node.controller.context()
+                };
+                let verified =
+                    finalized_header::verify(&header, &nodes[0].node.validators, ctx, &parent)?;
+                let origin = private_economy::certified_classic_origin(
+                    &state,
+                    tip.state_root,
+                    &verified,
+                    block.stored(),
+                )?;
+                ensure!(
+                    keys.insert(origin.public_key)
+                        && origins.insert(origin.output_index, origin).is_none(),
+                    "repeated certified destination or slot"
+                );
+                if height == 2 {
+                    ensure!(
+                        verified.point().state_root == root
+                            && Some(origin.transaction_hash) == restored.check.certified_recipient,
+                        "H2 not in certified history"
+                    );
+                }
+                if height == tip.height {
+                    ensure!(verified.point() == tip, "unverified tip");
+                    if height <= required {
+                        snapshot = Some(
+                            offline_authorities(
+                                &configs[0],
+                                nodes[0].node.validators.hash(),
+                                parent,
+                                height,
+                                &header,
+                                &state,
+                            )?
+                            .0,
+                        );
+                    }
+                }
+                parent = verified.point();
+            }
+            let (count, _, _, contribution) = private_economy::verified_supply(pin, |k| {
+                read_state_value(&state, tip.state_root, k)
+            })?;
+            ensure!(
+                count.checked_add(1) == Some(tip.height)
+                    && contribution == 0
+                    && u64::try_from(origins.len())? == count,
+                "invalid certified reward prefix"
+            );
+            println!(
+                "Certified isolated enrollment prefix re-opened: {} distinct Classic origins",
+                origins.len()
+            );
+            if count == required {
+                return Ok(());
+            }
+            let mut snapshot = snapshot.context("missing certified enrollment snapshot")?;
+            let crypto = runtime.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
+            for prior in count..required {
+                run_paid_enrollment(
+                    prior,
+                    true,
+                    &mut first,
+                    runtime,
+                    &crypto,
+                    &mut configs,
+                    &client,
+                    &mut nodes,
+                    &mut clients,
+                    &mut snapshot,
+                    pin,
+                    grant,
+                    &view,
+                    FixtureFlow::RewardFinality,
+                    None,
+                )?;
+            }
+        }
+    })();
+    let closed = shutdown(nodes);
+    result.and(closed)
+}
