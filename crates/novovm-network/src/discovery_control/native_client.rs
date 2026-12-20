@@ -596,7 +596,15 @@ impl NativeLocatorDiscoveryV1 {
                     .min(requested.saturating_add(wire.remaining_ttl_ms));
                 let result = pool.accept(locator, expiry)?;
                 if result == "no-native" {
-                    pool.probe_seed(seed, expiry).await?;
+                    // An optional hint is independent of the authenticated
+                    // referral RPC. Never admit a failed hint or skip that RPC.
+                    if let Err(error) = pool.probe_seed(seed, expiry).await {
+                        crate::native_application::timing::record(
+                            "observer",
+                            format_args!("probe=unavailable cause={}", observer_cause(&error)),
+                        );
+                        return Ok("probe-unavailable");
+                    }
                 }
                 Ok(result)
             };
@@ -620,7 +628,9 @@ impl NativeLocatorDiscoveryV1 {
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or_default();
                 if (pool.authority.is_some() || record.sequence < diagnostics_until)
-                    && pool.peers().len() < 2
+                    // A seed with a selected UCA lease can rotate its UDP
+                    // mapping before expiry. Refresh on this existing stream.
+                    && (pool.peers().len() < 2 || outcome == "already-selected")
                 {
                     // A referral is only a hint. Verify this exact UCA and key at
                     // the local finalized head before admitting it as a source.
@@ -1262,10 +1272,33 @@ mod tests {
                 Ok(())
             })
         }));
+        let (owner, original) = referrals[0].clone();
         for (id, record) in referrals {
             assert_eq!(pool.accept_referral(id, record, until).await?, "eligible");
         }
         assert_eq!(pool.peers().len(), 2);
+        let rotated = sign_relay_record_v1(
+            &TransportIdentity::from_bytes(&[1; 32]),
+            uca_node_locator_id_v2(pins, owner)?,
+            vec![crate::discovery_control::native_observation_endpoint(
+                "8.8.8.8:52001".parse()?,
+            )?],
+            now,
+            until,
+            2,
+        )?;
+        assert_eq!(
+            pool.accept_referral(owner, rotated, until).await?,
+            "eligible"
+        );
+        assert_eq!(
+            pool.accept_referral(owner, original, until).await?,
+            "unchanged"
+        );
+        let peers = pool.peers();
+        assert_eq!(peers.len(), 2);
+        assert!(peers.iter().any(|p| p.address.port() == 52001));
+        assert!(!peers.iter().any(|p| p.address.port() == 51001));
         Ok(())
     }
 
@@ -1370,6 +1403,7 @@ mod tests {
             deadline,
             crate::service_concurrency::ServiceConcurrencyV1::from_host(),
         )?));
+        let directory = store.clone();
         let (server_tx, server_rx) = oneshot::channel();
         let (device_tx, device_rx) = oneshot::channel();
         let discovery = with_iroh_scope_v1(
@@ -1432,7 +1466,7 @@ mod tests {
                         .send(scope.address()?)
                         .map_err(|_| anyhow::anyhow!("directory ended"))?;
                     let seed = NativeLocatorSeedV1 {
-                        observer_probe: None,
+                        observer_probe: Some(("101230".into(), "127.0.0.1:1".parse()?)),
                         transport_key: server_key,
                         contact: server_rx.await?,
                     };
@@ -1447,6 +1481,20 @@ mod tests {
                         relays: vec!["https://relay.example.com/".to_owned()],
                     };
                     let mut last = None;
+                    let mut pool = ListenerObservers::new("0.0.0.0:0".parse()?);
+                    let observer = ProofPositionV2 {
+                        transaction_index: 3,
+                        ..position
+                    };
+                    let approved = seed.transport_key.clone();
+                    pool.authority = Some(Arc::new(move |id, key| {
+                        let ok = id == observer && key == approved;
+                        Box::pin(async move {
+                            ensure!(ok);
+                            Ok(())
+                        })
+                    }));
+                    let service = TransportIdentity::from_bytes(&[146; 32]);
                     for sequence in [1, 2] {
                         let endpoint_key = ed25519_dalek::SigningKey::from_bytes(&[sequence; 32])
                             .verifying_key()
@@ -1463,6 +1511,65 @@ mod tests {
                         }
                         .endpoint()?;
                         let now = now_ms()?;
+                        // Only two existing publication streams. First has a rejected
+                        // hint, second starts full and must learn the new port.
+                        let revision = u64::from(sequence);
+                        let carrier = sign_relay_record_v1(
+                            &service,
+                            native_locator_id_v1(pins),
+                            vec![IrohServiceEndpointV1 {
+                                instance,
+                                address: seed.contact.clone(),
+                            }
+                            .endpoint()?],
+                            now,
+                            now + 10_000,
+                            revision,
+                        )?;
+                        let endpoint = |port| {
+                            crate::discovery_control::native_observation_endpoint(
+                                format!("8.8.8.8:{port}").parse()?,
+                            )
+                        };
+                        let port = 51000u16 + u16::from(sequence);
+                        let lease = sign_relay_record_v1(
+                            &service,
+                            uca_node_locator_id_v2(pins, observer)?,
+                            vec![endpoint(port)?],
+                            now,
+                            now + 10_000,
+                            revision,
+                        )?;
+                        {
+                            let mut db = directory.lock().unwrap();
+                            db.put_node_locator_v1(
+                                node_owner_id_v1(service.public_key())?,
+                                revision,
+                                Duration::from_secs(10),
+                                encode_node_locator_v1(&carrier, pins)?,
+                                Instant::now(),
+                            )?;
+                            db.share_own_udp_locator(
+                                &service,
+                                pins,
+                                observer,
+                                &encode_uca_node_locator_v2(&lease, pins, observer)?,
+                            )?;
+                        }
+                        if sequence == 2 {
+                            let other = sign_relay_record_v1(
+                                &TransportIdentity::from_bytes(&[148; 32]),
+                                native_locator_id_v1(pins),
+                                vec![crate::discovery_control::native_observation_endpoint(
+                                    "1.1.1.1:51003".parse()?,
+                                )?],
+                                now,
+                                now + 10_000,
+                                1,
+                            )?;
+                            pool.accept(other, now + 10_000)?;
+                            assert_eq!(pool.peers().len(), 2);
+                        }
                         let record = sign_relay_record_v1(
                             &device,
                             uca_node_locator_id_v2(pins, position)?,
@@ -1478,10 +1585,11 @@ mod tests {
                                 &seed,
                                 None,
                                 Some(&record),
-                                None,
+                                Some(&pool),
                                 Some(position),
                             )
                             .await?;
+                        assert!(pool.peers().iter().any(|p| p.address.port() == port));
                         last = Some(record);
                     }
                     let found = discovery
