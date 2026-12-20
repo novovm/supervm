@@ -267,4 +267,28 @@ impl InstalledUcaAuthority {
         approval.check_signature(&self.facade, raw)?;
         self.verify_first_reward_envelope(reviewed_request, raw)
     }
+
+    /// Isolated verification only. The producer cannot choose the parent,
+    /// trust a caller-supplied authorization digest or install a ring member.
+    pub fn verify_first_reward_recipient(
+        &self,
+        reviewed_request: &[u8],
+        raw: &[u8],
+        approval: &novovm_exec::nov_payment_proof::DestinationApproval,
+        evidence: &[u8],
+    ) -> Result<()> {
+        let head = self.current_economic_state()?.0.point;
+        self.verify_first_reward_envelope(reviewed_request, raw)?;
+        novovm_exec::nov_payment_proof::NovRewardSession::verify_first_recipient(
+            &self.facade,
+            raw,
+            approval,
+            evidence,
+        )?;
+        ensure!(
+            self.current_economic_state()?.0.point == head,
+            "certified parent changed during recipient verification"
+        );
+        Ok(())
+    }
 }

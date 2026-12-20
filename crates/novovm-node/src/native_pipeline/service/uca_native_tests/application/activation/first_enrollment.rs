@@ -631,6 +631,15 @@ fn run_paid_enrollment(
         }
     });
     #[cfg(all(windows, feature = "genesis-pair-qualification"))]
+    if std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_RECIPIENT").is_some() {
+        ensure!(
+            prior_count == 0
+                && wallet_dir.is_some()
+                && std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_DESTINATION").is_some(),
+            "recipient proof requires new H2 wallet and approved destination"
+        );
+    }
+    #[cfg(all(windows, feature = "genesis-pair-qualification"))]
     if let Some(dir) = &wallet_dir {
         ensure!(flow == FixtureFlow::RewardFinality, "isolated H2 only");
         windows_wallet::save(

@@ -769,5 +769,32 @@ pub(super) fn check_first_destination(
     ensure!(check(&approval).is_err(), "accepted changed signature");
     approval.signature[0] ^= 1;
     check(&approval)?;
+    if std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_RECIPIENT").is_some() {
+        let start = std::time::Instant::now();
+        let mut evidence = novovm_exec::nov_payment_proof::NovRewardSession::prove_first_recipient(
+            owner, &raw, &approval,
+        )?;
+        let prove_us = start.elapsed().as_micros();
+        let start = std::time::Instant::now();
+        verifier.verify_first_reward_recipient(reviewed, &raw, &approval, &evidence)?;
+        let verify_us = start.elapsed().as_micros();
+        // Substitute a different commitment without changing the authorization.
+        evidence[256] ^= 1;
+        ensure!(
+            verifier
+                .verify_first_reward_recipient(reviewed, &raw, &approval, &evidence)
+                .is_err(),
+            "accepted substituted Classic commitment"
+        );
+        evidence[256] ^= 1;
+        *evidence.last_mut().context("missing recipient proof")? ^= 1;
+        ensure!(
+            verifier
+                .verify_first_reward_recipient(reviewed, &raw, &approval, &evidence)
+                .is_err(),
+            "accepted altered Classic recipient proof"
+        );
+        println!("H2 Classic recipient verified; commitment and proof substitutions rejected; prove_selfcheck_us={prove_us} independent_with_envelope_us={verify_us} evidence_bytes={}", evidence.len());
+    }
     Ok(raw)
 }

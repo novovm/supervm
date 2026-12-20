@@ -70,7 +70,14 @@ impl NovRewardSession {
             .runtime
             .handle
             .compute_result_take_v1(ID, self.sequence, size)?;
-        ensure!(result.len() == size, "invalid reward result length");
+        if tag == b"AODP0001" {
+            ensure!(
+                result.len() > 329 && result.len() <= size,
+                "missing Classic recipient proof"
+            );
+        } else {
+            ensure!(result.len() == size, "invalid reward result length");
+        }
         if proof_len.is_none() {
             ensure!(
                 result.as_slice() == &Sha256::digest(&*payload)[..],
@@ -78,6 +85,70 @@ impl NovRewardSession {
             );
         }
         Ok(result)
+    }
+
+    /// Compute only. A proof binds the exact checked signature, not an
+    /// account identifier. Caller verifies UCA and the full certified H1.
+    fn recipient_operation(
+        owner: &AoemExecFacade,
+        raw: &[u8],
+        approval: &super::DestinationApproval,
+        evidence: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        use novovm_protocol::native_economics::reward::packet;
+        ensure!(
+            owner.capabilities_json()?["compute_zk_first_reward_recipient_v1"] == true,
+            "isolated Classic recipient unavailable"
+        );
+        approval.check_signature(owner, raw)?;
+        let packet = packet::decode(raw)?;
+        let mut session = Self::new(owner)?;
+        let epoch = packet.claims[1].authorization_epoch.to_le_bytes();
+        let authorization = Sha256::digest(&approval.signature);
+        let bound = super::MAX_ARCHIVE_PROOF_BYTES;
+        if let Some(bytes) = evidence {
+            ensure!(
+                (330..=bound).contains(&bytes.len()),
+                "invalid recipient evidence size"
+            );
+        }
+        let fields: [&[u8]; 6] = [
+            packet.frame.get(..647).context("missing H2 frame")?,
+            &epoch,
+            &authorization,
+            &approval.destination.public_spend_key,
+            &approval.destination.public_view_key,
+            evidence.unwrap_or_default(),
+        ];
+        if evidence.is_some() {
+            session.call(b"AODV0001", &fields, None)
+        } else {
+            let result = session.call(b"AODP0001", &fields, Some(bound))?;
+            ensure!(
+                result[64..96] == approval.destination.public_view_key
+                    && result[128..160] == approval.destination.public_spend_key,
+                "returned recipient differs from consent"
+            );
+            Ok(result)
+        }
+    }
+
+    pub fn prove_first_recipient(
+        owner: &AoemExecFacade,
+        raw: &[u8],
+        approval: &super::DestinationApproval,
+    ) -> Result<Vec<u8>> {
+        Self::recipient_operation(owner, raw, approval, None)
+    }
+
+    pub fn verify_first_recipient(
+        owner: &AoemExecFacade,
+        raw: &[u8],
+        approval: &super::DestinationApproval,
+        evidence: &[u8],
+    ) -> Result<()> {
+        Self::recipient_operation(owner, raw, approval, Some(evidence))?;
+        Ok(())
     }
 
     pub fn prove_pair(
