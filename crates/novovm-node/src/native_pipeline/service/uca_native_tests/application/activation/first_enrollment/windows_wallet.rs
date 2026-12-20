@@ -100,6 +100,8 @@ impl Check {
             "wallet child verification failed: {}",
             child.status
         );
+        #[cfg(feature = "isolated-classic-reward")]
+        println!("NOVOVM_H2_EXPECTED={:x}", Sha256::digest(&bytes));
         println!("Separate Windows process reopened all three purpose keys and recovered 49000000000 atoms from authenticated H2");
         Ok(())
     }
