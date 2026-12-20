@@ -86,6 +86,40 @@ throw 'Finished route observation'
     if ((Read-TestRoute).endpoint -ne '[2600::3]:12345') { throw 'IPv6 preference lost' }
     'Discovery-gated IPv4 fallback and IPv6 preference passed'
     'Missing adapter, link-local retry and recovery to absolute listener policy passed'
+
+    # Keep a real disposable process alive while suppressing task-file events.
+    $switch = @{child=$null; waits=0}
+    $ipv4Only = $true
+    [IO.File]::WriteAllText($taskFile,'{"status":"running"}')
+    [IO.File]::WriteAllText($probe, @'
+if ($switch.child) { throw 'Replacement requested' }
+exit 0
+'@)
+    function Start-Process {
+        if ($switch.child) { throw 'Duplicate launch' }
+        $switch.child = Microsoft.PowerShell.Management\Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 15' -WindowStyle Hidden -PassThru
+        $switch.child
+    }
+    function Wait-Event {
+        param([int]$Timeout)
+        if ($switch.child.HasExited) { throw 'Listener interrupted while running' }
+        $switch.waits++
+        if ($switch.waits -eq 1) {
+            $script:ipv4Only = $false
+            return New-Event -SourceIdentifier asas.ip
+        }
+        if ($switch.waits -ne 2 -or $Timeout -ne 2) { throw 'Pending route lost its timed retry' }
+        [IO.File]::WriteAllText($taskFile,'{"status":"completed"}')
+    }
+    try {
+        & "$PSScriptRoot/Start-AsasNativeRoute.ps1" -Executable $probe -Root $root -AdapterId $adapter -Port 12345
+        throw 'Missing replacement'
+    } catch {
+        if ($_.Exception.Message -ne 'Replacement requested') { throw }
+    }
+    $spec = Get-Content -LiteralPath (Join-Path $root 'native-listener.json') -Raw | ConvertFrom-Json
+    if ($switch.waits -ne 2 -or $spec.listen -ne '[2600::3]:12345') { throw 'Failed switch after missed event' }
+    'Active task survived address change and timed retry recovered after completion'
 } finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }
