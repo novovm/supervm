@@ -46,12 +46,7 @@ fn wall_ms() -> Result<u64> {
         .try_into()?)
 }
 
-// Identical development economics to the existing UCA publication fixture.
-// Not an approved production distribution or new fee rule.
-fn proportional_fixture_policy() -> DirectNovFeePolicy {
-    use crate::native_pipeline::business::direct_nov_fee::{
-        FeeRoundingV2, ProportionalFeeV3, SplitRemainderV2,
-    };
+fn proportional_base() -> DirectNovFeePolicy {
     let mut p = policy();
     p.policy_version = 3;
     p.reserve_share_bps = 0;
@@ -60,6 +55,15 @@ fn proportional_fixture_policy() -> DirectNovFeePolicy {
     p.min_risk_buffer_nov = 0;
     p.redeem_paused = true;
     p.clearing_enabled = false;
+    p
+}
+
+// Small-unit and nonstandard split for the legacy arithmetic counterexample only.
+fn proportional_fixture_policy() -> DirectNovFeePolicy {
+    use crate::native_pipeline::business::direct_nov_fee::{
+        FeeRoundingV2, ProportionalFeeV3, SplitRemainderV2,
+    };
+    let mut p = proportional_base();
     p.amount_fee_v3 = Some(ProportionalFeeV3 {
         minimum_fee_units: 0,
         maximum_fee_units: u128::MAX,
@@ -70,6 +74,17 @@ fn proportional_fixture_policy() -> DirectNovFeePolicy {
         split_remainder: SplitRemainderV2::Service,
     });
     p
+}
+
+// The fee fragment is input to the complete isolated manifest only.
+// The original signed policy, never this file, is authoritative at replay.
+fn uca_v2_payment_policy() -> Result<DirectNovFeePolicy> {
+    let mut p = proportional_base();
+    p.amount_fee_v3 = Some(serde_json::from_str(include_str!(
+        "../business/direct_nov_fee/uca-v2-amount-fee.json"
+    ))?);
+    p.classic_wallet_policy()?;
+    Ok(p)
 }
 
 fn policy() -> DirectNovFeePolicy {
@@ -594,7 +609,7 @@ fn actual_private_reward_spend_review() -> Result<()> {
     run_native_uca_service_fixture_with_versioned(
         false,
         None,
-        Some(proportional_fixture_policy()),
+        Some(uca_v2_payment_policy()?),
         false,
         false,
         FixtureFlow::RewardSpendReview,
@@ -608,7 +623,7 @@ fn actual_proportional_private_reward_finality_reopen_and_replay() -> Result<()>
     run_native_uca_service_fixture_with_versioned(
         false,
         None,
-        Some(proportional_fixture_policy()),
+        Some(uca_v2_payment_policy()?),
         false,
         false,
         FixtureFlow::RewardFinality,
@@ -757,6 +772,15 @@ fn run_native_uca_service_fixture_with_versioned(
         ),
         "ring continuation requires isolated Windows custody"
     );
+    #[cfg(all(windows, feature = "isolated-classic-reward"))]
+    if flow == FixtureFlow::RewardFinality
+        && std::env::var("NOVOVM_TEST_CONSECUTIVE_REWARDS").as_deref() == Ok("retain-h2")
+    {
+        // Before creating a domain or generating a key, check the exact
+        // fee policy that will be signed into its manifest.
+        ensure!(amount_policy.as_ref()==Some(&uca_v2_payment_policy()?),
+        "retained Classic issuance requires actual_proportional_private_reward_finality_reopen_and_replay");
+    }
     // Protected custody requires real Unix ownership/0700. A checkout on WSL
     // DrvFs may not supply that metadata; use the original platform temp owner
     // rather than weakening custody checks or borrowing a service credential.
@@ -1912,12 +1936,26 @@ fn enrollment_fee_policy_matches_private_payment_rules() -> Result<()> {
         controller_depths: [6, 7],
     };
     assert!(profile.payment_rules(&policy()).is_err());
-    let selected = proportional_fixture_policy();
+    assert!(policy().classic_wallet_policy().is_err());
+    let selected = uca_v2_payment_policy()?;
+    assert_ne!(selected, proportional_fixture_policy());
+    let wallet = selected.classic_wallet_policy()?;
+    assert_eq!(
+        (
+            wallet.rate_bps,
+            wallet.minimum,
+            wallet.maximum,
+            wallet.service_share_bps
+        ),
+        (20, 2_000_000, 50_000_000_000, 9000)
+    );
     let rules = profile.payment_rules(&selected)?;
     let fee = rules.verifier_fee_policy();
     for (amount, expected) in [
-        (NOV_ATOMS_PER_NOV, 1_000_000),
-        (NOV_ATOMS_PER_NOV / 2, 500_000),
+        (NOV_ATOMS_PER_NOV, 2_000_000),
+        (NOV_ATOMS_PER_NOV / 2, 2_000_000),
+        (NOV_ATOMS_PER_NOV + 1, 2_000_001),
+        (30_000 * NOV_ATOMS_PER_NOV, 50_000_000_000),
     ] {
         assert_eq!(
             novovm_protocol::native_arithmetic::bounded_proportional_fee(

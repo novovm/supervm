@@ -1049,6 +1049,15 @@ pub(in super::super::super::super) fn resume_classic(
     let dir =
         PathBuf::from(std::env::var_os("NOVOVM_H2_DETACHED_STORES").context("original stores")?);
     files::check_path(&dir)?;
+    if !pending {
+        // Only the independently pinned original configuration is relevant.
+        // Selecting another test entry must not override its signed policy.
+        ensure!(
+            genesis.policy
+                == crate::native_pipeline::service::uca_native_tests::uca_v2_payment_policy()?,
+            "retained domain does not match UCA V2 payment policy"
+        );
+    }
     let restored = if pending {
         for file in [
             "reward.sealed",
