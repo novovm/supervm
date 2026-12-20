@@ -18,6 +18,26 @@ use std::net::{IpAddr, SocketAddr};
 
 // Diagnostics are a closed vocabulary. Do not print transport errors, remote
 // disconnect reasons, locator contents, transport keys or device identifiers.
+fn notify_mapping(
+    last: &std::sync::Mutex<Option<(SocketAddr, u64)>>,
+    next: Option<SocketAddr>,
+    expires: u64,
+    wake: &tokio::sync::Notify,
+) {
+    let (Ok(mut previous), Ok(now)) = (last.lock(), now_ms()) else {
+        return;
+    };
+    if expires <= now {
+        return;
+    }
+    let changed =
+        previous.as_ref().map(|p| p.0) != next || previous.is_some_and(|(_, until)| until <= now);
+    *previous = next.map(|a| (a, expires));
+    if changed {
+        wake.notify_one();
+    }
+}
+
 fn observer_cause(error: &anyhow::Error) -> &'static str {
     use crate::iroh_transport::{iroh_stream_failure_kind_v1, IrohStreamFailureKindV1::*};
     if error.is::<PublicReadReferralUnsupported>() {
@@ -512,6 +532,7 @@ impl NativeLocatorDiscoveryV1 {
         publication: Option<&PeerSignedRelayRecordV1>,
         observers: Option<&ListenerObservers>,
         address: Option<ProofPositionV2>,
+        on_ack: Option<&(dyn Fn() + Sync)>,
     ) -> Result<Option<PeerSignedRelayRecordV1>> {
         let seed_index = self
             .seeds
@@ -559,6 +580,9 @@ impl NativeLocatorDiscoveryV1 {
                         encode_node_locator_v1(record, self.pins())?,
                     )
                     .await?;
+            }
+            if let Some(ack) = on_ack {
+                ack();
             }
             crate::native_application::timing::record(
                 "locator",
@@ -792,6 +816,7 @@ impl NativeLocatorDiscoveryV1 {
                         None,
                         None,
                         None,
+                        None,
                     ),
                 )
             })
@@ -833,6 +858,7 @@ impl NativeLocatorDiscoveryV1 {
                         identity,
                         seed,
                         Some((target, recovering)),
+                        None,
                         None,
                         None,
                         None,
@@ -922,7 +948,7 @@ impl NativeLocatorDiscoveryV1 {
         stop: &std::sync::atomic::AtomicBool,
         native: tokio::sync::watch::Receiver<Option<(NativeMailboxEndpointV7, u64)>>,
     ) -> Result<()> {
-        self.maintain_application(scope, identity, stop, native, None, None)
+        self.maintain_application(scope, identity, stop, native, None, None, None)
             .await
     }
 
@@ -937,10 +963,11 @@ impl NativeLocatorDiscoveryV1 {
         address: ProofPositionV2,
     ) -> Result<()> {
         uca_locator_slot(address)?;
-        self.maintain_application(scope, identity, stop, native, Some(address), None)
+        self.maintain_application(scope, identity, stop, native, Some(address), None, None)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn maintain_application(
         &self,
         scope: &IrohScopeV1,
@@ -949,7 +976,9 @@ impl NativeLocatorDiscoveryV1 {
         mut native: tokio::sync::watch::Receiver<Option<(NativeMailboxEndpointV7, u64)>>,
         address: Option<ProofPositionV2>,
         observers: Option<ListenerObservers>,
+        wake: Option<Arc<tokio::sync::Notify>>,
     ) -> Result<()> {
+        let last = std::sync::Mutex::new(None);
         if let Some(address) = address {
             uca_locator_slot(address)?;
         }
@@ -993,6 +1022,13 @@ impl NativeLocatorDiscoveryV1 {
                 let record =
                     sign_relay_record_v1(identity, record_id, routes, now, expires, sequence)?;
                 use futures_util::{stream::FuturesUnordered, StreamExt};
+                let published = NativeMailboxEndpointV7::from_record(&record)?.map(|v| v.address);
+                let ack = || {
+                    if let Some(wake) = &wake {
+                        notify_mapping(&last, published, expires, wake);
+                    }
+                };
+                let ack = &ack;
                 let mut writes = self
                     .seeds
                     .iter()
@@ -1011,6 +1047,7 @@ impl NativeLocatorDiscoveryV1 {
                                     Some(record),
                                     observers.as_ref(),
                                     address,
+                                    Some(ack),
                                 ),
                             )
                             .await
@@ -1115,6 +1152,33 @@ async fn finish_verified_locator_lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn listener_observers_notify_only_acknowledged_mapping_edges() -> Result<()> {
+        let last = std::sync::Mutex::new(None);
+        let wake = tokio::sync::Notify::new();
+        let first = Some("8.8.8.8:5001".parse()?);
+        let second = Some("8.8.8.8:5002".parse()?);
+        let until = now_ms()? + 30_000;
+        for (addr, expiry, expected) in [
+            (None, until, false),
+            (first, until, true),
+            (first, until, false),
+            (first, until + 1, false),
+            (second, 1, false),
+            (second, until, true),
+            (None, until, true),
+            (None, until, false),
+            (second, until, true),
+        ] {
+            notify_mapping(&last, addr, expiry, &wake);
+            assert_eq!(
+                futures_util::FutureExt::now_or_never(wake.notified()).is_some(),
+                expected
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn listener_observers_redact_untyped_errors_and_keep_typed_rejection() {
@@ -1587,6 +1651,7 @@ mod tests {
                                 Some(&record),
                                 Some(&pool),
                                 Some(position),
+                                None,
                             )
                             .await?;
                         assert!(pool.peers().iter().any(|p| p.address.port() == port));

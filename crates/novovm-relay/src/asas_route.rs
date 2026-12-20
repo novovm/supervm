@@ -20,6 +20,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 pub(crate) mod auth;
 
+pub(crate) const LOCATOR_CHANGE: u8 = 0x40;
 pub const STREAM: u64 = u64::from_be_bytes(*b"NVASAS01");
 pub fn domain() -> [u8; 32] {
     Sha256::digest(b"novonet.application.asas.v1\0").into()
@@ -55,11 +56,15 @@ struct Work {
     reply: oneshot::Sender<Result<Vec<u8>>>,
 }
 struct Handler {
+    wake: Arc<tokio::sync::Notify>,
     peers: BTreeMap<String, String>,
     queue: mpsc::Sender<Work>,
     available: Arc<AtomicBool>,
 }
 impl NativeApplicationHandlerV1 for Handler {
+    fn locator_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.wake.clone())
+    }
     fn closed(&self) {
         self.available.store(false, Ordering::Release);
     }
@@ -128,6 +133,7 @@ pub type ObservationAuthority = (
 type LoginObservation = Box<dyn FnMut(&str, std::net::SocketAddr) + Send>;
 
 pub struct RouteDriverV1 {
+    wake: Arc<tokio::sync::Notify>,
     observe_login: Option<LoginObservation>,
     worker: Worker,
     queue: mpsc::Receiver<Work>,
@@ -142,7 +148,9 @@ impl RouteDriverV1 {
     ) -> (Self, NativeApplicationRouteV1) {
         let (queue, receive) = mpsc::channel(MAX_JOBS);
         let available = Arc::new(AtomicBool::new(true));
+        let wake = Arc::new(tokio::sync::Notify::new());
         let handler = Arc::new(Handler {
+            wake: wake.clone(),
             peers,
             queue,
             available: available.clone(),
@@ -150,6 +158,7 @@ impl RouteDriverV1 {
         (
             Self {
                 worker,
+                wake,
                 queue: receive,
                 available,
                 login: None,
@@ -208,15 +217,21 @@ impl RouteDriverV1 {
     }
     async fn run_inner(&mut self) -> Result<()> {
         let mut subscriptions =
-            BTreeMap::<[u8; 16], (String, AuthenticatedApplicationPeerV1)>::new();
+            BTreeMap::<[u8; 16], (String, AuthenticatedApplicationPeerV1, bool)>::new();
         loop {
-            subscriptions.retain(|_, (_, peer)| peer.is_current());
+            subscriptions.retain(|_, (_, peer, _)| peer.is_current());
             let work = tokio::select! {
+                _ = self.wake.notified() => {
+                    for (_, peer, opted_in) in subscriptions.values() {
+                        if *opted_in && peer.is_current() { peer.notify_change(LOCATOR_CHANGE); }
+                    }
+                    continue;
+                },
                 changes = self.worker.next_changes() => {
                     let changes = changes?;
-                    for (principal,peer) in subscriptions.values() {
+                    for (principal,peer,_) in subscriptions.values() {
                         if let Some(bits)=changes.get(&(principal.clone(),peer.id().to_owned())) {
-                            if peer.is_current() { peer.notify_change(*bits); }
+                            if peer.is_current() { peer.notify_change(*bits & !LOCATOR_CHANGE); }
                         }
                     }
                     continue;
@@ -231,6 +246,11 @@ impl RouteDriverV1 {
             }
             let operation = work.request.operation;
             let mut input = work.request.input;
+            let locator = operation == "capabilities"
+                && input
+                    .as_object_mut()
+                    .and_then(|v| v.remove("nativeLocatorChange"))
+                    == Some(1.into());
             let pulse = operation == "capabilities"
                 && input
                     .as_object_mut()
@@ -283,7 +303,11 @@ impl RouteDriverV1 {
                     if subscribe && value["workerChanges"] == 1 {
                         subscriptions.insert(
                             work.peer.session_id(),
-                            (work.principal.clone(), work.peer.clone()),
+                            (
+                                work.principal.clone(),
+                                work.peer.clone(),
+                                locator && self.login.is_some(),
+                            ),
                         );
                         value["changeStream"] = 1.into();
                         if pulse {

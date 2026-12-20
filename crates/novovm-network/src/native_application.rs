@@ -92,6 +92,10 @@ impl AuthenticatedApplicationPeerV1 {
 pub type ApplicationFutureV1 = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>;
 pub trait NativeApplicationHandlerV1: Send + Sync {
     fn request(&self, peer: AuthenticatedApplicationPeerV1, input: Vec<u8>) -> ApplicationFutureV1;
+    /// Coalesced hint after directory acknowledgement. Never supplies a trusted address.
+    fn locator_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
     fn closed(&self) {}
 }
 #[derive(Clone)]
@@ -253,6 +257,9 @@ impl NativeApplicationDispatcherV1 {
         let mut dispatcher = Self::new(route);
         dispatcher.closes_route = false;
         dispatcher
+    }
+    pub(crate) fn locator_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.route.handler.locator_wake()
     }
     pub(crate) fn share_route(&mut self) -> NativeApplicationRouteV1 {
         self.closes_route = false;

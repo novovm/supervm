@@ -393,6 +393,16 @@ fn recovery_update(
     )))
 }
 
+async fn locator_woke(
+    wake: &mut tokio::sync::watch::Receiver<()>,
+    delay: std::pin::Pin<&mut tokio::time::Sleep>,
+) -> bool {
+    tokio::select! {
+        result = wake.changed() => result.is_ok(),
+        _ = delay => false,
+    }
+}
+
 fn promotion_fresh(
     current_route: bool,
     timeout: Option<Duration>,
@@ -1274,6 +1284,13 @@ impl<'a> ClientOwnerV1<'a> {
             "unknown B operation"
         );
         let mut input = input;
+        if operation == "capabilities"
+            && matches!(self.readiness, Readiness::Carrier(_))
+            && input["subscribeChanges"] == 1
+            && self.login.is_some()
+        {
+            input["nativeLocatorChange"] = 1.into();
+        }
         let subscribe = operation == "capabilities"
             && matches!(self.readiness, Readiness::Udp(_))
             && input["subscribeChanges"] == 1;
@@ -1348,7 +1365,8 @@ impl<'a> ClientOwnerV1<'a> {
         // Only a previously authenticated hint or a still-current signed locator.
         // No caller-supplied address and no business operation on the candidate.
         let expected = self.login.clone();
-        let probe = async |recovery| {
+        let (signal_tx, wake) = tokio::sync::watch::channel(());
+        let probe = async |recovery, mut wake: tokio::sync::watch::Receiver<()>| {
             if let Some(mut route) = recovery {
                 let NativeRecovery {
                     config: cfg,
@@ -1395,14 +1413,19 @@ impl<'a> ClientOwnerV1<'a> {
                                             route.refresh(&record)?;
                                         }
                                         if route.address == previous || route.address.is_none() {
-                                            delay.await;
+                                            // The read may predate the acknowledged change.
+                                            // Consume a queued hint only once that read has completed.
+                                            if locator_woke(&mut wake, delay.as_mut()).await {
+                                                refresh_at = Instant::now();
+                                            }
                                         } else {
                                             wait = pulse / 4;
                                         }
                                     }
                                 }
-                            } else {
-                                delay.await;
+                            } else if locator_woke(&mut wake, delay.as_mut()).await {
+                                // Only refresh the signed record. Never dial a hint or replay an operation.
+                                refresh_at = Instant::now();
                             }
                         }
                         immediate = false;
@@ -1494,7 +1517,13 @@ impl<'a> ClientOwnerV1<'a> {
                                 if !route.current()? {
                                     continue;
                                 }
-                                return Ok((direct, health["workerNodeId"].clone(), addr, route));
+                                return Ok((
+                                    direct,
+                                    health["workerNodeId"].clone(),
+                                    addr,
+                                    route,
+                                    wake,
+                                ));
                             }
                         }
                     }
@@ -1502,7 +1531,7 @@ impl<'a> ClientOwnerV1<'a> {
             }
             std::future::pending().await
         };
-        let promote = probe(recovery);
+        let promote = probe(recovery, wake);
         tokio::pin!(promote);
         let mut subscribed_worker: Option<Value> = None;
         let mut probing = recovery.is_some();
@@ -1519,7 +1548,7 @@ impl<'a> ClientOwnerV1<'a> {
                     if let Some(result) = ready.take() { result } else { (&mut promote).await }
                 }, if probing && subscribed_worker.is_some() && matches!(self.readiness, Readiness::Carrier(_)) => {
                     probing = false;
-                    let Ok((direct, worker, addr, route)) = upgraded else {
+                    let Ok((direct, worker, addr, route, wake)) = upgraded else {
                         eprintln!("ASAS native promotion failed; candidate discarded");
                         continue;
                     };
@@ -1529,7 +1558,8 @@ impl<'a> ClientOwnerV1<'a> {
                         eprintln!("ASAS native promotion discarded stale candidate");
                         // A carrier request may have outlived the candidate. Keep
                         // the latest signed sequence and expiry across the retry.
-                        promote.set(probe(Some(route)));
+                        // Move the same receiver back, preserving unseen changes without replay.
+                        promote.set(probe(Some(route), wake));
                         probing = true;
                         continue;
                     }
@@ -1558,6 +1588,15 @@ impl<'a> ClientOwnerV1<'a> {
                 "unexpected ASAS reply"
             );
             let mut changes = self.application.take_changes();
+            if changes & crate::asas_route::LOCATOR_CHANGE != 0 {
+                changes &= !crate::asas_route::LOCATOR_CHANGE;
+                if probing
+                    && subscribed_worker.is_some()
+                    && matches!(self.readiness, Readiness::Carrier(_))
+                {
+                    signal_tx.send_replace(());
+                }
+            }
             if let Some(timeout) = self.pulse_timeout {
                 use novovm_network::native_application::IDLE_PULSE;
                 changes &= !IDLE_PULSE;
@@ -1636,6 +1675,75 @@ impl<'a> ClientOwnerV1<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn locator_wake_coalesces_and_preserves_legacy_timer() {
+        let (signal_tx, mut wake) = tokio::sync::watch::channel(());
+        let delay = tokio::time::sleep(Duration::from_secs(30));
+        tokio::pin!(delay);
+        let signal = async {
+            tokio::task::yield_now().await;
+            signal_tx.send_replace(());
+            signal_tx.send_replace(());
+        };
+        let (early, _) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(locator_woke(&mut wake, delay.as_mut()), signal)
+        })
+        .await
+        .unwrap();
+        assert!(early);
+        let legacy = tokio::time::sleep(Duration::from_millis(10));
+        tokio::pin!(legacy);
+        assert!(!locator_woke(&mut wake, legacy.as_mut()).await);
+    }
+
+    #[tokio::test]
+    async fn locator_wake_survives_a_stale_in_flight_lookup() {
+        for hint_first in [false, true] {
+            let (signal_tx, mut wake) = tokio::sync::watch::channel(());
+            let (reply, old_lookup) = tokio::sync::oneshot::channel::<()>();
+            let delay = tokio::time::sleep(Duration::from_secs(30));
+            tokio::pin!(delay);
+            let reader = async {
+                old_lookup.await.unwrap();
+                locator_woke(&mut wake, delay.as_mut()).await
+            };
+            let publisher = async {
+                if hint_first {
+                    signal_tx.send_replace(());
+                }
+                reply.send(()).unwrap();
+                tokio::task::yield_now().await;
+                if !hint_first {
+                    signal_tx.send_replace(());
+                }
+            };
+            let (early, _) = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::join!(reader, publisher)
+            })
+            .await
+            .unwrap();
+            assert!(early);
+        }
+    }
+
+    #[tokio::test]
+    async fn locator_wake_moves_unseen_change_across_stale_candidate_retry() {
+        let (tx, rx) = tokio::sync::watch::channel(());
+        let candidate = async move { rx }.await;
+        tx.send_replace(());
+        tx.send_replace(());
+        let mut retry = candidate;
+        let delay = tokio::time::sleep(Duration::from_secs(30));
+        tokio::pin!(delay);
+        assert!(tokio::time::timeout(
+            Duration::from_secs(1),
+            locator_woke(&mut retry, delay.as_mut())
+        )
+        .await
+        .unwrap());
+        assert!(!retry.has_changed().unwrap());
+    }
+
     #[test]
     fn promotion_requires_live_route_and_fresh_authenticated_pulse() {
         let pulse = novovm_network::native_application::PULSE_INTERVAL;

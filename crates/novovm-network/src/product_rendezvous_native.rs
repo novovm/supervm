@@ -807,6 +807,9 @@ impl NativeMailboxListenerV7 {
         Ok(listener)
     }
 
+    pub(super) fn locator_wake(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        self.application.as_ref()?.locator_wake()
+    }
     pub(super) fn application_route(&mut self) -> Option<NativeApplicationRouteV1> {
         self.application
             .as_mut()

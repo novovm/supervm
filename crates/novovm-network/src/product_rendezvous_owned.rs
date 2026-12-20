@@ -614,6 +614,10 @@ impl Node {
             .native
             .as_ref()
             .and_then(|listener| listener.observers.clone());
+        let wake = self
+            .native
+            .as_ref()
+            .and_then(NativeMailboxListenerV7::locator_wake);
         let publisher_key = self.key.clone();
         let publisher_stop = self.stop.clone();
         let (route, mut published_route) = tokio::sync::watch::channel(None);
@@ -647,6 +651,7 @@ impl Node {
                                     published_route,
                                     position,
                                     observers,
+                                    wake,
                                 )
                                 .await
                         })
