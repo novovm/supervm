@@ -233,6 +233,7 @@ pub fn prepare_private_note(
 /// Protected local issuance or payment qualification only. Recompute the envelope from the actual opening and
 /// authenticated public inputs before discarding the ephemeral seed. This is
 /// a local sender consistency check, never evidence for public admission.
+#[cfg(feature = "payment-delivery-qualification")]
 pub fn prepare_reward_note(
     verifier: &MldsaRuntime,
     expected: &ExpectedNovRecipientAuthority<'_>,
@@ -240,14 +241,45 @@ pub fn prepare_reward_note(
     amount: u128,
     prove: impl FnOnce(&[u128; 13], &[u8; 241]) -> Result<()>,
 ) -> Result<PreparedPrivateNote> {
-    let viewing_key = verify_receiving_viewing_key(verifier, expected, recipient)?;
+    verify_receiving_viewing_key(verifier, expected, recipient)?;
+    prepare_verified_note(recipient.claim, amount, prove)
+}
+
+// Authenticate both grants before spending any work on the first proof.
+// Only immutable claims from this call reach the private sealing helper.
+pub(crate) fn prepare_reward_pair(
+    verifier: &MldsaRuntime,
+    recipients: [(&ExpectedNovRecipientAuthority<'_>, &SignedNovViewingKey<'_>); 2],
+    local_view: Option<&NovNoteViewingKeyV1>,
+    amounts: [u128; 2],
+    mut prove: impl FnMut(&[u128; 13], &[u8; 241]) -> Result<()>,
+) -> Result<[PreparedPrivateNote; 2]> {
+    let [(user, applicant), (treasury, vault)] = recipients;
+    if let Some(view) = local_view {
+        check_local_view(verifier, user, applicant, view)?;
+    } else {
+        verify_receiving_viewing_key(verifier, user, applicant)?;
+    }
+    verify_receiving_viewing_key(verifier, treasury, vault)?;
+    Ok([
+        prepare_verified_note(applicant.claim, amounts[0], &mut prove)?,
+        prepare_verified_note(vault.claim, amounts[1], &mut prove)?,
+    ])
+}
+
+fn prepare_verified_note(
+    claim: &NovViewingKeyClaimV2,
+    amount: u128,
+    prove: impl FnOnce(&[u128; 13], &[u8; 241]) -> Result<()>,
+) -> Result<PreparedPrivateNote> {
+    let viewing_key = claim.viewing_public_key;
     let mut seed = Zeroizing::new([0u8; 32]);
     OsRng.try_fill_bytes(seed.as_mut())?;
-    let note = prepare_for_claim(recipient.claim, amount, |plaintext, aad| {
+    let note = prepare_for_claim(claim, amount, |plaintext, aad| {
         seal_note(viewing_key, plaintext, aad, &mut StdRng::from_seed(*seed))
     })?;
-    check_sender_seal(&note, recipient.claim, amount, &seed)?;
-    with_sender_witness(&note, recipient.claim, &seed, prove)?;
+    check_sender_seal(&note, claim, amount, &seed)?;
+    with_sender_witness(&note, claim, &seed, prove)?;
     Ok(note)
 }
 

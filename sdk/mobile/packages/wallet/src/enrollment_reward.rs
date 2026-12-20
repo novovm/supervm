@@ -2,7 +2,7 @@
 //! The node must separately authenticate the ordered prefix, registration and
 //! current authorities. This helper cannot approve admission or issuance.
 use crate::{
-    private_recovery::prepare_reward_note, ExpectedNovRecipientAuthority, PreparedPrivateNote,
+    private_recovery::prepare_reward_pair, ExpectedNovRecipientAuthority, PreparedPrivateNote,
     SignedNovViewingKey,
 };
 use anyhow::{ensure, Result};
@@ -314,7 +314,7 @@ impl PreparedEnrollmentReward {
         request: &[u8],
         recipients: [(&ExpectedNovRecipientAuthority<'_>, &SignedNovViewingKey<'_>); 2],
     ) -> Result<Self> {
-        Self::prepare_inner(verifier, context, request, recipients, |_, _| Ok(()))
+        Self::prepare_inner(verifier, context, request, recipients, None, |_, _| Ok(()))
     }
 
     /// Local proof generation only. The callback must verify each proof
@@ -333,6 +333,7 @@ impl PreparedEnrollmentReward {
             context,
             request,
             recipients,
+            None,
             |instance, witness| {
                 let proof = prove_and_verify(instance, witness)?;
                 ensure!(proof.len() == 49120, "invalid recovery proof width");
@@ -353,14 +354,17 @@ impl PreparedEnrollmentReward {
         context: &RewardContext,
         request: &[u8],
         recipients: [(&ExpectedNovRecipientAuthority<'_>, &SignedNovViewingKey<'_>); 2],
-        mut prove: impl FnMut(&[u128; 13], &[u8; 241]) -> Result<()>,
+        local_view: Option<&crate::NovNoteViewingKeyV1>,
+        prove: impl FnMut(&[u128; 13], &[u8; 241]) -> Result<()>,
     ) -> Result<Self> {
         let cost = enrollment_amounts(context.prior_count, EnrollmentFeeSource::Reward)?;
-        let [(user, applicant), (treasury, vault)] = recipients;
-        let notes = [
-            prepare_reward_note(verifier, user, applicant, cost.recipient_atoms, &mut prove)?,
-            prepare_reward_note(verifier, treasury, vault, cost.treasury_atoms, &mut prove)?,
-        ];
+        let notes = prepare_reward_pair(
+            verifier,
+            recipients,
+            local_view,
+            [cost.recipient_atoms, cost.treasury_atoms],
+            prove,
+        )?;
         let deliveries = std::array::from_fn(|i| Delivery {
             claim: recipients[i].1.claim,
             output: &notes[i].output,
@@ -374,7 +378,7 @@ impl PreparedEnrollmentReward {
         Ok(Self {
             notes,
             viewing_public_keys: recipients.map(|(_, cert)| cert.claim.viewing_public_key),
-            treasury_epoch: treasury.authorization_epoch,
+            treasury_epoch: recipients[1].0.authorization_epoch,
             statement,
         })
     }
@@ -443,13 +447,6 @@ impl EnrollmentRewardRequest<'_> {
             "reward does not match approved accounts"
         );
         let verifier = owner.mldsa_runtime_v1(AoemMldsaParameterSet::MlDsa65)?;
-        crate::private_recovery::check_local_view(
-            &verifier,
-            self.authorities[0],
-            &self.recipients[0],
-            view,
-        )?;
-        crate::verify_receiving_viewing_key(&verifier, self.authorities[1], &self.recipients[1])?;
         let mut prover = NovRewardSession::new(owner)?;
         let mut recovery = NovRewardSession::new(owner)?;
         let mut pair = NovRewardSession::new(owner)?;
@@ -461,6 +458,7 @@ impl EnrollmentRewardRequest<'_> {
             self.context,
             self.request,
             std::array::from_fn(|i| (self.authorities[i], &self.recipients[i])),
+            Some(view),
             |instance, witness| {
                 proofs.push(prover.prove_recovery(instance, witness)?);
                 Ok(())
