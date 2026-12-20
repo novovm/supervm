@@ -1,5 +1,7 @@
 #[cfg(feature = "genesis-pair-qualification")]
 mod reward_spend;
+#[cfg(all(windows, feature = "genesis-pair-qualification"))]
+mod windows_wallet;
 use super::*;
 use crate::native_pipeline::{
     business::uca_registration::FIRST_ENROLLMENT_SEMANTIC_VERSION,
@@ -528,6 +530,19 @@ fn run_first_paid_enrollment(
     };
     let (first, binding) = signed.check_shape()?;
     let user_view = novovm_wallet::NovNoteViewingKeyV1::generate()?;
+    #[cfg(all(windows, feature = "genesis-pair-qualification"))]
+    let wallet_dir = std::env::var_os(windows_wallet::DIR).map(std::path::PathBuf::from);
+    #[cfg(all(windows, feature = "genesis-pair-qualification"))]
+    if let Some(dir) = &wallet_dir {
+        ensure!(flow == FixtureFlow::RewardFinality, "isolated H2 only");
+        windows_wallet::save(
+            dir,
+            context.chain_id,
+            crypto,
+            [&root, &device, &wallet_key],
+            &user_view,
+        )?;
+    }
     #[cfg(not(feature = "genesis-pair-qualification"))]
     let (raw, [reward_note, fee_note]): (Vec<u8>, [novovm_wallet::PreparedPrivateNote; 2]) =
         Err::<_, anyhow::Error>(anyhow::anyhow!(
@@ -979,6 +994,20 @@ fn run_first_paid_enrollment(
             &issued.recovery_ciphertext,
         )?;
         assert_eq!(restored.amount, amount);
+        #[cfg(all(windows, feature = "genesis-pair-qualification"))]
+        if let Some(dir) = wallet_dir.as_ref().filter(|_| account == wallet.account) {
+            windows_wallet::Check {
+                chain: context.chain_id,
+                genesis: context.genesis_config_commitment,
+                account: account.as_bytes().to_vec(),
+                keys: [&root, &device, &wallet_key]
+                    .map(|key| Sha256::digest(&key.public_key).into()),
+                commitment: issued.output.note_commitment,
+                digest: issued.output.recovery_ciphertext_digest,
+                ciphertext: issued.recovery_ciphertext,
+            }
+            .reopen(dir)?;
+        }
     }
     println!("H2 finalized both proofs and both recipients recovered their private notes");
     #[cfg(feature = "genesis-pair-qualification")]

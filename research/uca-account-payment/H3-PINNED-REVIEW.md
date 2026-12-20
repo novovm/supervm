@@ -174,3 +174,42 @@ wallet and verifier pair covering the full witness, authorization and encrypted
 delivery before reviewing a signed successor on the original chain. Only
 then can the existing pipeline persist the payment, certify it and supply
 the actual receipt and spendable output for B.
+
+## New isolated Windows H2 with protected wallet recovery
+
+This run used fresh chain-781 fixture stores, four loopback validator services
+on one host and no existing chain. It does not recover the old H2. The current
+Windows user owned the private directory outside the build cache. No wallet,
+node stores or private inputs are committed.
+
+Use the existing ignored actual_private_reward_finality_reopen_and_replay
+test with iroh-transport and genesis-pair-qualification. Set
+`NOVOVM_UCA_TEST_EVIDENCE_ROOT` to a fresh isolated location and
+`NOVOVM_H2_NEW_WINDOWS_WALLET` to an absent absolute directory under a
+restricted parent. Never point either at a live node or an existing wallet.
+The wallet path is create-only. The executable checked here had SHA256
+20252FAC080BCC53331CBF802B885680F9DDD85AE628BF5437DDC5719CF22E2E.
+It used the 3102740A H0 pair, C9C9DAD5 recovery and 1B764A36 AOEM
+pins documented above and in GENESIS3-TESTS.txt.
+
+* Four services certified H2 root
+  DB97EAC7341F3E89C873D5654B94EB9E4D7CB411CEC19E39E8D73AA9C6552603.
+  All four stores reopened at the same heads. Replay of the enrollment was
+  rejected by parent and position. Both recipients recovered their notes.
+* The parent checked the certified account, output and recovery data. It
+  supplied an expected digest separately to a new process. That process
+  reopened the three purpose keys, checked their fingerprints and key pairs,
+  restored the viewing key and recovered 49,000,000,000 atoms. After parent
+  exit a second standalone local read also passed. The latter used a digest
+  recomputed from the saved record and only checks local durability. A wrong
+  digest failed. Local DPAPI does not prove freshness or cross-device recovery.
+* Enrollment preparation took 74.062 s and accepted submission through
+  matching heads took 40.052 s. These are H2 enrollment measurements only.
+  Original test log SHA256
+  78BC28B47C0D50D44669B6CE6DBA54D49D6EDF3B071E2BD3350C286EDDB3BBC6.
+
+This covers custody of the newly enrolled user. It does not qualify the
+founder or treasury wallets for later spending, authorize a payment rule
+change or prove H3 double-spend rejection. AOEM a82746cb retired opcode
+102. The pinned 9ae7b95a capabilities still advertise proving as false.
+No payment was produced or submitted.
