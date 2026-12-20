@@ -274,6 +274,35 @@ fn trailing_progress_does_not_rearm_a_retried_leading_gap() -> Result<()> {
 }
 
 #[test]
+fn partial_ack_of_a_retried_range_samples_the_remaining_gap() -> Result<()> {
+    let (left, right, mut a, mut b, mut sender, now) = initial_prefix(128)?;
+    // The first two passes send all three missing frames. Only sequence 1
+    // is then acknowledged. Frames 2 and 3 were in the same retry flight.
+    for (epoch, start, expected) in [
+        (1, 1, vec![1, 2, 3]),
+        (2, 1, vec![1, 2, 3]),
+        (3, 2, vec![2]),
+        (4, 2, vec![2, 3]),
+    ] {
+        let due = now + Duration::from_millis((epoch - 1) * 11);
+        let ack = window_ack(&sender, epoch, start, 3, 4 - start)?;
+        assert!(b.try_send(&right, &ack)?);
+        let at = if epoch == 1 {
+            now
+        } else {
+            due - Duration::from_millis(10)
+        };
+        sender.on_ack(&receive(&left, &mut a)?, at)?;
+        let mut sent = Vec::new();
+        for _ in 0..sender.poll_send(&left, &mut a, due, 8)? {
+            sent.push(receive(&right, &mut b)?.sequence);
+        }
+        assert_eq!(sent, expected, "epoch {epoch}");
+    }
+    Ok(())
+}
+
+#[test]
 fn early_retry_does_not_consume_first_ordinary_tail_pass() -> Result<()> {
     let (left, right, mut a, mut b, mut sender, now) = initial_prefix(8)?;
     sender.on_ack(&early_ack(&sender, 1, 8)?, now)?;

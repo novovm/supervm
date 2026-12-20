@@ -367,14 +367,17 @@ impl NativeObjectSender {
         let progress = self
             .last_missing
             .is_none_or(|previous| ack.missing_count < previous);
-        // The missing count covers the entire object, while repair operates
-        // on the leading window. Later arrivals can advance only the former.
+        // An ACK can trim the front of a gap while the rest of that same
+        // repair is still in flight. Keep its retry cadence for the suffix.
         let same_repaired_gap = self
             .last_plan
             .as_ref()
             .and_then(|plan| plan.window.missing_ranges.first())
             .zip(ack.current_window_missing_ranges.first())
-            .is_some_and(|(old, new)| old.start == new.start && new.start < self.repair_floor);
+            .is_some_and(|(old, new)| {
+                (old.start..=old.end_inclusive).contains(&new.start)
+                    && new.start < self.repair_floor
+            });
         let decision =
             sender_repair_decision_from_ack(&mut self.state, &ack, &self.config, &self.pacing);
         if let Some((peer, trace)) = &self.ack_trace {
@@ -586,7 +589,7 @@ impl NativeObjectSender {
         // A completed retry without positive feedback is not a new loss map.
         // Sample the first outstanding gap on the existing probe cursor. Keep
         // periodic full passes for lost ACKs, even if the peer stays silent.
-        // Advancing the leading gap resets attempts. Never delay a first repair.
+        // A distinct leading gap resets attempts. Never delay a first repair.
         // Early gap retries share the same no-progress accounting.
         let sample_gap = (retry
             && !backoff
