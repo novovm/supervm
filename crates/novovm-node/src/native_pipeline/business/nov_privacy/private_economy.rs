@@ -446,20 +446,49 @@ pub fn read_first_reward(
     account: &AccountId,
     raw: &[u8],
 ) -> Result<IssueOutput> {
+    read_enrollment_reward_at(
+        reader,
+        root,
+        chain,
+        genesis,
+        account,
+        novovm_protocol::uca_number::UcaOriginV1 {
+            height: 2,
+            index: 0,
+        },
+        raw,
+    )
+}
+
+/// Match a consecutive enrollment to its independently selected position.
+/// Only the certified recipient record is evidence of issuance. This does
+/// not establish current spend authority or a Classic ring position.
+pub(crate) fn read_enrollment_reward_at(
+    reader: &dyn StateNodeReader,
+    root: NodeHash,
+    chain: u64,
+    genesis: NodeHash,
+    account: &AccountId,
+    position: novovm_protocol::uca_number::UcaOriginV1,
+    raw: &[u8],
+) -> Result<IssueOutput> {
     use novovm_protocol::native_economics::{reward::packet, SignedEconomicEnrollmentV1};
     let packet = packet::decode(raw)?;
     let ctx = &packet.context;
     ensure!(
-        ctx.prior_count == 0
-            && ctx.chain == chain
-            && ctx.genesis == genesis
-            && packet.claims[0].account == *account,
+        ctx.position == position && ctx.prior_count.checked_add(2) == Some(position.height),
+        "wrong enrollment reward position or prefix"
+    );
+    ensure!(
+        ctx.chain == chain && ctx.genesis == genesis && packet.claims[0].account == *account,
         "wrong reward account or domain"
     );
     let command = SignedEconomicEnrollmentV1::decode(packet.request)?;
     let (first, intent) = command.check_shape()?;
     ensure!(
-        command.founder_asset_account.is_none() && command.sponsor.is_none(),
+        command.founder_asset_account.is_none()
+            && command.sponsor.is_none()
+            && intent.receiving_account()? == *account,
         "expected paid reward enrollment"
     );
     let transcript = novovm_exec::uca_enrollment::first_enrollment_transcript(

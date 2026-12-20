@@ -408,10 +408,12 @@ pub(in super::super::super) fn run_founder(
     );
     let consecutive = flow == FixtureFlow::RewardFinality
         && std::env::var_os("NOVOVM_TEST_CONSECUTIVE_REWARDS").is_some();
+    let mut first_packet = None;
     for prior_count in 0..=u64::from(consecutive) {
         run_paid_enrollment(
             prior_count,
             consecutive,
+            &mut first_packet,
             owner,
             &crypto,
             &mut serving_configs,
@@ -444,9 +446,78 @@ fn read_enrollment_device(config: &ResidentConfig, chain_id: u64) -> Result<Mlds
     })
 }
 
+fn check_consecutive_sources(
+    state: &dyn crate::native_pipeline::state::tree::StateNodeReader,
+    head: [u8; 32],
+    chain: u64,
+    genesis: [u8; 32],
+    account: novovm_protocol::native_query::AccountId,
+    treasury: novovm_protocol::native_query::AccountId,
+    previous: &[u8],
+    raw: &[u8],
+) -> Result<crate::native_pipeline::business::nov_privacy::note_state::private_economy::IssueOutput>
+{
+    use crate::native_pipeline::business::nov_privacy::note_state::private_economy;
+    use novovm_protocol::native_query::AccountId;
+    let target = 3;
+    let position = UcaOriginV1 {
+        height: target,
+        index: 0,
+    };
+    let at = |who: &AccountId, expected, bytes: &[u8]| {
+        private_economy::read_enrollment_reward_at(
+            state, head, chain, genesis, who, expected, bytes,
+        )
+    };
+    let authenticated = at(&account, position, raw)?;
+
+    assert!(at(&treasury, position, raw).is_err());
+    assert!(at(
+        &account,
+        UcaOriginV1 {
+            index: 1,
+            ..position
+        },
+        raw
+    )
+    .is_err());
+    assert!(
+        private_economy::read_first_reward(state, head, chain, genesis, &account, raw).is_err()
+    );
+    // Both packets are genuine and certified in this same history. Even a
+    // correctly framed replacement of just the recovery proof must fail.
+    use novovm_protocol::native_economics::reward::packet;
+    let prev = packet::decode(previous)?;
+    let first_account = prev.claims[0].account;
+    assert_ne!(first_account, account);
+    private_economy::read_first_reward(state, head, chain, genesis, &first_account, previous)?;
+    assert!(at(&first_account, position, raw).is_err());
+    assert!(at(&first_account, position, previous).is_err());
+    let old_proof = prev.recovery_proofs.context("missing first proofs")?[0];
+    let current = packet::decode(raw)?;
+    let proof = current.recovery_proofs.context("missing second proofs")?[0];
+    assert_ne!(old_proof, proof);
+    let offset = raw.len() - current.request.len() - 2 * packet::RECOVERY_PROOF_BYTES;
+    let mut substituted = raw.to_vec();
+    substituted[offset..offset + proof.len()].copy_from_slice(old_proof);
+    packet::decode(&substituted)?;
+    let err = at(&account, position, &substituted)
+        .err()
+        .context("accepted substituted proof")?;
+    ensure!(
+        err.to_string()
+            .contains("authenticated receiving credential"),
+        "unexpected substitution rejection: {err}"
+    );
+    println!("H{target} both issuance sources matched at the cold root; wrong position, account and cross-packet proof rejected");
+
+    Ok(authenticated)
+}
+
 fn run_paid_enrollment(
     prior_count: u64,
     consecutive: bool,
+    first_packet: &mut Option<Vec<u8>>,
     owner: &AoemExecFacade,
     crypto: &MldsaRuntime,
     configs: &mut [ResidentConfig],
@@ -1034,6 +1105,19 @@ fn run_paid_enrollment(
             read,
         )?;
         assert_eq!(record.account, account);
+        let authenticated = check_consecutive_sources(
+            &state,
+            head,
+            context.chain_id,
+            context.genesis_config_commitment,
+            account,
+            treasury,
+            first_packet
+                .as_deref()
+                .context("missing first enrollment")?,
+            &raw,
+        )?;
+        assert_eq!(authenticated.output, reward_note.output);
         assert_eq!(
             record.enrollment_hash,
             <[u8; 32]>::from(Sha256::digest(&raw))
@@ -1064,13 +1148,17 @@ fn run_paid_enrollment(
                 account,
             ),
         ] {
-            let issued = private_economy::read_issued_recovery_v1(
-                &state,
-                head,
-                context.chain_id,
-                context.genesis_config_commitment,
-                note.output.note_commitment,
-            )?;
+            let issued = if recipient == account {
+                &authenticated
+            } else {
+                &private_economy::read_issued_recovery_v1(
+                    &state,
+                    head,
+                    context.chain_id,
+                    context.genesis_config_commitment,
+                    note.output.note_commitment,
+                )?
+            };
             assert_eq!(issued.output, note.output);
             let open = |who: &AccountId| {
                 novovm_wallet::recover_private_note(
@@ -1307,6 +1395,7 @@ fn run_paid_enrollment(
     }
     println!("H2 finalized both proofs and both recipients recovered their private notes");
     if enroll_node {
+        *first_packet = Some(raw.clone());
         ensure!(
             nodes[2].node.bootstrap_limited(),
             "unregistered transport already serving"

@@ -278,10 +278,18 @@ impl DetachedCandidateArchive {
         })
     }
 
-    /// Detached H0-H2 qualification only. A marker is a locator, never finality.
+    /// Detached H2/H3 qualification only. A marker is a locator, never finality.
     /// Do not expose database enumeration as a wallet recovery interface.
     #[cfg(all(test, windows, feature = "genesis-pair-qualification"))]
-    pub(crate) fn isolated_reward_at(&self, root: NodeHash) -> Result<StoredCandidate> {
+    pub(crate) fn isolated_reward_at(
+        &self,
+        height: u64,
+        root: NodeHash,
+    ) -> Result<StoredCandidate> {
+        ensure!(
+            matches!(height, 2 | 3) && root != [0; 32],
+            "invalid isolated reward locator"
+        );
         let mut prefix = self.prefix.clone();
         prefix.extend_from_slice(&marker_key([0; 32])[..1]);
         let mut found = None;
@@ -294,12 +302,12 @@ impl DetachedCandidateArchive {
                 self.read_relative(keys)
             })?
             .context("missing detached candidate")?;
-            if body.context().height == 2 && body.state_root() == root {
-                ensure!(found.is_none(), "ambiguous isolated H2");
+            if body.context().height == height && body.state_root() == root {
+                ensure!(found.is_none(), "ambiguous isolated reward");
                 found = Some(body);
             }
         }
-        found.context("missing isolated H2 reward candidate")
+        found.context("missing isolated reward candidate")
     }
 
     pub(crate) fn read_finalized_body(

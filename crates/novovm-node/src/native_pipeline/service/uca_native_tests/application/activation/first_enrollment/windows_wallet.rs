@@ -188,6 +188,54 @@ fn restore_isolated_h2_wallet() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires detached consecutive enrollment stores and both independently pinned roots"]
+fn check_cold_consecutive_sources() -> Result<()> {
+    use crate::native_pipeline::persistence::{DetachedCandidateArchive, StorageDomain};
+    use novovm_protocol::native_economics::reward::packet;
+    let path =
+        std::path::PathBuf::from(std::env::var_os("NOVOVM_H2_DETACHED_STORES").context("stores")?);
+    files::check_path(&path)?;
+    let pin = |name| -> Result<[u8; 32]> { Ok(serde_json::from_str(&std::env::var(name)?)?) };
+    let h2 = pin("NOVOVM_H2_CERTIFIED_ROOT")?;
+    let h3 = pin("NOVOVM_H3_CERTIFIED_ROOT")?;
+    let domain = StorageDomain {
+        chain_id: 781,
+        genesis_config_commitment: pin("NOVOVM_TEST_GENESIS_COMMITMENT")?,
+        protocol_commitment:
+            crate::native_pipeline::service::config::phone_recovery_genesis_protocol_commitment(),
+    };
+    for index in 0..4 {
+        let db =
+            DetachedCandidateArchive::open(&path.join(format!("node-{index}.rocksdb")), domain)?;
+        let first = db.isolated_reward_at(2, h2)?;
+        let second = db.isolated_reward_at(3, h3)?;
+        ensure!(second.parent_state_root() == h2, "unrelated isolated heads");
+        let ([old], [raw]) = (first.raw_transactions(), second.raw_transactions()) else {
+            anyhow::bail!("expected one enrollment per isolated height")
+        };
+        let packet = packet::decode(raw)?;
+        ensure!(
+            packet.context.parent == h2
+                && packet::decode(old)?.context.parent == first.parent_state_root(),
+            "wrong archived parent"
+        );
+        let issued = check_consecutive_sources(
+            &db,
+            h3,
+            domain.chain_id,
+            domain.genesis_config_commitment,
+            packet.claims[0].account,
+            packet.claims[1].account,
+            old,
+            raw,
+        )?;
+        assert_eq!(issued.output, packet.outputs[0]);
+        println!("store {index}: verified H2 and H3 sources after cold reopen");
+    }
+    Ok(())
+}
+
 // Read the original stores only at the separately retained certified root.
 // Never infer a latest head or a spend authorization from the wallet record.
 #[test]
@@ -230,7 +278,7 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
     for index in 0..4 {
         let db =
             DetachedCandidateArchive::open(&path.join(format!("node-{index}.rocksdb")), domain)?;
-        let body = db.isolated_reward_at(root)?;
+        let body = db.isolated_reward_at(2, root)?;
         let [raw] = body.raw_transactions() else {
             anyhow::bail!("expected one isolated enrollment");
         };
