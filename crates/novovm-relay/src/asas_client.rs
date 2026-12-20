@@ -393,6 +393,14 @@ fn recovery_update(
     )))
 }
 
+fn promotion_fresh(
+    current_route: bool,
+    timeout: Option<Duration>,
+    pulse_age: Option<Duration>,
+) -> bool {
+    current_route && matches!((timeout, pulse_age), (Some(limit), Some(age)) if age < limit)
+}
+
 impl NativeRecovery<'_> {
     fn current(&self) -> Result<bool> {
         match self.expires {
@@ -1303,14 +1311,14 @@ impl<'a> ClientOwnerV1<'a> {
         // Only a previously authenticated hint or a still-current signed locator.
         // No caller-supplied address and no business operation on the candidate.
         let expected = self.login.clone();
-        let promote = async {
+        let probe = async |recovery| {
             if let Some(mut route) = recovery {
                 let NativeRecovery {
                     config: cfg,
                     identity: key,
                     ..
                 } = route;
-                if let (Some(uca), Some(login)) = (&cfg.uca, expected) {
+                if let (Some(uca), Some(login)) = (&cfg.uca, expected.as_ref()) {
                     // A busy matching port can force an ephemeral socket. Rebind quickly
                     // on silence, but never abandon a challenged handshake early.
                     let pulse = novovm_network::native_application::PULSE_INTERVAL;
@@ -1448,7 +1456,7 @@ impl<'a> ClientOwnerV1<'a> {
                                 }
                                 direct.login(cfg, uca, key).await?;
                                 ensure!(
-                                    direct.login.as_ref() == Some(&login),
+                                    direct.login.as_ref() == Some(login),
                                     ClientFailureStage::CompletionBinding
                                 );
                                 let health = direct
@@ -1468,7 +1476,7 @@ impl<'a> ClientOwnerV1<'a> {
                                 if !route.current()? {
                                     continue;
                                 }
-                                return Ok((direct, health["workerNodeId"].clone(), addr));
+                                return Ok((direct, health["workerNodeId"].clone(), addr, route));
                             }
                         }
                     }
@@ -1476,6 +1484,7 @@ impl<'a> ClientOwnerV1<'a> {
             }
             std::future::pending().await
         };
+        let promote = probe(recovery);
         tokio::pin!(promote);
         let mut subscribed_worker: Option<Value> = None;
         let mut probing = recovery.is_some();
@@ -1492,15 +1501,18 @@ impl<'a> ClientOwnerV1<'a> {
                     if let Some(result) = ready.take() { result } else { (&mut promote).await }
                 }, if probing && subscribed_worker.is_some() && matches!(self.readiness, Readiness::Carrier(_)) => {
                     probing = false;
-                    let Ok((direct, worker, addr)) = upgraded else {
+                    let Ok((direct, worker, addr, route)) = upgraded else {
                         eprintln!("ASAS native promotion failed; candidate discarded");
                         continue;
                     };
                     ensure!(Some(worker) == subscribed_worker, "ASAS worker changed during promotion");
-                    if direct.pulse_timeout.is_none_or(|deadline| {
-                        direct.link.peer_last_authenticated(0).is_none_or(|last| last.elapsed() >= deadline)
-                    }) {
+                    if !promotion_fresh(route.current()?, direct.pulse_timeout,
+                        direct.link.peer_last_authenticated(0).map(|last| last.elapsed())) {
                         eprintln!("ASAS native promotion discarded stale candidate");
+                        // A carrier request may have outlived the candidate. Keep
+                        // the latest signed sequence and expiry across the retry.
+                        promote.set(probe(Some(route)));
+                        probing = true;
                         continue;
                     }
                     let Readiness::Udp(socket) = direct.readiness else { anyhow::bail!("expected native transport") };
@@ -1606,6 +1618,16 @@ impl<'a> ClientOwnerV1<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn promotion_requires_live_route_and_fresh_authenticated_pulse() {
+        let pulse = novovm_network::native_application::PULSE_INTERVAL;
+        let fresh = Some(pulse / 2);
+        assert!(promotion_fresh(true, Some(pulse), fresh));
+        assert!(!promotion_fresh(false, Some(pulse), fresh));
+        assert!(!promotion_fresh(true, None, fresh));
+        assert!(!promotion_fresh(true, Some(pulse), None));
+        assert!(!promotion_fresh(true, Some(pulse), Some(pulse)));
+    }
     #[test]
     fn cache_offer_retries_before_discovery() {
         let budget = CACHED_OFFER_WINDOW;
