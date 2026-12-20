@@ -424,7 +424,33 @@ pub fn recover_existing_archive_slot(
 /// the caller supplies only material already available in its local wallet.
 pub struct LocalRecoveryBody<'a> {
     pub output: novovm_protocol::private_nov::PrivateNovOutputV1,
+    /// A detached recovery ciphertext or the complete first enrollment
+    /// envelope constructed by first_reward. Never truncate an envelope.
     pub ciphertext: &'a [u8],
+}
+
+impl<'a> LocalRecoveryBody<'a> {
+    /// Select the applicant slot locally. Only the certified inventory read
+    /// below can establish its provenance, opening and unspent status.
+    pub fn first_reward(raw: &'a [u8]) -> Result<Self> {
+        use novovm_protocol::native_economics::reward::packet;
+        ensure!(
+            packet::is_packet(raw) && packet::bounded_wire(raw),
+            "invalid enrollment envelope"
+        );
+        let parsed = packet::decode(raw)?;
+        ensure!(
+            parsed.recovery_proofs.is_some()
+                && parsed.context.prior_count == 0
+                && parsed.context.position.height == 2
+                && parsed.context.position.index == 0,
+            "expected first enrollment with recovery proofs"
+        );
+        Ok(Self {
+            output: parsed.outputs[0],
+            ciphertext: raw,
+        })
+    }
 }
 
 /// Local diagnostics for the explicitly selected deliveries only. No account,
@@ -455,9 +481,17 @@ pub fn diagnose_recovery_depths(
     genesis: &[u8; 32],
     deliveries: &[LocalRecoveryBody<'_>],
 ) -> Result<RecoveryDepths> {
-    inspect_inventory(
-        resolver, account, viewing, chain_id, genesis, deliveries, None,
-    )
+    inspect_inventory(deliveries, None, |body| {
+        recover_native_output(
+            resolver,
+            account,
+            viewing,
+            chain_id,
+            genesis,
+            body.output,
+            body.ciphertext,
+        )
+    })
     .map(|(stats, _)| stats)
 }
 
@@ -486,15 +520,26 @@ pub fn view_existing_inventory(
         at.authorization_epoch,
         at.management_key_ref,
     );
-    let (_, verified_atoms) = inspect_inventory(
-        resolver,
-        local.account,
-        local.viewing,
-        local.chain_id,
-        local.genesis,
-        deliveries,
-        Some(pinned),
-    )?;
+    let (_, verified_atoms) = inspect_inventory(deliveries, Some(pinned), |body| {
+        if body.ciphertext.len() == crate::private_recovery::RECOVERY_BYTES {
+            return recover_native_output(
+                resolver,
+                local.account,
+                local.viewing,
+                local.chain_id,
+                local.genesis,
+                body.output,
+                body.ciphertext,
+            );
+        }
+        // No fallback to detached recovery if the issuance check fails.
+        let holding = recover_enrollment_reward(resolver, verifier, local, body.ciphertext)?;
+        ensure!(
+            holding.note.output == body.output,
+            "reward envelope was relabelled"
+        );
+        Ok(holding)
+    })?;
     Ok(ViewedInventory {
         certified_height: at.height,
         state_root: at.state_root,
@@ -527,13 +572,9 @@ impl VerifiedTotals {
 }
 
 fn inspect_inventory(
-    resolver: &mut InstalledNovRecipientState,
-    account: &AccountId,
-    viewing: &NovNoteViewingKeyV1,
-    chain_id: u64,
-    genesis: &[u8; 32],
     deliveries: &[LocalRecoveryBody<'_>],
     pinned: Option<InventoryHead>,
+    mut recover: impl FnMut(&LocalRecoveryBody<'_>) -> Result<RecoveredHolding>,
 ) -> Result<(RecoveryDepths, u128)> {
     use std::collections::BTreeSet;
     ensure!(!deliveries.is_empty(), "no local recovery bodies supplied");
@@ -546,15 +587,7 @@ fn inspect_inventory(
             commitments.insert(body.output.note_commitment),
             "repeated local output"
         );
-        let recovered = recover_native_output(
-            resolver,
-            account,
-            viewing,
-            chain_id,
-            genesis,
-            body.output,
-            body.ciphertext,
-        )?;
+        let recovered = recover(body)?;
         let at = &recovered.authority;
         let observed = (
             at.height,
@@ -577,6 +610,17 @@ fn inspect_inventory(
 #[cfg(test)]
 mod tests {
     use super::validate_slots;
+
+    #[test]
+    fn first_reward_rejects_truncated_or_detached_input() {
+        for raw in [
+            b"NUIR\x08A".as_slice(),
+            b"NUIR\x07A",
+            &[0; crate::private_recovery::RECOVERY_BYTES],
+        ] {
+            assert!(super::LocalRecoveryBody::first_reward(raw).is_err());
+        }
+    }
 
     #[test]
     fn viewing_totals_reject_replay_and_overflow_without_partial_addition() {
