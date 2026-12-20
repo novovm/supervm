@@ -57,7 +57,18 @@ function Test-RouteIdle {
 }
 
 if ($InspectOnly) {
-    [pscustomobject]@{endpoint=Get-RouteEndpoint; idle=Test-RouteIdle}
+    # Report candidate rules, not effective reachability. Profiles, addresses
+    # and interface scopes still need checking. Never change firewall policy.
+    $blocks = $null
+    try {
+        $blocks = @(Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -Program $exe -ErrorAction Stop |
+            Get-NetFirewallRule -ErrorAction Stop |
+            Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } |
+            Get-NetFirewallPortFilter -ErrorAction Stop |
+            Where-Object { $_.Protocol -in 'UDP','17','Any' -and
+                ($_.LocalPort -contains 'Any' -or $_.LocalPort -contains "$Port") }).Count
+    } catch { $blocks = $null }
+    [pscustomobject]@{endpoint=Get-RouteEndpoint; idle=Test-RouteIdle; programUdpBlockCandidates=$blocks}
     return
 }
 

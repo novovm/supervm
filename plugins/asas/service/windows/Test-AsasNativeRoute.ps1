@@ -65,6 +65,25 @@ throw 'Finished route observation'
     $lines = @(Get-Content (Join-Path $root 'diagnostics/native-address.log'))
     if ($lines.Count -ne 1 -or $lines[0] -notmatch 'waiting for eligible address') { throw 'Incorrect waiting log' }
     $ipv4Only = $true
+    function Get-NetFirewallApplicationFilter {
+        param($PolicyStore,$Program,$ErrorAction)
+        if ($PolicyStore -ne 'ActiveStore' -or $Program -ne $probe) { throw 'Unexpected policy query' }
+        $Program
+    }
+    function Get-NetFirewallRule {
+        process {
+            foreach ($action in 'Block','Allow') {
+                [pscustomobject]@{Enabled='True';Direction='Inbound';Action=$action}
+            }
+        }
+    }
+    function Get-NetFirewallPortFilter {
+        process {
+            [pscustomobject]@{Protocol='UDP';LocalPort='Any'}
+            [pscustomobject]@{Protocol='TCP';LocalPort='Any'}
+            [pscustomobject]@{Protocol='UDP';LocalPort='12346'}
+        }
+    }
     function Read-TestRoute {
         & "$PSScriptRoot/Start-AsasNativeRoute.ps1" -Executable $probe -Root $root -AdapterId $adapter -Port 12345 -InspectOnly
     }
@@ -72,6 +91,9 @@ throw 'Finished route observation'
     if ((Read-TestRoute).endpoint) { throw 'Unexpected fallback without discovery' }
     [IO.File]::WriteAllText((Join-Path $root 'asas-discovery.json'),'{}')
     if ((Read-TestRoute).endpoint -ne '192.168.1.8:12345') { throw 'Incorrect IPv4 fallback' }
+    if ((Read-TestRoute).programUdpBlockCandidates -ne 1) { throw 'Missed program UDP block' }
+    function Get-NetFirewallApplicationFilter { throw 'Policy unavailable' }
+    if ($null -ne (Read-TestRoute).programUdpBlockCandidates) { throw 'Unknown policy reported as clear' }
     $taskFile = Join-Path $root 'tasks/tasks/route-test.json'
     foreach ($json in '{"status":"running"}','{"status":"needs_recovery"}','{"status":','{"status":["completed"]}','{}') {
         [IO.File]::WriteAllText($taskFile,$json)
