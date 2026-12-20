@@ -329,7 +329,7 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
             )?;
             let keys = [signed.receiving_public_key.as_slice(), packet.controller];
             if let Some(candidate) = std::env::var_os("NOVOVM_AOEM_REWARD_LIBRARY") {
-                // Only public inputs from the certified archive cross this boundary.
+                // Archive verification requires only public inputs. Fresh proving is opt-in.
                 // This check does not reissue funds or certify an activation rule.
                 let path = std::fs::canonicalize(candidate)?;
                 let digest = format!("{:X}", Sha256::digest(fs::read(&path)?));
@@ -357,6 +357,63 @@ fn check_isolated_h2_spend_paths() -> Result<()> {
                         session.verify_recovery(input, proofs[1 - i]).is_err(),
                         "runtime accepted wrong recovery slot"
                     );
+                }
+                // Only use a locally pinned prover for fresh witnesses. The
+                // historical request is re-proved offline, never re-issued.
+                if std::env::var_os("NOVOVM_H2_REPROVE").is_some() {
+                    use crate::native_pipeline::business::uca_registration::paid_enrollment::PaidEnrollment;
+                    use novovm_wallet::enrollment_reward::{
+                        reopen_windows_enrollment, EnrollmentRewardRequest,
+                    };
+                    let parent = body.parent_state_root();
+                    let verify = |bytes: &[u8], request: &[u8], root| {
+                        PaidEnrollment::verify_first_reward_at(
+                            &runtime,
+                            bytes,
+                            request,
+                            (chain, genesis),
+                            root,
+                            |key| read_state_value(&db, root, key),
+                        )
+                    };
+                    verify(raw, packet.request, parent)?;
+                    ensure!(verify(raw, &[], parent).is_err(), "wrong review accepted");
+                    ensure!(
+                        verify(raw, packet.request, root).is_err(),
+                        "wrong head accepted"
+                    );
+                    println!("H1 verified original NUIR08 against certified prefix");
+                    let fresh = tempfile::tempdir()?;
+                    let sealed = fresh.path().join("fresh.sealed");
+                    let make = || EnrollmentRewardRequest {
+                        request: packet.request,
+                        context: &packet.context,
+                        economic_pin: packet.economic_pin,
+                        authorities: [&authorities[0], &authorities[1]],
+                        recipients: std::array::from_fn(|i| SignedNovViewingKey {
+                            claim: &packet.claims[i],
+                            controller_public_key: keys[i],
+                            signature: packet.signatures[i],
+                        }),
+                    };
+                    let wrong = NovNoteViewingKeyV1::generate()?;
+                    ensure!(
+                        make()
+                            .prove_and_store_windows(&runtime, &wrong, &sealed)
+                            .is_err()
+                            && !sealed.try_exists()?,
+                        "wrong viewing key published a packet"
+                    );
+                    let start = std::time::Instant::now();
+                    let bytes = make().prove_and_store_windows(&runtime, &view, &sealed)?;
+                    let prove_ms = start.elapsed().as_millis();
+                    ensure!(bytes != *raw, "returned archived packet");
+                    let reopened = reopen_windows_enrollment(&sealed, packet.request, &view)?;
+                    ensure!(*reopened == bytes, "fresh sealed packet changed");
+                    let start = std::time::Instant::now();
+                    verify(&reopened, packet.request, parent)?;
+                    let verify_ms = start.elapsed().as_millis();
+                    println!("Fresh NUIR08 bytes={} prove_store_ms={prove_ms} independent_verify_ms={verify_ms}", bytes.len());
                 }
                 println!("AOEM reward wire {digest} verified H2 pair and both recoveries, rejected wrong epoch and swapped slots");
             }

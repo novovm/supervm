@@ -46,13 +46,76 @@ impl PaidEnrollment {
         packet: &Packet<'_>,
         mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
     ) -> Result<[[u128; 13]; 2]> {
-        let c = &packet.context;
-        let bytes = read(&receiving_prefix(
+        self.authenticated_instances(
             ctx.chain_id,
-            &ctx.genesis_config_commitment,
-            FOUNDER_UCA_ORIGIN,
-        ))?
-        .context("missing founder receiving record")?;
+            ctx.genesis_config_commitment,
+            packet,
+            &mut read,
+        )
+    }
+
+    /// Independent verification only. No admission token, writes or activation.
+    pub(crate) fn verify_first_reward_at(
+        owner: &AoemExecFacade,
+        raw: &[u8],
+        reviewed_request: &[u8],
+        domain: (u64, NodeHash),
+        parent: NodeHash,
+        mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
+    ) -> Result<()> {
+        let packet = novovm_protocol::native_economics::reward::packet::decode(raw)?;
+        let c = &packet.context;
+        ensure!(
+            packet.request == reviewed_request
+                && (c.chain, c.genesis) == domain
+                && c.parent == parent
+                && c.position.height == 2
+                && c.position.index == 0
+                && c.prior_count == 0,
+            "first reward differs from reviewed enrollment or H1"
+        );
+        let proofs = packet
+            .recovery_proofs
+            .context("missing first reward recovery proofs")?;
+        let signed = SignedEconomicEnrollmentV1::decode(reviewed_request)?;
+        ensure!(
+            signed.founder_asset_account.is_none() && signed.sponsor.is_none(),
+            "expected ordinary reward-funded enrollment"
+        );
+        let (_, binding) = signed.check_shape()?;
+        let first =
+            owner.verify_paid_first_enrollment(&signed, domain.0, domain.1, c.position.height)?;
+        let payment = Self::verify(owner, signed, &first, binding)?;
+        payment.check_reward_signatures(owner, &packet)?;
+        let instances = payment.authenticated_instances(domain.0, domain.1, &packet, &mut read)?;
+        ensure!(
+            instances[0][0] == u128::from(domain.0)
+                && instances[0][1..3] == instances[1][1..3]
+                && instances[0][9..11] != instances[1][9..11],
+            "inconsistent recovery domains or duplicate reward commitment"
+        );
+        let mut session = novovm_exec::nov_payment_proof::NovRewardSession::new(owner)?;
+        session.verify_pair(
+            packet.frame[..647].try_into()?,
+            packet.claims[1].authorization_epoch,
+            packet.frame[683..].try_into()?,
+        )?;
+        for (instance, proof) in instances.iter().zip(proofs) {
+            session.verify_recovery(instance, proof)?;
+        }
+        Ok(())
+    }
+
+    fn authenticated_instances(
+        &self,
+        chain: u64,
+        genesis: NodeHash,
+        packet: &Packet<'_>,
+        mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
+    ) -> Result<[[u128; 13]; 2]> {
+        let c = &packet.context;
+        let bytes = read(&receiving_prefix(chain, &genesis, FOUNDER_UCA_ORIGIN))?
+            .context("missing founder receiving record")?;
         let founder: ReceivingRecord = postcard::from_bytes(&bytes)?;
         ensure!(
             postcard::to_allocvec(&founder)? == bytes
@@ -61,8 +124,8 @@ impl PaidEnrollment {
             "wrong H1 or treasury binding"
         );
         let pin = private_economy::Domain {
-            chain: ctx.chain_id,
-            signing_domain: ctx.genesis_config_commitment,
+            chain: chain,
+            signing_domain: genesis,
             founder_binding: private_nov_owner_reference(&founder.account),
             treasury_binding: private_nov_owner_reference(&self.treasury),
         }
@@ -75,12 +138,7 @@ impl PaidEnrollment {
         ensure!(count == c.prior_count, "wrong reward tier prefix");
         let account =
             TreasuryAccount::try_from(self.treasury.as_bytes()).map_err(anyhow::Error::msg)?;
-        let current = read_account_authority_with(
-            ctx.chain_id,
-            &ctx.genesis_config_commitment,
-            &account,
-            &mut read,
-        )?;
+        let current = read_account_authority_with(chain, &genesis, &account, &mut read)?;
         let claim = &packet.claims[1];
         let record = read(&view_authority::view_key(pin, &self.treasury))?
             .context("missing treasury view")?;

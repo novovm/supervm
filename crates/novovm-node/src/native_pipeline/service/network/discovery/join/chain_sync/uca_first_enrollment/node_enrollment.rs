@@ -225,3 +225,29 @@ impl InstalledUcaAuthority {
         Ok(result)
     }
 }
+
+impl InstalledUcaAuthority {
+    /// Check the exact wallet envelope against this installed certified H1.
+    /// A successful check does not enable a rule, reserve a position or submit.
+    pub fn verify_first_reward_envelope(&self, reviewed_request: &[u8], raw: &[u8]) -> Result<()> {
+        let (head, nodes) = self.current_economic_state()?;
+        ensure!(
+            head.first_enrollment && head.point.height == 1,
+            "requires certified H1 enrollment state"
+        );
+        let parent = head.point.state_root;
+        paid_enrollment::PaidEnrollment::verify_first_reward_at(
+            &self.facade,
+            raw,
+            reviewed_request,
+            self.domain,
+            parent,
+            |key| read_state_value(&nodes, parent, key),
+        )?;
+        ensure!(
+            self.current_economic_state()?.0.point == head.point,
+            "certified parent changed during verification"
+        );
+        Ok(())
+    }
+}
