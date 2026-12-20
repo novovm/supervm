@@ -124,7 +124,7 @@ impl PaidEnrollment {
             "wrong H1 or treasury binding"
         );
         let pin = private_economy::Domain {
-            chain: chain,
+            chain,
             signing_domain: genesis,
             founder_binding: private_nov_owner_reference(&founder.account),
             treasury_binding: private_nov_owner_reference(&self.treasury),
