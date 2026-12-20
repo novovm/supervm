@@ -81,6 +81,9 @@ struct UcaStateProfile {
 #[serde(deny_unknown_fields)]
 struct ObserverConfig {
     bind: SocketAddr,
+    /// Optional inclusive host allocation for a public observer bound to :0.
+    /// The advertised address still comes exclusively from verified observations.
+    bind_port_range: Option<[u16; 2]>,
     uca: String,
     witnesses: [Witness; 2],
 }
@@ -100,6 +103,30 @@ fn position(number: &str) -> Result<ProofPositionV2> {
 }
 
 impl ObserverConfig {
+    fn bind_socket(&self) -> Result<std::net::UdpSocket> {
+        use rand::Rng;
+        use std::{io::ErrorKind, net::UdpSocket};
+        let Some([first, last]) = self.bind_port_range else {
+            return Ok(UdpSocket::bind(self.bind)?);
+        };
+        ensure!(
+            self.bind.port() == 0 && first >= 1024 && first <= last,
+            "observer port range requires :0 and ordered nonprivileged ports"
+        );
+        let start = rand::thread_rng().gen_range(first..=last);
+        let mut addr = self.bind;
+        // Reserve on the real socket. Never fall back outside the configured range.
+        for port in (start..=last).chain(first..start) {
+            addr.set_port(port);
+            match UdpSocket::bind(addr) {
+                Ok(socket) => return Ok(socket),
+                Err(err) if err.kind() == ErrorKind::AddrInUse => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        anyhow::bail!("native observer port range occupied")
+    }
+
     fn peers(&self, owner: &[u8]) -> Result<Vec<(Option<SocketAddr>, Vec<u8>)>> {
         ensure!(
             !self.bind.ip().is_multicast() && !self.bind.ip().is_loopback(),
@@ -181,7 +208,7 @@ async fn run_observer(
             continue;
         }
         let mut endpoint = NativeEndpoint::bind(
-            std::net::UdpSocket::bind(config.bind)?,
+            config.bind_socket()?,
             identity.clone(),
             peers
                 .iter()
@@ -674,6 +701,7 @@ mod tests {
         };
         let mut config = ObserverConfig {
             bind: "0.0.0.0:51000".parse()?,
+            bind_port_range: None,
             uca: "101230".into(),
             witnesses: [
                 w("8.8.8.8:51000".parse()?, "101231", "ab"),
@@ -683,10 +711,19 @@ mod tests {
         let owner = vec![5; MLDSA65_PUBLIC_KEY_BYTES];
         config.bind = "0.0.0.0:0".parse()?;
         let peers = config.peers(&owner)?;
-        let socket = std::net::UdpSocket::bind(config.bind)?;
+        let socket = config.bind_socket()?;
         let bound = socket.local_addr()?;
         assert_ne!(bound.port(), 0);
         assert!(std::net::UdpSocket::bind(bound).is_err());
+        config.bind_port_range = Some([bound.port(), bound.port()]);
+        assert!(config.bind_socket().is_err());
+        config.bind_port_range = Some([0, bound.port()]);
+        assert!(config.bind_socket().is_err());
+        config.bind_port_range = Some([bound.port(), bound.port()]);
+        drop(socket);
+        let socket = config.bind_socket()?;
+        assert_eq!(socket.local_addr()?, bound);
+        config.bind_port_range = None;
         use novovm_network::novorudp::endpoint::ObservedUdpAddressV1;
         let witness = ObservedUdpAddressV1 {
             address: "8.8.4.4:52001".parse()?,
