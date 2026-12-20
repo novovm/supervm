@@ -68,6 +68,8 @@ pub(super) struct Check {
     pub commitment: [u8; 32],
     pub digest: [u8; 32],
     pub ciphertext: Vec<u8>,
+    #[serde(default)]
+    pub destination_packet: Option<[u8; 32]>,
 }
 
 impl Check {
@@ -105,6 +107,14 @@ struct Restored {
     account: AccountId,
     controller: [u8; 32],
     view: NovNoteViewingKeyV1,
+}
+
+fn reopen_classic_key(dir: &Path, name: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let bytes = unprotect(&files::read_bounded(&dir.join(name), MAX_PROTECTED_BYTES)?)?;
+    ensure!(bytes.len() == 32, "wrong Classic key size");
+    let mut key = Zeroizing::new([0; 32]);
+    key.copy_from_slice(&bytes);
+    Ok(key)
 }
 
 fn reopen_wallet() -> Result<Restored> {
@@ -172,10 +182,45 @@ fn reopen_wallet() -> Result<Restored> {
             == view.nullifier_key_commitment(check.chain, &check.genesis, &account)?,
         "wrong nullifier authority"
     );
+    let controller = controller.context("asset key")?;
+    ensure!(
+        check.destination_packet.is_some()
+            == std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_DESTINATION").is_some(),
+        "destination check scope mismatch"
+    );
+    if let Some(pin) = check.destination_packet {
+        let spend = reopen_classic_key(&dir, "classic-spend.sealed")?;
+        let viewing = reopen_classic_key(&dir, "classic-view.sealed")?;
+        let output = PrivateNovOutputV1 {
+            note_commitment: check.commitment,
+            recovery_ciphertext_digest: check.digest,
+        };
+        let verify = |digest: &[u8; 32], keys: (&Zeroizing<[u8; 32]>, &Zeroizing<[u8; 32]>)| {
+            novovm_wallet::enrollment_reward::classic::reopen_first_destination_windows(
+                &owner,
+                &dir.join("enrollment.sealed"),
+                digest,
+                &controller,
+                &output,
+                keys,
+            )
+        };
+        verify(&pin, (&spend, &viewing))?;
+        let mut other = pin;
+        other[0] ^= 1;
+        ensure!(
+            verify(&other, (&spend, &viewing)).is_err(),
+            "wrong finalized packet accepted"
+        );
+        ensure!(
+            verify(&pin, (&viewing, &spend)).is_err(),
+            "swapped destination keys accepted"
+        );
+    }
     Ok(Restored {
         check,
         account,
-        controller: controller.context("asset key")?,
+        controller,
         view,
     })
 }
@@ -686,15 +731,8 @@ pub(super) fn check_first_destination(
         &create("classic-spend.sealed")?,
         &create("classic-view.sealed")?,
     )?;
-    let reopen = |name: &str| -> Result<Zeroizing<[u8; 32]>> {
-        let bytes = unprotect(&files::read_bounded(&dir.join(name), MAX_PROTECTED_BYTES)?)?;
-        ensure!(bytes.len() == 32, "wrong Classic key size");
-        let mut key = Zeroizing::new([0; 32]);
-        key.copy_from_slice(&bytes);
-        Ok(key)
-    };
-    let spend = reopen("classic-spend.sealed")?;
-    let viewing = reopen("classic-view.sealed")?;
+    let spend = reopen_classic_key(dir, "classic-spend.sealed")?;
+    let viewing = reopen_classic_key(dir, "classic-view.sealed")?;
     let (raw, mut approval) = request.prove_and_approve_first_destination_windows(
         owner,
         view,

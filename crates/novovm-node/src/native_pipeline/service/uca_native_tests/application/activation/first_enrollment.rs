@@ -1406,6 +1406,8 @@ fn run_paid_enrollment(
                 commitment: issued.output.note_commitment,
                 digest: issued.output.recovery_ciphertext_digest,
                 ciphertext: issued.recovery_ciphertext,
+                destination_packet: std::env::var_os("NOVOVM_H2_CHECK_CLASSIC_DESTINATION")
+                    .map(|_| Sha256::digest(&raw).into()),
             }
             .reopen(dir)?;
         }

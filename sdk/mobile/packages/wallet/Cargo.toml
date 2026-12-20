@@ -6,7 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [features]
-payment-delivery-qualification = []
+payment-delivery-qualification = ["dep:sha2"]
 k13-uca32-six-research = ["k13-uca32", "novovm-protocol/k13-uca32-six-research", "novovm-exec/k13-uca32-six-research"]
 k13-uca32 = ["novovm-exec/k13-uca32", "novovm-protocol/k13-uca32"]
 k13-android-offline = ['k13-uca32','dep:novovm-aoem-crypto','dep:sha2','dep:postcard']

@@ -61,13 +61,59 @@ impl EnrollmentRewardRequest<'_> {
         path: &std::path::Path,
         approve: impl FnOnce(&[u8], &[u8], &'static [u8]) -> Result<Vec<u8>>,
     ) -> Result<(Vec<u8>, DestinationApproval)> {
-        self.prove_and_approve_first_destination(
+        let (raw, approval) = self.prove_and_approve_first_destination(
             owner,
             viewing,
             reviewed,
             reopened,
             |raw| super::store_windows(path, raw),
             approve,
-        )
+        )?;
+        let stored = super::store_windows(
+            &path.with_extension("destination.sealed"),
+            &approval.signature,
+        )?;
+        ensure!(
+            *stored == approval.signature,
+            "protected destination consent mismatch"
+        );
+        Ok((raw, approval))
     }
+}
+
+/// Check the original wallet consent against a previously authenticated
+/// issuance packet pin. Caller must obtain the pin and controller from
+/// independently verified H2 evidence. This grants no spending authority.
+#[cfg(windows)]
+pub fn reopen_first_destination_windows(
+    owner: &AoemExecFacade,
+    path: &std::path::Path,
+    expected_packet: &[u8; 32],
+    expected_controller: &[u8; 32],
+    expected_output: &novovm_protocol::private_nov::PrivateNovOutputV1,
+    reopened: (&Zeroizing<[u8; 32]>, &Zeroizing<[u8; 32]>),
+) -> Result<()> {
+    use novovm_protocol::{
+        native_economics::{reward::packet, SignedEconomicEnrollmentV1},
+        uca_spend::spend_key_ref_v1,
+    };
+    use sha2::{Digest, Sha256};
+    let raw = super::read_protected_packet(path)?;
+    ensure!(
+        Sha256::digest(raw.as_slice())[..] == expected_packet[..],
+        "wrong finalized enrollment packet"
+    );
+    let packet = packet::decode(&raw)?;
+    let request = SignedEconomicEnrollmentV1::decode(packet.request)?;
+    ensure!(
+        &packet.outputs[0] == expected_output
+            && &spend_key_ref_v1(&request.receiving_public_key)? == expected_controller,
+        "wrong issued reward or receiving controller"
+    );
+    let signature = super::read_protected_packet(&path.with_extension("destination.sealed"))?;
+    let approval = DestinationApproval {
+        destination: owner.classic_destination(reopened.0, reopened.1)?,
+        signature: signature.to_vec(),
+    };
+    approval.check_signature(owner, &raw)
 }
