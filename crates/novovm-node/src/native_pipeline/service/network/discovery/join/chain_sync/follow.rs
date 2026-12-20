@@ -38,6 +38,7 @@ const FOLLOW_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 enum Enrollment {
     Headers,
+    Origin(novovm_protocol::native_query::UcaIdentityIdV1),
     Paths(u64, PathBuf),
 }
 
@@ -45,10 +46,18 @@ pub fn follow_installed_registration(
     path: &Path,
     pin: &str,
     target: Option<(u64, &Path)>,
+    origin: Option<&str>,
 ) -> Result<()> {
-    let mode = match target {
-        None => Enrollment::Headers,
-        Some((height, request)) => Enrollment::Paths(height, request.to_owned()),
+    ensure!(
+        target.is_none() || origin.is_none(),
+        "conflicting enrollment queries"
+    );
+    let mode = match (target, origin) {
+        (None, Some(id)) => Enrollment::Origin(
+            novovm_protocol::native_query::UcaIdentityIdV1::new(id).map_err(anyhow::Error::msg)?,
+        ),
+        (None, None) => Enrollment::Headers,
+        (Some((height, request)), _) => Enrollment::Paths(height, request.to_owned()),
     };
     follow_on_stack(path, Some(pin), None, None, Some(mode))
 }
@@ -717,7 +726,44 @@ impl Follower {
         self.waiting_finality = None;
         if let Some(mode) = &self.enrollment {
             let mut point = tip;
+            let mut origin_status = None;
             let event = match mode {
+                Enrollment::Origin(identity) => {
+                    use novovm_protocol::native_query::UcaOriginMaterialV1 as Material;
+                    // Read only from an authenticated validator on this exact certified tip.
+                    let verification = self
+                        .profile
+                        .verification
+                        .as_ref()
+                        .context("validator pins")?;
+                    ensure!(
+                        verification
+                            .validators
+                            .iter()
+                            .any(|v| fingerprint(&v.transport_public_key) == route.peer),
+                        "origin requires validator"
+                    );
+                    let reply = session
+                        .query(Query::UcaOriginMaterialAuto {
+                            chain_id: self.domain.chain_id,
+                            genesis: self.domain.genesis,
+                            identity: identity.clone(),
+                        })
+                        .await?;
+                    let Answer::UcaOriginMaterial(material) = reply else {
+                        anyhow::bail!("origin unavailable on this route")
+                    };
+                    ensure!(
+                        peer_status(session, tip).await?.height == tip.height,
+                        "origin tip changed"
+                    );
+                    origin_status = Some(match material {
+                        Material::Missing => "Missing",
+                        Material::Pending => "Pending",
+                        Material::Registration { .. } | Material::Genesis { .. } => "Existing",
+                    });
+                    "verified_origin"
+                }
                 Enrollment::Headers => "verified_headers",
                 Enrollment::Paths(height, _) if tip.height < *height => return Ok((None, true)),
                 Enrollment::Paths(height, request) => {
@@ -747,7 +793,7 @@ impl Follower {
                 }
             };
             self.chain.state_readiness(wall_ms()?)?;
-            self.emit(serde_json::json!({"event":event,"height":point.height,
+            self.emit(serde_json::json!({"event":event,"height":point.height,"origin_status":origin_status,
                 "peer_transport_sha256":route.peer,"locator_sequence":route.locator_sequence,
                 "transport":match route.carrier { Carrier::Native => "native_novorudp", Carrier::Iroh => "iroh" },
                 "block_hash":super::super::super::super::super::rpc::hex(&point.block_hash)}))?;
