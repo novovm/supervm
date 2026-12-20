@@ -4,6 +4,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 $adapter = [guid]::NewGuid()
 $timeouts = [Collections.Generic.List[int]]::new()
 $ipv4Only = $false
+$reservedV6 = $false
 function Get-NetAdapter {
     param([switch]$Physical)
     if ($timeouts.Count -gt 0) {
@@ -20,6 +21,11 @@ function Get-NetIPAddress {
         return
     }
     [pscustomobject]@{AddressState='Preferred';IPAddress='fe80::1';SuffixOrigin='Link'}
+    if ($reservedV6) {
+        foreach ($address in '2001:0db8::1','2001:1ff::1','2002::1','3fff:fff::1','2600::5%1') {
+            [pscustomobject]@{AddressState='Preferred';IPAddress=$address;SuffixOrigin='Dhcp'}
+        }
+    }
     if ($timeouts.Count -ge 8 -and !$ipv4Only) {
         [pscustomobject]@{AddressState='Preferred';IPAddress='2001:db8::1';SuffixOrigin='Link'}
         [pscustomobject]@{AddressState='Preferred';IPAddress='2600::2';SuffixOrigin='Random'}
@@ -111,6 +117,9 @@ throw 'Finished route observation'
     if ((Read-TestRoute).endpoint) { throw 'Unexpected fallback without discovery' }
     [IO.File]::WriteAllText((Join-Path $root 'asas-discovery.json'),'{}')
     if ((Read-TestRoute).endpoint -ne '192.168.1.8:12345') { throw 'Incorrect IPv4 fallback' }
+    $reservedV6 = $true
+    if ((Read-TestRoute).endpoint -ne '192.168.1.8:12345') { throw 'Unusable IPv6 shadowed IPv4' }
+    $reservedV6 = $false
     $installed = Join-Path $root 'Start-AsasNativeRoute.ps1'
     if ($null -ne (Read-TestRoute).rootLauncherMatches) { throw 'Missing launcher reported as verified' }
     [IO.File]::WriteAllText($installed,'throw "Never execute installed script during inspection"')

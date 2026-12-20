@@ -15,6 +15,18 @@ $tasks = (Resolve-Path -LiteralPath (Join-Path $Root 'tasks/tasks')).Path
 $logs = (Resolve-Path -LiteralPath (Join-Path $Root 'diagnostics')).Path
 $policy = Join-Path $Root 'native-listener.json'
 
+# Match the IPv6 exclusions in endpoint_observation::is_public_observed_endpoint_v2.
+# IPv4 can still bind locally for authenticated NAT observation.
+function Test-PublicRouteV6([ipaddress]$Address) {
+    if ($Address.AddressFamily -ne 'InterNetworkV6' -or $Address.ScopeId -ne 0) { return $false }
+    $bytes = $Address.GetAddressBytes()
+    $first = 256 * $bytes[0] + $bytes[1]
+    $second = 256 * $bytes[2] + $bytes[3]
+    return $first -ge 0x2000 -and $first -le 0x3fff -and $first -ne 0x2002 -and
+        !($first -eq 0x2001 -and ($second -lt 0x0200 -or $second -eq 0x0db8)) -and
+        !($first -eq 0x3fff -and $second -lt 0x1000)
+}
+
 function Get-RouteEndpoint {
     $script:tentative = $false
     $nic = Get-NetAdapter -Physical | Where-Object {
@@ -25,7 +37,7 @@ function Get-RouteEndpoint {
         Where-Object {
             if ($_.AddressState -eq 'Tentative') { $script:tentative = $true }
             $_.AddressState -eq 'Preferred' -and !$_.SkipAsSource -and
-            $_.IPAddress -match '^[23][0-9a-f]{3}:' -and $_.IPAddress -notmatch '^2001:db8:' -and
+            (Test-PublicRouteV6 $_.IPAddress) -and
             $_.SuffixOrigin -in 'Link','Manual','WellKnown','Dhcp'
         } | Sort-Object IPAddress | Select-Object -First 1
     if ($ip) { return "[$($ip.IPAddress)]:$Port" }
