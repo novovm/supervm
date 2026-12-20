@@ -30,7 +30,7 @@ for target in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
     esac
     SDKROOT="$(xcrun --sdk "$platform" --show-sdk-path)" \
         cargo +1.100.1 rustc --manifest-path "$source_root/Cargo.toml" --locked --release \
-            --no-default-features --features mldsa,native-uca -p aoem-ffi --lib \
+            --no-default-features --features mldsa,native-uca,privacy-verify -p aoem-ffi --lib \
             --target "$target" --crate-type staticlib
     archive="$CARGO_TARGET_DIR/$target/release/libaoem_ffi.a"
     if xcrun --find bitcode_strip >/dev/null 2>&1; then
