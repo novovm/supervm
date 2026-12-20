@@ -48,6 +48,50 @@ fn initial_prefix(
     Ok((left, right, a, b, sender, now))
 }
 
+#[test]
+fn zero_missing_probes_back_off_until_done_or_renewed_loss() -> Result<()> {
+    for lost in [false, true] {
+        let (left, right, mut a, mut b, mut sender, now) = initial_sent()?;
+        let mut ack = NovoRudpAckFrame {
+            header: NovoRudpFrameHeader {
+                version: 1,
+                kind: NovoRudpFrameKind::Ack,
+                session_id: a.session_id(),
+                epoch: 1,
+                sequence: None,
+                window_id: None,
+            },
+            expected_total: sender.body.frame_count() as u64,
+            receiver_done: false,
+            missing_count: 0,
+            current_window: None,
+            current_window_missing_ranges: vec![],
+        };
+        let first = encode_object_ack(sender.body.id(), 11, &ack)?;
+        sender.on_ack(&first, now)?;
+        let at = |ms| now + Duration::from_millis(ms);
+        assert_eq!(sender.poll_send(&left, &mut a, at(10), 1)?, 1);
+        receive(&right, &mut b)?;
+        ack.header.epoch = 2;
+        sender.on_ack(&encode_object_ack(sender.body.id(), 11, &ack)?, at(11))?;
+        assert_eq!(sender.poll_send(&left, &mut a, at(20), 1)?, 0);
+        assert_eq!(sender.poll_send(&left, &mut a, at(30), 1)?, 1);
+        receive(&right, &mut b)?;
+        assert_eq!(sender.status(), ObjectSendState::Sending);
+        if lost {
+            sender.on_ack(&gap_ack(&sender, 3, 100, 100)?, at(31))?;
+            assert_eq!(sender.poll_send(&left, &mut a, at(31), 1)?, 1);
+            assert_eq!(receive(&right, &mut b)?.sequence, 100);
+        } else {
+            ack.header.epoch = 3;
+            ack.receiver_done = true;
+            sender.on_ack(&encode_object_ack(sender.body.id(), 11, &ack)?, at(31))?;
+            assert_eq!(sender.status(), ObjectSendState::Delivered);
+        }
+    }
+    Ok(())
+}
+
 fn early_ack(
     sender: &NativeObjectSender,
     epoch: u64,
@@ -101,6 +145,53 @@ fn udp_credit_advances_initial_while_gap_feedback_is_in_flight() -> Result<()> {
     assert!([receive(&right, &mut b)?, receive(&right, &mut b)?]
         .iter()
         .any(|f| f.sequence == 1 && f.kind == NovoRudpTransportFrameKindV0::Repair));
+    Ok(())
+}
+
+#[test]
+fn udp_same_gap_does_not_consume_each_poll_before_feedback() -> Result<()> {
+    let (left, right, mut a, mut b, mut sender, now) = initial_prefix(0)?;
+    sender.pace_initial_udp();
+    assert_eq!(sender.poll_send(&left, &mut a, now, 8)?, 8);
+    for _ in 0..8 {
+        receive(&right, &mut b)?;
+    }
+    let ack_at = now + Duration::from_millis(350);
+    sender.on_ack(&early_ack(&sender, 1, 8)?, ack_at)?;
+    assert_eq!(sender.poll_send(&left, &mut a, ack_at, 1)?, 1);
+    assert_eq!(receive(&right, &mut b)?.sequence, 1);
+    // Fill the remaining credit just after the first repair. The gap retry
+    // clock is now ahead of the initial-data feedback clock.
+    let fill = ack_at + Duration::from_millis(1);
+    loop {
+        let sent = sender.poll_send(&left, &mut a, fill, 8)?;
+        if sent == 0 {
+            break;
+        }
+        for _ in 0..sent {
+            receive(&right, &mut b)?;
+        }
+    }
+    assert!(sender.initial < sender.body.frame_count());
+    let probe = ack_at + Duration::from_millis(10);
+    assert_eq!(sender.poll_send(&left, &mut a, probe, 1)?, 1);
+    assert_eq!(receive(&right, &mut b)?.sequence, 1);
+    let again = probe + Duration::from_millis(10);
+    sender.on_ack(&early_ack(&sender, 2, 8)?, again)?;
+    assert_eq!(sender.poll_send(&left, &mut a, again, 1)?, 1);
+    assert_eq!(
+        receive(&right, &mut b)?.kind,
+        NovoRudpTransportFrameKindV0::Data
+    );
+    let next = again + Duration::from_millis(1);
+    assert_eq!(sender.poll_send(&left, &mut a, next, 1)?, 0);
+    let later = ack_at + Duration::from_millis(351);
+    let mut repaired = false;
+    for _ in 0..sender.poll_send(&left, &mut a, later, 2)? {
+        let frame = receive(&right, &mut b)?;
+        repaired |= frame.kind == NovoRudpTransportFrameKindV0::Repair && frame.sequence == 1;
+    }
+    assert!(repaired, "a lost gap must still retry without another ACK");
     Ok(())
 }
 

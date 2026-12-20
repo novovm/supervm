@@ -304,8 +304,9 @@ impl NativeLifecycle {
                                     .map(|vote| vote.validator_id)
                                     .collect::<Vec<_>>()
                                     .into(),
-                                pull_only: block.stored().is_application_grant()
-                                    && self.application_hints_enabled(),
+                                // RequestDecision fans out. Only the receiver selects a
+                                // body source, even without application references.
+                                pull_only: block.stored().is_application_grant(),
                                 body_pending: false,
                             };
                             // One cache per peer has a separate, explicit bound
@@ -458,8 +459,8 @@ impl NativeLifecycle {
 
     // Called ONLY for the original sender's actual Delivered completion.
     // A periodic RequestDecision reaches every peer. Its DONE acknowledges
-    // the decision alone. In reference mode only the receiver knows whether
-    // the signed inputs reconstructed its NUAP body. Its existing missing-body
+    // the decision alone. Only the receiver knows whether it already has
+    // the NUAP body from another source. Its existing missing-body
     // owner pulls from an authenticated source and rotates on failed repair.
     pub(super) fn archive_delivery_completed(&mut self, peer: usize, fragment: Hash) {
         let session = self.channel.session_id(peer);

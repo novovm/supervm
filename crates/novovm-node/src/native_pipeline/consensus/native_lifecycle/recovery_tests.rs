@@ -86,23 +86,23 @@ fn native_archive_poll_coalesces_same_context_across_peers() -> Result<()> {
         for state in &node.archives {
             let cached = state.cached.as_ref().expect("checked archive");
             ensure!(cached.context == context && !cached.body_pending);
+            ensure!(cached.pull_only);
             ensure!(cached.decision.fragment_id() == decision_id);
             ensure!(cached.body.fragment_id() == body_id);
             ensure!(Arc::ptr_eq(&first.precommitters, &cached.precommitters));
             ensure!(cached.charge() <= node.codec.message_bytes.saturating_mul(2));
         }
-        let needs_body = !first.precommitters.contains(&node.peers[0]);
         // Direct completion stimulus checks the original continuation boundary;
         // it is NOT a claim that a fabricated transport ACK was observed.
         node.archive_delivery_completed(0, decision_id);
-        ensure!(node.archives[0].cached.as_ref().unwrap().body_pending == needs_body);
+        ensure!(!pending(node));
         ensure!(node.archives[1..].iter().all(|state| !state
             .cached
             .as_ref()
             .unwrap()
             .body_pending));
         node.archive_delivery_completed(1, body_id);
-        ensure!(node.archives[0].cached.as_ref().unwrap().body_pending == needs_body);
+        ensure!(!pending(node));
         ensure!(node.progress.head() == head);
         Ok(())
     })
@@ -149,9 +149,9 @@ fn native_archive_poll_reuse_keeps_independent_pending_and_delivery_budget() -> 
         let first = node.archives[0].cached.as_ref().unwrap();
         let decision = first.decision.fragment_id();
         let canonical_body = first.body_id;
-        let needs_body = !first.precommitters.contains(&node.peers[0]);
+        ensure!(first.pull_only);
         node.archive_delivery_completed(0, decision);
-        ensure!(node.archives[0].cached.as_ref().unwrap().body_pending == needs_body);
+        ensure!(!pending(node));
         // Fill the ORIGINAL auxiliary queue with unsent bounded requests.
         // Existing real consensus deliveries/handles remain untouched.
         for index in 0..=node.limits.messages_per_peer {
@@ -172,7 +172,7 @@ fn native_archive_poll_reuse_keeps_independent_pending_and_delivery_budget() -> 
         ensure!(node.archives[1].decision_pending);
         ensure!(node.archives[1].body_request == Some(canonical_body));
         ensure!(!node.archives[1].cached.as_ref().unwrap().body_pending);
-        ensure!(node.archives[0].cached.as_ref().unwrap().body_pending == needs_body);
+        ensure!(!pending(node));
         ensure!(node.bytes[1] == bytes && node.deliveries[1].len() == count);
         poll_archive_peer(node, pipeline, 1)?;
         ensure!(node.archives[1].decision_pending);
@@ -247,7 +247,11 @@ fn native_archive_verified_precommit_skips_automatic_body_but_serves_explicit_re
                     .contains(id)
             })
             .context("published quorum lacks a remote precommit voter")?;
-        let cached = node.archives[peer].cached.as_ref().unwrap();
+        // Preserve coverage of the eager policy for other business types.
+        // Otherwise pull-only would mask a broken voter possession check.
+        let cached = node.archives[peer].cached.as_mut().unwrap();
+        ensure!(cached.pull_only);
+        cached.pull_only = false;
         ensure!(cached.context == context && !cached.body_pending);
         let decision = cached.decision.fragment_id();
         let fragment = cached.body.fragment_id();
@@ -338,7 +342,10 @@ fn native_archive_reference_decision_waits_for_exact_pull_and_preserves_repair()
         // changing the signed certificate or enabling hints on a live chain.
         let cached = node.archives[0].cached.as_mut().unwrap();
         cached.precommitters = Arc::from([]);
-        cached.pull_only = true;
+        ensure!(
+            cached.pull_only,
+            "published NUAP must wait for a pull by default"
+        );
         let decision = cached.decision.fragment_id();
         let id = cached.body_id;
         let fragment = cached.body.fragment_id();

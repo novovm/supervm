@@ -1274,13 +1274,30 @@ impl NativeLifecycle {
         self.requested
             .retain(|key, claim| claim.claim().is_some() || missing.contains(key));
         if !missing.is_empty() {
-            let shared = self.application_hints_enabled();
             let parent = self.progress.context();
-            let pulls =
-                body_pull::schedule(&missing, &mut self.requested, shared, repair_due, |owner| {
+            let pulls = body_pull::schedule(
+                &missing,
+                &mut self.requested,
+                repair_due,
+                |owner, fragment| {
+                    self.peers
+                        .iter()
+                        .position(|p| *p == owner)
+                        .is_some_and(|peer| {
+                            self.channel.session_id(peer).is_some()
+                                && self.deliveries[peer].iter().any(|d| {
+                                    d.admitted
+                                        && d.realtime
+                                        && !d.retiring
+                                        && d.prepared.fragment_id() == fragment
+                                })
+                        })
+                },
+                |owner| {
                     let peer = self.peers.iter().position(|p| *p == owner)?;
                     self.channel.recovery_progress(peer, now, &parent)
-                });
+                },
+            );
             for (id, sources) in pulls {
                 if sources
                     .iter()
@@ -1295,13 +1312,11 @@ impl NativeLifecycle {
                     let Some(peer) = self.peers.iter().position(|p| *p == source) else {
                         continue;
                     };
-                    if shared
-                        && self.deliveries[peer].iter().any(|d| {
-                            !d.retiring
-                                && d.realtime
-                                && d.prepared.fragment_id() == request.fragment_id()
-                        })
-                    {
+                    if self.deliveries[peer].iter().any(|d| {
+                        !d.retiring
+                            && d.realtime
+                            && d.prepared.fragment_id() == request.fragment_id()
+                    }) {
                         // Already owned by this exact transport queue. Keep
                         // the repair cursor without accounting a new send.
                         self.requested.insert(

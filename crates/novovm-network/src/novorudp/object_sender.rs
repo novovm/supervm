@@ -106,6 +106,7 @@ struct InitialFlight {
     first_write: Option<Instant>,
     feedback_span: Option<Duration>,
     repair_started: Option<Instant>,
+    probed_gap: Option<u64>,
 }
 
 impl InitialFlight {
@@ -462,6 +463,12 @@ impl NativeObjectSender {
         self.acknowledged_best = self
             .acknowledged_best
             .max(self.body.frame_count() as u64 - ack.missing_count);
+        // A receiver may have evicted the complete but unconsumed object.
+        // Do not carry the DONE probe cadence into a new repair pass.
+        if self.last_missing == Some(0) && ack.missing_count != 0 {
+            self.attempts = 0;
+            self.feedback_deadline = self.feedback_due(now);
+        }
         self.last_missing = Some(ack.missing_count);
         if ack
             .current_window_missing_ranges
@@ -588,8 +595,16 @@ impl NativeObjectSender {
                     .zip(flight.feedback_span)
                     .is_some_and(|(start, span)| now.saturating_duration_since(start) < span)
             });
-        let retry =
-            ordinary_retry || (gap_plan.is_some() && (!in_flight || self.initial >= initial_end));
+        // A later ACK epoch can repeat the same hole before even one reply
+        // could arrive. Keep the first no-credit probe, then yield the lane
+        // until the hole changes or the measured flight ends.
+        let retry = ordinary_retry
+            || gap_plan.as_ref().is_some_and(|plan| {
+                !in_flight
+                    || (self.initial >= initial_end
+                        && self.flight.as_ref().and_then(|f| f.probed_gap)
+                            != Some(plan.window.missing_ranges[0].start))
+            });
         if idle_cursor && self.initial >= initial_end && !retry {
             if let Some(p) = &mut self.diagnostic_progress {
                 p.polls.feedback_wait = p.polls.feedback_wait.saturating_add(1);
@@ -901,6 +916,7 @@ impl NativeObjectSender {
                     if let Some(flight) = &mut self.flight {
                         if !in_flight {
                             flight.repair_started = Some(now);
+                            flight.probed_gap = None;
                         }
                     }
                     let repair = self.repair.as_mut().expect("current repair cursor");
@@ -928,6 +944,9 @@ impl NativeObjectSender {
                 }
                 PendingCursor::Probe => {
                     if self.initial < self.body.frame_count() {
+                        if let Some(flight) = &mut self.flight {
+                            flight.probed_gap = Some(pending.frame.sequence);
+                        }
                         self.repair_feedback_deadline = Some(self.feedback_due(now));
                     }
                     break;
@@ -968,6 +987,18 @@ impl NativeObjectSender {
                 now
             };
             self.feedback_deadline = self.feedback_due(now);
+            // Zero missing still requires DONE. After each actual UDP probe,
+            // space retries by one more feedback interval. Keep another
+            // opportunity before expiry whenever the original wait allows.
+            if self.last_missing == Some(0)
+                && self.attempts > 0
+                && !session.is_bound_reliable_carrier()
+            {
+                let base = self.feedback_deadline.saturating_duration_since(now);
+                let remaining = self.deadline.saturating_duration_since(now);
+                let extra = base.saturating_mul(u32::try_from(self.attempts).unwrap_or(u32::MAX));
+                self.feedback_deadline += extra.min((remaining / 2).saturating_sub(base));
+            }
         }
         Ok(sent)
     }
