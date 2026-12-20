@@ -48,6 +48,33 @@ pub enum EconomicError {
     NonIncreasingPricePeriod,
 }
 
+// Inclusive upper rank and gross NOV. Both per-enrollment pricing and
+// authenticated prefix checks must use the same schedule.
+const REWARD_TIERS: [(u64, u128); 4] = [(100, 50), (500, 22), (5_000, 12), (10_000, 2)];
+
+/// Total enrollment issuance only. Sponsored enrollments add no issuance.
+pub fn enrollment_issuance_atoms(count: u64) -> Result<u128, EconomicError> {
+    let mut lower = 0;
+    let mut total = 0u128;
+    for (upper, gross) in REWARD_TIERS {
+        let width = count
+            .min(upper)
+            .checked_sub(lower)
+            .ok_or(EconomicError::Overflow)?;
+        total = gross
+            .checked_mul(u128::from(width))
+            .and_then(|nov| total.checked_add(nov))
+            .ok_or(EconomicError::Overflow)?;
+        if count <= upper {
+            break;
+        }
+        lower = upper;
+    }
+    total
+        .checked_mul(NOV_ATOMS_PER_NOV)
+        .ok_or(EconomicError::Overflow)
+}
+
 pub fn enrollment_amounts(
     nonfounder_count: u64,
     fee_source: EnrollmentFeeSource,
@@ -55,13 +82,10 @@ pub fn enrollment_amounts(
     let next_nonfounder_count = nonfounder_count
         .checked_add(1)
         .ok_or(EconomicError::Overflow)?;
-    let reward_nov = match next_nonfounder_count {
-        1..=100 => 50,
-        101..=500 => 22,
-        501..=5_000 => 12,
-        5_001..=10_000 => 2,
-        _ => 0,
-    };
+    let reward_nov = REWARD_TIERS
+        .iter()
+        .find(|(upper, _)| next_nonfounder_count <= *upper)
+        .map_or(0, |&(_, gross)| gross);
     let total_issuance_atoms = reward_nov * NOV_ATOMS_PER_NOV;
     let (recipient_atoms, sponsor_debit_atoms) = match (reward_nov, fee_source) {
         (0, EnrollmentFeeSource::Sponsor) => (0, UCA_FEE_ATOMS),
@@ -224,7 +248,10 @@ mod tests {
                 assert_eq!(result.total_issuance_atoms, expected * NOV_ATOMS_PER_NOV);
             }
             minted += result.total_issuance_atoms;
+            assert_eq!(enrollment_issuance_atoms(index).unwrap(), minted);
         }
+        assert_eq!(enrollment_issuance_atoms(0).unwrap(), 0);
+        assert_eq!(enrollment_issuance_atoms(u64::MAX).unwrap(), minted);
         assert_eq!(minted, 77_800 * NOV_ATOMS_PER_NOV);
         assert_eq!(
             INITIAL_SUPPLY_ATOMS + minted,

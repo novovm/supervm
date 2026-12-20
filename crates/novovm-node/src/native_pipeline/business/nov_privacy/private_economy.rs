@@ -100,21 +100,11 @@ impl Supply {
     /// Before policy rollover exists, all non-genesis issuance is either
     /// the native reward schedule or the current cumulative contribution.
     fn check_contribution(&self, prior: u128) -> Result<()> {
-        let mut expected = Self {
-            founder_bound: true,
-            issued: INITIAL_SUPPLY_ATOMS,
-            ..Self::default()
-        };
-        // Only the reward prefix contributes to supply. A paid tail can be
-        // arbitrarily long. Validate its boundary without iterating over it.
-        while expected.count < self.count {
-            if enrollment_amounts(expected.count, EnrollmentFeeSource::Sponsor).is_ok() {
-                break;
-            }
-            expected.reward()?;
-        }
+        let expected = INITIAL_SUPPLY_ATOMS
+            .checked_add(novovm_protocol::native_economics::enrollment_issuance_atoms(self.count)?)
+            .context("enrollment issuance overflow")?;
         ensure!(
-            expected.issued.checked_add(prior) == Some(self.issued),
+            expected.checked_add(prior) == Some(self.issued),
             "settlement cursor disagrees with private supply"
         );
         Ok(())
@@ -386,24 +376,32 @@ pub(crate) fn supply_keys(pin: NodeHash) -> Result<[Vec<u8>; 3]> {
 
 // Reconstruct the same pre-root transcript for issuance and local recovery.
 // This is not a proof verifier or a source of write authority.
-fn first_reward_transcript(
+fn reward_transcript(
     packet: &novovm_protocol::native_economics::reward::packet::Packet<'_>,
     request: NodeHash,
     management_key_ref: NodeHash,
 ) -> Result<(Supply, AssetAccountAuthorityV2, NodeHash)> {
     let ctx = &packet.context;
     ensure!(
-        ctx.prior_count == 0
-            && ctx.position.height == 2
+        ctx.prior_count.checked_add(2) == Some(ctx.position.height)
             && ctx.position.index == 0
             && request != [0; 32]
             && packet.recovery_proofs.is_some(),
-        "expected first reward after H1"
+        "expected consecutive reward after H1"
     );
+    // Prepare derives the proposed prefix without replaying enrollment history.
+    // Execute checks its count, issuance, fees and contribution at the parent.
     let mut supply = Supply {
         founder_bound: true,
-        issued: INITIAL_SUPPLY_ATOMS,
-        ..Default::default()
+        count: ctx.prior_count,
+        issued: INITIAL_SUPPLY_ATOMS
+            .checked_add(
+                novovm_protocol::native_economics::enrollment_issuance_atoms(ctx.prior_count)?,
+            )
+            .context("enrollment issuance overflow")?,
+        fees: UCA_FEE_ATOMS
+            .checked_mul(u128::from(ctx.prior_count))
+            .context("fee overflow")?,
     };
     let amounts = supply.reward()?;
     let domain = packet.economic_pin;
@@ -452,7 +450,10 @@ pub fn read_first_reward(
     let packet = packet::decode(raw)?;
     let ctx = &packet.context;
     ensure!(
-        ctx.chain == chain && ctx.genesis == genesis && packet.claims[0].account == *account,
+        ctx.prior_count == 0
+            && ctx.chain == chain
+            && ctx.genesis == genesis
+            && packet.claims[0].account == *account,
         "wrong reward account or domain"
     );
     let command = SignedEconomicEnrollmentV1::decode(packet.request)?;
@@ -467,7 +468,7 @@ pub fn read_first_reward(
         genesis,
         ctx.position.height,
     )?;
-    let (_, _, statement) = first_reward_transcript(
+    let (_, _, statement) = reward_transcript(
         &packet,
         Sha256::digest(transcript).into(),
         intent.receiving_key_ref,
@@ -507,11 +508,11 @@ pub fn read_first_reward(
     Ok(item)
 }
 
-// Compile the first reward's keys and bytes with the same source transcript
+// Compile the reward's keys and bytes with the same source transcript
 // as plan_with_binding. This function cannot authorize a write. The caller
-// must require the exact H1 supply, fresh keys, and verified proof pair.
+// must require the authenticated supply prefix, fresh keys, and verified proof pair.
 #[cfg(all(test, feature = "genesis-pair-qualification"))]
-pub(crate) fn first_reward_effects(
+pub(crate) fn qualified_reward_effects(
     packet: &novovm_protocol::native_economics::reward::packet::Packet<'_>,
     request: NodeHash,
     management_key_ref: NodeHash,
@@ -520,8 +521,7 @@ pub(crate) fn first_reward_effects(
     let ctx = &packet.context;
     let domain = packet.economic_pin;
     let binding = private_nov_owner_reference(&packet.claims[0].account);
-    let (supply, controller, statement) =
-        first_reward_transcript(packet, request, management_key_ref)?;
+    let (supply, controller, statement) = reward_transcript(packet, request, management_key_ref)?;
     let mut writes = account_record_changes(ctx.chain, &ctx.genesis, &controller)?;
     writes.push(view_authority::initial_for_pin(domain, &packet.claims[0])?);
     for (tag, value) in [(0u8, request), (1, binding)] {

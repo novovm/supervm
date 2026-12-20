@@ -763,6 +763,38 @@ fn run_native_uca_service_fixture_with_versioned(
     let node_keys = (0..4)
         .map(|index| config::test_custody::generate_node_keys(&directory, 781, index, &crypto))
         .collect::<Result<Vec<_>>>()?;
+    // Provision the isolated founder and first ordinary operator roles before
+    // signing the manifest. Keep every validator/transport pair, weight and
+    // canonical rotation. This case requires the initial proposers online and
+    // authorized; it does not qualify failover to bootstrap-only peers.
+    #[cfg(all(feature = "iroh-transport", feature = "genesis-pair-qualification"))]
+    let node_keys = if flow == FixtureFlow::RewardFinality
+        && std::env::var_os("NOVOVM_TEST_CONSECUTIVE_REWARDS").is_some()
+    {
+        use novovm_consensus::round_bft::wire::Validator;
+        let mut pairs = node_keys;
+        let mut members = pairs
+            .iter()
+            .map(|pair| Validator::new(pair.signer.public_key(), 1))
+            .collect::<Result<Vec<_>>>()?;
+        let set = ValidatorSet::new(781, 1, 1, members.clone())?;
+        for (height, slot) in [(2, 0), (3, 2)] {
+            let proposer = set.leader(height, 0)?;
+            let index = members
+                .iter()
+                .position(|m| m.id() == proposer)
+                .context("unknown proposer")?;
+            members.swap(slot, index);
+            pairs.swap(slot, index);
+        }
+        ensure!(
+            ValidatorSet::new(781, 1, 1, members)?.hash() == set.hash(),
+            "validator set changed"
+        );
+        pairs
+    } else {
+        node_keys
+    };
     let (client_identity, _) = config::test_custody::generate_transport_key(
         &directory,
         781,

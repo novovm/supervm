@@ -238,7 +238,10 @@ impl OriginPlan {
                                 )?,
                                 "invalid NVRWD001 reward binding"
                             );
-                            println!("H2 Prepare verified NVRWD001 binding and both signatures");
+                            println!(
+                                "H{} Prepare verified NVRWD001 binding and both signatures",
+                                context.height
+                            );
                         }
                         #[cfg(not(all(test, feature = "genesis-pair-qualification")))]
                         anyhow::bail!("no active public reward proof suite");
@@ -246,7 +249,7 @@ impl OriginPlan {
                         {
                             ensure!(
                                 raws.len() == 1,
-                                "first reward requires a single atomic registration"
+                                "reward requires a single atomic registration"
                             );
                             access.extend(paid_enrollment::reward_access(packet)?);
                             access.extend(paid_enrollment::reward_writes(
@@ -722,16 +725,16 @@ impl OriginInput {
                         {
                             let proofs = packet
                                 .recovery_proofs
-                                .context("missing H2 recovery proofs")?;
+                                .context("missing reward recovery proofs")?;
                             let verifier =
                                 aoem_bindings::genesis_pair::RecoveryQualification::load()?;
                             for (public, proof) in instances.iter().zip(proofs) {
                                 ensure!(verifier.verify(public, proof)?, "invalid recovery proof");
                             }
                             println!(
-                                "H2 Execute verified both HPKE proofs against authenticated supply"
+                                "Reward execute verified both HPKE proofs against authenticated supply"
                             );
-                            changes.extend(payment.stage_first_reward(
+                            changes.extend(payment.stage_qualified_reward(
                                 &packet,
                                 proof.intent_digest(),
                                 *request_hash,

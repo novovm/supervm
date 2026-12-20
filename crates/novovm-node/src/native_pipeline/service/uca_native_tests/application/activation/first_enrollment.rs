@@ -120,7 +120,7 @@ pub(in super::super::super) fn run_founder(
         // authenticated capture and execution used by proposers and validators.
         for wrong_device in [
             crypto.generate_keypair()?,
-            read_founder_fixture_device(&configs[1], context.chain_id)?,
+            read_enrollment_device(&configs[1], context.chain_id)?,
         ] {
             let plan = OriginPlan::prepare(
                 vec![sign_founder(&wrong_device)?],
@@ -168,7 +168,7 @@ pub(in super::super::super) fn run_founder(
                 .all(|node| node.node.controller.parent() == parent));
         }
         println!("The native H1 executor rejected valid signatures by both an unrelated device and another genesis validator device at the certified H0 root");
-        sign_founder(&read_founder_fixture_device(&configs[0], context.chain_id)?)?
+        sign_founder(&read_enrollment_device(&configs[0], context.chain_id)?)?
     } else {
         sign_founder(&crypto.generate_keypair()?)?
     };
@@ -406,27 +406,33 @@ pub(in super::super::super) fn run_founder(
     println!(
         "H1 NVECON03 verified at the receiving root, wrong domain and mutated proofs rejected"
     );
-    run_first_paid_enrollment(
-        owner,
-        &crypto,
-        &serving_configs,
-        &client_identity,
-        &mut nodes,
-        &mut clients,
-        _offline_dir.path(),
-        economic_pin,
-        &treasury_grant,
-        [notes[0].output, notes[1].output],
-        &views[1],
-        flow,
-        receiving.record.account,
-        &keys[0],
-        &views[0],
-    )?;
+    let consecutive = flow == FixtureFlow::RewardFinality
+        && std::env::var_os("NOVOVM_TEST_CONSECUTIVE_REWARDS").is_some();
+    for prior_count in 0..=u64::from(consecutive) {
+        run_paid_enrollment(
+            prior_count,
+            consecutive,
+            owner,
+            &crypto,
+            &mut serving_configs,
+            &client_identity,
+            &mut nodes,
+            &mut clients,
+            _offline_dir.path(),
+            economic_pin,
+            &treasury_grant,
+            [notes[0].output, notes[1].output],
+            &views[1],
+            flow,
+            receiving.record.account,
+            &keys[0],
+            &views[0],
+        )?;
+    }
     shutdown(nodes)
 }
 
-fn read_founder_fixture_device(config: &ResidentConfig, chain_id: u64) -> Result<MldsaKeyPair> {
+fn read_enrollment_device(config: &ResidentConfig, chain_id: u64) -> Result<MldsaKeyPair> {
     let key = purpose_keys::read_mldsa_material(
         &config.transport_key_file,
         PurposeV1::Transport,
@@ -438,10 +444,12 @@ fn read_founder_fixture_device(config: &ResidentConfig, chain_id: u64) -> Result
     })
 }
 
-fn run_first_paid_enrollment(
+fn run_paid_enrollment(
+    prior_count: u64,
+    consecutive: bool,
     owner: &AoemExecFacade,
     crypto: &MldsaRuntime,
-    configs: &[ResidentConfig],
+    configs: &mut [ResidentConfig],
     client_identity: &TransportIdentity,
     nodes: &mut Vec<rpc::RpcLifecycle>,
     clients: &mut Vec<client::NativeApplicationClient>,
@@ -463,11 +471,19 @@ fn run_first_paid_enrollment(
         native_query::AccountId,
     };
     let parent = nodes[0].node.controller.parent();
-    assert_eq!(parent.height, 1);
+    let target = prior_count + 2;
+    assert_eq!(parent.height, target - 1);
     let context = nodes[0].node.controller.context();
     let enrollment_started = Instant::now();
     let root = crypto.generate_keypair()?;
-    let device = crypto.generate_keypair()?;
+    // Use a separate protected transport device for the next ordinary node.
+    // It remains bootstrap-only until its own grant is finalized and reopened.
+    let enroll_node = consecutive && prior_count == 0;
+    let device = if enroll_node {
+        read_enrollment_device(&configs[2], context.chain_id)?
+    } else {
+        crypto.generate_keypair()?
+    };
     let wallet_key = crypto.generate_keypair()?;
     let key_ref = derive_primary_key_ref_from_binding_v1(UcaKeyAlgo::Mldsa65, &root.public_key);
     let identity = UcaIdentityIdV1::new(
@@ -476,6 +492,10 @@ fn run_first_paid_enrollment(
     .map_err(anyhow::Error::msg)?;
     let treasury = AccountId::Bytes32([2; 32]);
     let operator = std::env::var_os("NOVOVM_UCA_TEST_NODE_ENROLLMENT_CTL");
+    ensure!(
+        !consecutive || operator.is_none(),
+        "separate operator profile required"
+    );
     let used_node_operator = operator.is_some();
     let signed = if let Some(ctl) = operator {
         sign_ordinary_node_operator(
@@ -492,7 +512,7 @@ fn run_first_paid_enrollment(
                 genesis: context.genesis_config_commitment,
                 identity: identity.clone(),
                 primary_key_ref: key_ref.as_slice().try_into()?,
-                valid_from_height: 2,
+                valid_from_height: target,
                 valid_until_height: 12,
             },
             device_scope: ApplicationGrantSelectorV1::novochat_self_device(
@@ -531,7 +551,14 @@ fn run_first_paid_enrollment(
     let (first, binding) = signed.check_shape()?;
     let user_view = novovm_wallet::NovNoteViewingKeyV1::generate()?;
     #[cfg(all(windows, feature = "genesis-pair-qualification"))]
-    let wallet_dir = std::env::var_os(windows_wallet::DIR).map(std::path::PathBuf::from);
+    let wallet_dir = std::env::var_os(windows_wallet::DIR).map(|dir| {
+        let path = std::path::PathBuf::from(dir);
+        if prior_count == 0 {
+            path
+        } else {
+            path.with_extension(format!("h{target}"))
+        }
+    });
     #[cfg(all(windows, feature = "genesis-pair-qualification"))]
     if let Some(dir) = &wallet_dir {
         ensure!(flow == FixtureFlow::RewardFinality, "isolated H2 only");
@@ -546,7 +573,7 @@ fn run_first_paid_enrollment(
     #[cfg(not(feature = "genesis-pair-qualification"))]
     let (raw, [reward_note, fee_note]): (Vec<u8>, [novovm_wallet::PreparedPrivateNote; 2]) =
         Err::<_, anyhow::Error>(anyhow::anyhow!(
-            "H2 requires a pinned reward prover and public encryption proof"
+            "H{target} requires a pinned reward prover and public encryption proof"
         ))?;
     #[cfg(feature = "genesis-pair-qualification")]
     let (raw, [reward_note, fee_note]) = {
@@ -621,10 +648,10 @@ fn run_first_paid_enrollment(
             genesis,
             parent: parent.state_root,
             position: UcaOriginV1 {
-                height: 2,
+                height: target,
                 index: 0,
             },
-            prior_count: 0,
+            prior_count,
             treasury,
         };
         let recovery = aoem_bindings::genesis_pair::RecoveryQualification::load()?;
@@ -640,7 +667,7 @@ fn run_first_paid_enrollment(
                     let start = Instant::now();
                     let proof = recovery.prove_checked(public, witness)?;
                     println!(
-                        "H2 serial HPKE prove_checked_us={}",
+                        "H{target} serial HPKE prove_checked_us={}",
                         start.elapsed().as_micros()
                     );
                     Ok(proof)
@@ -661,7 +688,7 @@ fn run_first_paid_enrollment(
                 Ok(frame)
             })?;
             println!(
-                "H2 pair_prove_frame_us={}",
+                "H{target} pair_prove_frame_us={}",
                 pair_start.elapsed().as_micros()
             );
             let input = novovm_wallet::enrollment_reward::EnrollmentRewardPacket {
@@ -709,13 +736,18 @@ fn run_first_paid_enrollment(
             );
             let start = Instant::now();
             let raw = make(certs).prove_and_store_windows(owner, &user_view, &path)?;
-            println!("H2 SDK prove_store_us={}", start.elapsed().as_micros());
+            println!(
+                "H{target} SDK prove_store_us={}",
+                start.elapsed().as_micros()
+            );
             let reopened = reopen_windows_enrollment(&path, &request, &user_view)?;
             ensure!(
                 *reopened == raw,
                 "SDK packet differs from protected readback"
             );
-            if let Some(ctl) = std::env::var_os("NOVOVM_UCA_VERIFY_REWARD_CTL") {
+            if let Some(ctl) =
+                std::env::var_os("NOVOVM_UCA_VERIFY_REWARD_CTL").filter(|_| prior_count == 0)
+            {
                 windows_wallet::check_installed_reward(
                     &ctl,
                     enrollment_state,
@@ -737,7 +769,7 @@ fn run_first_paid_enrollment(
         let instances = decoded.recovery_instances(pins.prior_count)?;
         let pair = decoded.recovery_proofs.context("missing proof pair")?;
         println!(
-            "H2 enrollment_prepare_us={}",
+            "H{target} enrollment_prepare_us={}",
             enrollment_started.elapsed().as_micros()
         );
         for i in 0..2 {
@@ -746,7 +778,10 @@ fn run_first_paid_enrollment(
                 recovery.verify(&instances[i], pair[i])?,
                 "proof failed round trip"
             );
-            println!("H2 resident_verify_us={}", start.elapsed().as_micros());
+            println!(
+                "H{target} resident_verify_us={}",
+                start.elapsed().as_micros()
+            );
             ensure!(
                 !recovery.verify(&instances[i], pair[1 - i])?,
                 "accepted swapped proof"
@@ -759,7 +794,7 @@ fn run_first_paid_enrollment(
             );
         }
         println!(
-            "H2 signed enrollment with NVRWD001, two outputs and grants: {} bytes",
+            "H{target} signed enrollment with NVRWD001, two outputs and grants: {} bytes",
             raw.len()
         );
         let outputs: [_; 2] = std::array::from_fn(|i| {
@@ -803,13 +838,33 @@ fn run_first_paid_enrollment(
     }
     assert!(nodes
         .iter()
-        .all(|node| node.node.controller.parent().height == 1));
-    if nodes[1].node.bootstrap_limited() {
+        .all(|node| node.node.controller.parent().height == target - 1));
+    let proposer_index = |round| -> Result<usize> {
+        let id = nodes[0].node.validators.leader(target, round)?;
+        for (i, member) in configs[0].genesis.validators.iter().enumerate() {
+            if novovm_consensus::round_bft::wire::Validator::new(&member.public_key, member.weight)?
+                .id()
+                == id
+            {
+                return Ok(i);
+            }
+        }
+        anyhow::bail!("proposer missing from validator roster")
+    };
+    for round in 0..4 {
+        let index = proposer_index(round)?;
+        println!(
+            "H{target} R{round} proposer={index} bootstrap_only={}",
+            nodes[index].node.bootstrap_limited()
+        );
+    }
+    let bootstrap = nodes[1].node.bootstrap_limited();
+    if bootstrap {
         let rejected = nodes[1].status()["gossip_rejected_inputs"]
             .as_u64()
             .unwrap_or_default();
         submit(nodes, &mut clients[1], &raw)?;
-        println!("H2 bootstrap carrier delivered reward envelope");
+        println!("H{target} bootstrap carrier delivered reward envelope");
         let deadline = Instant::now() + TIMEOUT;
         while nodes[1].status()["gossip_rejected_inputs"]
             .as_u64()
@@ -822,31 +877,47 @@ fn run_first_paid_enrollment(
             );
             tick(nodes)?;
         }
-        assert_eq!(nodes[1].node.controller.parent().height, 1);
+        assert_eq!(nodes[1].node.controller.parent().height, target - 1);
         println!("V14 bootstrap refused ordinary enrollment after founder activation at H1");
-    } else {
-        submit(nodes, &mut clients[1], &raw)?;
     }
     let start = Instant::now();
+    let deadline = start + TIMEOUT;
     for node in nodes.iter_mut() {
         node.start_registration_load_trace(start);
+    }
+    if !bootstrap {
+        submit(nodes, &mut clients[1], &raw)?;
+    }
+    if prior_count > 0 {
+        ensure!(
+            !nodes[2].node.bootstrap_limited(),
+            "missing finalized H2 operator grant"
+        );
+        submit(nodes, &mut clients[2], &raw)?;
     }
     submit(nodes, &mut clients[0], &raw)?;
     // Transport success does not imply admission. Query the exact signed
     // request, not the global pending count (other registrations may race).
-    let deadline = Instant::now() + TIMEOUT;
     let mut received = false;
     let mut verified = false;
+    let mut observed_round = None;
     let finalized_hash = loop {
+        let round = nodes[0].node.controller.round();
+        if observed_round != Some(round) {
+            observed_round = Some(round);
+            for (i, node) in nodes.iter().enumerate() {
+                println!("H{target} elapsed_us={} validator={i} round={} local_proposer={} bootstrap_only={}",start.elapsed().as_micros(),node.node.controller.round(),node.node.controller.is_local_leader()?,node.node.bootstrap_limited());
+            }
+        }
         if Instant::now() >= deadline {
             for (i, node) in nodes.iter().enumerate() {
                 let controller = &node.node.controller;
-                eprintln!("H2 validator={i} height={} round={} leader={} bootstrap={} rejected={} phases_ms_height_round={:?}",
+                eprintln!("H{target} validator={i} height={} round={} leader={} bootstrap={} rejected={} phases_us_height_round={:?}",
                     controller.parent().height,controller.round(),controller.is_local_leader()?,
                     node.node.bootstrap_limited(),node.status()["gossip_rejected_inputs"],
                     node.registration_load_milestones());
             }
-            anyhow::bail!("H2 registration stalled before finality (received={received}, verified={verified})");
+            anyhow::bail!("H{target} registration stalled before finality (received={received}, verified={verified})");
         }
         let status = match query(
             nodes,
@@ -862,53 +933,58 @@ fn run_first_paid_enrollment(
                 tick(nodes)?;
                 continue;
             }
-            _ => anyhow::bail!("unexpected H2 registration response"),
+            _ => anyhow::bail!("unexpected H{target} registration response"),
         };
         match status {
             RegistrationStatusV1::NotRecent => {}
             RegistrationStatusV1::Received => received = true,
             RegistrationStatusV1::Verified => verified = true,
             RegistrationStatusV1::Finalized { height, block_hash } => {
-                ensure!(height == 2, "unexpected reward enrollment height");
+                ensure!(height == target, "unexpected reward enrollment height");
                 break block_hash;
             }
             failure => {
                 ensure!(
-                    nodes.iter().all(|n| n.node.controller.parent().height == 1),
-                    "H2 head changed despite registration rejection"
+                    nodes
+                        .iter()
+                        .all(|n| n.node.controller.parent().height == target - 1),
+                    "H{target} head changed despite registration rejection"
                 );
-                anyhow::bail!("H2 registration rejected before publication ({failure:?}, verified={verified})");
+                anyhow::bail!("H{target} registration rejected before publication ({failure:?}, verified={verified})");
             }
         }
     };
-    let paid_heads = heads(nodes, clients, 2, 0)?;
+    let paid_heads = heads(nodes, clients, target, 0)?;
     assert_eq!(paid_heads[0].block_hash, finalized_hash);
     assert!(paid_heads.iter().all(|head| head == &paid_heads[0]));
-    println!(
-        "H2 accepted_submit_through_heads_us={}",
-        start.elapsed().as_micros()
+    let through_heads = start.elapsed();
+    ensure!(
+        through_heads < TIMEOUT,
+        "reward finality exceeded the submission deadline"
     );
+    let ingress_count = 1 + usize::from(!bootstrap) + usize::from(prior_count > 0);
+    println!("H{target} identical_envelope_ingresses={ingress_count} accepted_submit_through_heads_us={}", through_heads.as_micros());
     println!(
-        "H2 four validators finalized the same reward block, root={:?}",
+        "H{target} four validators finalized the same reward block, root={:?}",
         paid_heads[0].state_root
     );
     for (index, node) in nodes.iter().enumerate() {
         let status = node.status();
         println!(
-            "H2 validator={index} cumulative archive={} warm={}",
+            "H{target} validator={index} cumulative archive={} warm={}",
             status["archive_projection_blocks"], status["warm_projection_blocks"]
         );
     }
     clients.clear();
     shutdown(std::mem::take(nodes))?;
     (*nodes, *clients) = reopen(configs, client_identity)?;
-    assert_eq!(heads(nodes, clients, 2, 0)?, paid_heads);
-    println!("H2 four Existing stores reopened at the same certified heads");
+    assert_eq!(heads(nodes, clients, target, 0)?, paid_heads);
+    println!("H{target} four Existing stores reopened at the same certified heads");
     // Replay the exact carrier at the new tip. A cached RPC success alone
     // would not exercise the certified parent and position check.
     let mut next = nodes[0].node.template;
     next.parent_state_root = paid_heads[0].state_root;
-    next.height = 3;
+    next.height = target + 1;
     let replay =
         crate::native_pipeline::business::uca_registration::origin_batch::OriginPlan::prepare(
             vec![raw.clone()],
@@ -924,20 +1000,94 @@ fn run_first_paid_enrollment(
             None,
         )
         .err()
-        .context("duplicate H2 accepted at next tip")?;
+        .context("duplicate reward accepted at next tip")?;
     ensure!(
         replay
             .to_string()
             .contains("reward differs from certified enrollment position or parent"),
         "unexpected duplicate denial: {replay}"
     );
-    assert_eq!(heads(nodes, clients, 2, 0)?, paid_heads);
-    println!("H2 replay denied by certified parent and position");
+    assert_eq!(heads(nodes, clients, target, 0)?, paid_heads);
+    println!("H{target} replay denied by certified parent and position");
     let state = authority_proof::read_certified_state(
         nodes,
         paid_heads[0].state_root,
         Instant::now() + TIMEOUT,
     )?;
+    if prior_count != 0 {
+        use crate::native_pipeline::{
+            business::{
+                nov_privacy::note_state::private_economy, uca_registration::paid_enrollment,
+            },
+            state::tree::read_state_value,
+        };
+        let head = paid_heads[0].state_root;
+        let read = |k: &[u8]| read_state_value(&state, head, k);
+        let account = binding.receiving_account()?;
+        let (record, key) = paid_enrollment::read_current_credential(
+            context.chain_id,
+            &context.genesis_config_commitment,
+            ProofPositionV2::receiving(UcaOriginV1 {
+                height: target,
+                index: 0,
+            }),
+            read,
+        )?;
+        assert_eq!(record.account, account);
+        assert_eq!(
+            record.enrollment_hash,
+            <[u8; 32]>::from(Sha256::digest(&raw))
+        );
+        assert_eq!(key, signed.receiving_public_key);
+        assert_eq!(
+            private_economy::verified_supply(economic_pin, read)?,
+            (
+                2,
+                2 * GENESIS_ALLOCATION_ATOMS + 100 * NOV_ATOMS_PER_NOV,
+                2 * NOV_ATOMS_PER_NOV,
+                0
+            )
+        );
+        for (note, recipient, view, amount, wrong) in [
+            (
+                &reward_note,
+                account,
+                &user_view,
+                49 * NOV_ATOMS_PER_NOV,
+                treasury,
+            ),
+            (
+                &fee_note,
+                treasury,
+                treasury_view,
+                NOV_ATOMS_PER_NOV,
+                account,
+            ),
+        ] {
+            let issued = private_economy::read_issued_recovery_v1(
+                &state,
+                head,
+                context.chain_id,
+                context.genesis_config_commitment,
+                note.output.note_commitment,
+            )?;
+            assert_eq!(issued.output, note.output);
+            let open = |who: &AccountId| {
+                novovm_wallet::recover_private_note(
+                    context.chain_id,
+                    &context.genesis_config_commitment,
+                    who,
+                    view,
+                    &issued.output,
+                    &issued.recovery_ciphertext,
+                )
+            };
+            assert_eq!(open(&recipient)?.amount, amount);
+            assert!(open(&wrong).is_err());
+        }
+        println!("H{target} cold certified supply count=2, same packet credited once, second reward=49 treasury=1, credential and wrong-owner rejection checked");
+        return Ok(());
+    }
     let header = header_at(nodes, &mut clients[0], 2)?;
     let (_offline_dir, producer, verifier) = offline_authorities(
         &configs[0],
@@ -1156,6 +1306,37 @@ fn run_first_paid_enrollment(
         }
     }
     println!("H2 finalized both proofs and both recipients recovered their private notes");
+    if enroll_node {
+        ensure!(
+            nodes[2].node.bootstrap_limited(),
+            "unregistered transport already serving"
+        );
+        let path = configs[2]
+            .novonet_config_file
+            .as_deref()
+            .context("operator bootstrap config")?;
+        let seed = configs[0]
+            .novonet_config_file
+            .as_deref()
+            .context("founder network config")?;
+        let formal: serde_json::Value = serde_json::from_slice(&fs::read(seed)?)?;
+        let mut network: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+        network["uca_bootstrap_only"] = false.into();
+        network["uca_number"] = identity.number.clone().into();
+        network["discovery_seeds"] = formal["discovery_seeds"].clone();
+        let path = path.with_extension("enrolled.json");
+        fs::write(&path, serde_json::to_vec(&network)?)?;
+        configs[2].novonet_config_file = Some(path);
+        clients.clear();
+        shutdown(std::mem::take(nodes))?;
+        (*nodes, *clients) = reopen(configs, client_identity)?;
+        assert_eq!(heads(nodes, clients, 2, 0)?, paid_heads);
+        ensure!(
+            !nodes[2].node.bootstrap_limited() && nodes[1].node.bootstrap_limited(),
+            "wrong H2 operator scope"
+        );
+        println!("H2 second protected transport restored its own finalized grant; bootstrap peer remained restricted");
+    }
     #[cfg(feature = "genesis-pair-qualification")]
     if flow == FixtureFlow::RewardSpendReview {
         let result = reward_spend::review(

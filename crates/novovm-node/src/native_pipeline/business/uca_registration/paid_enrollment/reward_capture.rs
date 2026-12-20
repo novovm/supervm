@@ -163,7 +163,8 @@ pub(crate) fn reward_writes(
     request: NodeHash,
 ) -> Result<Vec<DeclaredAccess>> {
     let mut access = credential_access(binding, packet.context.position, true)?;
-    for change in private_economy::first_reward_effects(packet, request, binding.receiving_key_ref)?
+    for change in
+        private_economy::qualified_reward_effects(packet, request, binding.receiving_key_ref)?
     {
         let StateChange::Put { key, .. } = change else {
             anyhow::bail!("unexpected reward deletion")
@@ -179,31 +180,36 @@ pub(crate) fn reward_writes(
 
 #[cfg(all(test, feature = "genesis-pair-qualification"))]
 impl PaidEnrollment {
-    pub(in crate::native_pipeline::business::uca_registration) fn stage_first_reward(
+    pub(in crate::native_pipeline::business::uca_registration) fn stage_qualified_reward(
         &self,
         packet: &Packet<'_>,
         request: NodeHash,
         hash: NodeHash,
         mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
     ) -> Result<Vec<StateChange>> {
-        use novovm_protocol::native_economics::INITIAL_SUPPLY_ATOMS;
         let pin = packet.economic_pin;
+        // verified_supply checks cumulative issuance and fees against the
+        // protocol schedule. This isolated sequence excludes contributions.
+        let (count, _, _, contribution) = private_economy::verified_supply(pin, &mut read)?;
         ensure!(
-            private_economy::verified_supply(pin, &mut read)? == (0, INITIAL_SUPPLY_ATOMS, 0, 0),
-            "first reward requires unmodified H1 supply"
+            count == packet.context.prior_count && contribution == 0,
+            "reward requires the authenticated enrollment prefix without contributions"
         );
         let supply = private_economy::supply_keys(pin)?[0].clone();
-        for access in reward_writes(packet, &self.binding, request)? {
-            if access.key != supply {
-                ensure!(
-                    read(&access.key)?.is_none(),
-                    "occupied enrollment or reward slot"
-                );
+        let mut writes = private_economy::qualified_reward_effects(
+            packet,
+            request,
+            self.binding.receiving_key_ref,
+        )?;
+        writes.extend(self.credential_changes(packet.context.position, hash)?);
+        for change in &writes {
+            let StateChange::Put { key, .. } = change else {
+                anyhow::bail!("unexpected reward deletion");
+            };
+            if key != &supply {
+                ensure!(read(key)?.is_none(), "occupied enrollment or reward slot");
             }
         }
-        let mut writes =
-            private_economy::first_reward_effects(packet, request, self.binding.receiving_key_ref)?;
-        writes.extend(self.credential_changes(packet.context.position, hash)?);
         Ok(writes)
     }
 }
