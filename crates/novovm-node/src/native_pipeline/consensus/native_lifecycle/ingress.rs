@@ -58,11 +58,13 @@ fn fitting_recipients(
     reserved.iter().any(|reserve| *reserve).then_some(reserved)
 }
 
-fn live_inputs(queue: &VecDeque<Delivery>) -> usize {
+// Do not build a second backlog behind an input awaiting native admission.
+// Once the link takes ownership, its per-peer credit and completion feedback
+// govern concurrency. Every retained byte still counts against the peer budget.
+fn input_waiting_for_link(queue: &VecDeque<Delivery>) -> bool {
     queue
         .iter()
-        .filter(|d| !d.retiring && d.prepared.lane() == 2)
-        .count()
+        .any(|d| !d.admitted && !d.retiring && d.prepared.lane() == 2)
 }
 
 impl NativeLifecycle {
@@ -283,7 +285,7 @@ impl NativeLifecycle {
             .iter()
             .enumerate()
             .map(|(peer, queue)| {
-                !self.is_frozen() && live_inputs(queue) < 2
+                !self.is_frozen() && !input_waiting_for_link(queue)
                 // Reserve delivery capacity for control and exact-body traffic.
                 && queue.len() < self.limits.messages_per_peer.saturating_sub(4)
                 && self.bytes[peer] + self.codec.message_bytes <= self.limits.bytes_per_peer / 2
@@ -323,7 +325,7 @@ impl NativeLifecycle {
                 .iter()
                 .enumerate()
                 .map(|(peer, queue)| {
-                    let input_count = live_inputs(queue);
+                    let input_waiting = input_waiting_for_link(queue);
                     let is_reserved = reserved.is_some_and(|mask| mask[peer]);
                     let handles: Vec<_> = queue
                         .iter()
@@ -342,7 +344,7 @@ impl NativeLifecycle {
                         "peer":peer,"validator":self.peers[peer],
                         "requested":requested[peer],"available":available[peer],
                         "reserved":is_reserved,"frozen":self.is_frozen(),
-                        "input_slots_full":input_count>=2,
+                        "input_slots_full":input_waiting,
                         "delivery_count_full":queue.len()>=self.limits.messages_per_peer.saturating_sub(4),
                         "delivery_bytes_full":self.bytes[peer]+self.codec.message_bytes>self.limits.bytes_per_peer/2,
                         "exact_fit_omitted":reserved.map(|mask| requested[peer]&&available[peer]&&!mask[peer]),
@@ -487,7 +489,12 @@ mod tests {
                 anyhow::bail!("expected original APFL delivery fixture");
             };
             let only_first = [true, false, false];
-            for _ in 0..2 {
+            let start = Instant::now();
+            for index in 0..2 {
+                if index != 0 {
+                    node.poll_io(1000, start)?;
+                    ensure!(node.deliveries[0][0].admitted);
+                }
                 let message = node.apfl_transactions_message(batch.clone())?;
                 ensure!(
                     node.try_submit_transactions_to(&message, &only_first)?
@@ -561,11 +568,14 @@ mod tests {
             ensure!(node.deliveries[0].iter().all(|d| d.realtime && !d.retiring));
             node.retire_finalized_gossip(|id| *id == [2; 32])?;
             ensure!(node.deliveries[0][0].retiring && node.bytes[0] > charge);
+            ensure!(!node.transactions_available_recipients()[0]);
+            node.poll_io(1001, start + Duration::from_millis(1))?;
             ensure!(node.transactions_available_recipients()[0]);
             enqueue(node, 5)?;
             node.retire_finalized_gossip(|id| *id == [4; 32])?;
-            ensure!(node.deliveries[0].len() == 2);
-            ensure!(node.deliveries[0][1].unfinalized_commands == [[5; 32], [6; 32]]);
+            ensure!(node.deliveries[0].len() == 3);
+            ensure!(node.deliveries[0][1].retiring);
+            ensure!(node.deliveries[0][2].unfinalized_commands == [[5; 32], [6; 32]]);
             // No receiver polling: the expired original must never be re-admitted.
             node.poll_io(121000, start + Duration::from_secs(120))?;
             ensure!(node.deliveries[0].len() == 1);
@@ -590,7 +600,11 @@ mod tests {
                     raw_transactions: vec![vec![value; 512]; 3],
                 }));
             }
-            for message in &messages[..2] {
+            let start = Instant::now();
+            for (index, message) in messages[..2].iter().enumerate() {
+                if index != 0 {
+                    node.poll_io(1000, start)?;
+                }
                 ensure!(
                     node.try_submit_transactions_to(message, &only_first)?
                         == Some(only_first.to_vec())
@@ -599,9 +613,9 @@ mod tests {
             ensure!(node
                 .try_submit_transactions_to(&messages[2], &only_first)?
                 .is_none());
-            let start = Instant::now();
-            node.poll_io(1000, start)?;
-            ensure!(node.deliveries[0].iter().any(|delivery| delivery.admitted));
+            node.poll_io(1001, start + Duration::from_millis(1))?;
+            ensure!(node.deliveries[0].iter().all(|delivery| delivery.admitted));
+            ensure!(node.transactions_available_recipients()[0]);
             node.height += 1;
             node.retire_realtime()?;
             ensure!(node.deliveries[0].len() == 2);

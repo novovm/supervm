@@ -78,6 +78,33 @@ fn early_ack(
 }
 
 #[test]
+fn udp_credit_advances_initial_while_gap_feedback_is_in_flight() -> Result<()> {
+    let (left, right, mut a, mut b, mut sender, now) = initial_prefix(0)?;
+    sender.pace_initial_udp();
+    assert_eq!(sender.poll_send(&left, &mut a, now, 8)?, 8);
+    for _ in 0..8 {
+        receive(&right, &mut b)?;
+    }
+    let ack_at = now + Duration::from_millis(350);
+    sender.on_ack(&early_ack(&sender, 1, 8)?, ack_at)?;
+    assert_eq!(sender.poll_send(&left, &mut a, ack_at, 1)?, 1);
+    assert_eq!(receive(&right, &mut b)?.sequence, 1);
+    let next = ack_at + Duration::from_millis(84);
+    sender.on_ack(&early_ack(&sender, 2, 8)?, next)?;
+    assert_eq!(sender.poll_send(&left, &mut a, next, 2)?, 2);
+    for i in 8..10 {
+        assert_eq!(receive(&right, &mut b)?.sequence, i);
+    }
+    // If the repair really was lost it remains eligible without a new ACK.
+    let later = ack_at + Duration::from_millis(351);
+    assert_eq!(sender.poll_send(&left, &mut a, later, 2)?, 2);
+    assert!([receive(&right, &mut b)?, receive(&right, &mut b)?]
+        .iter()
+        .any(|f| f.sequence == 1 && f.kind == NovoRudpTransportFrameKindV0::Repair));
+    Ok(())
+}
+
+#[test]
 fn lost_early_repair_retries_while_unrelated_initial_progress_continues() -> Result<()> {
     let (left, right, mut a, mut b, mut sender, now) = initial_prefix(8)?;
     sender.on_ack(&early_ack(&sender, 1, 8)?, now)?;

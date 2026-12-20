@@ -103,6 +103,9 @@ pub struct NativeObjectSender {
 struct InitialFlight {
     extra: u64,
     recovery_until: u64,
+    first_write: Option<Instant>,
+    feedback_span: Option<Duration>,
+    repair_started: Option<Instant>,
 }
 
 impl InitialFlight {
@@ -445,6 +448,10 @@ impl NativeObjectSender {
             }
         }
         if let (Some(flight), Some(window)) = (&mut self.flight, ack.current_window) {
+            if flight.feedback_span.is_none() && ack.missing_count < self.body.frame_count() as u64
+            {
+                flight.feedback_span = flight.first_write.map(|t| now.saturating_duration_since(t));
+            }
             flight.observe(
                 self.initial as u64,
                 self.acknowledged_best,
@@ -569,7 +576,20 @@ impl NativeObjectSender {
         } else {
             None
         };
-        let retry = ordinary_retry || gap_plan.is_some();
+        // A new ACK epoch can still describe a snapshot taken before our
+        // repair reached the peer. Keep the first repair of each new gap
+        // immediate. While its feedback is in flight, spend available UDP
+        // credit on unsent data and retain the existing no-credit probe.
+        let in_flight = initial
+            && !session.is_bound_reliable_carrier()
+            && self.flight.as_ref().is_some_and(|flight| {
+                flight
+                    .repair_started
+                    .zip(flight.feedback_span)
+                    .is_some_and(|(start, span)| now.saturating_duration_since(start) < span)
+            });
+        let retry =
+            ordinary_retry || (gap_plan.is_some() && (!in_flight || self.initial >= initial_end));
         if idle_cursor && self.initial >= initial_end && !retry {
             if let Some(p) = &mut self.diagnostic_progress {
                 p.polls.feedback_wait = p.polls.feedback_wait.saturating_add(1);
@@ -593,10 +613,11 @@ impl NativeObjectSender {
         // Early gap retries share the same no-progress accounting.
         let sample_gap = (retry
             && !backoff
-            && self.attempts > 0
-            && !self
-                .attempts
-                .is_multiple_of(self.config.max_window_retries.max(1)))
+            && (in_flight
+                || (self.attempts > 0
+                    && !self
+                        .attempts
+                        .is_multiple_of(self.config.max_window_retries.max(1)))))
         .then(|| {
             let ranges = &self.last_plan.as_ref()?.window.missing_ranges;
             // Early retries excluded the unconfirmed tail. Give it its first
@@ -849,6 +870,9 @@ impl NativeObjectSender {
                         "native initial cursor changed during write"
                     );
                     self.copy += 1;
+                    if let Some(flight) = &mut self.flight {
+                        flight.first_write.get_or_insert(now);
+                    }
                     if self.copy == copies {
                         self.copy = 0;
                         self.initial += 1;
@@ -874,6 +898,11 @@ impl NativeObjectSender {
                     // Wait after the last actual repair write in this bounded
                     // pass; unrelated initial writes/ACKs cannot extend it.
                     self.repair_feedback_deadline = Some(self.feedback_due(now));
+                    if let Some(flight) = &mut self.flight {
+                        if !in_flight {
+                            flight.repair_started = Some(now);
+                        }
+                    }
                     let repair = self.repair.as_mut().expect("current repair cursor");
                     ensure!(
                         repair.index == index && repair.copy == copy,
