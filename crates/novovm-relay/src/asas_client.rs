@@ -402,6 +402,29 @@ fn promotion_fresh(
 }
 
 impl NativeRecovery<'_> {
+    // Only called with a verified service lookup. Keep the existing one-shot
+    // locator current while the carrier is active, including UDP withdrawals.
+    // Never reuse a login or write a UDP address before a successful handshake.
+    fn refresh(
+        &mut self,
+        record: &novovm_network::product_directory::PeerSignedRelayRecordV1,
+    ) -> Result<bool> {
+        let Some((sequence, until, next)) = recovery_update(record, self.sequence, wall_ms()?)?
+        else {
+            return Ok(false);
+        };
+        self.sequence = sequence;
+        self.expires = Some(until);
+        self.address = next;
+        if let (Some(discovery), Some(path)) = (
+            &self.config.discovery,
+            direct_hint_path(self.config, self.identity.public_key()),
+        ) {
+            save_locator(path.with_extension("locator"), record, discovery.pins());
+        }
+        Ok(true)
+    }
+
     fn current(&self) -> Result<bool> {
         match self.expires {
             Some(expiry) => Ok(wall_ms()? < expiry),
@@ -537,6 +560,16 @@ fn remember_direct(config: &ClientConfigV1, device: &[u8], addr: SocketAddr) {
     save_hint(path, addr.to_string().as_bytes());
 }
 
+fn save_locator(
+    path: PathBuf,
+    record: &novovm_network::product_directory::PeerSignedRelayRecordV1,
+    pins: (u64, [u8; 32], [u8; 32]),
+) {
+    if let Ok(bytes) = novovm_network::discovery_control::encode_node_locator_v1(record, pins) {
+        save_hint(path, &bytes);
+    }
+}
+
 fn save_hint(path: PathBuf, bytes: &[u8]) {
     use std::io::Write;
     let tmp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
@@ -635,7 +668,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
         }
     }
     eprintln!("route-ms cache-miss={}", started.elapsed().as_millis());
-    use novovm_network::discovery_control::{decode_node_locator_v1, encode_node_locator_v1};
+    use novovm_network::discovery_control::decode_node_locator_v1;
     // A signed locator is only a short-lived route hint. Never cache
     // login, device grants or transport state. Consume once so a
     // failed connection returns to discovery on the next attempt.
@@ -790,8 +823,8 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         } else {
                             lookup.await
                         }.context(ClientFailureStage::Discovery)?;
-                        if let (Some(path), Ok(bytes)) = (hint, encode_node_locator_v1(&record, discovery.pins())) {
-                            save_hint(path, &bytes);
+                        if let Some(path) = hint {
+                            save_locator(path, &record, discovery.pins());
                         }
                         record
                     };
@@ -1355,13 +1388,7 @@ impl<'a> ClientOwnerV1<'a> {
                                         refresh_at = Instant::now() + pulse.max(wait);
                                         let previous = route.address;
                                         if let Ok(record) = result {
-                                            if let Some((sequence, until, next)) =
-                                                recovery_update(&record, route.sequence, wall_ms()?)?
-                                            {
-                                                route.sequence = sequence;
-                                                route.expires = Some(until);
-                                                route.address = next;
-                                            }
+                                            route.refresh(&record)?;
                                         }
                                         if route.address == previous || route.address.is_none() {
                                             delay.await;
@@ -1378,13 +1405,7 @@ impl<'a> ClientOwnerV1<'a> {
                         if route.address.is_none() || !route.current()? {
                             route.address = None;
                             if let Ok(record) = pending.take().unwrap_or_else(lookup).await {
-                                if let Some((sequence, until, next)) =
-                                    recovery_update(&record, route.sequence, wall_ms()?)?
-                                {
-                                    route.sequence = sequence;
-                                    route.expires = Some(until);
-                                    route.address = next;
-                                }
+                                route.refresh(&record)?;
                             }
                             if route.address.is_none() {
                                 wait = (wait * 2).min(Duration::from_secs(30));
@@ -1412,24 +1433,17 @@ impl<'a> ClientOwnerV1<'a> {
                                     pending = None;
                                     refresh_at = Instant::now() + pulse.max(wait);
                                     if let Ok(record) = record {
-                                        if let Some((sequence, until, next)) =
-                                            recovery_update(&record, route.sequence, wall_ms()?)?
-                                        {
-                                            route.sequence = sequence;
-                                            route.expires = Some(until);
-                                            route.address = next;
-                                            if next != Some(addr) {
-                                                // Let a challenged flight finish. Do not log in
-                                                // to a superseded address or mask rejection.
-                                                changed.store(true, std::sync::atomic::Ordering::Release);
-                                                match attempt.await {
-                                                    Err(e) if !e.is::<NativePathUnavailable>() => return Err(e),
-                                                    _ => {}
-                                                }
-                                                wait = pulse / 4;
-                                                immediate = next.is_some();
-                                                continue;
+                                        if route.refresh(&record)? && route.address != Some(addr) {
+                                            // Let a challenged flight finish. Do not log in
+                                            // to a superseded address or mask rejection.
+                                            changed.store(true, std::sync::atomic::Ordering::Release);
+                                            match attempt.await {
+                                                Err(e) if !e.is::<NativePathUnavailable>() => return Err(e),
+                                                _ => {}
                                             }
+                                            wait = pulse / 4;
+                                            immediate = route.address.is_some();
+                                            continue;
                                         }
                                     }
                                     attempt.await
@@ -1920,6 +1934,33 @@ mod tests {
             recovery_update(&revoked, 2, now)?,
             Some((3, now + 10000, None))
         );
+        // An interrupted carrier must leave the newer signed record for
+        // restart, even when the old record still has a usable lifetime.
+        use novovm_network::discovery_control::{decode_node_locator_v1, native_locator_id_v1};
+        let pins = (7, [1; 32], [2; 32]);
+        let path = std::env::temp_dir().join(format!("asas-{}.locator", rand::random::<u64>()));
+        for record in [&updated, &revoked] {
+            let signed = novovm_network::product_directory::sign_relay_record_v1(
+                &key,
+                &native_locator_id_v1(pins),
+                record.endpoints.clone(),
+                now,
+                now + 10000,
+                record.sequence,
+            )?;
+            save_locator(path.clone(), &signed, pins);
+            let bytes = std::fs::read(&path)?;
+            let read = decode_node_locator_v1(&bytes, key.public_key(), pins, now, &key)?;
+            assert_eq!(read.sequence, record.sequence);
+            assert_eq!(
+                renewed_native(&read, 1, now)?,
+                renewed_native(record, 1, now)?
+            );
+            assert!(
+                decode_node_locator_v1(&bytes, key.public_key(), pins, now + 20000, &key).is_err()
+            );
+        }
+        std::fs::remove_file(path)?;
         let missing = carrier_fallback_route(&config, &native_only)
             .err()
             .expect("no carrier declared");
