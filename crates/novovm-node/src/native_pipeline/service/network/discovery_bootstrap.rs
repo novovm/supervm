@@ -18,7 +18,7 @@ use novovm_network::{
 use novovm_network::{
     discovery_control::{
         encode_uca_node_locator_v2, native_observation_endpoint, uca_node_locator_id_v2,
-        NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE,
+        NativeLocatorDiscoveryV1, ObserverProbeV1, NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE,
     },
     endpoint_observation::{is_public_observed_endpoint_v2, ENDPOINT_OBSERVATION_STREAM},
     novorudp::endpoint::{NativeEndpoint, NativeHandshakeBudget, NativePeer},
@@ -84,6 +84,8 @@ struct ObserverConfig {
     /// Optional inclusive host allocation for a public observer bound to :0.
     /// The advertised address still comes exclusively from verified observations.
     bind_port_range: Option<[u16; 2]>,
+    probe_ip: Option<IpAddr>,
+    peer_directory: Option<NativeLocatorDiscoveryV1>,
     uca: String,
     witnesses: [Witness; 2],
 }
@@ -133,6 +135,7 @@ impl ObserverConfig {
             "invalid observer bind"
         );
         let mut positions = vec![position(&self.uca)?];
+        let mut networks = Vec::new();
         let mut peers: Vec<(Option<SocketAddr>, Vec<u8>)> = Vec::new();
         for w in &self.witnesses {
             let id = position(&w.uca)?;
@@ -153,13 +156,33 @@ impl ObserverConfig {
                 .step_by(2)
                 .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
                 .collect::<Result<Vec<_>, _>>()?;
+            let mut ip = w.address.map(|a| a.ip());
+            if let Some(directory) = &self.peer_directory {
+                ensure!(
+                    directory.seeds.len() == 1 && w.address.is_none(),
+                    "one dynamic peer and one reverse witness required"
+                );
+                let seed = &directory.seeds[0];
+                if seed.transport_key == key {
+                    let policy = seed
+                        .dynamic_probe
+                        .as_ref()
+                        .context("missing dynamic probe scope")?;
+                    ensure!(
+                        position(&policy.uca)? == id
+                            && Some(policy.ip) != self.probe_ip
+                            && policy.ip != self.bind.ip()
+                            && policy.ip.is_ipv4() == self.bind.is_ipv4(),
+                        "witness pin mismatch"
+                    );
+                    ip = Some(policy.ip);
+                }
+            }
             ensure!(
-                key != owner
-                    && peers
-                        .iter()
-                        .all(|p| p.1 != key && p.0.map(|a| a.ip()) != w.address.map(|a| a.ip())),
+                key != owner && peers.iter().all(|p| p.1 != key) && !networks.contains(&ip),
                 "duplicate observer key or network"
             );
+            networks.push(ip);
             peers.push((w.address, key));
         }
         Ok(peers)
@@ -180,6 +203,7 @@ impl ObserverConfig {
 
 // The bootstrap owns both sockets. Store rotation and shutdown follow the Iroh owner.
 async fn run_observer(
+    scope: &IrohScopeV1,
     config: Option<ObserverConfig>,
     identity: TransportIdentity,
     pins: Pins,
@@ -191,7 +215,45 @@ async fn run_observer(
         return std::future::pending().await;
     };
     let check = authority.context("native observer requires followed UCA state")?;
-    let peers = config.peers(identity.public_key())?;
+    let mut peers = config.peers(identity.public_key())?;
+    let socket = Arc::new(config.bind_socket()?);
+    let local_probe = match config.probe_ip {
+        Some(ip) => Some(ObserverProbeV1 {
+            ip,
+            uca: config.uca.clone(),
+            ports: config
+                .bind_port_range
+                .context("probe requires bounded ports")?,
+        }),
+        None => None,
+    };
+    let dynamic = if let Some(directory) = &config.peer_directory {
+        directory.validate()?;
+        ensure!(
+            directory.pins() == pins
+                && directory.seeds.len() == 1
+                && peers.iter().all(|p| p.0.is_none()),
+            "dynamic witness needs one same-domain directory and no static targets"
+        );
+        let seed = &directory.seeds[0];
+        let index = peers
+            .iter()
+            .position(|p| p.1 == seed.transport_key)
+            .context("unconfigured witness key")?;
+        Some((directory, index))
+    } else {
+        None
+    };
+    let mut last_revision = 0;
+    let mut prior: Option<NativeEndpoint> = None;
+    let hint_stores = stores.clone();
+    let share_hint = || -> Result<()> {
+        if let Some(policy) = &local_probe {
+            let store = hint_stores.borrow().clone();
+            policy.publish(pins, &identity, &socket, &store)?;
+        }
+        Ok(())
+    };
     let owner = position(&config.uca)?;
     let budget = NativeHandshakeBudget {
         lifetime: Duration::from_secs(4),
@@ -207,8 +269,87 @@ async fn run_observer(
             tokio::time::sleep(REFRESH).await;
             continue;
         }
-        let mut endpoint = NativeEndpoint::bind(
-            config.bind_socket()?,
+        share_hint()?;
+        let mut deadline = u64::MAX;
+        if let Some((directory, index)) = dynamic {
+            // One receive owner even during first contact: answer authenticated
+            // observation requests on the same bound socket while NODE_GET runs.
+            let mut waiting = NativeEndpoint::listen_clients_shared(
+                socket.clone(),
+                identity.clone(),
+                capacity,
+                vec![ENDPOINT_OBSERVATION_STREAM],
+                budget.clone(),
+            )?;
+            waiting.enable_client_reconnect_v1()?;
+            waiting.observe_configured_udp_v1()?;
+            if let Some(previous) = prior.take() {
+                waiting.inherit_observer_admission_v1(previous)?;
+            } else {
+                waiting
+                    .set_wire_budget_v1(NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE, Instant::now())?;
+            }
+            let expected = novovm_network::product_overlay::peer_id_from_mldsa65_public_key_v1(
+                &peers[index].1,
+            );
+            let arrived = tokio::sync::Notify::new();
+            let receive = async {
+                let mut notified = false;
+                let mut tick = tokio::time::interval(budget.retry);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    waiting.poll(wall_ms()?, Instant::now(), capacity)?;
+                    if !notified
+                        && waiting.peer_indices().any(|p| {
+                            waiting.session_id(p).is_some()
+                                && waiting.peer_id(p).ok() == Some(expected.as_str())
+                        })
+                    {
+                        notified = true;
+                        arrived.notify_one();
+                    }
+                }
+                #[allow(unreachable_code)]
+                Ok::<(), anyhow::Error>(())
+            };
+            let read = async {
+                let refresh = tokio::time::sleep(REFRESH);
+                tokio::pin!(refresh);
+                // Coalesce all authenticated arrivals into at most one early
+                // retry per renewal. No packet or unverified header wakes a dial.
+                let mut retried = false;
+                loop {
+                    let result = tokio::time::timeout(
+                        budget.lifetime,
+                        directory.query_observer_probe(scope, &identity, &*check),
+                    )
+                    .await;
+                    if let Ok(Ok((address, revision, expires))) = result {
+                        if revision > last_revision && expires > wall_ms()? {
+                            return Ok::<_, anyhow::Error>(Some((address, revision, expires)));
+                        }
+                    }
+                    tokio::select! {
+                        _=&mut refresh=>return Ok(None),
+                        _=arrived.notified(), if !retried=>retried=true,
+                    }
+                }
+            };
+            let hint = tokio::select! {
+                result=receive=>{result?;continue;},
+                result=read=>result?,
+            };
+            prior = Some(waiting);
+            let Some((address, revision, expires)) = hint else {
+                continue;
+            };
+            peers[index].0 = Some(address);
+            last_revision = revision;
+            deadline = expires;
+        }
+        let mut endpoint = NativeEndpoint::bind_shared(
+            socket.clone(),
             identity.clone(),
             peers
                 .iter()
@@ -232,8 +373,13 @@ async fn run_observer(
             budget.clone(),
         )?;
         endpoint.enable_client_reconnect_v1()?;
-        endpoint.set_wire_budget_v1(NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE, Instant::now())?;
         let observations = endpoint.observe_configured_udp_v1()?;
+        if let Some(previous) = prior.take() {
+            endpoint.inherit_observer_admission_v1(previous)?;
+        } else {
+            endpoint
+                .set_wire_budget_v1(NATIVE_LOCATOR_V2_RELAY_BYTES_PER_MINUTE, Instant::now())?;
+        }
         if let Some((_, key)) = peers.iter().find(|(addr, _)| addr.is_none()) {
             endpoint.enable_reverse_witness_v1(key)?;
         }
@@ -245,12 +391,19 @@ async fn run_observer(
         let changed = tokio::sync::Notify::new();
         let mut tick = tokio::time::interval(budget.retry);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let connected = std::cell::Cell::new(false);
         let pump = async {
             let mut previous = None;
             loop {
                 tick.tick().await;
                 let wall = wall_ms()?;
+                let now = Instant::now();
+                let fresh = endpoint.configured_observer_recent_v1(0, now);
+                if dynamic.is_some() && wall >= deadline && !fresh {
+                    return Ok::<(), anyhow::Error>(());
+                }
                 let result = endpoint.poll(wall, Instant::now(), capacity)?;
+                connected.set(fresh);
                 let current = super::select_native_publication_address(
                     bound,
                     previous,
@@ -290,6 +443,11 @@ async fn run_observer(
                     return Ok::<(), anyhow::Error>(());
                 }
                 let wall = wall_ms()?;
+                if dynamic.is_some() && !connected.get() {
+                    // Re-resolve at the existing refresh boundary, never poll a port range.
+                    return Ok(());
+                }
+                share_hint()?;
                 let Some(witness) = super::select_native_publication_address(
                     bound,
                     None,
@@ -323,9 +481,10 @@ async fn run_observer(
             }
         };
         tokio::select! {
-            result = pump => return result,
+            result = pump => result?,
             result = publish => result?,
         }
+        prior = Some(endpoint);
     }
 }
 
@@ -381,6 +540,16 @@ pub fn run_discovery_bootstrap(path: &Path, sha256: &str) -> Result<()> {
         config.chain_id > 0 && config.genesis != [0; 32] && config.protocol != [0; 32],
         "explicit native chain domain required"
     );
+    if let Some(directory) = config
+        .native_observer
+        .as_ref()
+        .and_then(|o| o.peer_directory.as_ref())
+    {
+        ensure!(
+            directory.relays.iter().all(|r| config.relays.contains(r)),
+            "unapproved witness relay"
+        );
+    }
     let advertised = config.advertised_direct;
     let bind = bootstrap_bind(config.bind, advertised, !config.relays.is_empty())?;
     ensure!(
@@ -541,6 +710,7 @@ async fn run(
             // Keep the directory available when the optional UDP port is occupied
             // or the interface changes. A new socket starts without evidence.
             if let Err(err) = run_observer(
+                scope,
                 observer.clone(),
                 identity.clone(),
                 pins,
@@ -702,6 +872,8 @@ mod tests {
         let mut config = ObserverConfig {
             bind: "0.0.0.0:51000".parse()?,
             bind_port_range: None,
+            probe_ip: None,
+            peer_directory: None,
             uca: "101230".into(),
             witnesses: [
                 w("8.8.8.8:51000".parse()?, "101231", "ab"),
@@ -753,6 +925,41 @@ mod tests {
         assert!(config.peers(&peers[0].1).is_err());
         config.witnesses[1].address = None;
         assert!(config.peers(&owner).is_ok());
+        let mut dynamic = config.clone();
+        dynamic.witnesses[0].address = None;
+        assert!(dynamic.peers(&owner).is_err());
+        dynamic.probe_ip = Some("1.1.1.1".parse()?);
+        dynamic.peer_directory = Some(NativeLocatorDiscoveryV1 {
+            chain_id: 25,
+            genesis: [21; 32],
+            protocol: [22; 32],
+            nameserver: "127.0.0.1".parse()?,
+            secondary_nameserver: None,
+            https_nameservers: vec![],
+            relays: vec!["https://relay.example.com/".into()],
+            seeds: vec![novovm_network::discovery_control::NativeLocatorSeedV1 {
+                transport_key: peers[0].1.clone(),
+                observer_probe: None,
+                dynamic_probe: Some(ObserverProbeV1 {
+                    uca: dynamic.witnesses[0].uca.clone(),
+                    ip: "8.8.8.8".parse()?,
+                    ports: [31056, 31057],
+                }),
+                contact: IrohAddressV1 {
+                    endpoint_key: [3; 32],
+                    direct: vec!["8.8.8.8:42054".parse()?],
+                    relays: vec![],
+                },
+            }],
+        });
+        assert!(dynamic.peers(&owner)?.iter().all(|p| p.0.is_none()));
+        dynamic.probe_ip = Some("8.8.8.8".parse()?);
+        assert!(dynamic.peers(&owner).is_err());
+        dynamic.probe_ip = None;
+        dynamic.witnesses.swap(0, 1);
+        assert!(dynamic.peers(&owner).is_ok());
+        dynamic.peer_directory.as_mut().unwrap().seeds[0].transport_key = peers[1].1.clone();
+        assert!(dynamic.peers(&owner).is_err());
         config.witnesses[1].address = Some("8.8.8.8:51001".parse()?);
         assert!(config.peers(&owner).is_err());
         config.witnesses[1].address = Some("1.1.1.1:51001".parse()?);

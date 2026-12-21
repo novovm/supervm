@@ -130,6 +130,8 @@ pub async fn select_native_locator_domain_v1(
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeLocatorSeedV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_probe: Option<ObserverProbeV1>,
     /// Release-pinned UCA and UDP probe destination, never a published locator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observer_probe: Option<(String, SocketAddr)>,
@@ -152,11 +154,157 @@ pub struct NativeLocatorDiscoveryV1 {
     pub seeds: Vec<NativeLocatorSeedV1>,
 }
 
+// A domain-separated NODE_GET index, never a routable node/UCA locator.
+// Only the port travels on the wire. The EIP and device are locally pinned.
+const PROBE_CONTEXT: &[u8] = b"novonet.observer.probe.v1";
+const PROBE_MS: u64 = 20_000;
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObserverProbeV1 {
+    pub uca: String,
+    pub ip: IpAddr,
+    pub ports: [u16; 2],
+}
+
+impl ObserverProbeV1 {
+    fn position(&self) -> Result<ProofPositionV2> {
+        ensure!(
+            self.ports[0] >= 1024
+                && self.ports[0] <= self.ports[1]
+                && crate::endpoint_observation::is_public_observed_endpoint_v2(SocketAddr::new(
+                    self.ip,
+                    self.ports[0]
+                )),
+            "invalid pinned probe scope"
+        );
+        Ok(ProofPositionV2::identity(
+            novovm_protocol::uca_number::parse_identity_number(&self.uca)?,
+        ))
+    }
+
+    fn slot(
+        &self,
+        pins: (u64, [u8; 32], [u8; 32]),
+        key: &[u8],
+        instance: [u8; 32],
+    ) -> Result<[u8; 32]> {
+        let mut hash = Sha256::new();
+        hash.update(PROBE_CONTEXT);
+        hash.update(native_locator_id_v1(pins).as_bytes());
+        hash.update(uca_locator_slot(self.position()?)?);
+        hash.update(node_owner_id_v1(key)?);
+        hash.update(instance);
+        hash.update(self.ip.to_string().as_bytes());
+        Ok(hash.finalize().into())
+    }
+
+    fn message(&self, slot: [u8; 32], issued: u64, port: u16) -> Result<Vec<u8>> {
+        ensure!(
+            (self.ports[0]..=self.ports[1]).contains(&port),
+            "probe outside pinned range"
+        );
+        let mut bytes = slot.to_vec();
+        bytes.extend_from_slice(&issued.to_be_bytes());
+        bytes.extend_from_slice(&port.to_be_bytes());
+        Ok(bytes)
+    }
+
+    /// Called by the authorized listener only, on its actual bound socket.
+    pub fn publish(
+        &self,
+        pins: (u64, [u8; 32], [u8; 32]),
+        identity: &TransportIdentity,
+        socket: &std::net::UdpSocket,
+        store: &Mutex<RendezvousStoreV1>,
+    ) -> Result<()> {
+        let bound = socket.local_addr()?;
+        ensure!(
+            bound.is_ipv4() == self.ip.is_ipv4(),
+            "probe family mismatch"
+        );
+        let instance = store
+            .lock()
+            .map_err(|_| anyhow::anyhow!("directory lock"))?
+            .instance();
+        let slot = self.slot(pins, identity.public_key(), instance)?;
+        let issued = now_ms()?;
+        let mut bytes = bound.port().to_be_bytes().to_vec();
+        bytes.extend(identity.sign(&self.message(slot, issued, bound.port())?, PROBE_CONTEXT)?);
+        store
+            .lock()
+            .map_err(|_| anyhow::anyhow!("directory lock"))?
+            .put_node_locator_v1(
+                slot,
+                issued,
+                Duration::from_millis(PROBE_MS),
+                bytes,
+                Instant::now(),
+            )?;
+        Ok(())
+    }
+
+    fn verify(
+        &self,
+        identity: &TransportIdentity,
+        key: &[u8],
+        slot: [u8; 32],
+        wire: &RendezvousRecordV1,
+        now: u64,
+    ) -> Result<SocketAddr> {
+        let issued = wire.revision;
+        ensure!(
+            issued <= now && now - issued < PROBE_MS && wire.remaining_ttl_ms > 0,
+            "expired or future probe"
+        );
+        let bytes = &wire.ciphertext;
+        let port = u16::from_be_bytes(bytes.get(..2).context("short probe")?.try_into()?);
+        identity.verify(
+            key,
+            &self.message(slot, issued, port)?,
+            PROBE_CONTEXT,
+            &bytes[2..],
+        )?;
+        Ok(SocketAddr::new(self.ip, port))
+    }
+}
+
+impl NativeLocatorSeedV1 {
+    async fn read_probe(
+        &self,
+        client: &mut DiscoveryClient<'_, '_>,
+        pins: (u64, [u8; 32], [u8; 32]),
+        identity: &TransportIdentity,
+        check: &UcaLocatorAuthorityV2,
+    ) -> Result<(SocketAddr, u64, u64)> {
+        let policy = self.dynamic_probe.as_ref().context("probe scope missing")?;
+        ensure!(
+            self.observer_probe.is_none() && self.transport_key != identity.public_key(),
+            "ambiguous probe"
+        );
+        let slot = policy.slot(pins, &self.transport_key, client.instance)?;
+        let start = now_ms()?;
+        let wire = client
+            .get_inner(NODE_GET, slot)
+            .await?
+            .context("no probe")?;
+        let addr = policy.verify(identity, &self.transport_key, slot, &wire, now_ms()?)?;
+        check(policy.position()?, self.transport_key.clone()).await?;
+        let expires = wire
+            .revision
+            .saturating_add(PROBE_MS)
+            .min(start.saturating_add(wire.remaining_ttl_ms));
+        ensure!(expires > now_ms()?, "stale probe");
+        Ok((addr, wire.revision, expires))
+    }
+}
+
 // A seed pin or a signed UCA referral with a current device grant is required. A carrier contact is
 // never a UDP observation address. Keep evidence in this listener's lifetime.
 #[derive(Clone)]
 pub(crate) struct ListenerObservers {
     local: SocketAddr,
+    probe_versions: Arc<Mutex<std::collections::BTreeMap<Vec<u8>, u64>>>,
     pub(crate) authority: Option<Arc<UcaLocatorAuthorityV2>>,
     entries: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<Vec<u8>, ObserverLease>>>,
 }
@@ -175,6 +323,7 @@ impl ListenerObservers {
         Self {
             local,
             authority: None,
+            probe_versions: Default::default(),
             entries: Default::default(),
         }
     }
@@ -378,6 +527,15 @@ impl ListenerObservers {
                 return Ok("full");
             }
         }
+        // A carrier refresh must not erase a newer, independently signed
+        // probe before its replacement has passed verification.
+        if address.is_none()
+            && entries
+                .get(&key)
+                .is_some_and(|e| e.probe_only && e.sequence > 0)
+        {
+            return Ok("no-native");
+        }
         entries.remove(&key);
         let Some(address) = address else {
             return Ok("no-native");
@@ -424,6 +582,13 @@ impl NativeLocatorDiscoveryV1 {
                     && seed.transport_key.iter().any(|b| *b != 0),
                 "native discovery seed key required"
             );
+            if let Some(policy) = &seed.dynamic_probe {
+                policy.position()?;
+                ensure!(
+                    seed.observer_probe.is_none(),
+                    "conflicting observation policies"
+                );
+            }
             IrohServiceEndpointV1::validate_address(&seed.contact)?;
             ensure!(
                 seed.contact
@@ -435,6 +600,25 @@ impl NativeLocatorDiscoveryV1 {
         }
         self.carrier_config()?;
         Ok(())
+    }
+    pub async fn query_observer_probe(
+        &self,
+        scope: &IrohScopeV1,
+        identity: &TransportIdentity,
+        check: &UcaLocatorAuthorityV2,
+    ) -> Result<(SocketAddr, u64, u64)> {
+        let [seed] = self.seeds.as_slice() else {
+            anyhow::bail!("one pinned witness required")
+        };
+        let (mut stream, channel, instance) =
+            self.open_directory(scope, identity, seed, None).await?;
+        let mut client =
+            DiscoveryClient::from_authenticated_node_locators_v1(&mut stream, channel, instance)?;
+        let hint = seed
+            .read_probe(&mut client, self.pins(), identity, check)
+            .await?;
+        let _ = tokio::time::timeout(Duration::from_millis(250), client.close()).await;
+        Ok(hint)
     }
     pub fn carrier_config(&self) -> Result<IrohConfigV1> {
         let config = IrohConfigV1::new(&self.relays, self.nameserver)?
@@ -618,6 +802,58 @@ impl NativeLocatorDiscoveryV1 {
                 let expiry = locator
                     .expires_at_ms
                     .min(requested.saturating_add(wire.remaining_ttl_ms));
+                if let (Some(policy), Some(check)) =
+                    (&seed.dynamic_probe, pool.authority.as_deref())
+                {
+                    if ListenerObservers::socket(&locator)?.is_none() {
+                        // Keep probe versions separate from signed locator sequence numbers.
+                        // A failed lookup cannot fall through to a fixed port.
+                        let status = pool.accept(locator, expiry)?;
+                        if status != "no-native" {
+                            return Ok(status);
+                        }
+                        let Ok((address, revision, until)) = seed
+                            .read_probe(&mut client, self.pins(), identity, check)
+                            .await
+                        else {
+                            return Ok("probe-unavailable");
+                        };
+                        let now = now_ms()?;
+                        let expires = until.min(expiry);
+                        ensure!(
+                            address.ip() != pool.local.ip()
+                                && address.is_ipv4() == pool.local.is_ipv4()
+                                && expires > now,
+                            "invalid local probe"
+                        );
+                        let mut versions = pool
+                            .probe_versions
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("probe versions"))?;
+                        let previous = versions.entry(key.clone()).or_default();
+                        ensure!(revision >= *previous, "older probe");
+                        let mut entries = pool
+                            .entries
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("observer lock"))?;
+                        if entries.get(key).is_some_and(|e| !e.probe_only) {
+                            return Ok("already-selected");
+                        }
+                        *previous = revision;
+                        entries.insert(
+                            key.clone(),
+                            ObserverLease {
+                                probe_only: true,
+                                position: Some(policy.position()?),
+                                address,
+                                sequence: revision,
+                                expires,
+                                deadline: Instant::now() + Duration::from_millis(expires - now),
+                            },
+                        );
+                        return Ok("probe-only");
+                    }
+                }
                 let result = pool.accept(locator, expiry)?;
                 if result == "no-native" {
                     // An optional hint is independent of the authenticated
@@ -1233,6 +1469,62 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn listener_observers_signed_probe_is_scoped_and_not_a_lease() -> Result<()> {
+        let identity = TransportIdentity::from_bytes(&[43; 32]);
+        let key = identity.public_key();
+        let pins = (25, [21; 32], [22; 32]);
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let port = socket.local_addr()?.port();
+        let policy = ObserverProbeV1 {
+            uca: "101230".into(),
+            ip: "8.8.8.8".parse()?,
+            ports: [port, port],
+        };
+        let store = Mutex::new(RendezvousStoreV1::with_service_resources(
+            [24; 32],
+            Instant::now() + Duration::from_secs(60),
+            crate::service_concurrency::ServiceConcurrencyV1::from_host(),
+        )?);
+        policy.publish(pins, &identity, &socket, &store)?;
+        let slot = policy.slot(pins, key, [24; 32])?;
+        let mut db = store.lock().unwrap();
+        assert!(db
+            .node_locator_v1(node_owner_id_v1(key)?, Instant::now())?
+            .is_none());
+        assert!(db.sample_observation_provider_v1(Instant::now())?.is_none());
+        let mut wire = db.node_locator_v1(slot, Instant::now())?.unwrap();
+        let now = now_ms()?;
+        assert_eq!(
+            policy.verify(&identity, key, slot, &wire, now)?,
+            SocketAddr::new(policy.ip, port)
+        );
+        assert!(policy
+            .verify(&identity, key, slot, &wire, wire.revision + PROBE_MS)
+            .is_err());
+        for wrong in [
+            policy.slot((26, pins.1, pins.2), key, [24; 32])?,
+            policy.slot(pins, key, [25; 32])?,
+            ObserverProbeV1 {
+                ip: "1.1.1.1".parse()?,
+                ..policy.clone()
+            }
+            .slot(pins, key, [24; 32])?,
+        ] {
+            assert!(policy.verify(&identity, key, wrong, &wire, now).is_err());
+        }
+        let outside = ObserverProbeV1 {
+            ports: [1024, 1024],
+            ..policy.clone()
+        };
+        if port != 1024 {
+            assert!(outside.verify(&identity, key, slot, &wire, now).is_err());
+        }
+        wire.ciphertext[2] ^= 1;
+        assert!(policy.verify(&identity, key, slot, &wire, now).is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn listener_observers_hints_are_not_leases_or_independent_by_ip_alone() -> Result<()> {
         let mut pool = ListenerObservers::new("0.0.0.0:0".parse()?);
@@ -1245,6 +1537,7 @@ mod tests {
                 direct: Vec::new(),
                 relays: Vec::new(),
             },
+            dynamic_probe: None,
             observer_probe: Some((uca.to_owned(), address)),
         };
         let first = seed(31, "101230", "8.8.8.8:31055".parse()?);
@@ -1487,7 +1780,7 @@ mod tests {
                                 Ok(())
                             })
                         });
-                    for _ in 0..3 {
+                    for _ in 0..5 {
                         let mut stream: CarrierStreamV1<'_> =
                             scope.accept(peer.endpoint_key).await?.into();
                         ensure!(stream.read_frame().await? == NATIVE_DISCOVERY_ENTRY);
@@ -1530,6 +1823,7 @@ mod tests {
                         .send(scope.address()?)
                         .map_err(|_| anyhow::anyhow!("directory ended"))?;
                     let seed = NativeLocatorSeedV1 {
+                        dynamic_probe: None,
                         observer_probe: Some(("101230".into(), "127.0.0.1:1".parse()?)),
                         transport_key: server_key,
                         contact: server_rx.await?,
@@ -1559,7 +1853,22 @@ mod tests {
                         })
                     }));
                     let service = TransportIdentity::from_bytes(&[146; 32]);
-                    for sequence in [1, 2] {
+                    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+                    let port = socket.local_addr()?.port();
+                    let policy = ObserverProbeV1 {
+                        uca: observer.transaction().to_string(),
+                        ip: "8.8.8.8".parse()?,
+                        ports: [port, port],
+                    };
+                    policy.publish(pins, &service, &socket, &directory)?;
+                    let mut dynamic = discovery.clone();
+                    dynamic.seeds[0].dynamic_probe = Some(policy);
+                    dynamic.seeds[0].observer_probe = None;
+                    let (candidate, _, _) = dynamic
+                        .query_observer_probe(scope, &device, pool.authority.as_deref().unwrap())
+                        .await?;
+                    assert_eq!(candidate.port(), port);
+                    for sequence in [1, 2, 3] {
                         let endpoint_key = ed25519_dalek::SigningKey::from_bytes(&[sequence; 32])
                             .verifying_key()
                             .to_bytes();
@@ -1575,8 +1884,8 @@ mod tests {
                         }
                         .endpoint()?;
                         let now = now_ms()?;
-                        // Only two existing publication streams. First has a rejected
-                        // hint, second starts full and must learn the new port.
+                        // Probe only, then rejected static hint with a valid referral,
+                        // then a full pool which must still learn the new port.
                         let revision = u64::from(sequence);
                         let carrier = sign_relay_record_v1(
                             &service,
@@ -1613,14 +1922,16 @@ mod tests {
                                 encode_node_locator_v1(&carrier, pins)?,
                                 Instant::now(),
                             )?;
-                            db.share_own_udp_locator(
-                                &service,
-                                pins,
-                                observer,
-                                &encode_uca_node_locator_v2(&lease, pins, observer)?,
-                            )?;
+                            if sequence > 1 {
+                                db.share_own_udp_locator(
+                                    &service,
+                                    pins,
+                                    observer,
+                                    &encode_uca_node_locator_v2(&lease, pins, observer)?,
+                                )?;
+                            }
                         }
-                        if sequence == 2 {
+                        if sequence == 3 {
                             let other = sign_relay_record_v1(
                                 &TransportIdentity::from_bytes(&[148; 32]),
                                 native_locator_id_v1(pins),
@@ -1642,11 +1953,12 @@ mod tests {
                             now + 10_000,
                             u64::from(sequence),
                         )?;
-                        discovery
+                        let publisher = if sequence == 1 { &dynamic } else { &discovery };
+                        publisher
                             .exchange(
                                 scope,
                                 &device,
-                                &seed,
+                                &publisher.seeds[0],
                                 None,
                                 Some(&record),
                                 Some(&pool),
@@ -1654,7 +1966,12 @@ mod tests {
                                 None,
                             )
                             .await?;
-                        assert!(pool.peers().iter().any(|p| p.address.port() == port));
+                        if sequence == 1 {
+                            assert!(pool.peers().is_empty());
+                            assert!(pool.sources(true).iter().any(|p| p.address == candidate));
+                        } else {
+                            assert!(pool.peers().iter().any(|p| p.address.port() == port));
+                        }
                         last = Some(record);
                     }
                     let found = discovery
@@ -1699,6 +2016,7 @@ mod tests {
             https_nameservers: Vec::new(),
             relays: vec!["https://relay.example.com/".into()],
             seeds: vec![NativeLocatorSeedV1 {
+                dynamic_probe: None,
                 observer_probe: None,
                 transport_key: vec![1; MLDSA65_PUBLIC_KEY_BYTES],
                 contact: IrohAddressV1 {

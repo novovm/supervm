@@ -125,6 +125,34 @@ pub(super) struct ProbeState {
 }
 
 impl NativeEndpoint {
+    /// A probe-only listener may acquire or lose its configured witness.
+    /// Move admission state, never fork it or transfer trust between sockets.
+    pub fn inherit_observer_admission_v1(&mut self, prior: Self) -> Result<()> {
+        ensure!(
+            !self.traffic_started
+                && self.wire_budget.is_none()
+                && self.endpoint_observer
+                && prior.endpoint_observer
+                && self.configured_observation.is_some()
+                && prior.configured_observation.is_some()
+                && self.local_key == prior.local_key
+                && Arc::ptr_eq(&self.io, &prior.io)
+                && prior.wire_budget.is_some(),
+            "observer receive owner differs"
+        );
+        self.replay = prior.replay;
+        self.wire_budget = prior.wire_budget;
+        Ok(())
+    }
+
+    /// The normal configured challenge interval plus one response budget.
+    pub fn configured_observer_recent_v1(&self, peer: usize, now: Instant) -> bool {
+        self.configured_udp_peer(peer)
+            && self
+                .peer_last_authenticated(peer)
+                .is_some_and(|last| now.saturating_duration_since(last) <= INTERVAL + ATTEMPT)
+    }
+
     pub fn observe_configured_udp_v1(&mut self) -> Result<ConfiguredUdpObservationsV1> {
         ensure!(
             (self.configured.is_some() || self.open.is_some())
@@ -546,7 +574,19 @@ mod tests {
         let mut directories = Vec::new();
         for (i, socket) in [b, g].into_iter().enumerate() {
             let identity = key(10 + i as u8);
-            let mut ep = NativeEndpoint::bind(
+            let socket = Arc::new(socket);
+            let mut waiting = NativeEndpoint::listen_clients_shared(
+                socket.clone(),
+                identity.clone(),
+                4,
+                vec![crate::endpoint_observation::ENDPOINT_OBSERVATION_STREAM],
+                budget.clone(),
+            )?;
+            waiting.set_wire_budget_v1(128 * 1024, start)?;
+            waiting.observe_configured_udp_v1()?;
+            waiting.poll(wall, start, 16)?;
+            let usage = waiting.wire_usage_v1(start);
+            let mut ep = NativeEndpoint::bind_shared(
                 socket,
                 identity.clone(),
                 vec![peer(1 - i)],
@@ -564,6 +604,8 @@ mod tests {
             )?;
             ep.enable_client_reconnect_v1()?;
             let obs = ep.observe_configured_udp_v1()?;
+            ep.inherit_observer_admission_v1(waiting)?;
+            assert_eq!(ep.wire_usage_v1(start), usage);
             assert!(ep.enable_reverse_witness_v1(&peer(1 - i).key).is_err());
             ep.enable_reverse_witness_v1(key(12).public_key())?;
             assert!(obs.current(wall).is_empty());
@@ -602,6 +644,13 @@ mod tests {
                     && replies.get(&addresses[1 - i]) == Some(&addresses[i])
             }) && listener.observation_peer.is_none()
             {
+                for (ep, _) in &directories {
+                    assert!(ep.configured_observer_recent_v1(0, now));
+                    assert!(!ep.configured_observer_recent_v1(
+                        0,
+                        now + INTERVAL + ATTEMPT + Duration::from_secs(1)
+                    ));
+                }
                 assert_eq!(listener.local_addr()?, local);
                 assert!(listener.observation_peer.is_none());
                 assert!(
