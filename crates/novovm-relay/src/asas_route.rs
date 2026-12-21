@@ -352,6 +352,9 @@ impl RouteDriverV1 {
                         if pulse {
                             work.peer.enable_idle_pulse();
                             value["nativeIdlePulse"] = 1.into();
+                            if work.peer.authenticated_udp_source().is_some() {
+                                value["nativeReversePulse"] = 1.into();
+                            }
                             value["nativeIdlePulseMs"] =
                                 (novovm_network::native_application::PULSE_INTERVAL.as_millis()
                                     as u64)

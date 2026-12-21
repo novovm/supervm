@@ -1143,7 +1143,17 @@ impl NativeLocatorDiscoveryV1 {
                         _ => unreachable!(),
                     };
                     lookup_trace(index + 1, event, start.elapsed());
-                    reply = attempt().await;
+                    // A relay-only dial can fail before the home relay comes
+                    // online. Do not burn the final attempt in the same outage.
+                    // Share its existing budget with the online notification.
+                    reply = tokio::time::timeout(Duration::from_secs(8), async {
+                        if scope.is_relay_only() && matches!(&reply, Ok(Err(_)))
+                            && scope.connected_relay_address()?.relays.is_empty()
+                        {
+                            scope.online().await?;
+                        }
+                        self.exchange(scope, identity, seed, Some((target, retry)), None, None, None, None).await
+                    }).await;
                 }
                 (index + 1, start.elapsed(), reply)
             })

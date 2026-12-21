@@ -173,6 +173,7 @@ struct Binding {
     peer: AuthenticatedApplicationPeerV1,
     session: [u8; 16],
     last_notice: Instant,
+    reverse_sequence: u64,
     change_sequence: u64,
     next: u64,
     busy: bool,
@@ -215,6 +216,7 @@ impl Binding {
             },
             session,
             last_notice: Instant::now(),
+            reverse_sequence: 0,
             change_sequence: 0,
             next: 0,
             busy: false,
@@ -406,6 +408,29 @@ impl NativeApplicationDispatcherV1 {
             .bindings
             .get_mut(&peer)
             .expect("attached application peer");
+        // Reverse pulses are control notices, never application requests. They
+        // have their own sequence so a busy worker cannot consume a request ID.
+        if body.chunks.iter().flatten().take(8).copied().eq(CHANGED.iter().copied()) {
+            // Enqueued probes can expire before delivery. Only this stateless
+            // control signal may skip gaps, never repeat or move backwards.
+            let mut sequence = [0; 8];
+            for (byte, value) in sequence.iter_mut().zip(body.chunks.iter().flatten().skip(24)) {
+                *byte = *value;
+            }
+            let sequence = u64::from_le_bytes(sequence);
+            if binding.peer.authenticated_udp_source().is_some()
+                && binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
+                && (binding.reverse_sequence..u64::MAX).contains(&sequence)
+                && decode(body, binding.session, sequence)
+                    .is_ok_and(|(kind, data)| &kind == CHANGED && data == [IDLE_PULSE])
+            {
+                binding.reverse_sequence = sequence + 1;
+                if now.saturating_duration_since(binding.last_notice) >= PULSE_INTERVAL {
+                    binding.peer.notify_change(IDLE_PULSE);
+                }
+            }
+            return Ok(true);
+        }
         if binding.busy {
             return Ok(true);
         }
@@ -482,6 +507,28 @@ impl NativeApplicationClientV1 {
             "application session retired"
         );
         Ok(&self.binding.peer)
+    }
+
+    /// Reopen a quiet UDP return path without resending any business frame.
+    /// Only inbound authenticated traffic advances the owner's liveness clock.
+    pub fn probe_idle_subscription(&mut self, link: &mut NativeObjectLink, now: Instant) -> Result<()> {
+        let binding = &mut self.binding;
+        if self.failed || self.pending.is_some()
+            || !binding.peer.pulse.load(std::sync::atomic::Ordering::Acquire)
+            || binding.peer.authenticated_udp_source().is_none()
+            || now.saturating_duration_since(binding.last_notice) < PULSE_INTERVAL
+            || !link.peer_last_authenticated(self.peer).is_some_and(|last|
+                now.saturating_duration_since(last) >= PULSE_INTERVAL * 2)
+        {
+            return Ok(());
+        }
+        let notice = encode(CHANGED, binding.session, binding.reverse_sequence, &[IDLE_PULSE], self.domain)?;
+        binding.last_notice = now;
+        if link.try_send_until(self.peer, self.stream, &notice, now, now + PULSE_INTERVAL)? {
+            binding.reverse_sequence = binding.reverse_sequence.checked_add(1)
+                .context("reverse pulse sequence exhausted")?;
+        }
+        Ok(())
     }
 
     pub fn begin(&mut self, payload: &[u8], now: Instant) -> Result<()> {

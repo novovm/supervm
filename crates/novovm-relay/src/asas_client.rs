@@ -671,9 +671,22 @@ fn write_hint(path: PathBuf, bytes: &[u8], replace: bool) {
             let _ = std::fs::hard_link(&tmp, &path);
         }
         let _ = std::fs::remove_file(tmp);
-    } else if written.and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+    } else if let Err(error) = written.and_then(|_| {
+        // A short-lived Windows reader can deny replacement. Never unlink the
+        // destination or retry a failed no-replace restore over a withdrawal.
+        #[cfg(windows)]
+        for ms in [2, 8, 20] {
+            match std::fs::rename(&tmp, &path) {
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                result => return result,
+            }
+        }
+        std::fs::rename(&tmp, &path)
+    }) {
         let _ = std::fs::remove_file(tmp);
-        eprintln!("ASAS direct hint not saved");
+        eprintln!("ASAS direct hint not saved: {:?}", error.raw_os_error());
     }
 }
 
@@ -1656,6 +1669,9 @@ impl<'a> ClientOwnerV1<'a> {
                 let mut value: Value = serde_json::from_slice(&bytes)?;
                 if operation == "capabilities" {
                     if subscribe && value["nativeIdlePulse"] == 1 {
+                        if value.as_object_mut().unwrap().remove("nativeReversePulse") == Some(1.into()) {
+                            self.application.authenticated_peer()?.enable_idle_pulse();
+                        }
                         self.pulse_timeout =
                             Some(pulse_deadline(value["nativeIdlePulseMs"].as_u64()));
                         value.as_object_mut().unwrap().remove("nativeIdlePulseMs");
@@ -2151,6 +2167,10 @@ impl<'a> ClientOwnerV1<'a> {
             if let Some(timeout) = self.pulse_timeout {
                 use novovm_network::native_application::IDLE_PULSE;
                 changes &= !IDLE_PULSE;
+                if !io_failed && self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < timeout) {
+                    // Optional keepalive cannot take down the authenticated standby.
+                    let _ = self.application.probe_idle_subscription(&mut self.link, now);
+                }
                 if io_failed || !self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < timeout) {
                     if !io_failed { eprintln!("ASAS native idle deadline"); }
                     let (mut spare, route, wake) = standby.take().context("native unavailable; no replay")?;
