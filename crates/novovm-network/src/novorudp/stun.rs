@@ -164,6 +164,7 @@ pub(crate) struct Bindings {
     handle: Mapping,
     servers: Vec<Server>,
     flights: Vec<Flight>,
+    late: Vec<(SocketAddr, [u8; 20], Instant)>,
     active: bool,
     ipv4: bool,
     wake: Arc<tokio::sync::Notify>,
@@ -198,6 +199,7 @@ impl Bindings {
             handle,
             servers,
             flights: Vec::new(),
+            late: Vec::new(),
             active: false,
             ipv4,
             wake: Arc::default(),
@@ -336,6 +338,19 @@ impl Bindings {
         });
     }
     pub(crate) fn receive(&mut self, src: SocketAddr, bytes: &[u8], now: Instant) -> bool {
+        // Another reflector may already have replied while the first
+        // result was travelling over the authenticated carrier. Consume
+        // only the exact outstanding transaction, once, without ever
+        // updating the chosen mapping, lease, or authentication state.
+        if !self.late.is_empty() {
+            self.late.retain(|(_, _, sent)| now.saturating_duration_since(*sent) < LIFE);
+            if let Some(i) = self.late.iter().position(|(source, request, _)| {
+                src == *source && mapped(bytes, request).is_some_and(|a| a.is_ipv4() == self.ipv4)
+            }) {
+                self.late.swap_remove(i);
+                return true;
+            }
+        }
         let Some((index, start, addr)) = self.flights.iter().find_map(|f| {
             if f.sent != Some(src) || now.saturating_duration_since(f.start) >= WINDOW {
                 return None;
@@ -352,16 +367,26 @@ impl Bindings {
                 self.handle.2.notify_waiters();
             }
         }
+        self.late = self.flights.iter().filter(|f| f.index != index)
+            .filter_map(|f| Some((f.sent?, f.wire, f.start))).collect();
         self.flights.clear();
         self.active = false;
         true
     }
 }
 
+/// Opaque remainder of a single binding race. No further requests are scheduled.
+pub struct Handoff(pub(crate) SocketAddr, pub(crate) Bindings);
+
 /// Sole reader before the socket passes to NativeEndpoint. No additional
 /// port, listener, polling timer or registration. Drop cancels the race.
 pub async fn before_handshake(socket: &std::net::UdpSocket) -> Option<SocketAddr> {
-    let ipv4 = socket.local_addr().ok()?.is_ipv4();
+    before_handshake_with_handoff(socket).await.map(|(addr, _)| addr)
+}
+
+pub async fn before_handshake_with_handoff(socket: &std::net::UdpSocket) -> Option<(SocketAddr, Handoff)> {
+    let local = socket.local_addr().ok()?;
+    let ipv4 = local.is_ipv4();
     socket.set_nonblocking(true).ok()?;
     let udp = tokio::net::UdpSocket::from_std(socket.try_clone().ok()?).ok()?;
     let mut buf = [0; 1500];
@@ -378,7 +403,9 @@ pub async fn before_handshake(socket: &std::net::UdpSocket) -> Option<SocketAddr
             _=tokio::time::sleep_until(due.into())=>{},
             packet=udp.recv_from(&mut buf)=>{
                 let (n,src)=packet.ok()?;
-                if bindings.receive(src,&buf[..n],Instant::now()){return handle.candidate()}
+                if bindings.receive(src,&buf[..n],Instant::now()){
+                    return Some((handle.candidate()?, Handoff(local, bindings)))
+                }
             }
         }
     }
@@ -426,6 +453,7 @@ mod tests {
             start: now,
             wire: binding(),
         });
+        let other = b.flights[0].wire;
         assert!(b.deadline().unwrap() < now + WINDOW);
         b.flights.push(Flight {
             index: 0,
@@ -445,6 +473,12 @@ mod tests {
         assert!(b.flights.is_empty());
         assert_eq!(h.candidate(), Some("8.8.8.8:5000".parse().unwrap()));
         assert!(!b.receive(source, &reply, now));
+        reply[8..20].copy_from_slice(&other[8..20]);
+        let later = now + WINDOW + WINDOW;
+        assert!(!b.receive("1.1.1.2:3478".parse().unwrap(), &reply, later));
+        assert!(b.receive(source, &reply, later));
+        assert!(!b.receive(source, &reply, later));
+        assert_eq!(h.candidate(), Some("8.8.8.8:5000".parse().unwrap()));
         assert_eq!(h.return_once("127.0.0.1:1234".parse().unwrap()), None);
         assert!(h.return_once(source).is_some());
         assert!(h.return_once(source).is_none());

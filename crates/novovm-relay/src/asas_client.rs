@@ -399,6 +399,7 @@ struct RecoveryFlight {
     changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // Duplicated handle only. The current handshake owns the only reader.
     ipv4: Option<UdpSocket>,
+    handoff: Option<novovm_network::novorudp::stun::Handoff>,
 }
 
 #[derive(Clone, Copy)]
@@ -1114,14 +1115,14 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     }
                                     let socket = bind_asas_udp(if bind.is_ipv4() { bind } else { SocketAddr::from(([0; 4], 0)) }).ok()?;
                                     socket.set_nonblocking(true).ok()?;
-                                    let result = novovm_network::novorudp::stun::before_handshake(&socket).await;
+                                    let result = novovm_network::novorudp::stun::before_handshake_with_handoff(&socket).await;
                                     if std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1")) {
-                                        eprintln!("ASAS binding {} {}", socket.local_addr().ok()?.port(), result.map_or(0, |a| a.port()));
+                                        eprintln!("ASAS binding {} {}", socket.local_addr().ok()?.port(), result.as_ref().map_or(0, |(a, _)| a.port()));
                                     }
-                                    let addr = result?;
+                                    let (addr, handoff) = result?;
                                     let at = Instant::now();
                                     mapping.set((addr, at)).ok()?;
-                                    Some((socket, addr, at))
+                                    Some((socket, addr, at, handoff))
                                 };
                                 let login = client.login_with_mapping(&config, uca, &identity, Some(&mapping));
                                 tokio::pin!(login);
@@ -1373,7 +1374,7 @@ impl ClientOwnerV1<'static> {
         } else {
             budget
         };
-        let endpoint = NativeEndpoint::connect_clients(
+        let mut endpoint = NativeEndpoint::connect_clients(
             socket,
             key.clone(),
             vec![NativePeer {
@@ -1387,6 +1388,11 @@ impl ClientOwnerV1<'static> {
             wall_ms()?,
             Instant::now(),
         )?;
+        if let Some(handoff) = recovery.as_deref_mut()
+            .filter(|_| address.is_ipv4() && bind.port() == 0)
+            .and_then(|flight| flight.handoff.take()) {
+            endpoint.accept_binding_handoff(handoff)?;
+        }
         let mut link = NativeObjectLink::new(
             endpoint,
             vec![lane(STREAM, domain(), MAX_WIRE_BYTES * 2)?],
@@ -1680,7 +1686,7 @@ impl<'a> ClientOwnerV1<'a> {
         mut input: R,
         mut output: W,
         recovery: Option<NativeRecovery<'_>>,
-        mut binding: Option<(UdpSocket, SocketAddr, Instant)>,
+        mut binding: Option<(UdpSocket, SocketAddr, Instant, novovm_network::novorudp::stun::Handoff)>,
     ) -> Result<()> {
         if std::env::var_os("ASAS_DISCOVERY_PARK_V1").as_deref() == Some(std::ffi::OsStr::new("1"))
         {
@@ -1692,7 +1698,7 @@ impl<'a> ClientOwnerV1<'a> {
             .and_then(Value::as_object_mut)
             .and_then(|obj| obj.remove("privateBinding"))
             .and_then(|v| v.as_str()?.parse::<SocketAddr>().ok())
-            .filter(|addr| binding.as_ref().is_some_and(|(_, own, at)| {
+            .filter(|addr| binding.as_ref().is_some_and(|(_, own, at, _)| {
                 at.elapsed() < Duration::from_secs(15) && addr.is_ipv4() && addr.ip() != own.ip()
                     && addr.port() >= 1024 && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(*addr)
             }));
@@ -1704,7 +1710,7 @@ impl<'a> ClientOwnerV1<'a> {
         // carrier reader or replay the user's request.
         type Refresh = (SocketAddr, Instant, tokio::sync::oneshot::Sender<Option<SocketAddr>>);
         let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::channel::<Refresh>(1);
-        let private = std::sync::Mutex::new(early.and_then(|addr| binding.take().map(|(socket, _, at)| (socket, addr, at))));
+        let private = std::sync::Mutex::new(early.and_then(|addr| binding.take().map(|(socket, _, at, handoff)| (socket, addr, at, handoff))));
         let probe = async |recovery, mut wake: tokio::sync::watch::Receiver<()>, reuse: Option<UdpSocket>| {
             if let Some(mut route) = recovery {
                 let NativeRecovery {
@@ -1737,20 +1743,20 @@ impl<'a> ClientOwnerV1<'a> {
                     if let Some(socket) = reuse {
                         route.address = None;
                         route.expires = None;
-                        if let Some(own) = novovm_network::novorudp::stun::before_handshake(&socket).await {
+                        if let Some((own, handoff)) = novovm_network::novorudp::stun::before_handshake_with_handoff(&socket).await {
                             let at = Instant::now();
                             let (tx, rx) = tokio::sync::oneshot::channel();
                             if refresh_tx.try_send((own, at, tx)).is_ok() {
                                 if let Ok(Ok(Some(addr))) = tokio::time::timeout(Duration::from_secs(15), rx).await {
                                     if addr.is_ipv4() && addr.ip() != own.ip() && addr.port() >= 1024
                                         && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(addr) {
-                                        *private.lock().expect("private candidate") = Some((socket, addr, at));
+                                        *private.lock().expect("private candidate") = Some((socket, addr, at, handoff));
                                     }
                                 }
                             }
                         }
                     }
-                    if let Some((socket, addr, at)) = private.lock().ok().and_then(|mut v| v.take())
+                    if let Some((socket, addr, at, handoff)) = private.lock().ok().and_then(|mut v| v.take())
                     {
                         let remaining = Duration::from_secs(15).saturating_sub(at.elapsed());
                         if !remaining.is_zero() {
@@ -1758,6 +1764,7 @@ impl<'a> ClientOwnerV1<'a> {
                             route.expires =
                                 Some(wall_ms()?.saturating_add(remaining.as_millis() as u64));
                             flight.ipv4 = Some(socket);
+                            flight.handoff = Some(handoff);
                             private_retry = true;
                             immediate = true;
                             refresh_at = started + pulse;
@@ -1864,8 +1871,9 @@ impl<'a> ClientOwnerV1<'a> {
                                     // listener's existing two-second return-probe guard.
                                     if let Some(socket) = flight.ipv4.as_ref() {
                                         tokio::time::sleep(Duration::from_secs(2).saturating_sub(started.elapsed())).await;
-                                        let mapping = novovm_network::novorudp::stun::before_handshake(socket).await;
-                                        if let Some(own) = mapping {
+                                        let mapping = novovm_network::novorudp::stun::before_handshake_with_handoff(socket).await;
+                                        if let Some((own, handoff)) = mapping {
+                                            flight.handoff = Some(handoff);
                                             let at = Instant::now();
                                             if std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1")) {
                                                 eprintln!("ASAS binding {} {}", socket.local_addr()?.port(), own.port());
@@ -2143,14 +2151,14 @@ impl<'a> ClientOwnerV1<'a> {
                 if params["subscribeChanges"] == 1 && subscribed_worker.is_none() {
                     binding
                         .take()
-                        .filter(|(_, _, at)| at.elapsed() < Duration::from_secs(15))
+                        .filter(|(_, _, at, _)| at.elapsed() < Duration::from_secs(15))
                 } else {
                     None
                 }
             } else {
                 None
             };
-            if let Some((_, addr, _)) = &offered {
+            if let Some((_, addr, _, _)) = &offered {
                 params["privateBinding"] = addr.to_string().into();
             }
             let mut value = {
@@ -2170,7 +2178,7 @@ impl<'a> ClientOwnerV1<'a> {
                         .as_object_mut()
                         .and_then(|v| v.remove("privateBinding"))
                         .and_then(|v| v.as_str()?.parse::<SocketAddr>().ok());
-                    if let (Some((socket, own, at)), Some(addr)) = (offered, remote) {
+                    if let (Some((socket, own, at, handoff)), Some(addr)) = (offered, remote) {
                         if addr.is_ipv4()
                             && addr.ip() != own.ip()
                             && addr.port() >= 1024
@@ -2179,7 +2187,7 @@ impl<'a> ClientOwnerV1<'a> {
                             )
                         {
                             if let Ok(mut slot) = private.lock() {
-                                *slot = Some((socket, addr, at));
+                                *slot = Some((socket, addr, at, handoff));
                             }
                         }
                     }

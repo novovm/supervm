@@ -1036,6 +1036,13 @@ impl NativeEndpoint {
     }
 
     #[cfg(feature = "iroh-transport")]
+    pub fn accept_binding_handoff(&mut self, handoff: super::stun::Handoff) -> Result<()> {
+        anyhow::ensure!(self.stun.is_none() && self.local_addr()? == handoff.0, "binding socket mismatch");
+        self.stun = Some(handoff.1);
+        Ok(())
+    }
+
+    #[cfg(feature = "iroh-transport")]
     pub fn enable_binding_hints(&mut self, handle: super::stun::Mapping) -> Result<()> {
         self.stun = Some(super::stun::Bindings::new(
             handle,
