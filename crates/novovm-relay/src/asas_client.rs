@@ -360,6 +360,27 @@ struct Request {
     #[serde(default)]
     input: Value,
 }
+impl Request {
+    fn initial_health(&self) -> bool {
+        self.id == 0 && self.operation == "capabilities"
+            && self.input == json!({"subscribeChanges":1,"acceptEditsCapability":1})
+    }
+}
+
+// Inspect only a complete IPC frame already received during login_begin.
+// The normal IPC reader retains the bytes and owns ordering and delivery.
+fn queued_health(bytes: &[u8]) -> bool {
+    bytes.iter().position(|b| *b == b'\n').is_some_and(|end| {
+        end < IPC_LIMIT && serde_json::from_slice::<Request>(&bytes[..end])
+            .is_ok_and(|request| request.initial_health())
+    })
+}
+
+#[derive(Default)]
+struct Startup {
+    announced: bool,
+    health: Option<Value>,
+}
 enum Readiness<'a> {
     Udp(tokio::net::UdpSocket),
     Carrier(NativeCarrierPump<'a>),
@@ -1154,6 +1175,8 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         let mut client =
                             ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
                         eprintln!("route-ms carrier-auth={}", started.elapsed().as_millis());
+                        let mut stdin = BufReader::new(tokio::io::stdin());
+                        let mut startup = Startup::default();
                         if let Some(uca) = &config.uca {
                             {
                                 // Run the one binding flight alongside login_begin, not
@@ -1175,13 +1198,21 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     mapping.set((addr, at)).ok()?;
                                     Some((socket, addr, at, handoff))
                                 };
-                                let login = client.login_with_mapping(&config, uca, &identity, Some(&mapping));
-                                tokio::pin!(login);
-                                tokio::select! {
-                                    biased;
-                                    candidate = discover => { binding = candidate; login.await?; }
-                                    result = &mut login => result?,
+                                // Discovery and the pinned transport are complete. Acode
+                                // still requires the authenticated health reply to be ready.
+                                startup.announced = std::env::var_os("ASAS_DISCOVERY_PARK_V1").as_deref()
+                                    == Some(std::ffi::OsStr::new("1"));
+                                if startup.announced {
+                                    eprintln!("ASAS discovery ready v1");
                                 }
+                                let login = client.login_with_mapping(&config, uca, &identity, Some(&mapping),
+                                    startup.announced.then_some(&mut stdin));
+                                tokio::pin!(login);
+                                startup.health = tokio::select! {
+                                    biased;
+                                    candidate = discover => { binding = candidate; login.await? }
+                                    result = &mut login => result?,
+                                };
                             }
                             restore_hint();
                             eprintln!("route-ms carrier-login={}", started.elapsed().as_millis());
@@ -1211,7 +1242,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         };
                         tokio::select! {
                             result = client.serve_io_upgrading(
-                                BufReader::new(tokio::io::stdin()), tokio::io::stdout(),
+                                stdin, tokio::io::stdout(),
                                 Some(NativeRecovery {
                                     config: &config,
                                     identity: &identity,
@@ -1220,7 +1251,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     expires: native.as_ref().map(|_| record.expires_at_ms),
                                     sequence: record.sequence,
                                     published_native: native.is_some(),
-                                }),binding,
+                                }),binding, startup,
                             ) => result.context(ClientFailureStage::Stdio),
                             _ = observe => unreachable!(),
                         }
@@ -1595,7 +1626,7 @@ impl<'a> ClientOwnerV1<'a> {
         uca: &ClientUcaV1,
         key: &novovm_network::product_overlay::TransportIdentity,
     ) -> Result<()> {
-        self.login_with_mapping(config, uca, key, None).await
+        self.login_with_mapping(config, uca, key, None, None).await.map(|_| ())
     }
     async fn login_with_mapping(
         &mut self,
@@ -1603,19 +1634,32 @@ impl<'a> ClientOwnerV1<'a> {
         uca: &ClientUcaV1,
         key: &novovm_network::product_overlay::TransportIdentity,
         mapping: Option<&std::sync::OnceLock<(SocketAddr, Instant)>>,
-    ) -> Result<()> {
+        stdin: Option<&mut BufReader<tokio::io::Stdin>>,
+    ) -> Result<Option<Value>> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         use novovm_protocol::asas_login::{application_id, LoginChallengeV1, CONTEXT};
         let number = uca.uca_number.as_deref().context("numeric UCA required")?;
         novovm_protocol::uca_number::parse_identity_number(number)?;
         let begin =
             json!({"identity":uca.identity,"public_key":STANDARD.encode(key.public_key()),"uca_number":number});
+        let (reply, initial) = {
+            let login = self.request("login_begin", begin);
+            tokio::pin!(login);
+            if let Some(reader) = stdin {
+                tokio::select! {
+                    bytes = reader.fill_buf() => {
+                        let queued = queued_health(bytes?);
+                        (login.await, queued)
+                    }
+                    result = &mut login => (result, false),
+                }
+            } else {
+                (login.await, false)
+            }
+        };
         let challenge: LoginChallengeV1 = serde_json::from_value(
-            self.request("login_begin", begin)
-                .await
-                .context(ClientFailureStage::LoginBegin)?,
-        )
-        .context(ClientFailureStage::ChallengeDecode)?;
+            reply.context(ClientFailureStage::LoginBegin)?,
+        ).context(ClientFailureStage::ChallengeDecode)?;
         let now = wall_ms()?;
         let binding_matches = challenge.selector.chain_id == config.chain_id
             && challenge.selector.genesis == uca.genesis
@@ -1635,6 +1679,12 @@ impl<'a> ClientOwnerV1<'a> {
             .filter(|(_, at)| at.elapsed() < Duration::from_secs(15))
             .map(|(addr, _)| *addr);
         let mut input = json!({"signature64":STANDARD.encode(signature)});
+        // If STUN is still pending, keep the normal capability exchange so
+        // that its late result can still be offered on the same socket.
+        let initial = initial && mapping.is_some();
+        if initial {
+            input["initialHealth"] = 1.into();
+        }
         if let Some(addr) = mapping {
             input["privateBinding"] = addr.to_string().into();
         }
@@ -1655,8 +1705,10 @@ impl<'a> ClientOwnerV1<'a> {
                 obj.remove("privateBinding");
             }
         }
+        let health = response.as_object_mut().and_then(|obj| obj.remove("initialHealth"));
+        ensure!(initial == health.is_some(), ClientFailureStage::CompletionBinding);
         self.login = Some(response);
-        Ok(())
+        Ok(health)
     }
     pub(crate) async fn request(&mut self, operation: &str, input: Value) -> Result<Value> {
         ensure!(
@@ -1739,7 +1791,7 @@ impl<'a> ClientOwnerV1<'a> {
         input: R,
         output: W,
     ) -> Result<()> {
-        self.serve_io_upgrading(input, output, None, None).await
+        self.serve_io_upgrading(input, output, None, None, Startup::default()).await
     }
 
     async fn serve_io_upgrading<
@@ -1751,8 +1803,9 @@ impl<'a> ClientOwnerV1<'a> {
         mut output: W,
         recovery: Option<NativeRecovery<'_>>,
         mut binding: Option<(UdpSocket, SocketAddr, Instant, novovm_network::novorudp::stun::Handoff)>,
+        mut startup: Startup,
     ) -> Result<()> {
-        if std::env::var_os("ASAS_DISCOVERY_PARK_V1").as_deref() == Some(std::ffi::OsStr::new("1"))
+        if !startup.announced && std::env::var_os("ASAS_DISCOVERY_PARK_V1").as_deref() == Some(std::ffi::OsStr::new("1"))
         {
             eprintln!("ASAS discovery ready v1");
         }
@@ -2280,6 +2333,10 @@ impl<'a> ClientOwnerV1<'a> {
                 "B IPC identity order"
             );
             previous = Some(request.id);
+            let initial = startup.health.take();
+            if initial.is_some() {
+                ensure!(request.initial_health(), "initial health frame changed; no replay");
+            }
             // Keep the probe progressing during a slow capabilities response.
             // Never duplicate the request or hand off an in-flight IPC operation.
             let overlap = probing
@@ -2304,7 +2361,15 @@ impl<'a> ClientOwnerV1<'a> {
             if let Some((_, addr, _, _)) = &offered {
                 params["privateBinding"] = addr.to_string().into();
             }
-            let mut value = {
+            let mut value = if let Some(mut caps) = initial {
+                ensure!(caps.is_object() && caps.get("ucaLogin") == self.login.as_ref()
+                    && caps["remoteRouteReady"] == true && caps["changeStream"] == 1
+                    && caps["workerNodeId"].is_string(), "initial capabilities mismatch");
+                caps["serverNodeId"] = self.link.peer_id(0)?.into();
+                caps["localNodeId"] =
+                    peer_id_from_mldsa65_public_key_v1(self.link.local_identity()).into();
+                Ok(caps)
+            } else {
                 let original = self.request(&request.operation, params);
                 tokio::pin!(original);
                 tokio::select! {
@@ -2359,6 +2424,28 @@ impl<'a> ClientOwnerV1<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn only_the_complete_first_desktop_health_frame_can_join_login() {
+        let frame = b"{\"id\":0,\"operation\":\"capabilities\",\"input\":{\"acceptEditsCapability\":1,\"subscribeChanges\":1}}\n";
+        let mut reader = BufReader::new(&frame[..]);
+        assert!(queued_health(reader.fill_buf().await.unwrap()));
+        let mut delivered = Vec::new();
+        reader.read_until(b'\n', &mut delivered).await.unwrap();
+        assert_eq!(delivered.as_slice(), &frame[..]);
+        assert!(!queued_health(reader.fill_buf().await.unwrap()));
+        assert!(!queued_health(&frame[..frame.len() - 1]));
+        let text = std::str::from_utf8(frame).unwrap();
+        for other in [
+            text.replace(":0,", ":1,"),
+            text.replace("capabilities", "submit"),
+            text.replace("acceptEditsCapability", "privateBinding"),
+            text.replace("\"input\":{", "\"input\":{\"claudeSelection\":{},"),
+            text.replace("\"id\":0", "\"id\":0,\"peerId\":\"x\""),
+        ] {
+            assert!(!queued_health(format!("{other}{text}").as_bytes()));
+        }
+    }
+
     #[test]
     fn private_recovery_never_retries_a_rejection_or_unchanged_retired_route() {
         assert!(clean_challenge_timeout(true, true, false));

@@ -262,7 +262,15 @@ impl RouteDriverV1 {
             }
             let operation = work.request.operation;
             let mut input = work.request.input;
-            let locator = operation == "capabilities"
+            // Only the fixed read-only subscription may accompany a carrier proof.
+            // Never take an operation, principal or worker input from this flag.
+            let initial = operation == "login_complete"
+                && work.peer.authenticated_udp_source().is_none()
+                && input.get("initialHealth") == Some(&Value::from(1));
+            if initial {
+                input.as_object_mut().unwrap().remove("initialHealth");
+            }
+            let locator = initial || operation == "capabilities"
                 && input
                     .as_object_mut()
                     .and_then(|v| v.remove("nativeLocatorChange"))
@@ -270,7 +278,7 @@ impl RouteDriverV1 {
             let refresh_binding = operation == "capabilities"
                 && input.as_object_mut().and_then(|v| v.remove("refreshPrivateBinding"))
                     == Some(1.into());
-            let candidate = if matches!(operation.as_str(), "capabilities" | "login_complete") {
+            let mut candidate = if matches!(operation.as_str(), "capabilities" | "login_complete") {
                 input
                     .as_object_mut()
                     .and_then(|v| v.remove("privateBinding"))
@@ -286,6 +294,8 @@ impl RouteDriverV1 {
             timing("start", &operation, "-");
             let mut stage = "authorization";
             let result = async {
+                let mut operation = operation.as_str();
+                let mut completion = None;
                 if let Some(gate) = &mut self.login {
                     // Start alongside the authority lookup for a pinned carrier peer.
                     // Release the result only after the bound session passes authorization.
@@ -293,7 +303,7 @@ impl RouteDriverV1 {
                     {
                         self.binding.request();
                     }
-                    if let Some(mut response) = gate.request(&work.peer, &operation, &input).await?
+                    if let Some(mut response) = gate.request(&work.peer, operation, &input).await?
                     {
                         ensure!(work.peer.is_current(), "login session retired");
                         if operation == "login_complete" && response["status"] == "authenticated" {
@@ -301,6 +311,7 @@ impl RouteDriverV1 {
                             if work.peer.authenticated_udp_source().is_none() {
                                 if let Some(addr) = candidate.and_then(|a| self.binding.return_once(a)) {
                                     response["privateBinding"] = addr.to_string().into();
+                                    candidate = None;
                                 }
                             }
                             if let Some(observe) = &mut self.observe_login {
@@ -310,7 +321,15 @@ impl RouteDriverV1 {
                                 attach_listener(&mut response, *port);
                             }
                         }
-                        return Ok(serde_json::to_vec(&response)?);
+                        if !initial {
+                            return Ok(serde_json::to_vec(&response)?);
+                        }
+                        ensure!(response["status"] == "authenticated", "initial login rejected");
+                        completion = Some(response);
+                        operation = "capabilities";
+                        input = serde_json::json!({"subscribeChanges":1,"acceptEditsCapability":1});
+                        ensure!(gate.request(&work.peer, operation, &input).await?.is_none()
+                            && work.peer.is_current(), "initial subscription not authorized");
                     }
                 } else {
                     ensure!(
@@ -326,7 +345,7 @@ impl RouteDriverV1 {
                         &work.principal,
                         Some(work.peer.id()),
                         self.login.is_some(),
-                        &operation,
+                        operation,
                         input,
                     )
                     .await?;
@@ -370,6 +389,8 @@ impl RouteDriverV1 {
                             || serde_json::json!({"version":1,"status":"not_configured"}),
                         );
                     if value["ucaLogin"]["status"] == "authenticated" {
+                        // The listener's observation can arrive during the worker read.
+                        // Login consumes the offer only on an actual return probe.
                         if locator && subscribe && work.peer.authenticated_udp_source().is_none() {
                             if let Some(peer_addr) = candidate {
                                 let reply = if refresh_binding {
@@ -387,6 +408,10 @@ impl RouteDriverV1 {
                             attach_listener(&mut value["ucaLogin"], *port);
                         }
                     }
+                }
+                if let Some(mut login) = completion {
+                    login["initialHealth"] = value;
+                    value = login;
                 }
                 let bytes = serde_json::to_vec(&value)?;
                 ensure!(bytes.len() < MAX_FRAME_BYTES, "ASAS result budget");
