@@ -1082,29 +1082,8 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     let serve = async |carrier: &novovm_network::iroh_transport::IrohScopeV1| -> Result<()> {
                         ensure!(carrier.is_relay_only(), ClientFailureStage::Transport);
                         ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
-                        // Only the authenticated relay fallback needs a private
-                        // candidate. Do not hold login for DNS or a silent server.
-                        let bind=config.bind_address;
-                        let discover=async {
-                            if config.uca.is_none() || bind.port()!=0 || (bind.is_ipv6() && !bind.ip().is_unspecified()){return None}
-                            let socket=bind_asas_udp(if bind.is_ipv4(){bind}else{SocketAddr::from(([0;4],0))}).ok()?;
-                            socket.set_nonblocking(true).ok()?;
-                            let addr=novovm_network::novorudp::stun::before_handshake(&socket).await?;
-                            Some((socket,addr,Instant::now()))
-                        };
-                        tokio::pin!(discover);
-                        let connect = carrier.connect(&address);
-                        tokio::pin!(connect);
+                        let stream = carrier.connect(&address).await.context(ClientFailureStage::Transport)?;
                         let mut binding = None;
-                        let mut finished = false;
-                        let stream = tokio::select! {
-                            result = &mut connect => result,
-                            candidate = &mut discover => {
-                                finished = true;
-                                binding = candidate;
-                                connect.await
-                            }
-                        }.context(ClientFailureStage::Transport)?;
                         let path = stream.path_observer();
                         let mut stream: CarrierStreamV1<'_> = stream.into();
                         eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
@@ -1113,12 +1092,27 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
                         if let Some(uca) = &config.uca {
                             {
-                                let mapping = binding.as_ref().filter(|(_, _, at)| at.elapsed() < Duration::from_secs(15)).map(|(_, addr, _)| *addr);
-                                let login=client.login_with_mapping(&config,uca,&identity,mapping);
+                                // Run the one binding flight alongside login_begin, not
+                                // relay setup. Never hold authentication for a reflector.
+                                let mapping = std::sync::OnceLock::new();
+                                let bind = config.bind_address;
+                                let discover = async {
+                                    if bind.port() != 0 || (bind.is_ipv6() && !bind.ip().is_unspecified()) {
+                                        return None;
+                                    }
+                                    let socket = bind_asas_udp(if bind.is_ipv4() { bind } else { SocketAddr::from(([0; 4], 0)) }).ok()?;
+                                    socket.set_nonblocking(true).ok()?;
+                                    let addr = novovm_network::novorudp::stun::before_handshake(&socket).await?;
+                                    let at = Instant::now();
+                                    mapping.set((addr, at)).ok()?;
+                                    Some((socket, addr, at))
+                                };
+                                let login = client.login_with_mapping(&config, uca, &identity, Some(&mapping));
                                 tokio::pin!(login);
-                                tokio::select!{
-                                    result=&mut login=>result?,
-                                    candidate=&mut discover, if !finished=>{binding=candidate;login.await?;}
+                                tokio::select! {
+                                    biased;
+                                    candidate = discover => { binding = candidate; login.await?; }
+                                    result = &mut login => result?,
                                 }
                             }
                             restore_hint();
@@ -1498,7 +1492,7 @@ impl<'a> ClientOwnerV1<'a> {
         config: &ClientConfigV1,
         uca: &ClientUcaV1,
         key: &novovm_network::product_overlay::TransportIdentity,
-        mapping: Option<SocketAddr>,
+        mapping: Option<&std::sync::OnceLock<(SocketAddr, Instant)>>,
     ) -> Result<()> {
         use novovm_protocol::asas_login::{
             application_id, LoginChallengeV1, LoginProofV1, CONTEXT,
@@ -1534,6 +1528,9 @@ impl<'a> ClientOwnerV1<'a> {
                 .sign(&bytes, CONTEXT)
                 .context(ClientFailureStage::ProofSigning)?,
         };
+        let mapping = mapping.and_then(|slot| slot.get())
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(15))
+            .map(|(addr, _)| *addr);
         let mut input = serde_json::to_value(proof)?;
         if let Some(addr) = mapping {
             input["privateBinding"] = addr.to_string().into();
