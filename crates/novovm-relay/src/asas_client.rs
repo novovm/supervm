@@ -1087,6 +1087,21 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
         }
         .context(ClientFailureStage::Discovery)?
     };
+    // Pairing provides a fresh signed invitation alongside the device profile.
+    // Never treat it as a directory entry or infer UDP reachability from it.
+    let invitation = if config.carrier_fallback && config.uca.is_some() && prior.is_none() {
+        use novovm_network::product_service_lease::{verified_carrier_invitation_v1, MAX_SERVICE_LEASE_BYTES};
+        use std::io::Read;
+        (|| {
+            let path = hint.as_ref()?.with_extension("invitation");
+            let file = std::fs::File::open(path).ok()?;
+            let mut bytes = Vec::new();
+            file.take(MAX_SERVICE_LEASE_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
+            verified_carrier_invitation_v1(
+                &bytes, &config.server_key, &discovery.relays, wall_ms().ok()?, &identity,
+            ).ok()
+        })()
+    } else { None };
     let discovery = discovery.clone();
     let config = config.clone();
     let result = endpoint
@@ -1095,7 +1110,11 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
             move |scope| {
                 Box::pin(async move {
                     let mut consumed = None;
-                    let record = if let Some((record, bytes)) = prior {
+                    let invited = invitation.is_some();
+                    let record = if let Some(record) = invitation {
+                        eprintln!("route-ms paired-invitation={}", started.elapsed().as_millis());
+                        record
+                    } else if let Some((record, bytes)) = prior {
                         consumed = hint.map(|path| (path, bytes));
                         eprintln!("route-ms signed-cache={}", started.elapsed().as_millis());
                         record
@@ -1160,7 +1179,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         ClientFailureStage::Discovery
                     );
                     eprintln!("route-ms verified-record={}", started.elapsed().as_millis());
-                    let native = novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)?;
+                    let native = if invited { None } else { novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)? };
                     // Use only the signed native endpoint, never infer UDP addresses from a carrier.
                     let has_backup = carrier_fallback_route(&config, &record).is_ok();
                     if let Some(addr) = native.as_ref().map(|route| route.address).filter(|addr| {
@@ -1271,7 +1290,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     scope,
                                     address: native.as_ref().map(|n| n.address).or(moved).or(cached),
                                     expires: native.as_ref().map(|_| record.expires_at_ms),
-                                    sequence: record.sequence,
+                                    sequence: if invited { 0 } else { record.sequence },
                                     published_native: native.is_some(),
                                 }),binding, startup,
                             ) => result.context(ClientFailureStage::Stdio),
@@ -2848,6 +2867,17 @@ mod tests {
             carrier_fallback_route(&config, &record)?,
             carrier.iroh.address
         );
+        let wire = serde_json::to_vec(&record)?;
+        let verify = |pin: &[u8], relays: &[String], time| {
+            novovm_network::product_service_lease::verified_carrier_invitation_v1(
+                &wire, pin, relays, time, &key,
+            )
+        };
+        let allowed = &carrier.iroh.address.relays;
+        verify(key.public_key(), allowed, now)?;
+        assert!(verify(&[], allowed, now).is_err());
+        assert!(verify(key.public_key(), &[], now).is_err());
+        assert!(verify(key.public_key(), allowed, record.expires_at_ms).is_err());
         let mut mixed = carrier.clone();
         mixed.iroh.address.direct.push("127.0.0.1:5001".parse()?);
         for relay in [true, false] {

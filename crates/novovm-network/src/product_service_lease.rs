@@ -171,6 +171,28 @@ fn verify(
         .iroh
         .context("Iroh service endpoint required")
 }
+/// A paired service invitation can initiate a carrier handshake only. No
+/// directory sequence, native address, credentials or grants are imported.
+pub fn verified_carrier_invitation_v1(
+    bytes: &[u8],
+    pin: &[u8],
+    approved: &[String],
+    now: u64,
+    verifier: &dyn TransportVerifier,
+) -> Result<PeerSignedRelayRecordV1> {
+    ensure!(bytes.len() <= MAX_SERVICE_LEASE_BYTES, "oversized invitation");
+    let record: PeerSignedRelayRecordV1 = serde_json::from_slice(bytes)?;
+    ensure!(record.relay_public_key == pin, "different invitation signer");
+    let endpoints = verify_service_record(&record, now, MAX_BOOTSTRAP_LEASE_MS, verifier)?;
+    let route = endpoints.native_carrier_v8.context("missing carrier capability")?;
+    let relays = &route.iroh.address.relays;
+    ensure!(
+        !relays.is_empty() && relays.iter().all(|r| crate::iroh_transport::approved_read_relay(approved, r)),
+        "unapproved invitation relay"
+    );
+    Ok(record)
+}
+
 fn verify_service_record(
     record: &PeerSignedRelayRecordV1,
     now: u64,
