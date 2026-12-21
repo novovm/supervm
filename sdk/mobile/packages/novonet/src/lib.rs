@@ -44,6 +44,7 @@ pub use novovm_network::{
     novorudp::{
         carrier_io::NativeCarrierPump,
         object_link::{NativeObjectLink, NativeReceiveDurabilityV1},
+        stun,
         send_durability::{
             NativeSendCheckpointV1, NativeSendDurabilityV1, NativeSendEnqueueV1,
             NativeSendProgressV1,

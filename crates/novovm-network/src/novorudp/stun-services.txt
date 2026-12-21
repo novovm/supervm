@@ -1,0 +1,5 @@
+stun.cloudflare.com:3478
+stun.getbaton.io:3478
+us-stun.xcally.com:15349
+eu-stun.xcally.com:15349
+sg-stun.xcally.com:15349

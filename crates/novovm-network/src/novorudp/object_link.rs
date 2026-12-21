@@ -279,6 +279,10 @@ pub struct NativeObjectLink {
     ack_trace: Option<Arc<super::diagnostics::ack_trace::Trace>>,
 }
 impl NativeObjectLink {
+    #[cfg(feature = "iroh-transport")]
+    pub fn enable_binding_hints(&mut self, handle: super::stun::Mapping) -> Result<()> {
+        self.endpoint.enable_binding_hints(handle)
+    }
     pub fn new(
         endpoint: NativeEndpoint,
         configs: Vec<NativeLaneConfig>,

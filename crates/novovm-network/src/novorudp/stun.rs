@@ -1,0 +1,380 @@
+//! Opportunistic RFC 8489 Binding for private rendezvous only. No directory
+//! authority, stable identifier, credential, or application bytes on the wire.
+use crate::endpoint_observation::is_public_observed_endpoint_v2 as public;
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::oneshot;
+async fn resolve(name: &'static str, ipv4: bool) -> Option<SocketAddr> {
+    tokio::net::lookup_host(name)
+        .await
+        .ok()?
+        .find(|a| a.is_ipv4() == ipv4 && public(*a))
+}
+
+const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
+const LIFE: Duration = Duration::from_secs(15);
+const WINDOW: Duration = Duration::from_millis(800);
+const DEFAULTS: &str = include_str!("stun-services.txt");
+
+fn binding() -> [u8; 20] {
+    let mut b = [0; 20];
+    b[1] = 1;
+    b[4..8].copy_from_slice(&COOKIE);
+    b[8..].copy_from_slice(&rand::random::<[u8; 12]>());
+    b
+}
+
+fn mapped(reply: &[u8], request: &[u8; 20]) -> Option<SocketAddr> {
+    if reply.len() < 20
+        || reply[..2] != [1, 1]
+        || reply[4..20] != request[4..]
+        || usize::from(u16::from_be_bytes([reply[2], reply[3]])) + 20 != reply.len()
+    {
+        return None;
+    }
+    let mut body = &reply[20..];
+    let mut found = None;
+    while !body.is_empty() {
+        let header = body.get(..4)?;
+        let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        let v = body.get(4..4 + len)?;
+        body = body.get(4 + len.next_multiple_of(4)..)?;
+        if header[..2] != [0, 0x20] {
+            continue;
+        }
+        if found.is_some() || v.first() != Some(&0) {
+            return None;
+        }
+        let port = u16::from_be_bytes([*v.get(2)?, *v.get(3)?]) ^ 0x2112;
+        let mut bytes = [0u8; 16];
+        match (v[1], len) {
+            (1, 8) | (2, 20) => {}
+            _ => return None,
+        }
+        for (i, x) in v[4..].iter().enumerate() {
+            bytes[i] = x ^ request[4 + i];
+        }
+        let ip = if len == 8 {
+            IpAddr::from(<[u8; 4]>::try_from(&bytes[..4]).ok()?)
+        } else {
+            IpAddr::from(bytes)
+        };
+        found = Some(SocketAddr::new(ip, port));
+    }
+    found.filter(|a| public(*a))
+}
+
+#[derive(Default)]
+struct State {
+    requested: bool,
+    hint: Option<(SocketAddr, Instant)>,
+    punch: Option<SocketAddr>,
+    last: Option<Instant>,
+}
+/// One handle per UDP owner. Only its receiver can populate a mapping.
+#[derive(Default, Clone)]
+pub struct Mapping(Arc<Mutex<State>>);
+impl Mapping {
+    pub fn request(&self) {
+        if let Ok(mut s) = self.0.lock() {
+            s.requested = true;
+        }
+    }
+    pub fn candidate(&self) -> Option<SocketAddr> {
+        let (addr, at) = self.0.lock().ok()?.hint?;
+        (at.elapsed() < LIFE).then_some(addr)
+    }
+    /// Called only after peer authorization. One small return datagram,
+    /// no retries or allocation of peer state for an unverified address.
+    pub fn return_once(&self, addr: SocketAddr) -> Option<SocketAddr> {
+        let own = self.candidate()?;
+        if !public(addr)
+            || addr.port() < 1024
+            || addr.ip() == own.ip()
+            || addr.is_ipv4() != own.is_ipv4()
+        {
+            return None;
+        }
+        let mut s = self.0.lock().ok()?;
+        if s.last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return None;
+        }
+        s.punch = Some(addr);
+        s.last = Some(Instant::now());
+        Some(own)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Score {
+    due: Instant,
+    rtt: Option<Duration>,
+    failures: u32,
+}
+// No addresses or identities are retained. Only release-provided names
+// can populate the bounded, process-local preference table.
+static SCORES: Mutex<std::collections::BTreeMap<(&'static str, bool), Score>> =
+    Mutex::new(std::collections::BTreeMap::new());
+struct Server {
+    name: &'static str,
+    score: Score,
+    attempted: bool,
+}
+struct Flight {
+    index: usize,
+    dns: oneshot::Receiver<Option<SocketAddr>>,
+    sent: Option<SocketAddr>,
+    start: Instant,
+    wire: [u8; 20],
+}
+pub(crate) struct Bindings {
+    handle: Mapping,
+    servers: Vec<Server>,
+    flights: Vec<Flight>,
+    active: bool,
+    ipv4: bool,
+    wake: Arc<tokio::sync::Notify>,
+}
+impl Bindings {
+    pub(crate) fn new(handle: Mapping, ipv4: bool) -> Self {
+        let now = Instant::now();
+        let scores = SCORES.lock().ok();
+        let servers = DEFAULTS
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|name| {
+                let score = scores
+                    .as_ref()
+                    .and_then(|s| s.get(&(name, ipv4)))
+                    .copied()
+                    .unwrap_or(Score {
+                        due: now,
+                        rtt: None,
+                        failures: 0,
+                    });
+                Server {
+                    name,
+                    score,
+                    attempted: false,
+                }
+            })
+            .collect();
+        Self {
+            handle,
+            servers,
+            flights: Vec::new(),
+            active: false,
+            ipv4,
+            wake: Arc::default(),
+        }
+    }
+    fn record(&mut self, i: usize, now: Instant, rtt: Option<Duration>) {
+        let server = &mut self.servers[i];
+        let s = &mut server.score;
+        if let Some(elapsed) = rtt {
+            s.rtt = Some(elapsed);
+            s.failures = 0;
+            s.due = now;
+        } else {
+            s.failures = (s.failures + 1).min(6);
+            s.due = now + Duration::from_secs(1 << s.failures);
+        }
+        if let Ok(mut scores) = SCORES.lock() {
+            scores.insert((server.name, self.ipv4), *s);
+        }
+    }
+    fn deadline(&self) -> Option<Instant> {
+        let first = self.flights.first()?;
+        let mut due = first.start + WINDOW;
+        // One outstanding primary and at most one hedge. No full-list fanout.
+        if self.flights.len() == 1
+            && self
+                .servers
+                .iter()
+                .any(|s| !s.attempted && s.score.due <= first.start)
+        {
+            let delay = self.servers[first.index]
+                .score
+                .rtt
+                .unwrap_or(Duration::from_millis(120));
+            due = first.start + delay.clamp(Duration::from_millis(60), Duration::from_millis(200));
+        }
+        Some(due)
+    }
+    pub(crate) fn poll(&mut self, now: Instant, mut send: impl FnMut(SocketAddr, &[u8]) -> bool) {
+        let punch = {
+            let Ok(mut s) = self.handle.0.lock() else {
+                return;
+            };
+            if std::mem::take(&mut s.requested)
+                && !self.active
+                && s.hint
+                    .is_none_or(|(_, at)| now.saturating_duration_since(at) > LIFE / 2)
+            {
+                self.active = true;
+                for server in &mut self.servers {
+                    server.attempted = false;
+                }
+            }
+            s.punch.take().filter(|_| {
+                s.last
+                    .is_some_and(|t| now.saturating_duration_since(t) < WINDOW)
+            })
+        };
+        if let Some(addr) = punch {
+            send(addr, b"NVRPATH1");
+        }
+        if !self.active {
+            return;
+        }
+        for i in (0..self.flights.len()).rev() {
+            let f = &mut self.flights[i];
+            if now.saturating_duration_since(f.start) < WINDOW {
+                if f.sent.is_some() {
+                    continue;
+                }
+                match f.dns.try_recv() {
+                    Ok(Some(addr)) if send(addr, &f.wire) => {
+                        f.sent = Some(addr);
+                        continue;
+                    }
+                    Err(oneshot::error::TryRecvError::Empty) => continue,
+                    _ => {}
+                }
+            }
+            let failed = self.flights.remove(i);
+            self.record(failed.index, now, None);
+        }
+        if self.deadline().is_some_and(|due| now < due) {
+            return;
+        }
+        let Some((index, s)) = self
+            .servers
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, s)| !s.attempted && s.score.due <= now)
+            .min_by_key(|(_, s)| (s.score.failures, s.score.rtt.unwrap_or(WINDOW)))
+        else {
+            self.active = !self.flights.is_empty();
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.active = false;
+            return;
+        };
+        s.attempted = true;
+        let (tx, dns) = oneshot::channel();
+        let ipv4 = self.ipv4;
+        let name = s.name;
+        let wake = self.wake.clone();
+        runtime.spawn(async move {
+            let addr = tokio::time::timeout(WINDOW, resolve(name, ipv4))
+                .await
+                .ok()
+                .flatten();
+            let _ = tx.send(addr);
+            wake.notify_one();
+        });
+        self.flights.push(Flight {
+            index,
+            dns,
+            sent: None,
+            start: now,
+            wire: binding(),
+        });
+    }
+    pub(crate) fn receive(&mut self, src: SocketAddr, bytes: &[u8], now: Instant) -> bool {
+        let Some((index, start, addr)) = self.flights.iter().find_map(|f| {
+            if f.sent != Some(src) || now.saturating_duration_since(f.start) >= WINDOW {
+                return None;
+            }
+            let addr = mapped(bytes, &f.wire).filter(|a| a.is_ipv4() == self.ipv4)?;
+            Some((f.index, f.start, addr))
+        }) else {
+            return false;
+        };
+        self.record(index, now, Some(now.saturating_duration_since(start)));
+        if let Ok(mut s) = self.handle.0.lock() {
+            s.hint = Some((addr, now));
+        }
+        self.flights.clear();
+        self.active = false;
+        true
+    }
+}
+
+/// Sole reader before the socket passes to NativeEndpoint. No additional
+/// port, listener, polling timer or registration. Drop cancels the race.
+pub async fn before_handshake(socket: &std::net::UdpSocket) -> Option<SocketAddr> {
+    let ipv4 = socket.local_addr().ok()?.is_ipv4();
+    socket.set_nonblocking(true).ok()?;
+    let udp = tokio::net::UdpSocket::from_std(socket.try_clone().ok()?).ok()?;
+    let mut buf = [0; 1500];
+    let handle = Mapping::default();
+    handle.request();
+    let mut bindings = Bindings::new(handle.clone(), ipv4);
+    loop {
+        bindings.poll(Instant::now(), |addr, wire| {
+            socket.send_to(wire, addr).ok() == Some(wire.len())
+        });
+        let due = bindings.deadline()?;
+        tokio::select! {
+            _=bindings.wake.notified()=>{},
+            _=tokio::time::sleep_until(due.into())=>{},
+            packet=udp.recv_from(&mut buf)=>{
+                let (n,src)=packet.ok()?;
+                if bindings.receive(src,&buf[..n],Instant::now()){return handle.candidate()}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stun_requires_matching_transaction_source_and_public_mapping() {
+        let request = binding();
+        let mut reply = request.to_vec();
+        reply[0] = 1;
+        reply[3] = 12;
+        reply.extend_from_slice(&[0, 32, 0, 8, 0, 1, 0x32, 0x9a, 0x29, 0x1a, 0xac, 0x4a]);
+        let source = "1.1.1.1:3478".parse().unwrap();
+        let h = Mapping::default();
+        let mut b = Bindings::new(h.clone(), true);
+        let now = Instant::now();
+        b.flights.push(Flight {
+            index: 1,
+            dns: oneshot::channel().1,
+            sent: Some(source),
+            start: now,
+            wire: binding(),
+        });
+        assert!(b.deadline().unwrap() < now + WINDOW);
+        b.flights.push(Flight {
+            index: 0,
+            dns: oneshot::channel().1,
+            sent: Some(source),
+            start: now,
+            wire: request,
+        });
+        assert!(!b.receive("1.1.1.2:3478".parse().unwrap(), &reply, now));
+        reply[8] ^= 1;
+        assert!(!b.receive(source, &reply, now));
+        reply[8] ^= 1;
+        reply[28] ^= 2;
+        assert!(!b.receive(source, &reply, now));
+        reply[28] ^= 2;
+        assert!(b.receive(source, &reply, now));
+        assert!(b.flights.is_empty());
+        assert_eq!(h.candidate(), Some("8.8.8.8:5000".parse().unwrap()));
+        assert!(!b.receive(source, &reply, now));
+        assert_eq!(h.return_once("127.0.0.1:1234".parse().unwrap()), None);
+        assert!(h.return_once(source).is_some());
+        assert!(h.return_once(source).is_none());
+    }
+}

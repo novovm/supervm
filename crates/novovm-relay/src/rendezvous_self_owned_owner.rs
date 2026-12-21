@@ -1122,6 +1122,7 @@ impl Owner {
             Some(driver.listener_address()),
             resume,
             driver.observation_authority(),
+            Some(driver.binding()),
         );
         tokio::pin!(run);
         let result = tokio::select! {
@@ -1248,7 +1249,7 @@ impl Owner {
     }
 
     async fn run_inner(self, stop: Arc<AtomicBool>) -> Result<()> {
-        self.run_inner_with_application(stop, None, None, None, None)
+        self.run_inner_with_application(stop, None, None, None, None, None)
             .await
     }
 
@@ -1259,6 +1260,7 @@ impl Owner {
         port: Option<Arc<std::sync::OnceLock<SocketAddr>>>,
         resume: Option<tokio::sync::watch::Receiver<Vec<(SocketAddr, u64)>>>,
         observer_authority: Option<novovm_relay::asas_route::ObservationAuthority>,
+        binding: Option<novovm_network::novorudp::stun::Mapping>,
     ) -> Result<()> {
         let _running_lock = self._lock.clone();
         let config = self.policy.config.clone();
@@ -1363,6 +1365,11 @@ impl Owner {
                         "locator",
                         format_args!("startup=udp_bound"),
                     );
+                    if let Some(handle) = binding
+                        .filter(|_| settings.listen.is_ipv4() && observer_authority.is_some())
+                    {
+                        listener.enable_binding_hints(handle)?;
+                    }
                     if settings.return_paths.is_empty() {
                         if let Some(rx) = resume {
                             listener.follow_return_paths(rx)?;

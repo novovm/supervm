@@ -133,6 +133,7 @@ pub type ObservationAuthority = (
 type LoginObservation = Box<dyn FnMut(&str, Option<std::net::SocketAddr>) + Send>;
 
 pub struct RouteDriverV1 {
+    binding: novovm_network::novorudp::stun::Mapping,
     wake: Arc<tokio::sync::Notify>,
     observe_login: Option<LoginObservation>,
     worker: Worker,
@@ -164,6 +165,7 @@ impl RouteDriverV1 {
                 login: None,
                 observe_login: None,
                 listener_address: Arc::default(),
+                binding: Default::default(),
             },
             NativeApplicationRouteV1 {
                 stream: STREAM,
@@ -217,6 +219,9 @@ impl RouteDriverV1 {
         self.observe_login = Some(Box::new(observe));
     }
     /// Set once by the owner of this listener, never by the worker.
+    pub fn binding(&self) -> novovm_network::novorudp::stun::Mapping {
+        self.binding.clone()
+    }
     pub fn listener_address(&self) -> Arc<std::sync::OnceLock<std::net::SocketAddr>> {
         self.listener_address.clone()
     }
@@ -262,6 +267,14 @@ impl RouteDriverV1 {
                     .as_object_mut()
                     .and_then(|v| v.remove("nativeLocatorChange"))
                     == Some(1.into());
+            let candidate = if operation == "capabilities" {
+                input
+                    .as_object_mut()
+                    .and_then(|v| v.remove("privateBinding"))
+                    .and_then(|v| v.as_str()?.parse::<std::net::SocketAddr>().ok())
+            } else {
+                None
+            };
             let pulse = operation == "capabilities"
                 && input
                     .as_object_mut()
@@ -271,6 +284,12 @@ impl RouteDriverV1 {
             let mut stage = "authorization";
             let result = async {
                 if let Some(gate) = &mut self.login {
+                    // Start alongside the authority lookup for a pinned carrier peer.
+                    // Release the result only after the bound session passes authorization.
+                    if operation == "login_begin" && work.peer.authenticated_udp_source().is_none()
+                    {
+                        self.binding.request();
+                    }
                     if let Some(mut response) = gate.request(&work.peer, &operation, &input).await?
                     {
                         ensure!(work.peer.is_current(), "login session retired");
@@ -308,6 +327,9 @@ impl RouteDriverV1 {
                     "ASAS session retired while executing; no replay"
                 );
                 if operation == "capabilities" {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.remove("privateBinding");
+                    }
                     if subscribe && value["workerChanges"] == 1 {
                         subscriptions.insert(
                             work.peer.session_id(),
@@ -336,6 +358,12 @@ impl RouteDriverV1 {
                             || serde_json::json!({"version":1,"status":"not_configured"}),
                         );
                     if value["ucaLogin"]["status"] == "authenticated" {
+                        if locator && subscribe && work.peer.authenticated_udp_source().is_none() {
+                            if let Some(addr) = candidate.and_then(|a| self.binding.return_once(a))
+                            {
+                                value["privateBinding"] = addr.to_string().into();
+                            }
+                        }
                         if let Some(port) = self.listener_address.get() {
                             attach_listener(&mut value["ucaLogin"], *port);
                         }

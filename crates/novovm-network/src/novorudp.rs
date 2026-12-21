@@ -15,6 +15,8 @@ pub mod object_link;
 pub mod object_receiver;
 pub mod object_sender;
 pub mod send_durability;
+#[cfg(feature = "iroh-transport")]
+pub mod stun;
 pub mod wire_budget;
 
 mod frame;

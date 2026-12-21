@@ -432,6 +432,9 @@ pub struct NativeMailboxListenerV7 {
     )>,
 }
 impl NativeMailboxListenerV7 {
+    pub fn enable_binding_hints(&mut self, handle: crate::novorudp::stun::Mapping) -> Result<()> {
+        self.link.enable_binding_hints(handle)
+    }
     /// Optional locally provisioned public destinations for stateful IPv6 edges.
     /// Not a peer allowlist. The original handshake and grants remain mandatory.
     pub fn set_return_paths(&mut self, paths: Vec<SocketAddr>) -> Result<()> {

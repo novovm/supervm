@@ -211,6 +211,8 @@ fn classify_open_rejection(error: &anyhow::Error) -> NativeRejectReasonV1 {
 }
 
 pub struct NativeEndpoint {
+    #[cfg(feature = "iroh-transport")]
+    stun: Option<super::stun::Bindings>,
     io: Arc<dyn NativeDatagramIo>,
     // Full UDP payload capacity, initialized once. Parsing sees only the exact
     // received prefix; old tail bytes are never input to authentication/decoding.
@@ -447,6 +449,8 @@ impl NativeEndpoint {
             open: None,
             configured: None,
             return_paths: None,
+            #[cfg(feature = "iroh-transport")]
+            stun: None,
             wire_budget: None,
             traffic_started: false,
             endpoint_observer: false,
@@ -515,6 +519,8 @@ impl NativeEndpoint {
             open: None,
             configured: None,
             return_paths: None,
+            #[cfg(feature = "iroh-transport")]
+            stun: None,
             wire_budget: None,
             traffic_started: false,
             endpoint_observer: false,
@@ -641,6 +647,8 @@ impl NativeEndpoint {
                 route_learning_v1: false,
             }),
             return_paths: None,
+            #[cfg(feature = "iroh-transport")]
+            stun: None,
             wire_budget: None,
             traffic_started: false,
             endpoint_observer: false,
@@ -810,6 +818,8 @@ impl NativeEndpoint {
             open: None,
             configured: None,
             return_paths: None,
+            #[cfg(feature = "iroh-transport")]
+            stun: None,
             wire_budget: None,
             traffic_started: false,
             endpoint_observer: false,
@@ -1024,6 +1034,14 @@ impl NativeEndpoint {
         self.return_paths = (!paths.is_empty()).then(|| (paths, Instant::now(), until));
     }
 
+    #[cfg(feature = "iroh-transport")]
+    pub fn enable_binding_hints(&mut self, handle: super::stun::Mapping) -> Result<()> {
+        self.stun = Some(super::stun::Bindings::new(
+            handle,
+            self.local_addr()?.is_ipv4(),
+        ));
+        Ok(())
+    }
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.io.local_udp_addr()?)
     }
@@ -1281,6 +1299,19 @@ impl NativeEndpoint {
                 }
             }
         }
+        #[cfg(feature = "iroh-transport")]
+        if let Some(stun) = &mut self.stun {
+            stun.poll(now, |addr, bytes| {
+                super::wire_budget::try_send_datagram(
+                    self.io.as_ref(),
+                    bytes,
+                    NativeRoute::Udp(addr),
+                    now,
+                    self.wire_budget.as_mut(),
+                )
+                .unwrap_or(false)
+            });
+        }
         self.expire_reconnects(now);
         self.continuation.expire(now);
         self.admit_waiting_clients(now)?;
@@ -1346,6 +1377,12 @@ impl NativeEndpoint {
                 ReceivedDatagram::Borrowed(..) => &wire[..length],
                 ReceivedDatagram::Owned(bytes, _) => bytes.as_slice(),
             };
+            #[cfg(feature = "iroh-transport")]
+            if let (Some(stun), NativeRoute::Udp(src)) = (&mut self.stun, source) {
+                if stun.receive(src, bytes, now) {
+                    continue;
+                }
+            }
             if bytes == b"NVRPATH1" && matches!(source, NativeRoute::Udp(_)) {
                 continue;
             }

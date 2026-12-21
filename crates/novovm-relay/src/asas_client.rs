@@ -972,10 +972,28 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         let mut stream: CarrierStreamV1<'_> = stream.into();
                         eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
                         let mut moved = None;
+                        let mut binding=None;
                         let mut client =
                             ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
                         if let Some(uca) = &config.uca {
-                            client.login(&config, uca, &identity).await?;
+                            // Only the authenticated relay fallback needs a private
+                            // candidate. Do not hold login for DNS or a silent server.
+                            let bind=config.bind_address;
+                            let discover=async {
+                                if bind.port()!=0 || (bind.is_ipv6() && !bind.ip().is_unspecified()){return None}
+                                let socket=UdpSocket::bind(if bind.is_ipv4(){bind}else{SocketAddr::from(([0;4],0))}).ok()?;
+                                socket.set_nonblocking(true).ok()?;
+                                let addr=novovm_network::novorudp::stun::before_handshake(&socket).await?;
+                                Some((socket,addr,Instant::now()))
+                            };
+                            {
+                                let login=client.login(&config,uca,&identity);
+                                tokio::pin!(login);
+                                tokio::select!{
+                                    result=&mut login=>result?,
+                                    candidate=discover=>{binding=candidate;login.await?;}
+                                }
+                            }
                             restore_hint();
                             eprintln!("route-ms carrier-login={}", started.elapsed().as_millis());
                             // A port update is a probe hint, never a reason to hold up
@@ -1012,7 +1030,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     address: native.as_ref().map(|n| n.address).or(moved).or(cached),
                                     expires: native.as_ref().map(|_| record.expires_at_ms),
                                     sequence: record.sequence,
-                                }),
+                                }),binding,
                             ) => result.context(ClientFailureStage::Stdio),
                             _ = observe => unreachable!(),
                         }
@@ -1473,7 +1491,7 @@ impl<'a> ClientOwnerV1<'a> {
         input: R,
         output: W,
     ) -> Result<()> {
-        self.serve_io_upgrading(input, output, None).await
+        self.serve_io_upgrading(input, output, None, None).await
     }
 
     async fn serve_io_upgrading<
@@ -1484,15 +1502,17 @@ impl<'a> ClientOwnerV1<'a> {
         mut input: R,
         mut output: W,
         recovery: Option<NativeRecovery<'_>>,
+        mut binding: Option<(UdpSocket, SocketAddr, Instant)>,
     ) -> Result<()> {
         if std::env::var_os("ASAS_DISCOVERY_PARK_V1").as_deref() == Some(std::ffi::OsStr::new("1"))
         {
             eprintln!("ASAS discovery ready v1");
         }
-        // Only a previously authenticated hint or a still-current signed locator.
+        // Private hints only travel inside the authenticated subscription.
         // No caller-supplied address and no business operation on the candidate.
         let expected = self.login.clone();
         let (signal_tx, wake) = tokio::sync::watch::channel(());
+        let private = std::sync::Mutex::new(None::<(UdpSocket, SocketAddr, Instant)>);
         let probe = async |recovery, mut wake: tokio::sync::watch::Receiver<()>| {
             if let Some(mut route) = recovery {
                 let NativeRecovery {
@@ -1519,6 +1539,18 @@ impl<'a> ClientOwnerV1<'a> {
                     let mut refresh_at = started;
                     let mut immediate = false;
                     let mut flight = RecoveryFlight::default();
+                    if let Some((socket, addr, at)) = private.lock().ok().and_then(|mut v| v.take())
+                    {
+                        let remaining = Duration::from_secs(15).saturating_sub(at.elapsed());
+                        if !remaining.is_zero() {
+                            route.address = Some(addr);
+                            route.expires =
+                                Some(wall_ms()?.saturating_add(remaining.as_millis() as u64));
+                            flight.ipv4 = Some(socket);
+                            immediate = true;
+                            refresh_at = started + pulse;
+                        }
+                    }
                     let changed = flight.changed.clone();
                     loop {
                         if !immediate {
@@ -1772,8 +1804,26 @@ impl<'a> ClientOwnerV1<'a> {
                 && ready.is_none()
                 && subscribed_worker.is_some()
                 && request.operation == "capabilities";
-            let value = {
-                let original = self.request(&request.operation, request.input);
+            let mut params = request.input;
+            let offered = if request.operation == "capabilities" {
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("privateBinding");
+                }
+                if params["subscribeChanges"] == 1 && subscribed_worker.is_none() {
+                    binding
+                        .take()
+                        .filter(|(_, _, at)| at.elapsed() < Duration::from_secs(15))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((_, addr, _)) = &offered {
+                params["privateBinding"] = addr.to_string().into();
+            }
+            let mut value = {
+                let original = self.request(&request.operation, params);
                 tokio::pin!(original);
                 tokio::select! {
                     response = &mut original => response,
@@ -1784,7 +1834,24 @@ impl<'a> ClientOwnerV1<'a> {
                 }
             };
             if request.operation == "capabilities" {
-                if let Ok(caps) = &value {
+                if let Ok(caps) = &mut value {
+                    let remote = caps
+                        .as_object_mut()
+                        .and_then(|v| v.remove("privateBinding"))
+                        .and_then(|v| v.as_str()?.parse::<SocketAddr>().ok());
+                    if let (Some((socket, own, at)), Some(addr)) = (offered, remote) {
+                        if addr.is_ipv4()
+                            && addr.ip() != own.ip()
+                            && addr.port() >= 1024
+                            && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(
+                                addr,
+                            )
+                        {
+                            if let Ok(mut slot) = private.lock() {
+                                *slot = Some((socket, addr, at));
+                            }
+                        }
+                    }
                     if caps["changeStream"] == 1 && caps["workerNodeId"].is_string() {
                         subscribed_worker = Some(caps["workerNodeId"].clone());
                     }
