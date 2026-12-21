@@ -461,6 +461,31 @@ struct AsasReturnHints {
 }
 
 impl AsasReturnHints {
+    // One private return opportunity per actual native login. A subsequent
+    // authenticated carrier login supplies no destination and cannot renew it.
+    fn ipv4_return(
+        &mut self,
+        id: &str,
+        principal: &str,
+        source: Option<SocketAddr>,
+        now: u64,
+    ) -> Option<(SocketAddr, u64)> {
+        let old = self.entries.remove(id);
+        if let Some(addr) = source {
+            if addr.is_ipv4()
+                && addr.port() >= 1024
+                && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(addr)
+            {
+                self.entries
+                    .insert(id.into(), (principal.into(), addr, now));
+            }
+            return None;
+        }
+        let (owner, addr, seen) = old?;
+        (owner == principal && now.checked_sub(seen)? < 60_000)
+            .then_some((addr, seen.saturating_add(60_000)))
+    }
+
     fn valid(addr: SocketAddr) -> bool {
         addr.is_ipv6()
             && addr.port() >= 1024
@@ -1050,7 +1075,21 @@ impl Owner {
                 .as_ref()
                 .is_some_and(|cfg| cfg.listen.is_ipv6());
         let mut resume = None;
-        if remember {
+        if remote && authority.is_some() && !remember {
+            // Never load or persist NAT coordinates. Only the authenticated
+            // source seen by this listener can seed its own return datagram.
+            let mut hints = AsasReturnHints::default();
+            let (tx, rx) = tokio::sync::watch::channel(Vec::new());
+            resume = Some(rx);
+            driver.observe_route_login(move |id, source| {
+                let (Some(principal), Ok(now)) = (allowed.get(id), now_ms()) else {
+                    return;
+                };
+                if let Some(path) = hints.ipv4_return(id, principal, source, now) {
+                    tx.send_replace(vec![path]);
+                }
+            });
+        } else if remember {
             let path = self.policy.config.root.join("asas-udp-hints.sealed");
             let mut hints: AsasReturnHints = read_custody(&path)
                 .ok()
@@ -2040,6 +2079,24 @@ mod tests {
         assert!(reopened
             .restore("other".into(), &peers, 86_400_003)
             .is_empty());
+    }
+
+    #[test]
+    fn native_return_paths_ipv4_require_recent_same_device_native_input() {
+        let mut hints = AsasReturnHints::default();
+        let addr = "8.8.8.8:45001".parse().unwrap();
+        let mut event = |id, owner, source, now| hints.ipv4_return(id, owner, source, now);
+        assert_eq!(event("a", "p", None, 10), None);
+        assert_eq!(event("a", "p", Some(addr), 20), None);
+        assert_eq!(event("b", "p", None, 21), None);
+        assert_eq!(event("a", "p", None, 22), Some((addr, 60_020)));
+        assert_eq!(event("a", "p", None, 23), None);
+        event("a", "p", Some(addr), 30);
+        assert_eq!(event("a", "q", None, 31), None);
+        event("a", "p", Some(addr), 40);
+        assert_eq!(event("a", "p", None, 60_040), None);
+        event("a", "p", Some("192.168.1.2:45001".parse().unwrap()), 70_000);
+        assert_eq!(event("a", "p", None, 70_001), None);
     }
 
     #[test]

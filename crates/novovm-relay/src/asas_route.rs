@@ -130,7 +130,7 @@ pub type ObservationAuthority = (
     (u64, [u8; 32], [u8; 32]),
     Arc<novovm_network::discovery_control::UcaLocatorAuthorityV2>,
 );
-type LoginObservation = Box<dyn FnMut(&str, std::net::SocketAddr) + Send>;
+type LoginObservation = Box<dyn FnMut(&str, Option<std::net::SocketAddr>) + Send>;
 
 pub struct RouteDriverV1 {
     wake: Arc<tokio::sync::Notify>,
@@ -201,7 +201,18 @@ impl RouteDriverV1 {
     }
     pub fn observe_udp_login(
         &mut self,
-        observe: impl FnMut(&str, std::net::SocketAddr) + Send + 'static,
+        mut observe: impl FnMut(&str, std::net::SocketAddr) + Send + 'static,
+    ) {
+        self.observe_route_login(move |id, source| {
+            if let Some(addr) = source {
+                observe(id, addr);
+            }
+        });
+    }
+    /// Notify the service owner after authentication. A carrier has no UDP source.
+    pub fn observe_route_login(
+        &mut self,
+        observe: impl FnMut(&str, Option<std::net::SocketAddr>) + Send + 'static,
     ) {
         self.observe_login = Some(Box::new(observe));
     }
@@ -264,11 +275,8 @@ impl RouteDriverV1 {
                     {
                         ensure!(work.peer.is_current(), "login session retired");
                         if operation == "login_complete" && response["status"] == "authenticated" {
-                            if let (Some(observe), Some(addr)) = (
-                                &mut self.observe_login,
-                                work.peer.authenticated_udp_source(),
-                            ) {
-                                observe(work.peer.id(), addr);
+                            if let Some(observe) = &mut self.observe_login {
+                                observe(work.peer.id(), work.peer.authenticated_udp_source());
                             }
                             if let Some(port) = self.listener_address.get() {
                                 attach_listener(&mut response, *port);

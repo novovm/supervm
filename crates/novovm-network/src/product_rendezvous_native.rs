@@ -452,7 +452,8 @@ impl NativeMailboxListenerV7 {
         &mut self,
         updates: tokio::sync::watch::Receiver<Vec<(SocketAddr, u64)>>,
     ) -> Result<()> {
-        ensure!(self.bound_address.is_ipv6(), "return paths require IPv6");
+        // The link checks the running socket family and public address at use.
+        // IPv4 NAT hints are short-lived and never service advertisements.
         self.link.return_updates = Some((updates, 0));
         Ok(())
     }

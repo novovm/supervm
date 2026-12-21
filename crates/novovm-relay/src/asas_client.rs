@@ -113,7 +113,13 @@ impl ClientConfigV1 {
         discovery: &NativeLocatorDiscoveryV1,
     ) -> Result<novovm_network::iroh_transport::IrohConfigV1> {
         let config = discovery.carrier_config()?;
-        if self.carrier_relay_only {
+        // Reuse one relay-only owner for discovery and fallback whenever all
+        // pinned seeds advertise an approved relay. Never infer a seed address
+        // from the allow-list. Direct-only seeds can still serve discovery.
+        if self.carrier_relay_only
+            || (self.carrier_fallback
+                && discovery.seeds.iter().all(|s| !s.contact.relays.is_empty()))
+        {
             config.with_relay_only()
         } else {
             Ok(config)
@@ -544,12 +550,17 @@ fn carrier_fallback_route(
         wall_ms()? < record.expires_at_ms,
         ClientFailureStage::Discovery
     );
-    Ok(
+    let mut address =
         novovm_network::product_service_lease::NativeCarrierMailboxEndpointV8::from_record(record)?
             .context(ClientFailureStage::Discovery)?
             .iroh
-            .address,
-    )
+            .address;
+    ensure!(
+        !address.relays.is_empty(),
+        ClientFailureStage::NativeUnavailable
+    );
+    address.direct.clear();
+    Ok(address)
 }
 // Only an address hint. Never persist a login, grant or reusable session token.
 fn direct_hint_path(config: &ClientConfigV1, device: &[u8]) -> Option<PathBuf> {
@@ -930,9 +941,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     eprintln!("route-ms verified-record={}", started.elapsed().as_millis());
                     let native = novovm_network::product_service_lease::NativeMailboxEndpointV7::from_record(&record)?;
                     // Use only the signed native endpoint, never infer UDP addresses from a carrier.
-                    let has_backup = carrier_fallback_route(&config, &record).is_ok_and(|route| {
-                        !route.relays.is_empty() || (!config.carrier_relay_only && !route.direct.is_empty())
-                    });
+                    let has_backup = carrier_fallback_route(&config, &record).is_ok();
                     if let Some(addr) = native.as_ref().map(|route| route.address).filter(|addr| {
                         !has_backup || (Some(*addr) != cached && Some(*addr) != config.server_address)
                     }) {
@@ -950,54 +959,74 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         }
                     }
                     let address = carrier_fallback_route(&config, &record)?;
-                    let stream = scope.connect(&address).await.context(ClientFailureStage::Transport)?;
-                    let path = stream.path_observer();
-                    let mut stream: CarrierStreamV1<'_> = stream.into();
-                    eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
-                    let mut moved = None;
-                    let mut client =
-                        ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
-                    if let Some(uca) = &config.uca {
-                        client.login(&config, uca, &identity).await?;
-                        restore_hint();
-                        eprintln!("route-ms carrier-login={}", started.elapsed().as_millis());
-                        // A port update is a probe hint, never a reason to hold up
-                        // capabilities on an already authenticated connection.
-                        moved = cached.and_then(|prev| moved_listener(prev, client.login.as_ref()?));
-                    }
-                    eprintln!("ASAS B transport selected: authorized-carrier-fallback");
-                    use novovm_network::iroh_transport::IrohSelectedPathV1;
-                    let mut previous = None;
-                    let observe = async {
-                        loop {
-                            let kind = match path.selected() {
-                                Some(IrohSelectedPathV1::Direct { remote_address, .. })
-                                    if novovm_network::endpoint_observation::is_public_observed_endpoint_v2(remote_address) =>
-                                        if remote_address.is_ipv6() { "public-ipv6" } else { "public-ipv4" },
-                                Some(IrohSelectedPathV1::Direct { .. }) => "nonpublic",
-                                Some(IrohSelectedPathV1::Relay { .. }) => "relay",
-                                None => "unknown",
-                            };
-                            if previous != Some(kind) {
-                                eprintln!("ASAS selected carrier path: {kind}");
-                                previous = Some(kind);
+                    let relay_config = if scope.is_relay_only() {
+                        None
+                    } else {
+                        Some(discovery.carrier_config()?.with_relay_only()?)
+                    };
+                    let serve = async |carrier: &novovm_network::iroh_transport::IrohScopeV1| -> Result<()> {
+                        ensure!(carrier.is_relay_only(), ClientFailureStage::Transport);
+                        ensure!(wall_ms()? < record.expires_at_ms, ClientFailureStage::Discovery);
+                        let stream = carrier.connect(&address).await.context(ClientFailureStage::Transport)?;
+                        let path = stream.path_observer();
+                        let mut stream: CarrierStreamV1<'_> = stream.into();
+                        eprintln!("route-ms carrier-stream={}", started.elapsed().as_millis());
+                        let mut moved = None;
+                        let mut client =
+                            ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
+                        if let Some(uca) = &config.uca {
+                            client.login(&config, uca, &identity).await?;
+                            restore_hint();
+                            eprintln!("route-ms carrier-login={}", started.elapsed().as_millis());
+                            // A port update is a probe hint, never a reason to hold up
+                            // capabilities on an already authenticated connection.
+                            moved = cached.and_then(|prev| moved_listener(prev, client.login.as_ref()?));
+                        }
+                        eprintln!("ASAS B transport selected: authorized-carrier-fallback");
+                        use novovm_network::iroh_transport::IrohSelectedPathV1;
+                        let mut previous = None;
+                        let observe = async {
+                            loop {
+                                let kind = match path.selected() {
+                                    Some(IrohSelectedPathV1::Direct { remote_address, .. })
+                                        if novovm_network::endpoint_observation::is_public_observed_endpoint_v2(remote_address) =>
+                                            if remote_address.is_ipv6() { "public-ipv6" } else { "public-ipv4" },
+                                    Some(IrohSelectedPathV1::Direct { .. }) => "nonpublic",
+                                    Some(IrohSelectedPathV1::Relay { .. }) => "relay",
+                                    None => "unknown",
+                                };
+                                if previous != Some(kind) {
+                                    eprintln!("ASAS selected carrier path: {kind}");
+                                    previous = Some(kind);
+                                }
+                                tokio::time::sleep(Duration::from_secs(2)).await;
                             }
-                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        };
+                        tokio::select! {
+                            result = client.serve_io_upgrading(
+                                BufReader::new(tokio::io::stdin()), tokio::io::stdout(),
+                                Some(NativeRecovery {
+                                    config: &config,
+                                    identity: &identity,
+                                    scope,
+                                    address: native.as_ref().map(|n| n.address).or(moved).or(cached),
+                                    expires: native.as_ref().map(|_| record.expires_at_ms),
+                                    sequence: record.sequence,
+                                }),
+                            ) => result.context(ClientFailureStage::Stdio),
+                            _ = observe => unreachable!(),
                         }
                     };
-                    tokio::select! {
-                        result = client.serve_io_upgrading(
-                            BufReader::new(tokio::io::stdin()), tokio::io::stdout(),
-                            Some(NativeRecovery {
-                                config: &config,
-                                identity: &identity,
-                                scope,
-                                address: native.as_ref().map(|n| n.address).or(moved).or(cached),
-                                expires: native.as_ref().map(|_| record.expires_at_ms),
-                                sequence: record.sequence,
-                            }),
-                        ) => result.context(ClientFailureStage::Stdio),
-                        _ = observe => unreachable!(),
+                    // Only mixed/direct-only discovery needs a separate carrier.
+                    // The original scope still owns signed locator refreshes.
+                    if let Some(settings) = relay_config {
+                        let relay = IrohEndpointOwnerV1::bind(settings, || Ok(())).await?;
+                        let result = relay.with_relay_only_service_v1(serve).await;
+                        let closed = relay.close().await;
+                        result?;
+                        closed
+                    } else {
+                        serve(scope).await
                     }
                 })
             },
@@ -1976,6 +2005,10 @@ mod tests {
         }))?;
         config.validate()?;
         assert!(!config.carrier_relay_only);
+        let mut automatic = config.clone();
+        automatic.carrier_fallback = true;
+        let relay = automatic.fallback_config(automatic.discovery.as_ref().unwrap())?;
+        assert!(relay.with_bind_address("127.0.0.1:0".parse()?).is_err());
         let mut restricted = config.clone();
         restricted.carrier_relay_only = true;
         restricted.carrier_fallback = false;
@@ -2133,6 +2166,27 @@ mod tests {
             carrier_fallback_route(&config, &record)?,
             carrier.iroh.address
         );
+        let mut mixed = carrier.clone();
+        mixed.iroh.address.direct.push("127.0.0.1:5001".parse()?);
+        for relay in [true, false] {
+            if !relay {
+                mixed.iroh.address.relays.clear();
+            }
+            let advertised = novovm_network::product_directory::sign_relay_record_v1(
+                &key,
+                "component-route",
+                vec![mixed.endpoint()?],
+                now,
+                now + 10000,
+                2,
+            )?;
+            let route = carrier_fallback_route(&config, &advertised);
+            if relay {
+                assert_eq!(route?, carrier.iroh.address);
+            } else {
+                assert!(route.is_err());
+            }
+        }
         assert_eq!(renewed_native(&record, 1, now)?, None);
         let mut expired = record;
         expired.expires_at_ms = now.saturating_sub(1);

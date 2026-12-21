@@ -1013,12 +1013,14 @@ impl NativeObjectLink {
                     self.return_updates = None;
                 }
                 changed if matches!(changed, Ok(true)) || wall_ms >= *next_expiry => {
+                    let ipv4 = self.endpoint.local_addr()?.is_ipv4();
                     let snapshot = updates.borrow_and_update();
                     *next_expiry = u64::MAX;
                     let mut paths = Vec::new();
                     for &(addr, expiry) in snapshot.iter() {
                         if expiry > wall_ms
-                            && addr.is_ipv6()
+                            && addr.is_ipv4() == ipv4
+                            && (!ipv4 || expiry <= wall_ms.saturating_add(60_000))
                             && addr.port() >= 1024
                             && crate::endpoint_observation::is_public_observed_endpoint_v2(addr)
                         {
