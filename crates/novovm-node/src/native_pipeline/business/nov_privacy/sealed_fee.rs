@@ -160,6 +160,101 @@ fn parse(envelope: &[u8]) -> Result<FeeSealedSpend<'_>> {
 pub struct FeeSealedSpendPlan(SpendPlan);
 
 impl FeeSealedSpendPlan {
+    /// Wallet construction in the isolated one-grant-per-height prefix.
+    /// All destinations and the fee cap must come from the same local review.
+    /// This plan cannot be submitted as a signed payment.
+    #[cfg(all(feature = "iroh-transport", feature = "isolated-classic-reward"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_grant(
+        runtime: &AoemExecFacade,
+        context: BatchContext,
+        history: &mut crate::native_pipeline::service::network::ReadSnapshot,
+        policy: &DirectNovFeePolicy,
+        payer: NodeHash,
+        spend: &zeroize::Zeroizing<[u8; 32]>,
+        view: &zeroize::Zeroizing<[u8; 32]>,
+        destinations: [&novovm_exec::nov_payment_proof::ClassicDestination; 3],
+        transfer: u64,
+        cap: u64,
+        budget: PlanBudget,
+    ) -> Result<Self> {
+        use novovm_protocol::native_economics::{enrollment_amounts, EnrollmentFeeSource};
+        ensure!(
+            super::is_spend_profile(&context) && transfer > 0,
+            "invalid grant spend profile or amount"
+        );
+        let terms = policy.classic_wallet_policy()?;
+        let fees = policy
+            .amount_fee_v3
+            .as_ref()
+            .context("missing proportional fee")?
+            .confidential_witness(transfer, cap)?;
+        let mut members = Vec::with_capacity(RING_SIZE);
+        let mut selected = None;
+        let mut accounts = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for index in 0..RING_SIZE as u64 {
+            let row = history.enrollment_origin(&context, index)?;
+            let account = row.issuance_account.context("not a certified issuance")?;
+            ensure!(
+                row.output_ordinal == 0 && accounts.insert(account) && keys.insert(row.public_key),
+                "invalid or repeated grant member"
+            );
+            members.push(RingMember {
+                output_index: index,
+                public_key: row.public_key,
+                commitment: row.commitment,
+            });
+            if account == payer {
+                selected = Some(row);
+            }
+        }
+        let source = selected.context("spending account absent from certified ring")?;
+        let ring = TrustedRing {
+            members: members
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("incomplete grant ring"))?,
+        };
+        let amount =
+            enrollment_amounts(source.output_index, EnrollmentFeeSource::Reward)?.recipient_atoms;
+        let out = runtime.build_classic_grant_transfer(
+            spend,
+            view,
+            spend_domain(context.chain_id, context.genesis_config_commitment),
+            &ring,
+            u8::try_from(source.output_index)?,
+            source.transaction_hash,
+            source.transaction_public_key,
+            source.encrypted_amount,
+            source.view_tag,
+            u64::try_from(amount)?,
+            terms,
+            cap,
+            [
+                (destinations[0], transfer),
+                (destinations[1], fees.service_budget_units),
+                (destinations[2], fees.network_budget_units),
+            ],
+        )?;
+        // AOWR0002 / backend / device length / tx length / proof length / seven commitments.
+        let header = out.get(..244).context("short sealed result")?;
+        let name = usize::from(u16::from_le_bytes(header[12..14].try_into()?));
+        let tx = u32::from_le_bytes(header[14..18].try_into()?) as usize;
+        let proof = usize::from(u16::from_le_bytes(header[18..20].try_into()?));
+        let total = extent(tx, proof)?;
+        ensure!(
+            name <= 256 && out.len() == 244 + name + tx + proof,
+            "sealed result extent mismatch"
+        );
+        let mut envelope = Vec::with_capacity(total);
+        envelope.extend_from_slice(MAGIC);
+        envelope.extend((tx as u32).to_be_bytes());
+        envelope.extend((proof as u16).to_be_bytes());
+        envelope.extend_from_slice(&header[20..]);
+        envelope.extend_from_slice(&out[244 + name..]);
+        Self::from_transactions(runtime, context, vec![envelope], budget)
+    }
+
     pub fn from_transactions(
         runtime: &AoemExecFacade,
         context: BatchContext,

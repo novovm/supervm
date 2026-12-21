@@ -64,6 +64,136 @@ impl AoemExecFacade {
         Ok(())
     }
 
+    /// Wallet-local Classic construction only. The caller authenticates the
+    /// ring, locator and destinations before construction and verifies the
+    /// returned transaction independently before requesting UCA consent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_classic_grant_transfer(
+        &self,
+        spend: &Zeroizing<[u8; 32]>,
+        view: &Zeroizing<[u8; 32]>,
+        domain: [u8; 32],
+        ring: &crate::resident::classic_privacy::TrustedRing,
+        position: u8,
+        source_hash: [u8; 32],
+        tx_key: [u8; 32],
+        encrypted: [u8; 8],
+        tag: u8,
+        amount: u64,
+        policy: crate::resident::classic_privacy::WalletFeePolicy,
+        cap: u64,
+        payments: [(&ClassicDestination, u64); 3],
+    ) -> Result<Vec<u8>> {
+        use crate::resident::classic_privacy::{
+            WalletFeeRounding, WalletFeeSplitRemainder, MAX_TRANSACTION_BYTES,
+        };
+        const ID: &str = "novovm-grant";
+        let caps = self.capabilities_json()?;
+        ensure!(
+            caps["compute_crypto_classic_wallet_destination_v1"] == true
+                && caps["compute_crypto_classic_wallet_build_transfer_v1"] == true
+                && caps["compute_crypto_classic_wallet_build_transfer_v1_opcode"] == 116,
+            "Classic wallet unavailable"
+        );
+        let source = ring
+            .members
+            .get(usize::from(position))
+            .ok_or_else(|| anyhow::anyhow!("invalid grant position"))?;
+        ensure!(
+            ring.members.len() == 16
+                && ring
+                    .members
+                    .windows(2)
+                    .all(|w| w[0].output_index < w[1].output_index)
+                && payments
+                    .iter()
+                    .all(|(to, value)| *value > 0 && to.public_view_key != to.public_spend_key)
+                && payments
+                    .iter()
+                    .try_fold(0u64, |n, (_, v)| n.checked_add(*v))
+                    .is_some_and(|n| n <= amount),
+            "invalid grant wallet inputs"
+        );
+        // Build the existing AOWV0002 request without reallocating secrets.
+        let mut tail = Zeroizing::new(Vec::with_capacity(2048));
+        tail.extend(policy.rate_bps.to_le_bytes());
+        tail.push(u8::from(policy.rounding == WalletFeeRounding::Ceil));
+        tail.extend(policy.minimum.to_le_bytes());
+        tail.extend(policy.maximum.to_le_bytes());
+        tail.extend(policy.service_share_bps.to_le_bytes());
+        tail.push(u8::from(
+            policy.split_remainder == WalletFeeSplitRemainder::Network,
+        ));
+        tail.extend(cap.to_le_bytes());
+        tail.extend([0, 1, 2]);
+        tail.extend_from_slice(ID.as_bytes());
+        tail.push(position);
+        let locator = [
+            b"AOWD0002".as_slice(),
+            &domain,
+            &source_hash,
+            &source.output_index.to_be_bytes(),
+            &tx_key,
+            &source.public_key,
+            &source.commitment,
+            &encrypted,
+            &[tag],
+            &amount.to_be_bytes(),
+        ]
+        .concat();
+        tail.extend(u16::try_from(locator.len())?.to_le_bytes());
+        tail.extend_from_slice(&locator);
+        for member in &ring.members {
+            tail.extend(member.output_index.to_le_bytes());
+            tail.extend(member.public_key);
+            tail.extend(member.commitment);
+        }
+        for (to, value) in payments {
+            tail.extend(to.public_spend_key);
+            tail.extend(to.public_view_key);
+            tail.extend(value.to_le_bytes());
+        }
+        let session = self.create_session()?;
+        let mut wire = OpsWireV1Builder::new();
+        let len = 116 + tail.len();
+        wire.push(OpsWireOp {
+            opcode: 116,
+            flags: 0,
+            reserved: 0,
+            key: b"compute.crypto.classic_wallet_build_transfer_v1",
+            value: &vec![0; len],
+            delta: 0,
+            expect_version: None,
+            plan_id: 0,
+        })?;
+        let mut bytes = Zeroizing::new(wire.finish().bytes);
+        let start = bytes.len() - len;
+        let p = &mut bytes[start..];
+        p[..8].copy_from_slice(b"AOWV0002");
+        p[8..16].copy_from_slice(&1u64.to_le_bytes());
+        p[16..18].copy_from_slice(&(ID.len() as u16).to_le_bytes());
+        p[18..20].copy_from_slice(&[1, 3]);
+        p[20..52].copy_from_slice(&domain);
+        p[52..84].copy_from_slice(&spend[..]);
+        p[84..116].copy_from_slice(&view[..]);
+        p[116..].copy_from_slice(&tail);
+        drop(tail);
+        let result = session.execute_ops_wire_v1(&bytes)?;
+        drop(bytes);
+        ensure!(
+            result.processed == 1
+                && result.success == 1
+                && result.failed_index == u32::MAX
+                && result.total_writes == 0,
+            "Classic grant transaction rejected"
+        );
+        let out = session
+            .handle
+            .compute_result_take_v1(ID, 1, MAX_TRANSACTION_BYTES + 1024)?;
+        ensure!(out.starts_with(b"AOWR0002"), "wrong Classic sealed result");
+        Ok(out)
+    }
+
     fn project_classic(
         &self,
         spend: &Zeroizing<[u8; 32]>,
