@@ -712,13 +712,15 @@ fn bind_asas_udp(bind: SocketAddr) -> std::io::Result<UdpSocket> {
     if bind == SocketAddr::from(([0; 4], 0))
         && std::env::var_os("ACODE_PHYSICAL_UDP").as_deref() == Some(std::ffi::OsStr::new("1"))
     {
-        return bind_physical_ipv4();
+        return bind_physical_ipv4(|ip| UdpSocket::bind((ip, 0)));
     }
     UdpSocket::bind(bind)
 }
 
 #[cfg(windows)]
-fn bind_physical_ipv4() -> std::io::Result<UdpSocket> {
+fn bind_physical_ipv4<T: std::os::windows::io::AsRawSocket>(
+    create: impl Fn(std::net::Ipv4Addr) -> std::io::Result<T>,
+) -> std::io::Result<T> {
     use std::{io, net::Ipv4Addr, os::windows::io::AsRawSocket};
     use windows_sys::Win32::{
         Foundation::ERROR_BUFFER_OVERFLOW,
@@ -795,7 +797,7 @@ fn bind_physical_ipv4() -> std::io::Result<UdpSocket> {
     candidates.sort_unstable();
     let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
     for (_, index, ip) in candidates {
-        let socket = match UdpSocket::bind((ip, 0)) {
+        let socket = match create(ip) {
             Ok(socket) => socket,
             Err(e) => {
                 failure = e;
@@ -819,6 +821,9 @@ fn bind_physical_ipv4() -> std::io::Result<UdpSocket> {
     }
     Err(failure)
 }
+
+#[cfg(windows)]
+mod physical_relay;
 
 /// Start discovery only on silent retransmission or transport unavailability.
 pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
@@ -930,9 +935,20 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
         }
         Some((record, bytes))
     });
+    #[cfg(windows)]
+    let mut connector = None;
     let endpoint = {
         let bind = async {
-            IrohEndpointOwnerV1::bind(config.fallback_config(discovery)?, || Ok(())).await
+            let settings = config.fallback_config(discovery)?;
+            #[cfg(windows)]
+            let settings = {
+                let mut settings = settings;
+                if std::env::var_os("ACODE_PHYSICAL_UDP").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                    connector = Some(physical_relay::start(&mut settings).await?);
+                }
+                settings
+            };
+            IrohEndpointOwnerV1::bind(settings, || Ok(())).await
         };
         tokio::pin!(bind);
         let bound = tokio::select! {
@@ -1854,6 +1870,14 @@ impl<'a> ClientOwnerV1<'a> {
         let mut subscribed_worker: Option<Value> = None;
         let mut probing = recovery.is_some();
         let mut ready = None;
+        // Y has already sent its authenticated return probe. Drive the first
+        // flight before waiting for desktop IPC. Only the subscribed worker
+        // check below may install this transport.
+        if probing && can_overlap {
+            if let std::task::Poll::Ready(result) = futures_util::poll!(&mut promote) {
+                ready = Some(result);
+            }
+        }
         let mut frame = Vec::new();
         let mut peek = vec![0; 65536];
         let mut previous = None;

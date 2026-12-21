@@ -522,6 +522,8 @@ pub struct HttpsNameserverV1 {
 
 /// Explicit operator configuration, not an untrusted peer's relay list.
 pub struct IrohConfigV1 {
+    #[cfg(windows)]
+    relay_loopback: Option<(u16, String)>,
     relays: Vec<RelayUrl>,
     nameserver: IpAddr,
     secondary_nameserver: Option<IpAddr>,
@@ -576,6 +578,8 @@ impl IrohConfigV1 {
         }
         Ok(Self {
             relays: parsed,
+            #[cfg(windows)]
+            relay_loopback: None,
             nameserver,
             secondary_nameserver: None,
             https_nameservers: Vec::new(),
@@ -694,6 +698,14 @@ impl IrohConfigV1 {
     /// In iroh 1.3 this also disables QUIC address-discovery probes because no
     /// IP transport exists. HTTPS relay probes and relay connections remain;
     /// the explicitly configured DNS resolver can still send UDP queries.
+    #[cfg(windows)]
+    pub fn physical_relay(&mut self, port: u16, password: &str) -> Result<&str> {
+        ensure!(self.relay_only && self.relays.len() == 1 && port != 0, "single relay required");
+        ensure!(password.len() == 64 && password.bytes().all(|b| b.is_ascii_hexdigit()), "invalid local token");
+        self.relay_loopback = Some((port, password.to_owned()));
+        self.relays[0].host_str().context("missing relay host")
+    }
+
     pub fn with_relay_only(mut self) -> Result<Self> {
         ensure!(
             !self.relays.is_empty(),
@@ -802,6 +814,8 @@ impl Drop for EndpointOperationGuard {
 /// is one accept consumer at a time: products must sequence control/data accepts
 /// rather than treating an authenticated peer key as an application demux tag.
 pub struct IrohEndpointOwnerV1 {
+    #[cfg(windows)]
+    local_connector: bool,
     endpoint: Endpoint,
     runtime: tokio::runtime::Id,
     instance: u64,
@@ -881,6 +895,8 @@ impl IrohEndpointOwnerV1 {
                 .service_identity
                 .as_ref()
                 .map(iroh::SecretKey::public),
+            #[cfg(windows)]
+            local_connector: config.relay_loopback.is_some(),
             relays: config.relays,
             nameserver: config.nameserver,
             secondary_nameserver: config.secondary_nameserver,
@@ -922,6 +938,10 @@ impl IrohEndpointOwnerV1 {
     /// A product must check this against its newly approved candidate config;
     /// retaining an endpoint never expands the candidate's relay/DNS policy.
     pub fn matches_config(&self, config: &IrohConfigV1) -> bool {
+        #[cfg(windows)]
+        if self.local_connector || config.relay_loopback.is_some() {
+            return false;
+        }
         self.nameserver == config.nameserver
             && self.secondary_nameserver == config.secondary_nameserver
             && self.https_nameservers == config.https_nameservers
@@ -1379,6 +1399,12 @@ async fn bind_carrier_endpoint(
         .net_report_config(report)
         .transport_config(transport);
     // Only explicit platform-owned distribution services use a retained key.
+    #[cfg(windows)]
+    if let Some((port, token)) = &config.relay_loopback {
+        ensure!(config.relay_only && config.relays.len() == 1, "invalid physical relay scope");
+        builder = builder.proxy_url(format!("http://acode:{token}@127.0.0.1:{port}/").parse()
+            .map_err(|_| anyhow::anyhow!("invalid local connector"))?);
+    }
     // Default clients and rendezvous epochs still generate fresh identities.
     if let Some(key) = &config.service_identity {
         builder = builder.secret_key(key.clone());
