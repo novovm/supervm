@@ -642,6 +642,33 @@ fn write_hint(path: PathBuf, bytes: &[u8], replace: bool) {
     }
 }
 
+// Both sessions have completed login() independently. Only the two transport
+// hints added by attach_listener may differ, including across IP families.
+fn same_authenticated_binding(previous: &Value, current: &Value) -> bool {
+    if previous["status"] != "authenticated"
+        || current["status"] != "authenticated"
+        || [
+            "version",
+            "identity",
+            "revision",
+            "service",
+            "device",
+            "uca_number",
+        ]
+        .iter()
+        .any(|field| previous[*field].is_null())
+    {
+        return false;
+    }
+    let binding = |value: &Value| {
+        let mut fields = value.as_object()?.clone();
+        fields.remove("nativePort");
+        fields.remove("nativeOverlayIp");
+        Some(fields)
+    };
+    binding(previous) == binding(current)
+}
+
 // An authenticated service can also move between private overlay addresses.
 // Never derive an IP from a relay, nor accept an unauthenticated redirect.
 fn moved_listener(mut previous: SocketAddr, login: &Value) -> Option<SocketAddr> {
@@ -1572,7 +1599,10 @@ impl<'a> ClientOwnerV1<'a> {
                                 }
                                 direct.login(cfg, uca, key).await?;
                                 ensure!(
-                                    direct.login.as_ref() == Some(login),
+                                    direct
+                                        .login
+                                        .as_ref()
+                                        .is_some_and(|new| same_authenticated_binding(login, new)),
                                     ClientFailureStage::CompletionBinding
                                 );
                                 let health = direct
@@ -1641,6 +1671,7 @@ impl<'a> ClientOwnerV1<'a> {
                     let Readiness::Udp(socket) = direct.readiness else { anyhow::bail!("expected native transport") };
                     self.link = direct.link;
                     self.application = direct.application;
+                    self.login = direct.login;
                     self.readiness = Readiness::Udp(socket);
                     self.pulse_timeout = direct.pulse_timeout;
                     if let Some(route) = recovery {
@@ -1853,6 +1884,31 @@ mod tests {
             assert_eq!(pulse_deadline(unknown), Duration::from_secs(9));
         }
         assert_eq!(pulse_deadline(Some(1500)), Duration::from_secs(6));
+    }
+
+    #[test]
+    fn promotion_accepts_only_locator_changes_between_authenticated_logins() {
+        let before = json!({"version":1, "status":"authenticated", "identity":"owner",
+            "revision":"1", "service":"service", "device":"device", "uca_number":"101220",
+            "nativePort":5001, "nativeOverlayIp":"fd00::1"});
+        let mut after = before.clone();
+        after["nativePort"] = 6002.into();
+        after.as_object_mut().unwrap().remove("nativeOverlayIp");
+        assert!(same_authenticated_binding(&before, &after));
+        for field in [
+            "version",
+            "status",
+            "identity",
+            "revision",
+            "service",
+            "device",
+            "uca_number",
+            "extra",
+        ] {
+            let mut changed = after.clone();
+            changed[field] = json!("changed");
+            assert!(!same_authenticated_binding(&before, &changed), "{field}");
+        }
     }
 
     #[test]
