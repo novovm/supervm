@@ -1113,7 +1113,8 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                             ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
                         if let Some(uca) = &config.uca {
                             {
-                                let login=client.login(&config,uca,&identity);
+                                let mapping = binding.as_ref().filter(|(_, _, at)| at.elapsed() < Duration::from_secs(15)).map(|(_, addr, _)| *addr);
+                                let login=client.login_with_mapping(&config,uca,&identity,mapping);
                                 tokio::pin!(login);
                                 tokio::select!{
                                     result=&mut login=>result?,
@@ -1490,6 +1491,15 @@ impl<'a> ClientOwnerV1<'a> {
         uca: &ClientUcaV1,
         key: &novovm_network::product_overlay::TransportIdentity,
     ) -> Result<()> {
+        self.login_with_mapping(config, uca, key, None).await
+    }
+    async fn login_with_mapping(
+        &mut self,
+        config: &ClientConfigV1,
+        uca: &ClientUcaV1,
+        key: &novovm_network::product_overlay::TransportIdentity,
+        mapping: Option<SocketAddr>,
+    ) -> Result<()> {
         use novovm_protocol::asas_login::{
             application_id, LoginChallengeV1, LoginProofV1, CONTEXT,
         };
@@ -1524,8 +1534,12 @@ impl<'a> ClientOwnerV1<'a> {
                 .sign(&bytes, CONTEXT)
                 .context(ClientFailureStage::ProofSigning)?,
         };
-        let response = self
-            .request("login_complete", serde_json::to_value(proof)?)
+        let mut input = serde_json::to_value(proof)?;
+        if let Some(addr) = mapping {
+            input["privateBinding"] = addr.to_string().into();
+        }
+        let mut response = self
+            .request("login_complete", input)
             .await
             .context(ClientFailureStage::LoginComplete)?;
         let completion_matches = response["version"] == 1
@@ -1536,6 +1550,11 @@ impl<'a> ClientOwnerV1<'a> {
             && response["service"] == serde_json::to_value(challenge.selector.service)?
             && response["device"] == serde_json::to_value(challenge.selector.device)?;
         ensure!(completion_matches, ClientFailureStage::CompletionBinding);
+        if mapping.is_none() {
+            if let Some(obj) = response.as_object_mut() {
+                obj.remove("privateBinding");
+            }
+        }
         self.login = Some(response);
         Ok(())
     }
@@ -1634,11 +1653,21 @@ impl<'a> ClientOwnerV1<'a> {
         {
             eprintln!("ASAS discovery ready v1");
         }
-        // Private hints only travel inside the authenticated subscription.
+        // A completed login can start a private probe while the original
+        // subscription is pending. Handoff still requires the same worker.
+        let early = self.login.as_mut()
+            .and_then(Value::as_object_mut)
+            .and_then(|obj| obj.remove("privateBinding"))
+            .and_then(|v| v.as_str()?.parse::<SocketAddr>().ok())
+            .filter(|addr| binding.as_ref().is_some_and(|(_, own, at)| {
+                at.elapsed() < Duration::from_secs(15) && addr.is_ipv4() && addr.ip() != own.ip()
+                    && addr.port() >= 1024 && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(*addr)
+            }));
+        let can_overlap = early.is_some();
         // No caller-supplied address and no business operation on the candidate.
         let expected = self.login.clone();
         let (signal_tx, wake) = tokio::sync::watch::channel(());
-        let private = std::sync::Mutex::new(None::<(UdpSocket, SocketAddr, Instant)>);
+        let private = std::sync::Mutex::new(early.and_then(|addr| binding.take().map(|(socket, _, at)| (socket, addr, at))));
         let probe = async |recovery, mut wake: tokio::sync::watch::Receiver<()>| {
             if let Some(mut route) = recovery {
                 let NativeRecovery {
@@ -1928,7 +1957,7 @@ impl<'a> ClientOwnerV1<'a> {
             // Never duplicate the request or hand off an in-flight IPC operation.
             let overlap = probing
                 && ready.is_none()
-                && subscribed_worker.is_some()
+                && (subscribed_worker.is_some() || (can_overlap && request.input["subscribeChanges"] == 1))
                 && request.operation == "capabilities";
             let mut params = request.input;
             let offered = if request.operation == "capabilities" {

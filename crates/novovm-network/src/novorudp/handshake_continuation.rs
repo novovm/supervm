@@ -123,6 +123,8 @@ pub(super) struct Sender {
     commitment: Commitment,
     cookie: Option<(u64, [u8; 32])>,
     next_part: usize,
+    first_part: usize,
+    retry_at: Option<Instant>,
     awaiting_cookie: bool,
 }
 impl Sender {
@@ -131,6 +133,8 @@ impl Sender {
             commitment: Commitment::new(transcript)?,
             cookie: None,
             next_part: 0,
+            first_part: 0,
+            retry_at: None,
             awaiting_cookie: false,
         })
     }
@@ -158,11 +162,27 @@ impl Sender {
             return Ok(self.commitment.header(INIT, 0, &[0; 32]));
         };
         let mut out = self.commitment.header(PART, expiry, &cookie);
-        out.push(self.next_part as u8);
-        let start = self.next_part * CHUNK;
+        let index = (self.first_part + self.next_part) % self.commitment.parts();
+        out.push(index as u8);
+        let start = index * CHUNK;
         out.extend_from_slice(&transcript[start..transcript.len().min(start + CHUNK)]);
         Ok(out)
     }
+    /// Keep the first flight fast. Spread repair fragments within the
+    /// existing retry interval, without extending the flight's retry clock.
+    pub(super) fn accepted_at(&mut self, now: Instant, retry: Duration) -> Instant {
+        let repair = self.cookie.is_some() && self.first_part != 0;
+        if self.sent() {
+            return self.retry_at.take().unwrap_or(now + retry).max(now);
+        }
+        if !repair {
+            return now;
+        }
+        let count = self.commitment.parts() as u32;
+        let due = *self.retry_at.get_or_insert(now + retry);
+        now + due.saturating_duration_since(now) / (count * count)
+    }
+
     /// Only advance after the enclosing IO accepts the complete datagram.
     /// true means wait for the original retry timer before the next flight.
     pub(super) fn sent(&mut self) -> bool {
@@ -175,6 +195,9 @@ impl Sender {
             return false;
         }
         self.next_part = 0;
+        // Rotate only after IO accepts the entire flight. A recurring loss
+        // at the same burst position need not starve the same assembly slot.
+        self.first_part = (self.first_part + 1) % self.commitment.parts();
         self.cookie = None;
         true
     }

@@ -267,7 +267,7 @@ impl RouteDriverV1 {
                     .as_object_mut()
                     .and_then(|v| v.remove("nativeLocatorChange"))
                     == Some(1.into());
-            let candidate = if operation == "capabilities" {
+            let candidate = if matches!(operation.as_str(), "capabilities" | "login_complete") {
                 input
                     .as_object_mut()
                     .and_then(|v| v.remove("privateBinding"))
@@ -294,6 +294,12 @@ impl RouteDriverV1 {
                     {
                         ensure!(work.peer.is_current(), "login session retired");
                         if operation == "login_complete" && response["status"] == "authenticated" {
+                            // Only after the bound proof and the live session are verified.
+                            if work.peer.authenticated_udp_source().is_none() {
+                                if let Some(addr) = candidate.and_then(|a| self.binding.return_once(a)) {
+                                    response["privateBinding"] = addr.to_string().into();
+                                }
+                            }
                             if let Some(observe) = &mut self.observe_login {
                                 observe(work.peer.id(), work.peer.authenticated_udp_source());
                             }

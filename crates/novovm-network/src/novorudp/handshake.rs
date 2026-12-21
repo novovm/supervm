@@ -164,9 +164,7 @@ impl NativeHandshake {
             if !try_send_datagram(io, &datagram, self.remote, now, budget)? {
                 return Ok(false);
             }
-            if sender.sent() {
-                self.next_send = now + self.retry;
-            }
+            self.next_send = sender.accepted_at(now, self.retry);
             return Ok(true);
         }
         if try_send_datagram(io, wire, self.remote, now, budget)? {

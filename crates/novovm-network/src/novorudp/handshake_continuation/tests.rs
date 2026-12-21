@@ -403,3 +403,36 @@ fn completed_cookie_tail_cannot_block_new_flight_or_repeat_verification() -> Res
     assert!(receiver.pending.is_empty() && receiver.completed.is_empty());
     Ok(())
 }
+
+#[test]
+fn repair_rotates_lost_slot_and_keeps_retry_deadline() -> Result<()> {
+    let now = Instant::now();
+    let source = "127.0.0.1:1000".parse()?;
+    let bytes = vec![8; MAX_TRANSCRIPT_BYTES];
+    let mut receiver = Receiver::new(now);
+    let mut sender = Sender::new(&bytes)?;
+    challenge(&mut receiver, source, &mut sender, &bytes, now)?;
+    let first = parts(&mut sender, &bytes)?;
+    for part in &first[1..] {
+        receiver.receive(source, part, now)?;
+    }
+    let retry = Duration::from_millis(120);
+    let start = now + retry;
+    challenge(&mut receiver, source, &mut sender, &bytes, start)?;
+    let mut at = start;
+    for n in 0..first.len() {
+        let packet = sender.datagram(&bytes)?;
+        assert_eq!(packet, first[(n + 1) % first.len()]);
+        if n != 0 {
+            let result = receiver.receive(source, &packet, at)?;
+            if n + 1 == first.len() {
+                assert!(matches!(result, Received::Complete(actual) if actual == bytes));
+            }
+        }
+        let next = sender.accepted_at(at, retry);
+        assert!(next > at);
+        at = next;
+    }
+    assert_eq!(at, start + retry);
+    Ok(())
+}
