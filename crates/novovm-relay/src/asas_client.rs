@@ -396,10 +396,19 @@ fn pulse_deadline(period: Option<u64>) -> Duration {
 #[derive(Default)]
 struct RecoveryFlight {
     silent: bool,
+    challenged_timeout: bool,
     changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // Duplicated handle only. The current handshake owns the only reader.
     ipv4: Option<UdpSocket>,
     handoff: Option<novovm_network::novorudp::stun::Handoff>,
+}
+
+fn clean_challenge_timeout(timed_out: bool, challenged: bool, rejected: bool) -> bool {
+    timed_out && challenged && !rejected
+}
+
+fn replacement_after_retirement(retired: SocketAddr, next: Option<SocketAddr>) -> bool {
+    next.is_some_and(|address| address != retired)
 }
 
 #[derive(Clone, Copy)]
@@ -410,6 +419,7 @@ struct NativeRecovery<'a> {
     address: Option<SocketAddr>,
     expires: Option<u64>,
     sequence: u64,
+    published_native: bool,
 }
 
 fn renewed_native(
@@ -487,6 +497,7 @@ impl NativeRecovery<'_> {
             return Ok(false);
         };
         self.sequence = sequence;
+        self.published_native = next.is_some();
         self.expires = Some(until);
         self.address = next;
         if let (Some(discovery), Some(path)) = (
@@ -1142,6 +1153,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                         let mut moved = None;
                         let mut client =
                             ClientOwnerV1::connect_carrier(&config, &identity, &mut stream).await?;
+                        eprintln!("route-ms carrier-auth={}", started.elapsed().as_millis());
                         if let Some(uca) = &config.uca {
                             {
                                 // Run the one binding flight alongside login_begin, not
@@ -1207,6 +1219,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                                     address: native.as_ref().map(|n| n.address).or(moved).or(cached),
                                     expires: native.as_ref().map(|_| record.expires_at_ms),
                                     sequence: record.sequence,
+                                    published_native: native.is_some(),
                                 }),binding,
                             ) => result.context(ClientFailureStage::Stdio),
                             _ = observe => unreachable!(),
@@ -1315,6 +1328,7 @@ impl ClientOwnerV1<'static> {
     ) -> Result<Self> {
         if let Some(flight) = recovery.as_deref_mut() {
             flight.silent = false;
+            flight.challenged_timeout = false;
         }
         let mut bind = config.bind_address;
         if bind.ip().is_unspecified() && bind.is_ipv4() != address.is_ipv4() {
@@ -1444,9 +1458,9 @@ impl ClientOwnerV1<'static> {
         let trace = std::env::var_os("ACODE_ASAS_ROUTE_LOG").as_deref() == Some(std::ffi::OsStr::new("1"));
         let port = readiness.local_addr()?.port();
         let mut rejected = false;
+        let mut challenged = false;
         let attempt = tokio::time::timeout(lifetime, async {
             let mut offers = 0usize;
-            let mut challenged = false;
             let mut io_failed = false;
             while link.session_id(0).is_none() {
                 let report = link
@@ -1459,6 +1473,15 @@ impl ClientOwnerV1<'static> {
                 if trace && (report.handshakes_sent + report.received_datagrams
                     + report.receive_errors + report.handshake_send_failures > 0) {
                     use novovm_network::novorudp::diagnostics::NativeRejectReasonV1;
+                    if report.rejected > 0 {
+                        // Only bounded counters, never packet contents or a peer address.
+                        let counts = &report.rejection_reasons.counts;
+                        eprintln!("ASAS rejected {} {} {} {}",
+                            counts[NativeRejectReasonV1::Handshake as usize],
+                            counts[NativeRejectReasonV1::NoSession as usize],
+                            counts[NativeRejectReasonV1::SecureAuthentication as usize],
+                            counts[NativeRejectReasonV1::SecureReplay as usize]);
+                    }
                     eprintln!("ASAS udp {port} {} {} {} {} {} {} {} {}",
                         first_offer.elapsed().as_millis(), report.handshakes_sent,
                         report.received_datagrams, report.rejected,
@@ -1503,6 +1526,12 @@ impl ClientOwnerV1<'static> {
         .await;
         if rejected && !matches!(attempt, Ok(Ok(()))) {
             anyhow::bail!("native handshake rejected; no carrier downgrade");
+        }
+        // Only an expired transport flight, never a protocol or login error.
+        if clean_challenge_timeout(attempt.is_err(), challenged, rejected) {
+            if let Some(flight) = recovery {
+                flight.challenged_timeout = true;
+            }
         }
         attempt.map_err(|error| anyhow::Error::new(error).context(NativePathUnavailable))??;
         ensure!(
@@ -1764,7 +1793,13 @@ impl<'a> ClientOwnerV1<'a> {
                         .as_ref()
                         .context(ClientFailureStage::Discovery)?;
                     let scope = route.scope;
-                    let lookup = || Box::pin(discovery.lookup(scope, key, &cfg.server_key));
+                    // A lost live path gets the existing recovery budget once. Later
+                    // notifications and periodic reads retain single-attempt semantics.
+                    let recovering = std::sync::atomic::AtomicBool::new(reuse.is_some());
+                    let lookup = || Box::pin(discovery.lookup_service(
+                        scope, key, &cfg.server_key,
+                        recovering.swap(false, std::sync::atomic::Ordering::Relaxed),
+                    ));
                     // The native attempt was silent before carrier admission. A signed
                     // record can still be valid while its owner has changed networks.
                     // Keep one lookup across probe timeouts rather than restarting it.
@@ -1880,7 +1915,21 @@ impl<'a> ClientOwnerV1<'a> {
                                         pending = None;
                                         refresh_at = Instant::now() + pulse.max(wait);
                                         if let Ok(record) = record {
-                                            if route.refresh(&record)? && route.address != Some(addr) {
+                                            let private_only = !route.published_native
+                                                && private_hint.is_some_and(|(a, seq, _)| a == addr && seq == route.sequence);
+                                            let original_expiry = route.expires;
+                                            let updated = route.refresh(&record)?;
+                                            if updated && private_only && route.address.is_none() {
+                                                // A carrier-only renewal is not a withdrawal
+                                                // of an independently negotiated private tuple.
+                                                // Do not extend that tuple's lifetime.
+                                                route.address = Some(addr);
+                                                route.expires = original_expiry;
+                                                if let Some((_, seq, _)) = &mut private_hint {
+                                                    *seq = route.sequence;
+                                                }
+                                            }
+                                            if updated && route.address != Some(addr) {
                                                 private_retry = false;
                                                 // Let a challenged flight finish. Do not log in
                                                 // to a superseded address or mask rejection.
@@ -1903,8 +1952,10 @@ impl<'a> ClientOwnerV1<'a> {
                         };
                         match result {
                             Err(e) if e.is::<NativePathUnavailable>() => {
-                                if std::mem::take(&mut private_retry) && flight.silent {
-                                    // No challenge, no rejection. Re-measure once, after the
+                                if std::mem::take(&mut private_retry)
+                                    && (flight.silent || flight.challenged_timeout)
+                                {
+                                    // Re-measure once on a clean transport failure, after the
                                     // listener's existing two-second return-probe guard.
                                     if let Some(socket) = flight.ipv4.as_ref() {
                                         tokio::time::sleep(Duration::from_secs(2).saturating_sub(started.elapsed())).await;
@@ -1951,16 +2002,27 @@ impl<'a> ClientOwnerV1<'a> {
                                 // A newer signed route can start a separate handshake.
                                 eprintln!("ASAS probe retired");
                                 flight.ipv4 = None;
-                                pending = None;
+                                flight.handoff = None;
+                                private_hint = None;
+                                private_retry = false;
                                 route.address = None;
                                 loop {
-                                    if wake.changed().await.is_err() {
-                                        return Err(anyhow::Error::new(NativePathUnavailable));
-                                    }
-                                    if let Ok(record) = lookup().await {
-                                        if route.refresh(&record)? && route.address.is_some() {
+                                    // A signed update can already be in flight. Do not
+                                    // discard it or require another change to read it.
+                                    let read = match pending.take() {
+                                        Some(read) => read,
+                                        None => {
+                                            if wake.changed().await.is_err() {
+                                                return Err(anyhow::Error::new(NativePathUnavailable));
+                                            }
+                                            lookup()
+                                        }
+                                    };
+                                    if let Ok(record) = read.await {
+                                        if route.refresh(&record)? && replacement_after_retirement(addr, route.address) {
                                             break;
                                         }
+                                        route.address = None;
                                     }
                                 }
                                 refresh_at = Instant::now() + pulse;
@@ -2297,6 +2359,17 @@ impl<'a> ClientOwnerV1<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_recovery_never_retries_a_rejection_or_unchanged_retired_route() {
+        assert!(clean_challenge_timeout(true, true, false));
+        assert!(!clean_challenge_timeout(true, true, true));
+        assert!(!clean_challenge_timeout(false, true, false));
+        assert!(!clean_challenge_timeout(true, false, false));
+        let addr = SocketAddr::from(([192, 0, 2, 7], 3000));
+        assert!(!replacement_after_retirement(addr, None));
+        assert!(!replacement_after_retirement(addr, Some(addr)));
+        assert!(replacement_after_retirement(addr, Some(SocketAddr::new(addr.ip(), 3001))));
+    }
     #[test]
     fn private_handoff_requires_a_new_matching_observation() {
         let addr = SocketAddr::from(([192, 0, 2, 7], 3000));
