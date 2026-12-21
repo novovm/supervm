@@ -368,7 +368,14 @@ impl Readiness<'_> {
     async fn progress(&mut self, peek: &mut [u8]) -> Result<()> {
         match self {
             Self::Udp(socket) => {
-                socket.peek_from(peek).await?;
+                // Match the endpoint's handling of asynchronous UDP ICMP.
+                // Never treat an error as a packet or reset the pulse deadline.
+                if let Err(error) = socket.peek_from(peek).await {
+                    use std::io::ErrorKind;
+                    if !matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused | ErrorKind::Interrupted) {
+                        return Err(error.into());
+                    }
+                }
             }
             Self::Carrier(pump) => pump.progress().await?,
         }
@@ -1004,19 +1011,7 @@ pub async fn serve_client(config: &ClientConfigV1) -> Result<()> {
                     } else {
                         let lookup = async {
                             eprintln!("route-ms discovery-start={}", started.elapsed().as_millis());
-                            let first = discovery.lookup_service(scope, &identity, &config.server_key, cached.is_some()).await;
-                            if first.is_ok() || cached.is_none() {
-                                return first;
-                            }
-                            // The directory already bounds each authenticated read. A slow
-                            // first directory must not leave the second only the tail of
-                            // the unrelated stale UDP probe's lifetime.
-                            eprintln!("route-ms lookup-miss={}", started.elapsed().as_millis());
-                            let retry = discovery.lookup_service(scope, &identity, &config.server_key, true).await;
-                            if retry.is_ok() {
-                                eprintln!("route-ms lookup-recovered={}", started.elapsed().as_millis());
-                            }
-                            retry
+                            discovery.lookup_service(scope, &identity, &config.server_key, cached.is_some()).await
                         };
                         let record = if cached.is_some() {
                             // The owner may resume on its last address before a fresh
@@ -1710,7 +1705,7 @@ impl<'a> ClientOwnerV1<'a> {
         type Refresh = (SocketAddr, Instant, tokio::sync::oneshot::Sender<Option<SocketAddr>>);
         let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::channel::<Refresh>(1);
         let private = std::sync::Mutex::new(early.and_then(|addr| binding.take().map(|(socket, _, at)| (socket, addr, at))));
-        let probe = async |recovery, mut wake: tokio::sync::watch::Receiver<()>| {
+        let probe = async |recovery, mut wake: tokio::sync::watch::Receiver<()>, reuse: Option<UdpSocket>| {
             if let Some(mut route) = recovery {
                 let NativeRecovery {
                     config: cfg,
@@ -1737,6 +1732,24 @@ impl<'a> ClientOwnerV1<'a> {
                     let mut immediate = false;
                     let mut flight = RecoveryFlight::default();
                     let mut private_retry = false;
+                    // Re-measure on the exact socket that just lost its pulse.
+                    // One authenticated exchange, no stale private mapping.
+                    if let Some(socket) = reuse {
+                        route.address = None;
+                        route.expires = None;
+                        if let Some(own) = novovm_network::novorudp::stun::before_handshake(&socket).await {
+                            let at = Instant::now();
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            if refresh_tx.try_send((own, at, tx)).is_ok() {
+                                if let Ok(Ok(Some(addr))) = tokio::time::timeout(Duration::from_secs(15), rx).await {
+                                    if addr.is_ipv4() && addr.ip() != own.ip() && addr.port() >= 1024
+                                        && novovm_network::endpoint_observation::is_public_observed_endpoint_v2(addr) {
+                                        *private.lock().expect("private candidate") = Some((socket, addr, at));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some((socket, addr, at)) = private.lock().ok().and_then(|mut v| v.take())
                     {
                         let remaining = Duration::from_secs(15).saturating_sub(at.elapsed());
@@ -1951,7 +1964,7 @@ impl<'a> ClientOwnerV1<'a> {
             }
             std::future::pending().await
         };
-        let promote = probe(recovery, wake);
+        let promote = probe(recovery, wake, None);
         tokio::pin!(promote);
         let mut subscribed_worker: Option<Value> = None;
         let mut probing = recovery.is_some();
@@ -1967,9 +1980,19 @@ impl<'a> ClientOwnerV1<'a> {
         let mut frame = Vec::new();
         let mut peek = vec![0; 65536];
         let mut previous = None;
+        let mut standby: Option<(Self, NativeRecovery<'_>, tokio::sync::watch::Receiver<()>)> = None;
+        let mut spare_peek = vec![0; 65536];
         loop {
             let mut bounded = (&mut input).take((IPC_LIMIT + 1 - frame.len()) as u64);
+            let mut transport_error = None;
+            let mut spare_failed = false;
             let read = tokio::select! {
+                result = async {
+                    standby.as_mut().unwrap().0.readiness.progress(&mut spare_peek).await
+                }, if standby.is_some() => {
+                    spare_failed = result.is_err();
+                    None
+                }
                 // A single IPC reader owns framing and monotonic IDs across the swap.
                 // This branch cannot run while a request is in flight.
                 upgraded = async {
@@ -1988,16 +2011,16 @@ impl<'a> ClientOwnerV1<'a> {
                         // A carrier request may have outlived the candidate. Keep
                         // the latest signed sequence and expiry across the retry.
                         // Move the same receiver back, preserving unseen changes without replay.
-                        promote.set(probe(Some(route), wake));
+                        promote.set(probe(Some(route), wake, None));
                         probing = true;
                         continue;
                     }
                     let Readiness::Udp(socket) = direct.readiness else { anyhow::bail!("expected native transport") };
-                    self.link = direct.link;
-                    self.application = direct.application;
-                    self.login = direct.login;
-                    self.readiness = Readiness::Udp(socket);
-                    self.pulse_timeout = direct.pulse_timeout;
+                    let native = Self {
+                        link: direct.link, application: direct.application, login: direct.login,
+                        readiness: Readiness::Udp(socket), pulse_timeout: direct.pulse_timeout,
+                    };
+                    standby = Some((std::mem::replace(self, native), route, wake));
                     if let Some(route) = recovery {
                         remember_direct(route.config, route.identity.public_key(), addr);
                     }
@@ -2021,16 +2044,35 @@ impl<'a> ClientOwnerV1<'a> {
                     continue;
                 }
                 read = bounded.read_until(b'\n', &mut frame) => Some(read?),
-                result = self.readiness.progress(&mut peek) => { result?; None },
+                result = self.readiness.progress(&mut peek) => { transport_error = result.err(); None },
                 _ = tokio::time::sleep(Duration::from_millis(25)) => None,
             };
-            let _ = self.link.poll(wall_ms()?, Instant::now(), 64)?;
-            ensure!(
-                self.application
-                    .poll_subscribed(&mut self.link, Instant::now())?
-                    .is_none(),
-                "unexpected ASAS reply"
-            );
+            let now = Instant::now();
+            let wall = wall_ms()?;
+            if let Some((spare, _, _)) = &mut standby {
+                if spare_failed || spare.link.poll(wall, now, 64).is_err()
+                    || !matches!(spare.application.poll_subscribed(&mut spare.link, now), Ok(None)) {
+                    standby = None;
+                    eprintln!("ASAS standby unavailable");
+                } else {
+                    // Same subscription. Only the active transport delivers notices.
+                    spare.application.take_changes();
+                }
+            }
+            if transport_error.is_none() {
+                transport_error = self.link.poll(wall, now, 64).err();
+            }
+            let io_failed = transport_error.is_some();
+            if let Some(error) = transport_error {
+                eprintln!("ASAS transport poll failed");
+                let classified = native_io_error(error);
+                if standby.is_none() || !classified.is::<NativePathUnavailable>() {
+                    return Err(classified);
+                }
+            } else {
+                ensure!(self.application.poll_subscribed(&mut self.link, now)?.is_none(),
+                    "unexpected ASAS reply");
+            }
             let mut changes = self.application.take_changes();
             if changes & crate::asas_route::LOCATOR_CHANGE != 0 {
                 changes &= !crate::asas_route::LOCATOR_CHANGE;
@@ -2044,12 +2086,24 @@ impl<'a> ClientOwnerV1<'a> {
             if let Some(timeout) = self.pulse_timeout {
                 use novovm_network::native_application::IDLE_PULSE;
                 changes &= !IDLE_PULSE;
-                ensure!(
-                    self.link
-                        .peer_last_authenticated(0)
-                        .is_some_and(|last| last.elapsed() < timeout),
-                    "native authenticated idle deadline; no replay"
-                );
+                if io_failed || !self.link.peer_last_authenticated(0).is_some_and(|last| last.elapsed() < timeout) {
+                    if !io_failed { eprintln!("ASAS native idle deadline"); }
+                    let (mut spare, route, wake) = standby.take().context("native unavailable; no replay")?;
+                    ensure!(spare.login.as_ref().zip(self.login.as_ref())
+                        .is_some_and(|(a, b)| same_authenticated_binding(a, b)), "standby identity mismatch");
+                    let caps = spare.request("capabilities", json!({
+                        "subscribeChanges":1, "acceptEditsCapability":1
+                    })).await?;
+                    ensure!(caps["remoteRouteReady"] == true && caps["changeStream"] == 1
+                        && subscribed_worker.as_ref() == Some(&caps["workerNodeId"]), "standby worker mismatch");
+                    let old = std::mem::replace(self, spare);
+                    let Readiness::Udp(socket) = old.readiness else { anyhow::bail!("expected UDP") };
+                    drop(old.link);
+                    promote.set(probe(Some(route), wake, socket.into_std().ok()));
+                    probing = true;
+                    changes |= 3;
+                    eprintln!("ASAS B transport resumed: authenticated-carrier");
+                }
             }
             if changes != 0 {
                 output

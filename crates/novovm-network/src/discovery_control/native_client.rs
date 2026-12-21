@@ -1115,19 +1115,23 @@ impl NativeLocatorDiscoveryV1 {
             .enumerate()
             .map(|(index, seed)| async move {
                 let start = tokio::time::Instant::now();
-                let reply = tokio::time::timeout(
+                // Spend the existing second attempt per seed. A failed open
+                // must not wait for a slow sibling to finish its entire round.
+                let attempt = || tokio::time::timeout(
                     Duration::from_secs(8),
-                    self.exchange(
-                        scope,
-                        identity,
-                        seed,
-                        Some((target, retry)),
-                        None,
-                        None,
-                        None,
-                        None,
-                    ),
-                ).await;
+                    self.exchange(scope, identity, seed, Some((target, retry)), None, None, None, None),
+                );
+                let mut reply = attempt().await;
+                if recovering && !matches!(reply, Ok(Ok(Some(_)))) {
+                    let event = match &reply {
+                        Ok(Ok(None)) => "missing",
+                        Ok(Err(_)) => "failed",
+                        Err(_) => "timeout",
+                        _ => unreachable!(),
+                    };
+                    lookup_trace(index + 1, event, start.elapsed());
+                    reply = attempt().await;
+                }
                 (index + 1, start.elapsed(), reply)
             })
             .collect::<FuturesUnordered<_>>();
